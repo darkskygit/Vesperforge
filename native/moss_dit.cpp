@@ -168,6 +168,139 @@ bool fused_qk_rope_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
+bool moss_qk_rope_vec4_enabled() {
+    // Select scalar QK norm and RoPE kernel with VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4=0.
+    const char* value = std::getenv("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4");
+    return !(value && std::string_view(value) == "0");
+}
+
+bool moss_fused_situ_enabled() {
+    // Select compiled SiTU with VESPERFORGE_MOSS_FUSED_SITU=0.
+    const char* value = std::getenv("VESPERFORGE_MOSS_FUSED_SITU");
+    return !(value && std::string_view(value) == "0");
+}
+
+std::atomic<uint64_t>& moss_dit_situ_vec4_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+std::atomic<uint64_t>& moss_qk_norm_rope_vec4_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+bool moss_array_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 8) {
+        return false;
+    }
+    if (a.status() != Array::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+        op == "Full" || op == "Contiguous" || op == "RandomBits") {
+        return true;
+    }
+    if (op == "Slice") {
+        if (a.ndim() != 2 || a.inputs().size() != 1 || a.inputs()[0].ndim() != 2) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        if (starts.size() != 2 || ends.size() != 2 || step.size() != 2) {
+            return false;
+        }
+        if (step[0] != 1 || step[1] != 1 || starts[1] != 0 ||
+            ends[1] != a.inputs()[0].shape(1)) {
+            return false;
+        }
+        return moss_array_row_contiguous(a.inputs()[0], depth + 1);
+    }
+    if (op == "Transpose" || op == "Broadcast" || op == "Split") {
+        return false;
+    }
+    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
+        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
+        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (!moss_array_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+inline constexpr auto qk_norm_rope_d128_vec4_source = R"metal(
+#pragma clang fp reassociate(off)
+const uint lid = thread_position_in_threadgroup.x;
+const uint y_idx = threadgroup_position_in_grid.y;
+const uint row = threadgroup_position_in_grid.z;
+const bool is_k = y_idx >= uint(H);
+const uint head = is_k ? (y_idx - uint(H)) : y_idx;
+const size_t qkv_base = size_t(row) * size_t(3 * H * 128)
+    + size_t(((is_k ? uint(H) : 0u) + head) * 128u);
+const uint base = lid * 4u;
+
+const float4 vv = float4(*(const device packed_vec<T, 4>*)(qkv + qkv_base + base));
+float sum = 0.0f;
+sum += vv.x * vv.x;
+sum += vv.y * vv.y;
+sum += vv.z * vv.z;
+sum += vv.w * vv.w;
+sum = simd_sum(sum);
+const float inv = metal::precise::rsqrt(sum / 128.0f + 1e-6f);
+
+const float4 wv = float4(*(const device packed_vec<T, 4>*)((is_k ? k_w : q_w) + base));
+const float v_arr[4] = {vv.x, vv.y, vv.z, vv.w};
+const float w_arr[4] = {wv.x, wv.y, wv.z, wv.w};
+float normed[4];
+if (is_k) {
+    for (uint i = 0u; i < 4u; ++i) {
+        if constexpr (K_ROUND_T == 1) {
+            normed[i] = float(T(w_arr[i]) * T(v_arr[i] * inv));
+        } else {
+            normed[i] = w_arr[i] * (v_arr[i] * inv);
+        }
+    }
+} else {
+    for (uint i = 0u; i < 4u; ++i) {
+        if constexpr (Q_ROUND_T == 1) {
+            normed[i] = float(T(w_arr[i]) * T(v_arr[i] * inv));
+        } else {
+            normed[i] = w_arr[i] * (v_arr[i] * inv);
+        }
+    }
+}
+
+const uint rot_col = (lid & 15u) * 4u;
+const size_t cs_off = size_t(row) * 64u + size_t(rot_col);
+const float4 cv = float4(*(const device packed_float4*)(cosine + cs_off));
+const float4 sv = float4(*(const device packed_float4*)(sine + cs_off));
+const float c_arr[4] = {cv.x, cv.y, cv.z, cv.w};
+const float s_arr[4] = {sv.x, sv.y, sv.z, sv.w};
+
+T res[4];
+for (uint i = 0u; i < 4u; ++i) {
+    const float self_f = normed[i];
+    const float mate_f = simd_shuffle_xor(self_f, 16u);
+    res[i] = T(lid < 16u ? vf_rope_sub(self_f, c_arr[i], mate_f, s_arr[i])
+                         : vf_rope_add(self_f, c_arr[i], mate_f, s_arr[i]));
+}
+const size_t out_off = (size_t(row) * size_t(H) + size_t(head)) * 128u + size_t(base);
+*(device packed_vec<T, 4>*)((is_k ? k_out : q_out) + out_off) =
+    packed_vec<T, 4>(res[0], res[1], res[2], res[3]);
+)metal";
+
 bool qk_norm_rope_supported(
     const Array& qkv,
     const Array& q_w,
@@ -240,11 +373,75 @@ Array packed_situ_width(const Array& packed, int ffn) {
 
 } // namespace
 
+uint64_t moss_dit_situ_vec4_dispatch_count() {
+    return moss_dit_situ_vec4_counter().load(std::memory_order_relaxed);
+}
+
+uint64_t moss_qk_norm_rope_vec4_dispatch_count() {
+    return moss_qk_norm_rope_vec4_counter().load(std::memory_order_relaxed);
+}
+
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats) {
     const auto dtype = packed.dtype();
     if (stats) {
         stats->fp32_inputs += dtype == mx::float32;
         stats->bf16_inputs += dtype == mx::bfloat16;
+    }
+    if (options.compiled_situ && cfg.ffn == stock_ffn
+        && moss_fused_situ_enabled()
+        && (dtype == mx::float32 || dtype == mx::bfloat16)
+        && mx::default_device() == mx::Device::gpu
+        && packed.ndim() == 2 && packed.shape(0) > 0 && packed.shape(1) == 2 * cfg.ffn
+        && (cfg.ffn % 4) == 0 && packed.size() >= 8
+        && static_cast<size_t>(packed.shape(0)) <= static_cast<size_t>(std::numeric_limits<int>::max())
+        && moss_array_row_contiguous(packed)) {
+        static const auto k_situ = vf::metal_kernel(
+            "vf_moss_dit_situ_vec4",
+            {"packed"},
+            {"out"},
+            R"metal(
+            const uint col4 = thread_position_in_grid.x;
+            const uint row = thread_position_in_grid.y;
+            const uint vecs = uint(FFN / 4);
+            if (col4 >= vecs || row >= uint(packed_shape[0])) return;
+            const size_t row_base = size_t(row) * size_t(2 * FFN);
+            const size_t col = size_t(col4) * 4u;
+            const float4 xv = float4(*(const device packed_vec<T, 4>*)(packed + row_base + col));
+            const float4 gv = float4(*(const device packed_vec<T, 4>*)(packed + row_base + size_t(FFN) + col));
+            const float4 ov(
+                vf_moss_situ_elem(xv.x, gv.x),
+                vf_moss_situ_elem(xv.y, gv.y),
+                vf_moss_situ_elem(xv.z, gv.z),
+                vf_moss_situ_elem(xv.w, gv.w));
+            *(device packed_vec<T, 4>*)(out + size_t(row) * size_t(FFN) + col) =
+                packed_vec<T, 4>(T(ov.x), T(ov.y), T(ov.z), T(ov.w));
+            )metal",
+            R"metal(
+            inline float vf_moss_sigmoid_f32(float x) {
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                return (x < 0.0f) ? y : 1.0f - y;
+            }
+            inline float vf_moss_situ_elem(float x, float g) {
+                #pragma clang fp contract(off)
+                const float tg = metal::precise::tanh(g / 4.0f);
+                const float sg = vf_moss_sigmoid_f32(g);
+                const float tx = metal::precise::tanh(x / 25.0f);
+                return ((4.0f * tg) * sg) * (25.0f * tx);
+            }
+            )metal",
+            true);
+        const int n = packed.shape(0);
+        moss_dit_situ_vec4_counter().fetch_add(1, std::memory_order_relaxed);
+        return k_situ(
+            {packed},
+            {{n, cfg.ffn}},
+            {dtype},
+            {cfg.ffn / 4, n, 1},
+            {256, 1, 1},
+            {{"T", dtype}, {"FFN", cfg.ffn}},
+            std::nullopt,
+            false,
+            {})[0];
     }
     if (options.compiled_situ && cfg.ffn == stock_ffn
         && (dtype == mx::float32 || dtype == mx::bfloat16)
@@ -844,6 +1041,60 @@ std::pair<Array, Array> qk_norm_rope_fused(
     const int q_round_t = round_norm && qkv.dtype() == mx::bfloat16 && q_norm_weight.dtype() == mx::bfloat16;
     const int k_round_t = round_norm && qkv.dtype() == mx::bfloat16 && k_norm_weight.dtype() == mx::bfloat16;
     const mx::Shape out_shape{n, cfg.heads, cfg.head_dim};
+    if (mx::to_stream(stream).device != mx::Device::gpu) {
+        const auto q = mx::reshape(interval(qkv, 0, cfg.hidden), out_shape, stream);
+        const auto k = mx::reshape(interval(qkv, cfg.hidden, 2 * cfg.hidden), out_shape, stream);
+        const auto run_branch = [&](const Array& x, const Array& w, bool round_t) {
+            const auto normed = round_t
+                ? mx::fast::rms_norm(x, w, 1e-6f, stream)
+                : mx::fast::rms_norm(mx::astype(x, mx::float32, stream),
+                                     mx::astype(w, mx::float32, stream), 1e-6f, stream);
+            const auto re = mx::astype(mx::slice(normed, {0, 0, 0}, {n, cfg.heads, half}, stream), mx::float32, stream);
+            const auto im = mx::astype(mx::slice(normed, {0, 0, half}, {n, cfg.heads, cfg.head_dim}, stream), mx::float32, stream);
+            return mx::astype(
+                mx::concatenate({re * cosine - im * sine, im * cosine + re * sine}, -1, stream),
+                qkv.dtype(),
+                stream);
+        };
+        return {run_branch(q, q_norm_weight, q_round_t != 0),
+                run_branch(k, k_norm_weight, k_round_t != 0)};
+    }
+    if (moss_qk_rope_vec4_enabled()
+        && qkv.dtype() == q_norm_weight.dtype()
+        && qkv.dtype() == k_norm_weight.dtype()
+        && cosine.dtype() == mx::float32
+        && sine.dtype() == mx::float32
+        && qkv.size() >= 8 && q_norm_weight.size() >= 8 && k_norm_weight.size() >= 8
+        && cosine.size() >= 8 && sine.size() >= 8
+        && static_cast<size_t>(2) * static_cast<size_t>(cfg.heads) <= static_cast<size_t>(std::numeric_limits<int>::max())
+        && moss_array_row_contiguous(qkv)
+        && moss_array_row_contiguous(q_norm_weight)
+        && moss_array_row_contiguous(k_norm_weight)
+        && moss_array_row_contiguous(cosine)
+        && moss_array_row_contiguous(sine)) {
+        static const auto k_d128_vec4 = vf::metal_kernel(
+            "vf_moss_qk_norm_rope_d128_vec4",
+            {"qkv", "q_w", "k_w", "cosine", "sine"},
+            {"q_out", "k_out"},
+            qk_norm_rope_d128_vec4_source,
+            qk_norm_rope_header,
+            true);
+        moss_qk_norm_rope_vec4_counter().fetch_add(1, std::memory_order_relaxed);
+        auto outs = k_d128_vec4(
+            {qkv, q_norm_weight, k_norm_weight, cosine, sine},
+            {out_shape, out_shape},
+            {qkv.dtype(), qkv.dtype()},
+            {32, 2 * cfg.heads, n},
+            {32, 1, 1},
+            {{"T", qkv.dtype()},
+             {"H", cfg.heads},
+             {"Q_ROUND_T", q_round_t},
+             {"K_ROUND_T", k_round_t}},
+            std::nullopt,
+            false,
+            stream);
+        return {std::move(outs[0]), std::move(outs[1])};
+    }
     static const auto k_d128 = vf::metal_kernel(
         "vf_moss_qk_norm_rope_d128",
         {"qkv", "q_w", "k_w", "cosine", "sine"},

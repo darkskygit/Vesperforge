@@ -118,6 +118,10 @@ Rope3DTable build_3d_interleaved_rope(int hp, int wp, const DitConfig& cfg);
 // Applies interleaved complex-pair RoPE in FP32 to x [L_img, H, D_h].
 Array apply_3d_interleaved_rope_fp32(const Array& x, const Rope3DTable& rope);
 
+// Fused BF16 sigmoid gate multiplication on row-contiguous [L, H*D] attention output.
+Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+uint64_t krea2_attn_sig_gate_dispatch_count();
+
 // Returns false when VESPERFORGE_KREA2_FUSED_ROPE=0 is set in the environment,
 // disabling the fused ZeroCenter-QKNorm + 3D interleaved RoPE + BHLD pack kernel.
 bool krea2_fused_rope_enabled();

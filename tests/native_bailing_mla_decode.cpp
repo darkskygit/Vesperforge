@@ -326,6 +326,140 @@ void benchmark(LatentKvMode mode, int rows, int width, std::mt19937& rng) {
     check(swap_delta == 0.0, "swap changed during benchmark");
 }
 
+void test_mla_kv_prep_fused_0ulp_and_guards() {
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(name)) {
+                had = true;
+                old_val = cur;
+            }
+            if (v) setenv(name, v, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, old_val.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    BailingV3Config cfg{};
+    cfg.kv_lora_rank = 512;
+    cfg.qk_rope_dim = 64;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.yarn_factor = 1.0f;
+    const int total_d = cfg.kv_lora_rank + cfg.qk_rope_dim;
+
+    auto stock_ref = [&](const Array& kv_a, const Array& w, int start_pos) -> std::pair<Array, Array> {
+        const int T = kv_a.shape(0);
+        Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {T, cfg.kv_lora_rank}), w, cfg.rms_norm_eps);
+        Array k_pe = apply_interleaved_yarn_rope(
+            mx::slice(kv_a, {0, cfg.kv_lora_rank}, {T, total_d}), start_pos, cfg);
+        return {std::move(c_kv), std::move(k_pe)};
+    };
+
+    // 1. 0-ULP parity on odd rows (1, 7, 17) with positive weights, -0.0, and qNaN.
+    std::vector<float> w_host(static_cast<size_t>(cfg.kv_lora_rank));
+    for (int i = 0; i < cfg.kv_lora_rank; ++i) {
+        w_host[static_cast<size_t>(i)] = 0.75f + 0.002f * static_cast<float>(i % 128);
+    }
+    const Array w = mx::astype(Array(w_host.data(), {cfg.kv_lora_rank}, mx::float32), mx::bfloat16);
+    mx::eval(w);
+
+    {
+        ScopedEnv en("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "1");
+        for (int T : {1, 7, 17}) {
+            std::vector<float> kv_host(static_cast<size_t>(T * total_d));
+            for (size_t i = 0; i < kv_host.size(); ++i) {
+                kv_host[i] = static_cast<float>(static_cast<int>(i % 37) - 18) * 0.15f;
+            }
+            // Keep -0.0 on finite row 0 and place qNaN on row 1 (when T > 1) so row 0 RMS is finite.
+            kv_host[0] = -0.0f;
+            kv_host[static_cast<size_t>(cfg.kv_lora_rank)] = -0.0f;
+            if (T > 1) {
+                const size_t row1 = static_cast<size_t>(total_d);
+                kv_host[row1 + 1u] = std::numeric_limits<float>::quiet_NaN();
+                kv_host[row1 + static_cast<size_t>(cfg.kv_lora_rank) + 1u] =
+                    std::numeric_limits<float>::quiet_NaN();
+            }
+            kv_host[kv_host.size() - 1] = -0.0f;
+            const Array kv_a = mx::astype(Array(kv_host.data(), {T, total_d}, mx::float32), mx::bfloat16);
+            mx::eval(kv_a);
+
+            const uint64_t h0 = bailing_mla_kv_prep_dispatch_count();
+            auto [c_got, k_got] = mla_kv_prep_fused(kv_a, w, 137, cfg);
+            auto [c_ref, k_ref] = stock_ref(kv_a, w, 137);
+            check(bailing_mla_kv_prep_dispatch_count() == h0 + 1u, "mla_kv_prep env=1 hit");
+            check(memcmp_eq(c_got, c_ref), "mla_kv_prep c_kv 0-ULP");
+            check(memcmp_eq(k_got, k_ref), "mla_kv_prep k_pe 0-ULP");
+            const Array c_contig = mx::contiguous(c_got);
+            mx::eval(c_contig);
+            mx::synchronize();
+            const uint16_t neg_zero_bits =
+                *reinterpret_cast<const uint16_t*>(c_contig.data<mx::bfloat16_t>());
+            check(neg_zero_bits == 0x8000u, "mla_kv_prep c_kv preserves -0.0 sign bit");
+        }
+    }
+
+    // 2. env=0 negative, 3. True lazy transpose negative, 4. Direct CPU negative.
+    const Array kv_contig = mx::astype(
+        mx::random::normal({7, total_d}, mx::float32, mx::random::key(8801)), mx::bfloat16);
+    const Array kv_base = mx::astype(
+        mx::random::normal({total_d, 7}, mx::float32, mx::random::key(8802)), mx::bfloat16);
+    mx::eval(kv_contig, kv_base);
+    mx::synchronize();
+
+    {
+        ScopedEnv dis("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "0");
+        const uint64_t h0 = bailing_mla_kv_prep_dispatch_count();
+        auto [c_out, k_out] = mla_kv_prep_fused(kv_contig, w, 41, cfg);
+        auto [c_ref, k_ref] = stock_ref(kv_contig, w, 41);
+        check(bailing_mla_kv_prep_dispatch_count() == h0, "mla_kv_prep env=0 zero hits");
+        check(memcmp_eq(c_out, c_ref) && memcmp_eq(k_out, k_ref), "mla_kv_prep env=0 0-ULP");
+    }
+    {
+        ScopedEnv en("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "1");
+        const uint64_t h_pos = bailing_mla_kv_prep_dispatch_count();
+        auto [c_pos, k_pos] = mla_kv_prep_fused(kv_contig, w, 41, cfg);
+        mx::eval(c_pos, k_pos);
+        check(bailing_mla_kv_prep_dispatch_count() == h_pos + 1u, "mla_kv_prep contig hit");
+
+        const Array kv_lazy_t = mx::transpose(kv_base, {1, 0});
+        check(kv_lazy_t.status() == Array::unscheduled, "mla_kv_prep lazy_t unscheduled");
+        const uint64_t h_neg = bailing_mla_kv_prep_dispatch_count();
+        auto [c_neg, k_neg] = mla_kv_prep_fused(kv_lazy_t, w, 41, cfg);
+        auto [c_ref, k_ref] = stock_ref(mx::contiguous(mx::transpose(kv_base, {1, 0})), w, 41);
+        check(bailing_mla_kv_prep_dispatch_count() == h_neg, "mla_kv_prep lazy_t zero hits");
+        check(memcmp_eq(c_neg, c_ref) && memcmp_eq(k_neg, k_ref), "mla_kv_prep lazy_t 0-ULP");
+    }
+    {
+        ScopedEnv en("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "1");
+        ScopedDev cpu(mx::Device::cpu);
+        const uint64_t h0 = bailing_mla_kv_prep_dispatch_count();
+        auto [c_cpu, k_cpu] = mla_kv_prep_fused(kv_contig, w, 41, cfg);
+        auto [c_ref, k_ref] = stock_ref(kv_contig, w, 41);
+        check(bailing_mla_kv_prep_dispatch_count() == h0, "mla_kv_prep cpu zero hits");
+        check(memcmp_eq(c_cpu, c_ref) && memcmp_eq(k_cpu, k_ref), "mla_kv_prep cpu 0-ULP");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -344,6 +478,7 @@ int main(int argc, char** argv) {
         check(argc == 1, "usage: native_bailing_mla_decode [--bench bf16|q8_0 rows seq_q]");
         const auto swap_start = swap_bytes();
         test_q8_single_buffer_dequant(rng);
+        test_mla_kv_prep_fused_0ulp_and_guards();
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
                              {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);

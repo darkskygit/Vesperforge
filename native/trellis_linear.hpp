@@ -3006,6 +3006,187 @@ inline bool dense_prefill_nax_fallback(const TrellisLinearEntry& tr, int rows) {
     return !nax_scratch_size_checked(tr.n, rows, 2, tr.k / xg).has_value();
 }
 
+inline std::atomic<uint64_t> rms_norm_rot512_hits{0};
+
+inline bool rms_norm_rot512_enabled() {
+    // Select separate RMSNorm and rotation with VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512=0.
+    const char* value = std::getenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline bool trellis_array_row_contiguous(const array& a, int depth = 0) {
+    if (depth > 8) return false;
+    if (a.status() != array::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) return false;
+    const std::string_view op = a.primitive().name();
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+        op == "Full" || op == "Contiguous" || op == "RandomBits" ||
+        op == "TrellisNaxRowsSplit") {
+        return true;
+    }
+    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
+        return false;
+    }
+    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
+        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
+        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
+        if (a.inputs().empty()) return false;
+        for (const auto& in : a.inputs()) {
+            if (!trellis_array_row_contiguous(in, depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const array& x,
+                                          const array& norm_weight) {
+    if (!rms_norm_rot512_enabled() || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if (tr.k != 1536 || tr.rot_in != 512 || rotation_group(tr.rot_in) != 512) {
+        return false;
+    }
+    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(1) != 1536 ||
+        x.shape(0) <= nax_tile_rows || x.size() < 8) {
+        return false;
+    }
+    if (norm_weight.ndim() != 1 || norm_weight.shape(0) != 1536 || norm_weight.size() < 8 ||
+        (norm_weight.dtype() != mx::bfloat16 && norm_weight.dtype() != mx::float32)) {
+        return false;
+    }
+    if (static_cast<size_t>(x.shape(0)) > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    return trellis_array_row_contiguous(x) && trellis_array_row_contiguous(norm_weight);
+}
+
+// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation for rows > 16.
+// Returns {xh, xsum, normed} where normed matches dsv41::rms_norm bit for bit.
+inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, const array& x,
+                                              const array& norm_weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_trellis_rms_norm_rot512",
+        {"x", "weight", "eps_buf", "signs"},
+        {"xh", "xsum", "normed"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr int K = 1536;
+        constexpr int ROT = 512;
+        constexpr int XG = 512;
+        constexpr int VECTORS = K / 4;
+        constexpr int THREADS = 384;
+        constexpr int Q = ROT / 4;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const size_t row_vec_base = size_t(m) * VECTORS;
+        const auto input = (const device packed_bfloat4*)x + row_vec_base;
+
+        const float4 values = float4(input[tid]);
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        sum = simd_sum(sum);
+
+        threadgroup float partials[32];
+        threadgroup float shared_inv_rms;
+        if (lane == 0) partials[group] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const float row_sum = simd_sum(lane < THREADS / 32 ? partials[lane] : 0.0f);
+            if (lane == 0) {
+                shared_inv_rms = metal::precise::rsqrt(row_sum * (1.0f / float(K)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = shared_inv_rms;
+        const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
+                                     weight[tid * 4 + 2], weight[tid * 4 + 3]);
+        const bfloat4 bf_norm = bfloat4(scales * (values * inv_rms));
+        auto nout = (device bfloat4*)normed + row_vec_base;
+        nout[tid] = bf_norm;
+
+        const int blk = int(tid) / 128;
+        const int ltid = int(tid) % 128;
+        const int first = blk * ROT;
+        const int base = ltid * 4;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float val = float(bf_norm[c]);
+            u[c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        if (ltid == 0) {
+            xsum[size_t(m) * (K / XG) + blk] = 512.0f * u[0];
+        }
+        {
+            float a = u[0], b = u[1]; u[0] = a + b; u[1] = a - b;
+            a = u[2]; b = u[3]; u[2] = a + b; u[3] = a - b;
+            a = u[0]; b = u[2]; u[0] = a + b; u[2] = a - b;
+            a = u[1]; b = u[3]; u[1] = a + b; u[3] = a - b;
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        alignas(16) threadgroup float rot_tmp[K];
+        threadgroup float* blk_tmp = rot_tmp + first;
+        *(threadgroup float4*)(blk_tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device half* out = xh + size_t(m) * K + first;
+        const float o0 = blk_tmp[ltid];
+        const float o1 = blk_tmp[ltid + Q];
+        const float o2 = blk_tmp[ltid + 2 * Q];
+        const float o3 = blk_tmp[ltid + 3 * Q];
+        const float t0 = o0 + o1, t1 = o0 - o1;
+        const float t2 = o2 + o3, t3 = o2 - o3;
+        out[ltid] = half((t0 + t2) / 64.0f);
+        out[ltid + Q] = half((t1 + t3) / 64.0f);
+        out[ltid + 2 * Q] = half((t0 - t2) / 64.0f);
+        out[ltid + 3 * Q] = half((t1 - t3) / 64.0f);
+        )metal",
+        "",
+        true);
+
+    const int rows = x.shape(0);
+    const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const array eps_buf(eps_arr.data(), {8}, mx::float32);
+    rms_norm_rot512_hits.fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {x, norm_weight, eps_buf, tr.signs_concat},
+        {{rows, tr.k}, {rows, tr.k / 512}, {rows, tr.k}},
+        {mx::float16, mx::float32, mx::bfloat16},
+        {384, rows, 1},
+        {384, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::Device::gpu);
+}
+
+inline std::optional<std::pair<array, array>> try_rms_norm_project_prefill_512(
+    const TrellisLinearEntry* tr, const array& x, const array& norm_weight, float eps) {
+    if (tr == nullptr || !mx::metal::is_nax_available() || !prefill_tile_aligned(*tr) ||
+        !rms_norm_rotate_512_supported(*tr, x, norm_weight)) {
+        return std::nullopt;
+    }
+    auto fused = rms_norm_rotate_512(*tr, x, norm_weight, eps);
+    array proj = dense_prefill_nax(*tr, {fused[0], fused[1]}, x.shape(0));
+    return std::pair<array, array>{std::move(fused[2]), std::move(proj)};
+}
+
 inline array project_linear(const TrellisLinearEntry& tr, const array& x) {
     if (x.ndim() == 0 || x.shape(-1) != tr.k || tr.words.ndim() != 2) {
         throw std::invalid_argument("invalid dense trellis projection shape");

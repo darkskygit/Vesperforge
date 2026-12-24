@@ -66,6 +66,7 @@ uint64_t rms_adaln_cast_fused_hit_count() noexcept;
 uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept;
 void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
+
 } // namespace vf::krea2
 
 namespace {
@@ -2787,6 +2788,7 @@ Array make_edge_case_array(mx::Dtype dtype, int rows, int cols, uint32_t seed) {
 
 void test_krea2_fused_activations_0_ulp() {
     ScopedEnvVar clear_fused_env("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+    ScopedEnvVar force_compiled_attn_gate("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "0");
     check(mx::default_device() == mx::Device::gpu, "krea2_fused_activations_requires_gpu");
     if (mx::default_device() != mx::Device::gpu) {
         return;
@@ -4211,6 +4213,143 @@ void test_krea2_gated_residual_rms_adaln_0ulp_and_guards() {
     }
 }
 
+void test_krea2_attn_sig_gate_0ulp_and_guards() {
+    auto stock_ref = [](const Array& attn_flat, const Array& gate_raw) {
+        return attn_flat * mx::sigmoid(gate_raw);
+    };
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Exhaustive 65,536 BF16 values, real lazy SDPA view, and edge values (-0.0, qNaN, odd seq).
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "1");
+        std::vector<uint16_t> all_u16(65536);
+        for (int i = 0; i < 65536; ++i) all_u16[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        const Array attn_ones = mx::ones({32, 16 * 128}, mx::bfloat16);
+        const Array gate_all(reinterpret_cast<const mx::bfloat16_t*>(all_u16.data()), {32, 16 * 128}, mx::bfloat16);
+        mx::eval(attn_ones, gate_all);
+        const uint64_t h0 = krea2_attn_sig_gate_dispatch_count();
+        const Array got = attn_sig_gate_fused(attn_ones, gate_all);
+        const Array ref = stock_ref(attn_ones, gate_all);
+        check(krea2_attn_sig_gate_dispatch_count() == h0 + 1u,
+              "krea2_attn_sig_gate_all65536_hit");
+        check(memcmp_eq(got, ref), "krea2_attn_sig_gate_all65536_0ulp");
+
+        // Real lazy scaled_dot_product_attention -> transpose(0,2,1,3) -> reshape zero-copy view.
+        {
+            const int hq = 8, seq = 17, dh = 128;
+            const Array q = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(9901)), mx::bfloat16);
+            const Array k = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(9902)), mx::bfloat16);
+            const Array v = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(9903)), mx::bfloat16);
+            const Array g = mx::astype(mx::random::normal({seq, hq * dh}, mx::float32, mx::random::key(9904)), mx::bfloat16);
+            mx::eval(q, k, v, g);
+            mx::synchronize();
+            const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            const Array sdpa_lazy = mx::fast::scaled_dot_product_attention(q, k, v, scale);
+            const Array attn_flat_lazy = mx::reshape(mx::transpose(sdpa_lazy, {0, 2, 1, 3}), {seq, hq * dh});
+            check(attn_flat_lazy.status() == Array::unscheduled, "krea2_attn_sig_gate_lazy_sdpa_unscheduled");
+            const uint64_t hs = krea2_attn_sig_gate_dispatch_count();
+            const Array g_sdpa = attn_sig_gate_fused(attn_flat_lazy, g);
+            const Array r_sdpa = stock_ref(attn_flat_lazy, g);
+            check(krea2_attn_sig_gate_dispatch_count() == hs + 1u,
+                  "krea2_attn_sig_gate_lazy_sdpa_hit");
+            check(memcmp_eq(g_sdpa, r_sdpa), "krea2_attn_sig_gate_lazy_sdpa_0ulp");
+        }
+
+        for (int seq : {1, 7, 17}) {
+            const int hq = 8, dh = 128;
+            std::vector<float> a_host(static_cast<size_t>(seq * hq * dh));
+            std::vector<float> g_host(static_cast<size_t>(seq * hq * dh));
+            for (size_t i = 0; i < a_host.size(); ++i) {
+                a_host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.25f;
+                g_host[i] = static_cast<float>(static_cast<int>((i * 7) % 31) - 15) * 0.3f;
+            }
+            a_host[0] = -0.0f;
+            g_host[0] = 1.5f;
+            a_host[1] = std::numeric_limits<float>::quiet_NaN();
+            g_host[2] = std::numeric_limits<float>::quiet_NaN();
+            a_host[a_host.size() - 1] = -0.0f;
+            g_host[g_host.size() - 1] = 2.0f;
+            const Array attn_flat = mx::astype(Array(a_host.data(), {seq, hq * dh}, mx::float32), mx::bfloat16);
+            const Array gate = mx::astype(Array(g_host.data(), {seq, hq * dh}, mx::float32), mx::bfloat16);
+            mx::eval(attn_flat, gate);
+            const uint64_t c0 = krea2_attn_sig_gate_dispatch_count();
+            const Array g_out = attn_sig_gate_fused(attn_flat, gate);
+            const Array r_out = stock_ref(attn_flat, gate);
+            check(krea2_attn_sig_gate_dispatch_count() == c0 + 1u,
+                  "krea2_attn_sig_gate_odd_seq_hit");
+            check(memcmp_eq(g_out, r_out), "krea2_attn_sig_gate_odd_seq_0ulp");
+        }
+    }
+
+    // 2. env=0 negative, 3. True lazy transpose negative, 4. Direct CPU negative.
+    {
+        const int hq = 8, seq = 7, dh = 128;
+        const Array attn_contig = mx::astype(
+            mx::random::normal({seq, hq * dh}, mx::float32, mx::random::key(9911)), mx::bfloat16);
+        const Array attn_base = mx::astype(
+            mx::random::normal({hq * dh, seq}, mx::float32, mx::random::key(9912)), mx::bfloat16);
+        const Array gate = mx::astype(
+            mx::random::normal({seq, hq * dh}, mx::float32, mx::random::key(9913)), mx::bfloat16);
+        mx::eval(attn_contig, attn_base, gate);
+        mx::synchronize();
+
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "0");
+            const uint64_t h0 = krea2_attn_sig_gate_dispatch_count();
+            const Array out = attn_sig_gate_fused(attn_contig, gate);
+            mx::eval(out);
+            check(krea2_attn_sig_gate_dispatch_count() == h0,
+                  "krea2_attn_sig_gate_env0_zero_hits");
+            check(memcmp_eq(out, stock_ref(attn_contig, gate)),
+                  "krea2_attn_sig_gate_env0_0ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "1");
+            const uint64_t h_pos = krea2_attn_sig_gate_dispatch_count();
+            const Array out_pos = attn_sig_gate_fused(attn_contig, gate);
+            mx::eval(out_pos);
+            check(krea2_attn_sig_gate_dispatch_count() == h_pos + 1u,
+                  "krea2_attn_sig_gate_contig_positive_hit");
+
+            const Array attn_lazy_t = mx::transpose(attn_base, {1, 0});
+            check(attn_lazy_t.status() == Array::unscheduled,
+                  "krea2_attn_sig_gate_lazy_t_unscheduled");
+            const uint64_t h_neg = krea2_attn_sig_gate_dispatch_count();
+            const Array out_neg = attn_sig_gate_fused(attn_lazy_t, gate);
+            const Array ref_neg = stock_ref(mx::contiguous(mx::transpose(attn_base, {1, 0})), gate);
+            mx::eval(out_neg, ref_neg);
+            check(krea2_attn_sig_gate_dispatch_count() == h_neg,
+                  "krea2_attn_sig_gate_lazy_t_zero_hits");
+            check(memcmp_eq(out_neg, ref_neg),
+                  "krea2_attn_sig_gate_lazy_t_0ulp");
+        }
+        {
+            struct ScopedDev {
+                mx::Device prev;
+                explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+                ~ScopedDev() { mx::set_default_device(prev); }
+            };
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "1");
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t h0 = krea2_attn_sig_gate_dispatch_count();
+            const Array out_cpu = attn_sig_gate_fused(attn_contig, gate);
+            const Array ref_cpu = stock_ref(attn_contig, gate);
+            mx::eval(out_cpu, ref_cpu);
+            check(krea2_attn_sig_gate_dispatch_count() == h0,
+                  "krea2_attn_sig_gate_cpu_zero_hits");
+            check(memcmp_eq(out_cpu, ref_cpu),
+                  "krea2_attn_sig_gate_cpu_0ulp");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4230,6 +4369,7 @@ int main() {
     test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak();
     test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak();
     test_krea2_gated_residual_rms_adaln_0ulp_and_guards();
+    test_krea2_attn_sig_gate_0ulp_and_guards();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

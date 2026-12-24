@@ -1685,6 +1685,134 @@ void test_rotate_8192_vectorized_guards() {
 
 } // namespace
 
+void test_rms_norm_rotate_512_0ulp_and_guards() {
+    constexpr int K = 1536, N = 128, ROT = 512;
+    const float eps = 1e-6f;
+    std::mt19937 rng(314159);
+    auto weights = make_weights(TrellisCode::T4, N, K, ROT, rng);
+    const auto& tr = *weights.trellis_linear("proj");
+
+    std::vector<float> w_host(K);
+    for (int i = 0; i < K; ++i) w_host[static_cast<size_t>(i)] = 0.6f + 0.001f * static_cast<float>(i % 256);
+    const Array w_bf16 = mx::astype(Array(w_host.data(), {K}, mx::float32), mx::bfloat16);
+    mx::eval(w_bf16);
+
+    auto memcmp_eq = [](const Array& a, const Array& b, const std::string& label) {
+        require(a.shape() == b.shape() && a.dtype() == b.dtype(), label + " shape/dtype mismatch");
+        const Array ac = mx::contiguous(a);
+        const Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        require(std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0,
+                label + " bitwise mismatch");
+    };
+
+    // 1. 0-ULP parity on rows=17, 33 with positive weights, -0.0, and qNaN (rows > 16 gate).
+    {
+        ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
+        for (int rows : {17, 33}) {
+            std::vector<float> x_host(static_cast<size_t>(rows) * K);
+            for (size_t i = 0; i < x_host.size(); ++i) {
+                x_host[i] = static_cast<float>(static_cast<int>(i % 41) - 20) * 0.125f;
+            }
+            x_host[0] = -0.0f;
+            x_host[static_cast<size_t>(K) + 1u] = std::numeric_limits<float>::quiet_NaN();
+            x_host[x_host.size() - 1] = -0.0f;
+            const Array x = mx::astype(Array(x_host.data(), {rows, K}, mx::float32), mx::bfloat16);
+            mx::eval(x);
+
+            const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            const auto fused = gpu::rms_norm_rotate_512(tr, x, w_bf16, eps);
+            require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0 + 1u,
+                    "rms_norm_rot512 env=1 must increment hits");
+
+            const Array ref_norm = vf::dsv41::rms_norm(x, w_bf16, eps);
+            const auto ref_rot = gpu::rotate(tr, ref_norm);
+            memcmp_eq(fused[2], ref_norm, "rms_norm_rot512 normed rows=" + std::to_string(rows));
+            memcmp_eq(fused[0], ref_rot[0], "rms_norm_rot512 xh rows=" + std::to_string(rows));
+            memcmp_eq(fused[1], ref_rot[1], "rms_norm_rot512 xsum rows=" + std::to_string(rows));
+
+            // Production dispatch entry: Trellis entry hits +1, null (non-Trellis) entry hits +0.
+            if (mx::metal::is_nax_available()) {
+                const uint64_t hd0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                auto dispatched = gpu::try_rms_norm_project_prefill_512(&tr, x, w_bf16, eps);
+                require(dispatched.has_value(), "try_rms_norm_project_prefill_512 must dispatch for trellis");
+                require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hd0 + 1u,
+                        "try_rms_norm_project_prefill_512 trellis must increment hits");
+                const Array ref_proj = gpu::dense_prefill_nax(tr, ref_rot, rows);
+                memcmp_eq(dispatched->first, ref_norm, "dispatched normed rows=" + std::to_string(rows));
+                memcmp_eq(dispatched->second, ref_proj, "dispatched proj rows=" + std::to_string(rows));
+
+                const uint64_t he0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                auto non_trellis = gpu::try_rms_norm_project_prefill_512(nullptr, x, w_bf16, eps);
+                require(!non_trellis.has_value(), "try_rms_norm_project_prefill_512 must skip non-trellis");
+                require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == he0,
+                        "try_rms_norm_project_prefill_512 non-trellis zero hits");
+            }
+        }
+
+        // Gate check: rows <= 16 (including boundary rows=16) must not dispatch.
+        for (int small_rows : {7, 16}) {
+            const Array x_small = mx::astype(
+                mx::random::normal({small_rows, K}, mx::float32, mx::random::key(7300 + small_rows)), mx::bfloat16);
+            mx::eval(x_small);
+            const uint64_t hs0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            auto res = gpu::try_rms_norm_project_prefill_512(&tr, x_small, w_bf16, eps);
+            require(!res.has_value(), "rms_norm_rot512 must reject rows <= 16");
+            require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hs0,
+                    "rms_norm_rot512 rows <= 16 zero hits");
+        }
+    }
+
+    // 2. env=0 negative, 3. True lazy transpose negative, 4. Direct CPU negative (via dispatch entry).
+    const Array x_contig = mx::astype(mx::random::normal({17, K}, mx::float32, mx::random::key(7302)), mx::bfloat16);
+    const Array x_base_t = mx::astype(mx::random::normal({K, 17}, mx::float32, mx::random::key(7303)), mx::bfloat16);
+    mx::eval(x_contig, x_base_t);
+    mx::synchronize();
+
+    {
+        ScopedEnv dis("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "0");
+        const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+        auto res = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+        require(!res.has_value(), "rms_norm_rot512 env=0 must return nullopt");
+        require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
+                "rms_norm_rot512 env=0 zero hits");
+    }
+    {
+        ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
+        if (mx::metal::is_nax_available()) {
+            const uint64_t hp0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            auto pos = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+            require(pos.has_value(), "rms_norm_rot512 contig must dispatch");
+            require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hp0 + 1u,
+                    "rms_norm_rot512 contig must increment hits");
+        }
+        const Array x_lazy_t = mx::transpose(x_base_t, {1, 0});
+        require(x_lazy_t.status() == Array::unscheduled, "rms_norm_rot512 lazy_t unscheduled");
+        const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+        auto neg = gpu::try_rms_norm_project_prefill_512(&tr, x_lazy_t, w_bf16, eps);
+        require(!neg.has_value(), "rms_norm_rot512 lazy_t must return nullopt");
+        require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
+                "rms_norm_rot512 lazy_t zero hits");
+        const Array ref_t = vf::dsv41::rms_norm(x_lazy_t, w_bf16, eps);
+        const Array ref_c = vf::dsv41::rms_norm(mx::contiguous(mx::transpose(x_base_t, {1, 0})), w_bf16, eps);
+        memcmp_eq(ref_t, ref_c, "rms_norm_rot512 lazy_t fallback parity");
+    }
+    {
+        ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+        auto neg = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+        require(!neg.has_value(), "rms_norm_rot512 CPU device must return nullopt");
+        require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
+                "rms_norm_rot512 CPU zero hits");
+        const Array cpu_norm = vf::dsv41::rms_norm(x_contig, w_bf16, eps);
+        const Array cpu_stock = vf::dsv41::rms_norm_stock(x_contig, w_bf16, eps);
+        memcmp_eq(cpu_norm, cpu_stock, "rms_norm_rot512 CPU fallback parity");
+    }
+    std::cout << "Trellis RMSNorm + ROT=512 fused 0-ULP guards passed\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1746,6 +1874,7 @@ int main(int argc, char** argv) {
         test_rotate_register_fwht();
         test_rotate_2048_vectorized_guards();
         test_rotate_8192_vectorized_guards();
+        test_rms_norm_rotate_512_0ulp_and_guards();
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();

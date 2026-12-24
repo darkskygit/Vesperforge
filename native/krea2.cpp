@@ -2829,9 +2829,142 @@ Array gated_residual_fused(const Array& x,
     return stock();
 }
 
+namespace {
+
+bool krea2_fused_attn_gate_enabled() {
+    // Select compiled sigmoid gate with VESPERFORGE_KREA2_FUSED_ATTN_GATE=0.
+    const char* value = std::getenv("VESPERFORGE_KREA2_FUSED_ATTN_GATE");
+    return !(value && std::string_view(value) == "0");
+}
+
+std::atomic<uint64_t>& krea2_attn_sig_gate_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+bool krea2_array_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 8) {
+        return false;
+    }
+    if (a.status() != Array::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+        op == "Full" || op == "Contiguous" || op == "RandomBits") {
+        return true;
+    }
+    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
+        return false;
+    }
+    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
+        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
+        op == "Sigmoid" || op == "Add" || op == "Subtract" || op == "Multiply" ||
+        op == "Divide" || op == "Neg" || op == "Abs" || op == "Exp" || op == "Tanh") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (!krea2_array_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+// MLX GPU SDPA writes [1, L, H, D] physically and returns a transposed [1, H, L, D] view,
+// so reshape(transpose(sdpa, {0, 2, 1, 3}), {L, H * D}) is a zero-copy row-contiguous view.
+bool krea2_attn_flat_row_contiguous(const Array& a) {
+    if (krea2_array_row_contiguous(a)) {
+        return true;
+    }
+    if (a.status() == Array::unscheduled && a.has_primitive() &&
+        std::string_view(a.primitive().name()) == "Reshape" &&
+        a.ndim() == 2 && a.inputs().size() == 1) {
+        const Array& t = a.inputs()[0];
+        if (t.status() == Array::unscheduled && t.has_primitive() &&
+            std::string_view(t.primitive().name()) == "Transpose" &&
+            t.ndim() == 4 && t.shape(0) == 1 && t.inputs().size() == 1) {
+            const Array& src = t.inputs()[0];
+            if (src.ndim() == 4 && src.shape(0) == 1 &&
+                t.shape(1) == src.shape(2) && t.shape(2) == src.shape(1) &&
+                t.shape(3) == src.shape(3) &&
+                a.shape(0) == t.shape(1) && a.shape(1) == t.shape(2) * t.shape(3)) {
+                if (src.status() != Array::unscheduled) {
+                    const auto& st = src.strides();
+                    return st.size() == 4 && st[3] == 1 &&
+                           st[1] == static_cast<int64_t>(src.shape(3)) &&
+                           st[2] == static_cast<int64_t>(src.shape(1)) * static_cast<int64_t>(src.shape(3));
+                }
+                if (src.has_primitive() &&
+                    std::string_view(src.primitive().name()) == "ScaledDotProductAttention") {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+uint64_t krea2_attn_sig_gate_dispatch_count() {
+    return krea2_attn_sig_gate_counter().load(std::memory_order_relaxed);
+}
+
 Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
     if (mx::default_device() != mx::Device::gpu || !krea2_fused_activations_enabled()) {
         return attn_flat * mx::sigmoid(gate_raw);
+    }
+    if (krea2_fused_attn_gate_enabled() &&
+        attn_flat.ndim() == 2 && gate_raw.ndim() == 2 &&
+        attn_flat.shape() == gate_raw.shape() &&
+        attn_flat.dtype() == mx::bfloat16 && gate_raw.dtype() == mx::bfloat16 &&
+        attn_flat.size() >= 8 && (attn_flat.size() % 4) == 0 &&
+        attn_flat.size() / 4 <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+        krea2_attn_flat_row_contiguous(attn_flat) &&
+        krea2_array_row_contiguous(gate_raw)) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_krea2_attn_sig_gate_bf16",
+            {"attn_flat", "gate_raw"},
+            {"out"},
+            R"metal(
+            const uint idx = thread_position_in_grid.x;
+            const uint total_vecs = uint(TOTAL_VECS);
+            if (idx >= total_vecs) return;
+            const bfloat4 av = bfloat4(((const device packed_bfloat4*)attn_flat)[size_t(idx)]);
+            const bfloat4 gv = bfloat4(((const device packed_bfloat4*)gate_raw)[size_t(idx)]);
+            ((device packed_bfloat4*)out)[size_t(idx)] = packed_bfloat4(
+                av.x * vf_krea2_mlx_sigmoid_bf16(gv.x),
+                av.y * vf_krea2_mlx_sigmoid_bf16(gv.y),
+                av.z * vf_krea2_mlx_sigmoid_bf16(gv.z),
+                av.w * vf_krea2_mlx_sigmoid_bf16(gv.w));
+            )metal",
+            R"metal(
+            inline bfloat16_t vf_krea2_mlx_sigmoid_bf16(bfloat16_t v) {
+                auto y = bfloat16_t(1) / (bfloat16_t(1) + bfloat16_t(metal::precise::exp(metal::abs(float(v)))));
+                return (v < bfloat16_t(0)) ? y : (bfloat16_t(1) - y);
+            }
+            )metal",
+            true);
+        const int total_vecs = static_cast<int>(attn_flat.size() / 4);
+        krea2_attn_sig_gate_counter().fetch_add(1, std::memory_order_relaxed);
+        return kernel(
+            {attn_flat, gate_raw},
+            {attn_flat.shape()},
+            {mx::bfloat16},
+            {total_vecs, 1, 1},
+            {256, 1, 1},
+            {{"TOTAL_VECS", total_vecs}},
+            std::nullopt,
+            false,
+            {})[0];
     }
     static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
         return std::vector<Array>{inputs[0] * mx::sigmoid(inputs[1])};

@@ -85,7 +85,26 @@ Array situ_edge_input(int ffn) {
     return mx::view(Array(packed.begin(), {2, 2 * ffn}, mx::uint16), mx::bfloat16);
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had = false;
+    std::string old_val;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* cur = std::getenv(name)) {
+            had = true;
+            old_val = cur;
+        }
+        if (v) setenv(name, v, 1);
+        else unsetenv(name);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name, old_val.c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
 bool test_compiled_situ_parity() {
+    ScopedEnv force_compiled("VESPERFORGE_MOSS_FUSED_SITU", "0");
     constexpr int stock_ffn = 8192;
     constexpr int rows = 7;
     const auto source = mx::random::normal(
@@ -779,12 +798,261 @@ bool test_convrot_w8a8_parity() {
     return true;
 }
 
+bool test_fused_situ_and_qk_rope_vec4_guards() {
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    // Part 1: dit_situ fused vec4 0-ULP + env + lazy transpose + CPU guards.
+    {
+        constexpr int stock_ffn = 8192;
+        DitConfig cfg{};
+        cfg.ffn = stock_ffn;
+        DenoiseOptions opts{};
+        opts.compiled_situ = true;
+
+        const Array edges = situ_edge_input(stock_ffn);
+        const Array odd_bf16 = mx::astype(
+            mx::random::normal({7, 2 * stock_ffn}, mx::float32, mx::random::key(6101)), mx::bfloat16);
+        const Array odd_fp32 = mx::random::normal({7, 2 * stock_ffn}, mx::float32, mx::random::key(6102));
+        const Array base_t = mx::astype(
+            mx::random::normal({2 * stock_ffn, 7}, mx::float32, mx::random::key(6103)), mx::bfloat16);
+        mx::eval(edges, odd_bf16, odd_fp32, base_t);
+        mx::synchronize();
+
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_SITU", "1");
+            for (const auto& [label, in] : {std::pair{"situ_vec4_edges", edges},
+                                            std::pair{"situ_vec4_odd_bf16", odd_bf16},
+                                            std::pair{"situ_vec4_odd_fp32", odd_fp32}}) {
+                const uint64_t h0 = moss_dit_situ_vec4_dispatch_count();
+                const Array got = dit_situ(in, cfg, opts, nullptr);
+                if (moss_dit_situ_vec4_dispatch_count() != h0 + 1u) {
+                    std::fprintf(stderr, "FAIL %s: expected +1 hit\n", label);
+                    return false;
+                }
+                if (!assert_bitwise_equal(label, got, packed_situ_reference(in, stock_ffn))) {
+                    return false;
+                }
+            }
+            const Array lazy_t = mx::transpose(base_t, {1, 0});
+            if (lazy_t.status() != Array::unscheduled) {
+                std::fprintf(stderr, "FAIL situ_vec4_lazy_t: expected unscheduled\n");
+                return false;
+            }
+            const uint64_t h_neg = moss_dit_situ_vec4_dispatch_count();
+            const Array got_t = dit_situ(lazy_t, cfg, opts, nullptr);
+            if (moss_dit_situ_vec4_dispatch_count() != h_neg) {
+                std::fprintf(stderr, "FAIL situ_vec4_lazy_t: expected 0 hits\n");
+                return false;
+            }
+            if (!assert_bitwise_equal("situ_vec4_lazy_t", got_t,
+                                      packed_situ_reference(mx::contiguous(mx::transpose(base_t, {1, 0})), stock_ffn))) {
+                return false;
+            }
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_MOSS_FUSED_SITU", "0");
+            const uint64_t h0 = moss_dit_situ_vec4_dispatch_count();
+            const Array got = dit_situ(odd_bf16, cfg, opts, nullptr);
+            if (moss_dit_situ_vec4_dispatch_count() != h0) {
+                std::fprintf(stderr, "FAIL situ_vec4_env0: expected 0 hits\n");
+                return false;
+            }
+            if (!assert_bitwise_equal("situ_vec4_env0", got, packed_situ_reference(odd_bf16, stock_ffn))) {
+                return false;
+            }
+        }
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_SITU", "1");
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t h0 = moss_dit_situ_vec4_dispatch_count();
+            const Array got_cpu = dit_situ(odd_bf16, cfg, opts, nullptr);
+            const Array ref_cpu = packed_situ_reference(odd_bf16, stock_ffn);
+            if (moss_dit_situ_vec4_dispatch_count() != h0) {
+                std::fprintf(stderr, "FAIL situ_vec4_cpu: expected 0 hits\n");
+                return false;
+            }
+            if (!assert_bitwise_equal("situ_vec4_cpu", got_cpu, ref_cpu)) {
+                return false;
+            }
+        }
+    }
+
+    // Part 2: qk_norm_rope_d128_vec4 0-ULP + env + lazy transpose + CPU guards.
+    {
+        constexpr int N = 7, H = 8, D = 128, half = 64;
+        DitConfig cfg{};
+        cfg.heads = H;
+        cfg.head_dim = D;
+        cfg.hidden = H * D;
+
+        std::vector<float> qkv_host(static_cast<size_t>(N * 3 * cfg.hidden));
+        for (size_t i = 0; i < qkv_host.size(); ++i) {
+            qkv_host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.2f;
+        }
+        qkv_host[0] = -0.0f;
+        qkv_host[1] = std::numeric_limits<float>::quiet_NaN();
+        qkv_host[static_cast<size_t>(cfg.hidden)] = -0.0f;
+        std::vector<float> w_host(D);
+        for (int i = 0; i < D; ++i) w_host[static_cast<size_t>(i)] = 0.8f + 0.005f * static_cast<float>(i);
+
+        const Array qkv = mx::astype(Array(qkv_host.data(), {N, 3 * cfg.hidden}, mx::float32), mx::bfloat16);
+        const Array qkv_base_t = mx::astype(
+            mx::random::normal({3 * cfg.hidden, N}, mx::float32, mx::random::key(6201)), mx::bfloat16);
+        const Array qw = mx::astype(Array(w_host.data(), {D}, mx::float32), mx::bfloat16);
+        const Array kw = mx::astype(Array(w_host.data(), {D}, mx::float32), mx::bfloat16);
+        const Array theta = mx::random::normal({N, 1, half}, mx::float32, mx::random::key(6202));
+        const Array cos_v = mx::cos(theta);
+        const Array sin_v = mx::sin(theta);
+        mx::eval(qkv, qkv_base_t, qw, kw, cos_v, sin_v);
+        mx::synchronize();
+
+        auto stock_qk = [&](const Array& in_qkv, bool round_norm) -> std::pair<Array, Array> {
+            const auto q_in = mx::reshape(mx::slice(in_qkv, {0, 0}, {N, cfg.hidden}), {N, H, D});
+            const auto k_in = mx::reshape(mx::slice(in_qkv, {0, cfg.hidden}, {N, 2 * cfg.hidden}), {N, H, D});
+            auto run_one = [&](const Array& x, const Array& w) {
+                const auto normed = round_norm
+                    ? mx::fast::rms_norm(x, w, 1e-6f)
+                    : mx::fast::rms_norm(mx::astype(x, mx::float32), mx::astype(w, mx::float32), 1e-6f);
+                const auto re = mx::astype(mx::slice(normed, {0, 0, 0}, {N, H, half}), mx::float32);
+                const auto im = mx::astype(mx::slice(normed, {0, 0, half}, {N, H, D}), mx::float32);
+                return mx::astype(mx::concatenate({re * cos_v - im * sin_v, im * cos_v + re * sin_v}, -1), in_qkv.dtype());
+            };
+            return {run_one(q_in, qw), run_one(k_in, kw)};
+        };
+
+        for (bool round_norm : {true, false}) {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+            const uint64_t h0 = moss_qk_norm_rope_vec4_dispatch_count();
+            auto [qg, kg] = qk_norm_rope_fused(qkv, qw, kw, cos_v, sin_v, cfg, {}, round_norm);
+            if (moss_qk_norm_rope_vec4_dispatch_count() != h0 + 1u) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4: expected +1 hit\n");
+                return false;
+            }
+            auto [qr, kr] = stock_qk(qkv, round_norm);
+            if (!assert_bitwise_equal(round_norm ? "qk_rope_vec4_round_q" : "qk_rope_vec4_f32_q", qg, qr)
+                || !assert_bitwise_equal(round_norm ? "qk_rope_vec4_round_k" : "qk_rope_vec4_f32_k", kg, kr)) {
+                return false;
+            }
+        }
+        // Paired CFG axis-0 slice positive (both unscheduled lazy slice and second half).
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+            const Array qkv_paired = mx::astype(
+                mx::random::normal({2 * N, 3 * cfg.hidden}, mx::float32, mx::random::key(6203)), mx::bfloat16);
+            mx::eval(qkv_paired);
+            const Array lazy_s0 = mx::slice(qkv_paired, {0, 0}, {N, 3 * cfg.hidden});
+            const Array lazy_s1 = mx::slice(qkv_paired, {N, 0}, {2 * N, 3 * cfg.hidden});
+            if (lazy_s0.status() != Array::unscheduled || lazy_s1.status() != Array::unscheduled) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_axis0_slice: expected unscheduled slices\n");
+                return false;
+            }
+            for (const auto& [lbl, sl] : {std::pair{"qk_rope_vec4_slice0", lazy_s0},
+                                          std::pair{"qk_rope_vec4_slice1", lazy_s1}}) {
+                const uint64_t hs = moss_qk_norm_rope_vec4_dispatch_count();
+                auto [qg, kg] = qk_norm_rope_fused(sl, qw, kw, cos_v, sin_v, cfg, {}, true);
+                if (moss_qk_norm_rope_vec4_dispatch_count() != hs + 1u) {
+                    std::fprintf(stderr, "FAIL %s: expected +1 hit\n", lbl);
+                    return false;
+                }
+                auto [qr, kr] = stock_qk(sl, true);
+                if (!assert_bitwise_equal(lbl, qg, qr) || !assert_bitwise_equal(lbl, kg, kr)) {
+                    return false;
+                }
+            }
+        }
+        // Contiguous all-FP32 inputs (qkv, q_w, k_w all FP32) positive.
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+            const Array qkv_f32 = Array(qkv_host.data(), {N, 3 * cfg.hidden}, mx::float32);
+            const Array qw_f32 = Array(w_host.data(), {D}, mx::float32);
+            const Array kw_f32 = Array(w_host.data(), {D}, mx::float32);
+            mx::eval(qkv_f32, qw_f32, kw_f32);
+            const uint64_t hf = moss_qk_norm_rope_vec4_dispatch_count();
+            auto [qg, kg] = qk_norm_rope_fused(qkv_f32, qw_f32, kw_f32, cos_v, sin_v, cfg, {}, true);
+            if (moss_qk_norm_rope_vec4_dispatch_count() != hf + 1u) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_all_fp32: expected +1 hit\n");
+                return false;
+            }
+            auto stock_qk_f32 = [&](const Array& in_qkv) -> std::pair<Array, Array> {
+                const auto q_in = mx::reshape(mx::slice(in_qkv, {0, 0}, {N, cfg.hidden}), {N, H, D});
+                const auto k_in = mx::reshape(mx::slice(in_qkv, {0, cfg.hidden}, {N, 2 * cfg.hidden}), {N, H, D});
+                auto run_one = [&](const Array& x, const Array& w) {
+                    const auto normed = mx::fast::rms_norm(x, w, 1e-6f);
+                    const auto re = mx::slice(normed, {0, 0, 0}, {N, H, half});
+                    const auto im = mx::slice(normed, {0, 0, half}, {N, H, D});
+                    return mx::concatenate({re * cos_v - im * sin_v, im * cos_v + re * sin_v}, -1);
+                };
+                return {run_one(q_in, qw_f32), run_one(k_in, kw_f32)};
+            };
+            auto [qr, kr] = stock_qk_f32(qkv_f32);
+            if (!assert_bitwise_equal("qk_rope_vec4_all_fp32_q", qg, qr)
+                || !assert_bitwise_equal("qk_rope_vec4_all_fp32_k", kg, kr)) {
+                return false;
+            }
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "0");
+            const uint64_t h0 = moss_qk_norm_rope_vec4_dispatch_count();
+            auto [qg, kg] = qk_norm_rope_fused(qkv, qw, kw, cos_v, sin_v, cfg, {}, true);
+            if (moss_qk_norm_rope_vec4_dispatch_count() != h0) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_env0: expected 0 hits\n");
+                return false;
+            }
+            auto [qr, kr] = stock_qk(qkv, true);
+            if (!assert_bitwise_equal("qk_rope_vec4_env0_q", qg, qr)
+                || !assert_bitwise_equal("qk_rope_vec4_env0_k", kg, kr)) {
+                return false;
+            }
+        }
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+            const Array qkv_lazy_t = mx::transpose(qkv_base_t, {1, 0});
+            if (qkv_lazy_t.status() != Array::unscheduled) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_lazy_t: expected unscheduled\n");
+                return false;
+            }
+            const uint64_t h_neg = moss_qk_norm_rope_vec4_dispatch_count();
+            auto [qg, kg] = qk_norm_rope_fused(qkv_lazy_t, qw, kw, cos_v, sin_v, cfg, {}, true);
+            if (moss_qk_norm_rope_vec4_dispatch_count() != h_neg) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_lazy_t: expected 0 hits\n");
+                return false;
+            }
+            auto [qr, kr] = stock_qk(mx::contiguous(mx::transpose(qkv_base_t, {1, 0})), true);
+            if (!assert_bitwise_equal("qk_rope_vec4_lazy_t_q", qg, qr)
+                || !assert_bitwise_equal("qk_rope_vec4_lazy_t_k", kg, kr)) {
+                return false;
+            }
+        }
+        {
+            ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t h0 = moss_qk_norm_rope_vec4_dispatch_count();
+            auto [qg, kg] = qk_norm_rope_fused(qkv, qw, kw, cos_v, sin_v, cfg, {}, true);
+            auto [qr, kr] = stock_qk(qkv, true);
+            if (moss_qk_norm_rope_vec4_dispatch_count() != h0) {
+                std::fprintf(stderr, "FAIL qk_rope_vec4_cpu: expected 0 hits\n");
+                return false;
+            }
+            if (!assert_bitwise_equal("qk_rope_vec4_cpu_q", qg, qr)
+                || !assert_bitwise_equal("qk_rope_vec4_cpu_k", kg, kr)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
     bool ok = true;
     ok = ok && test_compiled_situ_parity();
+    ok = ok && test_fused_situ_and_qk_rope_vec4_guards();
     ok = ok && test_qk_norm_rope_parity();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();

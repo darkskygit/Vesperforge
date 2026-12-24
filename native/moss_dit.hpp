@@ -138,6 +138,9 @@ std::pair<Array, Array> qk_norm_rope_fused(
     mx::StreamOrDevice stream = {},
     bool round_norm = true);
 
+uint64_t moss_dit_situ_vec4_dispatch_count();
+uint64_t moss_qk_norm_rope_vec4_dispatch_count();
+
 DitStepOutput finish_dit_step(
     const Weights& w,
     const DitConfig& cfg,

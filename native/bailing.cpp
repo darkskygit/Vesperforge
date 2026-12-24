@@ -109,9 +109,17 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
     }
 
     Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
-    Array c_kv_all_lanes = rms_norm(
-        mx::slice(kv_a, {0, 0}, {width, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
-    Array k_pe_all_lanes = mx::slice(kv_a, {0, r_kv}, {width, r_kv + rope_dim});
+    std::optional<std::pair<Array, Array>> single_kv_prep;
+    Array c_kv_all_lanes(0.0f);
+    Array k_pe_all_lanes(0.0f);
+    if (width == 1) {
+        single_kv_prep.emplace(
+            mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, sessions[0]->rope_pos(), config));
+    } else {
+        c_kv_all_lanes = rms_norm(
+            mx::slice(kv_a, {0, 0}, {width, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
+        k_pe_all_lanes = mx::slice(kv_a, {0, r_kv}, {width, r_kv + rope_dim});
+    }
     Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, exact_lanes, mx::float32));
 
     auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
@@ -129,12 +137,16 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
 
         Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
         Array q_pe = mx::slice(q_h_all, {lane, 0, nope_dim}, {lane + 1, num_heads, qk_dim});
-        Array c_kv = mx::slice(c_kv_all_lanes, {lane, 0}, {lane + 1, r_kv});
-        Array k_pe = mx::slice(k_pe_all_lanes, {lane, 0}, {lane + 1, rope_dim});
+        Array c_kv = single_kv_prep
+            ? single_kv_prep->first
+            : mx::slice(c_kv_all_lanes, {lane, 0}, {lane + 1, r_kv});
         Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
 
         Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, rope_pos, config);
-        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, rope_pos, config);
+        Array k_pe_rot = single_kv_prep
+            ? single_kv_prep->second
+            : apply_interleaved_yarn_rope(
+                mx::slice(k_pe_all_lanes, {lane, 0}, {lane + 1, rope_dim}), rope_pos, config);
 
         kv_pool.append(c_kv, k_pe_rot);
 
@@ -397,9 +409,17 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
     }
 
     Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
-    Array c_kv_all = rms_norm(
-        mx::slice(kv_a, {0, 0}, {total_rows, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
-    Array k_pe_all = mx::slice(kv_a, {0, r_kv}, {total_rows, r_kv + rope_dim});
+    std::optional<std::pair<Array, Array>> single_kv_prep;
+    Array c_kv_all(0.0f);
+    Array k_pe_all(0.0f);
+    if (single) {
+        single_kv_prep.emplace(
+            mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, lanes[0].session->position(), config));
+    } else {
+        c_kv_all = rms_norm(
+            mx::slice(kv_a, {0, 0}, {total_rows, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
+        k_pe_all = mx::slice(kv_a, {0, r_kv}, {total_rows, r_kv + rope_dim});
+    }
     Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, exact_lanes, mx::float32));
 
     const float scale = mla_softmax_scale(config);
@@ -420,8 +440,9 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
 
         Array q_nope = mx::slice(q_h_all, {s0, 0, 0}, {s1, num_heads, nope_dim});
         Array q_pe = mx::slice(q_h_all, {s0, 0, nope_dim}, {s1, num_heads, qk_dim});
-        Array c_kv = single ? c_kv_all : mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
-        Array k_pe = single ? k_pe_all : mx::slice(k_pe_all, {s0, 0}, {s1, rope_dim});
+        Array c_kv = single_kv_prep
+            ? single_kv_prep->first
+            : mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
         Array g_lane = single ? g_gate_all : mx::slice(g_gate_all, {s0, 0}, {s1, num_heads});
 
         const bool use_flash = flash_ok && lane_len > 8;
@@ -429,7 +450,10 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         const int skip = use_flash && prune_queries && !sess.mtp_enabled
             ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
 
-        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, start_pos, config);
+        Array k_pe_rot = single_kv_prep
+            ? single_kv_prep->second
+            : apply_interleaved_yarn_rope(
+                mx::slice(k_pe_all, {s0, 0}, {s1, rope_dim}), start_pos, config);
 
         kv_pool.append(c_kv, k_pe_rot);
         kv_pool.retain_append_roots(start_pos, pending);

@@ -963,6 +963,195 @@ inline Array mla_attention_expanded(const Array& q_nope, const Array& q_pe,
     return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
 }
 
+inline std::atomic<uint64_t>& bailing_mla_kv_prep_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_kv_prep_dispatch_count() {
+    return bailing_mla_kv_prep_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline bool bailing_mla_kv_prep_enabled() {
+    // Select stock slice, RMSNorm, and YaRN RoPE with VESPERFORGE_BAILING_FUSED_MLA_KV_PREP=0.
+    const char* value = std::getenv("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline bool bailing_mla_array_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 8) {
+        return false;
+    }
+    if (a.status() != Array::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+        op == "Full" || op == "Contiguous" || op == "RandomBits") {
+        return true;
+    }
+    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
+        return false;
+    }
+    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
+        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
+        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (!bailing_mla_array_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+// Fused MLA kv_a [T, r_kv + rope_dim] split, RMSNorm(c_kv), and interleaved YaRN RoPE(k_pe).
+inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
+                                                 const Array& kv_a_layernorm,
+                                                 int start_pos,
+                                                 const BailingV3Config& config) {
+    const int seq_len = kv_a.ndim() == 2 ? kv_a.shape(0) : 0;
+    const int r_kv = config.kv_lora_rank;
+    const int rope_dim = config.qk_rope_dim;
+    const int half_d = rope_dim / 2;
+
+    const auto fallback = [&]() -> std::pair<Array, Array> {
+        Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
+        Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
+        Array c_kv = rms_norm(c_kv_raw, kv_a_layernorm, config.rms_norm_eps);
+        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
+        return {std::move(c_kv), std::move(k_pe_rot)};
+    };
+
+    if (!bailing_fused_ops_enabled() || !bailing_mla_kv_prep_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        kv_a.ndim() != 2 || kv_a_layernorm.ndim() != 1 ||
+        kv_a.dtype() != mx::bfloat16 || kv_a_layernorm.dtype() != mx::bfloat16 ||
+        seq_len <= 0 || kv_a.shape(1) != r_kv + rope_dim ||
+        kv_a_layernorm.shape(0) != r_kv ||
+        kv_a.size() < 8 || kv_a_layernorm.size() < 8 ||
+        !bailing_rms_norm_metal_dim_supported(r_kv) ||
+        rope_dim < 16 || (rope_dim % 2) != 0 || half_d > 128) {
+        return fallback();
+    }
+
+    const int tg = bailing_rms_norm_metal_tg(r_kv);
+    if (half_d > tg || (tg > 512 && !rms_norm_metal_1024_launches()) ||
+        static_cast<size_t>(seq_len) * static_cast<size_t>(tg) >
+            static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        !bailing_mla_array_row_contiguous(kv_a) ||
+        !bailing_mla_array_row_contiguous(kv_a_layernorm)) {
+        return fallback();
+    }
+
+    auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(config);
+    if (inv_freq.size() < 8) {
+        return fallback();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_kv_prep_bf16",
+        {"kv_a", "w", "inv_freq", "params_i", "params_f"},
+        {"c_kv", "k_pe_rot"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint T = uint(params_i[0]);
+        const uint R_KV = uint(params_i[1]);
+        const uint HALF_D = uint(params_i[2]);
+        const int start_pos = params_i[3];
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= T) return;
+
+        const size_t stride = size_t(R_KV + HALF_D * 2u);
+        const size_t in_base = size_t(row) * stride;
+        const size_t c_base = size_t(row) * size_t(R_KV);
+
+        float4 vals[4];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < R_KV; col += TG * 4u, ++it) {
+            const float4 v = float4(*(const device packed_bfloat4*)(kv_a + in_base + col));
+            vals[it] = v;
+            const float4 sq = v * v;
+            acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
+        }
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s * (1.0f / float(R_KV)) + params_f[1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < R_KV; col += TG * 4u, ++it) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 o = wv * (vals[it] * inv);
+            *(device packed_bfloat4*)(c_kv + c_base + col) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+
+        if (tid < HALF_D) {
+            const float pos = float(start_pos + int(row));
+            const float angle = pos * inv_freq[tid];
+            const float cs = params_f[0];
+            const float c = metal::precise::cos(angle) * cs;
+            const float s = metal::precise::sin(angle) * cs;
+            const size_t pe_in = in_base + size_t(R_KV) + size_t(tid) * 2u;
+            const float x_even = float(kv_a[pe_in]);
+            const float x_odd = float(kv_a[pe_in + 1u]);
+            const float r_even = x_even * c - x_odd * s;
+            const float r_odd = x_odd * c + x_even * s;
+            const size_t pe_out = size_t(row) * size_t(HALF_D * 2u) + size_t(tid) * 2u;
+            k_pe_rot[pe_out] = bfloat16_t(r_even);
+            k_pe_rot[pe_out + 1u] = bfloat16_t(r_odd);
+        }
+        )metal",
+        "",
+        true);
+
+    const std::array<int32_t, 8> pi{seq_len, r_kv, half_d, start_pos, 0, 0, 0, 0};
+    const std::array<float, 8> pf{cos_sin_scale, config.rms_norm_eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array params_i(pi.data(), {8}, mx::int32);
+    Array params_f(pf.data(), {8}, mx::float32);
+    Array inv_c = mx::contiguous(inv_freq);
+
+    bailing_mla_kv_prep_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel(
+        {kv_a, kv_a_layernorm, inv_c, params_i, params_f},
+        {{seq_len, r_kv}, {seq_len, rope_dim}},
+        {mx::bfloat16, mx::bfloat16},
+        {seq_len * tg, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
 // Forward pass for one Head-Wise Gated MLA layer.
 // Appends [c_kv, k_pe] to the paged 576-dim latent KV pool.
 // When S_total > config.absorb_prefill_threshold (2048), auto_select forces
@@ -1000,18 +1189,15 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     Array q_nope = mx::slice(q_h, {0, 0, 0}, {seq_len, num_heads, nope_dim});
     Array q_pe = mx::slice(q_h, {0, 0, nope_dim}, {seq_len, num_heads, qk_dim});
 
-    // 2. Latent KV compression [576, D] -> split (512, 64) + RMSNorm(512).
+    // 2. Latent KV compression [576, D] -> split (512, 64) + RMSNorm(512) + YaRN RoPE(64).
     Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
-    Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
-    Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
-    Array c_kv = rms_norm(c_kv_raw, weights.kv_a_layernorm, config.rms_norm_eps);
+    auto [c_kv, k_pe_rot] = mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, start_pos, config);
 
     const bool use_flash = (path == MlaExecPath::auto_select && !exact_lanes && seq_len > 8 &&
                             mla_prefill_flash_supported(nope_dim, rope_dim, config.v_head_dim));
 
     // 3. Odd-even interleaved YaRN RoPE (mscale_all_dim = 0 scales cos/sin only).
     Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config, use_flash);
-    Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
 
     // 4. Append 576-dim latent to paged KV pool.
     kv_pool.append(c_kv, k_pe_rot);

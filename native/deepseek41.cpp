@@ -730,9 +730,19 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
         return decode_linear(model.weights, in, key, exact_lanes, verify_nax, original_rows);
     };
-    auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
-                           model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-    std::optional<Array> q_flat = project_attn_dense(qr_all, ap + ".wq_b");
+    const Array wq_a_out = project_attn_dense(x_attn, ap + ".wq_a");
+    const Array& q_norm_w = model.weights.get(ap + ".q_norm.weight");
+    const auto* wq_b_tr = model.weights.trellis_linear(ap + ".wq_b");
+    Array qr_all(0.0f);
+    std::optional<Array> q_flat;
+    if (auto fused = trellis::try_rms_norm_project_prefill_512(
+            wq_b_tr, wq_a_out, q_norm_w, cfg.norm_eps)) {
+        qr_all = std::move(fused->first);
+        q_flat = std::move(fused->second);
+    } else {
+        qr_all = rms_norm(wq_a_out, q_norm_w, cfg.norm_eps);
+        q_flat = project_attn_dense(qr_all, ap + ".wq_b");
+    }
     const auto wkv_raw = project_attn_dense(x_attn, ap + ".wkv");
 
     const int ratio = cfg.compress_ratio(layer);
