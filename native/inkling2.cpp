@@ -274,8 +274,7 @@ inline Array compute_raw_logits_impl(const Array& h_out, const Inkling2Model& mo
 inline Array compute_softcapped_logits(const Array& h_out, const Inkling2Model& model,
                                        bool exact_lanes) {
     Array raw = compute_raw_logits_impl(h_out, model, exact_lanes);
-    const float cap = model.config.final_logit_softcapping;
-    return Array(cap, mx::float32) * mx::tanh(raw / Array(cap, mx::float32));
+    return softcap_logits_metal(raw, model.config.final_logit_softcapping);
 }
 
 // Run one logical visit across a ragged cohort of lanes (handles W=1 prefill,

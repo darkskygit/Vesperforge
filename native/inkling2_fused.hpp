@@ -3,6 +3,7 @@
 #include "inkling2_attention.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -22,6 +23,10 @@ inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
 inline thread_local uint64_t rms_norm_v2_fused_calls = 0;
 inline thread_local uint64_t sconv_vec_calls = 0;
 inline thread_local uint64_t gate_attn_vec_calls = 0;
+inline std::atomic<uint64_t> qkv_r_prep_1p_calls{0};
+inline std::atomic<uint64_t> kv_prep_1p_calls{0};
+inline std::atomic<uint64_t> qr_sink_prep_1p_calls{0};
+inline thread_local uint64_t softcap_logits_fused_calls = 0;
 
 // Describe columns of a contiguous projection without making a strided MLX input.
 struct ProjectionSlice {
@@ -376,20 +381,47 @@ inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionS
         const size_t off = size_t(t) * dims[4 + 2 * part] + dims[5 + 2 * part] + h * width;
         const size_t out_off = (size_t(t) * heads + h) * width;
         float sq = 0.0f;
-        for (uint i = lid; i < width; i += 32) {
-            float x = float(src[off + i]);
-            if (scale != nullptr) x *= float(scale[h * width + i]);
-            sq += x * x;
-        }
-        const float total = simd_sum(sq);
-        const float factor = is_value ? rsqrt(total / float(width) + params[2])
-                                      : min(1.0f, limit / (sqrt(total) + params[2]));
-        for (uint i = lid; i < width; i += 32) {
-            float x = float(src[off + i]);
-            if (scale != nullptr) x *= float(scale[h * width + i]);
-            x *= factor;
-            if constexpr (TAU) if (scale != nullptr) x *= tau[t];
-            dst[out_off + i] = bfloat16_t(x);
+        if (width <= 128u) {
+            float cached[4];
+            uint n = 0u;
+            for (uint i = lid; i < width; i += 32u) {
+                float x = float(src[off + i]);
+                if (scale != nullptr) x *= float(scale[h * width + i]);
+                cached[n++] = x;
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_value ? rsqrt(total / float(width) + params[2])
+                                          : min(1.0f, limit / (sqrt(total) + params[2]));
+            n = 0u;
+            if constexpr (TAU) {
+                const float tau_v = (scale != nullptr) ? tau[t] : 1.0f;
+                for (uint i = lid; i < width; i += 32u) {
+                    float x = cached[n++] * factor;
+                    if (scale != nullptr) x *= tau_v;
+                    dst[out_off + i] = bfloat16_t(x);
+                }
+            } else {
+                for (uint i = lid; i < width; i += 32u) {
+                    dst[out_off + i] = bfloat16_t(cached[n++] * factor);
+                }
+            }
+        } else {
+            for (uint i = lid; i < width; i += 32u) {
+                float x = float(src[off + i]);
+                if (scale != nullptr) x *= float(scale[h * width + i]);
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_value ? rsqrt(total / float(width) + params[2])
+                                          : min(1.0f, limit / (sqrt(total) + params[2]));
+            for (uint i = lid; i < width; i += 32u) {
+                float x = float(src[off + i]);
+                if (scale != nullptr) x *= float(scale[h * width + i]);
+                x *= factor;
+                if constexpr (TAU) if (scale != nullptr) x *= tau[t];
+                dst[out_off + i] = bfloat16_t(x);
+            }
         }
         )metal", "", true);
     const int rows = q.source.shape(0), nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads;
@@ -399,6 +431,7 @@ inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionS
     const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
     Array dims(dims_data, {14}, mx::int32);
     Array params(p, {3}, mx::float32);
+    if (hd <= 128 && dr <= 128) qkv_r_prep_1p_calls.fetch_add(1, std::memory_order_relaxed);
     return kernel({q.source, k.source, v.source, r.source, sink.source,
                    q_scale, r_scale, tau ? *tau : params, dims, params},
                   {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr}, {rows, nq}},
@@ -422,15 +455,32 @@ inline std::pair<Array, Array> kv_prep_metal(const Array& k, const Array& v,
         device bfloat16_t* dst = is_value ? vo : ko;
         const size_t off = (size_t(t) * nkv + h) * hd;
         float sq = 0.0f;
-        for (uint i = lid; i < hd; i += 32) {
-            const float x = float(src[off + i]);
-            sq += x * x;
-        }
-        const float total = simd_sum(sq);
-        const float factor = is_value ? rsqrt(total / float(hd) + params[1])
-                                      : min(1.0f, params[0] / (sqrt(total) + params[1]));
-        for (uint i = lid; i < hd; i += 32) {
-            dst[off + i] = bfloat16_t(float(src[off + i]) * factor);
+        if (hd <= 128u) {
+            float cached[4];
+            uint n = 0u;
+            for (uint i = lid; i < hd; i += 32u) {
+                const float x = float(src[off + i]);
+                cached[n++] = x;
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_value ? rsqrt(total / float(hd) + params[1])
+                                          : min(1.0f, params[0] / (sqrt(total) + params[1]));
+            n = 0u;
+            for (uint i = lid; i < hd; i += 32u) {
+                dst[off + i] = bfloat16_t(cached[n++] * factor);
+            }
+        } else {
+            for (uint i = lid; i < hd; i += 32u) {
+                const float x = float(src[off + i]);
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_value ? rsqrt(total / float(hd) + params[1])
+                                          : min(1.0f, params[0] / (sqrt(total) + params[1]));
+            for (uint i = lid; i < hd; i += 32u) {
+                dst[off + i] = bfloat16_t(float(src[off + i]) * factor);
+            }
         }
         )metal", "", true);
     const Array kc = k.flags().row_contiguous ? k : mx::contiguous(k);
@@ -438,6 +488,7 @@ inline std::pair<Array, Array> kv_prep_metal(const Array& k, const Array& v,
     const int rows = kc.shape(0), nkv = cfg.num_key_value_heads, hd = cfg.head_dim;
     const int32_t dims_data[] = {nkv, hd};
     const float p[] = {cfg.qk_l2_clip_threshold, cfg.rms_norm_eps};
+    if (hd <= 128) kv_prep_1p_calls.fetch_add(1, std::memory_order_relaxed);
     auto out = kernel({kc, vc, Array(dims_data, {2}, mx::int32), Array(p, {2}, mx::float32)},
                       {{rows, nkv, hd}, {rows, nkv, hd}}, {mx::bfloat16, mx::bfloat16},
                       {2 * nkv * 32, rows, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
@@ -469,16 +520,39 @@ inline std::vector<Array> qr_sink_prep_metal(const ProjectionSlice& q, const Pro
         const size_t off = size_t(t) * (is_r ? dims[5] : dims[3]) + (is_r ? dims[6] : dims[4]) + h * width;
         const size_t out_off = (size_t(t) * nq + h) * width;
         float sq = 0.0f;
-        for (uint i = lid; i < width; i += 32) {
-            const float x = float(src[off + i]) * float(scale[h * width + i]);
-            sq += x * x;
-        }
-        const float total = simd_sum(sq);
-        const float factor = min(1.0f, limit / (sqrt(total) + params[2]));
-        for (uint i = lid; i < width; i += 32) {
-            float x = float(src[off + i]) * float(scale[h * width + i]) * factor;
-            if constexpr (TAU) x *= tau[t];
-            dst[out_off + i] = bfloat16_t(x);
+        if (width <= 128u) {
+            float cached[4];
+            uint n = 0u;
+            for (uint i = lid; i < width; i += 32u) {
+                const float x = float(src[off + i]) * float(scale[h * width + i]);
+                cached[n++] = x;
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, limit / (sqrt(total) + params[2]));
+            n = 0u;
+            if constexpr (TAU) {
+                const float tau_v = tau[t];
+                for (uint i = lid; i < width; i += 32u) {
+                    dst[out_off + i] = bfloat16_t((cached[n++] * factor) * tau_v);
+                }
+            } else {
+                for (uint i = lid; i < width; i += 32u) {
+                    dst[out_off + i] = bfloat16_t(cached[n++] * factor);
+                }
+            }
+        } else {
+            for (uint i = lid; i < width; i += 32u) {
+                const float x = float(src[off + i]) * float(scale[h * width + i]);
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, limit / (sqrt(total) + params[2]));
+            for (uint i = lid; i < width; i += 32u) {
+                float x = float(src[off + i]) * float(scale[h * width + i]) * factor;
+                if constexpr (TAU) x *= tau[t];
+                dst[out_off + i] = bfloat16_t(x);
+            }
         }
         )metal", "", true);
     const int rows = q.source.shape(0), nq = cfg.num_attention_heads;
@@ -487,6 +561,7 @@ inline std::vector<Array> qr_sink_prep_metal(const ProjectionSlice& q, const Pro
                                  sink.stride(), sink.offset};
     const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
     Array params(p, {3}, mx::float32);
+    if (hd <= 128 && dr <= 128) qr_sink_prep_1p_calls.fetch_add(1, std::memory_order_relaxed);
     return kernel({q.source, r.source, sink.source, q_scale, r_scale,
                    tau ? *tau : params, Array(dims_data, {9}, mx::int32), params},
                   {{rows, nq, hd}, {rows, nq, dr}, {rows, nq}},
@@ -1187,6 +1262,55 @@ inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate
         return gate_attn_vec_metal(attention, gate);
     }
     return gate_attn_stock_metal(attention, gate);
+}
+
+// Set VESPERFORGE_INKLING2_SOFTCAP_FUSED=0 to select the stock 3-op softcap path.
+inline bool softcap_logits_fused_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_SOFTCAP_FUSED");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Fuse cap * tanh(raw / cap) into one FP32 pass at 0 ULP including non-4-multiple tails.
+inline Array softcap_logits_metal(const Array& raw, float cap) {
+    auto stock_fallback = [&]() -> Array {
+        return Array(cap, mx::float32) * mx::tanh(raw / Array(cap, mx::float32));
+    };
+    const size_t total = raw.size();
+    if (!softcap_logits_fused_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        raw.dtype() != mx::float32 ||
+        cap <= 0.0f ||
+        total < 8 ||
+        total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return stock_fallback();
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_softcap_logits", {"raw", "cap_arr", "n_elems"}, {"out"}, R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t base = size_t(thread_position_in_grid.x) * 4u;
+        const size_t n = size_t(n_elems[0]);
+        if (base >= n) return;
+        const float cap = cap_arr[0];
+        if (base + 4u <= n) {
+            const float4 v = float4(*(const device packed_float4*)(raw + base));
+            const float4 q = v / cap;
+            const float4 t(metal::precise::tanh(q.x), metal::precise::tanh(q.y),
+                           metal::precise::tanh(q.z), metal::precise::tanh(q.w));
+            *(device packed_float4*)(out + base) = packed_float4(cap * t);
+        } else {
+            for (size_t i = base; i < n; ++i) {
+                out[i] = cap * metal::precise::tanh(raw[i] / cap);
+            }
+        }
+        )metal", "", true);
+    const int32_t n = static_cast<int32_t>(total);
+    const uint32_t quads = (static_cast<uint32_t>(n) + 3u) / 4u;
+    const uint32_t gx = ((quads + 255u) / 256u) * 256u;
+    ++softcap_logits_fused_calls;
+    Array flat = kernel({raw, Array(&cap, {1}, mx::float32), Array(&n, {1}, mx::int32)},
+                        {{n}}, {mx::float32}, {gx, 1u, 1u}, {256u, 1u, 1u},
+                        {}, std::nullopt, false, {})[0];
+    return mx::reshape(std::move(flat), raw.shape());
 }
 
 }  // namespace vf::inkling2

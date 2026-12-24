@@ -183,10 +183,16 @@ inline Array inkling2_gather_qmm_bank(const Array& x, const ExpertBank& bank,
     return inkling2_gather_qmm_bank(x, bank, std::nullopt, rhs_indices, sorted_indices);
 }
 
+inline thread_local uint64_t reduce_expert_routes_vec_calls = 0;
+
 // Invert the expert permutation in linear time, then gather and reduce in route order.
 inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& order,
                                            const Array& weights, const Array& experts,
                                            const std::optional<Array>& alpha) {
+    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
+    if (rows == 0 || d == 0 || top_k == 0) {
+        return mx::zeros({rows, d}, mx::bfloat16);
+    }
     static const auto invert = vf::metal_kernel(
         "vf_inkling2_invert_expert_order", {"order", "count"}, {"inverse"},
         R"metal(
@@ -196,28 +202,71 @@ inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& ord
     static const auto reduce = vf::metal_kernel(
         "vf_inkling2_reduce_expert_routes", {"sorted", "inverse", "weights", "experts", "alpha", "dims"},
         {"out"}, R"metal(
-        const uint col = thread_position_in_grid.x, row = thread_position_in_grid.y;
-        const uint d = dims[0], top_k = dims[1], rows = dims[2];
-        if (col >= d || row >= rows) return;
-        float sum = 0.0f;
-        for (uint k = 0; k < top_k; ++k) {
-            const uint i = row * top_k + k;
-            const float w = USE_ALPHA ? weights[i] * alpha[experts[i]] : weights[i];
-            const float value = float(sorted[size_t(inverse[i]) * d + col]);
-            sum += value * w;
+        #pragma clang fp contract(off)
+        const size_t row = size_t(thread_position_in_grid.y);
+        const size_t d = size_t(dims[0]);
+        const uint top_k = uint(dims[1]);
+        const size_t rows = size_t(dims[2]);
+        if (row >= rows) return;
+        if constexpr (VECTOR) {
+            const size_t col = size_t(thread_position_in_grid.x) * 4u;
+            if (col >= d) return;
+            if (col + 4u <= d) {
+                float4 sum = float4(0.0f);
+                for (uint k = 0u; k < top_k; ++k) {
+                    const size_t i = row * size_t(top_k) + size_t(k);
+                    const float w = USE_ALPHA ? weights[i] * alpha[experts[i]] : weights[i];
+                    const float4 value = vf_ink2_read_bf16x4(sorted + size_t(inverse[i]) * d + col);
+                    sum += value * w;
+                }
+                *(device packed_bfloat4*)(out + row * d + col) = packed_bfloat4(
+                    bfloat16_t(sum.x), bfloat16_t(sum.y), bfloat16_t(sum.z), bfloat16_t(sum.w));
+            } else {
+                for (size_t c = col; c < d; ++c) {
+                    float sum = 0.0f;
+                    for (uint k = 0u; k < top_k; ++k) {
+                        const size_t i = row * size_t(top_k) + size_t(k);
+                        const float w = USE_ALPHA ? weights[i] * alpha[experts[i]] : weights[i];
+                        const float value = float(sorted[size_t(inverse[i]) * d + c]);
+                        sum += value * w;
+                    }
+                    out[row * d + c] = bfloat16_t(sum);
+                }
+            }
+        } else {
+            const size_t col = size_t(thread_position_in_grid.x);
+            if (col >= d) return;
+            float sum = 0.0f;
+            for (uint k = 0u; k < top_k; ++k) {
+                const size_t i = row * size_t(top_k) + size_t(k);
+                const float w = USE_ALPHA ? weights[i] * alpha[experts[i]] : weights[i];
+                const float value = float(sorted[size_t(inverse[i]) * d + col]);
+                sum += value * w;
+            }
+            out[row * d + col] = bfloat16_t(sum);
         }
-        out[size_t(row) * d + col] = bfloat16_t(sum);
-        )metal", "", true);
-    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
+        )metal",
+        R"metal(
+        inline float4 vf_ink2_read_bf16x4(const device bfloat16_t* p) {
+            return float4(*(const device packed_bfloat4*)p);
+        }
+        inline float4 vf_ink2_read_bf16x4(const constant bfloat16_t* p) {
+            return float4(*(const constant packed_bfloat4*)p);
+        }
+        )metal",
+        true);
     const int count = rows * top_k;
     Array n(&count, {1}, mx::int32);
     auto inverse = invert({order, n}, {{count}}, {mx::uint32}, {count, 1, 1}, {std::min(count, 256), 1, 1},
                           {}, std::nullopt, false, {})[0];
     const int32_t dims_data[] = {d, top_k, rows};
     Array dims(dims_data, {3}, mx::int32);
+    const bool vec = (d >= 8 && sorted.size() >= 8);
+    const int grid_x = vec ? ((d - 1) / 4 + 1) : d;
+    if (vec) ++reduce_expert_routes_vec_calls;
     return reduce({sorted, inverse, weights, experts, alpha ? *alpha : weights, dims},
-                  {{rows, d}}, {mx::bfloat16}, {d, rows, 1}, {std::min(d, 128), 1, 1},
-                  {{"USE_ALPHA", alpha.has_value()}}, std::nullopt, false, {})[0];
+                  {{rows, d}}, {mx::bfloat16}, {grid_x, rows, 1}, {std::min(grid_x, 128), 1, 1},
+                  {{"USE_ALPHA", alpha.has_value()}, {"VECTOR", vec}}, std::nullopt, false, {})[0];
 }
 
 inline bool inkling2_moe_wsum_decode_enabled() noexcept {

@@ -12,9 +12,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -392,6 +394,343 @@ void test_message_controller_and_sconv_residual_zero_ulp() {
     std::cout << "PASS: A1-narrow message_controller_gate_mix and A3-narrow static_sconv_add_res 0-ULP\n";
 }
 
+struct ScopedEnv {
+    std::string name;
+    std::string prev;
+    bool had_prev = false;
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* old = std::getenv(key)) {
+            had_prev = true;
+            prev = old;
+        }
+        if (value) setenv(key, value, 1);
+        else unsetenv(key);
+    }
+    ~ScopedEnv() {
+        if (had_prev) setenv(name.c_str(), prev.c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+std::vector<Array> qkv_r_prep_two_pass_ref(const ProjectionSlice& q, const ProjectionSlice& k,
+                                           const ProjectionSlice& v, const ProjectionSlice& r,
+                                           const ProjectionSlice& sink, const Array& q_scale,
+                                           const Array& r_scale, const std::optional<Array>& tau,
+                                           const Inkling2Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_test_inkling2_qkv_r_prep_2p", {"q", "k", "v", "r", "sink", "qs", "rs", "tau", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], hd = dims[2], dr = dims[3];
+        uint h = threadgroup_position_in_grid.x;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const device bfloat16_t* src;
+        const device bfloat16_t* scale = nullptr;
+        device bfloat16_t* dst;
+        uint heads, width, part;
+        bool is_value = false;
+        float limit = params[0];
+        if (h < nq) {
+            src = q; dst = qo; scale = qs; heads = nq; width = hd; part = 0;
+            if (lid == 0) sink_out[size_t(t) * nq + h] = sink[size_t(t) * dims[12] + dims[13] + h];
+        } else if ((h -= nq) < nkv) {
+            src = k; dst = ko; heads = nkv; width = hd; part = 1;
+        } else if ((h -= nkv) < nkv) {
+            src = v; dst = vo; heads = nkv; width = hd; part = 2; is_value = true;
+        } else {
+            h -= nkv; src = r; dst = ro; scale = rs; heads = nq; width = dr; part = 3; limit = params[1];
+        }
+        const size_t off = size_t(t) * dims[4 + 2 * part] + dims[5 + 2 * part] + h * width;
+        const size_t out_off = (size_t(t) * heads + h) * width;
+        float sq = 0.0f;
+        for (uint i = lid; i < width; i += 32u) {
+            float x = float(src[off + i]);
+            if (scale != nullptr) x *= float(scale[h * width + i]);
+            sq += x * x;
+        }
+        const float total = simd_sum(sq);
+        const float factor = is_value ? rsqrt(total / float(width) + params[2])
+                                      : min(1.0f, limit / (sqrt(total) + params[2]));
+        for (uint i = lid; i < width; i += 32u) {
+            float x = float(src[off + i]);
+            if (scale != nullptr) x *= float(scale[h * width + i]);
+            x *= factor;
+            if constexpr (TAU) if (scale != nullptr) x *= tau[t];
+            dst[out_off + i] = bfloat16_t(x);
+        }
+        )metal", "", true);
+    const int rows = q.source.shape(0), nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim, dr = cfg.d_rel;
+    const int32_t dims_data[] = {nq, nkv, hd, dr, q.stride(), q.offset, k.stride(), k.offset,
+                                 v.stride(), v.offset, r.stride(), r.offset, sink.stride(), sink.offset};
+    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
+    Array dims(dims_data, {14}, mx::int32);
+    Array params(p, {3}, mx::float32);
+    return kernel({q.source, k.source, v.source, r.source, sink.source,
+                   q_scale, r_scale, tau ? *tau : params, dims, params},
+                  {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr}, {rows, nq}},
+                  {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                  {(2 * nq + 2 * nkv) * 32, rows, 1}, {32, 1, 1}, {{"TAU", tau.has_value()}},
+                  std::nullopt, false, {});
+}
+
+void test_prep_1p_reduce_vec_and_softcap_zero_ulp() {
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+    auto make_unaligned = [](const Array& src, const mx::Shape& shape) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({1}, src.dtype()), flat}, 0);
+        mx::eval(cat);
+        return mx::reshape(mx::slice(cat, {1}, {1 + static_cast<int>(src.size())}), shape);
+    };
+
+    // 1. Attention prep single-pass cache vs frozen 2-pass reference across hd/d_rel and tau.
+    for (auto [hd, dr] : std::vector<std::pair<int, int>>{{128, 16}, {160, 16}, {128, 160}}) {
+        Inkling2Config cfg;
+        cfg.head_dim = hd;
+        cfg.d_rel = dr;
+        const int rows = 4;
+        Array q = sample({rows, cfg.num_attention_heads * hd}, 901 + hd + dr);
+        Array k = sample({rows, cfg.num_key_value_heads * hd}, 902 + hd + dr);
+        Array v = sample({rows, cfg.num_key_value_heads * hd}, 903 + hd + dr);
+        Array r = sample({rows, cfg.num_attention_heads * dr}, 904 + hd + dr);
+        Array s = sample({rows, cfg.num_attention_heads}, 905 + hd + dr);
+        Array qs = sample({cfg.num_attention_heads, hd}, 906 + hd + dr);
+        Array rs = sample({cfg.num_attention_heads, dr}, 907 + hd + dr);
+        Array tau_arr = mx::random::uniform(0.5f, 1.5f, {rows}, mx::float32, mx::random::key(908 + hd));
+
+        for (bool use_tau : {false, true}) {
+            const std::optional<Array> tau = use_tau ? std::optional<Array>(tau_arr) : std::nullopt;
+            const auto ref = qkv_r_prep_two_pass_ref(q, k, v, r, s, qs, rs, tau, cfg);
+
+            const uint64_t qkv_b = qkv_r_prep_1p_calls.load(std::memory_order_relaxed);
+            const uint64_t kv_b = kv_prep_1p_calls.load(std::memory_order_relaxed);
+            const uint64_t qr_b = qr_sink_prep_1p_calls.load(std::memory_order_relaxed);
+            auto full = qkv_r_prep(q, k, v, r, s, qs, rs, tau, cfg);
+            auto kv = kv_prep_metal(k, v, cfg);
+            auto qr = qr_sink_prep_metal(q, r, s, qs, rs, tau, cfg);
+
+            const uint64_t expect_qkv = (hd <= 128 && dr <= 128) ? 1u : 0u;
+            const uint64_t expect_kv = (hd <= 128) ? 1u : 0u;
+            const uint64_t expect_qr = (hd <= 128 && dr <= 128) ? 1u : 0u;
+            check(qkv_r_prep_1p_calls.load(std::memory_order_relaxed) == qkv_b + expect_qkv,
+                  "qkv_r_prep single-pass counter mismatch");
+            check(kv_prep_1p_calls.load(std::memory_order_relaxed) == kv_b + expect_kv,
+                  "kv_prep single-pass counter mismatch");
+            check(qr_sink_prep_1p_calls.load(std::memory_order_relaxed) == qr_b + expect_qr,
+                  "qr_sink_prep single-pass counter mismatch");
+
+            for (size_t i = 0; i < ref.size(); ++i) {
+                check(memcmp_equal(full[i], ref[i]), "qkv_r_prep diverged from 2-pass reference");
+            }
+            check(memcmp_equal(kv.first, ref[1]) && memcmp_equal(kv.second, ref[2]),
+                  "kv_prep_metal diverged from 2-pass reference");
+            check(memcmp_equal(qr[0], ref[0]) && memcmp_equal(qr[1], ref[3]) && memcmp_equal(qr[2], ref[4]),
+                  "qr_sink_prep_metal diverged from 2-pass reference");
+        }
+    }
+
+    // 2. Expert route reduction: <8 element constant buffer, empty shape, tail widths, and edge cases.
+    {
+        // sorted.size() < 8 forces MLX constant address space binding on sorted.
+        const int rows = 1, top_k = 2, d = 3;
+        Array sorted = sample({rows * top_k, 1, d}, 920);
+        Array order = mx::array({1u, 0u}, {2}, mx::uint32);
+        Array w = mx::array({0.4f, 0.6f}, {1, 2}, mx::float32);
+        Array experts = mx::array({0u, 1u}, {1, 2}, mx::uint32);
+        Array alpha = mx::array({0.5f, 1.5f}, {2}, mx::float32);
+        const uint64_t before = reduce_expert_routes_vec_calls;
+        Array got = inkling2_reduce_sorted_routes(sorted, order, w, experts, alpha);
+        check(reduce_expert_routes_vec_calls == before, "sorted.size() < 8 must use scalar path");
+        Array ref = reduce_reference(sorted, order, w, experts, alpha);
+        check(memcmp_equal(got, ref), "reduce_expert_routes sorted.size() < 8 0-ULP mismatch");
+
+        // Empty shapes must return cleanly without dispatching.
+        Array empty_sorted = mx::zeros({0, 1, 16}, mx::bfloat16);
+        Array empty_order = mx::zeros({0}, mx::uint32);
+        Array empty_w = mx::zeros({0, 8}, mx::float32);
+        Array empty_e = mx::zeros({0, 8}, mx::uint32);
+        Array empty_out = inkling2_reduce_sorted_routes(empty_sorted, empty_order, empty_w, empty_e, std::nullopt);
+        mx::eval(empty_out);
+        check(empty_out.shape() == mx::Shape{0, 16} && reduce_expert_routes_vec_calls == before,
+              "empty reduce_expert_routes must return zero-row output cleanly");
+    }
+
+    for (int d : {6, 13, 14, 15, 2304, 2306}) {
+        auto route = make_routes(8, d);
+        for (bool use_alpha : {false, true}) {
+            for (int mode = 0; mode < 4; ++mode) {
+                Array sorted = route.sorted;
+                Array w = route.weights;
+                Array alpha_arr = route.alpha;
+                mx::eval(sorted, w, alpha_arr);
+                if (mode == 0 || mode == 1) {
+                    std::vector<uint16_t> u16(sorted.size());
+                    std::memcpy(u16.data(), sorted.data<void>(), sorted.nbytes());
+                    u16[0] = 0x7f7fu;
+                    u16[1] = 0xff7fu;
+                    u16[2] = 0x0001u;
+                    u16[3] = 0x8000u;
+                    if (mode == 1 && u16.size() > 5) {
+                        u16[5] = 0x7fc0u;
+                        u16.back() = 0x7fc0u;
+                    }
+                    sorted = mx::view(Array(u16.data(), sorted.shape(), mx::uint16), mx::bfloat16);
+                    mx::eval(sorted);
+                } else if (mode == 2) {
+                    std::vector<uint16_t> nz(sorted.size(), 0x8000u);
+                    sorted = mx::view(Array(nz.data(), sorted.shape(), mx::uint16), mx::bfloat16);
+                    std::vector<float> wp(w.size(), 0.25f);
+                    w = Array(wp.data(), w.shape(), mx::float32);
+                    std::vector<float> ap(alpha_arr.size(), 0.5f);
+                    alpha_arr = Array(ap.data(), alpha_arr.shape(), mx::float32);
+                    mx::eval(sorted, w, alpha_arr);
+                } else if (mode == 3) {
+                    sorted = make_unaligned(sorted, sorted.shape());
+                }
+                const std::optional<Array> alpha = use_alpha ? std::optional<Array>(alpha_arr) : std::nullopt;
+                const uint64_t before = reduce_expert_routes_vec_calls;
+                Array got = inkling2_reduce_sorted_routes(sorted, route.order, w, route.experts, alpha);
+                if (d >= 8) {
+                    check(reduce_expert_routes_vec_calls == before + 1,
+                          "reduce_expert_routes must dispatch vectorized path for d>=8");
+                } else {
+                    check(reduce_expert_routes_vec_calls == before,
+                          "reduce_expert_routes must dispatch scalar path for d<8");
+                }
+                Array ref = reduce_reference(sorted, route.order, w, route.experts, alpha);
+                check(memcmp_equal(got, ref), "reduce_expert_routes 0-ULP mismatch");
+                if (mode == 2) {
+                    Array gc = mx::contiguous(got);
+                    mx::eval(gc);
+                    for (size_t i = 0; i < gc.size(); ++i) {
+                        check(gc.data<uint16_t>()[i] == 0x0000u,
+                              "positive weights with all -0.0 sorted input must yield +0.0");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Softcap logits fused kernel: non-4-multiple tails, lazy non-contiguous inputs, and guard negatives.
+    {
+        constexpr float cap = 30.0f;
+        auto ref_softcap = [&](const Array& raw) {
+            return Array(cap, mx::float32) * mx::tanh(raw / Array(cap, mx::float32));
+        };
+
+        {
+            ScopedEnv env_on("VESPERFORGE_INKLING2_SOFTCAP_FUSED", "1");
+            // Non-4-multiple total sizes (%4 == 1, 2, 3), production vocab 200058, and <8 scalar.
+            for (auto shape : std::vector<mx::Shape>{
+                     {1, 5}, {1, 1025}, {1, 1027}, {1, 200058}, {3, 200058}}) {
+                Array raw = mx::random::normal(shape, mx::float32, 0.0f, 40.0f,
+                                               mx::random::key(950 + shape[0] * 17 + shape[1]));
+                mx::eval(raw);
+                std::vector<float> vals(raw.size());
+                std::memcpy(vals.data(), raw.data<void>(), raw.nbytes());
+                if (vals.size() >= 8) {
+                    vals[0] = 0.0f;
+                    vals[1] = -0.0f;
+                    vals[2] = std::numeric_limits<float>::infinity();
+                    vals[3] = -std::numeric_limits<float>::infinity();
+                    vals[4] = std::numeric_limits<float>::quiet_NaN();
+                    vals[5] = 1e20f;
+                    vals[6] = -1e20f;
+                    // Distinct finite values and -0.0f in the last 1..3 tail elements.
+                    vals[vals.size() - 3] = 17.25f;
+                    vals[vals.size() - 2] = -42.5f;
+                    vals[vals.size() - 1] = -0.0f;
+                }
+                Array edge = Array(vals.data(), shape, mx::float32);
+                mx::eval(edge);
+                const uint64_t before = softcap_logits_fused_calls;
+                Array got = softcap_logits_metal(edge, cap);
+                if (edge.size() >= 8) {
+                    check(softcap_logits_fused_calls == before + 1,
+                          "softcap_logits_metal must dispatch fused kernel");
+                } else {
+                    check(softcap_logits_fused_calls == before,
+                          "softcap_logits_metal <8 must use stock path");
+                }
+                check(memcmp_equal(got, ref_softcap(edge)), "softcap_logits_metal 0-ULP mismatch");
+
+                if (edge.size() >= 8 && edge.size() <= 10000) {
+                    Array unaligned = make_unaligned(edge, shape);
+                    check(memcmp_equal(softcap_logits_metal(unaligned, cap), ref_softcap(unaligned)),
+                          "softcap_logits_metal unaligned slice 0-ULP mismatch");
+                }
+            }
+
+            // Unevaluated lazy transpose and lazy stride-2 slice under env=1.
+            Array base_t = mx::random::normal({37, 4}, mx::float32, 0.0f, 30.0f, mx::random::key(960));
+            mx::eval(base_t);
+            Array lazy_t = mx::transpose(base_t);
+            check(!lazy_t.is_available(), "lazy transpose must remain unevaluated before call");
+            const uint64_t t_before = softcap_logits_fused_calls;
+            Array got_t = softcap_logits_metal(lazy_t, cap);
+            check(softcap_logits_fused_calls == t_before + 1, "lazy transpose must hit fused softcap");
+            check(memcmp_equal(got_t, ref_softcap(lazy_t)), "lazy transpose softcap 0-ULP mismatch");
+
+            Array base_s = mx::random::normal({4, 65}, mx::float32, 0.0f, 30.0f, mx::random::key(961));
+            mx::eval(base_s);
+            Array lazy_s = mx::slice(base_s, {0, 1}, {4, 65}, {1, 2});
+            check(!lazy_s.is_available(), "lazy stride-2 slice must remain unevaluated before call");
+            const uint64_t s_before = softcap_logits_fused_calls;
+            Array got_s = softcap_logits_metal(lazy_s, cap);
+            check(softcap_logits_fused_calls == s_before + 1, "lazy stride-2 slice must hit fused softcap");
+            check(memcmp_equal(got_s, ref_softcap(lazy_s)), "lazy stride-2 slice softcap 0-ULP mismatch");
+
+            // All -0.0 input.
+            std::vector<float> all_nz(257, -0.0f);
+            Array nz_arr(all_nz.data(), {1, 257}, mx::float32);
+            check(memcmp_equal(softcap_logits_metal(nz_arr, cap), ref_softcap(nz_arr)),
+                  "softcap_logits_metal all -0.0 0-ULP mismatch");
+
+            // Guard negative cases: non-positive cap, non-FP32 dtype, and CPU device.
+            Array small_f32 = mx::random::normal({2, 32}, mx::float32, 0.0f, 10.0f, mx::random::key(962));
+            Array small_bf16 = mx::astype(small_f32, mx::bfloat16);
+            mx::eval(small_f32, small_bf16);
+            const uint64_t neg_before = softcap_logits_fused_calls;
+            (void)softcap_logits_metal(small_f32, 0.0f);
+            (void)softcap_logits_metal(small_f32, -30.0f);
+            (void)softcap_logits_metal(small_bf16, cap);
+            {
+                ScopedDevice cpu_dev(mx::Device::cpu);
+                (void)softcap_logits_metal(small_f32, cap);
+            }
+            check(softcap_logits_fused_calls == neg_before,
+                  "non-positive cap, BF16, and CPU must bypass fused softcap");
+        }
+
+        // Dynamic toggle fallback check.
+        {
+            ScopedEnv env_off("VESPERFORGE_INKLING2_SOFTCAP_FUSED", "0");
+            Array raw = mx::random::normal({1, 200058}, mx::float32, 0.0f, 25.0f, mx::random::key(970));
+            const uint64_t off_before = softcap_logits_fused_calls;
+            Array fb = softcap_logits_metal(raw, cap);
+            check(softcap_logits_fused_calls == off_before,
+                  "VESPERFORGE_INKLING2_SOFTCAP_FUSED=0 must bypass fused kernel");
+            check(memcmp_equal(fb, ref_softcap(raw)), "softcap_logits_metal fallback mismatch");
+        }
+    }
+
+    std::cout << "PASS: prep 1-pass, reduce_expert_routes vec, and softcap_logits 0-ULP\n";
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -436,6 +775,7 @@ int main(int argc, char** argv) {
         test_residual_and_norm();
         test_prep_and_sconv();
         test_message_controller_and_sconv_residual_zero_ulp();
+        test_prep_1p_reduce_vec_and_softcap_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);

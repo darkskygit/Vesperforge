@@ -1708,6 +1708,318 @@ void test_grouped_o_proj_3d_wide_16_isolation_and_poison() {
     std::cout << "PASS grouped_o_proj_3d 16-row parity, isolation, lazy slice, and qNaN pool poison\n";
 }
 
+void test_latent_moe_wsum_fused_bf16_and_rms_norm() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    auto make_unaligned = [](const Array& src, const mx::Shape& shape) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({1}, src.dtype()), flat}, 0);
+        mx::eval(cat);
+        return mx::reshape(mx::slice(cat, {1}, {1 + static_cast<int>(src.size())}), shape);
+    };
+
+    // 1. Standard sorted and unsorted shapes across widths with per-kernel dispatch assertions.
+    for (int width : {4, 12, 13, 14, 15, 96, 1536, 2048, 3072, 4096}) {
+        const bool expect_bf16 = (width >= 8);
+        for (bool sorted : {false, true}) {
+            const bool launch_1024_ok = (width <= 2048) ||
+                (sorted ? latent_moe_wsum_rms_norm_1024_launches<true>()
+                        : latent_moe_wsum_rms_norm_1024_launches<false>());
+            const bool expect_rms = (width >= 8 && width <= 4096 && (width % 4) == 0) && launch_1024_ok;
+            const int rows = (width >= 2048) ? 4 : 3;
+            const int n_routes = rows * 10;
+            Array eo = mx::astype(
+                mx::random::normal({n_routes, width}, mx::float32, 0.0f, 1.5f, mx::random::key(4100 + width + rows)),
+                mx::bfloat16);
+            Array w = mx::random::normal({rows, 10}, mx::float32, 0.0f, 0.25f, mx::random::key(4200 + width + rows));
+            Array nw = mx::astype(
+                mx::random::normal({width}, mx::float32, 1.0f, 0.2f, mx::random::key(4300 + width)),
+                mx::bfloat16);
+            std::optional<Array> order;
+            if (sorted) {
+                order = mx::argsort(mx::random::uniform(0.0f, 1.0f, {n_routes}, mx::float32, mx::random::key(4400 + width)));
+            }
+            mx::eval(eo, w, nw);
+            if (order) mx::eval(*order);
+
+            Array ref_f32 = latent_weighted_sum_reference(eo, w, {rows, 10, width}, order);
+            Array ref_bf16 = mx::astype(ref_f32, mx::bfloat16);
+            Array ref_norm = mx::fast::rms_norm(ref_bf16, nw, 1e-6f);
+
+            {
+                ScopedEnv env_on("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "1");
+                const uint64_t bf16_before = latent_moe_wsum_bf16_dispatches;
+                const uint64_t rms_before = latent_moe_wsum_rms_norm_dispatches;
+                Array got_bf16 = latent_moe_weighted_sum_bf16(eo, w, {rows, 10, width}, order);
+                check(latent_moe_wsum_bf16_dispatches == bf16_before + (expect_bf16 ? 1u : 0u) &&
+                      latent_moe_wsum_rms_norm_dispatches == rms_before,
+                      "latent_moe_weighted_sum_bf16 dispatch count mismatch");
+                check(memcmp_equal(got_bf16, ref_bf16),
+                      "latent_moe_weighted_sum_bf16 must match reference at 0 ULP");
+
+                const uint64_t bf16_b2 = latent_moe_wsum_bf16_dispatches;
+                const uint64_t rms_b2 = latent_moe_wsum_rms_norm_dispatches;
+                Array got_norm = latent_moe_weighted_sum_rms_norm(eo, w, {rows, 10, width}, order, nw, 1e-6f);
+                check(latent_moe_wsum_rms_norm_dispatches == rms_b2 + (expect_rms ? 1u : 0u) &&
+                      latent_moe_wsum_bf16_dispatches == bf16_b2 + ((!expect_rms && expect_bf16) ? 1u : 0u),
+                      "latent_moe_weighted_sum_rms_norm dispatch count mismatch");
+                check(memcmp_equal(got_norm, ref_norm),
+                      "latent_moe_weighted_sum_rms_norm must match reference at 0 ULP");
+            }
+            if (width == 2048) {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "0");
+                const uint64_t bf16_off = latent_moe_wsum_bf16_dispatches;
+                const uint64_t rms_off = latent_moe_wsum_rms_norm_dispatches;
+                Array fb_bf16 = latent_moe_weighted_sum_bf16(eo, w, {rows, 10, width}, order);
+                Array fb_norm = latent_moe_weighted_sum_rms_norm(eo, w, {rows, 10, width}, order, nw, 1e-6f);
+                check(latent_moe_wsum_bf16_dispatches == bf16_off &&
+                      latent_moe_wsum_rms_norm_dispatches == rms_off,
+                      "VESPERFORGE_ERNIE55_LATENT_MOE_FUSED=0 must bypass fused kernels");
+                check(memcmp_equal(fb_bf16, ref_bf16) && memcmp_equal(fb_norm, ref_norm),
+                      "fallback path must match reference at 0 ULP");
+            }
+        }
+    }
+
+    // 2. Edge cases: extremes, qNaN, positive weights with all -0.0 input, and unaligned slices.
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "1");
+        for (int width : {4, 14, 2048}) {
+            const int rows = 4, n_routes = rows * 10;
+            Array order = mx::argsort(mx::random::uniform(0.0f, 1.0f, {n_routes}, mx::float32, mx::random::key(4500 + width)));
+            Array nw = mx::astype(mx::random::normal({width}, mx::float32, 1.0f, 0.2f, mx::random::key(4700 + width)), mx::bfloat16);
+            mx::eval(order, nw);
+
+            for (int mode = 0; mode < 4; ++mode) {
+                Array w = mx::random::normal({rows, 10}, mx::float32, 0.0f, 0.25f, mx::random::key(4600 + width + mode));
+                Array eo = mx::astype(
+                    mx::random::normal({n_routes, width}, mx::float32, 0.0f, 1.5f, mx::random::key(4800 + width + mode)),
+                    mx::bfloat16);
+                mx::eval(eo, w);
+                if (mode == 0 || mode == 1) {
+                    std::vector<uint16_t> u16(eo.size());
+                    std::memcpy(u16.data(), eo.data<void>(), eo.nbytes());
+                    u16[0] = 0x7f7fu;
+                    u16[1] = 0xff7fu;
+                    u16[2] = 0x0001u;
+                    u16[3] = 0x8000u;
+                    if (mode == 1 && u16.size() > 5) {
+                        u16[5] = 0x7fc0u;
+                        u16.back() = 0x7fc0u;
+                    }
+                    eo = mx::view(Array(u16.data(), {n_routes, width}, mx::uint16), mx::bfloat16);
+                    mx::eval(eo);
+                } else if (mode == 2) {
+                    std::vector<uint16_t> nz(eo.size(), 0x8000u);
+                    eo = mx::view(Array(nz.data(), {n_routes, width}, mx::uint16), mx::bfloat16);
+                    std::vector<float> wp(w.size(), 0.25f);
+                    w = Array(wp.data(), {rows, 10}, mx::float32);
+                    std::vector<uint16_t> nw_pos(static_cast<size_t>(width), 0x3f80u);
+                    nw = mx::view(Array(nw_pos.data(), {width}, mx::uint16), mx::bfloat16);
+                    mx::eval(eo, w, nw);
+                } else if (mode == 3) {
+                    eo = make_unaligned(eo, {n_routes, width});
+                }
+                Array ref_bf16 = mx::astype(latent_weighted_sum_reference(eo, w, {rows, 10, width}, order), mx::bfloat16);
+                Array ref_norm = mx::fast::rms_norm(ref_bf16, nw, 1e-6f);
+                Array got_bf16 = latent_moe_weighted_sum_bf16(eo, w, {rows, 10, width}, order);
+                Array got_norm = latent_moe_weighted_sum_rms_norm(eo, w, {rows, 10, width}, order, nw, 1e-6f);
+                check(memcmp_equal(got_bf16, ref_bf16),
+                      "latent_moe_weighted_sum_bf16 edge-case parity");
+                check(memcmp_equal(got_norm, ref_norm),
+                      "latent_moe_weighted_sum_rms_norm edge-case parity");
+                if (mode == 2) {
+                    Array gb = mx::contiguous(got_bf16);
+                    Array gn = mx::contiguous(got_norm);
+                    mx::eval(gb, gn);
+                    for (size_t i = 0; i < gb.size(); ++i) {
+                        check(gb.data<uint16_t>()[i] == 0x0000u && gn.data<uint16_t>()[i] == 0x0000u,
+                              "positive weights with all -0.0 inputs must yield +0.0");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. C=12 BF16 rounding boundary and dual-qNaN payload precedence (weight on left).
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "1");
+        constexpr int width = 12;
+        constexpr int rows = 2;
+        std::vector<uint16_t> eo_u16(static_cast<size_t>(rows * 10 * width), 0x3f80u);
+        // Row 0: dual qNaN with input payload 0x7fc0u vs weight payload 0x7fc5u.
+        for (int c = 0; c < width; ++c) eo_u16[static_cast<size_t>(c)] = 0x7fc0u;
+        // Row 1: alternating near-unity values across routes and columns.
+        for (int k = 0; k < 10; ++k) {
+            for (int c = 0; c < width; ++c) {
+                eo_u16[static_cast<size_t>((10 + k) * width + c)] =
+                    static_cast<uint16_t>(0x3f80u + ((k + c) % 5));
+            }
+        }
+        Array eo = mx::view(Array(eo_u16.data(), {rows * 10, width}, mx::uint16), mx::bfloat16);
+        std::vector<float> wv(static_cast<size_t>(rows * 10), 0.125f);
+        wv[10] = 0.00390625f;
+        Array w = Array(wv.data(), {rows, 10}, mx::float32);
+        std::vector<uint16_t> nw_u16(width, 0x3f80u);
+        nw_u16[0] = 0x7fc5u;
+        nw_u16[1] = 0x7fc5u;
+        nw_u16[2] = 0x7fc5u;
+        nw_u16[3] = 0x7fc5u;
+        Array nw = mx::view(Array(nw_u16.data(), {width}, mx::uint16), mx::bfloat16);
+        mx::eval(eo, w, nw);
+
+        Array ref_bf16 = mx::astype(latent_weighted_sum_reference(eo, w, {rows, 10, width}, std::nullopt), mx::bfloat16);
+        Array ref_norm = mx::fast::rms_norm(ref_bf16, nw, 1e-6f);
+        const uint64_t rms_before = latent_moe_wsum_rms_norm_dispatches;
+        Array got_norm = latent_moe_weighted_sum_rms_norm(eo, w, {rows, 10, width}, std::nullopt, nw, 1e-6f);
+        check(latent_moe_wsum_rms_norm_dispatches == rms_before + 1,
+              "C=12 dual-qNaN test must hit fused RMSNorm kernel");
+        check(memcmp_equal(got_norm, ref_norm),
+              "C=12 dual-qNaN payload and rounding boundary must match MLX rms_norm at 0 ULP");
+        Array gn = mx::contiguous(got_norm);
+        Array rn = mx::contiguous(ref_norm);
+        mx::eval(gn, rn);
+        check(gn.data<uint16_t>()[0] == rn.data<uint16_t>()[0] &&
+              (gn.data<uint16_t>()[0] & 0x7f80u) == 0x7f80u &&
+              (gn.data<uint16_t>()[0] & 0x007fu) != 0u,
+              "dual-qNaN BF16 output must be qNaN and match MLX rms_norm bits");
+
+        // Boundary row where sum / 12.0f and sum * round32(1.0f / 12.0f) diverge in final BF16 bits.
+        const float boundary_eps = std::bit_cast<float>(0x3e2eadadu);
+        const float sum_ten = 10.0f;
+        const float inv12 = 1.0f / 12.0f;
+        Array bf_div = mx::astype(mx::rsqrt(Array({sum_ten / 12.0f + boundary_eps}, {1}, mx::float32)), mx::bfloat16);
+        Array bf_mul = mx::astype(mx::rsqrt(Array({sum_ten * inv12 + boundary_eps}, {1}, mx::float32)), mx::bfloat16);
+        mx::eval(bf_div, bf_mul);
+        check(bf_div.data<uint16_t>()[0] != bf_mul.data<uint16_t>()[0],
+              "C=12 boundary row must separate sum / 12.0f from sum * round32(1.0f / 12.0f) in BF16");
+
+        std::vector<uint16_t> b_eo_u16(10 * width, 0x0000u);
+        for (int c = 0; c < 10; ++c) b_eo_u16[static_cast<size_t>(c)] = 0x3f80u;
+        Array b_eo = mx::view(Array(b_eo_u16.data(), {10, width}, mx::uint16), mx::bfloat16);
+        std::vector<float> b_wv(10, 0.0f);
+        b_wv[0] = 1.0f;
+        Array b_w = Array(b_wv.data(), {1, 10}, mx::float32);
+        Array b_nw = mx::ones({width}, mx::bfloat16);
+        mx::eval(b_eo, b_w, b_nw);
+
+        Array b_ref_bf16 = mx::astype(latent_weighted_sum_reference(b_eo, b_w, {1, 10, width}, std::nullopt), mx::bfloat16);
+        Array b_ref_norm = mx::fast::rms_norm(b_ref_bf16, b_nw, boundary_eps);
+        const uint64_t b_rms_before = latent_moe_wsum_rms_norm_dispatches;
+        Array b_got_norm = latent_moe_weighted_sum_rms_norm(b_eo, b_w, {1, 10, width}, std::nullopt, b_nw, boundary_eps);
+        check(latent_moe_wsum_rms_norm_dispatches == b_rms_before + 1,
+              "C=12 division boundary row must hit fused RMSNorm kernel");
+        check(memcmp_equal(b_got_norm, b_ref_norm),
+              "C=12 division boundary row must match MLX rms_norm at 0 ULP");
+    }
+
+    // 4. Unevaluated lazy stride-2 slices and 1D broadcast_to norm weight under env=1.
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "1");
+        constexpr int rows = 4, width = 96;
+        Array eo_big = mx::astype(
+            mx::random::normal({rows * 20, width * 2}, mx::float32, 0.0f, 1.0f, mx::random::key(4901)),
+            mx::bfloat16);
+        Array w_big = mx::random::normal({rows * 2, 20}, mx::float32, 0.0f, 0.25f, mx::random::key(4902));
+        Array nw_big = mx::astype(
+            mx::random::normal({width * 2}, mx::float32, 1.0f, 0.2f, mx::random::key(4903)),
+            mx::bfloat16);
+        mx::eval(eo_big, w_big, nw_big);
+
+        Array eo_lazy = mx::slice(eo_big, {0, 0}, {rows * 20, width * 2}, {2, 2});
+        Array w_lazy = mx::slice(w_big, {0, 0}, {rows * 2, 20}, {2, 2});
+        Array nw_lazy = mx::slice(nw_big, {0}, {width * 2}, {2});
+        check(!eo_lazy.is_available() && !w_lazy.is_available() && !nw_lazy.is_available(),
+              "lazy stride-2 slices must remain unevaluated before call");
+        const uint64_t rms_before = latent_moe_wsum_rms_norm_dispatches;
+        Array got_lazy = latent_moe_weighted_sum_rms_norm(eo_lazy, w_lazy, {rows, 10, width}, std::nullopt, nw_lazy, 1e-6f);
+        check(latent_moe_wsum_rms_norm_dispatches == rms_before + 1,
+              "lazy stride-2 inputs must hit fused RMSNorm kernel");
+        Array ref_lazy = mx::fast::rms_norm(
+            mx::astype(latent_weighted_sum_reference(eo_lazy, w_lazy, {rows, 10, width}, std::nullopt), mx::bfloat16),
+            nw_lazy, 1e-6f);
+        check(memcmp_equal(got_lazy, ref_lazy), "lazy stride-2 slice 0-ULP mismatch");
+
+        Array nw_bcast = mx::broadcast_to(mx::astype(Array({1.25f}, {1}, mx::float32), mx::bfloat16), {width});
+        const uint64_t rms_b2 = latent_moe_wsum_rms_norm_dispatches;
+        Array got_bcast = latent_moe_weighted_sum_rms_norm(eo_lazy, w_lazy, {rows, 10, width}, std::nullopt, nw_bcast, 1e-6f);
+        check(latent_moe_wsum_rms_norm_dispatches == rms_b2 + 1,
+              "1D broadcast_to norm weight must hit fused RMSNorm kernel");
+        Array ref_bcast = mx::fast::rms_norm(
+            mx::astype(latent_weighted_sum_reference(eo_lazy, w_lazy, {rows, 10, width}, std::nullopt), mx::bfloat16),
+            nw_bcast, 1e-6f);
+        check(memcmp_equal(got_bcast, ref_bcast), "1D broadcast_to norm weight 0-ULP mismatch");
+    }
+
+    // 5. Guard negative cases: CPU device, width > 4096, non-1D or FP32 norm_weight, experts != 10, rows == 0.
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_LATENT_MOE_FUSED", "1");
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array eo = mx::zeros({10, 64}, mx::bfloat16);
+            Array w = mx::ones({1, 10}, mx::float32);
+            Array nw = mx::ones({64}, mx::bfloat16);
+            const uint64_t b0 = latent_moe_wsum_bf16_dispatches;
+            const uint64_t r0 = latent_moe_wsum_rms_norm_dispatches;
+            (void)latent_moe_weighted_sum_bf16(eo, w, {1, 10, 64}, std::nullopt);
+            (void)latent_moe_weighted_sum_rms_norm(eo, w, {1, 10, 64}, std::nullopt, nw, 1e-6f);
+            check(latent_moe_wsum_bf16_dispatches == b0 && latent_moe_wsum_rms_norm_dispatches == r0,
+                  "CPU device must not dispatch fused latent MoE kernels");
+        }
+        {
+            Array eo = mx::zeros({10, 4100}, mx::bfloat16);
+            Array w = mx::ones({1, 10}, mx::float32);
+            Array nw = mx::ones({4100}, mx::bfloat16);
+            const uint64_t r0 = latent_moe_wsum_rms_norm_dispatches;
+            (void)latent_moe_weighted_sum_rms_norm(eo, w, {1, 10, 4100}, std::nullopt, nw, 1e-6f);
+            check(latent_moe_wsum_rms_norm_dispatches == r0, "width > 4096 must bypass fused RMSNorm");
+        }
+        {
+            Array eo = mx::zeros({10, 64}, mx::bfloat16);
+            Array w = mx::ones({1, 10}, mx::float32);
+            Array nw_f32 = mx::ones({64}, mx::float32);
+            Array nw_2d = mx::ones({1, 64}, mx::bfloat16);
+            const uint64_t r0 = latent_moe_wsum_rms_norm_dispatches;
+            (void)latent_moe_weighted_sum_rms_norm(eo, w, {1, 10, 64}, std::nullopt, nw_f32, 1e-6f);
+            bool threw_2d = false;
+            try {
+                (void)latent_moe_weighted_sum_rms_norm(eo, w, {1, 10, 64}, std::nullopt, nw_2d, 1e-6f);
+            } catch (const std::invalid_argument&) {
+                threw_2d = true;
+            }
+            check(threw_2d && latent_moe_wsum_rms_norm_dispatches == r0,
+                  "FP32 or non-1D norm weight must bypass fused RMSNorm");
+        }
+        {
+            Array eo8 = mx::zeros({8, 64}, mx::bfloat16);
+            Array w8 = mx::ones({1, 8}, mx::float32);
+            Array nw = mx::ones({64}, mx::bfloat16);
+            const uint64_t b0 = latent_moe_wsum_bf16_dispatches;
+            const uint64_t r0 = latent_moe_wsum_rms_norm_dispatches;
+            (void)latent_moe_weighted_sum_bf16(eo8, w8, {1, 8, 64}, std::nullopt);
+            (void)latent_moe_weighted_sum_rms_norm(eo8, w8, {1, 8, 64}, std::nullopt, nw, 1e-6f);
+            check(latent_moe_wsum_bf16_dispatches == b0 && latent_moe_wsum_rms_norm_dispatches == r0,
+                  "experts != 10 must bypass fused kernels");
+        }
+        {
+            Array eo0 = mx::zeros({0, 64}, mx::bfloat16);
+            Array w0 = mx::zeros({0, 10}, mx::float32);
+            Array nw = mx::ones({64}, mx::bfloat16);
+            const uint64_t b0 = latent_moe_wsum_bf16_dispatches;
+            const uint64_t r0 = latent_moe_wsum_rms_norm_dispatches;
+            Array o1 = latent_moe_weighted_sum_bf16(eo0, w0, {0, 10, 64}, std::nullopt);
+            Array o2 = latent_moe_weighted_sum_rms_norm(eo0, w0, {0, 10, 64}, std::nullopt, nw, 1e-6f);
+            mx::eval(o1, o2);
+            check(latent_moe_wsum_bf16_dispatches == b0 && latent_moe_wsum_rms_norm_dispatches == r0 &&
+                  o1.shape() == mx::Shape{0, 64} && o2.shape() == mx::Shape{0, 64},
+                  "rows == 0 must bypass fused kernels cleanly");
+        }
+    }
+
+    std::cout << "PASS latent_moe_wsum_bf16 and latent_moe_wsum_rms_norm 0 ULP, guards, and edge cases\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1725,6 +2037,7 @@ int main() {
     test_mhc_bf16_rinv_bits_and_guards();
     test_mhc_prefill_bm8_and_post_combine_add2();
     test_grouped_o_proj_3d_wide_16_isolation_and_poison();
+    test_latent_moe_wsum_fused_bf16_and_rms_norm();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;
