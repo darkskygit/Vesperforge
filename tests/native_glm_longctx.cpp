@@ -419,6 +419,148 @@ int main(int argc, char** argv) {
         return 0;
     }
     run_checks();
+
+    // Fused 4-row pool compression 0-ULP, negative-zero, and guard checks.
+    {
+        struct ScopedEnv {
+            const char* key;
+            std::optional<std::string> prev;
+            ScopedEnv(const char* k, const char* val) : key(k) {
+                if (const char* p = std::getenv(k)) prev = p;
+                setenv(k, val, 1);
+            }
+            ~ScopedEnv() {
+                if (prev) setenv(key, prev->c_str(), 1);
+                else unsetenv(key);
+            }
+        };
+        auto bit_eq = [](const Array& a, const Array& b) {
+            auto ac = mx::contiguous(a);
+            auto bc = mx::contiguous(b);
+            mx::eval(ac, bc);
+            mx::synchronize();
+            return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+                   ac.nbytes() == bc.nbytes() &&
+                   std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+        };
+        auto check_pool = [&](bool ok, const char* label) {
+            if (!ok) {
+                std::printf("FAIL %s\n", label);
+                ++failures;
+            }
+        };
+        auto make_bf16 = [](const mx::Shape& shape, int seed) {
+            size_t n = 1;
+            for (int d : shape) n *= static_cast<size_t>(d);
+            std::vector<float> buf(n);
+            for (size_t i = 0; i < n; ++i) {
+                const int idx = static_cast<int>(i % 257u) - 128;
+                buf[i] = static_cast<float>(idx + (seed % 11)) * 0.015625f;
+            }
+            auto a = mx::astype(Array(buf.data(), shape, mx::float32), mx::bfloat16);
+            mx::eval(a);
+            return a;
+        };
+        for (int rows : {64, 256}) {
+            auto keys = make_bf16({rows, vf::glm53::index_dim}, 1 + rows);
+            auto gate = make_bf16({rows, vf::glm53::index_dim}, 3 + rows);
+            auto ape = make_bf16({vf::glm53::pool_width, vf::glm53::index_dim}, 5 + rows);
+            Array fused(0.0f), stock(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "1");
+                vf::glm53::pool_compress_fused_hits.store(0, std::memory_order_relaxed);
+                fused = vf::glm53::compress_pools_4(keys, gate, ape);
+                check_pool(vf::glm53::pool_compress_fused_hits.load(std::memory_order_relaxed) == 1,
+                           "glm_pool_compress_hit_count");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "0");
+                vf::glm53::pool_compress_fused_hits.store(0, std::memory_order_relaxed);
+                stock = vf::glm53::compress_pools_4(keys, gate, ape);
+                check_pool(vf::glm53::pool_compress_fused_hits.load(std::memory_order_relaxed) == 0,
+                           "glm_pool_compress_off_zero_hits");
+            }
+            check_pool(bit_eq(fused, stock), "glm_pool_compress_0ulp");
+        }
+        // Negative-zero input with zero ape.
+        {
+            std::vector<uint16_t> raw(16 * vf::glm53::index_dim, 0x8000u);
+            auto kn0 = mx::view(Array(raw.data(), {16, vf::glm53::index_dim}, mx::uint16), mx::bfloat16);
+            auto gn0 = mx::view(Array(raw.data(), {16, vf::glm53::index_dim}, mx::uint16), mx::bfloat16);
+            auto az = mx::zeros({vf::glm53::pool_width, vf::glm53::index_dim}, mx::bfloat16);
+            mx::eval(kn0, gn0, az);
+            Array f0(0.0f), s0(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "1");
+                vf::glm53::pool_compress_fused_hits.store(0, std::memory_order_relaxed);
+                f0 = vf::glm53::compress_pools_4(kn0, gn0, az);
+                check_pool(vf::glm53::pool_compress_fused_hits.load(std::memory_order_relaxed) == 1,
+                           "glm_pool_compress_neg0_hit");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "0");
+                s0 = vf::glm53::compress_pools_4(kn0, gn0, az);
+            }
+            check_pool(bit_eq(f0, s0), "glm_pool_compress_neg0_0ulp");
+        }
+        // Negative cases inside env=1: lazy non-contiguous transpose, strided slice, column slice, FP32 dtype.
+        {
+            ScopedEnv on("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "1");
+            auto kt = mx::transpose(make_bf16({vf::glm53::index_dim, 16}, 17), {1, 0});
+            auto k_strided = mx::slice(make_bf16({32, vf::glm53::index_dim}, 23),
+                                       {0, 0}, {32, vf::glm53::index_dim}, {2, 1});
+            auto k_col = mx::slice(make_bf16({16, vf::glm53::index_dim * 2}, 29),
+                                   {0, 0}, {16, vf::glm53::index_dim}, {1, 1});
+            auto g = make_bf16({16, vf::glm53::index_dim}, 19);
+            auto ape = make_bf16({vf::glm53::pool_width, vf::glm53::index_dim}, 21);
+            vf::glm53::pool_compress_fused_hits.store(0, std::memory_order_relaxed);
+            auto o1 = vf::glm53::compress_pools_4(kt, g, ape);
+            auto o2 = vf::glm53::compress_pools_4(mx::astype(g, mx::float32), mx::astype(g, mx::float32),
+                                                  mx::astype(ape, mx::float32));
+            auto o3 = vf::glm53::compress_pools_4(k_strided, g, ape);
+            auto o4 = vf::glm53::compress_pools_4(k_col, g, ape);
+            mx::eval(o1, o2, o3, o4);
+            check_pool(vf::glm53::pool_compress_fused_hits.load(std::memory_order_relaxed) == 0,
+                       "glm_pool_compress_negative_cases_zero_hits");
+            Array r1(0.0f), r3(0.0f), r4(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "0");
+                r1 = vf::glm53::compress_pools_4(kt, g, ape);
+                r3 = vf::glm53::compress_pools_4(k_strided, g, ape);
+                r4 = vf::glm53::compress_pools_4(k_col, g, ape);
+            }
+            check_pool(bit_eq(o1, r1) && bit_eq(o3, r3) && bit_eq(o4, r4),
+                       "glm_pool_compress_negative_cases_0ulp");
+        }
+        // Cross-batch remainder path in append_pools (5 rows + 7 rows = 12 rows -> 3 pools).
+        {
+            vf::Weights tw;
+            tw.tensors.emplace("idx.k_norm.weight", make_bf16({vf::glm53::index_dim}, 31));
+            tw.tensors.emplace("idx.k_norm.bias", make_bf16({vf::glm53::index_dim}, 37));
+            tw.tensors.emplace("idx.index_kpool_compress_ape",
+                               make_bf16({vf::glm53::pool_width, vf::glm53::index_dim}, 41));
+            auto raw1 = make_bf16({5, vf::glm53::index_dim}, 43);
+            auto gate1 = make_bf16({5, vf::glm53::index_dim}, 47);
+            auto raw2 = make_bf16({7, vf::glm53::index_dim}, 53);
+            auto gate2 = make_bf16({7, vf::glm53::index_dim}, 59);
+            vf::glm53::Cache c_fused, c_stock;
+            {
+                ScopedEnv on("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "1");
+                vf::glm53::pool_compress_fused_hits.store(0, std::memory_order_relaxed);
+                vf::glm53::append_pools(tw, "idx", raw1, gate1, c_fused);
+                vf::glm53::append_pools(tw, "idx", raw2, gate2, c_fused);
+                check_pool(vf::glm53::pool_compress_fused_hits.load(std::memory_order_relaxed) == 2,
+                           "glm_append_pools_remainder_hits");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_GLM_POOL_COMPRESS_FUSED", "0");
+                vf::glm53::append_pools(tw, "idx", raw1, gate1, c_stock);
+                vf::glm53::append_pools(tw, "idx", raw2, gate2, c_stock);
+            }
+            check_pool(bit_eq(c_fused.pools.active(), c_stock.pools.active()),
+                       "glm_append_pools_remainder_0ulp");
+        }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);
         sweep_head_tiles(65'536);

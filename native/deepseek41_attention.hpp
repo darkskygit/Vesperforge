@@ -7518,6 +7518,203 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
                           swa_base, can_use_ring, has_global};
 }
 
+inline std::atomic<uint64_t> swa_rope_pack_fp8_hits{0};
+
+// Set VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8=0 to disable fused SWA KV RoPE + FP8 packing.
+inline bool swa_rope_pack_fp8_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Single-pass partial traditional RoPE + FP8-UE8M0 packing (gs=32, 8 lanes per group).
+inline bool is_swa_pack_row_contiguous(const Array& a) {
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Slice") {
+        if (a.inputs().size() != 1 || !is_swa_pack_row_contiguous(a.inputs()[0]) ||
+            a.ndim() < 1 || a.ndim() != a.inputs()[0].ndim()) {
+            return false;
+        }
+        for (size_t axis = 1; axis < a.ndim(); ++axis) {
+            const int ax = static_cast<int>(axis);
+            if (a.shape(ax) != a.inputs()[0].shape(ax)) {
+                return false;
+            }
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim())) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" || op == "Copy") {
+        return a.inputs().size() == 1 && is_swa_pack_row_contiguous(a.inputs()[0]);
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_swa_pack_row_contiguous(in)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_swa_pack_row_contiguous(in)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" || op == "AddMM" ||
+           op == "Concatenate" || op == "CustomKernel" || op == "Load" || op == "Full" ||
+           op == "RMSNorm" || op == "LayerNorm" || op == "RoPE";
+}
+
+inline bool swa_rope_pack_fp8_dims_fit_int32(int64_t rows, int64_t dim, int64_t rope_dim, int64_t gs) noexcept {
+    constexpr int64_t kMaxI32 = static_cast<int64_t>(std::numeric_limits<int>::max());
+    if (rows <= 0 || dim <= 0 || gs <= 0 || (dim % gs) != 0 || rope_dim < 0 || rope_dim > dim || (rope_dim % 2) != 0) {
+        return false;
+    }
+    const int64_t groups = dim / gs;
+    if (dim > kMaxI32 - groups) {
+        return false;
+    }
+    const int64_t stride = dim + groups;
+    if (rows > kMaxI32 / stride || rows > kMaxI32 / dim) {
+        return false;
+    }
+    const int64_t half_rope = rope_dim / 2;
+    if (half_rope > 0 && rows > kMaxI32 / half_rope) {
+        return false;
+    }
+    return true;
+}
+
+inline void validate_swa_rope_pack_fp8_dims(int64_t rows, int64_t dim, int64_t rope_dim, int64_t gs) {
+    if (!swa_rope_pack_fp8_dims_fit_int32(rows, dim, rope_dim, gs)) {
+        throw std::overflow_error("swa_rope_pack_fp8_gpu dimensions exceed int32 indexing bounds");
+    }
+}
+
+inline Array swa_rope_pack_fp8_gpu(const Array& x,
+                                   const Array& inv_freqs,
+                                   int start_pos,
+                                   int stride_pos,
+                                   int rope_dim,
+                                   int gs = 32) {
+    const bool shape_ok = mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+                          x.ndim() == 2 && x.shape(0) > 0 && x.shape(1) >= 32 &&
+                          (x.shape(1) % 32 == 0) &&
+                          x.shape(1) <= std::numeric_limits<int>::max() - (x.shape(1) / 32) &&
+                          gs == 32 &&
+                          rope_dim > 0 && (rope_dim % 4 == 0) && rope_dim <= x.shape(1) &&
+                          x.dtype() == mx::bfloat16 &&
+                          inv_freqs.ndim() == 1 && inv_freqs.shape(0) >= rope_dim / 2 &&
+                          inv_freqs.dtype() == mx::float32 &&
+                          is_swa_pack_row_contiguous(x) && is_swa_pack_row_contiguous(inv_freqs) &&
+                          static_cast<int64_t>(x.shape(0)) * static_cast<int64_t>(x.shape(1) / 32) <=
+                              static_cast<int64_t>((std::numeric_limits<int>::max() / 256) * 32);
+    if (shape_ok && swa_rope_pack_fp8_enabled()) {
+        swa_rope_pack_fp8_hits.fetch_add(1, std::memory_order_relaxed);
+        const int rows = x.shape(0);
+        const int dim = x.shape(1);
+        const int groups = dim / 32;
+        const int stride = dim + groups;
+        const int total_g = rows * groups;
+        const int threads = ((total_g + 31) / 32) * 256;
+        static const auto kernel = vf::metal_kernel(
+            "vf_dsv41_swa_rope_pack_fp8",
+            {"x", "inv_freqs", "params"},
+            {"out"},
+            R"metal(
+            const uint tid = thread_position_in_grid.x;
+            const uint total_g = uint(params[3]);
+            const uint gid = tid >> 3;
+            if (gid >= total_g) return;
+            const uint sub_lane = tid & 7u;
+            const uint row = gid / uint(GROUPS);
+            const uint g = gid % uint(GROUPS);
+            const uint col = g * 32u + sub_lane * 4u;
+            const uint rope_start = uint(DIM - ROPE);
+
+            const size_t src_idx4 = size_t(row) * size_t(DIM >> 2) + size_t(col >> 2);
+            const packed_bfloat4 pv = ((const device packed_bfloat4*)x)[src_idx4];
+            float4 fv = float4(pv);
+            if (col >= rope_start) {
+                const float pos = float(params[1] + int(row) * params[2]);
+                const uint rp = (col - rope_start) >> 1;
+                const float a0 = pos * inv_freqs[rp];
+                const float c0 = cos(a0);
+                const float s0 = sin(a0);
+                const float a1 = pos * inv_freqs[rp + 1u];
+                const float c1 = cos(a1);
+                const float s1 = sin(a1);
+                fv = float4(bfloat4(
+                    bfloat(fv.x * c0 - fv.y * s0), bfloat(fv.x * s0 + fv.y * c0),
+                    bfloat(fv.z * c1 - fv.w * s1), bfloat(fv.z * s1 + fv.w * c1)));
+            }
+            float amax = 1e-4f;
+            amax = max(amax, fabs(fv.x));
+            amax = max(amax, fabs(fv.y));
+            amax = max(amax, fabs(fv.z));
+            amax = max(amax, fabs(fv.w));
+            amax = max(amax, simd_shuffle_xor(amax, 1u));
+            amax = max(amax, simd_shuffle_xor(amax, 2u));
+            amax = max(amax, simd_shuffle_xor(amax, 4u));
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            const size_t dst_base = size_t(row) * size_t(STRIDE);
+            if (sub_lane == 0u) {
+                out[dst_base + size_t(DIM) + size_t(g)] = sc_u8;
+            }
+            const size_t dst_q = dst_base + size_t(col);
+            out[dst_q + 0ul] = dsv41_f32_to_e4m3fn(clamp(fv.x / sc, -448.0f, 448.0f));
+            out[dst_q + 1ul] = dsv41_f32_to_e4m3fn(clamp(fv.y / sc, -448.0f, 448.0f));
+            out[dst_q + 2ul] = dsv41_f32_to_e4m3fn(clamp(fv.z / sc, -448.0f, 448.0f));
+            out[dst_q + 3ul] = dsv41_f32_to_e4m3fn(clamp(fv.w / sc, -448.0f, 448.0f));
+            )metal",
+            quant::kQuantMetalHeader,
+            true);
+        const int32_t pvals[4] = {rows, start_pos, stride_pos, total_g};
+        return kernel(
+            {x, inv_freqs, Array(pvals, {4}, mx::int32)},
+            {{rows, stride}},
+            {mx::uint8},
+            {threads, 1, 1},
+            {256, 1, 1},
+            {{"DIM", dim}, {"ROPE", rope_dim}, {"GROUPS", groups}, {"STRIDE", stride}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    if (x.ndim() == 2) {
+        validate_swa_rope_pack_fp8_dims(x.shape(0), x.shape(1), rope_dim, gs);
+    }
+    auto wkv = rope::apply_partial_traditional_gpu(x, inv_freqs, start_pos, stride_pos, rope_dim, false);
+    return quant::pack_fp8_ue8m0_gpu(wkv, gs);
+}
+
 // Execute per-lane SWA KV RoPE, SWA ring write, compressor and indexer on pre-rotated queries, and
 // return the sparse attention inputs. Shared input projections (wq_a, wq_b, wkv, indexer.wq_b,
 // indexer.weights_proj), query RoPE and output projections (wo_a, wo_b) are hoisted across all
@@ -7549,8 +7746,8 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
     Array swa_src(0);
     int swa_base = 0;
 
-    auto wkv = rope::apply_partial_traditional_gpu(wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
-    auto swa_packed = quant::pack_fp8_ue8m0_gpu(wkv, cfg.swa_main_group_size);
+    auto swa_packed = swa_rope_pack_fp8_gpu(
+        wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, cfg.swa_main_group_size);
     if (can_use_ring) {
         ring.write_rows_gpu(start_pos, swa_packed);
         swa_src = ring.ring_array();
@@ -7836,8 +8033,8 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
 
-    auto wkv = rope::apply_partial_traditional_gpu(wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
-    auto swa_packed = quant::pack_fp8_ue8m0_gpu(wkv, cfg.swa_main_group_size);
+    auto swa_packed = swa_rope_pack_fp8_gpu(
+        wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, cfg.swa_main_group_size);
 
     auto& ring = session.swa_rings[static_cast<size_t>(layer)];
     if (seqlen > ring.ring_size() - cfg.window_size) {

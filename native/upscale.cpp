@@ -1,5 +1,8 @@
 #include "upscale.hpp"
+#include "metal_kernel.hpp"
 #include "stream_sync.hpp"
+
+#include <mlx/primitives.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -7,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <coroutine>
 #include <cstdio>
@@ -26,6 +30,155 @@ namespace {
 
 constexpr int kWhole = std::numeric_limits<int>::max() / 4;
 thread_local uint64_t g_rrdb_pipe_steps = 0;
+std::atomic<uint64_t> g_upscale_nearest2x_hits{0};
+std::atomic<uint64_t> g_upscale_bias_lrelu_hits{0};
+std::atomic<uint64_t> g_upscale_bias_scaled_residual_hits{0};
+
+// Set VESPERFORGE_UPSCALE_FUSED=0 to disable fused Metal upsample, bias+lrelu
+// and bias+scaled-residual kernels for A/B runs.
+bool upscale_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_UPSCALE_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+bool is_row_contiguous_upscale(const Array& a) {
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "AsType" || op == "Copy" || op == "Reshape" || op == "Clip") {
+        return a.inputs().size() == 1 && is_row_contiguous_upscale(a.inputs()[0]);
+    }
+    if (op == "Add" || op == "Multiply" || op == "Maximum" || op == "Minimum") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& raw_in : a.inputs()) {
+            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
+                               raw_in.has_primitive() &&
+                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
+                               raw_in.inputs().size() == 1)
+                                  ? raw_in.inputs()[0]
+                                  : raw_in;
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_row_contiguous_upscale(in)) {
+                    return false;
+                }
+            } else if (in.ndim() == 1 && a.ndim() >= 1 && in.shape(0) == a.shape(-1)) {
+                if (!is_row_contiguous_upscale(in)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Convolution" || op == "CustomKernel" || op == "Compiled" ||
+           op == "Concatenate" || op == "Pad" || op == "Full" || op == "Load";
+}
+
+bool upscale_fused_dtype(mx::Dtype dtype) noexcept {
+    return dtype == mx::float16 || dtype == mx::bfloat16 || dtype == mx::float32;
+}
+
+inline constexpr auto kUpscalePackedHeader = R"metal(
+template <typename U> struct UpscalePacked4;
+template <> struct UpscalePacked4<half> {
+    using v4 = packed_half4;
+    using f4 = half4;
+    static METAL_FUNC half qnan() { return as_type<half>(ushort(0x7e00u)); }
+};
+template <> struct UpscalePacked4<bfloat> {
+    using v4 = packed_bfloat4;
+    using f4 = bfloat4;
+    static METAL_FUNC bfloat qnan() { return as_type<bfloat>(ushort(0x7fc0u)); }
+};
+template <> struct UpscalePacked4<float> {
+    using v4 = packed_float4;
+    using f4 = float4;
+    static METAL_FUNC float qnan() { return as_type<float>(uint(0x7fc00000u)); }
+};
+template <typename U>
+METAL_FUNC U vf_upscale_max(U a, U b) {
+    if (metal::isnan(float(a)) || metal::isnan(float(b))) {
+        return UpscalePacked4<U>::qnan();
+    }
+    return max(a, b);
+}
+METAL_FUNC half vf_upscale_clip_fp16(half s) {
+    if (metal::isnan(float(s))) {
+        return UpscalePacked4<half>::qnan();
+    }
+    return clamp(s, half(-65000.0h), half(65000.0h));
+}
+)metal";
+
+inline constexpr auto kUpscaleNearest2xSrc = R"metal(
+    using PT4 = typename UpscalePacked4<T>::v4;
+    const size_t wc4 = size_t(thread_position_in_grid.x);
+    const size_t y = size_t(thread_position_in_grid.y);
+    const size_t c4_dim = size_t(C) >> 2;
+    if (wc4 >= size_t(W) * c4_dim || y >= size_t(H)) return;
+    const size_t x_col = wc4 / c4_dim;
+    const size_t c4 = wc4 % c4_dim;
+    const device PT4* src = (const device PT4*)x;
+    device PT4* dst = (device PT4*)out;
+    const PT4 v = src[(y * size_t(W) + x_col) * c4_dim + c4];
+    const size_t row_stride4 = (size_t(W) * 2ul) * c4_dim;
+    const size_t base0 = (y * 2ul) * row_stride4 + (x_col * 2ul) * c4_dim + c4;
+    const size_t base1 = base0 + row_stride4;
+    dst[base0] = v;
+    dst[base0 + c4_dim] = v;
+    dst[base1] = v;
+    dst[base1 + c4_dim] = v;
+)metal";
+
+inline constexpr auto kUpscaleBiasLreluSrc = R"metal(
+    #pragma clang fp contract(off)
+    using PT4 = typename UpscalePacked4<T>::v4;
+    using FT4 = typename UpscalePacked4<T>::f4;
+    const size_t idx4 = size_t(thread_position_in_grid.x);
+    const size_t c4_dim = size_t(C) >> 2;
+    if (idx4 >= size_t(HW) * c4_dim) return;
+    const size_t c4 = idx4 % c4_dim;
+    const FT4 yv = FT4(((const device PT4*)y)[idx4]);
+    const FT4 bv = FT4(((const device PT4*)bias)[c4]);
+    const FT4 v = yv + bv;
+    const FT4 scaled = v * T(slope);
+    const FT4 res = FT4(vf_upscale_max(v.x, scaled.x), vf_upscale_max(v.y, scaled.y),
+                        vf_upscale_max(v.z, scaled.z), vf_upscale_max(v.w, scaled.w));
+    ((device PT4*)out)[idx4] = PT4(res);
+)metal";
+
+inline constexpr auto kUpscaleBiasScaledResidualSrc = R"metal(
+    #pragma clang fp contract(off)
+    using PT4 = typename UpscalePacked4<T>::v4;
+    using FT4 = typename UpscalePacked4<T>::f4;
+    const size_t idx4 = size_t(thread_position_in_grid.x);
+    const size_t c4_dim = size_t(C) >> 2;
+    if (idx4 >= size_t(HW) * c4_dim) return;
+    const size_t c4 = idx4 % c4_dim;
+    const FT4 xv = FT4(((const device PT4*)x)[idx4]);
+    const FT4 yv = FT4(((const device PT4*)y)[idx4]);
+    const FT4 bv = FT4(((const device PT4*)bias)[c4]);
+    const FT4 added = yv + bv;
+    const FT4 sum = xv + added * T(scale);
+    if constexpr (CLIP_FP16 != 0) {
+        const half4 hs = half4(sum);
+        const half4 clamped = half4(vf_upscale_clip_fp16(hs.x), vf_upscale_clip_fp16(hs.y),
+                                    vf_upscale_clip_fp16(hs.z), vf_upscale_clip_fp16(hs.w));
+        ((device packed_half4*)out)[idx4] = packed_half4(clamped);
+    } else {
+        ((device PT4*)out)[idx4] = PT4(sum);
+    }
+)metal";
 
 // Set VESPERFORGE_UPSCALE_PIPE=0 to disable 1-lag pipelined GPU evaluation
 // for RRDB blocks, tiles and upsample head stages.
@@ -115,6 +268,9 @@ Array conv_t(const Model& m, const Array& x, const std::string& p, int stride, i
 }
 
 Array nearest(const Array& x, int s) {
+    if (s == 2) {
+        return nearest_upsample_2x(x);
+    }
     return mx::repeat(mx::repeat(x, s, x.ndim() - 3), s, x.ndim() - 2);
 }
 
@@ -264,10 +420,13 @@ Array rrdb_lrelu(const Array& x) {
 Array rdb(const Model& m, const Array& x, const std::string& p) {
     std::vector<Array> v{x};
     for (int j = 1; j <= 4; ++j) {
-        v.push_back(rrdb_lrelu(conv(m, mx::concatenate(v, 3), p + ".conv" + std::to_string(j), 1)));
+        const auto cp = p + ".conv" + std::to_string(j);
+        v.push_back(bias_lrelu_fused(conv_no_bias(m, mx::concatenate(v, 3), cp, 1),
+                                     m.get(cp + ".bias"), 0.2f));
     }
-    auto c5 = conv(m, mx::concatenate(v, 3), p + ".conv5", 1);
-    return mx::add(x, mx::multiply(c5, scalar(0.2f, c5.dtype())));
+    const auto c5p = p + ".conv5";
+    return bias_scaled_residual_fused(x, conv_no_bias(m, mx::concatenate(v, 3), c5p, 1),
+                                      m.get(c5p + ".bias"), 0.2f, false);
 }
 
 Array rrdb(const Model& m, const Array& x, int b) {
@@ -277,15 +436,18 @@ Array rrdb(const Model& m, const Array& x, int b) {
 }
 
 Array rrdb_head(const Model& m, const Array& trunk, std::optional<Array>* pipe_prev = nullptr) {
-    auto y = rrdb_lrelu(conv(m, nearest(trunk, 2), "conv_up1", 1));
+    auto y = bias_lrelu_fused(conv_no_bias(m, nearest(trunk, 2), "conv_up1", 1),
+                              m.get("conv_up1.bias"), 0.2f);
     if (pipe_prev) {
         pipe_rrdb_step(*pipe_prev, y);
     }
-    y = rrdb_lrelu(conv(m, nearest(y, 2), "conv_up2", 1));
+    y = bias_lrelu_fused(conv_no_bias(m, nearest(y, 2), "conv_up2", 1),
+                         m.get("conv_up2.bias"), 0.2f);
     if (pipe_prev) {
         pipe_rrdb_step(*pipe_prev, y);
     }
-    y = rrdb_lrelu(conv(m, y, "conv_hr", 1));
+    y = bias_lrelu_fused(conv_no_bias(m, y, "conv_hr", 1),
+                         m.get("conv_hr.bias"), 0.2f);
     if (pipe_prev) {
         pipe_rrdb_step(*pipe_prev, y);
     }
@@ -801,6 +963,142 @@ const Array& Model::get(const std::string& name) const {
         throw std::runtime_error("missing upscale tensor " + name);
     }
     return it->second;
+}
+
+UpscaleFusedHitCounts upscale_fused_hit_counts() noexcept {
+    return UpscaleFusedHitCounts{
+        .nearest2x = g_upscale_nearest2x_hits.load(std::memory_order_relaxed),
+        .bias_lrelu = g_upscale_bias_lrelu_hits.load(std::memory_order_relaxed),
+        .bias_scaled_residual = g_upscale_bias_scaled_residual_hits.load(std::memory_order_relaxed),
+    };
+}
+
+void reset_upscale_fused_hit_counts() noexcept {
+    g_upscale_nearest2x_hits.store(0, std::memory_order_relaxed);
+    g_upscale_bias_lrelu_hits.store(0, std::memory_order_relaxed);
+    g_upscale_bias_scaled_residual_hits.store(0, std::memory_order_relaxed);
+}
+
+Array nearest_upsample_2x(const Array& x) {
+    const bool shape_ok = x.ndim() == 4 && x.shape(0) == 1 && x.shape(1) > 0 && x.shape(2) > 0 &&
+                          x.shape(1) <= std::numeric_limits<int>::max() / 2 &&
+                          x.shape(2) <= std::numeric_limits<int>::max() / 2 &&
+                          x.shape(3) >= 4 && (x.shape(3) % 4 == 0) && x.size() >= 8 &&
+                          upscale_fused_dtype(x.dtype()) &&
+                          is_row_contiguous_upscale(x) &&
+                          static_cast<int64_t>(x.shape(2)) * static_cast<int64_t>(x.shape(3) / 4) <=
+                              static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+                          mx::default_device() == mx::Device::gpu;
+    if (shape_ok && upscale_fused_enabled()) {
+        g_upscale_nearest2x_hits.fetch_add(1, std::memory_order_relaxed);
+        const int h = x.shape(1);
+        const int w = x.shape(2);
+        const int c = x.shape(3);
+        static const auto kernel = vf::metal_kernel(
+            "vf_upscale_nearest2x",
+            {"x"},
+            {"out"},
+            kUpscaleNearest2xSrc,
+            kUpscalePackedHeader,
+            true);
+        return kernel(
+            {x},
+            {{1, h * 2, w * 2, c}},
+            {x.dtype()},
+            {w * (c / 4), h, 1},
+            {128, 1, 1},
+            {{"T", x.dtype()}, {"H", h}, {"W", w}, {"C", c}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    return mx::repeat(mx::repeat(x, 2, x.ndim() - 3), 2, x.ndim() - 2);
+}
+
+Array bias_lrelu_fused(const Array& y, const Array& bias, float slope) {
+    const bool shape_ok = y.ndim() == 4 && y.shape(0) == 1 && y.shape(1) > 0 && y.shape(2) > 0 &&
+                          y.shape(3) >= 8 && (y.shape(3) % 4 == 0) &&
+                          bias.ndim() == 1 && bias.shape(0) == y.shape(3) &&
+                          y.dtype() == bias.dtype() && upscale_fused_dtype(y.dtype()) &&
+                          is_row_contiguous_upscale(y) && is_row_contiguous_upscale(bias) &&
+                          static_cast<int64_t>(y.shape(1)) * static_cast<int64_t>(y.shape(2)) *
+                                  static_cast<int64_t>(y.shape(3) / 4) <=
+                              static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+                          mx::default_device() == mx::Device::gpu;
+    if (shape_ok && upscale_fused_enabled()) {
+        g_upscale_bias_lrelu_hits.fetch_add(1, std::memory_order_relaxed);
+        const int hw = y.shape(1) * y.shape(2);
+        const int c = y.shape(3);
+        const int total4 = hw * (c / 4);
+        static const auto kernel = vf::metal_kernel(
+            "vf_upscale_bias_lrelu",
+            {"y", "bias", "slope"},
+            {"out"},
+            kUpscaleBiasLreluSrc,
+            kUpscalePackedHeader,
+            true);
+        return kernel(
+            {y, bias, scalar(slope, y.dtype())},
+            {y.shape()},
+            {y.dtype()},
+            {total4, 1, 1},
+            {256, 1, 1},
+            {{"T", y.dtype()}, {"HW", hw}, {"C", c}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    auto added = mx::add(y, bias);
+    if (slope == 0.2f) {
+        return rrdb_lrelu(added);
+    }
+    if (slope == 0.1f) {
+        return cugan_lrelu(added);
+    }
+    return lrelu(added, slope);
+}
+
+Array bias_scaled_residual_fused(const Array& x, const Array& y, const Array& bias,
+                                 float scale, bool clip_fp16) {
+    const bool shape_ok = x.ndim() == 4 && y.ndim() == 4 && x.shape() == y.shape() &&
+                          x.shape(0) == 1 && x.shape(1) > 0 && x.shape(2) > 0 &&
+                          x.shape(3) >= 8 && (x.shape(3) % 4 == 0) &&
+                          bias.ndim() == 1 && bias.shape(0) == x.shape(3) &&
+                          x.dtype() == y.dtype() && x.dtype() == bias.dtype() &&
+                          upscale_fused_dtype(x.dtype()) &&
+                          is_row_contiguous_upscale(x) && is_row_contiguous_upscale(y) &&
+                          is_row_contiguous_upscale(bias) &&
+                          static_cast<int64_t>(x.shape(1)) * static_cast<int64_t>(x.shape(2)) *
+                                  static_cast<int64_t>(x.shape(3) / 4) <=
+                              static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+                          mx::default_device() == mx::Device::gpu;
+    if (shape_ok && upscale_fused_enabled()) {
+        g_upscale_bias_scaled_residual_hits.fetch_add(1, std::memory_order_relaxed);
+        const int hw = x.shape(1) * x.shape(2);
+        const int c = x.shape(3);
+        const int total4 = hw * (c / 4);
+        const int do_clip = (clip_fp16 && x.dtype() == mx::float16) ? 1 : 0;
+        static const auto kernel = vf::metal_kernel(
+            "vf_upscale_bias_scaled_residual",
+            {"x", "y", "bias", "scale"},
+            {"out"},
+            kUpscaleBiasScaledResidualSrc,
+            kUpscalePackedHeader,
+            true);
+        return kernel(
+            {x, y, bias, scalar(scale, x.dtype())},
+            {x.shape()},
+            {x.dtype()},
+            {total4, 1, 1},
+            {256, 1, 1},
+            {{"T", x.dtype()}, {"HW", hw}, {"C", c}, {"CLIP_FP16", do_clip}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    auto added = mx::add(y, bias);
+    auto out = mx::add(x, mx::multiply(added, scalar(scale, added.dtype())));
+    return clip_fp16 ? finite_guard(out) : out;
 }
 
 Array conv_transpose_torch(const Array& x, const Array& w_ohwi, int stride, int pad) {

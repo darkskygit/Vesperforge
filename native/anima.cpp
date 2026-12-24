@@ -1016,142 +1016,161 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         sinks = mx::full({h}, std::log(static_cast<float>(cross_kv.pad_tokens)), mx::float32);
     }
 
-    std::optional<Array> prev_eval;
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string blk = "blocks." + std::to_string(i);
-
-        // 1. Self-Attention
-        Array sa_out(0.0f);
-        Array sa_gate(0.0f);
-        {
-            auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d, bypasses);
-            const auto h1 = layernorm_adaln_fused(x, sc, shift, cfg.norm_eps, trunk_dtype);
-            const std::string q_key = blk + ".self_attn.q_proj";
-            const std::string k_key = blk + ".self_attn.k_proj";
-            const std::string v_key = blk + ".self_attn.v_proj";
-            std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
-            if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
-                vf::image_proj::is_int8_convrot_layer(w, k_key) ||
-                vf::image_proj::is_int8_convrot_layer(w, v_key)) {
-                h1_qx = vf::image_proj::rotate_quantize_h256(h1);
-            }
-            const auto* h1_qx_ptr = h1_qx ? &*h1_qx : nullptr;
-            auto q = mx::reshape(
-                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
-                {l_img, h, dh});
-            auto k = mx::reshape(
-                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
-                {l_img, h, dh});
-            const auto v = mx::reshape(
-                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
-                {l_img, h, dh});
-
-            const auto& q_norm_w = w.get(blk + ".self_attn.q_norm.weight");
-            const auto& k_norm_w = w.get(blk + ".self_attn.k_norm.weight");
-            const auto pack = [](const Array& a) {
-                return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
-            };
-            Array q_packed(0.0f);
-            Array k_packed(0.0f);
-            if (anima_fused_rope_enabled() &&
-                mx::default_device() == mx::Device::gpu &&
-                qk_norm_3d_ntk_rope_supported(q, k, q_norm_w, k_norm_w, rope)) {
-                auto [qf, kf] = qk_norm_3d_ntk_rope_fused(
-                    q, k, q_norm_w, k_norm_w, rope, cfg.norm_eps, true);
-                q_packed = std::move(qf);
-                k_packed = std::move(kf);
-            } else {
-                q = mx::fast::rms_norm(q, q_norm_w, cfg.norm_eps);
-                k = mx::fast::rms_norm(k, k_norm_w, cfg.norm_eps);
-                q = apply_3d_ntk_rope_fp32(q, rope);
-                k = apply_3d_ntk_rope_fp32(k, rope);
-                q_packed = pack(q);
-                k_packed = pack(k);
-            }
-
-            const auto attn = mx::fast::scaled_dot_product_attention(
-                q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
-            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-            const std::string o_key = blk + ".self_attn.output_proj";
-            sa_out = vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
-            sa_gate = std::move(gate);
-        }
-
-        // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
-        Array ca_out(0.0f);
-        Array ca_gate(0.0f);
-        {
-            auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
-            auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
-                x, sa_gate, sa_out, sc, shift, cfg.norm_eps, trunk_dtype);
-            x = std::move(x_after_sa);
-            sa_out = Array(0.0f);
-            const std::string cq_key = blk + ".cross_attn.q_proj";
-            auto q = mx::reshape(
-                vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
-                {l_img, h, dh});
-            const auto& cq_norm_w = w.get(blk + ".cross_attn.q_norm.weight");
-            const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
-            Array q32(0.0f);
-            if (anima_fused_rope_enabled() &&
-                mx::default_device() == mx::Device::gpu &&
-                q_norm_pack_fp32_supported(q, cq_norm_w)) {
-                q32 = q_norm_pack_fp32_fused(q, cq_norm_w, cfg.norm_eps);
-            } else {
-                q = mx::fast::rms_norm(q, cq_norm_w, cfg.norm_eps);
-                const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
-                q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
-            }
-            auto attn = mx::fast::scaled_dot_product_attention(
-                q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
-            if (attn.dtype() != trunk_dtype) {
-                attn = mx::astype(attn, trunk_dtype);
-            }
-            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-            const std::string co_key = blk + ".cross_attn.output_proj";
-            ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
-            ca_gate = std::move(gate);
-        }
-
-        // 3. Exact erf GELU FFN (zero bias)
-        {
-            const auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
-            auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
-                x, ca_gate, ca_out, sc, shift, cfg.norm_eps, trunk_dtype);
-            x = std::move(x_after_ca);
-            ca_out = Array(0.0f);
-            const std::string m1_key = blk + ".mlp.layer1";
-            const std::string m2_key = blk + ".mlp.layer2";
-            const auto ff_mid = exact_gelu(
-                vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
-            const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
-            x = add_gated(x, gate, ff);
-        }
-        if (i + 1 < cfg.num_layers) {
-            vf::async_eval(x);
-            if (prev_eval.has_value()) {
-                mx::eval(*prev_eval);
-            }
-            prev_eval = x;
-        }
-    }
-    prev_eval.reset();
-
-    // Final non-affine LayerNorm + AdaLN + linear + asymmetric unpatchify
     const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
-    const auto final_mid = vf::image_proj::linear_auto_shared(
-        tc.silu_et, silu_qx, w, "final_layer.adaln_modulation.1",
-        bypasses_for(bypasses, "final_layer.adaln_modulation.1"));
-    const auto final_delta = vf::image_proj::linear_auto(
-        final_mid, w, "final_layer.adaln_modulation.2",
-        bypasses_for(bypasses, "final_layer.adaln_modulation.2"));
-    const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
-    const auto shift_f = mx::slice(final_mod, {0, 0}, {1, d});
-    const auto scale_f = mx::slice(final_mod, {0, d}, {1, 2 * d});
-    const auto h_final = layernorm_adaln_fused(x, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+    auto compute_final_scale_shift = [&]() -> std::pair<Array, Array> {
+        const auto final_mid = vf::image_proj::linear_auto_shared(
+            tc.silu_et, silu_qx, w, "final_layer.adaln_modulation.1",
+            bypasses_for(bypasses, "final_layer.adaln_modulation.1"));
+        const auto final_delta = vf::image_proj::linear_auto(
+            final_mid, w, "final_layer.adaln_modulation.2",
+            bypasses_for(bypasses, "final_layer.adaln_modulation.2"));
+        const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
+        return {mx::slice(final_mod, {0, d}, {1, 2 * d}),
+                mx::slice(final_mod, {0, 0}, {1, d})};
+    };
+
+    Array h_final(0.0f);
+    if (cfg.num_layers == 0) {
+        const auto [scale_f, shift_f] = compute_final_scale_shift();
+        h_final = layernorm_adaln_fused(x, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+    } else {
+        auto [init_shift, init_sc, sa_gate] =
+            compute_adaln_triple(w, tc, "blocks.0.adaln_modulation_self_attn", d, bypasses);
+        Array h1 = layernorm_adaln_fused(x, init_sc, init_shift, cfg.norm_eps, trunk_dtype);
+
+        std::vector<Array> prev_eval;
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            const std::string blk = "blocks." + std::to_string(i);
+
+            // 1. Self-Attention
+            Array sa_out(0.0f);
+            {
+                const std::string q_key = blk + ".self_attn.q_proj";
+                const std::string k_key = blk + ".self_attn.k_proj";
+                const std::string v_key = blk + ".self_attn.v_proj";
+                std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
+                if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
+                    vf::image_proj::is_int8_convrot_layer(w, k_key) ||
+                    vf::image_proj::is_int8_convrot_layer(w, v_key)) {
+                    h1_qx = vf::image_proj::rotate_quantize_h256(h1);
+                }
+                const auto* h1_qx_ptr = h1_qx ? &*h1_qx : nullptr;
+                auto q = mx::reshape(
+                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
+                    {l_img, h, dh});
+                auto k = mx::reshape(
+                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
+                    {l_img, h, dh});
+                const auto v = mx::reshape(
+                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
+                    {l_img, h, dh});
+
+                const auto& q_norm_w = w.get(blk + ".self_attn.q_norm.weight");
+                const auto& k_norm_w = w.get(blk + ".self_attn.k_norm.weight");
+                const auto pack = [](const Array& a) {
+                    return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+                };
+                Array q_packed(0.0f);
+                Array k_packed(0.0f);
+                if (anima_fused_rope_enabled() &&
+                    mx::default_device() == mx::Device::gpu &&
+                    qk_norm_3d_ntk_rope_supported(q, k, q_norm_w, k_norm_w, rope)) {
+                    auto [qf, kf] = qk_norm_3d_ntk_rope_fused(
+                        q, k, q_norm_w, k_norm_w, rope, cfg.norm_eps, true);
+                    q_packed = std::move(qf);
+                    k_packed = std::move(kf);
+                } else {
+                    q = mx::fast::rms_norm(q, q_norm_w, cfg.norm_eps);
+                    k = mx::fast::rms_norm(k, k_norm_w, cfg.norm_eps);
+                    q = apply_3d_ntk_rope_fp32(q, rope);
+                    k = apply_3d_ntk_rope_fp32(k, rope);
+                    q_packed = pack(q);
+                    k_packed = pack(k);
+                }
+
+                const auto attn = mx::fast::scaled_dot_product_attention(
+                    q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
+                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+                const std::string o_key = blk + ".self_attn.output_proj";
+                sa_out = vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
+            }
+
+            // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
+            Array ca_out(0.0f);
+            Array ca_gate(0.0f);
+            {
+                auto [shift, sc, gate] =
+                    compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
+                auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
+                    x, sa_gate, sa_out, sc, shift, cfg.norm_eps, trunk_dtype);
+                x = std::move(x_after_sa);
+                sa_out = Array(0.0f);
+                const std::string cq_key = blk + ".cross_attn.q_proj";
+                auto q = mx::reshape(
+                    vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
+                    {l_img, h, dh});
+                const auto& cq_norm_w = w.get(blk + ".cross_attn.q_norm.weight");
+                const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
+                Array q32(0.0f);
+                if (anima_fused_rope_enabled() &&
+                    mx::default_device() == mx::Device::gpu &&
+                    q_norm_pack_fp32_supported(q, cq_norm_w)) {
+                    q32 = q_norm_pack_fp32_fused(q, cq_norm_w, cfg.norm_eps);
+                } else {
+                    q = mx::fast::rms_norm(q, cq_norm_w, cfg.norm_eps);
+                    const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
+                    q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
+                }
+                auto attn = mx::fast::scaled_dot_product_attention(
+                    q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
+                if (attn.dtype() != trunk_dtype) {
+                    attn = mx::astype(attn, trunk_dtype);
+                }
+                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+                const std::string co_key = blk + ".cross_attn.output_proj";
+                ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+                ca_gate = std::move(gate);
+            }
+
+            // 3. Exact erf GELU FFN (zero bias) fused into next block or final norm
+            {
+                const auto [shift, sc, mlp_gate] =
+                    compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
+                auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
+                    x, ca_gate, ca_out, sc, shift, cfg.norm_eps, trunk_dtype);
+                x = std::move(x_after_ca);
+                ca_out = Array(0.0f);
+                const std::string m1_key = blk + ".mlp.layer1";
+                const std::string m2_key = blk + ".mlp.layer2";
+                const auto ff_mid = exact_gelu(
+                    vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
+                const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
+                if (i + 1 < cfg.num_layers) {
+                    const std::string next_blk = "blocks." + std::to_string(i + 1);
+                    auto [next_shift, next_sc, next_gate] =
+                        compute_adaln_triple(w, tc, next_blk + ".adaln_modulation_self_attn", d, bypasses);
+                    auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
+                        x, mlp_gate, ff, next_sc, next_shift, cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_next);
+                    h1 = std::move(h1_next);
+                    sa_gate = std::move(next_gate);
+                    std::vector<Array> cur_eval{x, h1};
+                    vf::async_eval(cur_eval);
+                    if (!prev_eval.empty()) {
+                        mx::eval(prev_eval);
+                    }
+                    prev_eval = std::move(cur_eval);
+                } else {
+                    const auto [scale_f, shift_f] = compute_final_scale_shift();
+                    auto [x_final, h_out] = gated_residual_layernorm_adaln_fused(
+                        x, mlp_gate, ff, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_final);
+                    h_final = std::move(h_out);
+                }
+            }
+        }
+        prev_eval.clear();
+    }
     const auto out_tokens = vf::image_proj::linear_auto(
         h_final, w, "final_layer.linear", bypasses_for(bypasses, "final_layer.linear"));
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);

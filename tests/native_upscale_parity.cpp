@@ -1079,6 +1079,229 @@ int main(int argc, char** argv) {
         for (const auto& t : all) {
             topology(t);
         }
+
+        // Fused nearest2x, bias+lrelu, and bias+scaled_residual 0-ULP and guard checks.
+        if (mx::default_device() == mx::Device::gpu) {
+            struct ScopedEnv {
+                const char* key;
+                std::optional<std::string> prev;
+                ScopedEnv(const char* k, const char* val) : key(k) {
+                    if (const char* p = std::getenv(k)) prev = p;
+                    setenv(k, val, 1);
+                }
+                ~ScopedEnv() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            auto bit_eq = [&](const Array& a, const Array& b) {
+                auto ac = mx::contiguous(a);
+                auto bc = mx::contiguous(b);
+                mx::eval(ac, bc);
+                mx::synchronize();
+                return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+                       ac.nbytes() == bc.nbytes() &&
+                       std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+            };
+            auto check_cond = [&](bool ok, const char* label) {
+                if (!ok) {
+                    std::printf("FAIL %s\n", label);
+                    ++failures;
+                }
+            };
+            auto make_vals = [](const mx::Shape& shape, mx::Dtype dt, int seed) {
+                size_t n = 1;
+                for (int d : shape) n *= static_cast<size_t>(d);
+                std::vector<float> buf(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const int idx = static_cast<int>(i % 251u) - 125;
+                    buf[i] = static_cast<float>(idx + (seed % 7)) * 0.03125f;
+                }
+                auto a = mx::astype(Array(buf.data(), shape, mx::float32), dt);
+                mx::eval(a);
+                return a;
+            };
+            for (mx::Dtype dt : {mx::float16, mx::bfloat16, mx::float32}) {
+                const auto x = make_vals({1, 16, 20, 16}, dt, 1);
+                const auto y = make_vals({1, 16, 20, 16}, dt, 3);
+                const auto bias = make_vals({16}, dt, 5);
+                Array n_fused(0.0f), n_stock(0.0f);
+                Array l_fused(0.0f), l_stock(0.0f);
+                Array r_fused(0.0f), r_stock(0.0f);
+                {
+                    ScopedEnv on("VESPERFORGE_UPSCALE_FUSED", "1");
+                    vf::upscale::reset_upscale_fused_hit_counts();
+                    n_fused = vf::upscale::nearest_upsample_2x(x);
+                    l_fused = vf::upscale::bias_lrelu_fused(y, bias, 0.2f);
+                    r_fused = vf::upscale::bias_scaled_residual_fused(x, y, bias, 0.2f, true);
+                    const auto h = vf::upscale::upscale_fused_hit_counts();
+                    check_cond(h.nearest2x == 1 && h.bias_lrelu == 1 && h.bias_scaled_residual == 1,
+                               "upscale_fused_positive_hits");
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_UPSCALE_FUSED", "0");
+                    vf::upscale::reset_upscale_fused_hit_counts();
+                    n_stock = vf::upscale::nearest_upsample_2x(x);
+                    l_stock = vf::upscale::bias_lrelu_fused(y, bias, 0.2f);
+                    r_stock = vf::upscale::bias_scaled_residual_fused(x, y, bias, 0.2f, true);
+                    const auto h = vf::upscale::upscale_fused_hit_counts();
+                    check_cond(h.nearest2x == 0 && h.bias_lrelu == 0 && h.bias_scaled_residual == 0,
+                               "upscale_fused_off_zero_hits");
+                }
+                check_cond(bit_eq(n_fused, n_stock), "upscale_nearest2x_0ulp");
+                check_cond(bit_eq(l_fused, l_stock), "upscale_bias_lrelu_0ulp");
+                check_cond(bit_eq(r_fused, r_stock), "upscale_bias_scaled_residual_0ulp");
+            }
+            // Negative-zero input with negative-zero bias so all 3 ops preserve -0.0 (0x8000).
+            {
+                std::vector<uint16_t> raw(1 * 8 * 8 * 16, 0x8000u);
+                std::vector<uint16_t> braw(16, 0x8000u);
+                auto xn0 = mx::view(Array(raw.data(), {1, 8, 8, 16}, mx::uint16), mx::float16);
+                auto bz = mx::view(Array(braw.data(), {16}, mx::uint16), mx::float16);
+                mx::eval(xn0, bz);
+                Array n_f(0.0f), n_s(0.0f), l_f(0.0f), l_s(0.0f), r_f(0.0f), r_s(0.0f);
+                {
+                    ScopedEnv on("VESPERFORGE_UPSCALE_FUSED", "1");
+                    vf::upscale::reset_upscale_fused_hit_counts();
+                    n_f = vf::upscale::nearest_upsample_2x(xn0);
+                    l_f = vf::upscale::bias_lrelu_fused(xn0, bz, 0.2f);
+                    r_f = vf::upscale::bias_scaled_residual_fused(xn0, xn0, bz, 0.2f, true);
+                    const auto h = vf::upscale::upscale_fused_hit_counts();
+                    check_cond(h.nearest2x == 1 && h.bias_lrelu == 1 && h.bias_scaled_residual == 1,
+                               "upscale_neg0_hits");
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_UPSCALE_FUSED", "0");
+                    n_s = vf::upscale::nearest_upsample_2x(xn0);
+                    l_s = vf::upscale::bias_lrelu_fused(xn0, bz, 0.2f);
+                    r_s = vf::upscale::bias_scaled_residual_fused(xn0, xn0, bz, 0.2f, true);
+                }
+                auto has_neg0_u16 = [](const Array& a) {
+                    auto ac = mx::contiguous(mx::view(a, mx::uint16));
+                    mx::eval(ac);
+                    mx::synchronize();
+                    const auto* p = ac.data<uint16_t>();
+                    for (size_t i = 0; i < ac.size(); ++i) {
+                        if (p[i] == 0x8000u) return true;
+                    }
+                    return false;
+                };
+                check_cond(bit_eq(n_f, n_s) && bit_eq(l_f, l_s) && bit_eq(r_f, r_s) &&
+                               has_neg0_u16(n_f) && has_neg0_u16(l_f) && has_neg0_u16(r_f),
+                           "upscale_neg0_0ulp_and_signbit");
+            }
+            // FP16 extremes: saturation (+/-65504), +/-Inf, canonical/non-canonical qNaN (0x7e00, 0x7e01).
+            {
+                const std::array<uint16_t, 8> ext_bits = {
+                    0x7bffu, 0xfbffu, 0x7c00u, 0xfc00u, 0x7e00u, 0x7e01u, 0x3c00u, 0xbc00u
+                };
+                std::vector<uint16_t> x_raw(1 * 2 * 4 * 8), y_raw(1 * 2 * 4 * 8), b_raw(8, 0x0000u);
+                for (size_t i = 0; i < x_raw.size(); ++i) {
+                    x_raw[i] = ext_bits[i % ext_bits.size()];
+                    y_raw[i] = ext_bits[(i + 1) % ext_bits.size()];
+                }
+                auto xe = mx::view(Array(x_raw.data(), {1, 2, 4, 8}, mx::uint16), mx::float16);
+                auto ye = mx::view(Array(y_raw.data(), {1, 2, 4, 8}, mx::uint16), mx::float16);
+                auto be = mx::view(Array(b_raw.data(), {8}, mx::uint16), mx::float16);
+                auto y_zero = mx::zeros({1, 2, 4, 8}, mx::float16);
+                mx::eval(xe, ye, be, y_zero);
+                Array lf(0.0f), ls(0.0f), rf(0.0f), rs(0.0f), rsf(0.0f), rss(0.0f);
+                {
+                    ScopedEnv on("VESPERFORGE_UPSCALE_FUSED", "1");
+                    vf::upscale::reset_upscale_fused_hit_counts();
+                    lf = vf::upscale::bias_lrelu_fused(ye, be, 0.2f);
+                    rf = vf::upscale::bias_scaled_residual_fused(xe, ye, be, 0.2f, true);
+                    rsf = vf::upscale::bias_scaled_residual_fused(xe, y_zero, be, 0.2f, true);
+                    const auto h = vf::upscale::upscale_fused_hit_counts();
+                    check_cond(h.bias_lrelu == 1 && h.bias_scaled_residual == 2,
+                               "upscale_fp16_extremes_hits");
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_UPSCALE_FUSED", "0");
+                    ls = vf::upscale::bias_lrelu_fused(ye, be, 0.2f);
+                    rs = vf::upscale::bias_scaled_residual_fused(xe, ye, be, 0.2f, true);
+                    rss = vf::upscale::bias_scaled_residual_fused(xe, y_zero, be, 0.2f, true);
+                }
+                check_cond(bit_eq(lf, ls) && bit_eq(rf, rs) && bit_eq(rsf, rss),
+                           "upscale_fp16_extremes_qnan_0ulp");
+            }
+            // Negative and boundary cases inside env=1: small <8 tensors, C=4 vs C=8, lazy non-contiguous, astype(lazy_nc).
+            {
+                ScopedEnv on("VESPERFORGE_UPSCALE_FUSED", "1");
+                auto base = make_vals({1, 8, 8, 16}, mx::float16, 7);
+                auto lazy_nc = mx::transpose(base, {0, 2, 1, 3});
+                auto base_f32 = make_vals({1, 8, 8, 16}, mx::float32, 7);
+                auto astype_nc = mx::astype(mx::transpose(base_f32, {0, 2, 1, 3}), mx::float16);
+                auto tiny4 = make_vals({1, 1, 1, 4}, mx::float16, 8);
+                auto c4 = make_vals({1, 8, 8, 4}, mx::float16, 9);
+                auto c8 = make_vals({1, 8, 8, 8}, mx::float16, 10);
+                auto bad_c = make_vals({1, 8, 8, 6}, mx::float16, 11);
+                auto bias4 = make_vals({4}, mx::float16, 12);
+                auto bias6 = make_vals({6}, mx::float16, 13);
+                auto bias8 = make_vals({8}, mx::float16, 14);
+                auto bias16 = make_vals({16}, mx::float16, 15);
+                vf::upscale::reset_upscale_fused_hit_counts();
+                auto o1 = vf::upscale::nearest_upsample_2x(lazy_nc);
+                auto o2 = vf::upscale::nearest_upsample_2x(bad_c);
+                auto o3 = vf::upscale::nearest_upsample_2x(tiny4);
+                auto o4 = vf::upscale::nearest_upsample_2x(astype_nc);
+                auto o5 = vf::upscale::bias_lrelu_fused(lazy_nc, bias16, 0.2f);
+                auto o6 = vf::upscale::bias_lrelu_fused(bad_c, bias6, 0.2f);
+                auto o7 = vf::upscale::bias_lrelu_fused(c4, bias4, 0.2f);
+                auto o8 = vf::upscale::bias_lrelu_fused(astype_nc, bias16, 0.2f);
+                auto o9 = vf::upscale::bias_scaled_residual_fused(lazy_nc, lazy_nc, bias16, 0.2f, true);
+                auto o10 = vf::upscale::bias_scaled_residual_fused(bad_c, bad_c, bias6, 0.2f, true);
+                auto o11 = vf::upscale::bias_scaled_residual_fused(c4, c4, bias4, 0.2f, true);
+                auto o12 = vf::upscale::bias_scaled_residual_fused(astype_nc, astype_nc, bias16, 0.2f, true);
+                mx::eval(o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12);
+                const auto h_neg = vf::upscale::upscale_fused_hit_counts();
+                check_cond(h_neg.nearest2x == 0 && h_neg.bias_lrelu == 0 && h_neg.bias_scaled_residual == 0,
+                           "upscale_negative_cases_zero_hits");
+
+                // C=8 boundary must hit all 3 fused kernels (+1 each) and match stock bitwise.
+                vf::upscale::reset_upscale_fused_hit_counts();
+                auto c8_n = vf::upscale::nearest_upsample_2x(c8);
+                auto c8_l = vf::upscale::bias_lrelu_fused(c8, bias8, 0.2f);
+                auto c8_r = vf::upscale::bias_scaled_residual_fused(c8, c8, bias8, 0.2f, true);
+                const auto h_c8 = vf::upscale::upscale_fused_hit_counts();
+                check_cond(h_c8.nearest2x == 1 && h_c8.bias_lrelu == 1 && h_c8.bias_scaled_residual == 1,
+                           "upscale_c8_boundary_hits");
+
+                Array r_o3(0.0f), r_o4(0.0f), r_o7(0.0f), r_o8(0.0f), r_o11(0.0f), r_o12(0.0f);
+                Array r_c8_n(0.0f), r_c8_l(0.0f), r_c8_r(0.0f);
+                {
+                    ScopedEnv off("VESPERFORGE_UPSCALE_FUSED", "0");
+                    r_o3 = vf::upscale::nearest_upsample_2x(tiny4);
+                    r_o4 = vf::upscale::nearest_upsample_2x(astype_nc);
+                    r_o7 = vf::upscale::bias_lrelu_fused(c4, bias4, 0.2f);
+                    r_o8 = vf::upscale::bias_lrelu_fused(astype_nc, bias16, 0.2f);
+                    r_o11 = vf::upscale::bias_scaled_residual_fused(c4, c4, bias4, 0.2f, true);
+                    r_o12 = vf::upscale::bias_scaled_residual_fused(astype_nc, astype_nc, bias16, 0.2f, true);
+                    r_c8_n = vf::upscale::nearest_upsample_2x(c8);
+                    r_c8_l = vf::upscale::bias_lrelu_fused(c8, bias8, 0.2f);
+                    r_c8_r = vf::upscale::bias_scaled_residual_fused(c8, c8, bias8, 0.2f, true);
+                }
+                check_cond(bit_eq(o3, r_o3) && bit_eq(o4, r_o4) && bit_eq(o7, r_o7) &&
+                               bit_eq(o8, r_o8) && bit_eq(o11, r_o11) && bit_eq(o12, r_o12) &&
+                               bit_eq(c8_n, r_c8_n) && bit_eq(c8_l, r_c8_l) && bit_eq(c8_r, r_c8_r),
+                           "upscale_negative_and_c8_parity");
+            }
+            // End-to-end RRDB full-chain fused hit-count check (verifies Broadcast bias unwrapping).
+            {
+                ScopedEnv on("VESPERFORGE_UPSCALE_FUSED", "1");
+                ModelDesc desc;
+                desc.blocks = 2;
+                const auto model = synthetic(desc, mx::float16, 4321);
+                const auto img = test_image(16, 16);
+                mx::eval(img);
+                vf::upscale::reset_upscale_fused_hit_counts();
+                auto out = run(model, img, RunOptions{Tiling::whole, 512, 0, true}, {});
+                mx::eval(out);
+                const auto h = vf::upscale::upscale_fused_hit_counts();
+                check_cond(h.nearest2x == 2 && h.bias_lrelu == 27 && h.bias_scaled_residual == 6,
+                           "upscale_rrdb_full_chain_hit_counts");
+            }
+        }
         std::printf("peak MLX memory %.1f MiB\n", double(mx::get_peak_memory()) / (1 << 20));
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());

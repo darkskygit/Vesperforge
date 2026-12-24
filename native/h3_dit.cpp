@@ -21,9 +21,79 @@ namespace {
 
 std::atomic<uint64_t> g_h3_rms_adaln_hits{0};
 std::atomic<uint64_t> g_h3_gated_residual_hits{0};
+std::atomic<uint64_t> g_h3_gated_residual_rms_adaln_hits{0};
 std::atomic<uint64_t> g_h3_qk_norm_partial_rope_hits{0};
 std::atomic<uint64_t> g_h3_packed_swiglu_hits{0};
 thread_local std::optional<bool> g_h3_rms_adaln_wide_qualified_override;
+
+bool is_h3_row_contiguous(const Array& a) {
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
+        op == "Copy" || op == "Abs" || op == "ErfInv" || op == "Sqrt") {
+        return a.inputs().size() == 1 && is_h3_row_contiguous(a.inputs()[0]);
+    }
+    if (op == "Slice") {
+        // Single-row modulation slices (all leading dims == 1, full last dim, unit stride) are packed.
+        if (a.inputs().size() != 1 || !is_h3_row_contiguous(a.inputs()[0]) ||
+            a.ndim() < 1 || a.inputs()[0].ndim() < 1 ||
+            a.size() != static_cast<size_t>(a.shape(-1)) ||
+            a.shape(-1) != a.inputs()[0].shape(-1)) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim())) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
+        op == "Maximum" || op == "Minimum" || op == "BitwiseBinary") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& raw_in : a.inputs()) {
+            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
+                               raw_in.has_primitive() &&
+                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
+                               raw_in.inputs().size() == 1)
+                                  ? raw_in.inputs()[0]
+                                  : raw_in;
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_h3_row_contiguous(in)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_h3_row_contiguous(in)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Compiled" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM" || op == "Full" || op == "RandomBits";
+}
 
 // Set VESPERFORGE_H3_DIT_FUSED=0 to disable fused H3 DiT Metal kernels and
 // compiled SwiGLU for A/B runs.
@@ -98,6 +168,71 @@ inline constexpr auto kH3GatedResidualDualSrc = R"metal(
         const size_t c = col0 + size_t(i);
         const bfloat prod = bfloat(float(a_ptr[c]) * float(delta[idx]));
         out[idx] = bfloat(float(x[idx]) + float(prod));
+    }
+)metal";
+
+inline constexpr auto kH3GatedResidualRmsAdalnDualSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    constexpr size_t D4 = size_t(D) >> 2;
+    const size_t row_base4 = row * D4;
+
+    const bool is_img = (row >= size_t(n_txt));
+    const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + row_base4;
+    const device packed_bfloat4* d4 = (const device packed_bfloat4*)delta + row_base4;
+    const device packed_bfloat4* a4 = (const device packed_bfloat4*)(is_img ? a_img : a_txt);
+    device packed_bfloat4* xo4 = (device packed_bfloat4*)x_out + row_base4;
+
+    float4 xv[MAX_ITERS];
+    float squares = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+        const size_t col4 = size_t(tid) + size_t(it) * size_t(TG_SIZE);
+        if (col4 < D4) {
+            const float4 bx = float4(x4[col4]);
+            const float4 bd = float4(d4[col4]);
+            const float4 ba = float4(a4[col4]);
+            const bfloat4 prod = bfloat4(ba * bd);
+            const bfloat4 xnew = bfloat4(bx + float4(prod));
+            xo4[col4] = packed_bfloat4(xnew);
+            const float4 fx = float4(xnew);
+            xv[it] = fx;
+            squares = metal::fma(fx.x, fx.x, squares);
+            squares = metal::fma(fx.y, fx.y, squares);
+            squares = metal::fma(fx.z, fx.z, squares);
+            squares = metal::fma(fx.w, fx.w, squares);
+        }
+    }
+    const float sg_squares = simd_sum(squares);
+    threadgroup float sums[32];
+    if (lane == 0u) {
+        sums[sg] = sg_squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v = (lane < uint(SG_COUNT)) ? sums[lane] : 0.0f;
+    const float sum = simd_sum(v);
+    const float inv_rms = metal::precise::rsqrt(sum / float(D) + eps);
+
+    const device packed_bfloat4* nw4 = (const device packed_bfloat4*)norm_w;
+    const device packed_bfloat4* g4 = (const device packed_bfloat4*)(is_img ? g_img : g_txt);
+    const device packed_bfloat4* b4 = (const device packed_bfloat4*)(is_img ? b_img : b_txt);
+    device packed_bfloat4* ho4 = (device packed_bfloat4*)h_out + row_base4;
+
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < uint(MAX_ITERS); ++it) {
+        const size_t col4 = size_t(tid) + size_t(it) * size_t(TG_SIZE);
+        if (col4 < D4) {
+            const bfloat4 nw = bfloat4(nw4[col4]);
+            const float4 gv = float4(g4[col4]);
+            const float4 bv = float4(b4[col4]);
+            const bfloat4 h = nw * bfloat4(xv[it] * inv_rms);
+            const bfloat4 sc = bfloat4(1.0f + gv);
+            const bfloat4 prod = bfloat4(float4(h) * float4(sc));
+            ho4[col4] = packed_bfloat4(bfloat4(float4(prod) + bv));
+        }
     }
 )metal";
 
@@ -569,6 +704,7 @@ H3DitFusedHitCounts h3_dit_fused_hit_counts() noexcept {
     return H3DitFusedHitCounts{
         .rms_adaln = g_h3_rms_adaln_hits.load(std::memory_order_relaxed),
         .gated_residual = g_h3_gated_residual_hits.load(std::memory_order_relaxed),
+        .gated_residual_rms_adaln = g_h3_gated_residual_rms_adaln_hits.load(std::memory_order_relaxed),
         .qk_norm_partial_rope = g_h3_qk_norm_partial_rope_hits.load(std::memory_order_relaxed),
         .packed_swiglu = g_h3_packed_swiglu_hits.load(std::memory_order_relaxed),
     };
@@ -577,6 +713,7 @@ H3DitFusedHitCounts h3_dit_fused_hit_counts() noexcept {
 void reset_h3_dit_fused_hit_counts() noexcept {
     g_h3_rms_adaln_hits.store(0, std::memory_order_relaxed);
     g_h3_gated_residual_hits.store(0, std::memory_order_relaxed);
+    g_h3_gated_residual_rms_adaln_hits.store(0, std::memory_order_relaxed);
     g_h3_qk_norm_partial_rope_hits.store(0, std::memory_order_relaxed);
     g_h3_packed_swiglu_hits.store(0, std::memory_order_relaxed);
 }
@@ -644,6 +781,65 @@ Array h3_gated_residual_dual(const Array& x, const Array& delta,
             {})[0];
     }
     return stock_h3_gated_residual_dual(x, delta, a_txt, a_img, n_txt);
+}
+
+std::pair<Array, Array> h3_gated_residual_rms_adaln_dual(
+    const Array& x, const Array& delta,
+    const Array& a_txt, const Array& a_img,
+    const Array& norm_w,
+    const Array& g_txt, const Array& b_txt,
+    const Array& g_img, const Array& b_img,
+    int n_txt, float eps) {
+    const bool d_ok = x.ndim() == 2 &&
+                      (x.shape(1) >= 4096 ? (x.shape(1) % 4 == 0)
+                                          : (x.shape(1) >= 128 && x.shape(1) % 128 == 0));
+    const bool shape_ok = d_ok && delta.ndim() == 2 && x.shape() == delta.shape() &&
+                          x.shape(0) > 0 && n_txt >= 0 && n_txt <= x.shape(0) &&
+                          x.dtype() == mx::bfloat16 && delta.dtype() == mx::bfloat16 &&
+                          a_txt.dtype() == mx::bfloat16 && a_img.dtype() == mx::bfloat16 &&
+                          norm_w.dtype() == mx::bfloat16 &&
+                          g_txt.dtype() == mx::bfloat16 && b_txt.dtype() == mx::bfloat16 &&
+                          g_img.dtype() == mx::bfloat16 && b_img.dtype() == mx::bfloat16 &&
+                          norm_w.ndim() == 1 && norm_w.shape(0) == x.shape(1) &&
+                          is_h3_mod_vec(a_txt, x.shape(1)) && is_h3_mod_vec(a_img, x.shape(1)) &&
+                          is_h3_mod_vec(g_txt, x.shape(1)) && is_h3_mod_vec(b_txt, x.shape(1)) &&
+                          is_h3_mod_vec(g_img, x.shape(1)) && is_h3_mod_vec(b_img, x.shape(1)) &&
+                          is_h3_row_contiguous(x) && is_h3_row_contiguous(delta) &&
+                          is_h3_row_contiguous(a_txt) && is_h3_row_contiguous(a_img) &&
+                          is_h3_row_contiguous(norm_w) &&
+                          is_h3_row_contiguous(g_txt) && is_h3_row_contiguous(b_txt) &&
+                          is_h3_row_contiguous(g_img) && is_h3_row_contiguous(b_img) &&
+                          mx::default_device() == mx::Device::gpu;
+    if (shape_ok && h3_dit_fused_enabled() && h3_rms_adaln_wide_qualified(x.shape(1))) {
+        g_h3_gated_residual_rms_adaln_hits.fetch_add(1, std::memory_order_relaxed);
+        const int rows = x.shape(0);
+        const int d = x.shape(1);
+        const int tg_size = (d >= 4096) ? 1024 : (d / 4);
+        const int sg_count = tg_size / 32;
+        const int max_iters = ((d / 4) + tg_size - 1) / tg_size;
+        static const auto kernel = vf::metal_kernel(
+            "vf_h3_gated_residual_rms_adaln_dual",
+            {"x", "delta", "a_txt", "a_img", "norm_w", "g_txt", "b_txt", "g_img", "b_img", "n_txt", "eps"},
+            {"x_out", "h_out"},
+            kH3GatedResidualRmsAdalnDualSrc,
+            "",
+            true);
+        auto outs = kernel(
+            {x, delta, a_txt, a_img, norm_w, g_txt, b_txt, g_img, b_img,
+             Array(n_txt, mx::int32), Array(eps, mx::float32)},
+            {x.shape(), x.shape()},
+            {mx::bfloat16, mx::bfloat16},
+            {tg_size, rows, 1},
+            {tg_size, 1, 1},
+            {{"D", d}, {"TG_SIZE", tg_size}, {"SG_COUNT", sg_count}, {"MAX_ITERS", max_iters}},
+            std::nullopt,
+            false,
+            {});
+        return {std::move(outs[0]), std::move(outs[1])};
+    }
+    auto x_new = h3_gated_residual_dual(x, delta, a_txt, a_img, n_txt);
+    auto h_new = h3_rms_adaln_dual(x_new, norm_w, g_txt, b_txt, g_img, b_img, n_txt, eps);
+    return {std::move(x_new), std::move(h_new)};
 }
 
 Array h3_qk_norm_partial_rope_pack(const Array& x, const Array& norm_w,
@@ -944,21 +1140,53 @@ Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& re
         return h3_gated_residual_dual(in_x, delta, a_txt, a_img, n_txt);
     };
 
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string blk = block_prefix(i);
-        Array mod_u36d = adaln_table
-            ? adaln_table->blocks[static_cast<size_t>(i)]
+    auto apply_gated_residual_rms_mod = [&](const Array& in_x, const Array& delta,
+                                            const Array& res_mod, int alpha_c,
+                                            const std::string& norm_prefix,
+                                            const Array& norm_mod, int beta_c, int gamma_c) {
+        const auto a_txt = slice_mod(res_mod, u_txt, 1, alpha_c);
+        const auto a_img = slice_mod(res_mod, u_img, 0, alpha_c);
+        const auto b_txt = slice_mod(norm_mod, u_txt, 1, beta_c);
+        const auto g_txt = slice_mod(norm_mod, u_txt, 1, gamma_c);
+        const auto b_img = slice_mod(norm_mod, u_img, 0, beta_c);
+        const auto g_img = slice_mod(norm_mod, u_img, 0, gamma_c);
+        return h3_gated_residual_rms_adaln_dual(
+            in_x, delta, a_txt, a_img, w.get(norm_prefix + ".weight"),
+            g_txt, b_txt, g_img, b_img, n_txt, cfg.rms_eps);
+    };
+
+    auto load_block_mod = [&](int layer_idx) -> Array {
+        const std::string blk = block_prefix(layer_idx);
+        return adaln_table
+            ? adaln_table->blocks[static_cast<size_t>(layer_idx)]
             : mx::reshape(linear_with_optional_bias(w, *online_silu_emb, blk + ".adaln_proj.linear"),
                           {online_silu_emb->shape(0), 3, 6, cfg.hidden_size});
+    };
 
-        const auto h1 = apply_rms_mod(x, blk + ".norm1", mod_u36d, 0, 1);
-        const auto attn_out = block_attention(w, h1, blk + ".attn", &rope, cfg);
-        x = apply_gated_residual(x, attn_out, mod_u36d, 2);
+    if (cfg.num_layers > 0) {
+        Array mod_u36d = load_block_mod(0);
+        Array h1 = apply_rms_mod(x, block_prefix(0) + ".norm1", mod_u36d, 0, 1);
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            const std::string blk = block_prefix(i);
+            const auto attn_out = block_attention(w, h1, blk + ".attn", &rope, cfg);
+            auto [x_mid, h2] = apply_gated_residual_rms_mod(
+                x, attn_out, mod_u36d, 2, blk + ".norm2", mod_u36d, 3, 4);
+            x = std::move(x_mid);
 
-        const auto h2 = apply_rms_mod(x, blk + ".norm2", mod_u36d, 3, 4);
-        const auto ffn_out = swiglu_ffn(w, h2, blk + ".ff", cfg.ffn_size);
-        x = apply_gated_residual(x, ffn_out, mod_u36d, 5);
-        mx::eval(x);
+            const auto ffn_out = swiglu_ffn(w, h2, blk + ".ff", cfg.ffn_size);
+            if (i + 1 < cfg.num_layers) {
+                Array next_mod = load_block_mod(i + 1);
+                auto [x_next, h1_next] = apply_gated_residual_rms_mod(
+                    x, ffn_out, mod_u36d, 5, block_prefix(i + 1) + ".norm1", next_mod, 0, 1);
+                x = std::move(x_next);
+                h1 = std::move(h1_next);
+                mod_u36d = std::move(next_mod);
+                mx::eval(x, h1);
+            } else {
+                x = apply_gated_residual(x, ffn_out, mod_u36d, 5);
+                mx::eval(x);
+            }
+        }
     }
 
     // Read out image tokens through affine norm_out.norm + (shift, scale) -> FP32 PDD head.

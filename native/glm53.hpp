@@ -1418,6 +1418,140 @@ inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x
     return w.linear(advance_kda(w, params, layer, p, input, x.dtype(), cache, decode), p+"o_proj");
 }
 
+inline std::atomic<uint64_t> pool_compress_fused_hits{0};
+
+// Set VESPERFORGE_GLM_POOL_COMPRESS_FUSED=0 to disable the fused 4-row pool compression kernel.
+inline bool pool_compress_fused_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_GLM_POOL_COMPRESS_FUSED");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+inline bool is_glm_pool_row_contiguous(const Array& a) {
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Slice") {
+        if (a.inputs().size() != 1 || a.ndim() != 2 || a.inputs()[0].ndim() != 2 ||
+            a.shape(1) != a.inputs()[0].shape(1) || !is_glm_pool_row_contiguous(a.inputs()[0])) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        return step.size() == 2 && step[0] == 1 && step[1] == 1;
+    }
+    if (op == "AsType" || op == "Copy" || op == "Reshape") {
+        return a.inputs().size() == 1 && is_glm_pool_row_contiguous(a.inputs()[0]);
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_glm_pool_row_contiguous(in)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_glm_pool_row_contiguous(in)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "LayerNorm" || op == "Concatenate" || op == "Matmul" ||
+           op == "QuantizedMatmul" || op == "CustomKernel" || op == "Load" ||
+           op == "Full";
+}
+
+// Fused gate + ape + softmax(axis=1, precise=true) + weighted sum over 4-row pools.
+inline Array compress_pools_4(const Array& keys, const Array& gate, const Array& ape) {
+    const bool shape_ok = keys.ndim() == 2 && gate.ndim() == 2 && ape.ndim() == 2 &&
+                          keys.shape(0) >= pool_width && (keys.shape(0) % pool_width == 0) &&
+                          keys.shape(1) == index_dim && gate.shape() == keys.shape() &&
+                          ape.shape() == mx::Shape{pool_width, index_dim} &&
+                          keys.dtype() == mx::bfloat16 && gate.dtype() == mx::bfloat16 &&
+                          ape.dtype() == mx::bfloat16 &&
+                          is_glm_pool_row_contiguous(keys) && is_glm_pool_row_contiguous(gate) &&
+                          is_glm_pool_row_contiguous(ape) &&
+                          mx::default_device() == mx::Device::gpu;
+    if (shape_ok && pool_compress_fused_enabled()) {
+        pool_compress_fused_hits.fetch_add(1, std::memory_order_relaxed);
+        const int pools = keys.shape(0) / pool_width;
+        static const auto kernel = vf::metal_kernel(
+            "vf_glm53_pool_compress_4",
+            {"keys", "gate", "ape"},
+            {"pools_out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const size_t pool_idx = size_t(thread_position_in_grid.y);
+            const uint lane = thread_position_in_grid.x;
+            if (lane >= 32u) return;
+            const device packed_bfloat4* k4 = (const device packed_bfloat4*)keys + pool_idx * 128ul;
+            const device packed_bfloat4* g4 = (const device packed_bfloat4*)gate + pool_idx * 128ul;
+            const device packed_bfloat4* a4 = (const device packed_bfloat4*)ape;
+
+            bfloat4 kb[4];
+            float4 lf[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                kb[r] = bfloat4(k4[r * 32u + lane]);
+                const bfloat4 gv = bfloat4(g4[r * 32u + lane]);
+                const bfloat4 av = bfloat4(a4[r * 32u + lane]);
+                lf[r] = float4(bfloat4(gv.x + av.x, gv.y + av.y, gv.z + av.z, gv.w + av.w));
+            }
+            const float4 mxv = max(max(lf[0], lf[1]), max(lf[2], lf[3]));
+            const float4 e0 = metal::precise::exp(lf[0] - mxv);
+            const float4 e1 = metal::precise::exp(lf[1] - mxv);
+            const float4 e2 = metal::precise::exp(lf[2] - mxv);
+            const float4 e3 = metal::precise::exp(lf[3] - mxv);
+            const float4 sum_e = e0 + e1 + e2 + e3;
+            const bfloat4 p0 = bfloat4(e0 / sum_e);
+            const bfloat4 p1 = bfloat4(e1 / sum_e);
+            const bfloat4 p2 = bfloat4(e2 / sum_e);
+            const bfloat4 p3 = bfloat4(e3 / sum_e);
+            const bfloat4 m0 = p0 * kb[0];
+            const bfloat4 m1 = p1 * kb[1];
+            const bfloat4 m2 = p2 * kb[2];
+            const bfloat4 m3 = p3 * kb[3];
+            bfloat4 acc = bfloat4(bfloat(0.0f));
+            acc = acc + m0;
+            acc = acc + m1;
+            acc = acc + m2;
+            acc = acc + m3;
+            ((device packed_bfloat4*)pools_out)[pool_idx * 32ul + size_t(lane)] = packed_bfloat4(acc);
+            )metal",
+            "",
+            true);
+        return kernel(
+            {keys, gate, ape},
+            {{pools, index_dim}},
+            {mx::bfloat16},
+            {32, pools, 1},
+            {32, std::min(pools, 4), 1},
+            {},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    auto logits = mx::reshape(gate, {-1, pool_width, index_dim}) + ape;
+    auto packed = mx::reshape(keys, {-1, pool_width, index_dim});
+    auto prob = mx::softmax(logits, 1, true);
+    return mx::sum(prob * packed, 1);
+}
+
 inline void append_pools(const Weights& w, const std::string& name, const Array& raw,
                          Array gate, Cache& cache) {
     auto keys = mx::fast::layer_norm(raw, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
@@ -1428,11 +1562,9 @@ inline void append_pools(const Weights& w, const std::string& name, const Array&
     const int n = keys.shape(0);
     const int complete = n / pool_width * pool_width;
     if (complete > 0) {
-        auto logits = mx::reshape(row_slice(gate,0,complete),{-1,pool_width,index_dim});
-        logits = logits + w.get(name + ".index_kpool_compress_ape");
-        auto packed = mx::reshape(row_slice(keys,0,complete),{-1,pool_width,index_dim});
-        auto prob = mx::softmax(logits, 1, true);
-        cache.pools.append(mx::sum(prob * packed,1));
+        auto k_comp = (complete == n) ? keys : row_slice(keys, 0, complete);
+        auto g_comp = (complete == n) ? gate : row_slice(gate, 0, complete);
+        cache.pools.append(compress_pools_4(k_comp, g_comp, w.get(name + ".index_kpool_compress_ape")));
     }
     if (n > complete) {
         cache.keys_tail = row_slice(keys,complete,n);

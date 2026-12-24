@@ -11961,6 +11961,155 @@ int main(int argc, char** argv) {
         test_dspark_batch_k_policy();
         test_trellis_full_model_end_to_end_zero_ulp();
         test_trellis_folded_t6_shared_model_zero_ulp();
+
+        // Fused SWA KV RoPE + FP8-UE8M0 packing 0-ULP, negative-zero, and guard checks.
+        if (mx::default_device() == mx::Device::gpu) {
+            struct ScopedEnv {
+                const char* key;
+                std::optional<std::string> prev;
+                ScopedEnv(const char* k, const char* val) : key(k) {
+                    if (const char* p = std::getenv(k)) prev = p;
+                    setenv(k, val, 1);
+                }
+                ~ScopedEnv() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            auto bit_eq = [](const Array& a, const Array& b) {
+                auto ac = mx::contiguous(a);
+                auto bc = mx::contiguous(b);
+                mx::eval(ac, bc);
+                mx::synchronize();
+                return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+                       ac.nbytes() == bc.nbytes() &&
+                       std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+            };
+            constexpr int dim = 512;
+            constexpr int rope_dim = 64;
+            std::vector<float> freqs(rope_dim / 2);
+            for (int i = 0; i < rope_dim / 2; ++i) {
+                freqs[static_cast<size_t>(i)] = std::pow(10000.0f, -2.0f * static_cast<float>(i) / rope_dim);
+            }
+            Array inv_freqs(freqs.data(), {rope_dim / 2}, mx::float32);
+            mx::eval(inv_freqs);
+            for (const auto& [rows, start_pos, stride_pos] :
+                 std::vector<std::tuple<int, int, int>>{{1, 0, 1}, {17, 77, 3}, {32, 1024, 1}, {256, 1024, 1}}) {
+                std::vector<float> buf(static_cast<size_t>(rows * dim));
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    const int idx = static_cast<int>(i % 251u) - 125;
+                    buf[i] = static_cast<float>(idx) * 0.03125f;
+                }
+                Array x = mx::astype(Array(buf.data(), {rows, dim}, mx::float32), mx::bfloat16);
+                mx::eval(x);
+                Array fused(0), stock(0);
+                {
+                    ScopedEnv on("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "1");
+                    vf::dsv41::swa_rope_pack_fp8_hits.store(0, std::memory_order_relaxed);
+                    fused = vf::dsv41::swa_rope_pack_fp8_gpu(x, inv_freqs, start_pos, stride_pos, rope_dim, 32);
+                    if (vf::dsv41::swa_rope_pack_fp8_hits.load(std::memory_order_relaxed) != 1) {
+                        throw std::runtime_error("swa_rope_pack_fp8 positive hit count mismatch");
+                    }
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "0");
+                    vf::dsv41::swa_rope_pack_fp8_hits.store(0, std::memory_order_relaxed);
+                    stock = vf::dsv41::swa_rope_pack_fp8_gpu(x, inv_freqs, start_pos, stride_pos, rope_dim, 32);
+                    if (vf::dsv41::swa_rope_pack_fp8_hits.load(std::memory_order_relaxed) != 0) {
+                        throw std::runtime_error("swa_rope_pack_fp8 off switch hit count non-zero");
+                    }
+                }
+                if (!bit_eq(fused, stock)) {
+                    throw std::runtime_error("swa_rope_pack_fp8 differs from stock");
+                }
+            }
+            // Negative-zero input.
+            {
+                std::vector<uint16_t> raw(16 * dim, 0x8000u);
+                Array xn0 = mx::view(Array(raw.data(), {16, dim}, mx::uint16), mx::bfloat16);
+                mx::eval(xn0);
+                Array f0(0), s0(0);
+                {
+                    ScopedEnv on("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "1");
+                    vf::dsv41::swa_rope_pack_fp8_hits.store(0, std::memory_order_relaxed);
+                    f0 = vf::dsv41::swa_rope_pack_fp8_gpu(xn0, inv_freqs, 0, 1, rope_dim, 32);
+                    if (vf::dsv41::swa_rope_pack_fp8_hits.load(std::memory_order_relaxed) != 1) {
+                        throw std::runtime_error("swa_rope_pack_fp8 neg0 hit count mismatch");
+                    }
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "0");
+                    s0 = vf::dsv41::swa_rope_pack_fp8_gpu(xn0, inv_freqs, 0, 1, rope_dim, 32);
+                }
+                if (!bit_eq(f0, s0)) {
+                    throw std::runtime_error("swa_rope_pack_fp8 neg0 differs from stock");
+                }
+            }
+            // Negative cases inside env=1: lazy non-contiguous transpose, strided slice, column slice, gs=16, FP32.
+            {
+                ScopedEnv on("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "1");
+                std::vector<float> sbuf(static_cast<size_t>(32 * dim * 2));
+                for (size_t i = 0; i < sbuf.size(); ++i) {
+                    const int idx = static_cast<int>(i % 233u) - 116;
+                    sbuf[i] = static_cast<float>(idx) * 0.03125f;
+                }
+                Array base = mx::astype(Array(sbuf.data(), {dim, 16}, mx::float32), mx::bfloat16);
+                Array lazy_nc = mx::transpose(base, {1, 0});
+                Array x_src = mx::astype(Array(sbuf.data(), {32, dim}, mx::float32), mx::bfloat16);
+                Array x_strided = mx::slice(x_src, {0, 0}, {32, dim}, {2, 1});
+                Array x_wide = mx::astype(Array(sbuf.data(), {16, dim * 2}, mx::float32), mx::bfloat16);
+                Array x_col = mx::slice(x_wide, {0, 0}, {16, dim}, {1, 1});
+                Array x_ok = mx::zeros({16, dim}, mx::bfloat16);
+                Array x_f32 = mx::zeros({16, dim}, mx::float32);
+                mx::eval(base, x_src, x_wide, x_ok, x_f32);
+                vf::dsv41::swa_rope_pack_fp8_hits.store(0, std::memory_order_relaxed);
+                auto o1 = vf::dsv41::swa_rope_pack_fp8_gpu(lazy_nc, inv_freqs, 0, 1, rope_dim, 32);
+                auto o2 = vf::dsv41::swa_rope_pack_fp8_gpu(x_ok, inv_freqs, 0, 1, rope_dim, 16);
+                auto o3 = vf::dsv41::swa_rope_pack_fp8_gpu(x_f32, inv_freqs, 0, 1, rope_dim, 32);
+                auto o4 = vf::dsv41::swa_rope_pack_fp8_gpu(x_strided, inv_freqs, 5, 2, rope_dim, 32);
+                auto o5 = vf::dsv41::swa_rope_pack_fp8_gpu(x_col, inv_freqs, 5, 2, rope_dim, 32);
+                mx::eval(o1, o2, o3, o4, o5);
+                if (vf::dsv41::swa_rope_pack_fp8_hits.load(std::memory_order_relaxed) != 0) {
+                    throw std::runtime_error("swa_rope_pack_fp8 negative cases hit fused path");
+                }
+                Array r1(0), r4(0), r5(0);
+                {
+                    ScopedEnv off("VESPERFORGE_DSV41_SWA_ROPE_PACK_FP8", "0");
+                    r1 = vf::dsv41::swa_rope_pack_fp8_gpu(lazy_nc, inv_freqs, 0, 1, rope_dim, 32);
+                    r4 = vf::dsv41::swa_rope_pack_fp8_gpu(x_strided, inv_freqs, 5, 2, rope_dim, 32);
+                    r5 = vf::dsv41::swa_rope_pack_fp8_gpu(x_col, inv_freqs, 5, 2, rope_dim, 32);
+                }
+                if (!bit_eq(o1, r1) || !bit_eq(o4, r4) || !bit_eq(o5, r5)) {
+                    throw std::runtime_error("swa_rope_pack_fp8 negative cases parity mismatch");
+                }
+            }
+            // Pure 64-bit dimension overflow guard checks (no large allocation).
+            {
+                if (!vf::dsv41::swa_rope_pack_fp8_dims_fit_int32(256, 512, 64, 32)) {
+                    throw std::runtime_error("swa_rope_pack_fp8_dims_fit_int32 rejected valid dims");
+                }
+                if (vf::dsv41::swa_rope_pack_fp8_dims_fit_int32(16777215LL, 512, 64, 32)) {
+                    throw std::runtime_error("swa_rope_pack_fp8_dims_fit_int32 accepted [16777215, 512]");
+                }
+                if (vf::dsv41::swa_rope_pack_fp8_dims_fit_int32(1, 2147483616LL, 64, 32)) {
+                    throw std::runtime_error("swa_rope_pack_fp8_dims_fit_int32 accepted [1, 2147483616]");
+                }
+                bool threw1 = false, threw2 = false;
+                try {
+                    vf::dsv41::validate_swa_rope_pack_fp8_dims(16777215LL, 512, 64, 32);
+                } catch (const std::overflow_error&) {
+                    threw1 = true;
+                }
+                try {
+                    vf::dsv41::validate_swa_rope_pack_fp8_dims(1, 2147483616LL, 64, 32);
+                } catch (const std::overflow_error&) {
+                    threw2 = true;
+                }
+                if (!threw1 || !threw2) {
+                    throw std::runtime_error("validate_swa_rope_pack_fp8_dims failed to throw on overflow");
+                }
+            }
+        }
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

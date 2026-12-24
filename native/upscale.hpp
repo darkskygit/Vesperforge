@@ -92,6 +92,22 @@ Array pixel_unshuffle(const Array& x, int r);
 Array reflect_pad(const Array& x, int top, int left, int bottom, int right);
 Array resize_bilinear(const Array& x, int out_h, int out_w);
 
+struct UpscaleFusedHitCounts {
+    uint64_t nearest2x = 0;
+    uint64_t bias_lrelu = 0;
+    uint64_t bias_scaled_residual = 0;
+};
+
+UpscaleFusedHitCounts upscale_fused_hit_counts() noexcept;
+void reset_upscale_fused_hit_counts() noexcept;
+
+// Fused 0-ULP GPU helpers (fall back to stock MLX when VESPERFORGE_UPSCALE_FUSED=0,
+// on CPU, or on unsupported dtypes and shapes).
+Array nearest_upsample_2x(const Array& x);
+Array bias_lrelu_fused(const Array& y, const Array& bias, float slope);
+Array bias_scaled_residual_fused(const Array& x, const Array& y, const Array& bias,
+                                 float scale, bool clip_fp16);
+
 }  // namespace vf::upscale
 
 extern "C" {

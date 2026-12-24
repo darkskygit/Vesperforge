@@ -735,7 +735,8 @@ void test_fused_extremes_qnan_strided_and_guards() {
         const auto v_fused = h3_dit_forward_step(w, latent, refined, rope, 0.25f, 0.25f, 1, &adaln, tiny);
         mx::eval(v_fused);
         const auto step_hits = h3_dit_fused_hit_counts();
-        check(step_hits.rms_adaln == 4 && step_hits.gated_residual == 4 &&
+        check(step_hits.rms_adaln == 1 && step_hits.gated_residual == 1 &&
+              step_hits.gated_residual_rms_adaln == 3 &&
               step_hits.qk_norm_partial_rope == 4 && step_hits.packed_swiglu == 2,
               "h3_dit_forward_step_exact_fused_hit_counts");
 
@@ -747,10 +748,161 @@ void test_fused_extremes_qnan_strided_and_guards() {
             mx::eval(v_stock);
             const auto off_hits = h3_dit_fused_hit_counts();
             check(off_hits.rms_adaln == 0 && off_hits.gated_residual == 0 &&
+                  off_hits.gated_residual_rms_adaln == 0 &&
                   off_hits.qk_norm_partial_rope == 0 && off_hits.packed_swiglu == 0,
                   "h3_dit_forward_step_off_switch_zero_hits");
         }
         check(memcmp_equal(v_stock, v_fused), "h3_dit_forward_step_fused_matches_stock_at_0_ulp");
+    }
+
+    // 7. Fused gated_residual_rms_adaln_dual 0-ULP, wide row, negative-zero, and negative guards.
+    {
+        for (int d : {256, 5376}) {
+            const int n = 12;
+            const int n_txt = 5;
+            const auto x = synth_bf16({n, d}, 9201 + d, 0.75f);
+            const auto delta = synth_bf16({n, d}, 9202 + d, 0.75f);
+            const auto a_txt = synth_bf16({1, d}, 9203 + d, 0.5f);
+            const auto a_img = synth_bf16({1, d}, 9204 + d, 0.5f);
+            const auto nw = mx::astype(mx::abs(synth_f32({d}, 9205 + d, 1.0f)) + Array(0.1f, mx::float32), mx::bfloat16);
+            const auto g_txt = synth_bf16({1, d}, 9206 + d, 0.5f);
+            const auto b_txt = synth_bf16({1, d}, 9207 + d, 0.5f);
+            const auto g_img = synth_bf16({1, d}, 9208 + d, 0.5f);
+            const auto b_img = synth_bf16({1, d}, 9209 + d, 0.5f);
+            mx::eval(x, delta, a_txt, a_img, nw, g_txt, b_txt, g_img, b_img);
+
+            Array xf(0.0f), hf(0.0f), xs(0.0f), hs(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_H3_DIT_FUSED", "1");
+                reset_h3_dit_fused_hit_counts();
+                std::tie(xf, hf) = h3_gated_residual_rms_adaln_dual(
+                    x, delta, a_txt, a_img, nw, g_txt, b_txt, g_img, b_img, n_txt, 1e-5f);
+                check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 1,
+                      "h3_gated_residual_rms_adaln_hit_count");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                reset_h3_dit_fused_hit_counts();
+                std::tie(xs, hs) = h3_gated_residual_rms_adaln_dual(
+                    x, delta, a_txt, a_img, nw, g_txt, b_txt, g_img, b_img, n_txt, 1e-5f);
+                check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 0,
+                      "h3_gated_residual_rms_adaln_off_zero_hits");
+            }
+            check(memcmp_equal(xf, xs) && memcmp_equal(hf, hs),
+                  "h3_gated_residual_rms_adaln_0ulp");
+        }
+
+        // Negative-zero input with positive weights and negative-zero bias so both xf and hf preserve 0x8000.
+        {
+            const int n = 8, d = 5376;
+            std::vector<uint16_t> n0_raw(static_cast<size_t>(n * d), 0x8000u);
+            std::vector<uint16_t> bn0_raw(static_cast<size_t>(d), 0x8000u);
+            auto xn0 = mx::view(Array(n0_raw.data(), {n, d}, mx::uint16), mx::bfloat16);
+            auto dn0 = mx::view(Array(n0_raw.data(), {n, d}, mx::uint16), mx::bfloat16);
+            auto ones_a = mx::ones({1, d}, mx::bfloat16);
+            auto pos_w = mx::full({d}, 1.5f, mx::bfloat16);
+            auto zeros_g = mx::zeros({1, d}, mx::bfloat16);
+            auto neg0_b = mx::view(Array(bn0_raw.data(), {1, d}, mx::uint16), mx::bfloat16);
+            mx::eval(xn0, dn0, ones_a, pos_w, zeros_g, neg0_b);
+            Array xf(0.0f), hf(0.0f), xs(0.0f), hs(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_H3_DIT_FUSED", "1");
+                reset_h3_dit_fused_hit_counts();
+                std::tie(xf, hf) = h3_gated_residual_rms_adaln_dual(
+                    xn0, dn0, ones_a, ones_a, pos_w, zeros_g, neg0_b, zeros_g, neg0_b, 4, 1e-5f);
+                check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 1,
+                      "h3_gated_residual_rms_adaln_neg0_hit");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                std::tie(xs, hs) = h3_gated_residual_rms_adaln_dual(
+                    xn0, dn0, ones_a, ones_a, pos_w, zeros_g, neg0_b, zeros_g, neg0_b, 4, 1e-5f);
+            }
+            auto has_neg0 = [](const Array& a) {
+                auto ac = mx::contiguous(mx::view(a, mx::uint16));
+                mx::eval(ac);
+                mx::synchronize();
+                const auto* p = ac.data<uint16_t>();
+                for (size_t i = 0; i < ac.size(); ++i) {
+                    if (p[i] == 0x8000u) return true;
+                }
+                return false;
+            };
+            check(memcmp_equal(xf, xs) && memcmp_equal(hf, hs) && has_neg0(xf) && has_neg0(hf),
+                  "h3_gated_residual_rms_adaln_neg0_0ulp");
+        }
+
+        // Negative cases inside env=1: lazy non-contiguous view, strided slice, and wide override false.
+        {
+            ScopedEnv on("VESPERFORGE_H3_DIT_FUSED", "1");
+            const auto xt = mx::transpose(synth_bf16({256, 8}, 9301, 0.5f), {1, 0});
+            const auto dt = synth_bf16({8, 256}, 9302, 0.5f);
+            const auto mv = synth_bf16({1, 256}, 9303, 0.5f);
+            const auto nw = mx::ones({256}, mx::bfloat16);
+            reset_h3_dit_fused_hit_counts();
+            auto [ox, oh] = h3_gated_residual_rms_adaln_dual(
+                xt, dt, mv, mv, nw, mv, mv, mv, mv, 4, 1e-5f);
+            mx::eval(ox, oh);
+            check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 0,
+                  "h3_gated_residual_rms_adaln_lazy_nc_zero_hits");
+
+            const auto xw = synth_bf16({4, 5376}, 9304, 0.5f);
+            const auto dw = synth_bf16({4, 5376}, 9305, 0.5f);
+            const auto mw = synth_bf16({1, 5376}, 9306, 0.5f);
+            const auto nww = mx::ones({5376}, mx::bfloat16);
+            set_h3_rms_adaln_wide_qualified_override_for_test(false);
+            reset_h3_dit_fused_hit_counts();
+            auto [ox2, oh2] = h3_gated_residual_rms_adaln_dual(
+                xw, dw, mw, mw, nww, mw, mw, mw, mw, 2, 1e-5f);
+            mx::eval(ox2, oh2);
+            set_h3_rms_adaln_wide_qualified_override_for_test(std::nullopt);
+            check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 0,
+                  "h3_gated_residual_rms_adaln_wide_override_zero_hits");
+
+            Array rx1(0.0f), rh1(0.0f), rx2(0.0f), rh2(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                std::tie(rx1, rh1) = h3_gated_residual_rms_adaln_dual(
+                    xt, dt, mv, mv, nw, mv, mv, mv, mv, 4, 1e-5f);
+                std::tie(rx2, rh2) = h3_gated_residual_rms_adaln_dual(
+                    xw, dw, mw, mw, nww, mw, mw, mw, mw, 2, 1e-5f);
+            }
+            check(memcmp_equal(ox, rx1) && memcmp_equal(oh, rh1) &&
+                  memcmp_equal(ox2, rx2) && memcmp_equal(oh2, rh2),
+                  "h3_gated_residual_rms_adaln_negative_parity");
+
+            // Lazy step=2 Slice modulation vector: contiguous control hits +1, strided slice hits +0 and matches stock.
+            const auto xs_in = synth_bf16({8, 256}, 9307, 0.5f);
+            const auto ds_in = synth_bf16({8, 256}, 9308, 0.5f);
+            const auto nws = mx::ones({256}, mx::bfloat16);
+            const auto mv_ok = synth_bf16({1, 256}, 9309, 0.5f);
+            const auto mv_wide = synth_bf16({1, 512}, 9310, 0.5f);
+            mx::eval(xs_in, ds_in, nws, mv_ok, mv_wide);
+            const auto mv_step2 = mx::slice(mv_wide, {0, 0}, {1, 512}, {1, 2});
+
+            reset_h3_dit_fused_hit_counts();
+            auto [cx_ok, ch_ok] = h3_gated_residual_rms_adaln_dual(
+                xs_in, ds_in, mv_ok, mv_ok, nws, mv_ok, mv_ok, mv_ok, mv_ok, 4, 1e-5f);
+            mx::eval(cx_ok, ch_ok);
+            check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 1,
+                  "h3_gated_residual_rms_adaln_step2_control_hit");
+
+            reset_h3_dit_fused_hit_counts();
+            auto [sx_f, sh_f] = h3_gated_residual_rms_adaln_dual(
+                xs_in, ds_in, mv_step2, mv_ok, nws, mv_ok, mv_ok, mv_ok, mv_ok, 4, 1e-5f);
+            mx::eval(sx_f, sh_f);
+            check(h3_dit_fused_hit_counts().gated_residual_rms_adaln == 0,
+                  "h3_gated_residual_rms_adaln_step2_slice_zero_hits");
+
+            Array sx_s(0.0f), sh_s(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                std::tie(sx_s, sh_s) = h3_gated_residual_rms_adaln_dual(
+                    xs_in, ds_in, mv_step2, mv_ok, nws, mv_ok, mv_ok, mv_ok, mv_ok, 4, 1e-5f);
+            }
+            check(memcmp_equal(sx_f, sx_s) && memcmp_equal(sh_f, sh_s),
+                  "h3_gated_residual_rms_adaln_step2_slice_parity");
+        }
     }
 }
 
