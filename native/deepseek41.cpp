@@ -3348,13 +3348,42 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     std::vector<PagedSwaRing> rings;
                     rings.reserve(width);
                     for (int lane = 0; lane < width; ++lane) {
-                        rings.emplace_back(1, 1, cfg.packed_swa_bytes_per_row());
+                        // Hold a ring of 16-byte vectors through evaluation to warm the copy pipeline
+                        // that a write takes when a snapshot or an unfinished step shares the ring.
+                        rings.emplace_back(16, 1, cfg.packed_swa_bytes_per_row());
+                        held_inputs.push_back(rings.back().ring_array());
                     }
                     std::vector<PagedSwaRing*> ring_ptrs;
                     for (auto& ring : rings) ring_ptrs.push_back(&ring);
                     auto outputs = swa_write_cohort_gpu(
                         raw, inv_freqs, starts, ring_ptrs, cfg.rope_head_dim, cfg.swa_main_group_size, &norm);
                     roots.push_back(std::move(outputs.front()));
+                }
+            }
+        }
+        if (sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
+                                        cfg.global_kv_group_size)) {
+            // Single-session verification compiles the one-slot builds. Two rows select the narrow
+            // tile and four rows the wide one. Layers without a global KV pool share one placeholder.
+            constexpr int ring_rows = 64;
+            const Array q = mx::zeros({1, cfg.num_heads, cfg.head_dim}, mx::bfloat16);
+            const Array topk = mx::zeros({1, 64}, mx::int32);
+            const auto global_page = [&] {
+                return mx::zeros({ring_rows, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
+            };
+            for (const bool shared_global : {true, false}) {
+                for (const int rows : {2, 4}) {
+                    std::vector<SparseAttnLane> lanes;
+                    const Array shared_page = global_page();
+                    for (int lane = 0; lane < rows; ++lane) {
+                        lanes.push_back({q, mx::zeros({ring_rows, cfg.packed_swa_bytes_per_row()}, mx::uint8),
+                                         shared_global ? shared_page : global_page(), topk, inv_freqs,
+                                         0, 1, ring_rows, 0, 0, true, !shared_global});
+                    }
+                    for (auto& chunk : sparse_attn_split_qk_chunks(lanes, cfg.swa_main_group_size,
+                                                                   cfg.global_kv_group_size)) {
+                        roots.push_back(std::move(chunk.scores));
+                    }
                 }
             }
         }
@@ -3572,7 +3601,8 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
     }
 }
 
-size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram) {
+size_t prewarm_request(const Model& model, bool use_cone, std::optional<EngramTableFormat> engram_table,
+                       int dspark_batch_k) {
     const auto& cfg = model.config;
     // The prompt passes the attention window, gives ratio-2 indexers 256 visible keys
     // and reaches the long dense prefill tiles, so the paths a real prompt takes compile here.
@@ -3586,9 +3616,20 @@ size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram) {
     const RestoreRequestCalls restore;
     const PauseProcessCounters pause_process_counters;
     const auto token = [&](int i) { return static_cast<int32_t>(1 + i % (cfg.vocab_size - 1)); };
-    const bool warm_engram = fp8_engram && !cfg.engram_layers.empty();
+    const bool warm_engram = engram_table && !cfg.engram_layers.empty();
     const auto scratch_engram = [&](int rows) {
         const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        if (engram_table->affine_bits > 0) {
+            const mx::Shape groups{rows, width / engram_table->affine_group_size};
+            return EngramLayerInput{
+                .token_mask = mx::ones({rows}, mx::bool_),
+                .affine_weights = mx::zeros({rows, width * engram_table->affine_bits / 32}, mx::uint32),
+                .affine_scales = mx::ones(groups, mx::bfloat16),
+                .affine_biases = mx::zeros(groups, mx::bfloat16),
+                .affine_bits = engram_table->affine_bits,
+                .affine_group_size = engram_table->affine_group_size,
+            };
+        }
         return EngramLayerInput{
             .fp8_weights = mx::zeros({rows, width}, mx::uint8),
             .ue8m0_scales = mx::full({rows, width / 32}, Array(127), mx::uint8),
@@ -3637,6 +3678,22 @@ size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram) {
                     (void)forward_dspark_propose(model, session, anchor, drafts, 0.0f,
                                                  drafts > 1, false, true);
                     ++steps;
+                }
+                // A batch drafts the rows of every lane in one pass and shares COPY_BATCH_ROWS with
+                // the anchors, so warm the row totals above one block and each lane count.
+                const int batch_k = std::min(dspark_batch_k, cfg.dspark_block_size);
+                int warm_rows = cfg.dspark_block_size;
+                for (int width = 2; batch_k > 0 && width <= static_cast<int>(MAX_PREFILL_LANES); ++width) {
+                    const int most = std::min(width * batch_k, COPY_BATCH_ROWS - width);
+                    for (int rows = std::min(warm_rows + 1, most); rows <= most; ++rows) {
+                        std::vector<DsparkProposeLane> batch;
+                        for (int lane = 0; lane < width; ++lane) {
+                            batch.push_back({&session, anchor, rows / width + (lane < rows % width ? 1 : 0)});
+                        }
+                        (void)forward_dspark_propose_batch(model, batch, 0.0f, true, false, true);
+                        ++steps;
+                    }
+                    warm_rows = std::max(warm_rows, most);
                 }
             }
             Array decode_logits(0.0f);

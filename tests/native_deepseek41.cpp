@@ -9768,12 +9768,16 @@ void test_decode_kernel_prewarm() {
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
         indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;
+    // Two QK tiles, each with a shared global page and with one global page per lane.
+    const size_t expected_sparse_dispatches =
+        sparse_attn_split_supported(geom.num_heads, geom.head_dim, geom.swa_main_group_size,
+                                    geom.global_kv_group_size) ? 2u * 2u : 0u;
     require_true(stats.affine_shapes == 7u, "expected 7 deduplicated affine shapes");
     require_true(stats.shared_shapes == 2u, "expected 2 deduplicated shared_ffn shapes");
     require_true(stats.dispatches ==
                      stats.affine_shapes * 3u + stats.shared_shapes +
                          expected_moe_dispatches + expected_hc_dispatches +
-                         expected_fused_dispatches + expected_cone_dispatches,
+                         expected_fused_dispatches + expected_cone_dispatches + expected_sparse_dispatches,
                  "expected one prewarm dispatch per decode kernel variant");
     require_true(affine_gemv::calls == 17u, "prewarm_decode must restore affine_gemv::calls");
     require_true(shared_ffn::calls == 23u, "prewarm_decode must restore shared_ffn::calls");
@@ -10391,7 +10395,7 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
                 indexer_shard_stats(false).calls.fetch_add(1, std::memory_order_relaxed);
             }
         });
-        const size_t steps = prewarm_request(model, true, true);
+        const size_t steps = prewarm_request(model, true, EngramTableFormat{});
         side.join();
         counters_expected[5] += side_increments;
         counters_expected[9] += side_increments;
@@ -10406,7 +10410,7 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
         const char* prior = std::getenv("VESPERFORGE_DSV41_DECODE_PREWARM");
         const std::optional<std::string> saved = prior ? std::optional<std::string>(prior) : std::nullopt;
         setenv("VESPERFORGE_DSV41_DECODE_PREWARM", "0", 1);
-        const size_t disabled_steps = prewarm_request(model, true, true);
+        const size_t disabled_steps = prewarm_request(model, true, EngramTableFormat{});
         if (saved) {
             setenv("VESPERFORGE_DSV41_DECODE_PREWARM", saved->c_str(), 1);
         } else {

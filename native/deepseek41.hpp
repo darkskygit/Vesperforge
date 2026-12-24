@@ -588,6 +588,12 @@ void flush_cone_tail(const Model& model,
 uint64_t cone_cohort_id(const Session& session);
 bool cone_midpoint_resident(const Session& session);
 
+// Row format of the Engram tables. Zero bits select FP8.
+struct EngramTableFormat {
+    int affine_bits = 0;
+    int affine_group_size = 0;
+};
+
 struct DecodePrewarmStats {
     size_t affine_shapes = 0;
     size_t shared_shapes = 0;
@@ -600,9 +606,11 @@ DecodePrewarmStats prewarm_decode(const Model& model);
 // Compile the length and row dependent kernels of a single-lane request at load time: run a
 // scratch session past the attention window and the indexer thresholds, then propose every
 // DSpark block size, decode one row and verify 1 to MAX_SINGLE_VERIFY_ROWS rows. Include
-// synthetic Engram inputs for FP8 tables. Returns the decode steps run and frees the
-// scratch session without changing dispatch counters.
-size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram);
+// synthetic Engram inputs in the format of `engram_table`. A positive `dspark_batch_k` also
+// proposes for two to four lanes with up to that many drafts each. Returns the decode steps
+// run and frees the scratch session without changing dispatch counters.
+size_t prewarm_request(const Model& model, bool use_cone, std::optional<EngramTableFormat> engram_table,
+                       int dspark_batch_k = 0);
 
 // Compile the narrow sparse attention variants when a session installs the candidate plan.
 size_t prewarm_decode(const Config& cfg, vf::precision::Plan plan);

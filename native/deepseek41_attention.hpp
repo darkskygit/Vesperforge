@@ -4693,6 +4693,13 @@ struct SparseAttnLane {
 inline constexpr int kSparseSplitMaxLanes = 16;
 inline constexpr int kSparseSplitMaxUniqueKvBuffers = 26;
 inline constexpr int kSparseSplitMaxWidePvChunks = 8;
+
+// Buffer slots that a kernel with one binding per session declares for `count` sessions.
+// Two to four sessions share the four-slot build and repeat the last buffer in the free
+// slots, so a cohort that shrinks keeps its pipeline.
+inline constexpr int cohort_bind_slots(int count) {
+    return count <= 1 ? 1 : std::max(count, 4);
+}
 inline constexpr int kSparseSplitLaneParams = 10;
 
 // VESPERFORGE_DSV41_SPARSE_PV_WIDE=0 selects the 8-head per-chunk PV path for an A/B run.
@@ -5584,16 +5591,18 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
             {"SWA_GS", swa_gs}, {"GLOBAL_GS", global_gs}, {"QK_TILE", qk_tile}};
 
         std::vector<Array> qk_inputs;
-        qk_inputs.reserve(3 + uniq_swa.size() + uniq_global.size());
         qk_inputs.push_back(std::move(q_all));
         qk_inputs.push_back(std::move(topk_all));
+        const int swa_slots = cohort_bind_slots(static_cast<int>(uniq_swa.size()));
+        const int global_slots = cohort_bind_slots(static_cast<int>(uniq_global.size()));
+        uniq_swa.resize(static_cast<size_t>(swa_slots), Array(uniq_swa.back()));
+        uniq_global.resize(static_cast<size_t>(global_slots), Array(uniq_global.back()));
         // The Metal kernel packs strided inputs at evaluation time. Row-contiguous
         // views can bind their backing buffers directly, including those with slack.
         qk_inputs.insert(qk_inputs.end(), uniq_swa.begin(), uniq_swa.end());
         qk_inputs.insert(qk_inputs.end(), uniq_global.begin(), uniq_global.end());
         qk_inputs.push_back(params);
-        auto qk = sparse_split_qk_kernel(static_cast<int>(uniq_swa.size()),
-                                         static_cast<int>(uniq_global.size()))(
+        auto qk = sparse_split_qk_kernel(swa_slots, global_slots)(
             qk_inputs, {{n, num_heads, score_stride}, {n, score_stride, head_dim}},
             {mx::float32, mx::bfloat16},
             {static_cast<uint32_t>(score_stride / qk_tile) * 512u, 1u, static_cast<uint32_t>(n)},
@@ -6999,13 +7008,14 @@ public:
 
     void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
         const int n_rings = static_cast<int>(outputs.size());
+        const int n_slots = cohort_bind_slots(n_rings);
         const int n_rows = static_cast<int>(params_.size() / 4u);
         const int ring_base = ring_input_base();
         const auto& wkv = inputs[0];
         const auto& inv_freqs = inputs[1];
         auto& d = mx::metal::device(stream().device);
         auto& encoder = mx::metal::get_command_encoder(stream());
-        auto* lib = library(d, n_rings, dim_, nope_dim_, swa_gs_, norm_eps_,
+        auto* lib = library(d, n_slots, dim_, nope_dim_, swa_gs_, norm_eps_,
                             norm_eps_ ? inputs[2].dtype() : mx::float32);
 
         bool copied_any = false;
@@ -7055,8 +7065,8 @@ public:
         if (norm_eps_) {
             encoder.set_input_array(inputs[2], 3);
         }
-        for (int k = 0; k < n_rings; ++k) {
-            encoder.set_output_array(outputs[static_cast<size_t>(k)], ring_slot + k);
+        for (int slot = 0; slot < n_slots; ++slot) {
+            encoder.set_output_array(outputs[static_cast<size_t>(std::min(slot, n_rings - 1))], ring_slot + slot);
         }
         encoder.dispatch_threadgroups(MTL::Size(1, 1, n_rows),
                                       MTL::Size(threads(dim_, swa_gs_, norm_eps_.has_value()), 1, 1));
@@ -7090,14 +7100,14 @@ private:
         return norm ? 32 : std::min(128, ((groups + 31) / 32) * 32);
     }
 
-    static MTL::Library* library(mx::metal::Device& device, int n_lanes, int dim, int nope_dim, int swa_gs,
+    static MTL::Library* library(mx::metal::Device& device, int n_slots, int dim, int nope_dim, int swa_gs,
                                  std::optional<float> norm_eps, mx::Dtype weight_dtype) {
         const int groups = dim / swa_gs;
         const int stride = dim + groups;
         const bool norm = norm_eps.has_value();
         const bool weight_bf16 = weight_dtype == mx::bfloat16;
         const uint32_t eps_bits = norm ? std::bit_cast<uint32_t>(*norm_eps) : 0u;
-        const std::string lib_name = "vf_dsv41_swa_write_batch_" + std::to_string(n_lanes) + "_" +
+        const std::string lib_name = "vf_dsv41_swa_write_batch_" + std::to_string(n_slots) + "_" +
                                      std::to_string(dim) + "_" + std::to_string(nope_dim) + "_" +
                                      std::to_string(swa_gs) +
                                      (norm ? std::string(weight_bf16 ? "_nb" : "_nf") + std::to_string(eps_bits)
@@ -7151,7 +7161,7 @@ kernel void swa_write_batch(
                 src += std::string("    const device ") + (weight_bf16 ? "bfloat" : "float") +
                        "* norm_w [[buffer(3)]],\n";
             }
-            for (int k = 0; k < n_lanes; ++k) {
+            for (int k = 0; k < n_slots; ++k) {
                 src += "    device uchar* ring_out" + std::to_string(k) + " [[buffer(" +
                        std::to_string(ring_slot + k) + ")]],\n";
             }
@@ -7164,7 +7174,7 @@ kernel void swa_write_batch(
     const uint slot = uint(params[row_idx * 4u + 2u]);
     const uint vf_lane = uint(params[row_idx * 4u + 3u]);
 )metal";
-            src += swa_write_select_ptr("ring_out", "device uchar*", n_lanes);
+            src += swa_write_select_ptr("ring_out", "device uchar*", n_slots);
             if (norm) {
                 // Same reduction and rounding order as `vf_dsv41_rms_norm` with THREADS == 32.
                 src += R"metal(    threadgroup bfloat4 normed[VECTORS];

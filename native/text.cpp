@@ -7942,8 +7942,14 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 }
             }
             (void)vf::dsv41::prewarm_decode(deepseek);
-            (void)vf::dsv41::prewarm_request(deepseek, model.deepseek_cone,
-                                             model.deepseek_read && model.deepseek_engram_bits == 0);
+            std::optional<vf::dsv41::EngramTableFormat> engram_table;
+            if (model.deepseek_read) {
+                engram_table = {static_cast<int>(model.deepseek_engram_bits),
+                                static_cast<int>(model.deepseek_engram_group_size)};
+            }
+            (void)vf::dsv41::prewarm_request(deepseek, model.deepseek_cone, engram_table,
+                vf::deepseek_dspark_enabled()
+                    ? vf::deepseek_dspark_batch_k(vf::dsv41::MAX_PREFILL_LANES, weights.has_trellis_weights()) : 0);
             return;
         }
         if (model.weights.oqh && model.dense_27b) {
