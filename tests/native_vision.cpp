@@ -44,6 +44,45 @@ namespace mx = mlx::core;
 
 namespace {
 
+struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnv() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDevice() {
+        mx::set_default_device(prev);
+    }
+    ScopedDevice(const ScopedDevice&) = delete;
+    ScopedDevice& operator=(const ScopedDevice&) = delete;
+};
+
 bool fill_patch_coordinates(
     uint32_t grid_h, uint32_t grid_w, int32_t* patch_y, int32_t* patch_x, size_t patch_count) {
     if (grid_h == 0 || grid_w == 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0 ||
@@ -1686,6 +1725,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
 
     // Case A: Non-square grid (rows=2, cols=3) 0-ULP parity against independent reference.
     {
+        ScopedEnv on("VESPERFORGE_INKLING2_VISION_FUSED", "1");
+        reset_inkling2_vision_qk_rope_hit_count();
         const int rows = 2;
         const int cols = 3;
         const size_t n_floats = static_cast<size_t>(rows) * cols * 40 * 40 * 3;
@@ -1696,6 +1737,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
         VfImageEmbedding* emb = vf_inkling2_vision_encode(
             vision, pv.data(), pv.size(), rows, cols, err, sizeof(err));
         require(emb != nullptr, std::string("Inkling2Vision encode (2x3) failed: ") + err);
+        require(inkling2_vision_qk_rope_hit_count() == static_cast<uint64_t>(layers),
+                "Inkling2Vision 2x3 FFI encode must hit fused kernel on every layer");
         std::vector<float> out(static_cast<size_t>(rows) * cols * out_width);
         require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
                 std::string("Inkling2Vision copy (2x3) failed: ") + err);
@@ -1709,6 +1752,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
 
     // Case B: Exact 32x32 position embedding grid (rows=16, cols=16) bit-identical to uninterpolated table.
     {
+        ScopedEnv on("VESPERFORGE_INKLING2_VISION_FUSED", "1");
+        reset_inkling2_vision_qk_rope_hit_count();
         const int rows = 16;
         const int cols = 16;
         const size_t n_floats = static_cast<size_t>(rows) * cols * 40 * 40 * 3;
@@ -1719,6 +1764,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
         VfImageEmbedding* emb = vf_inkling2_vision_encode(
             vision, pv.data(), pv.size(), rows, cols, err, sizeof(err));
         require(emb != nullptr, std::string("Inkling2Vision encode (16x16) failed: ") + err);
+        require(inkling2_vision_qk_rope_hit_count() == static_cast<uint64_t>(layers),
+                "Inkling2Vision 16x16 FFI encode must hit fused kernel on every layer");
         std::vector<float> out(static_cast<size_t>(rows) * cols * out_width);
         require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
                 std::string("Inkling2Vision copy (16x16) failed: ") + err);
@@ -1896,6 +1943,526 @@ void test_deepseek41_vision_zero_ulp(const std::filesystem::path& work) {
     std::printf("{\"case\":\"deepseek41_vision\",\"non_square_4x5_zero_ulp\":true,\"pass\":true}\n");
 }
 
+bool vision_memcmp_eq(const mx::array& a, const mx::array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+bool vision_has_neg0_bf16(const mx::array& a) {
+    auto ac = mx::contiguous(mx::view(a, mx::uint16));
+    mx::eval(ac);
+    mx::synchronize();
+    const auto* p = ac.data<uint16_t>();
+    for (size_t i = 0; i < ac.size(); ++i) {
+        if (p[i] == 0x8000u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_fused_vision_attention_prep_0_ulp_and_guards() {
+    ScopedDevice gpu(mx::Device::gpu);
+    const mx::Dtype dtypes[] = {mx::bfloat16, mx::float16, mx::float32};
+
+    // 1. QwenVision qkv_split + rotate_half + rope + pad(72->80)
+    {
+        auto stock_qwen = [](const mx::array& qkv_in, const mx::array& c, const mx::array& s, int frames) {
+            const int frame_rows = qkv_in.shape(1);
+            const auto states = mx::transpose(
+                mx::reshape(qkv_in, {frames, frame_rows, 3, heads, head_dim}), {2, 0, 3, 1, 4});
+            auto parts = mx::split(states, 3, 0);
+            for (auto& st : parts) {
+                st = mx::squeeze(st, 0);
+            }
+            for (int i = 0; i < 2; ++i) {
+                parts[i] = stock_qwen_rope(parts[i], c, s);
+            }
+            for (auto& st : parts) {
+                st = mx::pad(st, {-1}, {0}, {attention_head_dim - head_dim});
+            }
+            return std::array<mx::array, 3>{parts[0], parts[1], parts[2]};
+        };
+        for (mx::Dtype dt : dtypes) {
+            const int frames = 2, frame_rows = 11;
+            const auto qkv = mx::astype(
+                mx::random::normal({frames, frame_rows, 3 * heads * head_dim}, mx::float32, 0.0f, 0.75f,
+                                   mx::random::key(1101 + static_cast<int>(dt.size()))),
+                dt);
+            const auto ang = mx::random::normal({frames, 1, frame_rows, head_dim}, mx::float32, 0.0f, 1.1f,
+                                                mx::random::key(1102));
+            const auto c = mx::cos(ang);
+            const auto s = mx::sin(ang);
+            mx::eval(qkv, c, s);
+            const auto ref = stock_qwen(qkv, c, s, frames);
+
+            std::array<mx::array, 3> fused{mx::array(0.0f), mx::array(0.0f), mx::array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_QWEN_VISION_FUSED", "1");
+                reset_qwen_vision_qkv_rope_pad_hit_count();
+                fused = VisionBlock::qkv_rope_pad(qkv, c, s, frames);
+                require(qwen_vision_qkv_rope_pad_hit_count() == 1, "QwenVision fused hit +1");
+            }
+            for (int i = 0; i < 3; ++i) {
+                require(vision_memcmp_eq(fused[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                        "QwenVision fused 0-ULP mismatch");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_QWEN_VISION_FUSED", "0");
+                reset_qwen_vision_qkv_rope_pad_hit_count();
+                auto stock_off = VisionBlock::qkv_rope_pad(qkv, c, s, frames);
+                require(qwen_vision_qkv_rope_pad_hit_count() == 0, "QwenVision env=0 hit 0");
+                for (int i = 0; i < 3; ++i) {
+                    require(vision_memcmp_eq(stock_off[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                            "QwenVision env=0 parity mismatch");
+                }
+            }
+        }
+        // Negative-zero sign preservation, true lazy non-contiguous view, and CPU guard inside env=1.
+        {
+            ScopedEnv on("VESPERFORGE_QWEN_VISION_FUSED", "1");
+            const int frames = 2, frame_rows = 4;
+            std::vector<uint16_t> n0(static_cast<size_t>(frames * frame_rows * 3 * heads * head_dim), 0x8000u);
+            const auto qkv_n0 = mx::view(
+                mx::array(n0.data(), {frames, frame_rows, 3 * heads * head_dim}, mx::uint16), mx::bfloat16);
+            const auto c1 = mx::ones({frames, 1, frame_rows, head_dim}, mx::float32);
+            const auto s0 = mx::zeros({frames, 1, frame_rows, head_dim}, mx::float32);
+            const auto qkv_ctl = mx::astype(
+                mx::random::normal({frames, frame_rows, 3 * heads * head_dim}, mx::float32, 0.0f, 0.5f,
+                                   mx::random::key(1108)),
+                mx::bfloat16);
+            const auto qkv_src = mx::astype(
+                mx::random::normal({frame_rows, frames, 3 * heads * head_dim}, mx::float32, 0.0f, 0.5f,
+                                   mx::random::key(1109)),
+                mx::bfloat16);
+            const auto qkv_f32 = mx::astype(qkv_ctl, mx::float32);
+            mx::eval(qkv_n0, c1, s0, qkv_ctl, qkv_src, qkv_f32);
+            mx::synchronize();
+
+            reset_qwen_vision_qkv_rope_pad_hit_count();
+            auto fn0 = VisionBlock::qkv_rope_pad(qkv_n0, c1, s0, frames);
+            auto rn0 = stock_qwen(qkv_n0, c1, s0, frames);
+            require(qwen_vision_qkv_rope_pad_hit_count() == 1 && vision_has_neg0_bf16(fn0[0]) &&
+                        vision_memcmp_eq(fn0[0], rn0[0]) && vision_memcmp_eq(fn0[1], rn0[1]) &&
+                        vision_memcmp_eq(fn0[2], rn0[2]),
+                    "QwenVision neg0 parity");
+
+            reset_qwen_vision_qkv_rope_pad_hit_count();
+            auto fctl = VisionBlock::qkv_rope_pad(qkv_ctl, c1, s0, frames);
+            auto rctl = stock_qwen(qkv_ctl, c1, s0, frames);
+            require(qwen_vision_qkv_rope_pad_hit_count() == 1 &&
+                        vision_memcmp_eq(fctl[0], rctl[0]) && vision_memcmp_eq(fctl[1], rctl[1]) &&
+                        vision_memcmp_eq(fctl[2], rctl[2]),
+                    "QwenVision contiguous control hit +1");
+
+            const auto qkv_nc = mx::transpose(qkv_src, {1, 0, 2});
+            reset_qwen_vision_qkv_rope_pad_hit_count();
+            auto fnc = VisionBlock::qkv_rope_pad(qkv_nc, c1, s0, frames);
+            auto rnc = stock_qwen(qkv_nc, c1, s0, frames);
+            mx::eval(qkv_nc);
+            require(qwen_vision_qkv_rope_pad_hit_count() == 0 && !qkv_nc.flags().row_contiguous &&
+                        vision_memcmp_eq(fnc[0], rnc[0]) && vision_memcmp_eq(fnc[1], rnc[1]) &&
+                        vision_memcmp_eq(fnc[2], rnc[2]),
+                    "QwenVision lazy nc fallback");
+
+            {
+                ScopedDevice cpu(mx::Device::cpu);
+                reset_qwen_vision_qkv_rope_pad_hit_count();
+                auto fcpu = VisionBlock::qkv_rope_pad(qkv_ctl, c1, s0, frames);
+                auto rcpu = stock_qwen(qkv_ctl, c1, s0, frames);
+                require(qwen_vision_qkv_rope_pad_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu[0], rcpu[0]) && vision_memcmp_eq(fcpu[1], rcpu[1]) &&
+                            vision_memcmp_eq(fcpu[2], rcpu[2]),
+                        "QwenVision CPU bf16 fallback");
+
+                reset_qwen_vision_qkv_rope_pad_hit_count();
+                auto fcpu32 = VisionBlock::qkv_rope_pad(qkv_f32, c1, s0, frames);
+                auto rcpu32 = stock_qwen(qkv_f32, c1, s0, frames);
+                require(qwen_vision_qkv_rope_pad_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu32[0], rcpu32[0]) && vision_memcmp_eq(fcpu32[1], rcpu32[1]) &&
+                            vision_memcmp_eq(fcpu32[2], rcpu32[2]),
+                        "QwenVision CPU fp32 fallback");
+            }
+        }
+    }
+
+    // 2. GlmVision qkv_split + qk_rms_norm + rope + transpose
+    {
+        auto stock_glm = [](const mx::array& qkv_lin, const mx::array& qnw, const mx::array& knw,
+                            const mx::array& c, const mx::array& s, float eps) {
+            const int rows = qkv_lin.shape(0);
+            const auto qkv = mx::reshape(qkv_lin, {rows, 3, GlmVision::kHeads, GlmVision::kHeadDim});
+            auto lane = [&](int part) {
+                auto q = mx::squeeze(
+                    mx::slice(qkv, {0, part, 0, 0}, {rows, part + 1, GlmVision::kHeads, GlmVision::kHeadDim}), 1);
+                if (part != 2) {
+                    q = mx::fast::rms_norm(q, part == 0 ? qnw : knw, eps);
+                    q = stock_glm_rope(q, c, s);
+                }
+                return mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0);
+            };
+            return std::array<mx::array, 3>{lane(0), lane(1), lane(2)};
+        };
+        for (mx::Dtype dt : dtypes) {
+            const int rows = 13;
+            const auto qkv = mx::astype(
+                mx::random::normal({rows, 3 * GlmVision::kHeads * GlmVision::kHeadDim}, mx::float32, 0.0f, 0.75f,
+                                   mx::random::key(1201 + static_cast<int>(dt.size()))),
+                dt);
+            const auto qnw = mx::astype(
+                mx::abs(mx::random::normal({GlmVision::kHeadDim}, mx::float32, 0.0f, 0.4f, mx::random::key(1202))) +
+                    mx::array(0.25f, mx::float32),
+                dt);
+            const auto knw = mx::astype(
+                mx::abs(mx::random::normal({GlmVision::kHeadDim}, mx::float32, 0.0f, 0.4f, mx::random::key(1203))) +
+                    mx::array(0.25f, mx::float32),
+                dt);
+            const auto ang = mx::random::normal({rows, 1, GlmVision::kHeadDim}, mx::float32, 0.0f, 1.1f,
+                                                mx::random::key(1204));
+            const auto c = mx::cos(ang);
+            const auto s = mx::sin(ang);
+            mx::eval(qkv, qnw, knw, c, s);
+            const auto ref = stock_glm(qkv, qnw, knw, c, s, GlmVision::kRmsEps);
+
+            std::array<mx::array, 3> fused{mx::array(0.0f), mx::array(0.0f), mx::array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_GLM_VISION_FUSED", "1");
+                reset_glm_vision_qkv_norm_rope_hit_count();
+                fused = GlmVision::qkv_norm_rope_pack(qkv, qnw, knw, c, s, GlmVision::kRmsEps);
+                require(glm_vision_qkv_norm_rope_hit_count() == 1, "GlmVision fused hit +1");
+            }
+            for (int i = 0; i < 3; ++i) {
+                require(vision_memcmp_eq(fused[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                        "GlmVision fused 0-ULP mismatch");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_GLM_VISION_FUSED", "0");
+                reset_glm_vision_qkv_norm_rope_hit_count();
+                auto off_out = GlmVision::qkv_norm_rope_pack(qkv, qnw, knw, c, s, GlmVision::kRmsEps);
+                require(glm_vision_qkv_norm_rope_hit_count() == 0, "GlmVision env=0 hit 0");
+                for (int i = 0; i < 3; ++i) {
+                    require(vision_memcmp_eq(off_out[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                            "GlmVision env=0 parity mismatch");
+                }
+            }
+        }
+        // Negative-zero with positive norm weights, lazy non-contiguous view, and CPU guard inside env=1.
+        {
+            ScopedEnv on("VESPERFORGE_GLM_VISION_FUSED", "1");
+            const int rows = 5;
+            std::vector<uint16_t> n0(
+                static_cast<size_t>(rows * 3 * GlmVision::kHeads * GlmVision::kHeadDim), 0x8000u);
+            const auto qkv_n0 = mx::view(
+                mx::array(n0.data(), {rows, 3 * GlmVision::kHeads * GlmVision::kHeadDim}, mx::uint16),
+                mx::bfloat16);
+            const auto pos_w = mx::full({GlmVision::kHeadDim}, 1.5f, mx::bfloat16);
+            const auto pos_w_f32 = mx::full({GlmVision::kHeadDim}, 1.5f, mx::float32);
+            const auto c1 = mx::ones({rows, 1, GlmVision::kHeadDim}, mx::float32);
+            const auto s0 = mx::zeros({rows, 1, GlmVision::kHeadDim}, mx::float32);
+            const auto qkv_ctl = mx::astype(
+                mx::random::normal({rows, 3 * GlmVision::kHeads * GlmVision::kHeadDim},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1208)),
+                mx::bfloat16);
+            const auto qkv_src = mx::astype(
+                mx::random::normal({3 * GlmVision::kHeads * GlmVision::kHeadDim, rows},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1209)),
+                mx::bfloat16);
+            const auto qkv_f32 = mx::astype(qkv_ctl, mx::float32);
+            mx::eval(qkv_n0, pos_w, pos_w_f32, c1, s0, qkv_ctl, qkv_src, qkv_f32);
+            mx::synchronize();
+
+            reset_glm_vision_qkv_norm_rope_hit_count();
+            auto fn0 = GlmVision::qkv_norm_rope_pack(qkv_n0, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            auto rn0 = stock_glm(qkv_n0, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            require(glm_vision_qkv_norm_rope_hit_count() == 1 &&
+                        vision_has_neg0_bf16(fn0[0]) && vision_has_neg0_bf16(fn0[1]) &&
+                        vision_memcmp_eq(fn0[0], rn0[0]) && vision_memcmp_eq(fn0[1], rn0[1]) &&
+                        vision_memcmp_eq(fn0[2], rn0[2]),
+                    "GlmVision neg0 parity");
+
+            reset_glm_vision_qkv_norm_rope_hit_count();
+            auto fctl = GlmVision::qkv_norm_rope_pack(qkv_ctl, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            auto rctl = stock_glm(qkv_ctl, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            require(glm_vision_qkv_norm_rope_hit_count() == 1 &&
+                        vision_memcmp_eq(fctl[0], rctl[0]) && vision_memcmp_eq(fctl[1], rctl[1]) &&
+                        vision_memcmp_eq(fctl[2], rctl[2]),
+                    "GlmVision contiguous control hit +1");
+
+            const auto qkv_nc = mx::transpose(qkv_src, {1, 0});
+            reset_glm_vision_qkv_norm_rope_hit_count();
+            auto fnc = GlmVision::qkv_norm_rope_pack(qkv_nc, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            auto rnc = stock_glm(qkv_nc, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+            mx::eval(qkv_nc);
+            require(glm_vision_qkv_norm_rope_hit_count() == 0 && !qkv_nc.flags().row_contiguous &&
+                        vision_memcmp_eq(fnc[0], rnc[0]) && vision_memcmp_eq(fnc[1], rnc[1]) &&
+                        vision_memcmp_eq(fnc[2], rnc[2]),
+                    "GlmVision lazy nc fallback");
+
+            {
+                ScopedDevice cpu(mx::Device::cpu);
+                reset_glm_vision_qkv_norm_rope_hit_count();
+                auto fcpu = GlmVision::qkv_norm_rope_pack(qkv_ctl, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+                auto rcpu = stock_glm(qkv_ctl, pos_w, pos_w, c1, s0, GlmVision::kRmsEps);
+                require(glm_vision_qkv_norm_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu[0], rcpu[0]) && vision_memcmp_eq(fcpu[1], rcpu[1]) &&
+                            vision_memcmp_eq(fcpu[2], rcpu[2]),
+                        "GlmVision CPU bf16 fallback");
+
+                reset_glm_vision_qkv_norm_rope_hit_count();
+                auto fcpu32 = GlmVision::qkv_norm_rope_pack(
+                    qkv_f32, pos_w_f32, pos_w_f32, c1, s0, GlmVision::kRmsEps);
+                auto rcpu32 = stock_glm(qkv_f32, pos_w_f32, pos_w_f32, c1, s0, GlmVision::kRmsEps);
+                require(glm_vision_qkv_norm_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu32[0], rcpu32[0]) && vision_memcmp_eq(fcpu32[1], rcpu32[1]) &&
+                            vision_memcmp_eq(fcpu32[2], rcpu32[2]),
+                        "GlmVision CPU fp32 fallback");
+            }
+        }
+    }
+
+    // 3. DeepSeekV41Vision qkv_split + half_split_rope + transpose
+    {
+        auto stock_ds41 = [](const mx::array& qkv_lin, const mx::array& c, const mx::array& s) {
+            const int n_seq = qkv_lin.shape(0);
+            auto qkv = mx::split(qkv_lin, 3, -1);
+            auto q = mx::transpose(
+                mx::reshape(qkv[0], {1, n_seq, DeepSeekV41Vision::kHeads, DeepSeekV41Vision::kHeadDim}),
+                {0, 2, 1, 3});
+            auto k = mx::transpose(
+                mx::reshape(qkv[1], {1, n_seq, DeepSeekV41Vision::kHeads, DeepSeekV41Vision::kHeadDim}),
+                {0, 2, 1, 3});
+            auto v = mx::transpose(
+                mx::reshape(qkv[2], {1, n_seq, DeepSeekV41Vision::kHeads, DeepSeekV41Vision::kHeadDim}),
+                {0, 2, 1, 3});
+            return std::array<mx::array, 3>{
+                stock_deepseek_rope(q, c, s), stock_deepseek_rope(k, c, s), v};
+        };
+        for (mx::Dtype dt : dtypes) {
+            const int n_seq = 15;
+            const auto qkv = mx::astype(
+                mx::random::normal({n_seq, 3 * DeepSeekV41Vision::kHeads * DeepSeekV41Vision::kHeadDim},
+                                   mx::float32, 0.0f, 0.75f,
+                                   mx::random::key(1301 + static_cast<int>(dt.size()))),
+                dt);
+            const auto ang = mx::random::normal({1, 1, n_seq, DeepSeekV41Vision::kHeadDim / 2},
+                                                mx::float32, 0.0f, 1.1f, mx::random::key(1302));
+            const auto c = mx::cos(ang);
+            const auto s = mx::sin(ang);
+            mx::eval(qkv, c, s);
+            const auto ref = stock_ds41(qkv, c, s);
+
+            std::array<mx::array, 3> fused{mx::array(0.0f), mx::array(0.0f), mx::array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_DS41_VISION_FUSED", "1");
+                reset_ds41_vision_qkv_rope_hit_count();
+                fused = DeepSeekV41Vision::Block::qkv_rope_pack(qkv, c, s);
+                require(ds41_vision_qkv_rope_hit_count() == 1, "DeepSeekV41Vision fused hit +1");
+            }
+            for (int i = 0; i < 3; ++i) {
+                require(vision_memcmp_eq(fused[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                        "DeepSeekV41Vision fused 0-ULP mismatch");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_DS41_VISION_FUSED", "0");
+                reset_ds41_vision_qkv_rope_hit_count();
+                auto off_out = DeepSeekV41Vision::Block::qkv_rope_pack(qkv, c, s);
+                require(ds41_vision_qkv_rope_hit_count() == 0, "DeepSeekV41Vision env=0 hit 0");
+                for (int i = 0; i < 3; ++i) {
+                    require(vision_memcmp_eq(off_out[static_cast<size_t>(i)], ref[static_cast<size_t>(i)]),
+                            "DeepSeekV41Vision env=0 parity mismatch");
+                }
+            }
+        }
+        // Negative-zero, lazy non-contiguous view, and CPU guard inside env=1.
+        {
+            ScopedEnv on("VESPERFORGE_DS41_VISION_FUSED", "1");
+            const int n_seq = 5;
+            std::vector<uint16_t> n0(
+                static_cast<size_t>(n_seq * 3 * DeepSeekV41Vision::kHeads * DeepSeekV41Vision::kHeadDim), 0x8000u);
+            const auto qkv_n0 = mx::view(
+                mx::array(n0.data(), {n_seq, 3 * DeepSeekV41Vision::kHeads * DeepSeekV41Vision::kHeadDim}, mx::uint16),
+                mx::bfloat16);
+            const auto c1 = mx::ones({1, 1, n_seq, DeepSeekV41Vision::kHeadDim / 2}, mx::float32);
+            const auto s0 = mx::zeros({1, 1, n_seq, DeepSeekV41Vision::kHeadDim / 2}, mx::float32);
+            const auto qkv_ctl = mx::astype(
+                mx::random::normal({n_seq, 3 * DeepSeekV41Vision::kHeads * DeepSeekV41Vision::kHeadDim},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1308)),
+                mx::bfloat16);
+            const auto qkv_src = mx::astype(
+                mx::random::normal({3 * DeepSeekV41Vision::kHeads * DeepSeekV41Vision::kHeadDim, n_seq},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1309)),
+                mx::bfloat16);
+            const auto qkv_f32 = mx::astype(qkv_ctl, mx::float32);
+            mx::eval(qkv_n0, c1, s0, qkv_ctl, qkv_src, qkv_f32);
+            mx::synchronize();
+
+            reset_ds41_vision_qkv_rope_hit_count();
+            auto fn0 = DeepSeekV41Vision::Block::qkv_rope_pack(qkv_n0, c1, s0);
+            auto rn0 = stock_ds41(qkv_n0, c1, s0);
+            require(ds41_vision_qkv_rope_hit_count() == 1 && vision_has_neg0_bf16(fn0[0]) &&
+                        vision_memcmp_eq(fn0[0], rn0[0]) && vision_memcmp_eq(fn0[1], rn0[1]) &&
+                        vision_memcmp_eq(fn0[2], rn0[2]),
+                    "DeepSeekV41Vision neg0 parity");
+
+            reset_ds41_vision_qkv_rope_hit_count();
+            auto fctl = DeepSeekV41Vision::Block::qkv_rope_pack(qkv_ctl, c1, s0);
+            auto rctl = stock_ds41(qkv_ctl, c1, s0);
+            require(ds41_vision_qkv_rope_hit_count() == 1 &&
+                        vision_memcmp_eq(fctl[0], rctl[0]) && vision_memcmp_eq(fctl[1], rctl[1]) &&
+                        vision_memcmp_eq(fctl[2], rctl[2]),
+                    "DeepSeekV41Vision contiguous control hit +1");
+
+            const auto qkv_nc = mx::transpose(qkv_src, {1, 0});
+            reset_ds41_vision_qkv_rope_hit_count();
+            auto fnc = DeepSeekV41Vision::Block::qkv_rope_pack(qkv_nc, c1, s0);
+            auto rnc = stock_ds41(qkv_nc, c1, s0);
+            mx::eval(qkv_nc);
+            require(ds41_vision_qkv_rope_hit_count() == 0 && !qkv_nc.flags().row_contiguous &&
+                        vision_memcmp_eq(fnc[0], rnc[0]) && vision_memcmp_eq(fnc[1], rnc[1]) &&
+                        vision_memcmp_eq(fnc[2], rnc[2]),
+                    "DeepSeekV41Vision lazy nc fallback");
+
+            {
+                ScopedDevice cpu(mx::Device::cpu);
+                reset_ds41_vision_qkv_rope_hit_count();
+                auto fcpu = DeepSeekV41Vision::Block::qkv_rope_pack(qkv_ctl, c1, s0);
+                auto rcpu = stock_ds41(qkv_ctl, c1, s0);
+                require(ds41_vision_qkv_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu[0], rcpu[0]) && vision_memcmp_eq(fcpu[1], rcpu[1]) &&
+                            vision_memcmp_eq(fcpu[2], rcpu[2]),
+                        "DeepSeekV41Vision CPU bf16 fallback");
+
+                reset_ds41_vision_qkv_rope_hit_count();
+                auto fcpu32 = DeepSeekV41Vision::Block::qkv_rope_pack(qkv_f32, c1, s0);
+                auto rcpu32 = stock_ds41(qkv_f32, c1, s0);
+                require(ds41_vision_qkv_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fcpu32[0], rcpu32[0]) && vision_memcmp_eq(fcpu32[1], rcpu32[1]) &&
+                            vision_memcmp_eq(fcpu32[2], rcpu32[2]),
+                        "DeepSeekV41Vision CPU fp32 fallback");
+            }
+        }
+    }
+
+    // 4. Inkling2Vision qk_transpose + rotate_pairs + 2D_rope
+    {
+        auto stock_inkling = [](const mx::array& q_lin, const mx::array& k_lin,
+                                const mx::array& c, const mx::array& s) {
+            const int n = q_lin.shape(0);
+            auto q = mx::transpose(
+                mx::reshape(q_lin, {1, n, Inkling2Vision::kHeads, Inkling2Vision::kHeadDim}), {0, 2, 1, 3});
+            auto k = mx::transpose(
+                mx::reshape(k_lin, {1, n, Inkling2Vision::kHeads, Inkling2Vision::kHeadDim}), {0, 2, 1, 3});
+            return std::pair<mx::array, mx::array>{
+                stock_inkling_rope(q, c, s), stock_inkling_rope(k, c, s)};
+        };
+        for (mx::Dtype dt : dtypes) {
+            const int n = 17;
+            const auto ql = mx::astype(
+                mx::random::normal({n, Inkling2Vision::kHeads * Inkling2Vision::kHeadDim}, mx::float32, 0.0f, 0.75f,
+                                   mx::random::key(1401 + static_cast<int>(dt.size()))),
+                dt);
+            const auto kl = mx::astype(
+                mx::random::normal({n, Inkling2Vision::kHeads * Inkling2Vision::kHeadDim}, mx::float32, 0.0f, 0.75f,
+                                   mx::random::key(1402 + static_cast<int>(dt.size()))),
+                dt);
+            const auto ang = mx::random::normal({1, 1, n, Inkling2Vision::kHeadDim}, mx::float32, 0.0f, 1.1f,
+                                                mx::random::key(1403));
+            const auto c = mx::cos(ang);
+            const auto s = mx::sin(ang);
+            mx::eval(ql, kl, c, s);
+            const auto [rq, rk] = stock_inkling(ql, kl, c, s);
+
+            mx::array fq(0.0f), fk(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_VISION_FUSED", "1");
+                reset_inkling2_vision_qk_rope_hit_count();
+                std::tie(fq, fk) = Inkling2Vision::Block::qk_rope_pack(ql, kl, c, s);
+                require(inkling2_vision_qk_rope_hit_count() == 1, "Inkling2Vision fused hit +1");
+            }
+            require(vision_memcmp_eq(fq, rq) && vision_memcmp_eq(fk, rk),
+                    "Inkling2Vision fused 0-ULP mismatch");
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_VISION_FUSED", "0");
+                reset_inkling2_vision_qk_rope_hit_count();
+                auto [oq, ok] = Inkling2Vision::Block::qk_rope_pack(ql, kl, c, s);
+                require(inkling2_vision_qk_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(oq, rq) && vision_memcmp_eq(ok, rk),
+                        "Inkling2Vision env=0 parity mismatch");
+            }
+        }
+        // Negative-zero, lazy non-contiguous view, and CPU guard inside env=1.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_VISION_FUSED", "1");
+            const int n = 5;
+            std::vector<uint16_t> n0(
+                static_cast<size_t>(n * Inkling2Vision::kHeads * Inkling2Vision::kHeadDim), 0x8000u);
+            const auto q_n0 = mx::view(
+                mx::array(n0.data(), {n, Inkling2Vision::kHeads * Inkling2Vision::kHeadDim}, mx::uint16),
+                mx::bfloat16);
+            const auto c1 = mx::ones({1, 1, n, Inkling2Vision::kHeadDim}, mx::float32);
+            const auto s0 = mx::zeros({1, 1, n, Inkling2Vision::kHeadDim}, mx::float32);
+            const auto q_ctl = mx::astype(
+                mx::random::normal({n, Inkling2Vision::kHeads * Inkling2Vision::kHeadDim},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1408)),
+                mx::bfloat16);
+            const auto q_src = mx::astype(
+                mx::random::normal({Inkling2Vision::kHeads * Inkling2Vision::kHeadDim, n},
+                                   mx::float32, 0.0f, 0.5f, mx::random::key(1409)),
+                mx::bfloat16);
+            const auto q_f32 = mx::astype(q_ctl, mx::float32);
+            mx::eval(q_n0, c1, s0, q_ctl, q_src, q_f32);
+            mx::synchronize();
+
+            reset_inkling2_vision_qk_rope_hit_count();
+            auto [fqn0, fkn0] = Inkling2Vision::Block::qk_rope_pack(q_n0, q_n0, c1, s0);
+            auto [rqn0, rkn0] = stock_inkling(q_n0, q_n0, c1, s0);
+            require(inkling2_vision_qk_rope_hit_count() == 1 && vision_has_neg0_bf16(fqn0) &&
+                        vision_memcmp_eq(fqn0, rqn0) && vision_memcmp_eq(fkn0, rkn0),
+                    "Inkling2Vision neg0 parity");
+
+            reset_inkling2_vision_qk_rope_hit_count();
+            auto [fqctl, fkctl] = Inkling2Vision::Block::qk_rope_pack(q_ctl, q_n0, c1, s0);
+            auto [rqctl, rkctl] = stock_inkling(q_ctl, q_n0, c1, s0);
+            require(inkling2_vision_qk_rope_hit_count() == 1 &&
+                        vision_memcmp_eq(fqctl, rqctl) && vision_memcmp_eq(fkctl, rkctl),
+                    "Inkling2Vision contiguous control hit +1");
+
+            const auto q_nc = mx::transpose(q_src, {1, 0});
+            reset_inkling2_vision_qk_rope_hit_count();
+            auto [fqnc, fknc] = Inkling2Vision::Block::qk_rope_pack(q_nc, q_n0, c1, s0);
+            auto [rqnc, rknc] = stock_inkling(q_nc, q_n0, c1, s0);
+            mx::eval(q_nc);
+            require(inkling2_vision_qk_rope_hit_count() == 0 && !q_nc.flags().row_contiguous &&
+                        vision_memcmp_eq(fqnc, rqnc) && vision_memcmp_eq(fknc, rknc),
+                    "Inkling2Vision lazy nc fallback");
+
+            {
+                ScopedDevice cpu(mx::Device::cpu);
+                reset_inkling2_vision_qk_rope_hit_count();
+                auto [fqcpu, fkcpu] = Inkling2Vision::Block::qk_rope_pack(q_ctl, q_n0, c1, s0);
+                auto [rqcpu, rkcpu] = stock_inkling(q_ctl, q_n0, c1, s0);
+                require(inkling2_vision_qk_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fqcpu, rqcpu) && vision_memcmp_eq(fkcpu, rkcpu),
+                        "Inkling2Vision CPU bf16 fallback");
+
+                reset_inkling2_vision_qk_rope_hit_count();
+                auto [fqcpu32, fkcpu32] = Inkling2Vision::Block::qk_rope_pack(q_f32, q_f32, c1, s0);
+                auto [rqcpu32, rkcpu32] = stock_inkling(q_f32, q_f32, c1, s0);
+                require(inkling2_vision_qk_rope_hit_count() == 0 &&
+                            vision_memcmp_eq(fqcpu32, rqcpu32) && vision_memcmp_eq(fkcpu32, rkcpu32),
+                        "Inkling2Vision CPU fp32 fallback");
+            }
+        }
+    }
+    std::printf("{\"case\":\"fused_vision_attention_prep\",\"zero_ulp\":true,\"pass\":true}\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1906,6 +2473,11 @@ int main(int argc, char** argv) {
     try {
         require(mx::is_available(mx::Device::gpu), "native vision tests require a GPU");
         mx::set_default_device(mx::Device::gpu);
+        test_fused_vision_attention_prep_0_ulp_and_guards();
+        reset_qwen_vision_qkv_rope_pad_hit_count();
+        reset_glm_vision_qkv_norm_rope_hit_count();
+        reset_ds41_vision_qkv_rope_hit_count();
+        reset_inkling2_vision_qk_rope_hit_count();
         test_qwen_rope_dispatch();
         {
             const auto blocks = synthetic_qwen_blocks();
@@ -1920,6 +2492,10 @@ int main(int argc, char** argv) {
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
         test_inkling2_vision_zero_ulp(std::filesystem::path(argv[1]));
         test_deepseek41_vision_zero_ulp(std::filesystem::path(argv[1]));
+        require(qwen_vision_qkv_rope_pad_hit_count() > 0, "QwenVision production path hit");
+        require(glm_vision_qkv_norm_rope_hit_count() > 0, "GlmVision production path hit");
+        require(ds41_vision_qkv_rope_hit_count() > 0, "DeepSeekV41Vision production path hit");
+        require(inkling2_vision_qk_rope_hit_count() > 0, "Inkling2Vision production path hit");
         std::printf("{\"status\":\"pass\"}\n");
         return 0;
     } catch (const std::exception& failure) {

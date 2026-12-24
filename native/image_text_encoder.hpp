@@ -48,6 +48,14 @@ Array build_interleaved_mrope_axes(std::array<int, 3> mrope_section);
 Array apply_interleaved_mrope(const Array& x, const Array& positions,
                               std::array<int, 3> mrope_section, float rope_theta);
 
+// Applies Q/K RMSNorm, interleaved M-RoPE, and SDPA head-major pack
+// [L, H, D] -> [1, H, L, D].
+Array qk_norm_mrope_pack(const Array& x, const Array& norm_w,
+                         const Array& cosine, const Array& sine, float eps);
+
+uint64_t qk_norm_mrope_pack_hit_count() noexcept;
+void reset_qk_norm_mrope_pack_hit_count() noexcept;
+
 // Encodes bare token IDs [0..rows-1] through layers [0..cfg.num_layers-1],
 // optionally applying the final RMSNorm according to cfg.apply_final_norm.
 Array encode_qwen3_text(const Weights& w, std::span<const uint32_t> token_ids,

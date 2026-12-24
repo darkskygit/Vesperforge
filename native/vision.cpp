@@ -1,15 +1,21 @@
 #include "vision.h"
+#include "metal_kernel.hpp"
 #include "stream_sync.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <mlx/mlx.h>
+#include <mlx/primitives.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -44,6 +50,351 @@ constexpr int attention_head_dim = 80;
 constexpr int position_grid = 48;
 constexpr int merged_size = hidden_size * merge_size * merge_size;
 constexpr uint64_t default_max_image_pixels = 64ull * 1024ull * 1024ull;
+
+std::atomic<uint64_t> g_qwen_vision_qkv_rope_pad_hits{0};
+std::atomic<uint64_t> g_glm_vision_qkv_norm_rope_hits{0};
+std::atomic<uint64_t> g_ds41_vision_qkv_rope_hits{0};
+std::atomic<uint64_t> g_inkling2_vision_qk_rope_hits{0};
+
+[[maybe_unused]] uint64_t qwen_vision_qkv_rope_pad_hit_count() noexcept {
+    return g_qwen_vision_qkv_rope_pad_hits.load(std::memory_order_relaxed);
+}
+[[maybe_unused]] void reset_qwen_vision_qkv_rope_pad_hit_count() noexcept {
+    g_qwen_vision_qkv_rope_pad_hits.store(0, std::memory_order_relaxed);
+}
+
+[[maybe_unused]] uint64_t glm_vision_qkv_norm_rope_hit_count() noexcept {
+    return g_glm_vision_qkv_norm_rope_hits.load(std::memory_order_relaxed);
+}
+[[maybe_unused]] void reset_glm_vision_qkv_norm_rope_hit_count() noexcept {
+    g_glm_vision_qkv_norm_rope_hits.store(0, std::memory_order_relaxed);
+}
+
+[[maybe_unused]] uint64_t ds41_vision_qkv_rope_hit_count() noexcept {
+    return g_ds41_vision_qkv_rope_hits.load(std::memory_order_relaxed);
+}
+[[maybe_unused]] void reset_ds41_vision_qkv_rope_hit_count() noexcept {
+    g_ds41_vision_qkv_rope_hits.store(0, std::memory_order_relaxed);
+}
+
+[[maybe_unused]] uint64_t inkling2_vision_qk_rope_hit_count() noexcept {
+    return g_inkling2_vision_qk_rope_hits.load(std::memory_order_relaxed);
+}
+[[maybe_unused]] void reset_inkling2_vision_qk_rope_hit_count() noexcept {
+    g_inkling2_vision_qk_rope_hits.store(0, std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_QWEN_VISION_FUSED=0 to disable the fused QwenVision QKV split,
+// RoPE, and head-dim padding Metal kernel for A/B runs.
+bool qwen_vision_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_QWEN_VISION_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Set VESPERFORGE_GLM_VISION_FUSED=0 to disable the fused GlmVision QKV split,
+// Q/K RMSNorm, RoPE, and transpose Metal kernel for A/B runs.
+bool glm_vision_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_GLM_VISION_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Set VESPERFORGE_DS41_VISION_FUSED=0 to disable the fused DeepSeekV41Vision QKV
+// split, half-split RoPE, and transpose Metal kernel for A/B runs.
+bool ds41_vision_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_DS41_VISION_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Set VESPERFORGE_INKLING2_VISION_FUSED=0 to disable the fused Inkling2Vision Q/K
+// transpose, pair rotation, and 2D RoPE Metal kernel for A/B runs.
+bool inkling2_vision_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_INKLING2_VISION_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+bool vision_fused_dtype(mx::Dtype dt) noexcept {
+    return dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32;
+}
+
+bool is_vision_row_contiguous(const mx::array& a, int depth = 0) {
+    if (depth > 16) {
+        return false;
+    }
+    if (a.status() != mx::array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
+        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
+        return a.inputs().size() == 1 && is_vision_row_contiguous(a.inputs()[0], depth + 1);
+    }
+    if (op.starts_with("Compiled")) {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (!is_vision_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
+        op == "Maximum" || op == "Minimum") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& raw_in : a.inputs()) {
+            const mx::array& in = (raw_in.status() == mx::array::Status::unscheduled &&
+                                   raw_in.has_primitive() &&
+                                   std::string_view(raw_in.primitive().name()) == "Broadcast" &&
+                                   raw_in.inputs().size() == 1)
+                                      ? raw_in.inputs()[0]
+                                      : raw_in;
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_vision_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_vision_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM" || op == "Full" || op == "RandomBits" ||
+           op == "RMSNorm" || op == "LayerNorm";
+}
+
+inline constexpr auto kQwenVisionQkvRopePadSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t head = size_t(threadgroup_position_in_grid.x);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const size_t frame = size_t(threadgroup_position_in_grid.z);
+    const uint tid = thread_position_in_threadgroup.x;
+    constexpr size_t D4 = 18ul;
+    constexpr size_t HALF4 = 9ul;
+    constexpr size_t PAD4 = 20ul;
+    const size_t out_base4 = ((frame * size_t(num_heads) + head) * size_t(frame_rows) + row) * PAD4;
+    device packed_vec<T, 4>* qo4 = (device packed_vec<T, 4>*)q_out + out_base4;
+    device packed_vec<T, 4>* ko4 = (device packed_vec<T, 4>*)k_out + out_base4;
+    device packed_vec<T, 4>* vo4 = (device packed_vec<T, 4>*)v_out + out_base4;
+
+    if (tid < 18u) {
+        const size_t fr_base = frame * size_t(frame_rows) + row;
+        const size_t q_base4 = ((fr_base * 3ul + 0ul) * size_t(num_heads) + head) * D4;
+        const size_t k_base4 = ((fr_base * 3ul + 1ul) * size_t(num_heads) + head) * D4;
+        const size_t v_base4 = ((fr_base * 3ul + 2ul) * size_t(num_heads) + head) * D4;
+        const size_t cs_base4 = fr_base * D4;
+        const device packed_vec<T, 4>* qkv4 = (const device packed_vec<T, 4>*)qkv;
+        const device packed_float4* c4 = (const device packed_float4*)cosine + cs_base4;
+        const device packed_float4* s4 = (const device packed_float4*)sine + cs_base4;
+
+        const size_t idx = size_t(tid);
+        const float4 cv = float4(c4[idx]);
+        const float4 sv = float4(s4[idx]);
+        if (tid < 9u) {
+            const float4 q1 = float4(vec<T, 4>(qkv4[q_base4 + idx]));
+            const float4 q2 = float4(vec<T, 4>(qkv4[q_base4 + idx + HALF4]));
+            qo4[idx] = packed_vec<T, 4>(vec<T, 4>(q1 * cv + (-q2) * sv));
+            const float4 k1 = float4(vec<T, 4>(qkv4[k_base4 + idx]));
+            const float4 k2 = float4(vec<T, 4>(qkv4[k_base4 + idx + HALF4]));
+            ko4[idx] = packed_vec<T, 4>(vec<T, 4>(k1 * cv + (-k2) * sv));
+        } else {
+            const float4 q2 = float4(vec<T, 4>(qkv4[q_base4 + idx]));
+            const float4 q1 = float4(vec<T, 4>(qkv4[q_base4 + idx - HALF4]));
+            qo4[idx] = packed_vec<T, 4>(vec<T, 4>(q2 * cv + q1 * sv));
+            const float4 k2 = float4(vec<T, 4>(qkv4[k_base4 + idx]));
+            const float4 k1 = float4(vec<T, 4>(qkv4[k_base4 + idx - HALF4]));
+            ko4[idx] = packed_vec<T, 4>(vec<T, 4>(k2 * cv + k1 * sv));
+        }
+        vo4[idx] = qkv4[v_base4 + idx];
+    } else if (tid < 20u) {
+        const size_t idx = size_t(tid);
+        const packed_vec<T, 4> zero4 = packed_vec<T, 4>(vec<T, 4>(T(0)));
+        qo4[idx] = zero4;
+        ko4[idx] = zero4;
+        vo4[idx] = zero4;
+    }
+)metal";
+
+inline constexpr auto kGlmVisionQkvNormRopeSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t head = size_t(threadgroup_position_in_grid.x);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    constexpr size_t D4 = 16ul;
+    constexpr size_t HALF4 = 8ul;
+    const size_t q_base4 = ((row * 3ul + 0ul) * size_t(num_heads) + head) * D4;
+    const size_t k_base4 = ((row * 3ul + 1ul) * size_t(num_heads) + head) * D4;
+    const size_t v_base4 = ((row * 3ul + 2ul) * size_t(num_heads) + head) * D4;
+    const size_t out_base4 = (head * size_t(rows) + row) * D4;
+    const size_t cs_base4 = row * D4;
+
+    const device packed_vec<T, 4>* qkv4 = (const device packed_vec<T, 4>*)qkv;
+    const device packed_vec<T, 4>* qnw4 = (const device packed_vec<T, 4>*)q_norm_w;
+    const device packed_vec<T, 4>* knw4 = (const device packed_vec<T, 4>*)k_norm_w;
+    const device packed_float4* c4 = (const device packed_float4*)cosine + cs_base4;
+    const device packed_float4* s4 = (const device packed_float4*)sine + cs_base4;
+    device packed_vec<T, 4>* qo4 = (device packed_vec<T, 4>*)q_out + out_base4;
+    device packed_vec<T, 4>* ko4 = (device packed_vec<T, 4>*)k_out + out_base4;
+    device packed_vec<T, 4>* vo4 = (device packed_vec<T, 4>*)v_out + out_base4;
+
+    float4 cv = float4(0.0f);
+    float4 sv = float4(0.0f);
+    if (lane < 16u) {
+        cv = float4(c4[lane]);
+        sv = float4(s4[lane]);
+    }
+
+    alignas(16) threadgroup packed_vec<T, 4> smem4[16];
+
+    float4 qv = float4(0.0f);
+    float qsq = 0.0f;
+    if (lane < 16u) {
+        qv = float4(vec<T, 4>(qkv4[q_base4 + size_t(lane)]));
+        qsq = metal::fma(qv.x, qv.x, qsq);
+        qsq = metal::fma(qv.y, qv.y, qsq);
+        qsq = metal::fma(qv.z, qv.z, qsq);
+        qsq = metal::fma(qv.w, qv.w, qsq);
+    }
+    const float q_inv_rms = metal::precise::rsqrt(simd_sum(qsq) / float(dim) + eps);
+    if (lane < 16u) {
+        const vec<T, 4> nw = vec<T, 4>(qnw4[lane]);
+        smem4[lane] = packed_vec<T, 4>(nw * vec<T, 4>(qv * q_inv_rms));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8u) {
+        const float4 x1 = float4(vec<T, 4>(smem4[lane]));
+        const float4 x2 = float4(vec<T, 4>(smem4[lane + HALF4]));
+        qo4[lane] = packed_vec<T, 4>(vec<T, 4>(x1 * cv + (-x2) * sv));
+    } else if (lane < 16u) {
+        const float4 x2 = float4(vec<T, 4>(smem4[lane]));
+        const float4 x1 = float4(vec<T, 4>(smem4[lane - HALF4]));
+        qo4[lane] = packed_vec<T, 4>(vec<T, 4>(x2 * cv + x1 * sv));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 kv = float4(0.0f);
+    float ksq = 0.0f;
+    if (lane < 16u) {
+        kv = float4(vec<T, 4>(qkv4[k_base4 + size_t(lane)]));
+        ksq = metal::fma(kv.x, kv.x, ksq);
+        ksq = metal::fma(kv.y, kv.y, ksq);
+        ksq = metal::fma(kv.z, kv.z, ksq);
+        ksq = metal::fma(kv.w, kv.w, ksq);
+    }
+    const float k_inv_rms = metal::precise::rsqrt(simd_sum(ksq) / float(dim) + eps);
+    if (lane < 16u) {
+        const vec<T, 4> nw = vec<T, 4>(knw4[lane]);
+        smem4[lane] = packed_vec<T, 4>(nw * vec<T, 4>(kv * k_inv_rms));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8u) {
+        const float4 x1 = float4(vec<T, 4>(smem4[lane]));
+        const float4 x2 = float4(vec<T, 4>(smem4[lane + HALF4]));
+        ko4[lane] = packed_vec<T, 4>(vec<T, 4>(x1 * cv + (-x2) * sv));
+    } else if (lane < 16u) {
+        const float4 x2 = float4(vec<T, 4>(smem4[lane]));
+        const float4 x1 = float4(vec<T, 4>(smem4[lane - HALF4]));
+        ko4[lane] = packed_vec<T, 4>(vec<T, 4>(x2 * cv + x1 * sv));
+    }
+
+    if (lane < 16u) {
+        vo4[lane] = qkv4[v_base4 + size_t(lane)];
+    }
+)metal";
+
+inline constexpr auto kDs41VisionQkvRopeSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t tid = size_t(thread_position_in_grid.x);
+    const size_t row = size_t(thread_position_in_grid.y);
+    constexpr size_t D4 = 16ul;
+    constexpr size_t HALF4 = 8ul;
+    const size_t head = tid >> 3;
+    const size_t f4 = tid & 7ul;
+    if (head >= size_t(num_heads) || row >= size_t(rows)) {
+        return;
+    }
+
+    const size_t q_base4 = ((row * 3ul + 0ul) * size_t(num_heads) + head) * D4;
+    const size_t k_base4 = ((row * 3ul + 1ul) * size_t(num_heads) + head) * D4;
+    const size_t v_base4 = ((row * 3ul + 2ul) * size_t(num_heads) + head) * D4;
+    const size_t out_base4 = (head * size_t(rows) + row) * D4;
+    const size_t cs_base4 = row * HALF4;
+
+    const device packed_vec<T, 4>* qkv4 = (const device packed_vec<T, 4>*)qkv;
+    const device packed_float4* c4 = (const device packed_float4*)cos_r + cs_base4;
+    const device packed_float4* s4 = (const device packed_float4*)sin_r + cs_base4;
+    device packed_vec<T, 4>* qo4 = (device packed_vec<T, 4>*)q_out + out_base4;
+    device packed_vec<T, 4>* ko4 = (device packed_vec<T, 4>*)k_out + out_base4;
+    device packed_vec<T, 4>* vo4 = (device packed_vec<T, 4>*)v_out + out_base4;
+
+    const float4 cv = float4(c4[f4]);
+    const float4 sv = float4(s4[f4]);
+
+    const float4 q1 = float4(vec<T, 4>(qkv4[q_base4 + f4]));
+    const float4 q2 = float4(vec<T, 4>(qkv4[q_base4 + HALF4 + f4]));
+    qo4[f4] = packed_vec<T, 4>(vec<T, 4>(q1 * cv - q2 * sv));
+    qo4[HALF4 + f4] = packed_vec<T, 4>(vec<T, 4>(q2 * cv + q1 * sv));
+
+    const float4 k1 = float4(vec<T, 4>(qkv4[k_base4 + f4]));
+    const float4 k2 = float4(vec<T, 4>(qkv4[k_base4 + HALF4 + f4]));
+    ko4[f4] = packed_vec<T, 4>(vec<T, 4>(k1 * cv - k2 * sv));
+    ko4[HALF4 + f4] = packed_vec<T, 4>(vec<T, 4>(k2 * cv + k1 * sv));
+
+    vo4[f4] = qkv4[v_base4 + f4];
+    vo4[HALF4 + f4] = qkv4[v_base4 + HALF4 + f4];
+)metal";
+
+inline constexpr auto kInkling2VisionQkRopeSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t tid = size_t(thread_position_in_grid.x);
+    const size_t row = size_t(thread_position_in_grid.y);
+    constexpr size_t D4 = 16ul;
+    const size_t head = tid >> 4;
+    const size_t d4 = tid & 15ul;
+    if (head >= size_t(num_heads) || row >= size_t(rows)) {
+        return;
+    }
+
+    const size_t in_base4 = (row * size_t(num_heads) + head) * D4;
+    const size_t out_base4 = (head * size_t(rows) + row) * D4;
+    const size_t cs_base4 = row * D4;
+
+    const device packed_vec<T, 4>* q4 = (const device packed_vec<T, 4>*)q_in + in_base4;
+    const device packed_vec<T, 4>* k4 = (const device packed_vec<T, 4>*)k_in + in_base4;
+    const device packed_float4* c4 = (const device packed_float4*)cosine + cs_base4;
+    const device packed_float4* s4 = (const device packed_float4*)sine + cs_base4;
+    device packed_vec<T, 4>* qo4 = (device packed_vec<T, 4>*)q_out + out_base4;
+    device packed_vec<T, 4>* ko4 = (device packed_vec<T, 4>*)k_out + out_base4;
+
+    const float4 cv = float4(c4[d4]);
+    const float4 sv = float4(s4[d4]);
+
+    const float4 qv = float4(vec<T, 4>(q4[d4]));
+    const float4 qr = float4(-qv.y, qv.x, -qv.w, qv.z);
+    qo4[d4] = packed_vec<T, 4>(vec<T, 4>(qv * cv + qr * sv));
+
+    const float4 kv = float4(vec<T, 4>(k4[d4]));
+    const float4 kr = float4(-kv.y, kv.x, -kv.w, kv.z);
+    ko4[d4] = packed_vec<T, 4>(vec<T, 4>(kv * cv + kr * sv));
+)metal";
 
 template <typename T, auto Release>
 using CfOwned = std::unique_ptr<std::remove_pointer_t<T>, decltype(Release)>;
@@ -517,11 +868,50 @@ struct VisionBlock {
         return compiled({x, rotated, cosine, sine})[0];
     }
 
-    mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine,
-                         int frames) const {
-        const int frame_rows = x.shape(1);
+    static std::array<mx::array, 3> qkv_rope_pad(
+        const mx::array& qkv_in, const mx::array& cosine, const mx::array& sine, int frames) {
+        const bool shape_ok =
+            mx::default_device() == mx::Device::gpu && frames > 0 &&
+            vision_fused_dtype(qkv_in.dtype()) &&
+            qkv_in.ndim() == 3 && qkv_in.shape(0) == frames && qkv_in.shape(1) > 0 &&
+            qkv_in.shape(2) == 3 * heads * head_dim &&
+            cosine.ndim() == 4 && sine.ndim() == 4 &&
+            cosine.shape(0) == frames && cosine.shape(1) == 1 &&
+            cosine.shape(2) == qkv_in.shape(1) && cosine.shape(3) == head_dim &&
+            sine.shape() == cosine.shape() &&
+            cosine.dtype() == mx::float32 && sine.dtype() == mx::float32 &&
+            qkv_in.size() >= 8 && cosine.size() >= 8 && sine.size() >= 8 &&
+            static_cast<int64_t>(heads) * 32 <= std::numeric_limits<int32_t>::max() &&
+            is_vision_row_contiguous(qkv_in) &&
+            is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+        if (shape_ok && qwen_vision_fused_enabled()) {
+            g_qwen_vision_qkv_rope_pad_hits.fetch_add(1, std::memory_order_relaxed);
+            const int frame_rows = qkv_in.shape(1);
+            static const auto kernel = vf::metal_kernel(
+                "vf_qwen_vision_qkv_rope_pad",
+                {"qkv", "cosine", "sine", "frame_rows", "num_heads"},
+                {"q_out", "k_out", "v_out"},
+                kQwenVisionQkvRopePadSrc,
+                "",
+                true,
+                false);
+            const mx::Shape out_shape{frames, heads, frame_rows, attention_head_dim};
+            auto outs = kernel(
+                {mx::contiguous(qkv_in), mx::contiguous(cosine), mx::contiguous(sine),
+                 mx::array(frame_rows, mx::int32), mx::array(heads, mx::int32)},
+                {out_shape, out_shape, out_shape},
+                {qkv_in.dtype(), qkv_in.dtype(), qkv_in.dtype()},
+                {heads * 32, frame_rows, frames},
+                {32, 1, 1},
+                {{"T", qkv_in.dtype()}},
+                std::nullopt,
+                false,
+                {});
+            return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
+        }
+        const int frame_rows = qkv_in.shape(1);
         const auto qkv_states = mx::transpose(
-            mx::reshape(qkv(norm1(x)), {frames, frame_rows, 3, heads, head_dim}), {2, 0, 3, 1, 4});
+            mx::reshape(qkv_in, {frames, frame_rows, 3, heads, head_dim}), {2, 0, 3, 1, 4});
         auto parts = mx::split(qkv_states, 3, 0);
         for (auto& state : parts) {
             state = mx::squeeze(state, 0);
@@ -532,6 +922,13 @@ struct VisionBlock {
         for (auto& state : parts) {
             state = mx::pad(state, {-1}, {0}, {attention_head_dim - head_dim});
         }
+        return {std::move(parts[0]), std::move(parts[1]), std::move(parts[2])};
+    }
+
+    mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine,
+                         int frames) const {
+        const int frame_rows = x.shape(1);
+        auto parts = qkv_rope_pad(qkv(norm1(x)), cosine, sine, frames);
         auto attention = mx::fast::scaled_dot_product_attention(
             parts[0], parts[1], parts[2], 1.0f / std::sqrt(float(head_dim)));
         attention = mx::slice(attention, {0, 0, 0, 0}, {frames, heads, frame_rows, head_dim});
@@ -805,22 +1202,78 @@ struct GlmVision final : VfVision {
         return compiled({q, rotated, cosine, sine})[0];
     }
 
+    static std::array<mx::array, 3> qkv_norm_rope_pack(
+        const mx::array& qkv_lin, const mx::array& q_norm_w, const mx::array& k_norm_w,
+        const mx::array& cosine, const mx::array& sine, float eps) {
+        const bool shape_ok =
+            mx::default_device() == mx::Device::gpu &&
+            vision_fused_dtype(qkv_lin.dtype()) &&
+            qkv_lin.ndim() == 2 && qkv_lin.shape(0) > 0 &&
+            qkv_lin.shape(1) == 3 * kHeads * kHeadDim &&
+            q_norm_w.ndim() == 1 && q_norm_w.shape(0) == kHeadDim &&
+            k_norm_w.ndim() == 1 && k_norm_w.shape(0) == kHeadDim &&
+            q_norm_w.dtype() == qkv_lin.dtype() && k_norm_w.dtype() == qkv_lin.dtype() &&
+            cosine.ndim() == 3 && sine.ndim() == 3 &&
+            cosine.shape(0) == qkv_lin.shape(0) && cosine.shape(1) == 1 &&
+            cosine.shape(2) == kHeadDim && sine.shape() == cosine.shape() &&
+            cosine.dtype() == mx::float32 && sine.dtype() == mx::float32 &&
+            qkv_lin.size() >= 8 && q_norm_w.size() >= 8 && k_norm_w.size() >= 8 &&
+            cosine.size() >= 8 && sine.size() >= 8 &&
+            static_cast<int64_t>(kHeads) * 32 <= std::numeric_limits<int32_t>::max() &&
+            is_vision_row_contiguous(qkv_lin) &&
+            is_vision_row_contiguous(q_norm_w) && is_vision_row_contiguous(k_norm_w) &&
+            is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+        if (shape_ok && glm_vision_fused_enabled()) {
+            g_glm_vision_qkv_norm_rope_hits.fetch_add(1, std::memory_order_relaxed);
+            const int rows = qkv_lin.shape(0);
+            static const auto kernel = vf::metal_kernel(
+                "vf_glm_vision_qkv_norm_rope",
+                {"qkv", "q_norm_w", "k_norm_w", "cosine", "sine", "rows", "num_heads", "dim", "eps"},
+                {"q_out", "k_out", "v_out"},
+                kGlmVisionQkvNormRopeSrc,
+                "",
+                true,
+                false);
+            const mx::Shape out_shape{1, kHeads, rows, kHeadDim};
+            auto outs = kernel(
+                {mx::contiguous(qkv_lin), mx::contiguous(q_norm_w), mx::contiguous(k_norm_w),
+                 mx::contiguous(cosine), mx::contiguous(sine),
+                 mx::array(rows, mx::int32), mx::array(kHeads, mx::int32),
+                 mx::array(kHeadDim, mx::int32), mx::array(eps, mx::float32)},
+                {out_shape, out_shape, out_shape},
+                {qkv_lin.dtype(), qkv_lin.dtype(), qkv_lin.dtype()},
+                {kHeads * 32, rows, 1},
+                {32, 1, 1},
+                {{"T", qkv_lin.dtype()}},
+                std::nullopt,
+                false,
+                {});
+            return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
+        }
+        const int rows = qkv_lin.shape(0);
+        const auto qkv = mx::reshape(qkv_lin, {rows, 3, kHeads, kHeadDim});
+        const auto lane = [&](int part) {
+            auto q = mx::squeeze(mx::slice(qkv, {0, part, 0, 0}, {rows, part + 1, kHeads, kHeadDim}), 1);
+            if (part != 2) {
+                q = mx::fast::rms_norm(q, part == 0 ? q_norm_w : k_norm_w, eps);
+                q = apply_rope(q, cosine, sine);
+            }
+            return mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0);
+        };
+        return {lane(0), lane(1), lane(2)};
+    }
+
     mx::array forward_block(const mx::array& x, const mx::array& cosine, const mx::array& sine,
                             int block) const {
         const int rows = x.shape(0);
         const auto p = "blocks." + std::to_string(block);
         const auto n = mx::fast::rms_norm(x, at(p + ".norm1.weight"), kRmsEps);
-        const auto qkv = mx::reshape(linear(n, p + ".attn.qkv"), {rows, 3, kHeads, kHeadDim});
-        const auto lane = [&](int part) {
-            auto q = mx::squeeze(mx::slice(qkv, {0, part, 0, 0}, {rows, part + 1, kHeads, kHeadDim}), 1);
-            if (part != 2) {
-                q = mx::fast::rms_norm(q, at(p + (part == 0 ? ".attn.q_norm.weight" : ".attn.k_norm.weight")),
-                                      kRmsEps);
-                q = apply_rope(q, cosine, sine);
-            }
-            return mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0);
-        };
-        auto attn = mx::fast::scaled_dot_product_attention(lane(0), lane(1), lane(2), .125f);
+        auto parts = qkv_norm_rope_pack(
+            linear(n, p + ".attn.qkv"),
+            at(p + ".attn.q_norm.weight"),
+            at(p + ".attn.k_norm.weight"),
+            cosine, sine, kRmsEps);
+        auto attn = mx::fast::scaled_dot_product_attention(parts[0], parts[1], parts[2], .125f);
         attn = mx::reshape(mx::transpose(mx::squeeze(attn, 0), {1, 0, 2}), {rows, kHidden});
         const auto residual = x + linear(attn, p + ".attn.proj");
         return residual + mlp(mx::fast::rms_norm(residual, at(p + ".norm2.weight"), kRmsEps), p + ".mlp");
@@ -974,14 +1427,62 @@ struct Inkling2Vision final : VfVision {
             return compiled({residual, gamma, projection})[0];
         }
 
+        static std::pair<mx::array, mx::array> qk_rope_pack(
+            const mx::array& q_lin, const mx::array& k_lin,
+            const mx::array& cosine, const mx::array& sine) {
+            const bool shape_ok =
+                mx::default_device() == mx::Device::gpu &&
+                vision_fused_dtype(q_lin.dtype()) && k_lin.dtype() == q_lin.dtype() &&
+                q_lin.ndim() == 2 && k_lin.ndim() == 2 &&
+                q_lin.shape(0) > 0 && q_lin.shape() == k_lin.shape() &&
+                q_lin.shape(1) == kHeads * kHeadDim &&
+                cosine.ndim() == 4 && sine.ndim() == 4 &&
+                cosine.shape(0) == 1 && cosine.shape(1) == 1 &&
+                cosine.shape(2) == q_lin.shape(0) && cosine.shape(3) == kHeadDim &&
+                sine.shape() == cosine.shape() &&
+                cosine.dtype() == mx::float32 && sine.dtype() == mx::float32 &&
+                q_lin.size() >= 8 && k_lin.size() >= 8 &&
+                cosine.size() >= 8 && sine.size() >= 8 &&
+                static_cast<int64_t>(kHeads) * 16 <= std::numeric_limits<int32_t>::max() &&
+                is_vision_row_contiguous(q_lin) && is_vision_row_contiguous(k_lin) &&
+                is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+            if (shape_ok && inkling2_vision_fused_enabled()) {
+                g_inkling2_vision_qk_rope_hits.fetch_add(1, std::memory_order_relaxed);
+                const int n = q_lin.shape(0);
+                static const auto kernel = vf::metal_kernel(
+                    "vf_inkling2_vision_qk_rope",
+                    {"q_in", "k_in", "cosine", "sine", "rows", "num_heads"},
+                    {"q_out", "k_out"},
+                    kInkling2VisionQkRopeSrc,
+                    "",
+                    true,
+                    false);
+                const mx::Shape out_shape{1, kHeads, n, kHeadDim};
+                auto outs = kernel(
+                    {mx::contiguous(q_lin), mx::contiguous(k_lin),
+                     mx::contiguous(cosine), mx::contiguous(sine),
+                     mx::array(n, mx::int32), mx::array(kHeads, mx::int32)},
+                    {out_shape, out_shape},
+                    {q_lin.dtype(), k_lin.dtype()},
+                    {kHeads * 16, n, 1},
+                    {kHeads * 16, 1, 1},
+                    {{"T", q_lin.dtype()}},
+                    std::nullopt,
+                    false,
+                    {});
+                return {std::move(outs[0]), std::move(outs[1])};
+            }
+            const int n = q_lin.shape(0);
+            auto q = mx::transpose(mx::reshape(q_lin, {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto k = mx::transpose(mx::reshape(k_lin, {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            return {apply_rope(q, cosine, sine), apply_rope(k, cosine, sine)};
+        }
+
         mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine) const {
             const int n = x.shape(0);
             const auto n1 = ln_1(x);
-            auto q = mx::transpose(mx::reshape(q_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
-            auto k = mx::transpose(mx::reshape(k_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto [q, k] = qk_rope_pack(q_proj(n1), k_proj(n1), cosine, sine);
             auto v = mx::transpose(mx::reshape(v_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
-            q = apply_rope(q, cosine, sine);
-            k = apply_rope(k, cosine, sine);
             auto attn = mx::fast::scaled_dot_product_attention(
                 q, k, v, 1.0f / std::sqrt(static_cast<float>(kHeadDim)));
             attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {n, kHidden});
@@ -1140,7 +1641,7 @@ struct Inkling2Vision final : VfVision {
             mx::array(rope_theta),
             -mx::arange(0, spatial_dim, 2, mx::float32) / static_cast<float>(spatial_dim));
         auto angles_half = mx::reshape(mx::expand_dims(positions, -1) * inv, {n_total, spatial_dim});
-        auto angles = mx::repeat(angles_half, 2, -1);
+        auto angles = mx::reshape(mx::stack({angles_half, angles_half}, -1), {n_total, kHeadDim});
         auto cosine = mx::reshape(mx::cos(angles), {1, 1, n_total, kHeadDim});
         auto sine = mx::reshape(mx::sin(angles), {1, 1, n_total, kHeadDim});
 
@@ -1221,24 +1722,70 @@ struct DeepSeekV41Vision final : VfVision {
             return compiled({gate, up})[0];
         }
 
-        mx::array operator()(
-            const mx::array& x, const mx::array& cos_r, const mx::array& sin_r) const {
-            const int n_seq = x.shape(0);
-            auto h = mx::fast::rms_norm(x, norm1, kRmsEps);
-            auto qkv = mx::split(wqkv(h), 3, -1);
+        static std::array<mx::array, 3> qkv_rope_pack(
+            const mx::array& qkv_lin, const mx::array& cos_r, const mx::array& sin_r) {
+            const bool shape_ok =
+                mx::default_device() == mx::Device::gpu &&
+                vision_fused_dtype(qkv_lin.dtype()) &&
+                qkv_lin.ndim() == 2 && qkv_lin.shape(0) > 0 &&
+                qkv_lin.shape(1) == 3 * kHeads * kHeadDim &&
+                cos_r.ndim() == 4 && sin_r.ndim() == 4 &&
+                cos_r.shape(0) == 1 && cos_r.shape(1) == 1 &&
+                cos_r.shape(2) == qkv_lin.shape(0) && cos_r.shape(3) == kHeadDim / 2 &&
+                sin_r.shape() == cos_r.shape() &&
+                cos_r.dtype() == mx::float32 && sin_r.dtype() == mx::float32 &&
+                qkv_lin.size() >= 8 && cos_r.size() >= 8 && sin_r.size() >= 8 &&
+                static_cast<int64_t>(kHeads) * 8 <= std::numeric_limits<int32_t>::max() &&
+                is_vision_row_contiguous(qkv_lin) &&
+                is_vision_row_contiguous(cos_r) && is_vision_row_contiguous(sin_r);
+            if (shape_ok && ds41_vision_fused_enabled()) {
+                g_ds41_vision_qkv_rope_hits.fetch_add(1, std::memory_order_relaxed);
+                const int n_seq = qkv_lin.shape(0);
+                static const auto kernel = vf::metal_kernel(
+                    "vf_ds41_vision_qkv_rope",
+                    {"qkv", "cos_r", "sin_r", "rows", "num_heads"},
+                    {"q_out", "k_out", "v_out"},
+                    kDs41VisionQkvRopeSrc,
+                    "",
+                    true,
+                    false);
+                const mx::Shape out_shape{1, kHeads, n_seq, kHeadDim};
+                auto outs = kernel(
+                    {mx::contiguous(qkv_lin), mx::contiguous(cos_r), mx::contiguous(sin_r),
+                     mx::array(n_seq, mx::int32), mx::array(kHeads, mx::int32)},
+                    {out_shape, out_shape, out_shape},
+                    {qkv_lin.dtype(), qkv_lin.dtype(), qkv_lin.dtype()},
+                    {kHeads * 8, n_seq, 1},
+                    {kHeads * 8, 1, 1},
+                    {{"T", qkv_lin.dtype()}},
+                    std::nullopt,
+                    false,
+                    {});
+                return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
+            }
+            const int n_seq = qkv_lin.shape(0);
+            auto qkv = mx::split(qkv_lin, 3, -1);
             auto q = mx::transpose(mx::reshape(qkv[0], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
             auto k = mx::transpose(mx::reshape(qkv[1], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
             auto v = mx::transpose(mx::reshape(qkv[2], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
             q = apply_rope_half_split(q, cos_r, sin_r);
             k = apply_rope_half_split(k, cos_r, sin_r);
-            auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 0.125f);
+            return {std::move(q), std::move(k), std::move(v)};
+        }
+
+        mx::array operator()(
+            const mx::array& x, const mx::array& cos_r, const mx::array& sin_r) const {
+            const int n_seq = x.shape(0);
+            auto h = mx::fast::rms_norm(x, norm1, kRmsEps);
+            auto parts = qkv_rope_pack(wqkv(h), cos_r, sin_r);
+            auto attn = mx::fast::scaled_dot_product_attention(parts[0], parts[1], parts[2], 0.125f);
             attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {n_seq, kHidden});
             auto res = x + wo(attn);
 
             auto h2 = mx::fast::rms_norm(res, norm2, kRmsEps);
             auto gu = mx::matmul(h2, mx::transpose(w1_w));
-            auto parts = mx::split(gu, 2, -1);
-            auto act = apply_swiglu(parts[0], parts[1]);
+            auto split_gu = mx::split(gu, 2, -1);
+            auto act = apply_swiglu(split_gu[0], split_gu[1]);
             return res + mx::matmul(act, mx::transpose(w2_w));
         }
     };

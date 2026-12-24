@@ -6,7 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -184,12 +187,228 @@ void test_streaming_vs_resident_0_ulp() {
     std::filesystem::remove_all(dir);
 }
 
+struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnv() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDevice() {
+        mx::set_default_device(prev);
+    }
+    ScopedDevice(const ScopedDevice&) = delete;
+    ScopedDevice& operator=(const ScopedDevice&) = delete;
+};
+
+bool memcmp_eq(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+void test_deltanet_rms_norm_silu_gate_0_ulp_and_guards() {
+    ScopedDevice gpu(mx::Device::gpu);
+    auto stock_ref = [](const Array& x, const Array& z, const Array& nw, float eps) {
+        return mx::fast::rms_norm(x, nw, eps) * (z * mx::sigmoid(z));
+    };
+
+    const mx::Dtype dtypes[] = {mx::bfloat16, mx::float16, mx::float32};
+    for (mx::Dtype dt : dtypes) {
+        for (int dim : {16, 64, 96, 128}) {
+            const int rows = 11, heads = 32;
+            const auto x = mx::astype(
+                mx::random::normal({rows, heads, dim}, mx::float32, 0.0f, 0.8f, mx::random::key(2100 + dim)), dt);
+            const auto z = mx::astype(
+                mx::random::normal({rows, heads, dim}, mx::float32, 0.0f, 3.0f, mx::random::key(2200 + dim)), dt);
+            const auto nw = mx::astype(
+                mx::abs(mx::random::normal({dim}, mx::float32, 0.0f, 0.4f, mx::random::key(2300 + dim))) +
+                    Array(0.25f, mx::float32),
+                dt);
+            mx::eval(x, z, nw);
+            const auto ref = stock_ref(x, z, nw, 1e-6f);
+
+            Array fused_out(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_MOSS_TEXT_FUSED", "1");
+                vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+                fused_out = vf::moss::deltanet_rms_norm_silu_gate(x, z, nw, 1e-6f);
+                mx::eval(fused_out);
+                check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 1,
+                      "moss_deltanet_rms_norm_silu_hit_plus_1");
+            }
+            check(memcmp_eq(fused_out, ref), "moss_deltanet_rms_norm_silu_0_ulp_vs_stock");
+
+            {
+                ScopedEnv off("VESPERFORGE_MOSS_TEXT_FUSED", "0");
+                vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+                const auto off_out = vf::moss::deltanet_rms_norm_silu_gate(x, z, nw, 1e-6f);
+                mx::eval(off_out);
+                check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 0 && memcmp_eq(off_out, ref),
+                      "moss_deltanet_rms_norm_silu_env_off_zero_hits_and_0_ulp");
+            }
+        }
+    }
+
+    // Single-row single-head D=16 boundary and qNaN sample parity.
+    {
+        ScopedEnv on("VESPERFORGE_MOSS_TEXT_FUSED", "1");
+        const auto x1 = mx::astype(
+            mx::random::normal({1, 1, 16}, mx::float32, 0.0f, 0.8f, mx::random::key(2351)), mx::bfloat16);
+        const auto z1 = mx::astype(
+            mx::random::normal({1, 1, 16}, mx::float32, 0.0f, 2.0f, mx::random::key(2352)), mx::bfloat16);
+        const auto nw1 = mx::full({16}, 1.25f, mx::bfloat16);
+        mx::eval(x1, z1, nw1);
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto out1 = vf::moss::deltanet_rms_norm_silu_gate(x1, z1, nw1, 1e-6f);
+        const auto ref1 = stock_ref(x1, z1, nw1, 1e-6f);
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 1 && memcmp_eq(out1, ref1),
+              "moss_deltanet_rms_norm_silu_1x1x16_boundary_0_ulp");
+
+        std::vector<uint16_t> qnan_bits(static_cast<size_t>(2 * 2 * 64), 0x3f80u);
+        qnan_bits[5] = 0x7fc1u;
+        const auto x_qnan = mx::view(Array(qnan_bits.data(), {2, 2, 64}, mx::uint16), mx::bfloat16);
+        const auto z_qnan = mx::full({2, 2, 64}, 1.0f, mx::bfloat16);
+        const auto nw_q = mx::full({64}, 1.25f, mx::bfloat16);
+        mx::eval(x_qnan, z_qnan, nw_q);
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto out_q = vf::moss::deltanet_rms_norm_silu_gate(x_qnan, z_qnan, nw_q, 1e-6f);
+        const auto ref_q = stock_ref(x_qnan, z_qnan, nw_q, 1e-6f);
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 1 && memcmp_eq(out_q, ref_q),
+              "moss_deltanet_rms_norm_silu_qnan_0_ulp");
+    }
+
+    // Positive weight with -0.0 input and positive z preserves exact -0.0 sign bit.
+    {
+        const int rows = 4, heads = 8, dim = 128;
+        std::vector<uint16_t> n0(static_cast<size_t>(rows * heads * dim), 0x8000u);
+        const auto x_n0 = mx::view(Array(n0.data(), {rows, heads, dim}, mx::uint16), mx::bfloat16);
+        const auto z_pos = mx::full({rows, heads, dim}, 2.0f, mx::bfloat16);
+        const auto pos_w = mx::full({dim}, 1.5f, mx::bfloat16);
+        mx::eval(x_n0, z_pos, pos_w);
+
+        ScopedEnv on("VESPERFORGE_MOSS_TEXT_FUSED", "1");
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto fused_n0 = vf::moss::deltanet_rms_norm_silu_gate(x_n0, z_pos, pos_w, 1e-6f);
+        const auto ref_n0 = stock_ref(x_n0, z_pos, pos_w, 1e-6f);
+        auto fc = mx::contiguous(mx::view(fused_n0, mx::uint16));
+        mx::eval(fc);
+        mx::synchronize();
+        bool has_neg0 = false;
+        const auto* p = fc.data<uint16_t>();
+        for (size_t i = 0; i < fc.size(); ++i) {
+            if (p[i] == 0x8000u) {
+                has_neg0 = true;
+                break;
+            }
+        }
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 1 &&
+                  memcmp_eq(fused_n0, ref_n0) && has_neg0,
+              "moss_deltanet_rms_norm_silu_neg0_sign_and_0_ulp");
+    }
+
+    // Lazy non-contiguous view, unsupported dim, and direct CPU negative cases inside env=1.
+    {
+        ScopedEnv on("VESPERFORGE_MOSS_TEXT_FUSED", "1");
+        const int rows = 6, heads = 8, dim = 64;
+        const auto x_ctl = mx::astype(
+            mx::random::normal({rows, heads, dim}, mx::float32, 0.0f, 0.5f, mx::random::key(2400)),
+            mx::bfloat16);
+        const auto x_src = mx::astype(
+            mx::random::normal({heads, rows, dim}, mx::float32, 0.0f, 0.5f, mx::random::key(2401)),
+            mx::bfloat16);
+        const auto z_ok = mx::astype(
+            mx::random::normal({rows, heads, dim}, mx::float32, 0.0f, 1.0f, mx::random::key(2402)),
+            mx::bfloat16);
+        const auto nw = mx::ones({dim}, mx::bfloat16);
+        const auto x_f32 = mx::astype(x_ctl, mx::float32);
+        const auto z_f32 = mx::astype(z_ok, mx::float32);
+        const auto nw_f32 = mx::ones({dim}, mx::float32);
+        mx::eval(x_ctl, x_src, z_ok, nw, x_f32, z_f32, nw_f32);
+        mx::synchronize();
+
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto ctl_out = vf::moss::deltanet_rms_norm_silu_gate(x_ctl, z_ok, nw, 1e-6f);
+        const auto ctl_ref = stock_ref(x_ctl, z_ok, nw, 1e-6f);
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 1 && memcmp_eq(ctl_out, ctl_ref),
+              "moss_deltanet_rms_norm_silu_ctl_hit_plus_1");
+
+        const auto x_nc = mx::transpose(x_src, {1, 0, 2});
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto nc_out = vf::moss::deltanet_rms_norm_silu_gate(x_nc, z_ok, nw, 1e-6f);
+        const auto nc_ref = stock_ref(x_nc, z_ok, nw, 1e-6f);
+        mx::eval(x_nc);
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 0 && !x_nc.flags().row_contiguous &&
+                  memcmp_eq(nc_out, nc_ref),
+              "moss_deltanet_rms_norm_silu_lazy_nc_zero_hits_and_0_ulp");
+
+        const auto x_small = mx::ones({rows, heads, 8}, mx::bfloat16);
+        const auto z_small = mx::ones({rows, heads, 8}, mx::bfloat16);
+        const auto nw_small = mx::ones({8}, mx::bfloat16);
+        mx::eval(x_small, z_small, nw_small);
+        vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+        const auto small_out = vf::moss::deltanet_rms_norm_silu_gate(x_small, z_small, nw_small, 1e-6f);
+        const auto small_ref = stock_ref(x_small, z_small, nw_small, 1e-6f);
+        check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 0 && memcmp_eq(small_out, small_ref),
+              "moss_deltanet_rms_norm_silu_small_dim_zero_hits_and_0_ulp");
+
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+            const auto cpu_bf16 = vf::moss::deltanet_rms_norm_silu_gate(x_ctl, z_ok, nw, 1e-6f);
+            const auto ref_bf16 = stock_ref(x_ctl, z_ok, nw, 1e-6f);
+            check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 0 && memcmp_eq(cpu_bf16, ref_bf16),
+                  "moss_deltanet_rms_norm_silu_cpu_bf16_zero_hits_and_0_ulp");
+
+            vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
+            const auto cpu_f32 = vf::moss::deltanet_rms_norm_silu_gate(x_f32, z_f32, nw_f32, 1e-6f);
+            const auto ref_f32 = stock_ref(x_f32, z_f32, nw_f32, 1e-6f);
+            check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() == 0 && memcmp_eq(cpu_f32, ref_f32),
+                  "moss_deltanet_rms_norm_silu_cpu_f32_zero_hits_and_0_ulp");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
+    test_deltanet_rms_norm_silu_gate_0_ulp_and_guards();
+    vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
     test_should_stream_budget();
     test_streaming_vs_resident_0_ulp();
+    check(vf::moss::deltanet_rms_norm_silu_gate_hit_count() > 0,
+          "moss_deltanet_rms_norm_silu_production_path_hits");
     mx::synchronize();
     if (failures != 0) {
         std::fprintf(stderr, "FAILED %d checks\n", failures);

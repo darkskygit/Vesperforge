@@ -990,10 +990,237 @@ void test_image_text_pipeline_modes() {
     }
 }
 
+void test_qk_norm_mrope_pack_0_ulp_and_guards() {
+    ScopedDefaultDevice gpu(mx::Device::gpu);
+    auto stock_ref = [](const Array& x, const Array& nw, const Array& c, const Array& s, float eps) {
+        const auto y = mx::fast::rms_norm(x, nw, eps);
+        const int rows = y.shape(0);
+        const int heads = y.shape(1);
+        const int dim = y.shape(2);
+        const int half = dim / 2;
+        const auto x1 = mx::astype(mx::slice(y, {0, 0, 0}, {rows, heads, half}), mx::float32);
+        const auto x2 = mx::astype(mx::slice(y, {0, 0, half}, {rows, heads, dim}), mx::float32);
+        const auto r1 = mx::astype(x1 * c - x2 * s, x.dtype());
+        const auto r2 = mx::astype(x2 * c + x1 * s, x.dtype());
+        return mx::transpose(mx::expand_dims(mx::concatenate({r1, r2}, -1), 0), {0, 2, 1, 3});
+    };
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+            return false;
+        }
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    const mx::Dtype dtypes[] = {mx::bfloat16, mx::float16, mx::float32};
+    for (mx::Dtype dt : dtypes) {
+        for (int dim : {16, 64, 96, 128}) {
+            const int rows = 13;
+            const int heads = 8;
+            const int half = dim / 2;
+            const auto x = mx::astype(
+                mx::random::normal({rows, heads, dim}, mx::float32, 0.0f, 0.75f, mx::random::key(300 + dim)), dt);
+            const auto nw = mx::astype(
+                mx::abs(mx::random::normal({dim}, mx::float32, 0.0f, 0.5f, mx::random::key(400 + dim))) +
+                    Array(0.25f, mx::float32),
+                dt);
+            const auto ang = mx::random::normal({rows, 1, half}, mx::float32, 0.0f, 1.2f, mx::random::key(500 + dim));
+            const auto c = mx::cos(ang);
+            const auto s = mx::sin(ang);
+            mx::eval(x, nw, c, s);
+
+            Array fused_out(0.0f);
+            {
+                ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_FUSED", "1");
+                reset_qk_norm_mrope_pack_hit_count();
+                fused_out = qk_norm_mrope_pack(x, nw, c, s, 1e-6f);
+                mx::eval(fused_out);
+                check(qk_norm_mrope_pack_hit_count() == 1, "qk_norm_mrope_pack_hit_plus_1");
+            }
+            const auto ref_out = stock_ref(x, nw, c, s, 1e-6f);
+            check(memcmp_eq(fused_out, ref_out), "qk_norm_mrope_pack_0_ulp_vs_stock");
+
+            {
+                ScopedEnvVar off("VESPERFORGE_IMAGE_TEXT_FUSED", "0");
+                reset_qk_norm_mrope_pack_hit_count();
+                const auto off_out = qk_norm_mrope_pack(x, nw, c, s, 1e-6f);
+                mx::eval(off_out);
+                check(qk_norm_mrope_pack_hit_count() == 0 && memcmp_eq(off_out, ref_out),
+                      "qk_norm_mrope_pack_env_off_zero_hits_and_0_ulp");
+            }
+        }
+    }
+
+    // Single-row single-head D=16 (8-element trig boundary) and qNaN sample parity.
+    {
+        ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_FUSED", "1");
+        const auto x1 = synth_bf16({1, 1, 16}, 601);
+        const auto nw1 = synth_norm(16, 602);
+        const auto ang1 = mx::random::normal({1, 1, 8}, mx::float32, 0.0f, 1.0f, mx::random::key(603));
+        const auto c1 = mx::cos(ang1);
+        const auto s1 = mx::sin(ang1);
+        mx::eval(x1, nw1, c1, s1);
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto out1 = qk_norm_mrope_pack(x1, nw1, c1, s1, 1e-6f);
+        const auto ref1 = stock_ref(x1, nw1, c1, s1, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 1 && memcmp_eq(out1, ref1),
+              "qk_norm_mrope_pack_1x1x16_boundary_0_ulp");
+
+        std::vector<uint16_t> qnan_bits(static_cast<size_t>(2 * 2 * 64), 0x3f80u);
+        qnan_bits[3] = 0x7fc1u;
+        qnan_bits[70] = 0x7fc1u;
+        const auto x_qnan = mx::view(Array(qnan_bits.data(), {2, 2, 64}, mx::uint16), mx::bfloat16);
+        const auto nw_q = synth_norm(64, 604);
+        const auto ang_q = mx::random::normal({2, 1, 32}, mx::float32, 0.0f, 1.0f, mx::random::key(605));
+        const auto c_q = mx::cos(ang_q);
+        const auto s_q = mx::sin(ang_q);
+        mx::eval(x_qnan, nw_q, c_q, s_q);
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto out_q = qk_norm_mrope_pack(x_qnan, nw_q, c_q, s_q, 1e-6f);
+        const auto ref_q = stock_ref(x_qnan, nw_q, c_q, s_q, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 1 && memcmp_eq(out_q, ref_q),
+              "qk_norm_mrope_pack_qnan_0_ulp");
+    }
+
+    // Positive weight with -0.0 input and cos=1, sin=0 must preserve exact -0.0 sign bit.
+    {
+        const int rows = 4, heads = 4, dim = 128, half = 64;
+        std::vector<uint16_t> neg0_bits(static_cast<size_t>(rows * heads * dim), 0x8000u);
+        const auto x_neg0 = mx::view(Array(neg0_bits.data(), {rows, heads, dim}, mx::uint16), mx::bfloat16);
+        const auto pos_w = mx::full({dim}, 1.5f, mx::bfloat16);
+        const auto ones_c = mx::ones({rows, 1, half}, mx::float32);
+        const auto zeros_s = mx::zeros({rows, 1, half}, mx::float32);
+        mx::eval(x_neg0, pos_w, ones_c, zeros_s);
+
+        ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_FUSED", "1");
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto fused_n0 = qk_norm_mrope_pack(x_neg0, pos_w, ones_c, zeros_s, 1e-6f);
+        const auto ref_n0 = stock_ref(x_neg0, pos_w, ones_c, zeros_s, 1e-6f);
+        auto fc = mx::contiguous(mx::view(fused_n0, mx::uint16));
+        mx::eval(fc);
+        mx::synchronize();
+        bool has_neg0 = false;
+        const auto* p = fc.data<uint16_t>();
+        for (size_t i = 0; i < fc.size(); ++i) {
+            if (p[i] == 0x8000u) {
+                has_neg0 = true;
+                break;
+            }
+        }
+        check(qk_norm_mrope_pack_hit_count() == 1 && memcmp_eq(fused_n0, ref_n0) && has_neg0,
+              "qk_norm_mrope_pack_neg0_sign_and_0_ulp");
+    }
+
+    // Lazy non-contiguous views, lazy cos(transpose), negative shape, and CPU guards inside env=1.
+    {
+        ScopedEnvVar on("VESPERFORGE_IMAGE_TEXT_FUSED", "1");
+        const int rows = 6, heads = 4, dim = 64, half = 32;
+        const auto x_ctl = synth_bf16({rows, heads, dim}, 700);
+        const auto x_src = synth_bf16({heads, rows, dim}, 701);
+        const auto nw = synth_norm(dim, 702);
+        const auto ang = mx::random::normal({rows, 1, half}, mx::float32, 0.0f, 1.0f, mx::random::key(703));
+        const auto c = mx::cos(ang);
+        const auto s = mx::sin(ang);
+        const auto ang_t_src = mx::random::normal({half, 1, rows}, mx::float32, 0.0f, 1.0f, mx::random::key(706));
+        mx::eval(x_ctl, x_src, nw, c, s, ang_t_src);
+        mx::synchronize();
+
+        // Contiguous control hits +1.
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto ctl_out = qk_norm_mrope_pack(x_ctl, nw, c, s, 1e-6f);
+        const auto ctl_ref = stock_ref(x_ctl, nw, c, s, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 1 && memcmp_eq(ctl_out, ctl_ref),
+              "qk_norm_mrope_pack_ctl_hit_plus_1");
+
+        // Lazy non-contiguous transpose of x hits +0 and matches stock.
+        const auto x_lazy_nc = mx::transpose(x_src, {1, 0, 2});
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto nc_out = qk_norm_mrope_pack(x_lazy_nc, nw, c, s, 1e-6f);
+        const auto nc_ref = stock_ref(x_lazy_nc, nw, c, s, 1e-6f);
+        mx::eval(x_lazy_nc);
+        check(qk_norm_mrope_pack_hit_count() == 0 && !x_lazy_nc.flags().row_contiguous &&
+                  memcmp_eq(nc_out, nc_ref),
+              "qk_norm_mrope_pack_lazy_nc_zero_hits_and_0_ulp");
+
+        // Lazy cos(transpose(...)) inherits non-contiguous strides and hits +0.
+        const auto c_lazy_nc = mx::cos(mx::transpose(ang_t_src, {2, 1, 0}));
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto cnc_out = qk_norm_mrope_pack(x_ctl, nw, c_lazy_nc, s, 1e-6f);
+        const auto cnc_ref = stock_ref(x_ctl, nw, c_lazy_nc, s, 1e-6f);
+        mx::eval(c_lazy_nc);
+        check(qk_norm_mrope_pack_hit_count() == 0 && !c_lazy_nc.flags().row_contiguous &&
+                  memcmp_eq(cnc_out, cnc_ref),
+              "qk_norm_mrope_pack_lazy_cos_transpose_zero_hits_and_0_ulp");
+
+        // Real mx::compile elementwise graph: contiguous input hits +1, transposed input hits +0.
+        static const auto compiled_scale_add = mx::compile([](const std::vector<Array>& in) {
+            const Array scale(0.5f, in[0].dtype());
+            return std::vector{in[0] + in[0] * scale};
+        });
+        const auto comp_ok = compiled_scale_add({x_ctl})[0];
+        check(comp_ok.has_primitive() &&
+                  std::string_view(comp_ok.primitive().name()).starts_with("Compiled"),
+              "qk_norm_mrope_pack_compiled_ok_primitive_prefix");
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto comp_ok_out = qk_norm_mrope_pack(comp_ok, nw, c, s, 1e-6f);
+        const auto comp_ok_ref = stock_ref(comp_ok, nw, c, s, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 1 && memcmp_eq(comp_ok_out, comp_ok_ref),
+              "qk_norm_mrope_pack_compiled_contiguous_hit_plus_1");
+
+        const auto comp_nc = compiled_scale_add({mx::transpose(x_src, {1, 0, 2})})[0];
+        check(comp_nc.has_primitive() &&
+                  std::string_view(comp_nc.primitive().name()).starts_with("Compiled"),
+              "qk_norm_mrope_pack_compiled_nc_primitive_prefix");
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto comp_nc_out = qk_norm_mrope_pack(comp_nc, nw, c, s, 1e-6f);
+        const auto comp_nc_ref = stock_ref(comp_nc, nw, c, s, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 0 && memcmp_eq(comp_nc_out, comp_nc_ref),
+              "qk_norm_mrope_pack_compiled_transposed_zero_hits_and_0_ulp");
+
+        // Unsupported head_dim=8 (< 16) falls back with +0 hits.
+        const auto x_small = synth_bf16({rows, heads, 8}, 704);
+        const auto nw_small = synth_norm(8, 705);
+        const auto c_small = mx::ones({rows, 1, 4}, mx::float32);
+        const auto s_small = mx::zeros({rows, 1, 4}, mx::float32);
+        mx::eval(x_small, nw_small, c_small, s_small);
+        reset_qk_norm_mrope_pack_hit_count();
+        const auto small_out = qk_norm_mrope_pack(x_small, nw_small, c_small, s_small, 1e-6f);
+        const auto small_ref = stock_ref(x_small, nw_small, c_small, s_small, 1e-6f);
+        check(qk_norm_mrope_pack_hit_count() == 0 && memcmp_eq(small_out, small_ref),
+              "qk_norm_mrope_pack_small_dim_zero_hits_and_0_ulp");
+
+        // Direct CPU negative cases (BF16 and FP32) inside env=1.
+        const auto x_f32 = mx::astype(x_ctl, mx::float32);
+        const auto nw_f32 = mx::astype(nw, mx::float32);
+        mx::eval(x_f32, nw_f32);
+        mx::synchronize();
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            reset_qk_norm_mrope_pack_hit_count();
+            const auto cpu_bf16 = qk_norm_mrope_pack(x_ctl, nw, c, s, 1e-6f);
+            const auto ref_bf16 = stock_ref(x_ctl, nw, c, s, 1e-6f);
+            check(qk_norm_mrope_pack_hit_count() == 0 && memcmp_eq(cpu_bf16, ref_bf16),
+                  "qk_norm_mrope_pack_cpu_bf16_zero_hits_and_0_ulp");
+
+            reset_qk_norm_mrope_pack_hit_count();
+            const auto cpu_f32 = qk_norm_mrope_pack(x_f32, nw_f32, c, s, 1e-6f);
+            const auto ref_f32 = stock_ref(x_f32, nw_f32, c, s, 1e-6f);
+            check(qk_norm_mrope_pack_hit_count() == 0 && memcmp_eq(cpu_f32, ref_f32),
+                  "qk_norm_mrope_pack_cpu_f32_zero_hits_and_0_ulp");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    test_qk_norm_mrope_pack_0_ulp_and_guards();
+    reset_qk_norm_mrope_pack_hit_count();
     test_fusion_dispatch_and_peak();
+    check(qk_norm_mrope_pack_hit_count() > 0, "qk_norm_mrope_pack_production_path_hits");
     test_image_text_pipeline_modes();
     test_prefix_and_final_norm_parity();
     test_1d_and_mrope_0_ulp();

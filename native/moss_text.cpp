@@ -1,7 +1,10 @@
 #include "moss.hpp"
 #include "attention.hpp"
+#include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
 #include "stream_sync.hpp"
+
+#include <mlx/primitives.h>
 
 #include <fcntl.h>
 #include <sys/sysctl.h>
@@ -9,11 +12,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +40,130 @@ constexpr int conv_width = 2 * key_width + value_width;
 constexpr std::string_view kTextRoot = "model.language_model.";
 constexpr std::string_view kLayersPrefix = "model.language_model.layers.";
 constexpr std::string_view kEmbedKey = "model.language_model.embed_tokens.weight";
+
+std::atomic<uint64_t> g_moss_deltanet_rms_norm_silu_hits{0};
+
+// Set VESPERFORGE_MOSS_TEXT_FUSED=0 to disable the fused MOSS DeltaNet
+// RMSNorm and SiLU gate Metal kernel for A/B runs.
+bool moss_text_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_MOSS_TEXT_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+bool is_moss_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 16) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
+        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
+        return a.inputs().size() == 1 && is_moss_row_contiguous(a.inputs()[0], depth + 1);
+    }
+    if (op.starts_with("Compiled")) {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (!is_moss_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
+        op == "Maximum" || op == "Minimum") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& raw_in : a.inputs()) {
+            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
+                               raw_in.has_primitive() &&
+                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
+                               raw_in.inputs().size() == 1)
+                                  ? raw_in.inputs()[0]
+                                  : raw_in;
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_moss_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_moss_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM" || op == "Full" || op == "RandomBits" || op == "RMSNorm";
+}
+
+inline constexpr auto kMossDeltanetRmsNormSiluHeader = R"metal(
+template <typename U>
+METAL_FUNC U vf_moss_sigmoid(U x) {
+    const U tail = U(1) / (U(1) + U(metal::precise::exp(metal::fabs(x))));
+    return x < U(0) ? tail : (U(1) - tail);
+}
+template <>
+METAL_FUNC half vf_moss_sigmoid<half>(half x) {
+    const float xf = float(x);
+    const float tail = 1.0f / (1.0f + metal::precise::exp(metal::fabs(xf)));
+    return half(xf < 0.0f ? tail : (1.0f - tail));
+}
+)metal";
+
+inline constexpr auto kMossDeltanetRmsNormSiluSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t head = size_t(threadgroup_position_in_grid.x);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const size_t d4 = size_t(dim) >> 2;
+    const size_t base4 = (row * size_t(heads) + head) * d4;
+    const device packed_vec<T, 4>* x4 = (const device packed_vec<T, 4>*)x + base4;
+    const device packed_vec<T, 4>* z4 = (const device packed_vec<T, 4>*)z + base4;
+    const device packed_vec<T, 4>* nw4 = (const device packed_vec<T, 4>*)norm_w;
+    device packed_vec<T, 4>* o4 = (device packed_vec<T, 4>*)out + base4;
+
+    float4 xv = float4(0.0f);
+    float sq = 0.0f;
+    if (size_t(lane) < d4) {
+        xv = float4(vec<T, 4>(x4[lane]));
+        sq = metal::fma(xv.x, xv.x, sq);
+        sq = metal::fma(xv.y, xv.y, sq);
+        sq = metal::fma(xv.z, xv.z, sq);
+        sq = metal::fma(xv.w, xv.w, sq);
+    }
+    const float inv_rms = metal::precise::rsqrt(simd_sum(sq) / float(dim) + eps);
+    if (size_t(lane) < d4) {
+        const vec<T, 4> nw = vec<T, 4>(nw4[lane]);
+        const vec<T, 4> normed = nw * vec<T, 4>(xv * inv_rms);
+        const vec<T, 4> zv = vec<T, 4>(z4[lane]);
+        vec<T, 4> res;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            const T sig = vf_moss_sigmoid<T>(zv[i]);
+            const T sz = zv[i] * sig;
+            res[i] = normed[i] * sz;
+        }
+        o4[lane] = packed_vec<T, 4>(res);
+    }
+)metal";
 
 Array centered_norm(const Weights& w, const Array& x, const std::string& name) {
     return attention_detail::centered_norm(x, w.get(name + ".weight"));
@@ -66,7 +195,8 @@ Array delta(const Weights& w, const Array& x, const std::string& name) {
     const auto scanned = attention_detail::delta_scan<value_heads>(
         q, k, v, mx::expand_dims(mx::exp(log_decay), 0), mx::expand_dims(beta, 0), std::nullopt);
     const auto out = mx::reshape(mx::astype(scanned[0], x.dtype()), {rows, value_heads, head_dim});
-    const auto gated = rms(w, out, name + ".norm") * silu(mx::reshape(z, out.shape()));
+    const auto gated = deltanet_rms_norm_silu_gate(
+        out, mx::reshape(z, out.shape()), w.get(name + ".norm.weight"), 1e-6f);
     return linear(w, mx::reshape(gated, {rows, value_width}), name + ".out_proj");
 }
 
@@ -522,6 +652,56 @@ EncodedTextPair run_streaming_from_fd(int fd,
 }
 
 } // namespace
+
+uint64_t deltanet_rms_norm_silu_gate_hit_count() noexcept {
+    return g_moss_deltanet_rms_norm_silu_hits.load(std::memory_order_relaxed);
+}
+
+void reset_deltanet_rms_norm_silu_gate_hit_count() noexcept {
+    g_moss_deltanet_rms_norm_silu_hits.store(0, std::memory_order_relaxed);
+}
+
+Array deltanet_rms_norm_silu_gate(const Array& out, const Array& z, const Array& norm_w, float eps) {
+    const bool dtype_ok = out.dtype() == mx::bfloat16 || out.dtype() == mx::float16 ||
+                          out.dtype() == mx::float32;
+    const bool shape_ok =
+        mx::default_device() == mx::Device::gpu && dtype_ok &&
+        z.dtype() == out.dtype() && norm_w.dtype() == out.dtype() &&
+        out.ndim() == 3 && z.ndim() == 3 && norm_w.ndim() == 1 &&
+        out.shape() == z.shape() &&
+        out.shape(0) > 0 && out.shape(1) > 0 &&
+        out.shape(2) >= 16 && out.shape(2) <= 128 && (out.shape(2) % 4) == 0 &&
+        norm_w.shape(0) == out.shape(2) &&
+        out.size() >= 8 && z.size() >= 8 && norm_w.size() >= 8 &&
+        static_cast<int64_t>(out.shape(1)) * 32 <= std::numeric_limits<int32_t>::max() &&
+        is_moss_row_contiguous(out) && is_moss_row_contiguous(z) && is_moss_row_contiguous(norm_w);
+    if (shape_ok && moss_text_fused_enabled()) {
+        g_moss_deltanet_rms_norm_silu_hits.fetch_add(1, std::memory_order_relaxed);
+        const int rows = out.shape(0);
+        const int heads = out.shape(1);
+        const int dim = out.shape(2);
+        static const auto kernel = vf::metal_kernel(
+            "vf_moss_deltanet_rms_norm_silu",
+            {"x", "z", "norm_w", "heads", "dim", "eps"},
+            {"out"},
+            kMossDeltanetRmsNormSiluSrc,
+            kMossDeltanetRmsNormSiluHeader,
+            true,
+            false);
+        return kernel(
+            {mx::contiguous(out), mx::contiguous(z), mx::contiguous(norm_w),
+             Array(heads, mx::int32), Array(dim, mx::int32), Array(eps, mx::float32)},
+            {out.shape()},
+            {out.dtype()},
+            {heads * 32, rows, 1},
+            {32, 1, 1},
+            {{"T", out.dtype()}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    return mx::fast::rms_norm(out, norm_w, eps) * silu(z);
+}
 
 uint64_t host_memory_bytes() {
     uint64_t memsize = 0;

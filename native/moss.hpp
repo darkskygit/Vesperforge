@@ -31,6 +31,10 @@ inline Array attention_heads(const Array& q, const Array& k, const Array& v, flo
 }
 
 Array encode(const Weights& w, std::span<const uint32_t> ids);
+Array deltanet_rms_norm_silu_gate(const Array& out, const Array& z, const Array& norm_w,
+                                  float eps = 1e-6f);
+uint64_t deltanet_rms_norm_silu_gate_hit_count() noexcept;
+void reset_deltanet_rms_norm_silu_gate_hit_count() noexcept;
 
 struct EncodedTextPair {
     Array positive;

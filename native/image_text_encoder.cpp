@@ -4,13 +4,18 @@
 
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
+#include "metal_kernel.hpp"
 #include "stream_sync.hpp"
 
+#include <mlx/primitives.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -22,6 +27,124 @@ namespace vf::image_text {
 namespace {
 
 thread_local uint64_t g_image_text_pipe_steps = 0;
+std::atomic<uint64_t> g_qk_norm_mrope_pack_hits{0};
+
+// Set VESPERFORGE_IMAGE_TEXT_FUSED=0 to disable the fused Qwen3 Q/K RMSNorm,
+// M-RoPE, and head-major pack Metal kernel for A/B runs.
+bool image_text_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_IMAGE_TEXT_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+bool is_known_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 16) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
+        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
+        return a.inputs().size() == 1 && is_known_row_contiguous(a.inputs()[0], depth + 1);
+    }
+    if (op.starts_with("Compiled")) {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& in : a.inputs()) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (!is_known_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
+        op == "Maximum" || op == "Minimum") {
+        if (a.inputs().empty()) {
+            return false;
+        }
+        for (const auto& raw_in : a.inputs()) {
+            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
+                               raw_in.has_primitive() &&
+                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
+                               raw_in.inputs().size() == 1)
+                                  ? raw_in.inputs()[0]
+                                  : raw_in;
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.shape() == a.shape()) {
+                if (!is_known_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
+                       in.shape(-1) == a.shape(-1)) {
+                if (!is_known_row_contiguous(in, depth + 1)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM" || op == "Full" || op == "RandomBits" || op == "Gather" ||
+           op == "RMSNorm";
+}
+
+inline constexpr auto kQkNormMropePackSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t head = size_t(threadgroup_position_in_grid.x);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const size_t d4 = size_t(dim) >> 2;
+    const size_t half4 = d4 >> 1;
+    const size_t in_base4 = (row * size_t(heads) + head) * d4;
+    const device packed_vec<T, 4>* x4 = (const device packed_vec<T, 4>*)x + in_base4;
+    const device packed_vec<T, 4>* nw4 = (const device packed_vec<T, 4>*)norm_w;
+
+    float4 xv = float4(0.0f);
+    float sq = 0.0f;
+    if (size_t(lane) < d4) {
+        xv = float4(vec<T, 4>(x4[lane]));
+        sq = metal::fma(xv.x, xv.x, sq);
+        sq = metal::fma(xv.y, xv.y, sq);
+        sq = metal::fma(xv.z, xv.z, sq);
+        sq = metal::fma(xv.w, xv.w, sq);
+    }
+    const float sum = simd_sum(sq);
+    const float inv_rms = metal::precise::rsqrt(sum / float(dim) + eps);
+
+    alignas(16) threadgroup packed_vec<T, 4> smem4[32];
+    if (size_t(lane) < d4) {
+        const vec<T, 4> nw = vec<T, 4>(nw4[lane]);
+        smem4[lane] = packed_vec<T, 4>(nw * vec<T, 4>(xv * inv_rms));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (size_t(lane) < half4) {
+        const size_t cs_base4 = row * half4;
+        const device packed_float4* c4 = (const device packed_float4*)cosine + cs_base4;
+        const device packed_float4* s4 = (const device packed_float4*)sine + cs_base4;
+        const float4 x1 = float4(vec<T, 4>(smem4[lane]));
+        const float4 x2 = float4(vec<T, 4>(smem4[lane + half4]));
+        const float4 cv = float4(c4[lane]);
+        const float4 sv = float4(s4[lane]);
+        const size_t out_base4 = (head * size_t(rows) + row) * d4;
+        device packed_vec<T, 4>* o4 = (device packed_vec<T, 4>*)out + out_base4;
+        o4[lane] = packed_vec<T, 4>(vec<T, 4>(x1 * cv - x2 * sv));
+        o4[lane + half4] = packed_vec<T, 4>(vec<T, 4>(x2 * cv + x1 * sv));
+    }
+)metal";
 
 // Set VESPERFORGE_IMAGE_TEXT_PIPE=0 to disable 1-lag pipelined GPU evaluation
 // across Qwen3 text encoder layers and fall back to per-layer synchronous eval.
@@ -211,19 +334,74 @@ std::vector<std::filesystem::path> select_safetensors_shards(const std::filesyst
     return files;
 }
 
-Array sdpa_gqa(const Array& q, const Array& k, const Array& v, float scale) {
-    // q: [L, H, D], k/v: [L, H_kv, D] -> transpose to [1, H, L, D].
-    const auto pack = [](const Array& a) {
-        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
-    };
-    const auto y = mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale, -1, "causal");
-    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
+Array sdpa_gqa_packed(const Array& q_packed, const Array& k_packed, const Array& v, float scale) {
+    // q_packed: [1, H, L, D], k_packed: [1, H_kv, L, D], v: [L, H_kv, D].
+    const auto v_packed = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+    const auto y = mx::fast::scaled_dot_product_attention(q_packed, k_packed, v_packed, scale, -1, "causal");
+    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q_packed.shape(2), q_packed.shape(1) * q_packed.shape(3)});
 }
 
 } // namespace
 
 uint64_t image_text_pipe_step_count() noexcept {
     return g_image_text_pipe_steps;
+}
+
+uint64_t qk_norm_mrope_pack_hit_count() noexcept {
+    return g_qk_norm_mrope_pack_hits.load(std::memory_order_relaxed);
+}
+
+void reset_qk_norm_mrope_pack_hit_count() noexcept {
+    g_qk_norm_mrope_pack_hits.store(0, std::memory_order_relaxed);
+}
+
+Array qk_norm_mrope_pack(const Array& x, const Array& norm_w,
+                         const Array& cosine, const Array& sine, float eps) {
+    const bool dtype_ok = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16 ||
+                          x.dtype() == mx::float32;
+    const bool shape_ok =
+        mx::default_device() == mx::Device::gpu && dtype_ok &&
+        x.ndim() == 3 && norm_w.ndim() == 1 && cosine.ndim() == 3 && sine.ndim() == 3 &&
+        x.shape(0) > 0 && x.shape(1) > 0 &&
+        x.shape(2) >= 16 && x.shape(2) <= 128 && (x.shape(2) % 8) == 0 &&
+        norm_w.shape(0) == x.shape(2) &&
+        cosine.shape(0) == x.shape(0) && cosine.shape(1) == 1 &&
+        cosine.shape(2) == x.shape(2) / 2 && sine.shape() == cosine.shape() &&
+        norm_w.dtype() == x.dtype() &&
+        cosine.dtype() == mx::float32 && sine.dtype() == mx::float32 &&
+        x.size() >= 8 && norm_w.size() >= 8 && cosine.size() >= 8 && sine.size() >= 8 &&
+        static_cast<int64_t>(x.shape(1)) * 32 <= std::numeric_limits<int32_t>::max() &&
+        is_known_row_contiguous(x) && is_known_row_contiguous(norm_w) &&
+        is_known_row_contiguous(cosine) && is_known_row_contiguous(sine);
+    if (shape_ok && image_text_fused_enabled()) {
+        g_qk_norm_mrope_pack_hits.fetch_add(1, std::memory_order_relaxed);
+        const int rows = x.shape(0);
+        const int heads = x.shape(1);
+        const int dim = x.shape(2);
+        static const auto kernel = vf::metal_kernel(
+            "vf_image_text_qk_norm_mrope_pack",
+            {"x", "norm_w", "cosine", "sine", "rows", "heads", "dim", "eps"},
+            {"out"},
+            kQkNormMropePackSrc,
+            "",
+            true,
+            false);
+        return kernel(
+            {mx::contiguous(x), mx::contiguous(norm_w), mx::contiguous(cosine), mx::contiguous(sine),
+             Array(rows, mx::int32), Array(heads, mx::int32), Array(dim, mx::int32),
+             Array(eps, mx::float32)},
+            {{1, heads, rows, dim}},
+            {x.dtype()},
+            {heads * 32, rows, 1},
+            {32, 1, 1},
+            {{"T", x.dtype()}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    auto y = mx::fast::rms_norm(x, norm_w, eps);
+    y = apply_mrope_trig(y, cosine, sine);
+    return mx::transpose(mx::expand_dims(y, 0), {0, 2, 1, 3});
 }
 
 bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_final_norm) {
@@ -385,12 +563,12 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
         const auto v = mx::reshape(vf::image_proj::linear_auto_shared(h, attn_shared, w, v_prefix),
                                    {rows, cfg.num_kv_heads, cfg.head_dim});
 
-        q = mx::fast::rms_norm(q, w.get(attn + ".q_norm.weight"), cfg.rms_eps);
-        k = mx::fast::rms_norm(k, w.get(attn + ".k_norm.weight"), cfg.rms_eps);
-        q = apply_mrope_trig(q, rope_trig->cosine, rope_trig->sine);
-        k = apply_mrope_trig(k, rope_trig->cosine, rope_trig->sine);
+        const auto q_packed = qk_norm_mrope_pack(
+            q, w.get(attn + ".q_norm.weight"), rope_trig->cosine, rope_trig->sine, cfg.rms_eps);
+        const auto k_packed = qk_norm_mrope_pack(
+            k, w.get(attn + ".k_norm.weight"), rope_trig->cosine, rope_trig->sine, cfg.rms_eps);
 
-        const auto attended = sdpa_gqa(q, k, v, attn_scale);
+        const auto attended = sdpa_gqa_packed(q_packed, k_packed, v, attn_scale);
         x = x + vf::image_proj::linear_auto(attended, w, attn + ".o_proj");
 
         const auto h2 = mx::fast::rms_norm(x, w.get(layer + ".post_attention_layernorm.weight"), cfg.rms_eps);
