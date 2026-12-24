@@ -340,7 +340,9 @@ struct Inkling2DFlash2Session {
         // 2. DFlash2 draft and greedy exact verification path.
         const bool sentinel_allowed = sentinel.should_use_draft();
         const int draft_pos_limit = std::max(0, cfg.max_position_embeddings - position - 1);
-        const int effective_row_limit = std::min(row_limit, draft_pos_limit);
+        // The exact plan never takes the NAX attention route, so the exact cap applies here.
+        const int effective_row_limit =
+            std::min({row_limit, draft_pos_limit, inkling2::inkling2_dspark_pos_cap(position, 1)});
         if (sentinel_allowed && !has_pending_draft(position) && effective_row_limit > 0 && !is_stop(tok0)) {
             propose(ink_model, tok0, position, stop_ids);
         }

@@ -4393,10 +4393,10 @@ void test_external_dflash2_and_copy_history_zero_ulp() {
     // Build a matching synthetic DFlash2 model targeting visits {1, 7, 13, 16} with softcap after
     // correction. Align norm.weight with unembed[favored_tok] / sign(mask_embed) and keep layer
     // residual weights small so favored_tok is deterministically proposed and accepted.
-    auto make_dflash_model = [&](uint32_t favored_tok, int valid_vocab, int max_pos) {
+    auto make_dflash_model = [&](uint32_t favored_tok, int valid_vocab, int max_pos, int block_size = 4) {
         vf::dflash2::DFlash2Config dcfg;
         dcfg.num_hidden_layers = 2;
-        dcfg.block_size = 4;
+        dcfg.block_size = block_size;
         dcfg.hidden_size = cfg.hidden_size;
         dcfg.intermediate_size = 128;
         dcfg.num_attention_heads = 4;
@@ -4833,6 +4833,107 @@ void test_external_dflash2_and_copy_history_zero_ulp() {
         check(got == baseline_copy, "multi-chunk prefill + DFlash2 must match baseline at 0-ULP");
         check_memcmp(chunk_df.state.ring, ref_copy_ring,
                      "multi-chunk prefill + DFlash2 KV ring must match oneshot ring bit for bit");
+    }
+
+    // 7. From 256K context the verified draft rows follow the DSpark cap and copies follow the copy
+    // cap. Below it an eight-row block stays whole. Every step matches single-row decode at 0 ULP.
+    {
+        constexpr int threshold = kInkling2DsparkLongContextPos;
+        constexpr int far = 1000000;
+        constexpr int block = 8;
+        constexpr int steps = 11;
+        auto long_model = model;
+        long_model.config.max_position_embeddings = 1048576;
+        long_model.config.kv_page_rows = kDefaultKvPageRows;
+        const auto& long_cfg = long_model.config;
+        std::mt19937 rng(9403);
+
+        // Every global visit shares these random pages and copies a page before it writes to it.
+        PagedKvPool pool(long_cfg.num_key_value_heads, long_cfg.head_dim, long_cfg.kv_page_rows,
+                         long_cfg.max_position_embeddings);
+        const mx::Shape page_shape{long_cfg.kv_page_rows, long_cfg.num_key_value_heads, long_cfg.head_dim};
+        const auto page = std::make_shared<KvPage>(long_cfg.kv_page_rows, rand_bf16(page_shape, rng, 1.0f),
+                                                   rand_bf16(page_shape, rng, 1.0f));
+        mx::eval({page->k, page->v});
+        const int page_count = far / long_cfg.kv_page_rows + 1;
+        for (int i = 0; i < page_count; ++i) pool.install_page(static_cast<size_t>(i), page);
+        pool.set_length(far);
+        const mx::Shape ring_shape{long_cfg.swa_ring_capacity(), long_cfg.num_key_value_heads, long_cfg.head_dim};
+        const Array ring_k = rand_bf16(ring_shape, rng, 1.0f);
+        const Array ring_v = rand_bf16(ring_shape, rng, 1.0f);
+        std::vector<Array> context_taps;
+        for (int i = 0; i < 4; ++i) context_taps.push_back(rand_bf16({16, long_cfg.hidden_size}, rng, 1.0f));
+
+        const auto decode = [&](Inkling2Session& session, uint32_t token) {
+            const int32_t input = static_cast<int32_t>(token);
+            std::vector<Inkling2Session*> lanes{&session};
+            return forward_decode_batch(long_model, lanes, {&input, 1}, vf::precision::exact);
+        };
+        for (const int start : {threshold - 12, threshold - 1, threshold, far}) {
+            const std::string at = " from position " + std::to_string(start);
+            Inkling2Session base(long_cfg);
+            for (int cid = 0; cid < long_cfg.num_visits(); ++cid) {
+                auto& slot = base.kv_slot(cid);
+                if (slot.is_global) {
+                    slot.global_pool = pool;
+                    slot.global_pool.truncate(start);
+                } else {
+                    slot.swa_ring.restore_raw(start, ring_k, ring_v);
+                }
+            }
+            base.set_position(start);
+
+            Inkling2Session reference = base;
+            std::vector<uint32_t> greedy{11};
+            for (int i = 0; i < steps; ++i) greedy.push_back(greedy_argmax(decode(reference, greedy.back())));
+            const Array reference_logits = decode(reference, greedy.back());
+            const auto draft = make_dflash_model(greedy[1], long_cfg.unpadded_vocab_size,
+                                                 long_cfg.max_position_embeddings, block);
+
+            for (const bool copy_enabled : {false, true}) {
+                const std::string label = (copy_enabled ? " with copies" : " without copies") + at;
+                Inkling2Session session = base;
+                vf::Inkling2DFlash2Session df(draft, long_cfg);
+                session.set_external_taps(df.tap_spec());
+                df.commit_taps(context_taps, start - 16, 16, true);
+                std::optional<vf::HistoryCopyDraft> copy;
+                if (copy_enabled) {
+                    const std::vector<int32_t> past(greedy.begin(), greedy.end());
+                    copy.emplace();
+                    copy->restore(repeated_history(past), start);
+                }
+                std::vector<uint32_t> got{greedy[0]};
+                std::vector<uint32_t> step_out;
+                while (static_cast<int>(got.size()) <= steps) {
+                    const int position = session.position();
+                    const int remaining = steps + 1 - static_cast<int>(got.size());
+                    const auto drafted_before = df.stats.draft_tokens;
+                    const auto verified_before = df.stats.verify_steps;
+                    const auto copied_before = copy ? copy->stats.draft_tokens : 0;
+                    df.verify_step(long_model, session, copy, got.back(), position, remaining,
+                                   long_cfg.max_position_embeddings, {}, step_out);
+                    const int drafted = static_cast<int>(df.stats.draft_tokens - drafted_before);
+                    const int copied = copy ? static_cast<int>(copy->stats.draft_tokens - copied_before) : 0;
+                    const int draft_cap = std::min(remaining - 1, position < threshold ? block - 1 : 2);
+                    const int copy_cap = std::min(remaining - 1, position < threshold ? block - 1 : 3);
+                    if (copied > 0) {
+                        check(drafted == 0 && copied <= copy_cap, "copied rows must follow the copy cap" + label);
+                    } else {
+                        const bool verified = df.stats.verify_steps == verified_before + 1;
+                        check(drafted == draft_cap && verified == (draft_cap > 0),
+                              "drafted rows must equal the position cap" + label);
+                    }
+                    if (copy_enabled && position == start) {
+                        check(copied == copy_cap, "the first copy must fill the copy cap" + label);
+                    }
+                    check(df.state.next_pos == session.position(), "draft KV must track the trunk position" + label);
+                    got.insert(got.end(), step_out.begin(), step_out.end());
+                }
+                check(got == greedy, "tokens must match single-row decode" + label);
+                check(copy_enabled || df.stats.accepted > 0, "the target must accept a drafted token" + label);
+                check_memcmp(decode(session, got.back()), reference_logits, "logits after the last step" + label);
+            }
+        }
     }
 
     std::cout << "PASS: external_dflash2_and_copy_history_zero_ulp\n";
