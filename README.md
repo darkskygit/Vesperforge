@@ -15,8 +15,8 @@ Qwen4-35B-A3B on a 256 GB Mac Studio with Apple M5 Ultra, at 1M tokens of contex
 
 | Sessions | Prefill | Decode | Peak memory |
 | --: | --: | --: | --: |
-| 1 | 7,667.5 tok/s | 216.2 tok/s | 65.0 GiB |
-| 4 | 7,617.7 tok/s | 332.1 tok/s | 132.6 GiB |
+| 1 | 7,381.9 tok/s | 165.2 tok/s | 64.2 GiB |
+| 4 | 7,065.5 tok/s | 326.1 tok/s | 130.7 GiB |
 <!-- /benchmarks:hero -->
 
 ## Highlights
