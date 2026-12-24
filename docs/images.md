@@ -75,12 +75,16 @@ start. Anima reports the earlier offset from its two encoders.
 MOSS-Image requests accept an optional `precision` in job submission, planning and `/v1/images/generations`.
 It selects the projection route and the schedule for that request only.
 
-| `precision` | Projections | HTTP sampler | Steps | Use |
-| --- | --- | --- | --- | --- |
-| `exact` | TF32/FP32 | `flow_euler` | 50 | Reference output |
-| `auto` | BF16 | `flow_euler` | 50 | Default |
-| `fast` | BF16 | `unipc` | 30 | Fewer steps with a different trajectory |
-| `veryfast` | BF16 | `unipc` | 15 | Preview |
+| `precision` | Projections | HTTP sampler | Steps | Sigma schedule | Use |
+| --- | --- | --- | --- | --- | --- |
+| `exact` | TF32/FP32 | `flow_euler` | 50 | Uniform | Reference output |
+| `auto` | BF16 | `flow_euler` | 50 | Uniform | Default |
+| `fast` | BF16 | `unipc` | 30 | Uniform | Fewer steps with a different trajectory |
+| `veryfast` | BF16 | `unipc` | 15 | Beta(0.6, 0.6) | Preview |
+
+The uniform schedule spaces its sigmas evenly before the flow shift. The Beta(0.6, 0.6) schedule takes them from the
+quantiles of that distribution, which places more steps near both ends. Both apply a flow shift of 5. HTTP requests
+cannot change it. The CLI accepts `--shift`.
 
 A request without `precision` uses the model's configured `precision`, which defaults to `auto`. That setting
 accepts `exact`, `auto` or `fast`. A model configured as `exact` keeps its TF32/FP32 projections for every request,
@@ -167,7 +171,8 @@ on stdout. Use `--no-metadata` to omit the UTF-8 `vesperforge` PNG
   `--sigmas`. `fast` and `veryfast` reject values that differ from the mode.
   `fast` with `--fast-cache-delta` runs the experimental step cache instead
   and keeps 50-step Euler unless you set `--steps` or `--sampler`. The receipt
-  reports the requested and used precision, sampler and step counts.
+  reports the requested and used precision, sampler, step counts and sigmas.
+  The PNG record also stores the sigmas, so `--sigmas` can replay an image.
 - MiniMax-H3-Image uses the official Diffusers `text_encoder/`,
   `transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories.
 - Anima accepts Diffusers directories or single-file SafeTensors and

@@ -50,6 +50,9 @@ pub fn encode_prompt(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Ve
 /// Default number of DiT blocks executed per `MossRun::advance` slice (`~250 ms` on Apple Silicon).
 pub const DEFAULT_MOSS_MAX_BLOCKS: usize = 6;
 
+/// Default flow shift of the sigma schedule.
+pub const MOSS_SHIFT: f32 = 5.0;
+
 pub struct ImageRequest<'a> {
     pub transformer: &'a Path,
     pub text_encoder: &'a Path,
@@ -133,7 +136,7 @@ impl MossSampler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImagePlan {
     pub precision: ImagePrecision,
-    /// Numeric route of the block projections. `fast` and `veryfast` only shorten the schedule.
+    /// Numeric route of the block projections. `fast` and `veryfast` only change the schedule.
     pub route: DenoisePrecision,
     pub sampler: MossSampler,
     pub steps: usize,
@@ -148,6 +151,16 @@ impl ImagePlan {
             ImagePrecision::VeryFast => (DenoisePrecision::Auto, MossSampler::UniPc, 15),
         };
         Self { precision, route, sampler, steps }
+    }
+
+    /// Default sigma schedule of this plan at the given flow shift.
+    pub fn sigmas(&self, shift: f32) -> Vec<f32> {
+        match self.precision {
+            ImagePrecision::VeryFast => beta_shift_sigmas(self.steps, shift),
+            ImagePrecision::Exact | ImagePrecision::Auto | ImagePrecision::Fast => {
+                sgm_uniform_sigmas(self.steps, shift)
+            }
+        }
     }
 }
 
@@ -249,7 +262,7 @@ pub struct MossRunRequest<'a> {
     pub loras: &'a [MossLoraLayer],
 }
 
-/// Default SGM Uniform Euler schedule with flow shift.
+/// SGM Uniform schedule with flow shift, the default of `exact`, `auto` and `fast`.
 pub fn sgm_uniform_sigmas(steps: usize, shift: f32) -> Vec<f32> {
     let shifted = |t: f32| shift * t / (1.0 + (shift - 1.0) * t);
     let minimum = shifted(0.001);
@@ -259,6 +272,51 @@ pub fn sgm_uniform_sigmas(steps: usize, shift: f32) -> Vec<f32> {
     values[0] = 1.0;
     values.push(0.0);
     values
+}
+
+/// Shape of the symmetric Beta distribution behind [`beta_shift_sigmas`].
+const BETA_SHAPE: f64 = 0.6;
+
+/// Quantiles of Beta(0.6, 0.6) at evenly spaced probabilities with flow shift, the default of `veryfast`. It places
+/// more steps near both ends than [`sgm_uniform_sigmas`], which lowers the last sigma before zero.
+fn beta_shift_sigmas(steps: usize, shift: f32) -> Vec<f32> {
+    let shift = f64::from(shift);
+    let mut values = (0..steps)
+        .map(|step| {
+            // The distribution is symmetric, so the smaller tail gives both `t` and `1 - t` without cancellation.
+            let tail = beta_lower_quantile(step.min(steps - step) as f64 / steps as f64);
+            let (t, rest) = if 2 * step <= steps { (1.0 - tail, tail) } else { (tail, 1.0 - tail) };
+            (shift * t / (shift * t + rest)) as f32
+        })
+        .collect::<Vec<_>>();
+    values.push(0.0);
+    values
+}
+
+/// Inverse CDF of Beta([`BETA_SHAPE`], [`BETA_SHAPE`]) for a probability of at most one half.
+fn beta_lower_quantile(probability: f64) -> f64 {
+    // Power series of the incomplete beta integral. Its terms shrink by more than half for `x <= 0.5`.
+    let integral = |x: f64| {
+        let (mut power, mut sum) = (1.0, 0.0);
+        for n in 0..64 {
+            let n = f64::from(n);
+            sum += power / (BETA_SHAPE + n);
+            power *= x * (n + 1.0 - BETA_SHAPE) / (n + 1.0);
+        }
+        x.powf(BETA_SHAPE) * sum
+    };
+    // Half of the mass lies below 0.5, so the integral up to there also normalizes the CDF.
+    let target = 2.0 * probability * integral(0.5);
+    let (mut low, mut high) = (0.0, 0.5);
+    for _ in 0..64 {
+        let middle = 0.5 * (low + high);
+        if integral(middle) < target {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
 }
 
 pub fn validate_sigmas(sigmas: &[f32]) -> Result<()> {
@@ -1186,7 +1244,7 @@ impl MossModel {
         let sigmas = match request.sigmas {
             Some(s) => s,
             None => {
-                default_schedule = sgm_uniform_sigmas(50, 5.0);
+                default_schedule = sgm_uniform_sigmas(50, MOSS_SHIFT);
                 &default_schedule
             }
         };
@@ -1871,6 +1929,56 @@ mod tests {
             (ImagePrecision::VeryFast, DenoisePrecision::Auto, MossSampler::UniPc, 15),
         ] {
             assert_eq!(ImagePlan::new(precision), ImagePlan { precision, route, sampler, steps });
+        }
+    }
+
+    #[test]
+    fn only_veryfast_replaces_the_sgm_uniform_schedule() {
+        for precision in ImagePrecision::ALL {
+            let plan = ImagePlan::new(precision);
+            for shift in [1.0, 3.0, MOSS_SHIFT] {
+                let uniform = plan.sigmas(shift) == sgm_uniform_sigmas(plan.steps, shift);
+                assert_eq!(uniform, precision != ImagePrecision::VeryFast, "{precision} shift {shift}");
+            }
+        }
+    }
+
+    #[test]
+    fn beta_shift_sigmas_match_reference_quantiles() {
+        // Computed with 30-digit arithmetic from the regularized incomplete beta function.
+        let reference = [
+            (1.0, [
+                1.0, 0.9797611901, 0.9364589163, 0.8770782495, 0.8054331031, 0.7245867092, 0.6372990092, 0.5461889545,
+                0.4538110455, 0.3627009908, 0.2754132908, 0.1945668969, 0.1229217505, 0.06354108369, 0.02023880992, 0.0,
+            ]),
+            (3.0, [
+                1.0, 0.9931614608, 0.9778827355, 0.9553686399, 0.9254780285, 0.887548473, 0.8405428178, 0.7831122936,
+                0.7136807353, 0.6306373726, 0.5327738653, 0.4201904045, 0.2959964483, 0.1691298617, 0.05835438322, 0.0,
+            ]),
+            (MOSS_SHIFT, [
+                1.0, 0.9958856219, 0.9866111918, 0.972734424, 0.9539130201, 0.9293512603, 0.8978075635, 0.8575052307,
+                0.8059887814, 0.739963286, 0.6552301198, 0.5470686703, 0.4120225969, 0.253320406, 0.09361539302, 0.0,
+            ]),
+        ];
+        for (shift, expected) in reference {
+            let sigmas = ImagePlan::new(ImagePrecision::VeryFast).sigmas(shift);
+            assert_eq!(sigmas.len(), expected.len());
+            for (step, (sigma, expected)) in sigmas.iter().zip(expected).enumerate() {
+                let error = (f64::from(*sigma) - expected).abs();
+                assert!(error < 1e-7, "shift {shift} step {step}: {sigma} vs {expected}");
+            }
+        }
+        assert!((f64::from(beta_shift_sigmas(25, 5.0)[24]) - 0.04186791121).abs() < 1e-8);
+    }
+
+    #[test]
+    fn beta_shift_sigmas_stay_finite_and_strictly_decreasing() {
+        for steps in (1..=200).chain([500, 1000]) {
+            for shift in [0.5, 1.0, 3.0, 5.0, 12.0] {
+                let sigmas = beta_shift_sigmas(steps, shift);
+                assert_eq!(sigmas.len(), steps + 1);
+                assert!(validate_sigmas(&sigmas).is_ok(), "{steps} steps, shift {shift}");
+            }
         }
     }
 

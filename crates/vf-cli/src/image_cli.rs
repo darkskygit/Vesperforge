@@ -33,7 +33,7 @@ use vesperforge::krea2::{
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImagePlan, ImageReceipt, ImageRequest,
-    MossSampler, encode_prompt, generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
+    MOSS_SHIFT, MossSampler, encode_prompt, generate_with_options_and_loras, validate_sigmas,
 };
 use vesperforge::moss_lora::{
     MossLoraLayer, SafetensorsHeader, TargetModel, normalize_lora_layers,
@@ -280,6 +280,7 @@ fn build_image_metadata_json(
     negative_prompt: &str,
     seed: u64,
     steps: usize,
+    sigmas: Option<&[f32]>,
     cfg: Option<f32>,
     shift: Option<f32>,
     sampler: &str,
@@ -294,6 +295,7 @@ fn build_image_metadata_json(
         "negative_prompt": negative_prompt,
         "seed": seed,
         "steps": steps,
+        "sigmas": sigmas,
         "cfg": cfg,
         "shift": shift,
         "sampler": sampler,
@@ -905,6 +907,14 @@ fn moss_plan(options: &Options) -> Result<ImagePlan> {
     Ok(plan)
 }
 
+/// An explicit `--sigmas` list replaces the default schedule of the plan. An extreme shift rounds neighboring sigmas
+/// to the same value, which the check rejects.
+fn moss_sigmas(options: &Options, plan: ImagePlan, shift: f32) -> Result<Vec<f32>> {
+    let sigmas = options.sigmas_override.clone().unwrap_or_else(|| plan.sigmas(shift));
+    validate_sigmas(&sigmas)?;
+    Ok(sigmas)
+}
+
 fn validate_anima_options(options: &Options) -> Result<()> {
     reject_precision(options, "Anima")?;
     let unsupported: &[(&str, bool)] = &[
@@ -1091,6 +1101,7 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             negative,
             receipt.seed,
             receipt.steps,
+            None,
             Some(receipt.cfg),
             None,
             &receipt.sampler,
@@ -1283,6 +1294,7 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             negative,
             seed,
             receipt.steps,
+            None,
             Some(cfg),
             Some(shift),
             sampler.as_str(),
@@ -1407,6 +1419,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             receipt.steps,
             None,
             None,
+            None,
             "pdd",
             width,
             height,
@@ -1440,7 +1453,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let height = options.height.unwrap_or(1024);
     let plan = moss_plan(&options)?;
     let guidance = options.cfg.unwrap_or(3.0);
-    let shift = options.shift.unwrap_or(5.0);
+    let shift = options.shift.unwrap_or(MOSS_SHIFT);
     let seed = options.seed.unwrap_or(42);
     let skip = options.skip.unwrap_or(-1);
     let fp32_edge_steps = options.fp32_edge_steps.unwrap_or(0);
@@ -1448,6 +1461,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     if plan.steps == 0 || !shift.is_finite() || shift <= 0.0 || !guidance.is_finite() || guidance < 0.0 {
         return Err("Require positive steps and shift and a finite nonnegative CFG".into());
     }
+    let sigma_schedule = moss_sigmas(&options, plan, shift)?;
     if !(-1..42).contains(&skip) {
         return Err("The skipped block must be 0 to 41".into());
     }
@@ -1470,10 +1484,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         encode_prompt(&tokenizer, negative_prompt)?
     } else {
         Vec::new()
-    };
-    let sigma_schedule = match &options.sigmas_override {
-        Some(custom) => custom.clone(),
-        None => sgm_uniform_sigmas(plan.steps, shift),
     };
     let queue = options
         .queue
@@ -1597,6 +1607,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
                     negative_prompt,
                     image.seed,
                     plan.steps,
+                    Some(&sigma_schedule),
                     Some(guidance),
                     Some(shift),
                     plan.sampler.as_str(),
@@ -1629,7 +1640,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "model": ImageModelKind::MossImage.as_str(),
             "mode": "serial_model_reuse", "batch_size": 1, "images": images,
             "seconds": started.elapsed().as_secs_f64(), "width": width, "height": height,
-            "steps": plan.steps, "cfg": guidance, "shift": shift,
+            "steps": plan.steps, "sigmas": sigma_schedule, "cfg": guidance, "shift": shift,
             "precision": {"requested": plan.precision.as_str(), "used": used},
             "sampler": plan.sampler.as_str(),
             "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
@@ -1671,6 +1682,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             negative_prompt,
             seed,
             plan.steps,
+            Some(&sigma_schedule),
             Some(guidance),
             Some(shift),
             plan.sampler.as_str(),
@@ -1685,7 +1697,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let mut result = json!({
         "model": ImageModelKind::MossImage.as_str(),
         "output": receipt_path(&output), "seconds": started.elapsed().as_secs_f64(), "seed": seed,
-        "width": width, "height": height, "steps": plan.steps, "cfg": guidance,
+        "width": width, "height": height, "steps": plan.steps, "sigmas": sigma_schedule, "cfg": guidance,
         "shift": shift, "noise": options.noise.as_deref().map(receipt_path), "dump": options.dump.as_deref().map(receipt_path),
         "sampler": plan.sampler.as_str(),
         "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
@@ -1790,6 +1802,7 @@ pub(super) fn main(args: Vec<OsString>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vesperforge::moss::sgm_uniform_sigmas;
 
     #[test]
     fn sgm_uniform_includes_full_noise_and_terminal_zero() {
@@ -1876,6 +1889,46 @@ mod tests {
             assert!(plan(flags).unwrap_err().starts_with("--fast-cache-delta requires fast precision"), "{flags}");
         }
         assert!(plan("--sampler er_sde").is_err());
+    }
+
+    #[test]
+    fn moss_sigmas_prefer_an_explicit_list_over_the_precision_default() {
+        let sigmas = |flags: &str| {
+            let argv = ["--prompt", "test"].into_iter().chain(flags.split_whitespace());
+            let options = parse(argv.map(OsString::from)).unwrap().unwrap();
+            moss_sigmas(&options, moss_plan(&options).unwrap(), options.shift.unwrap_or(MOSS_SHIFT)).unwrap()
+        };
+        let veryfast = ImagePlan::new(ImagePrecision::VeryFast);
+        for (flags, expected) in [
+            ("", sgm_uniform_sigmas(50, 5.0)),
+            ("--precision exact --steps 20", sgm_uniform_sigmas(20, 5.0)),
+            ("--precision auto --steps 15 --sampler unipc", sgm_uniform_sigmas(15, 5.0)),
+            ("--precision fast", sgm_uniform_sigmas(30, 5.0)),
+            ("--precision fast --fast-cache-delta 0.1 --steps 15", sgm_uniform_sigmas(15, 5.0)),
+            ("--precision veryfast", veryfast.sigmas(5.0)),
+            ("--precision veryfast --shift 3", veryfast.sigmas(3.0)),
+            ("--precision veryfast --shift 1", veryfast.sigmas(1.0)),
+            ("--precision auto --sampler unipc --sigmas 1.0,0.5,0.0", vec![1.0, 0.5, 0.0]),
+        ] {
+            assert_eq!(sigmas(flags), expected, "{flags}");
+        }
+        // The daemon resolves a request from its precision alone, so each mode must match the CLI defaults.
+        for precision in ImagePrecision::ALL {
+            let served = ImagePlan::new(precision).sigmas(MOSS_SHIFT);
+            assert_eq!(sigmas(&format!("--precision {precision}")), served, "{precision}");
+        }
+    }
+
+    #[test]
+    fn moss_rejects_a_shift_that_collapses_the_schedule_before_reading_files() {
+        for precision in ["auto", "veryfast"] {
+            for shift in ["1e6", "1e-44"] {
+                let argv = ["--prompt", "test", "--dry-run", "--precision", precision, "--shift", shift];
+                let options = parse(argv.map(OsString::from)).unwrap().unwrap();
+                let error = run_moss_image(options, Path::new("/missing"), "test").unwrap_err().to_string();
+                assert!(error.starts_with("Invalid MOSS sigma schedule"), "{precision} shift {shift}: {error}");
+            }
+        }
     }
 
     #[test]
@@ -2559,6 +2612,7 @@ mod tests {
             "blur",
             42,
             30,
+            Some(&[1.0, 0.5, 0.0]),
             Some(4.0),
             Some(3.0),
             "euler",
@@ -2596,6 +2650,7 @@ mod tests {
         assert_eq!(parsed["prompt"], json!("mountain lake"));
         assert_eq!(parsed["negative_prompt"], json!("blur"));
         assert_eq!(parsed["seed"], json!(42));
+        assert_eq!(parsed["sigmas"], json!([1.0, 0.5, 0.0]));
         assert_eq!(parsed["steps"], json!(30));
         assert_eq!(parsed["precision"], json!("staged"));
         assert_eq!(parsed["version"], json!(env!("CARGO_PKG_VERSION")));

@@ -10,7 +10,7 @@ use std::{
 use serde_json::{Value, json};
 use vesperforge::moss::{
     DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, ImagePlan, MossConditioning,
-    MossModel, MossRun, MossRunRequest, MossSampler, sgm_uniform_sigmas,
+    MossModel, MossRun, MossRunRequest, MossSampler,
 };
 use vesperforge::moss_lora::{MossLoraLayer, SafetensorsDType};
 use vesperforge::precision::ImagePrecision;
@@ -1064,7 +1064,7 @@ fn resident_model_isolates_the_plan_of_each_request() {
         (bits(&frame.rgb_f32), receipt.precision_used)
     };
     let render = |model: &mut MossModel, plan: ImagePlan, loras: &[MossLoraLayer]| {
-        let sigmas = sgm_uniform_sigmas(plan.steps, 5.0);
+        let sigmas = plan.sigmas(5.0);
         finish(model.start_run(&plan_request(&sigmas, plan, loras), &cond).unwrap(), plan)
     };
     let block_dtypes = |model: &MossModel| {
@@ -1082,7 +1082,7 @@ fn resident_model_isolates_the_plan_of_each_request() {
     let cond_f32 =
         MossConditioning::from_synthetic_f32(&pos_f32, 4, text_in as i32, Some((&neg_f32, 4, text_in as i32)))
             .unwrap();
-    let sigmas = sgm_uniform_sigmas(exact_plan.steps, 5.0);
+    let sigmas = exact_plan.sigmas(5.0);
     for precision in [DenoisePrecision::Exact, DenoisePrecision::Auto] {
         let mut model = open(DenoiseRoute::Paired, precision);
         let run = model.start_run(&plan_request(&sigmas, exact_plan, &[]), &cond_f32).unwrap();

@@ -44,7 +44,7 @@ use vesperforge::{
     precision::{self, ImagePrecision, Plan, PrecisionMode},
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoiseRoute, ImagePlan, MossConditioning,
-        MossModel, MossRunRequest, MossSampler, OwnedMossRun, encode_prompt, sgm_uniform_sigmas,
+        MOSS_SHIFT, MossModel, MossRunRequest, MossSampler, OwnedMossRun, encode_prompt,
     },
     moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
@@ -4676,7 +4676,6 @@ fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
 }
 
 const MOSS_CFG: f32 = 3.0;
-const MOSS_SHIFT: f32 = 5.0;
 const H3_PROMPT_TOKENS: usize = 4096;
 
 pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
@@ -5006,7 +5005,7 @@ fn start_moss_run_on_device(
     handoff_only: bool,
 ) -> Result<Box<dyn ImageRun>> {
     let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
-    let sigmas = sgm_uniform_sigmas(plan.steps, MOSS_SHIFT);
+    let sigmas = plan.sigmas(MOSS_SHIFT);
     if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
         let model = resident
             .model
