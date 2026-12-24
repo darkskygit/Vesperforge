@@ -1885,15 +1885,8 @@ inline bool decode_head_tiles() {
     return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_DECODE_HEAD_TILES", true);
 }
 
-inline bool probe_decode_pool_selection(const Array& q, const Array& weights, const Array& bank,
-                                        int past, int context, bool heads) {
+inline bool probe_decode_pool_selection(int rows, mx::Dtype bank_dtype, bool heads) {
     try {
-        // Clone inputs on the default stream so the isolated probe stream never
-        // retains a session cache bank across streams.
-        auto probe_q = mx::copy(q);
-        auto probe_weights = mx::copy(weights);
-        auto probe_bank = mx::copy(bank);
-        mx::eval(probe_q, probe_weights, probe_bank);
         static thread_local const auto stream = vf::new_stream(mx::default_device());
         struct StreamDrain {
             mx::Stream s;
@@ -1905,7 +1898,22 @@ inline bool probe_decode_pool_selection(const Array& q, const Array& weights, co
             }
         } drain{stream};
         const mx::StreamContext scope(stream);
-        const int rows = probe_q.shape(0);
+        constexpr int pools = pool_budget + 1;
+        constexpr int past = pool_budget * pool_width;
+        constexpr int context = pools * pool_width;
+        auto probe_q = mx::astype(
+            mx::random::normal({rows, index_heads, index_dim}, mx::float32, 0.f, 1.f,
+                               mx::random::key(0x676c7031u)),
+            mx::bfloat16);
+        auto probe_weights = mx::astype(
+            mx::random::normal({rows, index_heads}, mx::float32, 0.f, 1.f,
+                               mx::random::key(0x676c7032u)),
+            mx::bfloat16);
+        auto probe_bank = mx::random::normal(
+            {pools, index_dim}, mx::float32, 0.f, 1.f, mx::random::key(0x676c7033u));
+        if (bank_dtype == mx::bfloat16) {
+            probe_bank = mx::astype(probe_bank, mx::bfloat16);
+        }
         auto candidate = fast_decode_select(probe_q, probe_weights, probe_bank, past, context, heads);
         auto stock = select(probe_q, probe_weights, fp32(probe_bank), past, rows, context);
         if (!mx::array_equal(candidate, stock).item<bool>()) {
@@ -1920,7 +1928,6 @@ inline bool probe_decode_pool_selection(const Array& q, const Array& weights, co
             }
         }
         // Force a cutoff tie that extends across multiple MLX sort blocks.
-        const int pools = probe_bank.shape(0);
         auto ties = mx::zeros({rows, pools}, probe_q.dtype());
         auto tied_ids = decode_pool_indices(ties, past, context);
         auto chosen = columns(mx::argpartition(ties, pool_budget - 1, -1), 0, pool_budget);
@@ -1957,7 +1964,7 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
             select_decode_qualified_cache()[(rows - 1) * 4 + (bank.dtype() == mx::bfloat16) * 2 + heads];
         if (!available) {
             ++fast_select_counts.probes;
-            available = probe_decode_pool_selection(q, weights, bank, past, context, heads);
+            available = probe_decode_pool_selection(rows, bank.dtype(), heads);
             fast_select_counts.disabled += !*available;
         }
         if (*available) {

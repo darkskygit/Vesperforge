@@ -720,14 +720,28 @@ inline uint32_t draft(const Weights& w, Parameters& params, State& state, uint32
         throw std::logic_error("GLM NextN draft needs one undrafted trunk row");
     }
     const auto before = capture(state);
+    std::weak_ptr<Array::Data> latent_data, pools_data;
+    if (const auto& storage = state.cache.latent.storage()) {
+        latent_data = storage->data_shared_ptr();
+    }
+    if (const auto& storage = state.cache.pools.storage()) {
+        pools_data = storage->data_shared_ptr();
+    }
+    const int pools_before = state.cache.pools.size();
     try {
         auto x = fuse(w, *state.pending, embedding);
         auto branch = norm(w, x, "input_layernorm");
         x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value, false,
-            attention, branch, state.cache, schedule.defer_sparse(), 1, false, true);
+            attention, branch, state.cache, true, 1, false, true);
         x = x + glm53::moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
                           layer, false, state.cache.decode_moe, &schedule);
         auto pick = mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1);
+        // Wait if an async observe still holds a bank that this draft updates in place.
+        // Check pools only when a new pool was appended, because sparse attention slices an unchanged pool bank.
+        if (latent_data.use_count() > 1 ||
+            (state.cache.pools.size() > pools_before && pools_data.use_count() > 1)) {
+            mx::synchronize();
+        }
         evaluate(state.cache, {pick});
         const auto result = pick.item<uint32_t>();
         state.drafted_input = token;
@@ -849,8 +863,8 @@ inline void prewarm_pair(Weights& w) {
         // Run the bitwise probes with the same FP32 Metal configuration as
         // exact decode. They publish their result once per process or thread.
         const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
-        // Prewarm rows=2 sparse pool selector (both BF16 and FP32 banks) and
-        // rows=2 sparse MLA decode SDPA so the first verify_mtp2 step at >= 2048
+        // Prewarm rows=1 and rows=2 sparse pool selectors (both BF16 and FP32 banks) and
+        // rows=2 sparse MLA decode SDPA so the first draft or verify_mtp2 step at >= 2048
         // tokens pays no synchronous qualification probe or Metal JIT stall.
         if (mx::default_device() == mx::Device::gpu) {
             constexpr int prewarm_pools = pool_budget + 1;
@@ -858,6 +872,8 @@ inline void prewarm_pair(Weights& w) {
             constexpr int prewarm_context = prewarm_pools * pool_width;
             const auto idx_q = glm_proj::random_rows({2, index_heads, index_dim}, 0x6d747033u);
             const auto idx_w = glm_proj::random_rows({2, index_heads}, 0x6d747034u);
+            const auto idx_q1 = mx::slice(idx_q, {0, 0, 0}, {1, index_heads, index_dim});
+            const auto idx_w1 = mx::slice(idx_w, {0, 0}, {1, index_heads});
             const auto bank = mx::random::normal(
                 {prewarm_pools, index_dim}, mx::float32, 0.f, 1.f, mx::random::key(0x6d747035u));
             const auto bank16 = mx::astype(bank, mx::bfloat16);
@@ -867,6 +883,8 @@ inline void prewarm_pair(Weights& w) {
             auto ids32 = select_decode(idx_q, idx_w, bank, prewarm_past, 2, prewarm_context);
             sparse_outputs.push_back(ids16);
             sparse_outputs.push_back(std::move(ids32));
+            sparse_outputs.push_back(select_decode(idx_q1, idx_w1, bank16, prewarm_past, 1, prewarm_context));
+            sparse_outputs.push_back(select_decode(idx_q1, idx_w1, bank, prewarm_past, 1, prewarm_context));
             const auto query = glm_proj::random_rows({2, heads, rank}, 0x6d747036u);
             const auto latent = glm_proj::random_rows({prewarm_context, rank}, 0x6d747037u);
             sparse_outputs.push_back(glm_mla_decode_sdpa::run(query, latent, ids16));

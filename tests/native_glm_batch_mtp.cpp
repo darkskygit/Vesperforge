@@ -958,9 +958,7 @@ void test_grouped_decode_donation_stress(int steps = 200) {
     const auto row2 = mx::ones({2, glm::rank}, mx::bfloat16);
     const auto pool1 = mx::ones({1, glm::index_dim}, mx::bfloat16);
     const auto w_dummy = mx::ones({64, 64}, mx::bfloat16);
-    const auto probe_q = mx::ones({2, glm::index_heads, glm::index_dim}, mx::bfloat16);
-    const auto probe_w = mx::ones({2, glm::index_heads}, mx::bfloat16);
-    mx::eval(row2, pool1, w_dummy, probe_q, probe_w);
+    mx::eval(row2, pool1, w_dummy);
 
     int latent_copies = 0;
     int pool_copies = 0;
@@ -993,8 +991,7 @@ void test_grouped_decode_donation_stress(int steps = 200) {
                 caches[i].pools.append(pool1);
                 auto pool_act = caches[i].pools.active();
                 if (i == 3 && step < 4) {
-                    check(glm::probe_decode_pool_selection(
-                              probe_q, probe_w, pool_act, init_pos, init_pos + 2, true),
+                    check(glm::probe_decode_pool_selection(2, pool_act.dtype(), true),
                           "probe_decode_pool_selection failed during donation stress");
                 }
                 hidden = hidden + mx::slice(lat_act, {0, 0}, {2, 64})
@@ -1135,6 +1132,190 @@ void test_batch_decode_resumes_mtp(SyntheticModel& model) {
     std::printf("PASS batch_decode_resumes_mtp (0 ULP)\n");
 }
 
+void compare_head_state(const glm_mtp::State& a, const glm_mtp::State& b,
+                        const std::string& tag) {
+    check(a.valid == b.valid && a.drafted_input == b.drafted_input, tag + " flags");
+    check(a.cache.latent.size() == b.cache.latent.size(), tag + " latent len");
+    check(a.cache.pools.size() == b.cache.pools.size(), tag + " pools len");
+    compare_bits(a.cache.latent.active(), b.cache.latent.active(), tag + " latent");
+    if (a.cache.pools.size() > 0) {
+        compare_bits(a.cache.pools.active(), b.cache.pools.active(), tag + " pools");
+    }
+    compare_opt_bits(a.cache.keys_tail, b.cache.keys_tail, tag + " keys_tail");
+    compare_opt_bits(a.cache.gate_tail, b.cache.gate_tail, tag + " gate_tail");
+    compare_opt_bits(a.pending, b.pending, tag + " pending");
+    check(a.stats.drafts == b.stats.drafts &&
+          a.stats.verify_steps == b.stats.verify_steps &&
+          a.stats.accepted == b.stats.accepted &&
+          a.stats.committed == b.stats.committed &&
+          a.stats.folded_rows == b.stats.folded_rows &&
+          a.stats.draft_rows == b.stats.draft_rows,
+          tag + " stats mismatch");
+}
+
+void test_inflight_draft(SyntheticModel& model) {
+    auto embed = [&](uint32_t tok) {
+        Array idx(&tok, {1}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+    auto embed_span = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+    constexpr int context = 4096;
+    constexpr uint32_t token = 42;
+    const glm_schedule::Decode sched(schedule_flags, 8);
+    const glm_schedule::Decode sync_sched(0, 8);
+    const auto emb = embed(token);
+    const auto weight = mx::full({2048, 2048}, 1.0f / 2048.0f, mx::float32);
+    mx::eval(emb, weight);
+    mx::synchronize();
+
+    auto make_head = [&](int past, uint64_t seed) {
+        glm_mtp::State st(context);
+        st.cache = seed_layer_cache(glm::layers, past, context, seed, true);
+        st.pending = random_bf16({1, glm::hidden}, seed + 99, 0.2f);
+        mx::eval(*st.pending);
+        mx::synchronize();
+        return st;
+    };
+
+    auto hold_buffers = [&](const glm_mtp::State& st, bool hold_latent, bool hold_pools) {
+        auto prod = weight;
+        for (int n = 0; n < 256; ++n) {
+            prod = mx::matmul(prod, weight);
+        }
+        const auto scale = mx::astype(mx::max(prod), mx::bfloat16);
+        std::optional<Array> read;
+        if (hold_latent) {
+            read = mx::sum(*st.cache.latent.storage() * scale);
+        }
+        if (hold_pools) {
+            auto p = mx::sum(*st.cache.pools.storage() * scale);
+            read = read ? (*read + p) : std::move(p);
+        }
+        vf::async_eval(*read);
+        check(!read->is_available(), "in-flight probe command finished too early");
+        check((st.cache.latent.storage()->data_shared_ptr().use_count() > 1) == hold_latent,
+              "unexpected latent hold refcount");
+        check((st.cache.pools.storage()->data_shared_ptr().use_count() > 1) == hold_pools,
+              "unexpected pools hold refcount");
+        return *read;
+    };
+
+    // Idle paths at both mod4 == 1 (pools unchanged, sliced by sparse attention) and mod4 == 3
+    // (pools appended in place). Both must keep their buffers in place and match at 0 ULP.
+    for (const int past : {2049, 2051}) {
+        auto idle_a = make_head(past, 11000 + past);
+        auto idle_b = make_head(past, 11000 + past);
+        const void* const lat_ptr = idle_a.cache.latent.storage()->buffer().raw_ptr();
+        const void* const pool_ptr = idle_a.cache.pools.storage()->buffer().raw_ptr();
+        check(idle_a.cache.latent.storage()->data_shared_ptr().use_count() == 1 &&
+              idle_a.cache.pools.storage()->data_shared_ptr().use_count() == 1,
+              "idle head buffers must start unshared");
+        const uint32_t tok_a = glm_mtp::draft(model.weights, model.nextn, idle_a, token, emb, sched);
+        const uint32_t tok_b = glm_mtp::draft(model.weights, model.nextn, idle_b, token, emb, sched);
+        check(idle_a.cache.latent.storage()->buffer().raw_ptr() == lat_ptr &&
+              idle_a.cache.pools.storage()->buffer().raw_ptr() == pool_ptr,
+              "idle draft copied a head buffer");
+        check(tok_a == tok_b, "idle draft token mismatch");
+        compare_head_state(idle_a, idle_b, "idle mod4=" + std::to_string(past % 4));
+        std::printf("PASS inflight_draft_idle past=%d mod4=%d (copies=0/2, 0 ULP)\n",
+                    past, past % 4);
+    }
+
+    struct InflightCase {
+        const char* name;
+        int past;
+        bool hold_latent;
+        bool hold_pools;
+        bool clear_select_cache;
+        bool defer_sparse;
+        uint64_t seed;
+    };
+    const std::array cases{
+        InflightCase{"latent_only_mod1", 2049, true, false, false, true, 12101},
+        InflightCase{"latent_only_mod3", 2051, true, false, false, true, 12103},
+        InflightCase{"pools_only_mod3", 2051, false, true, false, true, 12203},
+        InflightCase{"pools_only_mod1", 2049, false, true, false, true, 12201},
+        InflightCase{"cold_select_pools_mod3", 2051, false, true, true, true, 12303},
+        InflightCase{"sync_sched_both_mod3", 2051, true, true, false, false, 12403},
+    };
+    for (const auto& c : cases) {
+        const auto& active_sched = c.defer_sparse ? sched : sync_sched;
+        auto idle = make_head(c.past, c.seed);
+        auto busy = make_head(c.past, c.seed);
+        const uint32_t expected = glm_mtp::draft(model.weights, model.nextn, idle, token, emb, active_sched);
+        mx::synchronize();
+
+        if (c.clear_select_cache) {
+            glm::select_decode_qualified_cache().fill(std::nullopt);
+        }
+        const void* const latent_ptr = busy.cache.latent.storage()->buffer().raw_ptr();
+        const void* const pools_ptr = busy.cache.pools.storage()->buffer().raw_ptr();
+        check(busy.cache.latent.storage()->data_shared_ptr().use_count() == 1 &&
+              busy.cache.pools.storage()->data_shared_ptr().use_count() == 1,
+              std::string(c.name) + ": head buffers must start unshared");
+
+        const auto read = hold_buffers(busy, c.hold_latent, c.hold_pools);
+        const uint32_t actual = glm_mtp::draft(model.weights, model.nextn, busy, token, emb, active_sched);
+        (void)read;
+        const bool latent_copied = busy.cache.latent.storage()->buffer().raw_ptr() != latent_ptr;
+        const bool pools_copied = busy.cache.pools.storage()->buffer().raw_ptr() != pools_ptr;
+        const int copies = static_cast<int>(latent_copied) + static_cast<int>(pools_copied);
+        check(copies == 0,
+              std::string(c.name) + " copied " + std::to_string(copies) + "/2 head buffers (latent=" +
+              std::to_string(latent_copied) + " pools=" + std::to_string(pools_copied) + ")");
+        check(actual == expected, std::string(c.name) + " draft token mismatch");
+        compare_head_state(busy, idle, c.name);
+        std::printf("PASS inflight_draft_%s past=%d (copies=0/2, 0 ULP)\n", c.name, c.past);
+    }
+
+    // Verify full attention, MoE and lm_head logits at 0 ULP after an in-flight draft.
+    constexpr int verify_pos = 2052;
+    auto make_lane_before_draft = [&](uint64_t seed) {
+        LaneBundle lane(verify_pos, context, seed, token);
+        lane.state.cache = seed_layer_cache(glm::layers, verify_pos - 1, context, seed + 900, true);
+        lane.state.drafted_input.reset();
+        mx::synchronize();
+        return lane;
+    };
+    auto idle_lane = make_lane_before_draft(13000);
+    auto busy_lane = make_lane_before_draft(13000);
+    const uint32_t idle_draft = glm_mtp::draft(model.weights, model.nextn, idle_lane.state, token, emb, sched);
+    mx::synchronize();
+
+    const void* const lane_lat_ptr = busy_lane.state.cache.latent.storage()->buffer().raw_ptr();
+    const void* const lane_pool_ptr = busy_lane.state.cache.pools.storage()->buffer().raw_ptr();
+    const auto lane_read = hold_buffers(busy_lane.state, true, true);
+    const uint32_t busy_draft = glm_mtp::draft(model.weights, model.nextn, busy_lane.state, token, emb, sched);
+    (void)lane_read;
+    check(busy_lane.state.cache.latent.storage()->buffer().raw_ptr() == lane_lat_ptr &&
+          busy_lane.state.cache.pools.storage()->buffer().raw_ptr() == lane_pool_ptr,
+          "inflight-draft verify lane copied a head buffer");
+    check(busy_draft == idle_draft, "inflight-draft verify lane draft mismatch");
+    compare_head_state(busy_lane.state, idle_lane.state, "inflight-draft pre-verify");
+
+    std::vector<float> logits_idle(2 * static_cast<size_t>(glm::vocabulary));
+    std::vector<float> logits_busy(2 * static_cast<size_t>(glm::vocabulary));
+    glm_schedule::Decode v_idle(schedule_flags, 8), v_busy(schedule_flags, 8);
+    const auto res_idle = glm_mtp::verify_mtp2(
+        model.weights, model.trunk, model.nextn, idle_lane.trunk, idle_lane.state,
+        token, idle_draft, verify_pos, context, {}, v_idle, embed_span, logits_idle);
+    const auto res_busy = glm_mtp::verify_mtp2(
+        model.weights, model.trunk, model.nextn, busy_lane.trunk, busy_lane.state,
+        token, busy_draft, verify_pos, context, {}, v_busy, embed_span, logits_busy);
+    check(res_busy.count == res_idle.count && res_busy.tokens == res_idle.tokens &&
+          res_busy.next_draft == res_idle.next_draft,
+          "inflight-draft post-verify step mismatch");
+    check(std::memcmp(logits_busy.data(), logits_idle.data(),
+                      logits_busy.size() * sizeof(float)) == 0,
+          "inflight-draft post-verify 2*vocab logits mismatch");
+    compare_lane_state(busy_lane.trunk, busy_lane.state, idle_lane.trunk, idle_lane.state,
+                       "inflight-draft post-verify");
+    std::printf("PASS inflight_draft_verify_mtp2_logits (copies=0/2, 0 ULP)\n");
+}
+
 void bench_batch_vs_serial(SyntheticModel& model) {
     auto embed = [&](std::span<const uint32_t> ids) {
         Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
@@ -1221,6 +1402,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        if (argc == 2 && std::string_view(argv[1]) == "inflight-draft") {
+            auto model = build_synthetic_model();
+            test_inflight_draft(model);
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
         test_grouped_decode_donation_stress(200);
         if (argc == 2 && std::string_view(argv[1]) == "donation-stress") {
             std::printf("ALL PASSED\n");
@@ -1240,6 +1427,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             return 0;
         }
+        test_inflight_draft(model);
         test_long_selector_bucket_reuse();
         test_batch_mtp_parity(model);
         test_batch_decode_resumes_mtp(model);
