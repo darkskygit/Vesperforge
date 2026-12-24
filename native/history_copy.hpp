@@ -1,9 +1,9 @@
 #pragma once
 
-// History copy drafts for models with a DSpark head. A step first looks for an earlier span of
-// the session that repeats the newest committed tokens and verifies the tokens that followed it.
-// Without a match the step keeps its DSpark drafts. The target verifies every copied row, so a
-// copy only changes how many tokens a step commits.
+// History copy drafts for models with a DSpark or DFlash2 head. A step first looks for an
+// earlier span of the session that repeats the newest committed tokens and verifies the tokens
+// that followed it. Without a match the step keeps its head drafts. The target verifies every
+// copied row, so a copy only changes how many tokens a step commits.
 
 #include "deepseek41.hpp"
 #include "flash_mtp.hpp"

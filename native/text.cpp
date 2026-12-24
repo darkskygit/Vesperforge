@@ -414,8 +414,7 @@ struct Session {
     std::optional<bailing::BailingSession> bailing;
     std::optional<inkling2::Inkling2Session> inkling2;
     std::optional<ernie55::Ernie55Session> ernie55;
-    // Committed trunk inputs that Inkling 2 and ERNIE 5.5 decode copies drafts from. Present when
-    // the DSpark head is loaded.
+    // Committed trunk inputs that Inkling 2, ERNIE 5.5 and Flash DFlash2 decode copy drafts from.
     std::optional<HistoryCopyDraft> history_copy;
     DsparkStats dspark_stats{};
     transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
@@ -466,13 +465,15 @@ struct Session {
         }
     }
 
-    // Start a new trunk. Set VESPERFORGE_COPY_DRAFT=0 to verify only the DSpark drafts.
+    // Start a new trunk. Set VESPERFORGE_COPY_DRAFT=0 to verify only the head drafts.
     void restart_history_copy(bool has_head) {
         dspark_stats = {};
-        if (history_copy) {
+        if (!has_head || !copy_draft_enabled()) {
+            history_copy.reset();
+        } else if (history_copy) {
             history_copy->restart(0);
             history_copy->stats = {};
-        } else if (has_head && copy_draft_enabled()) {
+        } else {
             history_copy.emplace();
         }
     }
@@ -517,7 +518,11 @@ struct Session {
             flash_mtp->invalidate();
         }
         if (flash_dflash2) {
+            const bool was_valid = flash_dflash2->valid;
             flash_dflash2->invalidate();
+            if (was_valid && history_copy) {
+                history_copy->restart(0);
+            }
         }
         if (qwen27_dflash2 && !keep_qwen_dflash) {
             qwen27_dflash2->invalidate();
@@ -544,6 +549,7 @@ struct Session {
         if (flash_mtp) {
             flash_mtp->invalidate();
         }
+        restart_history_copy(true);
     }
 
     void attach_qwen27_dflash2(std::shared_ptr<const dflash2::DFlash2Model> dflash_model) {
@@ -672,6 +678,7 @@ struct Session {
             if (flash_mtp) {
                 flash_mtp->invalidate();
             }
+            restart_history_copy(true);
         }
         if (qwen27_dflash2) {
             qwen27_dflash2->reset();
@@ -1950,6 +1957,9 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         if (dflash_total_prompt && session.flash_dflash2 && session.flash_dflash2->valid) {
             auto& df = *session.flash_dflash2;
             df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (session.history_copy) {
+                session.history_copy->append(tokens);
+            }
             if (!decoding && df.expected_prompt_tokens > 0 &&
                 position_ids[0] + rows >= df.expected_prompt_tokens) {
                 df.expected_prompt_tokens = 0;
@@ -2680,6 +2690,9 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
             views[v].session.flash_dflash2->valid) {
             auto& df = *views[v].session.flash_dflash2;
             df.tap_buffer.flush_to_state(*df.model, df.state);
+            if (views[v].session.history_copy) {
+                views[v].session.history_copy->append(views[v].tokens);
+            }
             if (df.expected_prompt_tokens > 0 &&
                 views[v].position_ids[0] + views[v].rows >= df.expected_prompt_tokens) {
                 df.expected_prompt_tokens = 0;
@@ -4308,19 +4321,62 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     }
 }
 
+int propose_flash_dflash2_copy(Session& session, flash_dflash2::FlashDFlash2Session& df,
+                               uint32_t anchor_token, int32_t position, int max_drafts) {
+    if (!session.history_copy || !copy_draft_enabled() || max_drafts <= 0 ||
+        session.stops(anchor_token) || position < 0 ||
+        anchor_token >= static_cast<uint32_t>(df.model->config.vocab_size)) {
+        return 0;
+    }
+    const int context_cap = session.context_len > 0
+        ? std::min(session.context_len, df.model->config.max_position_embeddings)
+        : df.model->config.max_position_embeddings;
+    const int limit = std::min({HistoryCopyDraft::kMaxDrafts, max_drafts, context_cap - position - 1});
+    if (limit <= 0) {
+        return 0;
+    }
+    std::array<int32_t, HistoryCopyDraft::kMaxDrafts> copied_tokens{};
+    const int copied = session.history_copy->propose(
+        anchor_token, position, limit, copied_tokens,
+        [&](uint32_t next) {
+            return next >= static_cast<uint32_t>(vocabulary) || session.stops(next);
+        });
+    if (copied <= 0) {
+        return 0;
+    }
+    df.pending_draft.resize(static_cast<size_t>(copied));
+    for (int i = 0; i < copied; ++i) {
+        df.pending_draft[static_cast<size_t>(i)] = static_cast<uint32_t>(copied_tokens[static_cast<size_t>(i)]);
+    }
+    df.pending_position = position;
+    df.pending_from_copy = true;
+    return copied;
+}
+
 bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t position,
-                          const sampling::Params& sample = {}, std::span<const Array> extra_eval = {}) {
+                          const sampling::Params& sample = {}, std::span<const Array> extra_eval = {},
+                          const flash_dflash2::FlashDFlash2Sentinel* sentinel_override = nullptr) {
     if (!session.flash_dflash2 || !session.flash_dflash2->valid || !session.flash_dflash2->model) {
         return false;
     }
     auto& df = *session.flash_dflash2;
     const auto& dmodel = *df.model;
-    const int block_size = dmodel.config.block_size;
-    if (!df.sentinel.should_use_draft() || session.stops(anchor_token) ||
-        position < 0 || position + block_size > dmodel.config.max_position_embeddings ||
+    if (session.stops(anchor_token) || position < 0 ||
         anchor_token >= static_cast<uint32_t>(dmodel.config.vocab_size)) {
-        df.pending_draft.clear();
-        df.pending_position = -1;
+        df.clear_pending();
+        return false;
+    }
+    if (propose_flash_dflash2_copy(session, df, anchor_token, position, HistoryCopyDraft::kMaxDrafts) > 0) {
+        if (!extra_eval.empty()) {
+            mx::eval(std::vector<Array>(extra_eval.begin(), extra_eval.end()));
+        }
+        return true;
+    }
+    const auto& sentinel = sentinel_override ? *sentinel_override : df.sentinel;
+    const int block_size = dmodel.config.block_size;
+    if (!sentinel.should_use_draft() ||
+        position + block_size > dmodel.config.max_position_embeddings) {
+        df.clear_pending();
         return false;
     }
     std::vector<uint32_t> blk_ids(static_cast<size_t>(block_size),
@@ -4332,8 +4388,10 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
         df.state, anchor_token, blk_embeds,
         [&](const Array& h_prop) { return session.model.weights.linear(h_prop, head_name, false); },
         sample, position, extra_eval);
+    ++df.stats.propose_calls;
     df.pending_draft = std::move(proposal.draft_tokens);
     df.pending_position = position;
+    df.pending_from_copy = false;
     return !df.pending_draft.empty();
 }
 
@@ -4358,15 +4416,33 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
     df.tap_buffer.flush_to_state(dmodel, df.state);
 
     const bool sentinel_allowed = df.sentinel.should_use_draft();
+    bool from_copy = false;
     int valid_drafts = 0;
-    if (sentinel_allowed && df.pending_position == position) {
-        while (valid_drafts < static_cast<int>(df.pending_draft.size()) &&
-               df.pending_draft[static_cast<size_t>(valid_drafts)] < static_cast<uint32_t>(vocabulary)) {
-            ++valid_drafts;
+    if (df.pending_position == position && !df.pending_draft.empty()) {
+        if (df.pending_from_copy) {
+            if (session.history_copy && copy_draft_enabled()) {
+                from_copy = true;
+            } else {
+                df.clear_pending();
+            }
+        }
+        if (from_copy || sentinel_allowed) {
+            while (valid_drafts < static_cast<int>(df.pending_draft.size()) &&
+                   df.pending_draft[static_cast<size_t>(valid_drafts)] < static_cast<uint32_t>(vocabulary)) {
+                ++valid_drafts;
+            }
         }
     }
-    const int rows = (sentinel_allowed && df.pending_position == position && valid_drafts > 0)
-        ? flash_dflash2::clamp_even_verify_rows(std::min(dmodel.config.block_size, valid_drafts + 1),
+    if (valid_drafts == 0 && remaining_budget >= 2) {
+        const int copied = propose_flash_dflash2_copy(session, df, tok0, position, remaining_budget - 1);
+        if (copied > 0) {
+            from_copy = true;
+            valid_drafts = copied;
+        }
+    }
+    const int max_block = from_copy ? flash_mtp::max_verify_rows : dmodel.config.block_size;
+    const int rows = (valid_drafts > 0)
+        ? flash_dflash2::clamp_even_verify_rows(std::min(max_block, valid_drafts + 1),
                                                 remaining_budget)
         : 0;
 
@@ -4374,15 +4450,17 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
         if (!sentinel_allowed) {
             ++df.stats.sentinel_disabled_steps;
         }
-        df.pending_draft.clear();
-        df.pending_position = -1;
+        df.clear_pending();
         const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
+        if (session.history_copy) {
+            session.history_copy->settle(0, 0, 0);
+        }
         if (!sentinel_allowed && df.sentinel.disabled) {
             df.sentinel.observe_plain_decode(1);
         }
-        if (remaining_budget > 1 && !session.stops(next_tok) && df.sentinel.should_use_draft()) {
+        if (remaining_budget > 1 && !session.stops(next_tok)) {
             auto next_sample = sample;
             ++next_sample.abs_pos;
             propose_flash_dflash2(session, next_tok, position + 1, next_sample);
@@ -4403,8 +4481,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
             session, {ids.data(), static_cast<size_t>(rows)}, position, {},
             &df.tap_buffer, &captured_taps, nullptr, sample);
     } catch (...) {
-        df.pending_draft.clear();
-        df.pending_position = -1;
+        df.clear_pending();
         df.tap_buffer.clear();
         throw;
     }
@@ -4434,21 +4511,38 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
     dmodel.commit_context(df.state, tap_concat, tap_positions, &deferred_eval);
 
     auto predicted = df.sentinel;
-    predicted.observe_step(count);
-    df.pending_draft.clear();
-    df.pending_position = -1;
+    if (from_copy) {
+        if (predicted.disabled) {
+            predicted.observe_plain_decode(count);
+        }
+    } else {
+        predicted.observe_step(count);
+    }
+    if (session.history_copy) {
+        if (from_copy) {
+            session.history_copy->settle(rows - 1, 0, count - 1);
+            session.history_copy->stats.committed += static_cast<uint64_t>(count);
+        } else {
+            session.history_copy->settle(0, rows - 1, count - 1);
+        }
+        session.history_copy->append({ids.data(), static_cast<size_t>(count)});
+    }
+    df.clear_pending();
     const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
     auto next_sample = sample;
     next_sample.abs_pos += static_cast<uint64_t>(count);
-    const bool proposed = remaining_budget - count > 1 && predicted.should_use_draft() &&
-        propose_flash_dflash2(session, next_anchor, position + count, next_sample, deferred_eval);
+    const bool proposed = remaining_budget - count > 1 &&
+        propose_flash_dflash2(session, next_anchor, position + count, next_sample, deferred_eval,
+                              &predicted);
     if (!proposed && !deferred_eval.empty()) mx::eval(std::move(deferred_eval));
 
     committed_out.assign(trunk.verified.begin(), trunk.verified.begin() + count);
-    ++df.stats.verify_steps;
-    df.stats.draft_tokens += static_cast<uint64_t>(rows - 1);
-    df.stats.accepted += static_cast<uint64_t>(count - 1);
-    df.stats.committed += static_cast<uint64_t>(count);
+    if (!from_copy) {
+        ++df.stats.verify_steps;
+        df.stats.draft_tokens += static_cast<uint64_t>(rows - 1);
+        df.stats.accepted += static_cast<uint64_t>(count - 1);
+        df.stats.committed += static_cast<uint64_t>(count);
+    }
     df.sentinel = predicted;
 }
 
@@ -10624,6 +10718,10 @@ extern "C" int vf_text_session_snapshot_finish(
             if (session.flash_dflash2) {
                 session.flash_dflash2->reset();
                 session.flash_dflash2->state.next_pos = static_cast<int>(length);
+                if (session.history_copy) {
+                    session.history_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
+                                                  static_cast<int64_t>(length));
+                }
             }
             if (session.qwen27_dflash2) {
                 session.qwen27_dflash2->reset();

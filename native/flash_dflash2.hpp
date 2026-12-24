@@ -289,6 +289,7 @@ struct FlashDFlash2Session {
         uint64_t accepted = 0;
         uint64_t committed = 0;
         uint64_t sentinel_disabled_steps = 0;
+        uint64_t propose_calls = 0;
     };
 
     std::shared_ptr<const dflash2::DFlash2Model> model;
@@ -297,6 +298,7 @@ struct FlashDFlash2Session {
     FlashDFlash2Sentinel sentinel;
     std::vector<uint32_t> pending_draft;
     int32_t pending_position = -1;
+    bool pending_from_copy = false;
     Stats stats{};
     bool valid = true;
     int expected_prompt_tokens = 0;
@@ -312,12 +314,17 @@ struct FlashDFlash2Session {
           }()),
           tap_buffer(model->config, num_model_layers) {}
 
+    void clear_pending() noexcept {
+        pending_draft.clear();
+        pending_position = -1;
+        pending_from_copy = false;
+    }
+
     void reset() {
         state.reset();
         tap_buffer.clear();
         sentinel.reset();
-        pending_draft.clear();
-        pending_position = -1;
+        clear_pending();
         stats = {};
         valid = true;
         expected_prompt_tokens = 0;
@@ -325,8 +332,7 @@ struct FlashDFlash2Session {
 
     void invalidate() noexcept {
         valid = false;
-        pending_draft.clear();
-        pending_position = -1;
+        clear_pending();
         tap_buffer.clear();
     }
 

@@ -9,6 +9,7 @@
 //     -o target/native_flash_dflash2
 
 #define VESPERFORGE_TEST_FLASH_HC_TAPS
+#include "history_copy_fixture.hpp"
 #include "text.cpp"
 
 #include <algorithm>
@@ -1694,6 +1695,435 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
     std::cout << "[PASS] test_dflash2_c_ffi_smoke\n";
 }
 
+void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFlash2Model>& dflash_model) {
+    struct CopyEnvGuard {
+        std::optional<std::string> previous;
+        CopyEnvGuard() {
+            if (const char* value = std::getenv("VESPERFORGE_COPY_DRAFT")) {
+                previous = value;
+            }
+        }
+        ~CopyEnvGuard() {
+            if (previous) {
+                setenv("VESPERFORGE_COPY_DRAFT", previous->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_COPY_DRAFT");
+            }
+        }
+    } env_guard;
+
+    auto run_prefill = [](vf::Session& s, std::span<const uint32_t> prompt) {
+        const auto pos = positions(0, static_cast<int>(prompt.size()));
+        uint32_t seed = 0;
+        vf::forward(s, prompt, pos.data(), {}, {}, vf::vocabulary, &seed, false);
+        return seed;
+    };
+
+    auto run_plain = [](vf::Session& s, uint32_t tok, int pos_idx) {
+        const auto pos = positions(pos_idx, 1);
+        uint32_t next = 0;
+        vf::forward(s, {&tok, 1}, pos.data(), {}, {}, vf::vocabulary, &next, true);
+        return next;
+    };
+
+    // 1. Short context without a repeated span falls back to DFlash2 with zero copy steps.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        const std::vector<uint32_t> short_prompt{11, 22, 33, 44, 55, 66, 77, 88};
+        vf::Session subj(model, 128);
+        vf::Session ref(model, 128);
+        subj.attach_flash_dflash2(dflash_model);
+        const uint32_t s_seed = run_prefill(subj, short_prompt);
+        const uint32_t r_seed = run_prefill(ref, short_prompt);
+        CHECK(s_seed == r_seed, "short prompt seed mismatch");
+        CHECK(vf::propose_flash_dflash2(subj, s_seed, static_cast<int32_t>(short_prompt.size())),
+              "short prompt DFlash2 proposal failed");
+        CHECK(!subj.flash_dflash2->pending_from_copy && subj.flash_dflash2->stats.propose_calls == 1,
+              "short prompt should use DFlash2 instead of copy");
+        std::vector<uint32_t> committed;
+        vf::verify_flash_dflash2_step(subj, s_seed, static_cast<int32_t>(short_prompt.size()), 8, committed);
+        CHECK(!committed.empty(), "short prompt verify emitted no tokens");
+        uint64_t copy_stats[4]{};
+        vf_history_copy_stats(&subj, copy_stats);
+        CHECK(copy_stats[0] == 0 && subj.flash_dflash2->stats.verify_steps == 1,
+              "short prompt should record zero copy steps");
+        uint32_t cur = r_seed;
+        for (size_t i = 0; i < committed.size(); ++i) {
+            cur = run_plain(ref, cur, static_cast<int>(short_prompt.size() + i));
+            CHECK(cur == committed[i], "short prompt token mismatch at %zu", i);
+        }
+        check_trunk_state(subj, ref);
+    }
+
+    // 2. Natural repeated prompt hits HistoryCopyDraft, skips DFlash2 proposal, matches
+    //    VESPERFORGE_COPY_DRAFT=0 and plain decode at 0 ULP, and clears history on Session::reset.
+    {
+        const std::array<int32_t, 7> cont{301, 302, 303, 304, 305, 306, 307};
+        const std::vector<uint32_t> prompt = repeated_history(cont);
+        const int prompt_len = static_cast<int>(prompt.size());
+
+        vf::Session plain(model, 256);
+        std::vector<uint32_t> oracle;
+        oracle.push_back(run_prefill(plain, prompt));
+        for (int i = 0; i < 14; ++i) {
+            oracle.push_back(run_plain(plain, oracle.back(), prompt_len + i));
+        }
+
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session copy_off(model, 256);
+        copy_off.attach_flash_dflash2(dflash_model);
+        CHECK(!copy_off.history_copy.has_value(), "VESPERFORGE_COPY_DRAFT=0 must disable history_copy");
+        const uint32_t off_seed = run_prefill(copy_off, prompt);
+        CHECK(off_seed == oracle[0], "copy_off seed mismatch");
+        CHECK(vf::propose_flash_dflash2(copy_off, off_seed, prompt_len), "copy_off propose failed");
+        CHECK(copy_off.flash_dflash2->stats.propose_calls == 1, "copy_off must run DFlash2 proposal");
+        int off_pos = prompt_len;
+        uint32_t off_tok = off_seed;
+        std::vector<uint32_t> off_out;
+        while (off_pos < prompt_len + 14) {
+            std::vector<uint32_t> step;
+            vf::verify_flash_dflash2_step(copy_off, off_tok, off_pos, prompt_len + 14 - off_pos, step);
+            CHECK(!step.empty(), "copy_off emitted empty step");
+            for (uint32_t tok : step) {
+                off_out.push_back(tok);
+                ++off_pos;
+            }
+            off_tok = step.back();
+        }
+        uint64_t off_copy_stats[4]{};
+        vf_history_copy_stats(&copy_off, off_copy_stats);
+        CHECK(off_copy_stats[0] == 0, "copy_off must report zero copy steps");
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session copy_on(model, 256);
+        copy_on.attach_flash_dflash2(dflash_model);
+        CHECK(copy_on.history_copy.has_value(), "VESPERFORGE_COPY_DRAFT=1 must enable history_copy");
+        const uint32_t on_seed = run_prefill(copy_on, prompt);
+        CHECK(on_seed == oracle[0], "copy_on seed mismatch");
+        CHECK(vf::propose_flash_dflash2(copy_on, on_seed, prompt_len), "copy_on propose failed");
+        int on_pos = prompt_len;
+        uint32_t on_tok = on_seed;
+        std::vector<uint32_t> on_out;
+        while (on_pos < prompt_len + 14) {
+            std::vector<uint32_t> step;
+            vf::verify_flash_dflash2_step(copy_on, on_tok, on_pos, prompt_len + 14 - on_pos, step);
+            CHECK(!step.empty(), "copy_on emitted empty step");
+            for (uint32_t tok : step) {
+                on_out.push_back(tok);
+                ++on_pos;
+            }
+            on_tok = step.back();
+        }
+        CHECK(on_out.size() == 14 && off_out.size() == 14, "expected 14 generated tokens");
+        for (size_t i = 0; i < 14; ++i) {
+            CHECK(off_out[i] == oracle[i + 1] && on_out[i] == oracle[i + 1],
+                  "copy_on vs copy_off vs plain mismatch at %zu", i);
+        }
+        check_trunk_state(copy_on, plain);
+        CHECK(copy_on.flash_dflash2->state.committed_length() == copy_off.flash_dflash2->state.committed_length() &&
+              copy_on.flash_dflash2->state.valid_count == copy_off.flash_dflash2->state.valid_count &&
+              copy_on.flash_dflash2->state.write_cursor == copy_off.flash_dflash2->state.write_cursor &&
+              copy_on.flash_dflash2->state.recent_positions(copy_on.flash_dflash2->state.valid_count) ==
+                  copy_off.flash_dflash2->state.recent_positions(copy_off.flash_dflash2->state.valid_count),
+              "copy_on vs copy_off DFlash2State cursors or positions differ");
+
+        // Reset must clear pending drafts, history_copy state and stats without leaking prior tokens.
+        copy_on.reset();
+        uint64_t reset_stats[4]{};
+        vf_history_copy_stats(&copy_on, reset_stats);
+        CHECK(reset_stats[0] == 0 && reset_stats[1] == 0 && reset_stats[2] == 0 && reset_stats[3] == 0,
+              "Session::reset must clear history_copy stats");
+        CHECK(copy_on.flash_dflash2->pending_draft.empty() &&
+              !copy_on.flash_dflash2->pending_from_copy &&
+              copy_on.flash_dflash2->pending_position == -1,
+              "Session::reset must clear pending draft state");
+
+        // Natural prefill hit via forward: feed repeated_history(cont) then query known anchor 301.
+        vf::Session nat_plain(model, 256);
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session nat_off(model, 256);
+        nat_off.attach_flash_dflash2(dflash_model);
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session nat_on(model, 256);
+        nat_on.attach_flash_dflash2(dflash_model);
+        CHECK(run_prefill(nat_plain, prompt) == oracle[0] &&
+              run_prefill(nat_off, prompt) == oracle[0] &&
+              run_prefill(nat_on, prompt) == oracle[0],
+              "natural hit prefill seed mismatch");
+        constexpr uint32_t known_anchor = 301u;
+        const std::vector<uint32_t> expected_copy{302u, 303u, 304u, 305u, 306u, 307u, 2000u};
+        CHECK(vf::propose_flash_dflash2(nat_on, known_anchor, prompt_len),
+              "natural prefill copy propose failed");
+        CHECK(nat_on.flash_dflash2->pending_from_copy &&
+              nat_on.flash_dflash2->pending_draft == expected_copy &&
+              nat_on.flash_dflash2->stats.propose_calls == 0,
+              "natural prefill must hit HistoryCopyDraft with expected continuation and skip DFlash2");
+        CHECK(vf::propose_flash_dflash2(nat_off, known_anchor, prompt_len) &&
+              !nat_off.flash_dflash2->pending_from_copy &&
+              nat_off.flash_dflash2->stats.propose_calls == 1,
+              "natural prefill with VESPERFORGE_COPY_DRAFT=0 must run DFlash2");
+        std::vector<uint32_t> nat_on_step;
+        vf::verify_flash_dflash2_step(nat_on, known_anchor, prompt_len, 8, nat_on_step);
+        CHECK(!nat_on_step.empty(), "natural copy verify emitted no tokens");
+        uint64_t nat_stats[4]{};
+        vf_history_copy_stats(&nat_on, nat_stats);
+        CHECK(nat_stats[0] == 1 && nat_stats[1] == 7,
+              "natural copy verify must record one 7-draft copy step");
+        std::vector<uint32_t> nat_off_out;
+        int nat_off_pos = prompt_len;
+        uint32_t nat_off_tok = known_anchor;
+        while (nat_off_out.size() < nat_on_step.size()) {
+            std::vector<uint32_t> s;
+            vf::verify_flash_dflash2_step(nat_off, nat_off_tok, nat_off_pos,
+                                          static_cast<int>(nat_on_step.size() - nat_off_out.size()), s);
+            for (uint32_t tok : s) {
+                nat_off_out.push_back(tok);
+                ++nat_off_pos;
+            }
+            nat_off_tok = s.back();
+        }
+        uint32_t nat_plain_tok = known_anchor;
+        for (size_t i = 0; i < nat_on_step.size(); ++i) {
+            nat_plain_tok = run_plain(nat_plain, nat_plain_tok, prompt_len + static_cast<int>(i));
+            CHECK(nat_on_step[i] == nat_plain_tok && nat_off_out[i] == nat_plain_tok,
+                  "natural copy step parity mismatch at %zu", i);
+        }
+        check_trunk_state(nat_on, nat_plain);
+
+        // Reset must stop old history from matching, and re-prefilling the repeated span must hit again.
+        nat_on.reset();
+        CHECK(nat_on.flash_dflash2->pending_draft.empty() && !nat_on.flash_dflash2->pending_from_copy,
+              "reset must clear pending copy draft");
+        std::vector<uint32_t> tail_only(prompt.end() - 24, prompt.end());
+        run_prefill(nat_on, tail_only);
+        CHECK(vf::propose_flash_dflash2(nat_on, known_anchor, 24) &&
+              !nat_on.flash_dflash2->pending_from_copy &&
+              nat_on.flash_dflash2->stats.propose_calls == 1,
+              "reset session must not match prior history");
+        nat_on.reset();
+        run_prefill(nat_on, prompt);
+        CHECK(vf::propose_flash_dflash2(nat_on, known_anchor, prompt_len) &&
+              nat_on.flash_dflash2->pending_from_copy &&
+              nat_on.flash_dflash2->pending_draft == expected_copy &&
+              nat_on.flash_dflash2->stats.propose_calls == 0,
+              "re-prefilled repeated prompt must hit HistoryCopyDraft again");
+    }
+
+    // 3. Deterministic copy hit with partial acceptance (accepted < proposed), skipped DFlash2
+    //    proposal, exact DFlash2 KV/tap alignment on the following DFlash2 step, and cooldown.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        std::vector<uint32_t> prompt(40);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = 100u + static_cast<uint32_t>(i);
+        }
+        const int prompt_len = static_cast<int>(prompt.size());
+
+        vf::Session oracle(model, 256);
+        std::vector<uint32_t> gold;
+        gold.push_back(run_prefill(oracle, prompt));
+        for (int i = 0; i < 24; ++i) {
+            gold.push_back(run_plain(oracle, gold.back(), prompt_len + i));
+        }
+
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session ctrl(model, 256);
+        ctrl.attach_flash_dflash2(dflash_model);
+        const uint32_t ctrl_seed = run_prefill(ctrl, prompt);
+        CHECK(ctrl_seed == gold.at(0), "ctrl seed mismatch");
+        const uint32_t wrong1 = (gold.at(3) + 1u) % vf::vocabulary;
+        const uint32_t wrong2 = (gold.at(4) + 2u) % vf::vocabulary;
+        const uint32_t wrong3 = (gold.at(5) + 3u) % vf::vocabulary;
+        const uint32_t wrong4 = (gold.at(6) + 4u) % vf::vocabulary;
+        ctrl.flash_dflash2->clear_pending();
+        ctrl.flash_dflash2->pending_draft = {gold.at(1), gold.at(2), wrong1, wrong2, wrong3, wrong4, 999u};
+        ctrl.flash_dflash2->pending_position = prompt_len;
+        std::vector<uint32_t> ctrl_step;
+        vf::verify_flash_dflash2_step(ctrl, ctrl_seed, prompt_len, 12, ctrl_step);
+        CHECK(ctrl_step.size() == 3, "ctrl should commit 3 tokens in one verify step");
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session subj(model, 256);
+        subj.attach_flash_dflash2(dflash_model);
+        const uint32_t subj_seed = run_prefill(subj, prompt);
+        CHECK(subj_seed == gold.at(0), "subj seed mismatch");
+
+        // Build a 40-token history ending with a repeated 12-token span where the earlier
+        // occurrence is followed by [gold[0], gold[1], gold[2], wrong, wrong, wrong, wrong, sep].
+        std::vector<uint32_t> span12(12);
+        for (size_t i = 0; i < 12; ++i) span12[i] = 400u + static_cast<uint32_t>(i);
+        std::vector<uint32_t> hist{50, 51, 52, 53, 54, 55, 56};
+        hist.insert(hist.end(), span12.begin(), span12.end());
+        hist.push_back(gold.at(0));
+        hist.push_back(gold.at(1));
+        hist.push_back(gold.at(2));
+        hist.push_back(wrong1);
+        hist.push_back(wrong2);
+        hist.push_back(wrong3);
+        hist.push_back(wrong4);
+        hist.push_back(999u);
+        hist.insert(hist.end(), span12.begin(), span12.end());
+        CHECK(hist.size() == 39, "expected 39-token history setup");
+        hist.insert(hist.begin(), 49u);
+        CHECK(hist.size() == static_cast<size_t>(prompt_len), "expected prompt_len history");
+        subj.history_copy->restore(hist, prompt_len);
+
+        // First proposal must hit HistoryCopyDraft and skip DFlash2 GPU proposal.
+        CHECK(vf::propose_flash_dflash2(subj, subj_seed, prompt_len), "copy hit propose failed");
+        CHECK(subj.flash_dflash2->pending_from_copy, "expected pending_from_copy on hit");
+        CHECK(subj.flash_dflash2->pending_draft.size() == 7, "expected 7 copied drafts");
+        CHECK(subj.flash_dflash2->stats.propose_calls == 0,
+              "DFlash2 proposal must be skipped on copy hit");
+
+        // Verify step accepts 2 of 7 copied drafts (3 committed tokens) and immediately runs
+        // DFlash2 proposal for the next anchor at prompt_len + 3.
+        std::vector<uint32_t> committed;
+        vf::verify_flash_dflash2_step(subj, subj_seed, prompt_len, 12, committed);
+        CHECK(committed.size() == 3 &&
+              committed[0] == gold.at(1) && committed[1] == gold.at(2) && committed[2] == gold.at(3),
+              "partial copy accept emitted wrong tokens");
+        uint64_t copy_stats[4]{};
+        vf_history_copy_stats(&subj, copy_stats);
+        CHECK(copy_stats[0] == 1 && copy_stats[1] == 7 && copy_stats[2] == 2 && copy_stats[3] == 3,
+              "unexpected copy stats after partial accept");
+        CHECK(subj.flash_dflash2->stats.verify_steps == 0,
+              "copy step must not count as a DFlash2 verify step");
+        CHECK(subj.flash_dflash2->state.committed_length() == prompt_len + 3,
+              "DFlash2 state committed_length misaligned after partial copy accept");
+        CHECK(subj.flash_dflash2->stats.propose_calls == 1 &&
+              !subj.flash_dflash2->pending_from_copy &&
+              subj.flash_dflash2->pending_position == prompt_len + 3,
+              "next step must arm DFlash2 proposal at prompt_len + 3");
+
+        // DFlash2 KV ring state must match the VESPERFORGE_COPY_DRAFT=0 control bit for bit.
+        check_dflash_state_equal(subj.flash_dflash2->state, ctrl.flash_dflash2->state);
+
+        // Next step runs the armed DFlash2 draft and matches the plain oracle at 0 ULP.
+        const int next_pos = prompt_len + 3;
+        vf::verify_flash_dflash2_step(subj, gold.at(3), next_pos, 9, committed);
+        CHECK(!committed.empty(), "post-copy DFlash2 step emitted no tokens");
+        CHECK(subj.flash_dflash2->stats.verify_steps == 1,
+              "post-copy step must count as a DFlash2 verify step");
+        for (size_t i = 0; i < committed.size(); ++i) {
+            CHECK(committed[i] == gold.at(4 + i), "post-copy DFlash2 token mismatch at %zu", i);
+        }
+
+        // Verify budget clamping on a copy hit (remaining_budget=4 clamps R=8 to R=4).
+        const int clamp_pos = next_pos + static_cast<int>(committed.size());
+        const uint32_t clamp_anchor = committed.back();
+        std::vector<uint32_t> clamp_hist(static_cast<size_t>(clamp_pos), 70u);
+        const size_t tail_start = static_cast<size_t>(clamp_pos) - 12;
+        const size_t earlier_start = tail_start - 20;
+        for (size_t i = 0; i < 12; ++i) {
+            clamp_hist[earlier_start + i] = 600u + static_cast<uint32_t>(i);
+            clamp_hist[tail_start + i] = 600u + static_cast<uint32_t>(i);
+        }
+        clamp_hist[earlier_start + 12] = clamp_anchor;
+        const size_t clamp_gold_idx = static_cast<size_t>(clamp_pos - prompt_len + 1);
+        for (size_t i = 0; i < 7; ++i) {
+            clamp_hist[earlier_start + 13 + i] = (gold.at(clamp_gold_idx) + 10u + static_cast<uint32_t>(i)) % vf::vocabulary;
+        }
+        subj.history_copy->restore(clamp_hist, clamp_pos);
+        subj.flash_dflash2->clear_pending();
+        const uint64_t copy_steps_before = subj.history_copy->stats.steps;
+        vf::verify_flash_dflash2_step(subj, clamp_anchor, clamp_pos, 4, committed);
+        CHECK(subj.history_copy->stats.steps == copy_steps_before + 1 &&
+              subj.history_copy->stats.draft_tokens == 7 + 3,
+              "remaining_budget=4 must clamp copy verify to 3 drafts (4 rows)");
+        CHECK(committed.size() == 1 && committed[0] == gold.at(clamp_gold_idx),
+              "full-reject copy step must emit exact greedy token");
+
+        // Cooldown: repeated 0-accept copy steps suppress copy proposals and fall back to DFlash2.
+        const int cd_pos = clamp_pos + 1;
+        const uint32_t cd_anchor = committed.back();
+        std::vector<uint32_t> cd_hist(static_cast<size_t>(cd_pos), 71u);
+        const size_t t0 = static_cast<size_t>(cd_pos) - 12;
+        const size_t e0 = t0 - 20;
+        for (size_t i = 0; i < 12; ++i) {
+            cd_hist[e0 + i] = 700u + static_cast<uint32_t>(i);
+            cd_hist[t0 + i] = 700u + static_cast<uint32_t>(i);
+        }
+        cd_hist[e0 + 12] = cd_anchor;
+        for (size_t i = 0; i < 7; ++i) {
+            cd_hist[e0 + 13 + i] = (gold.at(static_cast<size_t>(cd_pos - prompt_len + 1)) + 20u +
+                                    static_cast<uint32_t>(i)) % vf::vocabulary;
+        }
+        subj.history_copy->restore(cd_hist, cd_pos);
+        subj.flash_dflash2->clear_pending();
+        CHECK(vf::propose_flash_dflash2(subj, cd_anchor, cd_pos) && subj.flash_dflash2->pending_from_copy,
+              "expected copy proposal before cooldown");
+        bool cooled_down = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            subj.history_copy->settle(7, 0, 0);
+            subj.flash_dflash2->clear_pending();
+            const uint64_t calls_before = subj.flash_dflash2->stats.propose_calls;
+            const bool armed = vf::propose_flash_dflash2(subj, cd_anchor, cd_pos);
+            if (armed && !subj.flash_dflash2->pending_from_copy &&
+                subj.flash_dflash2->stats.propose_calls == calls_before + 1) {
+                cooled_down = true;
+                break;
+            }
+        }
+        CHECK(cooled_down, "HistoryCopyDraft cooldown did not yield to DFlash2 after rejections");
+
+        // 4. Sentinel expiry (63 -> 64) on a full-reject copy step must immediately arm DFlash2
+        //    for the next anchor when copy misses, with bit-exact KV and pending draft parity.
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session sent_ctrl(model, 256);
+        sent_ctrl.attach_flash_dflash2(dflash_model);
+        CHECK(run_prefill(sent_ctrl, prompt) == gold.at(0), "sent_ctrl seed mismatch");
+        sent_ctrl.flash_dflash2->sentinel.disabled = true;
+        sent_ctrl.flash_dflash2->sentinel.cooldown_tokens = 63;
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session sent_subj(model, 256);
+        sent_subj.attach_flash_dflash2(dflash_model);
+        CHECK(run_prefill(sent_subj, prompt) == gold.at(0), "sent_subj seed mismatch");
+        sent_subj.flash_dflash2->sentinel.disabled = true;
+        sent_subj.flash_dflash2->sentinel.cooldown_tokens = 63;
+
+        std::vector<uint32_t> rej_hist(static_cast<size_t>(prompt_len), 80u);
+        const size_t rt = static_cast<size_t>(prompt_len) - 12;
+        const size_t re = rt - 20;
+        for (size_t i = 0; i < 12; ++i) {
+            rej_hist[re + i] = 800u + static_cast<uint32_t>(i);
+            rej_hist[rt + i] = 800u + static_cast<uint32_t>(i);
+        }
+        rej_hist[re + 12] = gold.at(0);
+        for (size_t i = 0; i < 7; ++i) {
+            rej_hist[re + 13 + i] = (gold.at(1) + 30u + static_cast<uint32_t>(i)) % vf::vocabulary;
+        }
+        sent_subj.history_copy->restore(rej_hist, prompt_len);
+
+        CHECK(vf::propose_flash_dflash2(sent_subj, gold.at(0), prompt_len) &&
+              sent_subj.flash_dflash2->pending_from_copy &&
+              sent_subj.flash_dflash2->stats.propose_calls == 0,
+              "copy proposal must still arm when DFlash2 sentinel is disabled");
+
+        std::vector<uint32_t> sent_subj_out;
+        std::vector<uint32_t> sent_ctrl_out;
+        vf::verify_flash_dflash2_step(sent_subj, gold.at(0), prompt_len, 12, sent_subj_out);
+        vf::verify_flash_dflash2_step(sent_ctrl, gold.at(0), prompt_len, 12, sent_ctrl_out);
+
+        CHECK(sent_subj_out.size() == 1 && sent_subj_out[0] == gold.at(1) &&
+              sent_ctrl_out == sent_subj_out,
+              "full-reject sentinel expiry step must emit exact token");
+        CHECK(sent_subj.flash_dflash2->sentinel.cooldown_tokens == 64 &&
+              sent_subj.flash_dflash2->stats.propose_calls == 1 &&
+              sent_subj.flash_dflash2->has_pending_draft(prompt_len + 1) &&
+              !sent_subj.flash_dflash2->pending_from_copy,
+              "sentinel expiry on copy step must immediately arm DFlash2 without extra plain step");
+        check_dflash_state_equal(sent_subj.flash_dflash2->state, sent_ctrl.flash_dflash2->state,
+                                 "full-reject sentinel 63->64");
+        CHECK(sent_subj.flash_dflash2->pending_draft == sent_ctrl.flash_dflash2->pending_draft,
+              "next DFlash2 pending draft must match control after full-reject copy step");
+    }
+
+    mx::synchronize();
+    mx::clear_cache();
+    std::cout << "[PASS] test_qwen4_dflash2_history_copy\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1732,6 +2162,7 @@ int main() {
 
         test_tap_buffer_1m_window_and_hc_paths(shared_model, dflash_model);
         test_qwen4_e2e_verify_and_bit_exact_parity(shared_model, dflash_model);
+        test_qwen4_dflash2_history_copy(shared_model, dflash_model);
         test_dflash2_c_ffi_smoke(handle);
 
         dflash_model.reset();
