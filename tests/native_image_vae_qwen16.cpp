@@ -883,6 +883,244 @@ void test_qwen16_vae_pipeline_modes() {
     }
 }
 
+void test_qwen16_fused_upsample_and_rmsnorm_silu_guards() {
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Fused 2x upsample: BF16, FP32, FP16 with separate finite-extreme rows, isolated qNaN row,
+    //    all -0.0, offset-by-1 unaligned reshape, lazy strided slice, small <8 fallback, env=0, CPU.
+    for (const mx::Dtype dt : {mx::bfloat16, mx::float32, mx::float16}) {
+        const mx::Shape sh{1, 4, 4, 8};
+        std::vector<float> host(static_cast<size_t>(4 * 4 * 8), 0.0f);
+        const float ext_vals[6] = {65024.0f, -65024.0f, 1e-4f, -1e-4f, 0.0f, -0.0f};
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                for (int c = 0; c < 8; ++c) {
+                    const size_t idx = static_cast<size_t>((y * 4 + x) * 8 + c);
+                    if (y == 0) {
+                        host[idx] = ext_vals[(x * 8 + c) % 6];
+                    } else if (y == 1) {
+                        host[idx] = -0.0f;
+                    } else if (y == 2 && x == 1 && c == 3) {
+                        host[idx] = std::numeric_limits<float>::quiet_NaN();
+                    } else {
+                        host[idx] = static_cast<float>(static_cast<int>(idx % 13u) - 6) * 0.25f;
+                    }
+                }
+            }
+        }
+        Array src_f32(host.data(), sh, mx::float32);
+        Array src = (dt == mx::float32) ? src_f32 : mx::astype(src_f32, dt);
+        mx::eval(src);
+
+        Array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN16_VAE_FUSED", "0");
+            const uint64_t b = qwen16_upsample2x_hits();
+            ref = qwen16_upsample2x(src);
+            mx::eval(ref);
+            check(qwen16_upsample2x_hits() == b, "qwen16_upsample2x env=0 must record 0 hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+            const uint64_t b = qwen16_upsample2x_hits();
+            got = qwen16_upsample2x(src);
+            mx::eval(got);
+            check(qwen16_upsample2x_hits() == b + 1u, "qwen16_upsample2x env=1 must increment hits");
+            check(memcmp_eq(got, ref), "qwen16_upsample2x 0-ULP (ext+-0+qNaN)");
+            // Separate finite-extreme rows (oy in 0..1) must stay 100% finite.
+            Array finite_rows = mx::slice(got, {0, 0, 0, 0}, {1, 2, 8, 8});
+            mx::eval(finite_rows);
+            check(mx::all(mx::isfinite(finite_rows)).item<bool>(), "qwen16_upsample2x finite extreme rows");
+
+            // 1D offset-by-1 unaligned reshape.
+            const int nelem = static_cast<int>(src.size());
+            Array cat = mx::concatenate({mx::zeros({1}, dt), mx::reshape(src, {nelem})}, 0);
+            mx::eval(cat);
+            Array unaligned = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), sh);
+            mx::eval(unaligned);
+            const size_t align_mod = (dt == mx::float32) ? 16u : 8u;
+            check(unaligned.flags().row_contiguous &&
+                      (reinterpret_cast<uintptr_t>(unaligned.data<void>()) % align_mod) != 0u,
+                  "qwen16_upsample2x offset-by-1 must be row_contiguous and unaligned");
+            const uint64_t bu = qwen16_upsample2x_hits();
+            Array got_u = qwen16_upsample2x(unaligned);
+            mx::eval(got_u);
+            check(qwen16_upsample2x_hits() == bu + 1u, "qwen16_upsample2x unaligned must increment hits");
+            check(memcmp_eq(got_u, ref), "qwen16_upsample2x unaligned 0-ULP");
+
+            // True lazy strided slice (!is_available() before call).
+            Array wide = mx::concatenate({src, src}, 3);
+            mx::eval(wide);
+            Array lazy_strided = mx::slice(wide, {0, 0, 0, 0}, {1, 4, 4, 8});
+            check(!lazy_strided.is_available(), "qwen16_upsample2x lazy_strided must be unevaluated");
+            const uint64_t bl = qwen16_upsample2x_hits();
+            Array got_lazy = qwen16_upsample2x(lazy_strided);
+            mx::eval(got_lazy);
+            check(qwen16_upsample2x_hits() == bl + 1u, "qwen16_upsample2x lazy strided must increment hits");
+            check(memcmp_eq(got_lazy, ref), "qwen16_upsample2x lazy strided 0-ULP");
+        }
+    }
+
+    // Small <8 elements fallback and CPU negative guard for fused 2x upsample.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        Array tiny = mx::ones({1, 1, 1, 4}, mx::bfloat16);
+        mx::eval(tiny);
+        const uint64_t b_tiny = qwen16_upsample2x_hits();
+        Array out_tiny = qwen16_upsample2x(tiny);
+        mx::eval(out_tiny);
+        check(qwen16_upsample2x_hits() == b_tiny, "qwen16_upsample2x <8 elements must record 0 hits");
+
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        Array x_cpu = mx::ones({1, 2, 2, 8}, mx::bfloat16);
+        mx::eval(x_cpu);
+        const uint64_t b_cpu = qwen16_upsample2x_hits();
+        Array out_cpu = qwen16_upsample2x(x_cpu);
+        mx::eval(out_cpu);
+        check(qwen16_upsample2x_hits() == b_cpu, "qwen16_upsample2x CPU must record 0 hits");
+    }
+
+    // 2. Fused BF16 RMSNorm + SiLU across single-SG and multi-SG widths including C=12 rounding boundary,
+    //    strided/broadcast gamma, fallback widths, FP32 untouched (+0), env=0 (+0), CPU (+0).
+    for (const int C : {8, 12, 96, 128, 132, 192, 384, 4096}) {
+        const int rows_n = (C == 4096) ? 4 : 8;
+        const mx::Shape sh{1, rows_n / 2, 2, C};
+        std::vector<float> xh(static_cast<size_t>(rows_n * C), 0.0f);
+        std::vector<float> gh(static_cast<size_t>(C), 1.0f);
+        const float ext_vals[6] = {512.0f, -512.0f, 1e-3f, -1e-3f, 0.0f, -0.0f};
+        for (int r = 0; r < rows_n; ++r) {
+            for (int c = 0; c < C; ++c) {
+                const size_t idx = static_cast<size_t>(r * C + c);
+                if (r == 0) {
+                    xh[idx] = ext_vals[c % 6];
+                } else if (r == 1) {
+                    xh[idx] = -0.0f;
+                } else if (r == 2 && c == 5) {
+                    xh[idx] = std::numeric_limits<float>::quiet_NaN();
+                } else if (r == 3 && C == 12) {
+                    // Sum of squares = 1^2 + 2^2 = 5 exercises 5 / 12 vs 5 * round32(1 / 12).
+                    xh[idx] = (c == 0) ? 1.0f : ((c == 1) ? 2.0f : 0.0f);
+                } else {
+                    xh[idx] = static_cast<float>(static_cast<int>((r * 17 + c * 7) % 29) - 14) * 0.125f;
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            gh[static_cast<size_t>(c)] = 0.5f + static_cast<float>(c % 11) * 0.1f;
+        }
+        Array x_bf16 = mx::astype(Array(xh.data(), sh, mx::float32), mx::bfloat16);
+        Array g_bf16 = mx::astype(Array(gh.data(), {C}, mx::float32), mx::bfloat16);
+        mx::eval(x_bf16, g_bf16);
+
+        Array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN16_VAE_FUSED", "0");
+            const uint64_t b = qwen16_rms_norm_silu_hits();
+            ref = qwen16_rms_norm_silu(x_bf16, g_bf16);
+            mx::eval(ref);
+            check(qwen16_rms_norm_silu_hits() == b, "qwen16_rms_norm_silu env=0 must record 0 hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+            const uint64_t b = qwen16_rms_norm_silu_hits();
+            got = qwen16_rms_norm_silu(x_bf16, g_bf16);
+            mx::eval(got);
+            check(qwen16_rms_norm_silu_hits() == b + 1u, "qwen16_rms_norm_silu env=1 must increment hits");
+            check(memcmp_eq(got, ref), "qwen16_rms_norm_silu BF16 0-ULP");
+            Array finite_row0 = mx::slice(got, {0, 0, 0, 0}, {1, 1, 1, C});
+            mx::eval(finite_row0);
+            check(mx::all(mx::isfinite(finite_row0)).item<bool>(), "qwen16_rms_norm_silu finite extreme row");
+
+            if (C == 96) {
+                // 1D offset-by-1 unaligned reshape.
+                const int nelem = static_cast<int>(x_bf16.size());
+                Array cat = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::reshape(x_bf16, {nelem})}, 0);
+                mx::eval(cat);
+                Array unaligned = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), sh);
+                mx::eval(unaligned);
+                check(unaligned.flags().row_contiguous &&
+                          (reinterpret_cast<uintptr_t>(unaligned.data<void>()) % 8u) != 0u,
+                      "qwen16_rms_norm_silu offset-by-1 must be row_contiguous and unaligned");
+                const uint64_t bu = qwen16_rms_norm_silu_hits();
+                Array got_u = qwen16_rms_norm_silu(unaligned, g_bf16);
+                mx::eval(got_u);
+                check(qwen16_rms_norm_silu_hits() == bu + 1u, "qwen16_rms_norm_silu unaligned must hit");
+                check(memcmp_eq(got_u, ref), "qwen16_rms_norm_silu unaligned 0-ULP");
+
+                // True lazy strided slice.
+                Array wide = mx::concatenate({x_bf16, x_bf16}, 3);
+                mx::eval(wide);
+                Array lazy_strided = mx::slice(wide, {0, 0, 0, 0}, {1, rows_n / 2, 2, C});
+                check(!lazy_strided.is_available(), "qwen16_rms_norm_silu lazy_strided must be unevaluated");
+                const uint64_t bl = qwen16_rms_norm_silu_hits();
+                Array got_lazy = qwen16_rms_norm_silu(lazy_strided, g_bf16);
+                mx::eval(got_lazy);
+                check(qwen16_rms_norm_silu_hits() == bl + 1u, "qwen16_rms_norm_silu lazy strided must hit");
+                check(memcmp_eq(got_lazy, ref), "qwen16_rms_norm_silu lazy strided 0-ULP");
+
+                // Stride-2 gamma and stride-0 broadcast gamma.
+                Array g_pair = mx::reshape(mx::stack({g_bf16, g_bf16}, -1), {2 * C});
+                mx::eval(g_pair);
+                Array g_s2 = mx::slice(g_pair, {0}, {2 * C}, {2});
+                Array g_bcast = mx::broadcast_to(mx::astype(Array(1.25f), mx::bfloat16), {C});
+                mx::eval(g_s2, g_bcast);
+                Array ref_bc(0.0f);
+                {
+                    ScopedEnvVar off2("VESPERFORGE_QWEN16_VAE_FUSED", "0");
+                    ref_bc = qwen16_rms_norm_silu(x_bf16, g_bcast);
+                    mx::eval(ref_bc);
+                }
+                const uint64_t bg = qwen16_rms_norm_silu_hits();
+                Array got_s2 = qwen16_rms_norm_silu(x_bf16, g_s2);
+                Array got_bc = qwen16_rms_norm_silu(x_bf16, g_bcast);
+                mx::eval(got_s2, got_bc);
+                check(qwen16_rms_norm_silu_hits() == bg + 2u, "qwen16_rms_norm_silu strided/bcast gamma must hit");
+                check(memcmp_eq(got_s2, ref), "qwen16_rms_norm_silu stride-2 gamma 0-ULP");
+                check(memcmp_eq(got_bc, ref_bc), "qwen16_rms_norm_silu stride-0 broadcast gamma 0-ULP");
+            }
+        }
+    }
+
+    // Unsupported widths (C in {4, 10, 4100}), FP32, and CPU must record 0 hits.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        for (const int bad_c : {4, 10, 4100}) {
+            Array xb = mx::ones({1, 2, 2, bad_c}, mx::bfloat16);
+            Array gb = mx::ones({bad_c}, mx::bfloat16);
+            mx::eval(xb, gb);
+            const uint64_t b_bad = qwen16_rms_norm_silu_hits();
+            Array out_bad = qwen16_rms_norm_silu(xb, gb);
+            mx::eval(out_bad);
+            check(qwen16_rms_norm_silu_hits() == b_bad, "qwen16_rms_norm_silu fallback width must record 0 hits");
+        }
+
+        Array x_f32 = mx::ones({1, 2, 2, 96}, mx::float32);
+        Array g_f32 = mx::ones({96}, mx::float32);
+        mx::eval(x_f32, g_f32);
+        const uint64_t b_f32 = qwen16_rms_norm_silu_hits();
+        Array out_f32 = qwen16_rms_norm_silu(x_f32, g_f32);
+        mx::eval(out_f32);
+        check(qwen16_rms_norm_silu_hits() == b_f32, "qwen16_rms_norm_silu FP32 must record 0 hits");
+
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        Array x_cpu = mx::ones({1, 2, 2, 96}, mx::bfloat16);
+        Array g_cpu = mx::ones({96}, mx::bfloat16);
+        mx::eval(x_cpu, g_cpu);
+        const uint64_t b_cpu = qwen16_rms_norm_silu_hits();
+        Array out_cpu = qwen16_rms_norm_silu(x_cpu, g_cpu);
+        mx::eval(out_cpu);
+        check(qwen16_rms_norm_silu_hits() == b_cpu, "qwen16_rms_norm_silu CPU must record 0 hits");
+    }
+    std::puts("PASS test_qwen16_fused_upsample_and_rmsnorm_silu_guards");
+}
+
 } // namespace
 
 int main() {
@@ -900,5 +1138,6 @@ int main() {
     test_fail_closed_and_conv_norm_out_alias();
     test_tiled_256_consistency_and_rgb8();
     test_qwen16_vae_pipeline_modes();
+    test_qwen16_fused_upsample_and_rmsnorm_silu_guards();
     return failures == 0 ? 0 : 1;
 }

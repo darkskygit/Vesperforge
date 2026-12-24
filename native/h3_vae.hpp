@@ -71,4 +71,13 @@ Array h3_vae_decode_tile(const Weights& w, const Array& tile_latent, const H3Vae
 // ImageNet denormalization. Returns [H_px, W_px, 3] float32 in [0, 1].
 Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cfg = {});
 
+// Fused FP32 weightless RMSNorm, partial 2D RoPE, and SDPA head packing [N, H, 64] -> [1, H, N, 64].
+Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps);
+
+// Fused FP32 packed SwiGLU for [N, 2 * ffn_inner] -> [N, ffn_inner].
+Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner);
+
+uint64_t h3_vae_qk_norm_rope_hits() noexcept;
+uint64_t h3_vae_packed_swiglu_hits() noexcept;
+
 } // namespace vf::h3

@@ -341,6 +341,30 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
     return expert_bank_project(clip_swiglu(gate_value, up_value, limit), down, ids);
 }
 
+// Set VESPERFORGE_BAILING_MOE_WSUM_VEC=0 to select the scalar MoE weighted-sum kernels.
+inline bool bailing_moe_wsum_vec_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MOE_WSUM_VEC");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t>& bailing_moe_wsum_vec_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_vec_dispatch_count() {
+    return bailing_moe_wsum_vec_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& bailing_moe_wsum_add_vec_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_add_vec_dispatch_count() {
+    return bailing_moe_wsum_add_vec_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 inline std::atomic<uint64_t>& moe_weighted_sum_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
@@ -352,6 +376,48 @@ inline uint64_t moe_weighted_sum_dispatch_count() {
 
 inline Array moe_weighted_sum_ref(const Array& r_down, const Array& weights) {
     return mx::sum(mx::astype(r_down, mx::float32) * mx::expand_dims(weights, -1), 1);
+}
+
+inline Array moe_weighted_sum_vec4_metal(const Array& r_down, const Array& weights) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_moe_wsum_seq_vec4", {"r_down", "weights"}, {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const size_t vidx = size_t(thread_position_in_grid.x);
+        const size_t M = size_t(r_down_shape[0]);
+        const size_t K = size_t(r_down_shape[1]);
+        const size_t D = size_t(r_down_shape[2]);
+        const size_t D4 = D >> 2;
+        const size_t total4 = M * D4;
+        if (vidx >= total4) return;
+        const size_t m = vidx / D4;
+        const size_t col = (vidx % D4) << 2;
+        const size_t w_base = m * K;
+        const size_t r_base = (m * K) * D + col;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        float a3 = 0.0f;
+        for (size_t k = 0; k < K; ++k) {
+            const float wk = weights[w_base + k];
+            const float4 rv = float4(*(const device packed_bfloat4*)(r_down + r_base + k * D));
+            a0 = (rv.x * wk) + a0;
+            a1 = (rv.y * wk) + a1;
+            a2 = (rv.z * wk) + a2;
+            a3 = (rv.w * wk) + a3;
+        }
+        *(device packed_float4*)(out + m * D + col) = packed_float4(a0, a1, a2, a3);
+        )metal");
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    const size_t total4 = (static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim)) / 4u;
+    constexpr int tg = 256;
+    const int grid = static_cast<int>(((total4 + static_cast<size_t>(tg) - 1u) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    moe_weighted_sum_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    bailing_moe_wsum_vec_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({r_down, weights}, {{m_rows, d_dim}}, {mx::float32},
+                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 // Fuses BF16 to FP32 cast, expert weight multiply and axis-1 sum in sequential k order
@@ -399,7 +465,14 @@ inline Array moe_weighted_sum(const Array& r_down, const Array& weights) {
         r_down.dtype() == mx::bfloat16 && weights.dtype() == mx::float32 &&
         r_down.shape(0) > 0 && r_down.shape(1) > 1 && r_down.shape(1) <= 8 && r_down.shape(2) > 0 &&
         weights.shape(0) == r_down.shape(0) && weights.shape(1) == r_down.shape(1)) {
-        const size_t total = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(2));
+        const int m_rows = r_down.shape(0);
+        const int d_dim = r_down.shape(2);
+        const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
+        if (m_rows >= 16 && d_dim >= 8 && (d_dim % 4) == 0 &&
+            (total / 4u) <= static_cast<size_t>(std::numeric_limits<int>::max() - 255) &&
+            bailing_moe_wsum_vec_enabled()) {
+            return moe_weighted_sum_vec4_metal(r_down, weights);
+        }
         if (total <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
             return moe_weighted_sum_metal(r_down, weights);
         }
@@ -414,6 +487,53 @@ inline std::atomic<uint64_t>& bailing_moe_wsum_add_dispatch_counter() {
 
 inline uint64_t bailing_moe_wsum_add_dispatch_count() {
     return bailing_moe_wsum_add_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline Array moe_weighted_sum_add_vec4_metal(const Array& r_down, const Array& weights,
+                                             const Array& s_down) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_moe_wsum_add_bf16_vec4", {"r_down", "weights", "s_down"}, {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const size_t vidx = size_t(thread_position_in_grid.x);
+        const size_t M = size_t(r_down_shape[0]);
+        const size_t K = size_t(r_down_shape[1]);
+        const size_t D = size_t(r_down_shape[2]);
+        const size_t D4 = D >> 2;
+        const size_t total4 = M * D4;
+        if (vidx >= total4) return;
+        const size_t m = vidx / D4;
+        const size_t col = (vidx % D4) << 2;
+        const size_t w_base = m * K;
+        const size_t r_base = (m * K) * D + col;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        float a3 = 0.0f;
+        for (size_t k = 0; k < K; ++k) {
+            const float wk = weights[w_base + k];
+            const float4 rv = float4(*(const device packed_bfloat4*)(r_down + r_base + k * D));
+            a0 = (rv.x * wk) + a0;
+            a1 = (rv.y * wk) + a1;
+            a2 = (rv.z * wk) + a2;
+            a3 = (rv.w * wk) + a3;
+        }
+        const size_t s_off = m * D + col;
+        const float4 sv = float4(*(const device packed_float4*)(s_down + s_off));
+        *(device packed_bfloat4*)(out + s_off) = packed_bfloat4(
+            bfloat16_t(a0 + sv.x), bfloat16_t(a1 + sv.y),
+            bfloat16_t(a2 + sv.z), bfloat16_t(a3 + sv.w));
+        )metal");
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    const size_t total4 = (static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim)) / 4u;
+    constexpr int tg = 256;
+    const int grid = static_cast<int>(((total4 + static_cast<size_t>(tg) - 1u) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    bailing_moe_wsum_add_vec_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({r_down, weights, s_down}, {{m_rows, d_dim}}, {mx::bfloat16},
+                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 // Fuses routed expert weighted sum, shared expert FP32 addition, and BF16 cast
@@ -466,8 +586,15 @@ inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
         r_down.shape(2) >= 8 &&
         weights.shape(0) == r_down.shape(0) && weights.shape(1) == r_down.shape(1) &&
         s_down.shape(0) == r_down.shape(0) && s_down.shape(1) == r_down.shape(2)) {
-        const size_t w_elems = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(1));
-        const size_t total = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(2));
+        const int m_rows = r_down.shape(0);
+        const int d_dim = r_down.shape(2);
+        const size_t w_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(r_down.shape(1));
+        const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
+        if (m_rows >= 16 && (d_dim % 4) == 0 && w_elems >= 8 &&
+            (total / 4u) <= static_cast<size_t>(std::numeric_limits<int>::max() - 255) &&
+            bailing_moe_wsum_vec_enabled()) {
+            return moe_weighted_sum_add_vec4_metal(r_down, weights, s_down);
+        }
         if (w_elems >= 8 && total <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
             return moe_weighted_sum_add_metal(r_down, weights, s_down);
         }

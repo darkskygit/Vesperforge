@@ -3339,6 +3339,228 @@ void test_yarn_rope_strided_zero_copy_parity() {
     std::cout << "PASS test_yarn_rope_strided_zero_copy_parity\n";
 }
 
+void test_moe_weighted_sum_vec4_guards() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    const mx::Device prev_dev = mx::default_device();
+    mx::set_default_device(mx::Device::gpu);
+    auto set_env = [](const char* k, const char* v) {
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+    };
+    auto exact_memcmp = [](const Array& a, const Array& b) -> bool {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() &&
+               ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    const char* prev_vec = std::getenv("VESPERFORGE_BAILING_MOE_WSUM_VEC");
+    const std::string prev_vec_str = prev_vec ? prev_vec : "";
+    const bool had_prev_vec = prev_vec != nullptr;
+    const char* prev_fused = std::getenv("VESPERFORGE_BAILING_FUSED_OPS");
+    const std::string prev_fused_str = prev_fused ? prev_fused : "";
+    const bool had_prev_fused = prev_fused != nullptr;
+
+    struct Guard {
+        mx::Device dev;
+        bool had_vec;
+        std::string val_vec;
+        bool had_fused;
+        std::string val_fused;
+        ~Guard() {
+            mx::set_default_device(dev);
+            if (had_vec) setenv("VESPERFORGE_BAILING_MOE_WSUM_VEC", val_vec.c_str(), 1);
+            else unsetenv("VESPERFORGE_BAILING_MOE_WSUM_VEC");
+            if (had_fused) setenv("VESPERFORGE_BAILING_FUSED_OPS", val_fused.c_str(), 1);
+            else unsetenv("VESPERFORGE_BAILING_FUSED_OPS");
+        }
+    } guard{prev_dev, had_prev_vec, prev_vec_str, had_prev_fused, prev_fused_str};
+
+    set_env("VESPERFORGE_BAILING_FUSED_OPS", "1");
+    set_env("VESPERFORGE_BAILING_MOE_WSUM_VEC", "1");
+
+    // 1. M < 16 decode widths (M = 1, 8, 15) and unsupported D (4, 10) must record 0 vec4 hits.
+    for (const int m : {1, 8, 15}) {
+        Array r = mx::ones({m, 8, 64}, mx::bfloat16);
+        Array w = mx::ones({m, 8}, mx::float32);
+        Array s = mx::ones({m, 64}, mx::float32);
+        mx::eval({r, w, s});
+        const uint64_t bs0 = bailing_moe_wsum_vec_dispatch_count();
+        const uint64_t ba0 = bailing_moe_wsum_add_vec_dispatch_count();
+        Array o1 = moe_weighted_sum(r, w);
+        Array o2 = moe_weighted_sum_add(r, w, s);
+        mx::eval({o1, o2});
+        check(bailing_moe_wsum_vec_dispatch_count() == bs0 &&
+                  bailing_moe_wsum_add_vec_dispatch_count() == ba0,
+              "moe_weighted_sum M<16 must record 0 vec4 hits");
+    }
+    for (const int bad_d : {4, 10}) {
+        Array r = mx::ones({16, 8, bad_d}, mx::bfloat16);
+        Array w = mx::ones({16, 8}, mx::float32);
+        Array s = mx::ones({16, bad_d}, mx::float32);
+        mx::eval({r, w, s});
+        const uint64_t bs0 = bailing_moe_wsum_vec_dispatch_count();
+        const uint64_t ba0 = bailing_moe_wsum_add_vec_dispatch_count();
+        Array o1 = moe_weighted_sum(r, w);
+        Array o2 = moe_weighted_sum_add(r, w, s);
+        mx::eval({o1, o2});
+        check(bailing_moe_wsum_vec_dispatch_count() == bs0 &&
+                  bailing_moe_wsum_add_vec_dispatch_count() == ba0,
+              "moe_weighted_sum D=4/10 must record 0 vec4 hits");
+    }
+    {
+        // Minimum supported width D = 8 must hit both decoupled vec4 counters (+1 each).
+        Array r = mx::ones({16, 8, 8}, mx::bfloat16);
+        Array w = mx::ones({16, 8}, mx::float32);
+        Array s = mx::ones({16, 8}, mx::float32);
+        mx::eval({r, w, s});
+        const uint64_t bs0 = bailing_moe_wsum_vec_dispatch_count();
+        const uint64_t ba0 = bailing_moe_wsum_add_vec_dispatch_count();
+        Array o1 = moe_weighted_sum(r, w);
+        check(bailing_moe_wsum_vec_dispatch_count() == bs0 + 1u &&
+                  bailing_moe_wsum_add_vec_dispatch_count() == ba0,
+              "moe_weighted_sum D=8 must hit sum vec4 counter only");
+        Array o2 = moe_weighted_sum_add(r, w, s);
+        check(bailing_moe_wsum_vec_dispatch_count() == bs0 + 1u &&
+                  bailing_moe_wsum_add_vec_dispatch_count() == ba0 + 1u,
+              "moe_weighted_sum_add D=8 must hit add vec4 counter only");
+        mx::eval({o1, o2});
+    }
+
+    // 2. M = 16, K = 8, D = 64: separate finite extreme rows, -0.0 with positive weights (outputs +0.0),
+    //    isolated qNaN rows, offset-by-1 unaligned reshape, lazy strided slice, env=0 (+0), CPU (+0).
+    constexpr int M = 16, K = 8, D = 64;
+    std::vector<float> rh(static_cast<size_t>(M * K * D), 0.0f);
+    std::vector<float> wh(static_cast<size_t>(M * K), 0.125f);
+    std::vector<float> sh(static_cast<size_t>(M * D), 0.0f);
+    const float ext_vals[6] = {1024.0f, -1024.0f, 1e-4f, -1e-4f, 0.0f, -0.0f};
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            wh[static_cast<size_t>(m * K + k)] =
+                0.05f * static_cast<float>((m + k) % 7 + 1);
+            for (int d = 0; d < D; ++d) {
+                const size_t idx = static_cast<size_t>((m * K + k) * D + d);
+                if (m == 0) {
+                    rh[idx] = ext_vals[(k * D + d) % 6];
+                } else if (m == 1) {
+                    rh[idx] = -0.0f;
+                } else if (m == 2 && k == 3 && d == 5) {
+                    rh[idx] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    rh[idx] = static_cast<float>(static_cast<int>((idx * 17u) % 29u) - 14) * 0.125f;
+                }
+            }
+        }
+        for (int d = 0; d < D; ++d) {
+            const size_t idx = static_cast<size_t>(m * D + d);
+            if (m == 0) sh[idx] = ext_vals[d % 6];
+            else if (m == 1) sh[idx] = -0.0f;
+            else if (m == 3 && d == 9) sh[idx] = std::numeric_limits<float>::quiet_NaN();
+            else sh[idx] = static_cast<float>(static_cast<int>((idx * 11u) % 19u) - 9) * 0.1f;
+        }
+    }
+    Array r_down = mx::astype(Array(rh.data(), {M, K, D}, mx::float32), mx::bfloat16);
+    Array weights(wh.data(), {M, K}, mx::float32);
+    Array s_down(sh.data(), {M, D}, mx::float32);
+    mx::eval({r_down, weights, s_down});
+
+    set_env("VESPERFORGE_BAILING_MOE_WSUM_VEC", "0");
+    const uint64_t off_s = bailing_moe_wsum_vec_dispatch_count();
+    const uint64_t off_a = bailing_moe_wsum_add_vec_dispatch_count();
+    Array ref_sum = moe_weighted_sum(r_down, weights);
+    Array ref_add = moe_weighted_sum_add(r_down, weights, s_down);
+    mx::eval({ref_sum, ref_add});
+    check(bailing_moe_wsum_vec_dispatch_count() == off_s &&
+              bailing_moe_wsum_add_vec_dispatch_count() == off_a,
+          "moe_wsum env=0 must record 0 vec4 hits");
+
+    set_env("VESPERFORGE_BAILING_MOE_WSUM_VEC", "1");
+    const uint64_t on_s = bailing_moe_wsum_vec_dispatch_count();
+    const uint64_t on_a = bailing_moe_wsum_add_vec_dispatch_count();
+    Array got_sum = moe_weighted_sum(r_down, weights);
+    check(bailing_moe_wsum_vec_dispatch_count() == on_s + 1u &&
+              bailing_moe_wsum_add_vec_dispatch_count() == on_a,
+          "moe_weighted_sum env=1 must increment sum vec4 counter only");
+    Array got_add = moe_weighted_sum_add(r_down, weights, s_down);
+    check(bailing_moe_wsum_vec_dispatch_count() == on_s + 1u &&
+              bailing_moe_wsum_add_vec_dispatch_count() == on_a + 1u,
+          "moe_weighted_sum_add env=1 must increment add vec4 counter only");
+    mx::eval({got_sum, got_add});
+    check(exact_memcmp(got_sum, ref_sum), "moe_weighted_sum vec4 0-ULP mismatch");
+    check(exact_memcmp(got_add, ref_add), "moe_weighted_sum_add vec4 0-ULP mismatch");
+    Array fin_sum = mx::slice(got_sum, {0, 0}, {2, D});
+    Array fin_add = mx::slice(got_add, {0, 0}, {2, D});
+    mx::eval({fin_sum, fin_add});
+    check(mx::all(mx::isfinite(fin_sum)).item<bool>() &&
+              mx::all(mx::isfinite(fin_add)).item<bool>(),
+          "moe_wsum vec4 finite extreme and -0.0 rows must stay finite");
+    // Row 1 has r_down=-0.0, s_down=-0.0, positive weights: starting from +0.0f yields exact +0.0 bits.
+    Array row1_sum_u32 = mx::view(mx::contiguous(mx::slice(got_sum, {1, 0}, {2, D})), mx::uint32);
+    Array row1_add_u16 = mx::view(mx::contiguous(mx::slice(got_add, {1, 0}, {2, D})), mx::uint16);
+    mx::eval({row1_sum_u32, row1_add_u16});
+    for (int d = 0; d < D; ++d) {
+        check(row1_sum_u32.data<uint32_t>()[d] == 0u && row1_add_u16.data<uint16_t>()[d] == 0u,
+              "moe_wsum vec4 -0.0 input with positive weights must produce +0.0 sign bit");
+    }
+
+    // 1D offset-by-1 unaligned reshape.
+    const int rn = static_cast<int>(r_down.size());
+    const int sn = static_cast<int>(s_down.size());
+    Array r_cat = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::reshape(r_down, {rn})}, 0);
+    Array s_cat = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(s_down, {sn})}, 0);
+    mx::eval({r_cat, s_cat});
+    Array r_un = mx::reshape(mx::slice(r_cat, {1}, {1 + rn}), {M, K, D});
+    Array s_un = mx::reshape(mx::slice(s_cat, {1}, {1 + sn}), {M, D});
+    mx::eval({r_un, s_un});
+    check(r_un.flags().row_contiguous && (reinterpret_cast<uintptr_t>(r_un.data<void>()) % 8u) != 0u,
+          "r_down offset-by-1 must be row_contiguous and unaligned");
+    check(s_un.flags().row_contiguous && (reinterpret_cast<uintptr_t>(s_un.data<void>()) % 16u) != 0u,
+          "s_down offset-by-1 must be row_contiguous and unaligned");
+    const uint64_t un_a = bailing_moe_wsum_add_vec_dispatch_count();
+    Array got_add_un = moe_weighted_sum_add(r_un, weights, s_un);
+    mx::eval(got_add_un);
+    check(bailing_moe_wsum_add_vec_dispatch_count() == un_a + 1u,
+          "moe_weighted_sum_add unaligned must increment add vec4 counter");
+    check(exact_memcmp(got_add_un, ref_add), "moe_weighted_sum_add vec4 unaligned 0-ULP mismatch");
+
+    // True lazy strided slice for both sum and add with decoupled hit assertions.
+    Array r_wide = mx::concatenate({r_down, r_down}, 2);
+    Array s_wide = mx::concatenate({s_down, s_down}, 1);
+    mx::eval({r_wide, s_wide});
+    Array r_lazy_s = mx::slice(r_wide, {0, 0, 0}, {M, K, D});
+    Array r_lazy_a = mx::slice(r_wide, {0, 0, 0}, {M, K, D});
+    Array s_lazy_a = mx::slice(s_wide, {0, 0}, {M, D});
+    check(!r_lazy_s.is_available() && !r_lazy_a.is_available() && !s_lazy_a.is_available(),
+          "lazy slices must be unevaluated");
+    const uint64_t lz_s = bailing_moe_wsum_vec_dispatch_count();
+    const uint64_t lz_a = bailing_moe_wsum_add_vec_dispatch_count();
+    Array got_sum_lazy = moe_weighted_sum(r_lazy_s, weights);
+    Array got_add_lazy = moe_weighted_sum_add(r_lazy_a, weights, s_lazy_a);
+    mx::eval({got_sum_lazy, got_add_lazy});
+    check(bailing_moe_wsum_vec_dispatch_count() == lz_s + 1u &&
+              bailing_moe_wsum_add_vec_dispatch_count() == lz_a + 1u,
+          "moe_wsum lazy strided views must hit both vec4 counters");
+    check(exact_memcmp(got_sum_lazy, ref_sum), "moe_weighted_sum vec4 lazy strided 0-ULP mismatch");
+    check(exact_memcmp(got_add_lazy, ref_add), "moe_weighted_sum_add vec4 lazy strided 0-ULP mismatch");
+
+    // CPU negative guard.
+    mx::set_default_device(mx::Device::cpu);
+    const uint64_t cpu_s = bailing_moe_wsum_vec_dispatch_count();
+    const uint64_t cpu_a = bailing_moe_wsum_add_vec_dispatch_count();
+    Array cpu_sum = moe_weighted_sum(r_down, weights);
+    Array cpu_add = moe_weighted_sum_add(r_down, weights, s_down);
+    mx::eval({cpu_sum, cpu_add});
+    check(bailing_moe_wsum_vec_dispatch_count() == cpu_s &&
+              bailing_moe_wsum_add_vec_dispatch_count() == cpu_a,
+          "moe_wsum CPU must record 0 vec4 hits");
+
+    std::cout << "PASS test_moe_weighted_sum_vec4_guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3369,6 +3591,7 @@ int main() {
     test_kda_fused_prework_recurrence_parity();
     test_bailing_fused_ops_parity();
     test_yarn_rope_strided_zero_copy_parity();
+    test_moe_weighted_sum_vec4_guards();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

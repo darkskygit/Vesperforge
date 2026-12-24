@@ -4,10 +4,13 @@
 // Numerical reference: huggingface/diffusers@9e047a04 (Apache-2.0).
 
 #include "h3_vae.hpp"
+#include "metal_kernel.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -20,6 +23,14 @@ uint64_t vae_pipe_stage_step_count() noexcept;
 namespace {
 
 constexpr int kVaePipeChunkLayers = 4;
+std::atomic<uint64_t> g_h3_vae_qk_norm_rope_hits{0};
+std::atomic<uint64_t> g_h3_vae_packed_swiglu_hits{0};
+
+// Set VESPERFORGE_H3_VAE_FUSED=0 to disable fused FP32 H3 VAE Metal kernels.
+bool h3_vae_fused_enabled() {
+    const char* v = std::getenv("VESPERFORGE_H3_VAE_FUSED");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
 
 // Set VESPERFORGE_H3_VAE_PIPE_STAGE=0 to disable 4-block 1-lag pipelined GPU
 // evaluation in the ViT-VAE decoder and revert to per-layer synchronous eval.
@@ -91,14 +102,6 @@ Array apply_partial_2d_rope(const Array& x, const Array& cos, const Array& sin) 
     }
     const auto pass = mx::slice(x, {0, 0, rot_dim}, {n, heads, dim});
     return mx::concatenate({r1, r2, pass}, -1);
-}
-
-Array sdpa_bidirectional_f32(const Array& q, const Array& k, const Array& v, float scale) {
-    const auto pack = [](const Array& a) {
-        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
-    };
-    const auto y = mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale, -1, "");
-    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
 }
 
 std::vector<std::filesystem::path> collect_vae_shards(const std::filesystem::path& path) {
@@ -234,13 +237,14 @@ Array decode_tile_impl(const Weights& w,
             auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_total, cfg.num_heads, cfg.head_dim});
             const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {n_total, cfg.num_heads, cfg.head_dim});
 
-            // Weightless RMSNorm on Q and K (qk_norm_affine=false).
-            q = mx::fast::rms_norm(q, std::nullopt, cfg.norm_eps);
-            k = mx::fast::rms_norm(k, std::nullopt, cfg.norm_eps);
-            q = apply_partial_2d_rope(q, rope_cos, rope_sin);
-            k = apply_partial_2d_rope(k, rope_cos, rope_sin);
-
-            const auto attended = sdpa_bidirectional_f32(q, k, v, attn_scale);
+            // Weightless RMSNorm on Q and K (qk_norm_affine=false), partial 2D RoPE, and SDPA pack.
+            const auto q_packed = h3_vae_qk_norm_partial_rope_pack(q, rope_cos, rope_sin, cfg.norm_eps);
+            const auto k_packed = h3_vae_qk_norm_partial_rope_pack(k, rope_cos, rope_sin, cfg.norm_eps);
+            const auto v_packed = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+            const auto sdpa_out = mx::fast::scaled_dot_product_attention(
+                q_packed, k_packed, v_packed, attn_scale, -1, "");
+            const auto attended = mx::reshape(
+                mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_total, cfg.num_heads * cfg.head_dim});
             auto attn_out = linear_f32(w, attended, blk + ".attn.to_out.0");
             if (w.has(blk + ".scale1")) {
                 attn_out = attn_out * mx::astype(w.get(blk + ".scale1"), mx::float32);
@@ -251,9 +255,7 @@ Array decode_tile_impl(const Weights& w,
             const auto h2 = mx::fast::rms_norm(
                 x1, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
             const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
-            const auto val = mx::slice(uv, {0, 0}, {n_total, ffn_inner});
-            const auto gate = mx::slice(uv, {0, ffn_inner}, {n_total, 2 * ffn_inner});
-            auto ff_out = linear_f32(w, val * silu(gate), blk + ".ff.net.2");
+            auto ff_out = linear_f32(w, h3_vae_packed_swiglu(uv, ffn_inner), blk + ".ff.net.2");
             if (w.has(blk + ".scale2")) {
                 ff_out = ff_out * mx::astype(w.get(blk + ".scale2"), mx::float32);
             }
@@ -291,6 +293,160 @@ Array decode_tile_impl(const Weights& w,
 
 uint64_t vae_pipe_stage_step_count() noexcept {
     return g_vae_pipe_stage_steps;
+}
+
+uint64_t h3_vae_qk_norm_rope_hits() noexcept {
+    return g_h3_vae_qk_norm_rope_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t h3_vae_packed_swiglu_hits() noexcept {
+    return g_h3_vae_packed_swiglu_hits.load(std::memory_order_relaxed);
+}
+
+Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps) {
+    const bool grid_safe = x.ndim() == 3 && x.shape(1) > 0 &&
+        static_cast<int64_t>(x.shape(1)) * 32LL <= static_cast<int64_t>(std::numeric_limits<int>::max());
+    if (h3_vae_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        grid_safe &&
+        x.shape(0) > 0 && x.shape(2) == 64 &&
+        x.dtype() == mx::float32 &&
+        cos_t.ndim() == 3 && cos_t.shape(0) == x.shape(0) && cos_t.shape(1) == 1 && cos_t.shape(2) == 16 &&
+        sin_t.ndim() == 3 && sin_t.shape(0) == x.shape(0) && sin_t.shape(1) == 1 && sin_t.shape(2) == 16 &&
+        cos_t.dtype() == mx::float32 && sin_t.dtype() == mx::float32 &&
+        x.size() >= 8 && cos_t.size() >= 8 && sin_t.size() >= 8) {
+        const int n = x.shape(0);
+        const int heads = x.shape(1);
+        static const auto kernel = vf::metal_kernel(
+            "vf_h3_vae_qk_norm_partial_rope_pack_f32",
+            {"x", "cos_t", "sin_t", "eps"},
+            {"out"},
+            R"metal(
+            #pragma clang fp contract(off)
+            const size_t head = size_t(threadgroup_position_in_grid.x);
+            const size_t row = size_t(threadgroup_position_in_grid.y);
+            const uint lane = thread_index_in_simdgroup;
+            const size_t in_base = (row * size_t(H) + head) * 64ul;
+            float4 xv = float4(0.0f);
+            float sq = 0.0f;
+            if (lane < 16u) {
+                xv = *(const device packed_float4*)(x + in_base + size_t(lane) * 4ul);
+                sq = metal::fma(xv.x, xv.x, sq);
+                sq = metal::fma(xv.y, xv.y, sq);
+                sq = metal::fma(xv.z, xv.z, sq);
+                sq = metal::fma(xv.w, xv.w, sq);
+            }
+            const float sum = simd_sum(sq);
+            const float inv_rms = metal::precise::rsqrt(sum / 64.0f + eps);
+
+            alignas(16) threadgroup float smem[64];
+            if (lane < 16u) {
+                const uint col = lane * 4u;
+                smem[col + 0u] = xv.x * inv_rms;
+                smem[col + 1u] = xv.y * inv_rms;
+                smem[col + 2u] = xv.z * inv_rms;
+                smem[col + 3u] = xv.w * inv_rms;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (lane < 16u) {
+                const size_t out_base = (head * size_t(N) + row) * 64ul;
+                const size_t cs_base = row * 16ul;
+                const uint col = lane * 4u;
+                if (col < 16u) {
+                    const float4 x1 = *(const threadgroup float4*)(smem + col);
+                    const float4 x2 = *(const threadgroup float4*)(smem + col + 16u);
+                    const float4 c = *(const device packed_float4*)(cos_t + cs_base + size_t(col));
+                    const float4 s = *(const device packed_float4*)(sin_t + cs_base + size_t(col));
+                    *(device packed_float4*)(out + out_base + size_t(col)) = x1 * c - x2 * s;
+                } else if (col < 32u) {
+                    const uint f = col - 16u;
+                    const float4 x1 = *(const threadgroup float4*)(smem + f);
+                    const float4 x2 = *(const threadgroup float4*)(smem + col);
+                    const float4 c = *(const device packed_float4*)(cos_t + cs_base + size_t(f));
+                    const float4 s = *(const device packed_float4*)(sin_t + cs_base + size_t(f));
+                    *(device packed_float4*)(out + out_base + size_t(col)) = x2 * c + x1 * s;
+                } else {
+                    *(device packed_float4*)(out + out_base + size_t(col)) = *(const threadgroup float4*)(smem + col);
+                }
+            }
+            )metal",
+            "",
+            true,
+            false);
+        g_h3_vae_qk_norm_rope_hits.fetch_add(1, std::memory_order_relaxed);
+        return kernel(
+            {x, cos_t, sin_t, Array(eps, mx::float32)},
+            {{1, heads, n, 64}},
+            {mx::float32},
+            {heads * 32, n, 1},
+            {32, 1, 1},
+            {{"N", n}, {"H", heads}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    const auto normed = mx::fast::rms_norm(x, std::nullopt, eps);
+    const auto rot = apply_partial_2d_rope(normed, cos_t, sin_t);
+    return mx::transpose(mx::expand_dims(rot, 0), {0, 2, 1, 3});
+}
+
+Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner) {
+    if (uv.ndim() != 2 || uv.shape(0) <= 0 || ffn_inner <= 0 ||
+        static_cast<int64_t>(uv.shape(1)) != 2LL * static_cast<int64_t>(ffn_inner)) {
+        throw std::invalid_argument("Invalid H3 VAE packed SwiGLU input shape or ffn_inner");
+    }
+    const int n = uv.shape(0);
+    if (h3_vae_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        uv.dtype() == mx::float32 &&
+        ffn_inner >= 8 && (ffn_inner % 4) == 0 &&
+        uv.size() >= 8) {
+        const int f4 = ffn_inner / 4;
+        const int64_t gx = ((static_cast<int64_t>(f4) + 255LL) / 256LL) * 256LL;
+        if (gx <= static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_h3_vae_packed_swiglu_f32",
+                {"uv"},
+                {"out"},
+                R"metal(
+                #pragma clang fp contract(off)
+                const size_t c4 = size_t(thread_position_in_grid.x);
+                const size_t row = size_t(thread_position_in_grid.y);
+                const size_t col = c4 << 2;
+                if (col >= size_t(F) || row >= size_t(N)) return;
+                const size_t in_base = row * (size_t(F) * 2ul);
+                const float4 val = *(const device packed_float4*)(uv + in_base + col);
+                const float4 gate = *(const device packed_float4*)(uv + in_base + size_t(F) + col);
+                float4 res;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float g = gate[i];
+                    const float y = 1.0f / (1.0f + metal::precise::exp(fabs(g)));
+                    const float sig = g < 0.0f ? y : (1.0f - y);
+                    res[i] = val[i] * (g * sig);
+                }
+                *(device packed_float4*)(out + row * size_t(F) + col) = res;
+                )metal",
+                "",
+                true,
+                false);
+            g_h3_vae_packed_swiglu_hits.fetch_add(1, std::memory_order_relaxed);
+            return kernel(
+                {uv},
+                {{n, ffn_inner}},
+                {mx::float32},
+                {static_cast<int>(gx), n, 1},
+                {256, 1, 1},
+                {{"N", n}, {"F", ffn_inner}},
+                std::nullopt,
+                false,
+                {})[0];
+        }
+    }
+    const auto val = mx::slice(uv, {0, 0}, {n, ffn_inner});
+    const auto gate = mx::slice(uv, {0, ffn_inner}, {n, 2 * ffn_inner});
+    return val * silu(gate);
 }
 
 Weights load_h3_vae_weights(const std::filesystem::path& path) {

@@ -1824,6 +1824,246 @@ void check_moe_rotate_2048_guards() {
     std::cout << "PASS MoE ROT=2048 vectorized 0-ULP guards (DN=0|1, lim=0|7, ordered=0|1, env=0|1, shared)\n";
 }
 
+void check_moe_rotate_8192_guards() {
+    constexpr int k = 8192;
+    constexpr int rot = 8192;
+    constexpr int experts = 4;
+    constexpr int tokens = 3;
+    constexpr int route_topk = 2;
+    constexpr int routes_n = tokens * route_topk;
+    constexpr int sign_stride = k / 32;
+    std::mt19937 rng(819277);
+
+    std::vector<uint32_t> isigns(static_cast<size_t>(experts) * static_cast<size_t>(sign_stride));
+    for (auto& s : isigns) s = rng();
+    Array isign_routed(isigns.data(), {experts, sign_stride}, mx::uint32);
+    Array isign_shared(isigns.data(), {sign_stride}, mx::uint32);
+    Array dummy_u32 = mx::zeros({1}, mx::uint32);
+    Array dummy_f32 = mx::zeros({1}, mx::float32);
+    mx::eval({isign_routed, isign_shared, dummy_u32, dummy_f32});
+
+    TrellisLinearEntry tr_routed{TrellisCode::T2p5, 128, k, rot, dummy_u32, dummy_f32,
+                                 isign_routed, dummy_u32, dummy_u32, false};
+    TrellisLinearEntry tr_shared{TrellisCode::T2p5, 128, k, rot, dummy_u32, dummy_f32,
+                                 isign_shared, dummy_u32, dummy_u32, false};
+
+    const uint32_t exp_ids[routes_n] = {0u, 2u, 1u, 3u, 2u, 0u};
+    const uint32_t ord_ids[routes_n] = {0u, 3u, 1u, 4u, 2u, 5u};
+    const float w_vals[routes_n] = {0.6f, 0.4f, 0.5f, 0.5f, 0.7f, 0.3f};
+    const gpu::Routes routes{
+        Array(exp_ids, {routes_n}, mx::uint32),
+        Array(ord_ids, {routes_n}, mx::uint32),
+        Array(w_vals, {routes_n}, mx::float32),
+        route_topk,
+    };
+
+    std::vector<float> gu_host(static_cast<size_t>(tokens) * static_cast<size_t>(k));
+    for (auto& v : gu_host) v = static_cast<float>(int(rng() % 4095) - 2047) / 128.0f;
+    Array x_gu = mx::astype(Array(gu_host.data(), {tokens, k}, mx::float32), mx::bfloat16);
+
+    // Include large values > 7.0f at both normal lanes and XG-aligned indices (0, 512, ...)
+    // so lim=0 vs lim=7 differs in both xh and xsum.
+    std::vector<float> dn_host(static_cast<size_t>(routes_n) * static_cast<size_t>(2 * k));
+    for (int r = 0; r < routes_n; ++r) {
+        for (int c = 0; c < 2 * k; ++c) {
+            const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(2 * k) + static_cast<size_t>(c);
+            dn_host[idx] = static_cast<float>(int(rng() % 4095) - 2047) / 128.0f;
+        }
+        dn_host[static_cast<size_t>(r) * static_cast<size_t>(2 * k) + 0] = 12.0f;
+        dn_host[static_cast<size_t>(r) * static_cast<size_t>(2 * k) + k] = 10.0f;
+        dn_host[static_cast<size_t>(r) * static_cast<size_t>(2 * k) + 512] = 11.0f;
+        dn_host[static_cast<size_t>(r) * static_cast<size_t>(2 * k) + k + 512] = -9.5f;
+    }
+    Array x_dn(dn_host.data(), {routes_n, 2 * k}, mx::float32);
+    mx::eval({x_gu, x_dn});
+
+    auto cmp = [](const std::vector<Array>& a, const std::vector<Array>& b, const std::string& tag) {
+        const auto a0 = mx::contiguous(a[0]);
+        const auto b0 = mx::contiguous(b[0]);
+        const auto a1 = mx::contiguous(a[1]);
+        const auto b1 = mx::contiguous(b[1]);
+        mx::eval({a0, b0, a1, b1});
+        require(a0.nbytes() == b0.nbytes() &&
+                    std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) == 0,
+                tag + " xh 0-ULP mismatch");
+        require(a1.nbytes() == b1.nbytes() &&
+                    std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) == 0,
+                tag + " xsum 0-ULP mismatch");
+    };
+
+    for (const bool dn : {false, true}) {
+        const Array& x_in = dn ? x_dn : x_gu;
+        for (const bool ordered_x : {false, true}) {
+            std::vector<Array> got_lim0;
+            std::vector<Array> got_lim7;
+            for (const float lim : {0.0f, 7.0f}) {
+                std::vector<Array> got;
+                std::vector<Array> ref;
+                {
+                    ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+                    const uint64_t before = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                    got = gpu::rotate(tr_routed, x_in, routes, dn, ordered_x, sign_stride, lim);
+                    mx::eval(got);
+                    const uint64_t after = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                    require(after == before + 1u, "moe rotate ROT=8192 env=1 must increment hit counter");
+                }
+                {
+                    ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "0");
+                    const uint64_t before = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                    ref = gpu::rotate(tr_routed, x_in, routes, dn, ordered_x, sign_stride, lim);
+                    mx::eval(ref);
+                    const uint64_t after = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                    require(after == before, "moe rotate ROT=8192 env=0 must record zero hits");
+                }
+                cmp(got, ref, "moe_rotate_8192 dn=" + std::to_string(dn) +
+                                  " ord=" + std::to_string(ordered_x) +
+                                  " lim=" + std::to_string(int(lim)));
+                if (lim == 0.0f) got_lim0 = std::move(got);
+                else got_lim7 = std::move(got);
+            }
+            if (dn) {
+                const auto a0 = mx::contiguous(got_lim0[0]);
+                const auto b0 = mx::contiguous(got_lim7[0]);
+                const auto a1 = mx::contiguous(got_lim0[1]);
+                const auto b1 = mx::contiguous(got_lim7[1]);
+                mx::eval({a0, b0, a1, b1});
+                require(std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) != 0,
+                        "moe rotate ROT=8192 DN=true lim=0 vs lim=7 must differ in xh");
+                require(std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) != 0,
+                        "moe rotate ROT=8192 DN=true lim=0 vs lim=7 must differ in xsum");
+            }
+        }
+    }
+
+    // Shared prefill rotate at ROT=8192: env=1 vs env=0, CPU negative guard, empty rows.
+    {
+        std::vector<Array> got_sh;
+        std::vector<Array> ref_sh;
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+            const uint64_t before = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            got_sh = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(got_sh);
+            const uint64_t after = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            require(after == before + 1u, "moe rotate_shared_prefill ROT=8192 env=1 must increment hit counter");
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "0");
+            const uint64_t before = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            ref_sh = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(ref_sh);
+            const uint64_t after = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "moe rotate_shared_prefill ROT=8192 env=0 must record zero hits");
+        }
+        cmp(got_sh, ref_sh, "moe_rotate_shared_prefill_8192");
+
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            const auto out_r = gpu::rotate(tr_routed, x_gu, routes, false, false, sign_stride, 0.0f);
+            const auto out_s = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(out_r);
+            mx::eval(out_s);
+            const uint64_t after = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "moe rotate ROT=8192 CPU default device must record zero hits");
+        }
+
+        // Isolated qNaN at XG-aligned index (testing xsum as well), all -0.0 row,
+        // offset-by-1 unaligned reshape, and true lazy strided slice.
+        {
+            std::vector<float> edge_host(static_cast<size_t>(tokens) * static_cast<size_t>(k), 0.0f);
+            for (int c = 0; c < k; ++c) {
+                edge_host[static_cast<size_t>(0) * static_cast<size_t>(k) + static_cast<size_t>(c)] =
+                    static_cast<float>(int(rng() % 2047) - 1023) / 128.0f;
+                edge_host[static_cast<size_t>(1) * static_cast<size_t>(k) + static_cast<size_t>(c)] = -0.0f;
+                edge_host[static_cast<size_t>(2) * static_cast<size_t>(k) + static_cast<size_t>(c)] =
+                    static_cast<float>(int(rng() % 2047) - 1023) / 128.0f;
+            }
+            edge_host[static_cast<size_t>(2) * static_cast<size_t>(k) + 512] =
+                std::numeric_limits<float>::quiet_NaN();
+            Array x_edge = mx::astype(Array(edge_host.data(), {tokens, k}, mx::float32), mx::bfloat16);
+            mx::eval(x_edge);
+
+            std::vector<Array> ref_er, got_er, ref_es, got_es;
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "0");
+                ref_er = gpu::rotate(tr_routed, x_edge, routes, false, false, sign_stride, 0.0f);
+                ref_es = gpu::rotate_shared_prefill(tr_shared, x_edge);
+                mx::eval(ref_er);
+                mx::eval(ref_es);
+            }
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT8192_VEC", "1");
+                const uint64_t b0 = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                got_er = gpu::rotate(tr_routed, x_edge, routes, false, false, sign_stride, 0.0f);
+                got_es = gpu::rotate_shared_prefill(tr_shared, x_edge);
+                mx::eval(got_er);
+                mx::eval(got_es);
+                require(vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed) == b0 + 2u,
+                        "moe rotate ROT=8192 edge cases must hit both routed and shared counters");
+                cmp(got_er, ref_er, "moe_rotate_8192_edge_routed");
+                cmp(got_es, ref_es, "moe_rotate_8192_edge_shared");
+
+                // 1D offset-by-1 unaligned reshape.
+                const int nelem = tokens * k;
+                Array cat = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::reshape(x_edge, {nelem})}, 0);
+                mx::eval(cat);
+                Array x_un = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), {tokens, k});
+                mx::eval(x_un);
+                require(x_un.flags().row_contiguous &&
+                            (reinterpret_cast<uintptr_t>(x_un.data<void>()) % 8u) != 0u,
+                        "moe rotate ROT=8192 offset-by-1 must be row_contiguous and unaligned");
+                const uint64_t bu = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                auto un_r = gpu::rotate(tr_routed, x_un, routes, false, false, sign_stride, 0.0f);
+                auto un_s = gpu::rotate_shared_prefill(tr_shared, x_un);
+                mx::eval(un_r);
+                mx::eval(un_s);
+                require(vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed) == bu + 2u,
+                        "moe rotate ROT=8192 unaligned must hit both routed and shared counters");
+                cmp(un_r, ref_er, "moe_rotate_8192_unaligned_routed");
+                cmp(un_s, ref_es, "moe_rotate_8192_unaligned_shared");
+
+                // True lazy strided slice.
+                Array x_wide = mx::concatenate({x_edge, x_edge}, 1);
+                mx::eval(x_wide);
+                Array x_lazy_r = mx::slice(x_wide, {0, 0}, {tokens, k});
+                Array x_lazy_s = mx::slice(x_wide, {0, 0}, {tokens, k});
+                require(!x_lazy_r.is_available() && !x_lazy_s.is_available(),
+                        "moe rotate ROT=8192 lazy slices must be unevaluated");
+                const uint64_t bl = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                auto lz_r = gpu::rotate(tr_routed, x_lazy_r, routes, false, false, sign_stride, 0.0f);
+                auto lz_s = gpu::rotate_shared_prefill(tr_shared, x_lazy_s);
+                mx::eval(lz_r);
+                mx::eval(lz_s);
+                require(vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed) == bl + 2u,
+                        "moe rotate ROT=8192 lazy strided must hit both routed and shared counters");
+                cmp(lz_r, ref_er, "moe_rotate_8192_lazy_routed");
+                cmp(lz_s, ref_es, "moe_rotate_8192_lazy_shared");
+            }
+        }
+
+        const gpu::Routes empty_routes{
+            mx::zeros({0}, mx::uint32),
+            mx::zeros({0}, mx::uint32),
+            mx::zeros({0}, mx::float32),
+            route_topk,
+        };
+        const uint64_t be = vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+        const auto er = gpu::rotate(tr_routed, mx::zeros({0, k}, mx::bfloat16), empty_routes,
+                                    false, false, sign_stride, 0.0f);
+        const auto es = gpu::rotate_shared_prefill(tr_shared, mx::zeros({0, k}, mx::bfloat16));
+        mx::eval(er);
+        mx::eval(es);
+        require(er[0].shape(0) == 0 && er[1].shape(0) == 0 &&
+                    es[0].shape(0) == 0 && es[1].shape(0) == 0 &&
+                    vf::trellis::rotate_8192_vec_hits.load(std::memory_order_relaxed) == be,
+                "moe rotate ROT=8192 empty rows must return empty xh/xsum with 0 hits");
+    }
+
+    std::cout << "PASS MoE ROT=8192 vectorized 0-ULP guards (DN=0|1, lim=0|7, ordered=0|1, env=0|1, shared)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
@@ -1858,6 +2098,7 @@ int main(int argc, char** argv) {
         check_prefill_model();
         check_folded_t6_shared();
         check_moe_rotate_2048_guards();
+        check_moe_rotate_8192_guards();
         if (run_bench) {
             bench_decode_union();
             bench_prefill_exact_m2048();

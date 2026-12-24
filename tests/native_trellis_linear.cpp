@@ -1551,6 +1551,138 @@ void test_t6_paired_swiglu_split_k() {
     std::cout << "T6 paired SwiGLU split-K 0-ULP parity passed\n";
 }
 
+void test_rotate_8192_vectorized_guards() {
+    constexpr int rot = 8192;
+    std::mt19937 rng(81921);
+    auto set_env = [](const char* v) {
+        if (v) setenv("VESPERFORGE_TRELLIS_ROT8192_VEC", v, 1);
+        else unsetenv("VESPERFORGE_TRELLIS_ROT8192_VEC");
+    };
+    const char* prev_env = std::getenv("VESPERFORGE_TRELLIS_ROT8192_VEC");
+    const bool had_prev = prev_env != nullptr;
+    const std::string prev_str = prev_env ? prev_env : "";
+    struct EnvRestore {
+        bool had;
+        std::string val;
+        mx::Device dev;
+        ~EnvRestore() {
+            mx::set_default_device(dev);
+            if (had) setenv("VESPERFORGE_TRELLIS_ROT8192_VEC", val.c_str(), 1);
+            else unsetenv("VESPERFORGE_TRELLIS_ROT8192_VEC");
+        }
+    } restore{had_prev, prev_str, mx::default_device()};
+
+    auto cmp_pair = [](const std::vector<Array>& a, const std::vector<Array>& b, const std::string& tag) {
+        Array a0 = mx::contiguous(a[0]), b0 = mx::contiguous(b[0]);
+        Array a1 = mx::contiguous(a[1]), b1 = mx::contiguous(b[1]);
+        mx::eval({a0, b0, a1, b1});
+        mx::synchronize();
+        require(a0.nbytes() == b0.nbytes() &&
+                    std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) == 0,
+                tag + " xh 0-ULP mismatch");
+        require(a1.nbytes() == b1.nbytes() &&
+                    std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) == 0,
+                tag + " xsum 0-ULP mismatch");
+    };
+
+    for (const int k : {8192, 16384}) {
+        vf::Weights weights;
+        add_trellis_weights(weights, "rot8192", TrellisCode::T2p5, 128, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("rot8192");
+
+        for (const mx::Dtype dt : {mx::bfloat16, mx::float32}) {
+            constexpr int rows = 4;
+            std::vector<float> host(static_cast<size_t>(rows) * static_cast<size_t>(k), 0.0f);
+            const float ext_vals[6] = {256.0f, -256.0f, 1e-4f, -1e-4f, 0.0f, -0.0f};
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < k; ++c) {
+                    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(c);
+                    if (r == 0) host[idx] = ext_vals[c % 6];
+                    else if (r == 1) host[idx] = -0.0f;
+                    else if (r == 2 && c == 19) host[idx] = std::numeric_limits<float>::quiet_NaN();
+                    else host[idx] = static_cast<float>(int(rng() % 2047) - 1023) / 128.0f;
+                }
+            }
+            Array x_f32(host.data(), {rows, k}, mx::float32);
+            Array x = (dt == mx::float32) ? x_f32 : mx::astype(x_f32, dt);
+            mx::eval(x);
+
+            set_env("0");
+            const uint64_t b0 = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            auto ref = gpu::rotate(tr, x);
+            mx::eval(ref);
+            require(gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == b0,
+                    "ROT=8192 env=0 must record 0 hits");
+
+            set_env("1");
+            const uint64_t b1 = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+            auto got = gpu::rotate(tr, x);
+            mx::eval(got);
+            require(gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == b1 + 1u,
+                    "ROT=8192 env=1 must increment hit counter");
+            cmp_pair(got, ref, "rot8192 K=" + std::to_string(k));
+
+            // Non-qNaN rows (0 and 1) must be 100% finite.
+            Array fin_xh = mx::slice(got[0], {0, 0}, {2, k});
+            Array fin_xs = mx::slice(got[1], {0, 0}, {2, k / 512});
+            mx::eval({fin_xh, fin_xs});
+            require(mx::all(mx::isfinite(fin_xh)).item<bool>() &&
+                        mx::all(mx::isfinite(fin_xs)).item<bool>(),
+                    "ROT=8192 finite extreme and -0.0 rows must stay finite");
+
+            if (k == 8192) {
+                // 1D offset-by-1 unaligned reshape.
+                const int nelem = rows * k;
+                Array cat = mx::concatenate({mx::zeros({1}, dt), mx::reshape(x, {nelem})}, 0);
+                mx::eval(cat);
+                Array un = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), {rows, k});
+                mx::eval(un);
+                const size_t align_mod = (dt == mx::float32) ? 16u : 8u;
+                require(un.flags().row_contiguous &&
+                            (reinterpret_cast<uintptr_t>(un.data<void>()) % align_mod) != 0u,
+                        "ROT=8192 offset-by-1 must be row_contiguous and unaligned");
+                const uint64_t bu = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                auto got_u = gpu::rotate(tr, un);
+                mx::eval(got_u);
+                require(gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == bu + 1u,
+                        "ROT=8192 unaligned must increment hit counter");
+                cmp_pair(got_u, ref, "rot8192 unaligned");
+
+                // True lazy strided slice.
+                Array wide = mx::concatenate({x, x}, 1);
+                mx::eval(wide);
+                Array lazy = mx::slice(wide, {0, 0}, {rows, k});
+                require(!lazy.is_available(), "ROT=8192 lazy slice must be unevaluated");
+                const uint64_t bl = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+                auto got_l = gpu::rotate(tr, lazy);
+                mx::eval(got_l);
+                require(gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == bl + 1u,
+                        "ROT=8192 lazy strided must increment hit counter");
+                cmp_pair(got_l, ref, "rot8192 lazy strided");
+            }
+        }
+
+        // Empty rows early return must not increment hit counter.
+        set_env("1");
+        const uint64_t be = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+        auto empty_out = gpu::rotate(tr, mx::zeros({0, k}, mx::bfloat16));
+        mx::eval(empty_out);
+        require(empty_out[0].shape(0) == 0 &&
+                    gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == be,
+                "ROT=8192 empty rows must return empty with 0 hits");
+
+        // CPU default device negative guard.
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t bc = gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed);
+        auto cpu_out = gpu::rotate(tr, mx::zeros({1, k}, mx::bfloat16));
+        mx::eval(cpu_out);
+        require(gpu::rotate_8192_vec_hits.load(std::memory_order_relaxed) == bc,
+                "ROT=8192 CPU default device must record 0 hits");
+        mx::set_default_device(mx::Device::gpu);
+    }
+    std::cout << "ROT=8192 vectorized 0-ULP guards passed\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1613,6 +1745,7 @@ int main(int argc, char** argv) {
         }
         test_rotate_register_fwht();
         test_rotate_2048_vectorized_guards();
+        test_rotate_8192_vectorized_guards();
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();

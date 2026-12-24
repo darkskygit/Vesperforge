@@ -3,13 +3,16 @@
 // Numerical reference: huggingface/diffusers AutoencoderKLQwenImage (Apache-2.0).
 
 #include "image_vae_qwen16.hpp"
+#include "metal_kernel.hpp"
 #include "stream_sync.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +23,14 @@ namespace {
 
 constexpr int kSpatialCompression = 8;
 thread_local uint64_t g_qwen16_vae_pipe_steps = 0;
+std::atomic<uint64_t> g_qwen16_upsample2x_hits{0};
+std::atomic<uint64_t> g_qwen16_rms_norm_silu_hits{0};
+
+// Set VESPERFORGE_QWEN16_VAE_FUSED=0 to disable fused Qwen16 VAE Metal kernels.
+bool qwen16_vae_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_QWEN16_VAE_FUSED");
+    return !(value && std::string_view(value) == "0");
+}
 
 // Set VESPERFORGE_QWEN16_VAE_PIPE=0 to disable 1-lag pipelined GPU evaluation
 // for BF16 decoding and fall back to synchronous stage and tile evaluation.
@@ -395,12 +406,12 @@ Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix,
                   std::vector<Array>* pipe_prev = nullptr) {
     const std::string sc = prefix + ".conv_shortcut";
     const Array residual = w.has(sc + ".weight") ? conv2d_nhwc(x, w, sc, 0) : x;
-    auto h = silu(rms_norm_nhwc(x, w, prefix + ".norm1.gamma"));
+    auto h = qwen16_rms_norm_silu(x, w.get(prefix + ".norm1.gamma"));
     h = conv2d_nhwc(h, w, prefix + ".conv1", 1);
     if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
         pipe_stage_step(*pipe_prev, {h});
     }
-    h = silu(rms_norm_nhwc(h, w, prefix + ".norm2.gamma"));
+    h = qwen16_rms_norm_silu(h, w.get(prefix + ".norm2.gamma"));
     h = conv2d_nhwc(h, w, prefix + ".conv2", 1);
     return h + residual;
 }
@@ -455,7 +466,7 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
             }
         }
         if (b + 1 < num_stages) {
-            x = mx::repeat(mx::repeat(x, 2, 1), 2, 2);
+            x = qwen16_upsample2x(x);
             x = conv2d_nhwc(x, w, up + ".upsamplers.0.resample.1", 1);
             if (pipe_prev) {
                 pipe_stage_step(*pipe_prev, {x});
@@ -466,7 +477,7 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
         }
     }
 
-    x = silu(rms_norm_nhwc(x, w, "decoder.norm_out.gamma"));
+    x = qwen16_rms_norm_silu(x, w.get("decoder.norm_out.gamma"));
     x = conv2d_nhwc(x, w, "decoder.conv_out", 1);
     return mx::transpose(x, {0, 3, 1, 2});
 }
@@ -521,6 +532,151 @@ Array blend_nchw_axis(const Array& a, const Array& b, int blend_extent, int axis
 
 uint64_t vae_pipe_stage_step_count() noexcept {
     return g_qwen16_vae_pipe_steps;
+}
+
+uint64_t qwen16_upsample2x_hits() noexcept {
+    return g_qwen16_upsample2x_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t qwen16_rms_norm_silu_hits() noexcept {
+    return g_qwen16_rms_norm_silu_hits.load(std::memory_order_relaxed);
+}
+
+Array qwen16_upsample2x(const Array& x) {
+    if (qwen16_vae_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 4 &&
+        x.shape(0) > 0 && x.shape(1) > 0 && x.shape(2) > 0 &&
+        x.shape(3) >= 4 && (x.shape(3) % 4) == 0 &&
+        x.size() >= 8 &&
+        (x.dtype() == mx::bfloat16 || x.dtype() == mx::float32 || x.dtype() == mx::float16)) {
+        const int batch = x.shape(0);
+        const int height = x.shape(1);
+        const int width = x.shape(2);
+        const int channels = x.shape(3);
+        const int c4 = channels / 4;
+        const int tg_x = std::min(c4, 64);
+        const int tg_y = std::max(1, 256 / tg_x);
+        const int64_t out_h = static_cast<int64_t>(height) * 2LL;
+        const int64_t out_w = static_cast<int64_t>(width) * 2LL;
+        const int64_t gx = ((static_cast<int64_t>(c4) + tg_x - 1LL) / tg_x) * tg_x;
+        const int64_t gy = ((out_w + tg_y - 1LL) / tg_y) * tg_y;
+        const int64_t gz = static_cast<int64_t>(batch) * out_h;
+        constexpr int64_t kIntMax = static_cast<int64_t>(std::numeric_limits<int>::max());
+        if (out_h <= kIntMax && out_w <= kIntMax && gx <= kIntMax && gy <= kIntMax && gz <= kIntMax) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_qwen16_upsample2x_vec4",
+                {"x"},
+                {"out"},
+                R"metal(
+                const size_t c4 = size_t(thread_position_in_grid.x);
+                const size_t ox = size_t(thread_position_in_grid.y);
+                const size_t by = size_t(thread_position_in_grid.z);
+                const size_t C4 = size_t(C) >> 2;
+                const size_t out_w = size_t(W) << 1;
+                const size_t out_h = size_t(H) << 1;
+                if (c4 >= C4 || ox >= out_w || by >= size_t(B) * out_h) return;
+                const size_t b = by / out_h;
+                const size_t oy = by % out_h;
+                const size_t iy = oy >> 1;
+                const size_t ix = ox >> 1;
+                const size_t src = (((b * size_t(H) + iy) * size_t(W) + ix) * size_t(C)) + (c4 << 2);
+                const size_t dst = (((b * out_h + oy) * out_w + ox) * size_t(C)) + (c4 << 2);
+                *(device packed_vec<T, 4>*)(out + dst) = *(const device packed_vec<T, 4>*)(x + src);
+                )metal",
+                "",
+                true,
+                false);
+            g_qwen16_upsample2x_hits.fetch_add(1, std::memory_order_relaxed);
+            return kernel(
+                {x},
+                {{batch, static_cast<int>(out_h), static_cast<int>(out_w), channels}},
+                {x.dtype()},
+                {static_cast<int>(gx), static_cast<int>(gy), static_cast<int>(gz)},
+                {tg_x, tg_y, 1},
+                {{"T", x.dtype()}, {"B", batch}, {"H", height}, {"W", width}, {"C", channels}},
+                std::nullopt,
+                false,
+                {})[0];
+        }
+    }
+    return mx::repeat(mx::repeat(x, 2, 1), 2, 2);
+}
+
+Array qwen16_rms_norm_silu(const Array& x, const Array& gamma) {
+    if (qwen16_vae_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::bfloat16 && gamma.dtype() == mx::bfloat16 &&
+        x.ndim() >= 1 && gamma.ndim() == 1 &&
+        x.size() >= 8 &&
+        x.shape(-1) == gamma.shape(0) &&
+        x.shape(-1) >= 8 && x.shape(-1) <= 4096 && (x.shape(-1) % 4) == 0) {
+        const int channels = x.shape(-1);
+        const size_t rows = x.size() / static_cast<size_t>(channels);
+        const int c4 = channels / 4;
+        const int tg = std::min(1024, ((c4 + 31) / 32) * 32);
+        const int sg = tg / 32;
+        if (rows > 0 &&
+            rows <= static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(tg)) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_qwen16_rmsnorm_silu_bf16",
+                {"x", "gamma"},
+                {"out"},
+                R"metal(
+                const size_t row = size_t(threadgroup_position_in_grid.x);
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const size_t base = row * size_t(C);
+                const size_t stride = size_t(TG) * 4ul;
+
+                float sq = 0.0f;
+                for (size_t col = size_t(tid) * 4ul; col < size_t(C); col += stride) {
+                    const float4 v = float4(*(const device packed_bfloat4*)(x + base + col));
+                    sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                }
+                float tot = simd_sum(sq);
+                if constexpr (SG > 1) {
+                    threadgroup float buf[32];
+                    if (lane == 0u) buf[sg] = tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    tot = simd_sum(lane < uint(SG) ? buf[lane] : 0.0f);
+                }
+                const float inv = metal::precise::rsqrt(tot / float(C) + 1e-12f);
+
+                for (size_t col = size_t(tid) * 4ul; col < size_t(C); col += stride) {
+                    const float4 v = float4(*(const device packed_bfloat4*)(x + base + col));
+                    const packed_bfloat4 gw = *(const device packed_bfloat4*)(gamma + col);
+                    bfloat res[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const bfloat h = gw[i] * bfloat(v[i] * inv);
+                        const bfloat e = bfloat(metal::precise::exp(metal::fabs(float(h))));
+                        const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + e);
+                        const bfloat sig = (h < bfloat(0.0f)) ? y : (bfloat(1.0f) - y);
+                        res[i] = h * sig;
+                    }
+                    *(device packed_bfloat4*)(out + base + col) =
+                        packed_bfloat4(res[0], res[1], res[2], res[3]);
+                }
+                )metal",
+                "",
+                true,
+                false);
+            g_qwen16_rms_norm_silu_hits.fetch_add(1, std::memory_order_relaxed);
+            return kernel(
+                {x, gamma},
+                {x.shape()},
+                {mx::bfloat16},
+                {static_cast<int>(rows) * tg, 1, 1},
+                {tg, 1, 1},
+                {{"C", channels}, {"TG", tg}, {"SG", sg}},
+                std::nullopt,
+                false,
+                {})[0];
+        }
+    }
+    return silu(mx::fast::rms_norm(x, gamma, 1e-12f));
 }
 
 Qwen16VaeWeights load_qwen16_vae_from_weights(const Weights& raw, const Qwen16VaeConfig& cfg) {

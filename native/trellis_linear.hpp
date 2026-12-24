@@ -63,6 +63,14 @@ inline bool rotate_2048_vec_enabled() {
 
 inline std::atomic<uint64_t> rotate_2048_vec_hits{0};
 
+// Set VESPERFORGE_TRELLIS_ROT8192_VEC=0 to select the 128-thread scalar reference kernel.
+inline bool rotate_8192_vec_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_ROT8192_VEC");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t> rotate_8192_vec_hits{0};
+
 inline int rotation_group(int rot) {
     return std::min(rot, 512);
 }
@@ -112,10 +120,10 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = *(const device vec<X, 4>*)(in + base + r);
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
             vec<X, 4> u4 = vec<X, 4>(0);
-            if constexpr (DN) u4 = *(const device vec<X, 4>*)(in + K + base + r);
+            if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -150,7 +158,7 @@ inline constexpr auto rotate_source = R"metal(
         }
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            *(device half4*)(out + base + r) = half4(
+            *(device packed_half4*)(out + base + r) = packed_half4(
                 half(u[r] / 64.0f), half(u[r + 1] / 64.0f),
                 half(u[r + 2] / 64.0f), half(u[r + 3] / 64.0f));
         }
@@ -179,10 +187,10 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = *(const device vec<X, 4>*)(in + base + r);
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
             vec<X, 4> u4 = vec<X, 4>(0);
-            if constexpr (DN) u4 = *(const device vec<X, 4>*)(in + K + base + r);
+            if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -375,10 +383,10 @@ inline constexpr auto rotate_source = R"metal(
         float u[VPL];
         #pragma unroll
         for (int r = 0; r < VPL; r += 4) {
-            const vec<X, 4> g4 = *(const device vec<X, 4>*)(in + base + r);
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
             #ifdef VF_TRELLIS_MOE
             vec<X, 4> u4 = vec<X, 4>(0);
-            if constexpr (DN) u4 = *(const device vec<X, 4>*)(in + K + base + r);
+            if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
             #endif
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -455,6 +463,112 @@ inline constexpr auto rotate_source = R"metal(
             out[i + 6 * 512] = half((b2 - b6) / 64.0f);
             out[i + 7 * 512] = half((b3 - b7) / 64.0f);
         }
+    #ifndef VF_TRELLIS_ROT8192_SCALAR
+    } else if constexpr (ROT == 8192) {
+        constexpr int VPL = 32;
+        const int tid = int(thread_position_in_threadgroup.x);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const int first = int(threadgroup_position_in_grid.x) * ROT;
+        device half* out = xh + size_t(m) * size_t(K) + size_t(first);
+        device float* sums = xsum + size_t(m) * size_t(K / XG) + size_t(first / XG);
+
+        #ifdef VF_TRELLIS_MOE
+        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
+        const device X* in = x + size_t(source) * size_t(DN ? 2 * K : K) + size_t(first);
+        const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
+        #else
+        const device X* in = x + size_t(m) * size_t(K) + size_t(first);
+        const auto mask = signs;
+        #endif
+
+        const int base = tid * VPL;
+        const uint s_word = mask[(first + base) >> 5];
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            const vec<X, 4> g4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + base + r));
+            #ifdef VF_TRELLIS_MOE
+            vec<X, 4> u4 = vec<X, 4>(0);
+            if constexpr (DN) u4 = vec<X, 4>(*(const device packed_vec<X, 4>*)(in + K + base + r));
+            #endif
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #ifdef VF_TRELLIS_MOE
+                const float val = DN ? trellis_swiglu(float(g4[c]), float(u4[c]), limit) : float(g4[c]);
+                #else
+                const float val = float(g4[c]);
+                #endif
+                u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> uint(r + c)) & 1u) << 31));
+            }
+        }
+        if (sg == 0u) {
+            float g = 0.0f;
+            if (lane < 16u) {
+                const int idx = int(lane) * XG;
+                #ifdef VF_TRELLIS_MOE
+                const float raw = DN ? trellis_swiglu(float(in[idx]), float(in[K + idx]), limit) : float(in[idx]);
+                #else
+                const float raw = float(in[idx]);
+                #endif
+                g = with_sign(raw, mask, first + idx);
+            }
+            #pragma unroll
+            for (uint dl = 1u; dl < 16u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                const float peer = simd_shuffle_xor(g, dl);
+                g = up ? (peer - g) : (g + peer);
+            }
+            if (lane < 16u) sums[lane] = float(XG) * g;
+        }
+        #pragma unroll
+        for (int h = 1; h < VPL; h <<= 1) {
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                if ((r & h) == 0) {
+                    const float a = u[r], b2 = u[r + h];
+                    u[r] = a + b2;
+                    u[r + h] = a - b2;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        alignas(16) threadgroup float rot_tmp[ROT];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(threadgroup float4*)(rot_tmp + base + r) = float4(u[r], u[r + 1], u[r + 2], u[r + 3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int i = tid + pass * 256;
+            const float v0 = rot_tmp[i + 0 * 1024], v1 = rot_tmp[i + 1 * 1024];
+            const float v2 = rot_tmp[i + 2 * 1024], v3 = rot_tmp[i + 3 * 1024];
+            const float v4 = rot_tmp[i + 4 * 1024], v5 = rot_tmp[i + 5 * 1024];
+            const float v6 = rot_tmp[i + 6 * 1024], v7 = rot_tmp[i + 7 * 1024];
+            const float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+            const float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
+            const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+            const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+            out[i + 0 * 1024] = half((b0 + b4) / 64.0f);
+            out[i + 1 * 1024] = half((b1 + b5) / 64.0f);
+            out[i + 2 * 1024] = half((b2 + b6) / 64.0f);
+            out[i + 3 * 1024] = half((b3 + b7) / 64.0f);
+            out[i + 4 * 1024] = half((b0 - b4) / 64.0f);
+            out[i + 5 * 1024] = half((b1 - b5) / 64.0f);
+            out[i + 6 * 1024] = half((b2 - b6) / 64.0f);
+            out[i + 7 * 1024] = half((b3 - b7) / 64.0f);
+        }
+    #endif
     } else {
         const int tid = int(thread_position_in_threadgroup.x);
         const int m = int(threadgroup_position_in_grid.y);
@@ -707,7 +821,8 @@ inline CodeParameters parameters(TrellisCode code) {
     throw std::invalid_argument("unknown trellis code");
 }
 
-inline std::tuple<int, int, int> rotate_grid(int rows, int k, int rot, bool vec2048 = true) {
+inline std::tuple<int, int, int> rotate_grid(int rows, int k, int rot,
+                                             bool vec2048 = true, bool vec8192 = true) {
     if (rot <= 256) {
         const size_t total_blocks = size_t(rows) * size_t(k / rot);
         const size_t total_tgs = (total_blocks + 7u) / 8u;
@@ -716,7 +831,7 @@ inline std::tuple<int, int, int> rotate_grid(int rows, int k, int rot, bool vec2
         const int gy_tgs = total_tgs > max_x_tgs ? int((total_tgs + max_x_tgs - 1u) / max_x_tgs) : 1;
         return {256 * gx_tgs, gy_tgs, 1};
     }
-    const int tg = (rot == 4096 || (rot == 2048 && vec2048)) ? 256 : threads;
+    const int tg = (rot == 4096 || (rot == 2048 && vec2048) || (rot == 8192 && vec8192)) ? 256 : threads;
     const int64_t gx = static_cast<int64_t>(tg) * static_cast<int64_t>(k / rot);
     if (gx > std::numeric_limits<int>::max() || rows > std::numeric_limits<int>::max()) {
         throw std::invalid_argument("trellis rotate grid exceeds int32 range");
@@ -724,8 +839,8 @@ inline std::tuple<int, int, int> rotate_grid(int rows, int k, int rot, bool vec2
     return {static_cast<int>(gx), rows, 1};
 }
 
-inline std::tuple<int, int, int> rotate_tgroup(int rot, bool vec2048 = true) {
-    return {(rot <= 256 || rot == 4096 || (rot == 2048 && vec2048)) ? 256 : threads, 1, 1};
+inline std::tuple<int, int, int> rotate_tgroup(int rot, bool vec2048 = true, bool vec8192 = true) {
+    return {(rot <= 256 || rot == 4096 || (rot == 2048 && vec2048) || (rot == 8192 && vec8192)) ? 256 : threads, 1, 1};
 }
 
 inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
@@ -739,17 +854,26 @@ inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     static const auto scalar_2048_kernel = vf::metal_kernel(
         "trellis_rotate_scalar2048", {"x", "signs", "rows"}, {"xh", "xsum"}, rotate_source,
         std::string("#define VF_TRELLIS_ROT2048_SCALAR\n") + signs_header);
+    static const auto scalar_8192_kernel = vf::metal_kernel(
+        "trellis_rotate_scalar8192", {"x", "signs", "rows"}, {"xh", "xsum"}, rotate_source,
+        std::string("#define VF_TRELLIS_ROT8192_SCALAR\n") + signs_header);
     const bool gpu_active = mx::default_device() == mx::Device::gpu;
     const bool use_vec2048 = tr.rot_in == 2048 && gpu_active && rotate_2048_vec_enabled();
+    const bool use_vec8192 = tr.rot_in == 8192 && gpu_active && rotate_8192_vec_enabled();
     if (use_vec2048) {
         rotate_2048_vec_hits.fetch_add(1, std::memory_order_relaxed);
     }
-    const auto& kfn = (tr.rot_in == 2048 && !use_vec2048) ? scalar_2048_kernel : kernel;
+    if (use_vec8192) {
+        rotate_8192_vec_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto& kfn = (tr.rot_in == 2048 && !use_vec2048)
+                          ? scalar_2048_kernel
+                          : ((tr.rot_in == 8192 && !use_vec8192) ? scalar_8192_kernel : kernel);
     return kfn(
         {x, tr.signs_concat, array(rows)},
         {{rows, tr.k}, {rows, tr.k / rotation_group(tr.rot_in)}},
-        {mx::float16, mx::float32}, rotate_grid(rows, tr.k, tr.rot_in, use_vec2048),
-        rotate_tgroup(tr.rot_in, use_vec2048),
+        {mx::float16, mx::float32}, rotate_grid(rows, tr.k, tr.rot_in, use_vec2048, use_vec8192),
+        rotate_tgroup(tr.rot_in, use_vec2048, use_vec8192),
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
 }

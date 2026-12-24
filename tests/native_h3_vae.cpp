@@ -430,11 +430,259 @@ void test_vae_pipe_stage_0_ulp_and_gating() {
     }
 }
 
+void test_h3_vae_fused_qk_rope_and_swiglu_guards() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    ScopedDefaultDevice gpu_dev(mx::Device::gpu);
+
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Fused FP32 weightless QK RMSNorm + partial 2D RoPE + pack [N, H, 64] -> [1, H, N, 64].
+    {
+        constexpr int n = 8, h = 4, d = 64, half_rot = 16;
+        std::vector<float> xh(static_cast<size_t>(n * h * d), 0.0f);
+        std::vector<float> ch(static_cast<size_t>(n * half_rot), 1.0f);
+        std::vector<float> sh(static_cast<size_t>(n * half_rot), 0.0f);
+        const float ext_vals[6] = {1e4f, -1e4f, 1e-5f, -1e-5f, 0.0f, -0.0f};
+        for (int r = 0; r < n; ++r) {
+            for (int hi = 0; hi < h; ++hi) {
+                for (int c = 0; c < d; ++c) {
+                    const size_t idx = static_cast<size_t>((r * h + hi) * d + c);
+                    if (r == 0) {
+                        xh[idx] = ext_vals[(hi * d + c) % 6];
+                    } else if (r == 1) {
+                        xh[idx] = -0.0f;
+                    } else if (r == 2 && hi == 1 && c == 7) {
+                        xh[idx] = std::numeric_limits<float>::quiet_NaN();
+                    } else {
+                        xh[idx] = static_cast<float>(static_cast<int>((idx * 13u) % 23u) - 11) * 0.15f;
+                    }
+                }
+            }
+            for (int f = 0; f < half_rot; ++f) {
+                const float ang = static_cast<float>(r * 16 + f) * 0.17f;
+                ch[static_cast<size_t>(r * half_rot + f)] = std::cos(ang);
+                sh[static_cast<size_t>(r * half_rot + f)] = std::sin(ang);
+            }
+        }
+        Array x(xh.data(), {n, h, d}, mx::float32);
+        Array c_t(ch.data(), {n, 1, half_rot}, mx::float32);
+        Array s_t(sh.data(), {n, 1, half_rot}, mx::float32);
+        mx::eval(x, c_t, s_t);
+
+        Array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED", "0");
+            const uint64_t b = h3_vae_qk_norm_rope_hits();
+            ref = h3_vae_qk_norm_partial_rope_pack(x, c_t, s_t, 1e-5f);
+            mx::eval(ref);
+            check(h3_vae_qk_norm_rope_hits() == b, "h3_vae_qk_rope env=0 must record 0 hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_H3_VAE_FUSED", "1");
+            const uint64_t b = h3_vae_qk_norm_rope_hits();
+            got = h3_vae_qk_norm_partial_rope_pack(x, c_t, s_t, 1e-5f);
+            mx::eval(got);
+            check(h3_vae_qk_norm_rope_hits() == b + 1u, "h3_vae_qk_rope env=1 must increment hits");
+            check(memcmp_eq(got, ref), "h3_vae_qk_rope 0-ULP (ext+-0+qNaN)");
+            Array finite_row0 = mx::slice(got, {0, 0, 0, 0}, {1, h, 1, d});
+            mx::eval(finite_row0);
+            check(mx::all(mx::isfinite(finite_row0)).item<bool>(), "h3_vae_qk_rope finite extreme row");
+
+            // 1D offset-by-1 unaligned reshape.
+            const int nelem = static_cast<int>(x.size());
+            Array cat = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(x, {nelem})}, 0);
+            mx::eval(cat);
+            Array unaligned = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), {n, h, d});
+            mx::eval(unaligned);
+            check(unaligned.flags().row_contiguous &&
+                      (reinterpret_cast<uintptr_t>(unaligned.data<void>()) % 16u) != 0u,
+                  "h3_vae_qk_rope offset-by-1 must be row_contiguous and unaligned");
+            const uint64_t bu = h3_vae_qk_norm_rope_hits();
+            Array got_u = h3_vae_qk_norm_partial_rope_pack(unaligned, c_t, s_t, 1e-5f);
+            mx::eval(got_u);
+            check(h3_vae_qk_norm_rope_hits() == bu + 1u, "h3_vae_qk_rope unaligned must hit");
+            check(memcmp_eq(got_u, ref), "h3_vae_qk_rope unaligned 0-ULP");
+
+            // True lazy strided slice for x and non-contiguous cos/sin.
+            Array wide = mx::concatenate({x, x}, 2);
+            Array c_wide = mx::concatenate({c_t, c_t}, 2);
+            Array s_wide = mx::concatenate({s_t, s_t}, 2);
+            mx::eval(wide, c_wide, s_wide);
+            Array lazy_strided = mx::slice(wide, {0, 0, 0}, {n, h, d});
+            Array c_lazy = mx::slice(c_wide, {0, 0, 0}, {n, 1, half_rot});
+            Array s_lazy = mx::slice(s_wide, {0, 0, 0}, {n, 1, half_rot});
+            check(!lazy_strided.is_available() && !c_lazy.is_available() && !s_lazy.is_available(),
+                  "h3_vae_qk_rope lazy slices must be unevaluated");
+            const uint64_t bl = h3_vae_qk_norm_rope_hits();
+            Array got_lazy = h3_vae_qk_norm_partial_rope_pack(lazy_strided, c_lazy, s_lazy, 1e-5f);
+            mx::eval(got_lazy);
+            check(h3_vae_qk_norm_rope_hits() == bl + 1u, "h3_vae_qk_rope lazy strided must hit");
+            check(memcmp_eq(got_lazy, ref), "h3_vae_qk_rope lazy strided 0-ULP");
+
+            // Non-64 head_dim negative guard (+0 hits).
+            Array x32 = mx::ones({4, 2, 32}, mx::float32);
+            Array c8 = mx::ones({4, 1, 8}, mx::float32);
+            Array s8 = mx::zeros({4, 1, 8}, mx::float32);
+            mx::eval(x32, c8, s8);
+            const uint64_t b32 = h3_vae_qk_norm_rope_hits();
+            Array out32 = h3_vae_qk_norm_partial_rope_pack(x32, c8, s8, 1e-5f);
+            mx::eval(out32);
+            check(h3_vae_qk_norm_rope_hits() == b32, "h3_vae_qk_rope head_dim!=64 must record 0 hits");
+
+            // CPU negative guard.
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t b_cpu = h3_vae_qk_norm_rope_hits();
+            Array out_cpu = h3_vae_qk_norm_partial_rope_pack(x, c_t, s_t, 1e-5f);
+            mx::eval(out_cpu);
+            check(h3_vae_qk_norm_rope_hits() == b_cpu, "h3_vae_qk_rope CPU must record 0 hits");
+        }
+    }
+
+    // 2. Fused FP32 packed SwiGLU [N, 2 * F] -> [N, F].
+    {
+        constexpr int n = 8, f = 128;
+        std::vector<float> uvh(static_cast<size_t>(n * 2 * f), 0.0f);
+        const float ext_vals[6] = {80.0f, -80.0f, 1e-5f, -1e-5f, 0.0f, -0.0f};
+        for (int r = 0; r < n; ++r) {
+            for (int c = 0; c < 2 * f; ++c) {
+                const size_t idx = static_cast<size_t>(r * 2 * f + c);
+                if (r == 0) {
+                    uvh[idx] = ext_vals[c % 6];
+                } else if (r == 1) {
+                    uvh[idx] = -0.0f;
+                } else if (r == 2 && c == f + 3) {
+                    uvh[idx] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    uvh[idx] = static_cast<float>(static_cast<int>((idx * 19u) % 27u) - 13) * 0.2f;
+                }
+            }
+        }
+        Array uv(uvh.data(), {n, 2 * f}, mx::float32);
+        mx::eval(uv);
+
+        Array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED", "0");
+            const uint64_t b = h3_vae_packed_swiglu_hits();
+            ref = h3_vae_packed_swiglu(uv, f);
+            mx::eval(ref);
+            check(h3_vae_packed_swiglu_hits() == b, "h3_vae_packed_swiglu env=0 must record 0 hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_H3_VAE_FUSED", "1");
+            const uint64_t b = h3_vae_packed_swiglu_hits();
+            got = h3_vae_packed_swiglu(uv, f);
+            mx::eval(got);
+            check(h3_vae_packed_swiglu_hits() == b + 1u, "h3_vae_packed_swiglu env=1 must increment hits");
+            check(memcmp_eq(got, ref), "h3_vae_packed_swiglu 0-ULP (ext+-0+qNaN)");
+            Array finite_row0 = mx::slice(got, {0, 0}, {1, f});
+            mx::eval(finite_row0);
+            check(mx::all(mx::isfinite(finite_row0)).item<bool>(), "h3_vae_packed_swiglu finite extreme row");
+
+            // 1D offset-by-1 unaligned reshape.
+            const int nelem = static_cast<int>(uv.size());
+            Array cat = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(uv, {nelem})}, 0);
+            mx::eval(cat);
+            Array unaligned = mx::reshape(mx::slice(cat, {1}, {1 + nelem}), {n, 2 * f});
+            mx::eval(unaligned);
+            check(unaligned.flags().row_contiguous &&
+                      (reinterpret_cast<uintptr_t>(unaligned.data<void>()) % 16u) != 0u,
+                  "h3_vae_packed_swiglu offset-by-1 must be row_contiguous and unaligned");
+            const uint64_t bu = h3_vae_packed_swiglu_hits();
+            Array got_u = h3_vae_packed_swiglu(unaligned, f);
+            mx::eval(got_u);
+            check(h3_vae_packed_swiglu_hits() == bu + 1u, "h3_vae_packed_swiglu unaligned must hit");
+            check(memcmp_eq(got_u, ref), "h3_vae_packed_swiglu unaligned 0-ULP");
+
+            // True lazy strided slice.
+            Array wide = mx::concatenate({uv, uv}, 1);
+            mx::eval(wide);
+            Array lazy_strided = mx::slice(wide, {0, 0}, {n, 2 * f});
+            check(!lazy_strided.is_available(), "h3_vae_packed_swiglu lazy_strided must be unevaluated");
+            const uint64_t bl = h3_vae_packed_swiglu_hits();
+            Array got_lazy = h3_vae_packed_swiglu(lazy_strided, f);
+            mx::eval(got_lazy);
+            check(h3_vae_packed_swiglu_hits() == bl + 1u, "h3_vae_packed_swiglu lazy strided must hit");
+            check(memcmp_eq(got_lazy, ref), "h3_vae_packed_swiglu lazy strided 0-ULP");
+
+            // F < 8 and non-multiple-of-4 negative guards (+0 hits).
+            for (const int bad_f : {4, 10}) {
+                Array uvb = mx::ones({4, 2 * bad_f}, mx::float32);
+                mx::eval(uvb);
+                const uint64_t bb = h3_vae_packed_swiglu_hits();
+                Array out_b = h3_vae_packed_swiglu(uvb, bad_f);
+                mx::eval(out_b);
+                check(h3_vae_packed_swiglu_hits() == bb, "h3_vae_packed_swiglu invalid F must record 0 hits");
+            }
+
+            // CPU negative guard.
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t b_cpu = h3_vae_packed_swiglu_hits();
+            Array out_cpu = h3_vae_packed_swiglu(uv, f);
+            mx::eval(out_cpu);
+            check(h3_vae_packed_swiglu_hits() == b_cpu, "h3_vae_packed_swiglu CPU must record 0 hits");
+        }
+    }
+
+    // 3. End-to-end tile decode parity (head_dim=64) env=1 vs env=0.
+    {
+        H3VaeConfig cfg{
+            .num_layers = 2,
+            .hidden_size = 128,
+            .num_heads = 2,
+            .head_dim = 64,
+            .ffn_mult = 2,
+            .latent_channels = 24,
+            .patch_pixels = 4,
+            .num_registers = 2,
+            .tile_px = 64,
+            .overlap_px = 16,
+            .norm_eps = 1e-5f,
+            .rope_theta = 100.0,
+            .rope_dim_ratio = 0.5,
+        };
+        const Weights w = build_tiny_vae_weights(cfg);
+        const Array lat = synth_f32({1, cfg.latent_channels, 4, 4}, 4401, 0.35f);
+        mx::eval(lat);
+
+        Array ref_tile(0.0f), got_tile(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED", "0");
+            const uint64_t q0 = h3_vae_qk_norm_rope_hits();
+            const uint64_t s0 = h3_vae_packed_swiglu_hits();
+            ref_tile = h3_vae_decode_tile(w, lat, cfg);
+            mx::eval(ref_tile);
+            check(h3_vae_qk_norm_rope_hits() == q0 && h3_vae_packed_swiglu_hits() == s0,
+                  "h3_vae_decode_tile env=0 must record 0 fused hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_H3_VAE_FUSED", "1");
+            const uint64_t q0 = h3_vae_qk_norm_rope_hits();
+            const uint64_t s0 = h3_vae_packed_swiglu_hits();
+            got_tile = h3_vae_decode_tile(w, lat, cfg);
+            mx::eval(got_tile);
+            check(h3_vae_qk_norm_rope_hits() == q0 + 4u && h3_vae_packed_swiglu_hits() == s0 + 2u,
+                  "h3_vae_decode_tile env=1 must hit fused qk_rope (4) and swiglu (2)");
+        }
+        check(memcmp_eq(got_tile, ref_tile), "h3_vae_decode_tile fused 0-ULP parity");
+    }
+}
+
 } // namespace
 
 int main() {
     test_tiling_and_register_tokens();
     test_imagenet_denormalize_and_half_rope();
     test_vae_pipe_stage_0_ulp_and_gating();
+    test_h3_vae_fused_qk_rope_and_swiglu_guards();
     return failures == 0 ? 0 : 1;
 }

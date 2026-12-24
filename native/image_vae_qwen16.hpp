@@ -48,4 +48,13 @@ Array decode_qwen16_latent(const Qwen16VaeWeights& vae, const Array& latent_nchw
 // uint8 [H, W, 3] via ((x + 1) * 0.5).clip(0, 1) * 255 + 0.5.
 Array decode_qwen16_rgb8(const Qwen16VaeWeights& vae, const Array& latent_nchw);
 
+// Fused 2x nearest-neighbor spatial upsample on NHWC [B, H, W, C] -> [B, 2H, 2W, C].
+Array qwen16_upsample2x(const Array& x);
+
+// Fused channel-last RMSNorm (eps=1e-12) and SiLU for BF16 NHWC tensors.
+Array qwen16_rms_norm_silu(const Array& x, const Array& gamma);
+
+uint64_t qwen16_upsample2x_hits() noexcept;
+uint64_t qwen16_rms_norm_silu_hits() noexcept;
+
 } // namespace vf::image_vae16
