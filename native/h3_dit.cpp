@@ -4,6 +4,7 @@
 
 #include "h3_dit.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,75 +26,6 @@ std::atomic<uint64_t> g_h3_gated_residual_rms_adaln_hits{0};
 std::atomic<uint64_t> g_h3_qk_norm_partial_rope_hits{0};
 std::atomic<uint64_t> g_h3_packed_swiglu_hits{0};
 thread_local std::optional<bool> g_h3_rms_adaln_wide_qualified_override;
-
-bool is_h3_row_contiguous(const Array& a) {
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
-        op == "Copy" || op == "Abs" || op == "ErfInv" || op == "Sqrt") {
-        return a.inputs().size() == 1 && is_h3_row_contiguous(a.inputs()[0]);
-    }
-    if (op == "Slice") {
-        // Single-row modulation slices (all leading dims == 1, full last dim, unit stride) are packed.
-        if (a.inputs().size() != 1 || !is_h3_row_contiguous(a.inputs()[0]) ||
-            a.ndim() < 1 || a.inputs()[0].ndim() < 1 ||
-            a.size() != static_cast<size_t>(a.shape(-1)) ||
-            a.shape(-1) != a.inputs()[0].shape(-1)) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim())) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s != 1) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
-        op == "Maximum" || op == "Minimum" || op == "BitwiseBinary") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& raw_in : a.inputs()) {
-            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
-                               raw_in.has_primitive() &&
-                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
-                               raw_in.inputs().size() == 1)
-                                  ? raw_in.inputs()[0]
-                                  : raw_in;
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_h3_row_contiguous(in)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_h3_row_contiguous(in)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Compiled" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM" || op == "Full" || op == "RandomBits";
-}
 
 // Set VESPERFORGE_H3_DIT_FUSED=0 to disable fused H3 DiT Metal kernels and
 // compiled SwiGLU for A/B runs.
@@ -804,11 +736,11 @@ std::pair<Array, Array> h3_gated_residual_rms_adaln_dual(
                           is_h3_mod_vec(a_txt, x.shape(1)) && is_h3_mod_vec(a_img, x.shape(1)) &&
                           is_h3_mod_vec(g_txt, x.shape(1)) && is_h3_mod_vec(b_txt, x.shape(1)) &&
                           is_h3_mod_vec(g_img, x.shape(1)) && is_h3_mod_vec(b_img, x.shape(1)) &&
-                          is_h3_row_contiguous(x) && is_h3_row_contiguous(delta) &&
-                          is_h3_row_contiguous(a_txt) && is_h3_row_contiguous(a_img) &&
-                          is_h3_row_contiguous(norm_w) &&
-                          is_h3_row_contiguous(g_txt) && is_h3_row_contiguous(b_txt) &&
-                          is_h3_row_contiguous(g_img) && is_h3_row_contiguous(b_img) &&
+                          is_known_row_contiguous(x) && is_known_row_contiguous(delta) &&
+                          is_known_row_contiguous(a_txt) && is_known_row_contiguous(a_img) &&
+                          is_known_row_contiguous(norm_w) &&
+                          is_known_row_contiguous(g_txt) && is_known_row_contiguous(b_txt) &&
+                          is_known_row_contiguous(g_img) && is_known_row_contiguous(b_img) &&
                           mx::default_device() == mx::Device::gpu;
     if (shape_ok && h3_dit_fused_enabled() && h3_rms_adaln_wide_qualified(x.shape(1))) {
         g_h3_gated_residual_rms_adaln_hits.fetch_add(1, std::memory_order_relaxed);

@@ -10,6 +10,7 @@
 // nax_rows.py: a66903705033a289c7098ed5dc8a177c134dc84b1b28203d015a2c080e9e282d
 
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/backend/metal/device.h>
 #include <mlx/primitives.h>
@@ -3014,34 +3015,6 @@ inline bool rms_norm_rot512_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
-inline bool trellis_array_row_contiguous(const array& a, int depth = 0) {
-    if (depth > 8) return false;
-    if (a.status() != array::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) return false;
-    const std::string_view op = a.primitive().name();
-    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-        op == "Full" || op == "Contiguous" || op == "RandomBits" ||
-        op == "TrellisNaxRowsSplit") {
-        return true;
-    }
-    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
-        return false;
-    }
-    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
-        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
-        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
-        if (a.inputs().empty()) return false;
-        for (const auto& in : a.inputs()) {
-            if (!trellis_array_row_contiguous(in, depth + 1)) return false;
-        }
-        return true;
-    }
-    return false;
-}
-
 inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const array& x,
                                           const array& norm_weight) {
     if (!rms_norm_rot512_enabled() || mx::default_device() != mx::Device::gpu) {
@@ -3061,7 +3034,7 @@ inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const ar
     if (static_cast<size_t>(x.shape(0)) > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return false;
     }
-    return trellis_array_row_contiguous(x) && trellis_array_row_contiguous(norm_weight);
+    return is_known_row_contiguous(x) && is_known_row_contiguous(norm_weight);
 }
 
 // Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation for rows > 16.

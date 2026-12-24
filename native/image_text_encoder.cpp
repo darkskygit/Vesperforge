@@ -5,6 +5,7 @@
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/primitives.h>
@@ -34,71 +35,6 @@ std::atomic<uint64_t> g_qk_norm_mrope_pack_hits{0};
 bool image_text_fused_enabled() {
     const char* value = std::getenv("VESPERFORGE_IMAGE_TEXT_FUSED");
     return !(value && value[0] == '0' && value[1] == '\0');
-}
-
-bool is_known_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 16) {
-        return false;
-    }
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
-        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
-        return a.inputs().size() == 1 && is_known_row_contiguous(a.inputs()[0], depth + 1);
-    }
-    if (op.starts_with("Compiled")) {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (!is_known_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
-        op == "Maximum" || op == "Minimum") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& raw_in : a.inputs()) {
-            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
-                               raw_in.has_primitive() &&
-                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
-                               raw_in.inputs().size() == 1)
-                                  ? raw_in.inputs()[0]
-                                  : raw_in;
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_known_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_known_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM" || op == "Full" || op == "RandomBits" || op == "Gather" ||
-           op == "RMSNorm";
 }
 
 inline constexpr auto kQkNormMropePackSrc = R"metal(

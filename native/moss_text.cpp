@@ -2,6 +2,7 @@
 #include "attention.hpp"
 #include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/primitives.h>
@@ -48,70 +49,6 @@ std::atomic<uint64_t> g_moss_deltanet_rms_norm_silu_hits{0};
 bool moss_text_fused_enabled() {
     const char* value = std::getenv("VESPERFORGE_MOSS_TEXT_FUSED");
     return !(value && value[0] == '0' && value[1] == '\0');
-}
-
-bool is_moss_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 16) {
-        return false;
-    }
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
-        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
-        return a.inputs().size() == 1 && is_moss_row_contiguous(a.inputs()[0], depth + 1);
-    }
-    if (op.starts_with("Compiled")) {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (!is_moss_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
-        op == "Maximum" || op == "Minimum") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& raw_in : a.inputs()) {
-            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
-                               raw_in.has_primitive() &&
-                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
-                               raw_in.inputs().size() == 1)
-                                  ? raw_in.inputs()[0]
-                                  : raw_in;
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_moss_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_moss_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM" || op == "Full" || op == "RandomBits" || op == "RMSNorm";
 }
 
 inline constexpr auto kMossDeltanetRmsNormSiluHeader = R"metal(
@@ -674,7 +611,7 @@ Array deltanet_rms_norm_silu_gate(const Array& out, const Array& z, const Array&
         norm_w.shape(0) == out.shape(2) &&
         out.size() >= 8 && z.size() >= 8 && norm_w.size() >= 8 &&
         static_cast<int64_t>(out.shape(1)) * 32 <= std::numeric_limits<int32_t>::max() &&
-        is_moss_row_contiguous(out) && is_moss_row_contiguous(z) && is_moss_row_contiguous(norm_w);
+        is_known_row_contiguous(out) && is_known_row_contiguous(z) && is_known_row_contiguous(norm_w);
     if (shape_ok && moss_text_fused_enabled()) {
         g_moss_deltanet_rms_norm_silu_hits.fetch_add(1, std::memory_order_relaxed);
         const int rows = out.shape(0);

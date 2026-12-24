@@ -1,5 +1,6 @@
 #include "upscale.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/primitives.h>
@@ -39,49 +40,6 @@ std::atomic<uint64_t> g_upscale_bias_scaled_residual_hits{0};
 bool upscale_fused_enabled() {
     const char* value = std::getenv("VESPERFORGE_UPSCALE_FUSED");
     return !(value && value[0] == '0' && value[1] == '\0');
-}
-
-bool is_row_contiguous_upscale(const Array& a) {
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "AsType" || op == "Copy" || op == "Reshape" || op == "Clip") {
-        return a.inputs().size() == 1 && is_row_contiguous_upscale(a.inputs()[0]);
-    }
-    if (op == "Add" || op == "Multiply" || op == "Maximum" || op == "Minimum") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& raw_in : a.inputs()) {
-            const Array& in = (raw_in.status() == Array::Status::unscheduled &&
-                               raw_in.has_primitive() &&
-                               std::string_view(raw_in.primitive().name()) == "Broadcast" &&
-                               raw_in.inputs().size() == 1)
-                                  ? raw_in.inputs()[0]
-                                  : raw_in;
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_row_contiguous_upscale(in)) {
-                    return false;
-                }
-            } else if (in.ndim() == 1 && a.ndim() >= 1 && in.shape(0) == a.shape(-1)) {
-                if (!is_row_contiguous_upscale(in)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Convolution" || op == "CustomKernel" || op == "Compiled" ||
-           op == "Concatenate" || op == "Pad" || op == "Full" || op == "Load";
 }
 
 bool upscale_fused_dtype(mx::Dtype dtype) noexcept {
@@ -951,7 +909,7 @@ void copy_error(const char* message, char* error, size_t capacity) {
     }
 }
 
-uint64_t rrdb_pipe_step_count() noexcept {
+[[maybe_unused]] uint64_t rrdb_pipe_step_count() noexcept {
     return g_rrdb_pipe_steps;
 }
 
@@ -985,7 +943,7 @@ Array nearest_upsample_2x(const Array& x) {
                           x.shape(2) <= std::numeric_limits<int>::max() / 2 &&
                           x.shape(3) >= 4 && (x.shape(3) % 4 == 0) && x.size() >= 8 &&
                           upscale_fused_dtype(x.dtype()) &&
-                          is_row_contiguous_upscale(x) &&
+                          is_known_row_contiguous(x) &&
                           static_cast<int64_t>(x.shape(2)) * static_cast<int64_t>(x.shape(3) / 4) <=
                               static_cast<int64_t>(std::numeric_limits<int>::max()) &&
                           mx::default_device() == mx::Device::gpu;
@@ -1020,7 +978,7 @@ Array bias_lrelu_fused(const Array& y, const Array& bias, float slope) {
                           y.shape(3) >= 8 && (y.shape(3) % 4 == 0) &&
                           bias.ndim() == 1 && bias.shape(0) == y.shape(3) &&
                           y.dtype() == bias.dtype() && upscale_fused_dtype(y.dtype()) &&
-                          is_row_contiguous_upscale(y) && is_row_contiguous_upscale(bias) &&
+                          is_known_row_contiguous(y) && is_known_row_contiguous(bias) &&
                           static_cast<int64_t>(y.shape(1)) * static_cast<int64_t>(y.shape(2)) *
                                   static_cast<int64_t>(y.shape(3) / 4) <=
                               static_cast<int64_t>(std::numeric_limits<int>::max()) &&
@@ -1066,8 +1024,8 @@ Array bias_scaled_residual_fused(const Array& x, const Array& y, const Array& bi
                           bias.ndim() == 1 && bias.shape(0) == x.shape(3) &&
                           x.dtype() == y.dtype() && x.dtype() == bias.dtype() &&
                           upscale_fused_dtype(x.dtype()) &&
-                          is_row_contiguous_upscale(x) && is_row_contiguous_upscale(y) &&
-                          is_row_contiguous_upscale(bias) &&
+                          is_known_row_contiguous(x) && is_known_row_contiguous(y) &&
+                          is_known_row_contiguous(bias) &&
                           static_cast<int64_t>(x.shape(1)) * static_cast<int64_t>(x.shape(2)) *
                                   static_cast<int64_t>(x.shape(3) / 4) <=
                               static_cast<int64_t>(std::numeric_limits<int>::max()) &&

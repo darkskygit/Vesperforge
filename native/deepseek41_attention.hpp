@@ -14,6 +14,7 @@
 
 #include "metal_kernel.hpp"
 #include "precision.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 #include "deepseek41_state.hpp"
 #include "deepseek41_linear.hpp"
@@ -7526,71 +7527,6 @@ inline bool swa_rope_pack_fp8_enabled() {
     return !(flag && flag[0] == '0' && flag[1] == '\0');
 }
 
-// Single-pass partial traditional RoPE + FP8-UE8M0 packing (gs=32, 8 lanes per group).
-inline bool is_swa_pack_row_contiguous(const Array& a) {
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Slice") {
-        if (a.inputs().size() != 1 || !is_swa_pack_row_contiguous(a.inputs()[0]) ||
-            a.ndim() < 1 || a.ndim() != a.inputs()[0].ndim()) {
-            return false;
-        }
-        for (size_t axis = 1; axis < a.ndim(); ++axis) {
-            const int ax = static_cast<int>(axis);
-            if (a.shape(ax) != a.inputs()[0].shape(ax)) {
-                return false;
-            }
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim())) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s != 1) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" || op == "Copy") {
-        return a.inputs().size() == 1 && is_swa_pack_row_contiguous(a.inputs()[0]);
-    }
-    if (op == "Add" || op == "Multiply") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_swa_pack_row_contiguous(in)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_swa_pack_row_contiguous(in)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" || op == "AddMM" ||
-           op == "Concatenate" || op == "CustomKernel" || op == "Load" || op == "Full" ||
-           op == "RMSNorm" || op == "LayerNorm" || op == "RoPE";
-}
-
 inline bool swa_rope_pack_fp8_dims_fit_int32(int64_t rows, int64_t dim, int64_t rope_dim, int64_t gs) noexcept {
     constexpr int64_t kMaxI32 = static_cast<int64_t>(std::numeric_limits<int>::max());
     if (rows <= 0 || dim <= 0 || gs <= 0 || (dim % gs) != 0 || rope_dim < 0 || rope_dim > dim || (rope_dim % 2) != 0) {
@@ -7617,6 +7553,7 @@ inline void validate_swa_rope_pack_fp8_dims(int64_t rows, int64_t dim, int64_t r
     }
 }
 
+// Single-pass partial traditional RoPE + FP8-UE8M0 packing (gs=32, 8 lanes per group).
 inline Array swa_rope_pack_fp8_gpu(const Array& x,
                                    const Array& inv_freqs,
                                    int start_pos,
@@ -7632,7 +7569,7 @@ inline Array swa_rope_pack_fp8_gpu(const Array& x,
                           x.dtype() == mx::bfloat16 &&
                           inv_freqs.ndim() == 1 && inv_freqs.shape(0) >= rope_dim / 2 &&
                           inv_freqs.dtype() == mx::float32 &&
-                          is_swa_pack_row_contiguous(x) && is_swa_pack_row_contiguous(inv_freqs) &&
+                          is_known_row_contiguous(x) && is_known_row_contiguous(inv_freqs) &&
                           static_cast<int64_t>(x.shape(0)) * static_cast<int64_t>(x.shape(1) / 32) <=
                               static_cast<int64_t>((std::numeric_limits<int>::max() / 256) * 32);
     if (shape_ok && swa_rope_pack_fp8_enabled()) {

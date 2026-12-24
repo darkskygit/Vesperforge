@@ -1,5 +1,6 @@
 #include "vision.h"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -114,71 +115,6 @@ bool inkling2_vision_fused_enabled() {
 
 bool vision_fused_dtype(mx::Dtype dt) noexcept {
     return dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32;
-}
-
-bool is_vision_row_contiguous(const mx::array& a, int depth = 0) {
-    if (depth > 16) {
-        return false;
-    }
-    if (a.status() != mx::array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims" || op == "AsType" ||
-        op == "Copy" || op == "Abs" || op == "Sqrt" || op == "Cos" || op == "Sin") {
-        return a.inputs().size() == 1 && is_vision_row_contiguous(a.inputs()[0], depth + 1);
-    }
-    if (op.starts_with("Compiled")) {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (!is_vision_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" ||
-        op == "Maximum" || op == "Minimum") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& raw_in : a.inputs()) {
-            const mx::array& in = (raw_in.status() == mx::array::Status::unscheduled &&
-                                   raw_in.has_primitive() &&
-                                   std::string_view(raw_in.primitive().name()) == "Broadcast" &&
-                                   raw_in.inputs().size() == 1)
-                                      ? raw_in.inputs()[0]
-                                      : raw_in;
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_vision_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_vision_row_contiguous(in, depth + 1)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM" || op == "Full" || op == "RandomBits" ||
-           op == "RMSNorm" || op == "LayerNorm";
 }
 
 inline constexpr auto kQwenVisionQkvRopePadSrc = R"metal(
@@ -882,8 +818,8 @@ struct VisionBlock {
             cosine.dtype() == mx::float32 && sine.dtype() == mx::float32 &&
             qkv_in.size() >= 8 && cosine.size() >= 8 && sine.size() >= 8 &&
             static_cast<int64_t>(heads) * 32 <= std::numeric_limits<int32_t>::max() &&
-            is_vision_row_contiguous(qkv_in) &&
-            is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+            vf::is_known_row_contiguous(qkv_in) &&
+            vf::is_known_row_contiguous(cosine) && vf::is_known_row_contiguous(sine);
         if (shape_ok && qwen_vision_fused_enabled()) {
             g_qwen_vision_qkv_rope_pad_hits.fetch_add(1, std::memory_order_relaxed);
             const int frame_rows = qkv_in.shape(1);
@@ -1220,9 +1156,9 @@ struct GlmVision final : VfVision {
             qkv_lin.size() >= 8 && q_norm_w.size() >= 8 && k_norm_w.size() >= 8 &&
             cosine.size() >= 8 && sine.size() >= 8 &&
             static_cast<int64_t>(kHeads) * 32 <= std::numeric_limits<int32_t>::max() &&
-            is_vision_row_contiguous(qkv_lin) &&
-            is_vision_row_contiguous(q_norm_w) && is_vision_row_contiguous(k_norm_w) &&
-            is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+            vf::is_known_row_contiguous(qkv_lin) &&
+            vf::is_known_row_contiguous(q_norm_w) && vf::is_known_row_contiguous(k_norm_w) &&
+            vf::is_known_row_contiguous(cosine) && vf::is_known_row_contiguous(sine);
         if (shape_ok && glm_vision_fused_enabled()) {
             g_glm_vision_qkv_norm_rope_hits.fetch_add(1, std::memory_order_relaxed);
             const int rows = qkv_lin.shape(0);
@@ -1444,8 +1380,8 @@ struct Inkling2Vision final : VfVision {
                 q_lin.size() >= 8 && k_lin.size() >= 8 &&
                 cosine.size() >= 8 && sine.size() >= 8 &&
                 static_cast<int64_t>(kHeads) * 16 <= std::numeric_limits<int32_t>::max() &&
-                is_vision_row_contiguous(q_lin) && is_vision_row_contiguous(k_lin) &&
-                is_vision_row_contiguous(cosine) && is_vision_row_contiguous(sine);
+                vf::is_known_row_contiguous(q_lin) && vf::is_known_row_contiguous(k_lin) &&
+                vf::is_known_row_contiguous(cosine) && vf::is_known_row_contiguous(sine);
             if (shape_ok && inkling2_vision_fused_enabled()) {
                 g_inkling2_vision_qk_rope_hits.fetch_add(1, std::memory_order_relaxed);
                 const int n = q_lin.shape(0);
@@ -1736,8 +1672,8 @@ struct DeepSeekV41Vision final : VfVision {
                 cos_r.dtype() == mx::float32 && sin_r.dtype() == mx::float32 &&
                 qkv_lin.size() >= 8 && cos_r.size() >= 8 && sin_r.size() >= 8 &&
                 static_cast<int64_t>(kHeads) * 8 <= std::numeric_limits<int32_t>::max() &&
-                is_vision_row_contiguous(qkv_lin) &&
-                is_vision_row_contiguous(cos_r) && is_vision_row_contiguous(sin_r);
+                vf::is_known_row_contiguous(qkv_lin) &&
+                vf::is_known_row_contiguous(cos_r) && vf::is_known_row_contiguous(sin_r);
             if (shape_ok && ds41_vision_fused_enabled()) {
                 g_ds41_vision_qkv_rope_hits.fetch_add(1, std::memory_order_relaxed);
                 const int n_seq = qkv_lin.shape(0);

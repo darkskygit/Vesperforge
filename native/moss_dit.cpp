@@ -5,6 +5,7 @@
 #include "moss_cache.hpp"
 #include "moss_nax_proj.hpp"
 #include "moss_norm_residual.hpp"
+#include "row_contiguous.hpp"
 #include <mlx/primitives.h>
 
 #include <algorithm>
@@ -190,56 +191,6 @@ std::atomic<uint64_t>& moss_qk_norm_rope_vec4_counter() {
     return count;
 }
 
-bool moss_array_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 8) {
-        return false;
-    }
-    if (a.status() != Array::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-        op == "Full" || op == "Contiguous" || op == "RandomBits") {
-        return true;
-    }
-    if (op == "Slice") {
-        if (a.ndim() != 2 || a.inputs().size() != 1 || a.inputs()[0].ndim() != 2) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        if (starts.size() != 2 || ends.size() != 2 || step.size() != 2) {
-            return false;
-        }
-        if (step[0] != 1 || step[1] != 1 || starts[1] != 0 ||
-            ends[1] != a.inputs()[0].shape(1)) {
-            return false;
-        }
-        return moss_array_row_contiguous(a.inputs()[0], depth + 1);
-    }
-    if (op == "Transpose" || op == "Broadcast" || op == "Split") {
-        return false;
-    }
-    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
-        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
-        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (!moss_array_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 inline constexpr auto qk_norm_rope_d128_vec4_source = R"metal(
 #pragma clang fp reassociate(off)
 const uint lid = thread_position_in_threadgroup.x;
@@ -394,7 +345,7 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
         && packed.ndim() == 2 && packed.shape(0) > 0 && packed.shape(1) == 2 * cfg.ffn
         && (cfg.ffn % 4) == 0 && packed.size() >= 8
         && static_cast<size_t>(packed.shape(0)) <= static_cast<size_t>(std::numeric_limits<int>::max())
-        && moss_array_row_contiguous(packed)) {
+        && is_known_row_contiguous(packed)) {
         static const auto k_situ = vf::metal_kernel(
             "vf_moss_dit_situ_vec4",
             {"packed"},
@@ -1067,11 +1018,11 @@ std::pair<Array, Array> qk_norm_rope_fused(
         && qkv.size() >= 8 && q_norm_weight.size() >= 8 && k_norm_weight.size() >= 8
         && cosine.size() >= 8 && sine.size() >= 8
         && static_cast<size_t>(2) * static_cast<size_t>(cfg.heads) <= static_cast<size_t>(std::numeric_limits<int>::max())
-        && moss_array_row_contiguous(qkv)
-        && moss_array_row_contiguous(q_norm_weight)
-        && moss_array_row_contiguous(k_norm_weight)
-        && moss_array_row_contiguous(cosine)
-        && moss_array_row_contiguous(sine)) {
+        && is_known_row_contiguous(qkv)
+        && is_known_row_contiguous(q_norm_weight)
+        && is_known_row_contiguous(k_norm_weight)
+        && is_known_row_contiguous(cosine)
+        && is_known_row_contiguous(sine)) {
         static const auto k_d128_vec4 = vf::metal_kernel(
             "vf_moss_qk_norm_rope_d128_vec4",
             {"qkv", "q_w", "k_w", "cosine", "sine"},

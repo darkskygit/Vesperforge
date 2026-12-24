@@ -6,6 +6,7 @@
 #include "image_vae_qwen16.hpp"
 #include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/compile.h>
@@ -2842,46 +2843,10 @@ std::atomic<uint64_t>& krea2_attn_sig_gate_counter() {
     return count;
 }
 
-bool krea2_array_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 8) {
-        return false;
-    }
-    if (a.status() != Array::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-        op == "Full" || op == "Contiguous" || op == "RandomBits") {
-        return true;
-    }
-    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
-        return false;
-    }
-    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
-        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
-        op == "Sigmoid" || op == "Add" || op == "Subtract" || op == "Multiply" ||
-        op == "Divide" || op == "Neg" || op == "Abs" || op == "Exp" || op == "Tanh") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (!krea2_array_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 // MLX GPU SDPA writes [1, L, H, D] physically and returns a transposed [1, H, L, D] view,
 // so reshape(transpose(sdpa, {0, 2, 1, 3}), {L, H * D}) is a zero-copy row-contiguous view.
 bool krea2_attn_flat_row_contiguous(const Array& a) {
-    if (krea2_array_row_contiguous(a)) {
+    if (is_known_row_contiguous(a)) {
         return true;
     }
     if (a.status() == Array::unscheduled && a.has_primitive() &&
@@ -2929,7 +2894,7 @@ Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
         attn_flat.size() >= 8 && (attn_flat.size() % 4) == 0 &&
         attn_flat.size() / 4 <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
         krea2_attn_flat_row_contiguous(attn_flat) &&
-        krea2_array_row_contiguous(gate_raw)) {
+        is_known_row_contiguous(gate_raw)) {
         static const auto kernel = vf::metal_kernel(
             "vf_krea2_attn_sig_gate_bf16",
             {"attn_flat", "gate_raw"},

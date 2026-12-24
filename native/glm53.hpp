@@ -19,6 +19,7 @@
 #include "glm_router.hpp"
 #include "kv_capacity.hpp"
 #include "precision.hpp"
+#include "row_contiguous.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -1442,56 +1443,6 @@ inline bool pool_compress_fused_enabled() {
     return !(flag && flag[0] == '0' && flag[1] == '\0');
 }
 
-inline bool is_glm_pool_row_contiguous(const Array& a) {
-    if (a.status() != Array::Status::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Slice") {
-        if (a.inputs().size() != 1 || a.ndim() != 2 || a.inputs()[0].ndim() != 2 ||
-            a.shape(1) != a.inputs()[0].shape(1) || !is_glm_pool_row_contiguous(a.inputs()[0])) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        return step.size() == 2 && step[0] == 1 && step[1] == 1;
-    }
-    if (op == "AsType" || op == "Copy" || op == "Reshape") {
-        return a.inputs().size() == 1 && is_glm_pool_row_contiguous(a.inputs()[0]);
-    }
-    if (op == "Add" || op == "Multiply") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.shape() == a.shape()) {
-                if (!is_glm_pool_row_contiguous(in)) {
-                    return false;
-                }
-            } else if (a.ndim() >= 1 && in.size() == static_cast<size_t>(a.shape(-1)) &&
-                       in.shape(-1) == a.shape(-1)) {
-                if (!is_glm_pool_row_contiguous(in)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    return op == "LayerNorm" || op == "Concatenate" || op == "Matmul" ||
-           op == "QuantizedMatmul" || op == "CustomKernel" || op == "Load" ||
-           op == "Full";
-}
-
 // Fused gate + ape + softmax(axis=1, precise=true) + weighted sum over 4-row pools.
 inline Array compress_pools_4(const Array& keys, const Array& gate, const Array& ape) {
     const bool shape_ok = keys.ndim() == 2 && gate.ndim() == 2 && ape.ndim() == 2 &&
@@ -1500,8 +1451,8 @@ inline Array compress_pools_4(const Array& keys, const Array& gate, const Array&
                           ape.shape() == mx::Shape{pool_width, index_dim} &&
                           keys.dtype() == mx::bfloat16 && gate.dtype() == mx::bfloat16 &&
                           ape.dtype() == mx::bfloat16 &&
-                          is_glm_pool_row_contiguous(keys) && is_glm_pool_row_contiguous(gate) &&
-                          is_glm_pool_row_contiguous(ape) &&
+                          is_known_row_contiguous(keys) && is_known_row_contiguous(gate) &&
+                          is_known_row_contiguous(ape) &&
                           mx::default_device() == mx::Device::gpu;
     if (shape_ok && pool_compress_fused_enabled()) {
         pool_compress_fused_hits.fetch_add(1, std::memory_order_relaxed);

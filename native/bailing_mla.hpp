@@ -14,6 +14,7 @@
 #include "bailing_mla_prefill.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/mlx.h>
 #include <mlx/primitives.h>
@@ -237,24 +238,6 @@ inline bool bailing_yarn_rope_is_row_contiguous(const mx::Shape& shape,
     return true;
 }
 
-inline bool bailing_yarn_rope_lazy_base_contiguous(const Array& a, int depth) {
-    if (depth > 4) {
-        return false;
-    }
-    if (a.is_available()) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Reshape" && a.inputs().size() == 1) {
-        return bailing_yarn_rope_lazy_base_contiguous(a.inputs()[0], depth + 1);
-    }
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" || op == "Full";
-}
-
 inline bool bailing_yarn_rope_synthesize_strides(const Array& a,
                                                  std::vector<int64_t>& out_strides,
                                                  int depth) {
@@ -332,7 +315,7 @@ inline bool bailing_yarn_rope_synthesize_strides(const Array& a,
         }
         return out_strides.back() == 1;
     }
-    if (bailing_yarn_rope_lazy_base_contiguous(a, depth)) {
+    if (is_known_row_contiguous(a, depth)) {
         out_strides = bailing_yarn_rope_make_row_contig_strides(a.shape());
         return true;
     }
@@ -978,41 +961,6 @@ inline bool bailing_mla_kv_prep_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
-inline bool bailing_mla_array_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 8) {
-        return false;
-    }
-    if (a.status() != Array::unscheduled) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-        op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-        op == "Full" || op == "Contiguous" || op == "RandomBits") {
-        return true;
-    }
-    if (op == "Transpose" || op == "Slice" || op == "Broadcast" || op == "Split") {
-        return false;
-    }
-    if (op == "Copy" || op == "AsType" || op == "Reshape" || op == "Squeeze" ||
-        op == "ExpandDims" || op.starts_with("Compiled") || op == "Cos" || op == "Sin" ||
-        op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Neg") {
-        if (a.inputs().empty()) {
-            return false;
-        }
-        for (const auto& in : a.inputs()) {
-            if (!bailing_mla_array_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 // Fused MLA kv_a [T, r_kv + rope_dim] split, RMSNorm(c_kv), and interleaved YaRN RoPE(k_pe).
 inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
                                                  const Array& kv_a_layernorm,
@@ -1047,8 +995,8 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
     if (half_d > tg || (tg > 512 && !rms_norm_metal_1024_launches()) ||
         static_cast<size_t>(seq_len) * static_cast<size_t>(tg) >
             static_cast<size_t>(std::numeric_limits<int>::max()) ||
-        !bailing_mla_array_row_contiguous(kv_a) ||
-        !bailing_mla_array_row_contiguous(kv_a_layernorm)) {
+        !is_known_row_contiguous(kv_a) ||
+        !is_known_row_contiguous(kv_a_layernorm)) {
         return fallback();
     }
 

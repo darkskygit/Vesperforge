@@ -10,6 +10,7 @@
 // sequential FP32 transform of that row alone.
 
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/mlx.h>
 
@@ -155,33 +156,6 @@ inline constexpr bool sg_grid_eligible(int64_t total_blocks64, int block) {
     }
     const int64_t groups64 = (total_blocks64 + 3) / 4;
     return groups64 <= static_cast<int64_t>(std::numeric_limits<int>::max() / 128);
-}
-
-inline bool input_row_contiguous(const Array& a, int depth = 0) {
-    if (depth > 4) {
-        return false;
-    }
-    if (a.is_available()) {
-        return a.flags().row_contiguous;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    const std::string_view op = a.primitive().name();
-    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-        op == "CustomKernel" || op == "Concatenate" || op == "Load") {
-        return true;
-    }
-    if ((op == "Reshape" || op == "AsType" || op == "Copy" || op == "Full") &&
-        !a.inputs().empty()) {
-        for (const auto& in : a.inputs()) {
-            if (!input_row_contiguous(in, depth + 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
 }
 
 // Rotate each row of `x` (any shape, rotated along its last axis). Column c reads sign
@@ -365,7 +339,7 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
     const int blocks_per_row = cols / mask.block;
     const int64_t total_blocks64 = static_cast<int64_t>(rows) * blocks_per_row;
     const bool dtype_ok = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16 || x.dtype() == mx::float32;
-    if (sg_enabled() && dtype_ok && input_row_contiguous(x) &&
+    if (sg_enabled() && dtype_ok && is_known_row_contiguous(x) &&
         sg_grid_eligible(total_blocks64, mask.block)) {
         const int32_t total_blocks = static_cast<int32_t>(total_blocks64);
         const int64_t groups64 = (total_blocks64 + 3) / 4;

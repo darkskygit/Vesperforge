@@ -2071,6 +2071,30 @@ void test_fused_vision_attention_prep_0_ulp_and_guards() {
                         vision_memcmp_eq(fnc[2], rnc[2]),
                     "QwenVision lazy nc fallback");
 
+            // LayerNorm and RMSNorm keep the broadcast row axis of their input.
+            const auto qkv_repeat = mx::broadcast_to(
+                mx::reshape(mx::slice(qkv_ctl, {0, 0, 0}, {1, frames, 3 * heads * head_dim}),
+                            {frames, 1, 3 * heads * head_dim}),
+                qkv_ctl.shape());
+            const auto norm_w = mx::ones({3 * heads * head_dim}, mx::bfloat16);
+            const auto norm_b = mx::zeros({3 * heads * head_dim}, mx::bfloat16);
+            mx::eval(norm_w, norm_b);
+            for (const auto& [src, hits] : {std::pair{qkv_ctl, 1}, std::pair{qkv_repeat, 0}}) {
+                for (const bool rms : {false, true}) {
+                    const auto normed = rms ? mx::fast::rms_norm(src, norm_w, 1e-6f)
+                                            : mx::fast::layer_norm(src, norm_w, norm_b, 1e-6f);
+                    reset_qwen_vision_qkv_rope_pad_hit_count();
+                    auto got = VisionBlock::qkv_rope_pad(normed, c1, s0, frames);
+                    auto want = stock_qwen(normed, c1, s0, frames);
+                    mx::eval(normed);
+                    require(qwen_vision_qkv_rope_pad_hit_count() == static_cast<uint64_t>(hits) &&
+                                normed.flags().row_contiguous == (hits == 1) &&
+                                vision_memcmp_eq(got[0], want[0]) && vision_memcmp_eq(got[1], want[1]) &&
+                                vision_memcmp_eq(got[2], want[2]),
+                            rms ? "QwenVision lazy RMSNorm layout" : "QwenVision lazy LayerNorm layout");
+                }
+            }
+
             {
                 ScopedDevice cpu(mx::Device::cpu);
                 reset_qwen_vision_qkv_rope_pad_hit_count();
