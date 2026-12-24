@@ -754,6 +754,138 @@ void quantize_convrot_entry(std::unordered_map<std::string, Array>& raw,
     raw.insert_or_assign(prefix + ".comfy_quant", cq);
 }
 
+size_t weight_bytes(const Weights& w) {
+    size_t bytes = 0;
+    for (const auto& [name, tensor] : w.tensors) {
+        bytes += tensor.nbytes();
+    }
+    return bytes;
+}
+
+bool is_timestep_tensor(const std::string& name) {
+    return name.starts_with("t_embed") || name.find("adaln_modulation") != std::string::npos;
+}
+
+// Precomputed step modulation must match per-step evaluation bit for bit, drop every timestep and
+// AdaLN tensor, and lower the memory held between steps by the size of those tensors less the table.
+void test_precomputed_step_modulation() {
+    const std::vector<float> sigmas{1.0f, 0.83f, 0.6f, 0.37f, 0.11f};
+    for (const bool bf16 : {true, false}) {
+        DitConfig cfg;
+        cfg.num_layers = 4;
+        cfg.hidden_size = 512;
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 1024;
+        cfg.adaln_rank = 256;
+        cfg.context_pad_len = 16;
+        auto raw = build_raw_dit_single(cfg, "net.", bf16, false, 7100);
+        Weights w;
+        DitConfig inferred{};
+        normalize_anima_tensors(raw, &w, nullptr, &inferred, nullptr);
+        raw.clear();
+        inferred.context_pad_len = cfg.context_pad_len;
+        for (auto& [name, tensor] : w.tensors) {
+            mx::eval(tensor);
+        }
+        const Array latent = synth_f32({1, 16, 16, 24}, 7200, 0.35f);
+        const auto rope = build_3d_ntk_rope(8, 12, inferred);
+        const auto cond_kv = precompute_cross_kv(w, synth_f32({6, cfg.text_dim}, 7201, 0.25f), inferred, true);
+        const auto uncond_kv = precompute_cross_kv(w, synth_f32({3, cfg.text_dim}, 7202, 0.25f), inferred, true);
+        mx::eval(latent, rope.cos, rope.sin);
+
+        auto step_outputs = [&](size_t k, const std::vector<StepModulation>* table) {
+            auto [cond, uncond] = table
+                ? dit_forward_pair_modulated(w, latent, cond_kv, uncond_kv, rope, (*table)[k], inferred)
+                : dit_forward_pair(w, latent, cond_kv, uncond_kv, rope, sigmas[k], inferred);
+            mx::eval(cond, uncond);
+            mx::synchronize();
+            return std::pair{cond, uncond};
+        };
+        auto all_steps = [&](const std::vector<StepModulation>* table) {
+            std::vector<std::pair<Array, Array>> out;
+            for (size_t k = 0; k < sigmas.size(); ++k) {
+                out.push_back(step_outputs(k, table));
+            }
+            return out;
+        };
+        auto memory_of = [&](const std::vector<StepModulation>* table) {
+            (void)step_outputs(0, table);
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t held = mx::get_active_memory();
+            mx::reset_peak_memory();
+            (void)step_outputs(1, table);
+            return std::pair{held, mx::get_peak_memory()};
+        };
+
+        const auto reference = all_steps(nullptr);
+        const auto [reference_held, reference_peak] = memory_of(nullptr);
+        const size_t full_bytes = weight_bytes(w);
+        AnimaLoraBypasses no_bypasses;
+
+        // The first step count whose table is not smaller than the projections keeps the per-step route.
+        {
+            const auto dtype = bf16 ? mx::bfloat16 : mx::float32;
+            const size_t projections = adaln_projection_bytes(w);
+            const size_t per_step = step_modulation_bytes(1, inferred, dtype);
+            const size_t limit = (projections + per_step - 1) / per_step;
+            auto kept = vf::test::make_weights_variant(w);
+            auto dropped = vf::test::make_weights_variant(w);
+            const std::vector<float> many(limit, 0.5f);
+            check(limit > 50 && precompute_step_modulations(kept, many, inferred, no_bypasses).empty() &&
+                      kept.tensors.size() == w.tensors.size() &&
+                      precompute_step_modulations(dropped, std::span(many).first(limit - 1), inferred, no_bypasses)
+                              .size() == limit - 1 &&
+                      dropped.tensors.size() < w.tensors.size(),
+                  "anima_step_modulation_keeps_projections_when_table_is_not_smaller");
+        }
+        mx::clear_cache();
+
+        const auto table = precompute_step_modulations(w, sigmas, inferred, no_bypasses);
+        const size_t dropped = full_bytes - weight_bytes(w);
+        const bool none_left = std::none_of(w.tensors.begin(), w.tensors.end(), [](const auto& entry) {
+            return is_timestep_tensor(entry.first);
+        });
+        check(table.size() == sigmas.size() && dropped > 0 && none_left,
+              "anima_step_modulation_drops_timestep_and_adaln_weights");
+
+        const uint64_t hits = gated_residual_layernorm_adaln_fused_hit_count();
+        const auto precomputed = all_steps(&table);
+        const uint64_t expected_hits = bf16 ? sigmas.size() * 2 * 3 * static_cast<size_t>(cfg.num_layers) : 0;
+        check(gated_residual_layernorm_adaln_fused_hit_count() - hits == expected_hits,
+              "anima_step_modulation_keeps_fused_norm_route");
+        bool equal = true;
+        for (size_t k = 0; k < sigmas.size(); ++k) {
+            equal = equal && bit_equal_raw(precomputed[k].first, reference[k].first) &&
+                    bit_equal_raw(precomputed[k].second, reference[k].second);
+        }
+        check(equal, bf16 ? "anima_step_modulation_bf16_0ulp" : "anima_step_modulation_fp32_0ulp");
+
+        size_t table_bytes = 0;
+        for (const auto& step : table) {
+            table_bytes += step.final_scale.nbytes() + step.final_shift.nbytes();
+            for (const auto& block : step.blocks) {
+                for (const auto* triple : {&block.self_attn, &block.cross_attn, &block.mlp}) {
+                    table_bytes += triple->shift.nbytes() + triple->scale.nbytes() + triple->gate.nbytes();
+                }
+            }
+        }
+        check(table_bytes == step_modulation_bytes(sigmas.size(), inferred, bf16 ? mx::bfloat16 : mx::float32),
+              "anima_step_modulation_table_matches_estimate");
+        const auto [precomputed_held, precomputed_peak] = memory_of(&table);
+        std::printf("anima step modulation %s: held %zu to %zu, peak %zu to %zu bytes, dropped %zu, table %zu\n",
+                    bf16 ? "bf16" : "fp32", reference_held, precomputed_held, reference_peak, precomputed_peak,
+                    dropped, table_bytes);
+        check(precomputed_held + (dropped - table_bytes) / 10 * 9 <= reference_held,
+              "anima_step_modulation_held_memory_drops_by_projection_weights");
+        // Blocks evaluate asynchronously, so the peak varies by a few buffers between runs.
+        check(precomputed_peak + (dropped - table_bytes) / 2 <= reference_peak,
+              "anima_step_modulation_lowers_step_peak");
+    }
+}
+
 float cosine_sim_f32(const Array& a, const Array& b) {
     const auto af = mx::reshape(mx::astype(a, mx::float32), {-1});
     const auto bf = mx::reshape(mx::astype(b, mx::float32), {-1});
@@ -887,6 +1019,28 @@ void test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass() {
     const float lora_shift = max_abs_diff_f32(v_m1, v_m_l);
     check(lora_cos >= 0.99f && lora_shift > 1e-3f,
           "anima_i8_unrotated_lora_bypass_matches_bf16_lora");
+
+    // Precomputed modulation keeps the int8 and LoRA bypass route and drops its scales and bypasses.
+    {
+        const std::vector<float> sigmas{0.9f, 0.6f, 0.2f};
+        std::vector<Array> reference;
+        for (const float sigma : sigmas) {
+            reference.push_back(dit_forward_step(w_mixed, lat, kv_m_l, rope, sigma, c_mixed, &bypasses));
+        }
+        mx::eval(reference);
+        const auto table = precompute_step_modulations(w_mixed, sigmas, c_mixed, bypasses);
+        bool equal = table.size() == sigmas.size();
+        for (size_t k = 0; equal && k < sigmas.size(); ++k) {
+            equal = bit_equal_raw(
+                dit_forward_modulated(w_mixed, lat, kv_m_l, rope, table[k], c_mixed, &bypasses), reference[k]);
+        }
+        check(equal, "anima_step_modulation_i8_lora_0ulp");
+        check(std::none_of(w_mixed.tensors.begin(), w_mixed.tensors.end(),
+                           [](const auto& entry) { return is_timestep_tensor(entry.first); }) &&
+                  bypasses.find("blocks.0.adaln_modulation_self_attn.1").empty() &&
+                  bypasses.find("blocks.0.self_attn.q_proj").size() == 1,
+              "anima_step_modulation_drops_i8_scales_and_bypasses");
+    }
 
     // Fail-closed on norm .weight_scale or orphan .comfy_quant
     bool bad_norm_scale_rejected = false;
@@ -1422,6 +1576,43 @@ void test_run_handle_parity_and_cancellation() {
         vf_anima_run_free(run);
         check(mx::get_active_memory() == baseline_active && mx::get_cache_memory() == 0,
               "anima_run_ersde3_free_zero_memory");
+    }
+
+    // A schedule too long for the modulation table keeps the per-step route: 0-pixel-diff.
+    {
+        constexpr size_t kSteps = 400;
+        DitConfig dcfg{};
+        const Weights dw = load_dit_weights(f.transformer, dcfg);
+        check(step_modulation_bytes(kSteps, dcfg, mx::bfloat16) >= adaln_projection_bytes(dw),
+              "anima_long_schedule_exceeds_projection_bytes");
+        std::vector<float> sigmas;
+        for (size_t k = 0; k <= kSteps; ++k) {
+            sigmas.push_back(1.0f - static_cast<float>(k) / kSteps);
+        }
+        const std::vector<ErSde3StepCoeffs> no_coeffs;
+        const auto ref = run_sync_reference_rgb8(
+            f, sigmas, no_coeffs, 0, kCfg, lora_scales[0], kWidth, kHeight, kSeed);
+        const VfAnimaRequest req = make_run_request(
+            f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+            lora_paths, lora_scales, 1, sigmas, no_coeffs,
+            0, kCfg, kWidth, kHeight, kSeed);
+        void* run = nullptr;
+        char err[512] = {};
+        bool ok = vf_anima_run_new(&req, &run, err, sizeof(err)) == 0;
+        VfAnimaRunStep step{};
+        while (ok && !step.done) {
+            ok = vf_anima_run_step(run, &step, err, sizeof(err)) == 0;
+        }
+        uint32_t w = 0;
+        uint32_t h = 0;
+        size_t len = 0;
+        uint8_t* rgb = ok ? vf_anima_run_take_rgb8(run, &w, &h, &len, err, sizeof(err)) : nullptr;
+        check(rgb != nullptr && len == ref.size() && max_abs_diff_u8(ref, rgb, len) == 0,
+              "anima_run_long_schedule_0_pixel_diff");
+        vf_anima_free_u8_buf(rgb);
+        vf_anima_run_free(run);
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
     }
 
     // 3. Mid-run cancellation after EncodeText, DenoiseStep(0), and DenoiseStep(1).
@@ -2107,7 +2298,8 @@ void test_fusion_dispatch_and_pipelined_eval() {
             return out;
         };
         auto run_pipelined = [&]() {
-            auto out = dit_forward_with_tc(w, latent, kv, rope, tc, inferred, nullptr);
+            auto out = dit_forward_modulated(
+                w, latent, kv, rope, compute_step_modulation(w, tc, inferred), inferred);
             mx::eval(out);
             mx::synchronize();
             return out;
@@ -2663,6 +2855,7 @@ int main() {
     test_dual_domain_lora_and_fail_closed();
     test_euler_and_er_sde3_samplers();
     test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass();
+    test_precomputed_step_modulation();
     test_run_handle_parity_and_cancellation();
     test_anima_fused_layernorm_adaln_0ulp_and_guards();
     test_anima_fused_exact_gelu_0ulp_and_guards();

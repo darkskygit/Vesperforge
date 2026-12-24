@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -834,9 +835,30 @@ TimestepCond compute_timestep_cond(const Weights& w, float sigma, const DitConfi
     return out;
 }
 
-std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const TimestepCond& tc,
-                                                     const std::string& prefix, int d,
-                                                     const AnimaLoraBypasses* bypasses = nullptr) {
+struct AdalnTriple {
+    Array shift; // [1, D]
+    Array scale; // [1, D]
+    Array gate;  // [1, D]
+};
+
+struct BlockModulation {
+    AdalnTriple self_attn;
+    AdalnTriple cross_attn;
+    AdalnTriple mlp;
+};
+
+// All timestep-dependent DiT inputs for one denoise step.
+struct StepModulation {
+    std::vector<BlockModulation> blocks;
+    Array final_scale; // [1, D]
+    Array final_shift; // [1, D]
+
+    StepModulation() : final_scale(0.0f), final_shift(0.0f) {}
+};
+
+AdalnTriple compute_adaln_triple(const Weights& w, const TimestepCond& tc,
+                                 const std::string& prefix, int d,
+                                 const AnimaLoraBypasses* bypasses = nullptr) {
     const std::string p1 = prefix + ".1";
     const std::string p2 = prefix + ".2";
     const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
@@ -845,10 +867,118 @@ std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const Tim
     const auto delta = vf::image_proj::linear_auto(
         mid, w, p2, bypasses_for(bypasses, p2));
     const auto mod = delta + tc.t_lora;
-    auto shift = mx::slice(mod, {0, 0}, {1, d});
-    auto scale = mx::slice(mod, {0, d}, {1, 2 * d});
-    auto gate = mx::slice(mod, {0, 2 * d}, {1, 3 * d});
-    return {std::move(shift), std::move(scale), std::move(gate)};
+    return {mx::slice(mod, {0, 0}, {1, d}),
+            mx::slice(mod, {0, d}, {1, 2 * d}),
+            mx::slice(mod, {0, 2 * d}, {1, 3 * d})};
+}
+
+BlockModulation compute_block_modulation(const Weights& w, const TimestepCond& tc, int layer, int d,
+                                         const AnimaLoraBypasses* bypasses = nullptr) {
+    const std::string prefix = "blocks." + std::to_string(layer) + ".adaln_modulation_";
+    return {compute_adaln_triple(w, tc, prefix + "self_attn", d, bypasses),
+            compute_adaln_triple(w, tc, prefix + "cross_attn", d, bypasses),
+            compute_adaln_triple(w, tc, prefix + "mlp", d, bypasses)};
+}
+
+// Returns {scale, shift} for the final norm.
+std::pair<Array, Array> compute_final_scale_shift(const Weights& w, const TimestepCond& tc, int d,
+                                                  const AnimaLoraBypasses* bypasses = nullptr) {
+    const std::string p1 = "final_layer.adaln_modulation.1";
+    const std::string p2 = "final_layer.adaln_modulation.2";
+    const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
+    const auto mid = vf::image_proj::linear_auto_shared(
+        tc.silu_et, silu_qx, w, p1, bypasses_for(bypasses, p1));
+    const auto delta = vf::image_proj::linear_auto(mid, w, p2, bypasses_for(bypasses, p2));
+    const auto mod = delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
+    return {mx::slice(mod, {0, d}, {1, 2 * d}), mx::slice(mod, {0, 0}, {1, d})};
+}
+
+StepModulation compute_step_modulation(const Weights& w, const TimestepCond& tc, const DitConfig& cfg,
+                                       const AnimaLoraBypasses* bypasses = nullptr) {
+    StepModulation out;
+    out.blocks.reserve(static_cast<size_t>(cfg.num_layers));
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        out.blocks.push_back(compute_block_modulation(w, tc, i, cfg.hidden_size, bypasses));
+    }
+    std::tie(out.final_scale, out.final_shift) =
+        compute_final_scale_shift(w, tc, cfg.hidden_size, bypasses);
+    return out;
+}
+
+// Bytes of the per-step table that `precompute_step_modulations` builds.
+size_t step_modulation_bytes(size_t steps, const DitConfig& cfg, mx::Dtype trunk_dtype) {
+    const size_t rows = 9 * static_cast<size_t>(cfg.num_layers) + 2;
+    return steps * rows * static_cast<size_t>(cfg.hidden_size) * mx::size_of(trunk_dtype);
+}
+
+size_t adaln_projection_bytes(const Weights& w) {
+    size_t bytes = 0;
+    for (const auto& [name, tensor] : w.tensors) {
+        bytes += name.find(".adaln_modulation") != std::string::npos ? tensor.nbytes() : 0;
+    }
+    return bytes;
+}
+
+void erase_projection(Weights& w, AnimaLoraBypasses& bypasses, const std::string& prefix) {
+    for (const char* suffix : {".weight", ".bias", ".weight_scale", ".comfy_quant"}) {
+        w.tensors.erase(prefix + suffix);
+    }
+    bypasses.layers.erase(prefix);
+}
+
+// Computes the modulation of every denoise step and drops the timestep embedder and AdaLN
+// projections. Each step keeps its own one-row products because a multi-row product can round
+// differently. Projections load and drop one layer at a time. Returns an empty table and keeps the
+// projections when the table would not be smaller, so each step then computes its own modulation.
+std::vector<StepModulation> precompute_step_modulations(Weights& w, std::span<const float> sigmas,
+                                                        const DitConfig& cfg,
+                                                        AnimaLoraBypasses& bypasses) {
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.self_attn.q_proj.weight"));
+    if (step_modulation_bytes(sigmas.size(), cfg, trunk_dtype) >= adaln_projection_bytes(w)) {
+        return {};
+    }
+    std::vector<TimestepCond> conds;
+    std::vector<Array> pending;
+    conds.reserve(sigmas.size());
+    for (const float sigma : sigmas) {
+        conds.push_back(compute_timestep_cond(w, sigma, cfg, trunk_dtype, &bypasses));
+        pending.push_back(conds.back().t_lora);
+        pending.push_back(conds.back().silu_et);
+    }
+    mx::eval(pending);
+    erase_projection(w, bypasses, "t_embedder.1.linear_1");
+    erase_projection(w, bypasses, "t_embedder.1.linear_2");
+    w.tensors.erase("t_embedding_norm.weight");
+
+    std::vector<StepModulation> steps(sigmas.size());
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        pending.clear();
+        for (size_t k = 0; k < steps.size(); ++k) {
+            steps[k].blocks.push_back(
+                compute_block_modulation(w, conds[k], i, cfg.hidden_size, &bypasses));
+            const auto& block = steps[k].blocks.back();
+            for (const auto* triple : {&block.self_attn, &block.cross_attn, &block.mlp}) {
+                pending.insert(pending.end(), {triple->shift, triple->scale, triple->gate});
+            }
+        }
+        mx::eval(pending);
+        const std::string prefix = "blocks." + std::to_string(i) + ".adaln_modulation_";
+        for (const char* part : {"self_attn", "cross_attn", "mlp"}) {
+            erase_projection(w, bypasses, prefix + part + ".1");
+            erase_projection(w, bypasses, prefix + part + ".2");
+        }
+    }
+    pending.clear();
+    for (size_t k = 0; k < steps.size(); ++k) {
+        std::tie(steps[k].final_scale, steps[k].final_shift) =
+            compute_final_scale_shift(w, conds[k], cfg.hidden_size, &bypasses);
+        pending.insert(pending.end(), {steps[k].final_scale, steps[k].final_shift});
+    }
+    mx::eval(pending);
+    erase_projection(w, bypasses, "final_layer.adaln_modulation.1");
+    erase_projection(w, bypasses, "final_layer.adaln_modulation.2");
+    return steps;
 }
 
 Array modulate_norm(const Array& normed, const Array& scale, const Array& shift, mx::Dtype dtype) {
@@ -865,13 +995,12 @@ Array add_gated(const Array& x, const Array& gate, const Array& update) {
     return compiled({x, gate, update})[0];
 }
 
-Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
-                          const CrossKvCache& cross_kv, const Rope3DTable& rope,
-                          const TimestepCond& tc, const DitConfig& cfg,
-                          const AnimaLoraBypasses* bypasses = nullptr) {
+Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
+                            const CrossKvCache& cross_kv, const Rope3DTable& rope,
+                            const StepModulation& modulation, const DitConfig& cfg,
+                            const AnimaLoraBypasses* bypasses = nullptr) {
     const int lat_h = latent_nchw.shape(2);
     const int lat_w = latent_nchw.shape(3);
-    const int d = cfg.hidden_size;
     const int h = cfg.num_heads;
     const int dh = cfg.head_dim;
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
@@ -889,31 +1018,18 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         sinks = mx::full({h}, std::log(static_cast<float>(cross_kv.pad_tokens)), mx::float32);
     }
 
-    const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
-    auto compute_final_scale_shift = [&]() -> std::pair<Array, Array> {
-        const auto final_mid = vf::image_proj::linear_auto_shared(
-            tc.silu_et, silu_qx, w, "final_layer.adaln_modulation.1",
-            bypasses_for(bypasses, "final_layer.adaln_modulation.1"));
-        const auto final_delta = vf::image_proj::linear_auto(
-            final_mid, w, "final_layer.adaln_modulation.2",
-            bypasses_for(bypasses, "final_layer.adaln_modulation.2"));
-        const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
-        return {mx::slice(final_mod, {0, d}, {1, 2 * d}),
-                mx::slice(final_mod, {0, 0}, {1, d})};
-    };
-
     Array h_final(0.0f);
     if (cfg.num_layers == 0) {
-        const auto [scale_f, shift_f] = compute_final_scale_shift();
-        h_final = layernorm_adaln_fused(x, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+        h_final = layernorm_adaln_fused(
+            x, modulation.final_scale, modulation.final_shift, cfg.norm_eps, trunk_dtype);
     } else {
-        auto [init_shift, init_sc, sa_gate] =
-            compute_adaln_triple(w, tc, "blocks.0.adaln_modulation_self_attn", d, bypasses);
-        Array h1 = layernorm_adaln_fused(x, init_sc, init_shift, cfg.norm_eps, trunk_dtype);
+        const auto& first = modulation.blocks.front().self_attn;
+        Array h1 = layernorm_adaln_fused(x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
 
         std::vector<Array> prev_eval;
         for (int i = 0; i < cfg.num_layers; ++i) {
             const std::string blk = "blocks." + std::to_string(i);
+            const auto& mod = modulation.blocks[static_cast<size_t>(i)];
 
             // 1. Self-Attention
             Array sa_out(0.0f);
@@ -970,12 +1086,10 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
 
             // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
             Array ca_out(0.0f);
-            Array ca_gate(0.0f);
             {
-                auto [shift, sc, gate] =
-                    compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
                 auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
-                    x, sa_gate, sa_out, sc, shift, cfg.norm_eps, trunk_dtype);
+                    x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
+                    cfg.norm_eps, trunk_dtype);
                 x = std::move(x_after_sa);
                 sa_out = Array(0.0f);
                 const std::string cq_key = blk + ".cross_attn.q_proj";
@@ -1002,15 +1116,13 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                 const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
                 const std::string co_key = blk + ".cross_attn.output_proj";
                 ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
-                ca_gate = std::move(gate);
             }
 
             // 3. Exact erf GELU FFN (zero bias) fused into next block or final norm
             {
-                const auto [shift, sc, mlp_gate] =
-                    compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
                 auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
-                    x, ca_gate, ca_out, sc, shift, cfg.norm_eps, trunk_dtype);
+                    x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
+                    cfg.norm_eps, trunk_dtype);
                 x = std::move(x_after_ca);
                 ca_out = Array(0.0f);
                 const std::string m1_key = blk + ".mlp.layer1";
@@ -1019,14 +1131,11 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                     vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
                 const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
                 if (i + 1 < cfg.num_layers) {
-                    const std::string next_blk = "blocks." + std::to_string(i + 1);
-                    auto [next_shift, next_sc, next_gate] =
-                        compute_adaln_triple(w, tc, next_blk + ".adaln_modulation_self_attn", d, bypasses);
+                    const auto& next = modulation.blocks[static_cast<size_t>(i) + 1].self_attn;
                     auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
-                        x, mlp_gate, ff, next_sc, next_shift, cfg.norm_eps, trunk_dtype);
+                        x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
                     x = std::move(x_next);
                     h1 = std::move(h1_next);
-                    sa_gate = std::move(next_gate);
                     std::vector<Array> cur_eval{x, h1};
                     vf::async_eval(cur_eval);
                     if (!prev_eval.empty()) {
@@ -1034,9 +1143,9 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                     }
                     prev_eval = std::move(cur_eval);
                 } else {
-                    const auto [scale_f, shift_f] = compute_final_scale_shift();
                     auto [x_final, h_out] = gated_residual_layernorm_adaln_fused(
-                        x, mlp_gate, ff, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
+                        x, mod.mlp.gate, ff, modulation.final_scale, modulation.final_shift,
+                        cfg.norm_eps, trunk_dtype);
                     x = std::move(x_final);
                     h_final = std::move(h_out);
                 }
@@ -1048,6 +1157,19 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         h_final, w, "final_layer.linear", bypasses_for(bypasses, "final_layer.linear"));
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
     return unpatchify_latent_asymmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+}
+
+std::pair<Array, Array> dit_forward_pair_modulated(const Weights& w, const Array& latent_nchw,
+                                                   const CrossKvCache& cond_kv,
+                                                   const CrossKvCache& uncond_kv,
+                                                   const Rope3DTable& rope,
+                                                   const StepModulation& modulation,
+                                                   const DitConfig& cfg,
+                                                   const AnimaLoraBypasses* bypasses = nullptr) {
+    auto v_cond = dit_forward_modulated(w, latent_nchw, cond_kv, rope, modulation, cfg, bypasses);
+    vf::async_eval(v_cond);
+    auto v_uncond = dit_forward_modulated(w, latent_nchw, uncond_kv, rope, modulation, cfg, bypasses);
+    return {std::move(v_cond), std::move(v_uncond)};
 }
 
 // Canonicalizes a LoRA target base path (without .lora_A/.lora_B/.alpha suffix)
@@ -1256,6 +1378,7 @@ public:
         latents_.reset();
         dit_weights_.reset();
         dit_bypasses_.layers.clear();
+        step_modulations_.clear();
         pos_kv_.reset();
         neg_kv_.reset();
         rope_.reset();
@@ -1439,6 +1562,8 @@ private:
         for (const auto& [lora, scale] : loras_) {
             apply_lora_file(dw, lora.check(), scale, LoraDomain::Dit, &dit_bypasses_);
         }
+        step_modulations_ = precompute_step_modulations(
+            dw, std::span(sigmas_).first(num_steps_), dit_cfg_, dit_bypasses_);
         const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
 
         const bool use_sink = anima_sink_enabled();
@@ -1476,14 +1601,20 @@ private:
         const float sigma_next = sigmas_[k + 1];
         const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
 
+        const auto& weights = *dit_weights_;
+        const auto* modulation = step_modulations_.empty() ? nullptr : &step_modulations_[k];
+
         Array vel(0.0f);
         if (use_cfg_) {
-            auto [v_cond, v_uncond] = dit_forward_pair(
-                *dit_weights_, *latents_, *pos_kv_, *neg_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+            auto [v_cond, v_uncond] = modulation
+                ? dit_forward_pair_modulated(
+                      weights, *latents_, *pos_kv_, *neg_kv_, *rope_, *modulation, dit_cfg_, dit_bp)
+                : dit_forward_pair(weights, *latents_, *pos_kv_, *neg_kv_, *rope_, sigma, dit_cfg_, dit_bp);
             vel = v_uncond + Array(cfg_scale_, mx::float32) * (v_cond - v_uncond);
         } else {
-            vel = dit_forward_step(
-                *dit_weights_, *latents_, *pos_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+            vel = modulation
+                ? dit_forward_modulated(weights, *latents_, *pos_kv_, *rope_, *modulation, dit_cfg_, dit_bp)
+                : dit_forward_step(weights, *latents_, *pos_kv_, *rope_, sigma, dit_cfg_, dit_bp);
         }
 
         if (sampler_kind_ == 1) {
@@ -1521,6 +1652,7 @@ private:
         if (denoise_step_index_ == num_steps_) {
             dit_weights_.reset();
             dit_bypasses_.layers.clear();
+            step_modulations_.clear();
             pos_kv_.reset();
             neg_kv_.reset();
             rope_.reset();
@@ -1645,6 +1777,7 @@ private:
     DitConfig dit_cfg_{};
     std::optional<Weights> dit_weights_;
     AnimaLoraBypasses dit_bypasses_;
+    std::vector<StepModulation> step_modulations_;
     std::optional<CrossKvCache> pos_kv_;
     std::optional<CrossKvCache> neg_kv_;
     std::optional<Rope3DTable> rope_;
@@ -2716,7 +2849,8 @@ Array dit_forward_step(const Weights& w, const Array& latent_nchw,
     const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
         w.get("blocks.0.self_attn.q_proj.weight"));
     const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
-    return dit_forward_with_tc(w, latent_nchw, cross_kv, rope, tc, cfg, bypasses);
+    return dit_forward_modulated(w, latent_nchw, cross_kv, rope,
+                                 compute_step_modulation(w, tc, cfg, bypasses), cfg, bypasses);
 }
 
 std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_nchw,
@@ -2728,10 +2862,8 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_n
     const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
         w.get("blocks.0.self_attn.q_proj.weight"));
     const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
-    auto v_cond = dit_forward_with_tc(w, latent_nchw, cond_kv, rope, tc, cfg, bypasses);
-    vf::async_eval(v_cond);
-    auto v_uncond = dit_forward_with_tc(w, latent_nchw, uncond_kv, rope, tc, cfg, bypasses);
-    return {std::move(v_cond), std::move(v_uncond)};
+    return dit_forward_pair_modulated(w, latent_nchw, cond_kv, uncond_kv, rope,
+                                      compute_step_modulation(w, tc, cfg, bypasses), cfg, bypasses);
 }
 
 Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next) {

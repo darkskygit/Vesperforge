@@ -2,12 +2,17 @@
 //   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     tests/native_moss_advance_parity.cpp native/moss_dit.cpp native/moss_vae.cpp \
-//     native/image_projection.cpp \
+//     native/moss_text.cpp native/image_projection.cpp \
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
-//     -framework Metal -framework Foundation -framework Accelerate \
+//     -framework Metal -framework Foundation -framework Accelerate -framework CoreFoundation \
+//     -framework CoreGraphics -framework ImageIO \
 //     -o target/native_moss_advance_parity
 
-#include "moss_dit.hpp"
+#include "moss.cpp"
+#include "moss_text_fixture.hpp"
+#include "weights_fixture.hpp"
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +20,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -808,6 +818,437 @@ bool test_advance_exception_invalidates_cursor() {
     return true;
 }
 
+size_t tensor_bytes(const Weights& w) {
+    size_t bytes = 0;
+    for (const auto& [name, tensor] : w.tensors) {
+        bytes += tensor.nbytes();
+    }
+    return bytes;
+}
+
+// Queued runs denoise first and decode later. Every image must match a run that decodes at once, and the
+// decode peak must drop by the DiT weights that the first decode releases.
+bool test_queued_decode_matches_immediate_and_drops_dit(const char* label, bool bf16_fused, bool dump) {
+    constexpr int text_in = 128;
+    constexpr int latent_ch = 128;
+    constexpr int lat = 8;
+    constexpr size_t width = 4;
+    const std::vector<float> sigmas = {1.0f, 0.7f, 0.3f, 0.0f};
+    DenoiseOptions opts{true, true, true, false, true};
+    opts.bf16_fused = bf16_fused;
+    const auto pos = mx::random::normal({64, text_in}, mx::float32, mx::random::key(811)) * 0.2f;
+    const auto neg = mx::random::normal({48, text_in}, mx::float32, mx::random::key(812)) * 0.2f;
+    mx::eval(pos, neg);
+    std::vector<Array> noises;
+    for (size_t i = 0; i < width; ++i) {
+        noises.push_back(mx::random::normal({1, latent_ch, lat, lat}, mx::float32, mx::random::key(820 + i)));
+    }
+    mx::eval(noises);
+    size_t dit_bytes = 0;
+    auto make_model = [&]() {
+        auto dit = make_synthetic_dit_weights(2, 2048, 128, 4096, text_in, latent_ch, !bf16_fused, false);
+        dit_bytes = tensor_bytes(dit);
+        return std::make_unique<MossModel>(
+            std::move(dit), make_synthetic_vae_weights(), "", opts, !bf16_fused, bf16_fused);
+    };
+    auto make_run = [&](MossModel& model, size_t i) {
+        return std::make_unique<MossRun>(
+            model, pos, &neg, noises[i], sigmas, lat, lat, 3.0f, -1, true, false, false, 0, -1.0f, dump,
+            false, false);
+    };
+    constexpr size_t all = std::numeric_limits<size_t>::max();
+
+    std::vector<Array> ref_latents;
+    std::vector<Array> ref_images;
+    {
+        auto model = make_model();
+        for (size_t i = 0; i < width; ++i) {
+            auto run = make_run(*model, i);
+            if (!run->advance(all).done || run->awaits_decode()) {
+                std::fprintf(stderr, "%s: a run without a pause must decode at once\n", label);
+                return false;
+            }
+            ref_latents.push_back(run->latent());
+            ref_images.push_back(run->image());
+        }
+    }
+
+    size_t decode_peak[2] = {0, 0};
+    for (const bool paused : {false, true}) {
+        auto model = make_model();
+        std::vector<std::unique_ptr<MossRun>> runs;
+        size_t estimate = 0;
+        mx::synchronize();
+        const size_t active = mx::get_active_memory();
+        for (size_t i = 0; i < width; ++i) {
+            runs.push_back(make_run(*model, i));
+            estimate += runs.back()->paused_bytes(dump);
+            if (!paused) {
+                continue;
+            }
+            runs.back()->pause_before_decode();
+            const auto progress = runs.back()->advance(all);
+            if (progress.done || progress.vae_decoded || !runs.back()->awaits_decode()
+                || progress.current_step != progress.total_steps || !model->has_exact_dit_weights()) {
+                std::fprintf(stderr, "%s: image %zu must pause with the DiT resident\n", label, i);
+                return false;
+            }
+        }
+        mx::synchronize();
+        if (paused) {
+            // The noise arrays predate the baseline. Allocations round up to whole pages, at most one per array.
+            const size_t held = mx::get_active_memory() - active + width * noises[0].nbytes();
+            constexpr size_t rounding = width * 8 * 16384;
+            std::printf("%s paused images hold %zu bytes, estimate %zu\n", label, held, estimate);
+            if (held < estimate || held > estimate + rounding) {
+                std::fprintf(stderr, "%s: paused_bytes must match the memory paused images hold\n", label);
+                return false;
+            }
+        }
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        for (size_t i = 0; i < width; ++i) {
+            const auto progress = runs[i]->advance(all);
+            if (!progress.done || !progress.vae_decoded || runs[i]->awaits_decode()
+                || model->has_exact_dit_weights() == paused) {
+                std::fprintf(stderr, "%s: image %zu decode state (paused=%d)\n", label, i, paused ? 1 : 0);
+                return false;
+            }
+        }
+        mx::synchronize();
+        decode_peak[paused ? 1 : 0] = mx::get_peak_memory();
+        for (size_t i = 0; i < width; ++i) {
+            const auto tag = std::string(label) + " [image " + std::to_string(i) + "]";
+            if (!assert_bitwise_equal((tag + " latent").c_str(), runs[i]->latent(), ref_latents[i])
+                || !assert_bitwise_equal((tag + " image").c_str(), runs[i]->image(), ref_images[i])) {
+                return false;
+            }
+        }
+    }
+    std::printf("%s decode peak: DiT resident %zu, released %zu, DiT weights %zu bytes\n",
+                label, decode_peak[0], decode_peak[1], dit_bytes);
+    mx::clear_cache();
+    if (decode_peak[1] + dit_bytes / 10 * 9 > decode_peak[0]) {
+        std::fprintf(stderr, "%s: the decode peak must drop by the DiT weights\n", label);
+        return false;
+    }
+    return true;
+}
+
+// A non-finite image from a mixed run replays on the stock path after the queue released the DiT.
+bool test_queued_decode_replays_nonfinite_image() {
+    constexpr int text_in = 128;
+    constexpr int latent_ch = 128;
+    constexpr int lat = 2;
+    const std::vector<float> sigmas = {1.0f, 0.5f, 0.0f};
+    DenoiseOptions mixed{true, true, true, false, true};
+    mixed.bf16_fused = true;
+    const auto pos = mx::random::normal({4, text_in}, mx::float32, mx::random::key(831)) * 0.2f;
+    const auto noise = mx::random::normal({1, latent_ch, lat, lat}, mx::float32, mx::random::key(832));
+    mx::eval(pos, noise);
+    auto make_dit = [&]() {
+        return make_synthetic_dit_weights(2, 256, 128, 512, text_in, latent_ch, false, false);
+    };
+    auto make_run = [&](MossModel& model) {
+        return std::make_unique<MossRun>(
+            model, pos, nullptr, noise, sigmas, lat, lat, 1.0f, -1, false, false, false, 0, -1.0f, false,
+            true, false);
+    };
+    auto bad_vae = make_synthetic_vae_weights();
+    bad_vae.tensors.insert_or_assign(
+        "decoder.conv_out.bias", mx::full({3}, std::numeric_limits<float>::infinity(), mx::float32));
+    constexpr size_t all = std::numeric_limits<size_t>::max();
+
+    Array expected(0.0f);
+    {
+        MossModel model(make_dit(), vf::test::make_weights_variant(bad_vae), "", mixed, false, true);
+        auto run = make_run(model);
+        while (!run->advance(all).done) {
+            if (!run->awaits_exact_weights()) {
+                std::fprintf(stderr, "immediate replay did not ask for the exact weights\n");
+                return false;
+            }
+            model.restore_exact_weights(make_dit());
+        }
+        expected = run->latent();
+    }
+
+    MossModel model(make_dit(), vf::test::make_weights_variant(bad_vae), "", mixed, false, true);
+    std::vector<std::unique_ptr<MossRun>> runs;
+    for (int i = 0; i < 2; ++i) {
+        runs.push_back(make_run(model));
+        runs.back()->pause_before_decode();
+        if (runs.back()->advance(all).done || !runs.back()->awaits_decode()) {
+            std::fprintf(stderr, "queued replay: run %d must pause before its decode\n", i);
+            return false;
+        }
+    }
+    for (auto& run : runs) {
+        size_t restores = 0;
+        while (!run->advance(all).done) {
+            if (!run->awaits_exact_weights() || run->awaits_decode() || model.has_exact_dit_weights()) {
+                std::fprintf(stderr, "queued replay: a non-finite image must wait for the exact weights\n");
+                return false;
+            }
+            model.restore_exact_weights(make_dit());
+            ++restores;
+        }
+        if (restores != 1 || run->nonfinite_fallbacks() != 1 || run->bf16_steps() != 0
+            || model.active_exact_replays() != 0
+            || !assert_bitwise_equal("queued replay latent", run->latent(), expected)) {
+            std::fprintf(stderr, "queued replay: restores=%zu fallbacks=%zu\n", restores, run->nonfinite_fallbacks());
+            return false;
+        }
+    }
+    mx::clear_cache();
+    return true;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Synthetic checkpoints and requests for `vf_moss_generate`.
+struct GenerateFixture {
+    std::filesystem::path dir;
+    std::deque<std::string> names;
+    const char* text;
+    const char* dit;
+    const char* vae;
+    std::vector<uint32_t> positive;
+    std::vector<uint32_t> negative;
+    std::vector<float> sigmas = {1.0f, 0.6f, 0.0f};
+    Precision precision;
+
+    GenerateFixture(int hidden, size_t tokens, Precision used)
+        : dir(std::filesystem::temp_directory_path() / ("vf_moss_queue_" + std::to_string(getpid()))),
+          precision(used) {
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        text = path("text.safetensors");
+        dit = path("dit.safetensors");
+        vae = path("vae.safetensors");
+        mx::save_safetensors(text, vf::test::make_moss_text_tensors());
+        mx::save_safetensors(dit, make_synthetic_dit_weights(2, hidden, 128, 2 * hidden, 64, 128, false).tensors);
+        mx::save_safetensors(vae, make_synthetic_vae_weights().tensors);
+        for (size_t i = 0; i < tokens; ++i) {
+            positive.push_back(static_cast<uint32_t>((5 * i + 1) % 32));
+        }
+        for (size_t i = 0; i + 2 < tokens; ++i) {
+            negative.push_back(static_cast<uint32_t>((7 * i + 2) % 32));
+        }
+    }
+
+    ~GenerateFixture() {
+        std::filesystem::remove_all(dir);
+        mx::clear_cache();
+    }
+
+    const char* path(const std::string& name) {
+        return names.emplace_back((dir / name).string()).c_str();
+    }
+
+    // Uses the default budget for paused images unless `budget` is set. Returns the error text, empty on success.
+    std::string generate(
+        const std::vector<Output>& outputs, std::vector<Receipt>& receipts,
+        std::optional<size_t> budget = std::nullopt) const {
+        receipts.assign(outputs.size(), Receipt{});
+        Request request{};
+        request.text_encoder = text;
+        request.transformer = dit;
+        request.vae = vae;
+        request.outputs = outputs.data();
+        request.output_count = outputs.size();
+        request.receipts = receipts.data();
+        request.positive_ids = positive.data();
+        request.positive_length = positive.size();
+        request.negative_ids = negative.data();
+        request.negative_length = negative.size();
+        request.sigmas = sigmas.data();
+        request.sigma_count = sigmas.size();
+        request.width = 64;
+        request.height = 64;
+        request.guidance = 3.0f;
+        request.skip_unconditional = -1;
+        request.route = DenoiseRoute::environment;
+        request.precision = precision;
+        request.cache_delta = -1.0f;
+        request.sampler = Sampler::euler;
+        if (budget) {
+            try {
+                vf::moss::generate(request, *budget);
+            } catch (const std::exception& e) {
+                return e.what();
+            }
+            return {};
+        }
+        char error[512] = {};
+        return vf_moss_generate(&request, error, sizeof(error)) == 0 ? "" : error;
+    }
+};
+
+bool same_image(const std::string& label, const Output& actual, const Output& expected) {
+    const auto png = read_file(expected.output);
+    if (png.empty() || png != read_file(actual.output)) {
+        std::fprintf(stderr, "%s: PNG mismatch\n", label.c_str());
+        return false;
+    }
+    if (!actual.dump || !expected.dump) {
+        return true;
+    }
+    const auto a = mx::load_safetensors(actual.dump).first;
+    const auto e = mx::load_safetensors(expected.dump).first;
+    for (const char* key : {"noise", "positive", "negative", "latent", "image"}) {
+        if (!assert_bitwise_equal((label + " " + key).c_str(), a.at(key), e.at(key))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `vf_moss_generate` must write the same PNG, latent and image for a queue as for single-image requests.
+bool test_generate_queue_matches_single_images(const char* label, Precision precision) {
+    GenerateFixture fixture(256, 5, precision);
+    constexpr size_t count = 3;
+    std::vector<Output> single;
+    std::vector<Output> queue;
+    for (size_t i = 0; i < count; ++i) {
+        const auto n = std::to_string(i);
+        single.push_back({fixture.path("single" + n + ".png"), nullptr,
+                          fixture.path("single" + n + ".safetensors"), 42 + i});
+        queue.push_back({fixture.path("queue" + n + ".png"), nullptr,
+                         fixture.path("queue" + n + ".safetensors"), 42 + i});
+    }
+    const size_t bf16_steps = precision == Precision::auto_ ? fixture.sigmas.size() - 1 : 0;
+    const auto valid = [&](const Receipt& receipt) {
+        return receipt.full_steps == fixture.sigmas.size() - 1 && receipt.bf16_steps == bf16_steps
+            && receipt.seconds > 0.0;
+    };
+    std::vector<Receipt> receipts;
+    for (const auto& output : single) {
+        const auto error = fixture.generate({output}, receipts);
+        if (!error.empty() || !valid(receipts[0])) {
+            std::fprintf(stderr, "%s: single image failed: %s\n", label, error.c_str());
+            return false;
+        }
+    }
+    const auto error = fixture.generate(queue, receipts);
+    if (!error.empty() || !std::all_of(receipts.begin(), receipts.end(), valid)) {
+        std::fprintf(stderr, "%s: queue failed: %s\n", label, error.c_str());
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!same_image(label, queue[i], single[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An image can read its noise from the dump of an earlier image, whether that file is missing or stale before
+// the request.
+bool test_generate_queue_reads_earlier_dump() {
+    GenerateFixture fixture(256, 5, Precision::auto_);
+    std::vector<Receipt> receipts;
+    const auto pair = [&](const std::string& name) {
+        const char* first_dump = fixture.path(name + "0.safetensors");
+        return std::vector<Output>{
+            {fixture.path(name + "0.png"), nullptr, first_dump, 42},
+            {fixture.path(name + "1.png"), first_dump, fixture.path(name + "1.safetensors"), 43}};
+    };
+    const auto single = pair("single");
+    for (const auto& output : single) {
+        if (const auto error = fixture.generate({output}, receipts); !error.empty()) {
+            std::fprintf(stderr, "dump chain: single image failed: %s\n", error.c_str());
+            return false;
+        }
+    }
+    for (const bool stale : {false, true}) {
+        const std::string label = stale ? "dump_chain_stale" : "dump_chain_missing";
+        const auto queue = pair(label);
+        if (stale) {
+            const auto old = mx::random::normal({1, 128, 4, 4}, mx::float32, mx::random::key(977));
+            mx::save_safetensors(std::string(queue[0].dump), {{"noise", old}});
+        }
+        if (const auto error = fixture.generate(queue, receipts); !error.empty()) {
+            std::fprintf(stderr, "%s: %s\n", label.c_str(), error.c_str());
+            return false;
+        }
+        if (!same_image(label, queue[0], single[0]) || !same_image(label, queue[1], single[1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A queue whose paused images exceed the budget renders one image at a time, so its peak does not grow with the
+// image count. Both orders write the same images.
+bool test_generate_queue_respects_paused_budget() {
+    GenerateFixture fixture(1024, 512, Precision::auto_);
+    std::vector<Receipt> receipts;
+    const Output reference{fixture.path("reference.png"), nullptr, fixture.path("reference.safetensors"), 42};
+    if (const auto error = fixture.generate({reference}, receipts); !error.empty()) {
+        std::fprintf(stderr, "paused budget: reference failed: %s\n", error.c_str());
+        return false;
+    }
+    size_t paused = 0;
+    {
+        const auto dump = mx::load_safetensors(reference.dump).first;
+        DenoiseOptions options{true, true, true, false, true};
+        options.bf16_fused = true;
+        MossModel model(load(fixture.dit), std::nullopt, fixture.vae, options, false, true);
+        MossRun run(model, dump.at("positive"), &dump.at("negative"), dump.at("noise"), fixture.sigmas, 4, 4, 3.0f, -1,
+                    true, false, false, 0, -1.0f, false, false, false);
+        paused = run.paused_bytes(false);
+    }
+
+    // The second image has no noise file. Only the sequential order writes the first image before that error.
+    for (const bool fits : {true, false}) {
+        const auto name = std::string("order") + (fits ? "1" : "0");
+        const std::vector<Output> outputs = {
+            {fixture.path(name + "a.png"), nullptr, nullptr, 42},
+            {fixture.path(name + "b.png"), fixture.path("absent.safetensors"), nullptr, 43}};
+        const auto error = fixture.generate(outputs, receipts, 2 * paused - (fits ? 0 : 1));
+        if (error.empty() || std::filesystem::exists(outputs[0].output) == fits) {
+            std::fprintf(stderr, "paused budget: wrong order at the limit (fits=%d)\n", fits ? 1 : 0);
+            return false;
+        }
+    }
+
+    constexpr size_t long_count = 32;
+    size_t peak[2] = {0, 0};
+    std::vector<Output> images[2];
+    for (const bool queued : {false, true}) {
+        auto& outputs = images[queued ? 1 : 0];
+        for (size_t i = 0; i < long_count; ++i) {
+            outputs.push_back({fixture.path((queued ? "queue" : "sequential") + std::to_string(i) + ".png"),
+                               nullptr, nullptr, 42 + i});
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t needed = long_count * paused;
+        if (const auto error = fixture.generate(outputs, receipts, queued ? needed : needed - 1); !error.empty()) {
+            std::fprintf(stderr, "paused budget: long queue failed: %s\n", error.c_str());
+            return false;
+        }
+        peak[queued ? 1 : 0] = mx::get_peak_memory();
+    }
+    std::printf("paused budget: %zu bytes per image, peak for %zu images: sequential %zu, queued %zu\n",
+                paused, long_count, peak[0], peak[1]);
+    if (peak[0] + long_count / 2 * paused > peak[1]) {
+        std::fprintf(stderr, "paused budget: the sequential peak must not include the paused images\n");
+        return false;
+    }
+    for (size_t i = 0; i < long_count; ++i) {
+        if (!same_image("paused budget", images[0][i], images[1][i])) {
+            return false;
+        }
+    }
+    return same_image("paused budget reference", images[0][0], reference);
+}
+
 } // namespace
 
 int main() {
@@ -822,6 +1263,13 @@ int main() {
     // Also exercise the stock hidden=3072 norm_residual kernel on a compact 2-layer model (<= 2.5 GiB).
     ok = ok && test_advance_parity_case(
         "paired_stock3072_2layer_advance1", 2, 3072, 128, 8192, 512, 128, true, 1, {1.0f, 0.5f, 0.0f}, false);
+    ok = ok && test_queued_decode_matches_immediate_and_drops_dit("queued_decode_auto_bf16", true, false);
+    ok = ok && test_queued_decode_matches_immediate_and_drops_dit("queued_decode_exact_fp32", false, true);
+    ok = ok && test_queued_decode_replays_nonfinite_image();
+    ok = ok && test_generate_queue_matches_single_images("generate_queue_auto", Precision::auto_);
+    ok = ok && test_generate_queue_matches_single_images("generate_queue_exact", Precision::exact);
+    ok = ok && test_generate_queue_reads_earlier_dump();
+    ok = ok && test_generate_queue_respects_paused_budget();
     ok = ok && test_native_fp32_lora_fusion_and_restore();
     ok = ok && test_clip_decoded_image_flags_infinity_before_clip();
     ok = ok && test_pipe_stage_parity_and_chunking("pipe_stage_auto_bf16", ProjectionMode::bf16_fused);

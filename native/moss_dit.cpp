@@ -2019,6 +2019,17 @@ MossRunStepProgress MossRun::progress() const {
     };
 }
 
+size_t MossRun::paused_bytes(bool record_dump) const {
+    size_t bytes = initial_noise_nchw_.nbytes() + latent_.nbytes();
+    for (const auto* ctx : {&pos_ctx_, neg_ctx_ ? &*neg_ctx_ : nullptr}) {
+        if (ctx) {
+            bytes += ctx->cos.nbytes() + ctx->sin.nbytes() + ctx->text.nbytes();
+            bytes += record_dump ? latent_.nbytes() : 0;
+        }
+    }
+    return bytes;
+}
+
 const Array& MossRun::image() const {
     if (!image_) {
         throw std::runtime_error("MossRun image requested before VAE decode finished");
@@ -2116,7 +2127,24 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             awaiting_exact_weights_ = !model_.has_exact_dit_weights();
         };
+        auto release_exact_replay_hold = [&]() {
+            if (holding_exact_replay_) {
+                model_.release_exact_replay();
+                holding_exact_replay_ = false;
+            }
+        };
         auto finalize_step_image = [&]() -> bool {
+            if (pause_before_decode_) {
+                // Keep only the latent and what a stock replay reads while other images denoise.
+                mx::eval(latent_);
+                prev_latent_ = latent_;
+                residual_samples_.clear();
+                sampler_.reset();
+                release_exact_replay_hold();
+                pause_before_decode_ = false;
+                awaiting_decode_ = true;
+                return true;
+            }
             const bool may_replay = mixed_ever_used_ && !stock_replayed_;
             if (release_dit_on_finish_) {
                 model_.release_dit_weights();
@@ -2127,18 +2155,23 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             } else {
                 mx::eval(decoded.image);
             }
+            awaiting_decode_ = false;
             image_.emplace(std::move(decoded.image));
             if (may_replay && !decoded.finite.item<bool>()) {
                 trigger_stock_replay();
                 return false;
             }
-            if (holding_exact_replay_) {
-                model_.release_exact_replay();
-                holding_exact_replay_ = false;
-            }
+            release_exact_replay_hold();
             done_ = true;
             return true;
         };
+
+        if (awaiting_decode_) {
+            if (!finalize_step_image()) {
+                continue;
+            }
+            break;
+        }
 
         if (!cursor_.active) {
             prev_latent_ = latent_;

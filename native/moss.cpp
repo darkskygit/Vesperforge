@@ -129,6 +129,8 @@ Weights load(const char* path) {
 }
 
 constexpr uint64_t gib = 1024ULL * 1024 * 1024;
+// Most memory that images waiting for their decode may hold. 16 images of 2048x2048 fit.
+constexpr size_t paused_image_budget = gib;
 
 std::vector<uint8_t> extract_rgb_u8(const Array& image, int& h, int& w) {
     h = image.shape(1);
@@ -358,7 +360,14 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
     return receipt;
 }
 
-void generate(const Request& r) {
+// True when an image may read its noise from a file that an earlier image of the same request writes.
+bool noise_follows_dump(const Request& r) {
+    const auto* end = r.outputs + r.output_count;
+    const auto* dump = std::find_if(r.outputs, end, [](const Output& output) { return output.dump != nullptr; });
+    return dump != end && std::any_of(dump + 1, end, [](const Output& output) { return output.noise != nullptr; });
+}
+
+void generate(const Request& r, size_t paused_budget = paused_image_budget) {
     validate_sigma_schedule(r.sigmas, r.sigma_count);
     const int h = r.height / 16, width = r.width / 16;
     vf::set_default_device(mx::Device::gpu);
@@ -402,10 +411,90 @@ void generate(const Request& r) {
         std::fprintf(stderr, "moss_model_load text_encoder\n");
     }
 
+    struct PendingImage {
+        std::unique_ptr<MossRun> run;
+        Array noise;
+        double seconds = 0.0;
+    };
     std::optional<MossModel> model;
     AsyncPngWriter png_writer;
     const std::vector<float> sigmas(r.sigmas, r.sigmas + r.sigma_count);
 
+    // A queue denoises every image first and keeps its latent. The first decode then releases the DiT weights, so
+    // they share memory with the VAE only when a non-finite image replays. A request that may read an earlier dump,
+    // or whose waiting images exceed the budget, renders one image at a time with the DiT resident.
+    bool queued = r.output_count > 1 && !noise_follows_dump(r);
+    const auto advance_run = [&](MossRun& run) {
+        while (!run.advance(std::numeric_limits<size_t>::max()).done && !run.awaits_decode()) {
+            if (run.awaits_exact_weights()) {
+                model->restore_exact_weights(load(r.transformer));
+            }
+        }
+    };
+    const auto seconds_since = [](Clock::time_point start) {
+        return std::chrono::duration<double>(Clock::now() - start).count();
+    };
+    const auto finish_image = [&](size_t index, PendingImage image) {
+        const Output& output = r.outputs[index];
+        MossRun& run = *image.run;
+        const auto decode_start = Clock::now();
+        if (queued) {
+            advance_run(run);
+            report_seconds("vae_decode", decode_start);
+        }
+        if (cfg.timing) {
+            const auto& stats = run.stats();
+            std::fprintf(stderr, "moss_situ_counts fp32_inputs=%zu bf16_inputs=%zu compiled_gpu_outputs=%zu\n",
+                         stats.fp32_inputs, stats.bf16_inputs, stats.compiled_gpu_outputs);
+            std::fprintf(stderr, "moss_route_counts shared_steps=%zu shared_blocks=%zu isolated_attentions=%zu "
+                         "block_syncs=%zu async_evals=%zu flow_syncs=%zu\n",
+                         stats.shared_steps, stats.shared_blocks, stats.isolated_attentions,
+                         stats.block_syncs, stats.async_evals, stats.flow_syncs);
+            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu\n",
+                         stats.bf16_projections, stats.nax_f32_projections);
+            std::fprintf(stderr, "moss_fp16_counts fp16_proj_steps=%zu fp16_sdpa_steps=%zu "
+                         "fp16_proj_calls=%zu fp16_proj_fallbacks=%zu "
+                         "fp16_sdpa_calls=%zu fp16_sdpa_fallbacks=%zu nonfinite_fallbacks=%zu\n",
+                         run.fp16_proj_steps(), run.fp16_sdpa_steps(),
+                         stats.fp16_proj_calls, stats.fp16_proj_fallbacks,
+                         stats.fp16_sdpa_calls, stats.fp16_sdpa_fallbacks,
+                         run.nonfinite_fallbacks());
+        }
+
+        const auto png_start = Clock::now();
+        int img_h = 0, img_w = 0;
+        auto rgb = extract_rgb_u8(run.image(), img_h, img_w);
+        if (r.output_count > 1 && index + 1 < r.output_count) {
+            png_writer.submit(output.output, std::move(rgb), img_h, img_w);
+        } else {
+            png_writer.finish();
+            write_png_rgb(output.output, rgb, img_h, img_w);
+        }
+        report_seconds("write_png", png_start);
+        if (output.dump) {
+            const auto dump_start = Clock::now();
+            std::unordered_map<std::string, Array> dump;
+            dump.emplace("noise", image.noise);
+            dump.emplace("positive", positive);
+            if (r.guidance != 1.0f) {
+                dump.emplace("negative", negative);
+            }
+            if (run.flow_cond_0()) {
+                dump.emplace("flow_cond_0", *run.flow_cond_0());
+            }
+            if (run.flow_uncond_0()) {
+                dump.emplace("flow_uncond_0", *run.flow_uncond_0());
+            }
+            dump.emplace("latent", mx::transpose(run.latent(), {0, 3, 1, 2}));
+            dump.emplace("image", run.image());
+            mx::save_safetensors(output.dump, dump);
+            report_seconds("write_dump", dump_start);
+        }
+        r.receipts[index] = build_receipt(
+            run, cfg.use_nax_f32_out, r.precision, image.seconds + seconds_since(decode_start));
+    };
+
+    std::vector<PendingImage> pending;
     for (size_t index = 0; index < r.output_count; ++index) {
         const Output& output = r.outputs[index];
         const auto image_start = index == 0 ? text_start : Clock::now();
@@ -445,8 +534,8 @@ void generate(const Request& r) {
                 std::fprintf(stderr, "moss_model_load dit\n");
             }
         }
-        const auto noise = initial_noise(output.noise, output.seed, model->config().latent_channels, h, width);
-        MossRun run(
+        auto noise = initial_noise(output.noise, output.seed, model->config().latent_channels, h, width);
+        auto run = std::make_unique<MossRun>(
             *model,
             positive,
             r.guidance != 1.0f ? &negative : nullptr,
@@ -467,62 +556,28 @@ void generate(const Request& r) {
             sampler);
         report_seconds("denoise_setup", denoise_start);
 
-        while (!run.advance(std::numeric_limits<size_t>::max()).done) {
-            if (run.awaits_exact_weights()) {
-                model->restore_exact_weights(load(r.transformer));
+        if (queued && index == 0) {
+            size_t paused_bytes = 0;
+            for (size_t i = 0; i < r.output_count; ++i) {
+                paused_bytes += run->paused_bytes(r.outputs[i].dump != nullptr);
             }
+            queued = paused_bytes <= paused_budget;
         }
+        if (queued) {
+            run->pause_before_decode();
+        }
+        advance_run(*run);
         report_seconds("denoise_total", denoise_start);
-        if (cfg.timing) {
-            const auto& stats = run.stats();
-            std::fprintf(stderr, "moss_situ_counts fp32_inputs=%zu bf16_inputs=%zu compiled_gpu_outputs=%zu\n",
-                         stats.fp32_inputs, stats.bf16_inputs, stats.compiled_gpu_outputs);
-            std::fprintf(stderr, "moss_route_counts shared_steps=%zu shared_blocks=%zu isolated_attentions=%zu "
-                         "block_syncs=%zu async_evals=%zu flow_syncs=%zu\n",
-                         stats.shared_steps, stats.shared_blocks, stats.isolated_attentions,
-                         stats.block_syncs, stats.async_evals, stats.flow_syncs);
-            std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu\n",
-                         stats.bf16_projections, stats.nax_f32_projections);
-            std::fprintf(stderr, "moss_fp16_counts fp16_proj_steps=%zu fp16_sdpa_steps=%zu "
-                         "fp16_proj_calls=%zu fp16_proj_fallbacks=%zu "
-                         "fp16_sdpa_calls=%zu fp16_sdpa_fallbacks=%zu nonfinite_fallbacks=%zu\n",
-                         run.fp16_proj_steps(), run.fp16_sdpa_steps(),
-                         stats.fp16_proj_calls, stats.fp16_proj_fallbacks,
-                         stats.fp16_sdpa_calls, stats.fp16_sdpa_fallbacks,
-                         run.nonfinite_fallbacks());
-        }
-
-        const auto png_start = Clock::now();
-        int img_h = 0, img_w = 0;
-        auto rgb = extract_rgb_u8(run.image(), img_h, img_w);
-        if (r.output_count > 1 && index + 1 < r.output_count) {
-            png_writer.submit(output.output, std::move(rgb), img_h, img_w);
+        PendingImage image{std::move(run), std::move(noise), seconds_since(image_start)};
+        if (queued) {
+            pending.push_back(std::move(image));
         } else {
-            png_writer.finish();
-            write_png_rgb(output.output, rgb, img_h, img_w);
+            finish_image(index, std::move(image));
         }
-        report_seconds("write_png", png_start);
-        if (output.dump) {
-            const auto dump_start = Clock::now();
-            std::unordered_map<std::string, Array> dump;
-            dump.emplace("noise", noise);
-            dump.emplace("positive", positive);
-            if (r.guidance != 1.0f) {
-                dump.emplace("negative", negative);
-            }
-            if (run.flow_cond_0()) {
-                dump.emplace("flow_cond_0", *run.flow_cond_0());
-            }
-            if (run.flow_uncond_0()) {
-                dump.emplace("flow_uncond_0", *run.flow_uncond_0());
-            }
-            dump.emplace("latent", mx::transpose(run.latent(), {0, 3, 1, 2}));
-            dump.emplace("image", run.image());
-            mx::save_safetensors(output.dump, dump);
-            report_seconds("write_dump", dump_start);
-        }
-        const std::chrono::duration<double> elapsed = Clock::now() - image_start;
-        r.receipts[index] = build_receipt(run, cfg.use_nax_f32_out, r.precision, elapsed.count());
+    }
+
+    for (size_t index = 0; index < pending.size(); ++index) {
+        finish_image(index, std::move(pending[index]));
     }
     png_writer.finish();
 }

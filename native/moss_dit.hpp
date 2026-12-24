@@ -337,6 +337,15 @@ public:
 
     MossRunStepProgress advance(size_t max_blocks);
     MossRunStepProgress progress() const;
+    // Makes `advance` return once after the last denoise step. The next call releases the DiT weights and decodes
+    // the image, so a queue can denoise every image before the first decode.
+    void pause_before_decode() {
+        pause_before_decode_ = true;
+        release_dit_on_finish_ = true;
+    }
+    bool awaits_decode() const { return awaiting_decode_; }
+    // Bytes this run holds while it awaits its decode, with or without the first-step flows of a dump.
+    size_t paused_bytes(bool record_dump) const;
 
     const Array& latent() const { return latent_; }
     const Array& image() const;
@@ -375,6 +384,8 @@ private:
     bool stock_replayed_ = false;
     bool holding_exact_replay_ = false;
     bool awaiting_exact_weights_ = false;
+    bool pause_before_decode_ = false;
+    bool awaiting_decode_ = false;
     size_t fp32_edge_steps_;
     float cache_delta_;
     bool cache_enabled_;
