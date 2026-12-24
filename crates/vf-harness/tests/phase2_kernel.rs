@@ -1919,7 +1919,7 @@ async fn rollback_rejects_directory_and_target_symlinks() {
 }
 
 #[tokio::test]
-async fn a_rollback_on_a_linked_target_fails_only_that_call_and_blocks_its_retry() {
+async fn a_rollback_on_a_linked_target_fails_only_that_call() {
     let f = Fixture::new().await;
     fs::write(f.root.join("file"), "kept").unwrap();
     let sibling = f.data.path().canonicalize().unwrap().join("sibling");
@@ -1967,20 +1967,6 @@ async fn a_rollback_on_a_linked_target_fails_only_that_call_and_blocks_its_retry
         result.body
     );
     assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
-
-    // The retry checks the recorded target, so the link in the other workspace blocks it.
-    let retry = KernelCommand::Action {
-        view_revision: f.kernel.view_revision(&f.addr).unwrap(),
-        addr: f.addr.clone(),
-        op: OpId("retry".into()),
-        instance: "host".to_owned(),
-        action_id: "run_tool_here".to_owned(),
-        input: json!({"call_node_id": call}),
-    };
-    assert_eq!(
-        f.kernel.dispatch(retry).await.unwrap_err().code(),
-        "rollback_active"
-    );
 }
 
 #[tokio::test]

@@ -19,8 +19,8 @@ use super::fetch::{
     push_danger_toast, session_path, to_json_bytes, url_encode, wall_now_ms,
 };
 use super::{
-    ConnectionTarget, FenceScope, HostEffect, HttpSettle, LiveTransport, MAX_BLOB_BYTES,
-    NavigateAction, WorkerTask, classify_navigate_url,
+    ConnectionTarget, FenceScope, HostEffect, HttpOutcome, HttpSettle, LiveTransport,
+    MAX_BLOB_BYTES, NavigateAction, WorkerTask, classify_navigate_url,
 };
 
 impl LiveTransport {
@@ -36,6 +36,32 @@ impl LiveTransport {
             self.execute_one(app, i, g);
         }
         self.sync_member_peek(app);
+    }
+
+    /// Settles the pending send `op` from its reply and stores the drafts that changed.
+    fn settle_message(
+        &mut self,
+        app: &mut VfWebApp,
+        op: &str,
+        d: Option<&Value>,
+        res: &HttpOutcome,
+    ) {
+        let ok = res.ok && command_accepted(d);
+        let retry = !ok
+            && (d.is_none()
+                || res.status == 0
+                || res.status >= 500
+                || d.and_then(|v| v.get("code"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c == "internal" || c.starts_with("http_5")));
+        app.handle_prompt_response(
+            op,
+            ok,
+            retry,
+            command_failure(d, res.status).as_deref(),
+            d.and_then(|v| v.get("run")).and_then(Value::as_i64),
+        );
+        self.flush_drafts(app, false);
     }
 
     fn send_projected_command(
@@ -76,6 +102,7 @@ impl LiveTransport {
             return;
         }
         let stale_op = op.clone();
+        let is_message = ty == "prompt" || ty == "steer";
         self.request_http(
             g,
             scope,
@@ -85,8 +112,13 @@ impl LiveTransport {
             "/v1/commands",
             to_json_bytes(cmd),
             None,
-            Some(Box::new(move |_, app, res| {
+            Some(Box::new(move |this, app, res| {
                 let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                // A message keeps its own address, so its reply settles it from any view.
+                if is_message {
+                    this.settle_message(app, &stale_op, d.as_ref(), &res);
+                    return true;
+                }
                 let resp = parse_action_response(&res.text, d.as_ref(), res.status);
                 let failed = !matches!(resp, ActionResponse::Accepted { .. });
                 if failed {
@@ -96,26 +128,8 @@ impl LiveTransport {
             })),
             Box::new(move |this, app, res| {
                 let d: Option<Value> = serde_json::from_str(&res.text).ok();
-                if ty == "prompt" || ty == "steer" {
-                    let ok = res.ok && command_accepted(d.as_ref());
-                    let retry = !ok
-                        && (d.is_none()
-                            || res.status == 0
-                            || res.status >= 500
-                            || d.as_ref()
-                                .and_then(|v| v.get("code"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|c| c == "internal" || c.starts_with("http_5")));
-                    app.handle_prompt_response(
-                        &op,
-                        ok,
-                        retry,
-                        command_failure(d.as_ref(), res.status).as_deref(),
-                        d.as_ref()
-                            .and_then(|v| v.get("run"))
-                            .and_then(Value::as_i64),
-                    );
-                    this.flush_drafts(app, false);
+                if is_message {
+                    this.settle_message(app, &op, d.as_ref(), &res);
                     return true;
                 }
                 let resp = parse_action_response(&res.text, d.as_ref(), res.status);
@@ -338,11 +352,7 @@ impl LiveTransport {
                 };
                 self.send_projected_command(app, &intent, g, scope, true);
             }
-            ClientIntent::AdoptReceipt { .. }
-            | ClientIntent::RunToolHere { .. }
-            | ClientIntent::MarkToolSkipped { .. }
-            | ClientIntent::ResolveUnknownExec { .. }
-            | ClientIntent::SandboxAllowOnce { .. }
+            ClientIntent::SandboxAllowOnce { .. }
             | ClientIntent::SandboxKeepDenied { .. }
             | ClientIntent::TogglePluginDisabled { .. }
             | ClientIntent::RetryPlugin { .. }

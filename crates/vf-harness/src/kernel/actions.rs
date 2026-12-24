@@ -1247,11 +1247,11 @@ impl SessionKernel {
             json!({ "addr": addr, "revision": revision, "action": action, "input": input }),
         );
         let parsed = HostAction::parse(action);
-        let (session, ack, envs, retry) = self.write(|tx| {
+        let (session, ack, envs) = self.write(|tx| {
             let session = tree::session(tx, &addr.session)?;
             super::team::admit_write(tx, session.id)?;
             if let Some(receipt) = tree::find_op(tx, session.id, &op.0, &fingerprint)? {
-                return Ok((session.id, Some(receipt_ack(&receipt, true)), Vec::new(), None));
+                return Ok((session.id, Some(receipt_ack(&receipt, true)), Vec::new()));
             }
             check_revision(tx, session.id, addr, revision)?;
             use HostAction::*;
@@ -1274,29 +1274,22 @@ impl SessionKernel {
                     } else {
                         Vec::new()
                     };
-                    Some((Ack::default(), events, None))
-                }
-                Some(tool @ (AdoptReceipt | RunToolHere | MarkToolSkipped | ResolveUnknownExec)) => {
-                    tree::claim_op(tx, session.id, &op.0, &fingerprint)?;
-                    Some(self.tool_action(tx, addr, session.id, PathBuf::from(session.workspace_root), tool, input)?)
+                    Some((Ack::default(), events))
                 }
                 Some(SandboxAllowOnce | SandboxKeepDenied | CancelPluginTrust | TrustPlugin | ReloadPlugin | RetryPlugin)
                 | None => None,
             };
-            if let Some((ack, mut envs, retry)) = result {
+            if let Some((ack, mut envs)) = result {
                 let receipt = action_receipt(tx, session.id, addr, op, &ack)?;
                 let ack = receipt_ack(&receipt, false);
                 envs.push(receipt);
-                return Ok((session.id, Some(ack), envs, retry));
+                return Ok((session.id, Some(ack), envs));
             }
             tx.execute("INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner) VALUES (?1, ?2, ?3, ?4)",
                 params![session.id, op.0, fingerprint, self.inner.owner])?;
-            Ok((session.id, None, Vec::new(), None))
+            Ok((session.id, None, Vec::new()))
         })?;
         self.emit(envs);
-        if let Some(retry) = retry {
-            self.start_tool_retry(addr.clone(), retry);
-        }
         if let Some(ack) = ack {
             if !ack.duplicate && parsed == Some(HostAction::TogglePluginDisabled) {
                 self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
@@ -1380,8 +1373,7 @@ impl SessionKernel {
                 return Ok(Ack::default());
             }
             TrustPlugin | ReloadPlugin | RetryPlugin => {}
-            TogglePluginDisabled | AdoptReceipt | RunToolHere | MarkToolSkipped
-            | ResolveUnknownExec => {
+            TogglePluginDisabled => {
                 return Err(KernelError::Unsupported(format!(
                     "invalid asynchronous host action {}",
                     action.as_str()

@@ -1602,8 +1602,8 @@ async fn host_command_validation_and_replay_use_the_original_revision_and_input(
     assert_error(failed, 409, "host_action_failed").await;
     for (action, input, status, code) in [
         (
-            "mark_tool_skipped",
-            json!({"call_node_id":"text"}),
+            "toggle_plugin_disabled",
+            json!({"plugin_id":"missing","disabled":"text"}),
             400,
             "invalid",
         ),

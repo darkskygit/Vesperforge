@@ -488,6 +488,7 @@ impl WindowBadgeEntry {
             .as_ref()
             .map_or(0, |t| usize::from(t.latest_question().is_some()));
         let pending_local = approvals
+            .saturating_add(app.state.active_sandbox_denials().len())
             .saturating_add(questions)
             .saturating_add(team_questions);
 

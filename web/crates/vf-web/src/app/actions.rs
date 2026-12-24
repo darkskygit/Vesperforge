@@ -929,20 +929,6 @@ impl VfWebApp {
                     );
                 }
             }
-            "exec:mark_done" | "exec:run_again" => {
-                if let Ok(cid) = payload.parse::<i64>()
-                    && !self.state.is_read_only_unknown(cid)
-                {
-                    let op_id = self.state.next_op_id();
-                    intents.push(ClientIntent::ResolveUnknownExec {
-                        session_uid,
-                        branch_id,
-                        call_node_id: cid,
-                        mark_done: action == "exec:mark_done",
-                        op_id,
-                    });
-                }
-            }
             "exec:approve" | "exec:deny" => {
                 let decision = if action == "exec:approve" {
                     ApprovalDecision::Allow
@@ -1921,7 +1907,7 @@ impl VfWebApp {
                     self.transcript_scroll.follow_tail = false;
                 }
             }
-            "step:plan_blocked" | "ctx:noop" => {}
+            "step:plan_blocked" | "step:unknown" | "step:skipped" | "ctx:noop" => {}
             "ctx:item" => {
                 if let Ok(index) = payload.parse::<usize>() {
                     self.run_context_item(index, intents);

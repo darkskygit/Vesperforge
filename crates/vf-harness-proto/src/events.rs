@@ -419,10 +419,6 @@ macro_rules! host_actions {
 
 host_actions! {
     TogglePluginDisabled => "toggle_plugin_disabled",
-    AdoptReceipt => "adopt_receipt",
-    RunToolHere => "run_tool_here",
-    MarkToolSkipped => "mark_tool_skipped",
-    ResolveUnknownExec => "resolve_unknown_exec",
     SandboxAllowOnce => "sandbox_allow_once",
     SandboxKeepDenied => "sandbox_keep_denied",
     CancelPluginTrust => "cancel_plugin_trust",

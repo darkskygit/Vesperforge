@@ -62,12 +62,12 @@ The 25 core color tokens live in `web/assets/theme-tokens.json` (`themes.light`,
 
 | State | Token | Icon | Used for | Never used for |
 | --- | --- | --- | --- | --- |
-| Success | `ok` | check | Tool done, exit 0, test pass, receipt adopted | Plugin claim without host receipt |
+| Success | `ok` | check | Tool done, exit 0, test pass | Plugin claim without host receipt |
 | Running | `activity` | spinner | Streaming, tool executing, upload in flight | Idle states |
-| Waiting | `warn` | dot | Approval, interrupted, unknown after crash, degraded plugin | Errors |
+| Waiting | `warn` | dot | Approval, interrupted, unknown result after a stop or crash, degraded plugin | Errors |
 | Denial | `deny` | shield | Guard or OS sandbox refusal (may allow one-time elevation) | Runner failure |
 | Error | `err` | cross | Non-zero exit, tool failure, runner failure, isolated plugin | Policy refusals |
-| Skipped | `ink-3` | dashed circle | Skipped call after branching | Pending calls |
+| Skipped | `ink-3` | dashed circle | Call that never ran on this branch | Pending calls |
 
 Denial and error share red but stay apart by icon and word.
 
@@ -325,6 +325,8 @@ and flashes a check for 1.2 s.
 - **Tool rows and media**: Tool rows show tool, main arg and `duration_ms`. Foreground `bash` shows elapsed time after 1 s and reveals a
   5-line recessed live tail after 400 ms of output (held >= 600 ms). Tool images sit 8 px below their row (single fits 320 px height,
   multiple use square cells, 6 px gaps, 1 row desktop / 2 columns < 900 px, `+N` scrim on cell 4). Network images fade in over 120 ms.
+- **Stopped calls**: After a stop, a call without a result shows the waiting dot if it may have run, or the skipped circle if it did not.
+  Its open row says so in one sentence. Neither counts as a failure.
 - **Scroll, Markdown and selection**: Opening a row animates 140 ms ease-out (skipping bodies taller than viewport) while anchoring the
   viewport. Stream follows tail at bottom and stops on manual toggle/scroll. Markdown renders headings (weight 600), lists, tables,
   inline/fenced code (with copy key) and HTTP/HTTPS links (`accent`, new tab no opener), raw HTML renders as text. Pointer drag selects

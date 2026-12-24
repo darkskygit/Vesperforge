@@ -1530,6 +1530,9 @@ impl VfWebApp {
         for key in self.demo.open_work.clone() {
             self.fold.work.insert(key);
         }
+        if name == "step-unsettled" {
+            self.fold.steps.extend([11, 12]);
+        }
         if let Some(fixture) = rail_fixture {
             self.panels.drawer_left_open = fixture.drawer;
         } else {

@@ -10,7 +10,7 @@ use vf_gpui::theme::ThemeMode;
 use vf_harness_proto::events::{ApprovalDecision, ApprovalId, Envelope, ServerEvent};
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 use vf_web::app::VfWebApp;
-use vf_web::composer::AttachmentUploadState;
+use vf_web::composer::{AttachmentUploadState, SendTarget};
 use vf_web::state::{
     ClientIntent, ConnectionStatus, PluginRegistration, SandboxDecisionState, SubmitKind,
 };
@@ -2381,6 +2381,75 @@ fn a_failed_sandbox_answer_settles_only_its_own_operation() {
         sent + 2,
         "only the answer was withheld"
     );
+}
+
+#[test]
+fn a_message_reply_settles_its_send_after_the_address_moves_on() {
+    const KEY: &str = "vf.draft:sandbox-1:main";
+    let (base_url, _harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    // The loopback harness accepts every prompt and rejects a steer of this session.
+    for (kind, kept) in [(SubmitKind::Prompt, ""), (SubmitKind::Steer, "hello")] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_drafts(vec![(
+            KEY.to_owned(),
+            json!({ "t": "hello", "at": 0 }).to_string(),
+        )]);
+        let draft = app.composer.draft_for("sandbox-1", "main");
+        transport.ui_state.mutate_and_save(|state| {
+            let stored = vf_web::draft_store::Stored {
+                t: "hello".to_owned(),
+                at: 0,
+            };
+            state.drafts.insert(KEY.to_owned(), stored);
+            true
+        });
+        let target = SendTarget {
+            kind,
+            turn_key: "turn".to_owned(),
+            head_node_id: None,
+            op_id: "op-send".to_owned(),
+        };
+        app.composer
+            .begin_pending_send("sandbox-1", "main", target, draft);
+        transport.execute_intents(
+            &mut app,
+            vec![ClientIntent::Submit {
+                session_uid: "sandbox-1".to_owned(),
+                branch_id: "main".to_owned(),
+                submit: kind,
+                turn_key: "turn".to_owned(),
+                head_node_id: None,
+                text: "hello".to_owned(),
+                attachment_blobs: Vec::new(),
+                op_id: "op-send".to_owned(),
+            }],
+        );
+        // Each frame looks at the drafts, and a send in flight keeps its stored text.
+        transport.flush_drafts(&mut app, false);
+        assert!(transport.ui_state().drafts.contains_key(KEY));
+        transport.address_generation += 1;
+        let reply = rx.recv_timeout(Duration::from_secs(5)).expect("reply");
+        transport.handle_event(&mut app, reply);
+
+        assert!(app.composer.pending_sends.is_empty(), "{kind:?}");
+        assert_eq!(app.composer.draft_for("sandbox-1", "main").text, kept);
+        assert_eq!(app.state.toast.is_some(), kind == SubmitKind::Steer);
+        assert_eq!(
+            transport.ui_state().drafts.contains_key(KEY),
+            kind == SubmitKind::Steer,
+            "an accepted message leaves no stored draft"
+        );
+    }
+    transport.shutdown();
 }
 
 #[test]

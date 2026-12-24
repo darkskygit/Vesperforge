@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use vf_harness_proto::events::ServerEvent;
@@ -210,28 +210,6 @@ fn overlapping_workspace(root: &Path, other: &str) -> bool {
 
 pub(super) fn workspace_has_intent(conn: &Connection, root: &Path) -> Result<bool, KernelError> {
     rollback_intent_conflicts(conn, root, &[])
-}
-
-/// Whether a rollback intent covers the workspace of a retried call, or the file that call last
-/// locked for writing. The file check reaches a hard link in another workspace.
-pub(super) fn retry_has_intent(
-    conn: &Connection,
-    root: &Path,
-    call: i64,
-) -> Result<bool, KernelError> {
-    let target: Option<String> = conn
-        .query_row(
-            "SELECT write_target FROM exec WHERE call_node_id = ?1",
-            [call],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let targets = match target {
-        Some(target) => write_identities(Path::new(&target), true)?,
-        None => Vec::new(),
-    };
-    rollback_intent_conflicts(conn, root, &targets)
 }
 
 fn rollback_intent_conflicts(

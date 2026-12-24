@@ -1020,6 +1020,113 @@ fn tool_session() -> VfWebApp {
     app
 }
 
+/// Two calls of one stopped batch: `edit` started, `bash` was still queued.
+fn stopped_batch(started: serde_json::Value, settled: bool, run: serde_json::Value) -> VfWebApp {
+    let node = |id: i64, kind: &str, meta: serde_json::Value| json!({"id": id, "session_uid": "stopped",
+        "parent_id": (id > 1).then_some(id - 1), "kind": kind, "body": "go", "created_ms": id, "meta": meta});
+    let mut edit = json!({"tool": "edit", "args": {"path": "a.rs", "old": "a", "new": "b"}});
+    if !started.is_null() {
+        edit["status"] = started;
+    }
+    let mut nodes = vec![node(1, "user", json!({})), node(2, "tool_call", edit),
+        node(3, "tool_call", json!({"tool": "bash", "args": {"command": "ls"}}))];
+    if settled {
+        for (id, call, meta) in [(4, 2, json!({"is_error": true, "status": "unknown"})), (5, 3, json!({"is_error": true}))] {
+            let mut skip = node(id, "skipped_tool_result", meta);
+            skip["call_node_id"] = json!(call);
+            nodes.push(skip);
+        }
+        nodes.extend([node(6, "user", json!({})), node(7, "assistant", json!({}))]);
+    }
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "stopped", "branch": "main"}, "head": nodes.len(), "rev": 1, "nodes": nodes, "run": run,
+    })).unwrap());
+    app
+}
+
+fn tool_statuses(app: &VfWebApp) -> Vec<String> {
+    crate::bridge::build_stream_turns(&app.state, 0).iter().flat_map(|turn| &turn.blocks).filter_map(|block| match block {
+        crate::stream::TurnBlock::Tool(step) => {
+            assert!(step.changed.is_none() || format!("{:?}", step.status) == "Running", "a call without a result changed no file");
+            Some(format!("{:?}", step.status))
+        }
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn a_stop_before_a_reload_leaves_the_started_call_unknown_and_the_queued_call_skipped() {
+    let running = json!({"id": 7, "epoch": 1, "status": "running"});
+    let event = |app: &mut VfWebApp, event: serde_json::Value| app.state.apply_server_event(ServerEventEnvelope {
+        seq: app.state.last_seq + 1, event: serde_json::from_value(event).unwrap(),
+    });
+    for phase in ["aborted", "interrupted", "failed", "fenced"] {
+        // The page saw the batch start.
+        let mut app = stopped_batch(json!(null), false, json!(null));
+        let state = |phase: &str| json!({"type": "run_state", "session_uid": "stopped", "branch_id": "main",
+            "run_id": 7, "epoch": 1, "phase": phase});
+        event(&mut app, state("running"));
+        event(&mut app, json!({"type": "tool_call_updated", "session_uid": "stopped", "branch_id": "main",
+            "run_id": 7, "call_node_id": 2, "tool": "edit", "status": "intent"}));
+        assert_eq!(tool_statuses(&app), ["Running", "Running"]);
+        event(&mut app, state(phase));
+        assert_eq!(tool_statuses(&app), ["Unknown", "Skipped"], "{phase}");
+
+        // A page that loaded mid run cannot tell which call started, so neither claims it did not run.
+        let mut app = stopped_batch(json!(null), false, running.clone());
+        assert_eq!(tool_statuses(&app), ["Running", "Running"]);
+        event(&mut app, state(phase));
+        assert_eq!(tool_statuses(&app), ["Unknown", "Unknown"], "{phase}");
+    }
+    let parked = stopped_batch(json!(null), false, json!({"id": 7, "epoch": 1, "status": "parked"}));
+    assert_eq!(tool_statuses(&parked), ["Running", "Running"], "a parked run still owns its calls");
+}
+
+#[test]
+fn a_reload_after_a_stop_shows_the_unknown_and_the_skipped_call() {
+    let app = stopped_batch(json!("unknown"), false, json!({"id": 7, "epoch": 1, "status": "aborted"}));
+    assert_eq!(tool_statuses(&app), ["Unknown", "Skipped"]);
+}
+
+#[test]
+fn a_reload_after_the_next_message_keeps_the_unknown_and_the_skipped_call() {
+    for run in [json!({"id": 8, "epoch": 2, "status": "done"}), json!({"id": 8, "epoch": 2, "status": "running"})] {
+        assert_eq!(tool_statuses(&stopped_batch(json!(null), true, run)), ["Unknown", "Skipped"]);
+    }
+}
+
+#[test]
+fn a_stopped_call_shows_its_mark_and_one_sentence_without_a_spinner() {
+    use vf_gpui::scene::DrawCommand;
+    for w in [1440.0, 390.0] {
+        let mut app = stopped_batch(json!("unknown"), false, json!({"id": 7, "epoch": 1, "status": "aborted"}));
+        app.set_reduced_motion(true);
+        let mut intents = Vec::new();
+        app.render_frame(w, 900.0, 2.0);
+        app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
+        app.handle_hit_action("turn:toggle_step", "2", &mut intents);
+        app.handle_hit_action("turn:toggle_step", "3", &mut intents);
+        let frame = app.render_frame(w, 900.0, 2.0);
+        for call in ["2", "3"] {
+            assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "turn:toggle_step" && hit.payload == call), "{w}: row {call} opens");
+        }
+        for (id, tip) in [("step:unknown:2", "Result unknown"), ("step:skipped:3", "Skipped")] {
+            assert_eq!(frame.scene.tooltips[id].label, tip, "{w}");
+        }
+        let texts: Vec<&str> = frame.scene.commands.iter().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        let drawn = texts.join(" ");
+        for sentence in ["This call stopped before it reported a result. It may have run.", "This call did not run on this branch."] {
+            assert!(drawn.contains(sentence), "{w}: no {sentence} in {drawn}");
+        }
+        assert!(!frame.scene.commands.iter().any(|command| matches!(command, DrawCommand::Spinner { .. })), "{w}");
+        assert!(!frame.scene.hit_regions.iter().any(|hit| hit.action.starts_with("exec:")), "a stopped call offers no action");
+    }
+}
+
 #[test]
 fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
     use crate::stream::{ToolStatus, TurnBlock};

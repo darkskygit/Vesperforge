@@ -137,12 +137,8 @@ fn commands(addr: &SessionAddr, call: i64, at: i64) -> Vec<KernelCommand> {
             choices: Vec::new(),
         },
     ];
-    let call_input = json!({ "call_node_id": call, "mark_done": true, "source_branch": "main" });
+    let call_input = json!({ "call_node_id": call });
     for action in [
-        "adopt_receipt",
-        "run_tool_here",
-        "mark_tool_skipped",
-        "resolve_unknown_exec",
         "sandbox_allow_once",
         "sandbox_keep_denied",
     ] {

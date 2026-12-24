@@ -526,6 +526,21 @@ pub enum ToolStatus {
     Running,
     Done,
     Failed,
+    /// The call started and its run stopped before it reported a result.
+    Unknown,
+    /// The call never ran on this branch.
+    Skipped,
+}
+
+impl ToolStatus {
+    /// What an open row says about a call that reported no result.
+    fn stopped_sentence(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => Some("This call stopped before it reported a result. It may have run."),
+            Self::Skipped => Some("This call did not run on this branch."),
+            Self::Running | Self::Done | Self::Failed => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3474,7 +3489,7 @@ fn exposed_card(block: &TurnBlock) -> Option<StreamCard> {
             expanded: false,
         });
     }
-    (step.tool == "bash" && step.status != ToolStatus::Failed).then(|| {
+    (step.tool == "bash" && matches!(step.status, ToolStatus::Running | ToolStatus::Done)).then(|| {
         let lines: Vec<&str> = step.output.lines().collect();
         StreamCard::Command {
             call_node_id: step.node_id,
@@ -3647,6 +3662,7 @@ fn render_step(
             let expandable = step.changed.is_none()
                 && (step.request_preview.is_some()
                     || step.sandbox.is_some()
+                    || step.status.stopped_sentence().is_some()
                     || !step.output.is_empty()
                     || step.live_tail.as_ref().is_some_and(|t| !t.trim().is_empty()));
             let running_elapsed = fold.bash_running_elapsed_ms(step, now_ms);
@@ -3677,10 +3693,14 @@ fn render_step(
                         } else {
                             step.live_tail.as_deref().unwrap_or("")
                         };
-                        let has_body = step.request_preview.is_some() || step.sandbox.is_some() || !body_text.is_empty();
+                        let stopped = step.status.stopped_sentence();
+                        let has_body = step.request_preview.is_some() || step.sandbox.is_some() || stopped.is_some() || !body_text.is_empty();
                         if has_body {
                             scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                             detail_key(scene, y, step.node_id);
+                        }
+                        if let Some(sentence) = stopped {
+                            y = render_step_sentence(scene, pal, measurer, sentence, x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size) + 6.0;
                         }
                         if let Some(sandbox) = &step.sandbox {
                             y = render_sandbox_row(scene, pal, measurer, sandbox, x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size);
@@ -4094,7 +4114,7 @@ fn render_tool_row(
         Some(SandboxRow::Failure { .. }) => (IconId::X, "Sandbox failed"),
         None => (IconId::X, ""),
     };
-    let mut fail_rect = None;
+    let (mut fail_rect, mut unknown_rect, mut skipped_rect) = (None, None, None);
     let status_mark = |line: &mut StepRow, scene: &mut SceneBuilder, id: IconId| {
         let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
         scene.icon(id, r, pal.fg3, ICON_STROKE);
@@ -4126,6 +4146,17 @@ fn render_tool_row(
             scene.icon(fail_icon, r, pal.red, ICON_STROKE);
             fail_rect = step.sandbox.is_some().then_some(r);
         }
+        ToolStatus::Unknown | ToolStatus::Skipped => {
+            use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
+            let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
+            let (rect, dot) = if step.status == ToolStatus::Unknown {
+                (&mut unknown_rect, StatusDot::Attention)
+            } else {
+                (&mut skipped_rect, StatusDot::Skipped)
+            };
+            *rect = Some(r);
+            status_dot(scene, pal, r.x + (STATUS_MARK - STATUS_DOT_W) * 0.5, line.cy, dot);
+        }
         ToolStatus::Done => {}
     }
     if !step.summary.is_empty() {
@@ -4149,6 +4180,8 @@ fn render_tool_row(
         (plan_blocked_rect, "step:plan_blocked", "Blocked in Plan"),
         (fail_rect, "step:sandbox", fail_tip),
         (allowed_rect, "step:allowed_once", "Allowed once"),
+        (unknown_rect, "step:unknown", "Result unknown"),
+        (skipped_rect, "step:skipped", "Skipped"),
     ] {
         if let Some(rect) = rect {
             crate::ui::inert_with_tooltip(scene, rect, &format!("{action}:{}", step.node_id), action, tip);
@@ -4165,6 +4198,18 @@ fn button_target(r: Rect, coarse: bool) -> Rect {
     if coarse { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r }
 }
 
+/// A sentence that explains an open step.
+fn render_step_sentence(
+    scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, sentence: &str, x: f32, mut y: f32, w: f32,
+) -> f32 {
+    let tm = TypeRole::Ui.metrics();
+    for line in measurer.wrap_lines(sentence, w, tm.size, false, FontWeight::Regular) {
+        crate::ui::label(scene, x, y, line, pal.fg1, tm, FontWeight::Regular, w);
+        y += tm.line_height;
+    }
+    y
+}
+
 /// What the sandbox did, above the output of an open step.
 fn render_sandbox_row(
     scene: &mut SceneBuilder,
@@ -4175,12 +4220,9 @@ fn render_sandbox_row(
     mut y: f32,
     w: f32,
 ) -> f32 {
-    let (ui_tm, mono_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Mono.metrics(), TypeRole::Meta.metrics());
+    let (mono_tm, meta_tm) = (TypeRole::Mono.metrics(), TypeRole::Meta.metrics());
     let (SandboxRow::PolicyDenied { sentence, .. } | SandboxRow::Failure { sentence }) = row;
-    for line in measurer.wrap_lines(sentence, w, ui_tm.size, false, FontWeight::Regular) {
-        crate::ui::label(scene, x, y, line, pal.fg1, ui_tm, FontWeight::Regular, w);
-        y += ui_tm.line_height;
-    }
+    y = render_step_sentence(scene, pal, measurer, sentence, x, y, w);
     if let SandboxRow::PolicyDenied { path, protected, policy_line, .. } = row {
         if let Some(path) = path {
             let tag_w = if *protected { measurer.measure_width(PROTECTED, meta_tm.size, false, FontWeight::Regular) } else { 0.0 };
@@ -5480,7 +5522,7 @@ mod tests {
     #[test]
     fn steps_fold_into_one_row_and_results_stay_visible() {
         use B::*;
-        use ToolStatus::{Done, Failed, Running};
+        use ToolStatus::{Done, Failed, Running, Skipped, Unknown};
         const LONG: &str = "## Plan\n\n- one\n- two";
         let cases: Vec<(&str, Vec<B>, bool, Vec<&str>)> = vec![
             ("text only", vec![Text("answer")], false, vec!["answer"]),
@@ -5505,6 +5547,10 @@ mod tests {
                 vec!["2 steps now:bash arg"]),
             ("a live thought", vec![Tool("read", Done, false), Live], true, vec!["2 steps now:Thinking "]),
             ("a written file without text", vec![T, Tool("write", Done, true)], false, vec!["row T", "diff card"]),
+            ("a last command that may have run", vec![T, Tool("bash", Unknown, false)], false, vec!["row T", "row bash"]),
+            ("a last command that did not run", vec![T, Tool("bash", Skipped, false)], false, vec!["row T", "row bash"]),
+            ("stopped calls are no failures", vec![Tool("edit", Unknown, false), Tool("bash", Skipped, false), Text(LONG_REPLY)], false,
+                vec!["2 steps", LONG_REPLY]),
         ];
         for (label, spec, live, want) in cases {
             let t = turn(&spec, live);
@@ -6397,6 +6443,14 @@ mod tests {
                 render_tool_row(scene, pal, &Grid, &tool_step("grep", ToolStatus::Running), x, 0.0, w, false, true, 0, h, None)
             }), vec![("ChevRight", "Box", STEP_CHEVRON_SLOT - STEP_CHEVRON_ICON), ("grep", "src/lib.rs", STEP_GAP),
                 ("room:src/lib.rs", "spinner", STEP_GAP), ("spinner", "1.2s", STEP_GAP), ("1.2s", "end", 0.0)]),
+            ("unknown tool row", Box::new(|scene, pal, x, w, h, _| {
+                let step = ToolStep { duration_ms: None, ..tool_step("edit", ToolStatus::Unknown) };
+                render_tool_row(scene, pal, &Grid, &step, x, 0.0, w, false, true, 0, h, None)
+            }), vec![("edit", "src/lib.rs", STEP_GAP), ("room:src/lib.rs", "step:unknown", STEP_GAP), ("step:unknown", "end", 0.0)]),
+            ("skipped tool row", Box::new(|scene, pal, x, w, h, _| {
+                let step = ToolStep { duration_ms: None, ..tool_step("bash", ToolStatus::Skipped) };
+                render_tool_row(scene, pal, &Grid, &step, x, 0.0, w, false, true, 0, h, None)
+            }), vec![("bash", "src/lib.rs", STEP_GAP), ("room:src/lib.rs", "step:skipped", STEP_GAP), ("step:skipped", "end", 0.0)]),
             ("summary row", Box::new(|scene, pal, x, w, h, _| {
                 let row = SummaryRow { node_id: 3, text: "Kept the retry plan", tokens: Some((120_000, 8_000)), handoff: None };
                 render_summary_row(scene, pal, &Grid, &row, x, 0.0, w, false, h)
@@ -6453,6 +6507,7 @@ mod tests {
                         "end" => (x + w, x + w),
                         "pill" | "pill+" => region("topbar:changes").map(|r| (r.x, r.right())).expect("pill"),
                         "retry" => region("composer:handoff_now").map(|r| (r.x, r.right())).expect("retry"),
+                        "step:unknown" | "step:skipped" => region(key).map(|r| (r.x, r.right())).expect("status mark"),
                         "key" => region("view:page").map(|r| (r.x, r.right())).expect("plugin key"),
                         "wake room" => {
                             let cmd = pieces.iter().find(|p| p.name.starts_with("cargo")).expect("command");

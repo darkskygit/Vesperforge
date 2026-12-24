@@ -303,24 +303,6 @@ pub struct ExecOverlay {
     pub policy_blocked: Option<String>,
 }
 
-/// Status of an unsettled parallel tool call relative to other branches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ParallelCallBranchStatus {
-    SettledOnActive,
-    ResultReadyOnOther {
-        branch_name: String,
-        duration_ms: Option<u64>,
-    },
-    RunningOnOther {
-        branch_name: String,
-    },
-    FailedOrDeniedOnOther {
-        branch_name: String,
-        denied: bool,
-    },
-    NotRun,
-}
-
 /// Snapshot payload pushed into `ClientState` on initial session load or reload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -642,32 +624,6 @@ pub enum ClientIntent {
         branch_id: String,
         node_id: i64,
         new_branch_name: String,
-        op_id: String,
-    },
-    AdoptReceipt {
-        session_uid: String,
-        branch_id: String,
-        call_node_id: i64,
-        source_branch: String,
-        op_id: String,
-    },
-    RunToolHere {
-        session_uid: String,
-        branch_id: String,
-        call_node_id: i64,
-        op_id: String,
-    },
-    MarkToolSkipped {
-        session_uid: String,
-        branch_id: String,
-        call_node_id: i64,
-        op_id: String,
-    },
-    ResolveUnknownExec {
-        session_uid: String,
-        branch_id: String,
-        call_node_id: i64,
-        mark_done: bool,
         op_id: String,
     },
     ResolveApproval {
@@ -1255,46 +1211,6 @@ impl ClientIntent {
                     },
                 }));
             }
-            Self::AdoptReceipt {
-                session_uid,
-                branch_id,
-                op_id,
-                ..
-            } => (
-                HostAction::AdoptReceipt,
-                Some((session_uid, branch_id)),
-                Some(op_id),
-            ),
-            Self::RunToolHere {
-                session_uid,
-                branch_id,
-                op_id,
-                ..
-            } => (
-                HostAction::RunToolHere,
-                Some((session_uid, branch_id)),
-                Some(op_id),
-            ),
-            Self::MarkToolSkipped {
-                session_uid,
-                branch_id,
-                op_id,
-                ..
-            } => (
-                HostAction::MarkToolSkipped,
-                Some((session_uid, branch_id)),
-                Some(op_id),
-            ),
-            Self::ResolveUnknownExec {
-                session_uid,
-                branch_id,
-                op_id,
-                ..
-            } => (
-                HostAction::ResolveUnknownExec,
-                Some((session_uid, branch_id)),
-                Some(op_id),
-            ),
             Self::SandboxAllowOnce {
                 session_uid,
                 branch_id,
@@ -1452,6 +1368,9 @@ pub struct ClientState {
     pub active_runs: BTreeMap<String, ActiveRunState>,
     /// Wait edges of the run the last snapshot showed, by run id.
     pub wait_for: Option<(i64, Vec<WaitFor>)>,
+    /// The live run of the loaded snapshot and the last node of its path. The snapshot does not say
+    /// which open calls up to that node started.
+    loaded_run: Option<(i64, i64)>,
     /// Turn keys of runs this client started, from the prompt acknowledgement.
     pub run_turn_keys: BTreeMap<i64, String>,
     pub pending_summary_branch: Option<String>,
@@ -1597,6 +1516,7 @@ impl ClientState {
             external_approval_call: None,
             active_runs: BTreeMap::new(),
             wait_for: None,
+            loaded_run: None,
             run_turn_keys: BTreeMap::new(),
             pending_summary_branch: None,
             handoff: None,
@@ -1854,6 +1774,7 @@ impl ClientState {
         self.turn_summaries.clear();
         self.session_speed = None;
         self.wait_for = None;
+        self.loaded_run = None;
         self.plan = None;
         self.pending_questions.clear();
         self.question_out_of_view = None;
@@ -2265,6 +2186,7 @@ impl ClientState {
                     .or_insert_with(|| (run.id, "The run failed.".to_owned()));
             }
             if matches!(phase, RunPhase::Running | RunPhase::Parked) {
+                self.loaded_run = self.nodes.last_key_value().map(|(&last, _)| (run.id, last));
                 self.active_runs.insert(
                     branch_id,
                     ActiveRunState {
@@ -2590,27 +2512,23 @@ impl ClientState {
                     if current {
                         self.end_sandbox_offers(run_id);
                     }
-                    for overlay in self.execs.values_mut() {
-                        if overlay.record.run_id == run_id
-                            && (overlay.needs_approval
-                                || overlay.record.status == ExecStatus::Awaiting)
-                        {
+                    let loaded = self.loaded_run.filter(|(id, _)| *id == run_id).map_or(0, |(_, last)| last);
+                    for (call, overlay) in &mut self.execs {
+                        if overlay.record.run_id != run_id && (overlay.record.run_id != 0 || *call > loaded) {
+                            continue;
+                        }
+                        if overlay.needs_approval || overlay.record.status == ExecStatus::Awaiting {
                             overlay.needs_approval = false;
                             overlay.pending_approval = None;
-                            overlay.record.status = match phase {
-                                RunPhase::Aborted | RunPhase::Interrupted | RunPhase::Fenced => {
-                                    ExecStatus::Denied
-                                }
-                                RunPhase::Failed => ExecStatus::Failed,
-                                RunPhase::Done => ExecStatus::Done,
-                                RunPhase::Running | RunPhase::Parked => ExecStatus::Awaiting,
-                            };
-                            if matches!(
-                                overlay.record.status,
-                                ExecStatus::Failed | ExecStatus::Denied
-                            ) {
+                            if phase == RunPhase::Done {
+                                overlay.record.status = ExecStatus::Done;
+                            } else {
+                                overlay.record.status = ExecStatus::Denied;
                                 overlay.is_error = true;
                             }
+                        } else if phase != RunPhase::Done && overlay.record.status == ExecStatus::Intent {
+                            // The kernel sends no event for a call the stop cut off.
+                            overlay.record.status = ExecStatus::Unknown;
                         }
                     }
                 }
@@ -3101,120 +3019,6 @@ impl ClientState {
             new_branch_name,
             op_id,
         })
-    }
-
-    /// Checks whether a `ToolCall` on the active path is settled or waiting across sibling branches.
-    pub fn parallel_call_status(&self, call_node_id: i64) -> ParallelCallBranchStatus {
-        let active_path = self.active_branch_path();
-        if active_path.iter().any(|n| {
-            matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
-                && n.call_node_id == Some(call_node_id)
-        }) {
-            return ParallelCallBranchStatus::SettledOnActive;
-        }
-
-        let active_bid = self.active_branch_id().unwrap_or("");
-        if let Some(ov) = self.execs.get(&call_node_id) {
-            let active_run_owns = self.active_runs.get(active_bid).is_some_and(|r| {
-                r.run_id == ov.record.run_id
-                    && matches!(r.phase, RunPhase::Running | RunPhase::Parked)
-            });
-            if (ov.needs_approval && ov.pending_approval.is_some())
-                || active_run_owns
-                || matches!(ov.record.status, ExecStatus::Unknown | ExecStatus::Approved)
-            {
-                return ParallelCallBranchStatus::SettledOnActive;
-            }
-        }
-        for (bid, branch) in &self.branches {
-            if bid == active_bid {
-                continue;
-            }
-            let path = self.branch_path(bid);
-            if let Some(res_node) = path
-                .iter()
-                .find(|n| n.kind == NodeKind::ToolResult && n.call_node_id == Some(call_node_id))
-            {
-                let overlay = self.execs.get(&call_node_id);
-                let is_err = overlay.is_some_and(|o| {
-                    o.is_error || o.denial_reason.is_some() || o.sandbox_blocked.is_some()
-                }) || res_node
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("is_error"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if is_err {
-                    let denied = overlay
-                        .is_some_and(|o| o.denial_reason.is_some() || o.sandbox_blocked.is_some());
-                    return ParallelCallBranchStatus::FailedOrDeniedOnOther {
-                        branch_name: branch.name.clone(),
-                        denied,
-                    };
-                }
-                return ParallelCallBranchStatus::ResultReadyOnOther {
-                    branch_name: branch.name.clone(),
-                    duration_ms: overlay.and_then(|o| o.duration_ms),
-                };
-            }
-            if path.iter().any(|n| n.id == call_node_id)
-                && self
-                    .active_runs
-                    .get(bid)
-                    .is_some_and(|r| r.phase == RunPhase::Running)
-            {
-                return ParallelCallBranchStatus::RunningOnOther {
-                    branch_name: branch.name.clone(),
-                };
-            }
-        }
-
-        if self.execs.get(&call_node_id).is_some_and(|ov| {
-            ov.sandbox_details.is_some()
-                || ov.sandbox_blocked.is_some()
-                || ov.sandbox_failure.is_some()
-                || ov.had_approval
-        }) {
-            return ParallelCallBranchStatus::SettledOnActive;
-        }
-
-        ParallelCallBranchStatus::NotRun
-    }
-
-    /// Adopts a completed `exec` receipt from `source_branch` without re-executing the tool.
-    pub fn adopt_receipt(
-        &mut self,
-        call_node_id: i64,
-        source_branch: &str,
-    ) -> Option<ClientIntent> {
-        let session_uid = self.session.as_ref()?.uid.clone();
-        let branch_id = self.session.as_ref()?.active_branch.clone();
-        let op_id = self.next_op_id();
-        Some(ClientIntent::AdoptReceipt {
-            session_uid,
-            branch_id,
-            call_node_id,
-            source_branch: source_branch.to_owned(),
-            op_id,
-        })
-    }
-
-    /// Returns any late completed `ToolResult` branch name if `call_node_id` was skipped on active.
-    pub fn late_receipt_branch(&self, call_node_id: i64) -> Option<String> {
-        let active_bid = self.active_branch_id().unwrap_or("");
-        for (bid, branch) in &self.branches {
-            if bid == active_bid {
-                continue;
-            }
-            if self
-                .branch_path(bid)
-                .iter()
-                .any(|n| n.kind == NodeKind::ToolResult && n.call_node_id == Some(call_node_id))
-            {
-                return Some(branch.name.clone());
-            }
-        }
-        None
     }
 
     /// True when the client is inspecting a team member session in strictly read-only mode.
@@ -4066,16 +3870,6 @@ impl ClientState {
             })
     }
 
-    pub(crate) fn has_unknown_skip(&self, call_id: i64) -> bool {
-        self.active_branch_path()
-            .iter()
-            .any(|node| node.call_node_id == Some(call_id) && is_unknown_skip(node))
-    }
-
-    pub(crate) fn is_read_only_unknown(&self, call_id: i64) -> bool {
-        self.is_archived_unknown(call_id) || self.has_unknown_skip(call_id)
-    }
-
     fn ingest_exec_record(&mut self, rec: ExecRecord) {
         let call_id = rec.call_node_id;
         let tool_name = match rec.class {
@@ -4749,22 +4543,6 @@ mod tests {
                 "op-test-tab-1",
             ),
             (
-                json!({"kind":"adopt_receipt", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "source_branch":"main", "op_id":"adopt"}),
-                "adopt",
-            ),
-            (
-                json!({"kind":"run_tool_here", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "op_id":"run"}),
-                "run",
-            ),
-            (
-                json!({"kind":"mark_tool_skipped", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "op_id":"skip"}),
-                "skip",
-            ),
-            (
-                json!({"kind":"resolve_unknown_exec", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "mark_done":true, "op_id":"resolve"}),
-                "resolve",
-            ),
-            (
                 json!({"kind":"sandbox_allow_once", "session_uid":"session", "branch_id":"topic", "call_node_id":8, "grant":{"adds":[{"kind":"read_path","path":"notes.txt"}],"fingerprint":"example"}, "op_id":"allow"}),
                 "allow",
             ),
@@ -4814,7 +4592,7 @@ mod tests {
                 .collect()
         );
 
-        let old_address = ClientIntent::RunToolHere {
+        let old_address = ClientIntent::SandboxKeepDenied {
             session_uid: "session".to_owned(),
             branch_id: "main".to_owned(),
             call_node_id: 8,

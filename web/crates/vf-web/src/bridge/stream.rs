@@ -9,7 +9,7 @@ use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
 use crate::state::{
     ClientState, SandboxDecisionState, SandboxFailureKind, SandboxUiDetails, abbreviate_home,
-    grant_allows_elevation,
+    grant_allows_elevation, is_unknown_skip,
 };
 use crate::stream::{
     ChangedFile, CommandJob, SandboxRow, SessionMessageMeta, StreamAttachment, StreamCard, StreamTurn,
@@ -977,6 +977,26 @@ pub(crate) fn sandbox_copy_text(state: &ClientState, call_id: i64) -> Option<Str
     Some(lines.join("\n"))
 }
 
+/// How a call without a reported result ended, once its run stopped. The path decides first, because
+/// `execs` also holds what other branches did with the same call.
+fn stopped_status(
+    state: &ClientState,
+    node: &vf_harness_proto::tree::Node,
+    result: Option<&vf_harness_proto::tree::Node>,
+) -> Option<ToolStatus> {
+    use vf_harness_proto::tree::ExecStatus;
+    let exec = state.execs.get(&node.id).map(|exec| exec.record.status);
+    let unknown = match result {
+        Some(result) if result.kind == NodeKind::SkippedToolResult => is_unknown_skip(result),
+        Some(_) => return None,
+        None if state.is_archived_unknown(node.id) || exec == Some(ExecStatus::Unknown) => true,
+        None if matches!(exec, Some(ExecStatus::Done | ExecStatus::Failed))
+            || state.turn_run_alive(state.active_branch_id().unwrap_or("main")) => return None,
+        None => false,
+    };
+    Some(if unknown { ToolStatus::Unknown } else { ToolStatus::Skipped })
+}
+
 fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: Option<&vf_harness_proto::tree::Node>, wall_ms: u64, run_active: bool) -> TurnBlock {
     use crate::proc_popover::{elapsed_ms, elapsed_text};
     use vf_harness_proto::jobs::JobStatus;
@@ -1010,8 +1030,9 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         .unwrap_or("tool");
     let meta_args = node.meta.as_ref().and_then(|m| m.get("args"));
     let started_ms = node.created_ms.max(0) as u64;
+    let stopped = stopped_status(state, node, result);
     let Some(exec) = state.execs.get(&node.id) else {
-        let live_tail = (meta_tool == "bash" && run_active)
+        let live_tail = (meta_tool == "bash" && run_active && stopped.is_none())
             .then(|| state.live_output.get(&node.id))
             .flatten()
             .and_then(|tail| {
@@ -1022,7 +1043,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
             node_id: node.id,
             tool: meta_tool.to_owned(),
             summary: tool_summary(meta_tool, &serde_json::Value::Null, meta_args),
-            status: ToolStatus::Running,
+            status: stopped.unwrap_or(ToolStatus::Running),
             duration_ms: None,
             output: String::new(),
             changed: None,
@@ -1082,6 +1103,28 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
             busy: exec.sandbox_decision != SandboxDecisionState::None,
         });
     }
+    let summary = exec_summary(state, exec, meta_args);
+    let request_preview = show_step_request_preview(&exec.tool_name)
+        .then(|| build_approval_preview(&exec.tool_name, effective_args, workspace_root));
+    if let Some(status) = stopped {
+        return TurnBlock::Tool(ToolStep {
+            node_id: node.id,
+            tool: exec.tool_name.clone(),
+            summary,
+            status,
+            duration_ms: None,
+            output: String::new(),
+            changed: None,
+            approved_by_rule: exec.approved_by_rule.clone(),
+            policy_blocked: false,
+            sandbox: None,
+            sandbox_allowed_once: false,
+            request_preview,
+            plugin_page: None,
+            live_tail: None,
+            started_ms,
+        });
+    }
     let failed = !policy_blocked
         && (exec.is_error
             || exec.sandbox_failure.is_some()
@@ -1089,7 +1132,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
             || matches!(exec.record.status, ExecStatus::Failed | ExecStatus::Denied));
     let done = policy_blocked
         || failed
-        || matches!(exec.record.status, ExecStatus::Done | ExecStatus::Unknown);
+        || exec.record.status == ExecStatus::Done;
     let edits_file = matches!(exec.tool_name.as_str(), "edit" | "write");
     let changed = (edits_file && !failed && !policy_blocked)
         .then(|| exec_changed_path(exec))
@@ -1107,7 +1150,6 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         .clone()
         .or_else(|| exec.sandbox_failure.clone())
         .unwrap_or_else(|| exec.raw_output.clone());
-    let summary = exec_summary(state, exec, meta_args);
     let live_tail = (exec.tool_name == "bash" && !done && run_active)
         .then(|| state.live_output.get(&node.id))
         .flatten()
@@ -1120,8 +1162,6 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
     } else {
         exec.duration_ms
     };
-    let request_preview = show_step_request_preview(&exec.tool_name)
-        .then(|| build_approval_preview(&exec.tool_name, effective_args, workspace_root));
     let plugin_page = result.and_then(|result| result.meta.as_ref()?.get("plugin_id")?.as_str())
         .and_then(|id| state.plugin_pages().find(|(plugin, view)| plugin.plugin_id == id && view.param.is_none()
             && view.data.values().any(|source| source == "receipts")))

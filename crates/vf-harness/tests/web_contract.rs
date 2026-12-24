@@ -1063,7 +1063,7 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
         (
             "Action",
             "action",
-            json!({"addr": addr, "op": "a", "instance": "host", "view_revision": 2, "action_id": "mark_tool_skipped", "input": {"call_node_id": 1}}),
+            json!({"addr": addr, "op": "a", "instance": "host", "view_revision": 2, "action_id": "toggle_plugin_disabled", "input": {"plugin_id": "missing", "disabled": true}}),
         ),
         (
             "CreateTeam",

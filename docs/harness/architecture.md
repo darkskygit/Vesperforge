@@ -104,8 +104,8 @@ metadata (`team_creation`, `team_member_profile`, `team_question`, `team_retirem
 
 ### Deterministic Boundary Contracts
 
-1. **Moving a head mid-batch**. Moving a branch pointer can adopt a completed receipt from another branch. A new prompt settles
-   unresolved calls as `skipped_tool_result` before appending input. Late receipts from a fenced run extend its own tail.
+1. **Moving a head mid-batch**. A new prompt settles unresolved calls as `skipped_tool_result` before appending input. Late receipts
+   from a fenced run extend its own tail.
 2. **History edits**. Text overrides are immutable nodes targeting an ancestor. Projection applies them on that path, and moving the
    head back restores earlier history.
 3. **Crash recovery across processes**. Each process holds an OS lock on `<data-dir>/locks/proc-<owner>.lock` (`ProcLock` v4). A
@@ -247,7 +247,7 @@ hash (a successful exchange clears prior strikes, cancellation, revocation and r
 | `ViewSpec` construct | Data binding and interaction contract |
 | --- | --- |
 | `list` (`key`, `group_by`, `flat_map`) | `key` preserves row actions across reordering (skips missing/duplicate keys). `group_by` preserves first-seen order. `flat_map(list, expr)` expands arrays one level within expression budgets. |
-| `CollectionQuerySpec` | Cursor-paged read tool without confirmation. Auto-advances through at most 8 consecutive empty pages with `next_cursor`, then shows `Load more`. Arg changes reset rows and selection. Live-source refreshes pass `anchor_item_key`, and the tool returns a first page reaching that row within its own cap (200 rows for the bundled media query). The list keeps its scroll reserve across overlapping refreshes and shrinks it as the user scrolls up. Selected rows on unloaded pages keep their last data until an uncollapsed final page settles and drops missing keys. |
+| `CollectionQuerySpec` | Cursor-paged read tool without confirmation. Auto-advances through at most 8 empty pages in a row with `next_cursor`, then shows `Load more`. Arg changes reset rows and selection. Live-source refreshes pass `anchor_item_key` so page one reaches that row, up to 200 rows for the bundled media query. Past that cap a refresh loses the scroll position. While rows reload, the list keeps blank space at its old height that shrinks as the user scrolls up. Selected rows on unloaded pages keep their last data until an uncollapsed final page settles and drops missing keys. |
 | `picker` | Queries only while open (`q`, `limit: 50`, `group?`, `cursor?`), returning `items`, `total`, optional `pinned_selected`, `groups` and `next_cursor`. `on_select` binds `$item` and `$local.value`. |
 | `segmented_text`, `scroll_to` | Segments carry IDs, text, optional source labels, actions and UTF-8 cut offsets. `scroll_to` jumps to `anchor_id` and restores offset on toggle-off within 2 px. |
 | `stage`, `aspect_box` | `stage` binds `images_expr` (<= 4 images) or `selection_list` (2-4 selected rows). `aspect_box` binds `width_expr`, `height_expr` and normalized `boxes_expr` (`id`, `x`, `y`, `w`, `h`, `tone?`). |
@@ -545,7 +545,7 @@ non-printable/non-serializable and zeroizes on drop, and tests use deterministic
 | Headless `run` | No | No | No | No | No |
 | Team member or mail wake | No | No | No | Writable preset | No |
 | Subtask | Inherits parent | No | No | No | No |
-| Tool retry or plugin UI action | Retry inherits host | No | Retry inherits host | No | No |
+| Plugin UI action | Inherits host | No | Inherits host | No | No |
 
 ### Background Jobs, Memory and Search
 

@@ -410,11 +410,16 @@ impl FixturePath {
                 TurnBlock::Tool(step) => {
                     let args = step.changed.as_ref().map(|f| file_args(&f.path, f.added, f.removed))
                         .unwrap_or_else(|| json!({"path": step.summary, "command": step.summary}));
-                    let settled = step.status != ToolStatus::Running;
-                    self.tool(Some(step.node_id), &step.tool, args, settled.then(|| (step.output.as_str(), json!({
+                    let settled = !matches!(step.status, ToolStatus::Running | ToolStatus::Unknown | ToolStatus::Skipped);
+                    let call = self.tool(Some(step.node_id), &step.tool, args, settled.then(|| (step.output.as_str(), json!({
                         "tool": step.tool, "duration_ms": step.duration_ms, "is_error": step.status == ToolStatus::Failed,
                         "approved_by_rule": step.approved_by_rule, "policy_blocked": step.policy_blocked.then_some("plan"),
                     }))), ms);
+                    if matches!(step.status, ToolStatus::Unknown | ToolStatus::Skipped) {
+                        let unknown = (step.status == ToolStatus::Unknown).then_some("unknown");
+                        self.node(None, NodeKind::SkippedToolResult, "", json!({"is_error": true, "status": unknown}), ms)
+                            .call_node_id = Some(call);
+                    }
                 }
                 TurnBlock::Summary { node_id, text, tokens, .. } => {
                     let meta = tokens.map_or(Value::Null, |(before, after)| json!({"before": before, "after": after}));
@@ -907,6 +912,13 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
     })
 }
 
+fn with_status(block: TurnBlock, status: ToolStatus) -> TurnBlock {
+    match block {
+        TurnBlock::Tool(step) => TurnBlock::Tool(ToolStep { status, ..step }),
+        other => other,
+    }
+}
+
 /// A finished turn whose steps fold into one work row, then a turn whose steps stand alone.
 fn work_turns() -> Vec<StreamTurn> {
     let turn = |node_id: i64, prompt: &str, blocks: Vec<TurnBlock>| StreamTurn {
@@ -1223,7 +1235,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-steered", "review-worktree-420",
     "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer",
     "sandbox-denied", "sandbox-failed", "sandbox-protected", "sandbox-waiting", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
-    "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
+    "step-rule-marker", "step-unsettled", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict",
     "team-context-lead-running", "team-context-model", "team-context-model-menu", "team-drafting", "team-eight",
@@ -3147,13 +3159,24 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
             );
             Some(base_shell(vec![t], None))
         }
+        "step-unsettled" => {
+            // A stop cut off the edit and the queued command never ran. The second turn ends in one.
+            let first = mk_turn(1, "Add a retry with backoff to fetch().", false, false, false, vec![
+                tool(10, "read", "src/net.rs", 12, None),
+                with_status(tool(11, "edit", "src/net.rs", 0, None), ToolStatus::Unknown),
+                with_status(tool(12, "bash", "cargo test -p net", 0, None), ToolStatus::Skipped),
+                TurnBlock::Prose("The run stopped before the edit reported back.".to_owned()),
+            ]);
+            let last = mk_turn(20, "Run the tests again.", false, false, false, vec![
+                with_status(tool(21, "bash", "cargo test -p net -- retry", 0, None), ToolStatus::Unknown),
+            ]);
+            let mut d = base_shell(vec![first, last], None);
+            d.open_work = vec![(1, 0)];
+            Some(d)
+        }
         "step-live-work-and-tools" => {
             // A live work row with its running step, a change pill and two failures, opened to
             // show the running tool row with its spinner.
-            let with_status = |block: TurnBlock, status: ToolStatus| match block {
-                TurnBlock::Tool(step) => TurnBlock::Tool(ToolStep { status, ..step }),
-                other => other,
-            };
             let t = mk_turn(
                 1,
                 "Add a retry with backoff to fetch() and keep the tests green.",

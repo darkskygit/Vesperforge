@@ -200,6 +200,31 @@ fn aggregate_multi_window_dock_badge_deduplicates_same_session_and_sums_distinct
 }
 
 #[test]
+fn a_sandbox_wait_counts_once_across_windows() {
+    let mut fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json"))
+            .expect("fixture");
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(serde_json::from_value(fixture["waiting"].take()).expect("snapshot"));
+    let waiting = WindowBadgeEntry::from_app(&app, true);
+    assert_eq!(waiting.pending_local, 1);
+
+    let other = WindowBadgeEntry {
+        active_session_uid: Some("s2".to_owned()),
+        pending_local: 0,
+        asks_you_session_uids: vec!["sandbox-1".to_owned()],
+        away_mark: None,
+        window_focused: false,
+    };
+    for entries in [vec![waiting.clone()], vec![waiting, other]] {
+        assert_eq!(
+            aggregate_multi_window_dock_badge(&entries).as_deref(),
+            Some("1")
+        );
+    }
+}
+
+#[test]
 fn multi_window_schedule_ignores_hidden_windows_and_picks_min_deadline() {
     let base = Instant::now();
     let t_hidden = base + Duration::from_millis(5);

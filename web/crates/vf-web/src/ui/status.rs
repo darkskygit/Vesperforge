@@ -9,6 +9,7 @@ pub(crate) enum StatusDot {
     Attention,
     Failed,
     Inactive,
+    Skipped,
     Ready,
     Active,
     Unread,
@@ -36,6 +37,12 @@ pub(crate) fn status_dot(scene: &mut SceneBuilder, pal: &Palette2026, x: f32, cy
         }
         StatusDot::Inactive => {
             scene.stroke_rect(rect, pal.fg3, crate::tokens::DOT_STROKE, radius, false);
+            return;
+        }
+        StatusDot::Skipped => {
+            for dash in 0..6 {
+                scene.arc(x + radius, cy, 4.5, dash as f32 * 60.0 - 13.0, 26.0, pal.fg3, vf_gpui::scene::ICON_STROKE);
+            }
             return;
         }
         StatusDot::Attention => pal.amber_dot,
