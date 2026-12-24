@@ -487,18 +487,6 @@ impl VfWebApp {
             }
             return true;
         }
-        if action == "member:back_to_team" {
-            let team_id = payload
-                .parse::<i64>()
-                .ok()
-                .or_else(|| self.state.member_view.as_ref().and_then(|m| m.team_id))
-                .or_else(|| self.team.as_ref().map(|t| t.snapshot.team));
-            self.state.close_member_view();
-            if let Some(team_id) = team_id {
-                intents.push(ClientIntent::OpenTeam { team_id });
-            }
-            return true;
-        }
         if action == "team:load_patch" {
             if let Some(team) = self.team.as_mut()
                 && !payload.is_empty()
@@ -885,17 +873,6 @@ impl VfWebApp {
                     self.set_focused_node(Some(cid));
                 }
             }
-            "card:toggle_raw" => {
-                if let Ok(nid) = payload.parse::<i64>() {
-                    self.toggle_raw_with_anchor(nid);
-                }
-            }
-            "card:copy_frozen_args" => {
-                if let Ok(cid) = payload.parse::<i64>() {
-                    self.set_focused_node(Some(cid));
-                    self.copy_frozen_args(cid, intents);
-                }
-            }
             "sandbox:copy_details" => {
                 if let Ok(cid) = payload.parse::<i64>()
                     && let Some(text) = crate::bridge::sandbox_copy_text(&self.state, cid)
@@ -952,43 +929,6 @@ impl VfWebApp {
                     );
                 }
             }
-            "parallel:adopt" => {
-                if let Ok(v) = serde_json::from_str::<Value>(payload)
-                    && let (Some(cid), Some(src)) = (
-                        v.get("call_node_id").and_then(Value::as_i64),
-                        v.get("source_branch").and_then(Value::as_str),
-                    )
-                    && let Some(intent) = self.state.adopt_receipt(cid, src)
-                {
-                    intents.push(intent);
-                }
-            }
-            "parallel:run_here" => {
-                if let Ok(cid) = payload.parse::<i64>()
-                    && !self.state.is_read_only_unknown(cid)
-                {
-                    let op_id = self.state.next_op_id();
-                    intents.push(ClientIntent::RunToolHere {
-                        session_uid,
-                        branch_id,
-                        call_node_id: cid,
-                        op_id,
-                    });
-                }
-            }
-            "parallel:skip" => {
-                if let Ok(cid) = payload.parse::<i64>()
-                    && !self.state.is_read_only_unknown(cid)
-                {
-                    let op_id = self.state.next_op_id();
-                    intents.push(ClientIntent::MarkToolSkipped {
-                        session_uid,
-                        branch_id,
-                        call_node_id: cid,
-                        op_id,
-                    });
-                }
-            }
             "exec:mark_done" | "exec:run_again" => {
                 if let Ok(cid) = payload.parse::<i64>()
                     && !self.state.is_read_only_unknown(cid)
@@ -1033,9 +973,6 @@ impl VfWebApp {
                 } else if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id) {
                     intents.push(intent);
                 }
-            }
-            "composer:cancel_fork_edit" => {
-                self.composer.cancel_fork_edit(&session_uid, &branch_id);
             }
             "composer:toggle_model_menu" => {
                 self.composer.model_menu_open = !self.composer.model_menu_open;
@@ -1104,9 +1041,6 @@ impl VfWebApp {
             "shortcuts:close" => {
                 self.shortcuts_open = false;
             }
-            "composer:queue" => {
-                self.queue_composer_draft(&session_uid, &branch_id);
-            }
             "composer:queue_steer" => {
                 if let Some(intent) = self.steer_queued_now(&session_uid, &branch_id, payload) {
                     intents.push(intent);
@@ -1163,14 +1097,6 @@ impl VfWebApp {
             "composer:stop" => {
                 if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
                     intents.push(intent);
-                }
-            }
-            "composer:inspect" => {
-                if !session_uid.is_empty() && !payload.is_empty() {
-                    intents.push(ClientIntent::CheckoutBranch {
-                        session_uid,
-                        branch_id: payload.to_owned(),
-                    });
                 }
             }
             "composer:pick_attachments" => {
@@ -1302,7 +1228,6 @@ impl VfWebApp {
                     self.state.popover_overflow_plugin = None;
                 }
             }
-            "ring0:toggle_sidebar" => self.toggle_sidebar_left(),
             "ring0:hand_off" => self.hand_off(intents),
             "sessions:noop" => {}
             "sessions:new_menu" => {
@@ -1551,8 +1476,7 @@ impl VfWebApp {
                     });
                 }
             }
-            "topbar:worktree_info" | "team:bento_scroll" => {}
-            "ring0:toggle_inspector" => self.toggle_sidebar_right(),
+            "topbar:worktree_info" => {}
             "health_pop:toggle_details" => {
                 if !self
                     .state
@@ -1759,11 +1683,6 @@ impl VfWebApp {
                 self.host_menu_open = false;
                 intents.push(ClientIntent::ReconnectStream);
             }
-            "ring0:jump_running_branch" => {
-                if let Some(intent) = self.state.checkout_branch(payload) {
-                    intents.push(intent);
-                }
-            }
             "ring0:retry_plugin" => {
                 if let Ok(value) = serde_json::from_str::<Value>(payload)
                     && let Some(id) = value["plugin_id"].as_str()
@@ -1787,7 +1706,7 @@ impl VfWebApp {
             // Regions that only swallow a click so it does not reach what lies below.
             "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
             | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
-            | "turn:hover" | "dialog:surface" | "team:post_hover" | "team:sticky_surface" | "team:delivery" | "btw:card" => {}
+            | "turn:hover" | "dialog:surface" | "team:post_hover" | "team:delivery" | "btw:card" => {}
             "composer:attach" => {
                 return self.handle_hit_action("composer:pick_attachments", payload, intents);
             }
@@ -2021,14 +1940,6 @@ impl VfWebApp {
             }
             "team:recipient_menu" => {
                 self.recipient_menu_open = self.team.as_ref().is_some_and(|team| team.reply_to.is_none()) && !self.recipient_menu_open;
-            }
-            "team:toggle_external" => {
-                let next = !self.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
-                return self.handle_hit_action(
-                    "team:toggle_external_inbox",
-                    if next { "on" } else { "off" },
-                    intents,
-                );
             }
             "topbar:crumb" => {
                 self.command_palette_open = true;
@@ -2602,7 +2513,7 @@ impl VfWebApp {
         intents: &mut Vec<ClientIntent>,
     ) -> bool {
         match action {
-            "rollback:noop" | "card:menu_noop" | "toast:bg" => {}
+            "rollback:noop" | "toast:bg" => {}
             "toast:action" => {
                 if let Some(toast) = self.undo_toast.take() {
                     if toast.action == "plugin:undo" {
@@ -2632,28 +2543,6 @@ impl VfWebApp {
             "rollback:open" => {
                 if let Ok(nid) = payload.parse::<i64>() {
                     self.open_rollback_for_node(nid, intents);
-                }
-            }
-            "rollback:open_range" => {
-                if let Some((a, t)) = payload.split_once(':')
-                    && let (Ok(anchor), Ok(tip)) = (a.parse::<i64>(), t.parse::<i64>())
-                {
-                    if self.state.run_blocks_rollback() {
-                        self.state.toast = Some(ToastMessage {
-                            text: "Stop the run first. A running tool can write the same files."
-                                .to_owned(),
-                            tone: ToastTone::Warning,
-                        });
-                    } else {
-                        self.request_rollback_preflight(
-                            RollbackRequest::Range {
-                                anchor: Some(anchor),
-                                tip,
-                            },
-                            None,
-                            intents,
-                        );
-                    }
                 }
             }
             "rollback:retry" => {

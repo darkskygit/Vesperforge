@@ -3216,11 +3216,6 @@ impl ClientState {
         self.member_view.is_some()
     }
 
-    /// Exits the read-only member detail view back to the team or normal view.
-    pub fn close_member_view(&mut self) {
-        self.member_view = None;
-    }
-
     /// True when the active branch is idle and ready for fork-and-edit actions.
     pub fn can_fork_edit(&self) -> bool {
         if self.is_read_only_member() {

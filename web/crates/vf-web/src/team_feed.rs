@@ -1063,7 +1063,7 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains(PROMPT)));
         assert!(!texts.iter().any(|t| t.contains("Internal lead reasoning") || t.contains("Unpublished lead text")));
         assert!(!frame.hit_regions.iter().any(|h| matches!(h.action.as_str(),
-            "turn:toggle_work" | "turn:toggle_step" | "team:bento_scroll" | "team:sticky_surface")));
+            "turn:toggle_work" | "turn:toggle_step")));
         assert!(!frame.hit_regions.iter().any(|h| h.action == "team:peek"), "idle team draws no live stage");
     }
 

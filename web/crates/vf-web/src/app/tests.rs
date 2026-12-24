@@ -1443,8 +1443,7 @@ fn alt_enter_never_queues_an_image_a_text_only_model_cannot_read() {
     app.composer.focused = true;
     image_draft(&mut app, ready());
     alt_enter(&mut app);
-    let mut intents = Vec::new();
-    app.handle_hit_action("composer:queue", "", &mut intents);
+    assert!(!app.queue_composer_draft("rich", "main"));
     let draft = app.composer.draft_for("rich", "main");
     assert!(draft.queued.is_empty(), "model-a reads text only");
     assert_eq!((draft.text.as_str(), draft.attachments.len()), ("look", 1), "the draft stays in the composer");
@@ -1801,7 +1800,7 @@ fn restored_denial_replaces_removed_arguments_in_card_and_copy() {
         if text.contains("draft.txt") || text.contains("draft content")))
     );
     let mut intents = Vec::new();
-    app.handle_hit_action("card:copy_frozen_args", "1", &mut intents);
+    app.copy_frozen_args(1, &mut intents);
     let [ClientIntent::CopyText { text }] = intents.as_slice() else {
         panic!("missing copied frozen arguments");
     };
@@ -8354,10 +8353,6 @@ fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
             assert_eq!(first.scene.overlay, second.scene.overlay, "{name} {width}");
             if name == "team-archived" {
                 assert!(first.composer_placeholder.is_empty());
-            }
-            if name == "team-sticky" {
-                assert!(first.scene.hit_regions.iter().all(|hit| hit.action != "team:sticky_surface"),
-                    "no sticky Bento member strip at {width}");
             }
             assert!(first.scene.hit_regions.iter().all(|hit| {
                 !["nav:", "branch:"].iter().any(|prefix| hit.action.starts_with(prefix))

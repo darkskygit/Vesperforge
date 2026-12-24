@@ -2340,7 +2340,7 @@ mod selection_tests {
     fn every_sidebar_control_opens_overlay_drawer_when_rail_blocked_or_flips_rail() {
         use crate::app::UiEvent;
         use crate::inspector::RightStageMode;
-        let controls: [(&str, fn(&mut VfWebApp)); 3] = [
+        let controls: [(&str, fn(&mut VfWebApp)); 2] = [
             ("topbar", |app| {
                 app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
             }),
@@ -2353,9 +2353,6 @@ mod selection_tests {
                     key: "b".to_owned(),
                     repeat: false,
                 });
-            }),
-            ("host menu", |app| {
-                app.handle_hit_action("ring0:toggle_sidebar", "", &mut Vec::new());
             }),
         ];
         let close_methods: [(&str, fn(&mut VfWebApp, fn(&mut VfWebApp))); 3] = [
