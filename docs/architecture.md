@@ -34,7 +34,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 ## 3. Ragged Cohort Prefill and Multi-Stream Batched MTP Decode
 
-### Ragged Cohort Prefill (`vf_text_cohort_prefill_p`)
+### Ragged Cohort Prefill
 The cohort entry point sends each segment with its own positions and state.
 Whole-cohort stateless operators share weights across all rows. Stateful
 operators preserve the same within-segment ordering as a standalone run.
@@ -47,14 +47,12 @@ operators preserve the same within-segment ordering as a standalone run.
   normalization and dispatch-map construction. NAX can fuse affine prefill
   up-mixes when the quantization group divides the projection rank. Narrow
   one-to-four output row projections on GPU support group-32, group-64, and
-  group-128 4-bit, 5-bit, 6-bit, and 8-bit affine weights at `0 ULP`
-  (`VESPERFORGE_NARROW_ROW_QMV=0` selects the stock gathered projection).
+  group-128 4-bit, 5-bit, 6-bit, and 8-bit affine weights at `0 ULP`.
 - **Qwen full attention** fuses Q and K RMSNorm, position-based partial RoPE
   and head-major layout conversion at `0 ULP` across prefill and decode.
 - **Qwen3.5 residual normalization** fuses post-attention BF16 addition and
-  RMSNorm at `0 ULP` in `vf_qwen35_residual_rms_norm_bf16` up to width 8,192.
+  RMSNorm at `0 ULP` up to width 8,192.
   Above width 4,096 a first-use BF16 probe checks reduction order.
-  `VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM=0` selects the stock path.
 
 ### Concurrent Decode and `2W`-Row Batched MTP
 - **Cross-lane weight sharing (`row_exact_qmv`)**: Ready lanes (`W = 1..4`) evaluate dense, shared-expert, GDN/KDA, QSA/MLA, and readout projections in one weight pass while preserving per-row reduction order (`0 ULP` vs single-lane decode), with register-tiled BF16 kernels for 4-, 6-, and 8-bit projections at 4, 6, 8, 12, and 16 rows.
@@ -65,10 +63,9 @@ operators preserve the same within-segment ordering as a standalone run.
   streams after each configured layer and stores the feature in BF16. A causal Qwen4-35B-A3B
   draft reads the learned attention mix at the next layer. If a draft declares
   `dflash_config.target_hidden_reduction`, it must match the target capture. On GPU, the
-  five-layer DFlash2 block proposal fuses Q and K RMSNorm with precise NeoX RoPE in
-  `vf_dflash2_prep_qk_rope` and fuses FP32-compute BF16 SwiGLU in `vf_dflash2_swiglu_f32_bf16`
-  at `0 ULP` (`VESPERFORGE_DFLASH2_FUSED_DRAFT=0` selects the stock path).
-- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass. On GPU, `native/qwen27_mtp.hpp` fuses embedding and hidden RMSNorm concatenation in `vf_qwen27_mtp_fuse_norms_bf16` (`VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS=0` selects the stock path) and reuses `qwen35::residual_rms_norm_bf16` and `qwen35::swiglu_exact` at `0 ULP`. Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B shortlist drafting share a two-pass GPU argmax kernel (`vf_mtp_shortlist_argmax_p1` and `vf_mtp_shortlist_argmax_p2`) at `0 ULP` (`VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX=0` selects the stock path):
+  five-layer DFlash2 block proposal fuses Q and K RMSNorm with precise NeoX RoPE
+  and fuses FP32-compute BF16 SwiGLU at `0 ULP`.
+- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass. On GPU, Qwen3.8-27B MTP fuses embedding and hidden RMSNorm concatenation and reuses fused residual RMSNorm and SwiGLU at `0 ULP`, while Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B shortlist drafting share a two-pass GPU argmax kernel at `0 ULP`:
   - Flash-Next and Qwen4 can load a standalone GGUF MTP head. Its layer,
     required weights and geometry must match the trunk. The converted weight
     cache and disk snapshots bind the external head's path and file digest.
