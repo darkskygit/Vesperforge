@@ -70,10 +70,8 @@ jobs:
           tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
           echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
 
-      - name: Test engine unit targets and server
-        run: |
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --lib --bins --locked
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vf-serve --lib --bins --tests --locked
+      - name: Test engine library
+        run: DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --lib --locked
 
   engine-integration:
     runs-on: macos-26
@@ -103,7 +101,37 @@ jobs:
           tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
           echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
 
-      - name: Test engine integration targets and CLI
+      - name: Test engine binaries and integration targets
+        run: DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --bins --test '*' --locked
+
+  engine-crates:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: engine-crates-macos
+
+      - name: Fetch Apple MLX
         run: |
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --test '*' --locked
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vf-cli --bins --tests --locked
+          tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
+          echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
+
+      # One command resolves dependency features once, so the engine library compiles once for both crates.
+      - name: Test server and CLI crates
+        run: DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vf-serve -p vf-cli --lib --bins --tests --locked
