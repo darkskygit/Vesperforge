@@ -180,6 +180,50 @@ fn a_gallery_cell_runs_its_corner_action_without_opening_unless_a_refresh_runs_o
 }
 
 #[test]
+fn a_tile_shows_its_subtitle_on_a_plate_clear_of_the_other_corners() {
+    // A narrow tile puts the label below the star. A strip tile is too short for that and may cut the label.
+    for (layout, touch) in ["wide", "narrow", "strip"].into_iter().flat_map(|layout| [(layout, true), (layout, false)]) {
+        let strip = layout == "strip";
+        let mut items = rows(0..4);
+        for (i, draft) in [(0, true), (1, true), (3, true)] { items[i]["draft"] = json!(draft); }
+        items[0]["starred"] = json!(true);
+        items[3]["pending"] = json!(true);
+        if layout == "narrow" { for item in &mut items { item["width"] = json!(600); item["height"] = json!(1200); } }
+        let shape = if strip { json!({"kind":"horizontal_strip","height_px":72}) } else { json!({"kind":"justified_rows","target_height_px":120}) };
+        let mut extra = json!({"layout":shape,"selection_bar":[{"kind":"button","label":"Compare","action":set("batch")}],"template":{"kind":"item","title":"{$item.name}",
+            "subtitle":"{$item.draft ? \"Draft\" : \"\"}","action":set("opened")}});
+        if !strip {
+            extra["template"]["actions"] = json!([{"kind":"button","label":"Keep","icon":"star","action":set("kept")}]);
+        }
+        let mut app = loaded(extra, touch, SIZE, items);
+        let scene = frame(&mut app, SIZE).0;
+        let labels: Vec<_> = scene.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, x, y, .. } if text == "Draft" || strip && text.starts_with("Dr") => Some((*x, *y)), _ => None }).collect();
+        assert_eq!(labels.len(), 2, "{layout} {touch}");
+        let white = vf_gpui::theme::Color::rgb(255, 255, 255).to_css();
+        for (row, (x, y)) in ["r0", "r1"].into_iter().zip(labels) {
+            let key = format!("s0/0/row/{row}");
+            let cell = target(&scene, "view:media_cell", &key).unwrap();
+            let plate = scene.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::FillRect { rect, color, .. } if *color == crate::tokens::VIEWER_SCRIM.to_css()
+                    && x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() => Some(*rect),
+                _ => None,
+            }).expect("a plate under the label");
+            assert!(plate.intersect(cell) == plate && plate.x - cell.x <= 8.0, "{plate:?} {cell:?}");
+            assert_eq!(plate.y - cell.y <= 8.0, layout != "narrow", "{layout} {touch} {row}: {plate:?}");
+            assert!(scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, color, .. } if text == "Draft" && *color == white)));
+            let star = if touch && !strip { Rect::new(cell.right() - 44.0, cell.y, 44.0, 44.0) }
+                else { Rect::new(cell.right() - 28.0, cell.y + 4.0, 24.0, 24.0) };
+            let check = Rect::new(cell.x, cell.bottom() - 44.0, 44.0, 44.0);
+            for (corner, used) in [(star, row == "r0" || !strip), (check, true)] {
+                let shared = plate.intersect(corner);
+                assert!(!used || shared.w <= 0.0 || shared.h <= 0.0, "{layout} {touch} {row}: {plate:?} {corner:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_gallery_heading_stays_on_top_until_the_next_one_pushes_it() {
     let days = ["Friday", "Thursday", "Monday"];
     let mut items = rows(0..60);

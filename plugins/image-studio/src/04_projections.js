@@ -139,6 +139,7 @@ function* workbenchProjection(data, catalog) {
   const controls = modelControls(catalog, resolved, draft, effective, defaultModelFor(catalog, recipe))
   const selectedTarget = draft.vary?.target
   const blockers = issues.filter(note => note.severity === "error")
+  const tier = draftTier(recipe, resolved.model, draft)
   const summary = blockers.length === 1 ? blockers[0].message : blockers.length > 1 ? `${blockers.length} problems`
     : `${length} ${length === 1 ? "image" : "images"}`
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
@@ -178,12 +179,13 @@ function* workbenchProjection(data, catalog) {
   const upscale = resolved.params.upscale || resolved.params.upscale_scale ? `${resolved.params.upscale_scale ?? 2}x` : "off"
 
   const sourceCount = buildRows.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
+  const fixedNote = controls.precision || controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
     modified, can_save_defaults: recipe.id != null && defaultsModified,
     kept_byte_len: keptByteLen,
-    skip_upscale_once: Boolean(draft.skip_upscale_once),
-    run_positive: draft.run_positive, run_negative: draft.run_negative, tier: draft.tier ?? "standard",
+    skip_upscale_once: Boolean(draft.skip_upscale_once) || tier === "draft",
+    run_positive: draft.run_positive, run_negative: draft.run_negative, tier,
     recipe_label: [...(recipe.subject_ids ?? []).map(id => data.subjects[id]?.value.name).filter(Boolean), recipe.name].join(" / "),
     footer_model: modelLabel(generated?.resolved.model ?? resolved.model) ?? controls.active,
     footer_steps: effective?.steps ?? generated?.profile?.steps ?? resolved.request.steps ?? controls.fixed_steps ?? controls.steps_default,
@@ -218,7 +220,8 @@ function* workbenchProjection(data, catalog) {
     model_words: clipText(resolved.build.filter(row => row.route?.startsWith("block:") && blockKind(data.blocks?.[row.route.slice(6)]?.value) === "model_default").map(row => row.text).join(", "), 160),
     compare_chips: compare.chips,
     adapter_summary_parts: adaptersSummary(resolved.adapters, adaptersModified),
-    fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
+    fixed_note: fixedNote,
+    fixed_message: controls.precision ? `${precisionLabel(controls.precision)} · ${controls.fixed_steps} steps` : fixedNote,
     library_filters: [["", "All"], ["needs_info", "Needs info"], ["unused", "Unused"], ["file_missing", "File missing"], ["unregistered", "Unregistered"]].map(([value, label]) => ({ value, label })),
     summary, issues, ready: report.valid && !catalog.error,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
@@ -319,9 +322,7 @@ function* detail(data, args, catalog) {
     const missing = upscale && !parent
     const notes = [...(missing ? ["Original image is unavailable"] : []), ...blockers.map(row => row.message)]
     shownImage = [image, parent, origin].filter(Boolean).map(row => ({ ordinal: row.ordinal ?? null, blob_hash: row.blob_hash }))
-    const width = image.width ?? effective.width ?? image.result?.width
-    const height = image.height ?? effective.height ?? image.result?.height
-    const seedVal = image.result?.seed ?? effective.seed ?? saved.seed ?? null
+    const { model, size, seed, steps, cfg, sampler, precision } = imageSummaryFields(image)
     const adapters = (saved.loras != null && provenance.adapters != null
       ? provenance.adapters
       : (image.result?.loras ?? saved.loras ?? [])).map((row, idx) => ({
@@ -361,19 +362,13 @@ function* detail(data, args, catalog) {
       upscale_scale: scale,
       retry_upscale: !upscale && provenance.retry_upscale ? { image: path, ...provenance.retry_upscale } : null,
       viewer_index: viewerIndex,
-      footer_summary: upscale && !(parentAvailable && settingsAvailable) ? "Original image unavailable" : "",
       session_title: sessionTitle,
       call_node_id: receipt.call_node_id ?? null,
       session_uid: receipt.session_uid ?? null,
       branch_id: receipt.branch_id ?? null,
       has_frozen: Boolean(provenance.frozen_request),
-      model: effective.model ?? saved.model ?? null,
-      size_text: width && height ? `${width} × ${height}` : null,
-      seed: seedVal,
-      steps: effective.steps ?? saved.steps ?? null,
-      cfg: effective.cfg ?? saved.cfg ?? null,
-      sampler: effective.sampler ?? saved.sampler ?? null,
-      adapters,
+      model, seed, steps, cfg, sampler, adapters, size_text: size?.replace("x", " × "),
+      draft: Boolean(provenance.draft), precision: precisionLabel(precision),
       prompt: clipText(promptText, 12 * 1024),
       negative_prompt: clipText(negText, 4 * 1024),
       replay_available: !notes.length && Boolean(provenance.frozen_request || effective.prompt),
@@ -393,7 +388,7 @@ function* detail(data, args, catalog) {
     const asset = row.doc.value
     value = {
       target, path: row.id, key: row.id, route: `subject:${row.id}`, label: row.path, title: row.path,
-      profile_label: asset.name, asset, can_open_in_create: false, fields: detailFieldsProjection("subject", asset),
+      profile_label: asset.name, asset, fields: detailFieldsProjection("subject", asset),
       subjects: [], links: subjectLinksProjection(data, catalog, row.id),
     }
   } else if (target === "adapter") {
@@ -417,7 +412,7 @@ function* detail(data, args, catalog) {
       : null
     value = { ...asset, ...library, target, path: asset.id ?? library?.key ?? file, key: library?.key ?? asset.id ?? file,
       route: library?.route ?? `adapter:${asset.id ?? file}`, asset, label: library?.label ?? asset.label,
-      profile_label: library?.profile_label ?? asset.label, can_open_in_create: false,
+      profile_label: library?.profile_label ?? asset.label,
       fields: detailFieldsProjection("adapter", asset, library),
       subjects: asset.subject_ids ?? [],
       links: assetLinksProjection(data, catalog, "adapter", { id: asset.id ?? file }, asset),
@@ -494,21 +489,6 @@ function* detail(data, args, catalog) {
   }
   yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
   return { content: value.label }
-}
-function* galleryNeighbors(data, filters, ref) {
-  let prev = null
-  let cursor = null
-  let reached = false
-  do {
-    const page = yield* queryGallery(data, { ...filters, op: "gallery", cursor, limit: 100 })
-    for (const row of page.items) {
-      if (reached) return { prev, next: row.ref, filters }
-      if (row.ref === ref) reached = true
-      else prev = row.ref
-    }
-    cursor = page.next_cursor
-  } while (cursor)
-  return reached ? { prev, filters } : null
 }
 function decodeGalleryCursor(raw, expectedCond) {
   let c

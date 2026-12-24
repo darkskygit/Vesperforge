@@ -1260,8 +1260,8 @@ impl Draw<'_, '_> {
             let need = self.footer_control_width(&footer.primary).max(minimum) + self.footer_control_width(second).max(minimum) + 44.0;
             return ((need + 76.0 > width).then_some(copy), need > width);
         }
-        (footer.secondary.iter().any(|node| matches!(node, ViewNode::Choice { .. }) && self.visible(node, None))
-            .then_some(copy), false)
+        let choice = footer.secondary.iter().any(|node| matches!(node, ViewNode::Choice { .. }) && self.visible(node, None));
+        ((choice || !footer.detail_items.is_empty()).then_some(copy), false)
     }
 
     fn footer_height(&self, footer: &ViewFooter, width: f32, single_row: f32) -> f32 {
@@ -3567,12 +3567,11 @@ mod tests {
     }
 
     #[test]
-    fn a_footer_choice_puts_clickable_details_above_the_controls() {
+    fn clickable_footer_details_stay_above_the_controls_with_or_without_a_choice() {
         let go = json!({"kind":"scroll_to","target":"name"});
         let button = |label, disabled| json!({"kind":"button","label":label,"disabled":disabled,"action":{"kind":"set_local","key":"done"}});
-        // The single row widths leave a different remainder beside the buttons, down to less than one target.
-        let single = (0..6).map(|step| (340.0 + step as f32 * 10.0, true, false));
-        for (width, blocked, choice) in [(800.0, false, true), (390.0, true, true), (360.0, false, true)].into_iter().chain(single) {
+        for (width, blocked, choice) in [(800.0, false, true), (390.0, true, true), (360.0, false, true),
+            (800.0, false, false), (390.0, true, false), (360.0, false, false)] {
             let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
             let texts = ["2x", "5", "PNG", "sRGB", "4", "8"];
             let view = serde_json::from_value(json!({"id":"export","title":"Export","spec":{
@@ -3587,20 +3586,22 @@ mod tests {
             let hit = |payload: &str| scene.hit_regions.iter()
                 .find(|hit| hit.action == "view:button" && hit.payload == payload).map(|hit| hit.rect);
             let touch = width < 600.0;
-            assert_eq!(footer.h, match (choice, touch) { (false, _) => 56.0, (_, true) => 96.0, _ => 84.0 });
+            assert_eq!(footer.h, if touch { 96.0 } else { 84.0 });
             assert_eq!(hit("footer/primary").is_none(), blocked);
             let items: Vec<_> = (0..6).filter_map(|i| hit(&format!("footer/detail/{i}"))).collect();
             assert!(!items.is_empty() && items.windows(2).all(|pair| pair[0].right() <= pair[1].x));
-            let edge = if choice { footer.right() - 16.0 } else { hit("footer/issue").unwrap().x };
-            assert!(items.iter().all(|item| item.y >= footer.y && item.right() <= edge), "{items:?} {edge}");
+            assert!(items.iter().all(|item| item.y >= footer.y && item.right() <= footer.right() - 16.0), "{items:?}");
             if touch { assert!(items.iter().all(|item| item.w >= 44.0 && item.h >= 44.0)); }
             let shows = |label| scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label));
-            assert_eq!(shows("Summary"), !choice);
-            if !choice { continue; }
+            assert!(!shows("Summary"));
             assert_eq!(items.len(), 6);
-            let (draft, last, issue) = (hit("footer/secondary/0/0").unwrap(), hit("footer/secondary/0/1").unwrap(), hit("footer/issue").unwrap());
+            let issue = hit("footer/issue").unwrap();
+            assert!(items.iter().all(|item| item.bottom() <= issue.y) && issue.bottom() <= footer.bottom());
+            assert_eq!(hit("footer/secondary/0/0").is_some(), choice);
+            if !choice { continue; }
+            let (draft, last) = (hit("footer/secondary/0/0").unwrap(), hit("footer/secondary/0/1").unwrap());
             assert!(draft.x >= 16.0 && draft.x <= 18.5 && last.right() < issue.x, "{draft:?} {last:?} {issue:?}");
-            assert!(items.iter().all(|item| item.bottom() <= draft.y.min(issue.y)) && issue.bottom() <= footer.bottom());
+            assert!(items.iter().all(|item| item.bottom() <= draft.y));
             if touch { assert!(draft.h >= 44.0 && last.w >= 44.0 && issue.h >= 44.0); }
             assert!(app.page_frame.actions.iter().any(|action| action.id == "footer/secondary/0/1" && action.value == "final"));
             let tm = TypeRole::Ui.metrics();

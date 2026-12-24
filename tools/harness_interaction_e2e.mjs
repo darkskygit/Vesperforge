@@ -192,6 +192,26 @@ const MOCK_MODELS = [
   { id: "mock-2", object: "model", context_window: 262144, max_position_embeddings: 262144 },
 ];
 
+const PRECISION_MODES = [
+  { name: "exact", steps: 50, sampler: "flow_euler", preview: false },
+  { name: "auto", steps: 50, sampler: "flow_euler", preview: false },
+  { name: "fast", steps: 30, sampler: "unipc", preview: false },
+  { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
+];
+// The service refuses a precision a model does not declare, and sampling values of another precision.
+function samplingOf(request) {
+  if (request.model !== "studio-precision") {
+    return "precision" in request ? { refused: "precision" } : { cfg: request.cfg ?? 4, steps: 24, sampler: "euler" };
+  }
+  const mode = PRECISION_MODES.find(mode => mode.name === (request.precision ?? "auto"));
+  const refused = !mode ? "precision" : ["steps", "sampler"].find(field => request[field] != null && request[field] !== mode[field]);
+  return refused ? { refused } : { cfg: 3, precision: mode.name, steps: mode.steps, sampler: mode.sampler };
+}
+function refuseSampling(res, field) {
+  res.writeHead(400, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { message: `Unsupported ${field}`, param: `/${field}` } }));
+}
+
 function modelServer(state) {
   return createServer(async (req, res) => {
     try {
@@ -204,6 +224,13 @@ function modelServer(state) {
             weights_digest: "fixture-weights",
           },
         }] : [];
+        if (state.precisionReady) studioModels.push({
+          id: "studio-precision", kind: "image", family: "fixture-precision", image_capabilities: {
+            steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
+            samplers: ["flow_euler"], supports_loras: false, supports_negative_prompt: true,
+            weights_digest: "fixture-weights", precision: { default: "auto", modes: PRECISION_MODES },
+          },
+        });
         res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [...MOCK_MODELS, ...studioModels] }));
         return;
       }
@@ -229,9 +256,11 @@ function modelServer(state) {
         let body = "";
         for await (const part of req) body += part;
         const request = JSON.parse(body);
+        const { refused, ...sampling } = samplingOf(request);
+        if (refused) { refuseSampling(res, refused); return; }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ valid: true, issues: [],
-          effective: { model: request.model, width: 320, height: 224, prompt_tokens: 12 },
+          effective: { model: request.model, width: 320, height: 224, prompt_tokens: 12, ...(sampling.precision && sampling) },
           estimated_memory: { peak_bytes: 1200000000 } }));
         return;
       }
@@ -239,10 +268,15 @@ function modelServer(state) {
         let body = "";
         for await (const part of req) body += part;
         const request = JSON.parse(body);
-        assert.equal(request.cfg, 9);
-        assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
-        if (state.referenceVariant) assert(Number.isSafeInteger(request.seed) && request.seed !== 8208);
-        else assert.equal(request.seed, 8208);
+        const { refused } = samplingOf(request);
+        assert.equal(refused, undefined, `the service refuses ${refused}`);
+        if (request.model === "studio-precision") assert(Number.isSafeInteger(request.seed));
+        else {
+          assert.equal(request.cfg, 9);
+          assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
+          if (state.referenceVariant) assert(Number.isSafeInteger(request.seed) && request.seed !== 8208);
+          else assert.equal(request.seed, 8208);
+        }
         const id = `reference-${state.imageJobs.push({ request, status: "queued" })}`;
         res.writeHead(202, { "content-type": "application/json" });
         res.end(JSON.stringify({ id, status: "queued" }));
@@ -257,7 +291,7 @@ function modelServer(state) {
         res.end(JSON.stringify({ id: imageJob[1], status: job.status,
           ...(job.status === "running" && { progress: { stage: "denoising", step: 12, total_steps: 28 } }),
           ...(job.status === "completed" && { asset_id: "reference", result: { elapsed_ms: 320, width: 320, height: 224, seed: job.request.seed,
-            weights_digest: "fixture-weights", effective: { model: "studio-image", cfg: 9, steps: 24, sampler: "euler" }, loras: [] } }) }));
+            weights_digest: "fixture-weights", effective: { model: job.request.model, ...samplingOf(job.request) }, loras: [] } }) }));
         return;
       }
       if (req.method === "GET" && req.url === "/vf/v1/assets/reference") {
@@ -3588,6 +3622,42 @@ children = [
     await studioTool("save", { target: "undo", change_id: deleted.id });
     await until("Undo restores the recipe", () => hasText("Portrait"));
     await shot("studio-library");
+    Object.assign(state, { failImages: false, precisionReady: true });
+    await studioTool("save", { target: "recipe", path: "harbor", recipe: {
+      name: "Harbor", model: "studio-precision", prefix: { positive: "Harbor at dusk" },
+    } });
+    await studioTool("workbench", { op: "switch", value: "harbor" });
+    await click("global:tab", "image-studio/create");
+    await until("Advanced shows the default precision and its steps", () => hasText("Auto · 50 steps"));
+    await studioTool("workbench", { op: "set_param", field: "precision", value: "fast" });
+    await until("Advanced shows the chosen precision", () => hasText("Fast · 30 steps"));
+    const jobsBefore = state.imageJobs.length;
+    const [beforeDraft] = await api(imageReceipts);
+    await clickStudioRow("Draft");
+    await until("Draft plans the steps of the preview mode", async () => (await workbench()).footer_steps === 15 && hasText("15 steps"));
+    await click("view:button", "footer/primary");
+    const drafted = await until("Draft commits its image", () => after(beforeDraft));
+    const draftImage = drafted.attachments[0].meta;
+    check(draftImage.provenance.draft === true && draftImage.provenance.precision === "veryfast" && draftImage.result.effective.steps === 15, "the image stores its draft mark");
+    await until("the newest image offers Refine before anyone selects it", async () => await hasText("Refine") && !await hasText("Vary"));
+    await shot("studio-draft");
+    await clickStudioRow("Refine");
+    const refinedRow = await until("Refine commits a separate image", () => after(drafted));
+    const refinedImage = refinedRow.attachments[0].meta;
+    check(refinedImage.ordinal !== draftImage.ordinal && refinedImage.result.seed === draftImage.result.seed &&
+      refinedImage.result.effective.steps === 30 && refinedImage.provenance.draft === undefined, "Refine keeps the seed and drops the draft mark");
+    const sent = state.imageJobs.slice(jobsBefore).map(job => job.request);
+    assert.deepEqual(sent.map(request => [request.precision, "steps" in request, "sampler" in request]),
+      [["veryfast", false, false], ["fast", false, false]]);
+    const conflicting = await evaluate(`fetch("${studio}/tasks", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op_id: "studio-conflict", tool: "studio.generate", args: { recipe: "harbor", params: { precision: "fast", steps: 50 } } }) })
+      .then(async reply => ({ status: reply.status, text: await reply.text() }))`);
+    check(conflicting.status === 400 && conflicting.text.includes("steps") && state.imageJobs.length === jobsBefore + 2, "a step count of another precision stops before a job starts");
+    await studioTool("workbench", { op: "switch", value: "portrait" });
+    await until("a model without a preview mode hides the tier", async () =>
+      (await workbench()).tier === null && await hit("view:button", "footer/primary") && !await hasText("Standard"));
+    await studioTool("workbench", { op: "refresh" });
+    log("PASS Draft and Refine send the precision each image needs");
     await click("global:return");
     await open(pluginSession);
     const wheelPlugin = async () => {

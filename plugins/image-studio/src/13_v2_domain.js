@@ -109,9 +109,11 @@ function stripFixedSamplingParams(params, model) {
   if (!params || !model?.image_capabilities) return params
   const caps = model.image_capabilities
   const next = { ...params }
-  if (caps.steps?.fixed != null) delete next.steps
+  const modes = precisionSpec(model)
+  if (modes || caps.steps?.fixed != null) delete next.steps
   if (caps.cfg == null || caps.cfg.min === caps.cfg.max) delete next.cfg
-  if ((caps.samplers ?? []).length <= 1) delete next.sampler
+  if (modes || (caps.samplers ?? []).length <= 1) delete next.sampler
+  if (!modes) delete next.precision
   return next
 }
 
@@ -357,14 +359,12 @@ function* continueFromImage(data, catalog, mutation, imageRef, mode, caller) {
   const prev = stageFor(data)
   const scope = imageScope(caller)
   const image = yield* lineageSource(yield* lookupImage(imageRef, scope), scope)
-  const base = settingsFromImage(data, image)
+  const base = settingsFromImage(data, catalog, image)
   base.source_ordinal = image.ordinal ?? null
-  const model = models(catalog).find(m => m.id === base.param_overrides?.model)
-  base.param_overrides = stripFixedSamplingParams(base.param_overrides, model)
   const changedSince = computeChangedSince(data, catalog, image)
   if (mode === "continue_as_it_was") {
     base.frozen_word_overrides = frozenWords(data, image.provenance ?? {})
-    base.frozen_adapters = frozenAdapters(data, catalog, image.provenance ?? {}, model?.id)
+    base.frozen_adapters = frozenAdapters(data, catalog, image.provenance ?? {}, base.param_overrides.model)
   } else {
     const orphanPaths = new Set((base.orphaned_picks ?? []).map(o => o.path))
     for (const p of orphanPaths) {
@@ -503,7 +503,9 @@ function orphanRow(orph, section, ownerKey, slotId) {
 function generationItems(data, catalog, recipe, draft, random = Math.random, preview = false) {
   // For model sweeps the selected model can make conditional slots appear or disappear.
   const standard = resolveGeneration(data, catalog, recipe, draft)
-  const profile = draft.tier === "draft" ? draftProfile(data, catalog, recipe, standard) : null
+  const drafting = draftTier(recipe, standard.model, draft) === "draft"
+  const profile = drafting && !draftMode(standard.model) ? draftProfile(data, catalog, recipe, standard) : null
+  const standardDraft = draft
   if (profile) {
     const { model, steps, cfg, file, scale } = profile
     const adapter_overrides = { ...draft.adapter_overrides }
@@ -526,8 +528,14 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? (preview ? undefined : randomSeed(random))
     cells = vary.values.map(value => {
       const variant = variedDraft(data, draft, target, value, shared)
+      if (target.key === "model") {
+        const model = models(catalog).find(model => model.id === value)
+        variant.draft.param_overrides = stripFixedSamplingParams(variant.draft.param_overrides, model)
+      }
       const cell = resolveGeneration(data, catalog, recipe, variant.draft)
-      return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
+      const item = makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare")
+      const own = profile && resolveGeneration(data, catalog, recipe, variedDraft(data, standardDraft, target, value, shared).draft).request
+      return { resolved: cell, item: draftItem(item, cell.model, drafting && target.key !== "precision", own) }
     })
     issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
     const seedNote = target.key === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
@@ -540,9 +548,8 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
         ? (preview ? undefined : randomSeed(random))
         : (original + index <= Number.MAX_SAFE_INTEGER ? original + index : index - (Number.MAX_SAFE_INTEGER - original) - 1)
       const request = { ...resolved.request, seed: value }
-      const item = makeImageItem(data, recipe, draft, resolved, request, undefined, profile ? "draft" : "single")
-      if (profile) item.provenance.standard_request = { ...standard.request, seed: value }
-      return { resolved, item }
+      const item = makeImageItem(data, recipe, draft, resolved, request, undefined, "single")
+      return { resolved, item: draftItem(item, resolved.model, drafting, profile && standard.request) }
     })
   }
   return { resolved, cells, summary, issues, profile }

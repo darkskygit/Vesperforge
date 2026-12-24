@@ -370,7 +370,7 @@ function* resolveBaseState(data, catalog, args, scope) {
     draft = stageFor(data)
   } else if (typeof base === "string" && (/^#[1-9]\d*$/.test(base.trim()) || /^[a-f\d]{64}$/i.test(base.trim()))) {
     const image = yield* lineageSource(yield* lookupImage(base.trim(), scope), scope)
-    draft = settingsFromImage(data, image)
+    draft = settingsFromImage(data, catalog, image)
     origin = data.recipes[draft.active_recipe_id]?.value ?? EMPTY_RECIPE
   } else if (base !== "defaults") {
     fail("Base must be 'defaults', 'workbench', or an image such as '#12'")
@@ -397,13 +397,14 @@ function* resolveBaseState(data, catalog, args, scope) {
   }
 
   const effectiveModel = args.params?.model ?? draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null
+  const model = models(catalog).find(model => model.id === effectiveModel)
   draft = {
     ...draft,
     mode: args.vary ? "compare" : draft.mode,
     vary: args.vary ?? draft.vary,
     run_positive: args.prompt ?? draft.run_positive,
     run_negative: args.negative_prompt ?? draft.run_negative,
-    param_overrides: { ...draft.param_overrides, ...args.params },
+    param_overrides: { ...stripFixedSamplingParams(draft.param_overrides, model), ...args.params },
     adapter_overrides: adapterOptions(draft.adapter_overrides, args.adapters, data, effectiveModel),
   }
   draft = draftWithPicks(data, catalog, recipe, draft, args.picks)
@@ -523,14 +524,15 @@ function* focusImage(ref, caller) {
     id: image.label, hash: image.blob_hash, label: image.label, kept: fields.kept, seed: fields.seed,
     width: image.width ?? image.result?.effective?.width ?? image.provenance?.width,
     height: image.height ?? image.result?.effective?.height ?? image.provenance?.height,
-    derivation: fields.derivation, cfg: fields.cfg, steps: fields.steps,
+    draft: Boolean(image.provenance?.draft), cfg: fields.cfg, steps: fields.steps,
   })
   return { content: image.label }
 }
 
-function saveDraft(mutation, recipe, draft, args) {
-  const params = { ...recipe.params, ...draft.param_overrides }
-  const model = params.model ?? recipe.model
+function saveDraft(mutation, catalog, recipe, draft, args) {
+  const chosen = { ...recipe.params, ...draft.param_overrides }
+  const model = chosen.model ?? recipe.model
+  const params = { ...stripFixedSamplingParams(chosen, models(catalog).find(row => row.id === model)) }
   delete params.model
   if (params.size_mode === "custom") params.size_mode = "pixels"
   const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
@@ -585,6 +587,5 @@ function saveDraft(mutation, recipe, draft, args) {
     frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
   }
   writeStage(mutation, nextStage)
-  if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)
   return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
 }

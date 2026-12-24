@@ -199,7 +199,7 @@ opaque-origin iframe, which becomes `display: none` and pauses `MessagePort` del
   fills between Topbar and Deck in one frame while keeping the Pulse Bar visible. `Esc` restores split view then closes. Tile pages fill
   width (forms <= 680 px). Other pages center in a 680 px column.
 - **Workbench, stage and three-pane layouts**: A workbench splits at page width >= 660 px (420 px sidebar if >= 420 px remain, else 360 px
-  if >= 300 px remain) with a 56 px footer (84 px / 96 px touch when two-row with a choice) and 8 px section gaps on `card_well`. Stage
+  if >= 300 px remain) with a 56 px footer (84 px / 96 px touch with a choice or detail items) and 8 px section gaps on `card_well`. Stage
   layouts keep a right inspector from 760 px and stack below (max 160 px stage height). Three-pane layouts move navigation to a horizontal
   row below 1100 px and use Back below 720 px.
 - **Service notices and updates**: A 28 px notice shows startup, lost updates, restarts, offline or isolation (offering `Reset`). Live
@@ -214,7 +214,7 @@ opaque-origin iframe, which becomes `display: none` and pauses `MessagePort` del
 | Primitive | Visual placement and interaction |
 | --- | --- |
 | `section` | Foldable section with up to 4 heading controls. |
-| `list` | Rows or square-recessed tiles with group headers and empty message. Pending global task tiles show a corner cancel button. |
+| `list` | Rows or square-recessed tiles with group headers and empty message. Media tile subtitles use a dark top-left label. Pending global task tiles show a corner cancel button. |
 | `item` | Leading icon, status space, progress, right-aligned value (mono for readings like `02:18`, `3/5`, `60%`) and trailing controls. Sliders or 2+ controls wrap to row 2 on touch or when title < 120 px. Query list rows keep fixed height. |
 | `field` | Label paired with toggle, choice, number, input or button. Choice/number/input wrap 4 px below label when narrow. Adjacent touch fields keep 8 px gap. |
 | `image` | Preserves aspect ratio. Click opens viewer. |

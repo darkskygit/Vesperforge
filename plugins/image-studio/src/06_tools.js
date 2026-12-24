@@ -42,10 +42,12 @@ function* historicalItems(args, catalog, preview, scope) {
     }
   }
   const image = yield* lookupImage(args.replay_of ?? args.vary_of, scope)
-  const request = frozenRequest(image)
+  const { draft, standard_request } = image.provenance ?? {}
+  let request = frozenRequest(image)
   const upscale = request.operation === "upscale"
   if (!replay && upscale) fail("Vary a generated image")
   if (replay && !upscale) seed(request.seed)
+  if (!replay) request = stripFixedSamplingParams(request, models(catalog).find(model => model.id === request.model))
   const input = upscale ? image.provenance?.parent_blob_hash : undefined
   const parentRef = upscale
     ? (image.provenance?.parent_ordinal != null ? `#${image.provenance.parent_ordinal}` : input) : null
@@ -54,9 +56,11 @@ function* historicalItems(args, catalog, preview, scope) {
   const images = replay ? 1 : count(args.params?.count ?? 4)
   const cells = Array.from({ length: images }, () => {
     const copy = replay ? { ...request } : { ...request, seed: preview ? undefined : randomSeed() }
+    const standard = !replay && draft ? { ...standard_request, seed: copy.seed } : null
     if (!replay && args.params && owns(args.params, "upscale")) {
-      if (args.params.upscale) copy.post_processors = [{ type: "upscale", weights: args.params.upscale }]
-      else delete copy.post_processors
+      const target = standard ?? copy
+      if (args.params.upscale) target.post_processors = [{ type: "upscale", weights: args.params.upscale }]
+      else delete target.post_processors
     }
     return { item: {
       request: copy, input_blob: input,
@@ -64,7 +68,8 @@ function* historicalItems(args, catalog, preview, scope) {
         parent_ordinal: image.provenance?.parent_ordinal ?? parent.ordinal ?? null }
         : { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
           parent_ordinal: image.ordinal ?? null,
-          derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null },
+          derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null,
+          ...(standard ? { standard_request: standard } : {}) },
     } }
   })
   const issues = replayBlockers(image, catalog)
@@ -73,8 +78,8 @@ function* historicalItems(args, catalog, preview, scope) {
   }, image.provenance?.picks ?? [])}` }
 }
 function planKey(item) {
-  const { operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, regions } = item.request
-  return JSON.stringify([operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, regions, item.input_blob])
+  const { operation, model, prompt, negative_prompt, size, steps, cfg, sampler, precision, scale, loras, post_processors, regions } = item.request
+  return JSON.stringify([operation, model, prompt, negative_prompt, size, steps, cfg, sampler, precision, scale, loras, post_processors, regions, item.input_blob])
 }
 function* planItems(generation) {
   const reports = []
@@ -107,6 +112,14 @@ function* planItems(generation) {
   const peak = Math.max(0, ...reports.map(report => report.estimated_memory?.peak_bytes ?? 0))
   return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
 }
+function setRequestParam(request, field, value) {
+  if (field === "precision") for (const key of ["steps", "sampler"]) delete request[key]
+  if (value == null) delete request[field]
+  else if (field === "seed") request.seed = seed(value)
+  else if (field === "steps") request.steps = integer(value, 1, 0xffffffff, "Steps")
+  else if (field === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
+  else request[field] = field === "cfg" ? value : text(value, field)
+}
 const MODIFY_CONFLICTS = ["recipe", "picks", "base", "overlays", "lock_seed"]
 function* modifyItems(data, catalog, args, preview, scope) {
   const conflicts = MODIFY_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
@@ -116,12 +129,12 @@ function* modifyItems(data, catalog, args, preview, scope) {
   const image = yield* lookupImage(args.modify_of, scope)
   const params = args.params ?? {}
   const refine = params.refine === true
-  const base = refine ? image.provenance?.standard_request : frozenRequest(image)
+  const base = refine ? image.provenance?.standard_request : standardRequest(image)
   if (!base || base.operation !== "generate") fail(refine ? "Select an image made with Draft" : "Modify a generated image")
   const issues = refine ? [] : replayBlockers(image, catalog)
   const targetModelId = params.model ?? base.model
   const targetModel = models(catalog).find(model => model.id === targetModelId)
-  const request = { ...base }
+  const request = { ...stripFixedSamplingParams(base, targetModel) }
   delete request.seed
   if (owns(args, "prompt") && args.prompt != null) request.prompt = args.prompt
   if (owns(args, "negative_prompt")) request.negative_prompt = args.negative_prompt ?? undefined
@@ -129,12 +142,7 @@ function* modifyItems(data, catalog, args, preview, scope) {
   if (params.size_mode != null || params.aspect != null || params.width != null || params.height != null || params.max_side != null) {
     request.size = imageSize(params, targetModel)
   }
-  if (owns(params, "steps")) request.steps = params.steps == null ? undefined : integer(params.steps, 1, 0xffffffff, "Steps")
-  if (owns(params, "cfg")) {
-    if (params.cfg != null && !Number.isFinite(params.cfg)) fail("CFG must be a number")
-    request.cfg = params.cfg ?? undefined
-  }
-  if (owns(params, "sampler")) request.sampler = params.sampler ?? undefined
+  for (const field of ["precision", "steps", "cfg", "sampler"]) if (owns(params, field)) setRequestParam(request, field, params[field])
   if (owns(params, "upscale")) {
     if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
     else delete request.post_processors
@@ -154,9 +162,17 @@ function* modifyItems(data, catalog, args, preview, scope) {
     request.loras = [...loraMap.entries()].map(([path, scale]) => ({ path, scale }))
   }
   const explicitSeed = params.seed != null ? seed(params.seed) : refine ? base.seed : undefined
+  const { draft: _draft, standard_request: _standard, precision: _precision, ...source } = image.provenance ?? {}
   const provBase = {
-    ...image.provenance, parent_blob_hash: image.blob_hash,
+    ...source, parent_blob_hash: image.blob_hash,
     parent_ordinal: image.ordinal ?? null, source_ordinal: image.ordinal ?? null, derivation: "modify",
+  }
+  const cell = (request, label) => {
+    const model = models(catalog).find(model => model.id === request.model)
+    const cellReq = args.vary?.target === "model" ? stripFixedSamplingParams(request, model) : request
+    return { item: draftItem({ request: cellReq, label, provenance: {
+      ...provBase, frozen_request: cellReq, cell_label: label ?? source.cell_label ?? null,
+    } }, model) }
   }
   let cells
   let summary = `Modify ${image.label}\n${choiceTree({ name: image.provenance?.recipe_name }, image.provenance?.picks ?? [])}`
@@ -177,18 +193,8 @@ function* modifyItems(data, catalog, args, preview, scope) {
         const loras = (cellReq.loras ?? []).filter(layer => fileName(layer.path) !== adapterFile)
         if (value !== 0) loras.push({ path: adapterFile, scale: value })
         cellReq.loras = loras
-      } else {
-        if (target === "seed") cellReq.seed = seed(value)
-        else if (target === "steps") cellReq.steps = integer(value, 1, 0xffffffff, "Steps")
-        else if (target === "cfg") {
-          if (!Number.isFinite(value)) fail("CFG must be a number")
-          cellReq.cfg = value
-        } else {
-          cellReq[target] = text(value, target)
-        }
-      }
-      const label = String(value)
-      return { item: { request: cellReq, label, provenance: { ...provBase, frozen_request: cellReq, cell_label: label } } }
+      } else setRequestParam(cellReq, target, value ?? "")
+      return cell(cellReq, String(value))
     })
     const seedNote = target === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
     summary = `Modify ${image.label} · ${target === "cfg" ? "CFG" : target} × ${cells.length}${seedNote}`
@@ -198,8 +204,7 @@ function* modifyItems(data, catalog, args, preview, scope) {
       const value = explicitSeed == null
         ? (preview ? undefined : randomSeed())
         : (explicitSeed + index <= Number.MAX_SAFE_INTEGER ? explicitSeed + index : index - (Number.MAX_SAFE_INTEGER - explicitSeed) - 1)
-      const cellReq = { ...request, seed: value }
-      return { item: { request: cellReq, provenance: { ...provBase, frozen_request: cellReq, cell_label: image.provenance?.cell_label ?? null } } }
+      return cell({ ...request, seed: value })
     })
   }
   return { cells, issues, summary }
@@ -374,6 +379,7 @@ function imageSummaryFields(image) {
     steps: effective.steps ?? saved.steps ?? null,
     cfg: effective.cfg ?? saved.cfg ?? null,
     sampler: effective.sampler ?? saved.sampler ?? null,
+    precision: effective.precision ?? saved.precision ?? null,
     prompt: effective.prompt ?? saved.prompt ?? "",
     negative_prompt: effective.negative_prompt ?? saved.negative_prompt ?? "",
     adapters: loras.length ? loras.join(", ") : "none",
@@ -382,7 +388,7 @@ function imageSummaryFields(image) {
     kept: Boolean(image.pinned),
   }
 }
-const DIFF_FIELDS = ["model", "size", "seed", "steps", "cfg", "sampler", "prompt", "negative_prompt", "adapters", "recipe"]
+const DIFF_FIELDS = ["model", "size", "seed", "steps", "cfg", "sampler", "precision", "prompt", "negative_prompt", "adapters", "recipe"]
 function* readImages(args, scope, sessionUid, data) {
   let compareRefs = Array.isArray(args.images) ? args.images : null
   if (!compareRefs && typeof args.path === "string" && /[\s,]/.test(args.path.trim())) {
@@ -398,6 +404,8 @@ function* readImages(args, scope, sessionUid, data) {
     const sameFields = []
     let diffCount = 0
     for (const field of DIFF_FIELDS) {
+      // An older image does not store the precision it ran with.
+      if (field === "precision" && rows.some(row => row.fields.precision == null)) continue
       const values = rows.map(row => row.fields[field] == null || row.fields[field] === "" ? "none" : String(row.fields[field]))
       if (values.every(value => value === values[0])) {
         if (values[0] !== "none") sameFields.push(`${field}=${values[0]}`)
@@ -422,6 +430,7 @@ function* readImages(args, scope, sessionUid, data) {
       fields.steps != null ? `steps ${fields.steps}` : null,
       fields.cfg != null ? `cfg ${fields.cfg}` : null,
       fields.sampler ? `sampler ${fields.sampler}` : null,
+      fields.precision ? `precision ${fields.precision}` : null,
     ].filter(Boolean)
     if (sampling.length) lines.push(sampling.join(" · "))
     if (fields.adapters !== "none") lines.push(`adapters: ${fields.adapters}`)
@@ -442,14 +451,12 @@ function* readImages(args, scope, sessionUid, data) {
         if (!item.mime?.startsWith("image/")) continue
         if (!imageMatchesQuery(hydrateImage(item), args.query, data)) continue
         const meta = item.meta ?? {}
-        const effective = meta.result?.effective ?? {}
-        const saved = meta.provenance?.frozen_request ?? {}
-        const seedVal = meta.result?.seed ?? effective.seed ?? saved.seed
+        const { model, seed } = imageSummaryFields(meta)
         const parts = [
           meta.ordinal != null ? `#${meta.ordinal}` : item.blob_hash.slice(0, 8),
           meta.provenance?.recipe_name ?? "Untitled",
-          effective.model ?? saved.model,
-          seedVal != null ? `seed ${seedVal}` : null,
+          model,
+          seed != null ? `seed ${seed}` : null,
           item.pinned ? "kept" : null,
         ].filter(Boolean)
         lines.push(parts.join(" · "))
@@ -552,7 +559,9 @@ function* readTool(data, args, caller, sessionUid = null) {
   }
   if (section === "models") lines = catalog.models.map(model => {
     const caps = model.image_capabilities ?? {}
-    return `${model.id} · ${model.kind}${caps.steps?.fixed != null ? ` · fixed ${caps.steps.fixed} steps` : ""}`
+    const names = precisionSpec(model)?.modes.map(mode => mode.name).join(", ")
+    const sampling = names ? ` · precision ${names}` : caps.steps?.fixed != null ? ` · fixed ${caps.steps.fixed} steps` : ""
+    return `${model.id} · ${model.kind}${sampling}`
   })
   if (section === "changes") {
     const entries = yield* readRecords()
@@ -569,7 +578,7 @@ function* readTool(data, args, caller, sessionUid = null) {
   if (args.query) lines = lines.filter(line => line.toLowerCase().includes(args.query.toLowerCase()))
   return { content: lines.join("\n") || "No matches" }
 }
-const PARAMS = new Set(["model", "aspect", "size_mode", "max_side", "width", "height", "steps", "cfg", "sampler", "upscale", "seed", "seed_policy", "count"])
+const PARAMS = new Set(["model", "aspect", "size_mode", "max_side", "width", "height", "steps", "cfg", "sampler", "precision", "upscale", "seed", "seed_policy", "count"])
 function setDraftParam(draft, field, value) {
   if (!PARAMS.has(field)) fail(`Unknown setting '${field}'`)
   if (value == null || value === "") delete draft.param_overrides[field]
@@ -584,5 +593,6 @@ function setDraftParam(draft, field, value) {
     delete draft.param_overrides.width
     delete draft.param_overrides.height
   }
-  if (field === "model") for (const key of ["steps", "cfg", "sampler"]) delete draft.param_overrides[key]
+  const stale = { model: ["steps", "cfg", "sampler", "precision"], precision: ["steps", "sampler"] }[field] ?? []
+  for (const key of stale) delete draft.param_overrides[key]
 }

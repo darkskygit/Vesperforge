@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "bb655b169018cd1dee84e8dbfcd6408dc3fc0685bde872d050c0aef0ce466fdb",
+      "content_hash": "3ff1664605c32c9f74ba16091920e1e4e44ceaafd60e044cfc3b84b01b9cf890",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -344,7 +344,7 @@
                     "type": "array"
                   },
                   "params": {
-                    "description": "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count",
+                    "description": "model, aspect, width, height, steps, cfg, sampler, precision, upscale, seed, count",
                     "type": "object"
                   },
                   "picks": {
@@ -553,7 +553,7 @@
                   {
                     "action": {
                       "kind": "scroll_to",
-                      "target": "{ $doc.workbench.ready || $doc.workbench.primary_issue.pointer == \"/model\" ? \"model\" : $doc.workbench.primary_issue.pointer == \"/size\" ? \"size\" : $doc.workbench.primary_issue.pointer == \"/loras\" ? \"adapters\" : $doc.workbench.primary_issue.pointer == \"/steps\" || $doc.workbench.primary_issue.pointer == \"/cfg\" ? \"advanced\" : \"this-run\" }"
+                      "target": "{ $doc.workbench.ready || $doc.workbench.primary_issue.pointer == \"/model\" ? \"model\" : $doc.workbench.primary_issue.pointer == \"/size\" ? \"size\" : $doc.workbench.primary_issue.pointer == \"/loras\" ? \"adapters\" : $doc.workbench.primary_issue.pointer == \"/steps\" || $doc.workbench.primary_issue.pointer == \"/cfg\" || $doc.workbench.primary_issue.pointer == \"/precision\" ? \"advanced\" : \"this-run\" }"
                     },
                     "text": "{$doc.tasks != null && len($doc.tasks) > 0 ? $doc.tasks[0].stage == \"denoising\" && $doc.tasks[0].total != null ? `Step ${$doc.tasks[0].completed}/${$doc.tasks[0].total}` : $doc.tasks[0].stage == \"loading_weights\" ? \"Loading weights\" : $doc.tasks[0].stage == \"encoding_prompt\" ? \"Encoding prompt\" : $doc.tasks[0].stage == \"decoding_vae\" ? \"Decoding image\" : $doc.tasks[0].stage == \"upscaling\" ? \"Upscaling\" : $doc.tasks[0].stage == \"stopping\" ? \"Stopping\" : $doc.tasks[0].stage == \"queued\" ? \"Queued\" : \"Generating\" : $doc.workbench.ready ? $doc.workbench.footer_model : $doc.workbench.summary}"
                   },
@@ -627,7 +627,8 @@
                         "value": "standard"
                       }
                     ],
-                    "value": "$doc.workbench.tier"
+                    "value": "$doc.workbench.tier",
+                    "when": "$doc.workbench.tier != null"
                   },
                   {
                     "action": {
@@ -643,7 +644,7 @@
                     "when": "$doc.tasks != null && len($doc.tasks) > 0"
                   }
                 ],
-                "summary": "{$doc.tasks != null && len($doc.tasks) > 0 ? $doc.tasks[0].stage == \"denoising\" && $doc.tasks[0].total != null ? `Step ${$doc.tasks[0].completed}/${$doc.tasks[0].total}` : $doc.tasks[0].stage == \"loading_weights\" ? \"Loading weights\" : $doc.tasks[0].stage == \"encoding_prompt\" ? \"Encoding prompt\" : $doc.tasks[0].stage == \"decoding_vae\" ? \"Decoding image\" : $doc.tasks[0].stage == \"upscaling\" ? \"Upscaling\" : $doc.tasks[0].stage == \"stopping\" ? \"Stopping\" : $doc.tasks[0].stage == \"queued\" ? \"Queued\" : \"Generating\" : $doc.workbench.ready ? \"\" : $doc.workbench.summary}"
+                "summary": ""
               },
               "layout": {
                 "default_width": 400,
@@ -756,13 +757,13 @@
                         },
                         {
                           "action": {
-                            "args": "$doc.focus.images[0].hash != null && $doc.focus.images[0].derivation == \"draft\" ? object(\"modify_of\", ($doc.focus.images[0].hash != null ? $doc.focus.images[0].label : `#${$doc.media[0].attachments[0].meta.ordinal}`), \"params\", object(\"refine\", true)) : object(\"vary_of\", ($doc.focus.images[0].hash != null ? $doc.focus.images[0].label : `#${$doc.media[0].attachments[0].meta.ordinal}`))",
+                            "args": "($doc.focus.images[0].hash != null ? $doc.focus.images[0].draft : $doc.media[0].attachments[0].meta.provenance.draft) == true ? object(\"modify_of\", ($doc.focus.images[0].hash != null ? $doc.focus.images[0].label : `#${$doc.media[0].attachments[0].meta.ordinal}`), \"params\", object(\"refine\", true)) : object(\"vary_of\", ($doc.focus.images[0].hash != null ? $doc.focus.images[0].label : `#${$doc.media[0].attachments[0].meta.ordinal}`))",
                             "kind": "run",
                             "summary": "Generate from image",
                             "tool": "studio.generate"
                           },
                           "kind": "button",
-                          "label": "{$doc.focus.images[0].hash != null && $doc.focus.images[0].derivation == \"draft\" ? \"Refine\" : \"Vary\"}",
+                          "label": "{($doc.focus.images[0].hash != null ? $doc.focus.images[0].draft : $doc.media[0].attachments[0].meta.provenance.draft) == true ? \"Refine\" : \"Vary\"}",
                           "primary": false,
                           "variant": "ghost"
                         }
@@ -777,7 +778,7 @@
                             "tool": "studio.workbench"
                           },
                           "label": "Use seed",
-                          "when": "($doc.focus.images[0].hash != null ? $doc.focus.images[0].hash : $doc.media[0].attachments[0].blob_hash) != null && ($doc.focus.images[0].hash != null ? $doc.focus.images[0].seed : $doc.media[0].attachments[0].meta.result.seed) != null"
+                          "when": "($doc.focus.images[0].hash != null ? $doc.focus.images[0].seed : $doc.media[0].attachments[0].meta.result.seed) != null"
                         },
                         {
                           "action": {
@@ -816,16 +817,6 @@
                             "tool": "studio.delete"
                           },
                           "label": "Delete"
-                        },
-                        {
-                          "action": {
-                            "args": "object(\"vary_of\", ($doc.focus.images[0].hash != null ? $doc.focus.images[0].label : `#${$doc.media[0].attachments[0].meta.ordinal}`))",
-                            "kind": "run",
-                            "summary": "Vary image",
-                            "tool": "studio.generate"
-                          },
-                          "label": "Vary",
-                          "when": "$doc.focus.images[0].hash != null && $doc.focus.images[0].derivation == \"draft\""
                         }
                       ],
                       "progress": null,
@@ -876,7 +867,7 @@
                         "progress": null,
                         "selected": "$item.id == ($doc.focus.images[0].id != null ? $doc.focus.images[0].id : `#${$doc.media[0].attachments[0].meta.ordinal}`)",
                         "status": null,
-                        "subtitle": null,
+                        "subtitle": "{$item.provenance.draft ? \"Draft\" : \"\"}",
                         "title": "{$item.label}"
                       }
                     }
@@ -2578,9 +2569,25 @@
                   "anchor_id": "advanced",
                   "children": [
                     {
+                      "control": {
+                        "kind": "choice",
+                        "multiple": false,
+                        "on_change": {
+                          "args": "object(\"op\", \"set_param\", \"field\", \"precision\", \"value\", $local.value)",
+                          "kind": "invoke",
+                          "tool": "studio.workbench"
+                        },
+                        "options_source": "$doc.workbench.controls.precision_options",
+                        "value": "$doc.workbench.controls.precision"
+                      },
+                      "kind": "field",
+                      "label": "Precision",
+                      "when": "$doc.workbench.controls.precision != null"
+                    },
+                    {
                       "kind": "text",
-                      "value": "$doc.workbench.fixed_message",
-                      "when": "$doc.workbench.fixed_message != null"
+                      "value": "$doc.workbench.fixed_note",
+                      "when": "$doc.workbench.fixed_note != null"
                     },
                     {
                       "control": {
@@ -5343,7 +5350,7 @@
                         "kind": "item",
                         "progress": null,
                         "status": null,
-                        "subtitle": null,
+                        "subtitle": "{$item.provenance.draft ? \"Draft\" : \"\"}",
                         "title": "{$item.label}"
                       }
                     }
@@ -5548,16 +5555,16 @@
                     },
                     {
                       "action": {
-                        "args": "object(\"vary_of\", $doc.ref)",
+                        "args": "$doc.image.draft ? object(\"modify_of\", $doc.ref, \"params\", object(\"refine\", true)) : object(\"vary_of\", $doc.ref)",
                         "kind": "run",
-                        "summary": "Vary image",
+                        "summary": "Generate from image",
                         "tool": "studio.generate"
                       },
                       "kind": "button",
-                      "label": "Vary",
+                      "label": "{$doc.image.draft ? \"Refine\" : \"Vary\"}",
                       "primary": false,
                       "variant": "ghost",
-                      "when": "$doc.image.is_upscale != true"
+                      "when": "$doc.image.draft == true || $doc.image.is_upscale != true"
                     },
                     {
                       "action": {
@@ -5853,6 +5860,15 @@
                       "label": "Seed",
                       "value": "{$doc.image.seed}",
                       "when": "$doc.image.seed != null"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "Precision",
+                      "value": "{$doc.image.precision}",
+                      "when": "$doc.image.precision != null"
                     },
                     {
                       "action": null,
@@ -6410,6 +6426,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -6447,6 +6464,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate",
@@ -6508,7 +6526,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "Enter a prompt or choose a slot with words",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -6860,6 +6878,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -6897,6 +6916,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 99,
           "generate_label": "Generate",
@@ -7133,7 +7153,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "This model accepts at most 50 steps",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -7482,6 +7502,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -7525,6 +7546,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate 2",
@@ -7741,7 +7763,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "2 images",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "beret, none",
@@ -8337,6 +8359,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "pdd",
             "sampler_options": [
               {
@@ -8370,6 +8393,7 @@
           },
           "draft_adapter": "",
           "fixed_message": "Fixed at 8 steps",
+          "fixed_note": "Fixed at 8 steps",
           "footer_model": "fixed-model",
           "footer_steps": 8,
           "generate_label": "Generate",
@@ -8578,7 +8602,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -8617,7 +8641,7 @@
           ],
           "compare_hashes": [],
           "continued_from": null,
-          "footer_summary": "",
+          "draft": false,
           "frozen": [
             {
               "key": "source:0",
@@ -8713,6 +8737,7 @@
           "parent_label": null,
           "parent_ref": null,
           "pinned": true,
+          "precision": null,
           "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
           "prompt_segments": [
             {
@@ -8837,7 +8862,7 @@
             "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
           ],
           "continued_from": null,
-          "footer_summary": "",
+          "draft": false,
           "frozen": [
             {
               "key": "source:0",
@@ -8951,6 +8976,7 @@
           "parent_label": null,
           "parent_ref": null,
           "pinned": false,
+          "precision": null,
           "prompt": "two figures by a window, window light, editorial portrait, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, warm colour grade, soft film grain",
           "prompt_segments": [
             {
@@ -9478,7 +9504,6 @@
             ]
           },
           "auto": false,
-          "can_open_in_create": false,
           "catalog_incomplete": false,
           "checksum": "fixture-adapter",
           "checksum_changed": false,
@@ -9834,7 +9859,6 @@
             ]
           },
           "auto": false,
-          "can_open_in_create": false,
           "catalog_incomplete": false,
           "checksum_changed": false,
           "civitai": null,
@@ -12064,7 +12088,6 @@
             "series": "Harbor Tales"
           },
           "auto": false,
-          "can_open_in_create": false,
           "errors": [],
           "everywhere": [],
           "family_options": [
@@ -12327,6 +12350,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -12364,6 +12388,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate",
@@ -12457,7 +12482,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "Choose what to vary",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -12793,6 +12818,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -12830,6 +12856,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate",
@@ -13046,7 +13073,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -13382,6 +13409,7 @@
               "upscale": "",
               "width": 2
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -13419,6 +13447,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate",
@@ -13679,7 +13708,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -14634,6 +14663,7 @@
               "upscale": "",
               "width": 1024
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -14671,6 +14701,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate 4",
@@ -14747,7 +14778,7 @@
           "run_positive": "Lanterns on the deck",
           "skip_upscale_once": false,
           "summary": "4 images",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -16273,6 +16304,7 @@
               "size_mode": "aspect",
               "upscale": "missing-upscale-model"
             },
+            "precision_options": [],
             "sampler_options": [],
             "single_model": null,
             "size": "896 × 1152",
@@ -16299,6 +16331,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "MOSS-Image",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -16430,7 +16463,7 @@
           "run_positive": "On a platform at night, with a long reflection running along the rails and through the station's windows.",
           "skip_upscale_once": false,
           "summary": "Model 'MOSS-Image' is offline",
-          "tier": "standard",
+          "tier": null,
           "upscale": "2x",
           "upscale_missing": true,
           "vary_text": "",
@@ -17469,6 +17502,7 @@
               "upscale": "",
               "width": 1000
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -17506,6 +17540,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -17582,7 +17617,7 @@
           "run_positive": "Lanterns on the deck",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -18570,6 +18605,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -18607,6 +18643,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -18698,7 +18735,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -21446,7 +21483,7 @@
             "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7"
           ],
           "continued_from": null,
-          "footer_summary": "",
+          "draft": false,
           "frozen": [
             {
               "key": "source:0",
@@ -21504,6 +21541,7 @@
           "parent_label": null,
           "parent_ref": null,
           "pinned": false,
+          "precision": null,
           "prompt": "harbor at dusk, harbor light, yellow rain coat, A courier waits by the crane",
           "prompt_segments": [
             {
@@ -46534,6 +46572,7 @@
               "upscale": "",
               "width": 1000
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -46571,6 +46610,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-xl",
           "footer_steps": 28,
           "generate_label": "Generate 2",
@@ -46620,7 +46660,7 @@
           "run_positive": "Fog rolls past the lamp",
           "skip_upscale_once": false,
           "summary": "2 images",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -48519,6 +48559,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -48556,6 +48597,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -48679,7 +48721,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -50765,6 +50807,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -50802,6 +50845,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -50893,7 +50937,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -51932,6 +51976,7 @@
               "upscale": "",
               "width": 1024
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -51969,6 +52014,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -52045,7 +52091,7 @@
           "run_positive": "Lanterns on the deck",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -52764,6 +52810,3068 @@
                     "model": "anima-turbo",
                     "sampler": null,
                     "steps": null,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1001,
+          "created_ms": 1001,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2001,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        }
+      ]
+    },
+    "studio_rs_precision_draft": {
+      "demo_gallery": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+            "height": 1024,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+            "height": 1024,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+            "height": 1024,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+            "height": 1024,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          }
+        ],
+        "next_cursor": null,
+        "total": 4
+      },
+      "demo_strip": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          }
+        ],
+        "next_cursor": null,
+        "rev": "1gcmxpmo0-9:2",
+        "total": 4
+      },
+      "live_state": {
+        "change": {},
+        "changes": [
+          {
+            "caller": "You",
+            "diff": "+ Pier Study",
+            "id": 2,
+            "path": "Pier Study",
+            "undo_available": true,
+            "undone": false
+          },
+          {
+            "caller": "You",
+            "diff": "+ Harbor Light",
+            "id": 1,
+            "path": "Harbor Light",
+            "undo_available": true,
+            "undone": false
+          }
+        ],
+        "counts": {
+          "adapters": 257,
+          "models": 2,
+          "parts": 0,
+          "recipes": 2,
+          "slots": 0,
+          "subjects": 0
+        },
+        "detail": {
+          "adapter_rows": [],
+          "aliases_text": "",
+          "also_offers_options": [],
+          "asset": {
+            "defaults": {},
+            "id": "harbor",
+            "model": "moss-image",
+            "name": "Harbor Light",
+            "params": {
+              "aspect": "1:1",
+              "upscale": "upscale-2x"
+            },
+            "schema": 1,
+            "slots": [],
+            "subject_ids": [],
+            "suffix_positive": "",
+            "suppress_slots": []
+          },
+          "auto": true,
+          "default_options": [],
+          "errors": [],
+          "everywhere": [],
+          "family_options": [
+            {
+              "label": "full",
+              "value": "full"
+            }
+          ],
+          "fields": {
+            "model": "moss-image"
+          },
+          "key": "harbor",
+          "label": "Harbor Light",
+          "link_rows": [],
+          "links": {
+            "adapters": [],
+            "parts": [],
+            "recipes": [],
+            "slots": []
+          },
+          "more": true,
+          "mounts": [],
+          "order": [
+            {
+              "edit_route": "",
+              "first": true,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "text:prefix",
+              "kind": "inline",
+              "label": "Text",
+              "last": false,
+              "negative": "",
+              "positive": "harbor at dusk",
+              "removable": true,
+              "value": "harbor at dusk"
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "overlays",
+              "kind": "overlays",
+              "label": "Parts from Create",
+              "last": false,
+              "removable": false,
+              "value": ""
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "run_prompt",
+              "kind": "run_prompt",
+              "label": "This run",
+              "last": true,
+              "removable": false,
+              "value": ""
+            }
+          ],
+          "parent_slot": null,
+          "path": "harbor",
+          "region_rows": [],
+          "regions": [],
+          "route": "recipe:harbor",
+          "sampling": "aspect 1:1 · upscale upscale-2x",
+          "set_rows": [],
+          "subjects": [],
+          "target": "recipe",
+          "title": "Harbor Light"
+        },
+        "dismissed": {
+          "keys": "||"
+        },
+        "workbench": {
+          "adapter_rows": [],
+          "adapter_summary_parts": [],
+          "build": [
+            {
+              "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": "",
+              "key": "word-0",
+              "label": "Recipe",
+              "once": false,
+              "path": "prefix",
+              "rendered_cut": null,
+              "route": "recipe:harbor",
+              "text": "harbor at dusk",
+              "truncated": false
+            },
+            {
+              "badge": null,
+              "byte_end": 44,
+              "byte_start": 16,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": ", ",
+              "key": "word-1",
+              "label": "This run",
+              "once": false,
+              "path": "prompt",
+              "rendered_cut": null,
+              "route": "",
+              "text": "A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "can_save_defaults": true,
+          "catalog_incomplete": false,
+          "compare_chips": [],
+          "compare_count": "",
+          "compare_picker": null,
+          "controls": {
+            "active": "moss-image",
+            "aspect_options": [
+              {
+                "label": "1:1 · 1024 × 1024",
+                "value": "1:1"
+              },
+              {
+                "label": "4:3 · 1024 × 768",
+                "value": "4:3"
+              },
+              {
+                "label": "3:4 · 768 × 1024",
+                "value": "3:4"
+              },
+              {
+                "label": "16:9 · 1024 × 576",
+                "value": "16:9"
+              },
+              {
+                "label": "9:16 · 576 × 1024",
+                "value": "9:16"
+              },
+              {
+                "label": "Custom",
+                "value": "Custom"
+              }
+            ],
+            "cfg_default": "3.0",
+            "fixed_steps": 30,
+            "has_cfg": false,
+            "has_sampler": false,
+            "has_steps": false,
+            "height": 1024,
+            "options": [
+              {
+                "label": "Default · MOSS-Image",
+                "value": ""
+              },
+              {
+                "label": "MOSS-Image",
+                "value": "moss-image"
+              },
+              {
+                "label": "Krea 2",
+                "value": "krea-2"
+              }
+            ],
+            "params": {
+              "aspect": "1:1",
+              "count": 2,
+              "precision": "fast",
+              "size_mode": "aspect",
+              "upscale": "upscale-2x"
+            },
+            "precision": "fast",
+            "precision_options": [
+              {
+                "label": "Exact",
+                "value": "exact"
+              },
+              {
+                "label": "Auto",
+                "value": "auto"
+              },
+              {
+                "label": "Fast",
+                "value": "fast"
+              }
+            ],
+            "sampler_default": "flow_euler",
+            "sampler_options": [
+              {
+                "label": "flow_euler",
+                "value": "flow_euler"
+              }
+            ],
+            "single_model": null,
+            "size": "1024 × 1024",
+            "size_choice": "1:1",
+            "steps_default": 50,
+            "supports_loras": false,
+            "supports_negative": true,
+            "upscale_options": [
+              {
+                "label": "Off",
+                "value": ""
+              },
+              {
+                "label": "2x",
+                "value": "upscale-2x"
+              }
+            ],
+            "width": 1024
+          },
+          "cut_notice": "",
+          "draft": {
+            "locked_from_image": null,
+            "mode": "single",
+            "vary": null
+          },
+          "draft_adapter": "",
+          "fixed_message": "Fast · 30 steps",
+          "fixed_note": null,
+          "footer_model": "MOSS-Image",
+          "footer_steps": 15,
+          "generate_label": "Generate 2",
+          "issues": [],
+          "kept_byte_len": null,
+          "layout_note": "",
+          "library_filters": [
+            {
+              "label": "All",
+              "value": ""
+            },
+            {
+              "label": "Needs info",
+              "value": "needs_info"
+            },
+            {
+              "label": "Unused",
+              "value": "unused"
+            },
+            {
+              "label": "File missing",
+              "value": "file_missing"
+            },
+            {
+              "label": "Unregistered",
+              "value": "unregistered"
+            }
+          ],
+          "model_words": "",
+          "modified": true,
+          "part_rows": [],
+          "positive": "harbor at dusk, A courier waits by the crane",
+          "primary_issue": null,
+          "prompt_summary": [
+            {
+              "modified": false,
+              "text": "2 sources"
+            }
+          ],
+          "ready": true,
+          "recipe_id": "harbor",
+          "recipe_label": "Harbor Light",
+          "recipe_name": "Harbor Light",
+          "regions": [],
+          "rows": [],
+          "run_negative": "",
+          "run_positive": "A courier waits by the crane",
+          "skip_upscale_once": true,
+          "summary": "2 images",
+          "tier": "draft",
+          "upscale": "2x",
+          "upscale_missing": false,
+          "vary_text": "",
+          "vary_values": []
+        }
+      },
+      "recent_media_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 3,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 4,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1003,
+          "created_ms": 1003,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2003,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 1,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 2,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1001,
+          "created_ms": 1001,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2001,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        }
+      ]
+    },
+    "studio_rs_precision_fast": {
+      "demo_gallery": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "05c2d6f14af4171da3fa27bfd3176d81a2f1b763b3f02dd6a5e3bdb496fe59a2",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "d8bd82c66c9d02ee785074e1f83f7e74a76ebc8c400d64801f4ce7ce20cbcd02",
+            "height": 3,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+            "height": 1024,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+            "height": 1024,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          }
+        ],
+        "next_cursor": null,
+        "total": 4
+      },
+      "demo_strip": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          }
+        ],
+        "next_cursor": null,
+        "rev": "1gcmxpmo0-9:2",
+        "total": 4
+      },
+      "live_state": {
+        "change": {},
+        "changes": [
+          {
+            "caller": "You",
+            "diff": "+ Pier Study",
+            "id": 2,
+            "path": "Pier Study",
+            "undo_available": true,
+            "undone": false
+          },
+          {
+            "caller": "You",
+            "diff": "+ Harbor Light",
+            "id": 1,
+            "path": "Harbor Light",
+            "undo_available": true,
+            "undone": false
+          }
+        ],
+        "counts": {
+          "adapters": 257,
+          "models": 2,
+          "parts": 0,
+          "recipes": 2,
+          "slots": 0,
+          "subjects": 0
+        },
+        "detail": {
+          "adapter_rows": [],
+          "aliases_text": "",
+          "also_offers_options": [],
+          "asset": {
+            "defaults": {},
+            "id": "harbor",
+            "model": "moss-image",
+            "name": "Harbor Light",
+            "params": {
+              "aspect": "1:1",
+              "upscale": "upscale-2x"
+            },
+            "schema": 1,
+            "slots": [],
+            "subject_ids": [],
+            "suffix_positive": "",
+            "suppress_slots": []
+          },
+          "auto": true,
+          "default_options": [],
+          "errors": [],
+          "everywhere": [],
+          "family_options": [
+            {
+              "label": "full",
+              "value": "full"
+            }
+          ],
+          "fields": {
+            "model": "moss-image"
+          },
+          "key": "harbor",
+          "label": "Harbor Light",
+          "link_rows": [],
+          "links": {
+            "adapters": [],
+            "parts": [],
+            "recipes": [],
+            "slots": []
+          },
+          "more": true,
+          "mounts": [],
+          "order": [
+            {
+              "edit_route": "",
+              "first": true,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "text:prefix",
+              "kind": "inline",
+              "label": "Text",
+              "last": false,
+              "negative": "",
+              "positive": "harbor at dusk",
+              "removable": true,
+              "value": "harbor at dusk"
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "overlays",
+              "kind": "overlays",
+              "label": "Parts from Create",
+              "last": false,
+              "removable": false,
+              "value": ""
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "run_prompt",
+              "kind": "run_prompt",
+              "label": "This run",
+              "last": true,
+              "removable": false,
+              "value": ""
+            }
+          ],
+          "parent_slot": null,
+          "path": "harbor",
+          "region_rows": [],
+          "regions": [],
+          "route": "recipe:harbor",
+          "sampling": "aspect 1:1 · upscale upscale-2x",
+          "set_rows": [],
+          "subjects": [],
+          "target": "recipe",
+          "title": "Harbor Light"
+        },
+        "dismissed": {
+          "keys": "||"
+        },
+        "workbench": {
+          "adapter_rows": [],
+          "adapter_summary_parts": [],
+          "build": [
+            {
+              "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": "",
+              "key": "word-0",
+              "label": "Recipe",
+              "once": false,
+              "path": "prefix",
+              "rendered_cut": null,
+              "route": "recipe:harbor",
+              "text": "harbor at dusk",
+              "truncated": false
+            },
+            {
+              "badge": null,
+              "byte_end": 44,
+              "byte_start": 16,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": ", ",
+              "key": "word-1",
+              "label": "This run",
+              "once": false,
+              "path": "prompt",
+              "rendered_cut": null,
+              "route": "",
+              "text": "A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "can_save_defaults": true,
+          "catalog_incomplete": false,
+          "compare_chips": [],
+          "compare_count": "",
+          "compare_picker": null,
+          "controls": {
+            "active": "moss-image",
+            "aspect_options": [
+              {
+                "label": "1:1 · 1024 × 1024",
+                "value": "1:1"
+              },
+              {
+                "label": "4:3 · 1024 × 768",
+                "value": "4:3"
+              },
+              {
+                "label": "3:4 · 768 × 1024",
+                "value": "3:4"
+              },
+              {
+                "label": "16:9 · 1024 × 576",
+                "value": "16:9"
+              },
+              {
+                "label": "9:16 · 576 × 1024",
+                "value": "9:16"
+              },
+              {
+                "label": "Custom",
+                "value": "Custom"
+              }
+            ],
+            "cfg_default": "3.0",
+            "fixed_steps": 30,
+            "has_cfg": false,
+            "has_sampler": false,
+            "has_steps": false,
+            "height": 1024,
+            "options": [
+              {
+                "label": "Default · MOSS-Image",
+                "value": ""
+              },
+              {
+                "label": "MOSS-Image",
+                "value": "moss-image"
+              },
+              {
+                "label": "Krea 2",
+                "value": "krea-2"
+              }
+            ],
+            "params": {
+              "aspect": "1:1",
+              "count": 2,
+              "precision": "fast",
+              "size_mode": "aspect",
+              "upscale": "upscale-2x"
+            },
+            "precision": "fast",
+            "precision_options": [
+              {
+                "label": "Exact",
+                "value": "exact"
+              },
+              {
+                "label": "Auto",
+                "value": "auto"
+              },
+              {
+                "label": "Fast",
+                "value": "fast"
+              }
+            ],
+            "sampler_default": "flow_euler",
+            "sampler_options": [
+              {
+                "label": "flow_euler",
+                "value": "flow_euler"
+              }
+            ],
+            "single_model": null,
+            "size": "1024 × 1024",
+            "size_choice": "1:1",
+            "steps_default": 50,
+            "supports_loras": false,
+            "supports_negative": true,
+            "upscale_options": [
+              {
+                "label": "Off",
+                "value": ""
+              },
+              {
+                "label": "2x",
+                "value": "upscale-2x"
+              }
+            ],
+            "width": 1024
+          },
+          "cut_notice": "",
+          "draft": {
+            "locked_from_image": null,
+            "mode": "single",
+            "vary": null
+          },
+          "draft_adapter": "",
+          "fixed_message": "Fast · 30 steps",
+          "fixed_note": null,
+          "footer_model": "MOSS-Image",
+          "footer_steps": 30,
+          "generate_label": "Generate 2",
+          "issues": [],
+          "kept_byte_len": null,
+          "layout_note": "",
+          "library_filters": [
+            {
+              "label": "All",
+              "value": ""
+            },
+            {
+              "label": "Needs info",
+              "value": "needs_info"
+            },
+            {
+              "label": "Unused",
+              "value": "unused"
+            },
+            {
+              "label": "File missing",
+              "value": "file_missing"
+            },
+            {
+              "label": "Unregistered",
+              "value": "unregistered"
+            }
+          ],
+          "model_words": "",
+          "modified": true,
+          "part_rows": [],
+          "positive": "harbor at dusk, A courier waits by the crane",
+          "primary_issue": null,
+          "prompt_summary": [
+            {
+              "modified": false,
+              "text": "2 sources"
+            }
+          ],
+          "ready": true,
+          "recipe_id": "harbor",
+          "recipe_label": "Harbor Light",
+          "recipe_name": "Harbor Light",
+          "regions": [],
+          "rows": [],
+          "run_negative": "",
+          "run_positive": "A courier waits by the crane",
+          "skip_upscale_once": false,
+          "summary": "2 images",
+          "tier": "standard",
+          "upscale": "2x",
+          "upscale_missing": false,
+          "vary_text": "",
+          "vary_values": []
+        }
+      },
+      "recent_media_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 1,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 2,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1001,
+          "created_ms": 1001,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2001,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        }
+      ]
+    },
+    "studio_rs_precision_image": {
+      "demo_gallery": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+            "height": 1024,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+            "height": 1024,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+            "height": 1024,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+            "height": 1024,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          }
+        ],
+        "next_cursor": null,
+        "total": 4
+      },
+      "demo_strip": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          }
+        ],
+        "next_cursor": null,
+        "rev": "1gcmxpmo0-9:2",
+        "total": 4
+      },
+      "live_state": {
+        "change": {},
+        "changes": [
+          {
+            "caller": "You",
+            "diff": "+ Pier Study",
+            "id": 2,
+            "path": "Pier Study",
+            "undo_available": true,
+            "undone": false
+          },
+          {
+            "caller": "You",
+            "diff": "+ Harbor Light",
+            "id": 1,
+            "path": "Harbor Light",
+            "undo_available": true,
+            "undone": false
+          }
+        ],
+        "counts": {
+          "adapters": 257,
+          "models": 2,
+          "parts": 0,
+          "recipes": 2,
+          "slots": 0,
+          "subjects": 0
+        },
+        "detail": {
+          "adapter_rows": [],
+          "aliases_text": "",
+          "also_offers_options": [],
+          "asset": {
+            "defaults": {},
+            "id": "harbor",
+            "model": "moss-image",
+            "name": "Harbor Light",
+            "params": {
+              "aspect": "1:1",
+              "upscale": "upscale-2x"
+            },
+            "schema": 1,
+            "slots": [],
+            "subject_ids": [],
+            "suffix_positive": "",
+            "suppress_slots": []
+          },
+          "auto": true,
+          "default_options": [],
+          "errors": [],
+          "everywhere": [],
+          "family_options": [
+            {
+              "label": "full",
+              "value": "full"
+            }
+          ],
+          "fields": {
+            "model": "moss-image"
+          },
+          "key": "harbor",
+          "label": "Harbor Light",
+          "link_rows": [],
+          "links": {
+            "adapters": [],
+            "parts": [],
+            "recipes": [],
+            "slots": []
+          },
+          "more": true,
+          "mounts": [],
+          "order": [
+            {
+              "edit_route": "",
+              "first": true,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "text:prefix",
+              "kind": "inline",
+              "label": "Text",
+              "last": false,
+              "negative": "",
+              "positive": "harbor at dusk",
+              "removable": true,
+              "value": "harbor at dusk"
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "overlays",
+              "kind": "overlays",
+              "label": "Parts from Create",
+              "last": false,
+              "removable": false,
+              "value": ""
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "run_prompt",
+              "kind": "run_prompt",
+              "label": "This run",
+              "last": true,
+              "removable": false,
+              "value": ""
+            }
+          ],
+          "parent_slot": null,
+          "path": "harbor",
+          "region_rows": [],
+          "regions": [],
+          "route": "recipe:harbor",
+          "sampling": "aspect 1:1 · upscale upscale-2x",
+          "set_rows": [],
+          "subjects": [],
+          "target": "recipe",
+          "title": "Harbor Light"
+        },
+        "dismissed": {
+          "keys": "||"
+        },
+        "image": {
+          "adapters": [],
+          "blob_hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+          "branch_id": "main",
+          "call_node_id": 100,
+          "cfg": null,
+          "changed_since": [],
+          "compare_hashes": [
+            "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+            "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+          ],
+          "continued_from": null,
+          "draft": true,
+          "frozen": [
+            {
+              "key": "source:0",
+              "label": "Recipe",
+              "state": "",
+              "text": "harbor at dusk"
+            },
+            {
+              "key": "source:1",
+              "label": "This run",
+              "state": "",
+              "text": "A courier waits by the crane"
+            }
+          ],
+          "has_frozen": true,
+          "height": 1024,
+          "is_upscale": false,
+          "label": "#4",
+          "layout_executed": false,
+          "mime": "image/gif",
+          "model": "moss-image",
+          "navigation": {
+            "filters": {},
+            "next": "#1",
+            "prev": "#3"
+          },
+          "negative_prompt": "",
+          "negative_segments": [],
+          "ordinal": 4,
+          "parent_available": false,
+          "parent_hash": null,
+          "parent_label": null,
+          "parent_ref": null,
+          "pinned": true,
+          "precision": "Veryfast",
+          "prompt": "harbor at dusk, A courier waits by the crane",
+          "prompt_segments": [
+            {
+              "byte_end": 44,
+              "byte_start": 0,
+              "channel": "positive",
+              "cut_from_byte": null,
+              "id": "positive",
+              "muted": false,
+              "text": "harbor at dusk, A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "receipt": {
+            "branch_id": "main",
+            "call_node_id": 100,
+            "session_uid": "studio-fixture"
+          },
+          "recipe_name": "Harbor Light",
+          "ref": "#4",
+          "regions": [],
+          "replay_available": true,
+          "replay_note": "",
+          "retry_upscale": null,
+          "rows": [],
+          "sampler": "unipc",
+          "seed": 2251800887427072,
+          "session_title": "Studio session",
+          "session_uid": "studio-fixture",
+          "settings_available": true,
+          "size_text": "1024 × 1024",
+          "stage": [
+            {
+              "hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+              "height": 1024,
+              "id": "#4",
+              "label": "#4",
+              "width": 1024
+            }
+          ],
+          "steps": 15,
+          "title": "#4",
+          "upscale_scale": null,
+          "viewer_index": 1,
+          "width": 1024
+        },
+        "workbench": {
+          "adapter_rows": [],
+          "adapter_summary_parts": [],
+          "build": [
+            {
+              "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": "",
+              "key": "word-0",
+              "label": "Recipe",
+              "once": false,
+              "path": "prefix",
+              "rendered_cut": null,
+              "route": "recipe:harbor",
+              "text": "harbor at dusk",
+              "truncated": false
+            },
+            {
+              "badge": null,
+              "byte_end": 44,
+              "byte_start": 16,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": ", ",
+              "key": "word-1",
+              "label": "This run",
+              "once": false,
+              "path": "prompt",
+              "rendered_cut": null,
+              "route": "",
+              "text": "A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "can_save_defaults": true,
+          "catalog_incomplete": false,
+          "compare_chips": [],
+          "compare_count": "",
+          "compare_picker": null,
+          "controls": {
+            "active": "moss-image",
+            "aspect_options": [
+              {
+                "label": "1:1 · 1024 × 1024",
+                "value": "1:1"
+              },
+              {
+                "label": "4:3 · 1024 × 768",
+                "value": "4:3"
+              },
+              {
+                "label": "3:4 · 768 × 1024",
+                "value": "3:4"
+              },
+              {
+                "label": "16:9 · 1024 × 576",
+                "value": "16:9"
+              },
+              {
+                "label": "9:16 · 576 × 1024",
+                "value": "9:16"
+              },
+              {
+                "label": "Custom",
+                "value": "Custom"
+              }
+            ],
+            "cfg_default": "3.0",
+            "fixed_steps": 30,
+            "has_cfg": false,
+            "has_sampler": false,
+            "has_steps": false,
+            "height": 1024,
+            "options": [
+              {
+                "label": "Default · MOSS-Image",
+                "value": ""
+              },
+              {
+                "label": "MOSS-Image",
+                "value": "moss-image"
+              },
+              {
+                "label": "Krea 2",
+                "value": "krea-2"
+              }
+            ],
+            "params": {
+              "aspect": "1:1",
+              "count": 2,
+              "precision": "fast",
+              "size_mode": "aspect",
+              "upscale": "upscale-2x"
+            },
+            "precision": "fast",
+            "precision_options": [
+              {
+                "label": "Exact",
+                "value": "exact"
+              },
+              {
+                "label": "Auto",
+                "value": "auto"
+              },
+              {
+                "label": "Fast",
+                "value": "fast"
+              }
+            ],
+            "sampler_default": "flow_euler",
+            "sampler_options": [
+              {
+                "label": "flow_euler",
+                "value": "flow_euler"
+              }
+            ],
+            "single_model": null,
+            "size": "1024 × 1024",
+            "size_choice": "1:1",
+            "steps_default": 50,
+            "supports_loras": false,
+            "supports_negative": true,
+            "upscale_options": [
+              {
+                "label": "Off",
+                "value": ""
+              },
+              {
+                "label": "2x",
+                "value": "upscale-2x"
+              }
+            ],
+            "width": 1024
+          },
+          "cut_notice": "",
+          "draft": {
+            "locked_from_image": null,
+            "mode": "single",
+            "vary": null
+          },
+          "draft_adapter": "",
+          "fixed_message": "Fast · 30 steps",
+          "fixed_note": null,
+          "footer_model": "MOSS-Image",
+          "footer_steps": 15,
+          "generate_label": "Generate 2",
+          "issues": [],
+          "kept_byte_len": null,
+          "layout_note": "",
+          "library_filters": [
+            {
+              "label": "All",
+              "value": ""
+            },
+            {
+              "label": "Needs info",
+              "value": "needs_info"
+            },
+            {
+              "label": "Unused",
+              "value": "unused"
+            },
+            {
+              "label": "File missing",
+              "value": "file_missing"
+            },
+            {
+              "label": "Unregistered",
+              "value": "unregistered"
+            }
+          ],
+          "model_words": "",
+          "modified": true,
+          "part_rows": [],
+          "positive": "harbor at dusk, A courier waits by the crane",
+          "primary_issue": null,
+          "prompt_summary": [
+            {
+              "modified": false,
+              "text": "2 sources"
+            }
+          ],
+          "ready": true,
+          "recipe_id": "harbor",
+          "recipe_label": "Harbor Light",
+          "recipe_name": "Harbor Light",
+          "regions": [],
+          "rows": [],
+          "run_negative": "",
+          "run_positive": "A courier waits by the crane",
+          "skip_upscale_once": true,
+          "summary": "2 images",
+          "tier": "draft",
+          "upscale": "2x",
+          "upscale_missing": false,
+          "vary_text": "",
+          "vary_values": []
+        }
+      },
+      "recent_media_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 3,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 4,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": true,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1003,
+          "created_ms": 1003,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2003,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 1,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 2,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1001,
+          "created_ms": 1001,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2001,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        }
+      ]
+    },
+    "studio_rs_precision_unsupported": {
+      "demo_gallery": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+            "height": 1024,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:5",
+            "date": "2025-01-01",
+            "hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+            "height": 1024,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+            "height": 1024,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          },
+          {
+            "batch": "node:2",
+            "date": "2025-01-01",
+            "hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+            "height": 1024,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 1024
+          }
+        ],
+        "next_cursor": null,
+        "total": 4
+      },
+      "demo_strip": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#4",
+            "key": "#4",
+            "label": "#4",
+            "ordinal": 4,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "precision": "veryfast",
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#4",
+            "source": "chat",
+            "starred": true,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "moss-image"
+              },
+              "group": "Harbor Light",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Light"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          }
+        ],
+        "next_cursor": null,
+        "rev": "1gcmxpmo0-9:2",
+        "total": 4
+      },
+      "live_state": {
+        "change": {},
+        "changes": [
+          {
+            "caller": "You",
+            "diff": "+ Pier Study",
+            "id": 2,
+            "path": "Pier Study",
+            "undo_available": true,
+            "undone": false
+          },
+          {
+            "caller": "You",
+            "diff": "+ Harbor Light",
+            "id": 1,
+            "path": "Harbor Light",
+            "undo_available": true,
+            "undone": false
+          }
+        ],
+        "counts": {
+          "adapters": 257,
+          "models": 2,
+          "parts": 0,
+          "recipes": 2,
+          "slots": 0,
+          "subjects": 0
+        },
+        "detail": {
+          "adapter_rows": [],
+          "aliases_text": "",
+          "also_offers_options": [],
+          "asset": {
+            "defaults": {},
+            "id": "pier",
+            "model": "krea-2",
+            "name": "Pier Study",
+            "params": {
+              "aspect": "1:1",
+              "upscale": "upscale-2x"
+            },
+            "schema": 1,
+            "slots": [],
+            "subject_ids": [],
+            "suffix_positive": "",
+            "suppress_slots": []
+          },
+          "auto": true,
+          "default_options": [],
+          "errors": [],
+          "everywhere": [],
+          "family_options": [
+            {
+              "label": "full",
+              "value": "full"
+            }
+          ],
+          "fields": {
+            "model": "krea-2"
+          },
+          "key": "pier",
+          "label": "Pier Study",
+          "link_rows": [],
+          "links": {
+            "adapters": [],
+            "parts": [],
+            "recipes": [],
+            "slots": []
+          },
+          "more": true,
+          "mounts": [],
+          "order": [
+            {
+              "edit_route": "",
+              "first": true,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "text:prefix",
+              "kind": "inline",
+              "label": "Text",
+              "last": false,
+              "negative": "",
+              "positive": "wooden pier at noon",
+              "removable": true,
+              "value": "wooden pier at noon"
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "overlays",
+              "kind": "overlays",
+              "label": "Parts from Create",
+              "last": false,
+              "removable": false,
+              "value": ""
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "run_prompt",
+              "kind": "run_prompt",
+              "label": "This run",
+              "last": true,
+              "removable": false,
+              "value": ""
+            }
+          ],
+          "parent_slot": null,
+          "path": "pier",
+          "region_rows": [],
+          "regions": [],
+          "route": "recipe:pier",
+          "sampling": "aspect 1:1 · upscale upscale-2x",
+          "set_rows": [],
+          "subjects": [],
+          "target": "recipe",
+          "title": "Pier Study"
+        },
+        "dismissed": {
+          "keys": "||"
+        },
+        "image": {
+          "adapters": [],
+          "blob_hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+          "branch_id": "main",
+          "call_node_id": 100,
+          "cfg": null,
+          "changed_since": [],
+          "compare_hashes": [
+            "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+            "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+          ],
+          "continued_from": null,
+          "draft": true,
+          "frozen": [
+            {
+              "key": "source:0",
+              "label": "Recipe",
+              "state": "",
+              "text": "harbor at dusk"
+            },
+            {
+              "key": "source:1",
+              "label": "This run",
+              "state": "",
+              "text": "A courier waits by the crane"
+            }
+          ],
+          "has_frozen": true,
+          "height": 1024,
+          "is_upscale": false,
+          "label": "#4",
+          "layout_executed": false,
+          "mime": "image/gif",
+          "model": "moss-image",
+          "navigation": {
+            "filters": {},
+            "next": "#1",
+            "prev": "#3"
+          },
+          "negative_prompt": "",
+          "negative_segments": [],
+          "ordinal": 4,
+          "parent_available": false,
+          "parent_hash": null,
+          "parent_label": null,
+          "parent_ref": null,
+          "pinned": true,
+          "precision": "Veryfast",
+          "prompt": "harbor at dusk, A courier waits by the crane",
+          "prompt_segments": [
+            {
+              "byte_end": 44,
+              "byte_start": 0,
+              "channel": "positive",
+              "cut_from_byte": null,
+              "id": "positive",
+              "muted": false,
+              "text": "harbor at dusk, A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "receipt": {
+            "branch_id": "main",
+            "call_node_id": 100,
+            "session_uid": "studio-fixture"
+          },
+          "recipe_name": "Harbor Light",
+          "ref": "#4",
+          "regions": [],
+          "replay_available": true,
+          "replay_note": "",
+          "retry_upscale": null,
+          "rows": [],
+          "sampler": "unipc",
+          "seed": 2251800887427072,
+          "session_title": "Studio session",
+          "session_uid": "studio-fixture",
+          "settings_available": true,
+          "size_text": "1024 × 1024",
+          "stage": [
+            {
+              "hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+              "height": 1024,
+              "id": "#4",
+              "label": "#4",
+              "width": 1024
+            }
+          ],
+          "steps": 15,
+          "title": "#4",
+          "upscale_scale": null,
+          "viewer_index": 1,
+          "width": 1024
+        },
+        "workbench": {
+          "adapter_rows": [],
+          "adapter_summary_parts": [],
+          "build": [
+            {
+              "badge": null,
+              "byte_end": 19,
+              "byte_start": 0,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": "",
+              "key": "word-0",
+              "label": "Recipe",
+              "once": false,
+              "path": "prefix",
+              "rendered_cut": null,
+              "route": "recipe:pier",
+              "text": "wooden pier at noon",
+              "truncated": false
+            },
+            {
+              "badge": null,
+              "byte_end": 49,
+              "byte_start": 21,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": ", ",
+              "key": "word-1",
+              "label": "This run",
+              "once": false,
+              "path": "prompt",
+              "rendered_cut": null,
+              "route": "",
+              "text": "A courier waits by the crane",
+              "truncated": false
+            }
+          ],
+          "can_save_defaults": true,
+          "catalog_incomplete": false,
+          "compare_chips": [],
+          "compare_count": "",
+          "compare_picker": null,
+          "controls": {
+            "active": "krea-2",
+            "aspect_options": [
+              {
+                "label": "1:1 · 1024 × 1024",
+                "value": "1:1"
+              },
+              {
+                "label": "4:3 · 1024 × 768",
+                "value": "4:3"
+              },
+              {
+                "label": "3:4 · 768 × 1024",
+                "value": "3:4"
+              },
+              {
+                "label": "16:9 · 1024 × 576",
+                "value": "16:9"
+              },
+              {
+                "label": "9:16 · 576 × 1024",
+                "value": "9:16"
+              },
+              {
+                "label": "Custom",
+                "value": "Custom"
+              }
+            ],
+            "cfg_default": "3.0",
+            "fixed_steps": 50,
+            "has_cfg": false,
+            "has_sampler": false,
+            "has_steps": false,
+            "height": 1024,
+            "options": [
+              {
+                "label": "Default · Krea 2",
+                "value": ""
+              },
+              {
+                "label": "MOSS-Image",
+                "value": "moss-image"
+              },
+              {
+                "label": "Krea 2",
+                "value": "krea-2"
+              }
+            ],
+            "params": {
+              "aspect": "1:1",
+              "count": 2,
+              "size_mode": "aspect",
+              "upscale": "upscale-2x"
+            },
+            "precision_options": [],
+            "sampler_default": "flow_euler",
+            "sampler_options": [
+              {
+                "label": "flow_euler",
+                "value": "flow_euler"
+              }
+            ],
+            "single_model": null,
+            "size": "1024 × 1024",
+            "size_choice": "1:1",
+            "steps_default": 50,
+            "supports_loras": false,
+            "supports_negative": true,
+            "upscale_options": [
+              {
+                "label": "Off",
+                "value": ""
+              },
+              {
+                "label": "2x",
+                "value": "upscale-2x"
+              }
+            ],
+            "width": 1024
+          },
+          "cut_notice": "",
+          "draft": {
+            "locked_from_image": null,
+            "mode": "single",
+            "vary": null
+          },
+          "draft_adapter": "",
+          "fixed_message": "Fixed at 50 steps",
+          "fixed_note": "Fixed at 50 steps",
+          "footer_model": "Krea 2",
+          "footer_steps": 50,
+          "generate_label": "Generate 2",
+          "issues": [],
+          "kept_byte_len": null,
+          "layout_note": "",
+          "library_filters": [
+            {
+              "label": "All",
+              "value": ""
+            },
+            {
+              "label": "Needs info",
+              "value": "needs_info"
+            },
+            {
+              "label": "Unused",
+              "value": "unused"
+            },
+            {
+              "label": "File missing",
+              "value": "file_missing"
+            },
+            {
+              "label": "Unregistered",
+              "value": "unregistered"
+            }
+          ],
+          "model_words": "",
+          "modified": true,
+          "part_rows": [],
+          "positive": "wooden pier at noon, A courier waits by the crane",
+          "primary_issue": null,
+          "prompt_summary": [
+            {
+              "modified": false,
+              "text": "2 sources"
+            }
+          ],
+          "ready": true,
+          "recipe_id": "pier",
+          "recipe_label": "Pier Study",
+          "recipe_name": "Pier Study",
+          "regions": [],
+          "rows": [],
+          "run_negative": "",
+          "run_positive": "A courier waits by the crane",
+          "skip_upscale_once": false,
+          "summary": "2 images",
+          "tier": null,
+          "upscale": "2x",
+          "upscale_missing": false,
+          "vary_text": "",
+          "vary_values": []
+        }
+      },
+      "recent_media_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 3,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+              "call_node_id": 1003,
+              "height": 1024,
+              "meta": {
+                "ordinal": 4,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "precision": "veryfast",
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 15,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": true,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1003,
+          "created_ms": 1003,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2003,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 1,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 2,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "moss-image"
+                  },
+                  "group": "Harbor Light",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Light"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "moss-image",
+                    "sampler": "unipc",
+                    "steps": 30,
                     "width": 1024
                   },
                   "seed": 2251800887427072
@@ -53902,6 +57010,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -53939,6 +57048,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -54088,7 +57198,7 @@
           "run_positive": "On a platform at night, with a long reflection running along the rails and through the station's windows.",
           "skip_upscale_once": false,
           "summary": "missing-portrait.safetensors is not on disk.",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -55874,6 +58984,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -55911,6 +59022,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate 4",
@@ -56002,7 +59114,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "4 images",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -57821,6 +60933,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -57858,6 +60971,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -57949,7 +61063,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -59763,6 +62877,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -59800,6 +62915,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "anima-turbo",
           "footer_steps": 28,
           "generate_label": "Generate",
@@ -59891,7 +63007,7 @@
           "run_positive": "",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",
@@ -63054,6 +66170,7 @@
               "size_mode": "aspect",
               "upscale": ""
             },
+            "precision_options": [],
             "sampler_default": "euler",
             "sampler_options": [
               {
@@ -63091,6 +66208,7 @@
           },
           "draft_adapter": "",
           "fixed_message": null,
+          "fixed_note": null,
           "footer_model": "image-model",
           "footer_steps": 24,
           "generate_label": "Generate",
@@ -63320,7 +66438,7 @@
           "run_positive": "Seated by a rain-streaked window",
           "skip_upscale_once": false,
           "summary": "1 image",
-          "tier": "standard",
+          "tier": null,
           "upscale": "off",
           "upscale_missing": false,
           "vary_text": "",

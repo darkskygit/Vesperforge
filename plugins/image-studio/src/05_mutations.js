@@ -346,22 +346,19 @@ function saveAdapter(mutation, catalog, args) {
   return { path: adapter.label, lines: [`${current ? "~" : "+"} ${adapter.label}`] }
 }
 
-function mountedIn(data, slotId) {
-  const references = []
-  const hasMount = nodes => nodes.some(node => node.kind === "slot" && node.slot_id === slotId)
-  for (const { value: recipe } of Object.values(data.recipes)) {
-    if (hasMount(recipeSequence(recipe))) references.push(recipe.name)
-  }
-  for (const { value: block } of Object.values(data.blocks ?? {})) {
-    if (hasMount(blockSequence(block)) || block.layout?.regions.some(region => region.bind === `slot:${slotId}`)) references.push(block.name)
-  }
-  for (const { value: slot } of Object.values(data.slots)) {
-    if ((slot.include_slots ?? []).includes(slotId)) references.push(slot.label)
-    for (const item of slot.items) {
-      if (item.slots?.some(mount => mount.slot_id === slotId)) references.push(`${slot.label} / ${item.label}`)
-    }
-  }
-  return references
+// The recipes, parts and slots that mount a slot or a part.
+function mountedIn(data, kind, id) {
+  const uses = nodes => nodes.some(node => node.kind === kind && node[`${kind}_id`] === id)
+  const values = docs => Object.values(docs ?? {}).map(doc => doc.value)
+  const bound = block => block.layout?.regions.some(region => region.bind === `${kind}:${id}`)
+  return [
+    ...values(data.recipes).filter(recipe => uses(recipeSequence(recipe))).map(recipe => recipe.name),
+    ...values(data.blocks).filter(block => uses(blockSequence(block)) || bound(block)).map(block => block.name),
+    ...(kind === "slot" ? values(data.slots) : []).flatMap(slot => [
+      ...(slot.include_slots?.includes(id) ? [slot.label] : []),
+      ...slot.items.filter(item => item.slots?.some(mount => mount.slot_id === id)).map(item => `${slot.label} / ${item.label}`),
+    ]),
+  ]
 }
 function prunePicks(map, itemId, slotId, data, asset, lines, partPrefix) {
   const isPart = partPrefix != null
@@ -492,7 +489,7 @@ function deleteAsset(mutation, args) {
       case "adapter": deleteAdapter(mutation, target, lines); break
       case "item": deleteItem(mutation, target, lines); break
       case "slot": {
-        const references = mountedIn(data, target.id)
+        const references = mountedIn(data, "slot", target.id)
         if (references.length) fail(`'${target.path}' is still mounted by ${references.join(", ")}. Unmount it first.`)
         const slot = target.doc.value
         for (const item of slot.items) for (const mount of item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
@@ -501,10 +498,6 @@ function deleteAsset(mutation, args) {
       }
       case "recipe":
         mutation.set("recipes", target.id, null)
-        mutation.set("workbench", draftKey(target.id), null)
-        if (data.workbench.active?.value.recipe_id === target.id) {
-          mutation.set("workbench", "active", { schema: 1, recipe_id: null })
-        }
         if (data.workbench.stage?.value?.active_recipe_id === target.id) {
           mutation.set("workbench", "stage", { ...data.workbench.stage.value, active_recipe_id: null })
         }
@@ -532,12 +525,6 @@ function pruneRemovedMountPaths(mutation, lines) {
     if (!same(defaults, doc.value.defaults)) {
       lines.push(`- Unmounted defaults in ${doc.value.name}`)
       mutation.set("recipes", id, { ...doc.value, defaults })
-    }
-    const key = draftKey(id)
-    const draft = data.workbench[key]?.value
-    if (draft) {
-      const picks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(present))
-      if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
     }
     const stage = data.workbench.stage?.value
     if (stage && stage.active_recipe_id === id) {

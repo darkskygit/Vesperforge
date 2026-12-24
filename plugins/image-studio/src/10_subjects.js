@@ -432,8 +432,7 @@ function imageSubjectTokens(image, data, idsOnly = false) {
 }
 
 function draftProfile(data, catalog, recipe, resolved) {
-  const profile = recipe.draft ?? resolved.model?.draft_profile
-  if (!profile) fail("Draft is not configured for this recipe or model")
+  const profile = recipe.draft
   const model = profile.model_id ?? resolved.request.model
   if (!models(catalog).some(row => row.id === model)) fail(`Draft needs model '${model}', which is offline`)
   const steps = integer(profile.steps, 1, 250, "Draft steps")
@@ -443,4 +442,57 @@ function draftProfile(data, catalog, recipe, resolved) {
   if (!Number.isFinite(scale) || scale <= 0 || scale > 2) fail("Draft adapter strength must be between 0 and 2")
   if (profile.cfg != null && (!Number.isFinite(profile.cfg) || profile.cfg < 0)) fail("Draft CFG must be nonnegative")
   return { model, steps, cfg: profile.cfg, file, scale }
+}
+
+// The precision modes a model declares, or null when it takes no precision.
+function precisionSpec(model) {
+  const spec = model?.image_capabilities?.precision
+  return spec?.modes?.length ? spec : null
+}
+function precisionLabel(name) { return name ? name[0].toUpperCase() + name.slice(1) : null }
+function draftMode(model) { return precisionSpec(model)?.modes.find(mode => mode.preview) }
+
+// A model sweep runs at standard settings because each model has its own modes.
+function draftTier(recipe, model, draft) {
+  if (draft.mode === "compare" && draft.vary?.target === "model") return null
+  return recipe.draft || draftMode(model) ? draft.tier ?? "standard" : null
+}
+
+// A draft runs the preview mode without upscaling and stores the request that Refine runs.
+function draftItem(item, model, drafting, standard) {
+  const { request, provenance } = item
+  const mode = draftMode(model)
+  if (!standard && !(mode && (drafting || request.precision === mode.name))) return item
+  const run = { ...request }
+  delete run.post_processors
+  if (!standard) {
+    standard = { ...request }
+    if (request.precision === mode.name) delete standard.precision
+    run.precision = mode.name
+  }
+  const derivation = provenance.derivation === "single" ? "draft" : provenance.derivation
+  return { ...item, request: run, provenance: { ...provenance, derivation, draft: true, precision: run.precision,
+    frozen_request: run, retry_upscale: undefined, standard_request: { ...standard, seed: request.seed } } }
+}
+
+// The request of an image at its standard settings.
+function standardRequest(image) {
+  const request = frozenRequest(image)
+  const { draft, standard_request } = image.provenance ?? {}
+  return draft && request.operation !== "upscale" ? { ...standard_request, size: request.size } : request
+}
+function* galleryNeighbors(data, filters, ref) {
+  let prev = null
+  let cursor = null
+  let reached = false
+  do {
+    const page = yield* queryGallery(data, { ...filters, op: "gallery", cursor, limit: 100 })
+    for (const row of page.items) {
+      if (reached) return { prev, next: row.ref, filters }
+      if (row.ref === ref) reached = true
+      else prev = row.ref
+    }
+    cursor = page.next_cursor
+  } while (cursor)
+  return reached ? { prev, filters } : null
 }

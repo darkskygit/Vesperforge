@@ -414,10 +414,32 @@ pub(crate) fn tile_action_plate(scene: &mut SceneBuilder, pal: &Palette2026, fac
     Palette2026 { fg1: white, fg2: white, fg3: white.faded(0.5), sel, hover: white.faded(0.22), ..*pal }
 }
 
+pub(crate) fn tile_badge_rect(image: Rect) -> Rect { Rect::new(image.right() - 28.0, image.y + 4.0, 24.0, 24.0) }
+
 pub(crate) fn tile_badge(scene: &mut SceneBuilder, image: Rect, icon: IconId) {
-    let badge = Rect::new(image.right() - 28.0, image.y + 4.0, 24.0, 24.0);
+    let badge = tile_badge_rect(image);
     scene.fill_rect(badge, crate::tokens::VIEWER_SCRIM, R_CHIP);
     scene.icon(icon, badge.inset(5.0, 5.0), vf_gpui::theme::Color::rgb(255, 255, 255), ICON_STROKE);
+}
+
+/// Labels the top left corner of an image. A label too wide for the space beside the star corner moves below it.
+/// The label is cut short instead when that place would reach the checkbox in the lower left corner.
+pub(crate) fn tile_mark(scene: &mut SceneBuilder, measure: &dyn TextMeasurer, image: Rect, corner: Rect, star: bool, text: &str) {
+    let tm = TypeRole::Meta.metrics();
+    let width = |text: &str| measure.measure_width(text, tm.size, false, FontWeight::Medium) + 10.0;
+    let (mut y, mut room) = (image.y + 4.0, image.w - 8.0);
+    let beside = corner.x - image.x - 6.0;
+    if star && width(text) > beside {
+        let below = corner.bottom() + 2.0;
+        if below + 20.0 + crate::tokens::TOUCH_TARGET <= image.bottom() { y = below; } else { room = beside; }
+    }
+    let text = crate::tokens::truncate_end(measure, text, tm.size, false, FontWeight::Medium, (room - 10.0).max(0.0));
+    let w = width(&text).min(room);
+    let plate = Rect::new(image.x + 4.0, y, w, 20.0);
+    if w <= 10.0 || plate.bottom() > image.bottom() { return; }
+    scene.fill_rect(plate, crate::tokens::VIEWER_SCRIM, R_CHIP);
+    let y = plate.y + (plate.h - tm.line_height) * 0.5;
+    label(scene, plate.x + 5.0, y, &text, vf_gpui::theme::Color::rgb(255, 255, 255), tm, FontWeight::Medium, w - 10.0);
 }
 
 pub(crate) fn tile_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,

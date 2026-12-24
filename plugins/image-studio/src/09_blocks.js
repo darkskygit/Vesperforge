@@ -1,13 +1,3 @@
-function blockMountedIn(data, blockId) {
-  const uses = nodes => nodes.some(node => node.kind === "block" && node.block_id === blockId)
-  const recipes = Object.values(data.recipes ?? {}).map(doc => doc.value)
-  const blocks = Object.values(data.blocks ?? {}).map(doc => doc.value)
-  return [
-    ...recipes.filter(recipe => uses(recipeSequence(recipe))).map(recipe => recipe.name),
-    ...blocks.filter(block => block.id !== blockId && uses(blockSequence(block))).map(block => block.name),
-  ]
-}
-
 function saveBlock(mutation, args) {
   const input = args.block ?? {}
   const row = findOrCreate(mutation.data, args.path ?? input.id, "blocks", input.name)
@@ -44,7 +34,7 @@ function saveBlock(mutation, args) {
 
 function deleteBlock(mutation, target, lines) {
   const data = mutation.data
-  const refs = blockMountedIn(data, target.id)
+  const refs = mountedIn(data, "block", target.id)
   if (refs.length) fail(`'${target.path}' is still used by ${refs.join(", ")}. Remove it first.`)
   mutation.set("blocks", target.id, null)
   const stage = data.workbench?.stage?.value
@@ -88,12 +78,6 @@ function blockSlotPaths(data, block, prefix = "", seenBlocks = new Set()) {
 
 function pruneStageAfterItemDelete(mutation, itemId, slotId) {
   const data = mutation.data
-  for (const [key, { value: draft }] of Object.entries(data.workbench)) {
-    if (!key.startsWith("draft-")) continue
-    const recipe = data.recipes[draft.recipe_id]?.value ?? EMPTY_RECIPE
-    const picks = prunePicks(draft.picks, itemId, slotId, data, recipe, [])
-    if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
-  }
   const stage = data.workbench.stage?.value
   if (!stage) return
   const recipe = data.recipes[stage.active_recipe_id]?.value ?? EMPTY_RECIPE
@@ -409,33 +393,6 @@ function editPartSlots(mutation, args) {
   }
   mutation.set("blocks", block.id, block)
   return { path: block.name, lines: [`~ ${block.name} / Slots`] }
-}
-
-function* makeOwnCopyOp(data, mutation, args, caller) {
-  const row = assetPath(data, args.path, "item", activeRecipe(data))
-  const slot = row.doc.value
-  const item = row.item
-  if (!item.blocks?.length) return { content: "No shared fragments to copy" }
-  const posParts = [item.positive]
-  const negParts = [item.negative]
-  for (const bid of new Set(item.blocks)) {
-    const block = data.blocks?.[bid]?.value
-    if (!block) continue
-    posParts.push(block.positive)
-    negParts.push(block.negative)
-  }
-  posParts.push(item.after_positive)
-  const next = {
-    ...item,
-    positive: posParts.filter(Boolean).join(", "),
-    negative: negParts.filter(Boolean).join(", "),
-  }
-  delete next.blocks
-  delete next.after_positive
-  const idx = slot.items.indexOf(item)
-  itemEdit(mutation, slot, next, idx, item, idx)
-  checkGraph(data)
-  return yield* commit(mutation, { path: row.path, lines: [`~ Own copy ${row.path}`] }, caller)
 }
 
 function* editStructure(data, args, caller) {

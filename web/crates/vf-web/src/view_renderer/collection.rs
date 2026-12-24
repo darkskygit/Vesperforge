@@ -409,8 +409,10 @@ impl Draw<'_, '_> {
         let pending = item["pending"] == true;
         let mut current = false;
         let mut badge = None;
-        let image = if let Some(ViewNode::Item { title, image, action, actions, selected, .. }) = template {
+        let mut mark = String::new();
+        let image = if let Some(ViewNode::Item { title, subtitle, image, action, actions, selected, .. }) = template {
             self.item_title = Some(self.text(title, Some(item)));
+            if let Some(subtitle) = subtitle && !pending { mark = self.text(subtitle, Some(item)); }
             badge = actions.iter().enumerate().find(|(_, node)| !pending && self.visible(node, Some(item))
                 && matches!(node, ViewNode::Button { icon: Some(_), action: Some(_), .. }));
             current = !pending && self.test(selected.as_deref(), Some(item), false);
@@ -440,7 +442,7 @@ impl Draw<'_, '_> {
         let check = format!("view:query_select:{key}");
         let cancel = format!("view:cancel_slot:{slot}");
         let corner = if self.touch() { Rect::new(face.right() - 44.0, face.y, 44.0, 44.0) }
-            else { Rect::new(face.right() - 28.0, face.y + 4.0, 24.0, 24.0) };
+            else { ui::row::tile_badge_rect(face) };
         let badge = badge.filter(|_| {
             let shared = corner.intersect(target);
             corner.x >= face.x && corner.bottom() <= face.bottom() && !(selectable && shared.w > 0.0 && shared.h > 0.0)
@@ -449,6 +451,10 @@ impl Draw<'_, '_> {
             || self.scene.motion(if pending { &cancel } else { &check }).hover > 0.0
             || badge.as_ref().is_some_and(|(id, _)| self.scene.motion(&format!("view:button:{id}")).hover > 0.0);
         let starred = !pending && item["starred"] == true;
+        if !mark.trim().is_empty() {
+            let star = if badge.is_some() { corner } else { ui::row::tile_badge_rect(face) };
+            ui::row::tile_mark(self.scene, self.measure, face, star, starred || badge.is_some(), &mark);
+        }
         if let Some((id, node)) = badge.filter(|_| self.touch() || starred || hovered) {
             self.control_in(node, corner, &id, Some(item), ControlPlacement::Tile { selected: starred, enabled });
         } else if starred {

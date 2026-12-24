@@ -122,6 +122,19 @@ function summaryOf({ ordinal, result, provenance }, display) {
   return { ordinal, result: { seed, width, height, effective },
     provenance: display ?? { ...short(provenance), frozen_request: short(provenance?.frozen_request) } }
 }
+// The service rejects sampling values that do not belong to the precision, and any precision a model does not declare.
+function precisionPlan(request) {
+  const caps = fixture.catalog.models.find(model => model.id === request.model)?.image_capabilities
+  if (request.operation !== "generate" || caps?.precision === undefined) return {}
+  const refuse = field => ({ pointer: `/${field}`, message: `Unsupported ${field}` })
+  if (caps.precision == null && owns(request, "precision")) return refuse("precision")
+  const mode = caps.precision?.modes.find(mode => mode.name === (request.precision ?? caps.precision.default))
+  if (caps.precision && !mode) return refuse("precision")
+  const { steps, sampler } = mode ?? { steps: caps.steps.fixed, sampler: caps.samplers[0] }
+  if (request.steps != null && request.steps !== steps) return refuse("steps")
+  if (request.sampler != null && request.sampler !== sampler) return refuse("sampler")
+  return { model: request.model, steps, sampler, cfg: caps.cfg.default, ...(mode ? { precision: mode.name } : {}) }
+}
 function mock(method, params) {
   if (method === "docs.list") {
     const col = fixture.collections[params.collection]
@@ -212,8 +225,10 @@ function mock(method, params) {
     if (request.model === "image-b" && request.loras?.length) {
       return { valid: false, issues: [{ severity: "error", pointer: "/loras", message: "Adapters unsupported" }] }
     }
+    const sampling = precisionPlan(request)
+    if (sampling.pointer) return { valid: false, issues: [{ severity: "error", ...sampling }] }
     const exact = request.size?.mode === "exact" ? request.size : { width: 1024, height: 1024 }
-    return { valid: true, effective: { width: exact.width, height: exact.height, steps: 24, prompt_tokens: 3 },
+    return { valid: true, effective: { width: exact.width, height: exact.height, steps: 24, prompt_tokens: 3, ...sampling },
       estimated_memory: { peak_bytes: 1200000000 }, issues: fixture.planIssues ?? [] }
   }
   if (method === "receipts.lookup") {
@@ -1147,8 +1162,8 @@ test("Size resets in one step and planned pixels reach each item's provenance", 
   const item = ok("generate", { base: "workbench", prompt: "Pier" }).backend_task.items[0]
   eq([item.provenance.width, item.provenance.height], [896, 1024])
   eq([overrides().size_mode, overrides().width, overrides().height], ["custom", 896, 1024])
-  wb("reset_size")
-  eq([overrides().size_mode, overrides().aspect, overrides().width, overrides().height], [undefined, undefined, undefined, undefined])
+  wb("set_size", { value: "3:4" })
+  eq([overrides().size_mode, overrides().width, overrides().height], ["aspect", undefined, undefined])
   eq(fixture.state.workbench.controls.size_choice, "3:4")
 })
 test("Model, Upscale and CFG show one settled value", () => {
@@ -4240,7 +4255,7 @@ test("block kinds, Show in Create double-toggle, model_default switching and non
   eq(fixture.state.workbench.positive, "portrait, turbo_tail")
 })
 
-test("slot item shared fragments, after_positive without blocks, make_own_copy dedupe and studio.save validation", () => {
+test("slot item shared fragments, after_positive without blocks and studio.save validation", () => {
   reset()
   ok("save", { target: "block", path: "f1", block: { name: "F1", kind: "fragment", positive: "silver hair", negative: "bad hair" } })
   ok("save", { target: "slot", path: "looks", block: undefined, slot: { label: "Looks", shared: true, selection: "single", allow_none: false, default: ["a"], items: [
@@ -4254,10 +4269,6 @@ test("slot item shared fragments, after_positive without blocks, make_own_copy d
   eq(fixture.state.workbench.positive, "alice, silver hair, tail_a")
   wb("set_pick", { path: "looks", value: ["b"] })
   eq(fixture.state.workbench.positive, "bob, tail_b_only")
-  // make_own_copy deduplicates shared fragments by block id.
-  wb("make_own_copy", { path: "looks=a" })
-  const itemA = fixture.collections.slots.looks.value.items.find(i => i.id === "a")
-  eq([itemA.blocks, itemA.after_positive, itemA.positive], [undefined, undefined, "alice, silver hair, tail_a"])
 })
 
 test("cross-subject switch prevents same-id bleed, preserves shared includes and prunes exited source adapters", () => {
@@ -4350,30 +4361,321 @@ test("Create state stays below 24 KiB with a large library and a long run", () =
   assert(utf8Size(JSON.stringify(metadata)) < 24 * 1024)
 })
 
-test("Draft uses declared acceleration and blocks missing profiles or weights", () => {
+test("Draft of a recipe keeps its stored profile and blocks missing weights", () => {
   composition()
   const generate = () => ok("generate", { base: "workbench" }, "ui").backend_task.items[0]
   wb("switch", { value: "portraits" })
   wb("tier", { value: "draft" })
-  eq(fixture.state.workbench.tier, "draft")
-  eq(fixture.state.workbench.ready, false)
-  bad("generate", { base: "workbench" }, /Draft is not configured/, "ui")
-  fixture.catalog.models[0].draft_profile = { steps: 6, adapter_id: "missing.safetensors" }
-  wb("refresh")
-  eq(fixture.state.workbench.ready, false)
+  eq([fixture.state.workbench.tier, fixture.state.workbench.ready], [null, true])
+  eq(generate().provenance.derivation, "single")
+  ok("save", { target: "recipe", path: "portraits", recipe: { draft: { steps: 6, adapter_id: "missing.safetensors" } } })
+  eq([fixture.state.workbench.tier, fixture.state.workbench.ready], ["draft", false])
   bad("generate", { base: "workbench" }, /needs 'missing.safetensors' adapter/, "ui")
   ok("save", { target: "recipe", path: "portraits", recipe: { draft: { steps: 8, cfg: 1, adapter_id: "mix.safetensors", adapter_scale: 0.8 } } })
   eq(fixture.state.workbench.ready, true)
   const draft = generate()
-  eq([draft.request.steps, draft.request.cfg, draft.provenance.derivation], [8, 1, "draft"])
+  eq([draft.request.steps, draft.request.cfg, draft.provenance.derivation, draft.provenance.draft], [8, 1, "draft", true])
   eq(draft.request.loras.find(lora => lora.path === "mix.safetensors").scale, 0.8)
   receiptFrom(draft, 1)
   const refined = ok("generate", { modify_of: "#1", params: { refine: true } }, "ui").backend_task.items[0]
   eq(refined.request.seed, draft.request.seed)
   eq(refined.request.steps, draft.provenance.standard_request.steps)
   eq(refined.request.loras, draft.provenance.standard_request.loras)
+  wb("compare_row", { value: "steps" })
+  wb("vary_values", { value: "10, 12" })
+  const cells = ok("generate", { base: "workbench" }, "ui").backend_task.items
+  eq(cells.map(item => [item.request.steps, hydrateProvenance(clone(item.provenance)).standard_request.steps]), [[10, 10], [12, 12]])
+  wb("mode", { value: "single" })
   wb("tier", { value: "standard" })
   eq(generate().provenance.derivation, "single")
+})
+
+const PRECISION = { default: "auto", modes: [
+  { name: "exact", steps: 50, sampler: "flow_euler", preview: false },
+  { name: "auto", steps: 50, sampler: "flow_euler", preview: false },
+  { name: "fast", steps: 30, sampler: "unipc", preview: false },
+  { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
+] }
+// Recipe `sea` uses a model with precision modes, and `plain` one without them.
+function precisionStudio() {
+  reset()
+  const caps = { steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
+    samplers: ["flow_euler"], supports_negative_prompt: true, supports_loras: false, weights_digest: "weights-1" }
+  fixture.catalog.models.push(
+    { id: "moss", kind: "image", image_capabilities: { ...caps, precision: clone(PRECISION) } },
+    { id: "krea", kind: "image", image_capabilities: { ...caps, precision: null } },
+    { id: "upscale-2x", name: "x2", kind: "upscale", image_capabilities: { native_scale: 2 } },
+  )
+  for (const [id, model] of [["sea", "moss"], ["plain", "krea"]]) put("recipes", id, {
+    schema: 1, id, name: id, model, prefix: { positive: "a stormy sea" }, slots: [], defaults: {}, params: {},
+  })
+  wb("switch", { value: "sea" })
+}
+const stageRun = () => ok("generate", { base: "workbench" }, "ui").backend_task.items
+const derive = args => ok("generate", args).backend_task.items
+const savedOf = item => hydrateProvenance(clone(item.provenance))
+const overrides = () => fixture.collections.workbench.stage.value.param_overrides
+// The receipt reports the settings that ran, as the service does.
+function precisionReceipt(item, ordinal) {
+  const { width, height, prompt_tokens, ...sampling } = mock("vf.image.plan", { request: item.request }).effective
+  return receiptFrom(item, ordinal, { effective: { ...sampling, prompt: item.request.prompt, width, height } })
+}
+function samplingOf({ request }) { return [request.precision, request.steps, request.sampler] }
+
+test("Precision offers the standard modes the service lists and follows their steps", () => {
+  precisionStudio()
+  const page = () => fixture.state.workbench
+  eq(page().controls.precision_options, [{ value: "exact", label: "Exact" }, { value: "auto", label: "Auto" }, { value: "fast", label: "Fast" }])
+  eq([page().controls.precision, page().fixed_message, page().controls.has_steps, page().controls.has_sampler], ["auto", "Auto · 50 steps", false, false])
+  eq(page().fixed_note, null)
+  wb("set_param", { field: "precision", value: "fast" })
+  eq([page().controls.precision, page().fixed_message, page().footer_steps, page().ready, page().modified], ["fast", "Fast · 30 steps", 30, true, true])
+  eq(samplingOf(stageRun()[0]), ["fast", undefined, undefined])
+  wb("tier", { value: "draft" })
+  eq([page().controls.precision, page().fixed_message, page().footer_steps], ["fast", "Fast · 30 steps", 15])
+  fixture.catalog.models.find(model => model.id === "moss").image_capabilities.precision.modes[3].steps = 12
+  wb("refresh")
+  eq([page().footer_steps, page().ready], [12, true])
+  wb("tier", { value: "standard" })
+  wb("set_param", { field: "precision", value: "auto" })
+  eq([page().modified, overrides()], [false, {}])
+  eq("precision" in stageRun()[0].request, false)
+  put("recipes", "sea", { ...fixture.collections.recipes.sea.value, params: { precision: "fast" } }, 2)
+  wb("refresh")
+  eq([page().controls.precision, page().modified], ["fast", false])
+  wb("set_param", { field: "precision", value: "auto" })
+  eq([page().fixed_message, samplingOf(stageRun()[0])], ["Auto · 50 steps", ["auto", undefined, undefined]])
+  wb("set_param", { field: "precision", value: "fast" })
+  eq([page().modified, samplingOf(stageRun()[0])], [false, ["fast", undefined, undefined]])
+})
+test("A skipped upscale stays skipped when Draft shows it as skipped", () => {
+  precisionStudio()
+  const skipped = () => [fixture.collections.workbench.stage.value.skip_upscale_once, fixture.state.workbench.skip_upscale_once]
+  wb("skip_upscale_once", { value: true })
+  wb("tier", { value: "draft" })
+  wb("skip_upscale_once", { value: false })
+  eq(skipped(), [true, true])
+  wb("tier", { value: "standard" })
+  eq(skipped(), [true, true])
+  wb("skip_upscale_once", { value: false })
+  eq(skipped(), [false, false])
+})
+test("A model without precision modes hides Precision and Draft and never gets a precision", () => {
+  const absent = item => eq("precision" in item.request, false)
+  const hidden = () => {
+    const { tier, ready, controls, fixed_message, fixed_note } = fixture.state.workbench
+    eq([tier, ready, controls.precision_options, controls.precision ?? null, fixed_message], [null, true, [], null, "Fixed at 50 steps"])
+    eq(fixed_note, fixed_message)
+  }
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("tier", { value: "draft" })
+  wb("set_param", { field: "model", value: "krea" })
+  hidden()
+  absent(stageRun()[0])
+  wb("reset_param", { field: "model" })
+  eq(fixture.state.workbench.tier, "draft")
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("switch", { value: "plain" })
+  hidden()
+  absent(stageRun()[0])
+  absent(derive({ recipe: "plain", params: { precision: "fast" } })[0])
+  put("recipes", "sea", { ...fixture.collections.recipes.sea.value, params: { precision: "fast" } }, 2)
+  wb("switch", { value: "sea" })
+  wb("set_param", { field: "model", value: "krea" })
+  hidden()
+  absent(stageRun()[0])
+  precisionStudio()
+  wb("tier", { value: "draft" })
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("compare_row", { value: "model" })
+  wb("vary_values", { value: ["moss", "krea"] })
+  eq([fixture.state.workbench.tier, fixture.state.workbench.ready], [null, true])
+  const cells = stageRun()
+  eq(cells.map(item => item.request.precision ?? null), ["fast", null])
+  absent(cells[1])
+  assert(cells.every(item => !item.provenance.draft))
+  precisionReceipt(cells[0], 1)
+  absent(derive({ modify_of: "#1", params: { model: "krea" } })[0])
+  eq(derive({ modify_of: "#1", vary: { target: "model", values: ["moss", "krea"] } }).map(item => "precision" in item.request), [true, false])
+})
+test("Four drafts store their own standard request and leave the stage unchanged", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("set_param", { field: "upscale", value: "upscale-2x" })
+  wb("set_param", { field: "count", value: 4 })
+  wb("tier", { value: "draft" })
+  const before = clone(overrides())
+  eq(fixture.state.workbench.skip_upscale_once, true)
+  const items = stageRun()
+  eq(new Set(items.map(item => item.request.seed)).size, 4)
+  for (const item of items) {
+    const { draft, precision, standard_request, retry_upscale, derivation } = savedOf(item)
+    eq([samplingOf(item), item.request.post_processors], [["veryfast", undefined, undefined], undefined])
+    eq([draft, precision, derivation, retry_upscale ?? null], [true, "veryfast", "draft", null])
+    eq([standard_request.seed, standard_request.precision], [item.request.seed, "fast"])
+    eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+    eq([item.display.draft, item.display.precision], [true, "veryfast"])
+  }
+  eq(overrides(), before)
+  eq(fixture.state.workbench.controls.precision, "fast")
+})
+test("Refine makes a separate standard image with the same seed and the settings of its draft", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("set_param", { field: "upscale", value: "upscale-2x" })
+  wb("tier", { value: "draft" })
+  const [draft] = stageRun()
+  precisionReceipt(draft, 1)
+  wb("prompt", { value: "a calm lake" })
+  wb("set_param", { field: "precision", value: "exact" })
+  const refined = ok("generate", { modify_of: "#1", params: { refine: true } }, "ui").backend_task.items
+  eq(refined.length, 1)
+  eq([refined[0].request.seed, refined[0].request.prompt], [draft.request.seed, "a stormy sea"])
+  eq(samplingOf(refined[0]), ["fast", undefined, undefined])
+  eq(refined[0].request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+  const saved = savedOf(refined[0])
+  eq([saved.draft ?? null, saved.standard_request ?? null, saved.precision ?? null], [null, null, null])
+  eq([saved.parent_ordinal, saved.derivation, refined[0].display.draft ?? null], [1, "modify", null])
+  eq(fixture.media[0].attachments[0].meta.ordinal, 1)
+  precisionReceipt(refined[0], 2)
+  bad("generate", { modify_of: "#2", params: { refine: true } }, /Select an image made with Draft/)
+})
+test("Settings of a draft return to its standard settings", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("tier", { value: "draft" })
+  precisionReceipt(stageRun()[0], 1)
+  const restored = () => {
+    const { tier, controls, ready } = fixture.state.workbench
+    eq([tier, controls.precision, ready], ["standard", "fast", true])
+    eq([overrides().precision, overrides().steps ?? null, overrides().sampler ?? null], ["fast", null, null])
+    eq(samplingOf(stageRun()[0]), ["fast", undefined, undefined])
+  }
+  for (const op of ["use_settings", "continue_as_it_was", "continue_current"]) {
+    wb(op, { image: "#1" })
+    restored()
+    wb("clear_draft")
+  }
+  wb("save_as_recipe", { image: "#1", value: "Saved sea" })
+  const { params } = fixture.collections.recipes["saved-sea"].value
+  eq([params.precision, params.steps ?? null, params.sampler ?? null], ["fast", null, null])
+  eq(samplingOf(derive({ base: "#1" })[0]), ["fast", undefined, undefined])
+  bad("generate", { base: "#1", params: { steps: 99 } }, /Steps out of range/)
+  // An image with the model default stores no precision, so its settings keep none.
+  wb("switch", { value: "sea" })
+  precisionReceipt(stageRun()[0], 2)
+  wb("use_settings", { image: "#2" })
+  eq("precision" in overrides(), false)
+  wb("save_as_recipe", { image: "#2", value: "Plain sea" })
+  eq("precision" in fixture.collections.recipes["plain-sea"].value.params, false)
+})
+test("Saving a recipe drops sampling values that its precision sets", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  const stage = fixture.collections.workbench.stage.value
+  put("workbench", "stage", { ...stage, param_overrides: { ...stage.param_overrides, steps: 50, sampler: "flow_euler" } }, fixture.collections.workbench.stage.rev)
+  ok("save", { target: "recipe", path: "sea", recipe: { params: { precision: "fast" } } })
+  wb("save")
+  const { params } = fixture.collections.recipes.sea.value
+  eq([params.precision, params.steps ?? null, params.sampler ?? null], ["fast", null, null])
+  eq([fixture.state.workbench.ready, fixture.state.workbench.modified], [true, false])
+})
+test("Images derived from a draft keep or drop the draft as the action asks", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("tier", { value: "draft" })
+  const [draft] = stageRun()
+  precisionReceipt(draft, 1)
+  const varied = derive({ vary_of: "#1", params: { count: 2, upscale: "upscale-2x" } })
+  for (const item of varied) {
+    const { draft, standard_request } = savedOf(item)
+    eq([draft, item.request.precision, item.request.post_processors ?? null], [true, "veryfast", null])
+    eq([standard_request.seed, standard_request.precision], [item.request.seed, "fast"])
+    eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+  }
+  assert(varied[0].request.seed !== varied[1].request.seed)
+  const [modified] = derive({ modify_of: "#1", prompt: "a calm lake" })
+  eq([samplingOf(modified), savedOf(modified).draft ?? null, savedOf(modified).standard_request ?? null], [["fast", undefined, undefined], null, null])
+  const [replay] = derive({ replay_of: "#1" })
+  eq([samplingOf(replay), replay.request.seed, savedOf(replay).draft], [["veryfast", 15, "unipc"], draft.request.seed, true])
+  const [upscaled] = ok("upscale", { image: "#1", scale: 2 }, "agent", "session-1").backend_task.items
+  eq([upscaled.display.draft, upscaled.request.operation], [true, "upscale"])
+  receiptFrom(upscaled, 2)
+  const [refined] = derive({ modify_of: "#2", params: { refine: true } })
+  eq([samplingOf(refined), refined.request.seed, savedOf(refined).draft ?? null], [["fast", undefined, undefined], draft.request.seed, null])
+  fixture.catalog.models.find(model => model.id === "moss").image_capabilities.precision.modes[3].steps = 12
+  bad("generate", { replay_of: "#1" }, /Unsupported steps/)
+  eq(samplingOf(derive({ vary_of: "#1", params: { count: 1 } })[0]), ["veryfast", undefined, undefined])
+})
+test("Every Compare cell of a draft can be refined and precision can be compared", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "fast" })
+  wb("tier", { value: "draft" })
+  wb("compare_row", { value: "prompt" })
+  wb("vary_values", { value: ["a red boat", "a blue boat"] })
+  eq(fixture.state.workbench.tier, "draft")
+  const cells = stageRun()
+  precisionReceipt(cells[1], 1)
+  const [refined] = derive({ modify_of: "#1", params: { refine: true } })
+  eq([refined.request.prompt, refined.request.seed, refined.request.precision], [cells[1].request.prompt, cells[1].request.seed, "fast"])
+  eq(cells.map(item => savedOf(item).derivation), ["compare", "compare"])
+  fixture.calls = []
+  const sweep = derive({ recipe: "sea", vary: { target: "precision", values: ["exact", "fast", "veryfast"] } })
+  eq(fixture.calls.filter(frame => frame.method === "vf.image.plan").length, 3)
+  eq(sweep.map(samplingOf), [["exact", undefined, undefined], ["fast", undefined, undefined], ["veryfast", undefined, undefined]])
+  eq(sweep.map(item => Boolean(item.provenance.draft)), [false, false, true])
+  const again = derive({ modify_of: "#1", vary: { target: "precision", values: ["exact", "veryfast"] } })
+  eq(again.map(item => [item.request.precision, Boolean(item.provenance.draft)]), [["exact", false], ["veryfast", true]])
+  eq("precision" in savedOf(again[1]).standard_request, false)
+})
+test("The preview precision of an agent makes a draft", () => {
+  precisionStudio()
+  const [item] = derive({ recipe: "sea", params: { precision: "veryfast", upscale: "upscale-2x" } })
+  const { draft, standard_request } = savedOf(item)
+  eq([samplingOf(item), draft, item.request.post_processors ?? null], [["veryfast", undefined, undefined], true, null])
+  eq(["precision" in standard_request, standard_request.seed], [false, item.request.seed])
+  eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+  bad("generate", { recipe: "sea", params: { precision: "turbo" } }, /Unsupported precision/)
+  assert(ok("read", { section: "models" }).content.includes("moss · image · precision exact, auto, fast, veryfast"))
+})
+test("Image details and comparisons show precision only when every image has it", () => {
+  precisionStudio()
+  precisionReceipt(stageRun()[0], 1)
+  wb("set_param", { field: "precision", value: "fast" })
+  precisionReceipt(stageRun()[0], 2)
+  receiptFrom(stageRun()[0], 3, { effective: { model: "moss", prompt: "a stormy sea" } })
+  delete fixture.media[0].attachments[0].meta.provenance.frozen_request.precision
+  const open = path => {
+    wb("open", { value: { target: "image", path } })
+    return [fixture.state.image.precision, fixture.state.image.draft]
+  }
+  eq([open("#1"), open("#2"), open("#3")], [["Auto", false], ["Fast", false], [null, false]])
+  assert(ok("read", { images: ["#1", "#2"] }).content.includes("precision: #1=auto | #2=fast"))
+  assert(!ok("read", { images: ["#2", "#3"] }).content.includes("precision"))
+  wb("tier", { value: "draft" })
+  precisionReceipt(stageRun()[0], 4)
+  eq(open("#4"), ["Veryfast", true])
+  eq(fixture.state.image.changed_since, [])
+  wb("focus_image", { image: "#4" })
+  eq(fixture.state.focus.images[0].draft, true)
+  eq(gallery().items.map(item => Boolean(item.provenance.draft)), [true, false, false, false])
+})
+test("An older image of a model with precision modes varies with the model default", () => {
+  precisionStudio()
+  receiptFrom(stageRun()[0], 1, { effective: { model: "moss", prompt: "a stormy sea", steps: 50, cfg: 3, sampler: "flow_euler" } })
+  fixture.catalog.models.find(model => model.id === "moss").image_capabilities.precision.default = "fast"
+  eq(samplingOf(derive({ vary_of: "#1", params: { count: 1 } })[0]), [undefined, undefined, undefined])
+  eq(samplingOf(derive({ modify_of: "#1", prompt: "a calm lake" })[0]), [undefined, undefined, undefined])
+})
+test("The newest image and a selected image offer Refine from the same draft mark", () => {
+  if (typeof require !== "function") return
+  const manifest = require("node:fs").readFileSync(require("node:path").join(__dirname, "plugin.toml"), "utf8")
+  const stage = manifest.split("\n").find(line => line.includes("Use seed"))
+  const newest = "$doc.media[0].attachments[0].meta.provenance.draft"
+  assert(stage.includes(`$doc.focus.images[0].draft : ${newest}`), "the newest image has no draft check")
+  assert(!manifest.includes('derivation == "draft"'))
+  assert(manifest.split("\n").filter(line => line.includes('subtitle = \'{$item.provenance.draft')).length === 2, "tiles lack the draft mark")
 })
 
 test("Create quick edits publish the route and dismiss without leaving stale state", () => {

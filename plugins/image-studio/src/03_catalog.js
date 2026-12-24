@@ -120,7 +120,7 @@ function issueActions(note) {
   if (note.action === false) return { ...note, action: null }
   if (note.action) return note
   if (note.pointer === "/loras") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
-  if (note.pointer === "/steps" || note.pointer === "/cfg" || note.pointer === "/sampler") {
+  if (["/steps", "/cfg", "/sampler", "/precision"].includes(note.pointer)) {
     return { ...note, action: { op: "reset_param", field: note.pointer.slice(1), label: "Use model default" } }
   }
   return note
@@ -240,6 +240,9 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const caps = resolved.model?.image_capabilities ?? {}
   const params = resolved.params
   const choice = value => ({ value, label: value })
+  const spec = precisionSpec(resolved.model)
+  const modes = (spec?.modes ?? []).filter(mode => !mode.preview)
+  const mode = modes.find(mode => mode.name === params.precision) ?? modes.find(mode => mode.name === spec.default)
   const configured = models(catalog)
   const presets = sizePresets(caps, params)
   const pixels = ["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))
@@ -258,8 +261,9 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
     // Stored pixels name their preset. A size chosen as Custom stays Custom while it is edited.
     size_choice: draft.param_overrides?.size_mode === "custom" ? "Custom" : pixels ? preset?.value ?? "Custom" : params.aspect ?? "1:1",
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
-    has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
-    has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
+    has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: !spec && caps.steps?.fixed == null,
+    has_sampler: !spec && (caps.samplers ?? []).length > 1, fixed_steps: mode?.steps ?? caps.steps?.fixed,
+    precision: mode?.name, precision_options: modes.map(({ name }) => ({ value: name, label: precisionLabel(name) })),
     steps_default: caps.steps?.default, cfg_default: caps.cfg?.default == null ? null : cfgText(caps.cfg.default), sampler_default: caps.samplers?.[0],
     active: resolved.request.model ?? "Default",
     params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params, upscale: params.upscale ?? "" },
@@ -566,4 +570,4 @@ function imagePromptSegments(text, report, channel, limit) {
   annotateKeptByteLen([entry], report)
   return [{ ...entry, muted: entry.truncated }]
 }
-const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]
+const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale", "draft", "precision"]

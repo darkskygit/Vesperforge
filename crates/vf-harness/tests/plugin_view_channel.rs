@@ -110,6 +110,8 @@ struct Scripted {
     // One image model, 257 adapter files and square pixel sizes, as a real library has.
     real_scale: bool,
     create_pressure: std::sync::atomic::AtomicBool,
+    // The catalog of `PRECISION_MODES`.
+    precision: bool,
     // A process that has no image service, and how many cancel requests fail. An even count gets no
     // answer and an odd one the answer of another job.
     offline: bool,
@@ -123,6 +125,10 @@ struct Scripted {
 const REAL_SCALE_MODEL: &str = "anima-turbo";
 const REAL_SCALE_SECOND_MODEL: &str = "anima-xl";
 
+/// The precision modes of `moss-image`: name, steps, sampler and whether the mode is a preview. `krea-2` has none.
+const PRECISION_MODES: [(&str, u64, &str, bool); 4] = [("exact", 50, "flow_euler", false), ("auto", 50, "flow_euler", false),
+    ("fast", 30, "unipc", false), ("veryfast", 15, "unipc", true)];
+
 /// Pixels for a size request, rounded as the image backend rounds an aspect preset.
 fn fixture_pixels(request: &Value) -> (u64, u64) {
     let size = &request["size"];
@@ -134,10 +140,34 @@ fn fixture_pixels(request: &Value) -> (u64, u64) {
     if num >= den { (side, side * den / num) } else { (side * num / den, side) }
 }
 
+/// Steps and sampler a model with fixed sampling runs for a request.
+fn fixture_sampling(request: &Value) -> (Value, Value) {
+    let name = request["precision"].as_str().unwrap_or("auto");
+    let mode = PRECISION_MODES.iter().find(|mode| mode.0 == name).unwrap();
+    (json!(mode.1), json!(mode.2))
+}
+
 impl ImageBackend for &Scripted {
     fn endpoint(&self) -> &str { "fixture" }
 
     fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
+        if self.precision {
+            let modes: Vec<_> = PRECISION_MODES.iter().map(|(name, steps, sampler, preview)|
+                json!({"name":name,"steps":steps,"sampler":sampler,"preview":preview})).collect();
+            let image = |id: &str, name: &str, precision: Value| json!({"id":id,"display_name":name,"kind":"image",
+                "default":id == "moss-image","family":"full","image_capabilities":{
+                    "operations":["generate"],"steps":{"default":50,"min":50,"max":50,"fixed":50},
+                    "cfg":{"default":3,"min":3,"max":3,"fixed":3},"samplers":["flow_euler"],"precision":precision,
+                    "aspect_presets":["1:1","4:3","3:4","16:9","9:16"],"size_multiple":16,
+                    "supports_negative_prompt":true,"supports_loras":false,"weights_digest":"fixture-weights"
+                }});
+            let models = json!([
+                image("moss-image", "MOSS-Image", json!({"default":"auto","modes":modes})),
+                image("krea-2", "Krea 2", Value::Null),
+                {"id":"upscale-2x","name":"2x","kind":"upscale","image_capabilities":{"operations":["upscale"],"native_scale":2}}
+            ]);
+            return Box::pin(async move { Ok(models) });
+        }
         if self.real_scale {
             let image = |id: &str, default: bool| json!({"id":id,"kind":"image","default":default,"family":"full",
                 "image_capabilities":{
@@ -193,8 +223,9 @@ impl ImageBackend for &Scripted {
             ],"effective":{"width":896,"height":1152,"steps":28,"prompt_tokens":512,"max_prompt_tokens":512}})
         } else if self.real_scale {
             let (width, height) = fixture_pixels(request);
+            let steps = if self.precision { fixture_sampling(request).0 } else { json!(28) };
             json!({"valid":true,"request":request,"issues":[],
-                "effective":{"width":width,"height":height,"steps":28,"prompt_tokens":42},
+                "effective":{"width":width,"height":height,"steps":steps,"prompt_tokens":42},
                 "estimated_memory":{"peak_bytes":9800000000u64}})
         } else if request["steps"] == 99 {
             json!({"valid":false,"request":request,"issues":[{"severity":"error","pointer":"/steps",
@@ -240,11 +271,18 @@ impl ImageBackend for &Scripted {
                         let issues = if request["negative_prompt"] == "雪, 山" {
                             json!([{"pointer":"/negative_prompt","severity":"warning","kept_byte_len":3}])
                         } else { json!([]) };
-                        json!({"id":id,"status":"completed","asset_id":asset_id,
+                        let (steps, sampler) = if self.precision { fixture_sampling(&request) } else {
+                            (request["steps"].clone(), request["sampler"].clone())
+                        };
+                        let mut done = json!({"id":id,"status":"completed","asset_id":asset_id,
                             "result":{"elapsed_ms":320 + self.queued,"queued_ms":self.queued,
                                 "seed":request["seed"],"weights_digest":"fixture-weights","loras":loras,"issues":issues,
                                 "effective":{"model":request["model"],"width":width,"height":height,
-                                    "steps":request["steps"],"cfg":if self.real_scale { request["cfg"].as_f64().map_or(Value::Null, |cfg| json!(cfg)) } else { request["cfg"].clone() },"sampler":request["sampler"]}}})
+                                    "steps":steps,"cfg":if self.real_scale { request["cfg"].as_f64().map_or(Value::Null, |cfg| json!(cfg)) } else { request["cfg"].clone() },"sampler":sampler}}});
+                        if self.precision && request["model"] == "moss-image" {
+                            done["result"]["effective"]["precision"] = json!(request["precision"].as_str().unwrap_or("auto"));
+                        }
+                        done
                     }
                 }
                 ImageAction::Cancel(id) => {
@@ -1194,7 +1232,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         let doc = json!({"tasks":active});
         let local = Value::Null;
         let ctx = vf_harness_proto::expr::EvalContext { doc: &doc, local: &local, item: None };
-        let template = create["spec"]["footer"]["summary"].as_str().unwrap();
+        let template = create["spec"]["footer"]["detail_items"][0]["text"].as_str().unwrap();
         let rendered = vf_harness_proto::expr::eval_template(
             &format!("${template}"), &ctx, &Default::default()).unwrap();
         assert_eq!(rendered, copy);
@@ -1428,7 +1466,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         entry.remove("manifest_path");
     }
     kernel.shutdown().await;
-    let real_scale = Box::pin(real_scale_studio(home.clone())).await;
+    let (real_scale, precision) = tokio::join!(
+        Box::pin(real_scale_studio(home.clone())), Box::pin(precision_studio(&home)));
 
     let mut view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None, demo_color)});
     for state in view_state.as_object_mut().unwrap().values_mut() {
@@ -1457,6 +1496,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }
     overlays.as_object_mut().unwrap().extend(library_details);
     overlays.as_object_mut().unwrap().extend(real_scale);
+    overlays.as_object_mut().unwrap().extend(precision);
     let local = json!({"value":0.75,"mount":"outfit","group":"film","add_adapter":true,
         "new_recipe":true,"new_slot":true,"new_adapter":true,"new_part":true,"new_subject":true,"rename":true,"save_recipe":true,
         "file_query":"r12","order":"slot:style","order_add":"part"});
@@ -1621,12 +1661,13 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let twice = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     assert_eq!(twice["recent_media_receipts"][0]["attachments"][0]["meta"]["provenance"]["group"],
         twice["recent_media_receipts"][1]["attachments"][0]["meta"]["provenance"]["group"]);
-    // The next batch stops at its first denoising step while the view reads it.
-    backend.stages.lock().unwrap().push_back(json!({"stage":"denoising","step":12,"total_steps":28}));
+    // The next batch stays at its first denoising step until the view has read it.
+    *backend.stages.lock().unwrap() = vec![json!({"stage":"denoising","step":12,"total_steps":28}); 1000].into();
     start_studio(&kernel, &addr, &mut serial, "rs-four", 4).await;
     let generating = studio_view(&kernel, &addr, |state| state["active_tasks"][0]["stage"] == "denoising").await;
     let pending_strip = studio_call(&kernel, &mut serial, "query",
         json!({"op":"strip","limit":50,"tasks":generating["active_tasks"]})).await;
+    backend.stages.lock().unwrap().clear();
     next_done(&mut events).await;
     let four = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     let strip = studio_call(&kernel, &mut serial, "query", json!({"op":"strip","limit":50})).await;
@@ -1848,6 +1889,77 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     overlays.insert("studio_rs_running".into(), running);
     overlays.get_mut("studio_rs_four").unwrap()["demo_strip"] = canonical_strip(strip);
     overlays
+}
+
+/// A recipe of a model with precision modes makes two images and two drafts, and another uses a model without
+/// modes. Each overlay applies on top of `studio_rs`.
+async fn precision_studio(home: &Path) -> serde_json::Map<String, Value> {
+    let data = home.join("data-precision");
+    let root = home.join("workspace-precision");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, real_scale: true, precision: true, ..Scripted::default() });
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.clone(), model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["models"] == 2).await;
+    let mut serial = 0;
+    for (id, name, model, prompt) in [
+        ("harbor", "Harbor Light", "moss-image", "harbor at dusk"), ("pier", "Pier Study", "krea-2", "wooden pier at noon"),
+    ] {
+        studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":id,"recipe":{
+            "name":name,"model":model,"prefix":{"positive":prompt},"params":{"aspect":"1:1","upscale":"upscale-2x"}
+        }})).await;
+    }
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"harbor"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":"A courier waits by the crane"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"precision","value":"fast"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "precision-fast", 2).await;
+    let fast = studio_view(&kernel, &addr, |state| {
+        state["recent_media_receipts"][0]["attachments"][1]["meta"]["ordinal"] == 2
+            && state["live_state"]["workbench"]["fixed_message"] == "Fast · 30 steps"
+    }).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"tier","value":"draft"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "precision-draft", 2).await;
+    let draft = studio_view(&kernel, &addr, |state| {
+        state["recent_media_receipts"][0]["attachments"][1]["meta"]["ordinal"] == 4
+            && state["live_state"]["workbench"]["tier"] == "draft"
+    }).await;
+    let provenance = &draft["recent_media_receipts"][0]["attachments"][0]["meta"]["provenance"];
+    assert_eq!([&provenance["draft"], &provenance["precision"]], [&json!(true), &json!("veryfast")]);
+    let sent: Vec<_> = backend.submitted.lock().unwrap().iter().map(|request| (request["precision"].clone(),
+        ["steps", "sampler"].map(|key| request.get(key).is_some()), request["post_processors"].is_array())).collect();
+    let sent_as = |precision: &str, upscaled: bool| (json!(precision), [false, false], upscaled);
+    assert_eq!(sent, [sent_as("fast", true), sent_as("fast", true), sent_as("veryfast", false), sent_as("veryfast", false)]);
+    rusqlite::Connection::open(data.join("harness.sqlite")).unwrap()
+        .execute("UPDATE plugin_receipt_index SET created_ms=1735689600000", []).unwrap();
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"keep_image","image":"#4","value":true})).await;
+    let strip = studio_query(&kernel, &mut serial, json!({"op":"strip","limit":50})).await;
+    let gallery = studio_query(&kernel, &mut serial, json!({"op":"gallery"})).await;
+    studio_call(&kernel, &mut serial, "workbench",
+        json!({"op":"open","value":{"target":"image","path":"#4","filters":{}}})).await;
+    let image = studio_view(&kernel, &addr, |state| state["live_state"]["image"]["ref"] == "#4").await;
+    assert_eq!([&image["live_state"]["image"]["draft"], &image["live_state"]["image"]["precision"]],
+        [&json!(true), &json!("Veryfast")]);
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"pier"})).await;
+    let unsupported = studio_view(&kernel, &addr, |state| state["live_state"]["workbench"]["recipe_id"] == "pier"
+        && state["live_state"]["detail"]["path"] == "pier").await;
+    assert_eq!(unsupported["live_state"]["workbench"]["tier"], Value::Null);
+    kernel.shutdown().await;
+
+    let overlay = |state: Value| {
+        let mut page = real_scale_overlay(canonical_studio_state(state, None, real_scale_hash), &STUDIO_SOURCES, true);
+        page["demo_strip"] = canonical_strip(strip.clone());
+        page["demo_gallery"] = canonical_gallery(gallery.clone(), &page["recent_media_receipts"]);
+        page
+    };
+    [("fast", fast), ("draft", draft), ("image", image), ("unsupported", unsupported)].into_iter()
+        .map(|(name, state)| (format!("studio_rs_precision_{name}"), overlay(state))).collect()
 }
 
 async fn studio_gallery_pressure(kernel: &SessionKernel, data: &Path, serial: &mut u32) -> (Vec<Value>, Value) {

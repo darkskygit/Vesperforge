@@ -418,6 +418,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     operation: "generate", model: modelId, prompt: joinSegmentList(build, "positive"), negative_prompt: joinSegmentList(build, "negative") || undefined,
     size: imageSize(params, model), steps: params.steps ?? undefined, cfg: params.cfg ?? undefined,
     sampler: params.sampler ?? undefined, seed: params.seed == null ? undefined : seed(params.seed),
+    ...(params.precision != null && precisionSpec(model) ? { precision: params.precision } : {}),
     loras: [...adapterMap.values()].filter(row => row.enabled && row.scale !== 0).map(row => ({ path: row.file, scale: row.scale })),
     ...(layoutRes.request_regions ? { regions: layoutRes.request_regions } : {}),
   }

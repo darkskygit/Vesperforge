@@ -213,7 +213,6 @@ function recipeEmbeddedBlockIds(data, recipe) {
 
 function writeStage(mutation, stage) {
   mutation.set("workbench", "stage", stage)
-  mutation.set("workbench", "active", { schema: 1, recipe_id: stage.active_recipe_id })
   const legacyKey = draftKey(stage.active_recipe_id)
   if (mutation.data.workbench?.[legacyKey]) mutation.set("workbench", legacyKey, null)
 }
@@ -293,7 +292,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
   const nextParams = clone(prevStage.param_overrides ?? {})
   delete nextParams.model
   if (prevModel !== nextModel) {
-    for (const key of ["steps", "cfg", "sampler"]) delete nextParams[key]
+    for (const key of ["steps", "cfg", "sampler", "precision"]) delete nextParams[key]
   }
   const nextModelObj = models(catalog).find(m => m.id === nextModel)
   const strippedParams = stripFixedSamplingParams(nextParams, nextModelObj)
@@ -413,7 +412,7 @@ function frozenRequest(image) {
     negative_prompt: effective.negative_prompt ?? saved.negative_prompt,
     size: width && height ? { mode: "exact", width, height } : saved.size,
     steps: effective.steps ?? saved.steps, cfg: effective.cfg ?? saved.cfg, sampler: effective.sampler ?? saved.sampler,
-    seed: result.seed ?? effective.seed ?? saved.seed,
+    seed: result.seed ?? effective.seed ?? saved.seed, ...(effective.precision ? { precision: effective.precision } : {}),
     loras: result.loras?.map(lora => ({ path: lora.name ?? lora.path, scale: lora.scale })) ?? saved.loras,
   }
 }
@@ -444,9 +443,9 @@ function replayBlockers(image, catalog) {
   return issues
 }
 
-function settingsFromImage(data, image) {
+function settingsFromImage(data, catalog, image) {
   const snapshot = image.provenance ?? {}
-  const request = frozenRequest(image)
+  const request = standardRequest(image)
   if (request.operation !== "generate") fail("Use settings from a generated image")
   const recipe = data.recipes[snapshot.recipe_id]?.value ?? EMPTY_RECIPE
   const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
@@ -471,10 +470,14 @@ function settingsFromImage(data, image) {
     size_mode: "pixels", width: request.size?.width, height: request.size?.height,
     steps: request.steps, cfg: request.cfg, sampler: request.sampler,
   }
+  // A precision nobody chose stays out of the settings, unless the recipe now stores one.
+  const { precision } = snapshot.draft ? request : snapshot.frozen_request ?? {}
+  params.precision = precision ?? (recipe.params?.precision == null ? undefined : request.precision ?? null)
+  const model = models(catalog).find(model => model.id === request.model)
   const restored = {
     ...emptyStage(recipe.id), overlays: restoredOverlays, part_names: partNames,
     locked_from_image: image.label, source_blob: image.blob_hash,
-    picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: params,
+    picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: stripFixedSamplingParams(params, model),
     run_positive: snapshot.run_positive ?? request.prompt, run_negative: snapshot.run_negative ?? request.negative_prompt ?? "",
     adapter_overrides: snapshot.adapter_overrides ?? {},
   }
@@ -528,7 +531,7 @@ function settingsFromImage(data, image) {
   return restored
 }
 
-const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "model", "seed"]
+const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "precision", "model", "seed"]
 function varyTarget(resolved, target) {
   if (SWEEP_PARAMETERS.includes(target)) return { key: target, label: target === "cfg" ? "CFG" : target === "prompt" ? "Prompt" : target }
   if (target.startsWith("added_part:")) {
@@ -575,7 +578,8 @@ function variedDraft(data, draft, target, value, sharedSeed) {
   if (target.key === "seed") seed(value)
   if (target.key === "steps") integer(value, 1, 0xffffffff, "Steps")
   if (target.key === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
-  if (["model", "sampler"].includes(target.key)) text(value, target.label)
+  if (["model", "sampler", "precision"].includes(target.key)) text(value, target.label)
+  if (target.key === "precision") for (const key of ["steps", "sampler"]) delete params[key]
   params[target.key] = value
   return { draft: { ...draft, param_overrides: params }, label }
 }

@@ -125,9 +125,6 @@ function* editWorkbench(data, args, caller) {
   if (args.op === "continue_as_it_was" || args.op === "continue_current") {
     return yield* continueFromImage(data, yield* imageCatalog(true), mutation, args.image, args.op, caller)
   }
-  if (args.op === "make_own_copy") {
-    return yield* makeOwnCopyOp(data, mutation, args, caller)
-  }
   if (args.op === "fill_apply") {
     const result = yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
     yield rpc("state.publish", { entity_id: "fill", state: {} })
@@ -135,7 +132,7 @@ function* editWorkbench(data, args, caller) {
   }
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
     const image = yield* lineageSource(yield* lookupImage(args.image, imageScope(caller)), imageScope(caller))
-    const draft = settingsFromImage(data, image)
+    const draft = settingsFromImage(data, yield* imageCatalog(true), image)
     if (args.op === "save_as_recipe") {
       const request = frozenRequest(image)
       const name = text(args.value, "Recipe name")
@@ -273,14 +270,16 @@ function* editWorkbench(data, args, caller) {
       if (args.value === "random") draft.param_overrides.seed = null
       break
     case "set_param":
+      if (args.field === "precision") {
+        const { model } = resolveGeneration(data, yield* imageCatalog(true), recipe, draft, { allowEmpty: true })
+        if (args.value === (recipe.params?.precision ?? precisionSpec(model)?.default)) args = { ...args, value: null }
+      }
       setDraftParam(draft, args.field, args.value)
       if (args.field === "model") pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
       break
     case "skip_upscale_once":
+      if (draftTier(recipe, resolveGeneration(data, yield* imageCatalog(true), recipe, draft, { allowEmpty: true }).model, draft) === "draft") break
       draft.skip_upscale_once = Boolean(args.value)
-      break
-    case "reset_size":
-      for (const field of ["size_mode", "aspect", "width", "height"]) delete draft.param_overrides[field]
       break
     case "reset_param":
       setDraftParam(draft, args.field, null)
@@ -382,7 +381,7 @@ function* editWorkbench(data, args, caller) {
       break
     }
     case "save": {
-      const change = saveDraft(mutation, recipe, draft, { name: args.value })
+      const change = saveDraft(mutation, yield* imageCatalog(true), recipe, draft, { name: args.value })
       checkGraph(data)
       return yield* commit(mutation, change, caller)
     }

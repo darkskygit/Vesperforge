@@ -320,7 +320,7 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
     if (filter.model && col === "recipes" && e.model && e.model !== modelId) continue
     if (filter.model && col === "slots" && !blockMatchesModel(doc, model)) continue
     const uses = !needUses ? 0 : col === "subjects" ? STUDIO_INDEX.bySubject.get(e.id)?.size ?? 0
-      : col === "slots" ? mountedIn(data, e.id).length : partReferences?.get(e.id) ?? 0
+      : col === "slots" ? mountedIn(data, "slot", e.id).length : partReferences?.get(e.id) ?? 0
     if (filter.unused && uses) continue
     const target = { recipes: "recipe", blocks: "block", slots: "slot", subjects: "subject" }[col]
     rows.push({
@@ -423,7 +423,6 @@ function queryPreviewLook(data, catalog, args) {
   const nowA = new Map(resolvedNow.adapters.map(a => [a.file, a]))
   const nextA = new Map(resolvedNext.adapters.map(a => [a.file, a]))
   const nowPick = resolvedNow.picks.find(p => p.path === slotRow.key)
-  const nextPick = resolvedNext.picks.find(p => p.path === slotRow.key)
   const poseSlot = resolvedNext.active.find(s => s.key.startsWith(`${slotRow.key}=`)
     && (s.slot.id === "pose" || /(?:^|[-_])pose(?:$|[-_])/.test(s.slot.id) || /^(pose|姿势)$/i.test(s.label)))
   const nextWords = resolvedNext.build
