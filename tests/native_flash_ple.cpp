@@ -1278,17 +1278,42 @@ void test_prefill_fuse_parity_and_guards() {
             },
             false, "bare broadcast Reshape rejected at 0-ULP");
 
-        // 4k. mx::full wrapping a 2B-offset view or a 1-row tensor must be rejected.
+        // 4k. mx::full keeps the packed layout of a 2B-offset view and repeats a 1-row tensor.
         auto row_1xc = random_bf16({1, c}, 7710u, 1.0f);
         check_lazy_guard(
             [&] {
                 auto odd_2b_view = mx::reshape(mx::slice(base_1d, {1}, {rows * c + 1}), {rows, c});
                 return mx::full({rows, c}, odd_2b_view, mx::bfloat16);
             },
-            false, "mx::full over 2B-offset view rejected at 0-ULP");
+            true, "mx::full over packed 2B-offset view hits fused kernel at 0-ULP");
         check_lazy_guard(
             [&] { return mx::full({rows, c}, row_1xc, mx::bfloat16); }, false,
             "mx::full over 1-row tensor rejected at 0-ULP");
+
+        // 4l. A row range of an hc_write residual must hit.
+        auto tall_h = random_bf16({rows + 2, c}, 7711u, 1.0f);
+        auto tall_branch = random_bf16({rows + 2, h}, 7712u, 1.0f);
+        auto tall_inj = random_bf16({rows + 2, ple_detail::streams}, 7713u, 1.0f);
+        check_lazy_guard(
+            [&] {
+                auto upd = mx::expand_dims(tall_branch, 1) * mx::expand_dims(tall_inj, 2);
+                auto residual = mx::add(tall_h, mx::reshape(upd, {rows + 2, c}));
+                return mx::slice(residual, {1, 0}, {rows + 1, c});
+            },
+            true, "row range of hc_write residual hits fused kernel at 0-ULP");
+
+        // 4m. AddMM with an empty inner axis keeps the layout of a transposed bias.
+        auto col_major = random_bf16({c, rows}, 7714u, 1.0f);
+        const auto make_empty_addmm = [&] {
+            return mx::addmm(mx::transpose(col_major), mx::zeros({rows, 0}, mx::bfloat16),
+                             mx::zeros({0, c}, mx::bfloat16), 1.0f, 2.0f);
+        };
+        auto empty_addmm = make_empty_addmm();
+        mx::eval(empty_addmm);
+        check(empty_addmm.flags().contiguous && !empty_addmm.flags().row_contiguous,
+              "AddMM with an empty inner axis evaluates to a dense transposed layout");
+        check_lazy_guard(make_empty_addmm, false,
+                         "AddMM with an empty inner axis and transposed bias rejected at 0-ULP");
     }
 
     // 5. Multi-row Prefill peak transient memory hard assertion (H in {2048, 2560}, M in {2048, 4096},

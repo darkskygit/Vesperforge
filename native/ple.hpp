@@ -3,6 +3,7 @@
 #include "flash_compile_island.hpp"
 #include "flash_hc_bulk.hpp"
 #include "gguf_repack.hpp"
+#include "row_contiguous.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <limits>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -793,53 +795,6 @@ inline bool short_single_pass_enabled() {
     return (!flag || std::string_view(flag) != "0") && prefill_fuse_enabled();
 }
 
-inline bool is_fresh_contiguous_op(std::string_view op) {
-    return op == "Concatenate" || op == "CustomKernel" ||
-           op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM";
-}
-
-inline std::vector<int64_t> row_major_strides_for_shape(const mx::Shape& shape) {
-    std::vector<int64_t> strides(shape.size(), 1);
-    for (int d = static_cast<int>(shape.size()) - 2; d >= 0; --d) {
-        strides[static_cast<size_t>(d)] =
-            strides[static_cast<size_t>(d + 1)] * static_cast<int64_t>(shape[d + 1]);
-    }
-    return strides;
-}
-
-inline bool is_row_major_strides(const Array& a, const std::vector<int64_t>& strides) {
-    if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
-        return false;
-    }
-    int64_t expected = 1;
-    for (int d = a.ndim() - 1; d >= 0; --d) {
-        const int64_t st = strides[static_cast<size_t>(d)];
-        if (st < 0) {
-            return false;
-        }
-        if (a.shape(d) > 1 && st != expected) {
-            return false;
-        }
-        expected *= a.shape(d);
-    }
-    return true;
-}
-
-inline bool is_scalar_source(const Array& x, int depth = 0) {
-    if (x.size() == 1) {
-        return true;
-    }
-    if (depth >= 4 || x.status() != Array::unscheduled || !x.has_primitive() ||
-        x.inputs().size() != 1) {
-        return false;
-    }
-    const std::string_view op = x.primitive().name();
-    if (op == "Broadcast" || op == "AsType") {
-        return is_scalar_source(x.inputs()[0], depth + 1);
-    }
-    return false;
-}
-
 inline bool is_broadcast_3d_smaller(const Array& x, const mx::Shape& out_shape) {
     if (x.ndim() != 3) {
         return false;
@@ -876,143 +831,49 @@ inline bool is_hc_broadcast_reshape_2d(const Array& r) {
     return false;
 }
 
-// Synthesize bottom-up strides for evaluated arrays and lazy views so row-contiguous
-// slices pass while strided, negative-step, or non-contiguous views fall back safely.
-inline bool is_row_contiguous_any(const Array& a, int depth = 0);
-
-inline bool synthesize_ple_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
-    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
-        return false;
-    }
-    if (a.status() != Array::unscheduled && a.data_shared_ptr() != nullptr) {
-        const auto& strides = a.strides();
-        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
-            return false;
-        }
-        for (const auto st : strides) {
-            if (st < 0) {
-                return false;
-            }
-        }
-        out_strides.assign(strides.begin(), strides.end());
+// Extends the shared row contiguity check with the lazy residuals that reach a PLE layer.
+// A hyper-connection write adds a broadcast product that the shared check does not know,
+// and a decode or cohort lane reads a range of rows from that sum.
+inline bool is_ple_row_contiguous(const Array& a, int depth = 0) {
+    if (vf::is_known_row_contiguous(a)) {
         return true;
     }
-    if (!a.has_primitive()) {
+    if (depth > 8 || a.status() != Array::unscheduled || !a.has_primitive() || a.ndim() != 2) {
         return false;
     }
     const std::string_view op = a.primitive().name();
-    if (is_fresh_contiguous_op(op)) {
-        out_strides = row_major_strides_for_shape(a.shape());
-        return true;
-    }
     const auto& ins = a.inputs();
     if (op == "Slice") {
-        if (ins.size() != 1) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s <= 0) {
-                return false;
-            }
-        }
-        std::vector<int64_t> base_strides;
-        if (!synthesize_ple_strides(ins[0], base_strides, depth + 1) ||
-            base_strides.size() != step.size()) {
-            return false;
-        }
-        out_strides.resize(step.size());
-        for (size_t i = 0; i < step.size(); ++i) {
-            out_strides[i] = base_strides[i] * static_cast<int64_t>(step[i]);
-        }
-        return true;
+        const auto step = std::get<2>(static_cast<const mx::Slice&>(a.primitive()).state());
+        return ins[0].shape(1) == a.shape(1) && step == mx::Shape{1, 1} &&
+               is_ple_row_contiguous(ins[0], depth + 1);
     }
-    if (op == "Full") {
-        if (ins.size() != 1) {
-            return false;
-        }
-        if (is_scalar_source(ins[0]) ||
-            (ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1))) {
-            out_strides = row_major_strides_for_shape(a.shape());
-            return true;
-        }
-        return false;
-    }
-    if (op == "SliceUpdate" || op == "Contiguous" || op == "Copy") {
-        if (!ins.empty() && ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1)) {
-            out_strides = row_major_strides_for_shape(a.shape());
-            return true;
-        }
-        return false;
-    }
-    if (op == "AsType") {
-        if (ins.size() == 1 && ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1)) {
-            out_strides = row_major_strides_for_shape(a.shape());
-            return true;
-        }
-        return false;
-    }
-    if (op == "Add" || op == "Multiply") {
-        if (ins.size() != 2) {
-            return false;
-        }
-        const bool ok0 = ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1);
-        const bool ok1 = ins[1].shape() == a.shape() && is_row_contiguous_any(ins[1], depth + 1);
-        if ((ok0 && ok1) || (ok0 && ins[1].size() == 1) || (ok1 && ins[0].size() == 1)) {
-            out_strides = row_major_strides_for_shape(a.shape());
-            return true;
-        }
-        if (op == "Add" && a.ndim() == 2 && a.shape(0) >= 1 && a.shape(1) > 1) {
-            if ((ok0 && ins[1].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[1])) ||
-                (ok1 && ins[0].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[0]))) {
-                out_strides = row_major_strides_for_shape(a.shape());
-                return true;
-            }
-        }
-        return false;
-    }
-    if (op == "AddMM") {
-        if (ins.size() < 3) {
-            return false;
-        }
-        if (ins[2].size() < a.size() ||
-            (ins[2].shape() == a.shape() && is_row_contiguous_any(ins[2], depth + 1))) {
-            out_strides = row_major_strides_for_shape(a.shape());
-            return true;
-        }
-        return false;
+    if (op == "Add" && a.shape(1) > 1) {
+        const bool first = is_ple_row_contiguous(ins[0], depth + 1);
+        const bool second = is_ple_row_contiguous(ins[1], depth + 1);
+        return (first && (second || is_hc_broadcast_reshape_2d(ins[1]))) ||
+               (second && is_hc_broadcast_reshape_2d(ins[0]));
     }
     return false;
-}
-
-inline bool is_row_contiguous_any(const Array& a, int depth) {
-    std::vector<int64_t> strides;
-    return synthesize_ple_strides(a, strides, depth) && is_row_major_strides(a, strides);
 }
 
 inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols) {
     return a.ndim() == 2 && a.dtype() == mx::bfloat16 && a.shape(0) > 0 &&
            a.shape(1) == expected_cols && expected_cols > 0 && (expected_cols % 4) == 0 &&
-           a.size() >= 8 && is_row_contiguous_any(a);
+           a.size() >= 8 && is_ple_row_contiguous(a);
 }
 
 inline bool is_vec4_aligned_1d(const Array& a, int expected_len) {
     return a.ndim() == 1 && a.shape(0) == expected_len && expected_len > 0 &&
            (expected_len % 4) == 0 && (a.dtype() == mx::bfloat16 || a.dtype() == mx::float32) &&
-           a.size() >= 8 && is_row_contiguous_any(a);
+           a.size() >= 8 && is_ple_row_contiguous(a);
 }
 
 inline bool is_conv_weight_vec4_aligned(const Array& a, int expected_channels) {
     return a.ndim() == 3 && a.dtype() == mx::bfloat16 &&
            a.shape(0) == expected_channels && a.shape(1) == 4 && a.shape(2) == 1 &&
            expected_channels > 0 && (expected_channels % 4) == 0 &&
-           a.size() >= 8 && is_row_contiguous_any(a);
+           a.size() >= 8 && is_ple_row_contiguous(a);
 }
 
 inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& key_proj,
