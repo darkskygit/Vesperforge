@@ -533,8 +533,18 @@ pub enum ToolStatus {
 }
 
 impl ToolStatus {
+    /// The mark and tooltip of a call that reported no result.
+    pub(crate) fn stopped_mark(self) -> Option<(crate::ui::status::StatusDot, &'static str)> {
+        use crate::ui::status::StatusDot;
+        match self {
+            Self::Unknown => Some((StatusDot::Attention, "Result unknown")),
+            Self::Skipped => Some((StatusDot::Skipped, "Skipped")),
+            Self::Running | Self::Done | Self::Failed => None,
+        }
+    }
+
     /// What an open row says about a call that reported no result.
-    fn stopped_sentence(self) -> Option<&'static str> {
+    pub(crate) fn stopped_sentence(self) -> Option<&'static str> {
         match self {
             Self::Unknown => Some("This call stopped before it reported a result. It may have run."),
             Self::Skipped => Some("This call did not run on this branch."),
@@ -4114,7 +4124,7 @@ fn render_tool_row(
         Some(SandboxRow::Failure { .. }) => (IconId::X, "Sandbox failed"),
         None => (IconId::X, ""),
     };
-    let (mut fail_rect, mut unknown_rect, mut skipped_rect) = (None, None, None);
+    let (mut fail_rect, mut stopped) = (None, None);
     let status_mark = |line: &mut StepRow, scene: &mut SceneBuilder, id: IconId| {
         let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
         scene.icon(id, r, pal.fg3, ICON_STROKE);
@@ -4147,15 +4157,13 @@ fn render_tool_row(
             fail_rect = step.sandbox.is_some().then_some(r);
         }
         ToolStatus::Unknown | ToolStatus::Skipped => {
-            use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
+            use crate::ui::status::{STATUS_DOT_W, status_dot};
             let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
-            let (rect, dot) = if step.status == ToolStatus::Unknown {
-                (&mut unknown_rect, StatusDot::Attention)
-            } else {
-                (&mut skipped_rect, StatusDot::Skipped)
-            };
-            *rect = Some(r);
-            status_dot(scene, pal, r.x + (STATUS_MARK - STATUS_DOT_W) * 0.5, line.cy, dot);
+            if let Some((dot, tip)) = step.status.stopped_mark() {
+                status_dot(scene, pal, r.x + (STATUS_MARK - STATUS_DOT_W) * 0.5, line.cy, dot);
+                let action = if step.status == ToolStatus::Unknown { "step:unknown" } else { "step:skipped" };
+                stopped = Some((r, action, tip));
+            }
         }
         ToolStatus::Done => {}
     }
@@ -4177,15 +4185,12 @@ fn render_tool_row(
             crate::ui::ButtonHit { target: Some(rect), ..crate::ui::ButtonHit::new("view:page", page) }, ("Open plugin receipts", None));
     }
     for (rect, action, tip) in [
-        (plan_blocked_rect, "step:plan_blocked", "Blocked in Plan"),
-        (fail_rect, "step:sandbox", fail_tip),
-        (allowed_rect, "step:allowed_once", "Allowed once"),
-        (unknown_rect, "step:unknown", "Result unknown"),
-        (skipped_rect, "step:skipped", "Skipped"),
-    ] {
-        if let Some(rect) = rect {
-            crate::ui::inert_with_tooltip(scene, rect, &format!("{action}:{}", step.node_id), action, tip);
-        }
+        plan_blocked_rect.map(|rect| (rect, "step:plan_blocked", "Blocked in Plan")),
+        fail_rect.map(|rect| (rect, "step:sandbox", fail_tip)),
+        allowed_rect.map(|rect| (rect, "step:allowed_once", "Allowed once")),
+        stopped,
+    ].into_iter().flatten() {
+        crate::ui::inert_with_tooltip(scene, rect, &format!("{action}:{}", step.node_id), action, tip);
     }
     if let (Some(shield_r), Some(rule)) = (rule_shield_rect, &step.approved_by_rule) {
         crate::ui::hit_with_tooltip(scene, shield_r, "composer:perm_menu", "", rule.clone(), None);

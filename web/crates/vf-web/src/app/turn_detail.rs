@@ -209,7 +209,8 @@ impl VfWebApp {
                 let detail = nodes.last().and_then(|tip| self.turn_detail.detail(&tip.session_uid, turn, tip.id)).cloned();
                 let preview = detail.is_none().then(|| turn_detail::preview(state, &nodes, live)).flatten();
                 let Some(view) = detail.as_ref().map(|d| &d.wire).or(preview.as_ref()) else { return };
-                if let Some(text) = crate::turn_detail::interact(&mut self.turn_detail, view, action, payload) {
+                let stopped = turn_detail::stopped_calls(state, &nodes);
+                if let Some(text) = crate::turn_detail::interact(&mut self.turn_detail, view, &stopped, action, payload) {
                     intents.push(ClientIntent::CopyText { text });
                 }
             }

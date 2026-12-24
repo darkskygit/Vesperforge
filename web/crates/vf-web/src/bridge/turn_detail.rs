@@ -9,6 +9,7 @@ use vf_harness_proto::tree::{Node, NodeKind, TurnDetailView, TurnStepDetail, Tur
 use crate::app::VfWebApp;
 use crate::inspector::{ChangedFileSummary, RightStageMode};
 use crate::state::ClientState;
+use crate::stream::ToolStatus;
 
 pub(crate) struct Detail {
     pub wire: TurnDetailView,
@@ -153,14 +154,30 @@ pub(crate) fn display_prompt<'a>(
     }
 }
 
-pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Option<TurnDetailView> {
-    let prompt = *nodes.first()?;
-    let tip = nodes.last()?.id;
-    let results: BTreeMap<_, _> = nodes
+fn results_by_call<'a>(nodes: &[&'a Node]) -> BTreeMap<i64, &'a Node> {
+    nodes
         .iter()
         .filter(|n| matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult))
         .filter_map(|node| node.call_node_id.map(|id| (id, *node)))
-        .collect();
+        .collect()
+}
+
+/// How the calls of a turn that reported no result ended, as their stream rows show it. The detail
+/// response only says that the text stored for the model is an error. A job reports on its own card.
+pub(crate) fn stopped_calls(state: &ClientState, nodes: &[&Node]) -> BTreeMap<i64, ToolStatus> {
+    let results = results_by_call(nodes);
+    nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::ToolCall)
+        .filter(|node| results.contains_key(&node.id) || !state.jobs.values().any(|job| job.call_node_id == node.id))
+        .filter_map(|node| Some((node.id, super::stream::stopped_status(state, node, results.get(&node.id).copied())?)))
+        .collect()
+}
+
+pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Option<TurnDetailView> {
+    let prompt = *nodes.first()?;
+    let tip = nodes.last()?.id;
+    let results = results_by_call(nodes);
     let mut steps = Vec::new();
     for node in &nodes[1..] {
         let mut step = TurnStepDetail {

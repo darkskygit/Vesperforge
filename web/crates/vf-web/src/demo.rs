@@ -417,7 +417,12 @@ impl FixturePath {
                     }))), ms);
                     if matches!(step.status, ToolStatus::Unknown | ToolStatus::Skipped) {
                         let unknown = (step.status == ToolStatus::Unknown).then_some("unknown");
-                        self.node(None, NodeKind::SkippedToolResult, "", json!({"is_error": true, "status": unknown}), ms)
+                        let body = if unknown.is_some() {
+                            "[Unknown: the process stopped while this tool ran. It was not run again]"
+                        } else {
+                            "[Skipped: user branched before execution]"
+                        };
+                        self.node(None, NodeKind::SkippedToolResult, body, json!({"is_error": true, "status": unknown}), ms)
                             .call_node_id = Some(call);
                     }
                 }
@@ -1235,7 +1240,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-steered", "review-worktree-420",
     "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer",
     "sandbox-denied", "sandbox-failed", "sandbox-protected", "sandbox-waiting", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
-    "step-rule-marker", "step-unsettled", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
+    "step-rule-marker", "step-unsettled", "step-unsettled-details", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict",
     "team-context-lead-running", "team-context-model", "team-context-model-menu", "team-drafting", "team-eight",
@@ -1287,6 +1292,21 @@ pub const CLICK_SUBSTATES: &[ClickSubstate] = &[
         suffix: "gallery-open",
     },
 ];
+
+/// Answers the request of a scene that opens a turn detail, as the kernel does: a call whose
+/// result is an error carries only the text stored for the model.
+pub(crate) fn answer_turn_detail(app: &mut crate::app::VfWebApp) {
+    let Some(request) = app.take_turn_detail_request() else { return };
+    let nodes = crate::bridge::turn_detail::turn_nodes(&app.state, request.turn);
+    let body = crate::bridge::turn_detail::preview(&app.state, &nodes, false).and_then(|mut view| {
+        for call in view.steps.iter_mut().flat_map(|step| &mut step.tool_calls) {
+            call.is_error = nodes.iter().any(|node| Some(node.id) == call.result_node_id
+                && node.meta.as_ref().is_some_and(|meta| meta["is_error"] == true));
+        }
+        serde_json::to_string(&view).ok()
+    });
+    app.finish_turn_detail_request(request.generation, body.is_some(), body.unwrap_or_default());
+}
 
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
 /// each before it draws.
@@ -2806,6 +2826,13 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             let mut d = load_demo("active", mode);
             d.state_name = name.to_owned();
             d.right_stage = RightStageMode::Details;
+            d
+        }
+        "step-unsettled-details" => {
+            let mut d = load_demo("step-unsettled", mode);
+            d.state_name = name.to_owned();
+            d.turns[0].prompt = "Add retry to fetch().".to_owned();
+            d.right_stage = RightStageMode::TurnDetail { turn: 1, member_session: None };
             d
         }
         "deck-narrow-long-model" => {

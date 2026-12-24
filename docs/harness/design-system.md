@@ -326,7 +326,7 @@ and flashes a check for 1.2 s.
   5-line recessed live tail after 400 ms of output (held >= 600 ms). Tool images sit 8 px below their row (single fits 320 px height,
   multiple use square cells, 6 px gaps, 1 row desktop / 2 columns < 900 px, `+N` scrim on cell 4). Network images fade in over 120 ms.
 - **Stopped calls**: After a stop, a call without a result shows the waiting dot if it may have run, or the skipped circle if it did not.
-  Its open row says so in one sentence. Neither counts as a failure.
+  Its open row and its step in `Details` say so in one sentence. Neither counts as a failure.
 - **Scroll, Markdown and selection**: Opening a row animates 140 ms ease-out (skipping bodies taller than viewport) while anchoring the
   viewport. Stream follows tail at bottom and stops on manual toggle/scroll. Markdown renders headings (weight 600), lists, tables,
   inline/fenced code (with copy key) and HTTP/HTTPS links (`accent`, new tab no opener), raw HTML renders as text. Pointer drag selects

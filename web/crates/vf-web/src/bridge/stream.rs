@@ -978,8 +978,9 @@ pub(crate) fn sandbox_copy_text(state: &ClientState, call_id: i64) -> Option<Str
 }
 
 /// How a call without a reported result ended, once its run stopped. The path decides first, because
-/// `execs` also holds what other branches did with the same call.
-fn stopped_status(
+/// `execs` also holds what other branches did with the same call. Only `execs` knows that a stop cut
+/// off the allowed retry of a sandbox denial, because the path still ends in the denial.
+pub(super) fn stopped_status(
     state: &ClientState,
     node: &vf_harness_proto::tree::Node,
     result: Option<&vf_harness_proto::tree::Node>,
@@ -988,6 +989,7 @@ fn stopped_status(
     let exec = state.execs.get(&node.id).map(|exec| exec.record.status);
     let unknown = match result {
         Some(result) if result.kind == NodeKind::SkippedToolResult => is_unknown_skip(result),
+        Some(_) if exec == Some(ExecStatus::Unknown) => true,
         Some(_) => return None,
         None if state.is_archived_unknown(node.id) || exec == Some(ExecStatus::Unknown) => true,
         None if matches!(exec, Some(ExecStatus::Done | ExecStatus::Failed))

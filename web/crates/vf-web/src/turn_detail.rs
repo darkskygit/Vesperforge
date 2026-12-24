@@ -11,19 +11,21 @@ use vf_harness_proto::tree::{NodeKind, ToolApprovalSource, TurnDetailView, TurnS
 use crate::app::VfWebApp;
 use crate::bridge::turn_detail::{self, Detail, OutputLines, TurnInspector};
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, RightStageMetrics};
-use crate::stream::{format_duration_ms, format_receipt_duration, tool_icon};
+use crate::stream::{ToolStatus, format_duration_ms, format_receipt_duration, tool_icon};
 use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::ui::status::{STATUS_DOT_W, status_dot};
 use crate::ui::{MetaOverflow, format_clock, hit, hit_with_tooltip, meta_row};
 
 enum Content<'a> {
     Thought(&'a str),
     Reply(&'a str),
-    Tool(&'a TurnToolCallDetail),
+    /// A call, with how it ended when it reported no result.
+    Tool(&'a TurnToolCallDetail, Option<ToolStatus>),
 }
 
 struct Step<'a>(i64, &'a TurnStepDetail, Content<'a>);
 
-fn steps(view: &TurnDetailView) -> Vec<Step<'_>> {
+fn steps<'a>(view: &'a TurnDetailView, stopped: &BTreeMap<i64, ToolStatus>) -> Vec<Step<'a>> {
     let mut rows = Vec::new();
     for step in &view.steps {
         if let Some(id) = step.reasoning_node_id.filter(|_| !step.reasoning.is_empty()) {
@@ -32,7 +34,9 @@ fn steps(view: &TurnDetailView) -> Vec<Step<'_>> {
         if let Some(id) = step.text_node_id.filter(|_| !step.text.is_empty()) {
             rows.push(Step(id, step, Content::Reply(&step.text)));
         }
-        rows.extend(step.tool_calls.iter().map(|tool| Step(tool.call_node_id, step, Content::Tool(tool))));
+        rows.extend(step.tool_calls.iter().map(|tool| {
+            Step(tool.call_node_id, step, Content::Tool(tool, stopped.get(&tool.call_node_id).copied()))
+        }));
     }
     rows.sort_by_key(|step| step.0);
     rows
@@ -269,10 +273,11 @@ impl Draw<'_> {
     }
 
     fn step_header(&mut self, rect: Rect, Step(id, step, content): &Step<'_>) {
-        let (icon, title, duration, failed) = match content {
-            Content::Thought(text) => (IconId::Spark, *text, step.telemetry.duration_ms, false),
-            Content::Reply(text) => (IconId::Chat, *text, None, false),
-            Content::Tool(tool) => (tool_icon(&tool.tool), tool.tool.as_str(), tool.duration_ms, tool.is_error),
+        let (icon, title, duration, failed, stopped) = match content {
+            Content::Thought(text) => (IconId::Spark, *text, step.telemetry.duration_ms, false, None),
+            Content::Reply(text) => (IconId::Chat, *text, None, false, None),
+            Content::Tool(tool, Some(stopped)) => (tool_icon(&tool.tool), tool.tool.as_str(), None, false, stopped.stopped_mark()),
+            Content::Tool(tool, None) => (tool_icon(&tool.tool), tool.tool.as_str(), tool.duration_ms, tool.is_error, None),
         };
         if self.ui.focused == Some(*id) {
             self.scene.fill_rect(rect, self.pal.hover, R_CHIP);
@@ -288,16 +293,24 @@ impl Draw<'_> {
             right -= 18.0;
             self.scene.icon(IconId::X, Rect::new(right, center - 6.0, 12.0, 12.0), self.pal.red, ICON_STROKE);
         }
+        let stopped = stopped.map(|(dot, tip)| {
+            right -= 18.0;
+            status_dot(self.scene, self.pal, right + (12.0 - STATUS_DOT_W) / 2.0, center, dot);
+            (Rect::new(right, center - 6.0, 12.0, 12.0), tip)
+        });
         let x = rect.x + 27.0;
         let ink = if matches!(content, Content::Thought(_)) { self.pal.fg2 } else { self.pal.fg1 };
         let title = title.lines().next().unwrap_or("");
         self.text(x, center - 9.0, title, ink, TypeRole::Ui, right - x - 5.0);
-        if let Content::Tool(tool) = content {
+        if let Content::Tool(tool, _) = content {
             if let Some(arg) = step_arg(&tool.args) {
                 let x = x + self.measure.measure_width(title, TypeRole::Ui.metrics().size, false, FontWeight::Regular) + 8.0;
                 self.text(x, center - 10.0, &arg, self.pal.fg2, TypeRole::Mono, right - x - 5.0);
             }
             hit(self.scene, rect, "detail:step", id.to_string());
+            if let Some((rect, tip)) = stopped {
+                crate::ui::inert_with_tooltip(self.scene, rect, &format!("detail:stopped:{id}"), "detail:stopped", tip);
+            }
         } else {
             let t = &step.telemetry;
             let tip = pieces([count(t.tokens_out, " tok"), rate(t.decode_tok_s), ms(t.ttft_ms, "TTFT ")]);
@@ -357,9 +370,12 @@ impl Draw<'_> {
                 y += total_h;
             }
             Content::Reply(text) => y = crate::prose::render(self.scene, self.pal, self.measure, text, x, y, w, None, crate::prose::Surface::Stream),
-            Content::Tool(tool) => {
+            Content::Tool(tool, stopped) => {
                 y = self.well(Rect::new(x, y, w, 0.0), *id, tool, true);
-                if let Some(file) = &tool.changed_file {
+                if let Some(sentence) = stopped.and_then(ToolStatus::stopped_sentence) {
+                    self.scene.set_selectable_owner(-id, 1);
+                    y = self.wrapped(y, sentence, x, w, usize::MAX, self.pal.fg1).0;
+                } else if let Some(file) = &tool.changed_file {
                     let label = format!("{} +{} −{}", file.path, file.added, file.removed);
                     self.action(Rect::new(x, y, w, self.row_h), &label, "detail:file_jump", &file.path);
                     y += self.row_h;
@@ -410,12 +426,14 @@ impl Draw<'_> {
                     Some(ToolApprovalSource::BlockedInPlan) => Some("blocked in Plan".to_owned()),
                     _ => None,
                 };
-                if tool.exit_code.is_some() || approval.is_some() {
+                // The numbers of a stopped retry would be those of the attempt before it.
+                let (exit_code, duration_ms) = if stopped.is_some() { (None, None) } else { (tool.exit_code, tool.duration_ms) };
+                if exit_code.is_some() || approval.is_some() {
                     let tm = TypeRole::mono_meta();
-                    let exit_ink = if tool.exit_code.is_some_and(|code| code != 0) { self.pal.red } else { self.pal.fg3 };
+                    let exit_ink = if exit_code.is_some_and(|code| code != 0) { self.pal.red } else { self.pal.fg3 };
                     let parts = [
-                        (tool.exit_code.map(|code| format!("exit {code}")), exit_ink),
-                        (ms(tool.duration_ms, ""), self.pal.fg3),
+                        (exit_code.map(|code| format!("exit {code}")), exit_ink),
+                        (ms(duration_ms, ""), self.pal.fg3),
                         (approval, self.pal.fg3),
                     ];
                     meta_row(
@@ -584,7 +602,7 @@ pub(crate) fn render(
         y += 22.0;
     }
     y += 8.0;
-    let rows = steps(view);
+    let rows = steps(view, &turn_detail::stopped_calls(state, &nodes));
     let section = Rect::new(x, y, w, row_h);
     y += row_h;
     if ui.failed {
@@ -674,8 +692,14 @@ pub(crate) fn render(
     )
 }
 
-pub(crate) fn interact(ui: &mut TurnInspector, view: &TurnDetailView, action: &str, key: &str) -> Option<String> {
-    let rows = steps(view);
+pub(crate) fn interact(
+    ui: &mut TurnInspector,
+    view: &TurnDetailView,
+    stopped: &BTreeMap<i64, ToolStatus>,
+    action: &str,
+    key: &str,
+) -> Option<String> {
+    let rows = steps(view, stopped);
     if action == "detail:all" || key == "e" {
         if rows.iter().all(|row| ui.expanded.contains(&row.0)) {
             ui.expanded.clear();
@@ -688,7 +712,7 @@ pub(crate) fn interact(ui: &mut TurnInspector, view: &TurnDetailView, action: &s
         let (id, part) = key.split_once(':')?;
         let id = id.parse::<i64>().ok()?;
         let row = rows.iter().find(|row| row.0 == id)?;
-        if let Content::Tool(tool) = row.2 {
+        if let Content::Tool(tool, _) = row.2 {
             return Some(if part == "args" { tool_args(tool) } else { tool_output(tool, ui).to_owned() });
         }
         return None;
@@ -711,7 +735,9 @@ pub(crate) fn interact(ui: &mut TurnInspector, view: &TurnDetailView, action: &s
         "c" => {
             return Some(match row.2 {
                 Content::Thought(text) | Content::Reply(text) => text.to_owned(),
-                Content::Tool(tool) => tool_output(tool, ui).to_owned(),
+                Content::Tool(tool, stopped) => {
+                    stopped.and_then(ToolStatus::stopped_sentence).unwrap_or_else(|| tool_output(tool, ui)).to_owned()
+                }
             });
         }
         _ => {}

@@ -1020,6 +1020,10 @@ fn tool_session() -> VfWebApp {
     app
 }
 
+/// The model text the kernel stores for a call that may have run and for one that never ran.
+const STOPPED_BODIES: [&str; 2] =
+    ["[Unknown: the process stopped while this tool ran. It was not run again]", "[Skipped: user branched before execution]"];
+
 /// Two calls of one stopped batch: `edit` started, `bash` was still queued.
 fn stopped_batch(started: serde_json::Value, settled: bool, run: serde_json::Value) -> VfWebApp {
     let node = |id: i64, kind: &str, meta: serde_json::Value| json!({"id": id, "session_uid": "stopped",
@@ -1031,8 +1035,9 @@ fn stopped_batch(started: serde_json::Value, settled: bool, run: serde_json::Val
     let mut nodes = vec![node(1, "user", json!({})), node(2, "tool_call", edit),
         node(3, "tool_call", json!({"tool": "bash", "args": {"command": "ls"}}))];
     if settled {
-        for (id, call, meta) in [(4, 2, json!({"is_error": true, "status": "unknown"})), (5, 3, json!({"is_error": true}))] {
+        for (id, call, meta, body) in [(4, 2, json!({"is_error": true, "status": "unknown"}), STOPPED_BODIES[0]), (5, 3, json!({"is_error": true}), STOPPED_BODIES[1])] {
             let mut skip = node(id, "skipped_tool_result", meta);
+            skip["body"] = json!(body);
             skip["call_node_id"] = json!(call);
             nodes.push(skip);
         }
@@ -1125,6 +1130,173 @@ fn a_stopped_call_shows_its_mark_and_one_sentence_without_a_spinner() {
         assert!(!frame.scene.commands.iter().any(|command| matches!(command, DrawCommand::Spinner { .. })), "{w}");
         assert!(!frame.scene.hit_regions.iter().any(|hit| hit.action.starts_with("exec:")), "a stopped call offers no action");
     }
+}
+
+/// Answers the open request for the detail of turn 1 with `calls`, as the kernel writes them.
+fn answer_turn_detail(app: &mut VfWebApp, calls: Vec<serde_json::Value>) {
+    let request = app.take_turn_detail_request().expect("detail request");
+    let summary = vf_harness_proto::tree::TurnSummary { turn_node_id: 1, tip_node_id: request.tip, ..Default::default() };
+    let telemetry = vf_harness_proto::tree::TurnStepTelemetry::default();
+    let body = json!({"turn_node_id": 1, "tip_node_id": request.tip, "prompt": "go", "created_ms": 1, "summary": summary, "files": [],
+        "steps": [{"step_index": 1, "reasoning": "", "text": "", "telemetry": telemetry, "tool_calls": calls}]});
+    app.finish_turn_detail_request(request.generation, true, body.to_string());
+    assert!(!app.turn_detail.failed, "the response decodes");
+}
+
+/// One call of a turn detail response. A call without a result has no output.
+fn detail_call(call: i64, tool: &str, result: Option<(i64, &str)>) -> serde_json::Value {
+    let output = result.map_or("", |(_, output)| output);
+    json!({"call_node_id": call, "result_node_id": result.map(|(node, _)| node), "tool": tool, "args": {"path": "a.rs"},
+        "output": output, "output_total_bytes": output.len(), "output_truncated": false, "is_error": result.is_some()})
+}
+
+/// The marks of the open turn detail as `(call, tooltip)`, its failure marks, and its text.
+fn detail_marks(frame: &RenderedAppFrame) -> (Vec<(String, String)>, usize, String) {
+    use vf_gpui::scene::{DrawCommand, IconId};
+    let marks = frame.scene.hit_regions.iter().filter(|hit| hit.action == "detail:stopped")
+        .map(|hit| (hit.id.clone(), frame.scene.tooltips[&hit.id].label.clone())).collect();
+    let red = Palette2026::for_mode(ThemeMode::Light).red.to_css();
+    let failures = frame.scene.all_commands()
+        .filter(|command| matches!(command, DrawCommand::Icon { id: IconId::X, color, .. } if *color == red)).count();
+    let text = frame.scene.all_commands().filter_map(|command| match command {
+        DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    (marks, failures, text)
+}
+
+#[test]
+fn turn_details_show_how_a_stopped_call_ended_at_each_point_after_the_stop() {
+    use vf_gpui::scene::DrawCommand;
+    let sentences = ["This call stopped before it reported a result. It may have run.", "This call did not run on this branch."];
+    let just_stopped = || {
+        let mut app = stopped_batch(json!(null), false, json!(null));
+        for event in [
+            json!({"type": "run_state", "session_uid": "stopped", "branch_id": "main", "run_id": 7, "epoch": 1, "phase": "running"}),
+            json!({"type": "tool_call_updated", "session_uid": "stopped", "branch_id": "main", "run_id": 7, "call_node_id": 2,
+                "tool": "edit", "status": "intent"}),
+            json!({"type": "run_state", "session_uid": "stopped", "branch_id": "main", "run_id": 7, "epoch": 1, "phase": "aborted"}),
+        ] {
+            app.state.apply_server_event(ServerEventEnvelope {
+                seq: app.state.last_seq + 1, event: serde_json::from_value(event).unwrap(),
+            });
+        }
+        app
+    };
+    let reloaded = || stopped_batch(json!("unknown"), false, json!({"id": 7, "epoch": 1, "status": "aborted"}));
+    let settled = |status: &'static str| move || stopped_batch(json!(null), true, json!({"id": 8, "epoch": 2, "status": status}));
+    let cases: [(&str, &dyn Fn() -> VfWebApp, bool); 4] = [
+        ("just stopped", &just_stopped, false),
+        ("reloaded", &reloaded, false),
+        ("next message done", &settled("done"), true),
+        ("next message running", &settled("running"), true),
+    ];
+    let mut wrong = Vec::new();
+    for (name, app, has_results) in cases {
+        for (w, coarse) in [(1440.0, false), (390.0, true)] {
+            for answered in [false, true] {
+                let label = format!("{name} {w} answered {answered}");
+                let mut app = app();
+                app.set_reduced_motion(true);
+                app.set_input_modality(crate::state::InputModality { coarse_pointer: coarse, can_hover: !coarse });
+                app.render_frame(w, 900.0, 2.0);
+                let mut intents = Vec::new();
+                app.handle_hit_action("turn:details", "1:2", &mut intents);
+                app.handle_hit_action("detail:step", "3", &mut intents);
+                if answered {
+                    let result = |id: i64, index: usize| has_results.then(|| (id, STOPPED_BODIES[index]));
+                    answer_turn_detail(&mut app, vec![detail_call(2, "edit", result(4, 0)), detail_call(3, "bash", result(5, 1))]);
+                }
+                let frame = settle_frames(&mut app, w, 900.0);
+                let (marks, failures, text) = detail_marks(&frame);
+                let said = sentences.map(|sentence| text.contains(sentence));
+                let leaked = STOPPED_BODIES.map(|body| text.contains(&body[..9]));
+                let want = [("detail:stopped:2".to_owned(), "Result unknown".to_owned()), ("detail:stopped:3".to_owned(), "Skipped".to_owned())];
+                if marks != want || failures > 0 || said != [true; 2] || leaked != [false; 2] {
+                    wrong.push(format!("{label}: marks {marks:?}, {failures} failure marks, sentences {said:?}, model text {leaked:?}"));
+                    continue;
+                }
+                let pal = Palette2026::for_mode(ThemeMode::Light);
+                let slot = |call: i64| frame.scene.hit_regions.iter().find(|hit| hit.id == format!("detail:stopped:{call}")).unwrap().rect;
+                assert!(frame.scene.all_commands().any(|command| matches!(command, DrawCommand::FillRect { rect, color, .. }
+                    if *color == pal.amber_dot.to_css() && slot(2).contains(rect.x + 3.0, rect.y + 3.0))), "{label}: the amber dot");
+                assert_eq!(frame.scene.all_commands().filter(|command| matches!(command, DrawCommand::Arc { cx, cy, color, .. }
+                    if *color == pal.fg3.to_css() && slot(3).contains(*cx, *cy))).count(), 6, "{label}: the dashed circle");
+                for (call, sentence) in [(2, sentences[0]), (3, sentences[1])] {
+                    app.turn_detail.focused = Some(call);
+                    intents.clear();
+                    app.handle_hit_action("detail:key", "c", &mut intents);
+                    assert_eq!(intents, [ClientIntent::CopyText { text: sentence.to_owned() }], "{label}: copy {call}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn turn_details_leave_a_call_with_a_job_to_its_card() {
+    let mut app = stopped_batch(json!("unknown"), false, json!({"id": 7, "epoch": 1, "status": "aborted"}));
+    app.state.jobs.insert("job_1".to_owned(), serde_json::from_value(json!({"job_id": "job_1", "branch_id": "main", "call_node_id": 3,
+        "command": "ls", "status": vf_harness_proto::jobs::JobStatus::Running, "started_ms": 1})).unwrap());
+    assert_eq!(tool_statuses(&app), ["Unknown"], "the stream shows the job on a card");
+    app.handle_hit_action("turn:details", "1:3", &mut Vec::new());
+    let (marks, _, text) = detail_marks(&settle_frames(&mut app, 1440.0, 900.0));
+    assert_eq!(marks, [("detail:stopped:2".to_owned(), "Result unknown".to_owned())]);
+    assert!(!text.contains("This call did not run on this branch."), "{text}");
+}
+
+#[test]
+fn turn_details_keep_the_failure_mark_and_output_of_a_failed_or_denied_call() {
+    for (key, calls) in [("settled", [2, 6].as_slice()), ("failed", &[18])] {
+        for &call in calls {
+            let mut app = sandbox_app(key, |_| {});
+            let turn = app.state.path_to_node(call).into_iter().rev()
+                .find(|node| crate::bridge::turn_detail::is_turn_start(node)).expect("turn").id;
+            app.handle_hit_action("turn:details", &format!("{turn}:{call}"), &mut Vec::new());
+            let body = app.state.nodes.values().find(|node| node.call_node_id == Some(call)).expect("result").body.clone();
+            let (marks, failures, text) = detail_marks(&settle_frames(&mut app, 1440.0, 900.0));
+            assert!(marks.is_empty(), "{key} {call}: {marks:?}");
+            assert!(failures > 0, "{key} {call}");
+            assert!(text.contains(body.lines().next().unwrap()), "{key} {call}: no {body} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_stop_during_the_allowed_retry_of_a_sandbox_denial_leaves_the_call_unknown() {
+    let retry = json!({"type": "tool_call_updated", "session_uid": "sandbox-1", "branch_id": "main", "run_id": 1,
+        "call_node_id": 2, "tool": "write", "status": "intent"});
+    let step = |app: &VfWebApp| match &app.stream_turns()[0].blocks[0] {
+        crate::stream::TurnBlock::Tool(step) => step.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut app = live_sandbox_app();
+    for event in [sandbox_run("main", 1, 1, "running"), retry] {
+        sandbox_event(&mut app, event);
+    }
+    sandbox_event(&mut app, sandbox_run("main", 1, 1, "aborted"));
+    let stopped = step(&app);
+    assert_eq!(stopped.status, crate::stream::ToolStatus::Unknown);
+    assert!(stopped.changed.is_none() && stopped.sandbox.is_none(), "{stopped:?}");
+    app.handle_hit_action("turn:details", "1:2", &mut Vec::new());
+    let mut denial = detail_call(2, "write", Some((3, "target is outside the permitted roots")));
+    denial["exit_code"] = json!(77);
+    denial["duration_ms"] = json!(4_321);
+    answer_turn_detail(&mut app, vec![denial]);
+    let (marks, failures, text) = detail_marks(&settle_frames(&mut app, 1440.0, 900.0));
+    assert_eq!(marks, [("detail:stopped:2".to_owned(), "Result unknown".to_owned())]);
+    assert_eq!(failures, 0);
+    for attempt in ["target is outside the permitted roots", "exit 77", "4.3s"] {
+        assert!(!text.contains(attempt), "the denied attempt is not the outcome: {text}");
+    }
+
+    // Without the retry the denial is the result, so the stop changes nothing about it.
+    let mut app = live_sandbox_app();
+    sandbox_event(&mut app, sandbox_run("main", 1, 1, "aborted"));
+    let denied = step(&app);
+    assert_eq!(denied.status, crate::stream::ToolStatus::Failed);
+    assert!(denied.sandbox.is_some());
 }
 
 #[test]

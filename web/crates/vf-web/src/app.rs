@@ -1530,9 +1530,12 @@ impl VfWebApp {
         for key in self.demo.open_work.clone() {
             self.fold.work.insert(key);
         }
-        if name == "step-unsettled" {
+        self.turn_detail.reset();
+        if name.starts_with("step-unsettled") {
             self.fold.steps.extend([11, 12]);
+            self.turn_detail.expanded.extend([11, 12]);
         }
+        crate::demo::answer_turn_detail(self);
         if let Some(fixture) = rail_fixture {
             self.panels.drawer_left_open = fixture.drawer;
         } else {
