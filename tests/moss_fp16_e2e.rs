@@ -1123,7 +1123,11 @@ fn resident_model_isolates_the_plan_of_each_request() {
                 };
                 assert!(shared == fresh, "{what} {precision}: pixels");
                 if precision == ImagePrecision::Exact {
-                    assert_eq!(block_dtypes(&resident), [SafetensorsDType::BF16; 4], "{what}: restored weights");
+                    let expected = opened_dtypes.map(|dtype| match dtype {
+                        SafetensorsDType::F16 => SafetensorsDType::BF16,
+                        other => other,
+                    });
+                    assert_eq!(block_dtypes(&resident), expected, "{what}: restored weights");
                 } else {
                     assert_eq!(block_dtypes(&resident), opened_dtypes, "{what} {precision}: resident weights");
                 }
