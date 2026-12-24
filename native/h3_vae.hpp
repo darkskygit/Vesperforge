@@ -71,8 +71,10 @@ Array h3_vae_decode_tile(const Weights& w, const Array& tile_latent, const H3Vae
 // ImageNet denormalization. Returns [H_px, W_px, 3] float32 in [0, 1].
 Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cfg = {});
 
-// Fused FP32 weightless RMSNorm, partial 2D RoPE, and SDPA head packing [N, H, 64] -> [1, H, N, 64].
-Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps);
+// Fused FP32 weightless RMSNorm, partial 2D RoPE, and SDPA head packing
+// [tiles * N, H, 64] -> [tiles, H, N, 64]. Every tile uses the same N rows of cos_t and sin_t.
+Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps,
+                                       int tiles = 1);
 
 // Fused FP32 packed SwiGLU for [N, 2 * ffn_inner] -> [N, ffn_inner].
 Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner);
@@ -83,5 +85,7 @@ Array h3_vae_bias_scale_residual(const Array& x, const Array& mm, const Array& b
 uint64_t h3_vae_qk_norm_rope_hits() noexcept;
 uint64_t h3_vae_packed_swiglu_hits() noexcept;
 uint64_t h3_vae_fused_residual_hits() noexcept;
+// Counts ViT passes that decode more than one tile.
+uint64_t h3_vae_tile_batch_hits() noexcept;
 
 } // namespace vf::h3

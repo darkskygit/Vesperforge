@@ -23,9 +23,11 @@ uint64_t vae_pipe_stage_step_count() noexcept;
 namespace {
 
 constexpr int kVaePipeChunkLayers = 4;
+constexpr int kVaeTileBatch = 4;
 std::atomic<uint64_t> g_h3_vae_qk_norm_rope_hits{0};
 std::atomic<uint64_t> g_h3_vae_packed_swiglu_hits{0};
 std::atomic<uint64_t> g_h3_vae_fused_residual_hits{0};
+std::atomic<uint64_t> g_h3_vae_tile_batch_hits{0};
 
 // Set VESPERFORGE_H3_VAE_FUSED=0 to disable fused FP32 H3 VAE Metal kernels.
 bool h3_vae_fused_enabled() {
@@ -50,6 +52,65 @@ bool h3_vae_pipe_stage_enabled() {
     }
     const char* v = std::getenv("VESPERFORGE_H3_VAE_PIPE_STAGE");
     return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// Set VESPERFORGE_H3_VAE_TILE_BATCH=0 to decode one tile per ViT pass.
+bool h3_vae_tile_batch_enabled() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) {
+        return false;
+    }
+    // Without TF32, MLX routes FP32 matmuls through kernels whose K split depends on the row count.
+    if (mx::config::get("MLX_ENABLE_TF32", 1) == 0) {
+        return false;
+    }
+    const char* v = std::getenv("VESPERFORGE_H3_VAE_TILE_BATCH");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// True when MLX sums K in the same order for one tile and for a full batch of tiles.
+// The NAX matmul splits K into partial sums only when K is large relative to the row and
+// column counts, so more rows can change the rounding. In MLX 0.32.5 the partition size
+// depends only on K up to 4096. A single row or column uses a different kernel.
+bool same_matmul_k_order(int64_t tile_rows, int64_t cols, int64_t k) {
+    const int64_t batch_rows = tile_rows * kVaeTileBatch;
+    if (tile_rows <= 1 || cols <= 1 || k <= 0 || k > 4096 ||
+        std::max(batch_rows, cols) > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    const auto splits_k = [&](int64_t rows) {
+        const int64_t side = std::max(rows, cols);
+        return k >= 3 * side || (side <= 1024 && k > 2 * side);
+    };
+    return splits_k(tile_rows) == splits_k(batch_rows);
+}
+
+// Number of equally sized tiles per ViT pass. Batching must keep every operator at 0 ULP.
+int h3_vae_tile_batch(const Weights& w, const H3VaeConfig& cfg, int latent_channels, int n_spatial) {
+    // Fused attention covers 64-dim heads and more than 8 rows. Other shapes use kernels
+    // that can change with the batch size.
+    const int64_t n_total = static_cast<int64_t>(n_spatial) + cfg.num_registers + 1;
+    if (!h3_vae_tile_batch_enabled() || cfg.head_dim != 64 || n_total <= 8) {
+        return 1;
+    }
+    const int64_t d = cfg.hidden_size;
+    const int64_t attn = static_cast<int64_t>(cfg.num_heads) * cfg.head_dim;
+    const int64_t ffn_inner = d * cfg.ffn_mult;
+    const int64_t out_dim = 3 * static_cast<int64_t>(cfg.patch_pixels) * cfg.patch_pixels;
+    int64_t proj_in_channels = latent_channels;
+    if (w.has("post_quant_conv.weight")) {
+        const auto& conv = w.get("post_quant_conv.weight");
+        proj_in_channels = conv.shape(0);
+        if (!same_matmul_k_order(n_spatial, proj_in_channels, conv.shape(1))) {
+            return 1;
+        }
+    }
+    const bool exact = same_matmul_k_order(n_spatial, d, proj_in_channels) &&
+        same_matmul_k_order(n_total, attn, d) &&
+        same_matmul_k_order(n_total, d, attn) &&
+        same_matmul_k_order(n_total, 2 * ffn_inner, d) &&
+        same_matmul_k_order(n_total, d, ffn_inner) &&
+        same_matmul_k_order(n_spatial, out_dim, d);
+    return exact ? kVaeTileBatch : 1;
 }
 
 thread_local uint64_t g_vae_pipe_stage_steps = 0;
@@ -209,30 +270,41 @@ Array stitch_tiles(const std::vector<std::vector<Array>>& tiles,
     return mx::concatenate(result_rows, 0);
 }
 
-Array decode_tile_impl(const Weights& w,
-                       const Array& tile_latent,
-                       const H3VaeConfig& cfg,
-                       std::vector<Array>* prev_roots) {
-    const int c = tile_latent.shape(1);
-    const int h_lat = tile_latent.shape(2);
-    const int w_lat = tile_latent.shape(3);
+// Decodes [T, C, h_lat, w_lat] tiles to raw pre-denorm [T, h_px, w_px, 3] FP32. Attention
+// stays inside each tile. All other operators work on rows, so the tiles share each pass.
+Array decode_tiles_impl(const Weights& w,
+                        const Array& tile_latents,
+                        const H3VaeConfig& cfg,
+                        std::vector<Array>* prev_roots) {
+    const int tiles = tile_latents.shape(0);
+    const int c = tile_latents.shape(1);
+    const int h_lat = tile_latents.shape(2);
+    const int w_lat = tile_latents.shape(3);
     const int n_spatial = h_lat * w_lat;
 
-    // Flatten [1, C, h_lat, w_lat] -> [h_lat * w_lat, C], apply post_quant_conv, then proj_in.
+    if (tiles > 1) {
+        g_h3_vae_tile_batch_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Flatten [T, C, h_lat, w_lat] -> [T * h_lat * w_lat, C], apply post_quant_conv, then proj_in.
     auto flat = mx::reshape(
-        mx::transpose(mx::squeeze(tile_latent, 0), {1, 2, 0}), {n_spatial, c});
+        mx::transpose(tile_latents, {0, 2, 3, 1}), {tiles * n_spatial, c});
     flat = apply_post_quant_conv_1x1(w, flat);
 
-    const auto spatial_tokens = linear_f32(w, flat, "decoder.proj_in");
+    const auto spatial_tokens = mx::reshape(
+        linear_f32(w, flat, "decoder.proj_in"), {tiles, n_spatial, cfg.hidden_size});
 
     // Append required num_registers learned register tokens + 1 zero cls token (matching Diffusers).
     const auto reg_tokens = mx::reshape(
         mx::astype(w.get("decoder.register_tokens"), mx::float32),
-        {cfg.num_registers, cfg.hidden_size});
-    const auto cls_token = mx::zeros({1, cfg.hidden_size}, mx::float32);
+        {1, cfg.num_registers, cfg.hidden_size});
+    const auto cls_token = mx::zeros({1, 1, cfg.hidden_size}, mx::float32);
     const int suffix_tokens = cfg.num_registers + 1;
     const int n_total = n_spatial + suffix_tokens;
-    auto x = mx::concatenate({spatial_tokens, reg_tokens, cls_token}, 0);
+    const int n_rows = tiles * n_total;
+    const auto suffix = mx::broadcast_to(
+        mx::concatenate({reg_tokens, cls_token}, 1), {tiles, suffix_tokens, cfg.hidden_size});
+    auto x = mx::reshape(mx::concatenate({spatial_tokens, suffix}, 1), {n_rows, cfg.hidden_size});
 
     const auto [rope_cos, rope_sin] = build_h3_vae_2d_rope(
         h_lat, w_lat, suffix_tokens, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
@@ -247,18 +319,18 @@ Array decode_tile_impl(const Weights& w,
             const auto h1 = mx::fast::rms_norm(
                 x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
 
-            auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_total, cfg.num_heads, cfg.head_dim});
-            auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_total, cfg.num_heads, cfg.head_dim});
-            const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {n_total, cfg.num_heads, cfg.head_dim});
+            auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_rows, cfg.num_heads, cfg.head_dim});
+            auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_rows, cfg.num_heads, cfg.head_dim});
+            const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {tiles, n_total, cfg.num_heads, cfg.head_dim});
 
             // Weightless RMSNorm on Q and K (qk_norm_affine=false), partial 2D RoPE, and SDPA pack.
-            const auto q_packed = h3_vae_qk_norm_partial_rope_pack(q, rope_cos, rope_sin, cfg.norm_eps);
-            const auto k_packed = h3_vae_qk_norm_partial_rope_pack(k, rope_cos, rope_sin, cfg.norm_eps);
-            const auto v_packed = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+            const auto q_packed = h3_vae_qk_norm_partial_rope_pack(q, rope_cos, rope_sin, cfg.norm_eps, tiles);
+            const auto k_packed = h3_vae_qk_norm_partial_rope_pack(k, rope_cos, rope_sin, cfg.norm_eps, tiles);
+            const auto v_packed = mx::transpose(v, {0, 2, 1, 3});
             const auto sdpa_out = mx::fast::scaled_dot_product_attention(
                 q_packed, k_packed, v_packed, attn_scale, -1, "");
             const auto attended = mx::reshape(
-                mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_total, cfg.num_heads * cfg.head_dim});
+                mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_rows, cfg.num_heads * cfg.head_dim});
             const std::string out_proj = blk + ".attn.to_out.0";
             const std::string scale1_key = blk + ".scale1";
             Array x1(0.0f);
@@ -315,14 +387,16 @@ Array decode_tile_impl(const Weights& w,
         x = mx::fast::rms_norm(x, nw, cfg.norm_eps);
     }
 
-    const auto spatial_out = mx::slice(x, {0, 0}, {n_spatial, cfg.hidden_size});
+    const auto spatial_out = mx::reshape(
+        mx::slice(mx::reshape(x, {tiles, n_total, cfg.hidden_size}), {0, 0, 0}, {tiles, n_spatial, cfg.hidden_size}),
+        {tiles * n_spatial, cfg.hidden_size});
     const auto patches = linear_f32(w, spatial_out, "decoder.proj_out");
 
-    // Unpatchify [h_lat * w_lat, 3 * p * p] -> [h_lat * p, w_lat * p, 3].
+    // Unpatchify [T * h_lat * w_lat, 3 * p * p] -> [T, h_lat * p, w_lat * p, 3].
     const int p = cfg.patch_pixels;
-    auto img = mx::reshape(patches, {h_lat, w_lat, 3, p, p});
-    img = mx::transpose(img, {0, 3, 1, 4, 2});
-    return mx::reshape(img, {h_lat * p, w_lat * p, 3});
+    auto img = mx::reshape(patches, {tiles, h_lat, w_lat, 3, p, p});
+    img = mx::transpose(img, {0, 1, 4, 2, 5, 3});
+    return mx::reshape(img, {tiles, h_lat * p, w_lat * p, 3});
 }
 
 } // namespace
@@ -343,6 +417,10 @@ uint64_t h3_vae_fused_residual_hits() noexcept {
     return g_h3_vae_fused_residual_hits.load(std::memory_order_relaxed);
 }
 
+uint64_t h3_vae_tile_batch_hits() noexcept {
+    return g_h3_vae_tile_batch_hits.load(std::memory_order_relaxed);
+}
+
 Array h3_vae_bias_scale_residual(const Array& x, const Array& mm, const Array& bias, const Array& scale) {
     if (h3_vae_fused_residual_enabled() &&
         x.dtype() == mx::float32 && mm.dtype() == mx::float32 &&
@@ -359,20 +437,24 @@ Array h3_vae_bias_scale_residual(const Array& x, const Array& mm, const Array& b
     return x + (mm + bias) * scale;
 }
 
-Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps) {
-    const bool grid_safe = x.ndim() == 3 && x.shape(1) > 0 &&
-        static_cast<int64_t>(x.shape(1)) * 32LL <= static_cast<int64_t>(std::numeric_limits<int>::max());
+Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps,
+                                       int tiles) {
+    if (tiles <= 0 || x.ndim() != 3 || cos_t.ndim() != 3 || cos_t.shape(1) != 1 || sin_t.shape() != cos_t.shape() ||
+        static_cast<int64_t>(x.shape(0)) != static_cast<int64_t>(cos_t.shape(0)) * tiles) {
+        throw std::invalid_argument("Invalid H3 VAE QK shape, RoPE shape, or tile count");
+    }
+    const int n = cos_t.shape(0);
+    const int heads = x.shape(1);
+    const bool grid_safe = heads > 0 &&
+        static_cast<int64_t>(heads) * 32LL <= static_cast<int64_t>(std::numeric_limits<int>::max());
     if (h3_vae_fused_enabled() &&
         mx::default_device() == mx::Device::gpu &&
         grid_safe &&
         x.shape(0) > 0 && x.shape(2) == 64 &&
         x.dtype() == mx::float32 &&
-        cos_t.ndim() == 3 && cos_t.shape(0) == x.shape(0) && cos_t.shape(1) == 1 && cos_t.shape(2) == 16 &&
-        sin_t.ndim() == 3 && sin_t.shape(0) == x.shape(0) && sin_t.shape(1) == 1 && sin_t.shape(2) == 16 &&
+        cos_t.shape(2) == 16 &&
         cos_t.dtype() == mx::float32 && sin_t.dtype() == mx::float32 &&
         x.size() >= 8 && cos_t.size() >= 8 && sin_t.size() >= 8) {
-        const int n = x.shape(0);
-        const int heads = x.shape(1);
         static const auto kernel = vf::metal_kernel(
             "vf_h3_vae_qk_norm_partial_rope_pack_f32",
             {"x", "cos_t", "sin_t", "eps"},
@@ -381,6 +463,8 @@ Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const
             #pragma clang fp contract(off)
             const size_t head = size_t(threadgroup_position_in_grid.x);
             const size_t row = size_t(threadgroup_position_in_grid.y);
+            const size_t tile = row / size_t(N);
+            const size_t tile_row = row % size_t(N);
             const uint lane = thread_index_in_simdgroup;
             const size_t in_base = (row * size_t(H) + head) * 64ul;
             float4 xv = float4(0.0f);
@@ -406,8 +490,8 @@ Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             if (lane < 16u) {
-                const size_t out_base = (head * size_t(N) + row) * 64ul;
-                const size_t cs_base = row * 16ul;
+                const size_t out_base = ((tile * size_t(H) + head) * size_t(N) + tile_row) * 64ul;
+                const size_t cs_base = tile_row * 16ul;
                 const uint col = lane * 4u;
                 if (col < 16u) {
                     const float4 x1 = *(const threadgroup float4*)(smem + col);
@@ -433,9 +517,9 @@ Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const
         g_h3_vae_qk_norm_rope_hits.fetch_add(1, std::memory_order_relaxed);
         return kernel(
             {x, cos_t, sin_t, Array(eps, mx::float32)},
-            {{1, heads, n, 64}},
+            {{tiles, heads, n, 64}},
             {mx::float32},
-            {heads * 32, n, 1},
+            {heads * 32, tiles * n, 1},
             {32, 1, 1},
             {{"N", n}, {"H", heads}},
             std::nullopt,
@@ -443,8 +527,10 @@ Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const
             {})[0];
     }
     const auto normed = mx::fast::rms_norm(x, std::nullopt, eps);
-    const auto rot = apply_partial_2d_rope(normed, cos_t, sin_t);
-    return mx::transpose(mx::expand_dims(rot, 0), {0, 2, 1, 3});
+    const auto rot = tiles == 1
+        ? apply_partial_2d_rope(normed, cos_t, sin_t)
+        : apply_partial_2d_rope(normed, mx::tile(cos_t, {tiles, 1, 1}), mx::tile(sin_t, {tiles, 1, 1}));
+    return mx::transpose(mx::reshape(rot, {tiles, n, heads, x.shape(2)}), {0, 2, 1, 3});
 }
 
 Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner) {
@@ -609,15 +695,18 @@ Array h3_imagenet_denormalize(const Array& raw_hwc,
 }
 
 Array h3_vae_decode_tile(const Weights& w, const Array& tile_latent, const H3VaeConfig& cfg) {
+    if (tile_latent.ndim() != 4 || tile_latent.shape(0) != 1) {
+        throw std::invalid_argument("H3 VAE tile latent must have shape [1, C, H, W]");
+    }
     if (h3_vae_pipe_stage_enabled()) {
         std::vector<Array> prev_roots;
-        auto img = decode_tile_impl(w, tile_latent, cfg, &prev_roots);
+        auto img = decode_tiles_impl(w, tile_latent, cfg, &prev_roots);
         if (!prev_roots.empty()) {
             mx::eval(prev_roots);
         }
-        return img;
+        return mx::squeeze(img, 0);
     }
-    return decode_tile_impl(w, tile_latent, cfg, nullptr);
+    return mx::squeeze(decode_tiles_impl(w, tile_latent, cfg, nullptr), 0);
 }
 
 Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cfg) {
@@ -648,42 +737,41 @@ Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cf
         return h3_imagenet_denormalize(raw, cfg.imagenet_mean, cfg.imagenet_std);
     }
 
-    std::vector<std::vector<Array>> rows;
-    rows.reserve(y_plan.starts.size());
-    if (h3_vae_pipe_stage_enabled()) {
-        std::vector<Array> prev_roots;
-        for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
-            const int y0 = y_plan.starts[yi] / p;
-            const int y1 = y0 + y_plan.lengths[yi] / p;
-            std::vector<Array> row;
-            row.reserve(x_plan.starts.size());
-            for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
-                const int x0 = x_plan.starts[xi] / p;
-                const int x1 = x0 + x_plan.lengths[xi] / p;
-                const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
-                row.push_back(decode_tile_impl(w, tile_z, cfg, &prev_roots));
-            }
-            rows.push_back(std::move(row));
+    // Every tile has the same shape. Decode them in row-major order, several per ViT pass.
+    std::vector<Array> tile_latents;
+    tile_latents.reserve(y_plan.starts.size() * x_plan.starts.size());
+    const int tile_h = y_plan.lengths[0] / p;
+    const int tile_w = x_plan.lengths[0] / p;
+    for (const int y_px : y_plan.starts) {
+        for (const int x_px : x_plan.starts) {
+            const int y0 = y_px / p;
+            const int x0 = x_px / p;
+            tile_latents.push_back(mx::slice(z, {0, 0, y0, x0}, {1, c, y0 + tile_h, x0 + tile_w}));
         }
-        if (!prev_roots.empty()) {
-            mx::eval(prev_roots);
+    }
+
+    const auto batch = static_cast<size_t>(h3_vae_tile_batch(w, cfg, c, tile_h * tile_w));
+    const bool pipe_stage = h3_vae_pipe_stage_enabled();
+    std::vector<Array> prev_roots;
+    std::vector<std::vector<Array>> rows(y_plan.starts.size());
+    for (size_t first = 0; first < tile_latents.size(); first += batch) {
+        const size_t last = std::min(first + batch, tile_latents.size());
+        const auto group = last - first == 1
+            ? tile_latents[first]
+            : mx::concatenate(std::vector<Array>(tile_latents.begin() + static_cast<std::ptrdiff_t>(first),
+                                                 tile_latents.begin() + static_cast<std::ptrdiff_t>(last)), 0);
+        const auto decoded = decode_tiles_impl(w, group, cfg, pipe_stage ? &prev_roots : nullptr);
+        if (!pipe_stage) {
+            mx::eval(decoded);
         }
-    } else {
-        for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
-            const int y0 = y_plan.starts[yi] / p;
-            const int y1 = y0 + y_plan.lengths[yi] / p;
-            std::vector<Array> row;
-            row.reserve(x_plan.starts.size());
-            for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
-                const int x0 = x_plan.starts[xi] / p;
-                const int x1 = x0 + x_plan.lengths[xi] / p;
-                const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
-                auto decoded = decode_tile_impl(w, tile_z, cfg, nullptr);
-                mx::eval(decoded);
-                row.push_back(std::move(decoded));
-            }
-            rows.push_back(std::move(row));
+        for (size_t i = first; i < last; ++i) {
+            const int t = static_cast<int>(i - first);
+            rows[i / x_plan.starts.size()].push_back(mx::squeeze(
+                mx::slice(decoded, {t, 0, 0, 0}, {t + 1, tile_h * p, tile_w * p, 3}), 0));
         }
+    }
+    if (!prev_roots.empty()) {
+        mx::eval(prev_roots);
     }
 
     const auto stitched = stitch_tiles(rows, y_plan.overlaps, x_plan.overlaps);

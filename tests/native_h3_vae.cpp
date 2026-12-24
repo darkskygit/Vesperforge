@@ -12,6 +12,7 @@
 // 2. Verifies 4 register + 1 zero cls suffix token concatenation and stripping.
 // 3. Verifies ImageNet denormalization, config latents_mean/std and half-dim
 //    2*pi center-aligned [-1, 1) 2D RoPE (rope_dim_ratio=0.5).
+// 4. Verifies batched tile decode against one tile per pass, with hit counts and peak memory.
 
 #include "h3_vae.hpp"
 #include <mlx/primitives.h>
@@ -339,6 +340,7 @@ bool poison_metal_pool_qnan_and_verify_reuse(const mx::Shape& shape, int count =
 
 void test_vae_pipe_stage_0_ulp_and_gating() {
     ScopedDefaultDevice gpu_dev(mx::Device::gpu);
+    ScopedEnvVar single_tile("VESPERFORGE_H3_VAE_TILE_BATCH", "0");
     const auto make_cfg = [](int num_layers) {
         H3VaeConfig cfg{
             .num_layers = num_layers,
@@ -868,6 +870,162 @@ void test_h3_vae_fused_residual_0ulp_and_guards() {
     }
 }
 
+void test_h3_vae_tile_batch_0ulp_hits_and_peak() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    ScopedDefaultDevice gpu(mx::Device::gpu);
+    const bool nax = mx::metal::is_nax_available();
+
+    // 1. Batched QK norm, RoPE, and packing match one call per tile on the fused and stock routes.
+    for (const char* fused : {"1", "0"}) {
+        ScopedEnvVar env("VESPERFORGE_H3_VAE_FUSED", fused);
+        constexpr int tiles = 3, n = 21, heads = 4;
+        const auto [cos_t, sin_t] = build_h3_vae_2d_rope(4, 4, 5, 64);
+        const Array x = synth_f32({tiles * n, heads, 64}, 5501, 0.7f);
+        std::vector<Array> parts;
+        for (int t = 0; t < tiles; ++t) {
+            parts.push_back(h3_vae_qk_norm_partial_rope_pack(
+                mx::slice(x, {t * n, 0, 0}, {(t + 1) * n, heads, 64}), cos_t, sin_t, 1e-5f));
+        }
+        const uint64_t q0 = h3_vae_qk_norm_rope_hits();
+        const Array got = h3_vae_qk_norm_partial_rope_pack(x, cos_t, sin_t, 1e-5f, tiles);
+        check(h3_vae_qk_norm_rope_hits() == q0 + (fused[0] == '1' ? 1u : 0u),
+              fused[0] == '1' ? "h3_vae_qk_rope batched tiles fused hit" : "h3_vae_qk_rope batched tiles stock 0 hits");
+        check(got.shape() == mx::Shape({tiles, heads, n, 64}) && bit_equal_f32(got, mx::concatenate(parts, 0)),
+              fused[0] == '1' ? "h3_vae_qk_rope batched tiles fused 0-ULP" : "h3_vae_qk_rope batched tiles stock 0-ULP");
+        const auto rejects = [&](const Array& cos_in, const Array& sin_in, int tile_count) {
+            try {
+                (void)h3_vae_qk_norm_partial_rope_pack(x, cos_in, sin_in, 1e-5f, tile_count);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        check(rejects(cos_t, sin_t, tiles - 1), "h3_vae_qk_rope must reject rows that do not match the tile count");
+        check(rejects(cos_t, mx::zeros({n, 1, 1}, mx::float32), tiles),
+              "h3_vae_qk_rope must reject a sin shape that broadcasts");
+        check(rejects(mx::ones({n, heads, 16}, mx::float32), mx::zeros({n, heads, 16}, mx::float32), tiles),
+              "h3_vae_qk_rope must reject per-head RoPE tables");
+    }
+
+    // 2. Decode parity. Hidden size 1024 covers the matmul shapes of the released decoder.
+    const auto make_cfg = [](int layers, int hidden, int heads, int ffn_mult = 4) {
+        H3VaeConfig cfg;
+        cfg.num_layers = layers;
+        cfg.hidden_size = hidden;
+        cfg.num_heads = heads;
+        cfg.head_dim = hidden / heads;
+        cfg.ffn_mult = ffn_mult;
+        return cfg;
+    };
+    H3VaeConfig one_cell = make_cfg(2, 128, 2, 2);
+    one_cell.tile_px = one_cell.patch_pixels;
+    one_cell.overlap_px = 0;
+    one_cell.num_registers = 12;
+    H3VaeConfig short_rows = make_cfg(2, 128, 2, 2);
+    short_rows.tile_px = 2 * short_rows.patch_pixels;
+    short_rows.overlap_px = 0;
+    struct BatchCase {
+        const char* name;
+        H3VaeConfig cfg;
+        int lat_h;
+        int lat_w;
+        const char* pipe_stage;
+        uint64_t expected_hits;
+        int conv_channels = 24;
+    };
+    const BatchCase cases[] = {
+        // 25 tiles: six batches of four and one single tile.
+        {"h3_vae_tile_batch 1024x1024 25 tiles", make_cfg(4, 1024, 16), 64, 64, nullptr, 6},
+        {"h3_vae_tile_batch 512x512 9 tiles", make_cfg(2, 1024, 16), 32, 32, nullptr, 2},
+        {"h3_vae_tile_batch 256x384 partial batch", make_cfg(2, 1024, 16), 16, 24, nullptr, 1},
+        {"h3_vae_tile_batch 128x1024 short tiles", make_cfg(2, 1024, 16), 8, 64, nullptr, 1},
+        {"h3_vae_tile_batch per-layer eval", make_cfg(2, 1024, 16), 32, 32, "0", 2},
+        // 7 tiles: one batch of four and one of three.
+        {"h3_vae_tile_batch 7 tiles pipelined", make_cfg(5, 1024, 16), 16, 88, nullptr, 2},
+        {"h3_vae_tile_batch 7 tiles per-layer eval", make_cfg(5, 1024, 16), 16, 88, "0", 2},
+        // Each case below breaks one batching condition and must decode one tile per pass.
+        {"h3_vae_tile_batch FFN K split mismatch", make_cfg(2, 128, 2), 4, 64, nullptr, 0},
+        {"h3_vae_tile_batch non-square conv K split mismatch", make_cfg(2, 128, 2, 2), 4, 64, nullptr, 0, 400},
+        {"h3_vae_tile_batch one 512-dim head", make_cfg(2, 512, 1, 2), 16, 40, nullptr, 0},
+        {"h3_vae_tile_batch 32-dim heads", make_cfg(2, 64, 2, 2), 16, 40, nullptr, 0},
+        {"h3_vae_tile_batch one latent cell per tile", one_cell, 1, 8, nullptr, 0},
+        {"h3_vae_tile_batch short attention rows", short_rows, 1, 8, nullptr, 0},
+        {"h3_vae_tile_batch K above 4096", make_cfg(2, 1280, 20), 16, 40, nullptr, 0},
+    };
+    constexpr double max_peak_mib = 1536.0;
+    const mx::config::ScopedUpdate tf32_on(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 1}});
+    for (const auto& tc : cases) {
+        Weights w = build_tiny_vae_weights(tc.cfg);
+        if (tc.conv_channels != tc.cfg.latent_channels) {
+            w.tensors.insert_or_assign("post_quant_conv.weight",
+                                       synth_f32({tc.conv_channels, tc.cfg.latent_channels, 1, 1}, 5504, 0.1f));
+            w.tensors.insert_or_assign("post_quant_conv.bias", synth_f32({tc.conv_channels}, 5505, 0.01f));
+            w.tensors.insert_or_assign("decoder.proj_in.weight",
+                                       synth_f32({tc.cfg.hidden_size, tc.conv_channels}, 5506));
+        }
+        const Array lat = synth_f32({1, tc.cfg.latent_channels, tc.lat_h, tc.lat_w}, 5502, 0.6f);
+        for (const auto& [name, tensor] : w.tensors) {
+            mx::eval(tensor);
+        }
+        mx::eval(lat);
+        ScopedEnvVar pipe("VESPERFORGE_H3_VAE_PIPE_STAGE", tc.pipe_stage);
+
+        Array ref(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_TILE_BATCH", "0");
+            const uint64_t h0 = h3_vae_tile_batch_hits();
+            ref = h3_vae_decode(w, lat, tc.cfg);
+            mx::eval(ref);
+            check(h3_vae_tile_batch_hits() == h0, (std::string(tc.name) + " env=0 records 0 hits").c_str());
+        }
+        const bool reused = poison_metal_pool_qnan_and_verify_reuse(ref.shape(), 4);
+        ScopedEnvVar on("VESPERFORGE_H3_VAE_TILE_BATCH", nullptr);
+        mx::synchronize();
+        const size_t base = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const uint64_t h0 = h3_vae_tile_batch_hits();
+        const Array got = h3_vae_decode(w, lat, tc.cfg);
+        mx::eval(got);
+        mx::synchronize();
+        const double peak_mib = static_cast<double>(mx::get_peak_memory() - base) / (1024.0 * 1024.0);
+        const uint64_t hits = h3_vae_tile_batch_hits() - h0;
+        std::printf("%s hits=%llu net_peak=%.0f MiB\n", tc.name, static_cast<unsigned long long>(hits), peak_mib);
+        check(hits == (nax ? tc.expected_hits : 0u), (std::string(tc.name) + " hit count").c_str());
+        check(reused && all_finite(got) && bit_equal_f32(got, ref), (std::string(tc.name) + " 0-ULP parity").c_str());
+        check(peak_mib <= max_peak_mib, (std::string(tc.name) + " peak memory").c_str());
+    }
+
+    // 3. The single-tile entry rejects batches. CPU and disabled TF32 keep one tile per pass.
+    {
+        const H3VaeConfig cfg = make_cfg(1, 128, 2);
+        const Weights w = build_tiny_vae_weights(cfg);
+        const Array lat = synth_f32({1, cfg.latent_channels, 16, 24}, 5503, 0.6f);
+        mx::eval(lat);
+        for (const mx::Shape& shape : {mx::Shape{2, 24, 4, 4}, mx::Shape{24, 4, 4}}) {
+            bool rejected = false;
+            try {
+                (void)h3_vae_decode_tile(w, mx::zeros(shape, mx::float32), cfg);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            check(rejected, "h3_vae_decode_tile must reject a latent that is not one tile");
+        }
+        ScopedEnvVar on("VESPERFORGE_H3_VAE_TILE_BATCH", nullptr);
+        const uint64_t h0 = h3_vae_tile_batch_hits();
+        {
+            const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+            mx::eval(h3_vae_decode(w, lat, cfg));
+        }
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            mx::eval(h3_vae_decode(w, lat, cfg));
+        }
+        check(h3_vae_tile_batch_hits() == h0, "h3_vae_tile_batch CPU and TF32=0 record 0 hits");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -876,5 +1034,6 @@ int main() {
     test_vae_pipe_stage_0_ulp_and_gating();
     test_h3_vae_fused_qk_rope_and_swiglu_guards();
     test_h3_vae_fused_residual_0ulp_and_guards();
+    test_h3_vae_tile_batch_0ulp_hits_and_peak();
     return failures == 0 ? 0 : 1;
 }
