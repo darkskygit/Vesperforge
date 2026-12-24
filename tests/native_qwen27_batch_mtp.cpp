@@ -7,6 +7,7 @@
 // Run again with VESPERFORGE_HOST_VERIFY_READOUT=1 to cover host readout.
 
 #include "text.cpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -114,10 +115,7 @@ struct Fixture {
         }
     }
 
-    Fixture(int bits, bool benchmark = false, bool dense_fusion = true) {
-        model.eos = vocab - 1;
-        model.mtp_requested = true;
-        model.weights.pair_exact_four = true;
+    explicit Fixture(int bits, bool benchmark = false, bool dense_fusion = true) : Fixture() {
         quant("language_model.model.embed_tokens", vocab, hidden, bits, 8.0f);
         quant("language_model.lm_head", vocab, hidden, bits, 4.0f);
         gamma(vf::qwen35::norm_name, hidden);
@@ -129,6 +127,18 @@ struct Fixture {
             block(prefix, linear, bits, intermediate);
             model.layers.push_back({std::move(prefix), linear, false});
         }
+        mtp_head(bits, intermediate, dense_fusion);
+        evaluate();
+    }
+
+    // An empty model, for tests that need only some of the weights.
+    Fixture() {
+        model.eos = vocab - 1;
+        model.mtp_requested = true;
+        model.weights.pair_exact_four = true;
+    }
+
+    void mtp_head(int bits, int intermediate, bool dense_fusion) {
         const std::string mtp = "language_model.mtp";
         gamma(mtp + ".norm.weight", hidden);
         gamma(mtp + ".pre_fc_norm_embedding.weight", hidden);
@@ -139,7 +149,19 @@ struct Fixture {
             quant(mtp + ".fc", hidden, 2 * hidden, bits);
         }
         block(mtp + ".layers.0", false, bits, intermediate);
+    }
 
+    // Add later layers whose projection formats the first two layers do not use.
+    void mix_formats() {
+        for (const auto& [index, linear, bits] : {std::tuple{2, true, 6}, std::tuple{3, false, 8}}) {
+            auto prefix = "language_model.model.layers." + std::to_string(index);
+            block(prefix, linear, bits, 1024);
+            model.layers.push_back({std::move(prefix), linear, false});
+        }
+        evaluate();
+    }
+
+    void evaluate() {
         std::vector<Array> roots;
         for (const auto& [name, value] : model.weights.tensors) {
             roots.push_back(value);
@@ -450,6 +472,193 @@ void compare(const Run& batch, const Run& serial, int tick) {
         require(a.draft == b.draft, describe + " next draft");
         same_state(*batch.sessions[n], *serial.sessions[n], describe);
     }
+}
+
+void require_no_pipeline(const std::string& description) {
+    const auto built = pipeline_counter::take();
+    for (const auto& name : built) {
+        std::fprintf(stderr, "%s built %s\n", description.c_str(), name.c_str());
+    }
+    require(built.empty(), description + " built a Metal pipeline");
+}
+
+// The plan of a batch and the plan of a single lane.
+struct TailPlan {
+    std::string name;
+    vf::precision::Plan batch, lane;
+};
+
+// One verification step: the draft of each running lane.
+using TailStep = std::vector<uint32_t>;
+
+void tail_step(Run& run, const TailStep& drafts, const TailPlan& plan) {
+    const size_t width = drafts.size();
+    for (size_t n = 0; n < width; ++n) {
+        run.lanes[n].draft1 = drafts[n];
+    }
+    check(vf_qwen27_verify_mtp2_batch(run.lanes.data(), width, run.steps.data(),
+                                      width == 1 ? plan.lane : plan.batch, nullptr, error, sizeof error));
+    for (size_t n = 0; n < width; ++n) {
+        const auto& step = run.steps[n];
+        require(step.count == 1 || step.count == 2, "a pair must commit one or two tokens");
+        auto& lane = run.lanes[n];
+        lane.position += step.count;
+        lane.tok0 = step.tokens[step.count - 1];
+    }
+}
+
+void check_narrow_tail(const vf::Model& model, const TailPlan& plan) {
+    constexpr size_t width = 4;
+    std::vector<TailStep> history;
+    Run run(model, width, false, 15, false);
+    std::array<int, 3> commits{};
+    // Replay the steps so far on fresh sessions and verify once more under the same plan. The first
+    // committed token of each lane is then the draft that the real step accepts.
+    const auto step = [&](size_t lanes, size_t accepted) {
+        Run probe(model, width, false, 15, false);
+        for (const auto& drafts : history) {
+            tail_step(probe, drafts, plan);
+        }
+        tail_step(probe, TailStep(lanes, 0), plan);
+        TailStep drafts(lanes);
+        for (size_t n = 0; n < lanes; ++n) {
+            const auto next = probe.steps[n].tokens[0];
+            drafts[n] = n < accepted ? next : (next + 1) % vocab;
+        }
+        tail_step(run, drafts, plan);
+        history.push_back(drafts);
+        for (size_t n = 0; n < lanes; ++n) {
+            require(run.steps[n].count == (n < accepted ? 2u : 1u), plan.name + " lane " + std::to_string(n) +
+                    " committed an unexpected number of tokens");
+            ++commits[run.steps[n].count];
+        }
+    };
+    step(width, width);
+    step(width, 0);
+    pipeline_counter::take();
+    for (const size_t lanes : {3, 2, 1}) {
+        commits = {};
+        for (const size_t accepted : {lanes, size_t{1}, size_t{0}}) {
+            step(lanes, accepted);
+            require_no_pipeline(plan.name + " W=" + std::to_string(lanes) + " verification with " +
+                                std::to_string(accepted) + " accepted drafts");
+        }
+        require(commits[1] > 0 && commits[2] > 0,
+                plan.name + " W=" + std::to_string(lanes) + " must cover accepted and rejected drafts");
+    }
+    auto& last = run.lanes.front();
+    const auto pos = positions(last.position, 1);
+    uint32_t next = 0;
+    check(vf_text_decode_p(last.session, &last.tok0, pos.data(), 1, nullptr, 0, nullptr, vocab, &next,
+                           plan.lane, nullptr, error, sizeof error));
+    require_no_pipeline(plan.name + " W=1 single-row decode");
+}
+
+// Lanes that finish at different times shrink the batch. After load and full-width steps, the
+// narrower steps must not build a Metal pipeline.
+void check_narrow_tail_pipelines() {
+    pipeline_counter::install();
+    Fixture fixture(4);
+    fixture.mix_formats();
+    auto& model = fixture.model;
+    const auto statistics = [] {
+        return std::tuple{vf::row_exact_qmv::calls, vf::qwen35::qk_norm_rope_kernel_calls,
+                          vf::gdn::decode_calls, vf::gdn_multistep::calls, vf::gdn_multistep::replay_calls};
+    };
+    const auto before = statistics();
+    vf::prewarm_qwen27_decode(model);
+    mx::synchronize();
+    require(statistics() == before, "the first decode prewarm changed request statistics");
+    require(!pipeline_counter::take().empty(), "the pipeline counter saw no pipeline");
+    const auto active = mx::get_active_memory();
+    vf::prewarm_qwen27_decode(model);
+    mx::synchronize();
+    require(statistics() == before, "the second decode prewarm changed request statistics");
+    require_no_pipeline("the second decode prewarm");
+    require(mx::get_active_memory() <= active, "decode prewarm kept scratch arrays");
+
+    // Run NAX first, so the exact steps cannot build a pipeline that one NAX lane is missing.
+    if (vf::nax_verify_qmv::available()) {
+        // The scheduler drops NAX projections for one lane.
+        check_narrow_tail(model, {"NAX", vf::precision::c_verify_nax_sdpa | vf::precision::c_verify_nax_qmv,
+                                  vf::precision::c_verify_nax_sdpa});
+    }
+    check_narrow_tail(model, {"exact", vf::precision::exact, vf::precision::exact});
+    std::puts("PASS: widths 3, 2 and 1 reuse the pipelines of load and width 4");
+}
+
+// Sampled and constrained lanes decode one row each on the exact plan, with or without MTP weights.
+void check_narrow_decode_pipelines() {
+    pipeline_counter::install();
+    Fixture fixture(4);
+    fixture.model.mtp_requested = false;
+    fixture.mix_formats();
+    vf::prewarm_qwen27_decode(fixture.model);
+    mx::synchronize();
+    Run run(fixture.model, 4, false, 15, false, 2048, false);
+    const auto decode = [&](size_t width) {
+        std::vector<uint32_t> next(width);
+        if (width == 1) {
+            auto& lane = run.lanes.front();
+            const auto pos = positions(lane.position, 1);
+            check(vf_text_decode_p(lane.session, &lane.tok0, pos.data(), 1, nullptr, 0, nullptr, vocab,
+                                   next.data(), vf::precision::exact, nullptr, error, sizeof error));
+        } else {
+            std::vector<vf::DecodeLane> lanes;
+            for (size_t n = 0; n < width; ++n) {
+                lanes.push_back({run.lanes[n].session, run.lanes[n].tok0, run.lanes[n].position});
+            }
+            check(vf_text_decode_batch_p(lanes.data(), width, next.data(), nullptr, vf::precision::exact,
+                                         nullptr, error, sizeof error));
+        }
+        for (size_t n = 0; n < width; ++n) {
+            ++run.lanes[n].position;
+            run.lanes[n].tok0 = next[n];
+        }
+    };
+    decode(4);
+    require(!pipeline_counter::take().empty(), "the pipeline counter saw no pipeline");
+    for (const size_t width : {3, 2, 1}) {
+        decode(width);
+        require_no_pipeline("W=" + std::to_string(width) + " decode without MTP");
+    }
+    std::puts("PASS: decode without MTP reuses the pipelines of load and width 4");
+}
+
+// The synthetic vocabulary of the other fixtures is too small for the shortlist slices.
+void check_shortlist_prewarm() {
+    using namespace vf::qwen27_mtp;
+    pipeline_counter::install();
+    Fixture fixture;
+    auto& model = fixture.model;
+    const std::string head(qwen27.head);
+    fixture.quant(head, shortlist_vocab, hidden, 4);
+    fixture.mtp_head(4, 1024, true);
+    fixture.evaluate();
+    require(shortlist_weights(model.weights, head), "the packed head must take the shortlist");
+    vf::prewarm_qwen27_decode(model);
+    mx::synchronize();
+    require(!pipeline_counter::take().empty(), "the pipeline counter saw no pipeline");
+    vf::precision::Context context;
+    context.phase = vf::precision::Phase::decode;
+    context.default_row_exact_qmv = true;
+    const vf::precision::Scope scope(context);
+    for (const int lanes : {3, 2, 4}) {
+        const auto x = mx::zeros({lanes, hidden}, mx::bfloat16);
+        auto tail = shortlist_slice_project(model.weights, head, x, shortlist_tail, shortlist_vocab, true, false);
+        require(tail.shape() == mx::Shape{lanes, shortlist_vocab - shortlist_tail}, "shortlist tail shape");
+        mx::eval(tail);
+        require_no_pipeline("W=" + std::to_string(lanes) + " shortlist tail");
+        // Four lanes draft at full width, before the batch shrinks.
+        if (lanes == 4) {
+            continue;
+        }
+        for (const int end : {shortlist_a, shortlist_b}) {
+            mx::eval(shortlist_slice_project(model.weights, head, x, 0, end, true, true));
+            require_no_pipeline("W=" + std::to_string(lanes) + " shortlist prefix " + std::to_string(end));
+        }
+    }
+    std::puts("PASS: narrow draft shortlists reuse the pipelines of load");
 }
 
 void check_context_growth(vf::Model& model) {
@@ -1636,6 +1845,12 @@ int main(int argc, char** argv) {
             } else {
                 std::puts("skip: this GPU does not support NAX");
             }
+        } else if (argc == 2 && std::string_view(argv[1]) == "narrow-tail") {
+            check_narrow_tail_pipelines();
+        } else if (argc == 2 && std::string_view(argv[1]) == "narrow-decode") {
+            check_narrow_decode_pipelines();
+        } else if (argc == 2 && std::string_view(argv[1]) == "shortlist-prewarm") {
+            check_shortlist_prewarm();
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-mxfp4") {
             Fixture fixture(4, false, false);
             fixture.mxfp4("language_model.lm_head");

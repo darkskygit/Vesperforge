@@ -106,7 +106,7 @@ inline std::pair<Array, Array> qk_norm_rope_fused(
     static const auto kernel = vf::metal_kernel(
         "vf_qwen35_qk_norm_rope",
         {"qg", "k_in", "q_weight", "k_weight", "positions", "axes", "inv_freq",
-         "rope_scale", "norm_eps"},
+         "rope_scale", "norm_eps", "rows"},
         {"q_out", "k_out"}, R"metal(
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
@@ -116,7 +116,7 @@ inline std::pair<Array, Array> qk_norm_rope_fused(
         const uint sg = simdgroup_index_in_threadgroup;
         const uint head = threadgroup_position_in_grid.y;
         const uint row = threadgroup_position_in_grid.z;
-        if (row >= uint(Rows) || head >= QH + KH) return;
+        if (row >= uint(rows) || head >= QH + KH) return;
 
         const bool is_q = head < QH;
         const uint h = is_q ? head : (head - QH);
@@ -124,9 +124,9 @@ inline std::pair<Array, Array> qk_norm_rope_fused(
         const size_t k_off = (size_t(row) * KH + h) * D;
         device T* dst = is_q
             ? (q_out + (TRANSPOSE_Q == 1
-                        ? (size_t(h) * size_t(Rows) + size_t(row)) * D
+                        ? (size_t(h) * size_t(rows) + size_t(row)) * D
                         : (size_t(row) * QH + size_t(h)) * D))
-            : (k_out + (size_t(h) * size_t(Rows) + size_t(row)) * D);
+            : (k_out + (size_t(h) * size_t(rows) + size_t(row)) * D);
 
         const uint base = lid * 4u;
         float values[4];
@@ -197,10 +197,10 @@ inline std::pair<Array, Array> qk_norm_rope_fused(
     const mx::Shape k_shape{kv_heads, rows, head_dim};
     auto out = kernel(
         {qg, k_in, q_weight, k_weight, positions, rotary.axes, rotary.inv_freq,
-         Array(rotary.yarn ? rotary.attention_scale : 1.0f), Array(attention_detail::eps)},
+         Array(rotary.yarn ? rotary.attention_scale : 1.0f), Array(attention_detail::eps), Array(rows)},
         {q_shape, k_shape}, {qg.dtype(), k_in.dtype()},
         {threads, query_heads + kv_heads, rows}, {threads, 1, 1},
-        {{"T", qg.dtype()}, {"Rows", rows},
+        {{"T", qg.dtype()},
          {"YARN", rotary.yarn ? 1 : 0}, {"TRANSPOSE_Q", transpose_q ? 1 : 0}},
         std::nullopt, false, stream);
     return {std::move(out[0]), std::move(out[1])};

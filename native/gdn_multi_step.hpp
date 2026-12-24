@@ -928,11 +928,18 @@ inline void prewarm(int hv, bool dense_variant,
     if (mx::default_device() != mx::Device::gpu || !gdn::supported_value_heads(hv)) {
         return;
     }
+    // The first availability probe also counts, and a failed launch throws.
+    const struct RestoreCalls {
+        uint64_t steps = calls, replays = replay_calls, decodes = gdn::decode_calls;
+        ~RestoreCalls() {
+            calls = steps;
+            replay_calls = replays;
+            gdn::decode_calls = decodes;
+        }
+    } restore;
     if (dense_variant && !gdn::dense_available()) {
         return;
     }
-    const uint64_t saved_calls = calls;
-    const uint64_t saved_replay_calls = replay_calls;
     const int c = gdn::channels_for(hv);
     auto conv_states = mx::zeros({1, gdn::tail, c}, dtype, stream);
     auto conv_weight = mx::zeros({c, gdn::conv_width, 1}, dtype, stream);
@@ -957,6 +964,14 @@ inline void prewarm(int hv, bool dense_variant,
 
     std::vector<Array> to_eval{r1.conv_out, r1.state_out, r1.out,
                                r2.conv_out, r2.state_out, r2.out};
+    // The plain one-row step of a lane that has no room for a verification pair.
+    const auto one_row = [&]<bool Dense>() {
+        return gdn::decode<Dense>(qkv1, z1, b1, a1, mx::zeros({gdn::tail, c}, dtype, stream), conv_weight,
+                                  rate_log, step_bias, states, norm, 1e-6f, stream);
+    };
+    const auto single = dense_variant ? one_row.template operator()<true>()
+                                      : one_row.template operator()<false>();
+    to_eval.insert(to_eval.end(), single.begin(), single.end());
     // Split-lane pipelines for 2..4 sessions, with and without replay records.
     const auto conv_tail = mx::zeros({gdn::tail, c}, dtype, stream);
     const auto state_one = mx::zeros(gdn::recurrent_shape(hv), mx::float32, stream);
@@ -985,8 +1000,6 @@ inline void prewarm(int hv, bool dense_variant,
         to_eval.push_back(r2.lane_state_checkpoint(0, 0));
     }
     mx::eval(std::move(to_eval));
-    calls = saved_calls;
-    replay_calls = saved_replay_calls;
 }
 
 inline void prewarm_defaults(mx::StreamOrDevice stream = {}) {

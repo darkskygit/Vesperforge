@@ -10,6 +10,7 @@
 #define main flash_batch_test_main
 #include "native_flash_batch_mtp.cpp"
 #undef main
+#include "metal_pipeline_counter.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -619,6 +620,77 @@ void check_grouped_flash_fold(const Model& model) {
     std::printf("PASS grouped Flash prefill logits and MTP cache roots (0-ULP)\n");
 }
 
+// The attention kernels read lane and row counts at run time, so the widths a shrinking batch
+// passes through share the pipelines of the full width.
+void test_qwen27_attention_width_pipelines() {
+    const auto kv = make_values(4 * 64, 256, mx::bfloat16, 3);
+    const auto cache = mx::contiguous(mx::reshape(kv, {4, 64, 256}));
+    const auto norm = mx::ones({256}, mx::bfloat16);
+    const attention_detail::RotaryEmbedding rotary(false);
+    mx::eval(cache, norm);
+    const std::array<const Array*, 4> caches{&cache, &cache, &cache, &cache};
+    const std::array<int, 4> pasts{20, 24, 31, 40};
+    const auto attend = [&](bool nax, int lanes, int rows, int blocks = 32) {
+        const int total = lanes * rows;
+        const auto qg = make_values(total, 2 * qwen35::query_width, mx::bfloat16, 5);
+        const auto q = mx::reshape(make_values(total, qwen35::query_width, mx::bfloat16, 7), {total, 24, 256});
+        const auto ks = std::span(caches).first(lanes);
+        const auto lengths = std::span(pasts).first(lanes);
+        return nax ? qwen27_pair_sdpa::launch_gated_nax(q, qg, ks, ks, lengths, rows)
+                   : qwen27_pair_sdpa::launch_gated_rows(q, qg, ks, ks, lengths, rows, blocks);
+    };
+    // Building the inputs can take MLX copy pipelines, so look only at the attention kernels.
+    const auto built_attention = [] {
+        for (const auto& name : pipeline_counter::take()) {
+            if (name.find("_qwen27_") != std::string::npos || name.find("_qk_norm_rope") != std::string::npos) {
+                return name;
+            }
+        }
+        return std::string{};
+    };
+    const auto rope = [&](int rows) {
+        const auto [q, k] = qwen35::qk_norm_rope_fused(
+            make_values(rows, 2 * qwen35::query_width, mx::bfloat16, 11),
+            make_values(rows, 1024, mx::bfloat16, 13), norm, norm,
+            mx::zeros({rows, 3}, mx::int32), rotary, false);
+        return std::vector<Array>{q, k};
+    };
+    std::vector<bool> routes{false};
+    if (qwen27_pair_sdpa::nax_available()) {
+        routes.push_back(true);
+    }
+    for (const bool nax : routes) {
+        const auto full = attend(nax, 4, 2);
+        mx::eval(full);
+        check(!built_attention().empty(), "the pipeline counter missed the full attention width");
+        for (const int lanes : {3, 2, 1}) {
+            const auto narrow = attend(nax, lanes, 2);
+            mx::eval(narrow);
+        }
+        if (nax) {
+            for (const int lanes : {4, 3, 2, 1}) {
+                mx::eval(attend(nax, lanes, 1));
+            }
+        }
+        const auto built = built_attention();
+        check(built.empty(), "a narrower attention width built " + built);
+    }
+    mx::eval(attend(false, 4, 2, 64));
+    check(!built_attention().empty(), "the pipeline counter missed the two-pass attention");
+    for (const int lanes : {3, 2, 1}) {
+        mx::eval(attend(false, lanes, 2, 64));
+    }
+    const auto built = built_attention();
+    check(built.empty(), "a narrower two-pass attention width built " + built);
+    mx::eval(rope(8));
+    check(!built_attention().empty(), "the pipeline counter missed the first Q/K norm");
+    for (const int rows : {6, 4, 3, 17}) {
+        mx::eval(rope(rows));
+    }
+    check(built_attention().empty(), "Q/K norm and RoPE built a pipeline for a new row count");
+    std::printf("PASS Qwen27 attention widths share their pipelines (NAX=%d)\n", int(routes.size() > 1));
+}
+
 void test_flash_decode_prewarm() {
     trunk_layers = 2;
     layer_pattern = "GQ";
@@ -720,6 +792,8 @@ int main(int argc, char** argv) {
             test_prefill_kernels();
             return 0;
         }
+        pipeline_counter::install();
+        test_qwen27_attention_width_pipelines();
         test_flash_decode_prewarm();
         test_row_exact_qmv_jit_and_parity();
         test_router_logits_jit_and_parity();

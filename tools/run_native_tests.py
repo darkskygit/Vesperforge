@@ -73,6 +73,9 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         ([], {"VESPERFORGE_HOST_VERIFY_READOUT": "1"}),
         (["mtp-nonfinite"], {}),
         (["mtp-nax"], {}),
+        (["narrow-tail"], {}),
+        (["narrow-decode"], {}),
+        (["shortlist-prewarm"], {}),
         (["context-growth"], {}),
     ],
     "native_qwen27_mtp_parity": [

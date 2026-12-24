@@ -183,8 +183,6 @@ inline constexpr auto nax_partials_source = R"metal(
     constexpr int BD = 64;
     constexpr int QK_K = 64;
     constexpr int PAD_BK = 33;
-    constexpr int ACTIVE_ROWS = ROWS * 6;
-    constexpr int M_TILES = (ACTIVE_ROWS + H - 1) / H;
     constexpr auto accumulate = matmul2d_descriptor::mode::multiply_accumulate;
     constexpr auto qk_desc = matmul2d_descriptor(H, BK, QK_K, false, true, false, accumulate);
     constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, accumulate);
@@ -193,27 +191,30 @@ inline constexpr auto nax_partials_source = R"metal(
 
     const int block = int(threadgroup_position_in_grid.x);
     const int z = int(threadgroup_position_in_grid.z);
-    const int group_z = (M_TILES > 1) ? (z / M_TILES) : z;
-    const int first_m = (M_TILES > 1) ? (z % M_TILES) : 0;
-    const int stream = (LANES > 1) ? (group_z / 4) : 0;
-    const int kv_head = (LANES > 1) ? (group_z % 4) : group_z;
+    // Read the row and lane counts at run time so one pipeline serves every width.
+    const int rows = int(params[5]);
+    const int active_rows = rows * 6;
+    const int m_tiles = (active_rows + H - 1) / H;
+    const int first_m = z % m_tiles;
+    const int stream = z / (4 * m_tiles);
+    const int kv_head = (z / m_tiles) % 4;
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const int d_base = sg * BD;
 
     const int past = int(params[stream]);
     const int blocks = int(params[4]);
-    const int length = past + ROWS;
+    const int length = past + rows;
     const int block_start = block * BLOCK_K;
 
     const int local_row = sg * 4 + int(lane >> 3);
     const int global_row = first_m * H + local_row;
-    const bool row_active = global_row < ACTIVE_ROWS;
+    const bool row_active = global_row < active_rows;
     const int first_col = int(lane & 7u) * 4;
     const int mtp_row = global_row / 6;
     const int head = kv_head * 6 + global_row % 6;
     const size_t part =
-        (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
+        (size_t(stream * rows + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
     if (block_start >= length) {
         if ((lane & 7u) == 0u && row_active) {
             sums[part] = 0.0f;
@@ -234,10 +235,10 @@ inline constexpr auto nax_partials_source = R"metal(
             const auto xy = q_ct.get_multidimensional_index(e);
             const int row = first_m * H + int(xy[1]);
             const int d = int(xy[0]);
-            if (row < ACTIVE_ROWS) {
+            if (row < active_rows) {
                 const int mtp_row = row / 6;
                 const int head = kv_head * 6 + (row % 6);
-                q_ct[e] = queries[(size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * 256u + size_t(d_base + d)];
+                q_ct[e] = queries[(size_t(stream * rows + mtp_row) * 24u + size_t(head)) * 256u + size_t(d_base + d)];
             } else {
                 q_ct[e] = bfloat(0.0f);
             }
@@ -248,17 +249,17 @@ inline constexpr auto nax_partials_source = R"metal(
     const device bfloat* v_base = v0 + size_t(kv_head) * size_t(v0_strides[0]) + size_t(d_base);
     int32_t ks1 = int32_t(k0_strides[1]);
     int32_t vs1 = int32_t(v0_strides[1]);
-    if (LANES > 1 && stream == 1) {
+    if (stream == 1) {
         k_base = k1 + size_t(kv_head) * size_t(k1_strides[0]) + size_t(d_base);
         v_base = v1 + size_t(kv_head) * size_t(v1_strides[0]) + size_t(d_base);
         ks1 = int32_t(k1_strides[1]);
         vs1 = int32_t(v1_strides[1]);
-    } else if (LANES > 2 && stream == 2) {
+    } else if (stream == 2) {
         k_base = k2 + size_t(kv_head) * size_t(k2_strides[0]) + size_t(d_base);
         v_base = v2 + size_t(kv_head) * size_t(v2_strides[0]) + size_t(d_base);
         ks1 = int32_t(k2_strides[1]);
         vs1 = int32_t(v2_strides[1]);
-    } else if (LANES > 3 && stream == 3) {
+    } else if (stream == 3) {
         k_base = k3 + size_t(kv_head) * size_t(k3_strides[0]) + size_t(d_base);
         v_base = v3 + size_t(kv_head) * size_t(v3_strides[0]) + size_t(d_base);
         ks1 = int32_t(k3_strides[1]);
@@ -348,11 +349,11 @@ inline constexpr auto nax_partials_source = R"metal(
         if (o_acc.is_valid_element(e)) {
             const auto xy = o_acc.get_multidimensional_index(e);
             const int row = first_m * H + int(xy[1]);
-            if (row < ACTIVE_ROWS) {
+            if (row < active_rows) {
                 const int mtp_row = row / 6;
                 const int head = kv_head * 6 + (row % 6);
                 const size_t part =
-                    (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
+                    (size_t(stream * rows + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
                 partials[part * 256u + size_t(d_base + int(xy[0]))] = bfloat(o_acc[e]);
             }
         }
@@ -441,8 +442,8 @@ inline constexpr auto nax_reduce_source = R"metal(
 inline constexpr auto partials_source = R"metal(
     const int block = int(threadgroup_position_in_grid.x);
     const int z = int(threadgroup_position_in_grid.z);
-    const int stream = (LANES > 1) ? (z / 4) : 0;
-    const int kv_head = (LANES > 1) ? (z % 4) : z;
+    const int stream = z / 4;
+    const int kv_head = z % 4;
     const int g = int(thread_position_in_threadgroup.y);
     const int head = kv_head * 6 + g;
     const int lane = int(thread_index_in_simdgroup);
@@ -475,17 +476,17 @@ inline constexpr auto partials_source = R"metal(
     const device bfloat16_t* v_base = v0 + size_t(kv_head) * size_t(v0_strides[0]) + size_t(col);
     size_t ks1 = size_t(k0_strides[1]);
     size_t vs1 = size_t(v0_strides[1]);
-    if (LANES > 1 && stream == 1) {
+    if (stream == 1) {
         k_base = k1 + size_t(kv_head) * size_t(k1_strides[0]) + size_t(col);
         v_base = v1 + size_t(kv_head) * size_t(v1_strides[0]) + size_t(col);
         ks1 = size_t(k1_strides[1]);
         vs1 = size_t(v1_strides[1]);
-    } else if (LANES > 2 && stream == 2) {
+    } else if (stream == 2) {
         k_base = k2 + size_t(kv_head) * size_t(k2_strides[0]) + size_t(col);
         v_base = v2 + size_t(kv_head) * size_t(v2_strides[0]) + size_t(col);
         ks1 = size_t(k2_strides[1]);
         vs1 = size_t(v2_strides[1]);
-    } else if (LANES > 3 && stream == 3) {
+    } else if (stream == 3) {
         k_base = k3 + size_t(kv_head) * size_t(k3_strides[0]) + size_t(col);
         v_base = v3 + size_t(kv_head) * size_t(v3_strides[0]) + size_t(col);
         ks1 = size_t(k3_strides[1]);
@@ -704,7 +705,7 @@ inline Array launch_gated_nax(const Array& q, const Array& qg,
 
     const int width = static_cast<int>(ks.size());
     int max_len = 0;
-    std::array<int32_t, 5> param_buf{};
+    std::array<int32_t, 6> param_buf{};
     for (int s = 0; s < width; ++s) {
         param_buf[s] = static_cast<int32_t>(pasts[s]);
         max_len = std::max(max_len, pasts[s] + rows);
@@ -712,12 +713,13 @@ inline Array launch_gated_nax(const Array& q, const Array& qg,
     const int blocks = std::max(
         1, static_cast<int>((static_cast<int64_t>(max_len) + nax_block_k - 1) / nax_block_k));
     param_buf[4] = static_cast<int32_t>(blocks);
+    param_buf[5] = static_cast<int32_t>(rows);
     const int total_rows = width * rows;
     const int total_q = total_rows * query_heads;
 
     auto q_c = mx::contiguous(q, false, stream);
     auto qg_c = mx::contiguous(qg, false, stream);
-    auto params = Array(param_buf.data(), {5}, mx::int32);
+    auto params = Array(param_buf.data(), {6}, mx::int32);
     const Array& k0 = *ks[0];
     const Array& v0 = *vs[0];
     const Array& k1 = width > 1 ? *ks[1] : k0;
@@ -732,7 +734,7 @@ inline Array launch_gated_nax(const Array& q, const Array& qg,
         {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
         {mx::bfloat16, mx::float32, mx::float32},
         {32 * blocks, 4, width * kv_heads * ((rows * gqa_factor + 15) / 16)}, {32, 4, 1},
-        {{"ROWS", rows}, {"LANES", width}, {"BLOCK_K", nax_block_k}},
+        {{"BLOCK_K", nax_block_k}},
         std::nullopt, false, stream);
     const std::array<int32_t, 2> rparam_buf{blocks, 0};
     const Array rparams(rparam_buf.data(), {2}, mx::int32);
@@ -810,7 +812,7 @@ inline Array launch_gated(const Array& q, const Array& qg,
         {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
         {mx::bfloat16, mx::float32, mx::float32},
         {32 * blocks, gqa_factor, width * kv_heads}, {32, gqa_factor, 1},
-        {{"BLOCKS", blocks}, {"LANES", width}}, std::nullopt, false, stream);
+        {{"BLOCKS", blocks}}, std::nullopt, false, stream);
 
     return pass2(
         {partial[0], partial[1], partial[2], qg_c},
@@ -837,11 +839,11 @@ inline constexpr auto rows_partials_source = R"metal(
     const device bfloat16_t* values = v0;
     auto ks = k0_strides;
     auto vs = v0_strides;
-    if (LANES > 1 && stream == 1) {
+    if (stream == 1) {
         keys = k1; values = v1; ks = k1_strides; vs = v1_strides;
-    } else if (LANES > 2 && stream == 2) {
+    } else if (stream == 2) {
         keys = k2; values = v2; ks = k2_strides; vs = v2_strides;
-    } else if (LANES > 3 && stream == 3) {
+    } else if (stream == 3) {
         keys = k3; values = v3; ks = k3_strides; vs = v3_strides;
     }
     keys += size_t(kv_head) * size_t(ks[0]) + size_t(col);
@@ -953,7 +955,7 @@ inline Array launch_gated_rows(const Array& q, const Array& qg,
         inputs, {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
         {partial_dtype, mx::float32, mx::float32},
         {32 * blocks, gqa_factor, width * kv_heads * tiles}, {32, gqa_factor, 1},
-        {{"BLOCKS", blocks}, {"LANES", width}, {"ROWS", rows_per_lane}, {"TILE_R", tile},
+        {{"BLOCKS", blocks}, {"ROWS", rows_per_lane}, {"TILE_R", tile},
          {"PARTIAL_T", partial_dtype}}, std::nullopt, false, stream);
 
     const auto& reduce = single_pass ? pass2_fp32 : pass2;

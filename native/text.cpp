@@ -62,6 +62,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -6278,7 +6279,8 @@ void prewarm_qwen27_decode(const Model& model) {
     }
     const RestoreWarmupCounters restore(
         row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
-        fast_hot_weight_calls, dense_stock_m4_projection_calls, verify_device_readouts);
+        fast_hot_weight_calls, dense_stock_m4_projection_calls, verify_device_readouts,
+        qwen35::qk_norm_rope_kernel_calls);
     try {
         precision::Context context;
         context.phase = precision::Phase::decode;
@@ -6319,6 +6321,77 @@ void prewarm_qwen27_decode(const Model& model) {
             roots.push_back(scores);
             if (model.mtp_requested && !host_verify_readout()) {
                 roots.push_back(verify_readout(scores));
+            }
+        }
+        // Mixed checkpoints change formats between layers, so cover each affine format once per row
+        // count. The row-exact route serves one or two rows per lane at every exact width and the
+        // pair of a single lane. A lane that has no room for a pair decodes one stock row.
+        std::set<std::array<int, 6>> projected;
+        const auto project = [&](const std::string& name, int rows, bool exact) {
+            if (!w.has(name + ".scales") || !w.affine(name)) {
+                return;
+            }
+            const auto params = w.quant(name);
+            const auto& scales = w.get(name + ".scales");
+            const int inputs = scales.shape(1) * params.group_size;
+            if (projected.insert({inputs, scales.shape(0), params.bits, params.group_size, rows, exact}).second) {
+                roots.push_back(w.linear(mx::zeros({rows, inputs}, mx::bfloat16), name, exact));
+            }
+        };
+        for (const auto& layer : model.layers) {
+            for (const auto* leaf : {".linear_attn.in_proj_qkv", ".linear_attn.in_proj_z",
+                                     ".linear_attn.in_proj_a", ".linear_attn.in_proj_b",
+                                     ".linear_attn.out_proj", ".self_attn.q_proj", ".self_attn.k_proj",
+                                     ".self_attn.v_proj", ".self_attn.o_proj", ".mlp.gate_proj",
+                                     ".mlp.up_proj", ".mlp.down_proj"}) {
+                project(layer.prefix + leaf, 1, false);
+                for (const int rows : {2, 3, 4, 6, 8}) {
+                    project(layer.prefix + leaf, rows, true);
+                }
+            }
+        }
+        // Three lanes read one row each when they decode or draft.
+        project(std::string(head_name), 3, true);
+        // MLX binds positions of one or two rows as constants, which needs its own pipeline.
+        const auto full = std::find_if(model.layers.begin(), model.layers.end(),
+                                       [](const Layer& layer) { return !layer.linear; });
+        if (full != model.layers.end()) {
+            auto [q, k] = qwen35::full_qk_norm_rope(
+                w, full->prefix + ".self_attn",
+                mx::zeros({2, 2 * qwen35::query_width}, mx::bfloat16),
+                mx::zeros({2, qwen35::kv_heads * qwen35::head_dim}, mx::bfloat16),
+                mx::zeros({2, 3}, mx::int32), model.rotary, false);
+            roots.push_back(q);
+            roots.push_back(k);
+        }
+        if (model.mtp_requested) {
+            // One lane folds an accepted pair with the stock two-row projections.
+            for (const auto* leaf : {".fc", ".layers.0.self_attn.k_proj", ".layers.0.self_attn.v_proj"}) {
+                const auto name = std::string(qwen27_mtp::qwen27.root) + leaf;
+                const int inputs = leaf == std::string_view(".fc") ? 2 * hidden : hidden;
+                roots.push_back(w.linear(mx::zeros({2, inputs}, mx::bfloat16), name));
+            }
+            // Two and three lanes draft one row each on the row-exact route.
+            const std::string head(head_name);
+            const bool shortlist = qwen27_mtp::shortlist_weights(w, head);
+            for (const int lanes : {2, 3}) {
+                for (const auto* leaf : {".self_attn.q_proj", ".self_attn.o_proj", ".mlp.gate_proj",
+                                         ".mlp.up_proj", ".mlp.down_proj"}) {
+                    project(std::string(qwen27_mtp::qwen27.layer) + leaf, lanes, true);
+                }
+                if (shortlist) {
+                    for (const int end : {qwen27_mtp::shortlist_a, qwen27_mtp::shortlist_b}) {
+                        roots.push_back(qwen27_mtp::shortlist_slice_project(
+                            w, head, mx::zeros({lanes, hidden}, mx::bfloat16), 0, end, true, true));
+                    }
+                }
+            }
+            if (shortlist) {
+                for (const int lanes : {2, 3, 4}) {
+                    roots.push_back(qwen27_mtp::shortlist_slice_project(
+                        w, head, mx::zeros({lanes, hidden}, mx::bfloat16), qwen27_mtp::shortlist_tail,
+                        qwen27_mtp::shortlist_vocab, true, false));
+                }
             }
         }
         mx::eval(roots);
