@@ -250,4 +250,17 @@ bool launches(const char* route, Probe&& probe) {
     }
 }
 
+// One pipeline holds an unrolled body for each count and picks it from `count` at run time, so a
+// batch that narrows needs no new pipeline. A loop bound read at run time takes up to three times
+// as long as the unrolled bodies.
+inline std::string select_unrolled(int first, int last, const std::string& function,
+                                   const std::string& template_args, const std::string& args) {
+    std::string select = "switch (count) {\n";
+    for (int n = first; n <= last; ++n) {
+        select += "case " + std::to_string(n) + ": " + function + "<" + std::to_string(n) + template_args +
+                  ">(" + args + "); break;\n";
+    }
+    return select + "}\n";
+}
+
 } // namespace vf

@@ -7066,6 +7066,7 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
         auto& model = *static_cast<vf::Model*>(handle);
         vf::bailing::finish_weights(model.bailing.value(), model.bailing_shared_size);
         model.bailing_identity = vf::bailing::compute_identity(model.bailing.value(), model.bailing_kv_mode);
+        vf::bailing::prewarm_decode(*model.bailing);
         model.bailing_finished = true;
     });
 }

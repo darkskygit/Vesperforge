@@ -72,6 +72,10 @@ struct BailingModel {
     void validate() const;
 };
 
+// Compile at load the decode pipeline that only a single lane needs, so a batch that narrows
+// to one lane builds none.
+void prewarm_decode(const BailingModel& model);
+
 // Prefill a single session over tokens[0..S-1].
 // Returns [1, vocab_size] FP32 logits (or [S, vocab_size] when full_logits is true).
 Array forward_prefill(const BailingModel& model,

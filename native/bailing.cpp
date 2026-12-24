@@ -4,6 +4,7 @@
 #include <mlx/config.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -566,6 +567,24 @@ void BailingModel::validate() const {
     if (config.num_nextn_layers > 0 && !mtp) {
         throw std::invalid_argument("missing NextN MTP weights when num_nextn_layers > 0");
     }
+}
+
+void prewarm_decode(const BailingModel& model) {
+    if (mx::default_device() != mx::Device::gpu) return;
+    // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
+    auto& dispatches = bailing_mla_kv_prep_dispatch_counter();
+    const uint64_t before = dispatches.load(std::memory_order_relaxed);
+    try {
+        const auto& cfg = model.config;
+        Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
+        Array norm = mx::zeros({cfg.kv_lora_rank}, mx::bfloat16);
+        mx::eval(kv_a, norm);
+        auto [c_kv, k_pe] = mla_kv_prep_fused(kv_a, norm, 0, cfg);
+        mx::eval(c_kv, k_pe);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
+    }
+    dispatches.store(before, std::memory_order_relaxed);
 }
 
 Array forward_prefill(const BailingModel& model,

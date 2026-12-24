@@ -565,8 +565,8 @@ void widen_16_row_exact_parity_isolation_and_poison() {
     const auto x_odd_big = bf16({22, k_odd}, 711, 0.8f);
     mx::eval(x_big, x_odd_big);
 
-    // Exact 0-ULP parity across M = 1, 4, 8, 9, 12, 15, 16, 17 against M = 1 baseline.
-    for (int m : {1, 4, 8, 9, 12, 15, 16, 17}) {
+    // Exact 0-ULP parity across M = 1 to 9, 12, 15, 16, 17 against M = 1 baseline.
+    for (int m : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17}) {
         const auto xm = rows(x_big, 0, m);
         const auto xm_odd = rows(x_odd_big, 0, m);
         const auto y_fp8 = fp8_block_linear_metal(xm, w_fp8, s_fp8, mx::bfloat16);

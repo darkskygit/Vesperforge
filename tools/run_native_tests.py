@@ -88,7 +88,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     ],
     "native_sampling_readout": [(["readout"], {}), (["s1"], {})],
     "native_glm_prefill_moe": [([], {}), (["--check-headers"], {})],
-    "native_bailing": [([], {})],
+    "native_bailing": [([], {}), (["narrow-decode"], {}), (["narrow-draft"], {})],
     "native_bailing_kda": [([], {})],
     "native_bailing_mla_decode": [([], {})],
     "native_bailing_mla_prefill": [([], {})],

@@ -5,11 +5,12 @@
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     native/bailing.cpp tests/native_bailing.cpp \
-//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing
-//   /tmp/native_bailing
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -framework Metal -o /tmp/native_bailing
+//   /tmp/native_bailing [narrow-decode | narrow-draft]
 
 #include "bailing_load.hpp"
 #include "bailing_snapshot.hpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <mlx/config.h>
 #include <mlx/memory.h>
@@ -26,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -3757,9 +3759,172 @@ void test_mtp_dual_rmsnorm_concat_and_kv_prep() {
     std::cout << "PASS test_mtp_dual_rmsnorm_concat_and_kv_prep\n";
 }
 
+// Lanes that finish at different times shrink the batch. After load and full-width steps, the
+// narrower steps must not build a Metal pipeline. Each mode runs in its own process, because
+// pipelines stay cached for the life of the process.
+void test_narrowing_batch_builds_no_pipeline(bool draft) {
+    pipeline_counter::install();
+    // Small layers with the head, latent and router geometry that selects the production kernels.
+    BailingV3Config cfg = BailingV3Config::mini_flash();
+    cfg.num_hidden_layers = 2;
+    cfg.layer_group_size = 2;
+    cfg.num_heads = 32;
+    cfg.head_dim = 128;
+    cfg.num_experts = 512;
+    cfg.top_k = 8;
+    cfg.n_group = 8;
+    cfg.topk_group = 4;
+    cfg.q_lora_rank = 256;
+    cfg.kv_lora_rank = 512;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.v_head_dim = 128;
+    cfg.mrope_section = {8, 12, 12};
+    cfg.kv_page_rows = 32;
+    cfg.num_nextn_layers = draft ? 1 : 0;
+    std::vector<BailingModel> models;
+    for (const bool affine_experts : {false, true}) {
+        models.push_back(build_synth_model(cfg, 2101, affine_experts));
+        finish_weights(models.back(), cfg.moe_inter_size);
+    }
+    const auto statistics = [] {
+        return std::tuple{bailing_mla_kv_prep_dispatch_count(), bailing_fused_norm_dispatch_count(),
+                          fp8_linear_two_row_hits.load()};
+    };
+    const auto before = statistics();
+    prewarm_decode(models.front());
+    check(statistics() == before, "the decode prewarm changed request statistics");
+
+    std::vector<std::string> built;
+    const auto collect = [&](const std::string& step) {
+        for (const auto& name : pipeline_counter::take()) built.push_back(step + " built " + name);
+    };
+    bool counted = false;
+    // One page, several pages, more pages than one dispatch binds, and mixed lengths where the
+    // longest lane finishes first.
+    const std::vector<std::array<int, 4>> contexts{
+        {40, 35, 30, 25}, {130, 120, 110, 100}, {760, 750, 740, 730}, {40, 100, 300, 760}};
+    for (const auto plan : {vf::precision::c_bailing_prefill, vf::precision::exact}) {
+        for (size_t run = 0; run < 2 * contexts.size(); ++run) {
+            const auto& model = models[run / contexts.size()];
+            const auto& lengths = contexts[run % contexts.size()];
+            std::vector<BailingSession> sessions;
+            std::vector<std::vector<int32_t>> prompts;
+            std::array<int32_t, 4> token{};
+            for (size_t i = 0; i < lengths.size(); ++i) {
+                std::vector<int32_t> prompt(static_cast<size_t>(lengths[i]));
+                for (size_t j = 0; j < prompt.size(); ++j) {
+                    prompt[j] = static_cast<int32_t>((11 * i + 5 * j) % static_cast<size_t>(cfg.vocab_size));
+                }
+                prompts.push_back(std::move(prompt));
+                sessions.emplace_back(cfg, LatentKvMode::bf16);
+                sessions.back().mtp_enabled = draft;
+            }
+            // One shared prefill builds none of the pipelines that only a single lane needs.
+            std::vector<PrefillLane> prefill;
+            for (size_t i = 0; i < prompts.size(); ++i) prefill.push_back({&sessions[i], prompts[i]});
+            const Array first = mx::argmax(forward_prefill_cohort(model, prefill, plan), -1);
+            mx::eval(first);
+            for (size_t i = 0; i < token.size(); ++i) token[i] = static_cast<int32_t>(first.data<uint32_t>()[i]);
+            const auto decode = [&](size_t width) {
+                std::vector<BailingSession*> lanes;
+                for (size_t i = 0; i < width; ++i) lanes.push_back(&sessions[i]);
+                const Array next = mx::argmax(
+                    forward_decode_batch(model, lanes, std::span(token).first(width)), -1);
+                mx::eval(next);
+                for (size_t i = 0; i < width; ++i) token[i] = static_cast<int32_t>(next.data<uint32_t>()[i]);
+            };
+            const auto verify = [&](std::vector<BailingSession>& lanes, const std::vector<std::vector<int32_t>>& rows) {
+                if (rows.size() == 1) {
+                    return std::vector<MtpVerifyResult>{forward_mtp_verify(model, lanes[0], rows[0])};
+                }
+                std::vector<PrefillLane> batch;
+                for (size_t i = 0; i < rows.size(); ++i) batch.push_back({&lanes[i], rows[i]});
+                return forward_mtp_verify_batch(model, batch);
+            };
+            // One lane follows its draft with copied rows. Several lanes verify one draft each.
+            const auto speculate = [&](size_t width, int row_count, bool accept) {
+                std::vector<int32_t> drafts;
+                if (width == 1) {
+                    drafts.push_back(forward_mtp_draft(model, sessions[0], sessions[0].last_hidden(), token[0],
+                                                       sessions[0].position() - 1).draft_token);
+                } else {
+                    std::vector<MtpDraftLane> lanes;
+                    for (size_t i = 0; i < width; ++i) {
+                        lanes.push_back({&sessions[i], &sessions[i].last_hidden(), token[i], sessions[i].position() - 1});
+                    }
+                    for (const auto& result : forward_mtp_draft_batch(model, lanes)) drafts.push_back(result.draft_token);
+                }
+                std::vector<std::vector<int32_t>> rows;
+                for (size_t i = 0; i < width; ++i) {
+                    rows.push_back({token[i], drafts[i]});
+                    rows[i].resize(static_cast<size_t>(row_count), 7);
+                }
+                if (accept) {
+                    // The first token that a step on copies emits is the draft that this step accepts.
+                    std::vector<BailingSession> copies(sessions.begin(), sessions.begin() + static_cast<std::ptrdiff_t>(width));
+                    const auto truth = verify(copies, rows);
+                    for (size_t i = 0; i < width; ++i) rows[i][1] = truth[i].emitted.front();
+                }
+                const auto steps = verify(sessions, rows);
+                for (size_t i = 0; i < width; ++i) {
+                    check(!accept || steps[i].kept_inputs > 1, "the step must accept its first draft");
+                    token[i] = steps[i].emitted.back();
+                }
+            };
+            // Every lane drafts at full width, so a plain step there would hide what narrowing builds.
+            const auto steps = [&](size_t width) {
+                if (!draft) {
+                    decode(width);
+                    return;
+                }
+                speculate(width, 2, false);
+                speculate(width, 2, true);
+            };
+            steps(4);
+            steps(4);
+            counted = !pipeline_counter::take().empty() || counted;
+            const std::string label = std::string(plan == vf::precision::exact ? " exact" : " auto") +
+                (run < contexts.size() ? " fp8" : " affine") + " at " + std::to_string(lengths[0]) + " rows";
+            for (const size_t width : {3, 2, 1}) {
+                steps(width);
+                collect("W=" + std::to_string(width) + label);
+                if (draft) {
+                    // A lane near its token limit makes the whole batch decode plain rows.
+                    decode(width);
+                    collect("W=" + std::to_string(width) + " plain" + label);
+                }
+            }
+            for (const int rows : draft ? std::vector<int>{8, 6, 4, 2} : std::vector<int>{}) {
+                speculate(1, rows, false);
+                speculate(1, rows, true);
+                collect("W=1 with " + std::to_string(rows) + " rows" + label);
+            }
+        }
+    }
+    check(counted, "the pipeline counter saw no pipeline");
+    for (const auto& line : built) std::cerr << line << "\n";
+    check(built.empty(), "a narrower step built " + std::to_string(built.size()) + " Metal pipelines");
+
+    mx::synchronize();
+    const auto after = statistics();
+    const auto active = mx::get_active_memory();
+    for (int pass = 0; pass < 3; ++pass) prewarm_decode(models.front());
+    mx::synchronize();
+    check(statistics() == after, "a repeated decode prewarm changed request statistics");
+    check(pipeline_counter::take().empty(), "a repeated decode prewarm built a pipeline");
+    check(mx::get_active_memory() == active, "a repeated decode prewarm kept memory");
+    std::cout << "PASS: narrowing_batch_builds_no_pipeline " << (draft ? "draft" : "decode") << "\n";
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "narrow-decode" || mode == "narrow-draft") {
+        test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
+        return 0;
+    }
     test_production_configs();
     test_fp8_tail_blocks_and_expert_banks();
     test_asymmetric_clip_swiglu();
