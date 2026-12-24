@@ -222,11 +222,13 @@ fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelErro
 }
 
 /// Reads the rows `sql` selects, with its parameters, as summaries and their session IDs.
+/// `waiting` is `sandbox_waiting_runs`, read before the caller took the database.
 pub(super) fn summaries(
     kernel: &SessionKernel,
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
+    waiting: &HashMap<i64, Vec<i64>>,
 ) -> Result<Vec<(i64, SessionSummary)>, KernelError> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
@@ -291,8 +293,19 @@ pub(super) fn summaries(
                     }
                     None => (preview(conn, head)?, None),
                 };
+                let mut offered = false;
+                if !archived && status == "running" {
+                    for run in waiting.get(&id).into_iter().flatten() {
+                        offered |= conn.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM run WHERE id = ?1 AND session_id = ?2 AND status = 'parked')",
+                            [*run, id],
+                            |row| row.get::<_, bool>(0),
+                        )?;
+                    }
+                }
                 let status = match status.as_str() {
                     "asks_you" => SessionStatus::AsksYou,
+                    _ if offered => SessionStatus::AsksYou,
                     "running" => SessionStatus::Running,
                     "failed" => SessionStatus::Failed,
                     _ if !archived
@@ -805,6 +818,7 @@ impl SessionKernel {
             "WHERE archived = ?1 AND (updated_ms < ?2 OR (updated_ms = ?2 AND id < ?3))
              ORDER BY updated_ms DESC, id DESC LIMIT ?4",
         );
+        let waiting = self.sandbox_waiting_runs();
         let mut page = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let mut rows = summaries(
@@ -812,6 +826,7 @@ impl SessionKernel {
                 &tx,
                 &sql,
                 params![query.archived, time, id, limit as i64 + 1],
+                &waiting,
             )?;
             let archived_count = tx.query_row(
                 &format!(
@@ -978,6 +993,7 @@ impl SessionKernel {
         } else {
             Vec::new()
         };
+        let waiting = self.sandbox_waiting_runs();
         let written = self.write(|tx| {
             let session = tree::session(tx, uid)?;
             // Only the lead renames, archives or restores a team.
@@ -1106,7 +1122,7 @@ impl SessionKernel {
                 params![session.id, title, update.archived, workspace_str],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut rows = summaries(self, tx, &summary_sql("WHERE id = ?1"), [session.id])?;
+            let mut rows = summaries(self, tx, &summary_sql("WHERE id = ?1"), [session.id], &waiting)?;
             let summary = rows
                 .pop()
                 .map(|(_, summary)| summary)

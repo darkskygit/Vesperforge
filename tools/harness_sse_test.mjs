@@ -300,6 +300,7 @@ function browser(fetchResponse, onUiEvent = () => []) {
       set_connection_unavailable(team) { this.connection = team ? "team unavailable" : "session unavailable"; },
       set_connection_error(message) { this.connection = message; },
       push_toast(message) { events.push(message); },
+      release_sandbox_op() {},
     },
   });
   vm.runInContext([
@@ -811,6 +812,72 @@ test("rejected team worker context and model commands post /v1/commands and relo
       assert.deepEqual(requests, [{ url: "/v1/commands", method: "POST" }], `${kind} must post /v1/commands`);
       assert.deepEqual(leadResponses, [], `${kind} must not apply worker rejection to Lead state`);
       assert.deepEqual(reloads, [[7, true]], `${kind} must reload team snapshot on ${JSON.stringify(payload)}`);
+    }
+  }
+});
+
+test("a command reply settles only its own operation at the address that sent it", async () => {
+  const command = { type: "action", instance: "host", action_id: "sandbox_keep_denied", op: "op-1", view_revision: 1,
+    addr: { session: "example", branch: "main" } };
+  const rejected = { status: "rejected", code: "denied", message: "No" };
+  const stale = { status: "stale_view", expected_revision: 1, current_revision: 2 };
+  const accepted = { status: "accepted", op_id: "op-1", rev: 2 };
+  const moves = {
+    none() {},
+    generation: (context) => { context.addressGeneration += 1; },
+    session: (context) => { context.client.active_session_uid = () => "other"; },
+    branch: (context) => { context.client.active_branch_id = () => "topic"; },
+    loading: (context) => { context.addressLoad = new AbortController(); },
+  };
+  const setup = (reply, status = 200) => {
+    const log = [], body = Promise.withResolvers();
+    const run = browser(() => ({ ok: status === 200, status, text: () => body.promise }));
+    Object.assign(run.context.client, {
+      handle_action_response_json: (raw, op) => log.push([JSON.parse(raw).status, op]),
+      release_sandbox_op: (op) => log.push(["release", op]),
+      set_connection_auth_required: () => log.push(["sign-in"]),
+    });
+    run.context.loadBranchSnapshot = (...address) => log.push(["snapshot", ...address]);
+    return { ...run, log, answer: () => body.resolve(JSON.stringify(reply)) };
+  };
+  for (const [move, change] of Object.entries(moves)) {
+    for (const reply of [rejected, stale, accepted]) {
+      const label = `${move}, ${reply.status}`;
+      const { context, calls, events, log, answer } = setup(reply);
+      const running = context.executeIntent({ kind: "host_command", command }, 0);
+      assert.equal(calls.length, 1, label);
+      change(context);
+      answer();
+      await running;
+      const here = [[reply.status, "op-1"], ...(reply === stale ? [["snapshot", "example", "main"]] : [])];
+      assert.deepEqual(log, move === "none" ? here : reply === accepted ? [] : [["release", "op-1"]], label);
+      assert.deepEqual(events, [], label);
+    }
+    if (move === "none") continue;
+    const { context, calls, events, log } = setup(rejected);
+    change(context);
+    await context.executeIntent({ kind: "host_command", command }, 0);
+    assert.equal(calls.length, 0, move);
+    assert.deepEqual(log, [["release", "op-1"]], move);
+    assert.deepEqual(events, ["This action belongs to an earlier view. Refresh and try again."], move);
+  }
+
+  const compact = setup(rejected);
+  compact.answer();
+  await compact.context.executeIntent({ kind: "compact", session_uid: "example", branch_id: "main",
+    command: { type: "compact", op: "op-2" } });
+  assert.deepEqual(compact.log, [["rejected", "op-2"]]);
+
+  for (const [intent, settled] of [
+    [{ kind: "keep_btw", session_uid: "example", branch_id: "main", req: 1, op_id: "op-3", question: "q", answer: "a" }, "btw_kept"],
+    [{ kind: "resolve_approval", approval: { call_node_id: 2 }, decision: "allow" }, "approval_resolved"],
+  ]) {
+    for (const status of [401, 409]) {
+      const { context, uiEvents, log, answer } = setup(rejected, status);
+      answer();
+      await context.executeIntent(intent);
+      assert.deepEqual(log, status === 401 ? [["sign-in"]] : [], intent.kind);
+      assert.deepEqual(uiEvents.map(({ type, ok, message }) => [type, ok, message]), [[settled, false, "No"]]);
     }
   }
 });

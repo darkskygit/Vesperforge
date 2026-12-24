@@ -520,7 +520,12 @@ impl WasmClient {
             .handle_context_probe_response(session_uid, branch_id, probe))
     }
 
-    pub fn handle_action_response_json(&mut self, raw: &str) -> Result<(), JsValue> {
+    pub fn release_sandbox_op(&mut self, op_id: &str) {
+        self.app.state.release_sandbox_op(op_id);
+    }
+
+    pub fn handle_action_response_json(&mut self, raw: &str, op_id: Option<String>) -> Result<(), JsValue> {
+        let op_id = op_id.as_deref();
         let val: Value = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid action response: {err}")))?;
         if val
@@ -530,12 +535,12 @@ impl WasmClient {
         {
             let resp: ActionResponse = serde_json::from_value(val)
                 .map_err(|err| JsValue::from_str(&format!("invalid action response: {err}")))?;
-            self.app.handle_action_response(resp);
+            self.app.handle_action_response(op_id, resp);
         } else if let (Some(code), Some(message)) = (
             val.get("code").and_then(Value::as_str),
             val.get("message").and_then(Value::as_str),
         ) {
-            self.app.handle_action_response(ActionResponse::Rejected {
+            self.app.handle_action_response(op_id, ActionResponse::Rejected {
                 code: code.to_owned(),
                 message: message.to_owned(),
             });

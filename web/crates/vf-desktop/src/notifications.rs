@@ -50,12 +50,14 @@ pub fn compute_dock_badge(
 /// sessions in `SessionStatus::AsksYou`.
 pub fn count_pending_attention(app: &VfWebApp) -> (usize, usize) {
     let approvals = app.state.pending_approvals().len();
+    let sandbox_waits = app.state.active_sandbox_denials().len();
     let questions = app.state.pending_questions.len();
     let team_questions = app
         .team
         .as_ref()
         .map_or(0, |t| usize::from(t.latest_question().is_some()));
     let pending_local = approvals
+        .saturating_add(sandbox_waits)
         .saturating_add(questions)
         .saturating_add(team_questions);
 
@@ -521,6 +523,21 @@ mod tests {
             compute_dock_badge(local1, asks1, None, true),
             Some("2".to_owned())
         );
+    }
+
+    #[test]
+    fn a_sandbox_wait_counts_once_before_and_after_the_list_shows_it() {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/sandbox-protocol.json"))
+                .expect("fixture");
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_path_snapshot(
+            serde_json::from_value(fixture["waiting"].take()).expect("snapshot"),
+        );
+        for status in [SessionStatus::Running, SessionStatus::AsksYou] {
+            app.sessions.rows = vec![session_row("sandbox-1", status, false)];
+            assert_eq!(count_pending_attention(&app), (1, 0), "{status:?}");
+        }
     }
 
     #[test]

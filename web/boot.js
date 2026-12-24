@@ -1577,8 +1577,8 @@ async function sendSettledCommand(command, settle) {
   scheduleRender();
 }
 
-async function sendCommand(command) {
-  const sentFrom = addressGeneration;
+// Only the address that sent a command takes its reply. Elsewhere a failure just frees its own buttons.
+async function sendCommand(command, sentFrom = addressGeneration) {
   const { status, data: resp } = await postJsonWithStatus("/v1/commands", command);
   if (client) {
     if (command && (command.type === "prompt" || command.type === "steer")) {
@@ -1611,12 +1611,15 @@ async function sendCommand(command) {
       return resp;
     }
     const effective = resp || rejectedCommand();
+    const addr = command?.addr;
+    const current = sentFrom === addressGeneration && !addressLoad && (!addr ||
+      (addr.session === client.active_session_uid() && (addr.branch || "main") === client.active_branch_id()));
     try {
-      client.handle_action_response_json(jsonBody(effective));
-      if (sentFrom === addressGeneration && !addressLoad && effective.status === "stale_view" && command.addr &&
-          command.addr.session === client.active_session_uid() &&
-          command.addr.branch === client.active_branch_id()) {
-        await loadBranchSnapshot(command.addr.session, command.addr.branch);
+      if (current) {
+        client.handle_action_response_json(jsonBody(effective), command?.op);
+        if (effective.status === "stale_view" && addr) await loadBranchSnapshot(addr.session, addr.branch);
+      } else if (command?.op && effective.status !== "accepted") {
+        client.release_sandbox_op(command.op);
       }
       scheduleRender();
     } catch (err) {
@@ -1900,7 +1903,7 @@ const branchCommand = {
     const reply = data && (ok || data.code || data.message || data.status) ? data : null;
     const effective = reply || rejectedCommand(status);
     if (!worker) {
-      try { client.handle_action_response_json(jsonBody(effective)); scheduleRender(); }
+      try { client.handle_action_response_json(jsonBody(effective), i.command?.op); scheduleRender(); }
       catch (err) { console.error("handle_action_response failed", err); }
     }
     if (status === 401 || (!reply && !worker)) return;
@@ -2365,7 +2368,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       btwStreams.delete(intent.req);
       break;
     case "keep_btw": {
-      const resp = await sendCommand({
+      const { status, data: resp } = await postJsonWithStatus("/v1/commands", {
         type: "keep_btw",
         addr: { session: intent.session_uid, branch: intent.branch_id },
         op: intent.op_id,
@@ -2374,6 +2377,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         question: intent.question,
         answer: intent.answer,
       });
+      if (status === 401) requireSignIn(intentGeneration);
       const ok = commandAccepted(resp) && typeof resp.branch === "string";
       await dispatchAndExecute({
         type: "btw_kept",
@@ -2399,11 +2403,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       });
       break;
     case "resolve_approval": {
-      const resp = await sendCommand({
+      const { status, data: resp } = await postJsonWithStatus("/v1/commands", {
         type: "resolve",
         approval: intent.approval,
         decision: intent.decision,
       });
+      if (status === 401) requireSignIn(intentGeneration);
       await dispatchAndExecute({
         type: "approval_resolved",
         approval: intent.approval,
@@ -2495,11 +2500,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       if (intentGeneration !== addressGeneration || addressLoad || !activeSid
           || command.addr?.session !== activeSid || command.addr?.branch !== activeBid) {
+        client.release_sandbox_op(command.op);
         client.push_toast("This action belongs to an earlier view. Refresh and try again.");
         scheduleRender();
         break;
       }
-      await sendCommand(command);
+      await sendCommand(command, intentGeneration);
       break;
     }
     case "stale_host_view":

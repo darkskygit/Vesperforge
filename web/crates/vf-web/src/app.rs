@@ -3075,7 +3075,7 @@ impl VfWebApp {
         }
     }
 
-    pub fn handle_action_response(&mut self, resp: ActionResponse) {
+    pub fn handle_action_response(&mut self, op_id: Option<&str>, resp: ActionResponse) {
         let failed_fork_msg = match &resp {
             ActionResponse::Rejected { message, .. } => Some(message.clone()),
             ActionResponse::StaleView { .. } => {
@@ -3083,7 +3083,7 @@ impl VfWebApp {
             }
             ActionResponse::Accepted { .. } => None,
         };
-        self.state.handle_action_response(resp);
+        self.state.handle_action_response(op_id, resp);
         if let Some(failed_msg) = failed_fork_msg
             && matches!(
                 self.pending_fork_edit.as_ref().map(|p| &p.kind),

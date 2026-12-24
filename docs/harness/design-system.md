@@ -500,10 +500,12 @@ rules. A call that Plan mode blocked keeps its own row.
 - **Waiting card**: It shares the shell of the approval card. The mono path wraps and is never cut. `protected` appears in `red` only for a
   protected path, and `Allow once…` is then `Secondary` instead of `Primary`. A grant that may not be offered hides only `Allow once…`.
   Read-only views show no buttons. The composer keeps `Stop`, and a draft can steer or queue.
-- **Answer**: The first answer disables both buttons until the kernel drops the `grant`. A rejected or lost command enables them again. The
-  card becomes a denied row, and an open `Allow once…` modal closes, when the grant is gone or the run ends. `Mod+Enter` never answers it.
+- **Answer**: The first answer disables both buttons until the kernel drops the `grant`. Only a rejection of that answer or a lost
+  stream enables them again. The card becomes a denied row, and an open `Allow once…` modal closes, when the grant is gone or the run
+  ends. `Mod+Enter` never answers it.
 - **Fork**: A branch forked after the call shows a denied row. Its runs neither bring the card back nor end the wait of the first branch.
 - **Out of view**: The Pulse Bar shows `Awaiting approval` with `Jump`. A hidden page shows the waiting mark in its title.
+  The session row shows `Asks you`.
 - **Denied row**: The open row says `The sandbox blocked this read.` or `The sandbox blocked this write.` When the kernel only infers the
   denial from command output, it says `The sandbox may have blocked this command.` Below come the path, cut in the middle, and one `fg2`
   line such as `Workspace write, network off, Seatbelt`. The output and `Copy details` follow.

@@ -11,7 +11,9 @@ use vf_harness_proto::events::{ApprovalDecision, ApprovalId, Envelope, ServerEve
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 use vf_web::app::VfWebApp;
 use vf_web::composer::AttachmentUploadState;
-use vf_web::state::{ClientIntent, ConnectionStatus, PluginRegistration, SubmitKind};
+use vf_web::state::{
+    ClientIntent, ConnectionStatus, PluginRegistration, SandboxDecisionState, SubmitKind,
+};
 
 use super::{FenceScope, HostEffect, LiveTransport, PendingUploadFile, TransportEvent};
 
@@ -445,6 +447,8 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
                     node,
                 });
                 json!({ "status": "accepted", "run": 1, "seq": seq }).to_string()
+            } else if cmd.pointer("/addr/session").and_then(Value::as_str) == Some("sandbox-1") {
+                json!({ "status": "rejected", "code": "denied", "message": "No" }).to_string()
             } else if (ty == "set_context_config" || ty == "compact" || ty == "select_model")
                 && cmd.pointer("/addr/session").and_then(Value::as_str)
                     == Some("sess-worker-reject")
@@ -2259,6 +2263,124 @@ fn rejected_worker_context_commands_reload_team_snapshot_to_rollback_optimistic_
     }
 
     transport.shutdown();
+}
+
+#[test]
+fn a_failed_sandbox_answer_settles_only_its_own_operation() {
+    let (base_url, harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json"))
+            .expect("fixture");
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(serde_json::from_value(fixture["waiting"].clone()).expect("snapshot"));
+    let keep = |app: &mut VfWebApp| {
+        app.state.toast = None;
+        app.state
+            .pending_sandbox_ops
+            .insert("op-keep".to_owned(), 2);
+        app.state.execs.get_mut(&2).expect("call").sandbox_decision =
+            SandboxDecisionState::KeptDenied;
+        vec![ClientIntent::SandboxKeepDenied {
+            session_uid: "sandbox-1".to_owned(),
+            branch_id: "main".to_owned(),
+            call_node_id: 2,
+            op_id: "op-keep".to_owned(),
+        }]
+    };
+    let waits = |app: &VfWebApp| {
+        let decided = app.state.execs[&2].sandbox_decision != SandboxDecisionState::None;
+        assert_eq!(
+            app.state.pending_sandbox_ops.contains_key("op-keep"),
+            decided
+        );
+        decided
+    };
+    let settle = |transport: &mut LiveTransport, app: &mut VfWebApp| {
+        let reply = rx.recv_timeout(Duration::from_secs(5)).expect("reply");
+        transport.handle_event(app, reply);
+    };
+
+    // Another command fails at the same address.
+    let answer = keep(&mut app);
+    for other in [
+        ClientIntent::TogglePluginDisabled {
+            plugin_id: "p".to_owned(),
+            disabled: true,
+        },
+        ClientIntent::ForkBranch {
+            session_uid: "sandbox-1".to_owned(),
+            branch_id: "main".to_owned(),
+            node_id: 1,
+            new_branch_name: "side".to_owned(),
+            op_id: "op-fork".to_owned(),
+        },
+    ] {
+        app.state.toast = None;
+        transport.execute_intents(&mut app, vec![other]);
+        settle(&mut transport, &mut app);
+        assert!(app.state.toast.is_some() && waits(&app));
+    }
+
+    // The answer itself fails.
+    app.state.toast = None;
+    transport.execute_intents(&mut app, answer);
+    settle(&mut transport, &mut app);
+    assert!(app.state.toast.is_some() && !waits(&app));
+
+    // The address moves on before the reply, then before the request.
+    let answer = keep(&mut app);
+    transport.execute_intents(&mut app, answer);
+    transport.address_generation += 1;
+    settle(&mut transport, &mut app);
+    assert!(app.state.toast.is_none() && !waits(&app));
+
+    let sent = harness.lock().expect("harness").commands.len();
+    let answer = keep(&mut app);
+    transport.address_loading = true;
+    transport.execute_intents(&mut app, answer);
+    assert!(app.state.toast.is_none() && !waits(&app));
+
+    // A message in the same batch as a fork still goes out.
+    transport.address_loading = false;
+    transport.execute_intents(
+        &mut app,
+        vec![
+            ClientIntent::ForkBranch {
+                session_uid: "sandbox-1".to_owned(),
+                branch_id: "main".to_owned(),
+                node_id: 1,
+                new_branch_name: "side".to_owned(),
+                op_id: "op-fork".to_owned(),
+            },
+            ClientIntent::Submit {
+                session_uid: "sandbox-1".to_owned(),
+                branch_id: "main".to_owned(),
+                submit: SubmitKind::Prompt,
+                turn_key: "turn".to_owned(),
+                head_node_id: None,
+                text: "hello".to_owned(),
+                attachment_blobs: Vec::new(),
+                op_id: "op-send".to_owned(),
+            },
+        ],
+    );
+    settle(&mut transport, &mut app);
+    settle(&mut transport, &mut app);
+    transport.shutdown();
+    assert_eq!(
+        harness.lock().expect("harness").commands.len(),
+        sent + 2,
+        "only the answer was withheld"
+    );
 }
 
 #[test]

@@ -70,12 +70,30 @@ impl LiveTransport {
                 .to_owned(),
             extract_cmd_addr(cmd),
         );
-        self.post(
+        // A message keeps its own address, so only a command on a view needs that view.
+        if !matches!(scope, FenceScope::Generation) && !self.check_fence(app, g, &scope) {
+            app.state.release_sandbox_op(&op);
+            return;
+        }
+        let stale_op = op.clone();
+        self.request_http(
             g,
             scope,
+            false,
+            true,
+            "POST",
             "/v1/commands",
             to_json_bytes(cmd),
-            true,
+            None,
+            Some(Box::new(move |_, app, res| {
+                let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                let resp = parse_action_response(&res.text, d.as_ref(), res.status);
+                let failed = !matches!(resp, ActionResponse::Accepted { .. });
+                if failed {
+                    app.state.release_sandbox_op(&stale_op);
+                }
+                failed
+            })),
             Box::new(move |this, app, res| {
                 let d: Option<Value> = serde_json::from_str(&res.text).ok();
                 if ty == "prompt" || ty == "steer" {
@@ -111,7 +129,7 @@ impl LiveTransport {
                         .as_ref()
                         .is_some_and(|(sid, _)| active_session_uid(app) != *sid);
                 if !worker_target {
-                    app.handle_action_response(resp);
+                    app.handle_action_response(Some(&op), resp);
                 }
                 if res.status != 401
                     && !this.address_loading
@@ -382,11 +400,11 @@ impl LiveTransport {
                 }),
                 true,
                 Box::new(|_, app, res| {
-                    app.handle_action_response(parse_action_response(
-                        &res.text,
-                        serde_json::from_str(&res.text).ok().as_ref(),
-                        res.status,
-                    ));
+                    let d = serde_json::from_str(&res.text).ok();
+                    app.handle_action_response(
+                        None,
+                        parse_action_response(&res.text, d.as_ref(), res.status),
+                    );
                     true
                 }),
             ),
@@ -398,6 +416,7 @@ impl LiveTransport {
                 op_id,
             } if !self.address_loading && sid == session_uid && bid == branch_id => {
                 self.address_generation = self.address_generation.saturating_add(1);
+                let fork_op = op_id.clone();
                 let body = to_json_bytes(&KernelCommand::Fork {
                     addr: SessionAddr {
                         session: session_uid.clone(),
@@ -424,11 +443,10 @@ impl LiveTransport {
                         {
                             this.load_branch_snapshot(app, &session_uid, b, AfterLoad::Nothing);
                         } else {
-                            app.handle_action_response(parse_action_response(
-                                &res.text,
-                                d.as_ref(),
-                                res.status,
-                            ));
+                            app.handle_action_response(
+                                Some(&fork_op),
+                                parse_action_response(&res.text, d.as_ref(), res.status),
+                            );
                         }
                         true
                     }),

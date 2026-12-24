@@ -20,6 +20,7 @@ use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry, Tool};
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
+use vf_harness::kernel::sessions::{SessionQuery, SessionStatus};
 use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, SessionKernel,
 };
@@ -684,6 +685,50 @@ async fn sandbox_offers_are_scoped_single_use_and_keep_the_policy() {
         .filter(|node| node.kind == NodeKind::ToolResult && node.call_node_id == Some(next_call))
         .count();
     assert_eq!(denials, 1);
+}
+
+#[tokio::test]
+async fn a_session_asks_only_while_a_sandbox_offer_parks_one_of_its_branches() {
+    if !require_native() {
+        return;
+    }
+    let h = Harness::new(tempfile::tempdir().unwrap(), None).await;
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().canonicalize().unwrap().join("one.txt");
+    let status = || h.kernel.list_sessions(&SessionQuery::default()).unwrap().sessions[0].status;
+    let set_run = |from: &str, to: &str| {
+        let conn = rusqlite::Connection::open(h._data.path().join("harness.sqlite")).unwrap();
+        assert_eq!(conn.execute("UPDATE run SET status = ?2 WHERE status = ?1", [from, to]).unwrap(), 1);
+    };
+    let mut addr = h.addr.clone();
+    for (revision, answer) in ["sandbox_keep_denied", "sandbox_allow_once", "cancel"].into_iter().enumerate() {
+        let mut run = h.prompt(&addr, "write", json!({"path": target, "content": "x"})).await;
+        let (call, _, meta) = result(&mut run).await;
+        assert_eq!(status(), SessionStatus::AsksYou, "{answer}");
+        // A rename reads the row inside its write transaction.
+        let renamed = h
+            .kernel
+            .update_session(&addr.session, serde_json::from_value(json!({"expected_meta_rev": revision, "title": answer})).unwrap())
+            .unwrap();
+        assert_eq!(renamed.status, SessionStatus::AsksYou, "{answer}");
+        set_run("parked", "running");
+        assert_eq!(status(), SessionStatus::Running, "an offer whose run still works asks nothing");
+        set_run("running", "parked");
+        if answer == "cancel" {
+            h.kernel.dispatch(KernelCommand::Cancel { addr: addr.clone() }).await.unwrap();
+            event(&mut run, |event| matches!(event, ServerEvent::RunState { phase: RunPhase::Aborted | RunPhase::Interrupted, .. })).await;
+        } else {
+            let grant = &meta["ui_details"]["sandbox"]["grant"];
+            h.action(&addr, answer, json!({"call_node_id": call, "grant": grant})).await.unwrap();
+            assert_ne!(status(), SessionStatus::AsksYou, "{answer} ends the wait");
+            done(&mut run).await;
+        }
+        assert!(!matches!(status(), SessionStatus::AsksYou | SessionStatus::Running), "{answer}");
+        if revision == 0 {
+            let fork = KernelCommand::Fork { addr: addr.clone(), op: h.op(), at: call, name: "side".to_owned() };
+            addr.branch = h.kernel.dispatch(fork).await.unwrap().branch.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

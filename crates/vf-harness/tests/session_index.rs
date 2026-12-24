@@ -307,6 +307,14 @@ async fn list_pages_in_a_stable_order_and_shows_status_and_preview() {
         ]
     );
     assert_eq!(uids(&f.list(false)), uids(&all), "status never reorders");
+
+    // A run also parks for a subtask, so an old denial in a parked run asks nothing.
+    f.write(|tx| {
+        tx.execute("UPDATE exec SET state = 'denied' WHERE call_node_id = ?1", [call])?;
+        tx.execute("UPDATE run SET status = 'parked' WHERE session_id = ?1", [id_b])?;
+        Ok(())
+    });
+    assert_eq!(f.list(false)[0].status, SessionStatus::Running);
 }
 
 #[tokio::test]

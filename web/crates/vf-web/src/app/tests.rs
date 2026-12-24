@@ -12398,27 +12398,68 @@ fn only_an_ordinary_sandbox_grant_uses_the_accent() {
 }
 
 #[test]
-fn a_failed_sandbox_answer_enables_the_card_and_a_kernel_patch_settles_it() {
+fn only_its_own_failure_or_a_lost_stream_enables_a_sandbox_answer_again() {
     use vf_harness_proto::events::ActionResponse;
-    let mut app = sandbox_app("waiting", |_| {});
-    for release in [
-        Some(ActionResponse::Rejected { code: "http".to_owned(), message: "HTTP 500".to_owned() }),
-        Some(ActionResponse::StaleView { expected_revision: 1, current_revision: 2 }),
-        None,
-    ] {
-        let mut intents = Vec::new();
-        for _ in 0..2 {
-            app.handle_hit_action("sandbox:keep_denied", "2", &mut intents);
+    let failures = [
+        ActionResponse::Rejected { code: "http".to_owned(), message: "HTTP 500".to_owned() },
+        ActionResponse::StaleView { expected_revision: 1, current_revision: 2 },
+    ];
+    // Once from a snapshot, and once from the event stream.
+    for mut app in [sandbox_app("waiting", |_| {}), live_sandbox_app()] {
+        let answer = |app: &mut VfWebApp| {
+            let mut intents = Vec::new();
+            for _ in 0..2 {
+                app.handle_hit_action("sandbox:keep_denied", "2", &mut intents);
+            }
+            app.handle_hit_action("sandbox:open_elevation", "2", &mut intents);
+            assert!(!app.dialogs.is_open(), "an answered denial opens no modal");
+            assert_eq!(sandbox_hits(app, 1440.0).1, 0, "the answer is on its way");
+            let [ClientIntent::SandboxKeepDenied { call_node_id: 2, op_id, .. }] = intents.as_slice() else {
+                panic!("two presses send one answer: {intents:?}");
+            };
+            op_id.clone()
+        };
+        let mut op = answer(&mut app);
+        for failure in &failures {
+            for other in [None, Some(""), Some("op-other")] {
+                app.state.toast = None;
+                app.handle_action_response(other, failure.clone());
+                assert!(app.state.toast.is_some(), "the other command reports its own failure");
+                assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "{other:?} leaves the answer on its way");
+            }
+            app.state.toast = None;
+            app.handle_action_response(Some(&op), failure.clone());
+            assert!(app.state.toast.is_some());
+            assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2);
+            op = answer(&mut app);
         }
-        assert!(matches!(intents.as_slice(), [ClientIntent::SandboxKeepDenied { call_node_id: 2, .. }]), "{intents:?}");
-        app.handle_hit_action("sandbox:open_elevation", "2", &mut intents);
-        assert!(!app.dialogs.is_open(), "an answered denial opens no modal");
-        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "the answer is on its way");
-        match release {
-            Some(response) => app.state.handle_action_response(response),
-            None => app.state.fence_stream(crate::state::ConnectionStatus::Connected),
-        }
+
+        // An answer from an earlier address frees its own card without a toast.
+        app.state.toast = None;
+        app.state.release_sandbox_op("op-other");
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0);
+        app.state.release_sandbox_op(&op);
         assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2);
+        op = answer(&mut app);
+        for (op_id, answers) in [("op-other", 0), (op.as_str(), 2)] {
+            let stale = ClientIntent::SandboxKeepDenied {
+                session_uid: "sandbox-1".to_owned(), branch_id: "earlier".to_owned(), call_node_id: 2, op_id: op_id.to_owned(),
+            };
+            assert_eq!(stale.project(&mut app.state).expect("intent")["kind"], "stale_host_view");
+            assert_eq!(sandbox_hits(&mut app, 1440.0).1, answers, "{op_id}");
+        }
+        assert!(app.state.toast.is_none());
+
+        // A late reply names no operation of its own, so the sent one counts.
+        op = answer(&mut app);
+        app.handle_action_response(Some(&op), ActionResponse::Accepted { op_id: String::new(), rev: 3 });
+        assert!(app.state.pending_sandbox_ops.is_empty());
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "the kernel settles an accepted answer");
+    }
+    for mut app in [sandbox_app("waiting", |_| {}), live_sandbox_app()] {
+        app.handle_hit_action("sandbox:keep_denied", "2", &mut Vec::new());
+        app.state.fence_stream(crate::state::ConnectionStatus::Connected);
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2, "a lost stream");
     }
     // Escape in the dialog keeps the denial.
     let mut app = sandbox_app("waiting", |_| {});
@@ -12428,6 +12469,34 @@ fn a_failed_sandbox_answer_enables_the_card_and_a_kernel_patch_settles_it() {
     app.ingest_server_event(ServerEventEnvelope { seq: 0, event: serde_json::from_value(fixture["kept"].clone()).expect("patch") });
     assert!(app.state.pending_sandbox_ops.is_empty());
     assert!(sandbox_hits(&mut app, 1440.0).0.scene.hit_regions.iter().any(|hit| hit.action == "step:sandbox"));
+}
+
+#[test]
+fn a_failed_command_ends_only_its_own_plugin_wait() {
+    use vf_harness_proto::events::ActionResponse;
+    for failure in [
+        ActionResponse::Rejected { code: "denied".to_owned(), message: "No".to_owned() },
+        ActionResponse::StaleView { expected_revision: 1, current_revision: 2 },
+    ] {
+        let mut state = sandbox_app("waiting", |_| {}).state;
+        state.pending_trust_op = Some(("op-trust".to_owned(), "a".to_owned(), "hash".to_owned()));
+        for plugin in ["b", "c"] {
+            state.reload_reloading.insert(plugin.to_owned());
+            state.pending_reload_ops.insert(format!("op-{plugin}"), (plugin.to_owned(), "hash".to_owned()));
+        }
+        for other in [None, Some("op-other")] {
+            state.handle_action_response(other, failure.clone());
+            assert!(state.pending_trust_op.is_some() && state.last_trust_error.is_none(), "{other:?}");
+            assert_eq!((state.reload_reloading.len(), state.pending_reload_ops.len()), (2, 2), "{other:?}");
+        }
+        state.handle_action_response(Some("op-b"), failure.clone());
+        assert!(state.reload_reloading.iter().eq(["c"]) && state.pending_reload_ops.keys().eq(["op-c"]));
+        assert!(state.pending_trust_op.is_some());
+        state.handle_action_response(Some("op-trust"), failure);
+        assert!(state.pending_trust_op.is_none());
+        assert_eq!(state.last_trust_error.expect("trust error").0, "a");
+        assert!(state.reload_reloading.iter().eq(["c"]));
+    }
 }
 
 #[test]

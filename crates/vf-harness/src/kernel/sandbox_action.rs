@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -424,6 +425,16 @@ impl SessionKernel {
             Ok(active_run(conn, run.session_id, &addr.branch)?
                 .is_some_and(|active| active.id == run.run_id && active.epoch == run.epoch))
         })
+    }
+
+    /// The runs of each session that a sandbox offer of this process holds. `settle_sandbox` and
+    /// `unpark` lock the offers before the database, so call this outside a database closure.
+    pub(super) fn sandbox_waiting_runs(&self) -> HashMap<i64, Vec<i64>> {
+        let mut runs = HashMap::<i64, Vec<i64>>::new();
+        for offer in lock(&self.inner.sandbox_offers).values() {
+            runs.entry(offer.run.session_id).or_default().push(offer.run.run_id);
+        }
+        runs
     }
 
     pub(super) fn settle_sandbox(

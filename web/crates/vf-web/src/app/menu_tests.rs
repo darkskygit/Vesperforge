@@ -280,7 +280,7 @@ fn hand_off_now_shows_its_row_at_once_then_the_drop_or_a_retry() {
     app.handle_hit_action("composer:handoff_now", "", &mut again);
     assert!(again.is_empty(), "a second press while writing sends nothing");
 
-    app.handle_action_response(ActionResponse::Rejected { code: "model".to_owned(), message: "the note missed a section".to_owned() });
+    app.handle_action_response(None, ActionResponse::Rejected { code: "model".to_owned(), message: "the note missed a section".to_owned() });
     assert_eq!(last_summary(&app), Some(TurnBlock::Summary {
         node_id: crate::stream::HANDOFF_ROW, text: String::new(), tokens: None,
         handoff: Some(HandoffRow::Failed("the note missed a section".to_owned())),
@@ -448,7 +448,7 @@ fn a_landed_or_failed_hand_off_never_comes_back_after_a_rewind() {
 
     let mut app = rich_app(false);
     app.handle_hit_action("composer:handoff_now", "", &mut Vec::new());
-    app.handle_action_response(ActionResponse::Rejected { code: "model".to_owned(), message: "no note".to_owned() });
+    app.handle_action_response(None, ActionResponse::Rejected { code: "model".to_owned(), message: "no note".to_owned() });
     assert!(app.state.handoff.is_some());
     rewind(&mut app, 6, 5);
     assert!(app.state.handoff.is_none(), "a failed request goes once its branch moves");

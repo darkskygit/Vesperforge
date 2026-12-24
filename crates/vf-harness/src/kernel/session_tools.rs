@@ -490,6 +490,7 @@ impl SessionKernel {
             },
             None => None,
         };
+        let waiting = self.sandbox_waiting_runs();
         self.with_db(|conn| {
             let workspace_filter = match parsed.workspace.as_deref() {
                 Some(".") => {
@@ -511,7 +512,7 @@ impl SessionKernel {
             let sql = sessions::summary_sql(&format!(
                 "{status_clause} ORDER BY updated_ms DESC, id DESC"
             ));
-            let all_rows = sessions::summaries(self, conn, &sql, [])?;
+            let all_rows = sessions::summaries(self, conn, &sql, [], &waiting)?;
             let filtered: Vec<_> = all_rows
                 .into_iter()
                 .filter(|(_, summary)| match &workspace_filter {
@@ -595,6 +596,7 @@ impl SessionKernel {
             Ok(parsed) => parsed,
             Err(err) => return Ok(ToolOutput::error(err)),
         };
+        let waiting = self.sandbox_waiting_runs();
         self.with_db(|conn| {
             let (target, target_uid) = match tree::session(conn, &parsed.session) {
                 Ok(session) => (session, parsed.session.clone()),
@@ -654,6 +656,7 @@ impl SessionKernel {
                     conn,
                     &sessions::summary_sql("WHERE id = ?1"),
                     [target.id],
+                    &waiting,
                 )?;
                 let summary = rows.pop().map(|(_, summary)| summary);
                 let mut members_stmt = conn.prepare_cached(

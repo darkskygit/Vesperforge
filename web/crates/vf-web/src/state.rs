@@ -1408,8 +1408,8 @@ impl ClientIntent {
                 && target
                     .is_none_or(|(sid, bid)| *sid == session.uid && *bid == session.active_branch)
         }) else {
-            if matches!(self, Self::SandboxAllowOnce { .. } | Self::SandboxKeepDenied { .. }) {
-                state.release_sandbox_ops();
+            if let Self::SandboxAllowOnce { op_id, .. } | Self::SandboxKeepDenied { op_id, .. } = self {
+                state.release_sandbox_op(op_id);
             }
             return Ok(json!({ "kind": "stale_host_view" }));
         };
@@ -2897,10 +2897,13 @@ impl ClientState {
         }
     }
 
-    /// Handles server `ActionResponse` including `stale_view` feedback.
-    pub fn handle_action_response(&mut self, resp: ActionResponse) {
+    /// Handles the server reply to the command `op_id`, including `stale_view` feedback. A failure
+    /// ends only the wait of that command, because other commands may still be on their way.
+    pub fn handle_action_response(&mut self, op_id: Option<&str>, resp: ActionResponse) {
+        let sent = op_id.filter(|op| !op.is_empty());
         match resp {
             ActionResponse::Accepted { op_id, rev } => {
+                let op_id = sent.map_or(op_id, str::to_owned);
                 self.view_revision = self.view_revision.max(rev);
                 self.pending_sandbox_ops.remove(&op_id);
                 if let Some((pending_op, pid, hash)) = &self.pending_trust_op
@@ -2922,29 +2925,22 @@ impl ClientState {
                 current_revision,
             } => {
                 self.view_revision = self.view_revision.max(current_revision);
-                self.release_sandbox_ops();
                 let msg = format!(
                     "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
                 );
+                if let Some(pid) = sent.and_then(|op| self.release_op(op)) {
+                    self.last_trust_error = Some((pid, "stale_view".to_owned(), msg.clone()));
+                }
                 if self.fail_handoff(&msg) {
                     return;
                 }
-                if let Some((_, pid, _)) = self.pending_trust_op.take() {
-                    self.last_trust_error = Some((pid, "stale_view".to_owned(), msg.clone()));
-                }
-                self.reload_reloading.clear();
-                self.pending_reload_ops.clear();
                 self.toast = Some(ToastMessage {
                     text: msg,
                     tone: ToastTone::Warning,
                 });
             }
             ActionResponse::Rejected { code, message } => {
-                self.release_sandbox_ops();
-                if self.fail_handoff(&message) {
-                    return;
-                }
-                if let Some((_, pid, _)) = self.pending_trust_op.take() {
+                if let Some(pid) = sent.and_then(|op| self.release_op(op)) {
                     let stage = if code.is_empty() {
                         "reload".to_owned()
                     } else {
@@ -2952,14 +2948,24 @@ impl ClientState {
                     };
                     self.last_trust_error = Some((pid, stage, message.clone()));
                 }
-                self.reload_reloading.clear();
-                self.pending_reload_ops.clear();
+                if self.fail_handoff(&message) {
+                    return;
+                }
                 self.toast = Some(ToastMessage {
                     text: message,
                     tone: ToastTone::Danger,
                 });
             }
         }
+    }
+
+    /// Ends the wait of the failed command `op_id`. Returns the plugin it asked to trust.
+    fn release_op(&mut self, op_id: &str) -> Option<String> {
+        self.release_sandbox_op(op_id);
+        if let Some((pid, _)) = self.pending_reload_ops.remove(op_id) {
+            self.reload_reloading.remove(&pid);
+        }
+        self.pending_trust_op.take_if(|(pending, _, _)| pending == op_id).map(|(_, pid, _)| pid)
     }
 
     pub fn commit_plugin_trust(&mut self, plugin_id: &str, content_hash: &str) {
@@ -3272,23 +3278,6 @@ impl ClientState {
             effort,
             op_id,
         })
-    }
-
-    /// Returns `(used, window, effective_line)` preferring `context.used` over branch `usage.used`
-    /// so a post-handoff reset is never masked by older usage records.
-    pub fn effective_context_meter(&self) -> Option<(u64, Option<u64>, Option<u64>)> {
-        if let Some(ctx) = &self.context {
-            if let Some(used) = ctx.used {
-                let effective = ctx.effective.or_else(|| {
-                    ctx.window.map(|w| {
-                        u64::try_from(u128::from(w) * u128::from(ctx.ratio.min(100)) / 100)
-                            .unwrap_or(w)
-                    })
-                });
-                return Some((used, ctx.window, effective));
-            }
-        }
-        self.usage.map(|(used, size)| (used, size, None))
     }
 
     /// Updates the branch context threshold policy via `KernelCommand::SetConfig("context")`.
@@ -3895,7 +3884,7 @@ impl ClientState {
         !self.branch_sandbox_denials(branch_id).is_empty()
     }
 
-    pub(crate) fn active_sandbox_denials(&self) -> Vec<i64> {
+    pub fn active_sandbox_denials(&self) -> Vec<i64> {
         self.branch_sandbox_denials(self.active_branch_id().unwrap_or("main"))
     }
 
@@ -3930,6 +3919,15 @@ impl ClientState {
         }
         self.pending_sandbox_ops.insert(op_id.to_owned(), call);
         true
+    }
+
+    /// Makes the buttons of the one sandbox answer `op_id` work again.
+    pub fn release_sandbox_op(&mut self, op_id: &str) {
+        if let Some(call) = self.pending_sandbox_ops.remove(op_id)
+            && let Some(overlay) = self.execs.get_mut(&call)
+        {
+            overlay.sandbox_decision = SandboxDecisionState::None;
+        }
     }
 
     /// Makes the buttons of every unanswered sandbox command work again.
