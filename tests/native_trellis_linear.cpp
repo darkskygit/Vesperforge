@@ -10,6 +10,9 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -259,7 +262,7 @@ void test_rotate_register_fwht() {
         }
     }
     auto& dev = mx::metal::device(mx::Device::gpu);
-    for (const int rot : {128, 256, 512, 1024, 4096}) {
+    for (const int rot : {128, 256, 512, 1024, 2048, 4096}) {
         const int k_sram = std::max(rot * 2, 2048);
         const std::string lib_name = "vf_test_rotate_sram_r" + std::to_string(rot);
         auto* lib = dev.get_library(lib_name, [&] {
@@ -294,12 +297,281 @@ void test_rotate_register_fwht() {
         } else if (rot == 1024) {
             require(tg_bytes <= 4096u, "rotate ROT=1024 must use <= 4096 B TG SRAM, got " +
                     std::to_string(tg_bytes));
+        } else if (rot == 2048) {
+            require(tg_bytes <= 8192u, "rotate ROT=2048 must use <= 8192 B TG SRAM, got " +
+                    std::to_string(tg_bytes));
         } else {
             require(tg_bytes <= 16384u, "rotate ROT=4096 must use <= 16384 B TG SRAM, got " +
                     std::to_string(tg_bytes));
         }
     }
     std::cout << "Register FWHT rotate 0-ULP (ROT=128..4096) and TG SRAM bounds passed\n";
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(std::string key, const char* value) : name(std::move(key)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+    explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+        mx::set_default_device(next);
+    }
+    ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+};
+
+void test_rotate_2048_vectorized_guards() {
+    constexpr int rot = 2048;
+    constexpr int k = 4096;
+    constexpr int rows = 5;
+    std::mt19937 rng(20489);
+    auto weights = make_weights(TrellisCode::T3, 128, k, rot, rng);
+    const auto& tr = *weights.trellis_linear("proj");
+    mx::eval({tr.isign, tr.signs_concat});
+
+    auto compare_outputs = [](const std::vector<Array>& a, const std::vector<Array>& b,
+                              const std::string& label) {
+        const auto a0 = mx::contiguous(a[0]);
+        const auto a1 = mx::contiguous(a[1]);
+        const auto b0 = mx::contiguous(b[0]);
+        const auto b1 = mx::contiguous(b[1]);
+        mx::eval({a0, a1, b0, b1});
+        require(a0.nbytes() == b0.nbytes() &&
+                    std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) == 0,
+                label + " xh memcmp mismatch");
+        require(a1.nbytes() == b1.nbytes() &&
+                    std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) == 0,
+                label + " xsum memcmp mismatch");
+    };
+
+    // Pure finite extreme rows (zero NaN) and isolated qNaN row parity against scalar fallback.
+    {
+        std::vector<uint16_t> finite_u16(size_t(rows) * k);
+        const uint16_t neg_zero = 0x8000u;
+        const uint16_t subnorm = 0x0001u;
+        const uint16_t large_pos = 0x4580u;
+        const uint16_t large_neg = 0xc580u;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < k; ++c) {
+                if (r == 0) {
+                    finite_u16[size_t(r) * k + c] = (c & 1) ? neg_zero : subnorm;
+                } else if (r == 1 && c < 16) {
+                    finite_u16[size_t(r) * k + c] = (c & 1) ? large_pos : large_neg;
+                } else {
+                    const Bf v(float(int(rng() % 2047) - 1023) / 16384.0f);
+                    finite_u16[size_t(r) * k + c] = std::bit_cast<uint16_t>(v);
+                }
+            }
+        }
+        const Array x_fin = mx::view(Array(finite_u16.data(), {rows, k}, mx::uint16), mx::bfloat16);
+        mx::eval(x_fin);
+        std::vector<Array> got_fin;
+        std::vector<Array> ref_fin;
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            got_fin = gpu::rotate(tr, x_fin);
+            mx::eval(got_fin);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            ref_fin = gpu::rotate(tr, x_fin);
+            mx::eval(ref_fin);
+        }
+        for (size_t i = 0; i < got_fin[0].size(); ++i) {
+            require(std::isfinite(float(got_fin[0].data<mx::float16_t>()[i])),
+                    "rot2048 finite extreme xh produced non-finite value");
+        }
+        for (size_t i = 0; i < got_fin[1].size(); ++i) {
+            require(std::isfinite(got_fin[1].data<float>()[i]),
+                    "rot2048 finite extreme xsum produced non-finite value");
+        }
+        compare_outputs(got_fin, ref_fin, "rot2048 finite extremes");
+
+        // Isolated qNaN row must match scalar fallback and must not pollute clean rows.
+        auto nan_u16 = finite_u16;
+        nan_u16[size_t(2) * k + 17] = 0x7fc1u;
+        const Array x_nan = mx::view(Array(nan_u16.data(), {rows, k}, mx::uint16), mx::bfloat16);
+        mx::eval(x_nan);
+        std::vector<Array> got_nan;
+        std::vector<Array> ref_nan;
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            got_nan = gpu::rotate(tr, x_nan);
+            mx::eval(got_nan);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            ref_nan = gpu::rotate(tr, x_nan);
+            mx::eval(ref_nan);
+        }
+        compare_outputs(got_nan, ref_nan, "rot2048 isolated qNaN");
+        require(std::isnan(float(got_nan[0].data<mx::float16_t>()[size_t(2) * k])),
+                "rot2048 poisoned row must contain NaN");
+        for (int r : {0, 1, 3, 4}) {
+            const auto clean_row = mx::slice(got_fin[0], {r, 0}, {r + 1, k});
+            const auto test_row = mx::slice(got_nan[0], {r, 0}, {r + 1, k});
+            mx::eval({clean_row, test_row});
+            require(std::memcmp(clean_row.data<void>(), test_row.data<void>(), clean_row.nbytes()) == 0,
+                    "rot2048 qNaN leaked into clean row");
+        }
+    }
+
+    // 1D offset slice with 2-byte alignment (ptr % 8 == 2) and row_contiguous == true.
+    {
+        std::vector<Bf> flat_data(size_t(1) + size_t(rows) * k);
+        for (auto& v : flat_data) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array flat(flat_data.data(), {1 + rows * k}, mx::bfloat16);
+        const Array x_off = mx::reshape(mx::slice(flat, {1}, {1 + rows * k}), {rows, k});
+        mx::eval(x_off);
+        require(x_off.flags().row_contiguous &&
+                    (reinterpret_cast<uintptr_t>(x_off.data<void>()) % 8u) == 2u,
+                "rot2048 offset slice must be row_contiguous with ptr % 8 == 2");
+        std::vector<Array> got_off;
+        std::vector<Array> ref_off;
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            got_off = gpu::rotate(tr, x_off);
+            mx::eval(got_off);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            ref_off = gpu::rotate(tr, x_off);
+            mx::eval(ref_off);
+        }
+        compare_outputs(got_off, ref_off, "rot2048 offset ptr%8==2");
+    }
+
+    // Eight-block qNaN buffer pool poisoning reuse verification.
+    {
+        std::vector<Bf> base_data(size_t(rows) * k);
+        for (auto& v : base_data) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array x_base(base_data.data(), {rows, k}, mx::bfloat16);
+        std::vector<Array> ref_pool;
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            ref_pool = gpu::rotate(tr, x_base);
+            mx::eval({x_base, ref_pool[0], ref_pool[1]});
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        const int xsum_cols = k / gpu::rotation_group(rot);
+        std::set<const void*> xh_poison_ptrs;
+        std::set<const void*> xsum_poison_ptrs;
+        {
+            std::vector<Array> xh_pool;
+            std::vector<Array> xsum_pool;
+            const std::vector<uint16_t> qnan_f16(size_t(rows) * k, 0x7e01u);
+            const std::vector<uint32_t> qnan_f32(size_t(rows) * xsum_cols, 0x7fc01234u);
+            for (int i = 0; i < 8; ++i) {
+                xh_pool.push_back(mx::view(Array(qnan_f16.data(), {rows, k}, mx::uint16), mx::float16));
+                xsum_pool.push_back(mx::view(Array(qnan_f32.data(), {rows, xsum_cols}, mx::uint32), mx::float32));
+            }
+            mx::eval(xh_pool);
+            mx::eval(xsum_pool);
+            mx::synchronize();
+            for (const auto& a : xh_pool) xh_poison_ptrs.insert(a.data<void>());
+            for (const auto& a : xsum_pool) xsum_poison_ptrs.insert(a.data<void>());
+        }
+        ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+        const auto got_pool = gpu::rotate(tr, x_base);
+        mx::eval(got_pool);
+        mx::synchronize();
+        require(xh_poison_ptrs.count(got_pool[0].data<void>()) == 1u &&
+                    xsum_poison_ptrs.count(got_pool[1].data<void>()) == 1u,
+                "rot2048 must reuse qNaN poisoned output pool buffers");
+        compare_outputs(got_pool, ref_pool, "rot2048 qNaN pool reuse");
+    }
+
+    // Fresh unevaluated lazy strided and negative-stride slices from independent factories.
+    {
+        std::vector<Bf> wide_data(size_t(rows) * 2 * k);
+        for (auto& v : wide_data) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array wide(wide_data.data(), {rows, 2 * k}, mx::bfloat16);
+        mx::eval(wide);
+
+        auto make_strided = [&]() { return mx::slice(wide, {0, 0}, {rows, 2 * k}, {1, 2}); };
+        auto make_neg = [&]() {
+            return mx::slice(wide, {rows - 1, 2 * k - 1}, {-rows - 1, -2 * k - 1}, {-1, -2});
+        };
+
+        for (const bool neg : {false, true}) {
+            const Array cand_x = neg ? make_neg() : make_strided();
+            require(!cand_x.is_available() && cand_x.status() == Array::unscheduled &&
+                        cand_x.shape(0) == rows && cand_x.shape(1) == k,
+                    "rot2048 lazy slice must be unscheduled with expected shape before dispatch");
+            std::vector<Array> got_lazy;
+            std::vector<Array> ref_lazy;
+            {
+                ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+                got_lazy = gpu::rotate(tr, cand_x);
+                mx::eval(got_lazy);
+            }
+            const Array ref_x = mx::contiguous(neg ? make_neg() : make_strided());
+            {
+                ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+                ref_lazy = gpu::rotate(tr, ref_x);
+                mx::eval(ref_lazy);
+            }
+            compare_outputs(got_lazy, ref_lazy, neg ? "rot2048 lazy neg stride" : "rot2048 lazy strided");
+        }
+    }
+
+    // RAII ScopedEnv positive hit increment, env=0 negative, and CPU single-factor negative.
+    {
+        std::vector<Bf> base_data(size_t(rows) * k);
+        for (auto& v : base_data) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array x_base(base_data.data(), {rows, k}, mx::bfloat16);
+        mx::eval(x_base);
+
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            const uint64_t before = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr, x_base);
+            mx::eval(out);
+            const uint64_t after = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before + 1u, "rot2048 env=1 must increment hit counter");
+        }
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            const uint64_t before = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr, x_base);
+            mx::eval(out);
+            const uint64_t after = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "rot2048 env=0 must record zero hits");
+        }
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            const auto out = gpu::rotate(tr, x_base);
+            mx::eval(out);
+            const uint64_t after = gpu::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "rot2048 CPU default device must record zero hits");
+        }
+    }
+    std::cout << "Trellis ROT=2048 vectorized 0-ULP guards passed\n";
 }
 
 void test_poisoned_padding() {
@@ -1340,6 +1612,7 @@ int main(int argc, char** argv) {
             if (std::string_view(argv[i]) == "--bench") run_bench = true;
         }
         test_rotate_register_fwht();
+        test_rotate_2048_vectorized_guards();
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();

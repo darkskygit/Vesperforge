@@ -11,6 +11,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -1631,6 +1632,198 @@ void check_folded_t6_shared() {
     std::cout << "PASS folded T3 routed and T6 shared MoE 0-ULP (R=1..17, fold=0|1, topk=4|6|8, hc_post, 5120x2304 4x3/1x1, ROT_SH2=512, NaN pool)\n";
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnvVar(std::string key, const char* value) : name(std::move(key)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device next) : prev(mx::default_device()) {
+        mx::set_default_device(next);
+    }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+void check_moe_rotate_2048_guards() {
+    constexpr int rot = 2048;
+    constexpr int k = 4096;
+    constexpr int n = 256;
+    constexpr int num_experts = 4;
+    constexpr int num_tokens = 3;
+    constexpr int route_topk = 2;
+    constexpr int num_routes = num_tokens * route_topk;
+    std::mt19937 rng(20483);
+
+    vf::Weights weights;
+    add_projection(weights, "rot2048.shared", TrellisCode::T3, n, k, rot, 0, true, rng);
+    weights.finalize_trellis();
+    const auto& tr_shared = *weights.trellis_linear("rot2048.shared");
+    std::vector<uint32_t> routed_isign_vals(size_t(num_experts) * size_t(k / 32));
+    for (auto& w : routed_isign_vals) w = rng();
+    TrellisLinearEntry tr_routed = tr_shared;
+    tr_routed.isign = Array(routed_isign_vals.data(), {num_experts, k / rot, rot / 32}, mx::uint32);
+    mx::eval({tr_routed.isign, tr_shared.isign});
+
+    const uint32_t exp_vals[num_routes] = {2, 0, 3, 1, 2, 1};
+    const uint32_t ord_vals[num_routes] = {4, 1, 5, 0, 2, 3};
+    const float w_vals[num_routes] = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f};
+    const gpu::Routes routes{
+        Array(exp_vals, {num_routes}, mx::uint32),
+        Array(ord_vals, {num_routes}, mx::uint32),
+        Array(w_vals, {num_routes}, mx::float32),
+        route_topk,
+    };
+    const int sign_stride = k / 32;
+
+    std::vector<Bf> x_gu_vals(size_t(num_tokens) * k);
+    for (auto& v : x_gu_vals) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+    const Array x_gu(x_gu_vals.data(), {num_tokens, k}, mx::bfloat16);
+
+    std::vector<float> x_dn_vals(size_t(num_routes) * 2 * k);
+    for (auto& v : x_dn_vals) v = float(int(rng() % 2047) - 1023) / 16384.0f;
+    // Trigger both positive and negative limit=7.0f clamping on group-head indices 0 and 512.
+    x_dn_vals[0] = 8.0f;
+    x_dn_vals[k] = 9.0f;
+    x_dn_vals[512] = 8.0f;
+    x_dn_vals[k + 512] = -9.0f;
+    const Array x_dn(x_dn_vals.data(), {num_routes, 2 * k}, mx::float32);
+    mx::eval({x_gu, x_dn});
+
+    auto cmp = [](const std::vector<Array>& a, const std::vector<Array>& b, const std::string& tag) {
+        const auto a0 = mx::contiguous(a[0]);
+        const auto a1 = mx::contiguous(a[1]);
+        const auto b0 = mx::contiguous(b[0]);
+        const auto b1 = mx::contiguous(b[1]);
+        mx::eval({a0, a1, b0, b1});
+        require(a0.nbytes() == b0.nbytes() &&
+                    std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) == 0,
+                tag + " xh 0-ULP mismatch");
+        require(a1.nbytes() == b1.nbytes() &&
+                    std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) == 0,
+                tag + " xsum 0-ULP mismatch");
+    };
+
+    for (const bool dn : {false, true}) {
+        const Array& x_in = dn ? x_dn : x_gu;
+        for (const bool ordered_x : {false, true}) {
+            std::vector<Array> got_lim0;
+            std::vector<Array> got_lim7;
+            for (const float lim : {0.0f, 7.0f}) {
+                std::vector<Array> got;
+                std::vector<Array> ref;
+                {
+                    ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+                    const uint64_t before = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+                    got = gpu::rotate(tr_routed, x_in, routes, dn, ordered_x, sign_stride, lim);
+                    mx::eval(got);
+                    const uint64_t after = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+                    require(after == before + 1u, "moe rotate ROT=2048 env=1 must increment hit counter");
+                }
+                {
+                    ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+                    const uint64_t before = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+                    ref = gpu::rotate(tr_routed, x_in, routes, dn, ordered_x, sign_stride, lim);
+                    mx::eval(ref);
+                    const uint64_t after = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+                    require(after == before, "moe rotate ROT=2048 env=0 must record zero hits");
+                }
+                cmp(got, ref, "moe_rotate_2048 dn=" + std::to_string(dn) +
+                                  " ord=" + std::to_string(ordered_x) +
+                                  " lim=" + std::to_string(int(lim)));
+                if (lim == 0.0f) {
+                    got_lim0 = std::move(got);
+                } else {
+                    got_lim7 = std::move(got);
+                }
+            }
+            if (dn) {
+                const auto a0 = mx::contiguous(got_lim0[0]);
+                const auto b0 = mx::contiguous(got_lim7[0]);
+                const auto a1 = mx::contiguous(got_lim0[1]);
+                const auto b1 = mx::contiguous(got_lim7[1]);
+                mx::eval({a0, b0, a1, b1});
+                require(std::memcmp(a0.data<void>(), b0.data<void>(), a0.nbytes()) != 0,
+                        "moe rotate ROT=2048 DN=true lim=0 vs lim=7 must differ in xh");
+                require(std::memcmp(a1.data<void>(), b1.data<void>(), a1.nbytes()) != 0,
+                        "moe rotate ROT=2048 DN=true lim=0 vs lim=7 must differ in xsum");
+            }
+        }
+    }
+
+    // Shared prefill rotate at ROT=2048: env=1 vs env=0 and CPU negative guard.
+    {
+        std::vector<Array> got_sh;
+        std::vector<Array> ref_sh;
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            const uint64_t before = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            got_sh = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(got_sh);
+            const uint64_t after = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before + 1u, "moe rotate_shared_prefill ROT=2048 env=1 must increment hit counter");
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT2048_VEC", "0");
+            const uint64_t before = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            ref_sh = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(ref_sh);
+            const uint64_t after = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "moe rotate_shared_prefill ROT=2048 env=0 must record zero hits");
+        }
+        cmp(got_sh, ref_sh, "moe_rotate_shared_prefill_2048");
+
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_ROT2048_VEC", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            const auto out_r = gpu::rotate(tr_routed, x_gu, routes, false, false, sign_stride, 0.0f);
+            const auto out_s = gpu::rotate_shared_prefill(tr_shared, x_gu);
+            mx::eval(out_r);
+            mx::eval(out_s);
+            const uint64_t after = vf::trellis::rotate_2048_vec_hits.load(std::memory_order_relaxed);
+            require(after == before, "moe rotate ROT=2048 CPU default device must record zero hits");
+        }
+
+        // Empty rows early return must not launch or fail.
+        const gpu::Routes empty_routes{
+            mx::zeros({0}, mx::uint32),
+            mx::zeros({0}, mx::uint32),
+            mx::zeros({0}, mx::float32),
+            route_topk,
+        };
+        const auto er = gpu::rotate(tr_routed, mx::zeros({0, k}, mx::bfloat16), empty_routes,
+                                    false, false, sign_stride, 0.0f);
+        const auto es = gpu::rotate_shared_prefill(tr_shared, mx::zeros({0, k}, mx::bfloat16));
+        mx::eval(er);
+        mx::eval(es);
+        require(er[0].shape(0) == 0 && es[0].shape(0) == 0, "moe rotate empty rows must return empty");
+    }
+
+    std::cout << "PASS MoE ROT=2048 vectorized 0-ULP guards (DN=0|1, lim=0|7, ordered=0|1, env=0|1, shared)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
@@ -1664,6 +1857,7 @@ int main(int argc, char** argv) {
         check_prefill_nax_buckets();
         check_prefill_model();
         check_folded_t6_shared();
+        check_moe_rotate_2048_guards();
         if (run_bench) {
             bench_decode_union();
             bench_prefill_exact_m2048();

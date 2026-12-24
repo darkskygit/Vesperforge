@@ -38,29 +38,60 @@ struct Routes {
 inline std::vector<Array> rotate(const TrellisLinearEntry& tr, const Array& x,
                                  const Routes& routes, bool dn, bool ordered_x,
                                  int sign_stride, float limit) {
+    const int rows = routes.experts.shape(0);
+    if (rows == 0) {
+        return {mx::zeros({0, tr.k}, mx::float16),
+                mx::zeros({0, tr.k / trellis::rotation_group(tr.rot_in)}, mx::float32)};
+    }
     static const auto kernel = vf::metal_kernel(
         "trellis_moe_rotate", {"x", "signs", "rows", "experts", "order", "limit"},
         {"xh", "xsum"}, trellis::rotate_source,
         std::string(moe_header) + trellis::signs_header + activation_header);
-    const int rows = routes.experts.shape(0);
-    return kernel(
+    static const auto scalar_2048_kernel = vf::metal_kernel(
+        "trellis_moe_rotate_scalar2048", {"x", "signs", "rows", "experts", "order", "limit"},
+        {"xh", "xsum"}, trellis::rotate_source,
+        std::string("#define VF_TRELLIS_ROT2048_SCALAR\n") + moe_header + trellis::signs_header +
+            activation_header);
+    const bool gpu_active = mx::default_device() == mx::Device::gpu;
+    const bool use_vec2048 = tr.rot_in == 2048 && gpu_active && trellis::rotate_2048_vec_enabled();
+    if (use_vec2048) {
+        trellis::rotate_2048_vec_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto& kfn = (tr.rot_in == 2048 && !use_vec2048) ? scalar_2048_kernel : kernel;
+    return kfn(
         {x, tr.isign, Array(rows), routes.experts, routes.order, Array(limit)},
         {{rows, tr.k}, {rows, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
-        trellis::rotate_grid(rows, tr.k, tr.rot_in), trellis::rotate_tgroup(tr.rot_in),
+        trellis::rotate_grid(rows, tr.k, tr.rot_in, use_vec2048),
+        trellis::rotate_tgroup(tr.rot_in, use_vec2048),
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"ORDERED_X", ordered_x},
          {"DN", dn}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
         std::nullopt, false, mx::Device::gpu);
 }
 
 inline std::vector<Array> rotate_shared_prefill(const TrellisLinearEntry& tr, const Array& x) {
+    const int rows = x.shape(0);
+    if (rows == 0) {
+        return {mx::zeros({0, tr.k}, mx::float16),
+                mx::zeros({0, tr.k / trellis::rotation_group(tr.rot_in)}, mx::float32)};
+    }
     static const auto kernel = vf::metal_kernel(
         "trellis_moe_rotate_shared", {"x", "signs", "rows"}, {"xh", "xsum"},
         trellis::rotate_source, trellis::signs_header);
-    const int rows = x.shape(0);
-    return kernel(
+    static const auto scalar_2048_kernel = vf::metal_kernel(
+        "trellis_moe_rotate_shared_scalar2048", {"x", "signs", "rows"}, {"xh", "xsum"},
+        trellis::rotate_source,
+        std::string("#define VF_TRELLIS_ROT2048_SCALAR\n") + trellis::signs_header);
+    const bool gpu_active = mx::default_device() == mx::Device::gpu;
+    const bool use_vec2048 = tr.rot_in == 2048 && gpu_active && trellis::rotate_2048_vec_enabled();
+    if (use_vec2048) {
+        trellis::rotate_2048_vec_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto& kfn = (tr.rot_in == 2048 && !use_vec2048) ? scalar_2048_kernel : kernel;
+    return kfn(
         {x, tr.isign, Array(rows)},
         {{rows, tr.k}, {rows, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
-        trellis::rotate_grid(rows, tr.k, tr.rot_in), trellis::rotate_tgroup(tr.rot_in),
+        trellis::rotate_grid(rows, tr.k, tr.rot_in, use_vec2048),
+        trellis::rotate_tgroup(tr.rot_in, use_vec2048),
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
 }

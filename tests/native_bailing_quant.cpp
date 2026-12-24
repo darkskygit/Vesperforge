@@ -10,10 +10,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -752,6 +755,367 @@ void widen_16_row_exact_parity_isolation_and_poison() {
     std::cout << "PASS 16-row exact fp8 and dense parity, isolation, lazy slice, and qNaN pool poison\n";
 }
 
+struct ScopedEnv {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(std::string key, const char* value) : name(std::move(key)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+    explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+        mx::set_default_device(next);
+    }
+    ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+};
+
+void test_fp8_linear_two_row_guards() {
+    constexpr int n_out = 131;
+    constexpr int k_vec = 512;
+    const auto w_fp8 = fp8({n_out, k_vec}, 9101);
+    const auto s_fp8 = scales({(n_out + 127) / 128, k_vec / 128}, 9102);
+    mx::eval(w_fp8, s_fp8);
+
+    // Pure finite extreme rows (zero NaN) and isolated qNaN row across N=131 and M=1..9,16.
+    for (int m : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+        std::vector<uint16_t> fin_u16(static_cast<size_t>(m) * k_vec);
+        for (int r = 0; r < m; ++r) {
+            for (int c = 0; c < k_vec; ++c) {
+                if (r == 0 && c < 4) {
+                    fin_u16[static_cast<size_t>(r) * k_vec + c] = (c & 1) ? 0x8000u : 0x0001u;
+                } else if (r == 0 && c < 8) {
+                    fin_u16[static_cast<size_t>(r) * k_vec + c] = (c & 1) ? 0x4200u : 0xc200u;
+                } else {
+                    const float v = 0.0625f * static_cast<float>((r * 7 + c) % 9 - 4);
+                    fin_u16[static_cast<size_t>(r) * k_vec + c] =
+                        static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+                }
+            }
+        }
+        const auto x_fin = mx::view(Array(fin_u16.data(), {m, k_vec}, mx::uint16), mx::bfloat16);
+        mx::eval(x_fin);
+
+        Array got_fin(0.0f);
+        Array ref_fin(0.0f);
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+            const uint64_t before = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+            got_fin = fp8_block_linear_metal(x_fin, w_fp8, s_fp8, mx::bfloat16);
+            mx::eval(got_fin);
+            const uint64_t after = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+            if (m <= 8) {
+                check(after == before + 1u, "fp8 two-row must hit for M <= 8");
+            } else {
+                check(after == before, "fp8 two-row must not hit for M > 8");
+            }
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+            const uint64_t before = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+            ref_fin = fp8_block_linear_metal(x_fin, w_fp8, s_fp8, mx::bfloat16);
+            mx::eval(ref_fin);
+            const uint64_t after = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+            check(after == before, "fp8 two-row env=0 must record zero hits");
+        }
+        const auto got_f32 = mx::astype(got_fin, mx::float32);
+        mx::eval(got_f32);
+        for (size_t i = 0; i < got_f32.size(); ++i) {
+            check(std::isfinite(got_f32.data<float>()[i]),
+                  "fp8 two-row finite extreme output must contain zero NaN");
+        }
+        check(bits_equal(got_fin, ref_fin), "fp8 two-row finite extreme 0-ULP mismatch");
+
+        if (m >= 2) {
+            auto nan_u16 = fin_u16;
+            const int poison_row = m - 1;
+            nan_u16[static_cast<size_t>(poison_row) * k_vec + 13] = 0x7fc1u;
+            const auto x_nan = mx::view(Array(nan_u16.data(), {m, k_vec}, mx::uint16), mx::bfloat16);
+            mx::eval(x_nan);
+            Array got_nan(0.0f);
+            Array ref_nan(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+                got_nan = fp8_block_linear_metal(x_nan, w_fp8, s_fp8, mx::bfloat16);
+                mx::eval(got_nan);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+                ref_nan = fp8_block_linear_metal(x_nan, w_fp8, s_fp8, mx::bfloat16);
+                mx::eval(ref_nan);
+            }
+            check(bits_equal(got_nan, ref_nan), "fp8 two-row isolated qNaN 0-ULP mismatch");
+            const auto nan_row_f32 = mx::astype(rows(got_nan, poison_row, poison_row + 1), mx::float32);
+            mx::eval(nan_row_f32);
+            for (int col = 0; col < n_out; ++col) {
+                check(std::isnan(nan_row_f32.data<float>()[col]),
+                      "fp8 two-row isolated qNaN row must produce NaN");
+            }
+            check(bits_equal(rows(got_nan, 0, poison_row), rows(got_fin, 0, poison_row)),
+                  "fp8 two-row qNaN must not pollute clean rows");
+        }
+    }
+
+    // Cross-width M=1 vs M=2 FP32 parity at K=4, N=129 including sub-ULP rounding counterexample.
+    {
+        constexpr int n_k4 = 129;
+        constexpr int k_k4 = 4;
+        std::vector<uint8_t> w_u8(static_cast<size_t>(n_k4) * k_k4, 0x38u);
+        for (size_t i = 0; i < w_u8.size(); ++i) {
+            if (i >= static_cast<size_t>(k_k4)) {
+                w_u8[i] = static_cast<uint8_t>((i * 29u + 7u) % 0x7eu);
+            }
+        }
+        std::vector<float> s_f32(static_cast<size_t>((n_k4 + 127) / 128), 1.50390625f);
+        const Array w_k4(w_u8.data(), {n_k4, k_k4}, mx::uint8);
+        const Array s_k4(s_f32.data(), {(n_k4 + 127) / 128, 1}, mx::float32);
+        const float x_vals[8] = {
+            1.0f, std::ldexp(1.0f, -24), 0.0f, 0.0f,
+            0.25f, -0.5f, 0.75f, -0.125f,
+        };
+        const Array x_m1(x_vals, {1, k_k4}, mx::float32);
+        const Array x_m2(x_vals, {2, k_k4}, mx::float32);
+        mx::eval(w_k4, s_k4, x_m1, x_m2);
+
+        ScopedEnv env1("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+        const auto y_m1 = fp8_block_linear_metal(x_m1, w_k4, s_k4, mx::float32);
+        const auto y_m2 = fp8_block_linear_metal(x_m2, w_k4, s_k4, mx::float32);
+        mx::eval(y_m1, y_m2);
+        check(bits_equal(y_m1, rows(y_m2, 0, 1)),
+              "fp8 K=4 N=129 M=1 vs M=2 row 0 must match at 0 ULP");
+        {
+            ScopedEnv env0("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+            const auto ref_m1 = fp8_block_linear_metal(x_m1, w_k4, s_k4, mx::float32);
+            const auto ref_m2 = fp8_block_linear_metal(x_m2, w_k4, s_k4, mx::float32);
+            mx::eval(ref_m1, ref_m2);
+            check(bits_equal(y_m1, ref_m1) && bits_equal(y_m2, ref_m2),
+                  "fp8 K=4 N=129 env=1 vs env=0 must match at 0 ULP");
+        }
+    }
+
+    // Constant address-space small inputs (x.size() < 8 and w_u8.size() < 8) and n_out == 1 guard.
+    {
+        struct SmallCase {
+            int m;
+            int k;
+            int n;
+            bool expect_hit;
+        };
+        for (const SmallCase tc : {SmallCase{1, 4, 2, true}, {2, 3, 2, true}, {4, 4, 1, false}}) {
+            const auto xs = bf16({tc.m, tc.k}, 9200u + static_cast<uint32_t>(tc.m * 17 + tc.k), 0.5f);
+            const auto ws = fp8({tc.n, tc.k}, 9300u + static_cast<uint32_t>(tc.n * 19 + tc.k));
+            const auto ss = scales({1, 1}, 9400u + static_cast<uint32_t>(tc.k));
+            mx::eval(xs, ws, ss);
+            Array got(0.0f);
+            Array ref(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+                const uint64_t before = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+                got = fp8_block_linear_metal(xs, ws, ss, mx::bfloat16);
+                mx::eval(got);
+                const uint64_t after = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+                check(after == before + (tc.expect_hit ? 1u : 0u),
+                      "fp8 constant-space small case hit count mismatch");
+            }
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+                const uint64_t before = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+                ref = fp8_block_linear_metal(xs, ws, ss, mx::bfloat16);
+                mx::eval(ref);
+                const uint64_t after = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+                check(after == before, "fp8 constant-space small case env=0 must record zero hits");
+            }
+            check(bits_equal(got, ref), "fp8 constant-space small case 0-ULP mismatch");
+        }
+    }
+
+    // Extended parity: VECTOR=false (K=130), FULL_BLOCKS=false (K=132), SG=8 (N=1027),
+    // F32 input, packed parts=3, and fp8_block_split2_metal.
+    {
+        for (const auto [m, n_ext, k_ext, use_f32] : {std::tuple{4, 131, 130, false},
+                                                       std::tuple{4, 131, 132, false},
+                                                       std::tuple{4, 1027, 256, false},
+                                                       std::tuple{4, 131, 256, true}}) {
+            const auto x_ext = use_f32 ? f32({m, k_ext}, 9500u + static_cast<uint32_t>(k_ext), 0.5f)
+                                       : bf16({m, k_ext}, 9500u + static_cast<uint32_t>(k_ext), 0.5f);
+            const auto w_ext = fp8({n_ext, k_ext}, 9600u + static_cast<uint32_t>(n_ext));
+            const auto s_ext = scales({(n_ext + 127) / 128, (k_ext + 127) / 128},
+                                      9700u + static_cast<uint32_t>(k_ext));
+            mx::eval(x_ext, w_ext, s_ext);
+            Array got(0.0f);
+            Array ref(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+                got = fp8_block_linear_metal(x_ext, w_ext, s_ext, mx::bfloat16);
+                mx::eval(got);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+                ref = fp8_block_linear_metal(x_ext, w_ext, s_ext, mx::bfloat16);
+                mx::eval(ref);
+            }
+            check(bits_equal(got, ref), "fp8 extended two-row parity 0-ULP mismatch");
+        }
+
+        // Packed parts=3 and split2 parity at M=4.
+        constexpr int m_pk = 4;
+        constexpr int k_pk = 256;
+        const auto x_pk = bf16({m_pk, k_pk}, 9801, 0.5f);
+        const auto w_p3 = fp8({3 * 128, k_pk}, 9802);
+        const auto s_p3 = scales({3, k_pk / 128}, 9803);
+        const auto w_sp = fp8({259, k_pk}, 9804);
+        const auto s_sp = scales({3, k_pk / 128}, 9805);
+        mx::eval(x_pk, w_p3, s_p3, w_sp, s_sp);
+        Array got_p3(0.0f);
+        Array ref_p3(0.0f);
+        Array got_s0(0.0f);
+        Array got_s1(0.0f);
+        Array ref_s0(0.0f);
+        Array ref_s1(0.0f);
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+            got_p3 = fp8_block_linear_metal(x_pk, w_p3, s_p3, mx::bfloat16, 3);
+            auto sp = fp8_block_split2_metal(x_pk, w_sp, s_sp, 128);
+            got_s0 = sp[0];
+            got_s1 = sp[1];
+            mx::eval(got_p3, got_s0, got_s1);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+            ref_p3 = fp8_block_linear_metal(x_pk, w_p3, s_p3, mx::bfloat16, 3);
+            auto sp = fp8_block_split2_metal(x_pk, w_sp, s_sp, 128);
+            ref_s0 = sp[0];
+            ref_s1 = sp[1];
+            mx::eval(ref_p3, ref_s0, ref_s1);
+        }
+        check(bits_equal(got_p3, ref_p3), "fp8 packed parts=3 two-row 0-ULP mismatch");
+        check(bits_equal(got_s0, ref_s0) && bits_equal(got_s1, ref_s1),
+              "fp8 split2 two-row 0-ULP mismatch");
+    }
+
+    // 1D offset slice with 2-byte alignment (ptr % 8 == 2) and row_contiguous == true.
+    {
+        constexpr int m = 6;
+        const auto flat = bf16({1 + m * k_vec}, 9105, 0.5f);
+        const auto x_off = mx::reshape(mx::slice(flat, {1}, {1 + m * k_vec}), {m, k_vec});
+        mx::eval(x_off);
+        check(x_off.flags().row_contiguous &&
+                  (reinterpret_cast<uintptr_t>(x_off.data<void>()) % 8u) == 2u,
+              "fp8 two-row offset slice must be row_contiguous with ptr % 8 == 2");
+        Array got_off(0.0f);
+        Array ref_off(0.0f);
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+            got_off = fp8_block_linear_metal(x_off, w_fp8, s_fp8, mx::bfloat16);
+            mx::eval(got_off);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+            ref_off = fp8_block_linear_metal(x_off, w_fp8, s_fp8, mx::bfloat16);
+            mx::eval(ref_off);
+        }
+        check(bits_equal(got_off, ref_off), "fp8 two-row offset slice 0-ULP mismatch");
+    }
+
+    // Eight-block qNaN buffer pool poisoning reuse verification.
+    {
+        constexpr int m = 6;
+        const auto x_pool = bf16({m, k_vec}, 9106, 0.5f);
+        Array ref_pool(0.0f);
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+            ref_pool = fp8_block_linear_metal(x_pool, w_fp8, s_fp8, mx::bfloat16);
+            mx::eval(x_pool, ref_pool);
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        std::set<const void*> poison_ptrs;
+        {
+            std::vector<Array> pool;
+            const std::vector<uint16_t> qnan_u16(static_cast<size_t>(m) * n_out, 0x7fc1u);
+            for (int i = 0; i < 8; ++i) {
+                pool.push_back(mx::view(Array(qnan_u16.data(), {m, n_out}, mx::uint16), mx::bfloat16));
+            }
+            mx::eval(pool);
+            mx::synchronize();
+            for (const auto& a : pool) poison_ptrs.insert(a.data<void>());
+        }
+        ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+        const auto got_pool = fp8_block_linear_metal(x_pool, w_fp8, s_fp8, mx::bfloat16);
+        mx::eval(got_pool);
+        mx::synchronize();
+        check(poison_ptrs.count(got_pool.data<void>()) == 1u,
+              "fp8 two-row must reuse qNaN poisoned output pool buffer");
+        check(bits_equal(got_pool, ref_pool), "fp8 two-row qNaN pool reuse 0-ULP mismatch");
+    }
+
+    // Fresh unevaluated lazy strided and negative-stride slices from independent factories.
+    {
+        constexpr int m = 6;
+        const auto wide = bf16({m, 2 * k_vec}, 9107, 0.5f);
+        mx::eval(wide);
+        auto make_strided = [&]() { return mx::slice(wide, {0, 0}, {m, 2 * k_vec}, {1, 2}); };
+        auto make_neg = [&]() {
+            return mx::slice(wide, {m - 1, 2 * k_vec - 1}, {-m - 1, -2 * k_vec - 1}, {-1, -2});
+        };
+        for (const bool neg : {false, true}) {
+            const auto cand_x = neg ? make_neg() : make_strided();
+            check(!cand_x.is_available() && cand_x.status() == Array::unscheduled &&
+                      cand_x.shape(0) == m && cand_x.shape(1) == k_vec,
+                  "fp8 two-row lazy slice must be unscheduled with expected shape before dispatch");
+            Array got_lazy(0.0f);
+            Array ref_lazy(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+                got_lazy = fp8_block_linear_metal(cand_x, w_fp8, s_fp8, mx::bfloat16);
+                mx::eval(got_lazy);
+            }
+            const auto ref_x = mx::contiguous(neg ? make_neg() : make_strided());
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "0");
+                ref_lazy = fp8_block_linear_metal(ref_x, w_fp8, s_fp8, mx::bfloat16);
+                mx::eval(ref_lazy);
+            }
+            check(bits_equal(got_lazy, ref_lazy), "fp8 two-row lazy slice 0-ULP mismatch");
+        }
+    }
+
+    // Single-factor CPU default device negative test must record zero hits.
+    {
+        constexpr int m = 4;
+        const auto x_cpu = bf16({m, k_vec}, 9108, 0.5f);
+        mx::eval(x_cpu);
+        ScopedEnv env("VESPERFORGE_BAILING_FP8_TWO_ROW", "1");
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        const uint64_t before = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+        const auto out = fp8_block_linear_metal(x_cpu, w_fp8, s_fp8, mx::bfloat16);
+        mx::eval(out);
+        const uint64_t after = fp8_linear_two_row_hits.load(std::memory_order_relaxed);
+        check(after == before, "fp8 two-row CPU default device must record zero hits");
+    }
+
+    std::cout << "PASS fp8 linear two-row 0-ULP guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -761,6 +1125,7 @@ int main() {
     packed_projection_parity<2>(768, "packed shared gate/up");
     split_projection_parity();
     widen_16_row_exact_parity_isolation_and_poison();
+    test_fp8_linear_two_row_guards();
     decode();
     prefill();
     packed_routes();
