@@ -1378,6 +1378,189 @@ void test_qwen16_bias_rmsnorm_silu_guards() {
     std::puts("PASS test_qwen16_bias_rmsnorm_silu_guards");
 }
 
+void test_qwen16_bias_residual_guards() {
+    constexpr const char* kEnv = "VESPERFORGE_QWEN16_VAE_FUSED_RESIDUAL";
+    ScopedEnvVar default_env(kEnv, nullptr);
+    const auto memcmp_eq = [](const Array& a, const Array& b) {
+        const Array ac = mx::contiguous(a);
+        const Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return same_bits(ac, bc);
+    };
+    const auto is_compiled = [](const Array& a) {
+        return a.has_primitive() && dynamic_cast<const mx::Compiled*>(&a.primitive()) != nullptr;
+    };
+
+    // A lazy convolution feeds the adds, as in a residual block.
+    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+        const std::string tag = dtype == mx::float32 ? "f32" : "bf16";
+        uint32_t seed = 9400u;
+        const Array x = rand_tensor({1, 16, 16, 24}, seed, dtype, 0.5f);
+        const Array kernel = rand_tensor({24, 3, 3, 24}, seed, dtype);
+        const Array bias = rand_tensor({24}, seed, dtype, 0.05f);
+        const Array residual = rand_tensor({1, 16, 16, 24}, seed, dtype, 0.5f);
+        mx::eval(x, kernel, bias, residual);
+        struct Case {
+            const char* name;
+            mx::Device device;
+            const char* env;
+            uint64_t hits;
+        };
+        for (const auto& c : {Case{"gpu", mx::Device::gpu, nullptr, 1},
+                              Case{"gpu_env0", mx::Device::gpu, "0", 0},
+                              Case{"cpu", mx::Device::cpu, nullptr, 0}}) {
+            ScopedDefaultDevice device(c.device);
+            ScopedEnvVar env(kEnv, c.env);
+            const Array conv = mx::conv2d(x, kernel, {1, 1}, {1, 1});
+            const uint64_t before = qwen16_bias_residual_hits();
+            const Array got = qwen16_bias_residual(conv, bias, residual);
+            const std::string label = "qwen16_bias_residual_" + tag + "_" + c.name;
+            check(qwen16_bias_residual_hits() == before + c.hits, (label + "_hits").c_str());
+            check(is_compiled(got) == (c.hits != 0), (label + "_compiled_primitive").c_str());
+            check(memcmp_eq(got, (conv + bias) + residual), (label + "_0_ulp").c_str());
+        }
+    }
+
+    // Every BF16 bit pattern passes through each operand against finite, signed zero and subnormal values.
+    {
+        constexpr int channels = 16;
+        constexpr std::array<uint16_t, channels> edge{
+            0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080,
+            0x3f80, 0xbf80, 0x3eaa, 0xc2b1, 0x7f7f, 0xff7f, 0x4049, 0xb727,
+        };
+        const mx::Shape shape{1, 64, 64, channels};
+        std::vector<uint16_t> all(65536);
+        std::vector<uint16_t> other(65536);
+        for (size_t i = 0; i < all.size(); ++i) {
+            all[i] = static_cast<uint16_t>(i);
+            other[i] = edge[(i / channels + i) % channels];
+        }
+        const Array patterns = mx::view(Array(all.data(), shape, mx::uint16), mx::bfloat16);
+        const Array values = mx::view(Array(other.data(), shape, mx::uint16), mx::bfloat16);
+        const Array bias = mx::view(Array(edge.data(), {channels}, mx::uint16), mx::bfloat16);
+        mx::eval(patterns, values, bias);
+        check(memcmp_eq(qwen16_bias_residual(patterns, bias, values), (patterns + bias) + values),
+              "qwen16_bias_residual_all_bf16_conv_patterns_0_ulp");
+        check(memcmp_eq(qwen16_bias_residual(values, bias, patterns), (values + bias) + patterns),
+              "qwen16_bias_residual_all_bf16_residual_patterns_0_ulp");
+    }
+
+    // FP32 signed zero, subnormal, extreme and qNaN bits.
+    {
+        constexpr std::array<uint32_t, 12> edge{
+            0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007fffff, 0x807fffff,
+            0x00800000, 0x7f7fffff, 0xff7fffff, 0x3eaaaaab, 0xc2b10000, 0x7fc01234,
+        };
+        constexpr int n = static_cast<int>(edge.size());
+        std::vector<uint32_t> xb;
+        std::vector<uint32_t> rb;
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < n; ++j) {
+                for (int k = 0; k < n; ++k) {
+                    // Keep one NaN operand per element. The payload of a NaN pair is unspecified.
+                    xb.push_back(edge[static_cast<size_t>(j == n - 1 ? 0 : i)]);
+                    rb.push_back(edge[static_cast<size_t>(j)]);
+                }
+            }
+        }
+        auto bias_bits = edge;
+        bias_bits[n - 1] = 0xbf800000;
+        const Array x = mx::view(Array(xb.data(), {1, n, n, n}, mx::uint32), mx::float32);
+        const Array r = mx::view(Array(rb.data(), {1, n, n, n}, mx::uint32), mx::float32);
+        const Array b = mx::view(Array(bias_bits.data(), {n}, mx::uint32), mx::float32);
+        mx::eval(x, r, b);
+        check(memcmp_eq(qwen16_bias_residual(x, b, r), (x + b) + r), "qwen16_bias_residual_f32_edge_bits_0_ulp");
+    }
+
+    // Decoding fuses each of the 14 residual blocks when untiled and none when tiled.
+    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+        const std::string tag = dtype == mx::float32 ? "f32" : "bf16";
+        Qwen16VaeConfig cfg;
+        cfg.base_dim = 8;
+        Weights raw;
+        raw.tensors = build_synthetic_vae_maps(cfg, 9500, dtype).diffusers;
+        const auto tiled = load_qwen16_vae_from_weights(raw, cfg);
+        cfg.tile_size = 0;
+        const auto untiled = load_qwen16_vae_from_weights(raw, cfg);
+        const Array latent = mx::random::normal({1, 16, 35, 37}, mx::float32, mx::random::key(9501));
+        const Array small = mx::random::normal({1, 16, 8, 8}, mx::float32, mx::random::key(9502));
+        mx::eval(latent, small);
+
+        uint32_t seed = 9503u;
+        const Array h = rand_tensor({1, 8, 8, 32}, seed, dtype);
+        const std::string block = "decoder.mid_block.resnets.0";
+        check(is_compiled(resblock_2d(h, untiled.weights, block, true)),
+              ("qwen16_untiled_resblock_ends_in_compiled_" + tag).c_str());
+        check(!is_compiled(resblock_2d(h, untiled.weights, block, false)),
+              ("qwen16_tiled_resblock_keeps_stock_adds_" + tag).c_str());
+
+        struct Case {
+            const char* name;
+            const Qwen16VaeWeights* vae;
+            const Array* latent;
+            mx::Device device;
+            uint64_t hits;
+        };
+        for (const auto& c : {Case{"untiled", &untiled, &latent, mx::Device::gpu, 14},
+                              Case{"single_tile", &tiled, &small, mx::Device::gpu, 14},
+                              Case{"tiled", &tiled, &latent, mx::Device::gpu, 0},
+                              Case{"cpu", &untiled, &small, mx::Device::cpu, 0}}) {
+            ScopedDefaultDevice device(c.device);
+            const std::string label = std::string("qwen16_decode_residual_") + c.name + "_" + tag;
+            uint64_t before = qwen16_bias_residual_hits();
+            const Array got = decode_qwen16_latent(*c.vae, *c.latent);
+            check(qwen16_bias_residual_hits() == before + c.hits, (label + "_hits").c_str());
+            ScopedEnvVar off(kEnv, "0");
+            before = qwen16_bias_residual_hits();
+            const Array stock = decode_qwen16_latent(*c.vae, *c.latent);
+            check(qwen16_bias_residual_hits() == before, (label + "_env0_hits").c_str());
+            check(memcmp_eq(got, stock), (label + "_0_ulp").c_str());
+        }
+    }
+}
+
+void test_qwen16_bias_residual_peak_memory() {
+    constexpr const char* kEnv = "VESPERFORGE_QWEN16_VAE_FUSED_RESIDUAL";
+    const auto peak = [](const char* env, const auto& run) {
+        ScopedEnvVar scope(kEnv, env);
+        mx::eval(run());
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        mx::eval(run());
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+        const std::string tag = dtype == mx::float32 ? "f32" : "bf16";
+        Qwen16VaeConfig cfg;
+        cfg.base_dim = 32;
+        cfg.tile_size = 0;
+        Weights raw;
+        raw.tensors = build_synthetic_vae_maps(cfg, 9600, dtype).diffusers;
+        const auto vae = load_qwen16_vae_from_weights(raw, cfg);
+        uint32_t seed = 9601u;
+        const Array block_input = rand_tensor({1, 128, 128, 32}, seed, dtype);
+        const Array latent = mx::random::normal({1, 16, 64, 64}, mx::float32, mx::random::key(9602));
+        mx::eval(block_input, latent);
+        const auto block = [&] {
+            return resblock_2d(block_input, vae.weights, "decoder.up_blocks.3.resnets.1", true);
+        };
+        const auto decode = [&] { return decode_qwen16_latent(vae, latent); };
+        const size_t block_stock = peak("0", block);
+        const size_t block_fused = peak(nullptr, block);
+        const size_t decode_stock = peak("0", decode);
+        const size_t decode_fused = peak(nullptr, decode);
+        std::printf("Qwen16 residual %s MLX peak: block %zu -> %zu, 512px decode %zu -> %zu bytes\n",
+                    tag.c_str(), block_stock, block_fused, decode_stock, decode_fused);
+        check(block_fused <= block_stock, ("qwen16_bias_residual_block_peak_" + tag).c_str());
+        check(decode_fused <= decode_stock, ("qwen16_bias_residual_decode_peak_" + tag).c_str());
+    }
+    mx::clear_cache();
+}
+
 } // namespace
 
 int main() {
@@ -1397,5 +1580,7 @@ int main() {
     test_qwen16_vae_pipeline_modes();
     test_qwen16_fused_upsample_and_rmsnorm_silu_guards();
     test_qwen16_bias_rmsnorm_silu_guards();
+    test_qwen16_bias_residual_guards();
+    test_qwen16_bias_residual_peak_memory();
     return failures == 0 ? 0 : 1;
 }

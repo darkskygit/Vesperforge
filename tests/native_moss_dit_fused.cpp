@@ -10,6 +10,8 @@
 #include "image_projection.hpp"
 #include "moss_dit.hpp"
 
+#include <mlx/primitives.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -1046,6 +1049,162 @@ bool test_fused_situ_and_qk_rope_vec4_guards() {
     return true;
 }
 
+bool test_text_situ() {
+    constexpr const char* kEnv = "VESPERFORGE_MOSS_TEXT_FUSED_SITU";
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+    const auto fail = [](const std::string& what) {
+        std::fprintf(stderr, "FAIL text_situ: %s\n", what.c_str());
+        return false;
+    };
+    const auto is_compiled = [](const Array& a) {
+        return a.has_primitive() && dynamic_cast<const mx::Compiled*>(&a.primitive()) != nullptr;
+    };
+    const auto stock = [](const Array& x, const Array& gate) {
+        return (4.0f * mx::tanh(gate / 4.0f) * mx::sigmoid(gate)) * (25.0f * mx::tanh(x / 25.0f));
+    };
+    ScopedEnv default_env(kEnv, nullptr);
+
+    struct Case {
+        const char* name;
+        mx::Device device;
+        const char* env;
+        uint64_t hits;
+    };
+    const std::array cases{
+        Case{"gpu", mx::Device::gpu, nullptr, 1},
+        Case{"gpu_env0", mx::Device::gpu, "0", 0},
+        Case{"cpu", mx::Device::cpu, nullptr, 0},
+    };
+
+    // Lazy projections feed the activation, as in a text projection block.
+    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+        const auto normal = [&](const mx::Shape& shape, uint64_t key) {
+            auto a = mx::astype(mx::random::normal(shape, mx::float32, mx::random::key(key)), dtype);
+            mx::eval(a);
+            return a;
+        };
+        const auto y = normal({37, 64}, 9701);
+        const auto up_w = normal({64, 512}, 9702);
+        const auto gate_w = normal({64, 512}, 9703);
+        for (const auto& c : cases) {
+            ScopedDev device(c.device);
+            ScopedEnv env(kEnv, c.env);
+            const auto up = mx::matmul(y, up_w);
+            const auto gate = mx::matmul(y, gate_w);
+            const uint64_t before = moss_text_situ_count();
+            const auto got = text_situ(up, gate);
+            const std::string label = std::string("text_situ_") + c.name + (dtype == mx::float32 ? "_f32" : "_bf16");
+            if (moss_text_situ_count() != before + c.hits || is_compiled(got) != (c.hits != 0)) {
+                return fail(label + " took the wrong route");
+            }
+            if (!assert_bitwise_equal(label.c_str(), got, stock(up, gate))) {
+                return false;
+            }
+        }
+    }
+
+    // Every BF16 bit pattern passes through each operand, plus signed zero, subnormal, infinity and qNaN pairs.
+    {
+        constexpr int ffn = 512;
+        const auto edges = situ_edge_input(ffn);
+        const auto edge_up = mx::slice(edges, {0, 0}, {2, ffn});
+        const auto edge_gate = mx::slice(edges, {0, ffn}, {2, 2 * ffn});
+        constexpr std::array<uint16_t, 8> finite{0x0000, 0x8000, 0x0001, 0x807f, 0x3f80, 0xc080, 0x42b0, 0xff7f};
+        std::vector<uint16_t> all(65536);
+        std::vector<uint16_t> other(65536);
+        for (size_t i = 0; i < all.size(); ++i) {
+            all[i] = static_cast<uint16_t>(i);
+            other[i] = finite[(i / finite.size() + i) % finite.size()];
+        }
+        const auto patterns = mx::view(Array(all.data(), {128, ffn}, mx::uint16), mx::bfloat16);
+        const auto values = mx::view(Array(other.data(), {128, ffn}, mx::uint16), mx::bfloat16);
+        mx::eval(edge_up, edge_gate, patterns, values);
+        const auto edge_up32 = mx::astype(edge_up, mx::float32);
+        const auto edge_gate32 = mx::astype(edge_gate, mx::float32);
+        for (const auto& [label, up, gate] : {
+                 std::tuple{"text_situ_edges_bf16", edge_up, edge_gate},
+                 std::tuple{"text_situ_edges_f32", edge_up32, edge_gate32},
+                 std::tuple{"text_situ_all_bf16_up_patterns", patterns, values},
+                 std::tuple{"text_situ_all_bf16_gate_patterns", values, patterns},
+             }) {
+            const auto got = text_situ(up, gate);
+            if (!is_compiled(got)) {
+                return fail(std::string(label) + " did not emit a Compiled primitive");
+            }
+            if (!assert_bitwise_equal(label, got, stock(up, gate))) {
+                return false;
+            }
+        }
+    }
+
+    // The production text projection fuses both blocks, matches stock and does not raise peak memory.
+    DitConfig cfg{};
+    cfg.hidden = 256;
+    cfg.heads = 2;
+    cfg.head_dim = 128;
+    cfg.ffn = 4096;
+    Weights w;
+    uint64_t seed = 9800;
+    const auto add = [&](const std::string& name, const mx::Shape& shape, float scale) {
+        auto a = mx::astype(mx::random::normal(shape, mx::float32, mx::random::key(++seed)) * scale, mx::bfloat16);
+        mx::eval(a);
+        w.tensors.emplace(name, std::move(a));
+    };
+    add("text_embedder.proj.weight", {cfg.hidden, 64}, 0.1f);
+    add("text_embedder.proj.bias", {cfg.hidden}, 0.01f);
+    for (int b = 0; b < 2; ++b) {
+        const auto p = "text_embedder.blocks." + std::to_string(b);
+        add(p + ".qkv.weight", {3 * cfg.hidden, cfg.hidden}, 0.05f);
+        add(p + ".proj.weight", {cfg.hidden, cfg.hidden}, 0.05f);
+        add(p + ".ffn_up.weight", {cfg.ffn, cfg.hidden}, 0.05f);
+        add(p + ".ffn_gate.weight", {cfg.ffn, cfg.hidden}, 0.05f);
+        add(p + ".ffn_down.weight", {cfg.hidden, cfg.ffn}, 0.05f);
+        add(p + ".norm1.weight", {cfg.hidden}, 1.0f);
+        add(p + ".norm2.weight", {cfg.hidden}, 1.0f);
+        add(p + ".q_norm.weight", {cfg.head_dim}, 1.0f);
+        add(p + ".k_norm.weight", {cfg.head_dim}, 1.0f);
+    }
+    const auto encoded = mx::astype(
+        mx::random::normal({256, 64}, mx::float32, mx::random::key(9900)), mx::bfloat16);
+    mx::eval(encoded);
+    for (const auto& c : cases) {
+        ScopedDev device(c.device);
+        const auto project = [&] { return build_denoiser_context(w, cfg, encoded, 4, 4).text; };
+        const auto reference = [&] {
+            ScopedEnv off(kEnv, "0");
+            return project();
+        }();
+        ScopedEnv env(kEnv, c.env);
+        const uint64_t before = moss_text_situ_count();
+        const auto got = project();
+        if (moss_text_situ_count() != before + 2 * c.hits) {
+            return fail(std::string("text projection hit count on ") + c.name);
+        }
+        if (!assert_bitwise_equal((std::string("text_projection_") + c.name).c_str(), got, reference)) {
+            return false;
+        }
+    }
+    const auto peak = [&](const char* env_value) {
+        ScopedEnv env(kEnv, env_value);
+        (void)build_denoiser_context(w, cfg, encoded, 4, 4);
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        (void)build_denoiser_context(w, cfg, encoded, 4, 4);
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    const size_t stock_peak = peak("0");
+    const size_t fused_peak = peak(nullptr);
+    std::printf("text_projection MLX peak: %zu -> %zu bytes\n", stock_peak, fused_peak);
+    return fused_peak <= stock_peak || fail("fused text projection raised peak memory");
+}
+
 } // namespace
 
 int main() {
@@ -1053,6 +1212,7 @@ int main() {
     bool ok = true;
     ok = ok && test_compiled_situ_parity();
     ok = ok && test_fused_situ_and_qk_rope_vec4_guards();
+    ok = ok && test_text_situ();
     ok = ok && test_qk_norm_rope_parity();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();

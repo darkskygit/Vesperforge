@@ -181,6 +181,20 @@ bool moss_fused_situ_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
+bool moss_text_fused_situ_enabled() {
+    // Select stock text projection SiTU with VESPERFORGE_MOSS_TEXT_FUSED_SITU=0.
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_MOSS_TEXT_FUSED_SITU");
+    return !(value && std::string_view(value) == "0");
+}
+
+std::atomic<uint64_t>& moss_text_situ_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
 std::atomic<uint64_t>& moss_dit_situ_vec4_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
@@ -330,6 +344,22 @@ uint64_t moss_dit_situ_vec4_dispatch_count() {
 
 uint64_t moss_qk_norm_rope_vec4_dispatch_count() {
     return moss_qk_norm_rope_vec4_counter().load(std::memory_order_relaxed);
+}
+
+uint64_t moss_text_situ_count() {
+    return moss_text_situ_counter().load(std::memory_order_relaxed);
+}
+
+Array text_situ(const Array& up, const Array& gate) {
+    if (moss_text_fused_situ_enabled() && up.shape() == gate.shape() && up.dtype() == gate.dtype() &&
+        (up.dtype() == mx::float32 || up.dtype() == mx::bfloat16)) {
+        static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{situ(inputs[0], inputs[1])};
+        }, true);
+        moss_text_situ_counter().fetch_add(1, std::memory_order_relaxed);
+        return compiled({up, gate})[0];
+    }
+    return situ(up, gate);
 }
 
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats) {
@@ -545,7 +575,7 @@ Array text_projection(const Weights& w, const Array& encoded, const Array& cos, 
         const auto ffn_gate = y_qx
             ? vf::image_proj::linear_auto_shared(y, &*y_qx, w, gate_key)
             : dit_linear(w, y, gate_key);
-        x = x + dit_linear(w, situ(ffn_up, ffn_gate), name + ".ffn_down");
+        x = x + dit_linear(w, text_situ(ffn_up, ffn_gate), name + ".ffn_down");
     }
     return x;
 }

@@ -57,8 +57,12 @@ Array qwen16_rms_norm_silu(const Array& x, const Array& gamma);
 // Fused channel-last bias add, RMSNorm (eps=1e-12), and SiLU for BF16 NHWC tensors.
 Array qwen16_bias_rms_norm_silu(const Array& x, const Array& bias, const Array& gamma);
 
+// Fused (x + bias) + residual for NHWC tensors after an untiled residual block convolution.
+Array qwen16_bias_residual(const Array& x, const Array& bias, const Array& residual);
+
 uint64_t qwen16_upsample2x_hits() noexcept;
 uint64_t qwen16_rms_norm_silu_hits() noexcept;
 uint64_t qwen16_bias_rms_norm_silu_hits() noexcept;
+uint64_t qwen16_bias_residual_hits() noexcept;
 
 } // namespace vf::image_vae16

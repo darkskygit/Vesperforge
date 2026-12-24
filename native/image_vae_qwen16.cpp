@@ -27,10 +27,20 @@ thread_local uint64_t g_qwen16_vae_pipe_steps = 0;
 std::atomic<uint64_t> g_qwen16_upsample2x_hits{0};
 std::atomic<uint64_t> g_qwen16_rms_norm_silu_hits{0};
 std::atomic<uint64_t> g_qwen16_bias_rms_norm_silu_hits{0};
+std::atomic<uint64_t> g_qwen16_bias_residual_hits{0};
 
 // Set VESPERFORGE_QWEN16_VAE_FUSED=0 to disable fused Qwen16 VAE Metal kernels.
 bool qwen16_vae_fused_enabled() {
     const char* value = std::getenv("VESPERFORGE_QWEN16_VAE_FUSED");
+    return !(value && std::string_view(value) == "0");
+}
+
+// Set VESPERFORGE_QWEN16_VAE_FUSED_RESIDUAL=0 to select stock bias and residual adds.
+bool qwen16_vae_fused_residual_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_QWEN16_VAE_FUSED_RESIDUAL");
     return !(value && std::string_view(value) == "0");
 }
 
@@ -404,7 +414,8 @@ Array conv2d_nhwc(const Array& x, const Weights& w, const std::string& prefix, i
     return y;
 }
 
-Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix,
+// A tile evaluates as one lazy graph, where the fused residual raises peak memory, so only untiled decoding fuses it.
+Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix, bool untiled,
                   std::vector<Array>* pipe_prev = nullptr) {
     const std::string sc = prefix + ".conv_shortcut";
     const Array residual = w.has(sc + ".weight") ? conv2d_nhwc(x, w, sc, 0) : x;
@@ -425,7 +436,13 @@ Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix,
         }
         h = qwen16_rms_norm_silu(h, w.get(norm2_gamma_key));
     }
-    h = conv2d_nhwc(h, w, prefix + ".conv2", 1);
+    const std::string conv2_prefix = prefix + ".conv2";
+    const std::string conv2_bias_key = conv2_prefix + ".bias";
+    if (untiled && w.has(conv2_bias_key)) {
+        h = mx::conv2d(h, w.get(conv2_prefix + ".weight"), {1, 1}, {1, 1});
+        return qwen16_bias_residual(h, w.get(conv2_bias_key), residual);
+    }
+    h = conv2d_nhwc(h, w, conv2_prefix, 1);
     return h + residual;
 }
 
@@ -458,9 +475,9 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
     x = conv2d_nhwc(x, w, "post_quant_conv", 0);
     x = conv2d_nhwc(x, w, "decoder.conv_in", 1);
 
-    x = resblock_2d(x, w, "decoder.mid_block.resnets.0", pipe_prev);
+    x = resblock_2d(x, w, "decoder.mid_block.resnets.0", eval_stages, pipe_prev);
     x = mid_attention_2d(x, w, "decoder.mid_block.attentions.0");
-    x = resblock_2d(x, w, "decoder.mid_block.resnets.1", pipe_prev);
+    x = resblock_2d(x, w, "decoder.mid_block.resnets.1", eval_stages, pipe_prev);
     if (pipe_prev) {
         pipe_stage_step(*pipe_prev, {x});
     }
@@ -471,7 +488,7 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
         const bool eval_blocks = eval_stages &&
             int64_t{x.shape(0)} * x.shape(1) * x.shape(2) > 256 * 256;
         for (int r = 0; r <= cfg.num_res_blocks; ++r) {
-            x = resblock_2d(x, w, up + ".resnets." + std::to_string(r), pipe_prev);
+            x = resblock_2d(x, w, up + ".resnets." + std::to_string(r), eval_stages, pipe_prev);
             if (pipe_prev) {
                 pipe_stage_step(*pipe_prev, {x});
             } else if (eval_blocks && (r < cfg.num_res_blocks || b + 1 < num_stages)) {
@@ -557,6 +574,25 @@ uint64_t qwen16_rms_norm_silu_hits() noexcept {
 
 uint64_t qwen16_bias_rms_norm_silu_hits() noexcept {
     return g_qwen16_bias_rms_norm_silu_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t qwen16_bias_residual_hits() noexcept {
+    return g_qwen16_bias_residual_hits.load(std::memory_order_relaxed);
+}
+
+Array qwen16_bias_residual(const Array& x, const Array& bias, const Array& residual) {
+    if (qwen16_vae_fused_residual_enabled() &&
+        (x.dtype() == mx::bfloat16 || x.dtype() == mx::float32) &&
+        bias.dtype() == x.dtype() && residual.dtype() == x.dtype() &&
+        x.ndim() == 4 && residual.shape() == x.shape() &&
+        bias.ndim() == 1 && bias.shape(0) == x.shape(-1)) {
+        static const auto compiled = mx::compile(+[](const std::vector<Array>& in) {
+            return std::vector<Array>{(in[0] + in[1]) + in[2]};
+        }, true);
+        g_qwen16_bias_residual_hits.fetch_add(1, std::memory_order_relaxed);
+        return compiled({x, bias, residual})[0];
+    }
+    return (x + bias) + residual;
 }
 
 Array qwen16_upsample2x(const Array& x) {

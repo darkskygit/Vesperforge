@@ -128,6 +128,9 @@ bool advance_dit_blocks(
 
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats);
 
+// SiTU over the separate up and gate projections of a text projection block.
+Array text_situ(const Array& up, const Array& gate);
+
 std::pair<Array, Array> qk_norm_rope_fused(
     const Array& qkv,
     const Array& q_norm_weight,
@@ -139,6 +142,7 @@ std::pair<Array, Array> qk_norm_rope_fused(
     bool round_norm = true);
 
 uint64_t moss_dit_situ_vec4_dispatch_count();
+uint64_t moss_text_situ_count();
 uint64_t moss_qk_norm_rope_vec4_dispatch_count();
 
 DitStepOutput finish_dit_step(
