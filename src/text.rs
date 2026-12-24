@@ -6421,17 +6421,25 @@ impl TextSession<'_> {
             self.model.uses_mrope(),
         )?;
         self.reset_prefill()?;
-        let pages = if let Some(provider) = &paging {
-            let layers = provider.layers() as u64;
-            let pages = qsa_snapshot_slots(restored, layers);
-            let growth = (layers * pages as u64 * CELL_BYTES as u64)
-                .saturating_add(self.projected_kv_growth(0, restored).saturating_sub(
-                    layers * restored as u64 * (CELL_BYTES as u64 / 32),
-                ));
-            self.model.maybe_evict_resident_tables(false, restored, growth)?;
-            pages
+        let paged_layers = paging.as_ref().map(|provider| provider.layers() as u64);
+        let configured = configured_qsa_snapshot_slots();
+        let available = crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
+        let plan = plan_snapshot_prefill_growth(
+            self.model.kind,
+            self.kv_limits(0),
+            self.mtp,
+            restored,
+            &tokens,
+            paged_layers,
+            configured,
+            available,
+        );
+        self.model.maybe_evict_resident_tables(false, plan.projected_tokens, plan.growth)?;
+        let pages = if let Some(layers) = paged_layers {
+            let post_evict_available =
+                crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
+            plan.finalize_pages(layers, configured, post_evict_available)
         } else {
-            self.probe_kv_growth(0, restored)?;
             0
         };
         let mut raw_importer: *mut c_void = std::ptr::null_mut();
@@ -6513,12 +6521,15 @@ impl TextSession<'_> {
         }
     }
 
-    fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
-        let limits = self.prior_kv_limit.map(|old| {
+    fn kv_limits(&self, current: usize) -> Option<(usize, usize)> {
+        self.prior_kv_limit.map(|old| {
             let allocated_limit = if current <= old { old } else { self.context_len };
             (allocated_limit, self.context_len)
-        });
-        projected_kv_growth(self.model.kind, current, projected, limits, self.mtp)
+        })
+    }
+
+    fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
+        projected_kv_growth(self.model.kind, current, projected, self.kv_limits(current), self.mtp)
     }
 
     fn probe_kv_growth(&self, current: usize, projected: usize) -> Result<(), TextError> {
@@ -8701,17 +8712,144 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
     indexed_checkpoint_bytes(path)
 }
 
-fn qsa_snapshot_slots(restored: usize, layers: u64) -> i32 {
+const QSA_PAGE_ROWS: usize = 32;
+const QSA_SNAPSHOT_RESERVE_PAGES: usize = 256;
+const QSA_SNAPSHOT_FALLBACK_MAX_BYTES: u64 = 8 << 30;
+
+fn configured_qsa_snapshot_slots() -> Option<usize> {
     // VESPERFORGE_QSA_PAGED_SLOTS sets the initial per-layer budget for cold and dirty slots.
-    let configured = env::var("VESPERFORGE_QSA_PAGED_SLOTS")
+    env::var("VESPERFORGE_QSA_PAGED_SLOTS")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&pages| pages > 0);
-    let default = crate::bench_memory::live_memory_pressure().map_or(2048, |(available, _)| {
-        (available / 16 / (layers * CELL_BYTES as u64)).clamp(1, 8192) as usize
+        .filter(|&pages| pages > 0)
+}
+
+fn qsa_snapshot_slots_demand(
+    restored: usize,
+    total_tokens: usize,
+    layers: u64,
+    configured: Option<usize>,
+    available_memory: Option<u64>,
+) -> i32 {
+    let max_pages = i32::MAX as usize / QSA_PAGE_ROWS;
+    if let Some(pages) = configured.filter(|&pages| pages > 0) {
+        return pages.min(max_pages) as i32;
+    }
+    let per_page = layers.max(1).saturating_mul(CELL_BYTES as u64);
+    let default = available_memory.map_or(2048, |available| {
+        (available / 16 / per_page).clamp(1, 8192) as usize
     });
-    configured.unwrap_or_else(|| default.min(restored / 32 + 256))
-        .min(i32::MAX as usize / 32) as i32
+    let cold_slots = default.min((restored / QSA_PAGE_ROWS).saturating_add(QSA_SNAPSHOT_RESERVE_PAGES));
+    let dirty_pages = total_tokens.saturating_sub(restored).div_ceil(QSA_PAGE_ROWS);
+    cold_slots.saturating_add(dirty_pages).min(max_pages) as i32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotPrefillPlan {
+    demand_pages: i32,
+    projected_tokens: usize,
+    growth: u64,
+}
+
+impl SnapshotPrefillPlan {
+    fn finalize_pages(
+        self,
+        layers: u64,
+        configured: Option<usize>,
+        post_evict_available: Option<u64>,
+    ) -> i32 {
+        let max_pages = i32::MAX as usize / QSA_PAGE_ROWS;
+        if let Some(pages) = configured.filter(|&pages| pages > 0) {
+            return pages.min(max_pages) as i32;
+        }
+        let demand = self.demand_pages.max(0) as usize;
+        if demand == 0 {
+            return 0;
+        }
+        let per_page = layers.max(1).saturating_mul(CELL_BYTES as u64);
+        let max_bytes =
+            post_evict_available.map_or(QSA_SNAPSHOT_FALLBACK_MAX_BYTES, |available| available / 2);
+        let memory_cap = (max_bytes / per_page).clamp(1, max_pages as u64) as usize;
+        demand.min(memory_cap).min(max_pages) as i32
+    }
+}
+
+fn kv_capacity_growth_rows(old: usize, end: usize, old_limit: usize, limit: usize) -> u64 {
+    let rounded = |value: usize| match value {
+        0 => 0,
+        1..=65536 => value.max(256).next_power_of_two(),
+        _ => value.next_multiple_of(65536),
+    };
+    let held = rounded(old).min(old_limit);
+    let wanted = if limit < usize::MAX && end >= limit.div_ceil(2) {
+        limit
+    } else {
+        rounded(end).min(limit)
+    };
+    if end <= held { 0 } else { wanted.saturating_sub(held) as u64 }
+}
+
+fn snapshot_paged_kv_growth(
+    restored: usize,
+    total_tokens: usize,
+    layers: u64,
+    pages: i32,
+    limits: Option<(usize, usize)>,
+    resident_growth: u64,
+) -> u64 {
+    let dirty_pages = total_tokens.saturating_sub(restored).div_ceil(QSA_PAGE_ROWS);
+    let projected_pages = (pages.max(0) as usize).max(dirty_pages) as u64;
+    let pool_bytes = layers
+        .saturating_mul(projected_pages)
+        .saturating_mul(CELL_BYTES as u64);
+    let (old_limit, limit) = limits.unwrap_or((usize::MAX, usize::MAX));
+    let trunk_rows = kv_capacity_growth_rows(0, total_tokens, old_limit, limit);
+    let trunk_bytes = layers
+        .saturating_mul(trunk_rows)
+        .saturating_mul(CELL_BYTES as u64 / QSA_PAGE_ROWS as u64);
+    pool_bytes.saturating_add(resident_growth.saturating_sub(trunk_bytes))
+}
+
+fn plan_snapshot_prefill_growth(
+    kind: ModelKind,
+    limits: Option<(usize, usize)>,
+    mtp: bool,
+    restored: usize,
+    tokens: &[u32],
+    paged_layers: Option<u64>,
+    configured_slots: Option<usize>,
+    available_memory: Option<u64>,
+) -> SnapshotPrefillPlan {
+    let total_tokens = tokens.len();
+    let resident_growth = projected_kv_growth(kind, 0, total_tokens, limits, mtp);
+    if let Some(layers) = paged_layers {
+        let demand_pages = qsa_snapshot_slots_demand(
+            restored,
+            total_tokens,
+            layers,
+            configured_slots,
+            available_memory,
+        );
+        let growth = snapshot_paged_kv_growth(
+            restored,
+            total_tokens,
+            layers,
+            demand_pages,
+            limits,
+            resident_growth,
+        );
+        SnapshotPrefillPlan {
+            demand_pages,
+            projected_tokens: total_tokens,
+            growth,
+        }
+    } else {
+        SnapshotPrefillPlan {
+            demand_pages: 0,
+            projected_tokens: total_tokens,
+            growth: resident_growth,
+        }
+    }
 }
 
 fn recommended_working_set() -> u64 {
@@ -8727,17 +8865,7 @@ fn projected_kv_growth(
     mtp: bool,
 ) -> u64 {
     let (old_limit, limit) = limits.unwrap_or((usize::MAX, usize::MAX));
-    let rounded = |end: usize| match end {
-        0 => 0,
-        1..=65536 => end.max(256).next_power_of_two(),
-        _ => end.next_multiple_of(65536),
-    };
-    let growth = |old: usize, end: usize, old_limit: usize, limit: usize| {
-        let held = rounded(old).min(old_limit);
-        let wanted = if limit < usize::MAX && end >= limit.div_ceil(2) { limit } else { rounded(end).min(limit) };
-        if end <= held { 0 } else { wanted.saturating_sub(held) as u64 }
-    };
-    let rows = growth(current, projected, old_limit, limit);
+    let rows = kv_capacity_growth_rows(current, projected, old_limit, limit);
     let mtp = u64::from(mtp);
     match kind {
         ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
@@ -8757,7 +8885,12 @@ fn projected_kv_growth(
         }
         ModelKind::Qwen27 => rows * qwen27_kv_bytes_per_token(mtp != 0),
         ModelKind::Glm53 => {
-            let pools = growth(current / 4, projected / 4, old_limit.div_ceil(4), limit.div_ceil(4));
+            let pools = kv_capacity_growth_rows(
+                current / 4,
+                projected / 4,
+                old_limit.div_ceil(4),
+                limit.div_ceil(4),
+            );
             (11 + mtp) * (rows * 512 * 2 + pools * 128 * 2)
         }
         _ => 0,
@@ -12408,6 +12541,281 @@ mod tests {
                            _ => 156 * bytes + 200 * index_bytes,
                        });
         }
+    }
+
+    #[test]
+    fn qsa_snapshot_slots_covers_restored_and_append_pages_without_overflow() {
+        let gib = 1_u64 << 30;
+        let layers = 10_u64;
+        let per_page = layers * CELL_BYTES as u64;
+        let max_pages = (i32::MAX as usize / QSA_PAGE_ROWS) as i32;
+        for (available, default_budget) in [
+            (None, 2048_usize),
+            (Some(64 * gib), ((64 * gib) / 16 / per_page).clamp(1, 8192) as usize),
+            (Some(16 * gib), ((16 * gib) / 16 / per_page).clamp(1, 8192) as usize),
+        ] {
+            for restored in [256_usize, 4352, 16640, 65792] {
+                let base_budget = default_budget.min(restored / QSA_PAGE_ROWS + QSA_SNAPSHOT_RESERVE_PAGES);
+                assert_eq!(
+                    qsa_snapshot_slots_demand(restored, restored, layers, None, available),
+                    base_budget as i32,
+                    "zero append must preserve the existing budget for restored={restored}",
+                );
+                for delta in [0_usize, 8192, 32767, 32768, 32769, 65536] {
+                    let total = restored + delta;
+                    let dirty_pages = delta.div_ceil(QSA_PAGE_ROWS);
+                    let expected = (base_budget + dirty_pages) as i32;
+                    let got = qsa_snapshot_slots_demand(restored, total, layers, None, available);
+                    assert_eq!(
+                        got, expected,
+                        "available={available:?} restored={restored} delta={delta}",
+                    );
+                    assert!(
+                        got as usize >= dirty_pages + base_budget,
+                        "slot budget must keep cold headroom above dirty pages",
+                    );
+                }
+            }
+        }
+        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(96), None), 96);
+        assert_eq!(qsa_snapshot_slots_demand(4352, 4352 + 32768, layers, Some(usize::MAX), None), max_pages);
+        assert_eq!(qsa_snapshot_slots_demand(usize::MAX, usize::MAX, layers, None, None), 2048);
+        assert_eq!(qsa_snapshot_slots_demand(0, usize::MAX, layers, None, None), max_pages);
+        assert_eq!(qsa_snapshot_slots_demand(256, 256 + 32768, 0, None, Some(64 * gib)), 256 / 32 + 256 + 1024);
+
+        // Memory capping lives solely in finalize_pages under None, 2 GiB, 0, and 16 GiB -> 1 GiB / 0.
+        let fallback_cap = (QSA_SNAPSHOT_FALLBACK_MAX_BYTES / per_page) as i32;
+        let tokens_512k = vec![0_u32; 524_288];
+        let plan_fallback = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, 0, &tokens_512k, Some(layers), None, None,
+        );
+        assert!(plan_fallback.demand_pages > fallback_cap);
+        assert_eq!(
+            plan_fallback.finalize_pages(layers, None, None),
+            fallback_cap,
+            "fallback max_bytes cap must bound huge append allocation",
+        );
+
+        let tokens_64k_append = vec![0_u32; 4352 + 65536];
+        let plan_2gib = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, 4352, &tokens_64k_append, Some(layers), None, Some(2 * gib),
+        );
+        assert_eq!(
+            plan_2gib.demand_pages,
+            ((2 * gib / 16 / per_page) as usize + 65536 / QSA_PAGE_ROWS) as i32,
+            "uncapped demand must expose full growth for eviction probing",
+        );
+        assert_eq!(
+            plan_2gib.finalize_pages(layers, None, Some(2 * gib)),
+            ((2 * gib / 2) / per_page) as i32,
+            "2 GiB available memory must cap initial slots to 1 GiB",
+        );
+
+        let plan_zero = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, 4352, &tokens_64k_append, Some(layers), None, Some(0),
+        );
+        assert_eq!(
+            plan_zero.finalize_pages(layers, None, Some(0)),
+            1,
+            "zero available memory must clamp safely to one slot",
+        );
+
+        let tokens_32k_32k = vec![0_u32; 32768 + 32768];
+        let plan_16gib = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, 32768, &tokens_32k_32k, Some(layers), None, Some(16 * gib),
+        );
+        assert_eq!(
+            plan_16gib.finalize_pages(layers, None, Some(gib)),
+            ((gib / 2) / per_page) as i32,
+            "16 GiB to 1 GiB drop must cap below old cold_slots to 512 MiB",
+        );
+        assert_eq!(
+            plan_16gib.finalize_pages(layers, None, Some(0)),
+            1,
+            "16 GiB to 0 drop must clamp to one slot",
+        );
+        assert_eq!(
+            plan_16gib.finalize_pages(layers, Some(usize::MAX), Some(0)),
+            max_pages,
+            "explicit configured override must keep max_pages bound",
+        );
+    }
+
+    #[test]
+    fn snapshot_prefix_append_projects_kv_growth_for_total_tokens() {
+        let gib = 1_u64 << 30;
+        let checkpoint = TableCheckpoint::new("snapshot-append-eviction");
+        let restored = 4352_usize;
+        let total_tokens = restored + 32768;
+        let restored_tokens = vec![0_u32; restored];
+        let append_tokens = vec![0_u32; total_tokens];
+        let layers = 10_u64;
+        let per_page = layers * CELL_BYTES as u64;
+
+        for kind in [
+            ModelKind::Qwen4Moe35B,
+            ModelKind::FlashNext,
+            ModelKind::Qwen27,
+            ModelKind::Glm53,
+        ] {
+            let plan_restored =
+                plan_snapshot_prefill_growth(kind, None, false, restored, &restored_tokens, None, None, None);
+            let plan_total =
+                plan_snapshot_prefill_growth(kind, None, false, restored, &append_tokens, None, None, None);
+            assert_eq!(plan_total.projected_tokens, total_tokens);
+            assert_eq!(plan_total.finalize_pages(layers, None, None), 0);
+            assert!(
+                plan_total.growth > plan_restored.growth,
+                "kind={kind:?} total={total_tokens} must exceed restored={restored} growth",
+            );
+        }
+
+        // Verify the production paged planning helper distinguishes total_tokens from restored.
+        let paged_restored = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, restored, &restored_tokens, Some(layers), None, None,
+        );
+        let paged_total = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, restored, &append_tokens, Some(layers), None, None,
+        );
+        assert_eq!(paged_total.projected_tokens, total_tokens);
+        assert!(paged_total.demand_pages > paged_restored.demand_pages);
+        assert!(paged_total.growth > paged_restored.growth);
+        assert_eq!(paged_total.finalize_pages(layers, None, None), paged_total.demand_pages);
+
+        // Place host headroom strictly between paged_restored and paged_total so only total_tokens evicts.
+        let low_watermark = 8 * gib;
+        let host_available = low_watermark + paged_restored.growth + (paged_total.growth - paged_restored.growth) / 2;
+        for (plan, expect_evict) in [(paged_restored, false), (paged_total, true)] {
+            let mut model = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+            model.low_watermark_bytes = low_watermark;
+            model.last_memory_probe_ns.store(u64::MAX, Ordering::Relaxed);
+            model.last_kv_probe_bucket.store(u64::MAX, Ordering::Relaxed);
+            model
+                .probe_resident_tables(
+                    false,
+                    plan.projected_tokens,
+                    plan.growth,
+                    || Some((host_available, 1)),
+                    || None,
+                )
+                .unwrap();
+            assert_eq!(
+                model.resident_tables_evicted.load(Ordering::Acquire),
+                expect_evict,
+                "paged snapshot eviction mismatch for tokens={}",
+                plan.projected_tokens,
+            );
+        }
+
+        // Verify the non-paged planning path also distinguishes total_tokens from restored.
+        let non_paged_restored = plan_snapshot_prefill_growth(
+            ModelKind::Qwen27, None, false, restored, &restored_tokens, None, None, None,
+        );
+        let non_paged_total = plan_snapshot_prefill_growth(
+            ModelKind::Qwen27, None, false, restored, &append_tokens, None, None, None,
+        );
+        let non_paged_host =
+            low_watermark + non_paged_restored.growth + (non_paged_total.growth - non_paged_restored.growth) / 2;
+        for (plan, expect_evict) in [(non_paged_restored, false), (non_paged_total, true)] {
+            let mut model = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+            model.low_watermark_bytes = low_watermark;
+            model.last_memory_probe_ns.store(u64::MAX, Ordering::Relaxed);
+            model.last_kv_probe_bucket.store(u64::MAX, Ordering::Relaxed);
+            model
+                .probe_resident_tables(
+                    false,
+                    plan.projected_tokens,
+                    plan.growth,
+                    || Some((non_paged_host, 1)),
+                    || None,
+                )
+                .unwrap();
+            assert_eq!(
+                model.resident_tables_evicted.load(Ordering::Acquire),
+                expect_evict,
+                "non-paged snapshot eviction mismatch for tokens={}",
+                plan.projected_tokens,
+            );
+        }
+
+        // Post-eviction finalization is monotonic: rising memory never expands above plan.demand_pages,
+        // and falling memory caps to half of post-eviction available memory.
+        let append_64k = vec![0_u32; restored + 65536];
+        let plan_low = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, restored, &append_64k, Some(layers), None, Some(2 * gib),
+        );
+        let final_after_reclaim = plan_low.finalize_pages(layers, None, Some(16 * gib));
+        assert_eq!(
+            final_after_reclaim, plan_low.demand_pages,
+            "reclaimed memory must not expand final slots above probed demand",
+        );
+
+        let plan_high = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B, None, false, restored, &append_64k, Some(layers), None, Some(16 * gib),
+        );
+        let one_gib_cap = ((2 * gib / 2) / per_page) as i32;
+        let final_after_pressure = plan_high.finalize_pages(layers, None, Some(2 * gib));
+        assert_eq!(
+            final_after_pressure, one_gib_cap,
+            "tight post-eviction memory must cap final slots to half of available memory",
+        );
+        assert!(final_after_pressure <= plan_high.demand_pages);
+
+        // Explicit small slot override keeps its FFI slot count while projecting full dirty-page bytes.
+        let tokens_64k = vec![0_u32; 32768 + 32768];
+        let small_pool = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B,
+            None,
+            false,
+            32768,
+            &tokens_64k,
+            Some(layers),
+            Some(96),
+            None,
+        );
+        assert_eq!(small_pool.demand_pages, 96);
+        assert_eq!(small_pool.finalize_pages(layers, Some(96), Some(2 * gib)), 96);
+        let expected_small_pool_bytes = layers * 1024 * CELL_BYTES as u64 + layers * 16384 * 256;
+        assert_eq!(small_pool.growth, expected_small_pool_bytes);
+
+        // Crossing 65536 -> 65537 must subtract rounded trunk capacity in both unbounded and bounded sessions.
+        let tokens_65537 = vec![0_u32; 65537];
+        let unbounded_65537 = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B,
+            None,
+            false,
+            32768,
+            &tokens_65537,
+            Some(layers),
+            None,
+            None,
+        );
+        let expected_unbounded_pages = (32768 / QSA_PAGE_ROWS + QSA_SNAPSHOT_RESERVE_PAGES)
+            + (65537 - 32768_usize).div_ceil(QSA_PAGE_ROWS);
+        assert_eq!(unbounded_65537.demand_pages, expected_unbounded_pages as i32);
+        assert_eq!(
+            unbounded_65537.growth,
+            layers * expected_unbounded_pages as u64 * CELL_BYTES as u64 + layers * 16384 * 256,
+        );
+
+        let bounded_65537 = plan_snapshot_prefill_growth(
+            ModelKind::Qwen4Moe35B,
+            Some((100_000, 100_000)),
+            true,
+            32768,
+            &tokens_65537,
+            Some(layers),
+            None,
+            None,
+        );
+        let expected_bounded_index = (layers + 1) * 25_000 * 256;
+        let expected_bounded_mtp_kv = 100_000 * (2 * 256 * 2 * 2);
+        assert_eq!(
+            bounded_65537.growth,
+            layers * expected_unbounded_pages as u64 * CELL_BYTES as u64
+                + expected_bounded_mtp_kv
+                + expected_bounded_index,
+        );
     }
 
     #[test]

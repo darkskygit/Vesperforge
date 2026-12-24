@@ -499,6 +499,131 @@ void check_prefill_batch_split(Store& store, const vf::AttentionCache& source, v
            "overlapping query selections should split without growing the pool");
 }
 
+void check_long_append_pool_growth(Store& store, const vf::AttentionCache& source) {
+    constexpr int append_tokens = 32768;
+    constexpr int chunk_tokens = 4096;
+    constexpr int dirty_pages = append_tokens / paged::page_rows;
+    const auto appended_k = noise({2, append_tokens, 256}, 910);
+    const auto appended_v = noise({2, append_tokens, 256}, 911);
+    mx::eval(appended_k, appended_v);
+
+    // Pre-sized pool covering cold pages plus all 32K dirty pages must never grow.
+    constexpr int pre_sized_slots = 76 + dirty_pages;
+    paged::Pool budgeted(pre_sized_slots, length, 0, Store::fault,
+                         std::shared_ptr<void>(std::shared_ptr<void>{}, &store));
+    poison(budgeted);
+    for (int offset = 0; offset < append_tokens; offset += chunk_tokens) {
+        budgeted.append(rows(appended_k, offset, offset + chunk_tokens),
+                        rows(appended_v, offset, offset + chunk_tokens),
+                        length + offset);
+    }
+    expect(budgeted.slot_capacity() == pre_sized_slots,
+           "pre-sized 32K append pool must not reallocate");
+    const auto budgeted_probe = mx::concatenate(
+        {mx::arange(128, 160), mx::arange(length, length + 32),
+         mx::arange(length + append_tokens - 64, length + append_tokens)},
+        0);
+    const auto budgeted_mapped = budgeted.remap(budgeted_probe, length + append_tokens);
+    const auto ref_k = mx::concatenate({rows(*source.keys, 128, 160),
+                                        rows(appended_k, 0, 32),
+                                        rows(appended_k, append_tokens - 64, append_tokens)},
+                                       1);
+    const auto ref_v = mx::concatenate({rows(*source.values, 128, 160),
+                                        rows(appended_v, 0, 32),
+                                        rows(appended_v, append_tokens - 64, append_tokens)},
+                                       1);
+    same(mx::take(budgeted.keys, budgeted_mapped, 1), ref_k, "pre-sized 32K append keys 0 ULP");
+    same(mx::take(budgeted.values, budgeted_mapped, 1), ref_v, "pre-sized 32K append values 0 ULP");
+    expect(budgeted.slot_capacity() == pre_sized_slots,
+           "cold page fault after pre-sized 32K append must not grow the pool");
+
+    // Small initial slot pool must grow across 32K append and keep 0 ULP parity.
+    paged::Pool small(4, length, 0, Store::fault,
+                      std::shared_ptr<void>(std::shared_ptr<void>{}, &store));
+    poison(small);
+    for (int offset = 0; offset < append_tokens; offset += chunk_tokens) {
+        small.append(rows(appended_k, offset, offset + chunk_tokens),
+                     rows(appended_v, offset, offset + chunk_tokens),
+                     length + offset);
+    }
+    expect(small.slot_capacity() >= dirty_pages,
+           "small initial pool did not grow to cover 32K dirty pages");
+    const auto small_mapped = small.remap(budgeted_probe, length + append_tokens);
+    same(mx::take(small.keys, small_mapped, 1), ref_k, "grown 32K append keys 0 ULP");
+    same(mx::take(small.values, small_mapped, 1), ref_v, "grown 32K append values 0 ULP");
+}
+
+void check_long_append_prefill(const vf::Model& model, Store& store, const vf::AttentionCache& source,
+                               vf::qsa_native::Route route) {
+    constexpr int append_tokens = 32768;
+    constexpr int chunk_tokens = 4096;
+    constexpr int query_rows = 64;
+    constexpr int dirty_pages = append_tokens / paged::page_rows;
+    constexpr int budgeted_slots = 76 + dirty_pages;
+
+    const auto appended_k = noise({2, append_tokens, 256}, 920);
+    const auto appended_v = noise({2, append_tokens, 256}, 921);
+    const auto resident_k = mx::concatenate({*source.keys, appended_k}, 1);
+    const auto resident_v = mx::concatenate({*source.values, appended_v}, 1);
+    const auto q = noise({1, 16, query_rows, 256}, 922);
+
+    // Select a mix of cold prefix blocks and far-tail dirty blocks for all 64 query rows.
+    std::vector<int32_t> pick_data(size_t(query_rows) * 512);
+    const int total_blocks = (length + append_tokens) / 4;
+    for (int r = 0; r < query_rows; ++r) {
+        auto* row = pick_data.data() + size_t(r) * 512;
+        for (int i = 0; i < 256; ++i) {
+            row[i] = i;
+        }
+        for (int i = 0; i < 256; ++i) {
+            row[256 + i] = total_blocks - 512 + i;
+        }
+    }
+    const Array picks(pick_data.data(), {query_rows, 512}, mx::int32);
+    const int past = length + append_tokens - query_rows;
+    const auto resident_out = vf::qsa_native::indexed_attention(
+        q, mx::expand_dims(resident_k, 0), mx::expand_dims(resident_v, 0), picks, past, route, nullptr);
+
+    // Budgeted restore: zero reallocations and single full-batch 64-row dispatch without count=1 halving.
+    {
+        vf::Session cold(model, length + append_tokens + 256);
+        store.restore(cold, budgeted_slots, true);
+        auto& pool = *cold.layers[0].attention.paged;
+        poison(pool);
+        for (int offset = 0; offset < append_tokens; offset += chunk_tokens) {
+            pool.append(rows(appended_k, offset, offset + chunk_tokens),
+                        rows(appended_v, offset, offset + chunk_tokens),
+                        length + offset);
+        }
+        const auto dispatches = vf::qsa_native::counts.paged_dispatches;
+        const auto paged_out = vf::qsa_native::indexed_attention(
+            q, mx::expand_dims(pool.keys, 0), mx::expand_dims(pool.values, 0), picks, past, route, &pool);
+        same(resident_out, paged_out, "budgeted 32K append indexed attention 0 ULP");
+        expect(pool.slot_capacity() == budgeted_slots,
+               "budgeted 32K append triggered unexpected pool growth");
+        expect(vf::qsa_native::counts.paged_dispatches - dispatches == 1,
+               "budgeted 32K append degraded below a single 64-row batch dispatch");
+    }
+
+    // Small initial slot pool: triggers growth during 32K append and still matches resident 0 ULP.
+    {
+        vf::Session cold(model, length + append_tokens + 256);
+        store.restore(cold, 4, true);
+        auto& pool = *cold.layers[0].attention.paged;
+        poison(pool);
+        for (int offset = 0; offset < append_tokens; offset += chunk_tokens) {
+            pool.append(rows(appended_k, offset, offset + chunk_tokens),
+                        rows(appended_v, offset, offset + chunk_tokens),
+                        length + offset);
+        }
+        expect(pool.slot_capacity() >= dirty_pages,
+               "small initial slot pool did not grow during 32K append");
+        const auto paged_out = vf::qsa_native::indexed_attention(
+            q, mx::expand_dims(pool.keys, 0), mx::expand_dims(pool.values, 0), picks, past, route, &pool);
+        same(resident_out, paged_out, "grown 32K append indexed attention 0 ULP");
+    }
+}
+
 void check_mtp(const vf::Model& model, Store& store) {
     vf::Weights weights;
     const std::string prefix = "attention";
@@ -704,6 +829,7 @@ int main(int argc, char** argv) {
         check_snapshot_abi(model, source, store);
         check_clock_and_rollback(model, store, *source.layers[0].attention.keys);
         check_growth(store, source.layers[0].attention);
+        check_long_append_pool_growth(store, source.layers[0].attention);
         check_pair_remap(store, source.layers[0].attention);
         check_index_key_qmm_quant_guards(cpu);
         if (!cpu) {
@@ -714,6 +840,7 @@ int main(int argc, char** argv) {
                 if (route == vf::qsa_native::Route::nax && !mx::metal::is_nax_available()) continue;
                 check_prefill(model, store, source.layers[0].attention, route);
                 check_prefill_batch_split(store, source.layers[0].attention, route);
+                check_long_append_prefill(model, store, source.layers[0].attention, route);
             }
         }
         std::printf("paged QSA parity passed (%s)\n", cpu ? "CPU" : "Metal");
