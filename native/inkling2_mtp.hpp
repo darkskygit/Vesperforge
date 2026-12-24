@@ -123,6 +123,69 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
                                                 const Array& fold_b,
                                                 const Array& latent_bf16,
                                                 const Array& fold_w) {
+    static const std::string score_header = std::string(kQuadHelperHeader) + R"metal(
+// Each simdgroup evaluates one vocab row per step using 32 lanes across rank.
+template <int W_LANES, bool VECTOR>
+inline void markov_scores(const device float* base_k, const device float* fold_b,
+                          const device bfloat16_t* fold_w, const threadgroup float* tg_lat,
+                          threadgroup float (*sg_val)[4], threadgroup int (*sg_idx)[4],
+                          int vocab, int rank, int first, int step, int sg, int lid) {
+    float best_v[W_LANES];
+    int best_i[W_LANES];
+    #pragma unroll
+    for (int w = 0; w < W_LANES; ++w) {
+        best_v[w] = -INFINITY;
+        best_i[w] = vocab;
+    }
+    for (int v = first; v < vocab; v += step) {
+        const device bfloat16_t* w_row = fold_w + size_t(v) * rank;
+        float acc[W_LANES];
+        #pragma unroll
+        for (int w = 0; w < W_LANES; ++w) {
+            acc[w] = 0.0f;
+        }
+        if constexpr (VECTOR) {
+            for (int r = lid * 4; r < rank; r += 128) {
+                const float4 wq = read_quad(w_row + r);
+                #pragma unroll
+                for (int w = 0; w < W_LANES; ++w) {
+                    const int loff = w * rank + r;
+                    const float4 lq = float4(tg_lat[loff + 0], tg_lat[loff + 1],
+                                             tg_lat[loff + 2], tg_lat[loff + 3]);
+                    acc[w] += dot(lq, wq);
+                }
+            }
+        } else {
+            for (int r = lid; r < rank; r += 32) {
+                const float wf = float(w_row[r]);
+                #pragma unroll
+                for (int w = 0; w < W_LANES; ++w) {
+                    acc[w] += tg_lat[w * rank + r] * wf;
+                }
+            }
+        }
+        const float fb = fold_b[v];
+        #pragma unroll
+        for (int w = 0; w < W_LANES; ++w) {
+            const float delta = simd_sum(acc[w]);
+            if (lid == 0) {
+                const float score = base_k[size_t(w) * vocab + v] + fb + delta;
+                if (score > best_v[w] || (score == best_v[w] && v < best_i[w])) {
+                    best_v[w] = score;
+                    best_i[w] = v;
+                }
+            }
+        }
+    }
+    if (lid == 0) {
+        #pragma unroll
+        for (int w = 0; w < W_LANES; ++w) {
+            sg_val[w][sg] = best_v[w];
+            sg_idx[w][sg] = best_i[w];
+        }
+    }
+}
+)metal";
     static const auto pass1 = vf::metal_kernel(
         "vf_inkling2_markov_argmax_p1",
         {"base_k", "fold_b", "latent", "fold_w", "dims"},
@@ -131,6 +194,7 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
         const int vocab = dims[0];
         const int rank = dims[1];
         const int n_blocks = dims[2];
+        const int count = dims[3];
 
         const int lid = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
@@ -138,9 +202,9 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
         const int block = int(threadgroup_position_in_grid.x);
         if (block >= n_blocks) return;
 
-        // Cache latent [W_LANES, rank] in TG SRAM (W_LANES <= 4, rank <= 512 => <= 8 KiB).
-        threadgroup float tg_lat[W_LANES * 512];
-        for (int w = 0; w < W_LANES; ++w) {
+        // Cache latent [count, rank] in TG SRAM (count <= 4, rank <= 512 => 8 KiB).
+        threadgroup float tg_lat[4 * 512];
+        for (int w = 0; w < count; ++w) {
             const int base = w * rank;
             for (int r = tid; r < rank; r += 128) {
                 tg_lat[base + r] = float(latent[base + r]);
@@ -148,68 +212,16 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Each simdgroup evaluates one vocab row per step using 32 lanes across rank.
-        float best_v[W_LANES];
-        int best_i[W_LANES];
-        #pragma unroll
-        for (int w = 0; w < W_LANES; ++w) {
-            best_v[w] = -INFINITY;
-            best_i[w] = vocab;
-        }
+        threadgroup float sg_val[4][4];
+        threadgroup int sg_idx[4][4];
+        const int first = block * 4 + sg;
         const int step = n_blocks * 4;
-        for (int v = block * 4 + sg; v < vocab; v += step) {
-            const device bfloat16_t* w_row = fold_w + size_t(v) * rank;
-            float acc[W_LANES];
-            #pragma unroll
-            for (int w = 0; w < W_LANES; ++w) {
-                acc[w] = 0.0f;
-            }
-            if constexpr (VECTOR) {
-                for (int r = lid * 4; r < rank; r += 128) {
-                    const float4 wq = read_quad(w_row + r);
-                    #pragma unroll
-                    for (int w = 0; w < W_LANES; ++w) {
-                        const int loff = w * rank + r;
-                        const float4 lq = float4(tg_lat[loff + 0], tg_lat[loff + 1],
-                                                 tg_lat[loff + 2], tg_lat[loff + 3]);
-                        acc[w] += dot(lq, wq);
-                    }
-                }
-            } else {
-                for (int r = lid; r < rank; r += 32) {
-                    const float wf = float(w_row[r]);
-                    #pragma unroll
-                    for (int w = 0; w < W_LANES; ++w) {
-                        acc[w] += tg_lat[w * rank + r] * wf;
-                    }
-                }
-            }
-            const float fb = fold_b[v];
-            #pragma unroll
-            for (int w = 0; w < W_LANES; ++w) {
-                const float delta = simd_sum(acc[w]);
-                if (lid == 0) {
-                    const float score = base_k[size_t(w) * vocab + v] + fb + delta;
-                    if (score > best_v[w] || (score == best_v[w] && v < best_i[w])) {
-                        best_v[w] = score;
-                        best_i[w] = v;
-                    }
-                }
-            }
-        }
-
-        threadgroup float sg_val[W_LANES][4];
-        threadgroup int sg_idx[W_LANES][4];
-        if (lid == 0) {
-            #pragma unroll
-            for (int w = 0; w < W_LANES; ++w) {
-                sg_val[w][sg] = best_v[w];
-                sg_idx[w][sg] = best_i[w];
-            }
-        }
+        )metal" + select_unrolled(1, 4, "markov_scores", ", VECTOR",
+                                  "base_k, fold_b, fold_w, tg_lat, sg_val, sg_idx, "
+                                  "vocab, rank, first, step, sg, lid") + R"metal(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid < W_LANES) {
+        if (tid < count) {
             const int w = tid;
             float bv = sg_val[w][0];
             int bi = sg_idx[w][0];
@@ -225,7 +237,7 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
             block_idx[w * n_blocks + block] = bi;
         }
         )metal",
-        kQuadHelperHeader, true);
+        score_header, true);
 
     static const auto pass2 = vf::metal_kernel(
         "vf_inkling2_markov_argmax_p2",
@@ -270,8 +282,8 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
     }
     const int n_blocks = std::min(256, std::max(1, (vocab + 3) / 4));
     const bool vector = (rank % 4) == 0;
-    const int32_t dims1_buf[] = {vocab, rank, n_blocks};
-    Array dims1(dims1_buf, {3}, mx::int32);
+    const int32_t dims1_buf[] = {vocab, rank, n_blocks, batch_w};
+    Array dims1(dims1_buf, {4}, mx::int32);
     Array bk_c = base_k.flags().row_contiguous ? base_k : mx::contiguous(base_k);
     Array fb_c = fold_b.flags().row_contiguous ? fold_b : mx::contiguous(fold_b);
     Array lat_c = latent_bf16.flags().row_contiguous ? latent_bf16 : mx::contiguous(latent_bf16);
@@ -283,7 +295,7 @@ inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
     auto p1 = pass1({bk_2d, fb_1d, lat_2d, fw_c, dims1},
                     {{batch_w, n_blocks}, {batch_w, n_blocks}}, {mx::float32, mx::int32},
                     {n_blocks * 128, 1, 1}, {128, 1, 1},
-                    {{"VECTOR", vector}, {"W_LANES", batch_w}}, std::nullopt, false, {});
+                    {{"VECTOR", vector}}, std::nullopt, false, {});
     const int32_t dims2_buf[] = {n_blocks};
     Array dims2(dims2_buf, {1}, mx::int32);
     return pass2({p1[0], p1[1], dims2}, {{batch_w}}, {mx::int32},

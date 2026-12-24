@@ -749,12 +749,12 @@ inline std::string select_page_buffers(std::vector<std::string>& inputs, int pag
     return select;
 }
 
-inline mx::fast::CustomKernelFunction make_paged_decode_split_pass1(int pages) {
+inline mx::fast::CustomKernelFunction make_paged_decode_split_pass1() {
     std::vector<std::string> inputs{"q", "r", "rel_proj_t"};
-    const auto select = select_page_buffers(inputs, pages, "k_buf", "v_buf");
+    const auto select = select_page_buffers(inputs, kGlobalBatchPages, "k_buf", "v_buf");
     inputs.push_back("params");
     return vf::metal_kernel(
-        "vf_inkling2_paged_decode_split_p1_" + std::to_string(pages), inputs,
+        "vf_inkling2_paged_decode_split_p1", inputs,
         {"partials"},
         std::string(kDecodeSplitPass1Declarations) + R"metal(        const int page_rows = params[5];
 )metal" + kDecodeSplitPass1Grid + R"metal(        const int splits_per_page = page_rows / 256;
@@ -778,12 +778,7 @@ inline Array paged_decode_split_pass1(
     if (pages < 1 || pages > kGlobalBatchPages || t_len < 1 || t_len > 8) {
         throw std::invalid_argument("Inkling2 paged decode requires 1..8 pages and 1..8 query rows");
     }
-    static const auto kernels = [] {
-        std::vector<mx::fast::CustomKernelFunction> out;
-        out.reserve(kGlobalBatchPages);
-        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_paged_decode_split_pass1(n));
-        return out;
-    }();
+    static const auto kernel = make_paged_decode_split_pass1();
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
     const int page_rows = pool.page_rows();
@@ -792,15 +787,16 @@ inline Array paged_decode_split_pass1(
         valid_rows, 0, 0, rel_extent, num_splits
     };
     std::vector<Array> args{q, r, rel_proj_t};
-    args.reserve(4 + 2 * pages);
-    for (int i = 0; i < pages; ++i) {
-        const auto& page = pool.raw_page(static_cast<size_t>(first_page + i));
+    args.reserve(4 + 2 * kGlobalBatchPages);
+    // Fill every page slot so all page counts share one pipeline. No split selects a spare slot.
+    for (int i = 0; i < kGlobalBatchPages; ++i) {
+        const auto& page = pool.raw_page(static_cast<size_t>(first_page + (i < pages ? i : 0)));
         args.push_back(page.k);
         args.push_back(page.v);
     }
     args.emplace_back(params, mx::Shape{11}, mx::int32);
     const int sg_y = std::min(t_len, 8);
-    return kernels[static_cast<size_t>(pages - 1)](
+    return kernel(
         args, {{num_splits, t_len, num_q_heads, head_dim + 4}}, {mx::float32},
         {32 * num_splits, sg_y * num_kv_heads, 1}, {32, sg_y, 1},
         {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
@@ -979,11 +975,7 @@ inline std::vector<Array> global_batch_partials(
     const Array& q, const Array& r, const Array& rel_proj_t,
     std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
     std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel) {
-    static const auto kernels = [] {
-        std::vector<mx::fast::CustomKernelFunction> out;
-        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_bound_split_pass1(n));
-        return out;
-    }();
+    static const auto kernel = make_bound_split_pass1(kGlobalBatchPages);
     const int width = static_cast<int>(pools.size());
     const int page_rows = pools[0]->page_rows();
     const int kv_heads = pools[0]->num_kv_heads();
@@ -1029,7 +1021,9 @@ inline std::vector<Array> global_batch_partials(
                 }
             }
         }
-        out.push_back(kernels[width * pages - 1](
+        // Fill every page slot so all widths and page counts share one pipeline.
+        while (args.size() < 5 + 2 * kGlobalBatchPages) args.push_back(dummy);
+        out.push_back(kernel(
             args, {{splits, q.shape(0), heads, head_dim + 4}}, {mx::float32},
             {32 * blocks, kv_heads, width}, {32, 1, 1},
             {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", heads / kv_heads},
@@ -1044,124 +1038,128 @@ inline std::vector<Array> global_batch_partials(
 inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& sink,
                                    int t_len, int heads, int head_dim, bool has_sink = true) {
     constexpr int buffers_per_merge = 26;
-    static const auto kernels = [] {
-        std::vector<mx::fast::CustomKernelFunction> out;
-        for (int n = 1; n <= buffers_per_merge; ++n) {
-            std::vector<std::string> inputs{"sink", "carry", "sizes"};
-            std::string select = "const device float* part = part0;\nswitch (i) {\n";
-            for (int i = 0; i < n; ++i) {
-                const auto name = "part" + std::to_string(i);
-                inputs.push_back(name);
-                select += "case " + std::to_string(i) + ": part = " + name + "; break;\n";
-            }
-            select += "}\n";
-            out.push_back(vf::metal_kernel(
-                "vf_inkling2_global_merge_" + std::to_string(n), inputs, {"state", "out"},
-                R"metal(
-                const int lid = int(thread_index_in_simdgroup);
-                const int heads = int(threadgroups_per_grid.y);
-                const int hq = int(threadgroup_position_in_grid.z) * heads + int(threadgroup_position_in_grid.y);
-                const int stride = heads * int(threadgroups_per_grid.z) * (HEAD_DIM + 4);
-                const size_t offset = size_t(hq) * (HEAD_DIM + 4);
-                float m = FIRST ? (HAS_SINK ? float(sink[hq]) : -INFINITY) : carry[offset + HEAD_DIM];
-                float l = FIRST ? (HAS_SINK ? 1.0f : 0.0f) : carry[offset + HEAD_DIM + 1];
-                float4 acc4 = float4(0.0f);
-                float acc1 = 0.0f;
-                if constexpr (!FIRST) {
-                    if constexpr (HEAD_DIM == 128) {
-                        const size_t at = offset + lid * 4;
-                        acc4 = float4(carry[at], carry[at + 1], carry[at + 2], carry[at + 3]);
-                    } else acc1 = carry[offset + lid];
-                }
-                for (int i = 0; i < COUNT; ++i) {
-                )metal" + select + R"metal(
-                    if constexpr (HEAD_DIM == 128) {
-                        // Load only the written fields, then fold each split in order.
-                        constexpr int F = 8;
-                        const int size = sizes[i];
-                        int s = 0;
-                        for (; s <= size - F; s += F) {
-                            float group_l[F];
-                            float group_m[F];
-                            float4 group_acc[F];
-                            #pragma clang loop unroll(full)
-                            for (int j = 0; j < F; ++j) {
-                                const device float* p = part + size_t(s + j) * stride + offset;
-                                group_l[j] = p[HEAD_DIM + 1];
-                                group_m[j] = p[HEAD_DIM];
-                                group_acc[j] = reinterpret_cast<const device float4*>(p)[lid];
-                            }
-                            #pragma clang loop unroll(full)
-                            for (int j = 0; j < F; ++j) {
-                                const float ls = group_l[j];
-                                if (ls <= 0.0f) continue;
-                                const float ms = group_m[j];
-                                const float next = max(m, ms);
-                                const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
-                                const float a1 = exp(ms - next);
-                                l = l * a0 + ls * a1;
-                                acc4 = acc4 * a0 + group_acc[j] * a1;
-                                m = next;
-                            }
-                        }
-                        for (; s < sizes[i]; ++s) {
-                            const device float* p = part + size_t(s) * stride + offset;
-                            const float ls = p[HEAD_DIM + 1];
-                            if (ls <= 0.0f) continue;
-                            const float ms = p[HEAD_DIM];
-                            const float next = max(m, ms);
-                            const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
-                            const float a1 = exp(ms - next);
-                            l = l * a0 + ls * a1;
-                            if constexpr (HEAD_DIM == 128) acc4 = acc4 * a0 + reinterpret_cast<const device float4*>(p)[lid] * a1;
-                            else acc1 = acc1 * a0 + p[lid] * a1;
-                            m = next;
-                        }
-                    } else {
-                        for (int s = 0; s < sizes[i]; ++s) {
-                            const device float* p = part + size_t(s) * stride + offset;
-                            const float ls = p[HEAD_DIM + 1];
-                            if (ls <= 0.0f) continue;
-                            const float ms = p[HEAD_DIM];
-                            const float next = max(m, ms);
-                            const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
-                            const float a1 = exp(ms - next);
-                            l = l * a0 + ls * a1;
-                            if constexpr (HEAD_DIM == 128) acc4 = acc4 * a0 + reinterpret_cast<const device float4*>(p)[lid] * a1;
-                            else acc1 = acc1 * a0 + p[lid] * a1;
-                            m = next;
-                        }
-                    }
-                }
-                if constexpr (LAST) {
-                    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-                    if constexpr (HEAD_DIM == 128) store_bf16_quad(out + size_t(hq) * HEAD_DIM + lid * 4, acc4 * inv);
-                    else out[size_t(hq) * HEAD_DIM + lid] = bfloat16_t(acc1 * inv);
-                } else {
-                    if (lid == 0) {
-                        state[offset + HEAD_DIM] = m;
-                        state[offset + HEAD_DIM + 1] = l;
-                    }
-                    if constexpr (HEAD_DIM == 128) reinterpret_cast<device float4*>(state + offset)[lid] = acc4;
-                    else state[offset + lid] = acc1;
-                }
-                )metal", kDecodeVecHeader, true));
+    static const auto kernel = [] {
+        std::vector<std::string> inputs{"sink", "carry", "params"};
+        std::string select = "const device float* part = part0;\nswitch (i) {\n";
+        for (int i = 0; i < buffers_per_merge; ++i) {
+            const auto name = "part" + std::to_string(i);
+            inputs.push_back(name);
+            select += "case " + std::to_string(i) + ": part = " + name + "; break;\n";
         }
-        return out;
+        select += "}\n";
+        return vf::metal_kernel(
+            "vf_inkling2_global_merge", inputs, {"state", "out"},
+            R"metal(
+        const int count = params[0];
+        const bool first = params[1] != 0;
+        const bool last = params[2] != 0;
+        const device int* sizes = params + 3;
+        const int lid = int(thread_index_in_simdgroup);
+        const int heads = int(threadgroups_per_grid.y);
+        const int hq = int(threadgroup_position_in_grid.z) * heads + int(threadgroup_position_in_grid.y);
+        const int stride = heads * int(threadgroups_per_grid.z) * (HEAD_DIM + 4);
+        const size_t offset = size_t(hq) * (HEAD_DIM + 4);
+        float m = first ? (HAS_SINK ? float(sink[hq]) : -INFINITY) : carry[offset + HEAD_DIM];
+        float l = first ? (HAS_SINK ? 1.0f : 0.0f) : carry[offset + HEAD_DIM + 1];
+        float4 acc4 = float4(0.0f);
+        float acc1 = 0.0f;
+        if (!first) {
+            if constexpr (HEAD_DIM == 128) {
+                const size_t at = offset + lid * 4;
+                acc4 = float4(carry[at], carry[at + 1], carry[at + 2], carry[at + 3]);
+            } else acc1 = carry[offset + lid];
+        }
+        for (int i = 0; i < count; ++i) {
+        )metal" + select + R"metal(
+            if constexpr (HEAD_DIM == 128) {
+                // Load only the written fields, then fold each split in order.
+                constexpr int F = 8;
+                const int size = sizes[i];
+                int s = 0;
+                for (; s <= size - F; s += F) {
+                    float group_l[F];
+                    float group_m[F];
+                    float4 group_acc[F];
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < F; ++j) {
+                        const device float* p = part + size_t(s + j) * stride + offset;
+                        group_l[j] = p[HEAD_DIM + 1];
+                        group_m[j] = p[HEAD_DIM];
+                        group_acc[j] = reinterpret_cast<const device float4*>(p)[lid];
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < F; ++j) {
+                        const float ls = group_l[j];
+                        if (ls <= 0.0f) continue;
+                        const float ms = group_m[j];
+                        const float next = max(m, ms);
+                        const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
+                        const float a1 = exp(ms - next);
+                        l = l * a0 + ls * a1;
+                        acc4 = acc4 * a0 + group_acc[j] * a1;
+                        m = next;
+                    }
+                }
+                for (; s < sizes[i]; ++s) {
+                    const device float* p = part + size_t(s) * stride + offset;
+                    const float ls = p[HEAD_DIM + 1];
+                    if (ls <= 0.0f) continue;
+                    const float ms = p[HEAD_DIM];
+                    const float next = max(m, ms);
+                    const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
+                    const float a1 = exp(ms - next);
+                    l = l * a0 + ls * a1;
+                    if constexpr (HEAD_DIM == 128) acc4 = acc4 * a0 + reinterpret_cast<const device float4*>(p)[lid] * a1;
+                    else acc1 = acc1 * a0 + p[lid] * a1;
+                    m = next;
+                }
+            } else {
+                for (int s = 0; s < sizes[i]; ++s) {
+                    const device float* p = part + size_t(s) * stride + offset;
+                    const float ls = p[HEAD_DIM + 1];
+                    if (ls <= 0.0f) continue;
+                    const float ms = p[HEAD_DIM];
+                    const float next = max(m, ms);
+                    const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
+                    const float a1 = exp(ms - next);
+                    l = l * a0 + ls * a1;
+                    if constexpr (HEAD_DIM == 128) acc4 = acc4 * a0 + reinterpret_cast<const device float4*>(p)[lid] * a1;
+                    else acc1 = acc1 * a0 + p[lid] * a1;
+                    m = next;
+                }
+            }
+        }
+        if (last) {
+            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+            if constexpr (HEAD_DIM == 128) store_bf16_quad(out + size_t(hq) * HEAD_DIM + lid * 4, acc4 * inv);
+            else out[size_t(hq) * HEAD_DIM + lid] = bfloat16_t(acc1 * inv);
+        } else {
+            if (lid == 0) {
+                state[offset + HEAD_DIM] = m;
+                state[offset + HEAD_DIM + 1] = l;
+            }
+            if constexpr (HEAD_DIM == 128) reinterpret_cast<device float4*>(state + offset)[lid] = acc4;
+            else state[offset + lid] = acc1;
+        }
+        )metal", kDecodeVecHeader, true);
     }();
-    Array carry = mx::zeros({1}, mx::float32);
+    // Fill every part slot so all part counts share one pipeline. The kernel reads `count` parts,
+    // and it reads `carry` only after the first launch.
+    Array carry = parts[0];
     for (size_t i = 0; i < parts.size(); i += buffers_per_merge) {
-        const int n = static_cast<int>(std::min<size_t>(buffers_per_merge, parts.size() - i));
+        const size_t n = std::min<size_t>(buffers_per_merge, parts.size() - i);
         const bool last = i + n == parts.size();
-        std::vector<int32_t> sizes;
-        for (int j = 0; j < n; ++j) sizes.push_back(parts[i + j].shape(0));
-        std::vector<Array> args{sink, carry, Array(sizes.data(), {n}, mx::int32)};
-        args.insert(args.end(), parts.begin() + i, parts.begin() + i + n);
-        carry = kernels[n - 1](
+        std::array<int32_t, 3 + buffers_per_merge> params{static_cast<int32_t>(n), i == 0, last};
+        std::vector<Array> args{sink, carry};
+        args.reserve(3 + buffers_per_merge);
+        for (size_t j = 0; j < n; ++j) params[3 + j] = parts[i + j].shape(0);
+        args.emplace_back(params.data(), mx::Shape{static_cast<int>(params.size())}, mx::int32);
+        for (size_t j = 0; j < buffers_per_merge; ++j) args.push_back(parts[j < n ? i + j : i]);
+        carry = kernel(
             args, {last ? mx::Shape{1} : mx::Shape{t_len, heads, head_dim + 4},
                    last ? mx::Shape{t_len, heads, head_dim} : mx::Shape{1}},
             {mx::float32, mx::bfloat16}, {32, heads, t_len}, {32, 1, 1},
-            {{"HEAD_DIM", head_dim}, {"FIRST", i == 0}, {"LAST", last}, {"COUNT", n}, {"HAS_SINK", has_sink}},
+            {{"HEAD_DIM", head_dim}, {"HAS_SINK", has_sink}},
             std::nullopt, false, {})[last ? 1 : 0];
     }
     return carry;
@@ -1213,10 +1211,12 @@ inline constexpr char kNaxRemoteBody[] = R"metal(
     const int num_splits = params[4];
     const int active_rows = t_len * GQA_RATIO;
 
+    const int m_tiles = params[5];
+
     const int split_id = int(threadgroup_position_in_grid.x);
     const int z = int(threadgroup_position_in_grid.z);
-    const int kv_head = z / M_TILES;
-    const int first_m = z % M_TILES;
+    const int kv_head = z / m_tiles;
+    const int first_m = z % m_tiles;
     if (kv_head >= num_kv_heads || split_id >= num_splits || first_m * H >= active_rows) return;
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
@@ -1353,12 +1353,12 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
 #endif
 )metal";
 
-inline mx::fast::CustomKernelFunction make_nax_remote_pass1(int pages) {
+inline mx::fast::CustomKernelFunction make_nax_remote_pass1() {
     std::vector<std::string> inputs{"q"};
-    const auto select = select_page_buffers(inputs, pages, "k_buf", "v_buf");
+    const auto select = select_page_buffers(inputs, kGlobalBatchPages, "k_buf", "v_buf");
     inputs.push_back("params");
     return vf::metal_kernel(
-        "vf_inkling2_nax_remote_p1_" + std::to_string(pages), inputs, {"m_part", "l_part", "acc_part"},
+        "vf_inkling2_nax_remote_p1", inputs, {"m_part", "l_part", "acc_part"},
         std::string(kNaxRemoteBody) + select + kNaxRemoteTail, kNaxRemoteHeader, true);
 }
 
@@ -1366,15 +1366,11 @@ inline mx::fast::CustomKernelFunction make_nax_remote_pass1(int pages) {
 inline thread_local uint64_t nax_remote_launches = 0;
 
 // Pass 1 over `splits` full 256-row remote splits of up to eight consecutive pages, each
-// starting at its page's first row. One template per page count and 16-row tile count.
+// starting at its page's first row. All page and 16-row tile counts share one pipeline.
 inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array> keys,
                                            std::span<const Array> values, int page_rows, int splits,
                                            int head_dim, int gqa_ratio) {
-    static const auto kernels = [] {
-        std::vector<mx::fast::CustomKernelFunction> out;
-        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_nax_remote_pass1(n));
-        return out;
-    }();
+    static const auto kernel = make_nax_remote_pass1();
     const int pages = static_cast<int>(keys.size());
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
@@ -1384,20 +1380,21 @@ inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array
         throw std::invalid_argument("invalid Inkling2 NAX remote decode launch");
     }
     const int m_tiles = (t_len * gqa_ratio + 15) / 16;
-    const int32_t params[] = {t_len, num_q_heads, num_kv_heads, page_rows, splits};
+    const int32_t params[] = {t_len, num_q_heads, num_kv_heads, page_rows, splits, m_tiles};
     std::vector<Array> args{q};
-    for (int i = 0; i < pages; ++i) {
-        args.push_back(keys[static_cast<size_t>(i)]);
-        args.push_back(values[static_cast<size_t>(i)]);
+    for (int i = 0; i < kGlobalBatchPages; ++i) {
+        const auto page = static_cast<size_t>(i < pages ? i : 0);
+        args.push_back(keys[page]);
+        args.push_back(values[page]);
     }
-    args.emplace_back(params, mx::Shape{5}, mx::int32);
+    args.emplace_back(params, mx::Shape{6}, mx::int32);
     const mx::Shape ml_sh{splits, t_len, num_q_heads};
     ++nax_remote_launches;
-    return kernels[static_cast<size_t>(pages - 1)](
+    return kernel(
         args, {ml_sh, ml_sh, {splits, t_len, num_q_heads, head_dim}},
         {mx::float32, mx::float32, mx::float32},
         {128 * splits, 1, num_kv_heads * m_tiles}, {128, 1, 1},
-        {{"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}, {"M_TILES", m_tiles}},
+        {{"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}},
         std::nullopt, false, {});
 }
 

@@ -7014,6 +7014,7 @@ extern "C" int vf_inkling2_finish(void* handle, char* error, size_t capacity) no
         model.inkling2->prepare_derived_weights();
         model.inkling2->validate();
         model.inkling2_identity = vf::inkling2::compute_identity(*model.inkling2);
+        vf::inkling2::prewarm_decode(*model.inkling2);
         model.inkling2_finished = true;
     });
 }

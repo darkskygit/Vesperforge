@@ -36,6 +36,39 @@ inline float accumulate_quad(float acc, float4 a, float4 b) {
 }
 )metal";
 
+// The row loops of the dense projections, unrolled for one row count.
+inline constexpr char kDenseRowsHeader[] = R"metal(
+template <int ROWS, bool VECTOR, typename T, typename WT, typename OUT_T>
+inline void dense_rows(const device T* x, const device WT* w_row, device OUT_T* y,
+                       int n_out, int k_in, int row, int lid) {
+    float acc[ROWS] = {};
+    if constexpr (VECTOR) {
+        for (int k = lid * 4; k < k_in; k += 128) {
+            const float4 weight = read_quad(w_row + k);
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(m) * k_in + k), weight);
+            }
+        }
+    } else {
+        for (int k = lid; k < k_in; k += 32) {
+            const float weight = float(w_row[k]);
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                acc[m] += float(x[size_t(m) * k_in + k]) * weight;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) {
+        const float total = simd_sum(acc[m]);
+        if (lid == 0) {
+            y[size_t(m) * n_out + row] = static_cast<OUT_T>(total);
+        }
+    }
+}
+)metal";
+
 inline constexpr char kWideQuadHelperHeader[] = R"metal(
 inline float4 read_quad_packed(const device bfloat16_t* p) {
     return float4(*(const device packed_bfloat4*)p);
@@ -48,9 +81,24 @@ inline float accumulate_quad(float acc, float4 a, float4 b) {
 }
 )metal";
 
+// One pipeline holds an unrolled body for each count and picks it from `count` at run time, so a
+// batch that narrows needs no new pipeline. A loop bound read at run time takes up to three times
+// as long as the unrolled bodies.
+inline std::string select_unrolled(int first, int last, const std::string& function,
+                                   const std::string& template_args, const std::string& args) {
+    std::string select = "switch (count) {\n";
+    for (int n = first; n <= last; ++n) {
+        select += "case " + std::to_string(n) + ": " + function + "<" + std::to_string(n) + template_args +
+                  ">(" + args + "); break;\n";
+    }
+    return select + "}\n";
+}
+
 inline thread_local uint64_t dense_linear_wide_calls = 0;
 
 // Wide row-exact BF16/FP32 projection for 9 to 16 rows with two output rows per SIMD group.
+// Each row count keeps its own pipeline, because one pipeline for all of them takes about a fifth
+// more time at 15 and 16 rows. `prewarm_decode` compiles them at load.
 inline Array dense_linear_exact_wide_metal(const Array& xc, const Array& wc,
                                            mx::Dtype out_dtype) {
     static const auto kernel = vf::metal_kernel(
@@ -131,40 +179,14 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
         R"metal(
         const int n_out = dims[0];
         const int k_in = dims[1];
+        const int count = dims[2];
         const int lid = int(thread_index_in_simdgroup);
-        const int m_idx = int(threadgroup_position_in_grid.x) * W_LANES;
         const int row = int(threadgroup_position_in_grid.y) * SG +
                         int(simdgroup_index_in_threadgroup);
         if (row >= n_out) return;
-
         const device WT* w_row = w + size_t(row) * k_in;
-        float acc[W_LANES] = {};
-        if constexpr (VECTOR) {
-            for (int k = lid * 4; k < k_in; k += 128) {
-                const float4 weight = read_quad(w_row + k);
-                #pragma unroll
-                for (int m = 0; m < W_LANES; ++m) {
-                    acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(m_idx + m) * k_in + k), weight);
-                }
-            }
-        } else {
-            for (int k = lid; k < k_in; k += 32) {
-                const float weight = float(w_row[k]);
-                #pragma unroll
-                for (int m = 0; m < W_LANES; ++m) {
-                    acc[m] += float(x[size_t(m_idx + m) * k_in + k]) * weight;
-                }
-            }
-        }
-        #pragma unroll
-        for (int m = 0; m < W_LANES; ++m) {
-            const float total = simd_sum(acc[m]);
-            if (lid == 0) {
-                y[size_t(m_idx + m) * n_out + row] = static_cast<OUT_T>(total);
-            }
-        }
-        )metal",
-        kQuadHelperHeader, true);
+        )metal" + select_unrolled(1, 8, "dense_rows", ", VECTOR", "x, w_row, y, n_out, k_in, row, lid"),
+        std::string(kQuadHelperHeader) + kDenseRowsHeader, true);
 
     const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
     const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
@@ -211,13 +233,12 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
         return mx::concatenate(std::move(parts), 0);
     }
     constexpr int sg = 4;
-    const int lanes = m_rows;
-    const int32_t dims_buf[] = {n_out, k_in};
-    Array dims(dims_buf, {2}, mx::int32);
+    const int32_t dims_buf[] = {n_out, k_in, m_rows};
+    Array dims(dims_buf, {3}, mx::int32);
     return kernel({xc, wc, dims}, {{m_rows, n_out}}, {out_dtype},
-                  {32 * (m_rows / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                  {32, ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
                   {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", out_dtype},
-                   {"SG", sg}, {"W_LANES", lanes}, {"VECTOR", vector}},
+                   {"SG", sg}, {"VECTOR", vector}},
                   std::nullopt, false, {})[0];
 }
 
@@ -366,13 +387,17 @@ inline std::pair<Array, Array> dynamic_sconv_forward(const Array& x, const Array
 }
 
 // Per-token log-scaling tau(p) = 1 + alpha * ln(max((p + 1) / n_floor, 1.0)).
-inline Array compute_log_scaling_tau(int start_pos, int seq_len, int n_floor, float alpha) {
-    std::vector<float> buf(static_cast<size_t>(seq_len));
+inline void append_log_scaling_tau(std::vector<float>& out, int start_pos, int seq_len, int n_floor, float alpha) {
     const float floor_f = static_cast<float>(n_floor);
     for (int i = 0; i < seq_len; ++i) {
         const float ratio = static_cast<float>(start_pos + i + 1) / floor_f;
-        buf[static_cast<size_t>(i)] = 1.0f + alpha * std::log(std::max(ratio, 1.0f));
+        out.push_back(1.0f + alpha * std::log(std::max(ratio, 1.0f)));
     }
+}
+
+inline Array compute_log_scaling_tau(int start_pos, int seq_len, int n_floor, float alpha) {
+    std::vector<float> buf;
+    append_log_scaling_tau(buf, start_pos, seq_len, n_floor, alpha);
     return Array(buf.data(), {seq_len, 1, 1}, mx::float32);
 }
 

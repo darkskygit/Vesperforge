@@ -1317,9 +1317,9 @@ void test_global_decode_merge_routes() {
             const auto name = kernel_name(out);
             check(name.find("vf_inkling2_global_merge_") != std::string::npos,
                   "expected direct bound merge kernel, got " + name);
-            // Inputs: sink, carry, sizes, part0..part{bound_parts - 1}.
+            // Inputs: sink, carry, params, then every part slot. Spare slots repeat the first part.
             const auto& in = out.inputs();
-            check(in.size() == 3 + bound_parts, "unexpected bound merge input count");
+            check(in.size() == 3 + 26, "unexpected bound merge input count");
             int total_splits = 0;
             for (size_t i = 0; i < bound_parts; ++i) {
                 check(in[3 + i].primitive().name() == std::string("CustomKernel"),
@@ -1327,6 +1327,9 @@ void test_global_decode_merge_routes() {
                 total_splits += in[3 + i].shape(0);
             }
             check(total_splits == splits, "unexpected bound merge split count");
+            for (size_t i = 3 + bound_parts; i < in.size(); ++i) {
+                check(in[i].id() == in[3].id(), "a spare merge slot must repeat the first part");
+            }
         };
 
         std::vector<Array> rows;

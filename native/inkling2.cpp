@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -914,12 +915,15 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         }
     }
     if (has_global_layer) {
-        std::vector<Array> scales;
+        std::vector<float> scales;
         for (const auto& lane : lanes) {
-            scales.push_back(compute_log_scaling_tau(lane.session->position(), static_cast<int>(lane.tokens.size()),
-                                                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha));
+            append_log_scaling_tau(scales, lane.session->position(), static_cast<int>(lane.tokens.size()),
+                                   cfg.log_scaling_n_floor, cfg.log_scaling_alpha);
         }
-        global_tau = scales.size() == 1 ? scales.front() : mx::concatenate(scales, 0);
+        // MLX binds arrays below eight elements as constants, which needs its own pipeline. The
+        // kernels read one entry per row, so spare entries keep one pipeline for every row count.
+        scales.resize(std::max<size_t>(scales.size(), 8), 1.0f);
+        global_tau = Array(scales.data(), {static_cast<int>(scales.size()), 1, 1}, mx::float32);
     }
     Array partial = pre_embedded
         ? mx::astype(*pre_embedded, mx::float32)
@@ -1262,6 +1266,82 @@ Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> l
 }
 
 }  // namespace
+
+void prewarm_decode(const Inkling2Model& model) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    struct RestoreCalls {
+        uint64_t wide = dense_linear_wide_calls;
+        ~RestoreCalls() { dense_linear_wide_calls = wide; }
+    } const restore;
+    try {
+        namespace detail = attn_decode_detail;
+        const auto& cfg = model.config;
+        const int heads = cfg.num_attention_heads, kv_heads = cfg.num_key_value_heads;
+        const int hd = cfg.head_dim, dr = cfg.d_rel, gqa = cfg.gqa_ratio(), extent = cfg.rel_extent;
+        std::vector<Array> roots;
+
+        // One pipeline serves 1 to 8 rows. Drafts take 9 to 16 rows, with a pipeline for each count.
+        const Array weight = mx::zeros({8, cfg.hidden_size}, mx::bfloat16);
+        for (int rows = 8; rows <= 16; ++rows) {
+            const Array x = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
+            roots.push_back(dense_linear_exact_metal(x, weight, mx::bfloat16));
+            roots.push_back(dense_linear_exact_metal(x, weight, mx::float32));
+        }
+        if (model.mtp) {
+            constexpr int vocab = 32;
+            const int rank = cfg.mtp_markov_rank;
+            roots.push_back(inkling2_markov_fused_argmax_metal(
+                mx::zeros({1, vocab}, mx::float32), mx::zeros({vocab}, mx::float32),
+                mx::zeros({1, rank}, mx::bfloat16), mx::zeros({vocab, rank}, mx::bfloat16)));
+            // MLX takes a dense loop for the gate slices of one lane and a strided loop for more lanes.
+            const Array gate = mx::zeros({1, rank}, mx::float32);
+            roots.push_back(mx::sigmoid(gate));
+            roots.push_back(mx::tanh(gate));
+        }
+
+        // One lane, several lanes, and one or more splits and pages each take their own attention
+        // route, with or without the relative bias.
+        const Array q = mx::zeros({1, heads, hd}, mx::bfloat16);
+        const Array r = mx::zeros({1, heads, dr}, mx::bfloat16);
+        const Array sink = mx::zeros({1, heads}, mx::bfloat16);
+        const Array rel = mx::zeros({8, dr}, mx::bfloat16);
+        const Array kv = mx::zeros({1, kv_heads, hd}, mx::bfloat16);
+        PagedKvPool pool(kv_heads, hd, kDecodeSplitBlockK, kDecodeSplitBlockK);
+        pool.append(kv, kv);
+        const auto single = [&](bool ring, bool relative, bool finalize) {
+            return detail::decode_split_pass1_metal(q, r, sink, rel, kv, kv, 0, 0, 0, 1, ring ? 1 : 0, ring ? 1 : 0,
+                                                    extent, 1, hd, dr, gqa, ring, true, relative, true, finalize);
+        };
+        for (const bool ring : {true, false}) {
+            roots.push_back(single(ring, true, true)[3]);
+            const auto part = single(ring, true, false);
+            roots.push_back(detail::decode_split_pass2_metal<false>(part[0], part[1], part[2], sink, 1, 1,
+                                                                     heads, hd, true));
+            roots.push_back(detail::decode_split_pass2_metal<true>(part[0], part[1], part[2], sink, 1, 1,
+                                                                    heads, hd, true));
+        }
+        roots.push_back(single(false, false, false)[0]);
+        const std::array<Array, 4> rings{kv, kv, kv, kv};
+        for (const bool finalize : {true, false}) {
+            roots.push_back(detail::decode_swa_batch_pass1_metal(
+                q, r, sink, rel, rings, rings, {}, {}, {1, 1, 1, 1}, 1, 1, 1, extent, 1, hd, dr, gqa, finalize)[0]);
+        }
+        const PagedKvPool* pools[] = {&pool};
+        const int length[] = {1};
+        for (const bool relative : {true, false}) {
+            const int start[] = {relative ? 0 : extent + 1};
+            const auto paged = detail::paged_decode_split_pass1(q, r, rel, pool, 0, 1, 1, start[0], extent, 1,
+                                                                hd, dr, gqa, relative);
+            const auto batch = detail::global_batch_partials(q, r, rel, pools, start, length, extent, hd, dr);
+            roots.push_back(detail::merge_bound_partials({paged, batch[0]}, sink, 1, heads, hd));
+        }
+        mx::eval(roots);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: Inkling2 decode prewarm failed: %s\n", error.what());
+    }
+}
 
 Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens) {
     return embed_tokens_norm_impl(model, tokens);

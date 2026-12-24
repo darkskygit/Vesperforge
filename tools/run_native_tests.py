@@ -93,7 +93,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_bailing_mla_decode": [([], {})],
     "native_bailing_mla_prefill": [([], {})],
     "native_bailing_quant": [([], {})],
-    "native_inkling2": [([], {})],
+    "native_inkling2": [([], {}), (["narrow-decode"], {}), (["narrow-draft"], {})],
     "native_inkling2_attn": [([], {})],
     "native_inkling2_fused": [([], {})],
     "native_ernie55": [([], {})],

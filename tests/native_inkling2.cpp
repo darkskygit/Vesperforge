@@ -5,13 +5,14 @@
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     native/inkling2.cpp tests/native_inkling2.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2
-//   /tmp/native_inkling2
+//   /tmp/native_inkling2 [narrow-decode | narrow-draft]
 
 #include "inkling2.hpp"
 #include "inkling2_dflash2.hpp"
 #include "history_copy.hpp"
 #include "history_copy_fixture.hpp"
 #include "inkling2_snapshot.hpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <mlx/config.h>
 
@@ -4939,10 +4940,132 @@ void test_external_dflash2_and_copy_history_zero_ulp() {
     std::cout << "PASS: external_dflash2_and_copy_history_zero_ulp\n";
 }
 
+// Lanes that finish at different times shrink the batch. After load and full-width steps, the
+// narrower steps must not build a Metal pipeline. Each mode runs in its own process, because
+// pipelines stay cached for the life of the process.
+void test_narrowing_batch_builds_no_pipeline(bool draft) {
+    pipeline_counter::install();
+    // Small layers with the head, route and page geometry that selects the production kernels.
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.d_rel = 16;
+    cfg.num_experts_per_tok = 8;
+    cfg.sliding_window_size = 300;
+    cfg.rel_extent = 64;
+    cfg.kv_page_rows = 256;
+    cfg.has_mtp = draft;
+    const Inkling2Model model = build_synthetic_model(cfg, 2101);
+    const auto statistics = [] {
+        return std::tuple{dense_linear_wide_calls, qkv_r_prep_1p_calls.load(), kv_prep_1p_calls.load(),
+                          qr_sink_prep_1p_calls.load(), attn_decode_detail::nax_remote_launches};
+    };
+    const auto before = statistics();
+    prewarm_decode(model);
+    check(statistics() == before, "the decode prewarm changed request statistics");
+
+    std::vector<std::string> built;
+    const auto collect = [&](const std::string& step) {
+        for (const auto& name : pipeline_counter::take()) built.push_back(step + " built " + name);
+    };
+    // One split, two pages, many pages, and mixed lengths where the longest lane finishes first.
+    const std::vector<std::array<int, 4>> contexts{
+        {40, 45, 50, 55}, {290, 300, 310, 320}, {900, 910, 920, 930}, {40, 300, 700, 1200}};
+    for (const auto& lengths : contexts) {
+        std::vector<Inkling2Session> sessions;
+        std::array<int32_t, 4> token{};
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            std::vector<int32_t> prompt(static_cast<size_t>(lengths[i]));
+            for (size_t j = 0; j < prompt.size(); ++j) {
+                prompt[j] = static_cast<int32_t>((11 * i + 5 * j) % static_cast<size_t>(cfg.unpadded_vocab_size));
+            }
+            sessions.emplace_back(cfg);
+            const Array logits = forward_prefill(model, sessions.back(), prompt);
+            token[i] = static_cast<int32_t>(mx::argmax(logits, -1).item<uint32_t>());
+        }
+        const auto decode = [&](size_t width) {
+            std::vector<Inkling2Session*> lanes;
+            for (size_t i = 0; i < width; ++i) lanes.push_back(&sessions[i]);
+            const Array next = mx::argmax(forward_decode_batch(model, lanes, std::span(token).first(width)), -1);
+            mx::eval(next);
+            for (size_t i = 0; i < width; ++i) token[i] = static_cast<int32_t>(next.data<uint32_t>()[i]);
+        };
+        const auto verify = [&](std::vector<Inkling2Session>& lanes, const std::vector<std::vector<int32_t>>& rows) {
+            if (rows.size() == 1) {
+                return std::vector<MtpVerifyResult>{forward_mtp_verify(model, lanes[0], rows[0])};
+            }
+            std::vector<PrefillLane> batch;
+            for (size_t i = 0; i < rows.size(); ++i) batch.push_back({&lanes[i], rows[i]});
+            return forward_mtp_verify_batch(model, batch);
+        };
+        const auto speculate = [&](size_t width, int drafts, bool accept) {
+            std::vector<MtpProposeLane> lanes;
+            for (size_t i = 0; i < width; ++i) lanes.push_back({&sessions[i], token[i], drafts});
+            const auto proposed = forward_mtp_propose_batch(model, lanes);
+            std::vector<std::vector<int32_t>> rows;
+            for (size_t i = 0; i < width; ++i) {
+                rows.push_back({token[i]});
+                rows[i].insert(rows[i].end(), proposed[i].draft_tokens.begin(), proposed[i].draft_tokens.end());
+            }
+            if (accept) {
+                // The first token that a step on copies emits is the draft that this step accepts.
+                std::vector<Inkling2Session> copies(sessions.begin(), sessions.begin() + static_cast<std::ptrdiff_t>(width));
+                const auto truth = verify(copies, rows);
+                for (size_t i = 0; i < width; ++i) rows[i][1] = truth[i].emitted.front();
+            }
+            const auto steps = verify(sessions, rows);
+            for (size_t i = 0; i < width; ++i) {
+                check(!accept || steps[i].kept_inputs > 1, "the step must accept its first draft");
+                token[i] = steps[i].emitted.back();
+            }
+        };
+        const auto steps = [&](size_t width) {
+            decode(width);
+            if (!draft) return;
+            const int drafts = std::min(7, 16 / static_cast<int>(width) - 1);
+            speculate(width, drafts, false);
+            speculate(width, drafts, true);
+        };
+        steps(4);
+        steps(4);
+        const auto wide = pipeline_counter::take();
+        check(&lengths != &contexts.front() || !wide.empty(), "the pipeline counter saw no pipeline");
+        const std::string label = " at " + std::to_string(lengths[0]) + " rows";
+        for (const size_t width : {3, 2, 1}) {
+            steps(width);
+            collect("W=" + std::to_string(width) + label);
+        }
+        // The last lane drafts fewer rows as it nears its token limit.
+        for (int drafts = draft ? 6 : 0; drafts > 0; --drafts) {
+            speculate(1, drafts, false);
+            speculate(1, drafts, true);
+            collect("W=1 with " + std::to_string(drafts) + " drafts" + label);
+        }
+    }
+    for (const auto& line : built) std::cerr << line << "\n";
+    check(built.empty(), "a narrower step built " + std::to_string(built.size()) + " Metal pipelines");
+
+    mx::synchronize();
+    const auto after = statistics();
+    const auto active = mx::get_active_memory();
+    for (int pass = 0; pass < 3; ++pass) prewarm_decode(model);
+    mx::synchronize();
+    check(statistics() == after, "a repeated decode prewarm changed request statistics");
+    check(pipeline_counter::take().empty(), "a repeated decode prewarm built a pipeline");
+    check(mx::get_active_memory() == active, "a repeated decode prewarm kept memory");
+    std::cout << "PASS: narrowing_batch_builds_no_pipeline " << (draft ? "draft" : "decode") << "\n";
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "narrow-decode" || mode == "narrow-draft") {
+        test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
+        return 0;
+    }
     test_nvfp4_mxfp8_gather_qmm_parity();
     test_interleaved_swiglu_parity();
     test_sconv_static_and_dynamic_parity();
