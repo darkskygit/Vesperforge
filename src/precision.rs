@@ -124,6 +124,15 @@ impl Plan {
             | Self::DS41_DECODE_NAX.0,
     );
 
+    /// Knobs that act only in prefill. Decode ignores them, so they never block MTP.
+    pub const PREFILL_ONLY: Self = Self(
+        Self::C_TF32_PREFILL.0
+            | Self::C_GLM_INDEXED_NAX_LONG.0
+            | Self::C_BAILING_PREFILL.0
+            | Self::C_ERNIE55_PREFILL.0
+            | Self::C_DS41_PREFILL.0,
+    );
+
     /// Decode knobs restricted to greedy lanes.
     pub const GREEDY_DECODE_ONLY: Self = Self(
         Self::C_QWEN_WIDE_M4.0
@@ -291,12 +300,9 @@ impl Plan {
         self.without(Self::GREEDY_DECODE_ONLY)
     }
 
+    /// Strip prefill-only knobs for a decode call.
     pub const fn for_decode(self) -> Self {
-        self.without(
-            Self::C_BAILING_PREFILL
-                .union(Self::C_ERNIE55_PREFILL)
-                .union(Self::C_DS41_PREFILL),
-        )
+        self.without(Self::PREFILL_ONLY)
     }
 
     /// Return the stable names of the set bits.
@@ -1196,6 +1202,35 @@ mod tests {
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::C_FLASH_WIDE_QMV.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
+    }
+
+    #[test]
+    fn decode_strips_every_prefill_only_knob_and_keeps_mtp() {
+        use ModelKind::*;
+        let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss];
+        let both_phases = Plan::C_MOSS_D1C | Plan::FAST_MOSS_NEWTON_SKIP;
+        for (bit, name) in Plan::KNOWN {
+            let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY, both_phases];
+            assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
+            let prefill_only = Plan::PREFILL_ONLY.contains(bit);
+            assert!(prefill_only || !name.ends_with("_PREFILL"), "{name}");
+            assert_eq!(bit.for_decode(), if prefill_only { Plan::EXACT } else { bit }, "{name}");
+            if prefill_only {
+                assert_eq!(bit.for_prefill(), bit, "{name}");
+                assert!(kinds.iter().all(|&kind| bit.allows_mtp(kind)), "{name}");
+            }
+        }
+
+        let glm = Plan::C_GLM_INDEXED_NAX_LONG | Plan::C_TF32_PREFILL;
+        for plan in [Plan::C_GLM_INDEXED_NAX_LONG, Plan::C_TF32_PREFILL, glm, Plan::PREFILL_ONLY] {
+            assert!(plan.allows_mtp(ModelKind::Glm53), "{plan:?}");
+            assert!(!plan.for_decode().intersects(Plan::PREFILL_ONLY), "{plan:?}");
+            let lossy = plan | Plan::K_QWEN_KV_Q8;
+            assert_eq!(lossy.for_decode(), Plan::K_QWEN_KV_Q8);
+            assert!(!lossy.allows_mtp(ModelKind::Glm53), "{plan:?}");
+        }
+        assert!((glm | Plan::C_VERIFY_NAX_SDPA).allows_mtp(ModelKind::Qwen27));
+        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.intersects(glm)));
     }
 
     #[test]
