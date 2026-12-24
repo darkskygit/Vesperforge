@@ -784,7 +784,11 @@ void test_fusion_dispatch_and_peak() {
         return std::pair{std::move(out), peak - active};
     };
     const auto [stock, stock_peak] = measure(false);
+    const uint64_t sync_hits_before = qk_norm_mrope_pack_hit_count();
     const auto [fused, fused_peak] = measure(true);
+    const uint64_t sync_hits_delta = qk_norm_mrope_pack_hit_count() - sync_hits_before;
+    check(sync_hits_delta == static_cast<uint64_t>(2 * cfg.num_layers),
+          "qk_norm_mrope_pack_sync_hits_all_layers");
     auto finite = mx::all(mx::isfinite(fused));
     mx::eval(finite);
     check(finite.item<bool>() && stock.shape() == fused.shape() &&
@@ -808,8 +812,12 @@ void test_fusion_dispatch_and_peak() {
     const size_t piped_active = mx::get_active_memory();
     mx::reset_peak_memory();
     const uint64_t steps_before = vf::image_text::image_text_pipe_step_count();
+    const uint64_t piped_hits_before = qk_norm_mrope_pack_hit_count();
     const auto piped = run_piped();
     const uint64_t steps_delta = vf::image_text::image_text_pipe_step_count() - steps_before;
+    const uint64_t piped_hits_delta = qk_norm_mrope_pack_hit_count() - piped_hits_before;
+    check(piped_hits_delta == static_cast<uint64_t>(2 * cfg.num_layers),
+          "qk_norm_mrope_pack_piped_hits_all_layers");
     const size_t piped_peak_raw = mx::get_peak_memory();
     check(piped_peak_raw >= piped_active, "piped text encoder MLX peak fell below active bytes");
     const size_t piped_peak = piped_peak_raw - piped_active;
@@ -1220,7 +1228,8 @@ int main() {
     test_qk_norm_mrope_pack_0_ulp_and_guards();
     reset_qk_norm_mrope_pack_hit_count();
     test_fusion_dispatch_and_peak();
-    check(qk_norm_mrope_pack_hit_count() > 0, "qk_norm_mrope_pack_production_path_hits");
+    check(qk_norm_mrope_pack_hit_count() == 4u * 2u * 28u,
+          "qk_norm_mrope_pack_production_path_hits");
     test_image_text_pipeline_modes();
     test_prefix_and_final_norm_parity();
     test_1d_and_mrope_0_ulp();

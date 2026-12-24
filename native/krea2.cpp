@@ -2936,8 +2936,6 @@ Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
             {"out"},
             R"metal(
             const uint idx = thread_position_in_grid.x;
-            const uint total_vecs = uint(TOTAL_VECS);
-            if (idx >= total_vecs) return;
             const bfloat4 av = bfloat4(((const device packed_bfloat4*)attn_flat)[size_t(idx)]);
             const bfloat4 gv = bfloat4(((const device packed_bfloat4*)gate_raw)[size_t(idx)]);
             ((device packed_bfloat4*)out)[size_t(idx)] = packed_bfloat4(
@@ -2961,7 +2959,7 @@ Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
             {mx::bfloat16},
             {total_vecs, 1, 1},
             {256, 1, 1},
-            {{"TOTAL_VECS", total_vecs}},
+            {},
             std::nullopt,
             false,
             {})[0];

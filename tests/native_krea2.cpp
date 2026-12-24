@@ -4286,6 +4286,21 @@ void test_krea2_attn_sig_gate_0ulp_and_guards() {
                   "krea2_attn_sig_gate_odd_seq_hit");
             check(memcmp_eq(g_out, r_out), "krea2_attn_sig_gate_odd_seq_0ulp");
         }
+
+        // Partial tail threadgroup (259 vectors, one full group of 256 plus 3) matches stock at 0 ULP.
+        {
+            const Array attn_small = mx::astype(
+                mx::random::normal({7, 148}, mx::float32, mx::random::key(9905)), mx::bfloat16);
+            const Array gate_small = mx::astype(
+                mx::random::normal({7, 148}, mx::float32, mx::random::key(9906)), mx::bfloat16);
+            mx::eval(attn_small, gate_small);
+            const uint64_t cs = krea2_attn_sig_gate_dispatch_count();
+            const Array g_small = attn_sig_gate_fused(attn_small, gate_small);
+            const Array r_small = stock_ref(attn_small, gate_small);
+            check(krea2_attn_sig_gate_dispatch_count() == cs + 1u,
+                  "krea2_attn_sig_gate_non_tg_multiple_hit");
+            check(memcmp_eq(g_small, r_small), "krea2_attn_sig_gate_non_tg_multiple_0ulp");
+        }
     }
 
     // 2. env=0 negative, 3. True lazy transpose negative, 4. Direct CPU negative.

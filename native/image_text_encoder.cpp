@@ -188,7 +188,18 @@ MropeTrig compute_interleaved_mrope_trig(const Array& positions, int dim,
             1.0 / std::pow(static_cast<double>(rope_theta), exponent));
     }
     const Array inv_freq(inv_freq_host.data(), {half}, mx::float32);
-    const auto pos_selected = mx::astype(mx::take(positions, axes, 1), mx::float32);
+    if (positions.ndim() != 2 || positions.shape(1) != 3) {
+        throw std::runtime_error("positions must have shape [rows, 3]");
+    }
+    const int rows = positions.shape(0);
+    const bool flat_index_fits =
+        rows > 0 && positions.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    const auto pos_selected = mx::astype(
+        flat_index_fits
+            ? mx::take(mx::reshape(positions, {-1}),
+                       mx::expand_dims(mx::arange(rows, mx::int32) * 3, 1) + axes, 0)
+            : mx::take(positions, axes, 1),
+        mx::float32);
     const auto angles = mx::expand_dims(pos_selected * inv_freq, 1);
     return {mx::cos(angles), mx::sin(angles)};
 }
