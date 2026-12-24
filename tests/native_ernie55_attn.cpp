@@ -4002,6 +4002,252 @@ static void test_radix_chunk_loop_0ulp_and_guards() {
     std::cout << "[PASS] test_radix_chunk_loop_0ulp_and_guards\n";
 }
 
+void test_fused_kv_latent_hca_and_indexer_k_prep() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+    auto make_neg_zero = [](const mx::Shape& shape) {
+        size_t n = 1;
+        for (int d : shape) n *= static_cast<size_t>(d);
+        std::vector<uint16_t> bits(n, 0x8000u);
+        Array out = mx::view(Array(bits.data(), shape, mx::uint16), mx::bfloat16);
+        mx::eval(out);
+        return out;
+    };
+
+    std::mt19937 rng(9301);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(64, 10000.0f);
+    const Array yarn_freqs = detail::yarn_inv_freqs_gpu(64, 10000.0f, 32768, 16.0f, 32, 1);
+    constexpr float eps = 1e-6f;
+
+    // 1. MLA-DSA KV latent prep (rms_norm + partial interleaved RoPE + concat).
+    {
+        Array kw = rand_bf16({512}, rng, 0.5f) + Array(1.0f, mx::bfloat16);
+        mx::eval(kw);
+        for (int seq : {1, 7, 64}) {
+            Array kv_a = rand_bf16({seq, 576}, rng, 1.5f);
+            mx::eval(kv_a);
+            std::vector<int> pos(static_cast<size_t>(seq));
+            for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 400 + i;
+
+            Array got(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_MLA_KV_PREP", "1");
+                const uint64_t c0 = mla_kv_latent_prep_dispatch_count();
+                got = mla_kv_latent_prep(kv_a, kw, plain_freqs, pos, 512, 64, eps);
+                mx::eval(got);
+                check(mla_kv_latent_prep_dispatch_count() == c0 + 1,
+                      "mla_kv_latent_prep must dispatch fused kernel");
+            }
+            Array ref(0.0f);
+            {
+                ScopedEnv dis("VESPERFORGE_ERNIE55_FUSED_MLA_KV_PREP", "0");
+                const uint64_t c0 = mla_kv_latent_prep_dispatch_count();
+                ref = mla_kv_latent_prep(kv_a, kw, plain_freqs, pos, 512, 64, eps);
+                mx::eval(ref);
+                check(mla_kv_latent_prep_dispatch_count() == c0,
+                      "mla_kv_latent_prep disabled must record zero dispatches");
+            }
+            check(bits_equal(got, ref), "mla_kv_latent_prep 0-ULP mismatch");
+        }
+        // Negative zero input with positive weights, lazy non-contiguous view, and negative guards.
+        {
+            constexpr int seq = 8;
+            std::vector<int> pos(seq, 11);
+            Array kv_nz = make_neg_zero({seq, 576});
+            Array pw = mx::abs(rand_bf16({512}, rng, 0.5f)) + Array(0.5f, mx::bfloat16);
+            Array base = rand_bf16({576, seq}, rng, 1.0f);
+            mx::eval({pw, base});
+            ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_MLA_KV_PREP", "1");
+            const uint64_t c0 = mla_kv_latent_prep_dispatch_count();
+            Array got_nz = mla_kv_latent_prep(kv_nz, pw, plain_freqs, pos, 512, 64, eps);
+            Array ref_nz = mla_kv_latent_prep_stock(kv_nz, pw, plain_freqs, pos, 512, 64, eps);
+            check(mla_kv_latent_prep_dispatch_count() == c0 + 1 && bits_equal(got_nz, ref_nz),
+                  "mla_kv_latent_prep negative zero must dispatch and match at 0-ULP");
+
+            Array lazy_t = mx::transpose(base, {1, 0});
+            const uint64_t c1 = mla_kv_latent_prep_dispatch_count();
+            Array got_lt = mla_kv_latent_prep(lazy_t, kw, plain_freqs, pos, 512, 64, eps);
+            Array ref_lt = mla_kv_latent_prep_stock(lazy_t, kw, plain_freqs, pos, 512, 64, eps);
+            check(mla_kv_latent_prep_dispatch_count() == c1 + 1 && bits_equal(got_lt, ref_lt),
+                  "mla_kv_latent_prep lazy transpose must hit and match at 0-ULP");
+
+            const uint64_t c2 = mla_kv_latent_prep_dispatch_count();
+            Array fb_f32 = mla_kv_latent_prep(mx::astype(kv_nz, mx::float32), kw, plain_freqs, pos, 512, 64, eps);
+            mx::eval(fb_f32);
+            check(mla_kv_latent_prep_dispatch_count() == c2,
+                  "mla_kv_latent_prep float32 input must fall back with 0 hits");
+            {
+                ScopedDev cpu_dev(mx::Device::cpu);
+                Array fb_cpu = mla_kv_latent_prep(kv_nz, kw, plain_freqs, pos, 512, 64, eps);
+                check(fb_cpu.shape() == mx::Shape({seq, 576}) && fb_cpu.dtype() == mx::bfloat16,
+                      "mla_kv_latent_prep CPU fallback must preserve shape and BF16 dtype");
+                check(mla_kv_latent_prep_dispatch_count() == c2,
+                      "mla_kv_latent_prep CPU device must fall back with 0 hits");
+            }
+        }
+    }
+
+    // 2. HCA KV RMSNorm + partial interleaved RoPE (offset 448, dim 64).
+    {
+        Array kw = rand_bf16({512}, rng, 0.5f) + Array(1.0f, mx::bfloat16);
+        mx::eval(kw);
+        for (int seq : {1, 7, 64}) {
+            Array kv = rand_bf16({seq, 512}, rng, 1.5f);
+            mx::eval(kv);
+            std::vector<int> pos(static_cast<size_t>(seq));
+            for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 500 + i;
+
+            Array got(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_HCA_KV_ROPE", "1");
+                const uint64_t c0 = hca_kv_rms_norm_rope_dispatch_count();
+                got = hca_kv_rms_norm_rope(kv, kw, yarn_freqs, pos, 448, 64, true, eps);
+                mx::eval(got);
+                check(hca_kv_rms_norm_rope_dispatch_count() == c0 + 1,
+                      "hca_kv_rms_norm_rope must dispatch fused kernel");
+            }
+            Array ref(0.0f);
+            {
+                ScopedEnv dis("VESPERFORGE_ERNIE55_FUSED_HCA_KV_ROPE", "0");
+                const uint64_t c0 = hca_kv_rms_norm_rope_dispatch_count();
+                ref = hca_kv_rms_norm_rope(kv, kw, yarn_freqs, pos, 448, 64, true, eps);
+                mx::eval(ref);
+                check(hca_kv_rms_norm_rope_dispatch_count() == c0,
+                      "hca_kv_rms_norm_rope disabled must record zero dispatches");
+            }
+            check(bits_equal(got, ref), "hca_kv_rms_norm_rope 0-ULP mismatch");
+        }
+        {
+            constexpr int seq = 8;
+            std::vector<int> pos(seq, 13);
+            Array kv_nz = make_neg_zero({seq, 512});
+            Array pw = mx::abs(rand_bf16({512}, rng, 0.5f)) + Array(0.5f, mx::bfloat16);
+            Array base = rand_bf16({512, seq}, rng, 1.0f);
+            mx::eval({pw, base});
+            ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_HCA_KV_ROPE", "1");
+            const uint64_t c0 = hca_kv_rms_norm_rope_dispatch_count();
+            Array got_nz = hca_kv_rms_norm_rope(kv_nz, pw, yarn_freqs, pos, 448, 64, true, eps);
+            Array ref_nz = hca_kv_rms_norm_rope_stock(kv_nz, pw, yarn_freqs, pos, 448, 64, true, eps);
+            check(hca_kv_rms_norm_rope_dispatch_count() == c0 + 1 && bits_equal(got_nz, ref_nz),
+                  "hca_kv_rms_norm_rope negative zero must dispatch and match at 0-ULP");
+
+            Array lazy_t = mx::transpose(base, {1, 0});
+            const uint64_t c1 = hca_kv_rms_norm_rope_dispatch_count();
+            Array got_lt = hca_kv_rms_norm_rope(lazy_t, kw, yarn_freqs, pos, 448, 64, true, eps);
+            Array ref_lt = hca_kv_rms_norm_rope_stock(lazy_t, kw, yarn_freqs, pos, 448, 64, true, eps);
+            check(hca_kv_rms_norm_rope_dispatch_count() == c1 + 1 && bits_equal(got_lt, ref_lt),
+                  "hca_kv_rms_norm_rope lazy transpose must hit and match at 0-ULP");
+
+            const uint64_t c2 = hca_kv_rms_norm_rope_dispatch_count();
+            Array fb_neox = hca_kv_rms_norm_rope(kv_nz, kw, yarn_freqs, pos, 448, 64, false, eps);
+            mx::eval(fb_neox);
+            check(hca_kv_rms_norm_rope_dispatch_count() == c2,
+                  "hca_kv_rms_norm_rope non-interleaved must fall back with 0 hits");
+            {
+                ScopedDev cpu_dev(mx::Device::cpu);
+                Array fb_cpu = hca_kv_rms_norm_rope(kv_nz, kw, yarn_freqs, pos, 448, 64, true, eps);
+                check(fb_cpu.shape() == mx::Shape({seq, 512}) && fb_cpu.dtype() == mx::bfloat16,
+                      "hca_kv_rms_norm_rope CPU fallback must preserve shape and BF16 dtype");
+                check(hca_kv_rms_norm_rope_dispatch_count() == c2,
+                      "hca_kv_rms_norm_rope CPU device must fall back with 0 hits");
+            }
+        }
+    }
+
+    // 3. Indexer K LayerNorm + NeoX partial RoPE + FWHT-128.
+    {
+        Array ln_w = rand_bf16({128}, rng, 0.5f) + Array(1.0f, mx::bfloat16);
+        Array ln_b = rand_bf16({128}, rng, 0.2f);
+        mx::eval({ln_w, ln_b});
+        for (int seq : {1, 7, 64}) {
+            Array ik = rand_bf16({seq, 128}, rng, 1.5f);
+            mx::eval(ik);
+            std::vector<int> pos(static_cast<size_t>(seq));
+            for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 600 + i;
+
+            Array got(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_IK_PREP", "1");
+                const uint64_t c0 = indexer_k_ln_rope_hadamard_dispatch_count();
+                got = indexer_k_ln_rope_hadamard(ik, ln_w, ln_b, plain_freqs, pos, 64, eps);
+                mx::eval(got);
+                check(indexer_k_ln_rope_hadamard_dispatch_count() == c0 + 1,
+                      "indexer_k_ln_rope_hadamard must dispatch fused kernel");
+            }
+            Array ref(0.0f);
+            {
+                ScopedEnv dis("VESPERFORGE_ERNIE55_FUSED_IK_PREP", "0");
+                const uint64_t c0 = indexer_k_ln_rope_hadamard_dispatch_count();
+                ref = indexer_k_ln_rope_hadamard(ik, ln_w, ln_b, plain_freqs, pos, 64, eps);
+                mx::eval(ref);
+                check(indexer_k_ln_rope_hadamard_dispatch_count() == c0,
+                      "indexer_k_ln_rope_hadamard disabled must record zero dispatches");
+            }
+            check(bits_equal(got, ref), "indexer_k_ln_rope_hadamard 0-ULP mismatch");
+        }
+        {
+            constexpr int seq = 8;
+            std::vector<int> pos(seq, 17);
+            Array ik_nz = make_neg_zero({seq, 128});
+            Array pw = mx::abs(rand_bf16({128}, rng, 0.5f)) + Array(0.5f, mx::bfloat16);
+            Array zb = mx::zeros({128}, mx::bfloat16);
+            Array base = rand_bf16({128, seq}, rng, 1.0f);
+            mx::eval({pw, zb, base});
+            ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_IK_PREP", "1");
+            const uint64_t c0 = indexer_k_ln_rope_hadamard_dispatch_count();
+            Array got_nz = indexer_k_ln_rope_hadamard(ik_nz, pw, zb, plain_freqs, pos, 64, eps);
+            Array ref_nz = indexer_k_ln_rope_hadamard_stock(ik_nz, pw, zb, plain_freqs, pos, 64, eps);
+            check(indexer_k_ln_rope_hadamard_dispatch_count() == c0 + 1 && bits_equal(got_nz, ref_nz),
+                  "indexer_k_ln_rope_hadamard negative zero must dispatch and match at 0-ULP");
+
+            Array lazy_t = mx::transpose(base, {1, 0});
+            const uint64_t c1 = indexer_k_ln_rope_hadamard_dispatch_count();
+            Array got_lt = indexer_k_ln_rope_hadamard(lazy_t, ln_w, ln_b, plain_freqs, pos, 64, eps);
+            Array ref_lt = indexer_k_ln_rope_hadamard_stock(lazy_t, ln_w, ln_b, plain_freqs, pos, 64, eps);
+            check(indexer_k_ln_rope_hadamard_dispatch_count() == c1 + 1 && bits_equal(got_lt, ref_lt),
+                  "indexer_k_ln_rope_hadamard lazy transpose must hit and match at 0-ULP");
+
+            const uint64_t c2 = indexer_k_ln_rope_hadamard_dispatch_count();
+            Array fb_f32 = indexer_k_ln_rope_hadamard(
+                mx::astype(ik_nz, mx::float32), ln_w, ln_b, plain_freqs, pos, 64, eps);
+            mx::eval(fb_f32);
+            check(indexer_k_ln_rope_hadamard_dispatch_count() == c2,
+                  "indexer_k_ln_rope_hadamard float32 input must fall back with 0 hits");
+            {
+                ScopedDev cpu_dev(mx::Device::cpu);
+                Array fb_cpu = indexer_k_ln_rope_hadamard(ik_nz, ln_w, ln_b, plain_freqs, pos, 64, eps);
+                check(fb_cpu.shape() == mx::Shape({seq, 128}) && fb_cpu.dtype() == mx::bfloat16,
+                      "indexer_k_ln_rope_hadamard CPU fallback must preserve shape and BF16 dtype");
+                check(indexer_k_ln_rope_hadamard_dispatch_count() == c2,
+                      "indexer_k_ln_rope_hadamard CPU device must fall back with 0 hits");
+            }
+        }
+    }
+    std::cout << "[PASS] test_fused_kv_latent_hca_and_indexer_k_prep\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -4023,6 +4269,7 @@ int main() {
     test_indexer_tile_pipeline_and_nax_guards();
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
     test_radix_chunk_loop_0ulp_and_guards();
+    test_fused_kv_latent_hca_and_indexer_k_prep();
 
     mx::synchronize();
 

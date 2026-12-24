@@ -1210,6 +1210,167 @@ void test_shortlist_argmax_fused_kernel() {
     std::puts("PASS: shortlist_argmax_fused_kernel");
 }
 
+void test_k_centered_norm_rope_transpose_kernel() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(mx::view(a, mx::uint16));
+        Array bc = mx::contiguous(mx::view(b, mx::uint16));
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    constexpr int kh = vf::attention_detail::kv_heads;
+    constexpr int hd = vf::attention_detail::full_head_dim;
+    auto pure_stock_ref = [](const Array& keys, const Array& w, const Array& positions,
+                             const vf::attention_detail::RotaryEmbedding& rotary) {
+        const int count = keys.shape(0);
+        Array k = mx::reshape(mx::contiguous(keys), {count, kh, hd});
+        Array normed = vf::attention_detail::centered_norm_stock(k, w);
+        return mx::transpose(vf::attention_detail::rope(normed, positions, rotary), {1, 0, 2});
+    };
+    Array kw_bf16 = mx::astype(
+        mx::random::normal({hd}, mx::float32, 0.0f, 0.25f, mx::random::key(8301u)),
+        mx::bfloat16);
+    Array kw_f32 = mx::random::normal({hd}, mx::float32, 0.0f, 0.25f, mx::random::key(8302u));
+    mx::eval({kw_bf16, kw_f32});
+
+    for (bool yarn : {false, true}) {
+        const vf::attention_detail::RotaryEmbedding rotary(yarn);
+        for (const Array& kw : {kw_bf16, kw_f32}) {
+            for (int rows : {1, 7, 64}) {
+                Array k_in = mx::astype(
+                    mx::random::normal({rows, kh * hd}, mx::float32, 0.0f, 1.5f,
+                                       mx::random::key(8310u + static_cast<uint32_t>(rows) + (yarn ? 100u : 0u))),
+                    mx::bfloat16);
+                std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u);
+                for (int r = 0; r < rows; ++r) {
+                    pv[static_cast<size_t>(3 * r + 0)] = 300 + r;
+                    pv[static_cast<size_t>(3 * r + 1)] = 301 + r * 2;
+                    pv[static_cast<size_t>(3 * r + 2)] = 302 + r * 3;
+                }
+                Array pos(pv.data(), {rows, 3}, mx::int32);
+                mx::eval({k_in, pos});
+
+                Array got(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_FLASH_MTP_FUSED_K_ROPE", "1");
+                    const uint64_t c0 = vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count();
+                    got = vf::flash_mtp::k_centered_norm_rope_transpose(k_in, kw, pos, rotary);
+                    mx::eval(got);
+                    CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c0 + 1,
+                          "k_centered_norm_rope_transpose must dispatch fused kernel");
+                }
+                Array ref(0.0f);
+                {
+                    ScopedEnv dis("VESPERFORGE_FLASH_MTP_FUSED_K_ROPE", "0");
+                    const uint64_t c0 = vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count();
+                    ref = vf::flash_mtp::k_centered_norm_rope_transpose(k_in, kw, pos, rotary);
+                    mx::eval(ref);
+                    CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c0,
+                          "k_centered_norm_rope_transpose disabled must record zero dispatches");
+                }
+                Array stock_ref = pure_stock_ref(k_in, kw, pos, rotary);
+                mx::eval(stock_ref);
+                CHECK(bytes_eq(got, ref), "k_centered_norm_rope_transpose 0-ULP mismatch");
+                CHECK(bytes_eq(got, stock_ref),
+                      "k_centered_norm_rope_transpose pure MLX stock 0-ULP mismatch");
+            }
+        }
+    }
+
+    // Negative zero input with positive weights must match bit for bit.
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 8;
+        std::vector<uint16_t> nz_bits(static_cast<size_t>(rows * kh * hd), 0x8000u);
+        Array k_nz = mx::view(Array(nz_bits.data(), {rows, kh * hd}, mx::uint16), mx::bfloat16);
+        Array pw = mx::astype(
+            mx::abs(mx::random::normal({hd}, mx::float32, 0.0f, 0.5f, mx::random::key(8399u))) +
+                Array(0.5f),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u);
+        for (int r = 0; r < rows; ++r) {
+            pv[static_cast<size_t>(3 * r + 0)] = 19 + r;
+            pv[static_cast<size_t>(3 * r + 1)] = 20 + r;
+            pv[static_cast<size_t>(3 * r + 2)] = 21 + r;
+        }
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({k_nz, pw, pos});
+        ScopedEnv en("VESPERFORGE_FLASH_MTP_FUSED_K_ROPE", "1");
+        const uint64_t c0 = vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count();
+        Array got = vf::flash_mtp::k_centered_norm_rope_transpose(k_nz, pw, pos, rotary);
+        Array ref = vf::flash_mtp::k_centered_norm_rope_transpose_stock(k_nz, pw, pos, rotary);
+        Array stock_ref = pure_stock_ref(k_nz, pw, pos, rotary);
+        CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c0 + 1,
+              "k_centered_norm_rope_transpose negative zero must dispatch");
+        CHECK(bytes_eq(got, ref), "k_centered_norm_rope_transpose negative zero bit mismatch");
+        CHECK(bytes_eq(got, stock_ref),
+              "k_centered_norm_rope_transpose negative zero pure MLX stock bit mismatch");
+    }
+
+    // Lazy non-contiguous view (+1) and fallback guards (+0) under ScopedEnv("1").
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 12;
+        Array base = mx::astype(
+            mx::random::normal({kh * hd, rows}, mx::float32, 0.0f, 1.0f, mx::random::key(8405u)),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u);
+        for (int r = 0; r < rows; ++r) {
+            pv[static_cast<size_t>(3 * r + 0)] = 7 + r;
+            pv[static_cast<size_t>(3 * r + 1)] = 8 + r;
+            pv[static_cast<size_t>(3 * r + 2)] = 9 + r;
+        }
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({base, pos});
+        ScopedEnv en("VESPERFORGE_FLASH_MTP_FUSED_K_ROPE", "1");
+        Array lazy_t = mx::transpose(base, {1, 0});
+        const uint64_t c0 = vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count();
+        Array got = vf::flash_mtp::k_centered_norm_rope_transpose(lazy_t, kw_bf16, pos, rotary);
+        Array ref_eval = vf::flash_mtp::k_centered_norm_rope_transpose_stock(mx::contiguous(lazy_t), kw_bf16, pos, rotary);
+        Array stock_ref = pure_stock_ref(lazy_t, kw_bf16, pos, rotary);
+        mx::eval({got, ref_eval, stock_ref});
+        CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c0 + 1,
+              "k_centered_norm_rope_transpose lazy transpose must hit");
+        CHECK(bytes_eq(got, ref_eval), "k_centered_norm_rope_transpose lazy transpose 0-ULP mismatch");
+        CHECK(bytes_eq(got, stock_ref),
+              "k_centered_norm_rope_transpose lazy transpose pure MLX stock 0-ULP mismatch");
+
+        Array k_f32 = mx::astype(lazy_t, mx::float32);
+        const uint64_t c1 = vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count();
+        Array fb_f32 = vf::flash_mtp::k_centered_norm_rope_transpose(k_f32, kw_bf16, pos, rotary);
+        mx::eval(fb_f32);
+        CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c1,
+              "k_centered_norm_rope_transpose float32 input must fall back with 0 hits");
+
+        mx::set_default_device(mx::Device::cpu);
+        Array fb_cpu = vf::flash_mtp::k_centered_norm_rope_transpose(
+            mx::contiguous(lazy_t), kw_bf16, pos, rotary);
+        mx::eval(fb_cpu);
+        mx::set_default_device(mx::Device::gpu);
+        CHECK(vf::flash_mtp::k_centered_norm_rope_transpose_dispatch_count() == c1,
+              "k_centered_norm_rope_transpose CPU device must fall back with 0 hits");
+    }
+    std::puts("PASS: k_centered_norm_rope_transpose_kernel");
+}
+
 } // namespace
 
 int main() {
@@ -1220,6 +1381,7 @@ int main() {
         test_draft_shortlist_state();
         test_draft_head_policy_and_zero_ulp();
         test_shortlist_argmax_fused_kernel();
+        test_k_centered_norm_rope_transpose_kernel();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

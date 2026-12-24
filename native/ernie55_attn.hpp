@@ -1253,6 +1253,415 @@ inline Array apply_orthogonal_hadamard(const Array& x) {
     return mx::reshape(std::move(y), x.shape());
 }
 
+inline std::atomic<uint64_t>& mla_kv_latent_prep_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t mla_kv_latent_prep_dispatch_count() {
+    return mla_kv_latent_prep_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_FUSED_MLA_KV_PREP=0 to select the stock MLA latent norm, RoPE, and concat path.
+inline bool mla_kv_latent_prep_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_MLA_KV_PREP");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array mla_kv_latent_prep_stock(const Array& kv_a,
+                                      const Array& kv_norm_w,
+                                      const Array& inv_freqs,
+                                      const std::vector<int>& positions,
+                                      int r_kv,
+                                      int rope_dim,
+                                      float eps) {
+    const int seq = kv_a.shape(0);
+    Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {seq, r_kv}), kv_norm_w, eps, mx::bfloat16);
+    Array k_rope = apply_partial_rope_positions(
+        mx::slice(kv_a, {0, r_kv}, {seq, r_kv + rope_dim}),
+        inv_freqs, positions, 0, rope_dim, true, false);
+    return mx::concatenate({c_kv, k_rope}, -1);
+}
+
+inline Array mla_kv_latent_prep_bf16_launch(const Array& kv_a,
+                                            const Array& kv_norm_w,
+                                            const Array& inv_freqs,
+                                            const std::vector<int>& positions,
+                                            float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mla_kv_latent_prep_bf16",
+        {"kv_a", "w", "inv_freqs", "positions", "params", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint seq = uint(params[0]);
+        if (row >= seq) return;
+
+        const size_t row_base = size_t(row) * 576u;
+        float4 cached[4];
+        float total = 0.0f;
+        for (uint b = 0u; b < 4u; ++b) {
+            const size_t col = size_t(b) * 128u + size_t(lid) * 4u;
+            const float4 v = float4(*(const device packed_bfloat4*)(kv_a + row_base + col));
+            cached[b] = v;
+            total += v.x * v.x;
+            total += v.y * v.y;
+            total += v.z * v.z;
+            total += v.w * v.w;
+        }
+        total = simd_sum(total);
+        const float inv = metal::precise::rsqrt(total / float(512u) + eps_buf[0]);
+
+        for (uint b = 0u; b < 4u; ++b) {
+            const size_t col = size_t(b) * 128u + size_t(lid) * 4u;
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 y = wv * (cached[b] * inv);
+            *(device packed_bfloat4*)(out + row_base + col) = packed_bfloat4(
+                bfloat16_t(y.x), bfloat16_t(y.y), bfloat16_t(y.z), bfloat16_t(y.w));
+        }
+
+        const size_t roff = row_base + 512u + size_t(lid) * 2u;
+        const float angle = float(positions[row]) * inv_freqs[lid];
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const float re = float(kv_a[roff]);
+        const float im = float(kv_a[roff + 1u]);
+        out[roff] = bfloat16_t(metal::fma(re, c, -(im * s)));
+        out[roff + 1u] = bfloat16_t(metal::fma(re, s, im * c));
+        )metal", "", true);
+
+    const int seq = kv_a.shape(0);
+    const int32_t params[8] = {seq, 0, 0, 0, 0, 0, 0, 0};
+    const float eps_buf[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array kv_c = mx::contiguous(kv_a);
+    Array w_c = mx::contiguous(kv_norm_w);
+    Array freq_c = mx::contiguous(inv_freqs);
+    Array pos_arr = detail::make_int32_array(positions.data(), {seq});
+    return kernel({kv_c, w_c, freq_c, pos_arr,
+                   detail::make_int32_array(params, {8}),
+                   detail::make_float32_array(eps_buf, {8})},
+                  {{seq, 576}}, {mx::bfloat16},
+                  {seq * 32, 1, 1}, {32, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array mla_kv_latent_prep(const Array& kv_a,
+                                const Array& kv_norm_w,
+                                const Array& inv_freqs,
+                                const std::vector<int>& positions,
+                                int r_kv,
+                                int rope_dim,
+                                float eps) {
+    const int seq = kv_a.ndim() == 2 ? kv_a.shape(0) : 0;
+    const bool shape_ok = seq >= 1 &&
+        static_cast<size_t>(seq) <= static_cast<size_t>(std::numeric_limits<int>::max()) / 32u &&
+        r_kv == 512 && rope_dim == 64 &&
+        kv_a.ndim() == 2 && kv_a.shape(1) == 576 && kv_a.dtype() == mx::bfloat16 &&
+        kv_norm_w.ndim() == 1 && kv_norm_w.shape(0) == 512 && kv_norm_w.dtype() == mx::bfloat16 &&
+        inv_freqs.ndim() == 1 && inv_freqs.shape(0) == 32 && inv_freqs.dtype() == mx::float32 &&
+        static_cast<int>(positions.size()) == seq;
+    if (shape_ok && mla_kv_latent_prep_enabled()) {
+        mla_kv_latent_prep_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return mla_kv_latent_prep_bf16_launch(kv_a, kv_norm_w, inv_freqs, positions, eps);
+    }
+    return mla_kv_latent_prep_stock(kv_a, kv_norm_w, inv_freqs, positions, r_kv, rope_dim, eps);
+}
+
+inline std::atomic<uint64_t>& hca_kv_rms_norm_rope_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t hca_kv_rms_norm_rope_dispatch_count() {
+    return hca_kv_rms_norm_rope_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_FUSED_HCA_KV_ROPE=0 to select the stock HCA KV norm and RoPE path.
+inline bool hca_kv_rms_norm_rope_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_HCA_KV_ROPE");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array hca_kv_rms_norm_rope_stock(const Array& kv,
+                                        const Array& kv_norm_w,
+                                        const Array& inv_freqs,
+                                        const std::vector<int>& positions,
+                                        int rope_offset,
+                                        int rope_dim,
+                                        bool interleaved,
+                                        float eps) {
+    Array raw_kv = rms_norm(kv, kv_norm_w, eps, mx::bfloat16);
+    return apply_partial_rope_positions(
+        raw_kv, inv_freqs, positions, rope_offset, rope_dim, interleaved, false);
+}
+
+inline Array hca_kv_rms_norm_rope_bf16_launch(const Array& kv,
+                                              const Array& kv_norm_w,
+                                              const Array& inv_freqs,
+                                              const std::vector<int>& positions,
+                                              float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_hca_kv_rms_norm_rope_bf16",
+        {"kv", "w", "inv_freqs", "positions", "params", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint seq = uint(params[0]);
+        if (row >= seq) return;
+
+        const size_t row_base = size_t(row) * 512u;
+        float4 cached[4];
+        float total = 0.0f;
+        for (uint b = 0u; b < 4u; ++b) {
+            const size_t col = size_t(b) * 128u + size_t(lid) * 4u;
+            const float4 v = float4(*(const device packed_bfloat4*)(kv + row_base + col));
+            cached[b] = v;
+            total += v.x * v.x;
+            total += v.y * v.y;
+            total += v.z * v.z;
+            total += v.w * v.w;
+        }
+        total = simd_sum(total);
+        const float inv = metal::precise::rsqrt(total / float(512u) + eps_buf[0]);
+
+        const float pos_f = float(positions[row]);
+        for (uint b = 0u; b < 4u; ++b) {
+            const uint col = b * 128u + lid * 4u;
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + size_t(col)));
+            const float4 y = wv * (cached[b] * inv);
+            const bfloat16_t b0 = bfloat16_t(y.x);
+            const bfloat16_t b1 = bfloat16_t(y.y);
+            const bfloat16_t b2 = bfloat16_t(y.z);
+            const bfloat16_t b3 = bfloat16_t(y.w);
+            if (col >= 448u) {
+                const uint rp0 = (col - 448u) / 2u;
+                const uint rp1 = rp0 + 1u;
+                const float a0 = pos_f * inv_freqs[rp0];
+                const float c0 = cos(a0);
+                const float s0 = sin(a0);
+                const float re0 = float(b0);
+                const float im0 = float(b1);
+                const float a1 = pos_f * inv_freqs[rp1];
+                const float c1 = cos(a1);
+                const float s1 = sin(a1);
+                const float re1 = float(b2);
+                const float im1 = float(b3);
+                *(device packed_bfloat4*)(out + row_base + size_t(col)) = packed_bfloat4(
+                    bfloat16_t(metal::fma(re0, c0, -(im0 * s0))),
+                    bfloat16_t(metal::fma(re0, s0, im0 * c0)),
+                    bfloat16_t(metal::fma(re1, c1, -(im1 * s1))),
+                    bfloat16_t(metal::fma(re1, s1, im1 * c1)));
+            } else {
+                *(device packed_bfloat4*)(out + row_base + size_t(col)) =
+                    packed_bfloat4(b0, b1, b2, b3);
+            }
+        }
+        )metal", "", true);
+
+    const int seq = kv.shape(0);
+    const int32_t params[8] = {seq, 0, 0, 0, 0, 0, 0, 0};
+    const float eps_buf[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array kv_c = mx::contiguous(kv);
+    Array w_c = mx::contiguous(kv_norm_w);
+    Array freq_c = mx::contiguous(inv_freqs);
+    Array pos_arr = detail::make_int32_array(positions.data(), {seq});
+    return kernel({kv_c, w_c, freq_c, pos_arr,
+                   detail::make_int32_array(params, {8}),
+                   detail::make_float32_array(eps_buf, {8})},
+                  {{seq, 512}}, {mx::bfloat16},
+                  {seq * 32, 1, 1}, {32, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array hca_kv_rms_norm_rope(const Array& kv,
+                                  const Array& kv_norm_w,
+                                  const Array& inv_freqs,
+                                  const std::vector<int>& positions,
+                                  int rope_offset,
+                                  int rope_dim,
+                                  bool interleaved,
+                                  float eps) {
+    const int seq = kv.ndim() == 2 ? kv.shape(0) : 0;
+    const bool shape_ok = seq >= 1 &&
+        static_cast<size_t>(seq) <= static_cast<size_t>(std::numeric_limits<int>::max()) / 32u &&
+        rope_offset == 448 && rope_dim == 64 && interleaved &&
+        kv.ndim() == 2 && kv.shape(1) == 512 && kv.dtype() == mx::bfloat16 &&
+        kv_norm_w.ndim() == 1 && kv_norm_w.shape(0) == 512 && kv_norm_w.dtype() == mx::bfloat16 &&
+        inv_freqs.ndim() == 1 && inv_freqs.shape(0) == 32 && inv_freqs.dtype() == mx::float32 &&
+        static_cast<int>(positions.size()) == seq;
+    if (shape_ok && hca_kv_rms_norm_rope_enabled()) {
+        hca_kv_rms_norm_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return hca_kv_rms_norm_rope_bf16_launch(kv, kv_norm_w, inv_freqs, positions, eps);
+    }
+    return hca_kv_rms_norm_rope_stock(
+        kv, kv_norm_w, inv_freqs, positions, rope_offset, rope_dim, interleaved, eps);
+}
+
+inline std::atomic<uint64_t>& indexer_k_ln_rope_hadamard_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t indexer_k_ln_rope_hadamard_dispatch_count() {
+    return indexer_k_ln_rope_hadamard_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_FUSED_IK_PREP=0 to select the stock indexer K LayerNorm, RoPE, and Hadamard path.
+inline bool indexer_k_ln_rope_hadamard_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_IK_PREP");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array indexer_k_ln_rope_hadamard_stock(const Array& ik_raw,
+                                              const Array& ln_w,
+                                              const Array& ln_b,
+                                              const Array& inv_freqs,
+                                              const std::vector<int>& positions,
+                                              int rope_dim,
+                                              float eps) {
+    Array ik_norm = layer_norm(ik_raw, ln_w, ln_b, eps, mx::bfloat16);
+    return apply_orthogonal_hadamard(
+        apply_partial_rope_positions(ik_norm, inv_freqs, positions, 0, rope_dim, false, false));
+}
+
+inline Array indexer_k_ln_rope_hadamard_bf16_launch(const Array& ik_raw,
+                                                    const Array& ln_w,
+                                                    const Array& ln_b,
+                                                    const Array& inv_freqs,
+                                                    const std::vector<int>& positions,
+                                                    float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_indexer_k_ln_rope_hadamard_128_bf16",
+        {"x", "w", "b", "inv_freqs", "positions", "params", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
+        constexpr uint B = 128u, SG = 4u, LOG_SG = 2u;
+        const float norm = rsqrt(float(B));
+        const uint lane = thread_index_in_simdgroup;
+        const uint simd = simdgroup_index_in_threadgroup;
+        const uint tid = simd * 32u + lane;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint seq = uint(params[0]);
+        if (row >= seq) return;
+        const size_t base = size_t(row) * B;
+
+        threadgroup float lanes[B];
+        threadgroup float stats[2];
+        if (simd == 0u) {
+            const float4 v4 = float4(*(const device packed_bfloat4*)(x + base + size_t(lane) * 4u));
+            float s = 0.0f;
+            s += v4.x;
+            s += v4.y;
+            s += v4.z;
+            s += v4.w;
+            const float mean = simd_sum(s) / float(B);
+            const float4 d4 = v4 - mean;
+            float sq = 0.0f;
+            sq += d4.x * d4.x;
+            sq += d4.y * d4.y;
+            sq += d4.z * d4.z;
+            sq += d4.w * d4.w;
+            const float inv = metal::precise::rsqrt(simd_sum(sq) / float(B) + eps_buf[0]);
+            if (lane == 0u) {
+                stats[0] = mean;
+                stats[1] = inv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float x_f = float(x[base + tid]);
+        const float ln_f = float(w[tid]) * ((x_f - stats[0]) * stats[1]) + float(b[tid]);
+        float v = float(bfloat16_t(ln_f));
+
+        if (tid < 64u) {
+            lanes[tid] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            const uint rp = tid & 31u;
+            const float angle = float(positions[row]) * inv_freqs[rp];
+            const float c = cos(angle);
+            const float s = sin(angle);
+            const float re = lanes[rp];
+            const float im = lanes[rp + 32u];
+            const bfloat16_t r_bf = (tid < 32u) ? bfloat16_t(metal::fma(re, c, -(im * s)))
+                                                : bfloat16_t(metal::fma(re, s, im * c));
+            v = float(r_bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = 1u; d < 32u; d <<= 1u) {
+            const float mate = simd_shuffle_xor(v, ushort(d));
+            v = (lane & d) == 0u ? (v + mate) : (mate - v);
+        }
+        lanes[(lane << LOG_SG) | simd] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float u = lanes[tid];
+        for (uint d = 1u; d < SG; d <<= 1u) {
+            const float mate = simd_shuffle_xor(u, ushort(d));
+            u = (lane & d) == 0u ? (u + mate) : (mate - u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lanes[((tid & (SG - 1u)) << 5) | (tid >> LOG_SG)] = u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        out[base + tid] = static_cast<bfloat16_t>(lanes[tid] * norm);
+        )metal", "", true);
+
+    const int seq = ik_raw.shape(0);
+    const int32_t params[8] = {seq, 0, 0, 0, 0, 0, 0, 0};
+    const float eps_buf[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array x_c = mx::contiguous(ik_raw);
+    Array w_c = mx::contiguous(ln_w);
+    Array b_c = mx::contiguous(ln_b);
+    Array freq_c = mx::contiguous(inv_freqs);
+    Array pos_arr = detail::make_int32_array(positions.data(), {seq});
+    return kernel({x_c, w_c, b_c, freq_c, pos_arr,
+                   detail::make_int32_array(params, {8}),
+                   detail::make_float32_array(eps_buf, {8})},
+                  {{seq, 128}}, {mx::bfloat16},
+                  {128, seq, 1}, {128, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array indexer_k_ln_rope_hadamard(const Array& ik_raw,
+                                        const Array& ln_w,
+                                        const Array& ln_b,
+                                        const Array& inv_freqs,
+                                        const std::vector<int>& positions,
+                                        int rope_dim,
+                                        float eps) {
+    const int seq = ik_raw.ndim() == 2 ? ik_raw.shape(0) : 0;
+    const bool shape_ok = seq >= 1 &&
+        rope_dim == 64 &&
+        ik_raw.ndim() == 2 && ik_raw.shape(1) == 128 && ik_raw.dtype() == mx::bfloat16 &&
+        ln_w.ndim() == 1 && ln_w.shape(0) == 128 && ln_w.dtype() == mx::bfloat16 &&
+        ln_b.ndim() == 1 && ln_b.shape(0) == 128 && ln_b.dtype() == mx::bfloat16 &&
+        inv_freqs.ndim() == 1 && inv_freqs.shape(0) == 32 && inv_freqs.dtype() == mx::float32 &&
+        static_cast<int>(positions.size()) == seq;
+    if (shape_ok && indexer_k_ln_rope_hadamard_enabled()) {
+        indexer_k_ln_rope_hadamard_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return indexer_k_ln_rope_hadamard_bf16_launch(ik_raw, ln_w, ln_b, inv_freqs, positions, eps);
+    }
+    return indexer_k_ln_rope_hadamard_stock(ik_raw, ln_w, ln_b, inv_freqs, positions, rope_dim, eps);
+}
+
 // Value-Head Attention (VHA) mixing across heads: O_mix = (I + V U^T) O.
 // O: [T, H, D], U: [H, R], V: [H, R]. Row-exact across T.
 inline Array apply_vha_postmix(const Array& o, const Array& u, const Array& v) {
@@ -2197,16 +2606,15 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     Array raw_kv_proj = ernie55_project_kv(x_bf16, w.packed_qkv, w.linear_kv_proj,
                                            cfg.q_lora_rank, exact_lanes);
-    Array raw_kv = rms_norm(raw_kv_proj, w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array swa_kv = apply_partial_rope_range(
-        raw_kv, yarn_freqs, start_pos, 1,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
-    Array attn_out = hca_core_attention_from_proj(
-        cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes);
     std::vector<int> positions(static_cast<size_t>(seq));
     for (int i = 0; i < seq; ++i) {
         positions[static_cast<size_t>(i)] = start_pos + i;
     }
+    Array swa_kv = hca_kv_rms_norm_rope(
+        raw_kv_proj, w.kv_layernorm, yarn_freqs, positions,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
+    Array attn_out = hca_core_attention_from_proj(
+        cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes);
     return apply_vha_coalesced_opt_rope(
         attn_out, w.vha_postmix_U, w.vha_postmix_V,
         &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
@@ -2283,12 +2691,9 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     // Hoist lane-independent KV and compressor projections out of the lane loop.
     Array v_all = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
     Array g_all = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
-    Array raw_kv_all = rms_norm(
-        kv,
-        w.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array swa_kv_all = apply_partial_rope_positions(
-        raw_kv_all, yarn_freqs, positions,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+    Array swa_kv_all = hca_kv_rms_norm_rope(
+        kv, w.kv_layernorm, yarn_freqs, positions,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
 
     std::vector<HcaSwaSource> swa_sources(static_cast<size_t>(width));
     int begin = 0;
@@ -3295,20 +3700,20 @@ inline Array mla_dsa_core_attention(const Ernie55AttnConfig& cfg,
     const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.mla_qk_rope_head_dim, cfg.mla_rope_theta);
     const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
 
+    std::vector<int> positions(static_cast<size_t>(seq));
+    for (int i = 0; i < seq; ++i) {
+        positions[static_cast<size_t>(i)] = start_pos + i;
+    }
     Array kv_a = ernie55_project_kv(x_bf16, w.packed_qkv, w.kv_a_proj_with_mqa,
                                     cfg.mla_q_lora_rank, exact_lanes);
-    Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {seq, cfg.mla_kv_lora_rank}),
-                          w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array k_rope = apply_partial_rope_range(
-        mx::slice(kv_a, {0, cfg.mla_kv_lora_rank}, {seq, cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim}),
-        plain_freqs, start_pos, 1, 0, cfg.mla_qk_rope_head_dim, true, false);
-    Array latent_rows = mx::concatenate({c_kv, k_rope}, -1);
+    Array latent_rows = mla_kv_latent_prep(
+        kv_a, w.kv_a_layernorm, plain_freqs, positions,
+        cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, cfg.rms_norm_eps);
 
     Array ik_raw = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
-    Array ik_norm = layer_norm(
-        ik_raw, w.indexer_k_norm_weight, w.indexer_k_norm_bias, cfg.index_layer_norm_eps, mx::bfloat16);
-    Array ik_had = apply_orthogonal_hadamard(apply_partial_rope_range(
-        ik_norm, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false));
+    Array ik_had = indexer_k_ln_rope_hadamard(
+        ik_raw, w.indexer_k_norm_weight, w.indexer_k_norm_bias, idx_freqs, positions,
+        cfg.index_rope_dim, cfg.index_layer_norm_eps);
 
     auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
     Array q_abs = mla_absorb_matmul(q_nope, w_uk, exact_lanes);
@@ -3393,18 +3798,14 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
 
     // Hoist lane-independent KV, indexer, W_uk, and W_uv_t projections out of the lane loop.
     const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
-    Array c_kv_all = rms_norm(mx::slice(kv_a_all, {0, 0}, {rows, cfg.mla_kv_lora_rank}),
-                              w.kv_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array k_rope_all = apply_partial_rope_positions(
-        mx::slice(kv_a_all, {0, cfg.mla_kv_lora_rank}, {rows, cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim}),
-        plain_freqs, positions, 0, cfg.mla_qk_rope_head_dim, true, false);
-    Array latent_all = mx::concatenate({c_kv_all, k_rope_all}, -1);
+    Array latent_all = mla_kv_latent_prep(
+        kv_a_all, w.kv_a_layernorm, plain_freqs, positions,
+        cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, cfg.rms_norm_eps);
 
     Array ik_raw_all = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
-    Array ik_norm_all = layer_norm(
-        ik_raw_all, w.indexer_k_norm_weight, w.indexer_k_norm_bias, cfg.index_layer_norm_eps, mx::bfloat16);
-    Array ik_had_all = apply_orthogonal_hadamard(apply_partial_rope_positions(
-        ik_norm_all, idx_freqs, positions, 0, cfg.index_rope_dim, false, false));
+    Array ik_had_all = indexer_k_ln_rope_hadamard(
+        ik_raw_all, w.indexer_k_norm_weight, w.indexer_k_norm_bias, idx_freqs, positions,
+        cfg.index_rope_dim, cfg.index_layer_norm_eps);
 
     auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
     Array q_abs_all = mla_absorb_matmul(q_nope, w_uk, exact_lanes);

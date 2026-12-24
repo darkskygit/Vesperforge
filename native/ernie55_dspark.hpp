@@ -710,15 +710,18 @@ inline void commit_context(const Ernie55Config& cfg,
     Array feat = rms_norm(feat_proj, w.feature_norm, cfg.rms_norm_eps, mx::bfloat16);
 
     const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+    std::vector<int> commit_positions(static_cast<size_t>(feat.shape(0)));
+    for (int i = 0; i < feat.shape(0); ++i) {
+        commit_positions[static_cast<size_t>(i)] = pos_base + i;
+    }
 
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const auto& sa = w.stages[static_cast<size_t>(s)].attn;
         Array kv_proj = ernie55_project_kv(feat, sa.packed_qkv, sa.linear_kv_proj,
                                            cfg.q_lora_rank, exact_lanes);
-        Array kv_norm = rms_norm(kv_proj, sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-        Array kv_rot = apply_partial_rope_range(
-            kv_norm, plain_freqs, pos_base, 1,
-            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);
+        Array kv_rot = hca_kv_rms_norm_rope(
+            kv_proj, sa.kv_layernorm, plain_freqs, commit_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
         state.stage_rings[static_cast<size_t>(s)].write_rows(pos_base, kv_rot);
     }
     state.total_tokens = start_pos + n_rows;
@@ -948,10 +951,9 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
             cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false, cfg.rms_norm_eps);
 
         // Staging draft KV is never written into the committed stage ring.
-        Array kv_norm = rms_norm(kv_proj, sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-        Array kv_blk = apply_partial_rope_positions(
-            kv_norm, plain_freqs, block_positions,
-            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);
+        Array kv_blk = hca_kv_rms_norm_rope(
+            kv_proj, sa.kv_layernorm, plain_freqs, block_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
 
         Array kv_hist = state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(
             cfg.sliding_window);

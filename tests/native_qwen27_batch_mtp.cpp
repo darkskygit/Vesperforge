@@ -718,6 +718,135 @@ Array bf16_bits(const std::vector<uint16_t>& raw, const mx::Shape& shape) {
     return out;
 }
 
+void check_k_norm_rope_transpose_kernel() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(mx::view(a, mx::uint16));
+        Array bc = mx::contiguous(mx::view(b, mx::uint16));
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    constexpr int kh = vf::qwen35::kv_heads;
+    constexpr int hd = vf::qwen35::head_dim;
+    Array kw = mx::astype(
+        mx::random::normal({hd}, mx::float32, 1.0f, 0.25f, mx::random::key(8101u)),
+        mx::bfloat16);
+    mx::eval(kw);
+
+    for (bool yarn : {false, true}) {
+        const vf::attention_detail::RotaryEmbedding rotary(yarn);
+        for (int rows : {1, 7, 64}) {
+            Array k_in = mx::astype(
+                mx::random::normal({rows, kh * hd}, mx::float32, 0.0f, 1.5f,
+                                   mx::random::key(8110u + static_cast<uint32_t>(rows) + (yarn ? 100u : 0u))),
+                mx::bfloat16);
+            std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u);
+            for (int r = 0; r < rows; ++r) {
+                pv[static_cast<size_t>(3 * r + 0)] = 200 + r;
+                pv[static_cast<size_t>(3 * r + 1)] = 201 + r * 2;
+                pv[static_cast<size_t>(3 * r + 2)] = 202 + r * 3;
+            }
+            Array pos(pv.data(), {rows, 3}, mx::int32);
+            mx::eval({k_in, pos});
+
+            Array got(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "1");
+                const uint64_t c0 = vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count();
+                got = vf::qwen27_mtp::k_norm_rope_transpose(k_in, kw, pos, rotary);
+                mx::eval(got);
+                require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c0 + 1,
+                        "k_norm_rope_transpose must dispatch fused kernel");
+            }
+            Array ref(0.0f);
+            {
+                ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "0");
+                const uint64_t c0 = vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count();
+                ref = vf::qwen27_mtp::k_norm_rope_transpose(k_in, kw, pos, rotary);
+                mx::eval(ref);
+                require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c0,
+                        "k_norm_rope_transpose disabled must record zero dispatches");
+            }
+            require(bytes_eq(got, ref), "k_norm_rope_transpose 0-ULP mismatch");
+        }
+    }
+
+    // Negative zero input with positive weights must match bit for bit.
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 8;
+        std::vector<uint16_t> nz_bits(static_cast<size_t>(rows * kh * hd), 0x8000u);
+        Array k_nz = mx::view(Array(nz_bits.data(), {rows, kh * hd}, mx::uint16), mx::bfloat16);
+        Array pw = mx::astype(
+            mx::abs(mx::random::normal({hd}, mx::float32, 0.0f, 0.5f, mx::random::key(8199u))) +
+                Array(0.5f),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u, 17);
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({k_nz, pw, pos});
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "1");
+        const uint64_t c0 = vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count();
+        Array got = vf::qwen27_mtp::k_norm_rope_transpose(k_nz, pw, pos, rotary);
+        Array ref = vf::qwen27_mtp::k_norm_rope_transpose_stock(k_nz, pw, pos, rotary);
+        require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c0 + 1,
+                "k_norm_rope_transpose negative zero test must dispatch");
+        require(bytes_eq(got, ref), "k_norm_rope_transpose negative zero bit mismatch");
+    }
+
+    // Lazy non-contiguous view (+1) and fallback guards (+0) under ScopedEnv("1").
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 12;
+        Array base = mx::astype(
+            mx::random::normal({kh * hd, rows}, mx::float32, 0.0f, 1.0f, mx::random::key(8205u)),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u, 5);
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({base, pos});
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "1");
+        Array lazy_t = mx::transpose(base, {1, 0});
+        const uint64_t c0 = vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count();
+        Array got = vf::qwen27_mtp::k_norm_rope_transpose(lazy_t, kw, pos, rotary);
+        Array ref = vf::qwen27_mtp::k_norm_rope_transpose_stock(lazy_t, kw, pos, rotary);
+        require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c0 + 1,
+                "k_norm_rope_transpose lazy transpose must hit");
+        require(bytes_eq(got, ref), "k_norm_rope_transpose lazy transpose 0-ULP mismatch");
+
+        Array k_f32 = mx::astype(lazy_t, mx::float32);
+        const uint64_t c1 = vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count();
+        Array fb_f32 = vf::qwen27_mtp::k_norm_rope_transpose(k_f32, kw, pos, rotary);
+        mx::eval(fb_f32);
+        require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c1,
+                "k_norm_rope_transpose float32 input must fall back with 0 hits");
+
+        mx::set_default_device(mx::Device::cpu);
+        Array fb_cpu = vf::qwen27_mtp::k_norm_rope_transpose(mx::contiguous(lazy_t), kw, pos, rotary);
+        mx::eval(fb_cpu);
+        mx::set_default_device(mx::Device::gpu);
+        require(vf::qwen27_mtp::k_norm_rope_transpose_dispatch_count() == c1,
+                "k_norm_rope_transpose CPU device must fall back with 0 hits");
+    }
+    std::puts("PASS: k_norm_rope_transpose_kernel");
+}
+
 void check_fuse_norms_kernel() {
     using namespace vf::qwen27_mtp;
     const float eps = vf::attention_detail::eps;
@@ -1134,6 +1263,7 @@ int main(int argc, char** argv) {
         } else {
             check_shortlist();
             check_fuse_norms_kernel();
+            check_k_norm_rope_transpose_kernel();
             {
                 Fixture growth(4);
                 check_context_growth(growth.model);
