@@ -57,7 +57,7 @@ fn native_sampled_decode_batches_through_both_device_wrappers() {
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     }).unwrap();
     let mut device = native.start_device(None, None, 4).unwrap();
     let base = Readout { spec: SamplingSpec::default(), mask: None };
@@ -68,7 +68,7 @@ fn native_sampled_decode_batches_through_both_device_wrappers() {
     let mut open = |slot, plan| {
         device.open(slot, SessionOpen {
             prompt: vec![1; 3 + slot % 4], context: Some(16), stop_ids: Vec::new(),
-            mode: PrecisionMode::Exact, plan, mtp: false, snapshots: None, media: Vec::new() }).unwrap();
+            mode: PrecisionMode::Exact, plan, mtp: false, dflash2: false, snapshots: None, media: Vec::new() }).unwrap();
         device.prefill(slot, &base).unwrap().unwrap()
     };
     let mut inputs: Vec<_> = readouts.into_iter().enumerate().map(|(slot, readout)| {
@@ -163,7 +163,7 @@ impl TextEngineBackend for Backend {
                     stop_ids: Vec::new(),
                     mode,
                     plan: Plan::EXACT,
-                    mtp: greedy,
+                    mtp: greedy, dflash2: false,
                     snapshots, media: Vec::new() },
                 readout: Readout { spec, mask },
                 limit,

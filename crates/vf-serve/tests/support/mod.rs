@@ -392,11 +392,12 @@ impl Device for Mock {
         let lane = self.lanes[slot].as_ref().expect("open mock lane");
         Facts {
             plan: lane.plan,
+            plain_plan: lane.plan,
             guard_nax_width: false,
             mode: lane.mode,
             context_left: lane.context - lane.prompt - lane.produced as usize,
             prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
-            mtp_ready: lane.mtp && lane.cursor == lane.prompt,
+            mtp_ready: lane.mtp && lane.cursor == lane.prompt, dflash2_ready: false,
             copy_ready: false,
             capture_due: lane.capture
                 && lane.cursor == CHUNK

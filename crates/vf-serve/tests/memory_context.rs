@@ -55,7 +55,7 @@ impl Harness {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap();
         let engine = TextEngine::new(native.start_device(None, Some(8 << 20), 4).unwrap());

@@ -712,7 +712,7 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
             stop_ids: Vec::new(),
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
-            mtp: false,
+            mtp: false, dflash2: false,
             snapshots: None,
             media: Vec::new(),
         }).unwrap();

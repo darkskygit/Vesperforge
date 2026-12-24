@@ -197,7 +197,7 @@ impl TextEngineBackend for MockTextBackend {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     spec: request.sampling,

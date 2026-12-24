@@ -78,6 +78,15 @@ advance that request.
 - Decode groups ready lanes by `Plan` and advances from a rotating cursor.
   DeepSeek-V4.1-Flash takes up to 32 lanes per tick and other models up to four.
   Native MTP verifies `2W` rows in one trunk pass.
+- When a text model has an external DFlash2 draft attached, a lone greedy lane
+  with at least two tokens remaining runs DFlash2 proposal and verification,
+  even when sampled lanes run in the same tick. Single-lane sampling, grammar
+  masks and final single-token tails keep tap state intact and re-propose
+  cleanly when single-lane unconstrained greedy decoding resumes. Multi-lane
+  batched decode (`W > 1`) and Inkling-2 multi-lane concurrent prefill switch
+  participating sessions one-way back to ordinary batched decode. Under `exact` precision, DFlash2 verification runs
+  on `Plan::EXACT` for 0-ULP greedy parity. Media lanes never activate external
+  DFlash2 drafting.
 - At `W = 1` a scheduler-selected native plan drops `C_VERIFY_NAX_QMV` and
   retains any certified SDPA bit. Qualified external verification, explicit
   overrides and direct session plans keep their own eligibility rules.

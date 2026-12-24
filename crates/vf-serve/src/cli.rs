@@ -38,6 +38,8 @@ Without --config or --model, reads $VESPERFORGE_HOME/vesperforge.toml
       --port PORT                      Override the listening port
       --bearer-token-env ENV           Read the token from ENV
       --precision MODE                 auto, exact or fast
+      --draft-model PATH               Load an external DFlash2 draft model directory
+      --draft-quant T                  DFlash2 weight layout: q4, q8 or bf16 (default: q4)
       --no-preload                     Defer model loading until the first request in model mode
       --database PATH                  Set the SQLite path
       --context-cache DIR              Set the cache directory
@@ -144,6 +146,14 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 opts.model_only_option = Some(flag.into());
                 opts.model_entry.precision = text()?.parse()?;
             }
+            "--draft-model" => {
+                opts.model_only_option = Some(flag.into());
+                opts.model_entry.draft_model = Some(value()?.into());
+            }
+            "--draft-quant" => {
+                opts.model_only_option = Some(flag.into());
+                opts.model_entry.draft_quant = Some(text()?.parse()?);
+            }
             "--no-preload" if inline.is_none() => {
                 opts.model_only_option = Some(flag.into());
                 opts.no_preload = true;
@@ -158,11 +168,26 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     if opts.model.is_none() && let Some(flag) = &opts.model_only_option {
         return Err(format!("{flag} requires --model"));
     }
+    if opts.model_entry.draft_quant.is_some() && opts.model_entry.draft_model.is_none() {
+        return Err("--draft-quant requires --draft-model".into());
+    }
     Ok(Command::Serve(Box::new(opts)))
 }
 
 impl Options {
-    fn into_config(self) -> StartupResult<(Config, bool)> {
+    fn into_config(mut self) -> StartupResult<(Config, bool)> {
+        let expand_opt = |path: Option<PathBuf>| -> StartupResult<Option<PathBuf>> {
+            path.map(|p| vesperforge::paths::expand_tilde(&p))
+                .transpose()
+                .map_err(Into::into)
+        };
+        self.model = expand_opt(self.model)?;
+        self.config = expand_opt(self.config)?;
+        self.database = expand_opt(self.database)?;
+        self.context_dir = expand_opt(self.context_dir)?;
+        self.model_entry.draft_model = expand_opt(self.model_entry.draft_model)?;
+        self.model_entry.quant_cache_dir = expand_opt(self.model_entry.quant_cache_dir)?;
+
         let implicit_preload = self.model.is_some() && !self.no_preload;
         let mut config = if let Some(path) = self.model {
             let id = match self.model_id {
@@ -633,5 +658,62 @@ mod tests {
         assert!(!should_auto_preload(&make_spec(ModelKind::Image, 128 << 20, 256 << 20), &ample));
         assert!(should_auto_preload(&make_spec(ModelKind::Text, 4 * gib, 6 * gib), &ample));
         assert!(!should_auto_preload(&make_spec(ModelKind::Text, 4 * gib, 6 * gib), &tiny_vm));
+    }
+
+    #[test]
+    fn parse_args_accepts_and_validates_draft_model_and_quant() {
+        let Command::Serve(opts) = parse_args(
+            [
+                "--model", "/tmp/target",
+                "--draft-model", "/tmp/draft",
+                "--draft-quant", "q4",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("expected serve command");
+        };
+        let (config, _) = opts.into_config().unwrap();
+        let entry = &config.models["target"];
+        assert_eq!(entry.draft_model, Some(PathBuf::from("/tmp/draft")));
+        assert_eq!(entry.draft_quant, Some(vesperforge::dflash2::DraftQuant::Q4));
+
+        assert_eq!(
+            parse_args(["--draft-model", "/tmp/draft"].map(OsString::from)).err().unwrap(),
+            "--draft-model requires --model"
+        );
+        assert_eq!(
+            parse_args(["--model", "/tmp/target", "--draft-quant", "q8"].map(OsString::from))
+                .err()
+                .unwrap(),
+            "--draft-quant requires --draft-model"
+        );
+        assert!(
+            parse_args(
+                ["--model", "/tmp/target", "--draft-model", "/tmp/draft", "--draft-quant", "fp16"]
+                    .map(OsString::from)
+            )
+            .is_err()
+        );
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let Command::Serve(opts) = parse_args(
+            [
+                "--model", "~/models/qwen27",
+                "--draft-model", "~/models/dflash2",
+                "--database", "~/state/serve.sqlite",
+                "--context-cache", "~/cache/context",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("expected serve command");
+        };
+        let (config, _) = opts.into_config().unwrap();
+        let entry = &config.models["qwen27"];
+        assert_eq!(entry.path, Some(home.join("models/qwen27")));
+        assert_eq!(entry.draft_model, Some(home.join("models/dflash2")));
+        assert_eq!(config.database, home.join("state/serve.sqlite"));
+        assert_eq!(config.context_store_dir, Some(home.join("cache/context")));
     }
 }

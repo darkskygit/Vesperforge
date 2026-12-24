@@ -103,6 +103,7 @@ pub struct DiskFingerprint {
     pub entries: Vec<(PathBuf, FileRegionKey)>,
     pub weights_digest: String,
     components: Vec<PathBuf>,
+    draft_components: Vec<PathBuf>,
     deepseek41_index: Option<DeepSeek41ShardIndex>,
 }
 
@@ -112,6 +113,14 @@ impl DiskFingerprint {
     }
 
     fn capture_components(root: &Path, components: Vec<PathBuf>) -> std::io::Result<Self> {
+        Self::capture_components_with_draft(root, components, Vec::new())
+    }
+
+    fn capture_components_with_draft(
+        root: &Path,
+        components: Vec<PathBuf>,
+        draft_components: Vec<PathBuf>,
+    ) -> std::io::Result<Self> {
         let mut source_keys = Vec::new();
         let mut deepseek41_index = None;
         if root.is_dir() {
@@ -135,7 +144,12 @@ impl DiskFingerprint {
             }
             source_keys.push((config_path, config_key));
         }
-        let entries = Self::collect_keys(root, &components, deepseek41_index.as_ref())?;
+        let entries = Self::collect_keys(
+            root,
+            &components,
+            &draft_components,
+            deepseek41_index.as_ref(),
+        )?;
         let mut hasher = Sha256::new();
         for (path, key) in &entries {
             hasher.update(path.to_string_lossy().as_bytes());
@@ -169,6 +183,7 @@ impl DiskFingerprint {
             entries,
             weights_digest: digest,
             components,
+            draft_components,
             deepseek41_index,
         })
     }
@@ -179,6 +194,7 @@ impl DiskFingerprint {
         let Ok(current) = Self::collect_keys(
             &self.root,
             &self.components,
+            &self.draft_components,
             self.deepseek41_index.as_ref(),
         ) else {
             return true;
@@ -284,6 +300,7 @@ impl DiskFingerprint {
     fn collect_keys(
         root: &Path,
         components: &[PathBuf],
+        draft_components: &[PathBuf],
         deepseek41_index: Option<&DeepSeek41ShardIndex>,
     ) -> io::Result<Vec<(PathBuf, FileRegionKey)>> {
         let mut directories = HashSet::new();
@@ -293,6 +310,22 @@ impl DiskFingerprint {
             if meta.is_dir() {
                 if directories.insert((meta.dev(), meta.ino())) {
                     Self::collect_dir_paths(path, &mut files, true)?;
+                }
+            } else {
+                files.push(path.clone());
+            }
+        }
+        for path in draft_components {
+            let meta = fs::metadata(path).map_err(|err| path_error(path, err))?;
+            if meta.is_dir() {
+                if directories.insert((meta.dev(), meta.ino())) {
+                    Self::collect_dir_paths(path, &mut files, true)?;
+                }
+                for name in ["LICENSE", "README.md"] {
+                    let candidate = path.join(name);
+                    if optional_metadata(&candidate)?.is_some() {
+                        files.push(candidate);
+                    }
                 }
             } else {
                 files.push(path.clone());
@@ -503,6 +536,12 @@ impl ModelSpec {
         path: PathBuf,
     ) -> Result<Self> {
         let (kind, family) = infer_kind_and_family(&path, entry);
+        if entry.draft_model.is_some() && kind != ModelKind::Text {
+            return Err(Fault::new(
+                "invalid_config",
+                format!("Model `{id}` supports draft_model only for text models"),
+            ));
+        }
         let staged = StagedImagePaths::resolve(&family, &path, entry)
             .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
         if staged.is_some() && entry.residency_mode == ResidencyModeConfig::ResidentDit {
@@ -533,7 +572,16 @@ impl ModelSpec {
                     }
                 }
             }
-            Some(DiskFingerprint::capture_components(&path, components).map_err(inspect_error)?)
+            let mut draft_components = Vec::new();
+            if kind == ModelKind::Text
+                && let Some(draft_dir) = &entry.draft_model
+            {
+                draft_components.push(draft_dir.clone());
+            }
+            Some(
+                DiskFingerprint::capture_components_with_draft(&path, components, draft_components)
+                    .map_err(inspect_error)?,
+            )
         } else if cfg!(test) {
             // Synthetic backends can register a checkpoint path without disk files.
             None
@@ -547,9 +595,29 @@ impl ModelSpec {
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
             .unwrap_or_else(|| format!("synthetic-{id}"));
-        let (max_pos, est_wired, est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
+        let (max_pos, mut est_wired, mut est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
             inspect_header_estimates(&path, kind, entry, staged.as_ref(), disk_fingerprint.as_ref())
                 .map_err(inspect_error)?;
+        let mut draft_lane_base = 0u64;
+        if kind == ModelKind::Text
+            && let Some(draft_dir) = &entry.draft_model
+            && disk_fingerprint.is_some()
+        {
+            let (_, target) = vesperforge::text::TextModel::probe_dflash2_target(&path)
+                .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
+            let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, false)
+                .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
+            vesperforge::dflash2::check_target_compatibility(&manifest.config, &target)
+                .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
+            let quant = entry.draft_quant.unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
+            let draft_budget = vesperforge::dflash2::estimate_memory_budget(&manifest.config, quant)
+                .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
+            est_wired = est_wired.saturating_add(draft_budget.weights_bytes);
+            est_peak = est_peak.saturating_add(draft_budget.weights_bytes);
+            draft_lane_base = draft_budget
+                .ring_kv_bytes_per_stream
+                .saturating_add(draft_budget.tap_buf_bytes);
+        }
         let full_wired = est_wired;
         let full_peak = est_peak.max(full_wired);
         let min_wired = full_wired.saturating_sub(l1_reclaimable);
@@ -601,7 +669,10 @@ impl ModelSpec {
             load_peak_wired_bytes: full_wired.saturating_add(load_staging),
             load_peak_bytes: full_peak.saturating_add(load_staging),
             l1_reclaimable_bytes: l1_reclaimable,
-            lane_base_bytes: entry.lane_base_bytes.unwrap_or(est_lane_base),
+            lane_base_bytes: entry
+                .lane_base_bytes
+                .unwrap_or(est_lane_base)
+                .saturating_add(draft_lane_base),
             lane_bytes_per_token: entry.lane_bytes_per_token.unwrap_or(est_lane_per_tok),
             lane_reserve_tokens: entry.lane_reserve_tokens.unwrap_or(4096),
             default_for: entry.default_for.clone(),
@@ -809,7 +880,9 @@ fn inspect_header_estimates(
                     lane_per_token = derived;
                 }
                 lane_base = (layers.saturating_mul(1 << 20)).max(16 << 20);
-                if let Some((base, per_token)) = vesperforge::load_policy::qwen_dense_lane_memory(&val, true) {
+                if let Some((base, per_token)) =
+                    vesperforge::load_policy::qwen_dense_lane_memory(&val, entry.draft_model.is_none())
+                {
                     lane_base = base;
                     lane_per_token = per_token;
                 }
@@ -1150,7 +1223,11 @@ impl ModelRegistry {
                 current.path.clone(),
             )?,
             None => {
-                let refreshed = DiskFingerprint::capture_components(&fp.root, fp.components.clone())
+                let refreshed = DiskFingerprint::capture_components_with_draft(
+                    &fp.root,
+                    fp.components.clone(),
+                    fp.draft_components.clone(),
+                )
                     .map_err(|err| Fault::new(
                         "device_unavailable",
                         format!("Failed to inspect checkpoint `{id}` on disk: {err}"),
@@ -1362,5 +1439,225 @@ mod tests {
         fs::write(engram, "changed").unwrap();
         assert!(fingerprint.has_changed());
         assert_ne!(fingerprint.weights_digest, DiskFingerprint::capture(root).unwrap().weights_digest);
+    }
+
+    fn write_synthetic_dflash2_dir(
+        dir: &Path,
+        hidden_size: usize,
+        license: &str,
+    ) {
+        use std::io::Write;
+
+        fs::create_dir_all(dir).unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "license": license,
+            "num_hidden_layers": 1,
+            "block_size": 8,
+            "hidden_size": hidden_size,
+            "intermediate_size": hidden_size * 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "sliding_window": 128,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 4,
+            "vocab_size": 256,
+            "mask_token_id": 1,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 4096,
+            "is_causal": false,
+            "target_layer_ids": [0, 1]
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let d = hidden_size;
+        let i = hidden_size * 2;
+        let q_dim = 2 * 64;
+        let kv_dim = 64;
+        let tap_in_dim = 2 * d;
+        let conv_proj_dim = 2 * 2 * (d / 16);
+        let tensors: Vec<(String, Vec<usize>)> = vec![
+            ("fc.weight".into(), vec![d, tap_in_dim]),
+            ("hidden_norm.weight".into(), vec![d]),
+            ("norm.weight".into(), vec![d]),
+            ("candidate_selector.hidden_projection.weight".into(), vec![16, d]),
+            ("candidate_selector.predecessor_codebook".into(), vec![256, 16]),
+            ("candidate_selector.successor_codebook".into(), vec![256, 16]),
+            ("layers.0.input_layernorm.weight".into(), vec![d]),
+            ("layers.0.attention_conv.base_kernel".into(), vec![2, 2, d]),
+            ("layers.0.attention_conv.kernel_projection.weight".into(), vec![conv_proj_dim, d]),
+            ("layers.0.self_attn.q_proj.weight".into(), vec![q_dim, d]),
+            ("layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, d]),
+            ("layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, d]),
+            ("layers.0.self_attn.o_proj.weight".into(), vec![d, q_dim]),
+            ("layers.0.self_attn.q_norm.weight".into(), vec![64]),
+            ("layers.0.self_attn.k_norm.weight".into(), vec![64]),
+            ("layers.0.post_attention_layernorm.weight".into(), vec![d]),
+            ("layers.0.mlp_conv.base_kernel".into(), vec![2, 2, d]),
+            ("layers.0.mlp_conv.kernel_projection.weight".into(), vec![conv_proj_dim, d]),
+            ("layers.0.mlp.gate_proj.weight".into(), vec![i, d]),
+            ("layers.0.mlp.up_proj.weight".into(), vec![i, d]),
+            ("layers.0.mlp.down_proj.weight".into(), vec![d, i]),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, shape) in &tensors {
+            let elems: usize = shape.iter().product();
+            let end = offset + elems * 2;
+            header.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, end]
+                }),
+            );
+            offset = end;
+        }
+        let mut hbytes = serde_json::Value::Object(header).to_string().into_bytes();
+        while hbytes.len() % 8 != 0 {
+            hbytes.push(b' ');
+        }
+        let mut file = File::create(dir.join("model.safetensors")).unwrap();
+        file.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&hbytes).unwrap();
+        file.set_len(8 + hbytes.len() as u64 + offset as u64).unwrap();
+    }
+
+    #[test]
+    fn draft_model_adds_weights_and_lane_overhead_to_spec_and_rejects_incompatible() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let target_cfg = serde_json::json!({
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 64,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+                "linear_conv_kernel_dim": 4,
+                "vocab_size": 256,
+                "max_position_embeddings": 4096,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": false,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_interleaved": false,
+                    "mrope_section": [2, 3, 3]
+                }
+            }
+        });
+        fs::write(target.join("config.json"), serde_json::to_vec(&target_cfg).unwrap()).unwrap();
+        sparse_weight(&target.join("model.safetensors"), 128 << 20, "{}");
+
+        let draft = temp.path().join("draft_ok");
+        write_synthetic_dflash2_dir(&draft, 128, "Apache-2.0");
+
+        let base_entry = ModelEntryConfig {
+            path: Some(target.clone()),
+            kind: ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let base_spec = ModelSpec::from_config_entry("qwen", &base_entry, &cfg).unwrap();
+
+        let q4_entry = ModelEntryConfig {
+            draft_model: Some(draft.clone()),
+            draft_quant: Some(vesperforge::dflash2::DraftQuant::Q4),
+            ..base_entry.clone()
+        };
+        let bf16_entry = ModelEntryConfig {
+            draft_model: Some(draft.clone()),
+            draft_quant: Some(vesperforge::dflash2::DraftQuant::Bf16),
+            ..base_entry.clone()
+        };
+        let q4_spec = ModelSpec::from_config_entry("qwen", &q4_entry, &cfg).unwrap();
+        let bf16_spec = ModelSpec::from_config_entry("qwen", &bf16_entry, &cfg).unwrap();
+
+        let manifest = vesperforge::dflash2::load_and_validate_manifest(&draft, false).unwrap();
+        let q4_budget = vesperforge::dflash2::estimate_memory_budget(
+            &manifest.config,
+            vesperforge::dflash2::DraftQuant::Q4,
+        )
+        .unwrap();
+        let bf16_budget = vesperforge::dflash2::estimate_memory_budget(
+            &manifest.config,
+            vesperforge::dflash2::DraftQuant::Bf16,
+        )
+        .unwrap();
+        assert_eq!(q4_spec.full_wired_bytes, base_spec.full_wired_bytes + q4_budget.weights_bytes);
+        assert_eq!(bf16_spec.full_wired_bytes, base_spec.full_wired_bytes + bf16_budget.weights_bytes);
+        assert!(bf16_spec.full_wired_bytes > q4_spec.full_wired_bytes);
+        let (base_with_mtp, _) =
+            vesperforge::load_policy::qwen_dense_lane_memory(&target_cfg, true).unwrap();
+        let (base_without_mtp, _) =
+            vesperforge::load_policy::qwen_dense_lane_memory(&target_cfg, false).unwrap();
+        assert_eq!(base_spec.lane_base_bytes, base_with_mtp);
+        assert_eq!(
+            q4_spec.lane_base_bytes,
+            base_without_mtp + q4_budget.ring_kv_bytes_per_stream + q4_budget.tap_buf_bytes
+        );
+        // Explicit lane_base_bytes override still adds external draft per-lane buffers on top.
+        let override_entry = ModelEntryConfig {
+            lane_base_bytes: Some(128 << 20),
+            ..q4_entry.clone()
+        };
+        let override_spec = ModelSpec::from_config_entry("qwen", &override_entry, &cfg).unwrap();
+        assert_eq!(
+            override_spec.lane_base_bytes,
+            (128 << 20) + q4_budget.ring_kv_bytes_per_stream + q4_budget.tap_buf_bytes
+        );
+
+        // Disk fingerprint tracks the draft directory including LICENSE and detects license edits.
+        fs::write(draft.join("LICENSE"), "Apache License\nVersion 2.0, January 2004\n").unwrap();
+        let licensed_spec = ModelSpec::from_config_entry("qwen", &q4_entry, &cfg).unwrap();
+        let fp = licensed_spec.disk_fingerprint.as_ref().unwrap();
+        assert!(fp.entries.iter().any(|(path, _)| path == &draft.join("LICENSE")));
+        assert!(!fp.has_changed());
+        fs::write(draft.join("LICENSE"), "Creative Commons Attribution-NonCommercial 4.0 (CC-BY-NC-4.0)\n").unwrap();
+        assert!(fp.has_changed());
+        let lic_err = ModelSpec::from_config_entry("qwen", &q4_entry, &cfg).unwrap_err();
+        assert_eq!(lic_err.code, "invalid_config");
+
+        // Mismatched hidden_size is rejected with invalid_config.
+        let bad_hidden = temp.path().join("draft_bad_hidden");
+        write_synthetic_dflash2_dir(&bad_hidden, 256, "Apache-2.0");
+        let bad_entry = ModelEntryConfig {
+            draft_model: Some(bad_hidden),
+            ..base_entry.clone()
+        };
+        let err = ModelSpec::from_config_entry("qwen", &bad_entry, &cfg).unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+
+        // Disallowed CC-BY-NC license is rejected with invalid_config.
+        let bad_license = temp.path().join("draft_bad_license");
+        write_synthetic_dflash2_dir(&bad_license, 128, "CC-BY-NC-4.0");
+        let bad_lic_entry = ModelEntryConfig {
+            draft_model: Some(bad_license),
+            ..base_entry.clone()
+        };
+        let err = ModelSpec::from_config_entry("qwen", &bad_lic_entry, &cfg).unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+
+        // Missing draft path is rejected with invalid_config.
+        let missing_entry = ModelEntryConfig {
+            draft_model: Some(temp.path().join("does-not-exist")),
+            ..base_entry
+        };
+        let err = ModelSpec::from_config_entry("qwen", &missing_entry, &cfg).unwrap_err();
+        assert_eq!(err.code, "invalid_config");
     }
 }

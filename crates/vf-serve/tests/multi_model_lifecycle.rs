@@ -1020,7 +1020,7 @@ impl TextEngineBackend for MultiTextBackend {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     spec: request.sampling,
@@ -1609,7 +1609,7 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
                         stop_ids: Vec::new(),
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
-                        mtp: false,
+                        mtp: false, dflash2: false,
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -1786,7 +1786,7 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );
@@ -2050,7 +2050,7 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
                         stop_ids: Vec::new(),
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
-                        mtp: false,
+                        mtp: false, dflash2: false,
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -2738,7 +2738,7 @@ async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
                         stop_ids: Vec::new(),
                         mode: PrecisionMode::Auto,
                         plan: Plan::EXACT,
-                        mtp: false,
+                        mtp: false, dflash2: false,
                         snapshots: None, media: Vec::new() },
                     readout: Readout {
                         spec: request.sampling,
@@ -3504,7 +3504,7 @@ async fn cold_reload_refreshes_generation_defaults_from_disk() {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );
@@ -3704,7 +3704,7 @@ async fn sampling_revision_race_between_resolve_and_prepare_reprepares() {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );

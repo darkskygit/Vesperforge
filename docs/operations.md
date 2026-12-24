@@ -15,7 +15,9 @@ The daemon listens on `127.0.0.1:8080`, detects the model kind from the
 checkpoint, and preloads a text checkpoint at startup when it fits the memory
 budget so `/readyz` waits until loading finishes. Pass `--no-preload` to defer
 loading until the first request. Use `--kind` to override detection and
-`--model-id` to override the name derived from the path.
+`--model-id` to override the name derived from the path. Pass `--draft-model PATH`
+(with optional `--draft-quant q4|q8|bf16`) to attach a compatible external
+DFlash2 draft checkpoint to a text model.
 
 ## Home directory
 
@@ -184,10 +186,15 @@ The `[defaults]` table sets per-model residency defaults: `preload` (`false`), `
 (`180000`) and optional `min_residency_ms`.
 
 Each `[models.<id>]` table accepts `kind`, `path`, `residency_mode`, `default_for`, `precision`,
-`convert_target`, `quant_cache_dir`, `lane_base_bytes`, `lane_bytes_per_token`, `lane_reserve_tokens`,
-`lane_wired_bytes`, `lane_peak_bytes`, image component paths (`transformer`, `text_encoder`, `vae`,
-`tokenizer`, `t5_tokenizer`), `lora_dir`, and per-model overrides of the `[defaults]` keys. The checkpoint
-advertises its own token limit.
+`convert_target`, `quant_cache_dir`, `draft_model`, `draft_quant`, `lane_base_bytes`,
+`lane_bytes_per_token`, `lane_reserve_tokens`, `lane_wired_bytes`, `lane_peak_bytes`, image component
+paths (`transformer`, `text_encoder`, `vae`, `tokenizer`, `t5_tokenizer`), `lora_dir`, and per-model
+overrides of the `[defaults]` keys. The checkpoint advertises its own token limit.
+
+When `draft_model` is set on a text model, startup validates compatibility with the target checkpoint
+and includes the external DFlash2 weights, ring KV cache and tap buffers in the wired and per-lane
+memory budgets. Configuring `draft_model` skips native MTP heads on that model. `draft_quant` accepts
+`q4` (default), `q8` or `bf16` and requires `draft_model`.
 
 ## Admission
 

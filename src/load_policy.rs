@@ -329,11 +329,16 @@ impl LoadPolicyInput {
 
     /// Server load policy for `precision`.
     pub fn serve_with_precision(precision: PrecisionMode) -> Self {
+        Self::serve_with_options(precision, false)
+    }
+
+    /// Server load policy for `precision` with optional native MTP suppression.
+    pub fn serve_with_options(precision: PrecisionMode, no_mtp: bool) -> Self {
         Self {
             entry: Entry::Serve,
             precision,
             mtp: false,
-            no_mtp: false,
+            no_mtp,
             glm_sparse_nax: false,
             comparison: false,
         }
@@ -1366,11 +1371,25 @@ fn copy_draft_enabled() -> bool {
 /// two retained turn-boundary rings, one retained convolution state per savepoint and the copy
 /// history of a lane with DSpark.
 pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u64, u64), TextError> {
+    inkling2_lane_memory_with_external_draft(manifest, mtp, false)
+}
+
+/// Conservative per-lane estimate for Inkling 2 including optional host CopyHistory under an
+/// external draft model.
+pub fn inkling2_lane_memory_with_external_draft(
+    manifest: &Inkling2Manifest,
+    mtp: bool,
+    has_external_draft: bool,
+) -> Result<(u64, u64), TextError> {
     let scratch = Inkling2Scratch::default();
     let empty = manifest.memory_budget(0, 1, mtp, scratch).map_err(TextError::other)?;
     let first_page = manifest.memory_budget(1, 1, mtp, scratch).map_err(TextError::other)?;
     let per_token = (first_page.kv_bytes - empty.kv_bytes) / 4096;
-    let copy_history = if mtp && copy_draft_enabled() { COPY_HISTORY_HOST_BYTES } else { 0 };
+    let copy_history = if (mtp || has_external_draft) && copy_draft_enabled() {
+        COPY_HISTORY_HOST_BYTES
+    } else {
+        0
+    };
     let base = 3 * (empty.kv_bytes + empty.sconv_bytes) + 4095 * per_token + copy_history;
     Ok((base, per_token))
 }
@@ -1402,6 +1421,7 @@ fn inkling2_budget(
     manifest: &Inkling2Manifest,
     vision_bytes: u64,
     external_draft_bytes: u64,
+    external_draft_lane_bytes: u64,
     streams: usize,
     mtp: bool,
     requested: usize,
@@ -1409,7 +1429,8 @@ fn inkling2_budget(
     cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let extra_resident = vision_bytes.saturating_add(external_draft_bytes);
-    let wired_for_text = wired.saturating_sub(extra_resident);
+    let extra_lane_peak = external_draft_lane_bytes.saturating_mul(streams as u64);
+    let wired_for_text = wired.saturating_sub(extra_resident.saturating_add(extra_lane_peak));
     let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
     let mut budget = if mtp && manifest.has_mtp() {
         let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
@@ -1422,7 +1443,10 @@ fn inkling2_budget(
             .map_err(TextError::other)?
     };
     budget.resident_bytes = budget.resident_bytes.saturating_add(extra_resident);
-    budget.peak_bytes = budget.peak_bytes.saturating_add(extra_resident);
+    budget.peak_bytes = budget
+        .peak_bytes
+        .saturating_add(extra_resident)
+        .saturating_add(extra_lane_peak);
     if budget.peak_bytes > wired {
         return Err(TextError::other("Inkling 2 checkpoint exceeds available unified memory".into()));
     }
@@ -1451,11 +1475,28 @@ pub fn inkling2_preflight_with_vision(
     cap: Option<u64>,
     cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
+    inkling2_preflight_with_extras(manifest, vision_bytes, 0, 0, streams, mtp, limits, cap, cache_limit_bytes)
+}
+
+/// Estimate the startup footprint including optional resident vision and external draft bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_preflight_with_extras(
+    manifest: &Inkling2Manifest,
+    vision_bytes: u64,
+    external_draft_bytes: u64,
+    external_draft_lane_bytes: u64,
+    streams: usize,
+    mtp: bool,
+    limits: [u64; 4],
+    cap: Option<u64>,
+    cache_limit_bytes: u64,
+) -> Result<Inkling2MemoryBudget, TextError> {
     let wired = static_wired_cap(limits).saturating_sub(1);
     inkling2_budget(
         manifest,
         vision_bytes,
-        0,
+        external_draft_bytes,
+        external_draft_lane_bytes,
         streams,
         mtp,
         0,
@@ -1496,6 +1537,7 @@ pub fn plan_inkling2_wired_with_draft(
         manifest,
         0,
         external_draft_bytes,
+        0,
         streams,
         mtp,
         requested,
@@ -1516,13 +1558,31 @@ pub fn plan_inkling2_wired_with_vision(
     cap: Option<u64>,
     cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
+    plan_inkling2_wired_with_extras(manifest, vision_bytes, 0, 0, limits, streams, mtp, requested, cap, cache_limit_bytes)
+}
+
+/// Plan the Inkling 2 wired budget including optional resident vision and external draft bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_inkling2_wired_with_extras(
+    manifest: &Inkling2Manifest,
+    vision_bytes: u64,
+    external_draft_bytes: u64,
+    external_draft_lane_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    mtp: bool,
+    requested: usize,
+    cap: Option<u64>,
+    cache_limit_bytes: u64,
+) -> Result<(u64, Inkling2MemoryBudget), TextError> {
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
     let wired = cap.map_or(wired, |cap| cap.min(wired));
     let budget = inkling2_budget(
         manifest,
         vision_bytes,
-        0,
+        external_draft_bytes,
+        external_draft_lane_bytes,
         streams,
         mtp,
         requested,

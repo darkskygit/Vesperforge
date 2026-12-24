@@ -128,6 +128,10 @@ pub struct ModelEntryConfig {
     #[serde(default)]
     pub quant_cache_dir: Option<PathBuf>,
     #[serde(default)]
+    pub draft_model: Option<PathBuf>,
+    #[serde(default)]
+    pub draft_quant: Option<vesperforge::dflash2::DraftQuant>,
+    #[serde(default)]
     pub lane_base_bytes: Option<u64>,
     #[serde(default)]
     pub lane_bytes_per_token: Option<u64>,
@@ -175,6 +179,8 @@ impl ModelEntryConfig {
             precision: self.precision,
             convert_target: self.convert_target.clone(),
             quant_cache_dir: self.quant_cache_dir.clone(),
+            draft_model: self.draft_model.clone(),
+            draft_quant: self.draft_quant,
         })
     }
 
@@ -247,6 +253,12 @@ pub struct TextModelConfig {
     /// Directory that keeps converted Hugging Face checkpoints as MLX shards.
     #[serde(default)]
     pub quant_cache_dir: Option<PathBuf>,
+    /// External DFlash2 draft model directory.
+    #[serde(default)]
+    pub draft_model: Option<PathBuf>,
+    /// Resident quantization layout for the external DFlash2 draft model.
+    #[serde(default)]
+    pub draft_quant: Option<vesperforge::dflash2::DraftQuant>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -424,6 +436,7 @@ impl Config {
             for path in [
                 &mut entry.path,
                 &mut entry.quant_cache_dir,
+                &mut entry.draft_model,
                 &mut entry.transformer,
                 &mut entry.text_encoder,
                 &mut entry.vae,
@@ -526,6 +539,20 @@ impl Config {
                 return Err(Fault::new(
                     "invalid_config",
                     format!("Model `{id}` requires lane_reserve_tokens >= 2"),
+                ));
+            }
+            if entry.draft_quant.is_some() && entry.draft_model.is_none() {
+                return Err(Fault::new(
+                    "invalid_config",
+                    format!("Model `{id}` requires draft_model when draft_quant is set"),
+                ));
+            }
+            if entry.draft_model.is_some()
+                && !matches!(entry.kind, ModelKindConfig::Auto | ModelKindConfig::Text)
+            {
+                return Err(Fault::new(
+                    "invalid_config",
+                    format!("Model `{id}` supports draft_model only for text models"),
                 ));
             }
             for role in &entry.default_for {
@@ -835,5 +862,52 @@ kind = "moss-image""#,
         assert_eq!(cfg.defaults.switch_aging_ms, 12_000);
         assert_eq!(cfg.models["glm-5.3"].pin, Some(true));
         assert_eq!(cfg.models["moss-image"].residency_mode, ResidencyModeConfig::Staged);
+    }
+
+    #[test]
+    fn draft_model_and_draft_quant_parse_rebase_and_validate() {
+        use vesperforge::dflash2::DraftQuant;
+        let raw = r#"
+            [models.qwen]
+            kind = "text"
+            path = "models/qwen"
+            draft_model = "models/dflash2"
+            draft_quant = "q4"
+        "#;
+        let mut cfg = Config::parse_toml(raw).unwrap();
+        cfg.validate(None).unwrap();
+        cfg.rebase(Path::new("/srv/vf")).unwrap();
+        let entry = &cfg.models["qwen"];
+        assert_eq!(entry.draft_model, Some(PathBuf::from("/srv/vf/models/dflash2")));
+        assert_eq!(entry.draft_quant, Some(DraftQuant::Q4));
+        let text = entry.to_text_model_config("qwen").unwrap();
+        assert_eq!(text.draft_model, Some(PathBuf::from("/srv/vf/models/dflash2")));
+        assert_eq!(text.draft_quant, Some(DraftQuant::Q4));
+
+        for (raw_quant, expected) in [
+            ("q4", DraftQuant::Q4),
+            ("q8", DraftQuant::Q8),
+            ("bf16", DraftQuant::Bf16),
+        ] {
+            let parsed = Config::parse_toml(&format!(
+                "[models.m]\npath = \"/tmp/m\"\ndraft_model = \"/tmp/d\"\ndraft_quant = \"{raw_quant}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(parsed.models["m"].draft_quant, Some(expected));
+        }
+
+        // draft_quant without draft_model is rejected.
+        let missing_draft = Config::parse_toml(
+            "[models.m]\npath = \"/tmp/m\"\ndraft_quant = \"q8\"\n",
+        )
+        .unwrap();
+        assert_eq!(missing_draft.validate(None).unwrap_err().code, "invalid_config");
+
+        // draft_model on non-text kind is rejected.
+        let non_text = Config::parse_toml(
+            "[models.img]\nkind = \"moss-image\"\npath = \"/tmp/img\"\ndraft_model = \"/tmp/d\"\n",
+        )
+        .unwrap();
+        assert_eq!(non_text.validate(None).unwrap_err().code, "invalid_config");
     }
 }

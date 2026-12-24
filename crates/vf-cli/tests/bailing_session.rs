@@ -740,7 +740,7 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
             stop_ids: Vec::new(),
             mode: PrecisionMode::Auto,
             plan: Plan::EXACT,
-            mtp: true,
+            mtp: true, dflash2: false,
             snapshots: None,
             media: Vec::new(),
         },
@@ -962,7 +962,7 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Exact,
                     plan: Plan::EXACT,
-                    mtp: true,
+                    mtp: true, dflash2: false,
                     snapshots: Some(Snapshots {
                         scope: scope.clone(),
                         canonical: domain.clone(),

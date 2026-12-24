@@ -5857,8 +5857,10 @@ impl TextSession<'_> {
             .for_verify_rows(width)
     }
 
-    fn plain_decode_plan(&self) -> Plan {
-        if self.plan.contains(Plan::C_VERIFY_NAX_QMV) && self.dflash2_active() {
+    pub(crate) fn plain_decode_plan(&self) -> Plan {
+        if self.plan.contains(Plan::C_VERIFY_NAX_QMV)
+            && (self.dflash2_active() || self.model.dflash2_loaded())
+        {
             Plan::EXACT
         } else {
             self.plan
@@ -14241,7 +14243,7 @@ mod tests {
             stop_ids: Vec::new(),
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
-            mtp: false,
+            mtp: false, dflash2: false,
             snapshots: Some(snapshots), media: Vec::new() };
         let mut loaded = snapshots();
         loaded.load_restored().unwrap();
@@ -14293,7 +14295,7 @@ mod tests {
             stop_ids: Vec::new(),
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
-            mtp: false,
+            mtp: false, dflash2: false,
             snapshots: Some(Snapshots {
                 scope: CacheScope::durable(cache.clone()),
                 canonical: domain.clone(),
@@ -16300,7 +16302,7 @@ mod tests {
                     context: Some(2200),
                     plan: Plan::EXACT,
                     mode: PrecisionMode::Exact,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![
@@ -16455,7 +16457,7 @@ mod tests {
                     context: Some(2200),
                     plan: Plan::EXACT,
                     mode: PrecisionMode::Exact,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![
@@ -16843,7 +16845,7 @@ mod tests {
                     context: Some(256),
                     plan: Plan::EXACT,
                     mode: PrecisionMode::Exact,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![MediaAttachment {
@@ -17406,7 +17408,7 @@ mod tests {
                     context: Some(256),
                     plan: Plan::EXACT,
                     mode: PrecisionMode::Exact,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![MediaAttachment {
@@ -18020,7 +18022,7 @@ mod tests {
                 context: Some(2048),
                 plan: if media { Plan::EXACT } else { plan },
                 mode: PrecisionMode::Auto,
-                mtp: false,
+                mtp: false, dflash2: false,
                 stop_ids: Vec::new(),
                 snapshots: None,
                 media: if media {
@@ -18310,7 +18312,7 @@ mod tests {
                     context: Some(256),
                     plan: Plan::EXACT,
                     mode: PrecisionMode::Exact,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     stop_ids: Vec::new(),
                     snapshots: None,
                     media: vec![MediaAttachment {

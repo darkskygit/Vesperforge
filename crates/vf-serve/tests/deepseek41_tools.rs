@@ -371,7 +371,7 @@ impl TextEngineBackend for DsServeBackend {
                     stop_ids: terminal,
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots: None, media: Vec::new() },
                 readout: Readout {
                     mask: constraint.as_ref().map(Constraint::mask),
@@ -575,11 +575,12 @@ impl Device for DsDevice {
         let lane = self.lanes[slot].as_ref().unwrap();
         Facts {
             plan: Plan::EXACT,
+            plain_plan: Plan::EXACT,
             guard_nax_width: false,
             mode: PrecisionMode::Auto,
             context_left: 1_000_000,
             prefill_remaining: if lane.prefilled { 0 } else { lane.prompt_len },
-            mtp_ready: false,
+            mtp_ready: false, dflash2_ready: false,
             copy_ready: false,
             capture_due: false,
             prefill_cohort: None,
@@ -1050,7 +1051,7 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     }).unwrap();
     let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
     let minimum = native.minimum_resident_memory();
@@ -1122,7 +1123,7 @@ fn wide_deepseek_startup_selects_dspark_at_its_wired_floor_and_keeps_one_cone_re
             lane_reserve_tokens: 32,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: Some(fixture.0.join("cache")),
+            quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
         };
         NativeText::load_with_limits(config, policy_cap, Some(metal_cap), width).unwrap()
     };
@@ -1213,7 +1214,7 @@ fn native_deepseek41_alias_without_jinja_binds_dsml_tools() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     })
     .unwrap();
     let mut device = native.start_device(None, Some(8 << 20), 4).unwrap();
@@ -1387,7 +1388,7 @@ fn served_short_prompts_leave_the_long_cohort_whole() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Auto,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     }, None, None, 4)
     .unwrap();
     let device = native.start_device(None, Some(8 << 20), 4).unwrap();
@@ -1404,6 +1405,7 @@ fn served_short_prompts_leave_the_long_cohort_whole() {
             mode: PrecisionMode::Auto,
             plan: Plan::EXACT,
             mtp: false,
+            dflash2: false,
             snapshots: None,
             media: Vec::new(),
         },
@@ -1481,7 +1483,7 @@ fn deepseek41_two_phase_load_reuses_preflight_streams_for_budget_and_model_parit
             lane_reserve_tokens: 32,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: Some(fixture.0.join("cache")),
+            quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
         };
         let native = NativeText::load_with_limits(config, None, None, preflight_lanes).unwrap();
         let resolved = native.resolved_device_streams(start_lanes);
@@ -1832,7 +1834,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Auto,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     })
     .unwrap();
     let spy = CohortSpy::new(native.start_device(None, Some(8 << 20), 4).unwrap(), &[]);
@@ -1859,7 +1861,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots, media: Vec::new() };
                 let readout = Readout { spec: SamplingSpec::default(), mask: None };
                 engine.admit(LaneSpec { open, readout, limit: 1 }).unwrap().0
@@ -1939,7 +1941,7 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
             lane_reserve_tokens: 32,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: Some(fixture.0.join("cache")),
+            quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );
@@ -2082,7 +2084,7 @@ async fn native_long_prefill_step_stops_for_a_short_request_and_a_cancelled_clie
             lane_reserve_tokens: 32,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: Some(fixture.0.join("cache")),
+            quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );
@@ -2184,7 +2186,7 @@ fn native_start_uses_the_dspark_weights_selected_under_the_policy_cap() {
                 lane_reserve_tokens: 32,
                 precision: PrecisionMode::Exact,
                 convert_target: None,
-                quant_cache_dir: None,
+                quant_cache_dir: None, draft_model: None, draft_quant: None,
             },
             Some(cap),
             None,
@@ -2224,7 +2226,7 @@ fn native_prepare_fails_after_a_streamed_shard_changes() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     })
     .unwrap();
     let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
@@ -2357,7 +2359,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         lane_reserve_tokens: 64,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     })
     .unwrap();
     let device = native.start_device(None, None, 4).unwrap();
@@ -2391,7 +2393,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
             stop_ids: Vec::new(),
             mode: PrecisionMode::Exact,
             plan: Plan::EXACT,
-            mtp: false,
+            mtp: false, dflash2: false,
             snapshots: None, media: Vec::new() },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -2478,7 +2480,7 @@ fn native_snapshot_lanes_keep_one_cohort_across_boundaries() {
         lane_reserve_tokens: 32,
         precision: PrecisionMode::Auto,
         convert_target: None,
-        quant_cache_dir: Some(fixture.0.join("cache")),
+        quant_cache_dir: Some(fixture.0.join("cache")), draft_model: None, draft_quant: None,
     })
     .unwrap();
     let spy = CohortSpy::new(native.start_device(None, Some(8 << 20), 4).unwrap(), &[]);
@@ -2529,7 +2531,7 @@ fn native_snapshot_lanes_keep_one_cohort_across_boundaries() {
                 stop_ids: Vec::new(),
                 mode: PrecisionMode::Auto,
                 plan: Plan::EXACT,
-                mtp: false,
+                mtp: false, dflash2: false,
                 snapshots, media: Vec::new() };
             let readout = Readout { spec: SamplingSpec::default(), mask: None };
             let (id, opened) = engine.admit(LaneSpec { open, readout, limit: 4 }).unwrap();

@@ -2513,11 +2513,12 @@ mod tests {
         fn facts(&self, _: usize) -> Facts {
             Facts {
                 plan: Plan::EXACT,
+                plain_plan: Plan::EXACT,
                 guard_nax_width: false,
                 mode: PrecisionMode::Exact,
                 context_left: 8,
                 prefill_remaining: 1,
-                mtp_ready: false,
+                mtp_ready: false, dflash2_ready: false,
                 copy_ready: false,
                 capture_due: false,
                 prefill_cohort: None,
@@ -2649,7 +2650,7 @@ mod tests {
                         stop_ids: Vec::new(),
                         mode: PrecisionMode::Exact,
                         plan: Plan::EXACT,
-                        mtp: false,
+                        mtp: false, dflash2: false,
                         snapshots: None, media: Vec::new() },
                     limit: 4,
                     readout: Readout {

@@ -17,9 +17,13 @@ const MAX_SAFETENSORS_HEADER: usize = 100_000_000;
 const QUANT_GROUP_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DraftQuant {
+    #[serde(alias = "bfloat16", alias = "BF16", alias = "Bf16")]
     Bf16,
+    #[serde(alias = "Q8")]
     Q8,
+    #[serde(alias = "oq4", alias = "OQ4", alias = "Q4")]
     Q4,
 }
 
@@ -327,6 +331,9 @@ impl DFlash2Config {
         if self.sliding_window == 0 || self.max_position_embeddings == 0 {
             return Err("DFlash2 config requires positive sliding_window and max_position_embeddings".into());
         }
+        if self.sliding_window > self.max_position_embeddings {
+            return Err("DFlash2 config sliding_window exceeds max_position_embeddings".into());
+        }
         if self.conv_kernel_size != 2
             || self.conv_group_size == 0
             || !self.hidden_size.is_multiple_of(self.conv_group_size)
@@ -351,6 +358,65 @@ impl DFlash2Config {
         }
         if self.target_layer_ids.is_empty() {
             return Err("DFlash2 config requires non-empty target_layer_ids".into());
+        }
+        let check_i32 = |name: &str, value: usize| -> Result<(), String> {
+            i32::try_from(value)
+                .map(|_| ())
+                .map_err(|_| format!("DFlash2 config `{name}` exceeds i32 range"))
+        };
+        for (name, value) in [
+            ("num_hidden_layers", self.num_hidden_layers),
+            ("block_size", self.block_size),
+            ("hidden_size", self.hidden_size),
+            ("intermediate_size", self.intermediate_size),
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+            ("head_dim", self.head_dim),
+            ("sliding_window", self.sliding_window),
+            ("conv_kernel_size", self.conv_kernel_size),
+            ("conv_group_size", self.conv_group_size),
+            ("selector_rank", self.selector_rank),
+            ("selector_top_k", self.selector_top_k),
+            ("vocab_size", self.vocab_size),
+            ("valid_vocab_size", self.effective_valid_vocab_size()),
+            ("mask_token_id", self.mask_token_id),
+            ("max_position_embeddings", self.max_position_embeddings),
+            ("target_layer_ids.len", self.target_layer_ids.len()),
+        ] {
+            check_i32(name, value)?;
+        }
+        for &layer_id in &self.target_layer_ids {
+            check_i32("target_layer_ids[]", layer_id)?;
+        }
+        let q_dim = self
+            .num_attention_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| "DFlash2 config q_dim overflow".to_string())?;
+        let kv_dim = self
+            .num_key_value_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| "DFlash2 config kv_dim overflow".to_string())?;
+        let tap_in_dim = self
+            .target_layer_ids
+            .len()
+            .checked_mul(self.hidden_size)
+            .ok_or_else(|| "DFlash2 config tap_in_dim overflow".to_string())?;
+        let conv_proj_dim = (self.hidden_size / self.conv_group_size)
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.conv_kernel_size))
+            .ok_or_else(|| "DFlash2 config conv_proj_dim overflow".to_string())?;
+        let ring_capacity = self
+            .sliding_window
+            .checked_add(self.block_size.max(16))
+            .ok_or_else(|| "DFlash2 config ring_capacity overflow".to_string())?;
+        for (name, value) in [
+            ("q_dim", q_dim),
+            ("kv_dim", kv_dim),
+            ("tap_in_dim", tap_in_dim),
+            ("conv_proj_dim", conv_proj_dim),
+            ("ring_capacity", ring_capacity),
+        ] {
+            check_i32(name, value)?;
         }
         Ok(())
     }
@@ -941,6 +1007,14 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     sha256_opened_file_hex(&file, meta.len(), path)
 }
 
+fn read_optional_utf8(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
+    }
+}
+
 pub fn load_and_validate_manifest(dir: &Path, compute_sha256: bool) -> Result<DFlash2Manifest, String> {
     let config_bytes = fs::read(dir.join("config.json"))
         .map_err(|e| format!("read {}: {e}", dir.join("config.json").display()))?;
@@ -957,8 +1031,8 @@ pub fn load_and_validate_manifest(dir: &Path, compute_sha256: bool) -> Result<DF
         usize::try_from(disk_bytes).map_err(|_| "safetensors file too large".to_string())?,
     )?;
 
-    let license_text = fs::read_to_string(dir.join("LICENSE")).ok();
-    let readme_text = fs::read_to_string(dir.join("README.md")).ok();
+    let license_text = read_optional_utf8(&dir.join("LICENSE"))?;
+    let readme_text = read_optional_utf8(&dir.join("README.md"))?;
     let license_spdx = validate_checkpoint_license(
         license_text.as_deref(),
         readme_text.as_deref(),
@@ -1065,18 +1139,27 @@ pub fn check_target_compatibility(
 }
 
 fn quantized_matrix_bytes(out_dim: usize, in_dim: usize, quant: DraftQuant) -> Result<u64, String> {
+    let overflow = || "DFlash2 memory budget overflow".to_string();
     if quant == DraftQuant::Bf16 {
-        return Ok((out_dim as u64) * (in_dim as u64) * 2);
+        return (out_dim as u64)
+            .checked_mul(in_dim as u64)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow);
     }
     let bits = quant.bits();
-    if !in_dim.is_multiple_of(QUANT_GROUP_SIZE) || !(in_dim * bits).is_multiple_of(32) {
+    let bit_width = in_dim.checked_mul(bits).ok_or_else(overflow)?;
+    if !in_dim.is_multiple_of(QUANT_GROUP_SIZE) || !bit_width.is_multiple_of(32) {
         return Err(format!(
             "DFlash2 in_dim {in_dim} does not align with 64-group {bits}-bit quantization"
         ));
     }
-    let packed_bytes = (in_dim * bits / 32) * 4;
-    let group_bytes = (in_dim / QUANT_GROUP_SIZE) * 2;
-    Ok((out_dim as u64) * ((packed_bytes + 2 * group_bytes) as u64))
+    let packed_bytes = ((bit_width / 32) as u64).checked_mul(4).ok_or_else(overflow)?;
+    let group_bytes = ((in_dim / QUANT_GROUP_SIZE) as u64).checked_mul(2).ok_or_else(overflow)?;
+    let row_bytes = group_bytes
+        .checked_mul(2)
+        .and_then(|g| packed_bytes.checked_add(g))
+        .ok_or_else(overflow)?;
+    (out_dim as u64).checked_mul(row_bytes).ok_or_else(overflow)
 }
 
 pub fn estimate_memory_budget(
@@ -1084,31 +1167,74 @@ pub fn estimate_memory_budget(
     quant: DraftQuant,
 ) -> Result<DraftMemoryBudget, String> {
     cfg.validate()?;
+    let overflow = || "DFlash2 memory budget overflow".to_string();
     let d = cfg.hidden_size;
     let i = cfg.intermediate_size;
     let l = cfg.num_hidden_layers as u64;
 
     let mut weights_bytes = quantized_matrix_bytes(d, cfg.tap_in_dim(), quant)?;
-    let layer_q_bytes = quantized_matrix_bytes(cfg.q_dim(), d, quant)?
-        + quantized_matrix_bytes(cfg.kv_dim(), d, quant)?
-        + quantized_matrix_bytes(cfg.kv_dim(), d, quant)?
-        + quantized_matrix_bytes(d, cfg.q_dim(), quant)?
-        + quantized_matrix_bytes(i, d, quant)? * 2
-        + quantized_matrix_bytes(d, i, quant)?;
-    weights_bytes += l * layer_q_bytes;
+    let q_bytes = quantized_matrix_bytes(cfg.q_dim(), d, quant)?;
+    let k_bytes = quantized_matrix_bytes(cfg.kv_dim(), d, quant)?;
+    let v_bytes = quantized_matrix_bytes(cfg.kv_dim(), d, quant)?;
+    let o_bytes = quantized_matrix_bytes(d, cfg.q_dim(), quant)?;
+    let gate_up_bytes = quantized_matrix_bytes(i, d, quant)?
+        .checked_mul(2)
+        .ok_or_else(overflow)?;
+    let down_bytes = quantized_matrix_bytes(d, i, quant)?;
+    let layer_q_bytes = q_bytes
+        .checked_add(k_bytes)
+        .and_then(|v| v.checked_add(v_bytes))
+        .and_then(|v| v.checked_add(o_bytes))
+        .and_then(|v| v.checked_add(gate_up_bytes))
+        .and_then(|v| v.checked_add(down_bytes))
+        .ok_or_else(overflow)?;
+    weights_bytes = l
+        .checked_mul(layer_q_bytes)
+        .and_then(|v| weights_bytes.checked_add(v))
+        .ok_or_else(overflow)?;
 
-    // Non-quantized BF16 tensors: norms, conv kernels/projections, selector projections & codebooks.
-    let global_bf16_elems = (2 * d + cfg.selector_rank * d + 2 * cfg.vocab_size * cfg.selector_rank) as u64;
-    let layer_bf16_elems = (2 * d
-        + 2 * (2 * cfg.conv_kernel_size * d + cfg.conv_proj_dim() * d)
-        + 2 * cfg.head_dim) as u64;
-    weights_bytes += (global_bf16_elems + l * layer_bf16_elems) * 2;
+    // Non-quantized BF16 tensors: norms, conv kernels/projections, selector projections and codebooks.
+    let d_u64 = d as u64;
+    let rank_u64 = cfg.selector_rank as u64;
+    let vocab_u64 = cfg.vocab_size as u64;
+    let global_bf16_elems = d_u64
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(rank_u64.checked_mul(d_u64)?))
+        .and_then(|v| v.checked_add(vocab_u64.checked_mul(rank_u64)?.checked_mul(2)?))
+        .ok_or_else(overflow)?;
+    let conv_elems = (cfg.conv_kernel_size as u64)
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(d_u64))
+        .and_then(|v| v.checked_add((cfg.conv_proj_dim() as u64).checked_mul(d_u64)?))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow)?;
+    let layer_bf16_elems = d_u64
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(conv_elems))
+        .and_then(|v| v.checked_add((cfg.head_dim as u64).checked_mul(2)?))
+        .ok_or_else(overflow)?;
+    let bf16_bytes = l
+        .checked_mul(layer_bf16_elems)
+        .and_then(|v| global_bf16_elems.checked_add(v))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow)?;
+    weights_bytes = weights_bytes.checked_add(bf16_bytes).ok_or_else(overflow)?;
 
-    let ring_slots = (cfg.sliding_window + cfg.block_size.max(16)) as u64;
-    let ring_kv_bytes_per_stream =
-        2 * l * ring_slots * (cfg.num_key_value_heads as u64) * (cfg.head_dim as u64) * 2;
-    let tap_buf_bytes =
-        (cfg.sliding_window as u64) * (cfg.target_layer_ids.len() as u64) * (d as u64) * 2;
+    let ring_slots = (cfg.sliding_window as u64)
+        .checked_add(cfg.block_size.max(16) as u64)
+        .ok_or_else(overflow)?;
+    let ring_kv_bytes_per_stream = 2u64
+        .checked_mul(l)
+        .and_then(|v| v.checked_mul(ring_slots))
+        .and_then(|v| v.checked_mul(cfg.num_key_value_heads as u64))
+        .and_then(|v| v.checked_mul(cfg.head_dim as u64))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow)?;
+    let tap_buf_bytes = (cfg.sliding_window as u64)
+        .checked_mul(cfg.target_layer_ids.len() as u64)
+        .and_then(|v| v.checked_mul(d_u64))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow)?;
 
     Ok(DraftMemoryBudget {
         weights_bytes,
@@ -1794,5 +1920,47 @@ pub(crate) mod tests {
         let mut nested_bad = ink_json.clone();
         nested_bad["dflash_config"] = json!({"selector_softcap_mode": "before_correction"});
         assert!(DFlash2Config::from_json(&nested_bad).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_sliding_window_past_max_pos_and_i32_overflow() {
+        let mut cfg = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        cfg.sliding_window = cfg.max_position_embeddings + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut huge = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        huge.sliding_window = (i32::MAX as usize) + 1;
+        huge.max_position_embeddings = huge.sliding_window;
+        assert!(huge.validate().is_err());
+
+        let mut ring_overflow = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        ring_overflow.sliding_window = i32::MAX as usize;
+        ring_overflow.max_position_embeddings = i32::MAX as usize;
+        assert!(ring_overflow.validate().is_err());
+
+        let mut overflow = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        overflow.hidden_size = 1 << 24;
+        overflow.intermediate_size = 1 << 24;
+        overflow.num_hidden_layers = 1 << 20;
+        overflow.conv_group_size = 16;
+        assert!(estimate_memory_budget(&overflow, DraftQuant::Bf16).is_err());
+    }
+
+    #[test]
+    fn load_and_validate_manifest_rejects_non_utf8_license_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-dflash2-bad-license-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_json = mini_config_json();
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg_json).unwrap()).unwrap();
+        let cfg = DFlash2Config::from_json(&cfg_json).unwrap();
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, None, None, None);
+        fs::write(dir.join("LICENSE"), [0xff, 0xfe, 0xfd]).unwrap();
+        let err = load_and_validate_manifest(&dir, false).unwrap_err();
+        assert!(err.contains("LICENSE"), "expected LICENSE read error, got: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

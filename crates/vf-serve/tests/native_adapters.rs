@@ -144,7 +144,7 @@ impl TextEngineBackend for ContextProbeBackend {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots: None, media: Vec::new() },
                 readout: Readout { spec: request.sampling, mask: None },
                 limit: 1,
@@ -554,7 +554,7 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap(),
     );

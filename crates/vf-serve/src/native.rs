@@ -270,6 +270,24 @@ struct LoadedMeta {
     layout: TextLayout,
     width: usize,
     streaming_weights: StreamingWeights,
+    dflash2_loaded: bool,
+    has_qwen27_dflash2_nax_qmv: bool,
+    has_nax_sdpa: bool,
+}
+
+struct ExternalDraftSpec {
+    manifest: vesperforge::dflash2::DFlash2Manifest,
+    quant: vesperforge::dflash2::DraftQuant,
+    target: vesperforge::dflash2::TargetArchSpec,
+    budget: vesperforge::dflash2::DraftMemoryBudget,
+}
+
+impl ExternalDraftSpec {
+    fn lane_base_bytes(&self) -> u64 {
+        self.budget
+            .ring_kv_bytes_per_stream
+            .saturating_add(self.budget.tap_buf_bytes)
+    }
 }
 
 impl LoadedMeta {
@@ -454,6 +472,7 @@ pub struct NativeText {
     vision_cold_bytes: u64,
     startup_memory: Memory,
     streamable_table_bytes: u64,
+    draft: Option<ExternalDraftSpec>,
     /// Per-load generation metadata cleared on L2 unload so reloaded checkpoints replace it cleanly.
     loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
 }
@@ -695,6 +714,67 @@ fn request_lane_plan(
     Ok(if greedy { plan } else { plan.for_sampled_decode() })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn select_lane_plan(
+    kind: precision::ModelKind,
+    mtp_loaded: bool,
+    mode: PrecisionMode,
+    width: usize,
+    budget: &LaneBudget,
+    greedy: bool,
+    has_media: bool,
+    (dflash2_loaded, has_qwen27_dflash2_nax_qmv, has_nax_sdpa): (bool, bool, bool),
+) -> Result<(Plan, bool, bool)> {
+    if has_media {
+        return Ok((Plan::EXACT, false, false));
+    }
+    if dflash2_loaded && greedy {
+        let context = budget.max_tokens as usize;
+        let mut plan = vesperforge::precision::try_resolve_for_draft(
+            mode,
+            kind,
+            context,
+            1,
+            true,
+        )
+        .map_err(crate::text_api::invalid)?;
+        let override_set = vesperforge::precision::candidate_plan_override()
+            .map_err(crate::text_api::invalid)?
+            .is_some();
+        if plan.contains(Plan::C_VERIFY_NAX_QMV) {
+            if !plan.allows_single_dflash2(kind) {
+                return Err(crate::text_api::invalid(format!(
+                    "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
+                )));
+            }
+            plan = vesperforge::precision::admit_dflash2_nax(
+                plan,
+                override_set,
+                (1, false, false),
+                || has_qwen27_dflash2_nax_qmv,
+                || has_nax_sdpa,
+            )
+            .map_err(crate::text_api::invalid)?;
+        } else if !plan.allows_dflash2(kind) {
+            return Err(crate::text_api::invalid(format!(
+                "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
+            )));
+        } else if plan == Plan::C_VERIFY_NAX_SDPA && !has_nax_sdpa {
+            plan = Plan::EXACT;
+        }
+        return Ok((plan, false, true));
+    }
+    let plan = request_lane_plan(kind, mode, budget, width, greedy)?;
+    let mtp = !dflash2_loaded
+        && !matches!(
+            kind,
+            vesperforge::precision::ModelKind::Inkling2
+                | vesperforge::precision::ModelKind::Ernie55
+        )
+        && text_engine::session_mtp(kind, mtp_loaded, plan, greedy);
+    Ok((plan, mtp, false))
+}
+
 #[cfg(test)]
 fn budget_of(max_tokens: u64) -> LaneBudget {
     LaneBudget { base: 0, per_token: 0, step_tokens: 0, max_tokens, deepseek41: None }
@@ -786,6 +866,34 @@ impl NativeText {
             .checkpoint
             .canonicalize()
             .map_err(|_| unavailable())?;
+        let draft = if let Some(draft_dir) = &config.draft_model {
+            let draft_dir = draft_dir.canonicalize().map_err(|err| {
+                Fault::new(
+                    "invalid_config",
+                    format!("Cannot open draft_model {}: {err}", draft_dir.display()),
+                )
+            })?;
+            let (_, target) = TextModel::probe_dflash2_target(&checkpoint)
+                .map_err(|err| Fault::new("invalid_config", err.to_string()))?;
+            let manifest = vesperforge::dflash2::load_and_validate_manifest(&draft_dir, false)
+                .map_err(|err| Fault::new("invalid_config", err))?;
+            vesperforge::dflash2::check_target_compatibility(&manifest.config, &target)
+                .map_err(|err| Fault::new("invalid_config", err))?;
+            let quant = config.draft_quant.unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
+            let budget = vesperforge::dflash2::estimate_memory_budget(&manifest.config, quant)
+                .map_err(|err| Fault::new("invalid_config", err))?;
+            Some(ExternalDraftSpec { manifest, quant, target, budget })
+        } else {
+            if config.draft_quant.is_some() {
+                return Err(Fault::new(
+                    "invalid_config",
+                    "draft_quant requires draft_model",
+                ));
+            }
+            None
+        };
+        let draft_weights_bytes = draft.as_ref().map_or(0, |d| d.budget.weights_bytes);
+        let draft_lane_base_bytes = draft.as_ref().map_or(0, ExternalDraftSpec::lane_base_bytes);
         let gguf = gguf::is_gguf(&checkpoint)
             .then(|| gguf::Checkpoint::open(&checkpoint))
             .transpose()
@@ -852,7 +960,7 @@ impl NativeText {
             });
         let kind = gguf.as_ref().map_or_else(|| Checkpoint::probe(&checkpoint), Checkpoint::from_gguf);
         let policy = load_policy::resolve_for_host(
-            &LoadPolicyInput::serve_with_precision(config.precision),
+            &LoadPolicyInput::serve_with_options(config.precision, draft.is_some()),
             &kind,
             &EnvKnobs::from_env(),
             vesperforge::text::host_memory_bytes().unwrap_or(0),
@@ -912,9 +1020,11 @@ impl NativeText {
                 .as_ref()
                 .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
                 .map_or(0, |_| manifest.vision_bytes());
-            load_policy::inkling2_preflight_with_vision(
+            load_policy::inkling2_preflight_with_extras(
                 manifest,
                 inkling2_vision_bytes,
+                draft_weights_bytes,
+                draft_lane_base_bytes,
                 lanes.clamp(1, text_engine::MAX_BATCH),
                 matches!(policy.load, load_policy::ModelLoad::Mtp),
                 limits,
@@ -1078,6 +1188,7 @@ impl NativeText {
                 }
             })
             .saturating_add(vision_cold_bytes)
+            .saturating_add(draft_weights_bytes)
         };
         if checkpoint_bytes == 0 {
             return Err(unavailable());
@@ -1106,13 +1217,19 @@ impl NativeText {
         let (lane_base_bytes, lane_bytes_per_token) = if ernie55.is_some() {
             load_policy::ernie55_lane_memory(ernie55_mtp)
         } else if let Some((manifest, budget)) = inkling2.as_ref().zip(inkling2_budget) {
-            load_policy::inkling2_lane_memory(manifest, budget.with_mtp)
-                .map_err(|err| Fault::new("invalid_config", &err.to_string()))?
+            load_policy::inkling2_lane_memory_with_external_draft(
+                manifest,
+                budget.with_mtp,
+                draft.is_some(),
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?
         } else {
             (lane_base_bytes, lane_bytes_per_token)
         };
+        let lane_base_bytes = lane_base_bytes.saturating_add(draft_lane_base_bytes);
         let inkling2_plain_lane_memory = inkling2.as_ref().map(|manifest| {
-            load_policy::inkling2_lane_memory(manifest, false)
+            load_policy::inkling2_lane_memory_with_external_draft(manifest, false, draft.is_some())
+                .map(|(base, per_token)| (base.saturating_add(draft_lane_base_bytes), per_token))
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
@@ -1186,6 +1303,7 @@ impl NativeText {
             vision_cold_bytes,
             startup_memory,
             streamable_table_bytes,
+            draft,
             loaded: Arc::new(RwLock::new((0, None))),
         })
     }
@@ -1317,8 +1435,9 @@ impl NativeText {
         cooperative: bool,
     ) -> Result<Box<dyn Device>> {
         let checkpoint = Checkpoint::probe(&self.checkpoint);
+        let draft_weights_bytes = self.draft.as_ref().map_or(0, |d| d.budget.weights_bytes);
         let policy = load_policy::resolve_for_host(
-            &LoadPolicyInput::serve_with_precision(self.precision),
+            &LoadPolicyInput::serve_with_options(self.precision, self.draft.is_some()),
             &checkpoint,
             &EnvKnobs::from_env(),
             vesperforge::text::host_memory_bytes().unwrap_or(0),
@@ -1349,12 +1468,18 @@ impl NativeText {
                 .as_ref()
                 .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
                 .map_or(0, |_| manifest.vision_bytes());
-            let (wired, budget) = load_policy::plan_inkling2_wired_with_vision(
+            let draft_lane_base_bytes = self
+                .draft
+                .as_ref()
+                .map_or(0, |d| d.budget.ring_kv_bytes_per_stream.saturating_add(d.budget.tap_buf_bytes));
+            let (wired, budget) = load_policy::plan_inkling2_wired_with_extras(
                 &manifest,
                 inkling2_vision_bytes,
+                draft_weights_bytes,
+                draft_lane_base_bytes,
                 limits,
                 streams,
-                self.inkling2_mtp == Some(true),
+                self.inkling2_mtp == Some(true) && self.draft.is_none(),
                 0,
                 wired_limit,
                 load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy)
@@ -1437,7 +1562,7 @@ impl NativeText {
 
         let mut slot = TextLoadSlot(Some(slot));
         let mut load = policy.load;
-        let model = loop {
+        let mut model = loop {
             let with_mtp = matches!(load, load_policy::ModelLoad::Mtp);
             let mut loading = if checkpoint.ernie55 {
                 TextModel::load_ernie55_admitted_steps(
@@ -1470,6 +1595,8 @@ impl NativeText {
                 )
             } else {
                 let load_cap = self.draft_head_cap_bytes(planned_wired.or(wired_limit));
+                let target_wired_cap = load_cap
+                    .map(|cap| cap.saturating_sub(draft_weights_bytes).max(1));
                 TextModel::load_served_steps(
                     &self.checkpoint,
                     streams,
@@ -1477,7 +1604,7 @@ impl NativeText {
                     &self.convert_options,
                     vesperforge::text::TextLoadOptions {
                         policy_cap_bytes: load_cap,
-                        wired_model_limit_bytes: load_cap,
+                        wired_model_limit_bytes: target_wired_cap,
                         ..Default::default()
                     },
                 )
@@ -1522,6 +1649,13 @@ impl NativeText {
             }
         };
         let loaded_tier = load;
+        if let Some(draft) = &self.draft
+            && let Err(error) = model.load_dflash2(draft.manifest.clone(), draft.quant, &draft.target)
+        {
+            eprintln!("External DFlash2 draft initialization failed: {error}");
+            drop(model);
+            return Err(Fault::new("invalid_config", error.to_string()));
+        }
         match model.flash_moe_routes() {
             Ok(Some(routes)) => eprintln!("Flash MoE {routes}"),
             Ok(None) => {}
@@ -1634,6 +1768,9 @@ impl NativeText {
                 layout: model.layout(),
                 width: streams,
                 streaming_weights: model.streaming_weights(),
+                dflash2_loaded: model.dflash2_loaded(),
+                has_qwen27_dflash2_nax_qmv: model.has_qwen27_dflash2_nax_qmv(),
+                has_nax_sdpa: model.has_nax_sdpa(),
             });
             next_gen
         };
@@ -2366,14 +2503,17 @@ impl TextEngineBackend for NativeText {
         context_store: &dyn ContextStoreBackend,
         prepared: &mut PreparedText,
     ) -> Result<()> {
-        let (loaded_gen, layout, width, streaming) = self.loaded_lane_with_gen().ok_or_else(unavailable)?;
+        let (loaded_gen, layout, width, streaming, dflash2_caps) =
+            self.loaded_lane_with_gen().ok_or_else(unavailable)?;
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
             && prepared.lane.readout.mask.is_none();
         let has_media = !prepared.lane.open.media.is_empty();
-        let (plan, mtp) = self.lane_plan(layout, width, &prepared.budget, greedy, has_media)?;
+        let (plan, mtp, dflash2) =
+            self.lane_plan(layout, width, &prepared.budget, greedy, has_media, dflash2_caps)?;
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
+        prepared.lane.open.dflash2 = dflash2;
         let prompt_key = prepared.lane.open.prompt.as_ptr() as usize;
         let had_snapshots = prepared.lane.open.snapshots.is_some();
         let cached = self.probe_cache.lock().unwrap().entries.remove(&prompt_key);
@@ -2411,7 +2551,7 @@ impl TextEngineBackend for NativeText {
         let Some(cache) = request.context_store.session_scope(&request.scope) else {
             return Ok(CacheProbe::disabled(rendered.count));
         };
-        let Some((layout, width, streaming)) = self.loaded_lane() else {
+        let Some((layout, width, streaming, dflash2_caps)) = self.loaded_lane() else {
             return Ok(CacheProbe::unknown(rendered.count));
         };
         let has_media = !rendered.media.is_empty();
@@ -2419,7 +2559,7 @@ impl TextEngineBackend for NativeText {
             return Ok(CacheProbe::disabled(rendered.count));
         }
         let budget = self.lane_budget(Some(layout), rendered.size);
-        let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, false)?;
+        let (plan, mtp, _) = self.lane_plan(layout, width, &budget, greedy, false, dflash2_caps)?;
         let snapshots =
             self.pick_snapshot(layout, &streaming, plan, mtp, &rendered.ids, Some(cache.read_only()));
         Ok(match snapshots {
@@ -2533,7 +2673,7 @@ impl NativeText {
         });
 
         let loaded_snapshot = self.loaded_lane_with_gen();
-        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(_, layout, _, _)| *layout), size);
+        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(_, layout, _, _, _)| *layout), size);
         if has_media
             && let Some(spec) = self.active_vision_spec()
         {
@@ -2545,9 +2685,10 @@ impl NativeText {
             budget.base = budget.base.saturating_add(vit_scratch);
         }
         let mut probe_guard = None;
-        let (plan, mtp, snapshots) =
-            if let Some((loaded_gen, layout, width, streaming)) = loaded_snapshot {
-                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, has_media)?;
+        let (plan, mtp, dflash2, snapshots) =
+            if let Some((loaded_gen, layout, width, streaming, dflash2_caps)) = loaded_snapshot {
+                let (plan, mtp, dflash2) =
+                    self.lane_plan(layout, width, &budget, greedy, has_media, dflash2_caps)?;
                 // A changed checkpoint is an error here, never a snapshot miss.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
                 let snapshots = if has_media {
@@ -2596,11 +2737,11 @@ impl NativeText {
                     }
                     snapshots
                 };
-                (plan, mtp, snapshots)
+                (plan, mtp, dflash2, snapshots)
             } else {
                 // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
                 // binding to Phase C `finalize_loaded` after admission loads the model.
-                (vesperforge::precision::Plan::EXACT, false, None)
+                (vesperforge::precision::Plan::EXACT, false, false, None)
             };
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
@@ -2621,6 +2762,7 @@ impl NativeText {
                     mode: self.precision,
                     plan,
                     mtp,
+                    dflash2,
                     snapshots,
                     media,
                 },
@@ -2890,16 +3032,26 @@ impl NativeText {
         })
     }
 
-    fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights)> {
-        self.loaded_lane_with_gen().map(|(_, layout, width, streaming)| (layout, width, streaming))
+    fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights, (bool, bool, bool))> {
+        self.loaded_lane_with_gen()
+            .map(|(_, layout, width, streaming, caps)| (layout, width, streaming, caps))
     }
 
-    fn loaded_lane_with_gen(&self) -> Option<(u64, TextLayout, usize, StreamingWeights)> {
+    fn loaded_lane_with_gen(&self) -> Option<(u64, TextLayout, usize, StreamingWeights, (bool, bool, bool))> {
         let guard = self.loaded.read().unwrap();
-        guard
-            .1
-            .as_ref()
-            .map(|meta| (guard.0, meta.layout, meta.width, meta.streaming_weights.clone()))
+        guard.1.as_ref().map(|meta| {
+            (
+                guard.0,
+                meta.layout,
+                meta.width,
+                meta.streaming_weights.clone(),
+                (
+                    meta.dflash2_loaded,
+                    meta.has_qwen27_dflash2_nax_qmv,
+                    meta.has_nax_sdpa,
+                ),
+            )
+        })
     }
 
     /// Memory of one lane of `size` tokens, on the loaded layout when there is one.
@@ -2920,8 +3072,8 @@ impl NativeText {
         }
     }
 
-    /// Precision plan and MTP of a lane on the loaded layout.
-    /// Media lanes always run on `Plan::EXACT` with `mtp = false`.
+    /// Precision plan, native MTP and external DFlash2 selection for a lane.
+    /// Media lanes always run on `Plan::EXACT` with `mtp = false` and `dflash2 = false`.
     fn lane_plan(
         &self,
         layout: TextLayout,
@@ -2929,17 +3081,18 @@ impl NativeText {
         budget: &LaneBudget,
         greedy: bool,
         has_media: bool,
-    ) -> Result<(Plan, bool)> {
-        if has_media {
-            return Ok((Plan::EXACT, false));
-        }
-        let plan = request_lane_plan(layout.kind(), self.precision, budget, width, greedy)?;
-        let mtp = !matches!(
+        dflash2_caps: (bool, bool, bool),
+    ) -> Result<(Plan, bool, bool)> {
+        select_lane_plan(
             layout.kind(),
-            vesperforge::precision::ModelKind::Inkling2
-                | vesperforge::precision::ModelKind::Ernie55
-        ) && text_engine::session_mtp(layout.kind(), layout.mtp_loaded(), plan, greedy);
-        Ok((plan, mtp))
+            layout.mtp_loaded(),
+            self.precision,
+            width,
+            budget,
+            greedy,
+            has_media,
+            dflash2_caps,
+        )
     }
 
     /// Snapshot keys of a lane and the snapshot `cache` holds for its prompt. It reads only the
@@ -3068,6 +3221,10 @@ impl Device for OwnedDevice {
         self.with_dependent(|_, device| device.allows_mtp(plan))
     }
 
+    fn allows_dflash2(&self, plan: vesperforge::precision::Plan, width: usize) -> bool {
+        self.with_dependent(|_, device| device.allows_dflash2(plan, width))
+    }
+
     fn batch_mtp(&self) -> bool {
         self.with_dependent(|_, device| device.batch_mtp())
     }
@@ -3129,6 +3286,26 @@ impl Device for OwnedDevice {
     }
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
+    }
+    fn dflash2_propose(
+        &mut self,
+        slot: usize,
+        token: u32,
+        readout: &Readout,
+    ) -> std::result::Result<bool, TextError> {
+        self.with_dependent_mut(|_, device| device.dflash2_propose(slot, token, readout))
+    }
+    fn dflash2_verify(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+    ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        self.with_dependent_mut(|_, device| device.dflash2_verify(slot, token, max_rows, readout))
+    }
+    fn replay_exact(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+        self.with_dependent_mut(|_, device| device.replay_exact(slot, token))
     }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.with_dependent_mut(|_, device| device.copy_step(slot, token, max_rows))
@@ -3233,6 +3410,10 @@ impl Device for ArbiterDevice {
         self.inner().allows_mtp(plan)
     }
 
+    fn allows_dflash2(&self, plan: vesperforge::precision::Plan, width: usize) -> bool {
+        self.inner().allows_dflash2(plan, width)
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         self.inner_mut().open(slot, open)
     }
@@ -3291,6 +3472,26 @@ impl Device for ArbiterDevice {
     }
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner_mut().mtp_verify(lanes)
+    }
+    fn dflash2_propose(
+        &mut self,
+        slot: usize,
+        token: u32,
+        readout: &Readout,
+    ) -> std::result::Result<bool, TextError> {
+        self.inner_mut().dflash2_propose(slot, token, readout)
+    }
+    fn dflash2_verify(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+    ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        self.inner_mut().dflash2_verify(slot, token, max_rows, readout)
+    }
+    fn replay_exact(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+        self.inner_mut().replay_exact(slot, token)
     }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.inner_mut().copy_step(slot, token, max_rows)
@@ -5875,7 +6076,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     };
     let gib = 1u64 << 30;
     let limits = || Some([64 * gib, 56 * gib, 1, 0]);
@@ -6134,7 +6335,7 @@ fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         }, Some(budget.policy_cap_bytes), Some(budget.metal_cap_bytes), 1,
             || Some([64 * gib, available, 1, 0]),
         ).unwrap();
@@ -6170,7 +6371,7 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     }).unwrap());
     let mem = model.startup_preflight_memory();
     let mut spec = single_model_spec(
@@ -6250,7 +6451,7 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     }).unwrap();
     assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Bailing);
     assert!(native.minimum_resident_memory().wired > 0);
@@ -6385,7 +6586,7 @@ mod gguf_tests {
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: Some(dir.path().to_path_buf()),
+            quant_cache_dir: Some(dir.path().to_path_buf()), draft_model: None, draft_quant: None,
         }).unwrap();
         assert_eq!(model.models()[0].max_position_embeddings, 2_097_152);
         assert_eq!(model.resident_memory().wired, 160);
@@ -6592,7 +6793,7 @@ mod gguf_tests {
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         }).unwrap();
         let prepare = |words: usize, limit: u64, temperature: f32| {
             native.prepare(TextRequest {
@@ -6778,7 +6979,7 @@ mod gguf_tests {
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: None,
-                quant_cache_dir: None,
+                quant_cache_dir: None, draft_model: None, draft_quant: None,
             }).unwrap();
             let min = native.minimum_resident_memory();
             assert_eq!((min.wired, min.peak), (expected, expected));
@@ -6890,7 +7091,7 @@ mod gguf_tests {
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: Some(target.to_owned()),
-                quant_cache_dir: None,
+                quant_cache_dir: None, draft_model: None, draft_quant: None,
             })
             .unwrap()
         };
@@ -7069,7 +7270,7 @@ mod gguf_tests {
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: Some("bf16".to_owned()),
-                quant_cache_dir: None,
+                quant_cache_dir: None, draft_model: None, draft_quant: None,
             })
             .unwrap()
         };
@@ -7352,7 +7553,7 @@ mod gguf_tests {
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         })
         .unwrap();
         loaded_gguf.apply_preflight(&mut spec);
@@ -7399,7 +7600,7 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
-        quant_cache_dir: None,
+        quant_cache_dir: None, draft_model: None, draft_quant: None,
     }).unwrap();
     assert_eq!(native.models()[0].max_position_embeddings, 1_048_576);
     assert_eq!(native.vocab_size, 201_216);
@@ -7674,7 +7875,7 @@ mod cache_probe_tests {
             lane_reserve_tokens: 32,
             precision,
             convert_target: None,
-            quant_cache_dir: Some(checkpoint.join("cache")),
+            quant_cache_dir: Some(checkpoint.join("cache")), draft_model: None, draft_quant: None,
         }).unwrap()
     }
 
@@ -7706,13 +7907,13 @@ mod cache_probe_tests {
         let prepared = native.prepare(request(native, Arc::new(NoContextStore))).unwrap();
         let ids = prepared.lane.open.prompt.clone();
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained() && prepared.lane.readout.mask.is_none();
-        let (layout, width, streaming) = native.loaded_lane().unwrap();
+        let (layout, width, streaming, dflash2_caps) = native.loaded_lane().unwrap();
         let boundaries = layout.prefill_boundaries(ids.len());
         assert!(boundaries.len() >= 3, "{boundaries:?}");
-        let (plan, mtp) = native.lane_plan(layout, width, &prepared.budget, greedy, false).unwrap();
+        let (plan, mtp, _) = native.lane_plan(layout, width, &prepared.budget, greedy, false, dflash2_caps).unwrap();
         assert_eq!(
-            native.lane_plan(layout, width, &prepared.budget, true, true).unwrap(),
-            (Plan::EXACT, false)
+            native.lane_plan(layout, width, &prepared.budget, true, true, dflash2_caps).unwrap(),
+            (Plan::EXACT, false, false)
         );
         let snapshots = native.pick_snapshot(layout, &streaming, plan, mtp, &ids, Some(scope))
             .expect("the checkpoint keys its snapshots");
@@ -7847,7 +8048,7 @@ mod cache_probe_tests {
         let ids_a = prep_a.lane.open.prompt.clone();
         let ids_b = prep_b.lane.open.prompt.clone();
         let canonical = prep_a.lane.open.snapshots.as_ref().unwrap().canonical.clone();
-        let (layout, _, _) = native.loaded_lane().unwrap();
+        let (layout, _, _, _) = native.loaded_lane().unwrap();
         let boundaries_a = layout.prefill_boundaries(ids_a.len());
         let boundaries_b = layout.prefill_boundaries(ids_b.len());
         let end_a = boundaries_a[1];
@@ -7910,7 +8111,7 @@ mod cache_probe_tests {
         let prep_a = native.prepare(req_a.clone()).unwrap();
         let ids_a = prep_a.lane.open.prompt.clone();
         let canonical = prep_a.lane.open.snapshots.as_ref().unwrap().canonical.clone();
-        let (layout, _, _) = native.loaded_lane().unwrap();
+        let (layout, _, _, _) = native.loaded_lane().unwrap();
         let boundaries = layout.prefill_boundaries(ids_a.len());
         let end = boundaries[1];
         drop(prep_a);
@@ -8607,7 +8808,7 @@ mod multimodal_tests {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         };
         let gib = 1u64 << 30;
         let limits = || Some([64 * gib, 56 * gib, 1, 0]);
@@ -8749,7 +8950,7 @@ mod multimodal_tests {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         };
         let gib = 1u64 << 30;
         let limits = || Some([64 * gib, 56 * gib, 1, 0]);
@@ -8920,7 +9121,7 @@ mod multimodal_tests {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         };
         let native = NativeText::load_with_limits(config, None, None, 1).unwrap();
         assert!(native.vision_cold_bytes > 0);
@@ -8947,7 +9148,7 @@ mod multimodal_tests {
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: None, draft_model: None, draft_quant: None,
         };
         let gib = 1u64 << 30;
         let native = NativeText::load_with_host(config, None, None, 1, || Some([64 * gib, 56 * gib, 1, 0])).unwrap();
@@ -9022,5 +9223,86 @@ mod multimodal_tests {
             "tool_choice=none must never parse tool calls"
         );
         assert_eq!(outcome.content, raw_call);
+    }
+
+    #[test]
+    fn native_lane_plan_dflash2_covers_media_exact_and_qwen27_auto() {
+        use vesperforge::precision::{ModelKind, Plan, PrecisionMode};
+
+        let budget = budget_of(4096);
+        // Media lanes always use Plan::EXACT with both MTP and DFlash2 disabled.
+        assert_eq!(
+            select_lane_plan(
+                ModelKind::Qwen27,
+                false,
+                PrecisionMode::Auto,
+                4,
+                &budget,
+                true,
+                true,
+                (true, true, true),
+            )
+            .unwrap(),
+            (Plan::EXACT, false, false)
+        );
+        // Exact precision keeps Plan::EXACT for 0-ULP greedy DFlash2 verification.
+        assert_eq!(
+            select_lane_plan(
+                ModelKind::Qwen27,
+                false,
+                PrecisionMode::Exact,
+                4,
+                &budget,
+                true,
+                false,
+                (true, true, true),
+            )
+            .unwrap(),
+            (Plan::EXACT, false, true)
+        );
+        // Qwen27 Auto with NAX hardware admits DFLASH2_NAX_VERIFY on greedy lanes.
+        assert_eq!(
+            select_lane_plan(
+                ModelKind::Qwen27,
+                false,
+                PrecisionMode::Auto,
+                4,
+                &budget,
+                true,
+                false,
+                (true, true, true),
+            )
+            .unwrap(),
+            (Plan::DFLASH2_NAX_VERIFY, false, true)
+        );
+        // Without NAX hardware, Qwen27 Auto falls back cleanly to Plan::EXACT while keeping DFlash2.
+        assert_eq!(
+            select_lane_plan(
+                ModelKind::Qwen27,
+                false,
+                PrecisionMode::Auto,
+                4,
+                &budget,
+                true,
+                false,
+                (true, false, false),
+            )
+            .unwrap(),
+            (Plan::EXACT, false, true)
+        );
+        // Non-greedy lanes keep dflash2 = false and never enable native MTP when DFlash2 is loaded.
+        let (_, mtp, dflash2) = select_lane_plan(
+            ModelKind::Qwen27,
+            true,
+            PrecisionMode::Auto,
+            4,
+            &budget,
+            false,
+            false,
+            (true, true, true),
+        )
+        .unwrap();
+        assert!(!mtp);
+        assert!(!dflash2);
     }
 }

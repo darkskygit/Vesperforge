@@ -553,7 +553,7 @@ impl TextEngineBackend for NoopTextBackend {
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
-                    mtp: false,
+                    mtp: false, dflash2: false,
                     snapshots: None,
                     media: Vec::new(),
                 },

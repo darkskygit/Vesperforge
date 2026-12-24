@@ -49,8 +49,9 @@ use crate::{
     scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
-        CohortOrder, CohortPrefill, CopyStep, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
-        PrefillPause, PrefillUntil, SavepointId, StreamingWeights, TextError, TextModel, TextSession,
+        CohortOrder, CohortPrefill, CopyStep, DFlash2Step, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep,
+        OwnedVisionSpan, PrefillPause, PrefillUntil, SavepointId, StreamingWeights, TextError,
+        TextModel, TextSession,
     },
     vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
 };
@@ -221,6 +222,8 @@ pub struct SessionOpen {
     pub plan: Plan,
     /// Start an MTP head timeline.
     pub mtp: bool,
+    /// Enable external DFlash2 drafting on this session.
+    pub dflash2: bool,
     pub snapshots: Option<Snapshots>,
     /// Optional decoded images to encode on the device host thread and bind into prefill.
     pub media: Vec<MediaAttachment>,
@@ -259,6 +262,8 @@ pub fn pick_snapshot<T>(
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub plan: Plan,
+    /// The precision plan used when this lane runs ordinary (non-DFlash2) decode.
+    pub plain_plan: Plan,
     /// Whether the scheduled NAX plan needs a second lane.
     pub guard_nax_width: bool,
     pub mode: PrecisionMode,
@@ -268,6 +273,8 @@ pub struct Facts {
     pub prefill_remaining: usize,
     /// The next decode step can verify an MTP pair.
     pub mtp_ready: bool,
+    /// The session has an active external DFlash2 draft timeline.
+    pub dflash2_ready: bool,
     /// The next lone greedy decode step can use lossless n-gram copy drafting.
     pub copy_ready: bool,
     /// The prefill sits at a boundary whose snapshot records are not exported yet.
@@ -313,6 +320,10 @@ pub trait Device {
     /// Whether the device can run batched copy or DSpark steps across multiple lanes.
     fn batch_copy(&self) -> bool { false }
     fn allows_mtp(&self, plan: Plan) -> bool { plan.for_decode().is_exact() }
+    /// Whether the device can verify external DFlash2 drafts under `plan` at `width`.
+    fn allows_dflash2(&self, plan: Plan, width: usize) -> bool {
+        plan.for_decode().is_exact() && width == 1
+    }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
@@ -349,6 +360,20 @@ pub trait Device {
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
     /// `max_rows` counts the tokens the lane can still take within its limit and context.
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Propose an external DFlash2 draft block anchored at `token`. Returns whether a draft is armed.
+    fn dflash2_propose(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<bool, TextError> {
+        Ok(false)
+    }
+    /// Verify one external DFlash2 step for `slot` at `token` within `max_rows`.
+    fn dflash2_verify(
+        &mut self,
+        _slot: usize,
+        _token: u32,
+        _max_rows: usize,
+        _readout: &Readout,
+    ) -> Result<DFlash2Step, TextError> {
+        Err(TextError::other("this device does not support DFlash2 verification".into()))
+    }
     /// Replay a rejected speculative step at its restored input frontier.
     fn replay_exact(&mut self, _slot: usize, _token: u32) -> Result<u32, TextError> {
         Err(TextError::other("this device does not support exact replay".into()))
@@ -450,6 +475,7 @@ struct Lane {
     /// The last prompt count a [`Event::Prefilled`] reported.
     prefilled: u64,
     draft: Option<u32>,
+    dflash2_armed: bool,
     stalled: bool,
     /// A multi-lane cohort shaped some chunk of this lane's state.
     ragged: bool,
@@ -567,6 +593,7 @@ impl TextEngine {
             produced: 0,
             prefilled: 0,
             draft: None,
+            dflash2_armed: false,
             stalled: false,
             ragged: opened.ragged,
             long: false,
@@ -677,7 +704,11 @@ impl TextEngine {
     /// Set the grammar mask of the lane's next readout.
     pub fn set_mask(&mut self, lane: LaneId, mask: Option<Arc<TokenMask>>) {
         if let Some(lane) = self.lane_mut(lane) {
+            let was_greedy = lane.readout.greedy();
             lane.readout.mask = mask;
+            if was_greedy && !lane.readout.greedy() {
+                lane.draft = None;
+            }
         }
     }
 
@@ -1102,14 +1133,35 @@ impl TextEngine {
 
     fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
         let facts: Vec<_> = ready.iter().map(|&slot| self.device.facts(slot)).collect();
-        let plans: Vec<_> = ready.iter().zip(&facts).map(|(&slot, facts)| {
-            if self.slot(slot).readout.greedy() {
+        let dflash2_nax_ready = ready.iter().zip(&facts).filter(|&(&slot, facts)| {
+            let lane = self.lanes[slot].as_ref().expect("open lane");
+            facts.dflash2_ready
+                && lane.readout.greedy()
+                && facts.plan == Plan::DFLASH2_NAX_VERIFY
+                && facts.context_left >= 2
+                && lane.remaining() >= 2
+        }).count();
+        let is_solo_dflash2_nax = |i: usize| -> bool {
+            let lane = self.lanes[ready[i]].as_ref().expect("open lane");
+            dflash2_nax_ready == 1
+                && facts[i].dflash2_ready
+                && lane.readout.greedy()
+                && facts[i].plan == Plan::DFLASH2_NAX_VERIFY
+                && facts[i].context_left >= 2
+                && lane.remaining() >= 2
+        };
+        let plans: Vec<_> = ready.iter().zip(&facts).enumerate().map(|(i, (&slot, facts))| {
+            if is_solo_dflash2_nax(i) {
                 facts.plan
+            } else if self.lanes[slot].as_ref().expect("open lane").readout.greedy() {
+                facts.plain_plan
             } else {
-                facts.plan.for_sampled_decode()
+                facts.plain_plan.for_sampled_decode()
             }
         }).collect();
-        let effective = precision::effective_decode_plans_with_nax_guard(&plans, |i| facts[i].guard_nax_width);
+        let effective = precision::effective_decode_plans_with_nax_guard(&plans, |i| {
+            facts[i].guard_nax_width && !is_solo_dflash2_nax(i)
+        });
         let plan = self.rotation.choose(&effective).expect("a ready lane");
         let cursor = self.decode_cursors.get(&plan).copied().unwrap_or(0);
         let group: Vec<usize> = rotated(ready, cursor)
@@ -1121,7 +1173,9 @@ impl TextEngine {
             .collect();
         self.decode_cursors.insert(plan, group.last().expect("a ready lane") + 1);
         let plan_allows_mtp = self.device.allows_mtp(plan);
-        let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        let plan_allows_single_dflash2 = self.device.allows_dflash2(plan, 1);
+        let (mut sampled, mut verify, mut dflash2, mut plain) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
             if facts.context_left == 0 {
@@ -1132,15 +1186,35 @@ impl TextEngine {
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
             if !lane.readout.greedy() {
                 lane.draft = None;
+                lane.dflash2_armed = false;
                 sampled.push((slot, token));
+            } else if plan_allows_single_dflash2
+                && facts.dflash2_ready
+                && facts.context_left >= 2
+                && lane.remaining() >= 2
+            {
+                lane.draft = None;
+                let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
+                dflash2.push((slot, token, max_rows));
             } else if plan_allows_mtp && facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
+                lane.dflash2_armed = false;
                 let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
                 verify.push((slot, token, max_rows));
             } else {
                 lane.draft = None;
+                lane.dflash2_armed = false;
                 plain.push((slot, token));
             }
         }
+        let solo_dflash2 = if dflash2.len() == 1 && verify.is_empty() && plain.is_empty() {
+            dflash2.pop()
+        } else {
+            for (slot, token, _) in dflash2.drain(..) {
+                self.slot(slot).dflash2_armed = false;
+                plain.push((slot, token));
+            }
+            None
+        };
         if verify.len() > 1 && !self.device.batch_mtp() {
             for (slot, token, _) in verify.drain(..) {
                 self.slot(slot).draft = None;
@@ -1160,6 +1234,10 @@ impl TextEngine {
                     Err(error) => self.fail(slot, error, events),
                 }
             }
+        }
+        if let Some((slot, token, max_rows)) = solo_dflash2 {
+            self.dflash2_step(slot, token, max_rows, events);
+            return;
         }
         self.verify(verify, events);
         if plain.len() == 1 {
@@ -1220,6 +1298,49 @@ impl TextEngine {
                     Ok(next) => self.commit(slot, &[next], events),
                     Err(error) => self.fail(slot, error, events),
                 }
+            }
+        }
+    }
+
+    fn dflash2_step(&mut self, slot: usize, token: u32, max_rows: usize, events: &mut Vec<Event>) {
+        let readout = self.slot(slot).readout.clone();
+        if !self.slot(slot).dflash2_armed {
+            match self.device.dflash2_propose(slot, token, &readout) {
+                Ok(armed) => self.slot(slot).dflash2_armed = armed,
+                Err(error) => {
+                    self.slot(slot).dflash2_armed = false;
+                    self.fail(slot, error, events);
+                    return;
+                }
+            }
+            if !self.device.facts(slot).dflash2_ready {
+                self.slot(slot).dflash2_armed = false;
+                let outcomes = self.device.decode(&[(slot, token)]);
+                for (slot, outcome) in lanes_with(&[slot], outcomes) {
+                    match outcome {
+                        Ok(next) => self.commit(slot, &[next], events),
+                        Err(error) => self.fail(slot, error, events),
+                    }
+                }
+                return;
+            }
+        }
+        self.slot(slot).dflash2_armed = false;
+        match self.device.dflash2_verify(slot, token, max_rows, &readout) {
+            Ok(step) if !step.nonfinite && step.count > 0 => {
+                let active = self.device.facts(slot).dflash2_ready;
+                self.slot(slot).dflash2_armed = active && step.next_armed && !step.stopped;
+                self.commit(slot, step.committed(), events);
+            }
+            Ok(_) => {
+                self.fail(
+                    slot,
+                    TextError::other("the lane produced non-finite DFlash2 verification logits".into()),
+                    events,
+                );
+            }
+            Err(error) => {
+                self.fail(slot, error, events);
             }
         }
     }
@@ -1600,6 +1721,26 @@ impl StepSession for TextSession<'_> {
     }
 }
 
+/// Settle one external DFlash2 verification call. On a lossy NAX plan, a non-finite failure
+/// downgrades the session to `Plan::EXACT` and retries the full block once.
+fn settle_dflash2_step<T>(
+    target: &mut T,
+    plan: Plan,
+    mut verify: impl FnMut(&mut T) -> Result<DFlash2Step, TextError>,
+    set_exact: impl FnOnce(&mut T) -> Result<(), TextError>,
+) -> Result<DFlash2Step, TextError> {
+    let result = verify(target);
+    let nonfinite = match &result {
+        Ok(step) => step.nonfinite || step.count == 0,
+        Err(err) => err.is_dflash2_nonfinite(),
+    };
+    if plan.intersects(Plan::DFLASH2_NAX_VERIFY) && nonfinite {
+        set_exact(target)?;
+        return verify(target);
+    }
+    result
+}
+
 /// Whether each lane of one plain-decode call runs a lossy plan, with the normalization the call uses.
 fn lossy_lanes(plans: &[Plan], guards: &[bool]) -> Vec<bool> {
     precision::effective_plain_decode_plans(plans, |lane| guards[lane])
@@ -1687,6 +1828,10 @@ impl Device for ModelDevice<'_> {
         plan.allows_mtp(self.model.kind())
     }
 
+    fn allows_dflash2(&self, plan: Plan, width: usize) -> bool {
+        width == 1 && plan.allows_single_dflash2(self.model.kind())
+    }
+
     fn batch_mtp(&self) -> bool {
         !matches!(self.model.kind(), ModelKind::Ernie55)
     }
@@ -1716,10 +1861,15 @@ impl Device for ModelDevice<'_> {
         session.set_scheduled_plan(open.plan)?;
         // An MTP verification whose row 0 is terminal commits only row 0.
         session.set_stop_ids(&open.stop_ids);
-        if open.mtp {
+        let has_media = !open.media.is_empty();
+        if open.dflash2 {
+            if has_media {
+                return Err(TextError::other("external DFlash2 requires a text-only prompt".into()));
+            }
+            session.enable_dflash2()?;
+        } else if open.mtp {
             session.enable_mtp()?;
         }
-        let has_media = !open.media.is_empty();
         let mut opened = Opened::default();
         let anchor_at = self.model.layout().snapshot_point(open.prompt.len());
         let capture = if has_media {
@@ -1822,11 +1972,13 @@ impl Device for ModelDevice<'_> {
         let capture_due = lane.capture.as_ref().is_some_and(|capture| capture.due(session.snapshot_boundary()));
         Facts {
             plan: session.plan(),
+            plain_plan: session.plain_decode_plan(),
             guard_nax_width: session.guards_nax_width(),
             mode: session.precision_mode(),
             context_left: session.context_left(),
             prefill_remaining: session.prefill_remaining(),
             mtp_ready: session.mtp_ready(),
+            dflash2_ready: session.dflash2_active(),
             copy_ready: session.copy_ready(),
             capture_due,
             prefill_cohort: session.prefill_cohort_id(),
@@ -1886,7 +2038,7 @@ impl Device for ModelDevice<'_> {
             let slots: Vec<usize> = part.iter().map(|&(slot, _)| slot).collect();
             let mut group = self.group(&slots);
             let mut sessions: Vec<&mut TextSession<'_>> = group.iter_mut().map(|lane| &mut lane.session).collect();
-            let plans: Vec<Plan> = sessions.iter().map(|session| session.plan()).collect();
+            let plans: Vec<Plan> = sessions.iter().map(|session| session.plain_decode_plan()).collect();
             let guards: Vec<bool> = sessions.iter().map(|session| session.guards_nax_width()).collect();
             // Only lanes that decode with a lossy plan in this call pay for a step savepoint.
             let (savepoints, failed) = step_savepoints(&mut sessions, &plans, &guards);
@@ -1990,6 +2142,27 @@ impl Device for ModelDevice<'_> {
         }
     }
 
+    fn dflash2_propose(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<bool, TextError> {
+        self.lane_mut(slot).session.dflash2_propose(token, &readout.spec)
+    }
+
+    fn dflash2_verify(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+    ) -> Result<DFlash2Step, TextError> {
+        let session = &mut self.lane_mut(slot).session;
+        let plan = session.plan();
+        settle_dflash2_step(
+            session,
+            plan,
+            |session| session.dflash2_verify_step(token, max_rows, &readout.spec),
+            |session| session.set_plan(Plan::EXACT),
+        )
+    }
+
     fn replay_exact(&mut self, slot: usize, token: u32) -> Result<u32, TextError> {
         self.lane_mut(slot).session.replay_exact(token)
     }
@@ -2071,6 +2244,8 @@ mod tests {
         Verify(Vec<(usize, usize)>),
         Copy(usize),
         CopyBatch(Vec<(usize, usize)>),
+        DFlash2Propose(usize),
+        DFlash2Verify(usize, usize),
         ReplayExact(usize),
         Capture(usize, bool),
         Open(usize),
@@ -2094,6 +2269,8 @@ mod tests {
         prompt: usize,
         cursor: usize,
         mtp: bool,
+        dflash2: bool,
+        dflash2_loaded: bool,
         drafted: bool,
         next: u32,
         boundary: Option<usize>,
@@ -2157,6 +2334,16 @@ mod tests {
         /// Whether `copy_batch` returns an error.
         fail_copy_batch: bool,
         nonfinite_copy: bool,
+        dflash2_guard_nax_width: bool,
+        dflash2_loaded: bool,
+        dflash2_checked_plans: Rc<RefCell<Vec<Plan>>>,
+        dflash2_verify_commits: Option<usize>,
+        dflash2_verify_stopped: bool,
+        dflash2_verify_next_armed: Option<bool>,
+        dflash2_nonfinite_verify: bool,
+        dflash2_exact_retry_fails: bool,
+        dflash2_deactivate_on_propose: bool,
+        fail_dflash2_propose: Option<usize>,
         wide_decode: bool,
         /// Whether `copy_batch` returns zero-count steps.
         zero_copy_batch: bool,
@@ -2308,6 +2495,8 @@ mod tests {
                 prompt: open.prompt.len(),
                 cursor: 0,
                 mtp: open.mtp,
+                dflash2: open.dflash2,
+                dflash2_loaded: open.dflash2 || self.dflash2_loaded,
                 drafted: false,
                 next: 0,
                 boundary: open.context.map(|_| 100),
@@ -2353,13 +2542,22 @@ mod tests {
                 }
                 _ => lane.plan,
             };
+            let plain_plan = if plan.contains(Plan::C_VERIFY_NAX_QMV)
+                && (lane.dflash2 || lane.dflash2_loaded || self.dflash2_loaded)
+            {
+                Plan::EXACT
+            } else {
+                plan
+            };
             Facts {
                 plan,
-                guard_nax_width: false,
+                plain_plan,
+                guard_nax_width: self.dflash2_guard_nax_width,
                 mode: lane.mode,
                 context_left: self.context_left.unwrap_or(1 << 20),
                 prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
+                dflash2_ready: lane.dflash2 && lane.cursor == lane.prompt,
                 copy_ready: self.copy_ready && lane.cursor == lane.prompt,
                 capture_due: match lane.every {
                     Some(every) => lane.cursor > 0
@@ -2428,6 +2626,24 @@ mod tests {
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
             self.clock += self.decode_cost.unwrap_or(Duration::from_millis(10));
+            let plans: Vec<Plan> = lanes.iter().map(|&(slot, _)| self.facts(slot).plain_plan).collect();
+            let effective = precision::effective_decode_plans_with_nax_guard(
+                &plans,
+                |_| self.dflash2_guard_nax_width,
+            );
+            if let Some(&first) = effective.first()
+                && !effective.iter().all(|&plan| plan == first)
+            {
+                return lanes
+                    .iter()
+                    .map(|_| Err(TextError::other("decode lanes must share one precision plan".into())))
+                    .collect();
+            }
+            if lanes.len() > 1 {
+                for &(slot, _) in lanes {
+                    self.lane(slot).dflash2 = false;
+                }
+            }
             lanes.iter().map(|&(slot, _)| {
                 if self.fail_decode == Some(slot) {
                     Err(TextError::other("non-finite".into()))
@@ -2441,6 +2657,29 @@ mod tests {
         }
         fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::SampledBatch(lanes.iter().map(|lane| lane.0).collect()));
+            let mut plans: Vec<Plan> = lanes.iter().map(|&(slot, _, _)| self.facts(slot).plain_plan).collect();
+            for (plan, &(_, _, ref readout)) in plans.iter_mut().zip(lanes) {
+                if !readout.greedy() {
+                    *plan = plan.for_sampled_decode();
+                }
+            }
+            let effective = precision::effective_decode_plans_with_nax_guard(
+                &plans,
+                |_| self.dflash2_guard_nax_width,
+            );
+            if let Some(&first) = effective.first()
+                && !effective.iter().all(|&plan| plan == first)
+            {
+                return lanes
+                    .iter()
+                    .map(|_| Err(TextError::other("decode lanes must share one precision plan".into())))
+                    .collect();
+            }
+            if lanes.len() > 1 {
+                for &(slot, _, _) in lanes {
+                    self.lane(slot).dflash2 = false;
+                }
+            }
             lanes.iter().map(|(slot, token, readout)| self.decode_one(*slot, *token, readout)).collect()
         }
         fn decode_one(&mut self, slot: usize, _: u32, readout: &Readout) -> Result<u32, TextError> {
@@ -2487,6 +2726,56 @@ mod tests {
         }
         fn batch_copy(&self) -> bool {
             self.batch_copy
+        }
+        fn allows_dflash2(&self, plan: Plan, width: usize) -> bool {
+            self.dflash2_checked_plans.borrow_mut().push(plan);
+            width == 1 && plan.allows_single_dflash2(ModelKind::Qwen27)
+        }
+        fn dflash2_propose(&mut self, slot: usize, _: u32, _: &Readout) -> Result<bool, TextError> {
+            self.calls.borrow_mut().push(Call::DFlash2Propose(slot));
+            if self.fail_dflash2_propose == Some(slot) {
+                return Err(TextError::other("dflash2 propose failed".into()));
+            }
+            if self.dflash2_deactivate_on_propose {
+                self.lane(slot).dflash2 = false;
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        fn dflash2_verify(
+            &mut self, slot: usize, _: u32, max_rows: usize, _: &Readout,
+        ) -> Result<DFlash2Step, TextError> {
+            let plan = self.lane(slot).plan;
+            settle_dflash2_step(
+                self,
+                plan,
+                |fake| {
+                    fake.calls.borrow_mut().push(Call::DFlash2Verify(slot, max_rows));
+                    fake.clock += Duration::from_millis(12);
+                    let cur_plan = fake.lane(slot).plan;
+                    if fake.dflash2_nonfinite_verify
+                        && (!cur_plan.is_exact() || fake.dflash2_exact_retry_fails)
+                    {
+                        return Err(TextError::other("non-finite text logits".into()));
+                    }
+                    let commits = fake.dflash2_verify_commits.unwrap_or(3).min(max_rows).min(8);
+                    let mut tokens = [0u32; 8];
+                    for token in &mut tokens[..commits] {
+                        *token = fake.token(slot);
+                    }
+                    Ok(DFlash2Step {
+                        tokens,
+                        count: commits,
+                        stopped: fake.dflash2_verify_stopped,
+                        nonfinite: false,
+                        next_armed: fake.dflash2_verify_next_armed.unwrap_or(true),
+                    })
+                },
+                |fake| {
+                    fake.lane(slot).plan = Plan::EXACT;
+                    Ok(())
+                },
+            )
         }
         fn replay_exact(&mut self, slot: usize, _: u32) -> Result<u32, TextError> {
             self.calls.borrow_mut().push(Call::ReplayExact(slot));
@@ -2587,7 +2876,7 @@ mod tests {
                 stop_ids: Vec::new(),
                 mode,
                 plan: Plan::EXACT,
-                mtp,
+                mtp, dflash2: false,
                 snapshots: None, media: Vec::new() },
             readout: Readout {
                 spec: SamplingSpec { temperature: if greedy { 0.0 } else { 0.7 }, ..SamplingSpec::default() },
@@ -4881,5 +5170,456 @@ mod tests {
             precision::effective_decode_plans_with_nax_guard(&[plan; 4], |_| false),
             vec![plan; 4],
         );
+    }
+
+    fn dflash2_spec(prompt: usize, limit: u64, mode: PrecisionMode, plan: Plan, greedy: bool) -> LaneSpec {
+        let mut lane = spec(prompt, limit, mode, greedy, false);
+        lane.open.plan = plan;
+        lane.open.dflash2 = true;
+        lane
+    }
+
+    #[test]
+    fn dflash2_single_lane_greedy_lifecycle_and_tail_degradation() {
+        let fake = Fake {
+            dflash2_verify_commits: Some(3),
+            ..Fake::default()
+        };
+        let (mut engine, calls) = engine_with(fake);
+        let lane = engine
+            .admit(dflash2_spec(100, 6, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let mut events = Vec::new();
+        // Tick 1: prefill emits 1 seed token (remaining = 5).
+        events.extend(engine.tick());
+        assert_eq!(tokens_of(&events, lane).len(), 1);
+        calls.borrow_mut().clear();
+
+        // Tick 2: proposes then verifies (commits 3 tokens, remaining = 2, next_armed = true).
+        events.extend(engine.tick());
+        assert_eq!(
+            *calls.borrow(),
+            vec![Call::DFlash2Propose(0), Call::DFlash2Verify(0, 5)]
+        );
+        assert_eq!(tokens_of(&events, lane).len(), 4);
+
+        // Tick 3: already armed, skips propose and verifies with max_rows = 2.
+        calls.borrow_mut().clear();
+        events.extend(engine.tick());
+        assert_eq!(*calls.borrow(), vec![Call::DFlash2Verify(0, 2)]);
+        assert_eq!(tokens_of(&events, lane).len(), 6);
+        assert!(!engine.has_work());
+
+        // Tail degradation when remaining == 1 clears the armed draft and finishes via plain decode.
+        let fake2 = Fake {
+            dflash2_verify_commits: Some(3),
+            ..Fake::default()
+        };
+        let (mut engine2, calls2) = engine_with(fake2);
+        let lane2 = engine2
+            .admit(dflash2_spec(100, 5, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let mut events2 = Vec::new();
+        events2.extend(engine2.tick());
+        events2.extend(engine2.tick());
+        assert_eq!(tokens_of(&events2, lane2).len(), 4);
+        calls2.borrow_mut().clear();
+        events2.extend(engine2.tick());
+        assert_eq!(*calls2.borrow(), vec![Call::Decode(vec![0])]);
+        assert!(!engine2.slot(0).dflash2_armed);
+        assert_eq!(tokens_of(&events2, lane2).len(), 5);
+    }
+
+    #[test]
+    fn dflash2_single_lane_mask_and_sampled_bypass_preserve_dflash2() {
+        let fake = Fake {
+            dflash2_verify_commits: Some(2),
+            ..Fake::default()
+        };
+        let (mut engine, calls) = engine_with(fake);
+        let l0 = engine
+            .admit(dflash2_spec(100, 12, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let mut events = Vec::new();
+        events.extend(engine.tick());
+        events.extend(engine.tick());
+        assert!(engine.slot(0).dflash2_armed);
+
+        // Dynamic mask switches the single lane to sampled readout and clears armed state on step.
+        calls.borrow_mut().clear();
+        let mut mask = TokenMask::empty(64);
+        mask.set(42);
+        engine.set_mask(l0, Some(Arc::new(mask)));
+        events.extend(engine.tick());
+        assert_eq!(
+            *calls.borrow(),
+            vec![Call::SampledBatch(vec![0]), Call::Sampled(0)]
+        );
+        assert!(!engine.slot(0).dflash2_armed);
+        assert_eq!(tokens_of(&events, l0).last(), Some(&42));
+
+        // Clearing the mask cleanly re-proposes and verifies on single-lane greedy.
+        calls.borrow_mut().clear();
+        engine.set_mask(l0, None);
+        events.extend(engine.tick());
+        assert_eq!(
+            *calls.borrow(),
+            vec![Call::DFlash2Propose(0), Call::DFlash2Verify(0, 8)]
+        );
+        assert!(engine.slot(0).dflash2_armed);
+
+        // A concurrent sampled lane runs independently without pulling the lone greedy DFlash2 lane
+        // into decode_sampled_batch or deactivating DFlash2.
+        let l1 = engine
+            .admit(spec(100, 4, PrecisionMode::Exact, false, false))
+            .unwrap()
+            .0;
+        for _ in 0..8 {
+            let tick = engine.tick();
+            assert!(
+                tick.iter().all(|e| !matches!(e, Event::Failed { .. })),
+                "unexpected failure during sampled bypass: {tick:?}"
+            );
+            events.extend(tick);
+            if engine.tokens(l1).is_some_and(|t| t > 100) {
+                break;
+            }
+        }
+        assert!(engine.tokens(l1).is_some_and(|t| t > 100));
+        calls.borrow_mut().clear();
+        let tick = engine.tick();
+        assert!(tick.iter().all(|e| !matches!(e, Event::Failed { .. })));
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                Call::SampledBatch(vec![1]),
+                Call::Sampled(1),
+                Call::DFlash2Verify(0, 4),
+            ]
+        );
+        assert!(engine.device.facts(0).dflash2_ready);
+    }
+
+    #[test]
+    fn dflash2_multi_lane_batch_deactivates_one_way_and_handles_a_b_to_a_c_mix() {
+        let fake = Fake {
+            dflash2_verify_commits: Some(2),
+            dflash2_guard_nax_width: true,
+            ..Fake::default()
+        };
+        let (mut engine, calls) = engine_with(fake);
+        let a = engine
+            .admit(dflash2_spec(100, 12, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let b = engine
+            .admit(dflash2_spec(100, 6, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let mut events = Vec::new();
+        // Prefill A and B in one cohort tick.
+        events.extend(engine.tick());
+        assert!(events.iter().all(|e| !matches!(e, Event::Failed { .. })));
+
+        // W = 2 greedy decode runs batched plain Decode and deactivates DFlash2 one-way on A and B.
+        calls.borrow_mut().clear();
+        let tick = engine.tick();
+        assert!(tick.iter().all(|e| !matches!(e, Event::Failed { .. })));
+        events.extend(tick);
+        assert!(
+            calls.borrow().iter().any(|c| matches!(c, Call::Decode(slots) if {
+                let mut sorted = slots.clone();
+                sorted.sort_unstable();
+                sorted == vec![0, 1]
+            })),
+            "expected batched plain decode at W = 2, got {:?}",
+            calls.borrow()
+        );
+        assert!(
+            calls.borrow().iter().all(|c| !matches!(c, Call::DFlash2Verify(_, _))),
+            "must not run DFlash2 verify at W = 2"
+        );
+        assert!(!engine.device.facts(0).dflash2_ready);
+        assert!(!engine.device.facts(1).dflash2_ready);
+
+        // Release B: A remains one-way on plain Decode and never re-proposes DFlash2.
+        engine.release(b);
+        calls.borrow_mut().clear();
+        let tick = engine.tick();
+        assert!(tick.iter().all(|e| !matches!(e, Event::Failed { .. })));
+        events.extend(tick);
+        assert_eq!(*calls.borrow(), vec![Call::Decode(vec![0])]);
+
+        // Admit new active C with DFLASH2_NAX_VERIFY alongside deactivated A (A + C mix).
+        let c = engine
+            .admit(dflash2_spec(100, 6, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let mut saw_c_dflash2 = false;
+        let mut saw_a_plain = false;
+        calls.borrow_mut().clear();
+        for _ in 0..32 {
+            if !engine.has_work() {
+                break;
+            }
+            let tick = engine.tick();
+            assert!(
+                tick.iter().all(|e| !matches!(e, Event::Failed { .. })),
+                "A + C mix must never fail: {tick:?}"
+            );
+            events.extend(tick);
+            for call in calls.borrow().iter() {
+                if matches!(call, Call::DFlash2Verify(1, _)) {
+                    saw_c_dflash2 = true;
+                }
+                if matches!(call, Call::Decode(slots) if slots.contains(&0)) {
+                    saw_a_plain = true;
+                }
+            }
+        }
+        assert!(!engine.has_work());
+        assert!(saw_c_dflash2, "expected active lane C to run DFlash2 verify");
+        assert!(saw_a_plain, "expected deactivated lane A to continue plain decode");
+        assert_eq!(tokens_of(&events, a).len(), 12);
+        assert_eq!(tokens_of(&events, c).len(), 6);
+    }
+
+    #[test]
+    fn dflash2_native_deactivation_and_nonfinite_rollback_and_failure_isolation() {
+        // Native deactivation inside propose falls back to plain decode without verify.
+        let fake = Fake {
+            dflash2_deactivate_on_propose: true,
+            ..Fake::default()
+        };
+        let (mut engine, calls) = engine_with(fake);
+        let lane = engine
+            .admit(dflash2_spec(100, 4, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let mut events = Vec::new();
+        events.extend(engine.tick());
+        calls.borrow_mut().clear();
+        events.extend(engine.tick());
+        assert_eq!(*calls.borrow(), vec![Call::DFlash2Propose(0), Call::Decode(vec![0])]);
+        assert!(!engine.slot(0).dflash2_armed);
+        calls.borrow_mut().clear();
+        events.extend(engine.tick());
+        assert_eq!(*calls.borrow(), vec![Call::Decode(vec![0])]);
+        assert_eq!(tokens_of(&events, lane).len(), 3);
+
+        // Lossy NAX nonfinite downgrades in place to Plan::EXACT, retries full block once,
+        // commits all tokens and synchronizes next_armed without calling replay_exact.
+        let fake_lossy = Fake {
+            dflash2_nonfinite_verify: true,
+            dflash2_verify_commits: Some(3),
+            dflash2_guard_nax_width: true,
+            ..Fake::default()
+        };
+        let (mut engine_lossy, calls_lossy) = engine_with(fake_lossy);
+        let lane_lossy = engine_lossy
+            .admit(dflash2_spec(100, 6, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let _ = engine_lossy.tick();
+        calls_lossy.borrow_mut().clear();
+        let events_lossy = engine_lossy.tick();
+        assert_eq!(
+            *calls_lossy.borrow(),
+            vec![
+                Call::DFlash2Propose(0),
+                Call::DFlash2Verify(0, 5),
+                Call::DFlash2Verify(0, 5),
+            ]
+        );
+        assert!(!calls_lossy.borrow().contains(&Call::ReplayExact(0)));
+        assert_eq!(tokens_of(&events_lossy, lane_lossy).len(), 3);
+        assert_eq!(engine_lossy.device.facts(0).plan, Plan::EXACT);
+        assert!(engine_lossy.slot(0).dflash2_armed);
+
+        // When the exact full-block retry is still nonfinite, the error returns directly without
+        // a second retry or replay_exact call.
+        let fake_both_fail = Fake {
+            dflash2_nonfinite_verify: true,
+            dflash2_exact_retry_fails: true,
+            dflash2_guard_nax_width: true,
+            ..Fake::default()
+        };
+        let (mut engine_both_fail, calls_both_fail) = engine_with(fake_both_fail);
+        let lane_both_fail = engine_both_fail
+            .admit(dflash2_spec(100, 4, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let _ = engine_both_fail.tick();
+        calls_both_fail.borrow_mut().clear();
+        let events_both_fail = engine_both_fail.tick();
+        assert!(
+            events_both_fail
+                .iter()
+                .any(|e| matches!(e, Event::Failed { lane, .. } if *lane == lane_both_fail))
+        );
+        assert_eq!(
+            *calls_both_fail.borrow(),
+            vec![
+                Call::DFlash2Propose(0),
+                Call::DFlash2Verify(0, 3),
+                Call::DFlash2Verify(0, 3),
+                Call::Close(0),
+            ]
+        );
+
+        // Exact nonfinite fails the lane immediately without retry or replay_exact.
+        let fake_exact = Fake {
+            dflash2_nonfinite_verify: true,
+            dflash2_exact_retry_fails: true,
+            ..Fake::default()
+        };
+        let (mut engine_exact, calls_exact) = engine_with(fake_exact);
+        let lane_exact = engine_exact
+            .admit(dflash2_spec(100, 4, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let _ = engine_exact.tick();
+        calls_exact.borrow_mut().clear();
+        let events_exact = engine_exact.tick();
+        assert!(events_exact.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == lane_exact)));
+        assert_eq!(
+            *calls_exact.borrow(),
+            vec![
+                Call::DFlash2Propose(0),
+                Call::DFlash2Verify(0, 3),
+                Call::Close(0),
+            ]
+        );
+
+        // Propose failure closes the lane cleanly.
+        let fake_err = Fake {
+            fail_dflash2_propose: Some(0),
+            ..Fake::default()
+        };
+        let (mut engine_err, calls_err) = engine_with(fake_err);
+        let lane_err = engine_err
+            .admit(dflash2_spec(100, 4, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let _ = engine_err.tick();
+        calls_err.borrow_mut().clear();
+        let events_err = engine_err.tick();
+        assert!(events_err.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == lane_err)));
+        assert_eq!(*calls_err.borrow(), vec![Call::DFlash2Propose(0), Call::Close(0)]);
+
+        // Stopped verify step leaves dflash2_armed false so the next step re-proposes.
+        let fake_stop = Fake {
+            dflash2_verify_commits: Some(2),
+            dflash2_verify_stopped: true,
+            ..Fake::default()
+        };
+        let (mut engine_stop, calls_stop) = engine_with(fake_stop);
+        let _ = engine_stop
+            .admit(dflash2_spec(100, 6, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        let _ = engine_stop.tick();
+        calls_stop.borrow_mut().clear();
+        let _ = engine_stop.tick();
+        assert!(!engine_stop.slot(0).dflash2_armed);
+        calls_stop.borrow_mut().clear();
+        let _ = engine_stop.tick();
+        assert_eq!(
+            *calls_stop.borrow(),
+            vec![Call::DFlash2Propose(0), Call::DFlash2Verify(0, 3)]
+        );
+    }
+
+    #[test]
+    fn dflash2_nax_verify_preserves_single_lane_plan_when_guard_enabled() {
+        let checked = Rc::new(RefCell::new(Vec::new()));
+        let fake = Fake {
+            dflash2_guard_nax_width: true,
+            dflash2_checked_plans: Rc::clone(&checked),
+            dflash2_verify_commits: Some(2),
+            ..Fake::default()
+        };
+        let (mut engine, calls) = engine_with(fake);
+        let _lane = engine
+            .admit(dflash2_spec(100, 6, PrecisionMode::Auto, Plan::DFLASH2_NAX_VERIFY, true))
+            .unwrap()
+            .0;
+        let _ = engine.tick();
+        calls.borrow_mut().clear();
+        checked.borrow_mut().clear();
+        let _ = engine.tick();
+        assert_eq!(*checked.borrow(), vec![Plan::DFLASH2_NAX_VERIFY]);
+        assert_eq!(
+            *calls.borrow(),
+            vec![Call::DFlash2Propose(0), Call::DFlash2Verify(0, 5)]
+        );
+    }
+
+    #[test]
+    fn non_dflash2_qwen27_auto_greedy_tail_and_sampled_do_not_misbatch() {
+        for mtp in [false, true] {
+            let fake = Fake {
+                dflash2_guard_nax_width: true,
+                dflash2_loaded: false,
+                ..Fake::default()
+            };
+            let (mut engine, calls) = engine_with(fake);
+            // Non-DFlash2 Qwen27 Auto uses the same bitmask as DFLASH2_NAX_VERIFY.
+            let mut greedy_spec = spec(100, 2, PrecisionMode::Auto, true, mtp);
+            greedy_spec.open.plan = Plan::DFLASH2_NAX_VERIFY;
+            let greedy = engine.admit(greedy_spec).unwrap().0;
+
+            let mut events = Vec::new();
+            // Prefill A (seed token emitted, 1 tail token remaining), then pause A while B prefills.
+            let tick = engine.tick();
+            assert!(tick.iter().all(|e| !matches!(e, Event::Failed { .. })));
+            events.extend(tick);
+            engine.set_stalled(greedy, true);
+
+            let sampled = engine
+                .admit(spec(100, 4, PrecisionMode::Auto, false, false))
+                .unwrap()
+                .0;
+            let tick = engine.tick();
+            assert!(tick.iter().all(|e| !matches!(e, Event::Failed { .. })));
+            events.extend(tick);
+
+            engine.set_stalled(greedy, false);
+            assert_eq!(engine.ready_decode(), vec![0, 1]);
+            calls.borrow_mut().clear();
+
+            for _ in 0..16 {
+                if !engine.has_work() {
+                    break;
+                }
+                let tick = engine.tick();
+                assert!(
+                    tick.iter().all(|e| !matches!(e, Event::Failed { .. })),
+                    "non-DFlash2 Qwen27 Auto tail + sampled failed (mtp={mtp}): {tick:?}"
+                );
+                events.extend(tick);
+            }
+            assert!(!engine.has_work());
+            assert_eq!(tokens_of(&events, greedy).len(), 2);
+            assert_eq!(tokens_of(&events, sampled).len(), 4);
+            assert!(
+                calls.borrow().contains(&Call::Decode(vec![0])),
+                "expected plain Decode([0]) for greedy tail (mtp={mtp}): {:?}",
+                calls.borrow()
+            );
+            assert!(
+                calls.borrow().contains(&Call::SampledBatch(vec![1])),
+                "expected SampledBatch([1]) for sampled lane (mtp={mtp}): {:?}",
+                calls.borrow()
+            );
+            assert!(
+                calls.borrow().iter().all(|c| !matches!(c, Call::SampledBatch(slots) if slots.len() > 1)),
+                "greedy Qwen27 Auto NAX tail must not batch with sampled lane (mtp={mtp}): {:?}",
+                calls.borrow()
+            );
+        }
     }
 }
