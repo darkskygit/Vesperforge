@@ -2422,8 +2422,8 @@ void test_anima_fused_layernorm_adaln_0ulp_and_guards() {
                        "anima_lazy_strided_fallback_0hits_0ulp");
         check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0}, {8, d * 2}, {1, 2})); },
                        "anima_lazy_copy_strided_0hits_0ulp");
-        check_lazy_neg([&]() { return mx::full({4, d}, 1.5f, mx::bfloat16); },
-                       "anima_lazy_full_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::full({4, d}, mx::slice(src_d, {0, 0}, {1, d}), mx::bfloat16); },
+                       "anima_lazy_full_row_0hits_0ulp");
         check_lazy_neg([&]() { return mx::split(src, 2, 1)[0]; },
                        "anima_lazy_split_0hits_0ulp");
         check_lazy_neg([&]() {

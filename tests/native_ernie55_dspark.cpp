@@ -1571,10 +1571,20 @@ void test_dspark_fused_fold_and_readout_0ulp_and_guards() {
                        "fold lazy strided negative-step slice must fall back with 0 hits");
         check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0, 0}, {8, 4, 64}, {1, 1, 2})); },
                        "fold lazy copy(strided) must fall back with 0 hits");
-        check_lazy_neg([&]() { return mx::full({4, 4, 64}, 1.25f, mx::bfloat16); },
-                       "fold lazy full broadcast must fall back with 0 hits");
+        check_lazy_neg([&]() { return mx::full({4, 4, 64}, mx::slice(src, {0, 0, 0}, {1, 1, 64}), mx::bfloat16); },
+                       "fold lazy full of one row must fall back with 0 hits");
         check_lazy_neg([&]() { return mx::split(src, 2, 2)[0]; },
                        "fold lazy split view must fall back with 0 hits");
+        // AddMM with an empty inner axis scales its third input and keeps that layout.
+        auto make_empty_addmm = [&]() {
+            const Array bias = mx::transpose(mx::slice(src, {0, 0, 0}, {4, 4, 128}), {1, 0, 2});
+            return mx::addmm(bias, mx::zeros({4, 4, 0}, mx::bfloat16), mx::zeros({4, 0, 128}, mx::bfloat16), 1.0f, 2.0f);
+        };
+        Array empty_addmm = make_empty_addmm();
+        mx::eval(empty_addmm);
+        check(empty_addmm.flags().contiguous && !empty_addmm.flags().row_contiguous,
+              "addmm with an empty inner axis must keep the transposed layout of its third input");
+        check_lazy_neg(make_empty_addmm, "fold lazy addmm with an empty inner axis must fall back with 0 hits");
         check_lazy_neg([&]() {
             return mx::astype(mx::transpose(mx::random::normal({4, 8, 64}, mx::float32, 0.0f, 1.0f, mx::random::key(9116)), {1, 0, 2}), mx::bfloat16);
         }, "fold lazy astype(transpose) must fall back with 0 hits");
@@ -1774,9 +1784,9 @@ void test_dspark_fused_fold_and_readout_0ulp_and_guards() {
         check_readout_lazy_neg([&]() { return mx::copy(mx::slice(rb, {0, 0}, {2, 2048}, {1, 2})); },
                                [&]() { return mx::copy(mx::slice(bi, {0, 0}, {2, 2048}, {1, 2})); },
                                "readout lazy copy(strided) must fall back with 0 hits");
-        check_readout_lazy_neg([&]() { return mx::full({2, 512}, 1.5f, mx::float32); },
-                               [&]() { return mx::full({2, 512}, 0.5f, mx::float32); },
-                               "readout lazy full broadcast must fall back with 0 hits");
+        check_readout_lazy_neg([&]() { return mx::full({2, 512}, mx::slice(rb, {0, 0}, {1, 512}), mx::float32); },
+                               [&]() { return mx::full({2, 512}, mx::slice(bi, {0, 0}, {1, 512}), mx::float32); },
+                               "readout lazy full of one row must fall back with 0 hits");
         check_readout_lazy_neg([&]() { return mx::split(mx::slice(rb, {0, 0}, {2, 1024}), 2, 1)[0]; },
                                [&]() { return mx::split(mx::slice(bi, {0, 0}, {2, 1024}), 2, 1)[0]; },
                                "readout lazy split must fall back with 0 hits");

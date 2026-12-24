@@ -6,6 +6,7 @@
 
 #include "ernie55_attn.hpp"
 #include "ernie55_blocks.hpp"
+#include "row_contiguous.hpp"
 #include "text_readout.hpp"
 
 #include <mlx/mlx.h>
@@ -236,145 +237,6 @@ namespace dspark_detail {
 inline std::atomic<uint64_t> fold_mean_hits{0};
 inline std::atomic<uint64_t> add_multimax_readout_hits{0};
 
-inline bool is_fresh_contiguous_op(std::string_view op) {
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM";
-}
-
-inline bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
-    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
-        return false;
-    }
-    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
-        const auto& strides = a.strides();
-        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
-            return false;
-        }
-        for (const auto st : strides) {
-            if (st < 0) {
-                return false;
-            }
-        }
-        out_strides.assign(strides.begin(), strides.end());
-        return true;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    auto row_major_for = [](const mx::Shape& shape) {
-        std::vector<int64_t> st(shape.size(), 1);
-        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
-            st[static_cast<size_t>(i)] =
-                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
-        }
-        return st;
-    };
-    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
-        int64_t expected = 1;
-        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
-            if (x.shape(ax) > 1) {
-                if (st[static_cast<size_t>(ax)] != expected) {
-                    return false;
-                }
-                expected *= x.shape(ax);
-            }
-        }
-        return true;
-    };
-    const std::string_view op = a.primitive().name();
-    if (is_fresh_contiguous_op(op)) {
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    const auto& ins = a.inputs();
-    if (op == "Slice") {
-        if (ins.size() != 1) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s <= 0) {
-                return false;
-            }
-        }
-        std::vector<int64_t> base_st;
-        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
-            return false;
-        }
-        out_strides.resize(step.size());
-        for (size_t i = 0; i < step.size(); ++i) {
-            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
-        }
-        return true;
-    }
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "AsType" || op == "Copy" || op == "Full") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
-            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "Add" || op == "Multiply") {
-        if (ins.size() != 2) {
-            return false;
-        }
-        bool any_full = false;
-        for (const auto& in : ins) {
-            if (in.size() == 1) {
-                continue;
-            }
-            std::vector<int64_t> in_st;
-            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
-                !check_row_major(in, in_st)) {
-                return false;
-            }
-            any_full = true;
-        }
-        if (!any_full) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    return false;
-}
-
-inline bool is_row_contiguous_active_axes(const Array& a) {
-    std::vector<int64_t> strides;
-    if (!synthesize_row_strides(a, strides)) {
-        return false;
-    }
-    int64_t expected = 1;
-    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
-        if (a.shape(ax) > 1) {
-            if (strides[static_cast<size_t>(ax)] != expected) {
-                return false;
-            }
-            expected *= a.shape(ax);
-        }
-    }
-    return true;
-}
-
 }  // namespace dspark_detail
 
 inline uint64_t dspark_fold_mean_hit_count() noexcept {
@@ -405,7 +267,7 @@ inline Array fold_target_streams_mean(const Array& h_streams) {
         h_streams.dtype() == mx::bfloat16 &&
         h_streams.size() >= 8 &&
         d > 0 && (d % 4) == 0 &&
-        dspark_detail::is_row_contiguous_active_axes(h_streams) &&
+        is_known_row_contiguous(h_streams) &&
         grid_x > 0 &&
         grid_x <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         static const auto kernel = vf::metal_kernel(
@@ -485,10 +347,10 @@ inline Array dspark_add_multimax_readout(const Array& row_base,
     const int lanes = row_base.shape(0);
     const int vocab = row_base.shape(1);
     if (lanes < 1 || vocab < 8 ||
-        !dspark_detail::is_row_contiguous_active_axes(row_base) ||
-        !dspark_detail::is_row_contiguous_active_axes(bias) ||
-        !dspark_detail::is_row_contiguous_active_axes(multimax.ranges) ||
-        !dspark_detail::is_row_contiguous_active_axes(multimax.ts)) {
+        !is_known_row_contiguous(row_base) ||
+        !is_known_row_contiguous(bias) ||
+        !is_known_row_contiguous(multimax.ranges) ||
+        !is_known_row_contiguous(multimax.ts)) {
         return stock();
     }
     constexpr int chunks = 64;

@@ -6,6 +6,7 @@
 // on NAX GPUs for non-exact prefill chunks.
 
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include <mlx/mlx.h>
 #include <mlx/primitives.h>
 #include <algorithm>
@@ -61,145 +62,6 @@ inline uint64_t indexer_radix_chunk_loop_hit_count() noexcept {
     return indexer_radix_chunk_loop_hits.load(std::memory_order_relaxed);
 }
 
-inline bool is_fresh_contiguous_op(std::string_view op) {
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM";
-}
-
-inline bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
-    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
-        return false;
-    }
-    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
-        const auto& strides = a.strides();
-        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
-            return false;
-        }
-        for (const auto st : strides) {
-            if (st < 0) {
-                return false;
-            }
-        }
-        out_strides.assign(strides.begin(), strides.end());
-        return true;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    auto row_major_for = [](const mx::Shape& shape) {
-        std::vector<int64_t> st(shape.size(), 1);
-        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
-            st[static_cast<size_t>(i)] =
-                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
-        }
-        return st;
-    };
-    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
-        int64_t expected = 1;
-        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
-            if (x.shape(ax) > 1) {
-                if (st[static_cast<size_t>(ax)] != expected) {
-                    return false;
-                }
-                expected *= x.shape(ax);
-            }
-        }
-        return true;
-    };
-    const std::string_view op = a.primitive().name();
-    if (is_fresh_contiguous_op(op)) {
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    const auto& ins = a.inputs();
-    if (op == "Slice") {
-        if (ins.size() != 1) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s <= 0) {
-                return false;
-            }
-        }
-        std::vector<int64_t> base_st;
-        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
-            return false;
-        }
-        out_strides.resize(step.size());
-        for (size_t i = 0; i < step.size(); ++i) {
-            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
-        }
-        return true;
-    }
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "AsType" || op == "Copy" || op == "Full") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
-            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "Add" || op == "Multiply") {
-        if (ins.size() != 2) {
-            return false;
-        }
-        bool any_full = false;
-        for (const auto& in : ins) {
-            if (in.size() == 1) {
-                continue;
-            }
-            std::vector<int64_t> in_st;
-            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
-                !check_row_major(in, in_st)) {
-                return false;
-            }
-            any_full = true;
-        }
-        if (!any_full) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    return false;
-}
-
-inline bool is_row_contiguous_active_axes(const Array& a) {
-    std::vector<int64_t> strides;
-    if (!synthesize_row_strides(a, strides)) {
-        return false;
-    }
-    int64_t expected = 1;
-    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
-        if (a.shape(ax) > 1) {
-            if (strides[static_cast<size_t>(ax)] != expected) {
-                return false;
-            }
-            expected *= a.shape(ax);
-        }
-    }
-    return true;
-}
-
 inline void validate_indexer_pages(int d_idx, const std::vector<Array>& page_rows_list,
                                    int page_rows, int batch_rows) {
     if ((d_idx % 8) != 0) throw std::invalid_argument("indexer d_idx must be a multiple of 8");
@@ -223,36 +85,42 @@ inline void validate_indexer_pages(int d_idx, const std::vector<Array>& page_row
     }
 }
 
-inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols, int depth = 0) {
-    if (depth > 8 ||
-        a.dtype() != mx::bfloat16 ||
-        a.ndim() != 2 ||
-        a.shape(0) <= 0 ||
-        a.shape(1) != expected_cols ||
-        expected_cols <= 0 ||
-        (expected_cols % 4) != 0) {
+// Returns true only when `a` is a row contiguous [rows, cols] array of 2-byte elements that starts
+// on an 8-byte boundary now or is certain to after evaluation. `AsType` and `Full` keep the strides
+// of their input. They can also reuse its buffer and offset when the element sizes match.
+inline bool is_vec4_aligned_2d(const Array& a, int cols, int depth = 0) {
+    if (depth > 8 || a.itemsize() != 2 || a.ndim() != 2 || a.shape(0) <= 0 || cols <= 0 ||
+        a.shape(1) != cols || (cols % 4) != 0) {
         return false;
     }
-    if (a.status() != Array::unscheduled && a.data_shared_ptr() != nullptr) {
-        return a.flags().row_contiguous &&
-               a.strides(1) == 1 &&
-               (a.shape(0) == 1 || a.strides(0) == expected_cols) &&
-               (a.offset() % 8) == 0 &&
+    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
+        return a.flags().row_contiguous && a.strides(1) == 1 &&
+               (a.shape(0) == 1 || a.strides(0) == cols) &&
                (reinterpret_cast<uintptr_t>(a.data<void>()) % 8u) == 0u;
     }
     if (!a.has_primitive()) {
         return false;
     }
     const std::string_view op = a.primitive().name();
-    if (op == "Full" || op == "Concatenate" ||
-        op == "CustomKernel" || op == "AsType") {
+    if (op == "Concatenate" || op == "CustomKernel") {
         return true;
     }
-    if (op == "SliceUpdate" || op == "Contiguous" || op == "Copy") {
-        const auto& ins = a.inputs();
-        return !ins.empty() && is_bf16_vec4_aligned_2d(ins[0], expected_cols, depth + 1);
+    if (a.inputs().empty()) {
+        return false;
     }
-    return false;
+    const Array& in = a.inputs()[0];
+    if (op == "Full" && is_single_element_fill(in)) {
+        return true;
+    }
+    if (op == "AsType" && in.itemsize() != a.itemsize()) {
+        return is_known_row_contiguous(in);
+    }
+    return (op == "AsType" || op == "Full" || op == "SliceUpdate" || op == "Contiguous" || op == "Copy") &&
+           is_vec4_aligned_2d(in, cols, depth + 1);
+}
+
+inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols) {
+    return a.dtype() == mx::bfloat16 && is_vec4_aligned_2d(a, expected_cols);
 }
 
 inline Array materialize_bf16_vec4_aligned_2d(const Array& p, int expected_cols) {
@@ -789,13 +657,13 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
             : (ch.shape(1) > 0 && ch.shape(1) <= eff_stride);
         chunks_shape_ok = ch.ndim() == 2 && ch.dtype() == mx::uint32 &&
                           ch.shape(0) == qn && len_ok &&
-                          ch.size() >= 8 && is_row_contiguous_active_axes(ch);
+                          ch.size() >= 8 && is_known_row_contiguous(ch);
     }
     const bool chunks_ready = chunks_shape_ok &&
                               ernie55_radix_chunk_loop_enabled() &&
                               mx::default_device() == mx::Device::gpu &&
-                              is_row_contiguous_active_axes(old_counts) &&
-                              is_row_contiguous_active_axes(q_positions);
+                              is_known_row_contiguous(old_counts) &&
+                              is_known_row_contiguous(q_positions);
     if (chunks_ready) {
         static const auto chunk_loop_kernel = vf::metal_kernel(
             "vf_ernie55_indexer_radix_topk_chunk_loop",

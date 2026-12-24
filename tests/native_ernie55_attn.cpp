@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -3339,6 +3340,121 @@ void test_indexer_tile_pipeline_and_nax_guards() {
         check(memcmp_equal(got_strided_copy, ref_keys),
               "score_pages_nax_or_simd mx::copy(lazy_strided) must match independent aligned ref at 0 ULP");
 
+        // AsType and Full reuse a donated input buffer with its offset. The page owns the only
+        // reference to a 2-byte offset input, so the guard must reject the lazy page.
+        const Array ref_i16 = mx::view(ref_aligned, mx::int16);
+        const Array ref_cast = mx::astype(ref_i16, mx::bfloat16);
+        mx::eval(ref_i16, ref_cast);
+        check(indexer_detail::is_bf16_vec4_aligned_2d(ref_cast, d_idx),
+              "cast reference page must be 8B aligned");
+        // An empty cache gives `flat` a buffer of its own size, so MLX can donate it.
+        auto offset_input = [&](const Array& values) {
+            mx::synchronize();
+            mx::clear_cache();
+            const Array flat = mx::concatenate({mx::zeros({1}, values.dtype()), mx::flatten(values)});
+            mx::eval(flat);
+            Array view = mx::reshape(mx::slice(flat, {1}, {1 + page_rows * d_idx}), {page_rows, d_idx});
+            mx::eval(view);
+            return view;
+        };
+        struct DonatedPage {
+            const char* name;
+            Array expected;
+            std::function<Array()> make;
+        };
+        const std::vector<DonatedPage> donated_pages{
+            {"AsType", ref_cast, [&] {
+                 Array in = offset_input(ref_i16);
+                 mx::synchronize();
+                 return mx::astype(std::move(in), mx::bfloat16);
+             }},
+            {"Full", ref_aligned, [&] {
+                 Array in = offset_input(ref_aligned);
+                 mx::synchronize();
+                 return mx::full({page_rows, d_idx}, std::move(in), mx::bfloat16, mx::Device::cpu);
+             }},
+        };
+        for (const DonatedPage& c : donated_pages) {
+            const std::string name = c.name;
+            Array evaluated = c.make();
+            mx::eval(evaluated);
+            check(evaluated.flags().row_contiguous &&
+                      (reinterpret_cast<uintptr_t>(evaluated.data<void>()) % 8u) == 2u,
+                  name + " must inherit the 2-byte offset of a donated input");
+            check(!indexer_detail::is_bf16_vec4_aligned_2d(c.make(), d_idx),
+                  name + " of a 2-byte offset input must be rejected by the vec4 alignment guard");
+            for (const bool nax : {false, true}) {
+                const uint64_t bk32_before = indexer_detail::indexer_bk32_dispatches;
+                const uint64_t nax_before = indexer_detail::indexer_nax_dispatches;
+                auto score = [&](const Array& page) {
+                    return nax ? indexer_detail::score_pages_nax_or_simd(
+                                     iq, u, {page}, old_counts, page_rows, batch_rows, 0, true)
+                               : indexer_detail::score_pages_simd(
+                                     iq, u, {page}, old_counts, page_rows, batch_rows, 0);
+                };
+                const Array got = score(c.make());
+                mx::eval(got);
+                if (!nax) {
+                    check(indexer_detail::indexer_bk32_dispatches == bk32_before,
+                          name + " page with an unknown offset must not enter the BK32 kernel");
+                }
+                const Array want = score(c.expected);
+                mx::eval(want);
+                check(memcmp_equal(got, want),
+                      name + " page with a donated offset must match the aligned page at 0 ULP");
+                if (nax && expect_nax) {
+                    check(indexer_detail::indexer_nax_dispatches == nax_before + 2u,
+                          name + " page must keep the NAX kernel");
+                }
+                if (!nax) {
+                    check(indexer_detail::indexer_bk32_dispatches == bk32_before + 1u,
+                          name + " aligned reference page must enter the BK32 kernel");
+                }
+            }
+        }
+
+        // A lazy page passes the guard only when its evaluated layout is dense and 8B aligned.
+        const Array f32 = mx::astype(ref_aligned, mx::float32);
+        const Array f32_cols = mx::contiguous(mx::transpose(f32));
+        const Array bf16_cols = mx::contiguous(mx::transpose(ref_aligned));
+        const Array f32_wide = mx::concatenate({f32, f32}, 1);
+        mx::eval({f32, f32_cols, bf16_cols, f32_wide});
+        const auto first_row = [&](const Array& values) { return mx::slice(values, {0, 0}, {1, d_idx}); };
+        struct LazyPage {
+            const char* name;
+            Array page;
+            bool accepted;
+        };
+        const std::vector<LazyPage> lazy_pages{
+            {"AsType of dense FP32", mx::astype(f32, mx::bfloat16), true},
+            {"AsType of offset FP32", mx::astype(offset_input(f32), mx::bfloat16), true},
+            {"AsType of transposed FP32", mx::astype(mx::transpose(f32_cols), mx::bfloat16), false},
+            {"AsType of broadcast FP32",
+             mx::astype(mx::broadcast_to(first_row(f32), {page_rows, d_idx}), mx::bfloat16), false},
+            {"AsType of strided FP32",
+             mx::astype(mx::slice(f32_wide, {0, 0}, {page_rows, 2 * d_idx}, {1, 2}), mx::bfloat16), false},
+            {"AsType of dense INT16", mx::astype(ref_i16, mx::bfloat16), true},
+            {"Contiguous of dense BF16", mx::contiguous(ref_aligned, true), true},
+            {"Contiguous of transposed BF16", mx::contiguous(mx::transpose(bf16_cols), true), false},
+            {"Full of one element", mx::full({page_rows, d_idx}, Array(1.5f), mx::bfloat16), true},
+            {"Full of dense BF16", mx::full({page_rows, d_idx}, ref_aligned, mx::bfloat16), true},
+            {"Full of transposed BF16", mx::full({page_rows, d_idx}, mx::transpose(bf16_cols), mx::bfloat16), false},
+            {"Full of one row", mx::full({page_rows, d_idx}, first_row(ref_aligned), mx::bfloat16), false},
+            {"SliceUpdate on zeros",
+             mx::slice_update(mx::zeros({page_rows, d_idx}, mx::bfloat16), first_row(ref_aligned), {2, 0}, {3, d_idx}),
+             true},
+        };
+        for (const LazyPage& c : lazy_pages) {
+            const std::string name = c.name;
+            Array page = c.page;
+            check(page.status() == Array::Status::unscheduled, name + " page must be lazy");
+            const bool accepted = indexer_detail::is_bf16_vec4_aligned_2d(page, d_idx);
+            check(accepted == c.accepted, name + " page alignment verdict");
+            mx::eval(page);
+            check(!accepted || indexer_detail::is_bf16_vec4_aligned_2d(page, d_idx),
+                  name + " page must stay aligned after evaluation");
+        }
+
         // Short page, two-page valid short-tail pass, two-page tail-1-row-short reject,
         // and >16-page batch reject.
         const Array short_page = rand_bf16({16, d_idx}, rng, 0.3f);
@@ -3986,8 +4102,9 @@ static void test_radix_chunk_loop_0ulp_and_guards() {
                         mx::copy(mx::slice(chunks[1], {0, 0}, {4, 2048}, {1, 2}))};
             }, 1024, "radix lazy copy(strided) must fall back with 0 hits");
             check_neg([&]() -> std::vector<Array> {
-                return {mx::full({4, 1024}, 7u, mx::uint32), mx::full({4, 1024}, 9u, mx::uint32)};
-            }, 1024, "radix lazy full must fall back with 0 hits");
+                return {mx::full({4, 1024}, mx::slice(chunks[0], {0, 0}, {1, 1024}), mx::uint32),
+                        mx::full({4, 1024}, mx::slice(chunks[1], {0, 0}, {1, 1024}), mx::uint32)};
+            }, 1024, "radix lazy full of one row must fall back with 0 hits");
             check_neg([&]() -> std::vector<Array> {
                 auto sp = mx::split(chunks[0], 2, 1);
                 return {sp[0], sp[1]};
