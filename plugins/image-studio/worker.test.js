@@ -5162,6 +5162,39 @@ test("Gallery keeps deep anchors through a split receipt and resumes without ski
   }
 })
 
+test("Gallery resumes after the same anchor across overlapping refreshes", () => {
+  reset()
+  const add = ordinal => receiptFrom({ request: {} }, ordinal)
+  for (let ordinal = 132; ordinal <= 201; ordinal++) add(ordinal)
+
+  for (const [added, firstCount, tailCount] of [
+    [[], 50, 20],
+    [[202, 203], 53, 19],
+    [[204], 54, 19],
+  ]) {
+    added.forEach(add)
+    const first = gallery(added.length ? { anchor_item_key: "#151" } : {})
+    eq(first.items.length, firstCount)
+    if (added.length) eq(first.items.at(-1).key, "#151")
+    assert(first.next_cursor)
+    const tail = gallery({ cursor: first.next_cursor })
+    eq(tail.items.length, tailCount)
+    eq(tail.items[0].key, added.length ? "#150" : "#151")
+    eq(tail.items.at(-1).key, "#132")
+    eq(tail.next_cursor, null)
+    eq(new Set([...first.items, ...tail.items].map(item => item.key)).size, firstCount + tailCount)
+  }
+
+  for (let ordinal = 205; ordinal <= 332; ordinal++) add(ordinal)
+  const capped = gallery({ anchor_item_key: "#132" })
+  eq(capped.items.length, 200)
+  eq(capped.items.at(-1).key, "#133")
+  assert(capped.next_cursor)
+  const tail = gallery({ cursor: capped.next_cursor })
+  eq(tail.items.map(item => item.key), ["#132"])
+  eq(tail.next_cursor, null)
+})
+
 test("Gallery retains the next older image when a deep anchor is unkept or deleted", () => {
   reset()
   for (let ordinal = 1; ordinal <= 220; ordinal++) {

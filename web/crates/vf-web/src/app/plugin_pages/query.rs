@@ -374,7 +374,6 @@ impl VfWebApp {
                 cache.failed = None;
                 if append { self.needs_rerender = true; } else {
                     cache.empty_pages = 0;
-                    cache.anchor_min_height = None;
                 }
                 let request = self.state.next_op_id();
                 let mut args = plan.args.clone();
@@ -420,15 +419,18 @@ impl VfWebApp {
         {
             picker.groups = cache.groups.iter().map(|group| json!(group.group)).collect();
         }
-        if !append && self.page_interaction.detail_back.is_none()
-            && let Some((key, old_top)) = &plan.anchor && let Some(index) = cache.indices.get(key) {
-            let extra = plan.expansion.as_ref().and_then(|(key, height)| cache.indices.get(key)
-                .filter(|at| *at < index).map(|_| *height)).unwrap_or_default();
-            let new_top = plan.media.and_then(|media| cache.media_cells(media).face(*index))
-                .map_or_else(|| cache.entries[*index].top + extra, |face| face.y);
-            cache.anchor_min_height = cache.cursor.as_ref()
-                .map(|_| (new_top + (plan.viewport_bottom - old_top)).max(0.0));
-            self.scroll_query_by(plan.sidebar, new_top - old_top);
+        if !append {
+            cache.anchor_min_height = None;
+            if self.page_interaction.detail_back.is_none()
+                && let Some((key, old_top)) = &plan.anchor && let Some(index) = cache.indices.get(key) {
+                let extra = plan.expansion.as_ref().and_then(|(key, height)| cache.indices.get(key)
+                    .filter(|at| *at < index).map(|_| *height)).unwrap_or_default();
+                let new_top = plan.media.and_then(|media| cache.media_cells(media).face(*index))
+                    .map_or_else(|| cache.entries[*index].top + extra, |face| face.y);
+                cache.anchor_min_height = cache.cursor.as_ref()
+                    .map(|_| (new_top + (plan.viewport_bottom - old_top)).max(0.0));
+                self.scroll_query_by(plan.sidebar, new_top - old_top);
+            }
         }
         self.reset_empty_selection(&plan.id);
         self.needs_rerender = true;
@@ -1651,13 +1653,57 @@ fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
     assert_eq!(args["anchor_item_key"], KEY);
     app.query_reply(&request, 200, &json!({"items":refreshed[..53],"total":53,"next_cursor":"after-151"}));
     let [(request, _)] = render(&mut app).1.try_into().unwrap();
+    let stale_request = request;
+    app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":PLUGIN,
+        "media_receipts":[receipt(204)]})).unwrap());
+    let (scene, queries) = render(&mut app);
+    let [(request, args)] = queries.try_into().unwrap();
+    assert_eq!(args["anchor_item_key"], KEY);
+    let bar_top = |scene: &SceneFrame| target(scene, "view:selection_bar", "").map(|rect| rect.y);
+    let bar_before = bar_top(&initial).unwrap();
+    let holds_position = |scene: &SceneFrame| {
+        let anchor = row_top(scene);
+        let bar = bar_top(scene);
+        assert!(anchor.is_some_and(|top| (top - before).abs() <= 1.0),
+            "the overlapping refresh moved the anchor from {before} to {anchor:?}");
+        assert!(bar.is_some_and(|top| (top - bar_before).abs() <= 1.0),
+            "the overlapping refresh moved the batch bar from {bar_before} to {bar:?}");
+    };
+    holds_position(&scene);
+    assert!(target(&scene, "view:query_clear", GALLERY).is_none());
+    let (in_flight, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    holds_position(&in_flight);
+    assert!(target(&in_flight, "view:query_clear", GALLERY).is_none());
+
+    app.query_reply(&stale_request, 200, &json!({"items":refreshed[53..],"total":72}));
+    let page = &app.plugin_views.queries[GALLERY];
+    assert_eq!(page.indices.len(), 53);
+    assert_eq!(page.pending, Some((request.clone(), false)));
+
+    let refreshed_again: Vec<_> = [image(204)].into_iter().chain(refreshed.iter().cloned()).collect();
+    app.query_reply(&request, 200, &json!({
+        "items":refreshed_again[..54],"total":54,"next_cursor":"after-151-again"
+    }));
+    let (scene, queries) = render(&mut app);
+    holds_position(&scene);
+    assert!((batch_top(&scene) - batch_before).abs() <= 1.0);
+    assert_eq!(app.plugin_views.queries[GALLERY].selected.len(), 2);
+    assert_eq!(app.page_frame.stages.values().filter(|stage| stage.rect.h > 0.0 && stage.cells.len() == 2).count(), 1);
+    let [(request, args)] = queries.try_into().unwrap();
+    assert_eq!(args["cursor"], "after-151-again");
     let reserve = app.plugin_views.queries[GALLERY].anchor_min_height.unwrap();
     let user_scroll = app.global.scroll - 100.0;
     app.global.scroll = user_scroll;
     assert!(render(&mut app).1.is_empty());
     let shrunk = app.plugin_views.queries[GALLERY].anchor_min_height.unwrap();
     assert!((reserve - shrunk - 100.0).abs() <= 1.0);
-    app.query_reply(&request, 200, &json!({"items":refreshed[53..],"total":72}));
+    app.query_reply(&request, 200, &json!({"items":refreshed_again[54..],"total":73}));
+    let page = &app.plugin_views.queries[GALLERY];
+    assert_eq!(page.entries.iter().filter(|entry| entry.item.is_some()).count(), 73);
+    assert_eq!(page.indices.len(), 73);
+    assert_eq!(page.selected.len(), 2);
+    assert!(page.anchor_min_height.is_none());
     assert_eq!(app.global.scroll, user_scroll, "append preserves user scroll between pages");
 
     progress(&mut app, json!([task(1)]));
