@@ -57,6 +57,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // text.cpp reads image rows through the vision library. This test feeds text only.
@@ -1449,6 +1450,372 @@ void check_trellis_load_layout() {
     check_lookup(ds.key("mtp.2.markov_head.embed"));
 }
 
+struct ScopedEnv {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (value) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            setenv(name.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+Array make_bf16_extremes(int rows, int cols, uint32_t seed) {
+    static constexpr uint16_t specials[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f,
+        0x3f80, 0xbf80, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc0, 0x7fff,
+    };
+    std::vector<uint16_t> bits(static_cast<size_t>(rows) * cols);
+    uint32_t s = seed;
+    for (size_t i = 0; i < bits.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        if ((i % 29) == 0) {
+            bits[i] = specials[(i / 29) % (sizeof(specials) / sizeof(specials[0]))];
+        } else {
+            const float f = static_cast<float>(static_cast<int>(s >> 16) - 32768) / 8192.0f;
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            bits[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+    return mx::view(Array(bits.data(), {rows, cols}, mx::uint16), mx::bfloat16);
+}
+
+Array make_fp16_extremes(int rows, int cols, uint32_t seed) {
+    static constexpr uint16_t specials[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff,
+        0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00, 0x7fff,
+    };
+    const auto base = mx::astype(activations(rows, cols, seed), mx::float16);
+    auto u16 = mx::contiguous(mx::view(base, mx::uint16));
+    mx::eval(u16);
+    std::vector<uint16_t> bits(u16.data<uint16_t>(), u16.data<uint16_t>() + u16.size());
+    for (size_t i = 0; i < bits.size(); i += 29) {
+        bits[i] = specials[(i / 29) % (sizeof(specials) / sizeof(specials[0]))];
+    }
+    return mx::view(Array(bits.data(), {rows, cols}, mx::uint16), mx::float16);
+}
+
+Array make_fp32_extremes(int rows, int cols, uint32_t seed) {
+    static constexpr uint32_t specials[] = {
+        0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu,
+        0x3f800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u,
+        0x7fc00000u, 0x7fffffffu,
+    };
+    std::vector<uint32_t> bits(static_cast<size_t>(rows) * cols);
+    uint32_t s = seed;
+    for (size_t i = 0; i < bits.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        if ((i % 29) == 0) {
+            bits[i] = specials[(i / 29) % (sizeof(specials) / sizeof(specials[0]))];
+        } else {
+            const float f = static_cast<float>(static_cast<int>(s >> 16) - 32768) / 8192.0f;
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            bits[i] = u;
+        }
+    }
+    return mx::view(Array(bits.data(), {rows, cols}, mx::uint32), mx::float32);
+}
+
+void r10_sg_guard_and_parity() {
+    std::printf("== R10 single-simdgroup FWHT guards and 0-ULP parity\n");
+
+    // Pure arithmetic grid eligibility boundaries: 67,108,860 vs 67,108,861 blocks and block width.
+    CHECK(oqh::sg_grid_eligible(256LL, 64) && oqh::sg_grid_eligible(256LL, 128) &&
+              oqh::sg_grid_eligible(256LL, 256),
+          "sg_grid_eligible must accept 256 blocks for B in {64, 128, 256}");
+    CHECK(!oqh::sg_grid_eligible(255LL, 128) && !oqh::sg_grid_eligible(256LL, 32) &&
+              !oqh::sg_grid_eligible(256LL, 512),
+          "sg_grid_eligible must reject < 256 blocks or unsupported block widths");
+    CHECK(oqh::sg_grid_eligible(67108860LL, 64) && oqh::sg_grid_eligible(67108860LL, 128) &&
+              oqh::sg_grid_eligible(67108860LL, 256),
+          "sg_grid_eligible must accept 67,108,860 blocks");
+    CHECK(!oqh::sg_grid_eligible(67108861LL, 64) && !oqh::sg_grid_eligible(67108861LL, 128) &&
+              !oqh::sg_grid_eligible(67108861LL, 256),
+          "sg_grid_eligible must reject 67,108,861 blocks");
+
+    // (a) & (e) Extreme bit patterns, non-multiple-of-4 tail blocks, partial out_cols,
+    // 2-byte offset slices, and BF16/FP16/FP32 parity against the stock kernel.
+    for (int block : {64, 128, 256}) {
+        // Non-multiple-of-4 total blocks (257, 258, 259 rows x 1 block) exercise tail SG return.
+        const auto m1 = mask(block, block, 0x1100u + block);
+        for (int tail_rows : {257, 258, 259}) {
+            const auto x_tail = make_bf16_extremes(tail_rows, block, 0x1200u + block + tail_rows);
+            mx::eval(x_tail);
+            Array ref_tail = x_tail;
+            {
+                ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "0");
+                const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+                ref_tail = oqh::fwht(x_tail, *m1);
+                mx::eval(ref_tail);
+                CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before,
+                      "B %d tail %d: SG=0 incremented sg_hits", block, tail_rows);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+                const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+                const auto got_tail = oqh::fwht(x_tail, *m1);
+                mx::eval(got_tail);
+                CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1,
+                      "B %d tail %d: SG=1 did not hit sg_kernel", block, tail_rows);
+                CHECK(mismatches(got_tail, ref_tail) == 0,
+                      "B %d tail %d: differs from stock kernel", block, tail_rows);
+            }
+        }
+
+        const int cols = block * 4;
+        const int rows = 65;
+        const auto m = mask(cols, block, 0x1000u + block);
+        const auto x_ext = make_bf16_extremes(rows, cols, 0x2000u + block);
+        mx::eval(x_ext);
+
+        Array ref_ext = x_ext;
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "0");
+            const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+            ref_ext = oqh::fwht(x_ext, *m);
+            mx::eval(ref_ext);
+            CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before,
+                  "B %d: SG=0 incremented sg_hits", block);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+            const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+            const auto got_ext = oqh::fwht(x_ext, *m);
+            mx::eval(got_ext);
+            CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1,
+                  "B %d: SG=1 did not hit sg_kernel", block);
+            CHECK(mismatches(got_ext, ref_ext) == 0,
+                  "B %d: extreme bit patterns differ from stock kernel", block);
+        }
+
+        // Partial out_cols with padded stride (odd width) and 2-byte offset slice.
+        const int pad_rows = 65;
+        const int pad_width = cols + 5;
+        const auto x_pad = make_bf16_extremes(pad_rows, pad_width, 0x3000u + block);
+        mx::eval(x_pad);
+        Array ref_pad = x_pad;
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "0");
+            ref_pad = oqh::fwht(x_pad, *m, cols);
+            mx::eval(ref_pad);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+            const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+            const auto got_pad = oqh::fwht(x_pad, *m, cols);
+            mx::eval(got_pad);
+            CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1,
+                  "B %d: partial out_cols did not hit sg_kernel", block);
+            CHECK(mismatches(got_pad, ref_pad) == 0,
+                  "B %d: partial out_cols differs from stock kernel", block);
+        }
+
+        const auto flat = make_bf16_extremes(1, rows * cols + 3, 0x4000u + block);
+        mx::eval(flat);
+        const auto off1 = mx::reshape(mx::slice(flat, {0, 1}, {1, 1 + rows * cols}), {rows, cols});
+        mx::eval(off1);
+        CHECK((reinterpret_cast<uintptr_t>(off1.data<void>()) & 7u) == 2u,
+              "B %d: offset-1 slice must be 2-byte misaligned", block);
+        Array ref_off1 = off1;
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "0");
+            ref_off1 = oqh::fwht(off1, *m);
+            mx::eval(ref_off1);
+        }
+        {
+            ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+            const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+            const auto got_off1 = oqh::fwht(off1, *m);
+            mx::eval(got_off1);
+            CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1,
+                  "B %d: offset-1 slice did not hit sg_kernel", block);
+            CHECK(mismatches(got_off1, ref_off1) == 0,
+                  "B %d: offset-1 slice differs from stock kernel", block);
+        }
+
+        for (mx::Dtype dt : {mx::bfloat16, mx::float16, mx::float32}) {
+            const auto xf = dt == mx::bfloat16 ? make_bf16_extremes(rows, cols, 0x5000u + block)
+                          : dt == mx::float16  ? make_fp16_extremes(rows, cols, 0x5100u + block)
+                                               : make_fp32_extremes(rows, cols, 0x5200u + block);
+            mx::eval(xf);
+            Array ref_dt = xf;
+            {
+                ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "0");
+                const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+                ref_dt = oqh::fwht(xf, *m);
+                mx::eval(ref_dt);
+                CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before,
+                      "B %d: dtype SG=0 incremented sg_hits", block);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+                const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+                const auto got_dt = oqh::fwht(xf, *m);
+                mx::eval(got_dt);
+                CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1,
+                      "B %d: dtype SG=1 did not hit sg_kernel", block);
+                CHECK(mismatches(got_dt, ref_dt) == 0,
+                      "B %d: dtype extreme parity failed against stock kernel", block);
+            }
+        }
+    }
+
+    // (b) Physical qNaN pool reuse assertion after synchronize and clear_cache.
+    {
+        const int rows = 64;
+        const int cols = 512;
+        const auto m = mask(cols, 128, 0x6001u);
+        const auto x = activations(rows, cols, 0x6002u);
+        mx::eval(x);
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<uintptr_t> poisoned;
+        {
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) {
+                Array qnan = mx::view(mx::full({rows, cols}, uint16_t(0x7fc0), mx::uint16), mx::bfloat16);
+                mx::eval(qnan);
+                poisoned.insert(reinterpret_cast<uintptr_t>(qnan.data<void>()));
+                junk.push_back(std::move(qnan));
+            }
+            mx::synchronize();
+        }
+        ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+        const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        auto got = oqh::fwht(x, *m);
+        mx::eval(got);
+        mx::synchronize();
+        const bool reused = poisoned.contains(reinterpret_cast<uintptr_t>(got.data<void>()));
+        CHECK(reused && oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before + 1 &&
+                  mismatches(got, host_fwht(x, *m)) == 0,
+              "qNaN pool reuse failed (reused=%d)", reused ? 1 : 0);
+    }
+
+    // (c) Unevaluated lazy Slice, Split, View, and AsType(Transpose) check !is_available()
+    // before dispatch, fall back with zero SG hits, and match host bit for bit.
+    {
+        const int rows = 64;
+        const int cols = 512;
+        const auto m = mask(cols, 128, 0x7001u);
+        const auto base = activations(rows, cols * 2, 0x7002u);
+        mx::eval(base);
+        ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+
+        const auto lazy_strided = mx::slice(base, {0, 0}, {rows, cols * 2}, {1, 2});
+        CHECK(!lazy_strided.is_available(), "lazy strided slice must start unevaluated");
+        const auto sg_before_slice = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_slice = oqh::fwht(lazy_strided, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_slice,
+              "lazy strided slice must fall back with zero SG hits");
+        mx::eval(got_slice, lazy_strided);
+        CHECK(lazy_strided.strides()[1] == 2 && !lazy_strided.flags().row_contiguous &&
+                  mismatches(got_slice, host_fwht(lazy_strided, *m)) == 0,
+              "lazy strided slice fallback differs from host");
+
+        const auto splits = mx::split(base, 2, 1);
+        const auto lazy_split = splits[0];
+        CHECK(!lazy_split.is_available(), "lazy split must start unevaluated");
+        const auto sg_before_split = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_split = oqh::fwht(lazy_split, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_split,
+              "lazy split must fall back with zero SG hits");
+        mx::eval(got_split, lazy_split);
+        CHECK(mismatches(got_split, host_fwht(lazy_split, *m)) == 0,
+              "lazy split fallback differs from host");
+
+        const auto u16_base = mx::contiguous(mx::view(activations(rows, cols, 0x7003u), mx::uint16));
+        mx::eval(u16_base);
+        const auto lazy_view = mx::view(u16_base, mx::bfloat16);
+        CHECK(!lazy_view.is_available(), "lazy view must start unevaluated");
+        const auto sg_before_view = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_view = oqh::fwht(lazy_view, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_view,
+              "lazy view must fall back with zero SG hits");
+        mx::eval(got_view, lazy_view);
+        CHECK(mismatches(got_view, host_fwht(lazy_view, *m)) == 0,
+              "lazy view fallback differs from host");
+
+        const auto base_t = mx::astype(activations(cols, rows, 0x7004u), mx::float16);
+        mx::eval(base_t);
+        const auto lazy_at = mx::astype(mx::transpose(base_t), mx::bfloat16);
+        CHECK(!lazy_at.is_available(), "lazy AsType(Transpose) must start unevaluated");
+        const auto sg_before_at = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_at = oqh::fwht(lazy_at, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_at,
+              "lazy AsType(Transpose) must fall back with zero SG hits");
+        mx::eval(got_at, lazy_at);
+        CHECK(!lazy_at.flags().row_contiguous &&
+                  mismatches(got_at, host_fwht(mx::contiguous(lazy_at), *m)) == 0,
+              "lazy AsType(Transpose) fallback differs from host");
+
+        const auto base_t2 = activations(cols, rows, 0x7005u);
+        mx::eval(base_t2);
+        const auto t2 = mx::transpose(base_t2);
+        const auto lazy_copy = mx::copy(t2);
+        CHECK(!lazy_copy.is_available(), "lazy Copy(Transpose) must start unevaluated");
+        const auto sg_before_copy = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_copy = oqh::fwht(lazy_copy, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_copy,
+              "lazy Copy(Transpose) must fall back with zero SG hits");
+        mx::eval(got_copy, lazy_copy);
+        CHECK(!lazy_copy.flags().row_contiguous &&
+                  mismatches(got_copy, host_fwht(mx::contiguous(lazy_copy), *m)) == 0,
+              "lazy Copy(Transpose) fallback differs from host");
+
+        const auto lazy_full = mx::full({rows, cols}, t2, mx::bfloat16);
+        CHECK(!lazy_full.is_available(), "lazy Full(Transpose) must start unevaluated");
+        const auto sg_before_full = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_full = oqh::fwht(lazy_full, *m);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before_full,
+              "lazy Full(Transpose) must fall back with zero SG hits");
+        mx::eval(got_full, lazy_full);
+        CHECK(!lazy_full.flags().row_contiguous &&
+                  mismatches(got_full, host_fwht(mx::contiguous(lazy_full), *m)) == 0,
+              "lazy Full(Transpose) fallback differs from host");
+    }
+
+    // (d) Single-factor negative cases: total_blocks < 256 and CPU device.
+    {
+        const auto m = mask(512, 128, 0x8001u);
+        const auto x_small = activations(63, 512, 0x8002u);  // 252 blocks < 256
+        mx::eval(x_small);
+        ScopedEnv env("VESPERFORGE_OQH_FWHT_SG", "1");
+        const auto sg_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_small = oqh::fwht(x_small, *m);
+        mx::eval(got_small);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_before &&
+                  mismatches(got_small, host_fwht(x_small, *m)) == 0,
+              "small total_blocks < 256 must fall back with zero SG hits");
+
+        const auto x_cpu = activations(64, 512, 0x8003u);  // 256 blocks >= 256
+        mx::eval(x_cpu);
+        mx::set_default_device(mx::Device::cpu);
+        const auto sg_cpu_before = oqh::counts.sg_hits.load(std::memory_order_relaxed);
+        const auto got_cpu = oqh::fwht(x_cpu, *m);
+        mx::eval(got_cpu);
+        mx::set_default_device(mx::Device::gpu);
+        CHECK(oqh::counts.sg_hits.load(std::memory_order_relaxed) == sg_cpu_before &&
+                  mismatches(got_cpu, host_fwht(x_cpu, *m)) == 0,
+              "CPU device must fall back with zero SG hits");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1463,6 +1830,7 @@ int main() {
         r7_glm();
         r8_glm_bank_table();
         r9_deepseek();
+        r10_sg_guard_and_parity();
         mx::set_default_device(mx::Device::cpu);
         check_trellis_load_layout();
     } catch (const std::exception& e) {

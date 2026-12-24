@@ -13,7 +13,10 @@
 
 #include <mlx/mlx.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -95,11 +98,103 @@ struct Topology {
     }
 };
 
+// Minimum Hadamard block count for the register-resident single-simdgroup kernel.
+// Smaller decode launches keep the threadgroup kernel for higher GPU occupancy.
+inline constexpr int sg_min_blocks = 256;
+
+struct Counts {
+    std::atomic<uint64_t> sg_hits{0};
+    std::atomic<uint64_t> stock_hits{0};
+};
+inline Counts counts;
+
+// VESPERFORGE_OQH_FWHT_SG=0 disables the single-simdgroup kernel and routes every
+// call through the stock threadgroup kernel.
+inline bool sg_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_OQH_FWHT_SG");
+    if (!value) {
+        return true;
+    }
+    const std::string_view setting(value);
+    return setting != "0";
+}
+
+// The rotation of one row on the host: the sequential FP32 transform, then one rounding.
+inline std::vector<float> host_rotation(const std::vector<float>& x, const Mask& mask) {
+    const float norm = mask.block == 256 ? 0.0625f : (mask.block == 128 ? 0.08838834764831845f : 0.125f);
+    std::vector<float> out(x.size());
+    for (size_t start = 0; start < x.size(); start += mask.block) {
+        float* v = out.data() + start;
+        for (int i = 0; i < mask.block; ++i) {
+            const size_t c = (start + i) % mask.cols;
+            v[i] = ((mask.words[c / 32] >> (c % 32)) & 1u) ? -x[start + i] : x[start + i];
+        }
+        for (int stride = 1; stride < mask.block; stride <<= 1) {
+            for (int i = 0; i < mask.block; ++i) {
+                if ((i & stride) == 0) {
+                    const float a = v[i];
+                    const float b = v[i + stride];
+                    v[i] = a + b;
+                    v[i + stride] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < mask.block; ++i) {
+            v[i] *= norm;
+        }
+    }
+    return out;
+}
+
+inline constexpr bool sg_grid_eligible(int64_t total_blocks64, int block) {
+    if (block != 64 && block != 128 && block != 256) {
+        return false;
+    }
+    if (total_blocks64 < sg_min_blocks || total_blocks64 > std::numeric_limits<int64_t>::max() - 3) {
+        return false;
+    }
+    const int64_t groups64 = (total_blocks64 + 3) / 4;
+    return groups64 <= static_cast<int64_t>(std::numeric_limits<int>::max() / 128);
+}
+
+inline bool input_row_contiguous(const Array& a, int depth = 0) {
+    if (depth > 4) {
+        return false;
+    }
+    if (a.is_available()) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+        op == "CustomKernel" || op == "Concatenate" || op == "Load") {
+        return true;
+    }
+    if ((op == "Reshape" || op == "AsType" || op == "Copy" || op == "Full") &&
+        !a.inputs().empty()) {
+        for (const auto& in : a.inputs()) {
+            if (!input_row_contiguous(in, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 // Rotate each row of `x` (any shape, rotated along its last axis). Column c reads sign
 // c % mask.cols, so one call also rotates several expert rows that share a mask and lie end
 // to end in one row. With `out_cols > 0` on a 2D input, only the leading `out_cols` columns
 // of each row are rotated and returned.
 inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
+    static const auto packed_header = std::string(R"metal(
+        template <typename U> struct PackedTraits;
+        template <> struct PackedTraits<bfloat16_t> { using v2 = packed_bfloat2; using v4 = packed_bfloat4; };
+        template <> struct PackedTraits<half>       { using v2 = packed_half2;   using v4 = packed_half4; };
+        template <> struct PackedTraits<float>      { using v2 = packed_float2;  using v4 = packed_float4; };
+    )metal");
     static const auto kernel = vf::metal_kernel(
         "vf_oqh_fwht", {"x", "signs"}, {"out"},
         R"metal(
@@ -138,6 +233,105 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         out[size_t(row) * size_t(cols) + col] = T(lanes[tid] * NORM);
         )metal");
+    static const auto sg_kernel = vf::metal_kernel(
+        "vf_oqh_fwht_sg", {"x", "signs", "params"}, {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
+        constexpr uint E = B / 32;
+        constexpr float NORM = B == 256 ? 0.0625f : (B == 128 ? 0.08838834764831845f : 0.125f);
+        const uint lane = thread_index_in_simdgroup;
+        const uint simd = simdgroup_index_in_threadgroup;
+        const uint blk = threadgroup_position_in_grid.x * 4u + simd;
+        const uint total_blocks = uint(params[0]);
+        if (blk >= total_blocks) {
+            return;
+        }
+        const uint blocks_per_row = uint(params[1]);
+        const uint cols = uint(params[2]);
+        const uint in_stride = uint(x_shape[1]);
+        const uint row = blk / blocks_per_row;
+        const uint block_in_row = blk % blocks_per_row;
+        const uint block_col = block_in_row * B;
+        const uint col_base = block_col + lane * E;
+        const uint sign_cols = uint(signs_shape[0]) * 32u;
+        const uint sign_base = (block_col % sign_cols) + lane * E;
+
+        const size_t x_off = size_t(row) * size_t(in_stride) + size_t(col_base);
+        const size_t o_off = size_t(row) * size_t(cols) + size_t(col_base);
+
+        using P2 = typename PackedTraits<T>::v2;
+        using P4 = typename PackedTraits<T>::v4;
+        float v[E];
+        if constexpr (E == 2) {
+            const P2 p = *(const device P2*)(x + x_off);
+            v[0] = float(p[0]);
+            v[1] = float(p[1]);
+        } else if constexpr (E == 4) {
+            const P4 p = *(const device P4*)(x + x_off);
+            v[0] = float(p[0]);
+            v[1] = float(p[1]);
+            v[2] = float(p[2]);
+            v[3] = float(p[3]);
+        } else {
+            const P4 p0 = *(const device P4*)(x + x_off);
+            const P4 p1 = *(const device P4*)(x + x_off + 4);
+            v[0] = float(p0[0]);
+            v[1] = float(p0[1]);
+            v[2] = float(p0[2]);
+            v[3] = float(p0[3]);
+            v[4] = float(p1[0]);
+            v[5] = float(p1[1]);
+            v[6] = float(p1[2]);
+            v[7] = float(p1[3]);
+        }
+
+        // All E elements in one lane lie inside one 32-bit sign word.
+        const uint sword = signs[sign_base >> 5];
+        const uint sbit = sign_base & 31u;
+        #pragma unroll
+        for (uint i = 0; i < E; ++i) {
+            if (((sword >> (sbit + i)) & 1u) != 0u) {
+                v[i] = -v[i];
+            }
+        }
+
+        // In-register butterflies for strides smaller than E.
+        #pragma unroll
+        for (uint stride = 1u; stride < E; stride <<= 1u) {
+            #pragma unroll
+            for (uint i = 0; i < E; ++i) {
+                if ((i & stride) == 0u) {
+                    const float a = v[i];
+                    const float b = v[i + stride];
+                    v[i] = a + b;
+                    v[i + stride] = a - b;
+                }
+            }
+        }
+
+        // In-simdgroup butterflies for strides E, 2E, ..., 16E.
+        #pragma unroll
+        for (uint d = 1u; d < 32u; d <<= 1u) {
+            #pragma unroll
+            for (uint i = 0; i < E; ++i) {
+                const float mate = simd_shuffle_xor(v[i], ushort(d));
+                v[i] = (lane & d) == 0u ? (v[i] + mate) : (mate - v[i]);
+            }
+        }
+
+        if constexpr (E == 2) {
+            *(device P2*)(out + o_off) = P2(T(v[0] * NORM), T(v[1] * NORM));
+        } else if constexpr (E == 4) {
+            *(device P4*)(out + o_off) =
+                P4(T(v[0] * NORM), T(v[1] * NORM), T(v[2] * NORM), T(v[3] * NORM));
+        } else {
+            *(device P4*)(out + o_off) =
+                P4(T(v[0] * NORM), T(v[1] * NORM), T(v[2] * NORM), T(v[3] * NORM));
+            *(device P4*)(out + o_off + 4) =
+                P4(T(v[4] * NORM), T(v[5] * NORM), T(v[6] * NORM), T(v[7] * NORM));
+        }
+        )metal", packed_header);
     if (x.ndim() != 2) {
         if (out_cols != 0) {
             throw std::invalid_argument("partial rotation requires a 2D input");
@@ -155,37 +349,40 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
     if (rows == 0) {
         return mx::zeros({0, cols}, x.dtype());
     }
+    if (mx::default_device() != mx::Device::gpu) {
+        counts.stock_hits.fetch_add(1, std::memory_order_relaxed);
+        auto xf = mx::contiguous(mx::astype(x, mx::float32));
+        mx::eval(xf);
+        const float* in = xf.data<float>();
+        std::vector<float> out_f(static_cast<size_t>(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            const float* row_ptr = in + static_cast<size_t>(r) * width;
+            const auto rotated = host_rotation(std::vector<float>(row_ptr, row_ptr + cols), mask);
+            std::copy(rotated.begin(), rotated.end(), out_f.begin() + static_cast<size_t>(r) * cols);
+        }
+        return mx::astype(Array(out_f.data(), {rows, cols}, mx::float32), x.dtype());
+    }
+    const int blocks_per_row = cols / mask.block;
+    const int64_t total_blocks64 = static_cast<int64_t>(rows) * blocks_per_row;
+    const bool dtype_ok = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16 || x.dtype() == mx::float32;
+    if (sg_enabled() && dtype_ok && input_row_contiguous(x) &&
+        sg_grid_eligible(total_blocks64, mask.block)) {
+        const int32_t total_blocks = static_cast<int32_t>(total_blocks64);
+        const int64_t groups64 = (total_blocks64 + 3) / 4;
+        const int grid_x = static_cast<int>(groups64 * 128);
+        const int32_t pbuf[3] = {total_blocks, blocks_per_row, cols};
+        Array params(pbuf, {3}, mx::int32);
+        counts.sg_hits.fetch_add(1, std::memory_order_relaxed);
+        return sg_kernel({x, mask.bits, params}, {{rows, cols}}, {x.dtype()},
+                         {grid_x, 1, 1}, {128, 1, 1},
+                         {{"T", x.dtype()}, {"B", mask.block}},
+                         std::nullopt, false, {})[0];
+    }
+    counts.stock_hits.fetch_add(1, std::memory_order_relaxed);
     const int log_sg = mask.block == 256 ? 3 : (mask.block == 128 ? 2 : 1);
     return kernel({x, mask.bits}, {{rows, cols}}, {x.dtype()}, {cols, rows, 1}, {mask.block, 1, 1},
                   {{"T", x.dtype()}, {"B", mask.block}, {"LOG_SG", log_sg}},
                   std::nullopt, false, {})[0];
-}
-
-// The rotation of one row on the host: the sequential FP32 transform, then one rounding.
-inline std::vector<float> host_rotation(const std::vector<float>& x, const Mask& mask) {
-    const float norm = mask.block == 256 ? 0.0625f : (mask.block == 128 ? 0.08838834764831845f : 0.125f);
-    std::vector<float> out(x.size());
-    for (size_t start = 0; start < x.size(); start += mask.block) {
-        float* v = out.data() + start;
-        for (int i = 0; i < mask.block; ++i) {
-            const size_t c = (start + i) % mask.cols;
-            v[i] = ((mask.words[c / 32] >> (c % 32)) & 1u) ? -x[start + i] : x[start + i];
-        }
-        for (int stride = 1; stride < mask.block; stride <<= 1) {
-            for (int i = 0; i < mask.block; ++i) {
-                if ((i & stride) == 0) {
-                    const float a = v[i];
-                    const float b = v[i + stride];
-                    v[i] = a + b;
-                    v[i + stride] = a - b;
-                }
-            }
-        }
-        for (int i = 0; i < mask.block; ++i) {
-            v[i] *= norm;
-        }
-    }
-    return out;
 }
 
 // Run the kernel on two fixed BF16 rows under `mask` and compare it with the host transform,

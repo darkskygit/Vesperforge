@@ -780,6 +780,388 @@ void quant_guard_and_edge_cases() {
     }
 }
 
+struct ScopedEnv {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (value) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            setenv(name.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+Array make_bf16_finite_extremes_2d(int rows, int cols, uint32_t seed, bool include_max) {
+    static constexpr uint16_t max_specials[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f,
+        0x3f80, 0xbf80, 0x7f7f, 0xff7f,
+    };
+    static constexpr uint16_t small_specials[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f,
+        0x3d80, 0xbd80, 0x3e80, 0xbe80,
+    };
+    std::vector<uint16_t> bits(static_cast<size_t>(rows) * cols);
+    uint32_t s = seed;
+    const size_t stride = include_max ? 127u : 29u;
+    for (size_t i = 0; i < bits.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        if ((i % stride) == 0) {
+            const size_t idx = (i / stride) % 10u;
+            bits[i] = include_max ? max_specials[idx] : small_specials[idx];
+        } else {
+            const float denom = include_max ? 8192.0f : 131072.0f;
+            const float f = static_cast<float>(static_cast<int>(s >> 16) - 32768) / denom;
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            bits[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+    return mx::view(Array(bits.data(), {rows, cols}, mx::uint16), mx::bfloat16);
+}
+
+bool has_no_nan(const Array& a) {
+    auto ok = mx::all(mx::logical_not(mx::isnan(mx::astype(a, mx::float32))));
+    mx::eval(ok);
+    return ok.item<bool>();
+}
+
+// Baseline scalar partials and reduce kernels for bitwise parity against the vectorized path.
+Array baseline_scalar_mla_decode_sdpa(const Array& q, const Array& latent, const Array& ids) {
+    static const auto p1 = vf::metal_kernel(
+        "vf_test_glm_mla_decode_sdpa_p1_scalar", {"queries", "latent", "ids"},
+        {"partials", "sums", "maxs"},
+        R"metal(
+        constexpr int D = 512;
+        constexpr int EPT = D / 32;
+        const int row = int(threadgroup_position_in_grid.x);
+        const int head = int(thread_position_in_grid.y);
+        const int block = int(thread_position_in_grid.z);
+        const int col = int(thread_index_in_simdgroup) * EPT;
+        const int keys = int(ids_shape[1]);
+        const int total = int(latent_shape[0]);
+        const auto* row_ids = ids + size_t(row) * size_t(keys);
+        float qv[EPT];
+        const device T* qp = queries + (size_t(row) * 64 + size_t(head)) * D + col;
+        for (int j = 0; j < EPT; ++j) {
+            qv[j] = 0.0625f * float(qp[j]);
+        }
+        float o[EPT] = {0};
+        float max_score = Limits<float>::finite_min;
+        float sum_exp = 0.f;
+        for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+            const int next_slot = slot + BLOCKS;
+            const int id0 = row_ids[slot];
+            const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+            const bool use0 = id0 >= 0 && id0 < total;
+            const bool use1 = id1 >= 0 && id1 < total;
+            if (!use0 && !use1) {
+                continue;
+            }
+            const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+            const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+            T k0[EPT];
+            T k1[EPT];
+            for (int j = 0; j < EPT; ++j) {
+                k0[j] = p0[j];
+                k1[j] = p1[j];
+            }
+            float s0 = 0.f;
+            float s1 = 0.f;
+            for (int j = 0; j < EPT; ++j) {
+                s0 += qv[j] * float(k0[j]);
+                s1 += qv[j] * float(k1[j]);
+            }
+            s0 = simd_sum(s0);
+            s1 = simd_sum(s1);
+            const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+            const float keep = fast::exp(max_score - next);
+            const float a0 = use0 ? fast::exp(s0 - next) : 0.f;
+            const float a1 = use1 ? fast::exp(s1 - next) : 0.f;
+            max_score = next;
+            sum_exp = sum_exp * keep + a0 + a1;
+            for (int j = 0; j < EPT; ++j) {
+                o[j] = o[j] * keep + a0 * float(k0[j]) + a1 * float(k1[j]);
+            }
+        }
+        const size_t partial = (size_t(row) * 64 + size_t(head)) * BLOCKS + size_t(block);
+        if (thread_index_in_simdgroup == 0) {
+            sums[partial] = sum_exp;
+            maxs[partial] = max_score;
+        }
+        device float* op = partials + partial * D + col;
+        for (int j = 0; j < EPT; ++j) {
+            op[j] = o[j];
+        }
+        )metal");
+    static const auto p2 = vf::metal_kernel(
+        "vf_test_glm_mla_decode_sdpa_p2_scalar", {"partials", "sums", "maxs"}, {"out"},
+        R"metal(
+        constexpr int D = 512;
+        constexpr int BN = 32;
+        constexpr int BD = 32;
+        constexpr int EPT = D / BD;
+        float o[EPT] = {0};
+        threadgroup float outputs[BN * BD];
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const size_t q_offset = threadgroup_position_in_grid.x;
+        const device float* pp = partials + q_offset * BLOCKS * D + simd_gid * D + simd_lid * EPT;
+        const device float* sp = sums + q_offset * BLOCKS;
+        const device float* mp = maxs + q_offset * BLOCKS;
+        float max_score = Limits<float>::finite_min;
+        for (int b = 0; b < BLOCKS / BN; ++b) {
+            max_score = max(max_score, mp[simd_lid + BN * b]);
+        }
+        max_score = simd_max(max_score);
+        float sum_exp = 0.f;
+        for (int b = 0; b < BLOCKS / BN; ++b) {
+            sum_exp += fast::exp(mp[simd_lid + BN * b] - max_score) * sp[simd_lid + BN * b];
+        }
+        sum_exp = simd_sum(sum_exp);
+        for (int b = 0; b < BLOCKS / BN; ++b) {
+            const float factor = fast::exp(mp[simd_gid] - max_score);
+            for (int i = 0; i < EPT; ++i) {
+                o[i] += factor * pp[i];
+            }
+            mp += BN;
+            pp += BN * D;
+        }
+        for (int i = 0; i < EPT; ++i) {
+            outputs[simd_lid * BD + simd_gid] = o[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+            o[i] = sum_exp == 0.f ? o[i] : o[i] / sum_exp;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (simd_lid == 0) {
+            for (int i = 0; i < EPT; ++i) {
+                out[q_offset * D + simd_gid * EPT + i] = static_cast<T>(o[i]);
+            }
+        }
+        )metal");
+    const int count = q.shape(0);
+    constexpr int heads = vf::glm_mla_decode_sdpa::heads;
+    constexpr int width = vf::glm_mla_decode_sdpa::width;
+    constexpr int blocks = vf::glm_mla_decode_sdpa::blocks;
+    const mx::Shape stats{count, heads, blocks};
+    auto partial = p1({q, latent, ids}, {{count, heads, blocks, width}, stats, stats},
+                      {mx::float32, mx::float32, mx::float32},
+                      {32 * count, heads, blocks}, {32, 8, 1},
+                      {{"T", q.dtype()}, {"BLOCKS", blocks}},
+                      std::nullopt, false, {});
+    return p2(partial, {{count, heads, width}}, {q.dtype()},
+              {1024 * count * heads, 1, 1}, {1024, 1, 1},
+              {{"T", q.dtype()}, {"BLOCKS", blocks}},
+              std::nullopt, false, {})[0];
+}
+
+void mla_decode_sdpa_guard_and_parity() {
+    namespace sdpa = vf::glm_mla_decode_sdpa;
+
+    // (a) & (e) Finite extreme uint16 bit patterns (zero NaN output), head-isolated
+    // non-finite propagation, masked and out-of-range ids, odd L_sel, 2-byte offset slices,
+    // and small ids.size() < 8 constant address-space bindings.
+    {
+        const auto q = mx::reshape(
+            make_bf16_finite_extremes_2d(2 * sdpa::heads, sdpa::width, 0x77510001u, true),
+            {2, sdpa::heads, sdpa::width});
+        const auto latent = make_bf16_finite_extremes_2d(4096, sdpa::width, 0x77510002u, false);
+        std::vector<int32_t> idv(2 * 2051);
+        for (size_t i = 0; i < idv.size(); ++i) {
+            idv[i] = (i % 19 == 0) ? -1 : ((i % 23 == 0) ? 5000 : static_cast<int32_t>((i * 131) % 4096));
+        }
+        const Array ids(idv.data(), {2, 2051}, mx::int32);
+        mx::eval(q, latent, ids);
+
+        ScopedEnv env("VESPERFORGE_GLM_MLA_DECODE_SDPA", "1");
+        const auto before = sdpa::counts.calls;
+        const auto got = sdpa::run(q, latent, ids);
+        const auto ref = baseline_scalar_mla_decode_sdpa(q, latent, ids);
+        mx::eval(got, ref);
+        check(sdpa::counts.calls == before + 1 && has_no_nan(got) && memcmp_equal(got, ref),
+              "MLA decode SDPA finite extremes and masked ids zero NaN and memcmp 0 ULP");
+
+        // Head-isolated non-finite propagation: heads 0..2 carry qNaN/+Inf/-Inf, heads 3..63 stay finite.
+        auto q_nf_u16 = mx::contiguous(mx::view(normal({2, sdpa::heads, sdpa::width}, 0x77510005u, 0.5f), mx::uint16));
+        const auto l_nf = normal({256, sdpa::width}, 0x77510006u, 0.5f);
+        mx::eval(q_nf_u16, l_nf);
+        std::vector<uint16_t> q_nf_bits(q_nf_u16.data<uint16_t>(), q_nf_u16.data<uint16_t>() + q_nf_u16.size());
+        for (int r = 0; r < 2; ++r) {
+            const size_t base_r = static_cast<size_t>(r) * sdpa::heads * sdpa::width;
+            q_nf_bits[base_r + 0 * sdpa::width + 3] = 0x7fc0u;
+            q_nf_bits[base_r + 1 * sdpa::width + 7] = 0x7f80u;
+            q_nf_bits[base_r + 2 * sdpa::width + 11] = 0xff80u;
+        }
+        const auto q_nf = mx::view(Array(q_nf_bits.data(), {2, sdpa::heads, sdpa::width}, mx::uint16), mx::bfloat16);
+        std::vector<int32_t> idv_nf(2 * 129);
+        for (size_t i = 0; i < idv_nf.size(); ++i) {
+            idv_nf[i] = static_cast<int32_t>((i * 17) % 256);
+        }
+        const Array ids_nf(idv_nf.data(), {2, 129}, mx::int32);
+        mx::eval(q_nf, ids_nf);
+        const auto before_nf = sdpa::counts.calls;
+        const auto got_nf = sdpa::run(q_nf, l_nf, ids_nf);
+        const auto ref_nf = baseline_scalar_mla_decode_sdpa(q_nf, l_nf, ids_nf);
+        const auto tail_finite = mx::all(mx::isfinite(mx::astype(
+            mx::slice(got_nf, {0, 3, 0}, {2, sdpa::heads, sdpa::width}), mx::float32)));
+        mx::eval(got_nf, ref_nf, tail_finite);
+        check(sdpa::counts.calls == before_nf + 1 && tail_finite.item<bool>() && memcmp_equal(got_nf, ref_nf),
+              "MLA decode SDPA head-isolated non-finite propagation memcmp 0 ULP");
+
+        // 2-byte offset row-contiguous slices for both q and latent.
+        const auto q_flat = make_bf16_finite_extremes_2d(1, sdpa::heads * sdpa::width + 3, 0x77510003u, true);
+        const auto l_flat = make_bf16_finite_extremes_2d(1, 256 * sdpa::width + 3, 0x77510004u, false);
+        mx::eval(q_flat, l_flat);
+        const auto q_off1 = mx::reshape(mx::slice(q_flat, {0, 1}, {1, 1 + sdpa::heads * sdpa::width}),
+                                        {1, sdpa::heads, sdpa::width});
+        const auto l_off1 = mx::reshape(mx::slice(l_flat, {0, 1}, {1, 1 + 256 * sdpa::width}),
+                                        {256, sdpa::width});
+        std::vector<int32_t> idv1(257);
+        for (size_t i = 0; i < idv1.size(); ++i) {
+            idv1[i] = static_cast<int32_t>((i * 17) % 256);
+        }
+        const Array ids1(idv1.data(), {1, 257}, mx::int32);
+        mx::eval(q_off1, l_off1, ids1);
+        const auto before_off = sdpa::counts.calls;
+        const auto got_off = sdpa::run(q_off1, l_off1, ids1);
+        const auto ref_off = baseline_scalar_mla_decode_sdpa(q_off1, l_off1, ids1);
+        mx::eval(got_off, ref_off);
+        check((reinterpret_cast<uintptr_t>(q_off1.data<void>()) & 7u) == 2u &&
+                  (reinterpret_cast<uintptr_t>(l_off1.data<void>()) & 7u) == 2u &&
+                  sdpa::counts.calls == before_off + 1 && has_no_nan(got_off) &&
+                  memcmp_equal(got_off, ref_off),
+              "MLA decode SDPA 2-byte offset slices memcmp 0 ULP");
+
+        // Small ids.size() < 8 exercises Metal constant address-space binding for ids.
+        const auto q_small = normal({1, sdpa::heads, sdpa::width}, 0x77510007u, 0.5f);
+        const auto l_small = normal({64, sdpa::width}, 0x77510008u, 0.5f);
+        mx::eval(q_small, l_small);
+        for (int l_sel : {1, 4, 7}) {
+            std::vector<int32_t> idv_s(static_cast<size_t>(l_sel));
+            for (int i = 0; i < l_sel; ++i) {
+                idv_s[i] = (l_sel > 1 && i == 1) ? -1 : ((l_sel > 4 && i == 4) ? 99 : (i * 7 + 3) % 64);
+            }
+            const Array ids_s(idv_s.data(), {1, l_sel}, mx::int32);
+            mx::eval(ids_s);
+            const auto before_s = sdpa::counts.calls;
+            const auto got_s = sdpa::run(q_small, l_small, ids_s);
+            const auto ref_s = baseline_scalar_mla_decode_sdpa(q_small, l_small, ids_s);
+            mx::eval(got_s, ref_s);
+            check(sdpa::counts.calls == before_s + 1 && has_no_nan(got_s) && memcmp_equal(got_s, ref_s),
+                  "MLA decode SDPA constant-space ids L_sel=" + std::to_string(l_sel) + " memcmp 0 ULP");
+        }
+    }
+
+    // (b) Physical qNaN pool reuse after synchronize and clear_cache.
+    {
+        const auto q = normal({2, sdpa::heads, sdpa::width}, 0x77520001u, 1.f);
+        const auto latent = normal({256, sdpa::width}, 0x77520002u, 1.f);
+        std::vector<int32_t> idv(2 * 129);
+        for (size_t i = 0; i < idv.size(); ++i) {
+            idv[i] = static_cast<int32_t>((i * 13) % 256);
+        }
+        const Array ids(idv.data(), {2, 129}, mx::int32);
+        mx::eval(q, latent, ids);
+        const auto ref = baseline_scalar_mla_decode_sdpa(q, latent, ids);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<uintptr_t> poisoned;
+        {
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) {
+                Array qnan = mx::view(mx::full({2, sdpa::heads, sdpa::width}, uint16_t(0x7fc0), mx::uint16),
+                                      mx::bfloat16);
+                mx::eval(qnan);
+                poisoned.insert(reinterpret_cast<uintptr_t>(qnan.data<void>()));
+                junk.push_back(std::move(qnan));
+            }
+            mx::synchronize();
+        }
+        ScopedEnv env("VESPERFORGE_GLM_MLA_DECODE_SDPA", "1");
+        const auto before_reuse = sdpa::counts.calls;
+        auto got = sdpa::run(q, latent, ids);
+        mx::eval(got);
+        mx::synchronize();
+        const bool reused = poisoned.contains(reinterpret_cast<uintptr_t>(got.data<void>()));
+        check(sdpa::counts.calls == before_reuse + 1 && reused && memcmp_equal(got, ref),
+              "MLA decode SDPA reuses physical qNaN pool and matches 0 ULP");
+    }
+
+    // (c) & (d) Unevaluated lazy strided slices (step=2) under env=0 and env=1, plus CPU fallback.
+    {
+        const auto q_wide = normal({1, sdpa::heads, sdpa::width * 2}, 0x77530001u, 1.f);
+        const auto l_wide = normal({64, sdpa::width * 2}, 0x77530002u, 1.f);
+        const auto ids = mx::reshape(mx::arange(64, mx::int32), {1, 64});
+        mx::eval(q_wide, l_wide, ids);
+
+        {
+            const auto lazy_q0 = mx::slice(q_wide, {0, 0, 0}, {1, sdpa::heads, sdpa::width * 2}, {1, 1, 2});
+            const auto lazy_l0 = mx::slice(l_wide, {0, 0}, {64, sdpa::width * 2}, {1, 2});
+            check(!lazy_q0.is_available() && !lazy_l0.is_available(),
+                  "MLA decode SDPA env=0 lazy strided slices start unevaluated");
+            ScopedEnv env("VESPERFORGE_GLM_MLA_DECODE_SDPA", "0");
+            const auto before_calls = sdpa::counts.calls;
+            const auto before_stock = sdpa::counts.stock_calls;
+            const auto got = sdpa::run(lazy_q0, lazy_l0, ids);
+            const auto ref = sdpa::stock(lazy_q0, lazy_l0, ids);
+            mx::eval(got, ref);
+            check(sdpa::counts.calls == before_calls && sdpa::counts.stock_calls == before_stock + 1 &&
+                      memcmp_equal(got, ref),
+                  "MLA decode SDPA env=0 falls back with zero kernel hits");
+        }
+
+        {
+            const auto lazy_q1 = mx::slice(q_wide, {0, 0, 0}, {1, sdpa::heads, sdpa::width * 2}, {1, 1, 2});
+            const auto lazy_l1 = mx::slice(l_wide, {0, 0}, {64, sdpa::width * 2}, {1, 2});
+            const auto ref_q1 = mx::contiguous(mx::slice(q_wide, {0, 0, 0}, {1, sdpa::heads, sdpa::width * 2}, {1, 1, 2}));
+            const auto ref_l1 = mx::contiguous(mx::slice(l_wide, {0, 0}, {64, sdpa::width * 2}, {1, 2}));
+            check(!lazy_q1.is_available() && !lazy_l1.is_available(),
+                  "MLA decode SDPA env=1 lazy strided slices start unevaluated");
+            ScopedEnv env("VESPERFORGE_GLM_MLA_DECODE_SDPA", "1");
+            const auto before_calls = sdpa::counts.calls;
+            const auto got = sdpa::run(lazy_q1, lazy_l1, ids);
+            const auto ref = baseline_scalar_mla_decode_sdpa(ref_q1, ref_l1, ids);
+            mx::eval(got, ref, lazy_q1, lazy_l1);
+            check(sdpa::counts.calls == before_calls + 1 &&
+                      !lazy_q1.flags().row_contiguous && lazy_q1.strides().back() == 2 &&
+                      !lazy_l1.flags().row_contiguous && lazy_l1.strides().back() == 2 &&
+                      memcmp_equal(got, ref),
+                  "MLA decode SDPA env=1 lazy strided slices memcmp 0 ULP");
+        }
+
+        {
+            ScopedEnv env("VESPERFORGE_GLM_MLA_DECODE_SDPA", "1");
+            const auto q_cpu = normal({1, sdpa::heads, sdpa::width}, 0x77530003u, 1.f);
+            const auto l_cpu = normal({64, sdpa::width}, 0x77530004u, 1.f);
+            mx::eval(q_cpu, l_cpu);
+            mx::set_default_device(mx::Device::cpu);
+            const auto before_calls = sdpa::counts.calls;
+            const auto before_stock = sdpa::counts.stock_calls;
+            const auto got = sdpa::run(q_cpu, l_cpu, ids);
+            const auto ref = sdpa::stock(q_cpu, l_cpu, ids);
+            mx::eval(got, ref);
+            mx::set_default_device(mx::Device::gpu);
+            check(sdpa::counts.calls == before_calls && sdpa::counts.stock_calls == before_stock + 1 &&
+                      memcmp_equal(got, ref),
+                  "MLA decode SDPA CPU device falls back with zero kernel hits");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -799,6 +1181,7 @@ int main(int argc, char** argv) {
         mla();
         heads();
         quant_guard_and_edge_cases();
+        mla_decode_sdpa_guard_and_parity();
         std::printf("INFO projection probes %llu, rejected %llu\n",
                     (unsigned long long)proj::counts.probes,
                     (unsigned long long)proj::counts.probe_failures);

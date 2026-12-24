@@ -110,7 +110,16 @@ inline Array stock(const Array& q, const Array& latent, const Array& ids) {
     return mx::squeeze(attn, 2);
 }
 
+inline constexpr auto packed_traits_header = R"metal(
+    template <typename U> struct PackedTraits;
+    template <> struct PackedTraits<bfloat16_t> { using v4 = packed_bfloat4; };
+    template <> struct PackedTraits<half> { using v4 = packed_half4; };
+    template <> struct PackedTraits<float> { using v4 = packed_float4; };
+)metal";
+
 inline constexpr auto partials_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
     constexpr int D = 512;
     constexpr int EPT = D / 32;
     const int row = int(threadgroup_position_in_grid.x);
@@ -119,12 +128,17 @@ inline constexpr auto partials_source = R"metal(
     const int col = int(thread_index_in_simdgroup) * EPT;
     const int keys = int(ids_shape[1]);
     const int total = int(latent_shape[0]);
-    const device int* row_ids = ids + size_t(row) * size_t(keys);
+    const auto* row_ids = ids + size_t(row) * size_t(keys);
 
     float q[EPT];
     const device T* qp = queries + (size_t(row) * 64 + size_t(head)) * D + col;
-    for (int j = 0; j < EPT; ++j) {
-        q[j] = 0.0625f * float(qp[j]);
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const PT4 qv = *(const device PT4*)(qp + g * 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[g * 4 + i] = 0.0625f * float(qv[i]);
+        }
     }
     float o[EPT] = {0};
     float max_score = Limits<float>::finite_min;
@@ -144,17 +158,22 @@ inline constexpr auto partials_source = R"metal(
         }
         const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
         const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
-        T k0[EPT];
-        T k1[EPT];
-        for (int j = 0; j < EPT; ++j) {
-            k0[j] = p0[j];
-            k1[j] = p1[j];
+        PT4 k0[4];
+        PT4 k1[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            k0[g] = *(const device PT4*)(p0 + g * 4);
+            k1[g] = *(const device PT4*)(p1 + g * 4);
         }
         float s0 = 0.f;
         float s1 = 0.f;
-        for (int j = 0; j < EPT; ++j) {
-            s0 += q[j] * float(k0[j]);
-            s1 += q[j] * float(k1[j]);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s0 += q[g * 4 + i] * float(k0[g][i]);
+                s1 += q[g * 4 + i] * float(k1[g][i]);
+            }
         }
         s0 = simd_sum(s0);
         s1 = simd_sum(s1);
@@ -164,9 +183,13 @@ inline constexpr auto partials_source = R"metal(
         const float a1 = use1 ? fast::exp(s1 - next) : 0.f;
         max_score = next;
         sum_exp = sum_exp * keep + a0 + a1;
-        // The latent row is both key and value: reuse the loaded registers.
-        for (int j = 0; j < EPT; ++j) {
-            o[j] = o[j] * keep + a0 * float(k0[j]) + a1 * float(k1[j]);
+        // The latent row is both key and value, so reuse the loaded registers.
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[g * 4 + i] = o[g * 4 + i] * keep + a0 * float(k0[g][i]) + a1 * float(k1[g][i]);
+            }
         }
     }
 
@@ -176,19 +199,23 @@ inline constexpr auto partials_source = R"metal(
         maxs[partial] = max_score;
     }
     device float* op = partials + partial * D + col;
-    for (int j = 0; j < EPT; ++j) {
-        op[j] = o[j];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        *(device packed_float4*)(op + g * 4) =
+            packed_float4(o[g * 4 + 0], o[g * 4 + 1], o[g * 4 + 2], o[g * 4 + 3]);
     }
 )metal";
 
 inline constexpr auto reduce_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
     constexpr int D = 512;
     constexpr int BN = 32;
     constexpr int BD = 32;
     constexpr int EPT = D / BD;
 
     float o[EPT] = {0};
-    threadgroup float outputs[BN * BD];
+    threadgroup float outputs[4][BD][BN + 1];
 
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -211,23 +238,41 @@ inline constexpr auto reduce_source = R"metal(
 
     for (int b = 0; b < BLOCKS / BN; ++b) {
         const float factor = fast::exp(mp[simd_gid] - max_score);
-        for (int i = 0; i < EPT; ++i) {
-            o[i] += factor * pp[i];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const packed_float4 pv = *(const device packed_float4*)(pp + g * 4);
+            o[g * 4 + 0] += factor * pv[0];
+            o[g * 4 + 1] += factor * pv[1];
+            o[g * 4 + 2] += factor * pv[2];
+            o[g * 4 + 3] += factor * pv[3];
         }
         mp += BN;
         pp += BN * D;
     }
 
-    for (int i = 0; i < EPT; ++i) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            outputs[i][simd_lid][simd_gid] = o[g * 4 + i];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp == 0.f ? o[i] : o[i] / sum_exp;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = simd_sum(outputs[i][simd_gid][simd_lid]);
+            o[g * 4 + i] = sum_exp == 0.f ? v : v / sum_exp;
+        }
+        if (g < 3) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
     if (simd_lid == 0) {
-        for (int i = 0; i < EPT; ++i) {
-            out[q_offset * D + simd_gid * EPT + i] = static_cast<T>(o[i]);
+        device T* dst = out + q_offset * D + simd_gid * EPT;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            *(device PT4*)(dst + g * 4) = PT4(
+                static_cast<T>(o[g * 4 + 0]), static_cast<T>(o[g * 4 + 1]),
+                static_cast<T>(o[g * 4 + 2]), static_cast<T>(o[g * 4 + 3]));
         }
     }
 )metal";
@@ -242,9 +287,10 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
     static_assert(blocks % 32 == 0, "reduce merges 32 blocks per simdgroup pass");
     static const auto first = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_partials", {"queries", "latent", "ids"},
-        {"partials", "sums", "maxs"}, partials_source);
+        {"partials", "sums", "maxs"}, partials_source, packed_traits_header);
     static const auto second = vf::metal_kernel(
-        "vf_glm_mla_decode_sdpa_reduce", {"partials", "sums", "maxs"}, {"out"}, reduce_source);
+        "vf_glm_mla_decode_sdpa_reduce", {"partials", "sums", "maxs"}, {"out"},
+        reduce_source, packed_traits_header);
     constexpr int heads_per_group = 8;
     const int count = q.shape(0);
     const mx::Shape stats{count, heads, blocks};
