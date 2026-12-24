@@ -7133,7 +7133,7 @@ impl TextSession<'_> {
     }
 
     /// Whether the next decode step can draft: the session's MTP timeline follows the
-    /// trunk. A rollback or a plain batch step ends the timeline; such lanes decode plainly.
+    /// trunk. A rollback or failed readout ends the timeline so the lane decodes plainly.
     pub fn mtp_ready(&self) -> bool {
         if !self.ready {
             return false;

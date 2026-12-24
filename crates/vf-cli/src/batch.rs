@@ -2221,8 +2221,8 @@ fn decode_tick<'model>(
         ready = plain;
     }
     if text_engine::lane_mtp(model.kind(), model.mtp_loaded(), plan, !run.observe_margins) {
-        // Each MTP lane verifies its own two rows; lanes off their head timeline
-        // (rollback, plain batch step) and final tokens decode plainly.
+        // Each MTP lane verifies its own two rows. Lanes off their head timeline
+        // after a rollback or on their final token decode plainly.
         let mut plain = Vec::new();
         let mut verify = Vec::new();
         for slot in ready {

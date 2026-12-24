@@ -3259,6 +3259,14 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
     }
     std::array<uint32_t, glm53::max_batch_lanes> tokens{};
     std::array<std::span<glm53::Cache>, glm53::max_batch_lanes> caches;
+    bool any_mtp = false;
+    int first_sparse = -1;
+    for (int i = 0; i < glm53::layers; ++i) {
+        if (glm53::sparse(i)) {
+            first_sparse = i;
+            break;
+        }
+    }
     for (size_t lane = 0; lane < width; ++lane) {
         const auto& input = lanes[lane];
         if (!input.session || &input.session->model != &model || input.token >= glm53::vocabulary ||
@@ -3270,8 +3278,34 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
         }
         tokens[lane] = input.token;
         caches[lane] = input.session->glm;
-        input.session->leave_mtp();
+        if (input.session->glm_mtp_state && input.session->glm_mtp_state->valid) {
+            auto& head = *input.session->glm_mtp_state;
+            const int trunk_len = first_sparse >= 0 ? input.session->glm[first_sparse].latent.size() : 0;
+            const bool synced = !input.session->fold_suppressed &&
+                (trunk_len == 0
+                    ? (!head.pending && !head.drafted_input && head.cache.latent.size() == 0)
+                    : (head.pending &&
+                       head.cache.latent.size() == (head.drafted_input ? trunk_len : (trunk_len - 1)) &&
+                       (!head.drafted_input || *head.drafted_input == input.token)));
+            if (!synced) {
+                glm_mtp::invalidate(head);
+            } else {
+                any_mtp = true;
+            }
+        }
     }
+    struct InvalidateMtpOnExit {
+        std::span<const DecodeLane> lanes;
+        bool armed = false;
+        ~InvalidateMtpOnExit() {
+            if (!armed) return;
+            for (const auto& lane : lanes) {
+                if (lane.session) {
+                    lane.session->leave_mtp();
+                }
+            }
+        }
+    } mtp_guard{lanes, false};
     std::optional<mx::config::ScopedUpdate> tf32;
     glm_tf32_scope(tf32);
     auto x = glm_embedding(model, {tokens.data(), width});
@@ -3280,8 +3314,10 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
         ? (precision::current().effective() & precision::w_mask) != 0
         : allow_fast_weights;
     const DecodeHotWeightsScope hot(model.weights, true, width, use_fast_weights);
+    std::optional<Array> raw;
+    mtp_guard.armed = true;
     auto scores = glm53::batch_decode(model.weights, *model.glm, {caches.data(), width},
-                                     x, schedule);
+                                     x, schedule, any_mtp ? &raw : nullptr);
     read_batch_scores(scores, next, margins, [&](const auto&... outputs) {
         ++glm_schedule::counts.readout_sync;
         if (schedule.grouped()) {
@@ -3290,6 +3326,40 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
             mx::eval(outputs...);
         }
     }, glm53::vocabulary, "batch", sample);
+    const auto lane_ok = [&](size_t lane) {
+        if (sample) {
+            return sample->ok[lane] != 0;
+        }
+        const auto& ctx = precision::current();
+        if (ctx.health && lane < ctx.health_lanes) {
+            return ctx.health[lane].finite != 0;
+        }
+        return true;
+    };
+    for (size_t lane = 0; lane < width; ++lane) {
+        if (!lane_ok(lane)) {
+            lanes[lane].session->leave_mtp();
+        }
+    }
+    if (raw) {
+        std::vector<glm_mtp::ObserveView> views;
+        views.reserve(width);
+        for (size_t lane = 0; lane < width; ++lane) {
+            auto& session = *lanes[lane].session;
+            if (!session.glm_mtp_state || !session.glm_mtp_state->valid) {
+                continue;
+            }
+            const int row = static_cast<int>(lane);
+            views.push_back({&*session.glm_mtp_state,
+                             mx::slice(*raw, {row, 0}, {row + 1, glm53::hidden}),
+                             mx::slice(x, {row, 0}, {row + 1, glm53::hidden}),
+                             tokens[lane]});
+        }
+        if (!views.empty()) {
+            glm_mtp::observe_cohort(model.weights, views);
+        }
+    }
+    mtp_guard.armed = false;
 }
 
 void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -3303,10 +3373,13 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
     if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("batch decode requires Qwen 27B on GPU");
     }
+    const auto& w = model.weights;
+    const auto embed_vocab = static_cast<uint32_t>(
+        w.get(std::string(embedding_name) + ".weight").shape(0));
     std::array<uint32_t, max_lanes> tokens{};
     for (size_t lane = 0; lane < width; ++lane) {
         const auto& input = lanes[lane];
-        if (!input.session || &input.session->model != &model || input.token >= vocabulary ||
+        if (!input.session || &input.session->model != &model || input.token >= embed_vocab ||
             input.position < 0 ||
             std::any_of(lanes.begin(), lanes.begin() + lane, [&](const auto& earlier) {
                 return earlier.session == input.session;
@@ -3314,10 +3387,32 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
             throw std::invalid_argument("invalid or repeated batch session");
         }
         tokens[lane] = input.token;
-        input.session->leave_mtp();
+        if (input.session->qwen27_dflash2) {
+            input.session->qwen27_dflash2->invalidate();
+        }
+        if (input.session->mtp && input.session->mtp->valid) {
+            const auto& head = *input.session->mtp;
+            const bool synced = !input.session->fold_suppressed &&
+                (input.position == 0 ? !head.pending
+                                     : (head.pending && head.pending_position == input.position - 1));
+            if (!synced) {
+                input.session->mtp->invalidate();
+            }
+        }
     }
 
-    const auto& w = model.weights;
+    struct InvalidateMtpOnExit {
+        std::span<const DecodeLane> lanes;
+        bool armed = false;
+        ~InvalidateMtpOnExit() {
+            if (!armed) return;
+            for (const auto& lane : lanes) {
+                if (lane.session) {
+                    lane.session->leave_mtp();
+                }
+            }
+        }
+    } mtp_guard{lanes, false};
     auto x = embedding(w, {tokens.data(), width}, {}, embedding_name, model.stream_count());
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("batch decode requires BF16 activations");
@@ -3337,6 +3432,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
     const bool stock_m4 = width == 4 && precision::current().has(precision::c_qwen_wide_m4);
     std::array<qwen35::AttentionLane, max_lanes> attention_lanes{};
     qwen35::DecodeEvaluation pending(8, layers, width);
+    mtp_guard.armed = true;
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
         x = qwen35::block_with_attention(w, layer.prefix, x, [&](const Array& input) {
@@ -3362,10 +3458,44 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
         pending.submit(i + 1, x);
         ++flash_batch_counts.shared_layers_by_width[width];
     }
-    auto scores = w.linear(qwen35::norm(w, x, qwen35::norm_name), head_name, !stock_m4);
+    auto normed = qwen35::norm(w, x, qwen35::norm_name);
+    auto scores = w.linear(normed, head_name, !stock_m4);
+    const int vocab = w.get(std::string(head_name) + ".weight").shape(0);
     read_batch_scores(scores, next, margins, [&](const auto&... outputs) {
         pending.finish(outputs...);
-    }, vocabulary, "batch", sample);
+    }, vocab, "batch", sample);
+    const auto lane_ok = [&](size_t lane) {
+        if (sample) {
+            return sample->ok[lane] != 0;
+        }
+        const auto& ctx = precision::current();
+        if (ctx.health && lane < ctx.health_lanes) {
+            return ctx.health[lane].finite != 0;
+        }
+        return true;
+    };
+    for (size_t lane = 0; lane < width; ++lane) {
+        auto& session = *lanes[lane].session;
+        if (!lane_ok(lane)) {
+            session.leave_mtp();
+            continue;
+        }
+        if (!session.mtp || !session.mtp->valid) {
+            continue;
+        }
+        const int row = static_cast<int>(lane);
+        const auto& head_src = session.mtp->options.pre_norm_hidden ? x : normed;
+        const int32_t pos = lanes[lane].position;
+        const int32_t pos_row[] = {pos, pos, pos};
+        qwen27_mtp::observe(
+            w, qwen27_mtp::qwen27, model.rotary, *session.mtp,
+            qwen27_mtp::rows(head_src, row, row + 1),
+            Array(&tokens[lane], {1}, mx::uint32),
+            Array(pos_row, {1, 3}, mx::int32),
+            pos);
+        session.mtp->shortlist.commit({&tokens[lane], 1}, pos);
+    }
+    mtp_guard.armed = false;
     ++flash_batch_counts.ticks_by_width[width];
 }
 
@@ -5396,10 +5526,36 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
             throw std::invalid_argument("invalid or repeated Flash batch session");
         }
         tokens[lane] = input.token;
-        // Plain batch rows do not fold the head; such a lane leaves its MTP timeline.
-        input.session->leave_mtp();
+        if (input.session->flash_dflash2) {
+            const bool was_valid = input.session->flash_dflash2->valid;
+            input.session->flash_dflash2->invalidate();
+            if (was_valid && input.session->history_copy) {
+                input.session->history_copy->restart(0);
+            }
+        }
+        if (input.session->flash_mtp && input.session->flash_mtp->valid) {
+            const auto& head = *input.session->flash_mtp;
+            const bool synced = !input.session->fold_suppressed &&
+                (input.position == 0 ? !head.pending
+                                     : (head.pending && head.pending_position == input.position - 1));
+            if (!synced) {
+                input.session->flash_mtp->invalidate();
+            }
+        }
     }
 
+    struct InvalidateMtpOnExit {
+        std::span<const DecodeLane> lanes;
+        bool armed = false;
+        ~InvalidateMtpOnExit() {
+            if (!armed) return;
+            for (const auto& lane : lanes) {
+                if (lane.session) {
+                    lane.session->leave_mtp();
+                }
+            }
+        }
+    } mtp_guard{lanes, false};
     const auto& w = model.weights;
     const bool use_fast_weights = precision::detail::active
         ? (precision::current().effective() & precision::w_mask) != 0
@@ -5442,6 +5598,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         return mx::concatenate(std::move(results), 0);
     };
 
+    mtp_guard.armed = true;
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
         const auto& prefix = layer.prefix;
@@ -5531,6 +5688,43 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     read_batch_scores(scores, next.first(width), margins, [&](const auto&... outputs) {
         pending.eval(outputs...);
     }, vocabulary, "Flash batch", sample);
+    const auto lane_ok = [&](size_t lane) {
+        if (sample) {
+            return sample->ok[lane] != 0;
+        }
+        const auto& ctx = precision::current();
+        if (ctx.health && lane < ctx.health_lanes) {
+            return ctx.health[lane].finite != 0;
+        }
+        return true;
+    };
+    for (size_t lane = 0; lane < width; ++lane) {
+        if (!lane_ok(lane)) {
+            lanes[lane].session->leave_mtp();
+        }
+    }
+    if (model.flash_mtp) {
+        const bool any_flash_mtp = std::any_of(lanes.begin(), lanes.end(), [](const DecodeLane& lane) {
+            return lane.session->flash_mtp && lane.session->flash_mtp->valid;
+        });
+        if (any_flash_mtp) {
+            auto hidden = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+            std::vector<FlashFold> folds;
+            folds.reserve(width);
+            for (size_t lane = 0; lane < width; ++lane) {
+                auto& session = *lanes[lane].session;
+                if (session.flash_mtp && session.flash_mtp->valid) {
+                    folds.push_back({&session,
+                                     flash_mtp::rows(hidden, static_cast<int>(lane), static_cast<int>(lane) + 1),
+                                     {&tokens[lane], 1},
+                                     lanes[lane].position,
+                                     true});
+                }
+            }
+            flash_mtp_observe(model, folds, false);
+        }
+    }
+    mtp_guard.armed = false;
     ++flash_batch_counts.ticks_by_width[width];
 }
 
@@ -10170,7 +10364,7 @@ extern "C" void vf_text_mtp_stats(const void* handle, uint64_t* out) noexcept {
 }
 
 // Whether the next decode step of this session can draft: an MTP timeline that follows
-// the trunk and holds its newest row (a rollback or plain batch step ends it).
+// the trunk and holds its newest row. Rollback or failed readout ends it.
 extern "C" bool vf_text_mtp_ready(const void* handle) noexcept {
     const auto& session = *static_cast<const vf::Session*>(handle);
     if (session.glm_mtp_state) {

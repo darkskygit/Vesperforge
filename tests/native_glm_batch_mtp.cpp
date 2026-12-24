@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -1026,6 +1027,114 @@ void test_grouped_decode_donation_stress(int steps = 200) {
                 steps, steps, mx::get_peak_memory());
 }
 
+void test_batch_decode_resumes_mtp(SyntheticModel& model) {
+    auto embed = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+    constexpr int start_pos = 16;
+    constexpr int context = 64;
+    std::array<uint32_t, 2> bat_tok{11, 22};
+    std::array<uint32_t, 2> ser_tok{11, 22};
+    std::vector<LaneBundle> batch, serial;
+    batch.reserve(2);
+    serial.reserve(2);
+    for (int n = 0; n < 2; ++n) {
+        batch.emplace_back(start_pos, context, 6100 + n * 100, bat_tok[n]);
+        serial.emplace_back(start_pos, context, 6100 + n * 100, ser_tok[n]);
+    }
+
+    // Run two plain batch_decode steps with raw_out so both drafted and undrafted states fold.
+    for (int step = 0; step < 2; ++step) {
+        std::array<std::span<glm::Cache>, 2> caches{batch[0].trunk, batch[1].trunk};
+        auto emb = embed(bat_tok);
+        glm_schedule::Decode bat_sched(schedule_flags, 8);
+        std::optional<Array> raw_batch;
+        auto scores_batch = glm::batch_decode(model.weights, model.trunk, caches, emb, bat_sched, &raw_batch);
+        auto next_batch = mx::astype(mx::argmax(scores_batch, -1), mx::uint32);
+        auto scores_batch_f32 = mx::contiguous(mx::astype(scores_batch, mx::float32));
+        bat_sched.readout(next_batch);
+        mx::eval(scores_batch_f32);
+        check(raw_batch.has_value(), "batch_decode did not populate raw_out");
+        std::vector<glm_mtp::ObserveView> views;
+        views.reserve(2);
+        for (int n = 0; n < 2; ++n) {
+            views.push_back({&batch[n].state,
+                             mx::slice(*raw_batch, {n, 0}, {n + 1, glm::hidden}),
+                             mx::slice(emb, {n, 0}, {n + 1, glm::hidden}),
+                             bat_tok[n]});
+        }
+        glm_mtp::observe_cohort(model.weights, views);
+
+        const auto* bat_ids = next_batch.data<uint32_t>();
+        const auto* bat_scores = scores_batch_f32.data<float>();
+        for (int n = 0; n < 2; ++n) {
+            auto ser_emb = embed({&ser_tok[n], 1});
+            glm_schedule::Decode ser_sched(schedule_flags, 8);
+            std::optional<Array> raw_serial;
+            auto last = glm::forward(model.weights, model.trunk, serial[n].trunk, ser_emb,
+                                     &ser_sched, true, &raw_serial);
+            auto scores_serial = model.weights.linear(last, "lm_head");
+            auto next_serial = mx::astype(mx::argmax(scores_serial, -1), mx::uint32);
+            auto scores_serial_f32 = mx::contiguous(mx::astype(scores_serial, mx::float32));
+            ser_sched.readout(next_serial);
+            mx::eval(scores_serial_f32);
+            check(raw_serial.has_value(), "serial forward did not populate raw_out");
+            glm_mtp::observe(model.weights, serial[n].state, *raw_serial, ser_emb, ser_tok[n]);
+            const uint32_t ser_id = next_serial.item<uint32_t>();
+            check(bat_ids[n] == ser_id, "GLM plain batch decode token mismatch");
+            check(std::memcmp(bat_scores + static_cast<size_t>(n) * glm::vocabulary,
+                              scores_serial_f32.data<float>(),
+                              static_cast<size_t>(glm::vocabulary) * sizeof(float)) == 0,
+                  "GLM plain batch decode logits mismatch");
+            check(batch[n].state.valid && batch[n].state.pending.has_value(),
+                  "GLM batch decode must keep MTP ready");
+            compare_lane_state(batch[n].trunk, batch[n].state, serial[n].trunk, serial[n].state,
+                               "GLM plain batch step=" + std::to_string(step) + " lane=" + std::to_string(n));
+            bat_tok[n] = bat_ids[n];
+            ser_tok[n] = ser_id;
+        }
+    }
+
+    // Drop back to W=1 on lane 0 and verify draft, verify_mtp2 and post-verify logits match at 0 ULP.
+    const glm_schedule::Decode draft_sched(schedule_flags, 8);
+    const uint32_t draft_bat = glm_mtp::draft(model.weights, model.nextn, batch[0].state,
+                                              bat_tok[0], embed({&bat_tok[0], 1}), draft_sched);
+    const uint32_t draft_ser = glm_mtp::draft(model.weights, model.nextn, serial[0].state,
+                                              ser_tok[0], embed({&ser_tok[0], 1}), draft_sched);
+    check(draft_bat == draft_ser, "GLM resumed W=1 draft mismatch");
+
+    std::vector<float> verify_logits_bat(2 * static_cast<size_t>(glm::vocabulary));
+    std::vector<float> verify_logits_ser(2 * static_cast<size_t>(glm::vocabulary));
+    glm_schedule::Decode v_bat(schedule_flags, 8), v_ser(schedule_flags, 8);
+    const auto res_bat = glm_mtp::verify_mtp2(
+        model.weights, model.trunk, model.nextn, batch[0].trunk, batch[0].state,
+        bat_tok[0], draft_bat, start_pos + 2, context, {}, v_bat, embed, verify_logits_bat);
+    const auto res_ser = glm_mtp::verify_mtp2(
+        model.weights, model.trunk, model.nextn, serial[0].trunk, serial[0].state,
+        ser_tok[0], draft_ser, start_pos + 2, context, {}, v_ser, embed, verify_logits_ser);
+    check(res_bat.count == res_ser.count && res_bat.tokens == res_ser.tokens &&
+          res_bat.next_draft == res_ser.next_draft, "GLM resumed W=1 verify mismatch");
+    check(std::memcmp(verify_logits_bat.data(), verify_logits_ser.data(),
+                      verify_logits_bat.size() * sizeof(float)) == 0,
+          "GLM resumed W=1 verify 2*vocab logits mismatch");
+    compare_lane_state(batch[0].trunk, batch[0].state, serial[0].trunk, serial[0].state,
+                       "GLM resumed W=1 post-verify");
+
+    const uint32_t follow = res_bat.tokens[res_bat.count - 1];
+    glm_schedule::Decode l_bat(schedule_flags, 8), l_ser(schedule_flags, 8);
+    auto logits_bat = model.weights.linear(
+        glm::forward(model.weights, model.trunk, batch[0].trunk, embed({&follow, 1}), &l_bat, true, nullptr),
+        "lm_head");
+    auto logits_ser = model.weights.linear(
+        glm::forward(model.weights, model.trunk, serial[0].trunk, embed({&follow, 1}), &l_ser, true, nullptr),
+        "lm_head");
+    l_bat.readout(logits_bat);
+    l_ser.readout(logits_ser);
+    compare_bits(logits_bat, logits_ser, "GLM resumed W=1 post-verify logits");
+    std::printf("PASS batch_decode_resumes_mtp (0 ULP)\n");
+}
+
 void bench_batch_vs_serial(SyntheticModel& model) {
     auto embed = [&](std::span<const uint32_t> ids) {
         Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
@@ -1133,6 +1242,7 @@ int main(int argc, char** argv) {
         }
         test_long_selector_bucket_reuse();
         test_batch_mtp_parity(model);
+        test_batch_decode_resumes_mtp(model);
         bench_batch_vs_serial(model);
         std::printf("ALL PASSED\n");
         return 0;

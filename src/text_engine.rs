@@ -1120,7 +1120,7 @@ impl TextEngine {
             .take(self.device.decode_width())
             .collect();
         self.decode_cursors.insert(plan, group.last().expect("a ready lane") + 1);
-        let allow_mtp = self.device.allows_mtp(plan) && (group.len() == 1 || self.device.batch_mtp());
+        let plan_allows_mtp = self.device.allows_mtp(plan);
         let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
@@ -1131,12 +1131,19 @@ impl TextEngine {
             let lane = self.slot(slot);
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
             if !lane.readout.greedy() {
+                lane.draft = None;
                 sampled.push((slot, token));
-            } else if allow_mtp && facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
+            } else if plan_allows_mtp && facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
                 let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
                 verify.push((slot, token, max_rows));
             } else {
                 lane.draft = None;
+                plain.push((slot, token));
+            }
+        }
+        if verify.len() > 1 && !self.device.batch_mtp() {
+            for (slot, token, _) in verify.drain(..) {
+                self.slot(slot).draft = None;
                 plain.push((slot, token));
             }
         }
@@ -2141,6 +2148,8 @@ mod tests {
         copy_ready: bool,
         /// Whether `Fake` advertises batched speculative copy decode.
         batch_copy: bool,
+        /// Whether `Fake` disables batched MTP verification across multiple greedy lanes.
+        single_lane_mtp: bool,
         /// Whether `Fake` records `DraftBatch` instead of falling back to per-lane `Draft`.
         batch_draft: bool,
         /// The slot whose draft fails in `mtp_draft_batch`.
@@ -2419,18 +2428,16 @@ mod tests {
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
             self.clock += self.decode_cost.unwrap_or(Duration::from_millis(10));
-            let leaves_mtp = lanes.len() == 4
-                && lanes.iter().all(|&(slot, _)| self.facts(slot).plan == Plan::C_QWEN_WIDE_M4);
             lanes.iter().map(|&(slot, _)| {
-                if leaves_mtp {
-                    self.lane(slot).mtp = false;
-                }
                 if self.fail_decode == Some(slot) {
                     Err(TextError::other("non-finite".into()))
                 } else {
                     Ok(self.token(slot))
                 }
             }).collect()
+        }
+        fn batch_mtp(&self) -> bool {
+            !self.single_lane_mtp
         }
         fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::SampledBatch(lanes.iter().map(|lane| lane.0).collect()));
@@ -3781,12 +3788,12 @@ mod tests {
     }
 
     #[test]
-    fn qwen27_lanes_that_leave_mtp_decode_after_the_wide_group_shrinks() {
+    fn qwen27_lanes_resume_mtp_after_wide_group_shrinks() {
         let (mut engine, calls) = engine();
         let wide = Plan::C_QWEN_WIDE_M4;
-        for _ in 0..3 {
-            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
-        }
+        let lanes: Vec<_> = (0..3)
+            .map(|_| start_mtp_lane(&mut engine, PrecisionMode::Auto, wide))
+            .collect();
         let mut events = Vec::new();
         engine.decode_step(&[0, 1, 2], &mut events);
         assert!((0..3).all(|slot| engine.slot(slot).draft.is_some()));
@@ -3796,13 +3803,115 @@ mod tests {
         assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2, 3])]);
         for slot in 0..4 {
             assert_eq!(engine.slot(slot).draft, None);
-            assert!(!engine.device.facts(slot).mtp_ready);
+            assert!(engine.device.facts(slot).mtp_ready);
         }
 
+        // Release the fourth lane and verify that the remaining three resume MTP immediately.
         assert_eq!(engine.release(fourth), None);
         calls.borrow_mut().clear();
         engine.decode_step(&[0, 1, 2], &mut events);
-        assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2])]);
+        assert_eq!(*calls.borrow(), [
+            Call::Draft(0),
+            Call::Draft(1),
+            Call::Draft(2),
+            Call::Verify(vec![(0, 8), (1, 8), (2, 8)]),
+        ]);
+
+        // Drop all the way down to W=1 and confirm the sole lane stays on MTP with its cached draft.
+        assert_eq!(engine.release(lanes[1]), None);
+        assert_eq!(engine.release(lanes[2]), None);
+        calls.borrow_mut().clear();
+        engine.decode_step(&[0], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Verify(vec![(0, 6)])]);
+    }
+
+    #[test]
+    fn sampled_lane_preserves_single_lane_mtp_and_releases_within_two_ticks() {
+        let (mut engine, calls) = engine_with(Fake { single_lane_mtp: true, ..Fake::default() });
+        let greedy = start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        let sampled_id = engine.admit(spec(100, 12, PrecisionMode::Exact, false, false)).unwrap().0;
+        let sampled_slot = sampled_id.slot as usize;
+        let readout = engine.slot(sampled_slot).readout.clone();
+        let seed = engine.device.prefill(sampled_slot, &readout).unwrap().unwrap();
+        let mut events = Vec::new();
+        engine.start(sampled_slot, seed, &mut events);
+        calls.borrow_mut().clear();
+
+        // Mixing one sampled lane with one greedy MTP lane keeps the greedy lane on verify.
+        engine.decode_step(&[greedy.slot as usize, sampled_slot], &mut events);
+        assert_eq!(*calls.borrow(), [
+            Call::SampledBatch(vec![sampled_slot]),
+            Call::Sampled(sampled_slot),
+            Call::Draft(greedy.slot as usize),
+            Call::Verify(vec![(greedy.slot as usize, 11)]),
+        ]);
+        assert!(engine.device.facts(greedy.slot as usize).mtp_ready);
+        assert!(engine.slot(greedy.slot as usize).draft.is_some());
+
+        // Cancelling the sampled lane frees its slot immediately and leaves W=1 on MTP.
+        assert_eq!(engine.release(sampled_id), None);
+        assert!(engine.lanes[sampled_slot].is_none());
+        calls.borrow_mut().clear();
+        let tick_events = engine.tick();
+        assert!(!tick_events.is_empty());
+        assert_eq!(*calls.borrow(), [Call::Verify(vec![(greedy.slot as usize, 9)])]);
+    }
+
+    #[test]
+    fn set_mask_clears_cached_draft_and_redrafts_on_restore_without_disturbing_sibling() {
+        let (mut engine, calls) = engine();
+        let l0 = start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        let l1 = start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        let mut events = Vec::new();
+        engine.decode_step(&[l0.slot as usize, l1.slot as usize], &mut events);
+        assert!(engine.slot(l0.slot as usize).draft.is_some());
+        assert!(engine.slot(l1.slot as usize).draft.is_some());
+
+        // Attach a mask to lane 0 so it runs sampled while lane 1 keeps verifying with its cache.
+        let mut mask = TokenMask::empty(64);
+        mask.set(42);
+        engine.set_mask(l0, Some(Arc::new(mask)));
+        calls.borrow_mut().clear();
+        engine.decode_step(&[l0.slot as usize, l1.slot as usize], &mut events);
+        assert_eq!(*calls.borrow(), [
+            Call::SampledBatch(vec![l0.slot as usize]),
+            Call::Sampled(l0.slot as usize),
+            Call::Verify(vec![(l1.slot as usize, 9)]),
+        ]);
+        assert_eq!(engine.slot(l0.slot as usize).draft, None);
+        assert!(engine.slot(l1.slot as usize).draft.is_some());
+
+        // Clear the mask on lane 0: lane 0 must redraft before verify while lane 1 reuses its cache.
+        engine.set_mask(l0, None);
+        calls.borrow_mut().clear();
+        engine.decode_step(&[l0.slot as usize, l1.slot as usize], &mut events);
+        assert_eq!(*calls.borrow(), [
+            Call::Draft(l0.slot as usize),
+            Call::Verify(vec![(l0.slot as usize, 8), (l1.slot as usize, 7)]),
+        ]);
+    }
+
+    #[test]
+    fn single_lane_mtp_falls_back_to_plain_when_two_greedy_lanes_verify_together() {
+        let (mut engine, calls) = engine_with(Fake { single_lane_mtp: true, ..Fake::default() });
+        let l0 = start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        let l1 = start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        let mut events = Vec::new();
+        calls.borrow_mut().clear();
+
+        engine.decode_step(&[l0.slot as usize, l1.slot as usize], &mut events);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![l0.slot as usize, l1.slot as usize])]);
+        assert_eq!(engine.slot(l0.slot as usize).draft, None);
+        assert_eq!(engine.slot(l1.slot as usize).draft, None);
+
+        // Once concurrency drops back to W=1, the surviving lane redrafts and resumes verify.
+        assert_eq!(engine.release(l1), None);
+        calls.borrow_mut().clear();
+        engine.decode_step(&[l0.slot as usize], &mut events);
+        assert_eq!(*calls.borrow(), [
+            Call::Draft(l0.slot as usize),
+            Call::Verify(vec![(l0.slot as usize, 10)]),
+        ]);
     }
 
     #[test]

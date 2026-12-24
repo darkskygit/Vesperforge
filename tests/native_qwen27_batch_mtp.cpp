@@ -936,6 +936,173 @@ void check_fuse_norms_kernel() {
     std::puts("PASS: qwen27_mtp_fuse_norms");
 }
 
+void check_batch_decode_resumes_mtp(vf::Model& model) {
+    Run batch(model, 4, false, 15, false);
+    Run serial(model, 4, false, 15, false);
+    batch.verify(true);
+    serial.verify(false);
+    batch.advance();
+    serial.advance();
+
+    // Run two plain W=4 decode steps so both consumed and unconsumed head states fold in batch.
+    for (int step = 0; step < 2; ++step) {
+        std::array<vf::DecodeLane, 4> decode_lanes{};
+        std::array<uint32_t, 4> next_batch{};
+        for (int n = 0; n < 4; ++n) {
+            decode_lanes[n] = {batch.lanes[n].session, batch.lanes[n].tok0, batch.lanes[n].position};
+        }
+        check(vf_text_decode_batch_p(decode_lanes.data(), 4, next_batch.data(), nullptr,
+                                     vf::precision::exact, nullptr, error, sizeof error));
+        for (int n = 0; n < 4; ++n) {
+            uint32_t next_serial = 0;
+            const auto pos = positions(serial.lanes[n].position, 1);
+            check(vf_text_forward_p(serial.lanes[n].session, &serial.lanes[n].tok0, pos.data(), 1,
+                                    nullptr, 0, nullptr, vocab, &next_serial, vf::precision::exact,
+                                    0, nullptr, error, sizeof error));
+            require(next_batch[n] == next_serial, "plain batch decode token mismatch");
+            require(vf_text_mtp_ready(batch.lanes[n].session), "batch decode must keep MTP ready");
+            batch.lanes[n].tok0 = next_batch[n];
+            batch.lanes[n].position += 1;
+            serial.lanes[n].tok0 = next_serial;
+            serial.lanes[n].position += 1;
+        }
+    }
+
+    // Drop back to W=1 on lane 0 and verify resumed MTP matches serial decode at 0 ULP across 2*vocab logits.
+    uint32_t draft_batch = 0;
+    uint32_t draft_serial = 0;
+    check(vf_text_mtp_draft(batch.lanes[0].session, batch.lanes[0].tok0, &draft_batch, error, sizeof error));
+    check(vf_text_mtp_draft(serial.lanes[0].session, serial.lanes[0].tok0, &draft_serial, error, sizeof error));
+    require(draft_batch == draft_serial, "resumed MTP draft mismatch");
+
+    vf::MtpStep got{};
+    vf::MtpStep expected{};
+    std::vector<float> got_logits(2 * vocab), expected_logits(2 * vocab);
+    check(vf_text_verify_mtp2(batch.lanes[0].session, batch.lanes[0].tok0, draft_batch,
+                              batch.lanes[0].position, 2, &got, got_logits.data(), vocab,
+                              0, nullptr, error, sizeof error));
+    check(vf_text_verify_mtp2(serial.lanes[0].session, serial.lanes[0].tok0, draft_serial,
+                              serial.lanes[0].position, 2, &expected, expected_logits.data(), vocab,
+                              0, nullptr, error, sizeof error));
+    require(got.count == expected.count && got.draft == expected.draft &&
+            std::equal(std::begin(got.tokens), std::end(got.tokens), std::begin(expected.tokens)),
+            "resumed W=1 MTP verify output mismatch");
+    require(std::memcmp(got_logits.data(), expected_logits.data(), 2 * vocab * sizeof(float)) == 0,
+            "resumed W=1 MTP 2*vocab logits mismatch");
+    same_state(*batch.lanes[0].session, *serial.lanes[0].session, "resumed W=1 MTP");
+
+    // Verify W=4 with C_QWEN_WIDE_M4 keeps MTP ready and resumes W=1 at 0 ULP across 2*vocab logits.
+    {
+        Run wide(model, 4, false, 15, false);
+        wide.verify(true);
+        wide.advance();
+        Run wide_ref(model, 4, false, 15, false);
+        wide_ref.verify(true);
+        wide_ref.advance();
+        for (int n = 0; n < 4; ++n) {
+            wide_ref.lanes[n].session->leave_mtp();
+        }
+        std::array<vf::DecodeLane, 4> decode_lanes{};
+        std::array<vf::DecodeLane, 4> ref_lanes{};
+        std::array<uint32_t, 4> next_wide{};
+        std::array<uint32_t, 4> next_ref{};
+        std::array<float, 4> margins_wide{};
+        std::array<float, 4> margins_ref{};
+        for (int n = 0; n < 4; ++n) {
+            decode_lanes[n] = {wide.lanes[n].session, wide.lanes[n].tok0, wide.lanes[n].position};
+            ref_lanes[n] = {wide_ref.lanes[n].session, wide_ref.lanes[n].tok0, wide_ref.lanes[n].position};
+        }
+        const auto m4_before = vf::qwen35::stock_m4_layers;
+        check(vf_text_decode_batch_p(decode_lanes.data(), 4, next_wide.data(), margins_wide.data(),
+                                     vf::precision::c_qwen_wide_m4, nullptr, error, sizeof error));
+        require(vf::qwen35::stock_m4_layers > m4_before, "W=4 wide decode did not hit stock_m4");
+        check(vf_text_decode_batch_p(ref_lanes.data(), 4, next_ref.data(), margins_ref.data(),
+                                     vf::precision::c_qwen_wide_m4, nullptr, error, sizeof error));
+        require(next_wide == next_ref &&
+                std::memcmp(margins_wide.data(), margins_ref.data(), sizeof(margins_wide)) == 0,
+                "W=4 wide decode scores mismatch against no-MTP reference");
+        for (int n = 0; n < 4; ++n) {
+            require(vf_text_mtp_ready(wide.lanes[n].session), "W=4 wide decode must keep MTP ready");
+        }
+        uint32_t wide_draft = 0;
+        check(vf_text_mtp_draft(wide.lanes[0].session, next_wide[0], &wide_draft, error, sizeof error));
+        vf::MtpStep wide_step{};
+        std::vector<float> wide_logits(2 * vocab);
+        check(vf_text_verify_mtp2(wide.lanes[0].session, next_wide[0], wide_draft,
+                                  wide.lanes[0].position + 1, 2, &wide_step, wide_logits.data(), vocab,
+                                  0, nullptr, error, sizeof error));
+        require(wide_step.count >= 1 && vf_text_mtp_ready(wide.lanes[0].session),
+                "W=1 resume after C_QWEN_WIDE_M4 failed");
+
+        std::vector<float> ref_logits(2 * vocab);
+        uint32_t ref_tok0 = 0;
+        uint32_t ref_tok1 = 0;
+        const auto pos0 = positions(wide_ref.lanes[0].position + 1, 1);
+        check(vf_text_forward_p(wide_ref.lanes[0].session, &next_wide[0], pos0.data(), 1,
+                                nullptr, 0, ref_logits.data(), vocab, &ref_tok0,
+                                vf::precision::exact, 0, nullptr, error, sizeof error));
+        const auto pos1 = positions(wide_ref.lanes[0].position + 2, 1);
+        check(vf_text_forward_p(wide_ref.lanes[0].session, &wide_draft, pos1.data(), 1,
+                                nullptr, 0, ref_logits.data() + vocab, vocab, &ref_tok1,
+                                vf::precision::exact, 0, nullptr, error, sizeof error));
+        require(std::memcmp(wide_logits.data(), ref_logits.data(), 2 * vocab * sizeof(float)) == 0,
+                "W=1 resume after C_QWEN_WIDE_M4 2*vocab logits mismatch");
+    }
+
+    // Verify per-row failure isolation with health and whole-batch invalidation without health.
+    const auto scales_name = std::string(vf::embedding_name) + ".scales";
+    const auto original_scales = model.weights.get(scales_name);
+    for (const bool with_health : {true, false}) {
+        Run fault(model, 2, false, 15, false);
+        Run ref(model, 2, false, 15, false);
+        uint32_t poison = 0;
+        while (poison == fault.lanes[0].tok0 || poison == fault.lanes[1].tok0) {
+            ++poison;
+        }
+        require(poison < vocab, "no unused token for batch decode fault injection");
+        fault.lanes[1].tok0 = poison;
+        const int row = static_cast<int>(poison);
+        auto bad = mx::full({1, original_scales.shape(1)}, std::numeric_limits<float>::quiet_NaN(),
+                            original_scales.dtype());
+        auto poisoned = mx::slice_update(original_scales, bad, {row, 0}, {row + 1, original_scales.shape(1)});
+        mx::eval(poisoned);
+        model.weights.tensors.insert_or_assign(scales_name, poisoned);
+
+        std::array<vf::DecodeLane, 2> decode_lanes{
+            vf::DecodeLane{fault.lanes[0].session, fault.lanes[0].tok0, fault.lanes[0].position},
+            vf::DecodeLane{fault.lanes[1].session, fault.lanes[1].tok0, fault.lanes[1].position},
+        };
+        std::array<uint32_t, 2> next_fault{};
+        std::array<vf::precision::Health, 2> health{};
+        const int rc = vf_text_decode_batch_p(
+            decode_lanes.data(), 2, next_fault.data(), nullptr, vf::precision::exact,
+            with_health ? health.data() : nullptr, error, sizeof error);
+        model.weights.tensors.insert_or_assign(scales_name, original_scales);
+
+        if (with_health) {
+            check(rc);
+            require(health[0].finite != 0 && health[1].finite == 0, "expected mixed health flags");
+            require(vf_text_mtp_ready(fault.lanes[0].session), "healthy lane must keep MTP ready");
+            require(!vf_text_mtp_ready(fault.lanes[1].session), "failed lane must invalidate MTP");
+            uint32_t next_ref = 0;
+            const auto pos = positions(ref.lanes[0].position, 1);
+            check(vf_text_forward_p(ref.lanes[0].session, &ref.lanes[0].tok0, pos.data(), 1,
+                                    nullptr, 0, nullptr, vocab, &next_ref, vf::precision::exact,
+                                    0, nullptr, error, sizeof error));
+            require(next_fault[0] == next_ref, "healthy lane token mismatch under mixed fault");
+            uint32_t d_fault = 0, d_ref = 0;
+            check(vf_text_mtp_draft(fault.lanes[0].session, next_fault[0], &d_fault, error, sizeof error));
+            check(vf_text_mtp_draft(ref.lanes[0].session, next_ref, &d_ref, error, sizeof error));
+            require(d_fault == d_ref, "healthy lane resumed draft mismatch under mixed fault");
+        } else {
+            require(rc != 0, "non-finite batch without health must fail");
+            require(!vf_text_mtp_ready(fault.lanes[0].session) && !vf_text_mtp_ready(fault.lanes[1].session),
+                    "throwing batch decode must invalidate MTP on all lanes");
+        }
+    }
+    std::puts("PASS: batch decode preserves MTP and resumes W=1 at 0 ULP");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -947,6 +1114,7 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_batch_decode_resumes_mtp(fixture.model);
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nax") {
             if (vf::nax_verify_qmv::available()) {
                 Fixture fixture(4);
@@ -972,6 +1140,7 @@ int main(int argc, char** argv) {
             }
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_batch_decode_resumes_mtp(fixture.model);
             for (int bits : {4, 8}) {
                 for (bool dense_fusion : {true, false}) {
                     Fixture fixture(bits, false, dense_fusion);

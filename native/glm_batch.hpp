@@ -457,7 +457,8 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
 }
 
 inline Array batch_decode(Weights& w, Parameters& params, BatchCaches caches,
-                          const Array& embedded, glm_schedule::Decode& decode) {
+                          const Array& embedded, glm_schedule::Decode& decode,
+                          std::optional<Array>* raw_out = nullptr) {
     const auto width = caches.size();
     if (width < 2 || width > max_batch_lanes || embedded.ndim() != 2 ||
         embedded.shape(0) != static_cast<int>(width) || embedded.shape(1) != hidden ||
@@ -528,6 +529,9 @@ inline Array batch_decode(Weights& w, Parameters& params, BatchCaches caches,
         }
     }
     const auto& x = state.value();
+    if (raw_out) {
+        *raw_out = mx::mean(x, 1);
+    }
     auto normalized = map_rows(x, [&](int, const Array& lane) {
         return mx::fast::rms_norm(mx::mean(lane, 1), w.get(std::string(trunk) + "norm.weight"), eps);
     });

@@ -2065,6 +2065,177 @@ int run_qsa(const Geo& g, int ctx) {
     return 0;
 }
 
+int run_batch_decode_resumes_mtp(const Geo& g) {
+    mx::set_cache_limit(size_t{512} << 20);
+    auto* handle = make_model(g, true);
+    std::vector<float> logits(vf::vocabulary), expected_logits(vf::vocabulary);
+    std::array<vf::MtpLane, 2> lanes{};
+    std::array<vf::Session*, 2> reference{};
+    std::array<uint32_t, 2> ref_tok{};
+    std::array<int32_t, 2> ref_pos{};
+
+    for (int n = 0; n < 2; ++n) {
+        const auto ids = prompt(15 - n, 90 + n);
+        auto seed = [&](vf::Session*& output) {
+            void* raw = nullptr;
+            ok(vf_text_session_new_bounded(handle, 64, &raw, error_buffer, sizeof(error_buffer)), "session");
+            output = static_cast<vf::Session*>(raw);
+            ok(vf_text_mtp_enable(raw, error_buffer, sizeof(error_buffer)), "mtp enable");
+            const auto token = prefill(raw, ids, logits);
+            uint32_t proposal = 0;
+            ok(vf_text_mtp_draft(raw, token, &proposal, error_buffer, sizeof(error_buffer)), "draft");
+            return std::pair{token, proposal};
+        };
+        auto [token, proposal] = seed(lanes[n].session);
+        CHECK(seed(reference[n]) == (std::pair{token, proposal}), "different reference seed");
+        lanes[n].tok0 = token;
+        lanes[n].draft1 = proposal;
+        lanes[n].position = static_cast<int32_t>(ids.size());
+        ref_tok[n] = token;
+        ref_pos[n] = static_cast<int32_t>(ids.size());
+    }
+
+    std::array<vf::MtpStep, 2> verified{};
+    ok(vf_flash_verify_mtp2_batch(lanes.data(), 2, verified.data(), 0, nullptr, error_buffer, sizeof(error_buffer)),
+       "initial batch verify");
+    for (int n = 0; n < 2; ++n) {
+        vf::MtpStep ref_step{};
+        ok(vf_text_verify_mtp2(reference[n], ref_tok[n], lanes[n].draft1, ref_pos[n], 2, &ref_step,
+                               nullptr, logits.size(), 0, nullptr, error_buffer, sizeof(error_buffer)),
+           "initial serial verify");
+        CHECK(std::memcmp(&verified[n], &ref_step, sizeof(vf::MtpStep)) == 0, "initial verify mismatch");
+        lanes[n].tok0 = verified[n].tokens[verified[n].count - 1];
+        lanes[n].position += static_cast<int32_t>(verified[n].count);
+        ref_tok[n] = ref_step.tokens[ref_step.count - 1];
+        ref_pos[n] += static_cast<int32_t>(ref_step.count);
+    }
+
+    // Run two plain batched decode steps so both consumed and unconsumed head states fold cleanly.
+    for (int step = 0; step < 2; ++step) {
+        std::array<vf::DecodeLane, 2> decode_lanes{};
+        std::array<uint32_t, 2> next_batch{};
+        for (int n = 0; n < 2; ++n) {
+            decode_lanes[n] = {lanes[n].session, lanes[n].tok0, lanes[n].position};
+        }
+        ok(vf_flash_decode_batch_p(decode_lanes.data(), 2, next_batch.data(), nullptr,
+                                   vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)),
+           "plain batch decode");
+        for (int n = 0; n < 2; ++n) {
+            const auto next_ref = decode(reference[n], ref_tok[n], ref_pos[n], expected_logits);
+            CHECK(next_batch[n] == next_ref, "plain batch decode token mismatch");
+            CHECK(vf_text_mtp_ready(lanes[n].session), "Flash batch decode must keep MTP ready");
+            lanes[n].tok0 = next_batch[n];
+            lanes[n].position += 1;
+            ref_tok[n] = next_ref;
+            ref_pos[n] += 1;
+        }
+    }
+
+    // Drop back to W=1 on lane 0 and verify resumed MTP matches serial decode at 0 ULP.
+    uint32_t draft_batch = 0;
+    uint32_t draft_ref = 0;
+    ok(vf_text_mtp_draft(lanes[0].session, lanes[0].tok0, &draft_batch, error_buffer, sizeof(error_buffer)),
+       "resumed draft");
+    ok(vf_text_mtp_draft(reference[0], ref_tok[0], &draft_ref, error_buffer, sizeof(error_buffer)),
+       "reference resumed draft");
+    CHECK(draft_batch == draft_ref, "resumed Flash MTP draft mismatch");
+
+    vf::MtpStep got{};
+    vf::MtpStep expected{};
+    std::vector<float> verify_logits(2 * vf::vocabulary), expected_verify_logits(2 * vf::vocabulary);
+    ok(vf_text_verify_mtp2(lanes[0].session, lanes[0].tok0, draft_batch, lanes[0].position, 2, &got,
+                           verify_logits.data(), vf::vocabulary, 0, nullptr, error_buffer, sizeof(error_buffer)),
+       "resumed W=1 verify");
+    ok(vf_text_verify_mtp2(reference[0], ref_tok[0], draft_ref, ref_pos[0], 2, &expected,
+                           expected_verify_logits.data(), vf::vocabulary, 0, nullptr, error_buffer, sizeof(error_buffer)),
+       "reference W=1 verify");
+    CHECK(std::memcmp(&got, &expected, sizeof(vf::MtpStep)) == 0, "resumed W=1 Flash verify mismatch");
+    CHECK(std::memcmp(verify_logits.data(), expected_verify_logits.data(),
+                      verify_logits.size() * sizeof(float)) == 0,
+          "resumed W=1 Flash 2*vocab verify logits mismatch");
+
+    const auto next_tok_batch = decode(lanes[0].session, got.tokens[got.count - 1],
+                                       lanes[0].position + static_cast<int32_t>(got.count), logits);
+    const auto next_tok_ref = decode(reference[0], expected.tokens[expected.count - 1],
+                                     ref_pos[0] + static_cast<int32_t>(expected.count), expected_logits);
+    CHECK(next_tok_batch == next_tok_ref &&
+          std::memcmp(logits.data(), expected_logits.data(), logits.size() * sizeof(float)) == 0,
+          "resumed W=1 post-verify logits mismatch");
+
+    for (int n = 0; n < 2; ++n) {
+        vf_text_session_free(lanes[n].session);
+        vf_text_session_free(reference[n]);
+    }
+
+    // Verify per-row failure isolation with health and whole-batch invalidation without health.
+    auto& model = *static_cast<vf::Model*>(handle);
+    const auto scales_name = std::string(vf::embedding_name) + ".scales";
+    const auto original_scales = model.weights.get(scales_name);
+    constexpr uint32_t poisoned = 248113;
+    auto bad_scales = mx::full({1, original_scales.shape(1)}, std::numeric_limits<float>::quiet_NaN(),
+                               original_scales.dtype());
+    auto poison = mx::slice_update(original_scales, bad_scales, {poisoned, 0},
+                                   {poisoned + 1, original_scales.shape(1)});
+    mx::eval(poison);
+    for (const bool with_health : {true, false}) {
+        std::array<vf::Session*, 2> fault{};
+        vf::Session* ctrl = nullptr;
+        std::array<uint32_t, 2> tok{};
+        std::array<int32_t, 2> pos{};
+        for (int n = 0; n < 2; ++n) {
+            const auto ids = prompt(15 - n, 110 + n);
+            void* raw = nullptr;
+            ok(vf_text_session_new_bounded(handle, 64, &raw, error_buffer, sizeof(error_buffer)), "fault session");
+            fault[n] = static_cast<vf::Session*>(raw);
+            ok(vf_text_mtp_enable(raw, error_buffer, sizeof(error_buffer)), "fault mtp enable");
+            tok[n] = prefill(raw, ids, logits);
+            pos[n] = static_cast<int32_t>(ids.size());
+            if (n == 0) {
+                void* ctrl_raw = nullptr;
+                ok(vf_text_session_new_bounded(handle, 64, &ctrl_raw, error_buffer, sizeof(error_buffer)), "ctrl session");
+                ctrl = static_cast<vf::Session*>(ctrl_raw);
+                ok(vf_text_mtp_enable(ctrl_raw, error_buffer, sizeof(error_buffer)), "ctrl mtp enable");
+                CHECK(prefill(ctrl_raw, ids, expected_logits) == tok[0], "ctrl seed mismatch");
+            }
+        }
+        tok[1] = poisoned;
+        model.weights.tensors.insert_or_assign(scales_name, poison);
+        std::array<vf::DecodeLane, 2> decode_lanes{
+            vf::DecodeLane{fault[0], tok[0], pos[0]},
+            vf::DecodeLane{fault[1], tok[1], pos[1]},
+        };
+        std::array<uint32_t, 2> next_fault{};
+        std::array<vf::precision::Health, 2> health{};
+        const int rc = vf_flash_decode_batch_p(
+            decode_lanes.data(), 2, next_fault.data(), nullptr, vf::precision::exact,
+            with_health ? health.data() : nullptr, error_buffer, sizeof(error_buffer));
+        model.weights.tensors.insert_or_assign(scales_name, original_scales);
+        if (with_health) {
+            ok(rc, "Flash mixed health batch decode");
+            CHECK(health[0].finite != 0 && health[1].finite == 0, "expected Flash mixed health flags");
+            CHECK(vf_text_mtp_ready(fault[0]), "healthy Flash lane must keep MTP ready");
+            CHECK(!vf_text_mtp_ready(fault[1]), "failed Flash lane must invalidate MTP");
+            const auto next_ctrl = decode(ctrl, tok[0], pos[0], expected_logits);
+            CHECK(next_fault[0] == next_ctrl, "healthy Flash lane token mismatch");
+            uint32_t d_fault = 0, d_ctrl = 0;
+            ok(vf_text_mtp_draft(fault[0], next_fault[0], &d_fault, error_buffer, sizeof(error_buffer)), "fault draft");
+            ok(vf_text_mtp_draft(ctrl, next_ctrl, &d_ctrl, error_buffer, sizeof(error_buffer)), "ctrl draft");
+            CHECK(d_fault == d_ctrl, "healthy Flash lane resumed draft mismatch");
+        } else {
+            CHECK(rc != 0, "non-finite Flash batch without health must fail");
+            CHECK(!vf_text_mtp_ready(fault[0]) && !vf_text_mtp_ready(fault[1]),
+                  "throwing Flash batch decode must invalidate MTP on all lanes");
+        }
+        vf_text_session_free(fault[0]);
+        vf_text_session_free(fault[1]);
+        vf_text_session_free(ctrl);
+    }
+
+    vf_text_model_free(handle);
+    std::puts("PASS: Flash batch decode preserves MTP and resumes W=1 at 0 ULP");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2099,6 +2270,7 @@ int main(int argc, char** argv) {
             run_copy_draft(g, flash_mtp_sparse_context);
             run_mtp_nonfinite(g, ctx);
             run_mtp_nonfinite(g, std::min(ctx, 15), true);
+            run_batch_decode_resumes_mtp(g);
             run_mtp(g, ctx);
             run_qsa(g, ctx);
             run_seg(g);
@@ -2125,6 +2297,7 @@ int main(int argc, char** argv) {
             run_mtp_nonfinite(g, ctx);
             run_mtp_nonfinite(g, std::min(ctx, 15), true);
         } else if (command == "mtp" || command == "mtp-mxfp4") {
+            run_batch_decode_resumes_mtp(g);
             run_mtp(g, ctx, command == "mtp-mxfp4");
         } else if (command == "qmv") {
             run_qmv(ticks);
