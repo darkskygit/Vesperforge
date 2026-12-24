@@ -80,6 +80,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         (["mtp-nax"], {}),
         (["narrow-tail"], {}),
         (["narrow-decode"], {}),
+        (["inflight-draft"], {}),
         (["shortlist-prewarm"], {}),
         (["context-growth"], {}),
     ],

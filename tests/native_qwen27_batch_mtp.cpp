@@ -524,6 +524,64 @@ void check_held_append() {
     }
 }
 
+// Draft while a GPU command that reads the head KV still runs. The append must stay in place.
+void check_inflight_draft(const vf::Model& model) {
+    constexpr int rows = 15;
+    std::vector<uint32_t> prompt(rows);
+    for (int p = 0; p < rows; ++p) {
+        prompt[p] = (p * 119 + 13) % vocab;
+    }
+    const auto pos = positions(0, rows);
+    vf::Session busy(model, 2048), idle(model, 2048);
+    uint32_t token = 0;
+    for (auto* session : {&busy, &idle}) {
+        check(vf_text_mtp_enable(session, error, sizeof error));
+        check(vf_text_forward_p(session, prompt.data(), pos.data(), prompt.size(), nullptr, 0, nullptr, vocab,
+                                &token, vf::precision::exact, 0, nullptr, error, sizeof error));
+    }
+    // This draft builds every pipeline, so the next one appends long before the command below ends.
+    uint32_t busy_draft = 0, idle_draft = 0;
+    check(vf_text_mtp_draft(&idle, token, &idle_draft, error, sizeof error));
+    const auto weight = mx::full({2048, 2048}, 1.0f / 2048, mx::float32);
+    mx::eval(weight);
+    mx::synchronize();
+
+    auto& kv = busy.mtp->kv;
+    const void* const keys = kv.keys->buffer().ptr();
+    const void* const values = kv.values->buffer().ptr();
+    require(kv.keys->data_shared_ptr().use_count() == 1 && kv.values->data_shared_ptr().use_count() == 1,
+            "the prefill must release the head KV");
+    // The reads need the last product, so their command holds the KV until all the work is done.
+    auto product = weight;
+    for (int n = 0; n < 256; ++n) {
+        product = mx::matmul(product, weight);
+    }
+    const auto scale = mx::astype(mx::max(product), mx::bfloat16);
+    const auto read = mx::sum(*kv.keys * scale) + mx::sum(*kv.values * scale);
+    vf::async_eval(read);
+    require(!read.is_available() && kv.keys->data_shared_ptr().use_count() > 1 &&
+            kv.values->data_shared_ptr().use_count() > 1, "a running command must hold the head KV");
+
+    check(vf_text_mtp_draft(&busy, token, &busy_draft, error, sizeof error));
+    require(kv.keys->buffer().ptr() == keys && kv.values->buffer().ptr() == values,
+            "the draft copied a head KV buffer that a running command held");
+    require(busy_draft == idle_draft, "in-flight draft token");
+    same_state(busy, idle, "in-flight draft");
+
+    // The draft call returns only a token. Fold its pair again on a copy of each head for the logits.
+    const auto logits = [&](const vf::Session& session) {
+        auto head = *session.mtp;
+        --head.kv.length;
+        const int32_t p = head.pending_position;
+        const int32_t row[] = {p, p, p};
+        return vf::qwen27_mtp::draft_scores(model.weights, vf::qwen27_mtp::qwen27, model.rotary, head,
+                                            {*head.pending, Array(&token, {1}, mx::uint32),
+                                             Array(row, {1, 3}, mx::int32)});
+    };
+    same_bits(logits(busy), logits(idle), "in-flight draft logits");
+    std::puts("in-flight draft: head KV kept in place, logits match at 0 ULP");
+}
+
 // The plan of a batch and the plan of a single lane.
 struct TailPlan {
     std::string name;
@@ -1896,6 +1954,9 @@ int main(int argc, char** argv) {
             check_narrow_tail_pipelines();
         } else if (argc == 2 && std::string_view(argv[1]) == "narrow-decode") {
             check_narrow_decode_pipelines();
+        } else if (argc == 2 && std::string_view(argv[1]) == "inflight-draft") {
+            Fixture fixture(4);
+            check_inflight_draft(fixture.model);
         } else if (argc == 2 && std::string_view(argv[1]) == "shortlist-prewarm") {
             check_shortlist_prewarm();
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-mxfp4") {

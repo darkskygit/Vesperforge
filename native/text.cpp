@@ -3711,6 +3711,10 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
     }
     const int32_t p = head.pending_position;
     const int32_t position_row[] = {p, p, p};
+    std::array<std::weak_ptr<Array::Data>, 2> kv;
+    if (head.kv.keys) {
+        kv = {head.kv.keys->data_shared_ptr(), head.kv.values->data_shared_ptr()};
+    }
     auto shortlist = head.shortlist;
     shortlist.commit({&token, 1}, head.pending_position + 1);
     qwen27_mtp::Pairs pairs{*head.pending, Array(&token, {1}, mx::uint32),
@@ -3720,6 +3724,11 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
     head.consumed = true;
     std::vector<Array> roots{draft};
     qwen27_mtp::retain(roots, head);
+    // The prefill can still hold the head KV. Its append would then copy both buffers, 4 GiB at 1M
+    // rows, so wait for that work. Check after the graph is built, when it has usually finished.
+    if (std::any_of(kv.begin(), kv.end(), [](const auto& data) { return data.use_count() > 1; })) {
+        mx::synchronize();
+    }
     mx::eval(std::move(roots));
     head.shortlist = shortlist;
     return draft.item<uint32_t>();
