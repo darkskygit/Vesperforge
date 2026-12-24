@@ -160,6 +160,8 @@ pin a known archive digest.
   with seeds 42 through 45 and reuses the loaded weights. Use the same top-level CLI `seconds` field as in the
   single-image run. Divide the queue total, including the first image, by four for seconds per image. Record peak
   physical memory for the whole queue.
+- MOSS-Image runs at both widths must report the planned seeds, 50 full steps, Euler, `auto` precision, no cached or
+  FP16 steps and no fallbacks. The 16 GB panel uses 8-bit weights, for which `auto` reports `exact` as the used route.
 - Runs use the official release with a clean engine environment. The guard requires zero host swap growth and peak
   physical memory within the catalog limit. Preflight checks host load and competing processes.
 - During measurement, the runner pauses and restores an idle oMLX launch agent it can identify. A single standalone

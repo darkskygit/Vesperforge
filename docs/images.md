@@ -165,3 +165,18 @@ Use SafeTensors or PyTorch ZIP weights, or legacy PyTorch weights for
 Real-CUGAN. Real-ESRGAN supports `x4plus`, `x2plus`, `anime_6B` and
 `realesr-general-x4v3`. Real-CUGAN supports standard 2x, 3x and 4x and
 pro 2x and 3x. The CLI uses FP16 unless you pass `--fp32`.
+
+## Offline quality comparison
+
+`tools/image_quality_gate.py` compares two directories of images made from `tools/image_quality_manifest.json`.
+Name each image `<case id>.png` and use the case prompt and seed. Save the CLI receipt as `<case id>.json` beside it
+to report generation time. The script needs NumPy and Pillow.
+
+```sh
+python3 tools/image_quality_gate.py --reference-dir ../exact --candidate-dir ../candidate \
+  --candidate-name "candidate" --output-dir ../quality --require-lpips --enable-ocr
+```
+
+The output holds `receipt.json`, `summary.md` and `comparison.png`, which lists the worst cases first. Without
+`--require-lpips` the LPIPS value is `null`. With it, the run fails if `lpips`, `torch`, `torchvision` or the local
+AlexNet weights are missing. `--enable-ocr` needs macOS. The script reports measurements and sets no pass thresholds.

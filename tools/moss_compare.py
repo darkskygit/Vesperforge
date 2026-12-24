@@ -71,16 +71,19 @@ def psnr(mse):
     return -10 * math.log10(mse) if mse else None
 
 
-def _ssim_components(ref, candidate):
-    """Return mean (SSIM, contrast-structure) over local 11x11 uniform windows."""
+def uniform_mean(image):
+    """Mean over local 11x11 uniform windows."""
     import numpy as np
 
-    height, width = (min(n, 11) for n in ref.shape[:2])
+    height, width = (min(n, 11) for n in image.shape[:2])
+    integral = np.pad(image, ((1, 0), (1, 0), (0, 0))).cumsum(0).cumsum(1)
+    return (integral[height:, width:] - integral[height:, :-width]
+            - integral[:-height, width:] + integral[:-height, :-width]) / (height * width)
 
-    def local_mean(image):
-        integral = np.pad(image, ((1, 0), (1, 0), (0, 0))).cumsum(0).cumsum(1)
-        return (integral[height:, width:] - integral[height:, :-width]
-                - integral[:-height, width:] + integral[:-height, :-width]) / (height * width)
+
+def _ssim_components(ref, candidate, local_mean):
+    """Return mean (SSIM, contrast-structure) over local windows."""
+    import numpy as np
 
     mu_ref, mu_cand = local_mean(ref), local_mean(candidate)
     var_ref = np.maximum(0, local_mean(ref * ref) - mu_ref ** 2)
@@ -92,13 +95,13 @@ def _ssim_components(ref, candidate):
     return float(np.clip((lum * cs).mean(), -1, 1)), float(np.clip(cs.mean(), 0, 1))
 
 
-def ssim(ref, candidate):
-    """Mean RGB SSIM with local 11x11 uniform windows and unit-range constants."""
-    val, _ = _ssim_components(ref, candidate)
+def ssim(ref, candidate, local_mean=uniform_mean):
+    """Mean RGB SSIM with unit-range constants."""
+    val, _ = _ssim_components(ref, candidate, local_mean)
     return val
 
 
-def ms_ssim(ref, candidate):
+def ms_ssim(ref, candidate, local_mean=uniform_mean):
     """Multi-scale SSIM (up to 5 Wang et al. scales, gracefully adapting to small images)."""
     import numpy as np
 
@@ -108,7 +111,7 @@ def ms_ssim(ref, candidate):
     cs_vals = []
     ssim_last = 1.0
     for idx in range(len(weights)):
-        ssim_val, cs_val = _ssim_components(cur_ref, cur_cand)
+        ssim_val, cs_val = _ssim_components(cur_ref, cur_cand, local_mean)
         cs_vals.append(cs_val)
         ssim_last = ssim_val
         h, w = cur_ref.shape[:2]
@@ -202,6 +205,16 @@ def edge_roi(gradient):
     return np.concatenate((stronger, ties))
 
 
+def laplacian_energy_ratio(ref_laplacian, candidate_laplacian, roi):
+    """Candidate to reference Laplacian RMS over the edge region. Only a flat reference can return None."""
+    import numpy as np
+
+    ref_energy, energy = (
+        math.sqrt(float(np.mean(values.ravel()[roi] ** 2))) for values in (ref_laplacian, candidate_laplacian)
+    )
+    return energy / ref_energy if ref_energy else (None if energy else 1.0)
+
+
 def block_metrics(squared, abs_delta=None):
     import numpy as np
 
@@ -273,12 +286,6 @@ def visual_metrics(ref, candidate, lpips_fn=None):
     ref_grad, ref_lap = edge_maps(ref)
     _, cand_lap = edge_maps(candidate)
     roi = edge_roi(ref_grad)
-
-    def rms(values):
-        return math.sqrt(float(np.mean(values.ravel()[roi] ** 2)))
-
-    ref_energy, cand_energy = rms(ref_lap), rms(cand_lap)
-    ratio = cand_energy / ref_energy if ref_energy else (None if cand_energy else 1.0)
     roi_abs = abs_delta.reshape(-1, 3)[roi]
     roi_rgb8 = abs_rgb8.reshape(-1, 3)[roi]
     roi_mse = float(squared.ravel()[roi].mean())
@@ -308,7 +315,7 @@ def visual_metrics(ref, candidate, lpips_fn=None):
         "edge_roi_mae": float(np.mean(roi_abs)),
         "edge_roi_rmse": math.sqrt(roi_mse),
         "edge_roi_rgb8_p99": float(np.percentile(roi_rgb8, 99)),
-        "laplacian_energy_ratio": ratio,
+        "laplacian_energy_ratio": laplacian_energy_ratio(ref_lap, cand_lap, roi),
         **block_metrics(squared, abs_delta),
     }
 

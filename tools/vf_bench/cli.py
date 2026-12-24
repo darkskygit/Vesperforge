@@ -191,7 +191,8 @@ def measure_pending(args, package, receipt, plan, profile, model, fixtures, scra
                     if not prompt.strip():
                         raise ValueError("Image fixture prompt.txt must contain text")
                     metrics, wall = measure.measure_image(
-                        binary, model.root, profile, cell, prompt, scratch, lock_fd, receipt.cap, series=args.series,
+                        binary, model.root, profile, cell, prompt, scratch, lock_fd, receipt.cap,
+                        series=args.series, machine=receipt.identity["machine"],
                     )
                     result = {"metrics": metrics}
                 else:
@@ -302,6 +303,8 @@ def run(args):
                     "profile": asdict(profile), "flags": measure.IMAGE_FLAGS,
                     "scheduleFlags": () if profile.use_cli_schedule else measure.IMAGE_SCHEDULE_FLAGS,
                 }
+                if profile.model == "moss-image":
+                    image_config["admissionVersion"] = measure.MOSS_ADMISSION_VERSION
                 if moss_queue:
                     image_config["queue"] = {
                         "mode": measure.MOSS_QUEUE_MODE, "seeds": measure.MOSS_QUEUE_SEEDS,

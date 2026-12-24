@@ -1,6 +1,6 @@
 """Exercise the release runner without loading real weights or changing services."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 import http.client
 import io
@@ -124,6 +124,23 @@ PROMPT_TOKEN_RANGES = {
     "128K": [98304, 163840], "200K": [175000, 225000], "256K": [229376, 294912],
     "512K": [458752, 589824], "1M": [950000, 1048576],
 }
+
+
+def moss_run(**fields):
+    """Fields that every official MOSS receipt reports for the run and for each image."""
+    return {
+        "precision": {"requested": "auto", "used": "auto"}, "full_steps": 50, "cached_steps": 0,
+        "probe_fallbacks": 0, "nonfinite_fallbacks": 0, "fp16_proj_steps": 0, "fp16_sdpa_steps": 0,
+        "fp16_proj_fallbacks": 0, "fp16_sdpa_fallbacks": 0,
+    } | fields
+
+
+def moss_record(**fields):
+    return {
+        "model": "moss-image", "width": 1024, "height": 1024, "steps": 50, "seconds": 23.5, "sampler": "euler",
+        "cfg": 3.0, "shift": 5.0, "d1c_fp32_edge_steps": 0, "fast_cache_delta": None,
+        "precision": {"requested": "auto", "used": "auto"},
+    } | fields
 
 
 class RunnerTests(unittest.TestCase):
@@ -564,6 +581,7 @@ class RunnerTests(unittest.TestCase):
                     Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
                     json.dump({
                         "model": "krea2", "width": 512, "height": 512, "steps": 8, "seconds": 12,
+                        "sampler": "euler",
                         "quantized_dit_layers": quantized,
                     }, kwargs["stdout"])
                     return GuardReport(0, 14, 0)
@@ -822,9 +840,13 @@ class RunnerTests(unittest.TestCase):
                     self.assertNotIn("--queue", command)
                     self.assertNotIn("--schedule", command)
                     Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
-                    json.dump({"model": model_kind, "width": 512, "height": 512,
-                               "steps": int(steps), "seconds": 23.5,
-                               "quantized_dit_layers": 2}, kwargs["stdout"])
+                    record = {"model": model_kind, "width": 512, "height": 512,
+                              "steps": int(steps), "seconds": 23.5, "quantized_dit_layers": 2}
+                    if cfg is not None:
+                        record["sampler"] = "euler"
+                    if name == "moss":
+                        record = moss_record(width=512, height=512, **moss_run(seed=42))
+                    json.dump(record, kwargs["stdout"])
                     return GuardReport(0, 14, 0)
                 self.engine.side_effect = engine
                 if cfg is None:
@@ -872,11 +894,10 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(all(path.parent == queue.parent and path.suffix == ".png" for path in outputs))
         for output in outputs:
             output.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
-        record = {
-            "model": "moss-image", "mode": "serial_model_reuse", "batch_size": 1,
-            "width": 1024, "height": 1024, "steps": 50, "seconds": 100,
-            "images": [dict(job, seconds=12, full_steps=50, cached_steps=0) for job in jobs],
-        }
+        record = moss_record(
+            mode="serial_model_reuse", batch_size=1, seconds=100,
+            images=[dict(job, seconds=12, **moss_run()) for job in jobs],
+        )
         return record, [queue, prompt, *outputs]
 
     def test_moss_image_queue_uses_whole_run_timing_and_resumes_across_cell_filters(self):
@@ -891,7 +912,7 @@ class RunnerTests(unittest.TestCase):
             else:
                 self.assertEqual(bin_option(command, "--seed"), "42")
                 Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
-                record = {"model": "moss-image", "width": 1024, "height": 1024, "steps": 50, "seconds": 23.5}
+                record = moss_record(**moss_run(seed=42))
             json.dump(record, kwargs["stdout"])
             return GuardReport(0, 37.5, 0)
 
@@ -926,11 +947,9 @@ class RunnerTests(unittest.TestCase):
             ("batch", lambda record: record.update(batch_size=4), "planned serial queue"),
             ("count", lambda record: record["images"].pop(), "planned serial queue"),
             ("order", lambda record: record["images"].reverse(), "planned queue image"),
-            ("seed", lambda record: record["images"][1].update(seed=42), "planned queue image"),
+            ("seed", lambda record: record["images"][1].update(seed=42), "MOSS image 2 did not use seed 43"),
             ("image time", lambda record: record["images"][1].update(seconds=0), "planned queue image"),
-            ("cached steps", lambda record: record["images"][1].update(cached_steps=1), "without caching"),
-            ("full steps", lambda record: record["images"][1].update(full_steps=49), "without caching"),
-            ("queue time", lambda record: record.update(seconds=float("inf")), "invalid queue duration"),
+            ("queue time", lambda record: record.update(seconds=float("inf")), "invalid duration"),
             ("PNG", None, "nonempty PNG"),
         ):
             with self.subTest(case=case):
@@ -954,6 +973,117 @@ class RunnerTests(unittest.TestCase):
                 self.engine.assert_called_once()
                 self.assertFalse(self.output.exists())
                 self.assertTrue(all(not path.exists() for path in paths))
+
+    def test_moss_single_and_queue_share_official_run_admission(self):
+        self.set_image_queue_plan()
+        exact = {"requested": "auto", "used": "exact"}
+        fast = {"requested": "auto", "used": "fast"}
+        run_cases = (
+            ("sampler", {"sampler": "unipc"}, "planned euler sampler"),
+            ("reduced steps", {"steps": 30}, "planned model, size and steps"),
+            ("cfg", {"cfg": 1.0}, "planned cfg"),
+            ("shift", {"shift": 3.0}, "planned shift"),
+            ("run precision", {"precision": fast}, "planned precision"),
+            ("cache delta", {"fast_cache_delta": 0.1}, "approximation or adapter"),
+            ("missing cache delta", {"fast_cache_delta": ...}, "approximation or adapter"),
+            ("edge steps", {"d1c_fp32_edge_steps": 2}, "approximation or adapter"),
+            ("adapter", {"loras": [{"path": "example.safetensors"}]}, "approximation or adapter"),
+            ("duration", {"seconds": 0}, "invalid duration"),
+        )
+        row_cases = (
+            ("seed", {"seed": 7}, "did not use seed"),
+            ("exact", {"precision": exact}, "planned precision"),
+            ("fast", {"precision": fast}, "planned precision"),
+            ("missing precision", {"precision": ...}, "planned precision"),
+            ("short run", {"full_steps": 49}, "all 50 denoising steps"),
+            ("missing steps", {"full_steps": ...}, "all 50 denoising steps"),
+            *((name, {name: value}, f"zero {name}") for name in measure.MOSS_APPROXIMATION_COUNTERS
+              for value in (1, False, ...)),
+        )
+
+        def edit(target, changes):
+            for name, value in changes.items():
+                if value is ...:
+                    target.pop(name, None)
+                else:
+                    target[name] = value
+
+        cases = [("official", None, {}, None)]
+        cases += [(name, "run", changes, message) for name, changes, message in run_cases]
+        cases += [(name, "row", changes, message) for name, changes, message in row_cases]
+        for cells in ("1:1024x1024", "4:1024x1024"):
+            for case, target, changes, message in cases:
+                with self.subTest(cells=cells, case=case, changes=changes):
+                    def engine(command, **kwargs):
+                        if "--queue" in command:
+                            record, _ = self.moss_queue_output(command)
+                            row = record["images"][-1]
+                        else:
+                            Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+                            row = record = moss_record(**moss_run(seed=42))
+                        edit(row if target == "row" else record, changes)
+                        json.dump(record, kwargs["stdout"])
+                        return GuardReport(0, 37.5, 0)
+
+                    self.engine.side_effect = engine
+                    self.output.unlink(missing_ok=True)
+                    code, _, stderr = self.command(machine="m5-ultra", model="moss", cells=cells)
+                    self.assertEqual(code, 0 if message is None else 1, stderr)
+                    self.assertEqual(self.output.exists(), message is None)
+                    if message is not None:
+                        self.assertIn(message, stderr)
+
+    def test_moss_resume_requires_the_same_admission_version(self):
+        def engine(command, **kwargs):
+            Path(bin_option(command, "--output")).write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            json.dump(moss_record(width=512, height=512, **moss_run(seed=42)), kwargs["stdout"])
+            return GuardReport(0, 14, 0)
+
+        def run(version):
+            def digest(value):
+                if version is None:
+                    # Receipts written before the field existed have no version in their fingerprint.
+                    value = value | {"cli": {k: v for k, v in value["cli"].items() if k != "admissionVersion"}}
+                return receipt.digest(value)
+
+            self.engine.reset_mock()
+            with mock.patch.object(measure, "MOSS_ADMISSION_VERSION", version), \
+                    mock.patch.object(cli, "digest", side_effect=digest):
+                return self.command(model="moss", cells="1:512x512")
+
+        self.engine.side_effect = engine
+        current = measure.MOSS_ADMISSION_VERSION
+        for saved, resumed in (
+            (current, current), (None, current), (current, None), (current, current + 1), (current + 1, current),
+        ):
+            with self.subTest(saved=saved, resumed=resumed):
+                self.output.unlink(missing_ok=True)
+                code, _, stderr = run(saved)
+                self.assertEqual(code, 0, stderr)
+                self.engine.assert_called_once()
+                before = self.output.read_bytes()
+                code, _, stderr = run(resumed)
+                self.assertEqual(code, 0 if saved == resumed else 1, stderr)
+                if saved != resumed:
+                    self.assertIn("Existing receipt failed validation", stderr)
+                self.engine.assert_not_called()
+                self.assertEqual(self.output.read_bytes(), before)
+
+    def test_moss_used_precision_follows_the_panel_checkpoint(self):
+        cell = measure.Cell(1, "1024×1024")
+        output = self.root / "image.png"
+        output.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        for machine, used, accepted in (
+            ("m5-pro", "auto", True), ("m5-pro", "exact", False),
+            ("m6", "exact", True), ("m6", "auto", False), ("m6", "fast", False),
+        ):
+            with self.subTest(machine=machine, used=used):
+                record = moss_record(**moss_run(seed=42, precision={"requested": "auto", "used": used}))
+                expected = nullcontext() if accepted else self.assertRaisesRegex(ValueError, "precision")
+                with expected:
+                    measure.image_metrics(
+                        record, cell, measure.IMAGES["moss"], (output,), 7, series="vf", machine=machine,
+                    )
 
     def test_moss_image_queue_cleans_up_after_guard_stops_the_run(self):
         self.set_image_queue_plan()

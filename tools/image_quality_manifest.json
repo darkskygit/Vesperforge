@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "portrait-potter",
+      "category": "portrait_hands",
+      "prompt": "A realistic photograph of a middle-aged potter shaping a clay bowl on a wheel, both hands visible with all fingers clearly defined, wet clay on the skin, calm face looking down, soft window light from the left, shallow depth of field",
+      "expected_text": null,
+      "seed": 1001
+    },
+    {
+      "id": "portrait-violinist",
+      "category": "portrait_hands",
+      "prompt": "A realistic close-up portrait of an adult violinist holding a violin under the chin, left hand fingers pressed on the strings, right hand holding the bow, detailed eyes and natural skin texture, neutral gray studio background",
+      "expected_text": null,
+      "seed": 1002
+    },
+    {
+      "id": "english-neon-sign",
+      "category": "english_text",
+      "prompt": "A photograph of a brick wall at dusk with one large neon sign that reads \"OPEN ALL NIGHT\" in clean capital letters, centered, facing the camera, with no other text anywhere",
+      "expected_text": "OPEN ALL NIGHT",
+      "seed": 2001
+    },
+    {
+      "id": "english-jazz-poster",
+      "category": "english_text",
+      "prompt": "A flat printed poster with a cream background and a simple blue trumpet, with the title \"SUMMER JAZZ FESTIVAL\" in large bold capital letters across the top, with no other text anywhere",
+      "expected_text": "SUMMER JAZZ FESTIVAL",
+      "seed": 2002
+    },
+    {
+      "id": "chinese-tea-sign",
+      "category": "chinese_text",
+      "prompt": "一家老式茶馆的木质招牌特写，招牌正中用清晰的金色楷体大字写着“平安茶馆”，正面拍摄，白天自然光，画面中没有其他文字",
+      "expected_text": "平安茶馆",
+      "seed": 3001
+    },
+    {
+      "id": "mixed-bookstore-sign",
+      "category": "chinese_text",
+      "prompt": "一家书店的白色门头招牌，正面拍摄，第一行用黑色粗体大字写着“城市书店”，第二行用黑色大写字母写着“CITY BOOKS”，画面中没有其他文字",
+      "expected_text": "城市书店 CITY BOOKS",
+      "seed": 3002
+    },
+    {
+      "id": "count-fruit-row",
+      "category": "count_color_position",
+      "prompt": "Exactly three red apples in a row on the left side of a white table and exactly two green pears on the right side, with one yellow lemon alone in the center, seen from above, plain even lighting",
+      "expected_text": null,
+      "seed": 4001
+    },
+    {
+      "id": "position-colored-solids",
+      "category": "count_color_position",
+      "prompt": "A blue cube on top of a red cylinder, a green sphere to the left of the cylinder, and a small yellow cone to the right of the cylinder, on a light gray floor, clean studio render",
+      "expected_text": null,
+      "seed": 4002
+    },
+    {
+      "id": "texture-woven-fabric",
+      "category": "fine_texture",
+      "prompt": "A macro photograph of herringbone wool fabric filling the whole frame, individual threads and small loose fibers visible, regular diagonal weave in charcoal and cream, raking side light",
+      "expected_text": null,
+      "seed": 5001
+    },
+    {
+      "id": "texture-office-facade",
+      "category": "fine_texture",
+      "prompt": "A straight-on telephoto photograph of a tall office building facade filling the frame, hundreds of identical windows in a strict grid, thin metal mullions, overcast daylight, sharp from edge to edge",
+      "expected_text": null,
+      "seed": 5002
+    },
+    {
+      "id": "gradient-dawn-sky",
+      "category": "gradient_low_light",
+      "prompt": "A clear sky before sunrise over a perfectly calm sea, a smooth gradient from deep navy at the top to pale orange at the horizon, no clouds, no birds, no boats, minimal composition",
+      "expected_text": null,
+      "seed": 6001
+    },
+    {
+      "id": "night-lamp-street",
+      "category": "gradient_low_light",
+      "prompt": "An empty narrow street at night lit by one warm street lamp, deep shadows with faint detail in the doorways, light falling off smoothly along a plain plaster wall, low key photograph",
+      "expected_text": null,
+      "seed": 6002
+    },
+    {
+      "id": "flat-fox-illustration",
+      "category": "illustration_lines",
+      "prompt": "A flat vector illustration of an orange fox sitting among three simple pine trees, solid color fills, uniform dark outlines, no shading, no texture, pale blue background",
+      "expected_text": null,
+      "seed": 7001
+    },
+    {
+      "id": "line-art-bicycle",
+      "category": "illustration_lines",
+      "prompt": "Black ink line art of a classic bicycle seen from the side on a pure white background, thin even strokes, every wheel spoke drawn cleanly, no fill, no shading",
+      "expected_text": null,
+      "seed": 7002
+    },
+    {
+      "id": "long-greenhouse-workshop",
+      "category": "long_prompt",
+      "prompt": "A wide realistic photograph of an old glass greenhouse that has been turned into a small workshop. In the foreground a long oak workbench holds a brass microscope, two open notebooks with pencil sketches of leaves, a blue ceramic mug and a shallow tray of seedlings. Behind the bench an elderly botanist in a dark green apron waters a hanging fern with a copper can. Tall tomato plants climb strings along the left wall, while folded wooden chairs lean against the right wall. Morning sun passes through dusty panes, casting soft stripes of light across the brick floor, and a sleeping gray cat lies near the open door at the back.",
+      "expected_text": null,
+      "seed": 8001
+    },
+    {
+      "id": "long-harbor-market",
+      "category": "long_prompt",
+      "prompt": "A detailed painting of a busy harbor market on a cool autumn morning, seen from a low balcony. On the left, a fish seller in a yellow raincoat arranges silver mackerel on crushed ice under a striped red and white awning. In the center, a child in a blue coat holds the hand of an adult carrying a wicker basket of bread. On the right, stacked wooden crates overflow with oranges, cabbages and purple grapes beside a parked green bicycle. Behind them, five small sailboats rest at the pier, their masts reflected in still water. Thin mist hides the distant hills, wet cobblestones shine, and gulls circle above a white lighthouse.",
+      "expected_text": null,
+      "seed": 8002
+    }
+  ]
+}

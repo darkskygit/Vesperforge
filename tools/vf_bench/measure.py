@@ -29,8 +29,10 @@ IMAGES = {
     "krea2": ImageProfile("krea2", 8, ("--cfg", "1.0", "--variant", "turbo")),
 }
 TEXT_FLAGS = ("--precision", "auto")
-IMAGE_FLAGS = ("--seed", "42")
-IMAGE_SCHEDULE_FLAGS = ("--sampler", "euler")
+IMAGE_SEED = 42
+IMAGE_SAMPLER = "euler"
+IMAGE_FLAGS = ("--seed", str(IMAGE_SEED))
+IMAGE_SCHEDULE_FLAGS = ("--sampler", IMAGE_SAMPLER)
 OFFICIAL_OUTPUT_TOKENS = 128
 WARMUP_TOKENS = {1: 16, 4: 4}
 WARMUP_PROMPT = (
@@ -54,6 +56,15 @@ class Cell:
 MOSS_QUEUE_CELL = Cell(4, "1024×1024")
 MOSS_QUEUE_MODE = "serial_model_reuse"
 MOSS_QUEUE_SEEDS = (42, 43, 44, 45)
+# The 16 GB panel runs the rotated 8-bit checkpoint. Its weights never take the BF16 block route, so `auto`
+# correctly reports `exact`. Every other panel runs dense BF16 weights.
+MOSS_USED_PRECISION = {"m6": "exact"}
+MOSS_APPROXIMATION_COUNTERS = (
+    "cached_steps", "probe_fallbacks", "nonfinite_fallbacks", "fp16_proj_steps", "fp16_sdpa_steps",
+    "fp16_proj_fallbacks", "fp16_sdpa_fallbacks",
+)
+# Raise this when check_moss_run changes, so a resumed receipt never keeps cells that passed other rules.
+MOSS_ADMISSION_VERSION = 1
 
 
 def cell_plan(panel, series):
@@ -239,43 +250,70 @@ def text_result(summary, rows, memory, max_tokens):
     }
 
 
-def moss_queue_seconds(record, outputs, steps):
+def moss_queue_rows(record, outputs):
     images = record.get("images")
     batch_size = record.get("batch_size")
     if (record.get("mode") != MOSS_QUEUE_MODE or type(batch_size) is not int or batch_size != 1
             or not isinstance(images, list) or len(images) != len(outputs)):
         raise ValueError("Image CLI did not report the planned serial queue")
-    for index, (image, output, seed) in enumerate(zip(images, outputs, MOSS_QUEUE_SEEDS), 1):
+    for index, (image, output) in enumerate(zip(images, outputs), 1):
         if (not isinstance(image, dict) or image.get("output") != str(output)
-                or type(image.get("seed")) is not int or image["seed"] != seed
                 or not positive(image.get("seconds"))):
             raise ValueError(f"Image CLI did not report the planned queue image {index}")
-        full, cached = image.get("full_steps"), image.get("cached_steps")
-        if type(full) is not int or full != steps or type(cached) is not int or cached != 0:
-            raise ValueError(f"Queue image {index} did not run all denoising steps without caching")
-    seconds = record.get("seconds")
-    if not positive(seconds):
-        raise ValueError("Image CLI returned an invalid queue duration")
-    return seconds / len(outputs)
+    return images
 
 
-def image_metrics(record, cell, profile, outputs, memory, series):
+def check_moss_run(record, rows, seeds, profile, used_precision):
+    """Reject a single image or a queue that left the official schedule or precision."""
+    flags = dict(zip(profile.flags[::2], profile.flags[1::2]))
+    for name in ("cfg", "shift"):
+        if record.get(name) != float(flags[f"--{name}"]):
+            raise ValueError(f"MOSS run did not use the planned {name}")
+    if (record.get("fast_cache_delta", False) is not None
+            or type(record.get("d1c_fp32_edge_steps")) is not int or record["d1c_fp32_edge_steps"] != 0
+            or record.get("loras")):
+        raise ValueError("MOSS run enabled an approximation or adapter")
+    precision = {"requested": flags["--precision"], "used": used_precision}
+    if record.get("precision") != precision:
+        raise ValueError(f"MOSS run did not report the planned precision {precision}")
+    for index, (row, seed) in enumerate(zip(rows, seeds, strict=True), 1):
+        if type(row.get("seed")) is not int or row["seed"] != seed:
+            raise ValueError(f"MOSS image {index} did not use seed {seed}")
+        if row.get("precision") != precision:
+            raise ValueError(f"MOSS image {index} did not report the planned precision {precision}")
+        if type(row.get("full_steps")) is not int or row["full_steps"] != profile.steps:
+            raise ValueError(f"MOSS image {index} did not run all {profile.steps} denoising steps")
+        for name in MOSS_APPROXIMATION_COUNTERS:
+            if type(row.get(name)) is not int or row[name] != 0:
+                raise ValueError(f"MOSS image {index} did not report zero {name}")
+
+
+def image_metrics(record, cell, profile, outputs, memory, *, series, machine):
     width, height = map(int, cell.stop.split("×"))
     if (not isinstance(record, dict)
             or (record.get("model"), record.get("width"), record.get("height"), record.get("steps"))
             != (profile.model, width, height, profile.steps)):
         raise ValueError("Image CLI receipt does not match the planned model, size and steps")
+    if not profile.use_cli_schedule and record.get("sampler") != IMAGE_SAMPLER:
+        raise ValueError(f"Image CLI did not use the planned {IMAGE_SAMPLER} sampler")
+    if profile.model == "moss-image":
+        single = cell.streams == 1
+        rows = (record,) if single else moss_queue_rows(record, outputs)
+        seeds = (IMAGE_SEED,) if single else MOSS_QUEUE_SEEDS
+        check_moss_run(record, rows, seeds, profile, MOSS_USED_PRECISION.get(machine, "auto"))
     if profile.model == "krea2":
         quantized = record.get("quantized_dit_layers")
         if (type(quantized) is not int or quantized < 0
                 or (quantized > 0) != (series == "vf")):
             raise ValueError("Krea 2 weights do not match the planned benchmark series")
-    seconds = record.get("seconds") if cell.streams == 1 else moss_queue_seconds(record, outputs, profile.steps)
+    seconds = record.get("seconds")
+    if not positive(seconds):
+        raise ValueError("Image CLI returned an invalid duration")
     for output in outputs:
         with output.open("rb") as png:
             if png.read(8) != b"\x89PNG\r\n\x1a\n" or not png.read(1):
                 raise ValueError("Image CLI did not produce a nonempty PNG")
-    return {"seconds": seconds, "memory": memory}
+    return {"seconds": seconds / cell.streams, "memory": memory}
 
 
 def guard_measurement(report, internal, cap, *, require_swap=False):
@@ -395,7 +433,7 @@ def measure_text(binary, model, requests, scratch, lock_fd, cap, max_tokens, qua
         request_file.unlink(missing_ok=True)
 
 
-def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series):
+def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *, series, machine):
     with ExitStack() as cleanup:
         if cell.streams == 1:
             image_path = scratch / "image.png"
@@ -431,7 +469,7 @@ def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *
             if not isinstance(record, dict):
                 raise ValueError("Image CLI returned an invalid receipt")
             memory = guard_measurement(report, record, cap)
-            return image_metrics(record, cell, profile, outputs, memory, series)
+            return image_metrics(record, cell, profile, outputs, memory, series=series, machine=machine)
 
         wall, metrics = run_guarded_output(command, scratch, lock_fd, cap, IMAGE_TIMEOUT, parse)
         return metrics, wall
