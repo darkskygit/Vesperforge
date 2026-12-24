@@ -991,6 +991,8 @@ extern "C" int vf_moss_run_create(
         auto* ch = static_cast<EncodedConditioning*>(cond);
         validate_sigma_schedule(sigmas, sigma_count);
         const auto sampler = sampler_from_raw(sampler_raw);
+        const auto precision = static_cast<Precision>(requested_precision);
+        const bool exact = precision == Precision::exact;
         const int h = height / 16;
         const int w = width / 16;
         auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
@@ -1015,13 +1017,14 @@ extern "C" int vf_moss_run_create(
                 record_dump,
                 release_dit_on_finish,
                 mh->timing,
-                sampler),
+                sampler,
+                exact),
             std::move(noise),
             ch->positive,
             ch->negative,
             std::chrono::steady_clock::now(),
-            static_cast<Precision>(requested_precision),
-            mh->use_nax_f32_out,
+            precision,
+            mh->use_nax_f32_out && !exact,
         };
         *out_run = rh;
         return 0;

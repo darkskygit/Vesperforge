@@ -522,18 +522,9 @@ Array dit_linear(const Weights& w, const Array& x, const std::string& prefix) {
     return linear(w, x, prefix);
 }
 
-bool has_int8_convrot_weights(const Weights& w) {
-    if (!w.validated_convrot_prefixes.empty()) {
-        return true;
-    }
-    for (const auto& [name, tensor] : w.tensors) {
-        if (tensor.dtype() == mx::int8 && name.size() > 7
-            && name.compare(name.size() - 7, 7, ".weight") == 0
-            && w.has(name.substr(0, name.size() - 7) + ".comfy_quant")) {
-            return true;
-        }
-    }
-    return false;
+// The denoiser takes its dtype from the text conditioning. Only the BF16 trunk keeps the encoder's BF16 output.
+Array denoiser_conditioning(const Array& encoded, const DenoiseOptions& options) {
+    return options.bf16_trunk ? encoded : mx::astype(encoded, mx::float32);
 }
 
 bool is_moss_u8_metadata_key(std::string_view name) {
@@ -1372,10 +1363,7 @@ Array run_predicted_residual_step(
 Denoiser::Denoiser(const Weights& weights, const Array& encoded, int height, int width, DenoiseOptions options)
     : w_(weights), pixels_(height * width), options_(options), cos_(0.0f), sin_(0.0f), text_(0.0f) {
     const auto cfg = DitConfig::from_weights(w_);
-    const bool upcast_text = options_.bf16_fused
-        || (!options_.bf16_trunk && has_int8_convrot_weights(w_));
-    const auto input = upcast_text ? mx::astype(encoded, mx::float32) : encoded;
-    auto ctx = build_denoiser_context(w_, cfg, input, height, width);
+    auto ctx = build_denoiser_context(w_, cfg, denoiser_conditioning(encoded, options_), height, width);
     cos_ = std::move(ctx.cos);
     sin_ = std::move(ctx.sin);
     text_ = std::move(ctx.text);
@@ -1687,7 +1675,6 @@ MossModel::MossModel(
       supports_bf16_(supports_bf16) {
     options_.fp16_proj = options_.fp16_proj && supports_bf16_;
     validate_and_prepare_dit_weights(dit_weights_);
-    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
     prescale_block_weights();
 }
 
@@ -1715,7 +1702,6 @@ void MossModel::insert_pristine_tensor(const std::string& name, const NativeTens
 void MossModel::compute_config() {
     cfg_ = DitConfig::from_weights(dit_weights_);
     supports_bf16_ = supports_bf16_projections_for_config(dit_weights_, cfg_);
-    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
 }
 
 void MossModel::finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing) {
@@ -1800,23 +1786,22 @@ bool MossModel::has_exact_dit_weights() const {
 }
 
 void MossModel::begin_exact_restore() {
-    fp16_weight_cache_.clear();
     exact_blocks_pinned_ = true;
     blocks_prescaled_ = false;
 }
 
 void MossModel::finish_exact_restore() {
     validate_and_prepare_dit_weights(dit_weights_);
-    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
 }
 
 void MossModel::restore_exact_weights(Weights loaded) {
     begin_exact_restore();
     for (auto& [name, tensor] : loaded.tensors) {
         dit_weights_.tensors.insert_or_assign(name, std::move(tensor));
+        fp16_weight_cache_.erase(name);
     }
     finish_exact_restore();
-    if (keep_exact_blocks_fp32()) {
+    if (resident_block_fp32_) {
         materialize_dit_weights_for_config(dit_weights_, cfg_, false);
     }
 }
@@ -1856,9 +1841,8 @@ void MossModel::restore_pristine_tensor(
     const std::string& name,
     const NativeTensorBytes& bytes,
     bool is_block) {
-    fp16_weight_cache_.erase(name);
     Array base = array_from_bytes_on_gpu(bytes);
-    if (is_block && keep_exact_blocks_fp32()) {
+    if (is_block && resident_block_fp32_) {
         Array w32 = mx::astype(base, mx::float32);
         mx::eval(w32);
         dit_weights_.tensors.insert_or_assign(name, std::move(w32));
@@ -1866,6 +1850,7 @@ void MossModel::restore_pristine_tensor(
         mx::eval(base);
         dit_weights_.tensors.insert_or_assign(name, std::move(base));
     }
+    fp16_weight_cache_.erase(name);
     if (is_block) {
         prescale_block_weight(name);
     }
@@ -1880,7 +1865,6 @@ void MossModel::apply_lora_to_tensor(
     if (pristine_bytes.dtype == NativeDType::i8 || pristine_bytes.dtype == NativeDType::u8) {
         throw std::runtime_error("LoRA fusion on quantized MOSS weight " + name + " is not supported");
     }
-    fp16_weight_cache_.erase(name);
     Array base = array_from_bytes_on_gpu(pristine_bytes);
     // The BF16 path replays with the resident checkpoint dtype. The prescaled FP16 path uses
     // the exact route's weight representation when it restores weights for replay.
@@ -1889,6 +1873,7 @@ void MossModel::apply_lora_to_tensor(
         : base.dtype();
     Array fused = fuse_tensor_fp32_on_gpu(base, ops, op_count, target_dtype);
     dit_weights_.tensors.insert_or_assign(name, std::move(fused));
+    fp16_weight_cache_.erase(name);
     if (is_block) {
         prescale_block_weight(name);
     }
@@ -1912,7 +1897,8 @@ MossRun::MossRun(
     bool record_dump,
     bool release_dit_on_finish,
     bool timing,
-    Sampler sampler)
+    Sampler sampler,
+    bool exact)
     : model_(model),
       pixels_(height_lat * width_lat),
       sigmas_(std::move(sigmas)),
@@ -1920,23 +1906,21 @@ MossRun::MossRun(
       guidance_(guidance),
       skip_unconditional_(skip_unconditional),
       paired_cfg_(paired && negative_encoded != nullptr && !model.options().bound_high_resolution(pixels_)),
-      use_d1c_(use_d1c),
-      use_nax_f32_out_(use_nax_f32_out),
-      use_fp16_proj_(model.options().fp16_proj && !use_d1c),
-      use_fp16_sdpa_(model.options().fp16_sdpa),
-      use_bf16_fused_(model.options().bf16_fused),
+      use_d1c_(use_d1c && !exact),
+      use_nax_f32_out_(use_nax_f32_out && !exact),
+      use_fp16_proj_(model.options().fp16_proj && !use_d1c && !exact),
+      use_fp16_sdpa_(model.options().fp16_sdpa && !exact),
+      use_bf16_fused_(model.options().bf16_fused && !exact),
       fp32_edge_steps_(fp32_edge_steps),
       cache_delta_(cache_delta),
-      cache_enabled_(use_d1c && cache_delta >= 0.0f
+      cache_enabled_(use_d1c_ && cache_delta >= 0.0f
                      && total_steps_ > cache_warmup_steps + cache_cooldown_steps),
       record_dump_(record_dump),
       release_dit_on_finish_(release_dit_on_finish),
       timing_(timing),
       pos_ctx_(build_denoiser_context(
           model.dit_weights(), model.config(),
-          (use_bf16_fused_ || (!model.options().bf16_trunk && model.has_int8_convrot()))
-              ? mx::astype(positive_encoded, mx::float32)
-              : positive_encoded,
+          denoiser_conditioning(positive_encoded, model.options()),
           height_lat, width_lat)),
       initial_noise_nchw_(initial_noise_nchw),
       latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})),
@@ -1950,12 +1934,19 @@ MossRun::MossRun(
             "MOSS FP16 projections keep only the FP16 block weights and cannot run FP32 edge steps");
     }
     if (negative_encoded != nullptr) {
-        const bool upcast_text = use_bf16_fused_
-            || (!model.options().bf16_trunk && model.has_int8_convrot());
-        const auto input = upcast_text ? mx::astype(*negative_encoded, mx::float32) : *negative_encoded;
-        neg_ctx_.emplace(build_denoiser_context(model.dit_weights(), model.config(), input, height_lat, width_lat));
+        neg_ctx_.emplace(build_denoiser_context(
+            model.dit_weights(), model.config(),
+            denoiser_conditioning(*negative_encoded, model.options()),
+            height_lat, width_lat));
     }
     step_seconds_.reserve(total_steps_);
+    if (exact) {
+        // Like a stock replay, an exact run reads the exact block weights. When the model holds only their
+        // FP16 copies, the owner restores them before the first `advance`.
+        model_.acquire_exact_replay();
+        holding_exact_replay_ = true;
+        awaiting_exact_weights_ = !model_.has_exact_dit_weights();
+    }
 }
 
 MossRun::~MossRun() {
@@ -2059,7 +2050,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         throw std::invalid_argument("MossRun::advance requires max_blocks >= 1");
     }
     if (awaiting_exact_weights_ && !model_.has_exact_dit_weights()) {
-        throw std::runtime_error("MOSS stock replay needs the exact DiT weights restored first");
+        throw std::runtime_error("MOSS exact run or stock replay needs the exact DiT weights restored first");
     }
 
     size_t budget = max_blocks;

@@ -230,6 +230,16 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         assert_eq!(caps["weights_digest"].as_str().unwrap().len(), 64);
         if model == "moss-image" {
             assert_eq!(caps["cfg"]["fixed"], 3.0);
+            assert_eq!(caps["steps"]["fixed"], 50);
+            assert_eq!(caps["samplers"], json!(["flow_euler"]));
+            assert_eq!(caps["precision"], json!({"default": "auto", "modes": [
+                {"name": "exact", "steps": 50, "sampler": "flow_euler", "preview": false},
+                {"name": "auto", "steps": 50, "sampler": "flow_euler", "preview": false},
+                {"name": "fast", "steps": 30, "sampler": "unipc", "preview": false},
+                {"name": "veryfast", "steps": 15, "sampler": "unipc", "preview": true},
+            ]}));
+        } else {
+            assert_eq!(caps["precision"], Value::Null);
         }
         if model == "h3-image" {
             assert_eq!(caps["steps"]["fixed"], 6);
@@ -292,6 +302,10 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         ("steps", json!(20), "/steps"),
         ("cfg", json!(4.0), "/cfg"),
         ("sampler", json!("euler"), "/sampler"),
+        ("precision", json!("fast"), "/steps"),
+        ("precision", json!("veryfast"), "/steps"),
+        ("precision", json!("lossy"), "/precision"),
+        ("precision", json!(1), "/precision"),
     ] {
         let mut request = json!({
             "model": "moss-image", "prompt": "test", "size": "256x256",
@@ -303,6 +317,27 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         let report = plan(&client, &base, request).await;
         assert_eq!(report["valid"], false, "{report}");
         assert_eq!(report["issues"][0]["pointer"], pointer);
+    }
+
+    // A plan reports the resolved settings, and its effective settings replay as an explicit request.
+    for (precision, name, steps, sampler) in [
+        (Value::Null, "auto", 50, "flow_euler"),
+        (json!("veryfast"), "veryfast", 15, "unipc"),
+        (json!("auto"), "auto", 50, "flow_euler"),
+        (json!("fast"), "fast", 30, "unipc"),
+        (json!("exact"), "exact", 50, "flow_euler"),
+    ] {
+        let mut request = json!({
+            "model": "moss-image", "prompt": "test", "size": "256x256", "precision": precision,
+        });
+        for _ in 0..2 {
+            let report = plan(&client, &base, request.clone()).await;
+            assert_eq!(report["valid"], true, "{report}");
+            for (key, value) in [("precision", json!(name)), ("steps", json!(steps)), ("sampler", json!(sampler))] {
+                assert_eq!(report["effective"][key], value, "{report}");
+                request[key] = value;
+            }
+        }
     }
 
     let first_omitted = format!("{}中文 test  ", "中文 test ".repeat(255));

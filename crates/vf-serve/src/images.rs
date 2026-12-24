@@ -941,6 +941,13 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
                 .map_err(|_| invalid("Invalid cfg").at("/cfg"))?,
             sampler: serde_json::from_value(value["sampler"].clone())
                 .map_err(|_| invalid("Invalid sampler").at("/sampler"))?,
+            precision: match &value["precision"] {
+                Value::Null => None,
+                Value::String(precision) => {
+                    Some(precision.parse().map_err(|error: String| invalid(error).at("/precision"))?)
+                }
+                _ => return Err(invalid("Image precision must be a string").at("/precision")),
+            },
         },
     })
 }
@@ -1373,6 +1380,15 @@ mod tests {
         fn digest(&self, id: &str) -> String {
             self.app.device.weights_digest(id).unwrap()
         }
+    }
+
+    #[test]
+    fn absent_precision_keeps_the_hashed_request_shape() {
+        use vesperforge::precision::ImagePrecision;
+        let mut options = crate::backend::GenerationOptions { steps: Some(50), ..Default::default() };
+        assert_eq!(json!(options), json!({"steps": 50, "cfg": null, "sampler": null}));
+        options.precision = Some(ImagePrecision::VeryFast);
+        assert_eq!(json!(options)["precision"], "veryfast");
     }
 
     #[tokio::test(start_paused = true)]

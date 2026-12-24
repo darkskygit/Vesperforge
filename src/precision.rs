@@ -60,6 +60,57 @@ impl fmt::Display for PrecisionMode {
     }
 }
 
+/// Requested precision of one image. Text requests use [`PrecisionMode`], which has no `veryfast`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImagePrecision {
+    Exact,
+    #[default]
+    Auto,
+    Fast,
+    VeryFast,
+}
+
+impl ImagePrecision {
+    pub const ALL: [Self; 4] = [Self::Exact, Self::Auto, Self::Fast, Self::VeryFast];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::VeryFast => "veryfast",
+        }
+    }
+}
+
+impl From<PrecisionMode> for ImagePrecision {
+    fn from(mode: PrecisionMode) -> Self {
+        match mode {
+            PrecisionMode::Exact => Self::Exact,
+            PrecisionMode::Auto => Self::Auto,
+            PrecisionMode::Fast => Self::Fast,
+        }
+    }
+}
+
+impl FromStr for ImagePrecision {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|precision| precision.as_str() == value)
+            .ok_or_else(|| format!("Image precision must be exact, auto, fast or veryfast, not {value:?}"))
+    }
+}
+
+impl fmt::Display for ImagePrecision {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output.write_str(self.as_str())
+    }
+}
+
 /// Bit set of lossy knobs. Keep in sync with `native/precision.hpp`.
 ///
 /// Bit ranges:
@@ -1361,6 +1412,22 @@ mod tests {
         assert_eq!(mode, PrecisionMode::Fast);
         assert!(serde_json::from_str::<PrecisionMode>("\"lossy\"").is_err());
         assert_eq!(PrecisionMode::default(), PrecisionMode::Auto);
+    }
+
+    #[test]
+    fn only_images_accept_veryfast() {
+        for precision in ImagePrecision::ALL {
+            assert_eq!(precision.as_str().parse(), Ok(precision));
+            assert_eq!(serde_json::to_value(precision).unwrap(), precision.as_str());
+        }
+        assert!("VeryFast".parse::<ImagePrecision>().is_err());
+        assert_eq!(ImagePrecision::default(), ImagePrecision::Auto);
+        for mode in [PrecisionMode::Exact, PrecisionMode::Auto, PrecisionMode::Fast] {
+            assert_eq!(ImagePrecision::from(mode).as_str(), mode.as_str());
+        }
+        let error = "veryfast".parse::<PrecisionMode>().unwrap_err();
+        assert_eq!(error, "--precision must be auto, exact or fast, not \"veryfast\"");
+        assert!(serde_json::from_str::<PrecisionMode>("\"veryfast\"").is_err());
     }
 
     #[test]

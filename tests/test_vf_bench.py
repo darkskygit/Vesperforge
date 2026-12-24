@@ -984,6 +984,10 @@ class RunnerTests(unittest.TestCase):
             ("cfg", {"cfg": 1.0}, "planned cfg"),
             ("shift", {"shift": 3.0}, "planned shift"),
             ("run precision", {"precision": fast}, "planned precision"),
+            *((f"{tier} preset", {"precision": {"requested": tier, "used": "auto"}, "steps": steps, "sampler": "unipc"},
+               "planned model, size and steps") for tier, steps in (("fast", 30), ("veryfast", 15))),
+            *((f"{tier} at 50 Euler steps", {"precision": {"requested": tier, "used": "auto"}}, "planned precision")
+              for tier in ("fast", "veryfast")),
             ("cache delta", {"fast_cache_delta": 0.1}, "approximation or adapter"),
             ("missing cache delta", {"fast_cache_delta": ...}, "approximation or adapter"),
             ("edge steps", {"d1c_fp32_edge_steps": 2}, "approximation or adapter"),
@@ -994,6 +998,8 @@ class RunnerTests(unittest.TestCase):
             ("seed", {"seed": 7}, "did not use seed"),
             ("exact", {"precision": exact}, "planned precision"),
             ("fast", {"precision": fast}, "planned precision"),
+            *((f"requested {tier}", {"precision": {"requested": tier, "used": "auto"}}, "planned precision")
+              for tier in ("fast", "veryfast")),
             ("missing precision", {"precision": ...}, "planned precision"),
             ("short run", {"full_steps": 49}, "all 50 denoising steps"),
             ("missing steps", {"full_steps": ...}, "all 50 denoising steps"),

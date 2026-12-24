@@ -119,7 +119,7 @@ approved scope.
 | Exception | Qualified route | Reference and exact boundaries |
 | --- | --- | --- |
 | QSA sparse prefill | Sparse attention on NAX and non-NAX Metal. | Attention output matches stock within tolerance. Block selection and chunk and cohort self-consistency remain bit-exact. |
-| MOSS-Image BF16 block projections | Native BF16 block projections with an FP32 residual trunk in `auto`. | `exact` keeps the TF32/FP32 projection path. |
+| MOSS-Image BF16 block projections | Native BF16 block projections with an FP32 residual trunk in `auto`, `fast` and `veryfast`. | `exact` keeps the TF32/FP32 projection path. |
 | Ling-3.2 fused Metal kernels (`C_BAILING_PREFILL` for prefill) | Paged Flash-MLA and block-FP8 matrix MoE in `auto` and `fast` prefill. Two-pass paged MLA decode. | Long `exact` prefills use the reference. Decode matches FP32 within tolerance and keeps bit-exact single-row, batched and NextN verification parity. |
 | ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`) | Metal 4 NAX 4-SG Split-D prefill attention and absorbed BF16 MLA matmul in `auto` and `fast`. | Prefill matches FP32 within tolerance. The `exact` plan, decode and DSpark verification use FP32/reference paths. |
 | DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`) | Compatible sparse attention with at least 16 prefill rows on NAX. | Matches FP32 within tolerance. Shorter chunks, decode and `exact` keep exact kernels. |

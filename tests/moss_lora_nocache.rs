@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Value, json};
 use vesperforge::moss::{
     DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
-    MossModel, MossRunRequest,
+    MossModel, MossRunRequest, MossSampler,
 };
 use vesperforge::moss_lora::{
     AcquireOutcome, AdapterOpKind, AlphaSource, LoraError, MossLoraLayer, PRISTINE_PAGE_SIZE,
@@ -1072,6 +1072,8 @@ fn gpu_switch_chain_zero_ulp_restore_and_advance_parity() {
     let custom_sigmas = [1.0f32, 0.72, 0.31, 0.0];
     let req = MossRunRequest {
         sigmas: Some(&custom_sigmas),
+        sampler: MossSampler::Euler,
+        precision: DenoisePrecision::Exact,
         seed: 42,
         width: 16,
         height: 16,
@@ -1266,6 +1268,8 @@ fn paired_non_precast_non_block_lora_bf16_conditioning_and_advance6() {
     let custom_sigmas = [1.0f32, 0.65, 0.25, 0.0];
     let req = MossRunRequest {
         sigmas: Some(&custom_sigmas),
+        sampler: MossSampler::Euler,
+        precision: DenoisePrecision::Exact,
         seed: 7,
         width: 16,
         height: 16,

@@ -26,7 +26,7 @@ Upscale accepts one input image and a model-specific scale.
 `GET /v1/models` and `GET /v1/models/{id}` include `image_capabilities` for
 image and upscale models. Generation capabilities include the supported
 operations, dimension limits, aspect presets, step and CFG limits, samplers,
-adapter support, prompt token limits and the checkpoint digest. Upscalers
+precision modes, adapter support, prompt token limits and the checkpoint digest. Upscalers
 advertise the `upscale` operation.
 
 `GET /vf/v1/loras` lists all regular `.safetensors` files in each configured
@@ -53,7 +53,7 @@ configured upscaler. Discover the loaded model's limits before submitting.
 
 | Model | Dimensions per side | Steps | CFG and sampler |
 | --- | --- | --- | --- |
-| MOSS-Image | 256 to 2048, multiples of 16 | 50 | CFG 3.0, `flow_euler` |
+| MOSS-Image | 256 to 2048, multiples of 16 | Set by `precision` | CFG 3.0, sampler set by `precision` |
 | Anima | 16 to 4096, multiples of 16 | 1 to 1000 | Finite CFG >= 0, `euler` or `er_sde` |
 | Krea 2 | 16 to 4096, multiples of 16 | 1 to 1000 | Finite CFG >= 1, `euler` or `er_sde` |
 | MiniMax-H3-Image | 32 to 4096, multiples of 32 | Six PDD steps | Any `cfg` returns HTTP 400. The only accepted sampler is `pdd`. |
@@ -69,6 +69,31 @@ When Anima (512 tokens) or Krea 2 (473 user tokens) truncates a prompt,
 text begins in the original field named by the warning's JSON Pointer.
 If that offset lands inside a character, it moves back to the character's
 start. Anima reports the earlier offset from its two encoders.
+
+### Precision
+
+MOSS-Image requests accept an optional `precision` in job submission, planning and `/v1/images/generations`.
+It selects the projection route and the schedule for that request only.
+
+| `precision` | Projections | HTTP sampler | Steps | Use |
+| --- | --- | --- | --- | --- |
+| `exact` | TF32/FP32 | `flow_euler` | 50 | Reference output |
+| `auto` | BF16 | `flow_euler` | 50 | Default |
+| `fast` | BF16 | `unipc` | 30 | Fewer steps with a different trajectory |
+| `veryfast` | BF16 | `unipc` | 15 | Preview |
+
+A request without `precision` uses the model's configured `precision`, which defaults to `auto`. That setting
+accepts `exact`, `auto` or `fast`. A model configured as `exact` keeps its TF32/FP32 projections for every request,
+and `precision` then only selects the schedule. An 8-bit checkpoint also keeps its exact projections.
+
+Without LoRA adapters, an `exact` request to a model configured as `auto` or `fast` matches a model configured as
+`exact` bit for bit. Adapters fuse at the precision the model is configured with. Configure the model as `exact` to
+fuse them in FP32, which hosts with 64 GiB or more use.
+
+`image_capabilities.precision` lists the default and the steps, sampler and `preview` flag of each mode. It is `null`
+for Anima, Krea 2 and MiniMax-H3-Image, which reject `precision`. An unknown mode returns HTTP 400 at `/precision`. A
+`steps` or `sampler` value that differs from the selected mode returns HTTP 400 at that field. The `effective` settings
+name the resolved mode.
 
 ## Retries and progress
 
@@ -136,9 +161,13 @@ on stdout. Use `--no-metadata` to omit the UTF-8 `vesperforge` PNG
 `iTXt` record and `-q` / `--quiet` to suppress stderr warnings.
 
 - MOSS-Image discovers components under `DiffusionModels/`, `TextEncoders/`
-  and `VAE/`. Its CLI defaults to 50-step Euler. `--sampler unipc` uses
-  a second-order predictor-corrector with a different trajectory. Use
-  `--precision exact` for TF32/FP32 weights.
+  and `VAE/`. `--precision exact|auto|fast|veryfast` selects a mode from
+  the [precision table](#precision), and the CLI names the samplers `euler`
+  and `unipc`. `exact` and `auto` accept explicit `--steps`, `--sampler` and
+  `--sigmas`. `fast` and `veryfast` reject values that differ from the mode.
+  `fast` with `--fast-cache-delta` runs the experimental step cache instead
+  and keeps 50-step Euler unless you set `--steps` or `--sampler`. The receipt
+  reports the requested and used precision, sampler and step counts.
 - MiniMax-H3-Image uses the official Diffusers `text_encoder/`,
   `transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories.
 - Anima accepts Diffusers directories or single-file SafeTensors and

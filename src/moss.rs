@@ -15,6 +15,7 @@ use crate::moss_lora::{
     AdapterOpKind, LoraOp, LoraPlan, MossLoraLayer, PristineSource, SafetensorsDType,
     TargetModel, VariantKey, VariantLease, VariantLeaseManager, normalize_lora_layers,
 };
+use crate::precision::ImagePrecision;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -59,6 +60,7 @@ pub struct ImageRequest<'a> {
     pub positive: &'a [u32],
     pub negative: &'a [u32],
     pub sigmas: &'a [f32],
+    pub sampler: MossSampler,
     pub seed: u64,
     pub width: i32,
     pub height: i32,
@@ -127,6 +129,29 @@ impl MossSampler {
     }
 }
 
+/// Settings of one image request, resolved from its precision. The resident model never stores them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImagePlan {
+    pub precision: ImagePrecision,
+    /// Numeric route of the block projections. `fast` and `veryfast` only shorten the schedule.
+    pub route: DenoisePrecision,
+    pub sampler: MossSampler,
+    pub steps: usize,
+}
+
+impl ImagePlan {
+    pub const fn new(precision: ImagePrecision) -> Self {
+        let (route, sampler, steps) = match precision {
+            ImagePrecision::Exact => (DenoisePrecision::Exact, MossSampler::Euler, 50),
+            ImagePrecision::Auto => (DenoisePrecision::Auto, MossSampler::Euler, 50),
+            ImagePrecision::Fast => (DenoisePrecision::Auto, MossSampler::UniPc, 30),
+            ImagePrecision::VeryFast => (DenoisePrecision::Auto, MossSampler::UniPc, 15),
+        };
+        Self { precision, route, sampler, steps }
+    }
+}
+
+/// Settings that shape the loaded weights and the experimental routes of a model.
 #[derive(Clone, Copy, Default)]
 pub struct DenoiseOptions {
     pub route: DenoiseRoute,
@@ -134,7 +159,6 @@ pub struct DenoiseOptions {
     pub fp32_edge_steps: usize,
     pub cache_delta: Option<f32>,
     pub experimental_d1c: bool,
-    pub sampler: MossSampler,
 }
 
 #[derive(Clone)]
@@ -210,6 +234,11 @@ pub struct MossImageFrame {
 /// Request parameters for stateful `MossRun` execution.
 pub struct MossRunRequest<'a> {
     pub sigmas: Option<&'a [f32]>,
+    pub sampler: MossSampler,
+    /// `Exact` runs the exact route on any model. A model opened with `Exact` keeps that route for every run.
+    /// Without LoRA adapters an exact run matches a model opened with `Exact` bit for bit. Adapters fuse at the
+    /// precision the model was opened with, so FP32 fusion needs a model opened with `Exact`.
+    pub precision: DenoisePrecision,
     pub seed: u64,
     pub width: i32,
     pub height: i32,
@@ -862,8 +891,8 @@ impl MossModel {
     }
 
     /// Restore every DiT tensor in its exact form from the `F_NOCACHE` `PristineSource`, with the active
-    /// LoRA plan fused again. A stock replay needs this after the model kept only the FP16 block weights or
-    /// released the DiT before the VAE decode.
+    /// LoRA plan fused again. An exact run or a stock replay needs this after the model kept only the FP16
+    /// block weights or released the DiT before the VAE decode.
     fn restore_exact_weights(&self) -> Result<()> {
         unsafe {
             vf_moss_model_gpu_fence(self.ptr.as_ptr());
@@ -1180,12 +1209,12 @@ impl MossModel {
                 request.height,
                 request.guidance,
                 request.skip_unconditional.unwrap_or(-1),
-                self.options.precision as i32,
+                request.precision as i32,
                 self.options.fp32_edge_steps,
                 self.options.cache_delta.unwrap_or(-1.0),
                 request.dump.is_some(),
                 release_dit_on_finish,
-                self.options.sampler as i32,
+                request.sampler as i32,
                 &mut raw_run,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -1200,7 +1229,7 @@ impl MossModel {
         let run_ptr = NonNull::new(raw_run).ok_or("null MOSS run handle")?;
         let steps = sigmas.len() - 1;
         let _ = self.paired;
-        Ok(MossRun {
+        let run = MossRun {
             ptr: run_ptr,
             _model: self,
             _lease: lease,
@@ -1214,7 +1243,12 @@ impl MossModel {
                 blocks_per_step: 0,
                 blocks_executed_in_call: 0,
             },
-        })
+        };
+        // An exact run cannot start on a model that holds only the FP16 block weights.
+        if unsafe { vf_moss_run_awaits_exact_weights(run.ptr.as_ptr()) } {
+            run._model.restore_exact_weights()?;
+        }
+        Ok(run)
     }
 }
 
@@ -1287,7 +1321,7 @@ impl OwnedMossRun {
         if !progress.done && unsafe { vf_moss_run_awaits_exact_weights(self.ptr.as_ptr()) } {
             self._model
                 .try_borrow()
-                .map_err(|_| "MOSS model is borrowed during a stock replay restore")?
+                .map_err(|_| "MOSS model is borrowed while an exact run or stock replay restores its weights")?
                 .restore_exact_weights()?;
         }
         self.last_progress = progress;
@@ -1529,7 +1563,7 @@ pub fn generate_with_options(
         fp32_edge_steps: options.fp32_edge_steps,
         cache_delta: options.cache_delta.unwrap_or(-1.0),
         experimental_d1c: options.experimental_d1c,
-        sampler: options.sampler,
+        sampler: input.sampler,
     };
     let mut error = [0u8; 2048];
     let _cache = image_cache_lease(input.width, input.height)?;
@@ -1590,6 +1624,8 @@ pub fn generate_with_options_and_loras(
         let img_started = Instant::now();
         let req = MossRunRequest {
             sigmas: Some(input.sigmas),
+            sampler: input.sampler,
+            precision: options.precision,
             seed: item.seed,
             width: input.width,
             height: input.height,
@@ -1824,6 +1860,18 @@ mod tests {
         assert_eq!(MossSampler::parse("  UniPc  ").unwrap(), MossSampler::UniPc);
         assert!(MossSampler::parse("ddim").is_err());
         assert!(MossSampler::parse("").is_err());
+    }
+
+    #[test]
+    fn image_plan_separates_the_precision_from_the_numeric_route() {
+        for (precision, route, sampler, steps) in [
+            (ImagePrecision::Exact, DenoisePrecision::Exact, MossSampler::Euler, 50),
+            (ImagePrecision::Auto, DenoisePrecision::Auto, MossSampler::Euler, 50),
+            (ImagePrecision::Fast, DenoisePrecision::Auto, MossSampler::UniPc, 30),
+            (ImagePrecision::VeryFast, DenoisePrecision::Auto, MossSampler::UniPc, 15),
+        ] {
+            assert_eq!(ImagePlan::new(precision), ImagePlan { precision, route, sampler, steps });
+        }
     }
 
     #[test]

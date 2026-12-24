@@ -586,11 +586,13 @@ bool test_stock_replay_restores_exact_weights() {
                 ok = expect(model->dit_weights().tensors.empty() && resident_dit_bytes(*model) == 0,
                             label + " releases the DiT after the replay") && ok;
             } else {
-                // Verify restored block weights keep the exact route's dtype (FP32 under precast, BF16 otherwise).
-                const mx::Dtype want_dtype = precast ? mx::float32 : mx::bfloat16;
+                // Restored block weights keep the checkpoint dtype. Precast LoRA targets stay fused in FP32.
                 bool dtype_ok = model->has_exact_dit_weights();
                 for (const auto& name : block_names()) {
-                    dtype_ok = dtype_ok && model->dit_weights().get(name).dtype() == want_dtype;
+                    const bool fused = c.with_lora
+                        && (name == "layers.0.proj.qkv.weight" || name == "layers.1.proj.o.weight");
+                    dtype_ok = dtype_ok && model->dit_weights().get(name).dtype()
+                        == (precast && fused ? mx::float32 : mx::bfloat16);
                 }
                 ok = expect(dtype_ok, label + " restored exact block weight dtype") && ok;
                 // The resident model returns to its single FP16 copy and serves a clean run bitwise.

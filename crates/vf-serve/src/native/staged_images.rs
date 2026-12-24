@@ -111,6 +111,9 @@ impl StagedImage {
             StagedImagePaths::Krea2(_) => "krea2",
             StagedImagePaths::H3(_) => "h3-image",
         };
+        if let Some(precision) = options.precision {
+            return Err(invalid(format!("Image family {family} does not support precision {precision}")).at("/precision"));
+        }
         let h3 = family == "h3-image";
         let caps = image_limits(family);
         if let vesperforge::protocol::ImageSizeSpec::AspectPreset { max_side, .. } = job.size

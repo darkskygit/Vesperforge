@@ -250,7 +250,6 @@ public:
     bool precast_f32() const { return precast_f32_; }
     bool resident_block_fp32() const { return resident_block_fp32_; }
     bool supports_bf16() const { return supports_bf16_; }
-    bool has_int8_convrot() const { return has_int8_convrot_; }
     bool has_vae_loaded() const { return vae_weights_.has_value(); }
 
     void set_vae_weights(Weights vae_weights);
@@ -263,8 +262,10 @@ public:
 
     // True when every block weight is resident in its exact form, which a stock replay reads.
     bool has_exact_dit_weights() const;
-    // Drop the FP16 copies and keep the block weights restored after this call in their exact form until
-    // the next FP16 step prescales them again. The owner then restores every DiT tensor from disk.
+    // Keep the block weights restored after this call in their exact form until the next FP16 step prescales
+    // them again. The owner then restores every DiT tensor from disk. Each restored tensor replaces its FP16
+    // copy, so a restore that fails halfway leaves one usable form of every weight. Block weights return in the
+    // checkpoint dtype unless the model keeps them resident in FP32.
     void begin_exact_restore();
     void finish_exact_restore();
     void restore_exact_weights(Weights loaded);
@@ -286,9 +287,6 @@ public:
         bool is_block);
 
 private:
-    bool keep_exact_blocks_fp32() const {
-        return resident_block_fp32_ || (exact_blocks_pinned_ && exact_block_fp32_);
-    }
     void prescale_block_weight(const std::string& name);
     void prescale_block_weights();
 
@@ -302,7 +300,6 @@ private:
     bool exact_block_fp32_;
     bool resident_block_fp32_;
     bool supports_bf16_;
-    bool has_int8_convrot_ = false;
     bool exact_blocks_pinned_ = false;
     bool blocks_prescaled_ = false;
     size_t active_exact_replays_ = 0;
@@ -328,7 +325,8 @@ public:
         bool record_dump,
         bool release_dit_on_finish,
         bool timing,
-        Sampler sampler = Sampler::euler);
+        Sampler sampler = Sampler::euler,
+        bool exact = false);
     ~MossRun();
     MossRun(const MossRun&) = delete;
     MossRun& operator=(const MossRun&) = delete;
@@ -350,7 +348,8 @@ public:
     const Array& latent() const { return latent_; }
     const Array& image() const;
     bool is_done() const { return done_; }
-    // A stock replay is waiting for the owner to restore the exact DiT weights (`MossModel::has_exact_dit_weights`).
+    // An exact run or a stock replay is waiting for the owner to restore the exact DiT weights
+    // (`MossModel::has_exact_dit_weights`).
     bool awaits_exact_weights() const { return awaiting_exact_weights_; }
 
     double first_step_seconds() const;

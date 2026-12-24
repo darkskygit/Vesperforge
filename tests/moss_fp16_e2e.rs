@@ -9,10 +9,11 @@ use std::{
 
 use serde_json::{Value, json};
 use vesperforge::moss::{
-    DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
-    MossModel, MossRunRequest, MossSampler,
+    DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, ImagePlan, MossConditioning,
+    MossModel, MossRun, MossRunRequest, MossSampler, sgm_uniform_sigmas,
 };
 use vesperforge::moss_lora::{MossLoraLayer, SafetensorsDType};
+use vesperforge::precision::ImagePrecision;
 
 // Tests in this file set process environment variables, so they run one at a time.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -375,6 +376,8 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         let mut model = MossModel::open(&dit_path, Some(&vae_path), opts).unwrap();
         let req = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision,
             seed: 42,
             width: 128,
             height: 128,
@@ -585,6 +588,8 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         // Full advance(usize::MAX) must be bitwise identical to chunked advance(6).
         let req_normal = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision: DenoisePrecision::Auto,
             seed: 42,
             width: 128,
             height: 128,
@@ -608,6 +613,8 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         // Hot-swap to extreme OOB dynamic-range LoRA -> triggers GPU operator fallback without clamping.
         let req_oob = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision: DenoisePrecision::Auto,
             seed: 42,
             width: 128,
             height: 128,
@@ -724,6 +731,8 @@ fn fp16_replay_and_edge_steps_match_exact_lora_fusion() {
             MossModel::open(&tmp.path(&format!("dit_{checkpoint}.safetensors")), Some(&vae), opts).unwrap();
         let req = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: MossSampler::Euler,
+            precision: case.precision,
             seed: 42,
             width: 128,
             height: 128,
@@ -921,7 +930,6 @@ fn resident_and_single_image_replay_match_exact() {
                 let opts = DenoiseOptions {
                     route: DenoiseRoute::Paired,
                     precision,
-                    sampler,
                     ..Default::default()
                 };
                 let truncate_checkpoint = bf16 && !single;
@@ -936,6 +944,8 @@ fn resident_and_single_image_replay_match_exact() {
                 let dump = tmp.path(&format!("{label}.safetensors"));
                 let req = MossRunRequest {
                     sigmas: Some(&sigmas),
+                    sampler,
+                    precision,
                     seed: 42,
                     width: 128,
                     height: 128,
@@ -990,4 +1000,188 @@ fn resident_and_single_image_replay_match_exact() {
             }
         }
     }
+}
+
+fn plan_request<'a>(sigmas: &'a [f32], plan: ImagePlan, loras: &'a [MossLoraLayer]) -> MossRunRequest<'a> {
+    MossRunRequest {
+        sigmas: Some(sigmas),
+        sampler: plan.sampler,
+        precision: plan.route,
+        seed: 42,
+        width: 128,
+        height: 128,
+        guidance: 3.0,
+        skip_unconditional: None,
+        noise: None,
+        dump: None,
+        loras,
+    }
+}
+
+// One resident model serves every image precision in turn. Each run matches the same request on a new model, so the
+// schedule, the sampler history, the numeric route and the restored weights of one request never reach the next.
+// The BF16 conditioning is what the text encoder of a BF16 checkpoint returns.
+#[test]
+fn resident_model_isolates_the_plan_of_each_request() {
+    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("moss_image_plan");
+    let (hidden, text_in) = (256usize, 256usize);
+    let dit = tmp.path("dit.safetensors");
+    let vae = tmp.path("vae.safetensors");
+    build_synthetic_checkpoint(&dit, &vae, 2, hidden, 128, 512, text_in, 128, false, [0.0; 3]);
+    let lora_path = tmp.path("lora.safetensors");
+    write_safetensors(
+        &lora_path,
+        vec![TensorSpec {
+            name: "layers.0.proj.o.diff",
+            dtype: "F32",
+            shape: vec![hidden, hidden],
+            bytes: make_f32_bytes(&deterministic_vec(hidden * hidden, 93, 1.0e-2)),
+        }],
+    );
+    let lora = [MossLoraLayer { path: lora_path.to_string_lossy().into_owned(), scale: 1.0 }];
+    let pos_cond = deterministic_vec(4 * text_in, 731, 0.25);
+    let neg_cond = deterministic_vec(4 * text_in, 732, 0.25);
+    let cond = MossConditioning::from_synthetic_bf16(
+        &pos_cond,
+        4,
+        text_in as i32,
+        Some((&neg_cond, 4, text_in as i32)),
+    )
+    .unwrap();
+
+    let open_file = |path: &Path, route, precision| {
+        let options = DenoiseOptions { route, precision, ..Default::default() };
+        MossModel::open(path, Some(&vae), options).unwrap()
+    };
+    let open = |route, precision| open_file(&dit, route, precision);
+    let finish = |mut run: MossRun<'_>, plan: ImagePlan| {
+        while !run.advance(DEFAULT_MOSS_MAX_BLOCKS).unwrap().done {}
+        let frame = run.take_image_frame().unwrap();
+        let receipt = run.write_outputs(&tmp.path("plan.png"), None).unwrap();
+        assert_eq!((receipt.full_steps, receipt.cached_steps), (plan.steps, 0), "{plan:?}");
+        assert_eq!(receipt.nonfinite_fallbacks, 0, "{plan:?}");
+        (bits(&frame.rgb_f32), receipt.precision_used)
+    };
+    let render = |model: &mut MossModel, plan: ImagePlan, loras: &[MossLoraLayer]| {
+        let sigmas = sgm_uniform_sigmas(plan.steps, 5.0);
+        finish(model.start_run(&plan_request(&sigmas, plan, loras), &cond).unwrap(), plan)
+    };
+    let block_dtypes = |model: &MossModel| {
+        ["qkv", "o", "ffn_up_gate", "ffn_down"]
+            .map(|part| model.weight_dtype(&format!("layers.0.proj.{part}.weight")).unwrap())
+    };
+    let exact_plan = ImagePlan::new(ImagePrecision::Exact);
+    let auto_plan = ImagePlan::new(ImagePrecision::Auto);
+
+    // The encoder returns BF16, and an exact run embeds it in FP32. The same values as FP32 give the same pixels.
+    let widen = |values: &[f32]| -> Vec<f32> {
+        values.iter().map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(*v)) << 16)).collect()
+    };
+    let (pos_f32, neg_f32) = (widen(&pos_cond), widen(&neg_cond));
+    let cond_f32 =
+        MossConditioning::from_synthetic_f32(&pos_f32, 4, text_in as i32, Some((&neg_f32, 4, text_in as i32)))
+            .unwrap();
+    let sigmas = sgm_uniform_sigmas(exact_plan.steps, 5.0);
+    for precision in [DenoisePrecision::Exact, DenoisePrecision::Auto] {
+        let mut model = open(DenoiseRoute::Paired, precision);
+        let run = model.start_run(&plan_request(&sigmas, exact_plan, &[]), &cond_f32).unwrap();
+        let embedded_f32 = finish(run, exact_plan);
+        let embedded_bf16 = render(&mut model, exact_plan, &[]);
+        assert!(embedded_f32 == embedded_bf16, "exact embeds the conditioning in FP32, opened with {precision:?}");
+    }
+
+    let mut exact_images = Vec::new();
+    for (route_name, route) in [("paired", DenoiseRoute::Paired), ("precast", DenoiseRoute::PairedPrecast)] {
+        let exact = render(&mut open(route, DenoisePrecision::Exact), exact_plan, &[]);
+        for (fp16, keep_o) in [(None, None), (Some("1"), None), (Some("1"), Some("1"))] {
+            let what = format!("{route_name} fp16={fp16:?} keep_o={keep_o:?}");
+            let _env = EnvGuard::set(&[
+                ("VESPERFORGE_MOSS_BF16_FUSED", None),
+                ("VESPERFORGE_MOSS_FP16_PROJ", fp16),
+                ("VESPERFORGE_MOSS_FP16_SDPA", fp16),
+                ("VESPERFORGE_MOSS_FP16_KEEP_O_FP32", keep_o),
+                ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
+            ]);
+            let mut resident = open(route, DenoisePrecision::Auto);
+            let opened_dtypes = block_dtypes(&resident);
+            let auto = render(&mut open(route, DenoisePrecision::Auto), auto_plan, &[]);
+            for precision in [
+                ImagePrecision::VeryFast,
+                ImagePrecision::Auto,
+                ImagePrecision::Exact,
+                ImagePrecision::Fast,
+                ImagePrecision::Auto,
+            ] {
+                let plan = ImagePlan::new(precision);
+                let shared = render(&mut resident, plan, &[]);
+                assert_eq!(shared.1, plan.route, "{what} {precision}");
+                let fresh = match precision {
+                    ImagePrecision::Exact => exact.clone(),
+                    ImagePrecision::Auto => auto.clone(),
+                    _ => render(&mut open(route, plan.route), plan, &[]),
+                };
+                assert!(shared == fresh, "{what} {precision}: pixels");
+                if precision == ImagePrecision::Exact {
+                    assert_eq!(block_dtypes(&resident), [SafetensorsDType::BF16; 4], "{what}: restored weights");
+                } else {
+                    assert_eq!(block_dtypes(&resident), opened_dtypes, "{what} {precision}: resident weights");
+                }
+            }
+        }
+        exact_images.push(exact.0);
+    }
+    assert!(exact_images[0] == exact_images[1], "exact pixels depend on the route");
+
+    let _env = EnvGuard::set(&[
+        ("VESPERFORGE_MOSS_BF16_FUSED", None),
+        ("VESPERFORGE_MOSS_FP16_PROJ", None),
+        ("VESPERFORGE_MOSS_FP16_SDPA", None),
+        ("VESPERFORGE_MOSS_FP16_KEEP_O_FP32", None),
+        ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
+    ]);
+
+    // Adapters fuse at the precision the model was opened with, also for an exact request.
+    let mut auto_model = open(DenoiseRoute::PairedPrecast, DenoisePrecision::Auto);
+    let fused_bf16 = render(&mut auto_model, exact_plan, &lora);
+    assert_eq!(fused_bf16.1, DenoisePrecision::Exact);
+    assert_eq!(auto_model.weight_dtype("layers.0.proj.o.weight").unwrap(), SafetensorsDType::BF16);
+    let paired = render(&mut open(DenoiseRoute::Paired, DenoisePrecision::Exact), exact_plan, &lora);
+    assert!(fused_bf16 == paired, "an exact request reads the BF16 fusion");
+    let mut exact_model = open(DenoiseRoute::PairedPrecast, DenoisePrecision::Exact);
+    let fused_f32 = render(&mut exact_model, exact_plan, &lora);
+    assert_eq!(exact_model.weight_dtype("layers.0.proj.o.weight").unwrap(), SafetensorsDType::F32);
+    assert!(fused_f32 != fused_bf16, "a model opened with Exact fuses in FP32");
+
+    // A model opened with the exact route keeps it for every schedule.
+    for precision in ImagePrecision::ALL {
+        let plan = ImagePlan::new(precision);
+        let (pixels, used) = render(&mut exact_model, plan, &[]);
+        assert_eq!(used, DenoisePrecision::Exact, "{precision}");
+        if plan.steps == exact_plan.steps {
+            assert!(pixels == exact_images[0], "{precision}: exact pixels");
+        }
+    }
+
+    // A single image run releases its weights before the decode and still matches both ways to run exact.
+    for precision in [DenoisePrecision::Auto, DenoisePrecision::Exact] {
+        let mut model = open(DenoiseRoute::PairedPrecast, precision);
+        let run = model.start_single_run(&plan_request(&sigmas, exact_plan, &[]), &cond).unwrap();
+        assert!(finish(run, exact_plan).0 == exact_images[0], "single image opened with {precision:?}");
+    }
+
+    // A restore that fails halfway leaves the resident weights usable for the next request.
+    let _fp16 = EnvGuard::set(&[("VESPERFORGE_MOSS_FP16_PROJ", Some("1"))]);
+    let copy = tmp.path("truncated.safetensors");
+    fs::copy(&dit, &copy).unwrap();
+    let mut resident = open_file(&copy, DenoiseRoute::PairedPrecast, DenoisePrecision::Auto);
+    let opened_dtypes = block_dtypes(&resident);
+    let before = render(&mut resident, auto_plan, &[]);
+    let len = fs::metadata(&copy).unwrap().len();
+    OpenOptions::new().write(true).open(&copy).unwrap().set_len(len / 2).unwrap();
+    if opened_dtypes[0] == SafetensorsDType::F16 {
+        assert!(resident.start_run(&plan_request(&sigmas, exact_plan, &[]), &cond).is_err());
+    }
+    assert!(render(&mut resident, auto_plan, &[]) == before, "auto after a failed restore");
+    assert_eq!(block_dtypes(&resident), opened_dtypes);
 }

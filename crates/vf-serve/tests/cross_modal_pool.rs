@@ -2914,6 +2914,13 @@ async fn image_phase_a_rejects_unsupported_requests_without_loading_models() {
         ("moss", "/v1/images/generations", json!({"steps":0}), "exactly 50 steps"),
         ("moss", "/v1/images/generations", json!({"cfg":-10}), "CFG 3.0"),
         ("moss", "/v1/images/generations", json!({"sampler":"bogus"}), "flow_euler sampler"),
+        ("moss", "/v1/images/generations", json!({"precision":"fast","steps":50}), "fast requires exactly 30 steps"),
+        ("moss", "/vf/v1/image-jobs", json!({"precision":"veryfast","steps":30}), "veryfast requires exactly 15 steps"),
+        ("moss", "/v1/images/generations", json!({"precision":"veryfast","sampler":"flow_euler"}), "unipc sampler"),
+        ("moss", "/v1/images/generations", json!({"precision":"exact","steps":15}), "exact requires exactly 50 steps"),
+        ("moss", "/v1/images/generations", json!({"precision":"lossy"}), "exact, auto, fast or veryfast"),
+        ("h3", "/v1/images/generations", json!({"precision":"veryfast"}), "does not support precision veryfast"),
+        ("h3", "/vf/v1/image-jobs", json!({"precision":"fast"}), "does not support precision fast"),
     ] {
         let size = if model == "moss" { "256x256" } else { "32x32" };
         let mut body = json!({"model":model,"size":size,"prompt":"test"});

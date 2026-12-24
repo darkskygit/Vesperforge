@@ -8,6 +8,7 @@ use vesperforge::{
     chat::GenerationDefaults,
     grammar::TokenMask,
     image_job::ProcessorSpec,
+    precision::ImagePrecision,
     text_engine::{LaneSpec, Opened},
 };
 
@@ -165,11 +166,14 @@ pub struct GenerationOptions {
     pub steps: Option<usize>,
     pub cfg: Option<f32>,
     pub sampler: Option<String>,
+    // Omit an absent value so the request hash behind an idempotency key stays the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision: Option<ImagePrecision>,
 }
 
 impl GenerationOptions {
     fn is_empty(&self) -> bool {
-        self.steps.is_none() && self.cfg.is_none() && self.sampler.is_none()
+        self.steps.is_none() && self.cfg.is_none() && self.sampler.is_none() && self.precision.is_none()
     }
 }
 
@@ -477,7 +481,7 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
     }
 
     fn image_capabilities(&self, _id: &str, family: &str, digest: &str) -> Value {
-        crate::native::image_capabilities(family, digest, None)
+        crate::native::image_capabilities(family, digest, None, ImagePrecision::default())
     }
 
     fn loras(&self, _model: Option<&str>) -> LoraListing {

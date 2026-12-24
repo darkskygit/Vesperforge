@@ -41,10 +41,10 @@ use vesperforge::{
         ReferenceRole, UpscaleSpec,
     },
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
-    precision::{self, Plan, PrecisionMode},
+    precision::{self, ImagePrecision, Plan, PrecisionMode},
     moss::{
-        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
-        MossModel, MossRunRequest, OwnedMossRun, encode_prompt,
+        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoiseRoute, ImagePlan, MossConditioning,
+        MossModel, MossRunRequest, MossSampler, OwnedMossRun, encode_prompt, sgm_uniform_sigmas,
     },
     moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
@@ -4315,11 +4315,12 @@ impl crate::coordinator::ModelLoader for NativeImages {
     }
 }
 
-fn to_denoise_precision(mode: PrecisionMode) -> DenoisePrecision {
-    match mode {
-        PrecisionMode::Exact => DenoisePrecision::Exact,
-        PrecisionMode::Auto => DenoisePrecision::Auto,
-        PrecisionMode::Fast => DenoisePrecision::Fast,
+/// Load options of a configured model. Each request passes its own schedule and numeric route.
+fn moss_load_options(precision: PrecisionMode) -> DenoiseOptions {
+    DenoiseOptions {
+        route: DenoiseRoute::Environment,
+        precision: ImagePlan::new(precision.into()).route,
+        ..DenoiseOptions::default()
     }
 }
 
@@ -4351,7 +4352,6 @@ impl crate::coordinator::ShardLoader for MossLoader {
         if effective == ResidencyMode::StagedStreaming {
             return Ok(crate::coordinator::LoadStep::ReadyImage {
                 device: Box::new(MossStagedDevice {
-                    precision: to_denoise_precision(self.moss.precision),
                     wired_limit: self.wired_limit,
                     cache_limit: self.cache_limit,
                 }),
@@ -4417,11 +4417,7 @@ fn open_moss_resident_device(
     let loaded = MossModel::open(
         &moss.config.transformer,
         Some(&moss.config.vae),
-        DenoiseOptions {
-            route: DenoiseRoute::Environment,
-            precision: to_denoise_precision(moss.precision),
-            ..DenoiseOptions::default()
-        },
+        moss_load_options(moss.precision),
     )
     .map_err(|e| {
         let _ = arbiter.retire_slot(slot);
@@ -4610,7 +4606,6 @@ impl Drop for MossResidentDevice {
 }
 
 struct MossStagedDevice {
-    precision: DenoisePrecision,
     wired_limit: Option<u64>,
     cache_limit: Option<u64>,
 }
@@ -4680,9 +4675,8 @@ fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
         .map_err(|_| crate::text_api::invalid("Invalid base64 image payload"))
 }
 
-const MOSS_STEPS: usize = 50;
 const MOSS_CFG: f32 = 3.0;
-const MOSS_SAMPLER: &str = "flow_euler";
+const MOSS_SHIFT: f32 = 5.0;
 const H3_PROMPT_TOKENS: usize = 4096;
 
 pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
@@ -4707,16 +4701,25 @@ pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
     }
 }
 
+fn moss_sampler_name(sampler: MossSampler) -> &'static str {
+    match sampler {
+        MossSampler::Euler => "flow_euler",
+        MossSampler::UniPc => "unipc",
+    }
+}
+
 pub(crate) fn image_capabilities(
     family: &str,
     digest: &str,
     krea_defaults: Option<vesperforge::krea2::Krea2Options>,
+    moss_precision: ImagePrecision,
 ) -> Value {
     use vesperforge::{
         anima::ANIMA_MAX_TEXT_TOKENS, h3_image::H3_PDD_SIGMAS,
         image_manifest::Krea2Variant, krea2::{KREA2_MAX_USER_TOKENS, Krea2Options},
     };
     let caps = image_limits(family);
+    let mut precision = Value::Null;
     let (steps, cfg, max_prompt_tokens, samplers) = match family {
         "anima" | "krea2" => {
             let (steps, cfg, min_cfg, tokens) = if family == "anima" {
@@ -4742,18 +4745,29 @@ pub(crate) fn image_capabilities(
                 Value::Null, Some(H3_PROMPT_TOKENS), json!(["pdd"]),
             )
         }
-        _ => (
-            json!({"default":MOSS_STEPS,"min":MOSS_STEPS,"max":MOSS_STEPS,"fixed":MOSS_STEPS}),
-            json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"fixed":MOSS_CFG,"negative_effective_above":1.0}),
-            None, json!([MOSS_SAMPLER]),
-        ),
+        _ => {
+            let modes = ImagePrecision::ALL.map(|precision| {
+                let plan = ImagePlan::new(precision);
+                json!({
+                    "name": precision, "steps": plan.steps, "sampler": moss_sampler_name(plan.sampler),
+                    "preview": precision == ImagePrecision::VeryFast,
+                })
+            });
+            precision = json!({"default": moss_precision, "modes": modes});
+            let ImagePlan { steps, sampler, .. } = ImagePlan::new(moss_precision);
+            (
+                json!({"default":steps,"min":steps,"max":steps,"fixed":steps}),
+                json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"fixed":MOSS_CFG,"negative_effective_above":1.0}),
+                None, json!([moss_sampler_name(sampler)]),
+            )
+        }
     };
     json!({
         "operations": ["generate"],
         "min_side": caps.min_side, "max_side": caps.max_side,
         "max_pixels": caps.max_pixels, "size_multiple": caps.size_multiple,
         "aspect_presets": ["1:1", "4:3", "3:4", "16:9", "9:16"],
-        "steps": steps, "cfg": cfg, "samplers": samplers,
+        "steps": steps, "cfg": cfg, "samplers": samplers, "precision": precision,
         "supports_negative_prompt": caps.negative_prompt, "supports_loras": caps.loras,
         "max_loras": caps.max_loras, "max_prompt_tokens": max_prompt_tokens,
         "weights_digest": digest,
@@ -4986,12 +5000,13 @@ fn start_moss_run_on_device(
     width: u32,
     height: u32,
     loras: &[MossLoraLayer],
+    plan: ImagePlan,
     seed: u64,
     pre_upscale_processors: &[ProcessorSpec],
     handoff_only: bool,
 ) -> Result<Box<dyn ImageRun>> {
     let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
-    let sigmas = vesperforge::moss::sgm_uniform_sigmas(MOSS_STEPS, 5.0);
+    let sigmas = sgm_uniform_sigmas(plan.steps, MOSS_SHIFT);
     if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
         let model = resident
             .model
@@ -5019,6 +5034,8 @@ fn start_moss_run_on_device(
         }
         let run_req = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: plan.sampler,
+            precision: plan.route,
             seed,
             width: width as i32,
             height: height as i32,
@@ -5034,6 +5051,7 @@ fn start_moss_run_on_device(
         return Ok(Box::new(MossImageRun {
             run: Some(run),
             step: 0,
+            plan,
             pipeline,
             handoff_only,
             _staged_model: None,
@@ -5065,11 +5083,7 @@ fn start_moss_run_on_device(
         let loaded = match MossModel::open(
             &moss.config.transformer,
             Some(&moss.config.vae),
-            DenoiseOptions {
-                route: DenoiseRoute::Environment,
-                precision: staged.precision,
-                ..DenoiseOptions::default()
-            },
+            moss_load_options(moss.precision),
         ) {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -5082,6 +5096,8 @@ fn start_moss_run_on_device(
         let model = Rc::new(RefCell::new(loaded));
         let run_req = MossRunRequest {
             sigmas: Some(&sigmas),
+            sampler: plan.sampler,
+            precision: plan.route,
             seed,
             width: width as i32,
             height: height as i32,
@@ -5106,6 +5122,7 @@ fn start_moss_run_on_device(
         return Ok(Box::new(MossImageRun {
             run: Some(run),
             step: 0,
+            plan,
             pipeline,
             handoff_only,
             _staged_model: Some(model),
@@ -5258,9 +5275,10 @@ impl ImageEngineBackend for NativeImages {
     }
 
     fn image_capabilities(&self, id: &str, family: &str, digest: &str) -> Value {
-        let staged = self.staged_models.read().unwrap();
-        image_capabilities(family, digest, staged.get(id).and_then(|model| model.krea_defaults()),
-        )
+        // Release each lock before taking the next, so this never waits on one while holding the other.
+        let krea = self.staged_models.read().unwrap().get(id).and_then(|model| model.krea_defaults());
+        let moss = self.moss_models.read().unwrap().get(id).map(|model| model.precision.into());
+        image_capabilities(family, digest, krea, moss.unwrap_or_default())
     }
 
     fn loras(&self, requested: Option<&str>) -> LoraListing {
@@ -5575,14 +5593,21 @@ impl NativeImages {
                     Some(OpenedImage::Moss(moss)) => (model, moss),
                     _ => self.resolve_moss(&model).map_err(|fault| fault.at("/model"))?,
                 };
-                if options.steps.is_some_and(|steps| steps != MOSS_STEPS) {
-                    return Err(crate::text_api::invalid("MOSS-Image requires exactly 50 steps").at("/steps"));
+                let precision = options.precision.unwrap_or(moss.precision.into());
+                let plan = ImagePlan::new(precision);
+                let sampler = moss_sampler_name(plan.sampler);
+                if options.steps.is_some_and(|steps| steps != plan.steps) {
+                    return Err(crate::text_api::invalid(format!(
+                        "MOSS-Image precision {precision} requires exactly {} steps", plan.steps,
+                    )).at("/steps"));
                 }
                 if options.cfg.is_some_and(|cfg| cfg != MOSS_CFG) {
                     return Err(crate::text_api::invalid("MOSS-Image requires CFG 3.0").at("/cfg"));
                 }
-                if options.sampler.as_deref().is_some_and(|s| !s.trim().eq_ignore_ascii_case(MOSS_SAMPLER)) {
-                    return Err(crate::text_api::invalid("MOSS-Image requires the flow_euler sampler").at("/sampler"));
+                if options.sampler.as_deref().is_some_and(|s| !s.trim().eq_ignore_ascii_case(sampler)) {
+                    return Err(crate::text_api::invalid(format!(
+                        "MOSS-Image precision {precision} requires the {sampler} sampler",
+                    )).at("/sampler"));
                 }
                 let caps = ModelCapabilities::moss_image();
                 caps.validate(&spec).map_err(capability_fault)?;
@@ -5604,7 +5629,7 @@ impl NativeImages {
                     .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt").at("/negative_prompt"))?;
                 let mut details = ImageDetails { effective: json!({
                     "model": model_id, "width": width, "height": height, "seed": seed,
-                    "steps": MOSS_STEPS, "cfg": MOSS_CFG, "sampler": MOSS_SAMPLER,
+                    "precision": precision, "steps": plan.steps, "cfg": MOSS_CFG, "sampler": sampler,
                     "prompt_tokens": positive.len(), "max_prompt_tokens": null,
                     "weights_digest": moss.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
                 }), ..Default::default() };
@@ -5622,7 +5647,6 @@ impl NativeImages {
                     Box::new(move || {
                         if effective_residency == ResidencyMode::StagedStreaming {
                             return Ok(Box::new(MossStagedDevice {
-                                precision: to_denoise_precision(single_moss.precision),
                                 wired_limit,
                                 cache_limit,
                             }));
@@ -5654,7 +5678,7 @@ impl NativeImages {
                         require_current_image(&models, &run_id, &moss)?;
                         start_moss_run_on_device(
                             device, &moss, &positive, &negative, width, height,
-                            &loras, seed, processors, handoff_only,
+                            &loras, plan, seed, processors, handoff_only,
                         )
                     }),
                 ).map(|prepared| (prepared, details))
@@ -5951,6 +5975,7 @@ mod upscale_tests {
 struct MossImageRun {
     run: Option<OwnedMossRun>,
     step: u32,
+    plan: ImagePlan,
     pipeline: ImagePipeline,
     handoff_only: bool,
     _staged_model: Option<Rc<RefCell<MossModel>>>,
@@ -5969,11 +5994,11 @@ impl Drop for MossImageRun {
 
 impl ImageRun for MossImageRun {
     fn step_progress(&self) -> Option<(u32, u32)> {
-        Some((self.step, MOSS_STEPS as u32))
+        Some((self.step, self.plan.steps as u32))
     }
 
     fn stage(&self) -> ImageStage {
-        if self.step == MOSS_STEPS as u32 { ImageStage::DecodingVae } else { ImageStage::Denoising }
+        if self.step == self.plan.steps as u32 { ImageStage::DecodingVae } else { ImageStage::Denoising }
     }
 
     fn advance(&mut self) -> Result<Option<Asset>> {
