@@ -3688,6 +3688,320 @@ void test_splitk_chunked_pipe_0ulp_nan_pool_and_peak() {
 
 }  // namespace
 
+static void test_radix_chunk_loop_0ulp_and_guards() {
+    struct ScopedEnvRadix {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnvRadix(const char* k, const char* v) : key(k) {
+            if (const char* p = std::getenv(k)) prev = std::string(p);
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnvRadix() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+
+    constexpr int qn = 4;
+    constexpr int stride = 4096;
+    constexpr int tail = 1777;
+    constexpr int visible = stride * 2 + tail;
+    constexpr int topk = 256;
+    constexpr int near_w = 16;
+
+    std::vector<Array> chunks{
+        mx::random::randint(0, 0x7fffffff, {qn, stride}, mx::uint32, mx::random::key(9201)),
+        mx::random::randint(0, 0x7fffffff, {qn, stride}, mx::uint32, mx::random::key(9202)),
+        mx::random::randint(0, 0x7fffffff, {qn, tail}, mx::uint32, mx::random::key(9203)),
+    };
+    std::vector<uint32_t> tie_row(static_cast<size_t>(qn) * tail, 0x12345678u);
+    for (int i = 0; i < 64; ++i) tie_row[static_cast<size_t>(tail) + i] = 0xFFFFFFFFu;
+    tie_row[static_cast<size_t>(tail) + 70] = 0x00000010u;
+    tie_row[static_cast<size_t>(tail) + 71] = 0x00000010u;
+    Array tie_chunk(tie_row.data(), {qn, tail}, mx::uint32);
+    std::vector<Array> chunks_tie{chunks[0], chunks[1], tie_chunk};
+
+    int32_t oc_vals[qn] = {visible, visible - 33, stride + 17, 128};
+    int32_t qp_vals[qn] = {visible + 10, visible - 25, stride + 20, 130};
+    Array old_counts(oc_vals, {qn}, mx::int32);
+    Array q_pos(qp_vals, {qn}, mx::int32);
+    mx::eval(chunks);
+    mx::eval(tie_chunk, old_counts, q_pos);
+    mx::synchronize();
+
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    for (const auto* cs : {&chunks, &chunks_tie}) {
+        Array got(0), ref(0);
+        uint64_t hits = 0;
+        {
+            ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+            const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+            got = indexer_detail::radix_select_chunks(*cs, old_counts, q_pos, stride, topk, topk, near_w);
+            hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+        }
+        {
+            ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+            const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+            ref = indexer_detail::radix_select_chunks(*cs, old_counts, q_pos, stride, topk, topk, near_w);
+            check(indexer_detail::indexer_radix_chunk_loop_hit_count() == h0,
+                  "radix chunk loop env=0 must record 0 hits");
+        }
+        check(hits == 1 && bytes_eq(got, ref),
+              "radix chunk loop must match stock at 0-ULP with 1 hit");
+    }
+
+    // 8-block poison pool reuse check.
+    {
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<uintptr_t> poisoned;
+        {
+            std::vector<Array> blocks;
+            for (int i = 0; i < 8; ++i) {
+                blocks.push_back(mx::full({qn, topk + near_w}, -777777, mx::int32));
+            }
+            mx::eval(blocks);
+            mx::synchronize();
+            for (const auto& b : blocks) {
+                poisoned.push_back(reinterpret_cast<uintptr_t>(b.data<void>()));
+            }
+        }
+        mx::synchronize();
+        ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+        const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+        Array got = indexer_detail::radix_select_chunks(chunks, old_counts, q_pos, stride, topk, topk, near_w);
+        const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+        mx::eval(got);
+        mx::synchronize();
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(got.data<void>());
+        const bool reused = std::find(poisoned.begin(), poisoned.end(), addr) != poisoned.end();
+        Array ref(0);
+        {
+            ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+            ref = indexer_detail::radix_select_chunks(chunks, old_counts, q_pos, stride, topk, topk, near_w);
+        }
+        check(hits == 1 && reused && bytes_eq(got, ref),
+              "radix chunk loop must reuse poisoned pool address at 0-ULP");
+    }
+
+    // Fresh lazy strided slice must fall back with 0 hits and 0-ULP parity.
+    {
+        auto make_lazy = [&]() -> std::vector<Array> {
+            return {
+                mx::slice(chunks[0], {0, 0}, {qn, 2048}, {1, 2}),
+                mx::slice(chunks[1], {0, 0}, {qn, 2048}, {1, 2}),
+            };
+        };
+        int32_t oc2[qn] = {2000, 1500, 1000, 500};
+        int32_t qp2[qn] = {2010, 1510, 1010, 510};
+        Array oc_a(oc2, {qn}, mx::int32);
+        Array qp_a(qp2, {qn}, mx::int32);
+        mx::eval(oc_a, qp_a);
+        mx::synchronize();
+        ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+        auto lazy_cs = make_lazy();
+        check(!lazy_cs[0].is_available() && lazy_cs[0].status() == Array::Status::unscheduled,
+              "radix lazy strided chunk must be unscheduled");
+        const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+        Array got = indexer_detail::radix_select_chunks(lazy_cs, oc_a, qp_a, 1024, topk, topk, near_w);
+        const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+        Array ref(0);
+        {
+            ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+            ref = indexer_detail::radix_select_chunks(make_lazy(), oc_a, qp_a, 1024, topk, topk, near_w);
+        }
+        check(hits == 0 && bytes_eq(got, ref),
+              "radix lazy strided chunk must fall back with 0 hits and 0-ULP");
+    }
+
+    // Single-chunk negative guard must record 0 chunk-loop hits.
+    {
+        ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+        int32_t oc1[qn] = {stride, stride - 10, 512, 64};
+        int32_t qp1[qn] = {stride + 4, stride, 520, 70};
+        Array oc_a(oc1, {qn}, mx::int32);
+        Array qp_a(qp1, {qn}, mx::int32);
+        const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+        Array g1 = indexer_detail::radix_select_chunks({chunks[0]}, oc_a, qp_a, stride, topk, topk, near_w);
+        mx::eval(g1);
+        check(indexer_detail::indexer_radix_chunk_loop_hit_count() == h0,
+              "single chunk must not increment chunk-loop hit counter");
+    }
+
+    // qn >= 8 (device-pointer pipeline), 4B offset slice, top == 0, CPU, {1,1} tail, malformed width, lazy pos/neg.
+    {
+        constexpr int qn_lg = 10;
+        std::vector<Array> lg_chunks{
+            mx::random::randint(0, 0x7fffffff, {qn_lg, 2048}, mx::uint32, mx::random::key(9210)),
+            mx::random::randint(0, 0x7fffffff, {qn_lg, 1111}, mx::uint32, mx::random::key(9211)),
+        };
+        std::vector<int32_t> oc_lg(qn_lg, 3000), qp_lg(qn_lg, 3010);
+        oc_lg[0] = 0; // top == 0 row
+        Array oc_a(oc_lg.data(), {qn_lg}, mx::int32);
+        Array qp_a(qp_lg.data(), {qn_lg}, mx::int32);
+        mx::eval(lg_chunks);
+        mx::eval(oc_a, qp_a);
+        mx::synchronize();
+        {
+            ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+            const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+            Array got = indexer_detail::radix_select_chunks(lg_chunks, oc_a, qp_a, 2048, 128, 128, 16);
+            const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+            Array ref(0);
+            {
+                ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+                ref = indexer_detail::radix_select_chunks(lg_chunks, oc_a, qp_a, 2048, 128, 128, 16);
+            }
+            check(hits == 1 && bytes_eq(got, ref),
+                  "radix chunk loop qn>=8 with top==0 row must hit and match at 0-ULP");
+        }
+
+        // 4B offset slice (ptr % 8 == 4).
+        {
+            Array base = mx::random::randint(0, 0x7fffffff, {1 + 2 * 1024}, mx::uint32, mx::random::key(9212));
+            mx::eval(base);
+            mx::synchronize();
+            Array off_c = mx::reshape(mx::slice(base, {1}, {1 + 2 * 1024}), {2, 1024});
+            mx::eval(off_c);
+            mx::synchronize();
+            const uintptr_t p = reinterpret_cast<uintptr_t>(off_c.data<void>());
+            check(off_c.flags().row_contiguous && (p % 8u) == 4u,
+                  "radix 4B offset slice must have ptr%8==4");
+            int32_t oc2[2] = {1800, 1200};
+            int32_t qp2[2] = {1808, 1208};
+            Array oc2_a(oc2, {2}, mx::int32), qp2_a(qp2, {2}, mx::int32);
+            ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+            const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+            Array got = indexer_detail::radix_select_chunks({off_c, off_c}, oc2_a, qp2_a, 1024, 64, 64, 8);
+            const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+            Array ref(0);
+            {
+                ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+                ref = indexer_detail::radix_select_chunks({off_c, off_c}, oc2_a, qp2_a, 1024, 64, 64, 8);
+            }
+            check(hits == 1 && bytes_eq(got, ref),
+                  "radix 4B offset slice must hit and match at 0-ULP");
+        }
+
+        // {1, 1} tail chunk (<8 elements), malformed non-last chunk width, and CPU negative guards.
+        {
+            int32_t oc1[1] = {10};
+            int32_t qp1[1] = {12};
+            Array oc1_a(oc1, {1}, mx::int32), qp1_a(qp1, {1}, mx::int32);
+            Array c_full = mx::random::randint(0, 0x7fffffff, {1, 16}, mx::uint32, mx::random::key(9213));
+            Array c_tiny = mx::random::randint(0, 0x7fffffff, {1, 1}, mx::uint32, mx::random::key(9214));
+            Array c_bad = mx::random::randint(0, 0x7fffffff, {1, 12}, mx::uint32, mx::random::key(9215));
+            mx::eval(oc1_a, qp1_a, c_full, c_tiny, c_bad);
+            mx::synchronize();
+            {
+                ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+                const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+                Array g_tiny = indexer_detail::radix_select_chunks({c_full, c_tiny}, oc1_a, qp1_a, 16, 4, 4, 2);
+                mx::eval(g_tiny);
+                bool bad_threw = false;
+                try {
+                    (void)indexer_detail::radix_select_chunks({c_bad, c_full}, oc1_a, qp1_a, 16, 4, 4, 2);
+                } catch (const std::invalid_argument&) {
+                    bad_threw = true;
+                }
+                check(bad_threw && indexer_detail::indexer_radix_chunk_loop_hit_count() == h0,
+                      "radix {1,1} tail falls back with 0 hits and malformed chunk width throws invalid_argument");
+            }
+            {
+                struct ScopedDevRadix {
+                    mx::Device prev;
+                    explicit ScopedDevRadix(mx::Device next) : prev(mx::default_device()) {
+                        mx::set_default_device(next);
+                    }
+                    ~ScopedDevRadix() { mx::set_default_device(prev); }
+                };
+                ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+                ScopedDevRadix cpu_dev(mx::Device::cpu);
+                const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+                try {
+                    (void)indexer_detail::radix_select_chunks({c_full, c_full}, oc1_a, qp1_a, 16, 4, 4, 2);
+                } catch (const std::exception&) {
+                }
+                check(indexer_detail::indexer_radix_chunk_loop_hit_count() == h0,
+                      "radix CPU guard must prevent chunk-loop dispatch");
+            }
+        }
+
+        // Unevaluated lazy positive Slice (hits==1) and non-Slice lazy negative views (0 hits).
+        {
+            auto make_pos = [&]() -> std::vector<Array> {
+                return {mx::slice(lg_chunks[0], {0, 0}, {4, 2048}),
+                        mx::slice(lg_chunks[1], {0, 0}, {4, 1111})};
+            };
+            int32_t oc4[4] = {3000, 2500, 2000, 1000};
+            int32_t qp4[4] = {3008, 2508, 2008, 1008};
+            Array oc4_a(oc4, {4}, mx::int32), qp4_a(qp4, {4}, mx::int32);
+            int32_t oc4_neg[4] = {1800, 1500, 1200, 900};
+            int32_t qp4_neg[4] = {1808, 1508, 1208, 908};
+            Array oc4_neg_a(oc4_neg, {4}, mx::int32), qp4_neg_a(qp4_neg, {4}, mx::int32);
+            mx::eval(oc4_a, qp4_a, oc4_neg_a, qp4_neg_a);
+            mx::synchronize();
+            {
+                ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+                auto lp = make_pos();
+                check(!lp[0].is_available() && lp[0].status() == Array::Status::unscheduled,
+                      "radix lazy positive slice must be unscheduled");
+                const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+                Array gp = indexer_detail::radix_select_chunks(lp, oc4_a, qp4_a, 2048, 64, 64, 8);
+                const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+                Array rp(0);
+                {
+                    ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+                    rp = indexer_detail::radix_select_chunks(make_pos(), oc4_a, qp4_a, 2048, 64, 64, 8);
+                }
+                check(hits == 1 && bytes_eq(gp, rp),
+                      "radix lazy positive slice must hit at 0-ULP");
+            }
+            auto check_neg = [&](auto factory, int c_s, const char* msg) {
+                ScopedEnvRadix en("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "1");
+                auto ln = factory();
+                check(!ln[0].is_available() && ln[0].status() == Array::Status::unscheduled,
+                      "radix lazy negative view must be unscheduled");
+                const uint64_t h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+                Array gn = indexer_detail::radix_select_chunks(ln, oc4_neg_a, qp4_neg_a, c_s, 64, 64, 8);
+                const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+                Array rn(0);
+                {
+                    ScopedEnvRadix dis("VESPERFORGE_ERNIE55_RADIX_CHUNK_LOOP", "0");
+                    rn = indexer_detail::radix_select_chunks(factory(), oc4_neg_a, qp4_neg_a, c_s, 64, 64, 8);
+                }
+                check(hits == 0 && bytes_eq(gn, rn), msg);
+            };
+            check_neg([&]() -> std::vector<Array> {
+                return {mx::copy(mx::slice(chunks[0], {0, 0}, {4, 2048}, {1, 2})),
+                        mx::copy(mx::slice(chunks[1], {0, 0}, {4, 2048}, {1, 2}))};
+            }, 1024, "radix lazy copy(strided) must fall back with 0 hits");
+            check_neg([&]() -> std::vector<Array> {
+                return {mx::full({4, 1024}, 7u, mx::uint32), mx::full({4, 1024}, 9u, mx::uint32)};
+            }, 1024, "radix lazy full must fall back with 0 hits");
+            check_neg([&]() -> std::vector<Array> {
+                auto sp = mx::split(chunks[0], 2, 1);
+                return {sp[0], sp[1]};
+            }, 2048, "radix lazy split must fall back with 0 hits");
+            check_neg([&]() -> std::vector<Array> {
+                Array t0 = mx::astype(mx::transpose(mx::random::randint(0, 1000, {1024, 4}, mx::int32, mx::random::key(9216)), {1, 0}), mx::uint32);
+                Array t1 = mx::astype(mx::transpose(mx::random::randint(0, 1000, {1024, 4}, mx::int32, mx::random::key(9217)), {1, 0}), mx::uint32);
+                return {t0, t1};
+            }, 1024, "radix lazy astype(transpose) must fall back with 0 hits");
+        }
+    }
+    std::cout << "[PASS] test_radix_chunk_loop_0ulp_and_guards\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -3708,6 +4022,7 @@ int main() {
     test_vec_decode_and_indexer_bk32_0ulp();
     test_indexer_tile_pipeline_and_nax_guards();
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
+    test_radix_chunk_loop_0ulp_and_guards();
 
     mx::synchronize();
 

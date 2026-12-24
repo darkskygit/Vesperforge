@@ -7,6 +7,7 @@
 #include "stream_sync.hpp"
 
 #include <mlx/compile.h>
+#include <mlx/primitives.h>
 
 #include "h3_image.hpp"
 #include "image_text_encoder.hpp"
@@ -16,6 +17,7 @@
 #include <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -38,7 +40,176 @@
 #include <vector>
 
 namespace vf::anima {
+
+Array layernorm_adaln_fused(const Array& x,
+                            const Array& scale,
+                            const Array& shift,
+                            float eps,
+                            mx::Dtype trunk_dtype);
+std::pair<Array, Array> gated_residual_layernorm_adaln_fused(const Array& x,
+                                                             const Array& gate,
+                                                             const Array& update,
+                                                             const Array& scale,
+                                                             const Array& shift,
+                                                             float eps,
+                                                             mx::Dtype trunk_dtype);
+uint64_t layernorm_adaln_fused_hit_count() noexcept;
+uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept;
+
 namespace {
+
+// VESPERFORGE_ANIMA_FUSED_NORM=0 disables fused LayerNorm AdaLN and
+// gated-residual LayerNorm AdaLN kernels for stock comparison.
+bool anima_fused_norm_enabled() {
+    const char* v = std::getenv("VESPERFORGE_ANIMA_FUSED_NORM");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+std::atomic<uint64_t> g_anima_ln_adaln_hits{0};
+std::atomic<uint64_t> g_anima_res_ln_adaln_hits{0};
+
+bool is_fresh_contiguous_op(std::string_view op) {
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM";
+}
+
+bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
+    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (const auto st : strides) {
+            if (st < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    auto row_major_for = [](const mx::Shape& shape) {
+        std::vector<int64_t> st(shape.size(), 1);
+        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
+            st[static_cast<size_t>(i)] =
+                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
+        }
+        return st;
+    };
+    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
+        int64_t expected = 1;
+        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
+            if (x.shape(ax) > 1) {
+                if (st[static_cast<size_t>(ax)] != expected) {
+                    return false;
+                }
+                expected *= x.shape(ax);
+            }
+        }
+        return true;
+    };
+    const std::string_view op = a.primitive().name();
+    if (is_fresh_contiguous_op(op)) {
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    const auto& ins = a.inputs();
+    if (op == "Slice") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_st;
+        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "AsType" || op == "Copy" || op == "Full") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
+            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (ins.size() != 2) {
+            return false;
+        }
+        bool any_full = false;
+        for (const auto& in : ins) {
+            if (in.size() == 1) {
+                continue;
+            }
+            std::vector<int64_t> in_st;
+            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
+                !check_row_major(in, in_st)) {
+                return false;
+            }
+            any_full = true;
+        }
+        if (!any_full) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    return false;
+}
+
+bool is_row_contiguous_active_axes(const Array& a) {
+    std::vector<int64_t> strides;
+    if (!synthesize_row_strides(a, strides)) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
+        if (a.shape(ax) > 1) {
+            if (strides[static_cast<size_t>(ax)] != expected) {
+                return false;
+            }
+            expected *= a.shape(ax);
+        }
+    }
+    return true;
+}
+
+bool anima_norm_width_supported(int d) noexcept {
+    return d >= 256 && d <= 4096 && (d % 256 == 0);
+}
 
 constexpr float kInvSqrt2 = 0.70710678118654752440f;
 
@@ -850,11 +1021,12 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         const std::string blk = "blocks." + std::to_string(i);
 
         // 1. Self-Attention
+        Array sa_out(0.0f);
+        Array sa_gate(0.0f);
         {
-            const auto [shift, sc, gate] =
+            auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d, bypasses);
-            const auto h1 = modulate_norm(
-                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            const auto h1 = layernorm_adaln_fused(x, sc, shift, cfg.norm_eps, trunk_dtype);
             const std::string q_key = blk + ".self_attn.q_proj";
             const std::string k_key = blk + ".self_attn.k_proj";
             const std::string v_key = blk + ".self_attn.v_proj";
@@ -902,15 +1074,20 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                 q_packed, k_packed, pack(v), scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
             const std::string o_key = blk + ".self_attn.output_proj";
-            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key)));
+            sa_out = vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
+            sa_gate = std::move(gate);
         }
 
         // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
+        Array ca_out(0.0f);
+        Array ca_gate(0.0f);
         {
-            const auto [shift, sc, gate] =
+            auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
-            const auto h2 = modulate_norm(
-                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
+                x, sa_gate, sa_out, sc, shift, cfg.norm_eps, trunk_dtype);
+            x = std::move(x_after_sa);
+            sa_out = Array(0.0f);
             const std::string cq_key = blk + ".cross_attn.q_proj";
             auto q = mx::reshape(
                 vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
@@ -934,15 +1111,18 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
             }
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
             const std::string co_key = blk + ".cross_attn.output_proj";
-            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key)));
+            ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+            ca_gate = std::move(gate);
         }
 
         // 3. Exact erf GELU FFN (zero bias)
         {
             const auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
-            const auto h3 = modulate_norm(
-                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
+                x, ca_gate, ca_out, sc, shift, cfg.norm_eps, trunk_dtype);
+            x = std::move(x_after_ca);
+            ca_out = Array(0.0f);
             const std::string m1_key = blk + ".mlp.layer1";
             const std::string m2_key = blk + ".mlp.layer2";
             const auto ff_mid = exact_gelu(
@@ -971,9 +1151,7 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
     const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
     const auto shift_f = mx::slice(final_mod, {0, 0}, {1, d});
     const auto scale_f = mx::slice(final_mod, {0, d}, {1, 2 * d});
-    const auto h_final = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
-                             (Array(1.0f, trunk_dtype) + scale_f) +
-                         shift_f;
+    const auto h_final = layernorm_adaln_fused(x, scale_f, shift_f, cfg.norm_eps, trunk_dtype);
     const auto out_tokens = vf::image_proj::linear_auto(
         h_final, w, "final_layer.linear", bypasses_for(bypasses, "final_layer.linear"));
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
@@ -2181,6 +2359,264 @@ bool anima_sink_enabled() {
 bool anima_fused_rope_enabled() {
     const char* v = std::getenv("VESPERFORGE_ANIMA_FUSED_ROPE");
     return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+uint64_t layernorm_adaln_fused_hit_count() noexcept {
+    return g_anima_ln_adaln_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept {
+    return g_anima_res_ln_adaln_hits.load(std::memory_order_relaxed);
+}
+
+Array layernorm_adaln_fused(const Array& x,
+                            const Array& scale,
+                            const Array& shift,
+                            float eps,
+                            mx::Dtype trunk_dtype) {
+    auto fallback = [&]() {
+        return modulate_norm(
+            mx::fast::layer_norm(x, std::nullopt, std::nullopt, eps), scale, shift, trunk_dtype);
+    };
+    const bool supported =
+        anima_fused_norm_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        anima_norm_width_supported(x.shape(1)) &&
+        x.size() >= 8 &&
+        x.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        scale.dtype() == mx::bfloat16 &&
+        shift.dtype() == mx::bfloat16 &&
+        scale.ndim() >= 1 && scale.ndim() <= 2 &&
+        shift.ndim() >= 1 && shift.ndim() <= 2 &&
+        scale.size() == static_cast<size_t>(x.shape(1)) &&
+        shift.size() == static_cast<size_t>(x.shape(1)) &&
+        scale.shape(scale.ndim() - 1) == x.shape(1) &&
+        shift.shape(shift.ndim() - 1) == x.shape(1) &&
+        is_row_contiguous_active_axes(x) &&
+        is_row_contiguous_active_axes(scale) &&
+        is_row_contiguous_active_axes(shift);
+    if (!supported) {
+        return fallback();
+    }
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = d / 8;
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_anima_layernorm_adaln_nr8",
+        {"x", "sc", "shift", "eps"},
+        {"h_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t row_base = row * size_t(D);
+        const size_t col0 = size_t(tid) * 8ul;
+        const size_t off0 = row_base + col0;
+
+        const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+        const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+        float vals[8] = {
+            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+        };
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) sum += vals[i];
+        threadgroup float sh[32];
+        const float sg_s = simd_sum(sum);
+        if (lane == 0u) sh[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean = simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D);
+
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            vsum = metal::fma(diff, diff, vsum);
+        }
+        const float sg_v = simd_sum(vsum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_std = metal::precise::rsqrt(
+            simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D) + eps[0]);
+
+        const packed_bfloat4 sc0 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0);
+        const packed_bfloat4 sc1 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0 + 4ul);
+        const packed_bfloat4 sh0 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0);
+        const packed_bfloat4 sh1 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0 + 4ul);
+        auto step_h = [&](int idx, bfloat scb, bfloat shb) -> bfloat {
+            const float norm = (vals[idx] - mean) * inv_std;
+            const bfloat ln_bf = bfloat(norm * 1.0f + 0.0f);
+            const bfloat gain_bf = bfloat(1.0f) + scb;
+            const bfloat mul_bf = ln_bf * gain_bf;
+            return mul_bf + shb;
+        };
+        *reinterpret_cast<device packed_bfloat4*>(h_out + off0) = packed_bfloat4(
+            step_h(0, sc0.x, sh0.x), step_h(1, sc0.y, sh0.y),
+            step_h(2, sc0.z, sh0.z), step_h(3, sc0.w, sh0.w));
+        *reinterpret_cast<device packed_bfloat4*>(h_out + off0 + 4ul) = packed_bfloat4(
+            step_h(4, sc1.x, sh1.x), step_h(5, sc1.y, sh1.y),
+            step_h(6, sc1.z, sh1.z), step_h(7, sc1.w, sh1.w));
+        )metal",
+        "",
+        false);
+    g_anima_ln_adaln_hits.fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {x, mx::reshape(scale, {d}), mx::reshape(shift, {d}), Array({eps}, mx::float32)},
+        {{rows, d}},
+        {mx::bfloat16},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"SG_COUNT", sg_count}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+std::pair<Array, Array> gated_residual_layernorm_adaln_fused(const Array& x,
+                                                             const Array& gate,
+                                                             const Array& update,
+                                                             const Array& scale,
+                                                             const Array& shift,
+                                                             float eps,
+                                                             mx::Dtype trunk_dtype) {
+    auto fallback = [&]() -> std::pair<Array, Array> {
+        auto y = add_gated(x, gate, update);
+        auto h = layernorm_adaln_fused(y, scale, shift, eps, trunk_dtype);
+        return {std::move(y), std::move(h)};
+    };
+    const bool supported =
+        anima_fused_norm_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        update.shape() == x.shape() &&
+        anima_norm_width_supported(x.shape(1)) &&
+        x.size() >= 8 &&
+        x.dtype() == mx::bfloat16 &&
+        update.dtype() == mx::bfloat16 &&
+        gate.dtype() == mx::bfloat16 &&
+        scale.dtype() == mx::bfloat16 &&
+        shift.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        gate.ndim() >= 1 && gate.ndim() <= 2 &&
+        scale.ndim() >= 1 && scale.ndim() <= 2 &&
+        shift.ndim() >= 1 && shift.ndim() <= 2 &&
+        gate.size() == static_cast<size_t>(x.shape(1)) &&
+        scale.size() == static_cast<size_t>(x.shape(1)) &&
+        shift.size() == static_cast<size_t>(x.shape(1)) &&
+        gate.shape(gate.ndim() - 1) == x.shape(1) &&
+        scale.shape(scale.ndim() - 1) == x.shape(1) &&
+        shift.shape(shift.ndim() - 1) == x.shape(1) &&
+        is_row_contiguous_active_axes(x) &&
+        is_row_contiguous_active_axes(update) &&
+        is_row_contiguous_active_axes(gate) &&
+        is_row_contiguous_active_axes(scale) &&
+        is_row_contiguous_active_axes(shift);
+    if (!supported) {
+        return fallback();
+    }
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = d / 8;
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_anima_gated_residual_layernorm_adaln_nr8",
+        {"x", "gate", "upd", "sc", "shift", "eps"},
+        {"y_out", "h_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t row_base = row * size_t(D);
+        const size_t col0 = size_t(tid) * 8ul;
+        const size_t off0 = row_base + col0;
+
+        const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+        const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+        const packed_bfloat4 u0 = *reinterpret_cast<const device packed_bfloat4*>(upd + off0);
+        const packed_bfloat4 u1 = *reinterpret_cast<const device packed_bfloat4*>(upd + off0 + 4ul);
+        const packed_bfloat4 g0 = *reinterpret_cast<const device packed_bfloat4*>(gate + col0);
+        const packed_bfloat4 g1 = *reinterpret_cast<const device packed_bfloat4*>(gate + col0 + 4ul);
+
+        float vals[8];
+        auto step_y = [&](bfloat xb, bfloat gb, bfloat ub, int idx) -> bfloat {
+            const bfloat prod = gb * ub;
+            const bfloat yb = xb + prod;
+            vals[idx] = float(yb);
+            return yb;
+        };
+        *reinterpret_cast<device packed_bfloat4*>(y_out + off0) = packed_bfloat4(
+            step_y(x0.x, g0.x, u0.x, 0), step_y(x0.y, g0.y, u0.y, 1),
+            step_y(x0.z, g0.z, u0.z, 2), step_y(x0.w, g0.w, u0.w, 3));
+        *reinterpret_cast<device packed_bfloat4*>(y_out + off0 + 4ul) = packed_bfloat4(
+            step_y(x1.x, g1.x, u1.x, 4), step_y(x1.y, g1.y, u1.y, 5),
+            step_y(x1.z, g1.z, u1.z, 6), step_y(x1.w, g1.w, u1.w, 7));
+
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) sum += vals[i];
+        threadgroup float sh[32];
+        const float sg_s = simd_sum(sum);
+        if (lane == 0u) sh[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean = simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D);
+
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            vsum = metal::fma(diff, diff, vsum);
+        }
+        const float sg_v = simd_sum(vsum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_std = metal::precise::rsqrt(
+            simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D) + eps[0]);
+
+        const packed_bfloat4 sc0 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0);
+        const packed_bfloat4 sc1 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0 + 4ul);
+        const packed_bfloat4 sh0 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0);
+        const packed_bfloat4 sh1 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0 + 4ul);
+        auto step_h = [&](int idx, bfloat scb, bfloat shb) -> bfloat {
+            const float norm = (vals[idx] - mean) * inv_std;
+            const bfloat ln_bf = bfloat(norm * 1.0f + 0.0f);
+            const bfloat gain_bf = bfloat(1.0f) + scb;
+            const bfloat mul_bf = ln_bf * gain_bf;
+            return mul_bf + shb;
+        };
+        *reinterpret_cast<device packed_bfloat4*>(h_out + off0) = packed_bfloat4(
+            step_h(0, sc0.x, sh0.x), step_h(1, sc0.y, sh0.y),
+            step_h(2, sc0.z, sh0.z), step_h(3, sc0.w, sh0.w));
+        *reinterpret_cast<device packed_bfloat4*>(h_out + off0 + 4ul) = packed_bfloat4(
+            step_h(4, sc1.x, sh1.x), step_h(5, sc1.y, sh1.y),
+            step_h(6, sc1.z, sh1.z), step_h(7, sc1.w, sh1.w));
+        )metal",
+        "",
+        false);
+    g_anima_res_ln_adaln_hits.fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel(
+        {x, mx::reshape(gate, {d}), update, mx::reshape(scale, {d}), mx::reshape(shift, {d}),
+         Array({eps}, mx::float32)},
+        {{rows, d}, {rows, d}},
+        {mx::bfloat16, mx::bfloat16},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"SG_COUNT", sg_count}},
+        std::nullopt,
+        false,
+        {});
+    return {std::move(outs[0]), std::move(outs[1])};
 }
 
 std::pair<Array, Array> qk_norm_3d_ntk_rope_fused(

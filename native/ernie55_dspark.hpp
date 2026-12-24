@@ -9,8 +9,10 @@
 #include "text_readout.hpp"
 
 #include <mlx/mlx.h>
+#include <mlx/primitives.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +22,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -221,6 +224,167 @@ struct Ernie55DsparkState {
 // Target Hidden Capture Folding and Context Injection
 // ---------------------------------------------------------------------------
 
+// VESPERFORGE_ERNIE55_DSPARK_FUSED=0 disables fused stream-mean folding and
+// fused Markov add-MultiMax-readout kernels for stock comparison.
+inline bool ernie55_dspark_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_DSPARK_FUSED");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
+namespace dspark_detail {
+
+inline std::atomic<uint64_t> fold_mean_hits{0};
+inline std::atomic<uint64_t> add_multimax_readout_hits{0};
+
+inline bool is_fresh_contiguous_op(std::string_view op) {
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM";
+}
+
+inline bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
+    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (const auto st : strides) {
+            if (st < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    auto row_major_for = [](const mx::Shape& shape) {
+        std::vector<int64_t> st(shape.size(), 1);
+        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
+            st[static_cast<size_t>(i)] =
+                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
+        }
+        return st;
+    };
+    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
+        int64_t expected = 1;
+        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
+            if (x.shape(ax) > 1) {
+                if (st[static_cast<size_t>(ax)] != expected) {
+                    return false;
+                }
+                expected *= x.shape(ax);
+            }
+        }
+        return true;
+    };
+    const std::string_view op = a.primitive().name();
+    if (is_fresh_contiguous_op(op)) {
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    const auto& ins = a.inputs();
+    if (op == "Slice") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_st;
+        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "AsType" || op == "Copy" || op == "Full") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
+            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (ins.size() != 2) {
+            return false;
+        }
+        bool any_full = false;
+        for (const auto& in : ins) {
+            if (in.size() == 1) {
+                continue;
+            }
+            std::vector<int64_t> in_st;
+            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
+                !check_row_major(in, in_st)) {
+                return false;
+            }
+            any_full = true;
+        }
+        if (!any_full) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    return false;
+}
+
+inline bool is_row_contiguous_active_axes(const Array& a) {
+    std::vector<int64_t> strides;
+    if (!synthesize_row_strides(a, strides)) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
+        if (a.shape(ax) > 1) {
+            if (strides[static_cast<size_t>(ax)] != expected) {
+                return false;
+            }
+            expected *= a.shape(ax);
+        }
+    }
+    return true;
+}
+
+}  // namespace dspark_detail
+
+inline uint64_t dspark_fold_mean_hit_count() noexcept {
+    return dspark_detail::fold_mean_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_add_multimax_readout_hit_count() noexcept {
+    return dspark_detail::add_multimax_readout_hits.load(std::memory_order_relaxed);
+}
+
 // Fold 4-stream target hidden state [T, hc_mult, D] into [T, D] BF16 using
 // left-associative FP32 arithmetic mean: (1 / hc) * (((h0 + h1) + h2) + h3).
 inline Array fold_target_streams_mean(const Array& h_streams) {
@@ -233,6 +397,61 @@ inline Array fold_target_streams_mean(const Array& h_streams) {
     if (n == 0) {
         return mx::zeros({0, d}, mx::bfloat16);
     }
+    const size_t total_q =
+        (d > 0 && (d % 4) == 0) ? (static_cast<size_t>(n) * static_cast<size_t>(d / 4)) : 0u;
+    const size_t grid_x = ((total_q + 255u) / 256u) * 256u;
+    if (ernie55_dspark_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        h_streams.dtype() == mx::bfloat16 &&
+        h_streams.size() >= 8 &&
+        d > 0 && (d % 4) == 0 &&
+        dspark_detail::is_row_contiguous_active_axes(h_streams) &&
+        grid_x > 0 &&
+        grid_x <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_fold_streams_mean_v4",
+            {"x", "dims", "inv_hc"},
+            {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const uint gid = thread_position_in_grid.x;
+            const uint n_rows = uint(dims[0]);
+            const uint hc = uint(dims[1]);
+            const uint d = uint(dims[2]);
+            const uint q_per_row = d / 4u;
+            const size_t total_q = size_t(n_rows) * size_t(q_per_row);
+            if (size_t(gid) >= total_q) return;
+            const size_t row = size_t(gid) / size_t(q_per_row);
+            const size_t q = size_t(gid) % size_t(q_per_row);
+            const size_t base = row * size_t(hc) * size_t(d) + q * 4ul;
+            const packed_bfloat4 v0 = *reinterpret_cast<const device packed_bfloat4*>(x + base);
+            float4 acc = float4(float(v0.x), float(v0.y), float(v0.z), float(v0.w));
+            for (uint s = 1u; s < hc; ++s) {
+                const packed_bfloat4 vs =
+                    *reinterpret_cast<const device packed_bfloat4*>(x + base + size_t(s) * size_t(d));
+                acc = acc + float4(float(vs.x), float(vs.y), float(vs.z), float(vs.w));
+            }
+            const float inv = inv_hc[0];
+            acc = acc * inv;
+            *reinterpret_cast<device packed_bfloat4*>(out + size_t(gid) * 4ul) =
+                packed_bfloat4(bfloat(acc.x), bfloat(acc.y), bfloat(acc.z), bfloat(acc.w));
+            )metal",
+            "",
+            false);
+        const int32_t dims[] = {n, hc, d};
+        const float inv_hc = 1.0f / static_cast<float>(hc);
+        dspark_detail::fold_mean_hits.fetch_add(1, std::memory_order_relaxed);
+        return kernel(
+            {h_streams, Array(dims, {3}, mx::int32), Array(&inv_hc, {1}, mx::float32)},
+            {{n, d}},
+            {mx::bfloat16},
+            {static_cast<int>(grid_x), 1, 1},
+            {256, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {})[0];
+    }
     Array hf = h_streams.dtype() == mx::float32 ? h_streams : mx::astype(h_streams, mx::float32);
     Array acc = mx::squeeze(mx::slice(hf, {0, 0, 0}, {n, 1, d}), 1);
     for (int s = 1; s < hc; ++s) {
@@ -240,6 +459,174 @@ inline Array fold_target_streams_mean(const Array& h_streams) {
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
     return mx::astype(mx::multiply(acc, Array(inv_hc, mx::float32)), mx::bfloat16);
+}
+
+// Fuses row_base + bias, MultiMax shaping, and finite lowest-ID argmax readout
+// into one two-pass GPU reduction without writing intermediate vocab tensors.
+inline Array dspark_add_multimax_readout(const Array& row_base,
+                                         const Array& bias,
+                                         const MultiMaxWeights& multimax) {
+    auto stock = [&]() {
+        return vf::verify_readout(multimax_apply(mx::add(row_base, bias), multimax));
+    };
+    const bool ranges_dtype_ok =
+        multimax.ranges.dtype() == mx::float32 || multimax.ranges.dtype() == mx::bfloat16;
+    const bool ts_dtype_ok =
+        multimax.ts.dtype() == mx::float32 || multimax.ts.dtype() == mx::bfloat16;
+    if (!ernie55_dspark_fused_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        row_base.ndim() != 2 || bias.ndim() != 2 ||
+        row_base.shape() != bias.shape() ||
+        row_base.dtype() != mx::float32 || bias.dtype() != mx::float32 ||
+        multimax.ranges.size() != 4 || multimax.ts.size() != 4 ||
+        !ranges_dtype_ok || !ts_dtype_ok) {
+        return stock();
+    }
+    const int lanes = row_base.shape(0);
+    const int vocab = row_base.shape(1);
+    if (lanes < 1 || vocab < 8 ||
+        !dspark_detail::is_row_contiguous_active_axes(row_base) ||
+        !dspark_detail::is_row_contiguous_active_axes(bias) ||
+        !dspark_detail::is_row_contiguous_active_axes(multimax.ranges) ||
+        !dspark_detail::is_row_contiguous_active_axes(multimax.ts)) {
+        return stock();
+    }
+    constexpr int chunks = 64;
+    constexpr int threads = 256;
+    static const auto part_kernel = vf::metal_kernel(
+        "vf_ernie55_dspark_add_mm_readout_p1",
+        {"base_in", "bias_in", "ranges", "ts"},
+        {"p_max", "p_idx", "p_ok"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint chunk = threadgroup_position_in_grid.x;
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint sl = thread_index_in_simdgroup;
+        const size_t base = size_t(lane) * size_t(V);
+        const uint span = (uint(V) + CHUNKS - 1u) / CHUNKS;
+        const uint begin = chunk * span;
+        const uint end = metal::min(uint(V), begin + span);
+        const float r0 = float(ranges[0]);
+        const float r1 = float(ranges[1]);
+        const float r2 = float(ranges[2]);
+        const float r3 = float(ranges[3]);
+        const float t0 = float(ts[0]);
+        const float t1 = float(ts[1]);
+        const float t2 = float(ts[2]);
+        const float t3 = float(ts[3]);
+        float m = 0.0f;
+        uint best = 0xffffffffu;
+        uint ok = 1u;
+        for (uint col = begin + tid; col < end; col += TPG) {
+            const float l = base_in[base + size_t(col)] + bias_in[base + size_t(col)];
+            const float d0 = max(r0 - l, 0.0f);
+            const float d1 = max(l - r1, 0.0f);
+            const float d2 = max(r2 - l, 0.0f);
+            const float d3 = max(l - r3, 0.0f);
+            float v = l + t0 * d0;
+            v = v + t1 * d1;
+            v = v + t2 * (d2 * d2);
+            v = v + t3 * (d3 * d3);
+            const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+            ok &= uint(finite);
+            if (finite && (best == 0xffffffffu || v > m)) {
+                m = v;
+                best = col;
+            }
+        }
+        for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+            const float om = simd_shuffle_down(m, offset);
+            const uint ob = simd_shuffle_down(best, offset);
+            if (ob != 0xffffffffu && (best == 0xffffffffu || om > m || (om == m && ob < best))) {
+                m = om;
+                best = ob;
+            }
+            ok &= simd_shuffle_down(ok, offset);
+        }
+        threadgroup float sm[8];
+        threadgroup uint sb[8];
+        threadgroup uint so[8];
+        if (sl == 0u) {
+            sm[sg] = m;
+            sb[sg] = best;
+            so[sg] = ok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bm = sm[0];
+            uint bi = sb[0];
+            uint bo = so[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                bo &= so[s];
+                if (sb[s] != 0xffffffffu && (bi == 0xffffffffu || sm[s] > bm || (sm[s] == bm && sb[s] < bi))) {
+                    bm = sm[s];
+                    bi = sb[s];
+                }
+            }
+            const size_t out_i = size_t(lane) * size_t(CHUNKS) + size_t(chunk);
+            p_max[out_i] = bm;
+            p_idx[out_i] = bi;
+            p_ok[out_i] = bo;
+        }
+        )metal",
+        "",
+        false);
+    static const auto fin_kernel = vf::metal_kernel(
+        "vf_ernie55_dspark_add_mm_readout_p2",
+        {"p_max", "p_idx", "p_ok"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const size_t base = size_t(lane) * size_t(CHUNKS);
+        threadgroup float sm[64];
+        threadgroup uint sb[64];
+        threadgroup uint so[64];
+        sm[tid] = p_max[base + size_t(tid)];
+        sb[tid] = p_idx[base + size_t(tid)];
+        so[tid] = p_ok[base + size_t(tid)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bm = sm[0];
+            uint bi = sb[0];
+            uint bo = so[0];
+            for (uint c = 1u; c < CHUNKS; ++c) {
+                bo &= so[c];
+                if (sb[c] != 0xffffffffu && (bi == 0xffffffffu || sm[c] > bm || (sm[c] == bm && sb[c] < bi))) {
+                    bm = sm[c];
+                    bi = sb[c];
+                }
+            }
+            out[size_t(lane) * 2ul + 0ul] = bo;
+            out[size_t(lane) * 2ul + 1ul] = (bi == 0xffffffffu) ? 0u : bi;
+        }
+        )metal",
+        "",
+        false);
+    dspark_detail::add_multimax_readout_hits.fetch_add(1, std::memory_order_relaxed);
+    auto parts = part_kernel(
+        {row_base, bias, multimax.ranges, multimax.ts},
+        {{lanes, chunks}, {lanes, chunks}, {lanes, chunks}},
+        {mx::float32, mx::uint32, mx::uint32},
+        {chunks * threads, lanes, 1},
+        {threads, 1, 1},
+        {{"V", vocab}, {"CHUNKS", chunks}, {"TPG", threads}},
+        std::nullopt,
+        false,
+        {});
+    return fin_kernel(
+        parts,
+        {{lanes, 2}},
+        {mx::uint32},
+        {chunks, lanes, 1},
+        {chunks, 1, 1},
+        {{"CHUNKS", chunks}},
+        std::nullopt,
+        false,
+        {})[0];
 }
 
 // Concatenate target layer outputs in dspark_target_layer_ids order into [T, K * D] BF16.
@@ -628,12 +1015,17 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
             }
             Array bias_j = ernie55_linear(e_j, w.markov_w2, opts.exact_lanes, mx::float32);
             Array row_base = mx::slice(base_logits, {j, 0}, {j + 1, cfg.vocab_size});
-            Array raw_j = mx::add(row_base, bias_j);
-            Array logits_j = apply_mm ? multimax_apply(raw_j, *multimax) : raw_j;
-            if (keep_logits) {
-                all_step_logits.push_back(logits_j);
+            Array readout_j(0u);
+            if (!keep_logits && apply_mm) {
+                readout_j = dspark_add_multimax_readout(row_base, bias_j, *multimax);
+            } else {
+                Array raw_j = mx::add(row_base, bias_j);
+                Array logits_j = apply_mm ? multimax_apply(raw_j, *multimax) : raw_j;
+                if (keep_logits) {
+                    all_step_logits.push_back(logits_j);
+                }
+                readout_j = vf::verify_readout(logits_j);
             }
-            Array readout_j = vf::verify_readout(logits_j);
             step_readouts.push_back(readout_j);
             if (j + 1 < gamma) {
                 Array ok = mx::greater(mx::slice(readout_j, {0, 0}, {1, 1}), Array(0u, mx::uint32));

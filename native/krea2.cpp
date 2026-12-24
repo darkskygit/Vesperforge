@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -62,7 +63,16 @@ Array rms_adaln_cast_fused(const Array& x,
                            const Array& shift_f32,
                            float eps,
                            mx::Dtype trunk_dtype);
+std::pair<Array, Array> gated_residual_rms_adaln_cast_fused(const Array& x,
+                                                            const Array& proj_out,
+                                                            const Array& gate_f32,
+                                                            const Array& norm_weight_f32,
+                                                            const Array& gain_f32,
+                                                            const Array& shift_f32,
+                                                            float eps,
+                                                            mx::Dtype trunk_dtype);
 uint64_t rms_adaln_cast_fused_hit_count() noexcept;
+uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept;
 void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
 
@@ -980,7 +990,283 @@ bool krea2_pipe_stage_enabled() {
 
 thread_local uint64_t g_dit_pipe_stage_steps = 0;
 thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
+std::atomic<uint64_t> g_gated_res_rms_adaln_cast_fused_hits{0};
 thread_local std::optional<bool> g_rms_adaln_wide_qualified_override;
+
+bool is_fresh_contiguous_op(std::string_view op) {
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
+           op == "AddMM" || op == "RandomBits";
+}
+
+bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
+    if (depth > 10 || a.ndim() < 1 || a.size() == 0) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (const auto st : strides) {
+            if (st < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    auto row_major_for = [](const mx::Shape& shape) {
+        std::vector<int64_t> st(shape.size(), 1);
+        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
+            st[static_cast<size_t>(i)] =
+                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
+        }
+        return st;
+    };
+    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
+        int64_t expected = 1;
+        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
+            if (x.shape(ax) > 1) {
+                if (st[static_cast<size_t>(ax)] != expected) {
+                    return false;
+                }
+                expected *= x.shape(ax);
+            }
+        }
+        return true;
+    };
+    const std::string_view op = a.primitive().name();
+    if (is_fresh_contiguous_op(op)) {
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    const auto& ins = a.inputs();
+    if (op == "Slice") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_st;
+        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "AsType" || op == "Copy" || op == "Full" || op == "ErfInv") {
+        std::vector<int64_t> in_st;
+        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
+            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
+            !check_row_major(ins[0], in_st)) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    if (op == "Add" || op == "Multiply" || op == "Minimum" || op == "Divide") {
+        if (ins.size() != 2) {
+            return false;
+        }
+        bool any_full = false;
+        for (const auto& in : ins) {
+            if (in.size() == 1) {
+                continue;
+            }
+            if (in.has_primitive() && std::string_view(in.primitive().name()) == "Broadcast") {
+                const auto& bins = in.inputs();
+                if (bins.size() != 1) {
+                    return false;
+                }
+                if (bins[0].size() == 1) {
+                    continue;
+                }
+                std::vector<int64_t> bin_st;
+                if (!synthesize_row_strides(bins[0], bin_st, depth + 1) ||
+                    !check_row_major(bins[0], bin_st)) {
+                    return false;
+                }
+                continue;
+            }
+            std::vector<int64_t> in_st;
+            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
+                !check_row_major(in, in_st)) {
+                return false;
+            }
+            any_full = true;
+        }
+        if (!any_full) {
+            return false;
+        }
+        out_strides = row_major_for(a.shape());
+        return true;
+    }
+    return false;
+}
+
+bool is_row_contiguous_active_axes(const Array& a) {
+    std::vector<int64_t> strides;
+    if (!synthesize_row_strides(a, strides)) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
+        if (a.shape(ax) > 1) {
+            if (strides[static_cast<size_t>(ax)] != expected) {
+                return false;
+            }
+            expected *= a.shape(ax);
+        }
+    }
+    return true;
+}
+
+inline constexpr auto krea2_gated_res_rms_adaln_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * size_t(D);
+    const size_t stride = size_t(TG_SIZE) * 4ul;
+
+    float reg_y[8];
+    float squares = 0.0f;
+    int iter = 0;
+    for (size_t base = size_t(tid) * 4ul; base < size_t(D); base += stride) {
+        const size_t off = row_base + base;
+        const packed_bfloat4 xv = *reinterpret_cast<const device packed_bfloat4*>(x + off);
+        const packed_bfloat4 pv = *reinterpret_cast<const device packed_bfloat4*>(proj + off);
+        const packed_float4 gv = *reinterpret_cast<const device packed_float4*>(gate + base);
+        const bfloat y0 = bfloat(float(xv.x) + float(bfloat(gv.x * float(pv.x))));
+        const bfloat y1 = bfloat(float(xv.y) + float(bfloat(gv.y * float(pv.y))));
+        const bfloat y2 = bfloat(float(xv.z) + float(bfloat(gv.z * float(pv.z))));
+        const bfloat y3 = bfloat(float(xv.w) + float(bfloat(gv.w * float(pv.w))));
+        *reinterpret_cast<device packed_bfloat4*>(y_out + off) = packed_bfloat4(y0, y1, y2, y3);
+        const float f0 = float(y0);
+        const float f1 = float(y1);
+        const float f2 = float(y2);
+        const float f3 = float(y3);
+        reg_y[iter * 4 + 0] = f0;
+        reg_y[iter * 4 + 1] = f1;
+        reg_y[iter * 4 + 2] = f2;
+        reg_y[iter * 4 + 3] = f3;
+        squares = metal::fma(f0, f0, squares);
+        squares = metal::fma(f1, f1, squares);
+        squares = metal::fma(f2, f2, squares);
+        squares = metal::fma(f3, f3, squares);
+        ++iter;
+    }
+    const float sg_squares = simd_sum(squares);
+    threadgroup float sums[32];
+    if (lane == 0u) {
+        sums[sg] = sg_squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v = (lane < uint(SG_COUNT)) ? sums[lane] : 0.0f;
+    const float sum = simd_sum(v);
+    const float inv_rms = metal::precise::rsqrt(sum / float(D) + eps[0]);
+
+    iter = 0;
+    for (size_t base = size_t(tid) * 4ul; base < size_t(D); base += stride) {
+        const packed_float4 nwv = *reinterpret_cast<const device packed_float4*>(norm_w + base);
+        const packed_float4 gnv = *reinterpret_cast<const device packed_float4*>(gain + base);
+        const packed_float4 shv = *reinterpret_cast<const device packed_float4*>(shift + base);
+        const float m0 = gnv.x * ((reg_y[iter * 4 + 0] * inv_rms) * nwv.x) + shv.x;
+        const float m1 = gnv.y * ((reg_y[iter * 4 + 1] * inv_rms) * nwv.y) + shv.y;
+        const float m2 = gnv.z * ((reg_y[iter * 4 + 2] * inv_rms) * nwv.z) + shv.z;
+        const float m3 = gnv.w * ((reg_y[iter * 4 + 3] * inv_rms) * nwv.w) + shv.w;
+        *reinterpret_cast<device packed_bfloat4*>(h_out + row_base + base) =
+            packed_bfloat4(bfloat(m0), bfloat(m1), bfloat(m2), bfloat(m3));
+        ++iter;
+    }
+)metal";
+
+std::pair<Array, Array> gated_residual_rms_adaln_launch(const Array& x,
+                                                        const Array& proj_out,
+                                                        const Array& gate_f32,
+                                                        const Array& norm_weight_f32,
+                                                        const Array& gain_f32,
+                                                        const Array& shift_f32,
+                                                        float eps) {
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = (d >= 4096) ? 1024 : (d / 4);
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_gated_residual_rms_adaln_cast",
+        {"x", "proj", "gate", "norm_w", "gain", "shift", "eps"},
+        {"y_out", "h_out"},
+        krea2_gated_res_rms_adaln_source,
+        "",
+        false);
+    auto outs = kernel(
+        {x, proj_out, mx::reshape(gate_f32, {d}), norm_weight_f32,
+         mx::reshape(gain_f32, {d}), mx::reshape(shift_f32, {d}),
+         Array({eps}, mx::float32)},
+        {{rows, d}, {rows, d}},
+        {mx::bfloat16, mx::bfloat16},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"TG_SIZE", tg_size}, {"SG_COUNT", sg_count}},
+        std::nullopt,
+        false,
+        {});
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
+bool gated_residual_rms_adaln_launchable(int d) {
+    const int tg_size = (d >= 4096) ? 1024 : (d / 4);
+    if (tg_size <= 512) {
+        return true;
+    }
+    static std::mutex cache_mu;
+    static std::unordered_map<int, bool> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (const auto it = cache.find(d); it != cache.end()) {
+            return it->second;
+        }
+    }
+    const bool ok = vf::launches("krea2 gated_residual_rms_adaln", [&] {
+        auto z = mx::zeros({1, d}, mx::bfloat16);
+        auto f = mx::zeros({d}, mx::float32);
+        auto [y, h] = gated_residual_rms_adaln_launch(z, z, f, f, f, f, 1e-5f);
+        mx::eval(y, h);
+        mx::synchronize();
+    });
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        cache.emplace(d, ok);
+    }
+    return ok;
+}
 
 bool rms_adaln_cast_width_supported(int d) noexcept {
     return d >= 128 && d <= 8192 && (d % 128 == 0);
@@ -1672,6 +1958,7 @@ Array dit_forward_with_mod(const Weights& w,
         const auto gate2 = mx::slice(mod, {5, 0}, {6, d});
 
         // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
+        std::optional<Array> prefetched_h2;
         if (block_pipe) {
             Array attn_gated(0.0f);
             std::optional<vf::image_proj::RotatedQuantActivation> qwo_stage;
@@ -1758,9 +2045,23 @@ Array dit_forward_with_mod(const Weights& w,
                     wo_out = linear_typed(attn_gated, bw, wok, loras);
                     attn_gated = Array(0.0f);
                 }
-                x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+                if (!all_i8_block) {
+                    const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
+                    const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+                    const auto gain2 = Array(1.0f, mx::float32) + scale2;
+                    auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
+                        x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_next);
+                    prefetched_h2 = std::move(h2_next);
+                } else {
+                    x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+                }
             }
-            pipe_stage_step(prev_pipe_roots, {x});
+            if (prefetched_h2) {
+                pipe_stage_step(prev_pipe_roots, {x, *prefetched_h2});
+            } else {
+                pipe_stage_step(prev_pipe_roots, {x});
+            }
         } else {
             const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
             const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
@@ -1868,6 +2169,9 @@ Array dit_forward_with_mod(const Weights& w,
                     }
                     qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
                         x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
+                } else if (prefetched_h2) {
+                    h2 = std::move(*prefetched_h2);
+                    prefetched_h2.reset();
                 } else {
                     h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
                 }
@@ -2558,9 +2862,11 @@ Array rms_adaln_cast_fused(const Array& x,
         norm_weight_f32.ndim() == 1 &&
         norm_weight_f32.shape(0) == x.shape(1) &&
         gain_f32.dtype() == mx::float32 &&
+        gain_f32.ndim() >= 1 && gain_f32.ndim() <= 2 &&
         gain_f32.size() == static_cast<size_t>(x.shape(1)) &&
         gain_f32.shape(gain_f32.ndim() - 1) == x.shape(1) &&
         shift_f32.dtype() == mx::float32 &&
+        shift_f32.ndim() >= 1 && shift_f32.ndim() <= 2 &&
         shift_f32.size() == static_cast<size_t>(x.shape(1)) &&
         shift_f32.shape(shift_f32.ndim() - 1) == x.shape(1) &&
         rms_adaln_cast_wide_qualified(x.shape(1));
@@ -2569,6 +2875,65 @@ Array rms_adaln_cast_fused(const Array& x,
     }
     ++g_rms_adaln_cast_fused_hits;
     return rms_adaln_cast_launch(x, norm_weight_f32, gain_f32, shift_f32, eps, trunk_dtype);
+}
+
+uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept {
+    return g_gated_res_rms_adaln_cast_fused_hits.load(std::memory_order_relaxed);
+}
+
+std::pair<Array, Array> gated_residual_rms_adaln_cast_fused(const Array& x,
+                                                            const Array& proj_out,
+                                                            const Array& gate_f32,
+                                                            const Array& norm_weight_f32,
+                                                            const Array& gain_f32,
+                                                            const Array& shift_f32,
+                                                            float eps,
+                                                            mx::Dtype trunk_dtype) {
+    auto fallback = [&]() -> std::pair<Array, Array> {
+        auto y = gated_residual_fused(x, proj_out, gate_f32, trunk_dtype);
+        auto h = rms_adaln_cast_fused(y, norm_weight_f32, gain_f32, shift_f32, eps, trunk_dtype);
+        return {std::move(y), std::move(h)};
+    };
+    const bool supported =
+        mx::default_device() == mx::Device::gpu &&
+        krea2_fused_activations_enabled() &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        proj_out.shape() == x.shape() &&
+        rms_adaln_cast_width_supported(x.shape(1)) &&
+        x.size() >= 8 &&
+        x.dtype() == mx::bfloat16 &&
+        proj_out.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        gate_f32.dtype() == mx::float32 &&
+        norm_weight_f32.dtype() == mx::float32 &&
+        gain_f32.dtype() == mx::float32 &&
+        shift_f32.dtype() == mx::float32 &&
+        norm_weight_f32.ndim() == 1 &&
+        norm_weight_f32.shape(0) == x.shape(1) &&
+        gate_f32.ndim() >= 1 && gate_f32.ndim() <= 2 &&
+        gain_f32.ndim() >= 1 && gain_f32.ndim() <= 2 &&
+        shift_f32.ndim() >= 1 && shift_f32.ndim() <= 2 &&
+        gate_f32.size() == static_cast<size_t>(x.shape(1)) &&
+        gate_f32.shape(gate_f32.ndim() - 1) == x.shape(1) &&
+        gain_f32.size() == static_cast<size_t>(x.shape(1)) &&
+        gain_f32.shape(gain_f32.ndim() - 1) == x.shape(1) &&
+        shift_f32.size() == static_cast<size_t>(x.shape(1)) &&
+        shift_f32.shape(shift_f32.ndim() - 1) == x.shape(1) &&
+        is_row_contiguous_active_axes(x) &&
+        is_row_contiguous_active_axes(proj_out) &&
+        is_row_contiguous_active_axes(gate_f32) &&
+        is_row_contiguous_active_axes(norm_weight_f32) &&
+        is_row_contiguous_active_axes(gain_f32) &&
+        is_row_contiguous_active_axes(shift_f32) &&
+        rms_adaln_cast_wide_qualified(x.shape(1)) &&
+        gated_residual_rms_adaln_launchable(x.shape(1));
+    if (!supported) {
+        return fallback();
+    }
+    g_gated_res_rms_adaln_cast_fused_hits.fetch_add(1, std::memory_order_relaxed);
+    return gated_residual_rms_adaln_launch(
+        x, proj_out, gate_f32, norm_weight_f32, gain_f32, shift_f32, eps);
 }
 
 Array patchify_symmetric(const Array& latent_nchw, int patch_h, int patch_w) {

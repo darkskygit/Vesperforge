@@ -1334,6 +1334,492 @@ void test_fused_ops_dspark_e2e_parity() {
     std::cout << "[PASS] test_fused_ops_dspark_e2e_parity\n";
 }
 
+struct ScopedEnvVarDspark {
+    std::string name;
+    std::optional<std::string> prev;
+    ScopedEnvVarDspark(const char* key, const char* value) : name(key) {
+        if (const char* old = std::getenv(key)) {
+            prev = std::string(old);
+        }
+        if (value) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~ScopedEnvVarDspark() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDeviceDspark {
+    mx::Device prev;
+    explicit ScopedDeviceDspark(mx::Device next) : prev(mx::default_device()) {
+        mx::set_default_device(next);
+    }
+    ~ScopedDeviceDspark() { mx::set_default_device(prev); }
+};
+
+Array make_bf16_u16_dspark(const std::vector<uint16_t>& bits, const mx::Shape& shape) {
+    auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+    std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+    return Array(std::move(buf), shape, mx::bfloat16);
+}
+
+bool bytes_equal_dspark(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+           std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+void test_dspark_fused_fold_and_readout_0ulp_and_guards() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+
+    // (a) Bounded finite rows, separate extreme rows, and isolated qNaN rows.
+    {
+        constexpr int n = 17;
+        constexpr int hc = 4;
+        constexpr int d = 132;
+        std::vector<uint16_t> fin_bits(static_cast<size_t>(n) * hc * d);
+        uint32_t s = 20261224u;
+        static constexpr uint16_t kBounded[] = {0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x4040, 0xc040, 0x3d80, 0xbd80};
+        for (auto& v : fin_bits) {
+            s = s * 1664525u + 1013904223u;
+            v = kBounded[(s >> 16) % 8];
+        }
+        Array x_bounded = make_bf16_u16_dspark(fin_bits, {n, hc, d});
+
+        // Row-isolated extremes: subnormals, +/-0.0, +BF16_MAX, -BF16_MAX, +/-Inf.
+        std::vector<uint16_t> ext_bits = fin_bits;
+        auto fill_row = [&](int r, uint16_t val) {
+            for (int c = 0; c < hc * d; ++c) {
+                ext_bits[static_cast<size_t>(r) * hc * d + static_cast<size_t>(c)] = val;
+            }
+        };
+        fill_row(0, 0x0001); // +min subnormal
+        fill_row(1, 0x8001); // -min subnormal
+        fill_row(2, 0x8000); // -0.0
+        fill_row(3, 0x0000); // +0.0
+        fill_row(4, 0x7f7f); // +BF16_MAX
+        fill_row(5, 0xff7f); // -BF16_MAX
+        fill_row(6, 0x7f80); // +Inf
+        fill_row(7, 0xff80); // -Inf
+        Array x_ext = make_bf16_u16_dspark(ext_bits, {n, hc, d});
+
+        // Non-power-of-2 hc=3 verifies host IEEE-754 inv_hc exactness.
+        Array x_hc3 = mx::random::normal({5, 3, 64}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9115));
+
+        std::vector<uint16_t> nan_bits = fin_bits;
+        nan_bits[3 * hc * d + 5] = 0x7fc0;
+        nan_bits[7 * hc * d + d + 11] = 0x7fc1;
+        nan_bits[11 * hc * d + 2 * d + 19] = 0xffc0;
+        Array x_nan = make_bf16_u16_dspark(nan_bits, {n, hc, d});
+        mx::eval(x_bounded, x_ext, x_hc3, x_nan);
+        mx::synchronize();
+
+        auto run_pair = [](const Array& x, uint64_t& fused_hits) {
+            Array got(0.0f), ref(0.0f);
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+                const uint64_t h0 = dspark_fold_mean_hit_count();
+                got = fold_target_streams_mean(x);
+                fused_hits = dspark_fold_mean_hit_count() - h0;
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                ref = fold_target_streams_mean(x);
+            }
+            return std::pair{got, ref};
+        };
+
+        uint64_t hits_b = 0, hits_e = 0, hits_3 = 0, hits_n = 0;
+        auto [gb, rb] = run_pair(x_bounded, hits_b);
+        Array gb_f32 = mx::astype(gb, mx::float32);
+        Array fin_ok = mx::all(mx::isfinite(gb_f32));
+        Array nz_ok = mx::any(mx::not_equal(gb_f32, Array(0.0f, mx::float32)));
+        mx::eval(fin_ok, nz_ok);
+        check(hits_b == 1 && fin_ok.item<bool>() && nz_ok.item<bool>() && bytes_equal_dspark(gb, rb),
+              "fold_target_streams_mean bounded finite must be finite nonzero and 0-ULP");
+
+        auto [ge, re] = run_pair(x_ext, hits_e);
+        check(hits_e == 1 && bytes_equal_dspark(ge, re),
+              "fold_target_streams_mean row-isolated extremes must match stock at 0-ULP");
+
+        auto [g3, r3] = run_pair(x_hc3, hits_3);
+        check(hits_3 == 1 && bytes_equal_dspark(g3, r3),
+              "fold_target_streams_mean hc=3 must match host inv_hc at 0-ULP");
+
+        auto [gn, rn] = run_pair(x_nan, hits_n);
+        check(hits_n == 1 && bytes_equal_dspark(gn, rn),
+              "fold_target_streams_mean isolated qNaN must match stock at 0-ULP");
+    }
+
+    // (b) 1D {1 + n} offset slice reshaped to verify packed_bfloat4 on 2B-aligned pointer.
+    {
+        constexpr int n = 4;
+        constexpr int hc = 4;
+        constexpr int d = 64;
+        const int total = n * hc * d;
+        Array base = mx::random::normal({1 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9101));
+        mx::eval(base);
+        mx::synchronize();
+        Array shifted = mx::reshape(mx::slice(base, {1}, {1 + total}), {n, hc, d});
+        mx::eval(shifted);
+        mx::synchronize();
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(shifted.data<void>());
+        check(shifted.flags().row_contiguous && (ptr % 8u) == 2u,
+              "fold_target_streams_mean 1D offset slice must be row_contiguous with ptr%8==2");
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+        const uint64_t h0 = dspark_fold_mean_hit_count();
+        Array got = fold_target_streams_mean(shifted);
+        const uint64_t hits = dspark_fold_mean_hit_count() - h0;
+        Array ref(0.0f);
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            ref = fold_target_streams_mean(shifted);
+        }
+        check(hits == 1 && bytes_equal_dspark(got, ref),
+              "fold_target_streams_mean 2B-offset slice must hit fused path at 0-ULP");
+    }
+
+    // (c) 8-block qNaN poison pool reuse address hit check.
+    {
+        constexpr int n = 8;
+        constexpr int hc = 4;
+        constexpr int d = 128;
+        Array x = mx::random::normal({n, hc, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9102));
+        mx::eval(x);
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<uintptr_t> poisoned;
+        {
+            std::vector<Array> blocks;
+            for (int i = 0; i < 8; ++i) {
+                blocks.push_back(mx::full({n, d}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(blocks);
+            mx::synchronize();
+            for (const auto& b : blocks) {
+                poisoned.push_back(reinterpret_cast<uintptr_t>(b.data<void>()));
+            }
+        }
+        mx::synchronize();
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+        const uint64_t h0 = dspark_fold_mean_hit_count();
+        Array got = fold_target_streams_mean(x);
+        const uint64_t hits = dspark_fold_mean_hit_count() - h0;
+        mx::eval(got);
+        mx::synchronize();
+        const uintptr_t got_addr = reinterpret_cast<uintptr_t>(got.data<void>());
+        const bool reused = std::find(poisoned.begin(), poisoned.end(), got_addr) != poisoned.end();
+        Array ref(0.0f);
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            ref = fold_target_streams_mean(x);
+        }
+        check(hits == 1 && reused && bytes_equal_dspark(got, ref),
+              "fold_target_streams_mean must reuse poisoned qNaN pool address at 0-ULP");
+    }
+
+    // (d) Unevaluated lazy positive Slice (hits==1) and lazy negative views (0 hits).
+    {
+        Array src = mx::random::normal({8, 4, 128}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9103));
+        mx::eval(src);
+        mx::synchronize();
+        auto make_lazy_pos = [&]() { return mx::slice(src, {2, 0, 0}, {6, 4, 128}); };
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            Array lp = make_lazy_pos();
+            check(!lp.is_available() && lp.status() == Array::Status::unscheduled,
+                  "fold lazy positive slice must be unscheduled before call");
+            const uint64_t h0 = dspark_fold_mean_hit_count();
+            Array got = fold_target_streams_mean(lp);
+            const uint64_t hits = dspark_fold_mean_hit_count() - h0;
+            Array ref(0.0f);
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                ref = fold_target_streams_mean(make_lazy_pos());
+            }
+            check(hits == 1 && bytes_equal_dspark(got, ref),
+                  "fold lazy positive slice must hit fused path at 0-ULP");
+        }
+        auto check_lazy_neg = [&](auto factory, const char* msg) {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            Array lazy_in = factory();
+            check(!lazy_in.is_available() && lazy_in.status() == Array::Status::unscheduled,
+                  "fold lazy negative view must be unscheduled before call");
+            const uint64_t h0 = dspark_fold_mean_hit_count();
+            Array got = fold_target_streams_mean(lazy_in);
+            const uint64_t hits = dspark_fold_mean_hit_count() - h0;
+            Array ref(0.0f);
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                ref = fold_target_streams_mean(factory());
+            }
+            check(hits == 0 && bytes_equal_dspark(got, ref), msg);
+        };
+        check_lazy_neg([&]() { return mx::slice(src, {7, 0, 0}, {0, 4, 64}, {-1, 1, 2}); },
+                       "fold lazy strided negative-step slice must fall back with 0 hits");
+        check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0, 0}, {8, 4, 64}, {1, 1, 2})); },
+                       "fold lazy copy(strided) must fall back with 0 hits");
+        check_lazy_neg([&]() { return mx::full({4, 4, 64}, 1.25f, mx::bfloat16); },
+                       "fold lazy full broadcast must fall back with 0 hits");
+        check_lazy_neg([&]() { return mx::split(src, 2, 2)[0]; },
+                       "fold lazy split view must fall back with 0 hits");
+        check_lazy_neg([&]() {
+            return mx::astype(mx::transpose(mx::random::normal({4, 8, 64}, mx::float32, 0.0f, 1.0f, mx::random::key(9116)), {1, 0, 2}), mx::bfloat16);
+        }, "fold lazy astype(transpose) must fall back with 0 hits");
+    }
+
+    // (e) Single-factor negative cases (=0, CPU, non-multiple-of-4 width) and readout tests.
+    {
+        Array x_odd = mx::random::normal({4, 4, 10}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9104));
+        Array x_ok = mx::random::normal({4, 4, 64}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9105));
+        mx::eval(x_odd, x_ok);
+        mx::synchronize();
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_fold_mean_hit_count();
+            Array go = fold_target_streams_mean(x_odd);
+            check(dspark_fold_mean_hit_count() == h0, "non-multiple-of-4 width must fall back with 0 hits");
+            mx::eval(go);
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            const uint64_t h0 = dspark_fold_mean_hit_count();
+            Array gd = fold_target_streams_mean(x_ok);
+            check(dspark_fold_mean_hit_count() == h0, "env=0 must fall back with 0 hits");
+            mx::eval(gd);
+        }
+        {
+            ScopedDeviceDspark cpu(mx::Device::cpu);
+            const uint64_t h0 = dspark_fold_mean_hit_count();
+            Array gc = fold_target_streams_mean(x_ok);
+            check(dspark_fold_mean_hit_count() == h0, "CPU device must fall back with 0 hits");
+            mx::eval(gc);
+        }
+    }
+
+    // Fused add-MultiMax-readout: BF16/FP32 weights, 4-tier tie-break, extremes, pool reuse, lazy guards.
+    {
+        const float r_vals[] = {-10.0f, 10.0f, -20.0f, 20.0f};
+        const float t_vals[] = {0.1f, -0.1f, 0.01f, -0.01f};
+        MultiMaxWeights mm_f32;
+        mm_f32.ranges = Array(r_vals, {4}, mx::float32);
+        mm_f32.ts = Array(t_vals, {4}, mx::float32);
+        MultiMaxWeights mm_bf16;
+        mm_bf16.ranges = mx::astype(mm_f32.ranges, mx::bfloat16);
+        mm_bf16.ts = mx::astype(mm_f32.ts, mx::bfloat16);
+
+        constexpr int big_v = 65537;
+        Array rb = mx::random::normal({2, big_v}, mx::float32, 0.0f, 5.0f, mx::random::key(9106));
+        Array bi = mx::random::normal({2, big_v}, mx::float32, 0.0f, 5.0f, mx::random::key(9107));
+        // 4-tier tie-break: same thread, cross-thread same SG, cross-SG same chunk, cross-chunk.
+        std::vector<float> tie_v(static_cast<size_t>(big_v), -5.0f);
+        const int span = (big_v + 63) / 64;
+        tie_v[17] = 14.0f;
+        tie_v[17 + 256] = 14.0f;
+        tie_v[19] = 14.0f;
+        tie_v[17 + 64] = 14.0f;
+        tie_v[static_cast<size_t>(span) * 3 + 17] = 14.0f;
+        Array tie_a(tie_v.data(), {1, big_v}, mx::float32);
+        Array tie_b = mx::zeros({1, big_v}, mx::float32);
+        // +/-0.0, +/-Inf, isolated qNaN, and all-non-finite row -> {0, 0}.
+        std::vector<float> spec_v(512, -0.0f);
+        spec_v[7] = 0.0f;
+        Array zero_a(spec_v.data(), {1, 512}, mx::float32);
+        Array zero_b = mx::zeros({1, 512}, mx::float32);
+        std::vector<float> inf_v(512, 1.0f);
+        inf_v[123] = std::numeric_limits<float>::infinity();
+        inf_v[234] = -std::numeric_limits<float>::infinity();
+        Array inf_a(inf_v.data(), {1, 512}, mx::float32);
+        std::vector<float> all_nf_v(512, std::numeric_limits<float>::quiet_NaN());
+        Array all_nf_a(all_nf_v.data(), {1, 512}, mx::float32);
+        Array tiny_a = mx::random::normal({1, 7}, mx::float32, 0.0f, 1.0f, mx::random::key(9108));
+        Array tiny_b = mx::random::normal({1, 7}, mx::float32, 0.0f, 1.0f, mx::random::key(9109));
+        mx::eval(mm_f32.ranges, mm_f32.ts, mm_bf16.ranges, mm_bf16.ts, rb, bi, tie_a, tie_b,
+                 zero_a, zero_b, inf_a, all_nf_a, tiny_a, tiny_b);
+        mx::synchronize();
+
+        auto check_mm = [&](const Array& a, const Array& b, const MultiMaxWeights& mm,
+                            uint64_t expected_hits, const char* msg) {
+            Array got(0u), ref(0u);
+            uint64_t hits = 0;
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+                const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+                got = dspark_add_multimax_readout(a, b, mm);
+                hits = dspark_add_multimax_readout_hit_count() - h0;
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+                ref = dspark_add_multimax_readout(a, b, mm);
+                check(dspark_add_multimax_readout_hit_count() == h0, "readout env=0 must record 0 hits");
+            }
+            check(hits == expected_hits && bytes_equal_dspark(got, ref), msg);
+        };
+        check_mm(rb, bi, mm_f32, 1, "readout FP32 multimax non-aligned vocab must match at 0-ULP");
+        check_mm(rb, bi, mm_bf16, 1, "readout BF16 multimax non-aligned vocab must hit and match at 0-ULP");
+        check_mm(tie_a, tie_b, mm_bf16, 1, "readout 4-tier tie-break must match at 0-ULP");
+        check_mm(zero_a, zero_b, mm_bf16, 1, "readout +/-0.0 must match at 0-ULP");
+        check_mm(inf_a, zero_b, mm_bf16, 1, "readout +/-Inf must match at 0-ULP");
+        check_mm(all_nf_a, zero_b, mm_bf16, 1, "readout all-non-finite row must return {0,0} at 0-ULP");
+        check_mm(tiny_a, tiny_b, mm_bf16, 0, "readout vocab<8 must fall back with 0 hits");
+
+        // CPU negative guard.
+        {
+            ScopedDeviceDspark cpu(mx::Device::cpu);
+            const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+            Array gc = dspark_add_multimax_readout(zero_a, zero_b, mm_bf16);
+            mx::eval(gc);
+            check(dspark_add_multimax_readout_hit_count() == h0, "readout CPU must record 0 hits");
+        }
+
+        // 1D offset slice (4B aligned FP32).
+        {
+            Array base_rb = mx::random::normal({1 + 512}, mx::float32, 0.0f, 3.0f, mx::random::key(9117));
+            Array base_bi = mx::random::normal({1 + 512}, mx::float32, 0.0f, 3.0f, mx::random::key(9118));
+            mx::eval(base_rb, base_bi);
+            mx::synchronize();
+            Array s_rb = mx::reshape(mx::slice(base_rb, {1}, {1 + 512}), {1, 512});
+            Array s_bi = mx::reshape(mx::slice(base_bi, {1}, {1 + 512}), {1, 512});
+            mx::eval(s_rb, s_bi);
+            mx::synchronize();
+            check_mm(s_rb, s_bi, mm_bf16, 1, "readout 1D offset slice must hit and match at 0-ULP");
+        }
+
+        // 8-block poison pool reuse for readout output [2, 2] uint32.
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            std::vector<uintptr_t> poisoned;
+            {
+                std::vector<Array> blocks;
+                for (int i = 0; i < 8; ++i) {
+                    blocks.push_back(mx::full({2, 2}, 0xdeadbeefu, mx::uint32));
+                }
+                mx::eval(blocks);
+                mx::synchronize();
+                for (const auto& b : blocks) {
+                    poisoned.push_back(reinterpret_cast<uintptr_t>(b.data<void>()));
+                }
+            }
+            mx::synchronize();
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+            Array got = dspark_add_multimax_readout(rb, bi, mm_bf16);
+            const uint64_t hits = dspark_add_multimax_readout_hit_count() - h0;
+            mx::eval(got);
+            mx::synchronize();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(got.data<void>());
+            const bool reused = std::find(poisoned.begin(), poisoned.end(), addr) != poisoned.end();
+            Array ref(0u);
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                ref = dspark_add_multimax_readout(rb, bi, mm_bf16);
+            }
+            check(hits == 1 && reused && bytes_equal_dspark(got, ref),
+                  "readout must reuse poisoned pool address at 0-ULP");
+        }
+
+        // Unevaluated lazy positive Slice (hits==1) and non-Slice lazy negative views (0 hits).
+        {
+            auto make_pos_rb = [&]() { return mx::slice(rb, {0, 0}, {1, big_v}); };
+            auto make_pos_bi = [&]() { return mx::slice(bi, {0, 0}, {1, big_v}); };
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            Array prb = make_pos_rb();
+            Array pbi = make_pos_bi();
+            check(!prb.is_available() && prb.status() == Array::Status::unscheduled,
+                  "readout lazy positive slice must be unscheduled");
+            const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+            Array gp = dspark_add_multimax_readout(prb, pbi, mm_bf16);
+            const uint64_t phits = dspark_add_multimax_readout_hit_count() - h0;
+            Array rp(0u);
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                rp = dspark_add_multimax_readout(make_pos_rb(), make_pos_bi(), mm_bf16);
+            }
+            check(phits == 1 && bytes_equal_dspark(gp, rp),
+                  "readout lazy positive slice must hit at 0-ULP");
+        }
+        auto check_readout_lazy_neg = [&](auto make_a, auto make_b, const char* msg) {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            Array la = make_a();
+            Array lb = make_b();
+            check(!la.is_available() && la.status() == Array::Status::unscheduled,
+                  "readout lazy negative view must be unscheduled");
+            const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+            Array gl = dspark_add_multimax_readout(la, lb, mm_bf16);
+            const uint64_t lhits = dspark_add_multimax_readout_hit_count() - h0;
+            Array rl(0u);
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                rl = dspark_add_multimax_readout(make_a(), make_b(), mm_bf16);
+            }
+            check(lhits == 0 && bytes_equal_dspark(gl, rl), msg);
+        };
+        check_readout_lazy_neg([&]() { return mx::slice(rb, {0, 0}, {2, 2048}, {1, 2}); },
+                               [&]() { return mx::slice(bi, {0, 0}, {2, 2048}, {1, 2}); },
+                               "readout lazy strided slice must fall back with 0 hits");
+        check_readout_lazy_neg([&]() { return mx::copy(mx::slice(rb, {0, 0}, {2, 2048}, {1, 2})); },
+                               [&]() { return mx::copy(mx::slice(bi, {0, 0}, {2, 2048}, {1, 2})); },
+                               "readout lazy copy(strided) must fall back with 0 hits");
+        check_readout_lazy_neg([&]() { return mx::full({2, 512}, 1.5f, mx::float32); },
+                               [&]() { return mx::full({2, 512}, 0.5f, mx::float32); },
+                               "readout lazy full broadcast must fall back with 0 hits");
+        check_readout_lazy_neg([&]() { return mx::split(mx::slice(rb, {0, 0}, {2, 1024}), 2, 1)[0]; },
+                               [&]() { return mx::split(mx::slice(bi, {0, 0}, {2, 1024}), 2, 1)[0]; },
+                               "readout lazy split must fall back with 0 hits");
+        check_readout_lazy_neg([&]() {
+            return mx::astype(mx::transpose(mx::random::normal({512, 2}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9119)), {1, 0}), mx::float32);
+        }, [&]() { return zero_b; }, "readout lazy astype(transpose) must fall back with 0 hits");
+
+        // End-to-end propose_dspark_block greedy parity with BF16[4] MultiMax weights.
+        {
+            SyntheticDsparkFixture fx = make_fixture(9120u);
+            fx.multimax.ranges = mx::astype(Array(r_vals, {4}, mx::float32), mx::bfloat16);
+            fx.multimax.ts = mx::astype(Array(t_vals, {4}, mx::float32), mx::bfloat16);
+            Ernie55DsparkState st(fx.cfg);
+            const int cap_in = static_cast<int>(fx.cfg.dspark_target_layer_ids.size()) *
+                               fx.cfg.hidden_size;
+            Array caps = make_bf16({4, cap_in}, 9121u, 0.2f);
+            commit_context(fx.cfg, fx.dspark, st, caps, 0, true);
+            DsparkProposeOptions opts;
+            opts.eval_confidence = false;
+            opts.return_step_logits = false;
+            DsparkProposal p_fused, p_stock;
+            uint64_t step_hits = 0;
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+                const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+                p_fused = propose_dspark_block(
+                    fx.cfg, fx.dspark, fx.embed_tokens, fx.lm_head, &fx.multimax, st, 1u, opts);
+                step_hits = dspark_add_multimax_readout_hit_count() - h0;
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+                p_stock = propose_dspark_block(
+                    fx.cfg, fx.dspark, fx.embed_tokens, fx.lm_head, &fx.multimax, st, 1u, opts);
+            }
+            check(step_hits == static_cast<uint64_t>(fx.cfg.dspark_block_size) &&
+                      p_fused.draft_tokens == p_stock.draft_tokens,
+                  "propose_dspark_block greedy BF16 MultiMax must hit every step and match tokens");
+        }
+    }
+
+    std::cout << "[PASS] test_dspark_fused_fold_and_readout_0ulp_and_guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1344,6 +1830,7 @@ int main() {
         test_greedy_and_sampled_verify();
         test_finish_weights_parity();
         test_fused_ops_dspark_e2e_parity();
+        test_dspark_fused_fold_and_readout_0ulp_and_guards();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

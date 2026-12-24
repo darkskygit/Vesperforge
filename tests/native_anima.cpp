@@ -2160,6 +2160,324 @@ void test_fusion_dispatch_and_pipelined_eval() {
     }
 }
 
+void test_anima_fused_layernorm_adaln_0ulp_and_guards() {
+    auto make_bf16_u16 = [](const std::vector<uint16_t>& bits, const mx::Shape& shape) {
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        return Array(std::move(buf), shape, mx::bfloat16);
+    };
+    struct ScopedDeviceAnima {
+        mx::Device prev;
+        explicit ScopedDeviceAnima(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDeviceAnima() { mx::set_default_device(prev); }
+    };
+    constexpr float eps = 1e-6f;
+
+    // (a) Bounded finite rows, row-isolated extreme rows, and isolated qNaN rows across widths.
+    for (int d : {256, 2048, 3072, 4096}) {
+        constexpr int rows = 17;
+        static constexpr uint16_t kBounded[] = {0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x4040, 0xc040, 0x3d80, 0xbd80};
+        uint32_t s = 20261224u + static_cast<uint32_t>(d);
+        auto fill_bits = [&](const uint16_t* tbl, size_t n) {
+            std::vector<uint16_t> out(n);
+            for (auto& v : out) {
+                s = s * 1664525u + 1013904223u;
+                v = tbl[(s >> 16) % 8];
+            }
+            return out;
+        };
+        const size_t mat_n = static_cast<size_t>(rows) * static_cast<size_t>(d);
+        const size_t vec_n = static_cast<size_t>(d);
+        auto b_bits = fill_bits(kBounded, mat_n);
+        Array xb = make_bf16_u16(b_bits, {rows, d});
+        Array ub = make_bf16_u16(fill_bits(kBounded, mat_n), {rows, d});
+        Array gb = make_bf16_u16(fill_bits(kBounded, vec_n), {1, d});
+        Array scb = make_bf16_u16(fill_bits(kBounded, vec_n), {1, d});
+        Array shb = make_bf16_u16(fill_bits(kBounded, vec_n), {1, d});
+
+        // Row-isolated extremes so +/-BF16_MAX never mix in one row.
+        auto ext_bits = b_bits;
+        auto set_row = [&](int r, uint16_t val) {
+            for (int c = 0; c < d; ++c) {
+                ext_bits[static_cast<size_t>(r) * static_cast<size_t>(d) + static_cast<size_t>(c)] = val;
+            }
+        };
+        set_row(0, 0x8000); // -0.0 constant row
+        set_row(1, 0x0000); // +0.0 constant row
+        set_row(2, 0x0001); // +min subnormal
+        set_row(3, 0x8001); // -min subnormal
+        set_row(4, 0x7f7f); // +BF16_MAX only
+        set_row(5, 0xff7f); // -BF16_MAX only
+        Array xe = make_bf16_u16(ext_bits, {rows, d});
+        Array ue = mx::zeros({rows, d}, mx::bfloat16);
+        auto nan_bits = b_bits;
+        nan_bits[3 * static_cast<size_t>(d) + 7] = 0x7fc0;
+        nan_bits[9 * static_cast<size_t>(d) + 19] = 0xffc0;
+        Array xn = make_bf16_u16(nan_bits, {rows, d});
+        mx::eval(xb, ub, gb, scb, shb, xe, ue, xn);
+        mx::synchronize();
+
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(xb, gb, ub, scb, shb, eps, mx::bfloat16);
+            Array gl = layernorm_adaln_fused(xb, scb, shb, eps, mx::bfloat16);
+            const uint64_t rh = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+            const uint64_t lh = layernorm_adaln_fused_hit_count() - l0;
+            Array ry(0.0f), rh_ref(0.0f), rl(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+                std::tie(ry, rh_ref) = gated_residual_layernorm_adaln_fused(xb, gb, ub, scb, shb, eps, mx::bfloat16);
+                rl = layernorm_adaln_fused(xb, scb, shb, eps, mx::bfloat16);
+            }
+            Array gh32 = mx::astype(gh, mx::float32);
+            Array fin = mx::all(mx::isfinite(gh32));
+            Array nz = mx::any(mx::not_equal(gh32, Array(0.0f, mx::float32)));
+            mx::eval(fin, nz);
+            check(rh == 1 && lh == 1 && fin.item<bool>() && nz.item<bool>() &&
+                      bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh_ref) && bit_equal_raw(gl, rl),
+                  "anima_fused_ln_adaln_bounded_finite_0ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(xe, gb, ue, scb, shb, eps, mx::bfloat16);
+            Array gl = layernorm_adaln_fused(xe, scb, shb, eps, mx::bfloat16);
+            const uint64_t rh = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+            const uint64_t lh = layernorm_adaln_fused_hit_count() - l0;
+            Array ry(0.0f), rh_ref(0.0f), rl(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+                std::tie(ry, rh_ref) = gated_residual_layernorm_adaln_fused(xe, gb, ue, scb, shb, eps, mx::bfloat16);
+                rl = layernorm_adaln_fused(xe, scb, shb, eps, mx::bfloat16);
+            }
+            check(rh == 1 && lh == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh_ref) && bit_equal_raw(gl, rl),
+                  "anima_fused_ln_adaln_extreme_finite_0ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(xn, gb, ub, scb, shb, eps, mx::bfloat16);
+            Array gl = layernorm_adaln_fused(xn, scb, shb, eps, mx::bfloat16);
+            const uint64_t rh = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+            const uint64_t lh = layernorm_adaln_fused_hit_count() - l0;
+            Array ry(0.0f), rh_ref(0.0f), rl(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+                std::tie(ry, rh_ref) = gated_residual_layernorm_adaln_fused(xn, gb, ub, scb, shb, eps, mx::bfloat16);
+                rl = layernorm_adaln_fused(xn, scb, shb, eps, mx::bfloat16);
+            }
+            check(rh == 1 && lh == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh_ref) && bit_equal_raw(gl, rl),
+                  "anima_fused_ln_adaln_isolated_qnan_0ulp");
+        }
+    }
+
+    // (b) 1D {1 + n} offset slice for both gated_residual_layernorm_adaln_fused and layernorm_adaln_fused.
+    {
+        constexpr int rows = 4;
+        constexpr int d = 256;
+        const int total = rows * d;
+        Array base_x = mx::random::normal({1 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9301));
+        Array base_u = mx::random::normal({1 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9302));
+        Array g = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(9303));
+        Array sc = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9304));
+        Array sh = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9305));
+        mx::eval(base_x, base_u, g, sc, sh);
+        mx::synchronize();
+        Array xs = mx::reshape(mx::slice(base_x, {1}, {1 + total}), {rows, d});
+        Array us = mx::reshape(mx::slice(base_u, {1}, {1 + total}), {rows, d});
+        mx::eval(xs, us);
+        mx::synchronize();
+        const uintptr_t px = reinterpret_cast<uintptr_t>(xs.data<void>());
+        check(xs.flags().row_contiguous && (px % 8u) == 2u,
+              "anima_offset_slice_row_contiguous_ptr_mod8_eq2");
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+        const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+        const uint64_t l0 = layernorm_adaln_fused_hit_count();
+        auto [gy, gh] = gated_residual_layernorm_adaln_fused(xs, g, us, sc, sh, eps, mx::bfloat16);
+        Array gl = layernorm_adaln_fused(xs, sc, sh, eps, mx::bfloat16);
+        const uint64_t rhits = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+        const uint64_t lhits = layernorm_adaln_fused_hit_count() - l0;
+        Array ry(0.0f), rh(0.0f), rl(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+            std::tie(ry, rh) = gated_residual_layernorm_adaln_fused(xs, g, us, sc, sh, eps, mx::bfloat16);
+            rl = layernorm_adaln_fused(xs, sc, sh, eps, mx::bfloat16);
+        }
+        check(rhits == 1 && lhits == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh) && bit_equal_raw(gl, rl),
+              "anima_offset_slice_fused_0ulp");
+    }
+
+    // (c) 8-block qNaN poison pool reuse for both kernels.
+    {
+        constexpr int rows = 8;
+        constexpr int d = 2048;
+        Array x = mx::random::normal({rows, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9306));
+        Array u = mx::random::normal({rows, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9307));
+        Array g = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(9308));
+        Array sc = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9309));
+        Array sh = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9310));
+        mx::eval(x, u, g, sc, sh);
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<uintptr_t> poisoned;
+        {
+            std::vector<Array> blocks;
+            for (int i = 0; i < 8; ++i) {
+                blocks.push_back(mx::full({rows, d}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(blocks);
+            mx::synchronize();
+            for (const auto& b : blocks) {
+                poisoned.push_back(reinterpret_cast<uintptr_t>(b.data<void>()));
+            }
+        }
+        mx::synchronize();
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+        const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+        const uint64_t l0 = layernorm_adaln_fused_hit_count();
+        auto [gy, gh] = gated_residual_layernorm_adaln_fused(x, g, u, sc, sh, eps, mx::bfloat16);
+        Array gl = layernorm_adaln_fused(x, sc, sh, eps, mx::bfloat16);
+        const uint64_t rhits = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+        const uint64_t lhits = layernorm_adaln_fused_hit_count() - l0;
+        mx::eval(gy, gh, gl);
+        mx::synchronize();
+        const uintptr_t ay = reinterpret_cast<uintptr_t>(gy.data<void>());
+        const uintptr_t ah = reinterpret_cast<uintptr_t>(gh.data<void>());
+        const uintptr_t al = reinterpret_cast<uintptr_t>(gl.data<void>());
+        const bool reused = (std::find(poisoned.begin(), poisoned.end(), ay) != poisoned.end()) &&
+                            (std::find(poisoned.begin(), poisoned.end(), ah) != poisoned.end()) &&
+                            (std::find(poisoned.begin(), poisoned.end(), al) != poisoned.end());
+        Array ry(0.0f), rh(0.0f), rl(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+            std::tie(ry, rh) = gated_residual_layernorm_adaln_fused(x, g, u, sc, sh, eps, mx::bfloat16);
+            rl = layernorm_adaln_fused(x, sc, sh, eps, mx::bfloat16);
+        }
+        check(rhits == 1 && lhits == 1 && reused &&
+                  bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh) && bit_equal_raw(gl, rl),
+              "anima_fused_ln_adaln_qnan_pool_reuse_0ulp");
+    }
+
+    // (d) Unevaluated lazy positive Slice (hits==1) and lazy negative views (0 hits) for both kernels.
+    {
+        constexpr int d = 256;
+        Array src = mx::random::normal({8, d * 2}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9311));
+        Array src_d = mx::random::normal({8, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9321));
+        Array g = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(9312));
+        Array sc = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9313));
+        Array sh = mx::random::normal({1, d}, mx::bfloat16, 0.0f, 0.25f, mx::random::key(9314));
+        mx::eval(src, src_d, g, sc, sh);
+        mx::synchronize();
+        {
+            auto make_pos = [&]() { return mx::slice(src_d, {2, 0}, {6, d}); };
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            Array lx = make_pos();
+            Array lu = make_pos();
+            Array lx2 = make_pos();
+            check(!lx.is_available() && lx.status() == Array::Status::unscheduled,
+                  "anima_lazy_pos_slice_unscheduled");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(lx, g, lu, sc, sh, eps, mx::bfloat16);
+            Array gl = layernorm_adaln_fused(lx2, sc, sh, eps, mx::bfloat16);
+            const uint64_t rh = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+            const uint64_t lh = layernorm_adaln_fused_hit_count() - l0;
+            Array ry(0.0f), rh_ref(0.0f), rl(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+                std::tie(ry, rh_ref) = gated_residual_layernorm_adaln_fused(make_pos(), g, make_pos(), sc, sh, eps, mx::bfloat16);
+                rl = layernorm_adaln_fused(make_pos(), sc, sh, eps, mx::bfloat16);
+            }
+            check(rh == 1 && lh == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh_ref) && bit_equal_raw(gl, rl),
+                  "anima_lazy_pos_slice_hits_0ulp");
+        }
+        auto check_lazy_neg = [&](auto factory, const char* msg) {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            Array lx = factory();
+            Array lu = factory();
+            Array lx2 = factory();
+            check(!lx.is_available() && lx.status() == Array::Status::unscheduled,
+                  "anima_lazy_neg_must_be_unscheduled");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(lx, g, lu, sc, sh, eps, mx::bfloat16);
+            Array gl = layernorm_adaln_fused(lx2, sc, sh, eps, mx::bfloat16);
+            const uint64_t rh = gated_residual_layernorm_adaln_fused_hit_count() - r0;
+            const uint64_t lh = layernorm_adaln_fused_hit_count() - l0;
+            Array ry(0.0f), rh_ref(0.0f), rl(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+                std::tie(ry, rh_ref) = gated_residual_layernorm_adaln_fused(factory(), g, factory(), sc, sh, eps, mx::bfloat16);
+                rl = layernorm_adaln_fused(factory(), sc, sh, eps, mx::bfloat16);
+            }
+            check(rh == 0 && lh == 0 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh_ref) && bit_equal_raw(gl, rl), msg);
+        };
+        check_lazy_neg([&]() { return mx::slice(src, {7, 0}, {0, d * 2}, {-1, 2}); },
+                       "anima_lazy_strided_fallback_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0}, {8, d * 2}, {1, 2})); },
+                       "anima_lazy_copy_strided_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::full({4, d}, 1.5f, mx::bfloat16); },
+                       "anima_lazy_full_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::split(src, 2, 1)[0]; },
+                       "anima_lazy_split_0hits_0ulp");
+        check_lazy_neg([&]() {
+            return mx::astype(mx::transpose(mx::random::normal({d, 4}, mx::float32, 0.0f, 1.0f, mx::random::key(9322)), {1, 0}), mx::bfloat16);
+        }, "anima_lazy_astype_transpose_0hits_0ulp");
+    }
+
+    // (e) Single-factor negative guards: env=0, CPU, unsupported width (128), FP32 dtype, ndim==3 [1,1,D].
+    {
+        Array x_ok = mx::random::normal({4, 256}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9315));
+        Array g_ok = mx::random::normal({1, 256}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(9316));
+        Array g_3d = mx::reshape(g_ok, {1, 1, 256});
+        Array x_128 = mx::random::normal({4, 128}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9317));
+        Array g_128 = mx::random::normal({1, 128}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(9318));
+        Array x_f32 = mx::astype(x_ok, mx::float32);
+        Array g_f32 = mx::astype(g_ok, mx::float32);
+        mx::eval(x_ok, g_ok, g_3d, x_128, g_128, x_f32, g_f32);
+        mx::synchronize();
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_NORM", "0");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(x_ok, g_ok, x_ok, g_ok, g_ok, eps, mx::bfloat16);
+            mx::eval(gy, gh);
+            check(gated_residual_layernorm_adaln_fused_hit_count() == r0 &&
+                      layernorm_adaln_fused_hit_count() == l0,
+                  "anima_fused_norm_env0_zero_hits");
+        }
+        {
+            ScopedDeviceAnima cpu(mx::Device::cpu);
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [gy, gh] = gated_residual_layernorm_adaln_fused(x_ok, g_ok, x_ok, g_ok, g_ok, eps, mx::bfloat16);
+            mx::eval(gy, gh);
+            check(gated_residual_layernorm_adaln_fused_hit_count() == r0 &&
+                      layernorm_adaln_fused_hit_count() == l0,
+                  "anima_fused_norm_cpu_zero_hits");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_NORM", "1");
+            const uint64_t r0 = gated_residual_layernorm_adaln_fused_hit_count();
+            const uint64_t l0 = layernorm_adaln_fused_hit_count();
+            auto [g1, h1] = gated_residual_layernorm_adaln_fused(x_128, g_128, x_128, g_128, g_128, eps, mx::bfloat16);
+            auto [g2, h2] = gated_residual_layernorm_adaln_fused(x_f32, g_f32, x_f32, g_f32, g_f32, eps, mx::float32);
+            auto [g3, h3] = gated_residual_layernorm_adaln_fused(x_ok, g_3d, x_ok, g_ok, g_ok, eps, mx::bfloat16);
+            Array g4 = layernorm_adaln_fused(x_ok, g_3d, g_ok, eps, mx::bfloat16);
+            mx::eval(g1, h1, g2, h2, g3, h3, g4);
+            check(gated_residual_layernorm_adaln_fused_hit_count() == r0 &&
+                      layernorm_adaln_fused_hit_count() == l0,
+                  "anima_fused_norm_invalid_width_dtype_or_ndim3_zero_hits");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2179,6 +2497,7 @@ int main() {
     test_euler_and_er_sde3_samplers();
     test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass();
     test_run_handle_parity_and_cancellation();
+    test_anima_fused_layernorm_adaln_0ulp_and_guards();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

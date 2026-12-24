@@ -54,7 +54,16 @@ Array rms_adaln_cast_fused(const Array& x,
                            const Array& shift_f32,
                            float eps,
                            mx::Dtype trunk_dtype);
+std::pair<Array, Array> gated_residual_rms_adaln_cast_fused(const Array& x,
+                                                            const Array& proj_out,
+                                                            const Array& gate_f32,
+                                                            const Array& norm_weight_f32,
+                                                            const Array& gain_f32,
+                                                            const Array& shift_f32,
+                                                            float eps,
+                                                            mx::Dtype trunk_dtype);
 uint64_t rms_adaln_cast_fused_hit_count() noexcept;
+uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept;
 void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
 } // namespace vf::krea2
@@ -3260,45 +3269,55 @@ void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
         Array out_pipe(0.0f);
         uint64_t pipe_hits = 0;
         uint64_t k1_hits = 0;
+        uint64_t k2_hits = 0;
         {
             ScopedEnvVar en_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
             ScopedEnvVar en_act("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             out_pipe = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             mx::eval(out_pipe);
             pipe_hits = dit_pipe_stage_step_count() - p0;
             k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+            k2_hits = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         Array out_nopipe(0.0f);
         uint64_t nopipe_hits = 0;
         uint64_t nopipe_k1_hits = 0;
+        uint64_t nopipe_k2_hits = 0;
         {
             ScopedEnvVar dis_pipe("VESPERFORGE_KREA2_PIPE_STAGE", "0");
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             out_nopipe = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             mx::eval(out_nopipe);
             nopipe_hits = dit_pipe_stage_step_count() - p0;
             nopipe_k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+            nopipe_k2_hits = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         Array out_noact(0.0f);
         uint64_t noact_pipe_hits = 0;
         uint64_t noact_k1_hits = 0;
+        uint64_t noact_k2_hits = 0;
         {
             ScopedEnvVar en_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
             ScopedEnvVar dis_act("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             out_noact = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             mx::eval(out_noact);
             noact_pipe_hits = dit_pipe_stage_step_count() - p0;
             noact_k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+            noact_k2_hits = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         check(pipe_hits == static_cast<uint64_t>(4 * cfg.num_layers) &&
-                  k1_hits == static_cast<uint64_t>(2 * cfg.num_layers) &&
-                  nopipe_hits == 0 && nopipe_k1_hits == 0 &&
-                  noact_pipe_hits == 0 && noact_k1_hits == 0 &&
+                  k1_hits == static_cast<uint64_t>(cfg.num_layers) &&
+                  k2_hits == static_cast<uint64_t>(cfg.num_layers) &&
+                  nopipe_hits == 0 && nopipe_k1_hits == 0 && nopipe_k2_hits == 0 &&
+                  noact_pipe_hits == 0 && noact_k1_hits == 0 && noact_k2_hits == 0 &&
                   all_finite(out_pipe) &&
                   bit_equal_f32(out_pipe, out_nopipe) &&
                   bit_equal_f32(out_pipe, out_noact),
@@ -3670,27 +3689,31 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
         mx::eval(lat, txt, rope.cos, rope.sin);
 
         Array dit_default(0.0f), dit_dis(0.0f);
-        uint64_t p_def = 0, k_def = 0, p_dis = 1, k_dis = 1;
+        uint64_t p_def = 0, k_def = 0, r_def = 0, p_dis = 1, k_dis = 1, r_dis = 1;
         {
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             dit_default = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             mx::eval(dit_default);
             p_def = dit_pipe_stage_step_count() - p0;
             k_def = rms_adaln_cast_fused_hit_count() - k0;
+            r_def = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         {
             ScopedWideOverride dis(false);
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             dit_dis = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             mx::eval(dit_dis);
             p_dis = dit_pipe_stage_step_count() - p0;
             k_dis = rms_adaln_cast_fused_hit_count() - k0;
+            r_dis = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         check(direct_hits == 0 && bit_equal_raw(direct_got, ref) &&
-                  p_def == 4 && k_def == 2 &&
-                  p_dis == 0 && k_dis == 0 &&
+                  p_def == 4 && k_def == 1 && r_def == 1 &&
+                  p_dis == 0 && k_dis == 0 && r_dis == 0 &&
                   all_finite(dit_dis) && bit_equal_f32(dit_dis, dit_default),
               "krea2_rms_adaln_cast_wide_probe_false_fallback_0_ulp");
     }
@@ -3806,13 +3829,15 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
             const size_t base = mx::get_active_memory();
             const uint64_t p0 = dit_pipe_stage_step_count();
             const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = gated_residual_rms_adaln_cast_fused_hit_count();
             out_arr = [&]() {
                 return dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
             }();
             mx::eval(out_arr);
             mx::synchronize();
             pipe_hits = dit_pipe_stage_step_count() - p0;
-            k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+            k1_hits = (rms_adaln_cast_fused_hit_count() - k0) +
+                      (gated_residual_rms_adaln_cast_fused_hit_count() - r0);
             const size_t peak = mx::get_peak_memory();
             return peak > base ? (peak - base) : 0;
         };
@@ -3844,6 +3869,348 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
     }
 }
 
+void test_krea2_gated_residual_rms_adaln_0ulp_and_guards() {
+    auto make_bf16_u16 = [](const std::vector<uint16_t>& bits, const mx::Shape& shape) {
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        return Array(std::move(buf), shape, mx::bfloat16);
+    };
+    struct ScopedDeviceKrea {
+        mx::Device prev;
+        explicit ScopedDeviceKrea(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDeviceKrea() { mx::set_default_device(prev); }
+    };
+    constexpr float eps = 1e-5f;
+
+    // (a) Bounded finite rows, row-isolated extreme rows, and isolated qNaN rows across widths.
+    for (int d : {128, 256, 3072, 4096, 5120, 6144, 8192}) {
+        constexpr int rows = 17;
+        static constexpr uint16_t kBounded[] = {0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x4040, 0xc040, 0x3d80, 0xbd80};
+        uint32_t s = 20261224u + static_cast<uint32_t>(d);
+        auto fill_bits = [&](const uint16_t* tbl, size_t n) {
+            std::vector<uint16_t> out(n);
+            for (auto& v : out) {
+                s = s * 1664525u + 1013904223u;
+                v = tbl[(s >> 16) % 8];
+            }
+            return out;
+        };
+        const size_t mat_n = static_cast<size_t>(rows) * static_cast<size_t>(d);
+        auto b_bits = fill_bits(kBounded, mat_n);
+        Array xb = make_bf16_u16(b_bits, {rows, d});
+        Array pb = make_bf16_u16(fill_bits(kBounded, mat_n), {rows, d});
+        // Row-isolated extremes so +/-BF16_MAX never collapse a whole row with bounded values.
+        auto ext_bits = b_bits;
+        auto set_row = [&](int r, uint16_t val) {
+            for (int c = 0; c < d; ++c) {
+                ext_bits[static_cast<size_t>(r) * static_cast<size_t>(d) + static_cast<size_t>(c)] = val;
+            }
+        };
+        set_row(0, 0x8000);
+        set_row(1, 0x0000);
+        set_row(2, 0x0001);
+        set_row(3, 0x8001);
+        set_row(4, 0x7f7f);
+        set_row(5, 0xff7f);
+        Array xe = make_bf16_u16(ext_bits, {rows, d});
+        Array pe = mx::zeros({rows, d}, mx::bfloat16);
+        auto nan_bits = b_bits;
+        nan_bits[3 * static_cast<size_t>(d) + 7] = 0x7fc0;
+        nan_bits[11 * static_cast<size_t>(d) + 19] = 0xffc0;
+        Array xn = make_bf16_u16(nan_bits, {rows, d});
+
+        Array gate = mx::random::normal({1, d}, mx::float32, 0.0f, 0.5f, mx::random::key(9400 + d));
+        Array nw = mx::ones({d}, mx::float32) + mx::random::normal({d}, mx::float32, 0.0f, 0.1f, mx::random::key(9401 + d));
+        Array gain = mx::ones({1, d}, mx::float32) + mx::random::normal({1, d}, mx::float32, 0.0f, 0.25f, mx::random::key(9402 + d));
+        Array shift = mx::random::normal({1, d}, mx::float32, 0.0f, 0.25f, mx::random::key(9403 + d));
+        mx::eval(xb, pb, xe, pe, xn, gate, nw, gain, shift);
+        mx::synchronize();
+
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(xb, pb, gate, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            Array ry(0.0f), rh(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(xb, pb, gate, nw, gain, shift, eps, mx::bfloat16);
+            }
+            Array gh32 = mx::astype(gh, mx::float32);
+            Array fin = mx::all(mx::isfinite(gh32));
+            Array nz = mx::any(mx::not_equal(gh32, Array(0.0f, mx::float32)));
+            mx::eval(fin, nz);
+            check(hits == 1 && fin.item<bool>() && nz.item<bool>() &&
+                      bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+                  "krea2_gated_res_rms_adaln_bounded_finite_0ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(xe, pe, gate, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            Array ry(0.0f), rh(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(xe, pe, gate, nw, gain, shift, eps, mx::bfloat16);
+            }
+            check(hits == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+                  "krea2_gated_res_rms_adaln_extreme_finite_0ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(xn, pb, gate, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            Array ry(0.0f), rh(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(xn, pb, gate, nw, gain, shift, eps, mx::bfloat16);
+            }
+            check(hits == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+                  "krea2_gated_res_rms_adaln_isolated_qnan_0ulp");
+        }
+    }
+
+    // (b) 1D {1 + n} offset slice reshaped to verify packed_bfloat4 on 2B-aligned pointer.
+    {
+        constexpr int rows = 4;
+        constexpr int d = 256;
+        const int total = rows * d;
+        Array bx = mx::random::normal({1 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9410));
+        Array bp = mx::random::normal({1 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9411));
+        Array gate = mx::random::normal({1, d}, mx::float32, 0.0f, 0.5f, mx::random::key(9412));
+        Array nw = mx::ones({d}, mx::float32);
+        Array gain = mx::ones({1, d}, mx::float32);
+        Array shift = mx::zeros({1, d}, mx::float32);
+        mx::eval(bx, bp, gate, nw, gain, shift);
+        mx::synchronize();
+        Array xs = mx::reshape(mx::slice(bx, {1}, {1 + total}), {rows, d});
+        Array ps = mx::reshape(mx::slice(bp, {1}, {1 + total}), {rows, d});
+        mx::eval(xs, ps);
+        mx::synchronize();
+        const uintptr_t px = reinterpret_cast<uintptr_t>(xs.data<void>());
+        check(xs.flags().row_contiguous && (px % 8u) == 2u,
+              "krea2_offset_slice_row_contiguous_ptr_mod8_eq2");
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+        const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+        auto [gy, gh] = gated_residual_rms_adaln_cast_fused(xs, ps, gate, nw, gain, shift, eps, mx::bfloat16);
+        const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+        Array ry(0.0f), rh(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+            std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(xs, ps, gate, nw, gain, shift, eps, mx::bfloat16);
+        }
+        check(hits == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+              "krea2_offset_slice_gated_res_rms_adaln_0ulp");
+    }
+
+    // (c) 8-block qNaN poison pool reuse address assertion.
+    {
+        constexpr int rows = 8;
+        constexpr int d = 4096;
+        Array x = mx::random::normal({rows, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9413));
+        Array p = mx::random::normal({rows, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9414));
+        Array gate = mx::random::normal({1, d}, mx::float32, 0.0f, 0.5f, mx::random::key(9415));
+        Array nw = mx::ones({d}, mx::float32);
+        Array gain = mx::ones({1, d}, mx::float32);
+        Array shift = mx::zeros({1, d}, mx::float32);
+        mx::eval(x, p, gate, nw, gain, shift);
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<uintptr_t> poisoned;
+        {
+            std::vector<Array> blocks;
+            for (int i = 0; i < 8; ++i) {
+                blocks.push_back(mx::full({rows, d}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(blocks);
+            mx::synchronize();
+            for (const auto& b : blocks) {
+                poisoned.push_back(reinterpret_cast<uintptr_t>(b.data<void>()));
+            }
+        }
+        mx::synchronize();
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+        const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+        auto [gy, gh] = gated_residual_rms_adaln_cast_fused(x, p, gate, nw, gain, shift, eps, mx::bfloat16);
+        const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+        mx::eval(gy, gh);
+        mx::synchronize();
+        const uintptr_t ay = reinterpret_cast<uintptr_t>(gy.data<void>());
+        const uintptr_t ah = reinterpret_cast<uintptr_t>(gh.data<void>());
+        const bool reused = (std::find(poisoned.begin(), poisoned.end(), ay) != poisoned.end()) &&
+                            (std::find(poisoned.begin(), poisoned.end(), ah) != poisoned.end());
+        Array ry(0.0f), rh(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+            std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(x, p, gate, nw, gain, shift, eps, mx::bfloat16);
+        }
+        check(hits == 1 && reused && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+              "krea2_gated_res_rms_adaln_qnan_pool_reuse_0ulp");
+    }
+
+    // (d) Unevaluated lazy positive Slice (hits==1) and lazy negative views (0 hits).
+    {
+        constexpr int d = 256;
+        Array src = mx::random::normal({8, d * 2}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9416));
+        Array src_d = mx::random::normal({8, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9422));
+        Array gate = mx::random::normal({1, d}, mx::float32, 0.0f, 0.5f, mx::random::key(9417));
+        Array nw = mx::ones({d}, mx::float32);
+        Array gain = mx::ones({1, d}, mx::float32);
+        Array shift = mx::zeros({1, d}, mx::float32);
+        mx::eval(src, src_d, gate, nw, gain, shift);
+        mx::synchronize();
+        {
+            auto make_pos = [&]() { return mx::slice(src_d, {2, 0}, {6, d}); };
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            Array lx = make_pos();
+            Array lp = make_pos();
+            check(!lx.is_available() && lx.status() == Array::Status::unscheduled,
+                  "krea2_lazy_pos_slice_unscheduled");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(lx, lp, gate, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            Array ry(0.0f), rh(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(make_pos(), make_pos(), gate, nw, gain, shift, eps, mx::bfloat16);
+            }
+            check(hits == 1 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh),
+                  "krea2_lazy_pos_slice_hits_0ulp");
+        }
+        auto check_lazy_neg = [&](auto factory, const char* msg) {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            Array lx = factory();
+            Array lp = factory();
+            check(!lx.is_available() && lx.status() == Array::Status::unscheduled,
+                  "krea2_lazy_neg_must_be_unscheduled");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(lx, lp, gate, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            Array ry(0.0f), rh(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(factory(), factory(), gate, nw, gain, shift, eps, mx::bfloat16);
+            }
+            check(hits == 0 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh), msg);
+        };
+        check_lazy_neg([&]() { return mx::slice(src, {7, 0}, {0, d * 2}, {-1, 2}); },
+                       "krea2_lazy_strided_gated_res_rms_adaln_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0}, {8, d * 2}, {1, 2})); },
+                       "krea2_lazy_copy_strided_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::full({4, d}, 1.5f, mx::bfloat16); },
+                       "krea2_lazy_full_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::split(src, 2, 1)[0]; },
+                       "krea2_lazy_split_0hits_0ulp");
+        check_lazy_neg([&]() {
+            return mx::astype(mx::transpose(mx::random::normal({d, 4}, mx::float32, 0.0f, 1.0f, mx::random::key(9423)), {1, 0}), mx::bfloat16);
+        }, "krea2_lazy_astype_transpose_0hits_0ulp");
+
+        // Unscheduled 1D norm_weight_f32 negative and positive Add guards.
+        {
+            Array x_eval = mx::random::normal({4, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9424));
+            Array p_eval = mx::random::normal({4, d}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9425));
+            Array nw_scale = mx::random::normal({d}, mx::bfloat16, 0.0f, 0.1f, mx::random::key(9426));
+            Array nw_ok = mx::random::normal({d}, mx::float32, 1.0f, 0.1f, mx::random::key(9427));
+            mx::eval(x_eval, p_eval, nw_scale, nw_ok);
+            mx::synchronize();
+            auto check_nw_neg = [&](auto nw_factory, const char* msg) {
+                Array gy(0.0f), gh(0.0f), ry(0.0f), rh(0.0f);
+                uint64_t hits = 0;
+                {
+                    ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+                    Array nw_cand = nw_factory();
+                    check(!nw_cand.is_available() && nw_cand.status() == Array::Status::unscheduled,
+                          "krea2_lazy_1d_nw_neg_must_be_unscheduled");
+                    const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+                    std::tie(gy, gh) = gated_residual_rms_adaln_cast_fused(
+                        x_eval, p_eval, gate, nw_cand, gain, shift, eps, mx::bfloat16);
+                    hits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+                }
+                {
+                    ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                    std::tie(ry, rh) = gated_residual_rms_adaln_cast_fused(
+                        x_eval, p_eval, gate, nw_factory(), gain, shift, eps, mx::bfloat16);
+                }
+                check(hits == 0 && bit_equal_raw(gy, ry) && bit_equal_raw(gh, rh), msg);
+            };
+            check_nw_neg([&]() {
+                return mx::broadcast_to(Array(1.0f, mx::float32), {d}) + Array(0.5f, mx::float32);
+            }, "krea2_lazy_1d_nw_scalar_broadcast_add_0hits_0ulp");
+            check_nw_neg([&]() {
+                return mx::slice(nw_ok, {d - 1}, {-d - 1}, {-1}) + Array(1.0f, mx::float32);
+            }, "krea2_lazy_1d_nw_neg_stride_add_0hits_0ulp");
+
+            Array py(0.0f), ph(0.0f), pry(0.0f), prh(0.0f);
+            uint64_t phits = 0;
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+                Array nw_pos = Array(1.0f, mx::float32) + mx::astype(nw_scale, mx::float32);
+                check(!nw_pos.is_available() && nw_pos.status() == Array::Status::unscheduled,
+                      "krea2_lazy_1d_nw_pos_must_be_unscheduled");
+                const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+                std::tie(py, ph) = gated_residual_rms_adaln_cast_fused(
+                    x_eval, p_eval, gate, nw_pos, gain, shift, eps, mx::bfloat16);
+                phits = gated_residual_rms_adaln_cast_fused_hit_count() - h0;
+            }
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                Array nw_pos = Array(1.0f, mx::float32) + mx::astype(nw_scale, mx::float32);
+                std::tie(pry, prh) = gated_residual_rms_adaln_cast_fused(
+                    x_eval, p_eval, gate, nw_pos, gain, shift, eps, mx::bfloat16);
+            }
+            check(phits == 1 && bit_equal_raw(py, pry) && bit_equal_raw(ph, prh),
+                  "krea2_lazy_1d_nw_valid_add_hits_0ulp");
+        }
+    }
+
+    // (e) Single-factor negative guards: env=0, CPU, unsupported width (64), FP32 dtype, ndim==3 [1,1,D].
+    {
+        Array x_ok = mx::random::normal({4, 256}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9418));
+        Array g_ok = mx::random::normal({1, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(9419));
+        Array g_3d = mx::reshape(g_ok, {1, 1, 256});
+        Array nw_ok = mx::ones({256}, mx::float32);
+        Array x_64 = mx::random::normal({4, 64}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9420));
+        Array g_64 = mx::random::normal({1, 64}, mx::float32, 0.0f, 0.5f, mx::random::key(9421));
+        Array nw_64 = mx::ones({64}, mx::float32);
+        Array x_f32 = mx::astype(x_ok, mx::float32);
+        mx::eval(x_ok, g_ok, g_3d, nw_ok, x_64, g_64, nw_64, x_f32);
+        mx::synchronize();
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(x_ok, x_ok, g_ok, nw_ok, g_ok, g_ok, eps, mx::bfloat16);
+            mx::eval(gy, gh);
+            check(gated_residual_rms_adaln_cast_fused_hit_count() == h0,
+                  "krea2_gated_res_rms_adaln_env0_zero_hits");
+        }
+        {
+            ScopedDeviceKrea cpu(mx::Device::cpu);
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            auto [gy, gh] = gated_residual_rms_adaln_cast_fused(x_ok, x_ok, g_ok, nw_ok, g_ok, g_ok, eps, mx::bfloat16);
+            mx::eval(gy, gh);
+            check(gated_residual_rms_adaln_cast_fused_hit_count() == h0,
+                  "krea2_gated_res_rms_adaln_cpu_zero_hits");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "1");
+            const uint64_t h0 = gated_residual_rms_adaln_cast_fused_hit_count();
+            const uint64_t r0 = rms_adaln_cast_fused_hit_count();
+            auto [g1, h1] = gated_residual_rms_adaln_cast_fused(x_64, x_64, g_64, nw_64, g_64, g_64, eps, mx::bfloat16);
+            auto [g2, h2] = gated_residual_rms_adaln_cast_fused(x_f32, x_f32, g_ok, nw_ok, g_ok, g_ok, eps, mx::float32);
+            auto [g3, h3] = gated_residual_rms_adaln_cast_fused(x_ok, x_ok, g_3d, nw_ok, g_ok, g_ok, eps, mx::bfloat16);
+            Array g4 = rms_adaln_cast_fused(x_ok, nw_ok, g_3d, g_ok, eps, mx::bfloat16);
+            mx::eval(g1, h1, g2, h2, g3, h3, g4);
+            check(gated_residual_rms_adaln_cast_fused_hit_count() == h0 &&
+                      rms_adaln_cast_fused_hit_count() == r0,
+                  "krea2_gated_res_rms_adaln_invalid_width_dtype_or_ndim3_zero_hits");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3862,6 +4229,7 @@ int main() {
     test_krea2_fused_activations_0_ulp();
     test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak();
     test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak();
+    test_krea2_gated_residual_rms_adaln_0ulp_and_guards();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
