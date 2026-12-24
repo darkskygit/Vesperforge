@@ -56,6 +56,11 @@ FRAMEWORKS = [f for name in ("Foundation", "Metal", "Accelerate", "CoreFoundatio
 # "{work}" in an argument becomes a fresh temporary directory.
 RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_attention": [(["--cache-cpu"], {}), (["--qsa-simdgroup"], {})],
+    "native_flash_batch_mtp": [
+        ([], {}),
+        (["narrow-tail"], {}),
+        (["narrow-tail"], {"VESPERFORGE_COPY_DRAFT": "0"}),
+    ],
     "native_flash_prefill_moe": [
         (["--check-headers"], {}),
         (["--reuse-only"], {}),

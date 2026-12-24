@@ -6028,12 +6028,59 @@ void check_flash_mtp(Model& model) {
     model.flash_mtp = std::move(layout);
 }
 
+// The scratch attention cache of a warmup starts one block past the dense limit, so every QSA row
+// takes its sparse route, and holds the widest verify step.
+constexpr int flash_warmup_past = flash_mtp::pair_dense_limit + 1;
+constexpr int flash_warmup_capacity = flash_warmup_past + flash_mtp::max_verify_rows;
+
+AttentionCache flash_warmup_attention(const FlashGeometry& geom) {
+    using namespace attention_detail;
+    AttentionCache cache;
+    cache.keys = mx::zeros({geom.kv_heads, flash_warmup_capacity, geom.head_dim}, mx::bfloat16);
+    cache.values = mx::zeros(cache.keys->shape(), mx::bfloat16);
+    cache.kv_length = flash_warmup_past;
+    cache.max_capacity = flash_warmup_capacity;
+    cache.index_keys = mx::zeros({flash_warmup_capacity / block_size, index_head_dim}, mx::bfloat16);
+    cache.index_bank_rows = flash_warmup_past / block_size;
+    return cache;
+}
+
+precision::Context flash_warmup_context(const Model& model) {
+    precision::Context context;
+    context.phase = precision::Phase::decode;
+    context.routing = model.routing;
+    context.default_row_exact_qmv = true;
+    return context;
+}
+
+// Build the head draft of `lanes` sessions that each committed `lane_rows` rows. A head without a
+// shortlist ignores `tier`.
+Array flash_draft_warmup(const Model& model, int lanes, int lane_rows, flash_mtp::DraftTier tier) {
+    const precision::Scope route(flash_warmup_context(model));
+    const auto hidden = mx::zeros({lane_rows, model.flash_geom.stream_width()}, mx::bfloat16);
+    const auto tokens = mx::zeros({lane_rows}, mx::uint32);
+    std::array heads{flash_mtp::State(flash_warmup_capacity), flash_mtp::State(flash_warmup_capacity),
+                     flash_mtp::State(flash_warmup_capacity), flash_mtp::State(flash_warmup_capacity)};
+    std::array<flash_mtp::State*, 4> refs;
+    for (int n = 0; n < lanes; ++n) {
+        heads[n].attention = flash_warmup_attention(model.flash_geom);
+        refs[n] = &heads[n];
+    }
+    if (lanes == 1) {
+        return flash_mtp_draft_token(model, heads[0], hidden, tokens, tier);
+    }
+    const std::array inputs{hidden, hidden, hidden, hidden};
+    const std::array token_rows{tokens, tokens, tokens, tokens};
+    const std::array tiers{tier, tier, tier, tier};
+    return flash_mtp_draft_tokens(model, std::span(refs).first(lanes), std::span(inputs).first(lanes),
+                                  std::span(token_rows).first(lanes), std::span(tiers).first(lanes));
+}
+
 // Build the actual decode graphs on synthetic state: `lanes` sessions of `lane_rows` rows each
 // (1 for a decode step, 2 for a verify pair, 4, 6 or 8 for the copy rows of one session).
 // Every layer calls the entry point that the request path of that shape calls. Checkpoint
 // weights determine quantization and kernel specializations, while the scratch caches own all
-// writes. Each cache starts one block past the dense limit, so every QSA row takes its sparse
-// route, and holds the widest verify step.
+// writes.
 std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_rows) {
     using namespace attention_detail;
     const auto& w = model.weights;
@@ -6048,20 +6095,9 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     const bool hc = flash_hc_v2::enabled(model.scoped_batch_defaults);
     const bool cross = hc && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
     const bool reuse = flash_kv_reuse_enabled();
-    constexpr int past = flash_mtp::pair_dense_limit + 1;
-    constexpr int capacity = past + flash_mtp::max_verify_rows;
+    constexpr int past = flash_warmup_past;
     const auto dtype = mx::bfloat16;
 
-    const auto scratch_attention = [&] {
-        AttentionCache cache;
-        cache.keys = mx::zeros({geom.kv_heads, capacity, geom.head_dim}, dtype);
-        cache.values = mx::zeros(cache.keys->shape(), dtype);
-        cache.kv_length = past;
-        cache.max_capacity = capacity;
-        cache.index_keys = mx::zeros({capacity / block_size, index_head_dim}, dtype);
-        cache.index_bank_rows = past / block_size;
-        return cache;
-    };
     const auto scratch_delta = [&] {
         AttentionCache cache;
         cache.conv_tail = mx::zeros({gdn::conv_width - 1, gdn::channels_for(geom.linear_v_heads)}, dtype);
@@ -6074,11 +6110,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     if (x.dtype() != dtype) {
         return {};
     }
-    precision::Context context;
-    context.phase = precision::Phase::decode;
-    context.routing = model.routing;
-    context.default_row_exact_qmv = true;
-    const precision::Scope route(context);
+    const precision::Scope route(flash_warmup_context(model));
     std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, true);
     std::vector<Array> roots;
     HcResidual carry;
@@ -6146,7 +6178,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
             std::vector<flash_batch_attention::Lane> batch;
             std::array<int32_t, 3 * flash_mtp::max_verify_rows> positions{};
             for (int n = 0; n < lanes; ++n) {
-                caches[n] = layer.linear ? scratch_delta() : scratch_attention();
+                caches[n] = layer.linear ? scratch_delta() : flash_warmup_attention(geom);
                 refs[n] = &caches[n];
                 batch.push_back({&caches[n], nullptr, past});
                 for (int r = 0; r < lane_rows; ++r) {
@@ -6225,28 +6257,8 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     // The request path drafts on the base weights, after the trunk graph releases the hot ones.
     hot.reset();
     if (model.flash_mtp) {
-        const auto hidden = mx::zeros({lane_rows, geom.stream_width()}, dtype);
-        const auto tokens = mx::zeros({lane_rows}, mx::uint32);
-        std::array heads{flash_mtp::State(capacity), flash_mtp::State(capacity),
-                         flash_mtp::State(capacity), flash_mtp::State(capacity)};
-        std::array<flash_mtp::State*, 4> refs;
-        for (int n = 0; n < lanes; ++n) {
-            heads[n].attention = scratch_attention();
-            refs[n] = &heads[n];
-        }
-        const auto warm_tier = model.flash_mtp->shortlist
-            ? (lane_rows == 1 ? flash_mtp::DraftTier::a : flash_mtp::DraftTier::b)
-            : flash_mtp::DraftTier::full;
-        if (lanes == 1) {
-            roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens, warm_tier));
-        } else {
-            const std::array inputs{hidden, hidden, hidden, hidden};
-            const std::array token_rows{tokens, tokens, tokens, tokens};
-            const std::array tiers{warm_tier, warm_tier, warm_tier, warm_tier};
-            roots.push_back(flash_mtp_draft_tokens(
-                model, std::span(refs).first(lanes), std::span(inputs).first(lanes),
-                std::span(token_rows).first(lanes), std::span(tiers).first(lanes)));
-        }
+        roots.push_back(flash_draft_warmup(model, lanes, lane_rows,
+                                           lane_rows == 1 ? flash_mtp::DraftTier::a : flash_mtp::DraftTier::b));
     }
     return roots;
 }
@@ -6455,6 +6467,23 @@ void prewarm_flash_mtp(const Model& model) {
         for (const auto& [lanes, lane_rows] : shapes) {
             auto graph = flash_decode_warmup(model, lanes, lane_rows);
             roots.insert(roots.end(), graph.begin(), graph.end());
+        }
+        if (!roots.empty()) {
+            // Greedy decode reads the scores through this reduction, which no graph above builds.
+            const auto health = health_arrays(mx::zeros({1, vocabulary}, mx::bfloat16));
+            roots.insert(roots.end(), {health.top1, health.margin, health.lse, health.finite, health.argmax});
+        }
+        if (model.flash_mtp && !roots.empty()) {
+            // A step can commit fewer rows than it verifies, and the head folds the committed rows
+            // of all lanes together. The graphs above draft from 1, 2, 4, 6 and 8 rows, or from 1
+            // and 2 rows without copy rows. They draft from the shortlist, so these read all scores.
+            std::vector<int> folds{3, 5, 7};
+            if (!copy_draft_enabled()) {
+                folds.push_back(4);
+            }
+            for (const int rows : folds) {
+                roots.push_back(flash_draft_warmup(model, 1, rows, flash_mtp::DraftTier::full));
+            }
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, false);

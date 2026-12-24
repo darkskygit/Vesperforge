@@ -12,6 +12,7 @@
 //   copy-draft                                 copy rows (4, 6, 8) against pair-only verification
 //   mtp-nonfinite [--layers L] [--ctx N]        non-finite lane rollback and sibling isolation
 //   mtp [--layers L] [--ctx N]                 batched MTP verification == one-lane verification
+//   narrow-tail                                 a shrinking MTP batch builds no Metal pipeline
 //   qsa [--layers L] [--ctx N]                 cross-lane sparse QSA decode == one-lane (kernels + ticks)
 //   seg [--geometry a3b|80b]                   NAX prefill MoE shared-tile route == stock (M5)
 //   qmv [--ticks T]                             row-exact QMV tile shapes: 0-ULP and timing
@@ -21,6 +22,7 @@
 //   -framework Foundation -framework Metal -o target/native_flash_batch_mtp
 
 #include "text.cpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <chrono>
 #include <cinttypes>
@@ -346,7 +348,8 @@ uint32_t decode(void* session, uint32_t token, int position, std::vector<float>&
 
 using Clock = std::chrono::steady_clock;
 
-void* make_model(const Geo& g, bool mtp, bool mxfp4 = false) {
+// With `low_tokens`, only the scores of the smallest draft shortlist can win a greedy readout.
+void* make_model(const Geo& g, bool mtp, bool mxfp4 = false, bool low_tokens = false) {
     std::vector<uint8_t> plan;
     for (int i = 0; i < trunk_layers; ++i) {
         plan.push_back(static_cast<uint8_t>((is_qsa(i) ? 0 : 1) | (i == ple_index ? 2 : 0)));
@@ -357,6 +360,15 @@ void* make_model(const Geo& g, bool mtp, bool mxfp4 = false) {
     auto& model = *static_cast<vf::Model*>(handle);
     vf_text_flash_batch_defaults(handle);
     build_model(model, g);
+    if (low_tokens) {
+        for (const auto* suffix : {".scales", ".biases"}) {
+            auto& tensor = model.weights.tensors.at(std::string(vf::head_name) + suffix);
+            auto low = mx::slice(tensor, {0, 0}, {vf::flash_mtp::shortlist_a, tensor.shape(1)});
+            auto high = mx::zeros({vf::vocabulary - vf::flash_mtp::shortlist_a, tensor.shape(1)}, tensor.dtype());
+            tensor = mx::concatenate({low, high}, 0);
+            mx::eval(tensor);
+        }
+    }
     if (mxfp4) {
         constexpr auto projection = "mtp.fc_embedding";
         for (const auto* suffix : {".weight", ".scales", ".biases"}) {
@@ -2236,6 +2248,255 @@ int run_batch_decode_resumes_mtp(const Geo& g) {
     return 0;
 }
 
+void check_no_pipeline(const std::string& description) {
+    for (const auto& name : pipeline_counter::take()) {
+        CHECK(false, "%s built %s", description.c_str(), name.c_str());
+    }
+}
+
+// Fail for each pipeline that reads scores. Load must build them all.
+void check_readouts_loaded(const std::string& description) {
+    for (const auto& name : pipeline_counter::take()) {
+        CHECK(name.find("readout") == std::string::npos && name.find("argmax") == std::string::npos,
+              "%s built %s", description.c_str(), name.c_str());
+    }
+}
+
+// Four drafted sessions with their greedy tokens, which decide whether a draft is accepted. All
+// tokens are in the smallest draft shortlist, so a head reads more scores only after `set_tier`.
+struct NarrowBatch {
+    using Tier = vf::flash_mtp::DraftTier;
+    static constexpr int width = 4, context = 300, length = 64;
+    std::vector<std::vector<uint32_t>> greedy;
+    std::vector<vf::MtpLane> lanes;
+    uint32_t reference_plan;
+
+    NarrowBatch(void* handle, uint32_t plan) : reference_plan(plan) {
+        std::vector<float> logits(vf::vocabulary);
+        std::vector<vf::DecodeLane> reference;
+        for (int n = 0; n < width; ++n) {
+            auto ids = prompt(context - 37 * n, 50 + n);
+            for (auto& id : ids) {
+                if (id != eos_token) id %= vf::flash_mtp::shortlist_a;
+            }
+            const auto session = [&] {
+                void* raw = nullptr;
+                ok(vf_text_session_new_bounded(handle, context + length, &raw, error_buffer, sizeof(error_buffer)),
+                   "session");
+                return static_cast<vf::Session*>(raw);
+            };
+            auto* drafted = session();
+            ok(vf_text_mtp_enable(drafted, error_buffer, sizeof(error_buffer)), "mtp enable");
+            const auto seed = prefill(drafted, ids, logits);
+            pipeline_counter::take();
+            uint32_t draft = 0;
+            ok(vf_text_mtp_draft(drafted, seed, &draft, error_buffer, sizeof(error_buffer)), "draft");
+            check_readouts_loaded("the first draft");
+            CHECK(drafted->flash_mtp->shortlist.tier() == Tier::a, "lane %d starts above the smallest shortlist", n);
+            const int position = static_cast<int>(ids.size());
+            lanes.push_back({drafted, seed, draft, position});
+            auto* plain = session();
+            CHECK(prefill(plain, ids, logits) == seed, "lane %d reference seed", n);
+            reference.push_back({plain, seed, position});
+            greedy.push_back({seed});
+        }
+        // The full width decodes the reference, so it cannot hide a pipeline of a narrower step.
+        pipeline_counter::take();
+        for (int step = 1; step < length; ++step) {
+            std::array<uint32_t, width> next{};
+            std::array<vf::precision::Health, width> health{};
+            ok(vf_flash_decode_batch_p(reference.data(), width, next.data(), nullptr, plan,
+                                       health.data(), error_buffer, sizeof(error_buffer)), "reference decode");
+            for (int n = 0; n < width; ++n) {
+                CHECK(health[n].finite && next[n] < vf::flash_mtp::shortlist_a, "reference lane %d token %u", n, next[n]);
+                greedy[n].push_back(next[n]);
+                reference[n].token = next[n];
+                ++reference[n].position;
+            }
+        }
+        check_readouts_loaded("the reference decode");
+        for (auto& lane : reference) vf_text_session_free(lane.session);
+    }
+
+    ~NarrowBatch() {
+        for (auto& lane : lanes) vf_text_session_free(lane.session);
+    }
+    NarrowBatch(const NarrowBatch&) = delete;
+    NarrowBatch& operator=(const NarrowBatch&) = delete;
+
+    uint32_t token(int n, int offset) const {
+        return greedy[n].at(lanes[n].position - (context - 37 * n) + offset);
+    }
+
+    void commit(int n, const vf::MtpStep& step) {
+        lanes[n].position += static_cast<int32_t>(step.count);
+        lanes[n].tok0 = step.tokens[step.count - 1];
+    }
+
+    // Commit a token that needs `tier` after low tokens, so the next draft of the lane reads it.
+    void set_tier(int n, Tier tier) {
+        constexpr int low_tokens = 64;
+        const std::vector<uint32_t> low(low_tokens, 1);
+        const auto next = lanes[n].position + 1;
+        auto& shortlist = lanes[n].session->flash_mtp->shortlist;
+        shortlist = {};
+        shortlist.prefill(low, next - low_tokens);
+        if (tier != Tier::a) {
+            const uint32_t high = tier == Tier::b ? vf::flash_mtp::shortlist_a : vf::flash_mtp::shortlist_b;
+            shortlist.commit({&high, 1}, next);
+        }
+        CHECK(shortlist.tier() == tier, "lane %d did not reach its shortlist tier", n);
+    }
+
+    // Decode one row in each of the first `count` lanes. Their heads fold the rows.
+    void decode(int count, uint32_t plan) {
+        std::array<uint32_t, width> next{};
+        std::array<vf::precision::Health, width> health{};
+        if (count == 1) {
+            const auto pos = positions(lanes[0].position, 1);
+            ok(vf_text_decode_p(lanes[0].session, &lanes[0].tok0, pos.data(), 1, nullptr, 0, nullptr,
+                                vf::vocabulary, next.data(), plan, health.data(), error_buffer, sizeof(error_buffer)),
+               "single decode");
+        } else {
+            std::vector<vf::DecodeLane> rows;
+            for (int n = 0; n < count; ++n) rows.push_back({lanes[n].session, lanes[n].tok0, lanes[n].position});
+            ok(vf_flash_decode_batch_p(rows.data(), count, next.data(), nullptr, plan, health.data(), error_buffer,
+                                       sizeof(error_buffer)), "batch decode");
+        }
+        for (int n = 0; n < count; ++n) {
+            CHECK(health[n].finite, "W=%d decode lane %d is not finite", count, n);
+            ++lanes[n].position;
+            lanes[n].tok0 = next[n];
+        }
+    }
+
+    // Verify eight copy rows of the first lane, of which `committed` match its greedy tokens.
+    void verify_copy(int committed) {
+        std::array<uint32_t, vf::flash_mtp::max_verify_rows> rows{};
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            rows[r] = r < committed ? token(0, r) : other(token(0, r));
+        }
+        vf::MtpStep step{};
+        {
+            auto& session = *lanes[0].session;
+            const vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
+                                                              vf::precision::Phase::decode, nullptr, 0));
+            vf::verify_flash_mtp_rows(session, rows, lanes[0].position, step, {});
+        }
+        CHECK(step.count == static_cast<uint32_t>(committed), "copy rows committed %u of %d rows", step.count,
+              committed);
+        commit(0, step);
+    }
+
+    // Verify the first `count` lanes. The first `accepted` of them get their greedy token as draft.
+    void verify(int count, int accepted, uint32_t plan) {
+        for (int n = 0; n < count; ++n) {
+            lanes[n].draft1 = n < accepted ? token(n, 1) : other(token(n, 1));
+        }
+        std::array<vf::MtpStep, width> steps{};
+        if (count == 1) {
+            const auto& lane = lanes.front();
+            ok(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position, 2, steps.data(), nullptr,
+                                   vf::vocabulary, plan, nullptr, error_buffer, sizeof(error_buffer)), "single verify");
+        } else {
+            ok(vf_flash_verify_mtp2_batch(lanes.data(), count, steps.data(), plan, nullptr, error_buffer,
+                                          sizeof(error_buffer)), "batch verify");
+        }
+        for (int n = 0; n < count; ++n) {
+            // A plan with other arithmetic than the reference can pick another token.
+            CHECK(plan != reference_plan || steps[n].count == (n < accepted ? 2u : 1u),
+                  "W=%d accepted=%d lane %d committed %u rows", count, accepted, n, steps[n].count);
+            commit(n, steps[n]);
+        }
+    }
+
+private:
+    static uint32_t other(uint32_t token) { return (token + 7) % vf::flash_mtp::shortlist_a; }
+};
+
+// Lanes that finish at different times shrink the batch, each lane commits one or two rows, and
+// each head picks its own shortlist. After load and full-width steps, no such step may build a
+// Metal pipeline. Load alone must build the pipelines that read scores.
+void run_narrow_tail(const Geo& g) {
+    using Tier = NarrowBatch::Tier;
+    trunk_layers = 4;
+    mx::set_cache_limit(size_t{512} << 20);
+    pipeline_counter::install();
+    auto* handle = make_model(g, true, false, true);
+    const auto& model = *static_cast<vf::Model*>(handle);
+    CHECK(model.flash_mtp->shortlist, "the draft head has no shortlist");
+    CHECK(!pipeline_counter::take().empty(), "the pipeline counter saw no pipeline");
+    mx::synchronize();
+    const auto active = mx::get_active_memory();
+    const auto calls = vf::row_exact_qmv::calls;
+    vf::prewarm_flash_mtp(model);
+    mx::synchronize();
+    check_no_pipeline("a second decode prewarm");
+    CHECK(mx::get_active_memory() <= active, "a second decode prewarm kept scratch arrays");
+    CHECK(vf::row_exact_qmv::calls == calls, "decode prewarm changed request statistics");
+
+    // Run NAX first, so an exact step cannot build a pipeline that a NAX step is missing. The
+    // scheduler gives a single lane the exact plan.
+    std::vector<std::pair<std::string, uint32_t>> plans{{"exact", vf::precision::exact}};
+    if (vf::nax_verify_qmv::available()) {
+        plans.insert(plans.begin(), {"NAX", vf::precision::c_verify_nax_qmv});
+    }
+    for (const auto& [name, plan] : plans) {
+        const auto plan_at = [plan = plan](int count) { return count == 1 ? vf::precision::exact : plan; };
+        {
+            NarrowBatch batch(handle, plan);
+            for (int count = 4; count > 0; --count) {
+                pipeline_counter::take();
+                batch.decode(count, plan_at(count));
+                batch.decode(count, plan_at(count));
+                if (count < 4) {
+                    check_no_pipeline(name + " W=" + std::to_string(count) + " decode");
+                }
+            }
+        }
+        {
+            NarrowBatch batch(handle, plan);
+            batch.verify(4, 4, plan);
+            batch.verify(4, 0, plan);
+            pipeline_counter::take();
+            const std::array<std::pair<const char*, std::array<Tier, 4>>, 4> cases{{
+                {"one lane in the second shortlist", {Tier::b, Tier::a, Tier::a, Tier::a}},
+                {"all lanes in the second shortlist", {Tier::b, Tier::b, Tier::b, Tier::b}},
+                {"one lane out of the shortlists", {Tier::full, Tier::a, Tier::b, Tier::a}},
+                {"all lanes out of the shortlists", {Tier::full, Tier::full, Tier::full, Tier::full}},
+            }};
+            for (const int count : {3, 2, 1, 4}) {
+                for (const auto& [description, tiers] : cases) {
+                    for (int n = 0; n < count; ++n) batch.set_tier(n, tiers[n]);
+                    batch.verify(count, 0, plan_at(count));
+                    check_no_pipeline(name + " W=" + std::to_string(count) + " with " + description);
+                }
+            }
+        }
+        for (const int first : {3, 4}) {
+            NarrowBatch batch(handle, plan);
+            batch.verify(4, 4, plan);
+            batch.verify(4, 0, plan);
+            pipeline_counter::take();
+            for (int count = first; count > 0; --count) {
+                for (int accepted = count; accepted >= 0; --accepted) {
+                    batch.verify(count, accepted, plan_at(count));
+                    check_no_pipeline(name + " W=" + std::to_string(count) + " with " +
+                                      std::to_string(accepted) + " accepted drafts");
+                }
+            }
+            if (plan == vf::precision::exact && vf::copy_draft_enabled()) {
+                for (int committed = 1; committed <= vf::flash_mtp::max_verify_rows; ++committed) {
+                    batch.verify_copy(committed);
+                    check_no_pipeline("W=1 with " + std::to_string(committed) + " committed copy rows");
+                }
+            }
+        }
+    }
+    vf_text_model_free(handle);
+    std::puts("   checked widths 4 to 1 for new pipelines");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2299,6 +2560,8 @@ int main(int argc, char** argv) {
         } else if (command == "mtp" || command == "mtp-mxfp4") {
             run_batch_decode_resumes_mtp(g);
             run_mtp(g, ctx, command == "mtp-mxfp4");
+        } else if (command == "narrow-tail") {
+            run_narrow_tail(g);
         } else if (command == "qmv") {
             run_qmv(ticks);
         }
