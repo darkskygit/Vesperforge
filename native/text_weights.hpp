@@ -10,6 +10,7 @@
 #include "nax_verify_qmv.hpp"
 #include "oqh_fwht.hpp"
 #include "precision.hpp"
+#include "row_contiguous.hpp"
 #include "row_exact_qmv.hpp"
 #include "trellis_linear.hpp"
 
@@ -273,6 +274,24 @@ inline void dequantize_row_cpu(const uint8_t* raw, int cols, mx::bfloat16_t* dst
     }
 }
 
+inline std::atomic<uint64_t>& dequantize_vec4_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t dequantize_vec4_dispatch_count() {
+    return dequantize_vec4_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_IQ4_NL_VEC4=0 to select the stock scalar IQ4_NL Metal kernel.
+inline bool dequantize_vec4_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_IQ4_NL_VEC4");
+    return !value || std::string_view(value) != "0";
+}
+
 inline Array dequantize_rows(const Array& raw_rows) {
     if (raw_rows.ndim() < 1 || raw_rows.dtype() != mx::uint8) {
         throw std::runtime_error("invalid IQ4_NL raw row array");
@@ -281,17 +300,22 @@ inline Array dequantize_rows(const Array& raw_rows) {
     if (row_bytes <= 0 || row_bytes % block_bytes != 0) {
         throw std::runtime_error("invalid IQ4_NL row byte width");
     }
-    const int cols = (row_bytes / block_bytes) * block_elements;
+    const int blocks_per_row = row_bytes / block_bytes;
+    if (blocks_per_row > std::numeric_limits<int>::max() / block_elements) {
+        throw std::runtime_error("IQ4_NL row exceeds 32-bit element limit");
+    }
+    const int cols = blocks_per_row * block_elements;
     auto out_shape = raw_rows.shape();
     out_shape.back() = cols;
     const size_t total_rows = raw_rows.size() / static_cast<size_t>(row_bytes);
     if (total_rows == 0) {
         return mx::zeros(out_shape, mx::bfloat16);
     }
-    const size_t total_elements = total_rows * static_cast<size_t>(cols);
-    if (total_elements > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    if (total_rows > static_cast<size_t>(std::numeric_limits<int>::max() / cols)) {
         throw std::runtime_error("IQ4_NL lookup batch exceeds 32-bit element limit");
     }
+    const size_t total_elements = total_rows * static_cast<size_t>(cols);
+    const bool input_contiguous = is_known_row_contiguous(raw_rows);
     auto contiguous = mx::contiguous(mx::reshape(raw_rows, {static_cast<int>(total_rows), row_bytes}));
     if (mx::default_device() == mx::Device::cpu) {
         mx::eval(contiguous);
@@ -304,6 +328,47 @@ inline Array dequantize_rows(const Array& raw_rows) {
                                dst + r * static_cast<size_t>(cols));
         }
         return mx::reshape(std::move(out), out_shape);
+    }
+    const size_t total_blocks = total_rows * static_cast<size_t>(blocks_per_row);
+    const size_t total_threads = total_blocks * 4u;
+    const size_t grid_x = ((total_threads + 255u) / 256u) * 256u;
+    if (dequantize_vec4_enabled() && input_contiguous && raw_rows.size() >= 8 &&
+        total_blocks <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()) &&
+        grid_x <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        static const auto vec4_kernel = vf::metal_kernel(
+            "vf_iq4_nl_dequant_vec4", {"raw", "params"}, {"out"}, R"metal(
+            const size_t gid = size_t(thread_position_in_grid.x);
+            const size_t total_blocks = size_t(params[0]);
+            const size_t block_idx = gid >> 2;
+            if (block_idx >= total_blocks) return;
+            const uint q = uint(gid & 3u);
+            const device uchar* block = raw + block_idx * size_t(18);
+            const float d = float(as_type<half>(ushort(uint(block[0]) | (uint(block[1]) << 8))));
+            constexpr int8_t lut[16] = {
+                -127, -104, -83, -65, -49, -35, -22, -10,
+                   1,   13,  25,  38,  53,  69,  89, 113
+            };
+            const uint j0 = q * 4u;
+            packed_bfloat4 lo_v;
+            packed_bfloat4 hi_v;
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                const uchar byte = block[2u + j0 + k];
+                lo_v[k] = bfloat(d * float(lut[byte & 15u]));
+                hi_v[k] = bfloat(d * float(lut[byte >> 4]));
+            }
+            const size_t obase = block_idx * size_t(32) + size_t(j0);
+            *(device packed_bfloat4*)(out + obase) = lo_v;
+            *(device packed_bfloat4*)(out + obase + size_t(16)) = hi_v;
+            )metal", "", true, false);
+        const uint32_t params[8] = {static_cast<uint32_t>(total_blocks), 0, 0, 0, 0, 0, 0, 0};
+        dequantize_vec4_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        auto flat = vec4_kernel(
+            {contiguous, Array(params, {8}, mx::uint32)},
+            {{static_cast<int>(total_rows), cols}}, {mx::bfloat16},
+            {static_cast<int>(grid_x), 1, 1}, {256, 1, 1},
+            {}, std::nullopt, false, {})[0];
+        return mx::reshape(std::move(flat), out_shape);
     }
     static const auto kernel = vf::metal_kernel(
         "vf_iq4_nl_dequant", {"raw", "elements"}, {"out"}, R"metal(

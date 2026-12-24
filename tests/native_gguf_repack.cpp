@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 
 #include <stdexcept>
@@ -1053,6 +1054,206 @@ void cache_save_snapshot_and_cancellation() {
             "cancelled CacheSave stops before writing full payload");
 }
 
+void iq4_nl_dequant_vec4_guards() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) {
+            mx::set_default_device(d);
+        }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Separate rows for finite extremes (row 0), -0.0 with positive LUT entries (row 1),
+    //    and qNaN (row 2), plus non-256-aligned block count (5 blocks/row).
+    constexpr int rows = 6;
+    constexpr int blocks_per_row = 5;
+    constexpr int row_bytes = blocks_per_row * vf::iq4_nl::block_bytes;
+    constexpr int cols = blocks_per_row * vf::iq4_nl::block_elements;
+    std::vector<uint8_t> raw(static_cast<size_t>(rows * row_bytes), 0);
+    std::vector<mx::bfloat16_t> cpu_ref(static_cast<size_t>(rows * cols));
+    constexpr std::array<uint16_t, 5> ext_scales{0x7bffu, 0xfbffu, 0x0001u, 0x3c00u, 0xb800u};
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blocks_per_row; ++b) {
+            uint8_t* dst = raw.data() + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(b) * 18u;
+            uint16_t scale_bits = ext_scales[static_cast<size_t>((r + b) % ext_scales.size())];
+            if (r == 1) {
+                scale_bits = 0x8000u; // -0.0h
+            } else if (r == 2 && b == 1) {
+                scale_bits = 0x7e00u; // qNaN
+            }
+            dst[0] = static_cast<uint8_t>(scale_bits & 0xffu);
+            dst[1] = static_cast<uint8_t>(scale_bits >> 8);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = (r == 1) ? static_cast<uint8_t>(8u + (j & 7u))
+                                            : static_cast<uint8_t>((r * 3 + b + j) & 15u);
+                const uint8_t hi = (r == 1) ? static_cast<uint8_t>(8u + ((j + 3) & 7u))
+                                            : static_cast<uint8_t>((r * 7 + b * 5 + j + 1) & 15u);
+                dst[2 + j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+        vf::iq4_nl::dequantize_row_cpu(raw.data() + static_cast<size_t>(r) * row_bytes, cols,
+                                       cpu_ref.data() + static_cast<size_t>(r) * cols);
+    }
+    Array raw_arr(raw.data(), {rows, row_bytes}, mx::uint8);
+    Array ref_arr(cpu_ref.data(), {rows, cols}, mx::bfloat16);
+    mx::eval({raw_arr, ref_arr});
+
+    Array stock_out(0.0f);
+    {
+        ScopedEnv off("VESPERFORGE_IQ4_NL_VEC4", "0");
+        const uint64_t c0 = vf::iq4_nl::dequantize_vec4_dispatch_count();
+        stock_out = vf::iq4_nl::dequantize_rows(raw_arr);
+        mx::eval(stock_out);
+        require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c0,
+                "iq4_nl env=0 must record 0 vec4 hits");
+        require(memcmp_eq(stock_out, ref_arr), "iq4_nl env=0 matches independent CPU reference");
+    }
+    {
+        ScopedEnv on("VESPERFORGE_IQ4_NL_VEC4", "1");
+        const uint64_t c0 = vf::iq4_nl::dequantize_vec4_dispatch_count();
+        Array vec4_out = vf::iq4_nl::dequantize_rows(raw_arr);
+        mx::eval(vec4_out);
+        require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c0 + 1u,
+                "iq4_nl env=1 must increment vec4 hits by 1");
+        require(memcmp_eq(vec4_out, stock_out), "iq4_nl vec4 matches stock GPU 0-ULP");
+        require(memcmp_eq(vec4_out, ref_arr), "iq4_nl vec4 matches independent CPU reference 0-ULP");
+
+        Array row0 = mx::slice(vec4_out, {0, 0}, {1, cols});
+        mx::eval(row0);
+        require(mx::all(mx::isfinite(row0)).item<bool>(), "iq4_nl finite row 0 stays finite");
+
+        Array row1_bits = mx::contiguous(mx::view(mx::slice(vec4_out, {1, 0}, {2, cols}), mx::uint16));
+        mx::eval(row1_bits);
+        const uint16_t* p = row1_bits.data<uint16_t>();
+        bool all_neg_zero = true;
+        for (int c = 0; c < cols; ++c) {
+            all_neg_zero &= (p[c] == 0x8000u);
+        }
+        require(all_neg_zero, "iq4_nl -0.0 row with positive LUT entries keeps 0x8000");
+
+        // 2. Production lazy mx::take upstream via Weights::embedding.
+        vf::Weights weights;
+        weights.tensors.emplace("emb.weight", raw_arr);
+        weights.iq4_nl.insert("emb");
+        const Array ids = Array({0, 1, 2, 5}, {4}, mx::int32);
+        const uint64_t c_emb = vf::iq4_nl::dequantize_vec4_dispatch_count();
+        Array emb_out = weights.embedding(ids, "emb");
+        mx::eval(emb_out);
+        require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c_emb + 1u,
+                "iq4_nl Weights::embedding lazy Gather upstream must increment vec4 hits by 1");
+        require(memcmp_eq(emb_out, mx::take(ref_arr, ids, 0)),
+                "iq4_nl Weights::embedding matches independent reference 0-ULP");
+
+        // 3. True non-contiguous lazy transpose negative case (no length-1 axes).
+        Array base = mx::reshape(raw_arr, {row_bytes, rows});
+        mx::eval(base);
+        Array ctrl = mx::contiguous(mx::transpose(base, {1, 0}));
+        mx::eval(ctrl);
+        const uint64_t c_ctrl = vf::iq4_nl::dequantize_vec4_dispatch_count();
+        Array got_ctrl = vf::iq4_nl::dequantize_rows(ctrl);
+        mx::eval(got_ctrl);
+        require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c_ctrl + 1u,
+                "iq4_nl contiguous control must increment vec4 hits by 1");
+
+        Array lazy_t = mx::transpose(base, {1, 0});
+        require(!lazy_t.is_available(), "iq4_nl lazy transpose must be unevaluated");
+        const uint64_t c_t = vf::iq4_nl::dequantize_vec4_dispatch_count();
+        Array got_t = vf::iq4_nl::dequantize_rows(lazy_t);
+        mx::eval({got_t, lazy_t});
+        require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c_t,
+                "iq4_nl lazy non-contiguous transpose must record 0 vec4 hits");
+        require(!lazy_t.flags().row_contiguous,
+                "iq4_nl lazy transpose must remain non-contiguous");
+        require(memcmp_eq(got_t, got_ctrl),
+                "iq4_nl lazy transpose fallback matches contiguous result 0-ULP");
+
+        // 4. Direct CPU negative case (env=1, +0 hits, matches independent CPU reference).
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array raw_cpu(raw.data(), {rows, row_bytes}, mx::uint8);
+            mx::eval(raw_cpu);
+            const uint64_t c_cpu = vf::iq4_nl::dequantize_vec4_dispatch_count();
+            Array out_cpu = vf::iq4_nl::dequantize_rows(raw_cpu);
+            mx::eval(out_cpu);
+            require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c_cpu,
+                    "iq4_nl CPU path must record 0 vec4 hits");
+            require(memcmp_eq(out_cpu, ref_arr),
+                    "iq4_nl CPU path matches independent CPU reference 0-ULP");
+        }
+    }
+
+    // 5. 67 rows of 5 blocks fill five 256-thread groups and part of a sixth.
+    {
+        constexpr int many_rows = 67;
+        std::vector<uint8_t> many_raw(static_cast<size_t>(many_rows * row_bytes));
+        uint32_t state = 0x9e3779b9u;
+        for (auto& byte : many_raw) {
+            state = state * 1664525u + 1013904223u;
+            byte = static_cast<uint8_t>(state >> 24);
+        }
+        for (size_t at = 1; at < many_raw.size(); at += vf::iq4_nl::block_bytes) {
+            many_raw[at] &= 0xbfu; // Keep each half scale finite.
+        }
+        std::vector<mx::bfloat16_t> many_ref(static_cast<size_t>(many_rows * cols));
+        for (int r = 0; r < many_rows; ++r) {
+            vf::iq4_nl::dequantize_row_cpu(many_raw.data() + static_cast<size_t>(r) * row_bytes, cols,
+                                           many_ref.data() + static_cast<size_t>(r) * cols);
+        }
+        Array many_in(many_raw.data(), {many_rows, row_bytes}, mx::uint8);
+        Array many_ref_arr(many_ref.data(), {many_rows, cols}, mx::bfloat16);
+        mx::eval({many_in, many_ref_arr});
+        for (const bool fused : {false, true}) {
+            ScopedEnv env("VESPERFORGE_IQ4_NL_VEC4", fused ? "1" : "0");
+            const uint64_t c0 = vf::iq4_nl::dequantize_vec4_dispatch_count();
+            Array out = vf::iq4_nl::dequantize_rows(many_in);
+            mx::eval(out);
+            require(vf::iq4_nl::dequantize_vec4_dispatch_count() == c0 + (fused ? 1u : 0u),
+                    "iq4_nl 67-row vec4 hit count");
+            require(memcmp_eq(out, many_ref_arr), "iq4_nl 67-row output matches CPU reference 0-ULP");
+        }
+    }
+
+    // 6. Element counts past INT_MAX fail before any allocation.
+    {
+        constexpr int over = std::numeric_limits<int>::max() / vf::iq4_nl::block_elements + 1;
+        const Array zero(static_cast<uint8_t>(0), mx::uint8);
+        for (const mx::Shape& shape : {mx::Shape{1, over * vf::iq4_nl::block_bytes},
+                                       mx::Shape{over, vf::iq4_nl::block_bytes}}) {
+            bool threw = false;
+            try {
+                (void)vf::iq4_nl::dequantize_rows(mx::broadcast_to(zero, shape));
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "iq4_nl element count past INT_MAX must fail");
+        }
+    }
+}
+
 int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1066,6 +1267,7 @@ int main(int argc, char**) {
         superblocks();
         row_layouts();
         iq4_nl_lookup();
+        iq4_nl_dequant_vec4_guards();
 #ifdef VF_GGUF_TEST_ABI
         abi_cache();
 #endif

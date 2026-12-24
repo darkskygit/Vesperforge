@@ -20,6 +20,7 @@
 // and RoPE, so the SDPA, MLP and lm_head of those rows are never built.
 
 #include "flash_mtp.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 #include "qwen35.hpp"
 
@@ -616,21 +617,167 @@ inline void retain(std::vector<Array>& roots, const State& state) {
     }
 }
 
+inline std::atomic<uint64_t>& q_norm_rope_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t q_norm_rope_dispatch_count() {
+    return q_norm_rope_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE=0 to select the stock Q split, norm, and RoPE path.
+inline bool q_norm_rope_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array q_norm_rope_stock(const Array& qg, const Array& q_norm_w,
+                               const Array& positions,
+                               const attention_detail::RotaryEmbedding& rotary) {
+    using namespace qwen35;
+    const int rows = qg.shape(0);
+    auto parts = mx::split(mx::reshape(qg, {rows, query_heads, 2 * head_dim}), 2, -1);
+    auto q = attention_detail::rope(mx::fast::rms_norm(parts[0], q_norm_w, attention_detail::eps),
+                                    positions, rotary);
+    return mx::expand_dims(q, 2);
+}
+
+inline Array q_norm_rope_bf16_launch(const Array& qg, const Array& q_norm_w,
+                                     const Array& positions,
+                                     const attention_detail::RotaryEmbedding& rotary) {
+    using namespace qwen35;
+    static_assert(attention_detail::RotaryEmbedding::dim <= head_dim);
+    static_assert(attention_detail::RotaryEmbedding::half == 32);
+    static const auto kernel = vf::metal_kernel(
+        "vf_qwen27_mtp_q_norm_rope_bf16",
+        {"qg_in", "q_weight", "positions", "axes", "inv_freq", "params", "fparams"},
+        {"q_out"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        constexpr uint QH = 24u, D = 256u;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint h = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        const uint rows = uint(params[0]);
+        if (row >= rows || h >= QH) return;
+
+        const size_t q_off = (size_t(row) * QH + size_t(h)) * (2u * D);
+        const uint base = lid * 4u;
+        const float4 vf = float4(*(const device packed_bfloat4*)(qg_in + q_off + size_t(base)));
+        float sum = 0.0f;
+        sum += vf.x * vf.x;
+        sum += vf.y * vf.y;
+        sum += vf.z * vf.z;
+        sum += vf.w * vf.w;
+        sum = simd_sum(sum);
+        threadgroup float sg_sum[2];
+        if (lane == 0u) {
+            sg_sum[sg] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total = sg_sum[0] + sg_sum[1];
+        const float inv = metal::precise::rsqrt(total / float(D) + fparams[0]);
+
+        const packed_bfloat4 wb = *(const device packed_bfloat4*)(q_weight + size_t(base));
+        const bfloat16_t n0 = wb.x * bfloat16_t(vf.x * inv);
+        const bfloat16_t n1 = wb.y * bfloat16_t(vf.y * inv);
+        const bfloat16_t n2 = wb.z * bfloat16_t(vf.z * inv);
+        const bfloat16_t n3 = wb.w * bfloat16_t(vf.w * inv);
+
+        const size_t dst_off = (size_t(row) * QH + size_t(h)) * D + size_t(base);
+        if (sg == 0u && lane < 16u) {
+            const uint rot_col = (lane & 7u) * 4u;
+            const size_t pos_base = size_t(row) * 3u;
+            const float rope_scale = fparams[1];
+            const bfloat16_t nb[4] = {n0, n1, n2, n3};
+            bfloat16_t res[4];
+            for (uint i = 0u; i < 4u; ++i) {
+                const float self_f = float(nb[i]);
+                const float mate_f = simd_shuffle_xor(self_f, 8u);
+                const uint rc = rot_col + i;
+                const float angle = float(positions[pos_base + uint(axes[rc])]) * inv_freq[rc];
+                const float cf = metal::precise::cos(angle);
+                const float sf = metal::precise::sin(angle);
+                if (lane < 8u) {
+                    if constexpr (YARN == 1) {
+                        const bfloat16_t cv = bfloat16_t(cf * rope_scale);
+                        const bfloat16_t sv = bfloat16_t(sf * rope_scale);
+                        res[i] = nb[i] * cv - bfloat16_t(mate_f) * sv;
+                    } else {
+                        res[i] = bfloat16_t(self_f * cf - mate_f * sf);
+                    }
+                } else {
+                    if constexpr (YARN == 1) {
+                        const bfloat16_t cv = bfloat16_t(cf * rope_scale);
+                        const bfloat16_t sv = bfloat16_t(sf * rope_scale);
+                        res[i] = nb[i] * cv + bfloat16_t(mate_f) * sv;
+                    } else {
+                        res[i] = bfloat16_t(self_f * cf + mate_f * sf);
+                    }
+                }
+            }
+            *(device packed_bfloat4*)(q_out + dst_off) = packed_bfloat4(res[0], res[1], res[2], res[3]);
+        } else {
+            *(device packed_bfloat4*)(q_out + dst_off) = packed_bfloat4(n0, n1, n2, n3);
+        }
+        )metal", "", true);
+
+    const int rows = qg.shape(0);
+    const int32_t params[8] = {rows, 0, 0, 0, 0, 0, 0, 0};
+    const float fparams[8] = {
+        attention_detail::eps,
+        rotary.yarn ? rotary.attention_scale : 1.0f,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    };
+    return kernel({qg, q_norm_w, positions, rotary.axes, rotary.inv_freq,
+                   Array(params, {8}, mx::int32), Array(fparams, {8}, mx::float32)},
+                  {{rows, query_heads, 1, head_dim}}, {mx::bfloat16},
+                  {head_dim / 4, query_heads, rows}, {head_dim / 4, 1, 1},
+                  {{"YARN", rotary.yarn ? 1 : 0}}, std::nullopt, false, {})[0];
+}
+
+inline Array q_norm_rope(const Array& qg, const Array& q_norm_w,
+                         const Array& positions,
+                         const attention_detail::RotaryEmbedding& rotary) {
+    using namespace qwen35;
+    const int rows = qg.ndim() == 2 ? qg.shape(0) : 0;
+    const bool shape_ok = rows >= 1 &&
+        static_cast<size_t>(rows) <=
+            static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(2 * query_width) &&
+        qg.ndim() == 2 && qg.shape(1) == 2 * query_width && qg.dtype() == mx::bfloat16 &&
+        q_norm_w.ndim() == 1 && q_norm_w.shape(0) == head_dim && q_norm_w.dtype() == mx::bfloat16 &&
+        positions.ndim() == 2 && positions.shape(0) == rows && positions.shape(1) == 3 &&
+        positions.dtype() == mx::int32 &&
+        rotary.axes.ndim() == 1 && rotary.axes.shape(0) == attention_detail::RotaryEmbedding::half &&
+        rotary.axes.dtype() == mx::int32 &&
+        rotary.inv_freq.ndim() == 1 && rotary.inv_freq.shape(0) == attention_detail::RotaryEmbedding::half &&
+        rotary.inv_freq.dtype() == mx::float32 &&
+        is_known_row_contiguous(qg) && is_known_row_contiguous(q_norm_w);
+    if (shape_ok && q_norm_rope_enabled()) {
+        q_norm_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return q_norm_rope_bf16_launch(qg, q_norm_w, positions, rotary);
+    }
+    return q_norm_rope_stock(qg, q_norm_w, positions, rotary);
+}
+
 inline Array attend_projected(const Weights& weights, const std::string& attn,
                               const attention_detail::RotaryEmbedding& rotary,
                               const State& state, const Array& qg, const Array& position) {
     using namespace qwen35;
-    auto parts = mx::split(mx::reshape(qg, {1, query_heads, 2 * head_dim}), 2, -1);
-    auto q = attention_detail::rope(qwen35::norm(weights, parts[0], name(attn, "q_norm.weight")),
-                                    position, rotary);
+    auto q = q_norm_rope(qg, weights.get(name(attn, "q_norm.weight")), position, rotary);
     const int length = state.kv.length;
     auto keys = mx::slice(*state.kv.keys, {0, 0, 0}, {kv_heads, length, head_dim});
     auto values = mx::slice(*state.kv.values, {0, 0, 0}, {kv_heads, length, head_dim});
     auto attended = mx::fast::scaled_dot_product_attention(
-        mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
-        mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
-    attended = mx::transpose(mx::squeeze(attended, 0), {1, 0, 2});
-    return mx::reshape(attended * mx::sigmoid(parts[1]), {1, query_width});
+        q, mx::expand_dims(keys, 0), mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
+    return full_gate_output(mx::squeeze(attended, 0), qg);
 }
 
 // Head post-norm hidden state for the newest folded pair. Earlier rows only contribute K/V.
@@ -729,6 +876,42 @@ struct DraftLane {
     Pairs pairs;
     DraftTier tier = DraftTier::full;
 };
+
+// Gated attention output [lanes, query_width] for the newest row of each lane. `qg` holds one
+// projected query and gate row per lane, and each lane attends over its own K/V length.
+inline Array attend_draft_lanes(const Weights& weights, const std::string& attn,
+                                const attention_detail::RotaryEmbedding& rotary,
+                                std::span<const DraftLane> lanes, const Array& qg) {
+    using namespace qwen35;
+    std::vector<Array> last_positions;
+    last_positions.reserve(lanes.size());
+    for (const auto& lane : lanes) {
+        const int last = lane.pairs.positions.shape(0) - 1;
+        last_positions.push_back(mx::slice(lane.pairs.positions, {last, 0}, {last + 1, 3}));
+    }
+    auto q_all = q_norm_rope(
+        qg, weights.get(name(attn, "q_norm.weight")),
+        last_positions.size() == 1 ? std::move(last_positions[0])
+                                   : mx::concatenate(std::move(last_positions), 0),
+        rotary);
+    std::vector<Array> sdpa_outs;
+    sdpa_outs.reserve(lanes.size());
+    for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
+        const auto& state = *lanes[n].state;
+        const int length = state.kv.length;
+        auto q_lane = lanes.size() == 1
+            ? q_all
+            : mx::slice(q_all, {n, 0, 0, 0}, {n + 1, query_heads, 1, head_dim});
+        auto keys = mx::slice(*state.kv.keys, {0, 0, 0}, {kv_heads, length, head_dim});
+        auto values = mx::slice(*state.kv.values, {0, 0, 0}, {kv_heads, length, head_dim});
+        auto attended = mx::fast::scaled_dot_product_attention(
+            q_lane, mx::expand_dims(keys, 0), mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
+        sdpa_outs.push_back(mx::squeeze(attended, 0));
+    }
+    return full_gate_output(
+        sdpa_outs.size() == 1 ? std::move(sdpa_outs[0]) : mx::concatenate(std::move(sdpa_outs), 1),
+        qg);
+}
 
 inline Array draft_lanes(const Weights& weights, const Layout& layout,
                          const attention_detail::RotaryEmbedding& rotary,
@@ -837,19 +1020,11 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
     }
 
     auto qg = exact(mx::concatenate(std::move(last_input), 0), name(attn, "q_proj"));
-    std::vector<Array> attended;
-    for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
-        auto* state = lanes[n].state;
-        const auto& pairs = lanes[n].pairs;
-        const int last = pairs.positions.shape(0) - 1;
-        auto position = mx::slice(pairs.positions, {last, 0}, {last + 1, 3});
-        attended.push_back(attend_projected(weights, attn, rotary, *state, rows(qg, n, n + 1),
-                                            position));
-    }
+    auto gated_all = attend_draft_lanes(weights, attn, rotary, lanes, qg);
 
     auto [h_attn, feed] = qwen35::residual_rms_norm_bf16(
         mx::concatenate(std::move(last_fused), 0),
-        exact(mx::concatenate(std::move(attended), 0), name(attn, "o_proj")),
+        exact(gated_all, name(attn, "o_proj")),
         weights.get(name(layout.layer, "post_attention_layernorm.weight")),
         attention_detail::eps);
     const auto mlp = name(layout.layer, "mlp");

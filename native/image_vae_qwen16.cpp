@@ -4,6 +4,7 @@
 
 #include "image_vae_qwen16.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <algorithm>
@@ -25,6 +26,7 @@ constexpr int kSpatialCompression = 8;
 thread_local uint64_t g_qwen16_vae_pipe_steps = 0;
 std::atomic<uint64_t> g_qwen16_upsample2x_hits{0};
 std::atomic<uint64_t> g_qwen16_rms_norm_silu_hits{0};
+std::atomic<uint64_t> g_qwen16_bias_rms_norm_silu_hits{0};
 
 // Set VESPERFORGE_QWEN16_VAE_FUSED=0 to disable fused Qwen16 VAE Metal kernels.
 bool qwen16_vae_fused_enabled() {
@@ -407,11 +409,22 @@ Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix,
     const std::string sc = prefix + ".conv_shortcut";
     const Array residual = w.has(sc + ".weight") ? conv2d_nhwc(x, w, sc, 0) : x;
     auto h = qwen16_rms_norm_silu(x, w.get(prefix + ".norm1.gamma"));
-    h = conv2d_nhwc(h, w, prefix + ".conv1", 1);
-    if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
-        pipe_stage_step(*pipe_prev, {h});
+    const std::string conv1_prefix = prefix + ".conv1";
+    const std::string conv1_bias_key = conv1_prefix + ".bias";
+    const std::string norm2_gamma_key = prefix + ".norm2.gamma";
+    if (w.has(conv1_bias_key)) {
+        h = mx::conv2d(h, w.get(conv1_prefix + ".weight"), {1, 1}, {1, 1});
+        if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
+            pipe_stage_step(*pipe_prev, {h});
+        }
+        h = qwen16_bias_rms_norm_silu(h, w.get(conv1_bias_key), w.get(norm2_gamma_key));
+    } else {
+        h = conv2d_nhwc(h, w, conv1_prefix, 1);
+        if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
+            pipe_stage_step(*pipe_prev, {h});
+        }
+        h = qwen16_rms_norm_silu(h, w.get(norm2_gamma_key));
     }
-    h = qwen16_rms_norm_silu(h, w.get(prefix + ".norm2.gamma"));
     h = conv2d_nhwc(h, w, prefix + ".conv2", 1);
     return h + residual;
 }
@@ -540,6 +553,10 @@ uint64_t qwen16_upsample2x_hits() noexcept {
 
 uint64_t qwen16_rms_norm_silu_hits() noexcept {
     return g_qwen16_rms_norm_silu_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t qwen16_bias_rms_norm_silu_hits() noexcept {
+    return g_qwen16_bias_rms_norm_silu_hits.load(std::memory_order_relaxed);
 }
 
 Array qwen16_upsample2x(const Array& x) {
@@ -677,6 +694,94 @@ Array qwen16_rms_norm_silu(const Array& x, const Array& gamma) {
         }
     }
     return silu(mx::fast::rms_norm(x, gamma, 1e-12f));
+}
+
+Array qwen16_bias_rms_norm_silu(const Array& x, const Array& bias, const Array& gamma) {
+    if (qwen16_vae_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::bfloat16 && bias.dtype() == mx::bfloat16 && gamma.dtype() == mx::bfloat16 &&
+        x.ndim() >= 1 && bias.ndim() == 1 && gamma.ndim() == 1 &&
+        x.size() >= 8 &&
+        x.shape(-1) == bias.shape(0) && x.shape(-1) == gamma.shape(0) &&
+        x.shape(-1) >= 8 && x.shape(-1) <= 4096 && (x.shape(-1) % 4) == 0 &&
+        is_known_row_contiguous(x) && is_known_row_contiguous(bias) &&
+        is_known_row_contiguous(gamma)) {
+        const int channels = x.shape(-1);
+        const size_t rows = x.size() / static_cast<size_t>(channels);
+        const int c4 = channels / 4;
+        const int tg = std::min(1024, ((c4 + 31) / 32) * 32);
+        const int sg = tg / 32;
+        if (rows > 0 &&
+            rows <= static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(tg)) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_qwen16_bias_rmsnorm_silu_bf16",
+                {"x", "bias", "gamma"},
+                {"out"},
+                R"metal(
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                const size_t row = size_t(threadgroup_position_in_grid.x);
+                const uint tid = thread_position_in_threadgroup.x;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const size_t base = row * size_t(C);
+                const size_t col = size_t(tid) * 4ul;
+
+                float sq = 0.0f;
+                float4 cached = float4(0.0f);
+                if (col < size_t(C)) {
+                    const packed_bfloat4 xv = *(const device packed_bfloat4*)(x + base + col);
+                    const packed_bfloat4 bv = *(const device packed_bfloat4*)(bias + col);
+                    const packed_bfloat4 hv = packed_bfloat4(
+                        bfloat(float(xv[0]) + float(bv[0])),
+                        bfloat(float(xv[1]) + float(bv[1])),
+                        bfloat(float(xv[2]) + float(bv[2])),
+                        bfloat(float(xv[3]) + float(bv[3])));
+                    cached = float4(hv);
+                    sq = cached.x * cached.x + cached.y * cached.y +
+                         cached.z * cached.z + cached.w * cached.w;
+                }
+                float tot = simd_sum(sq);
+                if constexpr (SG > 1) {
+                    threadgroup float buf[32];
+                    if (lane == 0u) buf[sg] = tot;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    tot = simd_sum(lane < uint(SG) ? buf[lane] : 0.0f);
+                }
+                const float inv = metal::precise::rsqrt(tot / float(C) + 1e-12f);
+
+                if (col < size_t(C)) {
+                    const packed_bfloat4 gw = *(const device packed_bfloat4*)(gamma + col);
+                    bfloat res[4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const bfloat h = gw[i] * bfloat(cached[i] * inv);
+                        const bfloat e = bfloat(metal::precise::exp(metal::fabs(float(h))));
+                        const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + e);
+                        const bfloat sig = (h < bfloat(0.0f)) ? y : (bfloat(1.0f) - y);
+                        res[i] = h * sig;
+                    }
+                    *(device packed_bfloat4*)(out + base + col) =
+                        packed_bfloat4(res[0], res[1], res[2], res[3]);
+                }
+                )metal",
+                "",
+                true,
+                false);
+            g_qwen16_bias_rms_norm_silu_hits.fetch_add(1, std::memory_order_relaxed);
+            return kernel(
+                {x, bias, gamma},
+                {x.shape()},
+                {mx::bfloat16},
+                {static_cast<int>(rows) * tg, 1, 1},
+                {tg, 1, 1},
+                {{"C", channels}, {"SG", sg}},
+                std::nullopt,
+                false,
+                {})[0];
+        }
+    }
+    return silu(mx::fast::rms_norm(x + bias, gamma, 1e-12f));
 }
 
 Qwen16VaeWeights load_qwen16_vae_from_weights(const Weights& raw, const Qwen16VaeConfig& cfg) {

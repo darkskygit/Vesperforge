@@ -54,7 +54,11 @@ Array qwen16_upsample2x(const Array& x);
 // Fused channel-last RMSNorm (eps=1e-12) and SiLU for BF16 NHWC tensors.
 Array qwen16_rms_norm_silu(const Array& x, const Array& gamma);
 
+// Fused channel-last bias add, RMSNorm (eps=1e-12), and SiLU for BF16 NHWC tensors.
+Array qwen16_bias_rms_norm_silu(const Array& x, const Array& bias, const Array& gamma);
+
 uint64_t qwen16_upsample2x_hits() noexcept;
 uint64_t qwen16_rms_norm_silu_hits() noexcept;
+uint64_t qwen16_bias_rms_norm_silu_hits() noexcept;
 
 } // namespace vf::image_vae16

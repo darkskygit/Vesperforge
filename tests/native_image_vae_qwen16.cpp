@@ -470,7 +470,11 @@ void test_t1_collapse_and_dual_schema(mx::Dtype dtype, const char* tag) {
 
     // Non-square 3x5 latent -> 24x40 output.
     const auto latent = mx::random::normal({1, 16, 3, 5}, mx::float32, 0.0f, 1.0f, mx::random::key(99));
+    const uint64_t bias_norm_hits = qwen16_bias_rms_norm_silu_hits();
     const auto out_diff = decode_qwen16_latent(vae_diff, latent);
+    const uint64_t decode_hits = qwen16_bias_rms_norm_silu_hits() - bias_norm_hits;
+    check(dtype == mx::bfloat16 ? decode_hits > 0 : decode_hits == 0,
+          "full_decode_uses_fused_bias_rms_norm_silu_only_for_bf16");
     const auto out_wan = decode_qwen16_latent(vae_wan_file, latent);
     const auto out_wan_mem = decode_qwen16_latent(vae_wan_mem, latent);
     const auto ref_3d = ref_decode_3d_causal(maps.diffusers, latent, cfg);
@@ -1121,6 +1125,259 @@ void test_qwen16_fused_upsample_and_rmsnorm_silu_guards() {
     std::puts("PASS test_qwen16_fused_upsample_and_rmsnorm_silu_guards");
 }
 
+void test_qwen16_bias_rmsnorm_silu_guards() {
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    struct ScopedEnvVar {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnvVar(std::string n, const char* v) : name(std::move(n)) {
+            if (const char* p = std::getenv(name.c_str())) {
+                prev = p;
+            }
+            ::setenv(name.c_str(), v, 1);
+        }
+        ~ScopedEnvVar() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device d) : prev(mx::default_device()) {
+            mx::set_default_device(d);
+        }
+        ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+    };
+
+    // 1. Independent stock parity across widths that need one simdgroup (up to 128) and
+    //    several (132 and up). Finite extremes (row 0), -0.0 with positive gamma (row 1) and
+    //    qNaN (row 2) sit in separate rows, and four random rows follow them.
+    uint32_t row_seed = 9001u;
+    for (const int C : {8, 12, 96, 128, 132, 192, 384, 4096}) {
+        const int rows_n = (C == 4096) ? 4 : 8;
+        const mx::Shape sh{1, rows_n / 2, 2, C};
+        std::vector<float> xh(static_cast<size_t>(rows_n * C), 0.0f);
+        std::vector<float> bh(static_cast<size_t>(C), 0.0f);
+        std::vector<float> gh(static_cast<size_t>(C), 1.0f);
+        const float ext_vals[6] = {512.0f, -512.0f, 1e-3f, -1e-3f, 0.0f, -0.0f};
+        for (int r = 0; r < rows_n; ++r) {
+            for (int c = 0; c < C; ++c) {
+                const size_t idx = static_cast<size_t>(r * C + c);
+                if (r == 0) {
+                    xh[idx] = ext_vals[c % 6];
+                } else if (r == 1) {
+                    xh[idx] = -0.0f;
+                } else if (r == 2 && c == 5) {
+                    xh[idx] = std::numeric_limits<float>::quiet_NaN();
+                } else if (r == 3 && C == 12) {
+                    xh[idx] = (c == 0) ? 1.0f : ((c == 1) ? 2.0f : 0.0f);
+                } else {
+                    xh[idx] = static_cast<float>(static_cast<int>((r * 19 + c * 7) % 29) - 14) * 0.125f;
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            bh[static_cast<size_t>(c)] = static_cast<float>(static_cast<int>((c * 13) % 17) - 8) * 0.0625f;
+            gh[static_cast<size_t>(c)] = 0.5f + static_cast<float>(c % 11) * 0.1f;
+        }
+        Array x_bf16 = mx::contiguous(mx::concatenate(
+            {mx::astype(Array(xh.data(), sh, mx::float32), mx::bfloat16),
+             rand_tensor({1, 2, 2, C}, row_seed, mx::bfloat16, 0.5f)}, 1));
+        Array b_bf16 = mx::astype(Array(bh.data(), {C}, mx::float32), mx::bfloat16);
+        Array g_bf16 = mx::astype(Array(gh.data(), {C}, mx::float32), mx::bfloat16);
+        mx::eval(x_bf16, b_bf16, g_bf16);
+
+        Array stock_ref = ref_silu(mx::fast::rms_norm(x_bf16 + b_bf16, g_bf16, 1e-12f));
+        mx::eval(stock_ref);
+
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN16_VAE_FUSED", "0");
+            const uint64_t b = qwen16_bias_rms_norm_silu_hits();
+            Array out_off = qwen16_bias_rms_norm_silu(x_bf16, b_bf16, g_bf16);
+            mx::eval(out_off);
+            check(qwen16_bias_rms_norm_silu_hits() == b,
+                  "qwen16_bias_rms_norm_silu env=0 must record 0 hits");
+            check(memcmp_eq(out_off, stock_ref),
+                  "qwen16_bias_rms_norm_silu env=0 must match independent stock");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+            const uint64_t b = qwen16_bias_rms_norm_silu_hits();
+            Array got = qwen16_bias_rms_norm_silu(x_bf16, b_bf16, g_bf16);
+            mx::eval(got);
+            check(qwen16_bias_rms_norm_silu_hits() == b + 1u,
+                  "qwen16_bias_rms_norm_silu env=1 must increment hits by 1");
+            check(memcmp_eq(got, stock_ref),
+                  "qwen16_bias_rms_norm_silu BF16 0-ULP vs independent stock");
+
+            Array finite_row0 = mx::slice(got, {0, 0, 0, 0}, {1, 1, 1, C});
+            mx::eval(finite_row0);
+            check(mx::all(mx::isfinite(finite_row0)).item<bool>(),
+                  "qwen16_bias_rms_norm_silu finite extreme row must stay finite");
+        }
+    }
+
+    // 2. Separate -0.0 row with -0.0 bias and positive gamma must preserve 0x8000 sign bit.
+    {
+        constexpr int C = 96;
+        std::vector<uint16_t> x_bits(static_cast<size_t>(3 * C), 0x3f80u);
+        for (int c = 0; c < C; ++c) {
+            x_bits[static_cast<size_t>(C + c)] = 0x8000u;
+        }
+        x_bits[static_cast<size_t>(2 * C + 3)] = 0x7fc0u;
+        std::vector<uint16_t> b_bits(static_cast<size_t>(C), 0x8000u);
+        std::vector<float> g_pos(static_cast<size_t>(C), 1.25f);
+        Array x_nz = mx::view(Array(x_bits.data(), {1, 3, 1, C}, mx::uint16), mx::bfloat16);
+        Array b_nz = mx::view(Array(b_bits.data(), {C}, mx::uint16), mx::bfloat16);
+        Array g_bf = mx::astype(Array(g_pos.data(), {C}, mx::float32), mx::bfloat16);
+        mx::eval(x_nz, b_nz, g_bf);
+
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        const uint64_t b0 = qwen16_bias_rms_norm_silu_hits();
+        Array got = qwen16_bias_rms_norm_silu(x_nz, b_nz, g_bf);
+        Array ref = ref_silu(mx::fast::rms_norm(x_nz + b_nz, g_bf, 1e-12f));
+        mx::eval(got, ref);
+        check(qwen16_bias_rms_norm_silu_hits() == b0 + 1u,
+              "qwen16_bias_rms_norm_silu -0.0 parity must hit");
+        check(memcmp_eq(got, ref), "qwen16_bias_rms_norm_silu -0.0 and qNaN 0-ULP");
+        Array row1_bits = mx::contiguous(mx::view(mx::slice(got, {0, 1, 0, 0}, {1, 2, 1, C}), mx::uint16));
+        mx::eval(row1_bits);
+        const uint16_t* p = row1_bits.data<uint16_t>();
+        bool all_neg_zero = true;
+        for (int c = 0; c < C; ++c) {
+            all_neg_zero &= (p[c] == 0x8000u);
+        }
+        check(all_neg_zero, "qwen16_bias_rms_norm_silu -0.0 row with positive weight must keep 0x8000");
+    }
+
+    // 3. Real production lazy mx::conv2d upstream hit count and 0-ULP parity.
+    {
+        constexpr int C = 96;
+        uint32_t seed = 9101u;
+        Array x_in = rand_tensor({1, 8, 8, C}, seed, mx::bfloat16, 0.5f);
+        Array w_conv = rand_tensor({C, 3, 3, C}, seed, mx::bfloat16, 0.1f);
+        Array b_conv = rand_tensor({C}, seed, mx::bfloat16, 0.05f);
+        Array g_norm = rand_gamma(C, seed, mx::bfloat16, {C});
+        mx::eval(x_in, w_conv, b_conv, g_norm);
+
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        Array lazy_conv = mx::conv2d(x_in, w_conv, {1, 1}, {1, 1});
+        check(!lazy_conv.is_available(), "qwen16_bias_rms_norm_silu lazy conv2d must be unevaluated");
+        const uint64_t b0 = qwen16_bias_rms_norm_silu_hits();
+        Array got = qwen16_bias_rms_norm_silu(lazy_conv, b_conv, g_norm);
+        Array ref = ref_silu(mx::fast::rms_norm(lazy_conv + b_conv, g_norm, 1e-12f));
+        mx::eval(got, ref);
+        check(qwen16_bias_rms_norm_silu_hits() == b0 + 1u,
+              "qwen16_bias_rms_norm_silu lazy conv2d upstream must increment hits by 1");
+        check(memcmp_eq(got, ref), "qwen16_bias_rms_norm_silu lazy conv2d upstream 0-ULP");
+    }
+
+    // 4. True non-contiguous lazy transpose negative case (no length-1 axes).
+    {
+        constexpr int C = 96;
+        uint32_t seed = 9201u;
+        Array base = rand_tensor({2, 5, 4, C}, seed, mx::bfloat16, 0.5f);
+        Array bias = rand_tensor({C}, seed, mx::bfloat16, 0.05f);
+        Array gamma = rand_gamma(C, seed, mx::bfloat16, {C});
+        mx::eval(base, bias, gamma);
+
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        Array ctrl_t = mx::contiguous(mx::transpose(base, {0, 2, 1, 3}));
+        mx::eval(ctrl_t);
+        const uint64_t b_ctrl = qwen16_bias_rms_norm_silu_hits();
+        Array got_ctrl = qwen16_bias_rms_norm_silu(ctrl_t, bias, gamma);
+        mx::eval(got_ctrl);
+        check(qwen16_bias_rms_norm_silu_hits() == b_ctrl + 1u,
+              "qwen16_bias_rms_norm_silu contiguous control must increment hits by 1");
+
+        Array lazy_t = mx::transpose(base, {0, 2, 1, 3});
+        check(!lazy_t.is_available(), "qwen16_bias_rms_norm_silu lazy transpose must be unevaluated");
+        const uint64_t b_t = qwen16_bias_rms_norm_silu_hits();
+        Array got_t = qwen16_bias_rms_norm_silu(lazy_t, bias, gamma);
+        Array ref_t = ref_silu(mx::fast::rms_norm(lazy_t + bias, gamma, 1e-12f));
+        mx::eval(got_t, ref_t, lazy_t);
+        check(qwen16_bias_rms_norm_silu_hits() == b_t,
+              "qwen16_bias_rms_norm_silu lazy non-contiguous transpose must record 0 hits");
+        check(!lazy_t.flags().row_contiguous,
+              "qwen16_bias_rms_norm_silu lazy transpose must remain non-contiguous");
+        check(memcmp_eq(got_t, ref_t),
+              "qwen16_bias_rms_norm_silu lazy transpose fallback 0-ULP");
+
+        // A lazy RMSNorm keeps the permuted strides of its input.
+        Array norm_base = rand_tensor({2, 3, 4, C}, seed, mx::bfloat16, 0.5f);
+        Array norm_gamma = rand_gamma(C, seed, mx::bfloat16, {C});
+        mx::eval(norm_base, norm_gamma);
+        for (const bool permuted : {false, true}) {
+            Array lazy_norm = mx::fast::rms_norm(
+                permuted ? mx::transpose(norm_base, {1, 0, 2, 3}) : norm_base, norm_gamma, 1e-6f);
+            check(!lazy_norm.is_available(), "qwen16_bias_rms_norm_silu lazy rms_norm must be unevaluated");
+            const uint64_t b_norm = qwen16_bias_rms_norm_silu_hits();
+            Array got_norm = qwen16_bias_rms_norm_silu(lazy_norm, bias, gamma);
+            check(qwen16_bias_rms_norm_silu_hits() == b_norm + (permuted ? 0u : 1u),
+                  permuted ? "qwen16_bias_rms_norm_silu lazy permuted rms_norm must record 0 hits"
+                           : "qwen16_bias_rms_norm_silu lazy contiguous rms_norm must increment hits by 1");
+            Array ref_norm = ref_silu(mx::fast::rms_norm(lazy_norm + bias, gamma, 1e-12f));
+            mx::eval(got_norm, ref_norm, lazy_norm);
+            check(lazy_norm.flags().row_contiguous == !permuted,
+                  "qwen16_bias_rms_norm_silu rms_norm output keeps the input layout");
+            check(memcmp_eq(got_norm, ref_norm), "qwen16_bias_rms_norm_silu lazy rms_norm 0-ULP");
+        }
+    }
+
+    // 5. Fallback widths, FP32, and direct CPU negative case (env=1, +0 hits, CPU stock parity).
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN16_VAE_FUSED", "1");
+        for (const int bad_c : {4, 10, 4100}) {
+            Array xb = mx::ones({1, 2, 2, bad_c}, mx::bfloat16);
+            Array bb = mx::ones({bad_c}, mx::bfloat16);
+            Array gb = mx::ones({bad_c}, mx::bfloat16);
+            mx::eval(xb, bb, gb);
+            const uint64_t b_bad = qwen16_bias_rms_norm_silu_hits();
+            Array out_bad = qwen16_bias_rms_norm_silu(xb, bb, gb);
+            mx::eval(out_bad);
+            check(qwen16_bias_rms_norm_silu_hits() == b_bad,
+                  "qwen16_bias_rms_norm_silu fallback width must record 0 hits");
+        }
+        {
+            Array xf = mx::ones({1, 2, 2, 96}, mx::float32);
+            Array bf = mx::ones({96}, mx::float32);
+            Array gf = mx::ones({96}, mx::float32);
+            mx::eval(xf, bf, gf);
+            const uint64_t b_f32 = qwen16_bias_rms_norm_silu_hits();
+            Array out_f32 = qwen16_bias_rms_norm_silu(xf, bf, gf);
+            mx::eval(out_f32);
+            check(qwen16_bias_rms_norm_silu_hits() == b_f32,
+                  "qwen16_bias_rms_norm_silu FP32 must record 0 hits");
+        }
+        {
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            uint32_t seed = 9301u;
+            Array x_cpu = rand_tensor({1, 2, 2, 96}, seed, mx::bfloat16, 0.5f);
+            Array b_cpu = rand_tensor({96}, seed, mx::bfloat16, 0.05f);
+            Array g_cpu = rand_gamma(96, seed, mx::bfloat16, {96});
+            mx::eval(x_cpu, b_cpu, g_cpu);
+            const uint64_t hits_cpu = qwen16_bias_rms_norm_silu_hits();
+            Array out_cpu = qwen16_bias_rms_norm_silu(x_cpu, b_cpu, g_cpu);
+            Array ref_cpu = ref_silu(mx::fast::rms_norm(x_cpu + b_cpu, g_cpu, 1e-12f));
+            mx::eval(out_cpu, ref_cpu);
+            check(qwen16_bias_rms_norm_silu_hits() == hits_cpu,
+                  "qwen16_bias_rms_norm_silu CPU must record 0 hits");
+            check(memcmp_eq(out_cpu, ref_cpu),
+                  "qwen16_bias_rms_norm_silu CPU must match independent CPU stock");
+        }
+    }
+    std::puts("PASS test_qwen16_bias_rmsnorm_silu_guards");
+}
+
 } // namespace
 
 int main() {
@@ -1139,5 +1396,6 @@ int main() {
     test_tiled_256_consistency_and_rgb8();
     test_qwen16_vae_pipeline_modes();
     test_qwen16_fused_upsample_and_rmsnorm_silu_guards();
+    test_qwen16_bias_rmsnorm_silu_guards();
     return failures == 0 ? 0 : 1;
 }

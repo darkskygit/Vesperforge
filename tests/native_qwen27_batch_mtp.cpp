@@ -847,6 +847,391 @@ void check_k_norm_rope_transpose_kernel() {
     std::puts("PASS: k_norm_rope_transpose_kernel");
 }
 
+void check_q_norm_rope_kernel() {
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) {
+            mx::set_default_device(d);
+        }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(mx::view(a, mx::uint16));
+        Array bc = mx::contiguous(mx::view(b, mx::uint16));
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    constexpr int qh = vf::qwen35::query_heads;
+    constexpr int hd = vf::qwen35::head_dim;
+    constexpr int qg_cols = 2 * vf::qwen35::query_width;
+    // Stock MLX query path, written out here so that it shares no code with the header.
+    auto stock_q = [](const Array& qg, const Array& weight, const Array& positions,
+                      const vf::attention_detail::RotaryEmbedding& rotary) {
+        const int rows = qg.shape(0);
+        auto parts = mx::split(mx::reshape(qg, {rows, qh, 2 * hd}), 2, -1);
+        auto normed = mx::fast::rms_norm(parts[0], weight, vf::attention_detail::eps);
+        auto angles = mx::expand_dims(
+            mx::astype(mx::take(positions, rotary.axes, 1), mx::float32) * rotary.inv_freq, 1);
+        auto cosine = mx::cos(angles);
+        auto sine = mx::sin(angles);
+        auto first = mx::slice(normed, {0, 0, 0}, {rows, qh, 32});
+        auto second = mx::slice(normed, {0, 0, 32}, {rows, qh, 64});
+        auto pass = mx::slice(normed, {0, 0, 64}, {rows, qh, hd});
+        if (rotary.yarn) {
+            cosine = mx::astype(cosine * rotary.attention_scale, mx::bfloat16);
+            sine = mx::astype(sine * rotary.attention_scale, mx::bfloat16);
+        } else {
+            first = mx::astype(first, mx::float32);
+            second = mx::astype(second, mx::float32);
+        }
+        auto rotated = mx::concatenate(
+            {mx::astype(first * cosine - second * sine, mx::bfloat16),
+             mx::astype(second * cosine + first * sine, mx::bfloat16), pass}, -1);
+        return mx::expand_dims(rotated, 2);
+    };
+    Array qw = mx::astype(
+        mx::random::normal({hd}, mx::float32, 1.0f, 0.25f, mx::random::key(8301u)),
+        mx::bfloat16);
+    mx::eval(qw);
+
+    // 1. Toggle env=1/env=0 and YaRN=false/true across rows {1, 4, 7}.
+    for (bool yarn : {false, true}) {
+        const vf::attention_detail::RotaryEmbedding rotary(yarn);
+        for (int rows : {1, 4, 7}) {
+            Array qg_in = mx::astype(
+                mx::random::normal({rows, qg_cols}, mx::float32, 0.0f, 1.5f,
+                                   mx::random::key(8310u + static_cast<uint32_t>(rows) + (yarn ? 100u : 0u))),
+                mx::bfloat16);
+            std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u);
+            for (int r = 0; r < rows; ++r) {
+                pv[static_cast<size_t>(3 * r + 0)] = 200 + r;
+                pv[static_cast<size_t>(3 * r + 1)] = 201 + r * 2;
+                pv[static_cast<size_t>(3 * r + 2)] = 202 + r * 3;
+            }
+            Array pos(pv.data(), {rows, 3}, mx::int32);
+            mx::eval({qg_in, pos});
+
+            Array stock = stock_q(qg_in, qw, pos, rotary);
+            mx::eval(stock);
+
+            {
+                ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+                const uint64_t c0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+                Array got = vf::qwen27_mtp::q_norm_rope(qg_in, qw, pos, rotary);
+                mx::eval(got);
+                require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c0 + 1,
+                        "q_norm_rope env=1 must dispatch fused kernel");
+                require(bytes_eq(got, stock), "q_norm_rope 0-ULP mismatch vs independent stock");
+            }
+            {
+                ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "0");
+                const uint64_t c0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+                Array ref = vf::qwen27_mtp::q_norm_rope(qg_in, qw, pos, rotary);
+                mx::eval(ref);
+                require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c0,
+                        "q_norm_rope env=0 must record zero dispatches");
+                require(bytes_eq(ref, stock), "q_norm_rope env=0 must match independent stock");
+            }
+        }
+    }
+
+    // A lazy transposed [2, 3] position array holds six elements, which MLX binds in the
+    // constant address space. The kernel must still read them in row order.
+    for (bool yarn : {false, true}) {
+        const vf::attention_detail::RotaryEmbedding rotary(yarn);
+        Array qg_in = mx::astype(
+            mx::random::normal({2, qg_cols}, mx::float32, 0.0f, 1.5f, mx::random::key(8350u)),
+            mx::bfloat16);
+        const int32_t by_axis[6] = {901, 17, 40, 1203, 6, 77};
+        Array base(by_axis, {3, 2}, mx::int32);
+        mx::eval({qg_in, base});
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+        Array pos = mx::transpose(base, {1, 0});
+        require(!pos.is_available(), "q_norm_rope transposed positions must be unevaluated");
+        const uint64_t c0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+        Array got = vf::qwen27_mtp::q_norm_rope(qg_in, qw, pos, rotary);
+        Array ref = stock_q(qg_in, qw, pos, rotary);
+        mx::eval({got, ref, pos});
+        require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c0 + 1,
+                "q_norm_rope transposed positions must dispatch");
+        require(!pos.flags().row_contiguous, "q_norm_rope positions must remain non-contiguous");
+        require(bytes_eq(got, ref), "q_norm_rope transposed positions 0-ULP mismatch");
+    }
+
+    // 2. Finite extremes (row 0), -0.0 with positive weights (row 1), and qNaN (row 2) in separate rows.
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 3;
+        std::vector<uint16_t> qg_bits(static_cast<size_t>(rows * qg_cols), 0x3f80u);
+        for (int c = 0; c < qg_cols; ++c) {
+            qg_bits[static_cast<size_t>(c)] = (c % 2 == 0) ? 0x4400u : 0xc400u;
+            qg_bits[static_cast<size_t>(qg_cols + c)] = 0x8000u;
+        }
+        qg_bits[static_cast<size_t>(2 * qg_cols + 5)] = 0x7fc0u;
+        Array qg_special = mx::view(Array(qg_bits.data(), {rows, qg_cols}, mx::uint16), mx::bfloat16);
+        Array pw = mx::astype(
+            mx::abs(mx::random::normal({hd}, mx::float32, 0.0f, 0.5f, mx::random::key(8399u))) +
+                Array(0.5f),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u, 0);
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({qg_special, pw, pos});
+
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+        const uint64_t c0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+        Array got = vf::qwen27_mtp::q_norm_rope(qg_special, pw, pos, rotary);
+        Array ref = stock_q(qg_special, pw, pos, rotary);
+        mx::eval({got, ref});
+        require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c0 + 1,
+                "q_norm_rope special rows must dispatch");
+        require(bytes_eq(got, ref), "q_norm_rope -0.0 and qNaN 0-ULP mismatch");
+
+        Array row0 = mx::slice(got, {0, 0, 0, 0}, {1, qh, 1, hd});
+        mx::eval(row0);
+        require(mx::all(mx::isfinite(row0)).item<bool>(), "q_norm_rope finite row 0 must stay finite");
+
+        Array row1_pass = mx::contiguous(mx::view(mx::slice(got, {1, 0, 0, 64}, {2, qh, 1, hd}), mx::uint16));
+        mx::eval(row1_pass);
+        const uint16_t* p = row1_pass.data<uint16_t>();
+        bool all_neg_zero = true;
+        for (size_t i = 0; i < row1_pass.size(); ++i) {
+            all_neg_zero &= (p[i] == 0x8000u);
+        }
+        require(all_neg_zero, "q_norm_rope -0.0 row with positive weight must keep 0x8000");
+    }
+
+    // 3. True non-contiguous lazy transpose negative case (no length-1 axes).
+    {
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        constexpr int rows = 4;
+        Array base = mx::astype(
+            mx::random::normal({qg_cols, rows}, mx::float32, 0.0f, 1.0f, mx::random::key(8405u)),
+            mx::bfloat16);
+        std::vector<int32_t> pv(static_cast<size_t>(rows) * 3u, 5);
+        Array pos(pv.data(), {rows, 3}, mx::int32);
+        mx::eval({base, pos});
+
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+        Array ctrl_c = mx::contiguous(mx::transpose(base, {1, 0}));
+        mx::eval(ctrl_c);
+        const uint64_t c_ctrl = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+        Array got_ctrl = vf::qwen27_mtp::q_norm_rope(ctrl_c, qw, pos, rotary);
+        mx::eval(got_ctrl);
+        require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c_ctrl + 1,
+                "q_norm_rope contiguous control must hit");
+
+        Array lazy_t = mx::transpose(base, {1, 0});
+        require(!lazy_t.is_available(), "q_norm_rope lazy transpose must be unevaluated");
+        const uint64_t c_t = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+        Array got_t = vf::qwen27_mtp::q_norm_rope(lazy_t, qw, pos, rotary);
+        Array ref_t = stock_q(lazy_t, qw, pos, rotary);
+        mx::eval({got_t, ref_t, lazy_t});
+        require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c_t,
+                "q_norm_rope lazy non-contiguous transpose must record 0 hits");
+        require(!lazy_t.flags().row_contiguous,
+                "q_norm_rope lazy transpose must remain non-contiguous");
+        require(bytes_eq(got_t, ref_t), "q_norm_rope lazy transpose fallback 0-ULP mismatch");
+
+        // FP32 negative guard.
+        Array qg_f32 = mx::astype(ctrl_c, mx::float32);
+        mx::eval(qg_f32);
+        const uint64_t c_f32 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+        Array fb_f32 = vf::qwen27_mtp::q_norm_rope(qg_f32, qw, pos, rotary);
+        mx::eval(fb_f32);
+        require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c_f32,
+                "q_norm_rope float32 input must record 0 hits");
+
+        // Direct CPU negative case (env=1, +0 hits, matches independent CPU stock).
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array qg_cpu = mx::astype(
+                mx::random::normal({2, qg_cols}, mx::float32, 0.0f, 1.0f, mx::random::key(8411u)),
+                mx::bfloat16);
+            Array qw_cpu = mx::astype(
+                mx::random::normal({hd}, mx::float32, 1.0f, 0.2f, mx::random::key(8412u)),
+                mx::bfloat16);
+            std::vector<int32_t> pv_cpu(6u, 3);
+            Array pos_cpu(pv_cpu.data(), {2, 3}, mx::int32);
+            mx::eval({qg_cpu, qw_cpu, pos_cpu});
+            const uint64_t c_cpu = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+            Array got_cpu = vf::qwen27_mtp::q_norm_rope(qg_cpu, qw_cpu, pos_cpu, rotary);
+            Array ref_cpu = stock_q(qg_cpu, qw_cpu, pos_cpu, rotary);
+            mx::eval({got_cpu, ref_cpu});
+            require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == c_cpu,
+                    "q_norm_rope CPU device must record 0 hits");
+            require(bytes_eq(got_cpu, ref_cpu),
+                    "q_norm_rope CPU must match independent CPU stock");
+        }
+    }
+
+    // 4. Real production attend_projected (W=1) with real SDPA hits q_norm_rope and full_gate_output.
+    {
+        vf::Weights weights;
+        const std::string attn = "language_model.mtp.layers.0.self_attn";
+        weights.tensors.emplace(attn + ".q_norm.weight", qw);
+        vf::qwen27_mtp::State state;
+        constexpr int kv_len = 32;
+        state.kv.length = kv_len;
+        state.kv.keys = mx::astype(
+            mx::random::normal({vf::qwen35::kv_heads, kv_len, hd}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(8421u)),
+            mx::bfloat16);
+        state.kv.values = mx::astype(
+            mx::random::normal({vf::qwen35::kv_heads, kv_len, hd}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(8422u)),
+            mx::bfloat16);
+        Array qg = mx::astype(
+            mx::random::normal({1, qg_cols}, mx::float32, 0.0f, 1.0f, mx::random::key(8423u)),
+            mx::bfloat16);
+        const int32_t pos_vals[3] = {kv_len, kv_len, kv_len};
+        Array pos(pos_vals, {1, 3}, mx::int32);
+        mx::eval({*state.kv.keys, *state.kv.values, qg, pos});
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+
+        Array ref_out(0.0f);
+        {
+            ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "0");
+            auto parts = mx::split(mx::reshape(qg, {1, qh, 2 * hd}), 2, -1);
+            auto q = vf::attention_detail::rope(
+                mx::fast::rms_norm(parts[0], qw, vf::attention_detail::eps), pos, rotary);
+            auto attended = mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0),
+                mx::expand_dims(*state.kv.keys, 0),
+                mx::expand_dims(*state.kv.values, 0), 1.0f / 16.0f, -1, "");
+            attended = mx::transpose(mx::squeeze(attended, 0), {1, 0, 2});
+            ref_out = mx::reshape(attended * mx::sigmoid(parts[1]), {1, vf::qwen35::query_width});
+            mx::eval(ref_out);
+        }
+        {
+            ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+            const uint64_t q0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+            const uint64_t g0 = vf::qwen35::full_gate_kernel_calls;
+            Array got_out = vf::qwen27_mtp::attend_projected(weights, attn, rotary, state, qg, pos);
+            mx::eval(got_out);
+            require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == q0 + 1,
+                    "attend_projected must dispatch fused q_norm_rope");
+            require(vf::qwen35::full_gate_kernel_calls == g0 + 1,
+                    "attend_projected must dispatch fused full_gate_output");
+            require(bytes_eq(got_out, ref_out),
+                    "attend_projected fused SDPA output 0-ULP mismatch");
+        }
+    }
+
+    // 5. Batched lanes with one or two folded rows, their own K/V lengths and positions, and a
+    //    lazy query projection. Each lane must match stock attention before the output projection.
+    {
+        constexpr int input_width = 64;
+        constexpr int capacity = 1280;
+        vf::Weights weights;
+        const std::string attn = "language_model.mtp.layers.0.self_attn";
+        weights.tensors.emplace(attn + ".q_norm.weight", qw);
+        Array q_proj = mx::astype(
+            mx::random::normal({qg_cols, input_width}, mx::float32, 0.0f, 0.125f,
+                               mx::random::key(8501u)),
+            mx::bfloat16);
+        mx::eval(q_proj);
+        weights.tensors.emplace(attn + ".q_proj.weight", q_proj);
+        constexpr std::array<int, 4> fold_rows{1, 2, 2, 1};
+        constexpr std::array<int, 4> kv_lengths{17, 1100, 32, 45};
+        std::array<vf::qwen27_mtp::State, 4> states;
+        std::vector<vf::qwen27_mtp::DraftLane> all_lanes;
+        for (int n = 0; n < 4; ++n) {
+            const auto key = static_cast<uint32_t>(8510 + 2 * n);
+            auto& kv = states[static_cast<size_t>(n)].kv;
+            kv.length = kv_lengths[static_cast<size_t>(n)];
+            kv.keys = mx::astype(
+                mx::random::normal({vf::qwen35::kv_heads, capacity, hd}, mx::float32, 0.0f, 0.5f,
+                                   mx::random::key(key)),
+                mx::bfloat16);
+            kv.values = mx::astype(
+                mx::random::normal({vf::qwen35::kv_heads, capacity, hd}, mx::float32, 0.0f, 0.5f,
+                                   mx::random::key(key + 1u)),
+                mx::bfloat16);
+            const int count = fold_rows[static_cast<size_t>(n)];
+            std::vector<int32_t> pv;
+            for (int r = 0; r < count; ++r) {
+                const int32_t at = kv.length - count + r;
+                pv.insert(pv.end(), {at, at + 3 * n + 1, at + 7 * n + 2});
+            }
+            Array pos(pv.data(), {count, 3}, mx::int32);
+            mx::eval({*kv.keys, *kv.values, pos});
+            all_lanes.push_back({&states[static_cast<size_t>(n)],
+                                 {mx::zeros({count, hidden}, mx::bfloat16),
+                                  mx::zeros({count}, mx::uint32), pos}});
+        }
+        ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
+        for (bool yarn : {false, true}) {
+            const vf::attention_detail::RotaryEmbedding rotary(yarn);
+            for (int width : {2, 4}) {
+                const std::string tag = "W=" + std::to_string(width) + (yarn ? " YaRN" : "");
+                Array input = mx::astype(
+                    mx::random::normal({width, input_width}, mx::float32, 0.0f, 1.0f,
+                                       mx::random::key(8530u + static_cast<uint32_t>(width))),
+                    mx::bfloat16);
+                mx::eval(input);
+                const std::span<const vf::qwen27_mtp::DraftLane> lanes(
+                    all_lanes.data(), static_cast<size_t>(width));
+
+                Array qg = weights.linear(input, attn + ".q_proj", true);
+                require(!qg.is_available(), "attend_draft_lanes q_proj must be unevaluated");
+                const uint64_t q0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
+                const uint64_t g0 = vf::qwen35::full_gate_kernel_calls;
+                Array got = vf::qwen27_mtp::attend_draft_lanes(weights, attn, rotary, lanes, qg);
+                require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == q0 + 1,
+                        "attend_draft_lanes must dispatch q_norm_rope once " + tag);
+                require(vf::qwen35::full_gate_kernel_calls == g0 + 1,
+                        "attend_draft_lanes must dispatch full_gate_output once " + tag);
+                mx::eval(got);
+                require(got.shape() == mx::Shape{width, vf::qwen35::query_width},
+                        "attend_draft_lanes output shape " + tag);
+
+                Array qg_ref = weights.linear(input, attn + ".q_proj", true);
+                mx::eval(qg_ref);
+                for (int n = 0; n < width; ++n) {
+                    const auto& lane = lanes[static_cast<size_t>(n)];
+                    const auto& kv = lane.state->kv;
+                    const int last = lane.pairs.positions.shape(0) - 1;
+                    auto qg_row = mx::contiguous(mx::slice(qg_ref, {n, 0}, {n + 1, qg_cols}));
+                    auto pos = mx::contiguous(
+                        mx::slice(lane.pairs.positions, {last, 0}, {last + 1, 3}));
+                    auto keys = mx::slice(*kv.keys, {0, 0, 0},
+                                          {vf::qwen35::kv_heads, kv.length, hd});
+                    auto values = mx::slice(*kv.values, {0, 0, 0},
+                                            {vf::qwen35::kv_heads, kv.length, hd});
+                    auto attended = mx::fast::scaled_dot_product_attention(
+                        stock_q(qg_row, qw, pos, rotary), mx::expand_dims(keys, 0),
+                        mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
+                    attended = mx::transpose(mx::squeeze(attended, 0), {1, 0, 2});
+                    auto gate = mx::split(mx::reshape(qg_row, {1, qh, 2 * hd}), 2, -1)[1];
+                    auto ref = mx::reshape(attended * mx::sigmoid(gate), {1, vf::qwen35::query_width});
+                    require(bytes_eq(mx::slice(got, {n, 0}, {n + 1, vf::qwen35::query_width}), ref),
+                            "attend_draft_lanes 0-ULP mismatch " + tag + " lane " + std::to_string(n));
+                }
+            }
+        }
+    }
+    std::puts("PASS: q_norm_rope_kernel");
+}
+
 void check_fuse_norms_kernel() {
     using namespace vf::qwen27_mtp;
     const float eps = vf::attention_detail::eps;
@@ -1264,6 +1649,7 @@ int main(int argc, char** argv) {
             check_shortlist();
             check_fuse_norms_kernel();
             check_k_norm_rope_transpose_kernel();
+            check_q_norm_rope_kernel();
             {
                 Fixture growth(4);
                 check_context_growth(growth.model);
