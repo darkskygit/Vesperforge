@@ -602,6 +602,288 @@ int run_quant_matrix() {
     }
     return 0;
 }
+int run_weighted_sum_add_tests() {
+    struct ScopedEnv {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = std::string(cur);
+            }
+            ::setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(key, prev->c_str(), 1);
+            } else {
+                ::unsetenv(key);
+            }
+        }
+    };
+    auto make_edge_bf16 = [](const mx::Shape& shape, uint32_t seed) {
+        size_t n = 1;
+        for (int d : shape) n *= static_cast<size_t>(d);
+        std::vector<float> vals(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            if (i % 31 == 0) {
+                vals[i] = -0.0f;
+            } else if (i % 47 == 0) {
+                vals[i] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                vals[i] = (static_cast<float>(s & 0xFFFFu) / 32768.0f - 1.0f) * 2.0f;
+            }
+        }
+        Array a = mx::astype(Array(vals.data(), shape, mx::float32), mx::bfloat16);
+        mx::eval(a);
+        return a;
+    };
+    auto stock_gpu = [](const Array& down, const Array& inv, const Array& weights, const Array& shared) {
+        return mx::add(prefill_moe::weighted_sum(down, inv, weights), shared);
+    };
+    auto stock_cpu = [](const Array& down, const Array& inv, const Array& weights, const Array& shared) {
+        const int rows = weights.shape(0);
+        const int top_k = weights.shape(1);
+        const int width = down.shape(-1);
+        auto unsorted = mx::reshape(mx::take(down, inv, 0), {rows, top_k, width});
+        auto ws = mx::astype(
+            mx::sum(mx::multiply(mx::astype(unsorted, mx::float32),
+                                 mx::expand_dims(mx::astype(weights, mx::float32), -1)),
+                    1, false),
+            down.dtype());
+        return mx::add(ws, shared);
+    };
+
+    // 1. Bytewise 0-ULP parity (including -0.0, qNaN, and odd row counts) + env=1 / env=0 hits.
+    {
+        constexpr int rows = 7;
+        constexpr int top_k = 8;
+        constexpr int width = 24;
+        Array down = make_edge_bf16({rows * top_k, 1, width}, 7101);
+        Array shared = make_edge_bf16({rows, width}, 7102);
+        std::vector<uint32_t> inv_v(static_cast<size_t>(rows * top_k));
+        std::vector<float> w_v(static_cast<size_t>(rows * top_k));
+        for (int i = 0; i < rows * top_k; ++i) {
+            inv_v[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 11 + 3) % (rows * top_k));
+            w_v[static_cast<size_t>(i)] = 0.05f + static_cast<float>((i * 7 + 1) % 19) * 0.02f;
+        }
+        Array inv(inv_v.data(), {rows * top_k}, mx::uint32);
+        Array weights(w_v.data(), {rows, top_k}, mx::float32);
+        mx::eval(inv, weights);
+
+        Array ref = stock_gpu(down, inv, weights, shared);
+        {
+            ScopedEnv en("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "1");
+            const uint64_t h0 = prefill_moe::usage.weighted_sum_add_calls;
+            Array got = prefill_moe::weighted_sum_add(down, inv, weights, shared);
+            if (prefill_moe::usage.weighted_sum_add_calls - h0 != 1ULL) {
+                std::cerr << "weighted_sum_add env=1 did not increment hit counter by 1\n";
+                return 1;
+            }
+            if (!memcmp_equal(got, ref)) {
+                std::cerr << "weighted_sum_add env=1 memcmp mismatch\n";
+                return 1;
+            }
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "0");
+            const uint64_t h0 = prefill_moe::usage.weighted_sum_add_calls;
+            Array got = prefill_moe::weighted_sum_add(down, inv, weights, shared);
+            if (prefill_moe::usage.weighted_sum_add_calls - h0 != 0ULL) {
+                std::cerr << "weighted_sum_add env=0 must not hit fused kernel\n";
+                return 1;
+            }
+            if (!memcmp_equal(got, ref)) {
+                std::cerr << "weighted_sum_add env=0 memcmp mismatch\n";
+                return 1;
+            }
+        }
+    }
+
+    // 1b. Float16 contiguous positive parity + env=1 hit verification.
+    {
+        constexpr int rows = 5;
+        constexpr int top_k = 8;
+        constexpr int width = 24;
+        auto make_edge_f16 = [](const mx::Shape& shape, uint32_t seed) {
+            size_t n = 1;
+            for (int d : shape) n *= static_cast<size_t>(d);
+            std::vector<float> vals(n);
+            uint32_t s = seed;
+            for (size_t i = 0; i < n; ++i) {
+                s = s * 1664525u + 1013904223u;
+                if (i % 29 == 0) {
+                    vals[i] = -0.0f;
+                } else if (i % 43 == 0) {
+                    vals[i] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    vals[i] = (static_cast<float>(s & 0xFFFFu) / 32768.0f - 1.0f) * 2.0f;
+                }
+            }
+            Array a = mx::astype(Array(vals.data(), shape, mx::float32), mx::float16);
+            mx::eval(a);
+            return a;
+        };
+        Array down = make_edge_f16({rows * top_k, 1, width}, 7151);
+        Array shared = make_edge_f16({rows, width}, 7152);
+        std::vector<uint32_t> inv_v(static_cast<size_t>(rows * top_k));
+        std::vector<float> w_v(static_cast<size_t>(rows * top_k));
+        for (int i = 0; i < rows * top_k; ++i) {
+            inv_v[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 11 + 3) % (rows * top_k));
+            w_v[static_cast<size_t>(i)] = 0.05f + static_cast<float>((i * 7 + 1) % 19) * 0.02f;
+        }
+        Array inv(inv_v.data(), {rows * top_k}, mx::uint32);
+        Array weights(w_v.data(), {rows, top_k}, mx::float32);
+        mx::eval(inv, weights);
+
+        ScopedEnv en("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "1");
+        const uint64_t h0 = prefill_moe::usage.weighted_sum_add_calls;
+        Array got = prefill_moe::weighted_sum_add(down, inv, weights, shared);
+        if (prefill_moe::usage.weighted_sum_add_calls - h0 != 1ULL ||
+            !memcmp_equal(got, stock_gpu(down, inv, weights, shared))) {
+            std::cerr << "weighted_sum_add float16 positive test failed\n";
+            return 1;
+        }
+    }
+
+    // 2. Non-contiguous lazy transpose input: ensure_row_contiguous = true must materialize
+    // safely with hit == 1 and bytewise 0-ULP parity.
+    {
+        constexpr int rows = 5;
+        constexpr int top_k = 8;
+        constexpr int width = 16;
+        Array down = make_edge_bf16({rows * top_k, 1, width}, 7201);
+        Array shared_base = make_edge_bf16({width, rows}, 7202);
+        Array shared_contig = make_edge_bf16({rows, width}, 7203);
+        std::vector<uint32_t> inv_v(static_cast<size_t>(rows * top_k));
+        std::vector<float> w_v(static_cast<size_t>(rows * top_k));
+        for (int i = 0; i < rows * top_k; ++i) {
+            inv_v[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 13 + 5) % (rows * top_k));
+            w_v[static_cast<size_t>(i)] = 0.1f + static_cast<float>((i * 5 + 2) % 17) * 0.01f;
+        }
+        Array inv(inv_v.data(), {rows * top_k}, mx::uint32);
+        Array weights(w_v.data(), {rows, top_k}, mx::float32);
+        mx::eval(inv, weights);
+
+        ScopedEnv en("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "1");
+        const uint64_t h0 = prefill_moe::usage.weighted_sum_add_calls;
+        Array pos = prefill_moe::weighted_sum_add(down, inv, weights, shared_contig);
+        if (prefill_moe::usage.weighted_sum_add_calls - h0 != 1ULL ||
+            !memcmp_equal(pos, stock_gpu(down, inv, weights, shared_contig))) {
+            std::cerr << "weighted_sum_add contiguous positive witness failed\n";
+            return 1;
+        }
+
+        Array lazy_shared_t = mx::transpose(shared_base, {1, 0});
+        const uint64_t h1 = prefill_moe::usage.weighted_sum_add_calls;
+        Array got_t = prefill_moe::weighted_sum_add(down, inv, weights, lazy_shared_t);
+        if (prefill_moe::usage.weighted_sum_add_calls - h1 != 1ULL ||
+            !memcmp_equal(got_t, stock_gpu(down, inv, weights, lazy_shared_t))) {
+            std::cerr << "weighted_sum_add lazy transpose ensure_row_contiguous test failed\n";
+            return 1;
+        }
+    }
+
+    // 3. Real GLM moe graph with rows >= 64, default router (not routed_only), and shared_out.
+    {
+        constexpr int rows = 64;
+        constexpr int experts = 8;
+        constexpr int hidden = vf::glm53::hidden;
+        constexpr int inter = 256;
+        constexpr int shared_inter = 128;
+        std::mt19937 rng(7251u);
+        Weights weights;
+        weights.defaults = {64, 4};
+        const std::string layer = "model.language_model.layers.3.mlp";
+        const std::string switch_prefix = layer + ".switch_mlp.";
+        const std::string shared_prefix = layer + ".shared_experts.";
+        add_q4_expert_proj(weights, rng, switch_prefix + "gate_proj", experts, inter, hidden);
+        add_q4_expert_proj(weights, rng, switch_prefix + "up_proj", experts, inter, hidden);
+        add_q4_expert_proj(weights, rng, switch_prefix + "down_proj", experts, hidden, inter);
+        auto make_bf16_w = [](const mx::Shape& shape, uint64_t seed) {
+            Array a = mx::astype(mx::random::normal(shape, mx::float32, 0.0f, 0.05f, mx::random::key(seed)),
+                                 mx::bfloat16);
+            mx::eval(a);
+            return a;
+        };
+        weights.tensors.emplace(layer + ".gate.weight", make_bf16_w({experts, hidden}, 7261u));
+        Array bias = mx::random::normal({experts}, mx::float32, 0.0f, 0.05f, mx::random::key(7262u));
+        mx::eval(bias);
+        weights.tensors.emplace(layer + ".gate.e_score_correction_bias", bias);
+        weights.tensors.emplace(shared_prefix + "gate_proj.weight", make_bf16_w({shared_inter, hidden}, 7263u));
+        weights.tensors.emplace(shared_prefix + "up_proj.weight", make_bf16_w({shared_inter, hidden}, 7264u));
+        weights.tensors.emplace(shared_prefix + "down_proj.weight", make_bf16_w({hidden, shared_inter}, 7265u));
+
+        Array x = make_bf16_w({rows, hidden}, 7266u);
+        vf::glm_decode_moe::State decode_state;
+
+        Array out_fused(0.0f);
+        {
+            ScopedEnv en("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "1");
+            const uint64_t add0 = prefill_moe::usage.weighted_sum_add_calls;
+            const uint64_t ws0 = prefill_moe::usage.weighted_sum_calls;
+            out_fused = vf::glm53::moe(weights, layer, x, 3, true, decode_state, nullptr, false);
+            mx::eval(out_fused);
+            if (prefill_moe::usage.weighted_sum_add_calls - add0 != 1ULL ||
+                prefill_moe::usage.weighted_sum_calls - ws0 != 0ULL) {
+                std::cerr << "real GLM moe env=1 did not route through weighted_sum_add\n";
+                return 1;
+            }
+        }
+        Array out_stock(0.0f);
+        {
+            ScopedEnv dis("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "0");
+            const uint64_t add0 = prefill_moe::usage.weighted_sum_add_calls;
+            const uint64_t ws0 = prefill_moe::usage.weighted_sum_calls;
+            out_stock = vf::glm53::moe(weights, layer, x, 3, true, decode_state, nullptr, false);
+            mx::eval(out_stock);
+            if (prefill_moe::usage.weighted_sum_add_calls - add0 != 0ULL ||
+                prefill_moe::usage.weighted_sum_calls - ws0 != 1ULL) {
+                std::cerr << "real GLM moe env=0 did not fall back to weighted_sum\n";
+                return 1;
+            }
+        }
+        if (!memcmp_equal(out_fused, out_stock)) {
+            std::cerr << "real GLM moe weighted_sum_add memcmp mismatch\n";
+            return 1;
+        }
+    }
+
+    // 4. Direct CPU negative test under env=1.
+    {
+        constexpr int rows = 4;
+        constexpr int top_k = 8;
+        constexpr int width = 16;
+        const auto prev_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        ScopedEnv en("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", "1");
+        Array down = make_edge_bf16({rows * top_k, 1, width}, 7301);
+        Array shared = make_edge_bf16({rows, width}, 7302);
+        std::vector<uint32_t> inv_v(static_cast<size_t>(rows * top_k));
+        std::vector<float> w_v(static_cast<size_t>(rows * top_k));
+        for (int i = 0; i < rows * top_k; ++i) {
+            inv_v[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 7 + 1) % (rows * top_k));
+            w_v[static_cast<size_t>(i)] = 0.08f + static_cast<float>(i % 9) * 0.01f;
+        }
+        Array inv(inv_v.data(), {rows * top_k}, mx::uint32);
+        Array weights(w_v.data(), {rows, top_k}, mx::float32);
+        mx::eval(inv, weights);
+
+        const uint64_t h0 = prefill_moe::usage.weighted_sum_add_calls;
+        Array got = prefill_moe::weighted_sum_add(down, inv, weights, shared);
+        const uint64_t dh = prefill_moe::usage.weighted_sum_add_calls - h0;
+        Array ref = stock_cpu(down, inv, weights, shared);
+        const bool eq = memcmp_equal(got, ref);
+        mx::set_default_device(prev_dev);
+        if (dh != 0ULL || !eq) {
+            std::cerr << "weighted_sum_add CPU negative test failed (dh=" << dh << ")\n";
+            return 1;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -675,6 +957,9 @@ int main(int argc, char** argv) {
         const auto calls = prefill_moe::usage.seg_calls - calls_before;
         std::cout << "{\"active_seg_calls\":" << calls << "}\n";
         if (status != 0 || calls == 0) {
+            return 1;
+        }
+        if (run_weighted_sum_add_tests() != 0) {
             return 1;
         }
         return run_quant_matrix();

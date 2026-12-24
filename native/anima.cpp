@@ -15,6 +15,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -55,6 +56,8 @@ std::pair<Array, Array> gated_residual_layernorm_adaln_fused(const Array& x,
                                                              mx::Dtype trunk_dtype);
 uint64_t layernorm_adaln_fused_hit_count() noexcept;
 uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept;
+Array exact_gelu(const Array& x);
+uint64_t exact_gelu_fused_hit_count() noexcept;
 
 namespace {
 
@@ -65,8 +68,16 @@ bool anima_fused_norm_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// VESPERFORGE_ANIMA_FUSED_GELU=0 disables the vectorized Metal exact_gelu
+// kernel and falls back to the compiled MLX stock implementation.
+bool anima_fused_gelu_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_ANIMA_FUSED_GELU");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 std::atomic<uint64_t> g_anima_ln_adaln_hits{0};
 std::atomic<uint64_t> g_anima_res_ln_adaln_hits{0};
+std::atomic<uint64_t> g_anima_exact_gelu_hits{0};
 
 bool is_fresh_contiguous_op(std::string_view op) {
     return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
@@ -155,11 +166,24 @@ bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, i
         out_strides = row_major_for(a.shape());
         return true;
     }
-    if (op == "AsType" || op == "Copy" || op == "Full") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
-            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
+    if (op == "AsType" || op == "Copy" || op == "Full" ||
+        op == "Cos" || op == "Sin" || op.starts_with("Compiled")) {
+        if (ins.empty()) {
+            return false;
+        }
+        bool any_full = false;
+        for (const auto& in : ins) {
+            if (in.size() == 1) {
+                continue;
+            }
+            std::vector<int64_t> in_st;
+            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
+                !check_row_major(in, in_st)) {
+                return false;
+            }
+            any_full = true;
+        }
+        if (!any_full && op != "Full") {
             return false;
         }
         out_strides = row_major_for(a.shape());
@@ -2035,7 +2059,35 @@ void apply_lora_file(Weights& weights, const std::filesystem::path& path, float 
     apply_lora_tensors(weights, tensors, scale, domain, bypasses);
 }
 
-Array exact_gelu(const Array& x) {
+const std::string& anima_exact_gelu_erf_header() {
+    static const std::string header = []() -> std::string {
+        Dl_info info{};
+        if (!dladdr(reinterpret_cast<const void*>(&mx::default_device), &info) || !info.dli_fname) {
+            return {};
+        }
+        const auto include_dir =
+            std::filesystem::path(info.dli_fname).parent_path().parent_path() / "include";
+        std::ostringstream oss;
+        for (const char* name : {"expm1f.h", "erf.h"}) {
+            const auto path = include_dir / "mlx/backend/metal/kernels" / name;
+            std::ifstream ifs(path);
+            if (!ifs) {
+                return {};
+            }
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.rfind("#pragma", 0) == 0 || line.rfind("#include", 0) == 0) {
+                    continue;
+                }
+                oss << line << '\n';
+            }
+        }
+        return oss.str();
+    }();
+    return header;
+}
+
+Array exact_gelu_stock(const Array& x) {
     static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
         const auto& x = inputs[0];
         const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
@@ -2044,6 +2096,48 @@ Array exact_gelu(const Array& x) {
         return std::vector<Array>{x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype())};
     });
     return compiled({x})[0];
+}
+
+Array exact_gelu_bf16_metal(const Array& x) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_anima_exact_gelu_bf16",
+        {"x", "n_arr"},
+        {"out"},
+        R"metal(
+        const size_t n = size_t(n_arr[0]);
+        const size_t base = size_t(thread_position_in_grid.x) * 4u;
+        if (base >= n) return;
+        constexpr float kInvSqrt2 = 0.70710678118654752440f;
+        if (base + 4u <= n) {
+            const packed_bfloat4 xv = *(const device packed_bfloat4*)(x + base);
+            packed_bfloat4 r;
+            for (uint j = 0; j < 4u; ++j) {
+                const float x32 = float(xv[j]);
+                const float y32 = (0.5f * x32) * (1.0f + erf(x32 * kInvSqrt2));
+                r[j] = bfloat16_t(y32);
+            }
+            *(device packed_bfloat4*)(out + base) = r;
+        } else {
+            for (size_t i = base; i < n; ++i) {
+                const float x32 = float(x[i]);
+                const float y32 = (0.5f * x32) * (1.0f + erf(x32 * kInvSqrt2));
+                out[i] = bfloat16_t(y32);
+            }
+        }
+        )metal",
+        anima_exact_gelu_erf_header(),
+        true,
+        false);
+    const uint64_t n = static_cast<uint64_t>(x.size());
+    const uint64_t groups = (n + 3ULL) / 4ULL;
+    const int tg = static_cast<int>(std::min<uint64_t>(groups, 256ULL));
+    const int grid = static_cast<int>(((groups + static_cast<uint64_t>(tg) - 1ULL) /
+                                       static_cast<uint64_t>(tg)) *
+                                      static_cast<uint64_t>(tg));
+    Array n_arr(&n, {1}, mx::uint64);
+    g_anima_exact_gelu_hits.fetch_add(1, std::memory_order_relaxed);
+    return kernel({x, n_arr}, {x.shape()}, {mx::bfloat16},
+                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 struct Rope1DTable {
@@ -2386,6 +2480,27 @@ uint64_t layernorm_adaln_fused_hit_count() noexcept {
 
 uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept {
     return g_anima_res_ln_adaln_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t exact_gelu_fused_hit_count() noexcept {
+    return g_anima_exact_gelu_hits.load(std::memory_order_relaxed);
+}
+
+Array exact_gelu(const Array& x) {
+    const uint64_t n = static_cast<uint64_t>(x.size());
+    const uint64_t groups = (n + 3ULL) / 4ULL;
+    const uint64_t tg = std::min<uint64_t>(groups, 256ULL);
+    const uint64_t grid = tg > 0 ? ((groups + tg - 1ULL) / tg) * tg : 0ULL;
+    if (anima_fused_gelu_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::bfloat16 &&
+        n >= 8ULL &&
+        grid > 0ULL && grid <= static_cast<uint64_t>(std::numeric_limits<int>::max()) &&
+        is_row_contiguous_active_axes(x) &&
+        !anima_exact_gelu_erf_header().empty()) {
+        return exact_gelu_bf16_metal(x);
+    }
+    return exact_gelu_stock(x);
 }
 
 Array layernorm_adaln_fused(const Array& x,

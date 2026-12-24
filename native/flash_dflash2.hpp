@@ -3,9 +3,13 @@
 // Clean-room Flash-Next / Qwen4 runtime integration for external DFlash2 drafting.
 
 #include "dflash2.hpp"
+#include "metal_kernel.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -79,6 +83,67 @@ struct FlashDFlash2Sentinel {
     }
 };
 
+// VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED=0 disables the fused
+// PostLayerHcMean4 Metal kernel and falls back to stock MLX ops.
+inline bool hc_mean4_fused_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+inline std::atomic<uint64_t> hc_mean4_fused_hits{0};
+
+inline uint64_t hc_mean4_fused_hit_count() noexcept {
+    return hc_mean4_fused_hits.load(std::memory_order_relaxed);
+}
+
+inline dflash2::Array post_layer_hc_mean4_metal(const dflash2::Array& input, int hidden_size) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_dflash2_hc_mean4_bf16",
+        {"x", "dims"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint rows = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint row = thread_position_in_grid.y;
+        const uint col4 = thread_position_in_grid.x * 4u;
+        if (row >= rows || col4 >= H) return;
+        const size_t row_in = size_t(row) * size_t(4u * H);
+        const size_t row_out = size_t(row) * size_t(H);
+        if (col4 + 4u <= H) {
+            const packed_bfloat4 s0 = *(const device packed_bfloat4*)(x + row_in + col4);
+            const packed_bfloat4 s1 = *(const device packed_bfloat4*)(x + row_in + size_t(H) + col4);
+            const packed_bfloat4 s2 = *(const device packed_bfloat4*)(x + row_in + size_t(2u * H) + col4);
+            const packed_bfloat4 s3 = *(const device packed_bfloat4*)(x + row_in + size_t(3u * H) + col4);
+            packed_bfloat4 r;
+            for (uint j = 0; j < 4u; ++j) {
+                float sum = ((float(s0[j]) + float(s1[j])) + float(s2[j])) + float(s3[j]);
+                r[j] = bfloat16_t(sum * 0.25f);
+            }
+            *(device packed_bfloat4*)(out + row_out + col4) = r;
+        } else {
+            for (uint c = col4; c < H; ++c) {
+                float sum = ((float(x[row_in + c]) + float(x[row_in + size_t(H) + c])) +
+                             float(x[row_in + size_t(2u * H) + c])) +
+                            float(x[row_in + size_t(3u * H) + c]);
+                out[row_out + c] = bfloat16_t(sum * 0.25f);
+            }
+        }
+        )metal",
+        "",
+        true,
+        false);
+    const int rows = input.shape(0);
+    const int32_t d[] = {rows, hidden_size};
+    dflash2::Array dims(d, {2}, dflash2::mx::int32);
+    const int64_t cols4 = (static_cast<int64_t>(hidden_size) + 3LL) / 4LL;
+    const int tg_x = static_cast<int>(std::min<int64_t>(cols4, 256LL));
+    const int grid_x = static_cast<int>(((cols4 + tg_x - 1LL) / tg_x) * tg_x);
+    hc_mean4_fused_hits.fetch_add(1, std::memory_order_relaxed);
+    return kernel({input, dims}, {{rows, hidden_size}}, {dflash2::mx::bfloat16},
+                  {grid_x, rows, 1}, {tg_x, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
 struct FlashDFlash2TapBuffer {
     int hidden_size = 0;
     int sliding_window = 2048;
@@ -124,7 +189,13 @@ struct FlashDFlash2TapBuffer {
     }
 
     int input_width() const {
-        return adapter == dflash2::TapAdapter::PostLayerHcMean4 ? 4 * hidden_size : hidden_size;
+        if (adapter == dflash2::TapAdapter::PostLayerHcMean4) {
+            if (hidden_size > std::numeric_limits<int>::max() / 4) {
+                throw std::invalid_argument("FlashDFlash2TapBuffer: hidden_size overflows 4x stream width");
+            }
+            return 4 * hidden_size;
+        }
+        return hidden_size;
     }
 
     dflash2::Array feature(const dflash2::Array& input) const {
@@ -133,8 +204,21 @@ struct FlashDFlash2TapBuffer {
             throw std::invalid_argument("Flash DFlash2 tap input shape mismatch");
         }
         if (adapter == TapAdapter::PostLayerHcMean4) {
-            const auto fp32 = mx::astype(input, mx::float32);
             const int rows = input.shape(0);
+            const int64_t total_elems = static_cast<int64_t>(rows) * 4LL * static_cast<int64_t>(hidden_size);
+            const int64_t cols4 = (static_cast<int64_t>(hidden_size) + 3LL) / 4LL;
+            const int64_t tg_x = std::min<int64_t>(cols4, 256LL);
+            const int64_t grid_x = tg_x > 0 ? ((cols4 + tg_x - 1LL) / tg_x) * tg_x : 0;
+            if (hc_mean4_fused_enabled() &&
+                mx::default_device() == mx::Device::gpu &&
+                input.dtype() == mx::bfloat16 &&
+                rows > 0 && hidden_size > 0 &&
+                hidden_size <= std::numeric_limits<int>::max() / 4 &&
+                total_elems >= 8LL &&
+                grid_x > 0 && grid_x <= std::numeric_limits<int>::max()) {
+                return post_layer_hc_mean4_metal(input, hidden_size);
+            }
+            const auto fp32 = mx::astype(input, mx::float32);
             const auto stream = [&](int i) {
                 return mx::slice(fp32, {0, i * hidden_size}, {rows, (i + 1) * hidden_size});
             };

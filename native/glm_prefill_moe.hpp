@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -41,6 +42,7 @@ struct Usage {
     uint64_t gate_up_calls = 0;
     uint64_t compiled_act_calls = 0;
     uint64_t weighted_sum_calls = 0;
+    uint64_t weighted_sum_add_calls = 0;
     uint64_t routed_rows = 0;
     uint64_t seg_probe_passed = 0;
     uint64_t seg_calls = 0;     // gate/up + down on segmented tiles
@@ -77,6 +79,13 @@ inline bool compiled_act_enabled() {
 inline bool weighted_sum_enabled() {
     return env_flag("VESPERFORGE_GLM_MOE_WEIGHTED_SUM", true) &&
            mx::default_device() == mx::Device::gpu;
+}
+
+// VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD=0 disables fusing the shared-expert
+// residual addition into the prefill MoE weighted_sum Metal kernel.
+inline bool weighted_sum_add_enabled() {
+    return weighted_sum_enabled() &&
+           env_flag("VESPERFORGE_GLM_MOE_WEIGHTED_SUM_ADD", true);
 }
 
 inline constexpr bool valid_group(int group) {
@@ -701,6 +710,104 @@ inline Array weighted_sum(const Array& down, const Array& inverse, const Array& 
     return kernel(
         {d, inv, w}, {{rows, width}}, {d.dtype()},
         {grid_x, rows, 1}, {tg, 1, 1}, {{"T", d.dtype()}, {"H", width}, {"K", top_k}},
+        std::nullopt, false, stream)[0];
+}
+
+inline bool can_use_weighted_sum_add(const Array& down, const Array& inverse,
+                                     const Array& weights, const Array& shared_out) {
+    if (!weighted_sum_add_enabled() || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if ((down.dtype() != mx::bfloat16 && down.dtype() != mx::float16) ||
+        shared_out.dtype() != down.dtype() ||
+        weights.ndim() != 2 || shared_out.ndim() != 2 || down.ndim() < 2) {
+        return false;
+    }
+    const int rows = weights.shape(0);
+    const int top_k = weights.shape(1);
+    const int width = down.shape(-1);
+    if (rows <= 0 || top_k <= 0 || width <= 0 || (width % 8) != 0 ||
+        shared_out.shape(0) != rows || shared_out.shape(1) != width) {
+        return false;
+    }
+    const size_t routes = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
+    if (inverse.size() != routes || down.size() != routes * static_cast<size_t>(width) ||
+        down.size() < 8 || inverse.size() < 8 || weights.size() < 8 || shared_out.size() < 8) {
+        return false;
+    }
+    const int64_t vec_cols = static_cast<int64_t>(width) / 8LL;
+    const int64_t tg = std::min<int64_t>(vec_cols, 128LL);
+    const int64_t grid_x = tg > 0 ? ((vec_cols + tg - 1LL) / tg) * tg : 0;
+    return grid_x > 0 && grid_x <= std::numeric_limits<int>::max();
+}
+
+inline Array weighted_sum_add(const Array& down, const Array& inverse, const Array& weights,
+                              const Array& shared_out, mx::StreamOrDevice stream = {}) {
+    const int rows = weights.shape(0);
+    const int top_k = weights.shape(1);
+    const int width = down.shape(-1);
+    if (!can_use_weighted_sum_add(down, inverse, weights, shared_out)) {
+        if (mx::default_device() == mx::Device::gpu && weighted_sum_enabled() &&
+            (down.dtype() == mx::bfloat16 || down.dtype() == mx::float16) &&
+            width > 0 && (width % 8) == 0) {
+            return mx::add(weighted_sum(down, inverse, weights, stream), shared_out, stream);
+        }
+        auto unsorted = mx::reshape(mx::take(down, inverse, 0, stream), {rows, top_k, width}, stream);
+        auto ws = mx::astype(
+            mx::sum(mx::multiply(mx::astype(unsorted, mx::float32, stream),
+                                 mx::expand_dims(mx::astype(weights, mx::float32, stream), -1, stream),
+                                 stream),
+                    1, false, stream),
+            down.dtype(), stream);
+        return mx::add(ws, shared_out, stream);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_prefill_moe_weighted_sum_add", {"down", "inv", "weights", "shared"}, {"out"},
+        R"metal(
+        const uint vec_col = thread_position_in_grid.x;
+        const uint token = thread_position_in_grid.y;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint tpg = threads_per_threadgroup.x;
+        const uint col = vec_col * 8u;
+        threadgroup uint s_idx[K];
+        threadgroup float s_w[K];
+        for (uint k = lid; k < uint(K); k += tpg) {
+            const size_t base = size_t(token) * size_t(K) + size_t(k);
+            s_idx[k] = inv[base];
+            s_w[k] = weights[base];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (col < uint(H)) {
+            #pragma clang fp contract(off)
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int k = 0; k < K; ++k) {
+                const vec<T, 8> v = *(const device vec<T, 8>*)(
+                    down + size_t(s_idx[k]) * size_t(H) + size_t(col));
+                const float w = s_w[k];
+                for (int j = 0; j < 8; ++j) {
+                    const float prod = float(v[j]) * w + 0.0f;
+                    acc[j] = prod + acc[j];
+                }
+            }
+            const vec<T, 8> s = *(const device vec<T, 8>*)(
+                shared + size_t(token) * size_t(H) + size_t(col));
+            vec<T, 8> res;
+            for (int j = 0; j < 8; ++j) {
+                res[j] = static_cast<T>(acc[j]) + s[j];
+            }
+            *(device vec<T, 8>*)(out + size_t(token) * size_t(H) + size_t(col)) = res;
+        }
+        )metal",
+        "", true, false);
+    auto inv = inverse.dtype() == mx::uint32 ? inverse : mx::astype(inverse, mx::uint32, stream);
+    auto w = weights.dtype() == mx::float32 ? weights : mx::astype(weights, mx::float32, stream);
+    const int vec_cols = width / 8;
+    const int tg = std::min(vec_cols, 128);
+    const int grid_x = ((vec_cols + tg - 1) / tg) * tg;
+    ++usage.weighted_sum_add_calls;
+    return kernel(
+        {down, inv, w, shared_out}, {{rows, width}}, {down.dtype()},
+        {grid_x, rows, 1}, {tg, 1, 1}, {{"T", down.dtype()}, {"H", width}, {"K", top_k}},
         std::nullopt, false, stream)[0];
 }
 

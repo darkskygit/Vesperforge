@@ -2124,6 +2124,205 @@ void test_qwen4_dflash2_history_copy(vf::Model& model, const std::shared_ptr<DFl
     std::cout << "[PASS] test_qwen4_dflash2_history_copy\n";
 }
 
+void test_post_layer_hc_mean4_fused_0ulp_and_guards() {
+    auto stock_hc_mean4 = [](const Array& input, int h) {
+        const auto fp32 = mx::astype(input, mx::float32);
+        const int rows = input.shape(0);
+        const auto stream = [&](int i) {
+            return mx::slice(fp32, {0, i * h}, {rows, (i + 1) * h});
+        };
+        auto sum = ((stream(0) + stream(1)) + stream(2)) + stream(3);
+        return mx::astype(sum * Array(0.25f), mx::bfloat16);
+    };
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+            return false;
+        }
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    struct ScopedEnv {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = std::string(cur);
+            }
+            ::setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(key, prev->c_str(), 1);
+            } else {
+                ::unsetenv(key);
+            }
+        }
+    };
+    auto make_buf = [](int h) {
+        DFlash2Config cfg;
+        cfg.num_hidden_layers = 1;
+        cfg.block_size = 4;
+        cfg.hidden_size = h;
+        cfg.intermediate_size = h;
+        cfg.num_attention_heads = 1;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 2;
+        cfg.sliding_window = 16;
+        cfg.max_position_embeddings = 1024;
+        cfg.conv_kernel_size = 2;
+        cfg.conv_group_size = 1;
+        cfg.selector_rank = 4;
+        cfg.selector_top_k = 2;
+        cfg.vocab_size = 16;
+        cfg.valid_vocab_size = 16;
+        cfg.mask_token_id = 1;
+        cfg.rope_theta = 10000.0f;
+        cfg.rms_norm_eps = 1e-6f;
+        cfg.is_causal = false;
+        cfg.target_layer_ids = {0};
+        cfg.tap_adapter = TapAdapter::PostLayerHcMean4;
+        return FlashDFlash2TapBuffer(cfg, 4);
+    };
+
+    // 1. Bytewise 0-ULP parity across odd, non-multiple-of-4, aligned, and <8-element shapes,
+    // including all-four-streams -0.0 (asserting output 0x8000) and qNaN entries, plus env=1 / env=0 hits.
+    for (auto [rows, h, expect_hit] : std::vector<std::tuple<int, int, bool>>{
+             {1, 1, false}, {5, 3, true}, {7, 7, true}, {13, 256, true}}) {
+        std::vector<float> raw(static_cast<size_t>(rows) * static_cast<size_t>(4 * h));
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (i % 29 == 0) {
+                raw[i] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                raw[i] = static_cast<float>(static_cast<int>((i * 37 + 11) % 257) - 128) * 0.0625f;
+            }
+        }
+        // Set all 4 streams of row 0, col 0 to -0.0f so the mean must preserve -0.0 (0x8000).
+        for (int s = 0; s < 4; ++s) {
+            raw[static_cast<size_t>(s * h)] = -0.0f;
+        }
+        Array x = mx::astype(Array(raw.data(), {rows, 4 * h}, mx::float32), mx::bfloat16);
+        mx::eval(x);
+        auto buf = make_buf(h);
+        Array ref = stock_hc_mean4(x, h);
+        {
+            ScopedEnv en("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED", "1");
+            const uint64_t h0 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+            Array got = buf.feature(x);
+            const uint64_t dh = vf::flash_dflash2::hc_mean4_fused_hit_count() - h0;
+            CHECK(dh == (expect_hit ? 1ULL : 0ULL),
+                  "PostLayerHcMean4 env=1 hit delta mismatch for rows=%d h=%d", rows, h);
+            CHECK(memcmp_equal(got, ref),
+                  "PostLayerHcMean4 env=1 memcmp mismatch for rows=%d h=%d", rows, h);
+            Array got_c = mx::contiguous(got, false);
+            mx::eval(got_c);
+            mx::synchronize();
+            CHECK(got_c.data<uint16_t>()[0] == 0x8000u,
+                  "PostLayerHcMean4 env=1 did not preserve -0.0 (0x8000) for rows=%d h=%d", rows, h);
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED", "0");
+            const uint64_t h0 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+            Array got = buf.feature(x);
+            const uint64_t dh = vf::flash_dflash2::hc_mean4_fused_hit_count() - h0;
+            CHECK(dh == 0ULL, "PostLayerHcMean4 env=0 must not hit fused kernel");
+            CHECK(memcmp_equal(got, ref), "PostLayerHcMean4 env=0 memcmp mismatch");
+        }
+    }
+
+    // 2. Non-contiguous lazy transpose and lazy cos(transpose) inputs: ensure_row_contiguous = true
+    // must materialize safely with hit == 1 and bytewise 0-ULP parity.
+    {
+        constexpr int rows = 6;
+        constexpr int h = 10;
+        Array base = mx::astype(
+            mx::random::normal({4 * h, rows}, mx::float32, 0.f, 1.f, mx::random::key(4101)),
+            mx::bfloat16);
+        Array contig = mx::astype(
+            mx::random::normal({rows, 4 * h}, mx::float32, 0.f, 1.f, mx::random::key(4102)),
+            mx::bfloat16);
+        mx::eval(base, contig);
+        auto buf = make_buf(h);
+        ScopedEnv en("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED", "1");
+
+        const uint64_t h0 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+        Array pos_out = buf.feature(contig);
+        CHECK(vf::flash_dflash2::hc_mean4_fused_hit_count() - h0 == 1ULL,
+              "PostLayerHcMean4 contiguous positive witness must hit once");
+        CHECK(memcmp_equal(pos_out, stock_hc_mean4(contig, h)),
+              "PostLayerHcMean4 contiguous positive witness memcmp mismatch");
+
+        Array lazy_t = mx::transpose(base, {1, 0});
+        const uint64_t h1 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+        Array t_out = buf.feature(lazy_t);
+        CHECK(vf::flash_dflash2::hc_mean4_fused_hit_count() - h1 == 1ULL,
+              "PostLayerHcMean4 unevaluated lazy transpose must hit once via ensure_row_contiguous");
+        CHECK(memcmp_equal(t_out, stock_hc_mean4(lazy_t, h)),
+              "PostLayerHcMean4 unevaluated lazy transpose memcmp mismatch");
+
+        Array lazy_cos_t = mx::astype(mx::cos(mx::astype(mx::transpose(base, {1, 0}), mx::float32)), mx::bfloat16);
+        const uint64_t h2 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+        Array cos_out = buf.feature(lazy_cos_t);
+        CHECK(vf::flash_dflash2::hc_mean4_fused_hit_count() - h2 == 1ULL,
+              "PostLayerHcMean4 lazy cos of transpose must hit once via ensure_row_contiguous");
+        CHECK(memcmp_equal(cos_out, stock_hc_mean4(lazy_cos_t, h)),
+              "PostLayerHcMean4 lazy cos of transpose memcmp mismatch");
+    }
+
+    // 3. Real production lazy hc_write graph (with full-row observe slice) must hit fused kernel at 0-ULP.
+    {
+        constexpr int rows = 20;
+        constexpr int h = 32;
+        Array x_in = mx::astype(
+            mx::random::normal({rows, 4 * h}, mx::float32, 0.f, 1.f, mx::random::key(4151)),
+            mx::bfloat16);
+        Array branch = mx::astype(
+            mx::random::normal({rows, h}, mx::float32, 0.f, 1.f, mx::random::key(4152)),
+            mx::bfloat16);
+        Array injection = mx::astype(
+            mx::random::normal({rows, 4}, mx::float32, 0.f, 1.f, mx::random::key(4153)),
+            mx::bfloat16);
+        mx::eval(x_in, branch, injection);
+
+        Array lazy_hc = vf::hc_write(x_in, branch, injection);
+        auto buf = make_buf(h);
+        ScopedEnv en("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED", "1");
+        const uint64_t h0 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+        // sliding_window is 16, total_prompt_tokens is 20 -> observes full-row slice [4:20, 4*h].
+        const Array* observed = buf.observe(0, TapAdapter::PostLayerHcMean4, lazy_hc, 0, rows, false);
+        const uint64_t dh = vf::flash_dflash2::hc_mean4_fused_hit_count() - h0;
+        CHECK(observed != nullptr && dh == 1ULL,
+              "PostLayerHcMean4 real lazy hc_write observe path must hit fused kernel once");
+        Array ref_slice = stock_hc_mean4(mx::slice(lazy_hc, {4, 0}, {rows, 4 * h}), h);
+        CHECK(memcmp_equal(*observed, ref_slice),
+              "PostLayerHcMean4 real lazy hc_write observe memcmp mismatch");
+    }
+
+    // 4. Direct CPU negative test under env=1.
+    {
+        constexpr int rows = 5;
+        constexpr int h = 7;
+        const auto prev_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        ScopedEnv en("VESPERFORGE_FLASH_DFLASH2_HC_MEAN4_FUSED", "1");
+        Array x_cpu = mx::astype(
+            mx::random::normal({rows, 4 * h}, mx::float32, 0.f, 1.f, mx::random::key(4201)),
+            mx::bfloat16);
+        mx::eval(x_cpu);
+        auto buf = make_buf(h);
+        const uint64_t h0 = vf::flash_dflash2::hc_mean4_fused_hit_count();
+        Array got_cpu = buf.feature(x_cpu);
+        const uint64_t dh = vf::flash_dflash2::hc_mean4_fused_hit_count() - h0;
+        Array ref_cpu = stock_hc_mean4(x_cpu, h);
+        const bool eq = memcmp_equal(got_cpu, ref_cpu);
+        mx::set_default_device(prev_dev);
+        CHECK(dh == 0ULL, "PostLayerHcMean4 CPU call must not hit Metal kernel");
+        CHECK(eq, "PostLayerHcMean4 CPU call memcmp mismatch");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2135,6 +2334,7 @@ int main() {
         test_clamp_even_verify_rows();
         test_sentinel_ema_circuit_breaker_and_recovery();
         test_post_layer_tap_mapping_and_rounding();
+        test_post_layer_hc_mean4_fused_0ulp_and_guards();
         const auto active_before_flash80 = mx::get_active_memory();
         test_post_layer_taps_across_flash_entry_points();
         mx::synchronize();

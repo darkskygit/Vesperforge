@@ -2478,6 +2478,173 @@ void test_anima_fused_layernorm_adaln_0ulp_and_guards() {
     }
 }
 
+void test_anima_fused_exact_gelu_0ulp_and_guards() {
+    auto stock_gelu = [](const Array& x) {
+        constexpr float kInvSqrt2 = 0.70710678118654752440f;
+        const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        const auto y32 = Array(0.5f, mx::float32) * x32 *
+                         (Array(1.0f, mx::float32) + mx::erf(x32 * Array(kInvSqrt2, mx::float32)));
+        return x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype());
+    };
+
+    // 1. Bytewise 0-ULP parity across <8-element, odd, non-multiple-of-4, and aligned shapes,
+    // including -0.0, qNaN, and large magnitude entries, plus env=1 / env=0 hit-count checks.
+    for (auto [rows, cols, expect_hit] : std::vector<std::tuple<int, int, bool>>{
+             {1, 5, false}, {3, 7, true}, {5, 13, true}, {17, 256, true}}) {
+        std::vector<float> vals(static_cast<size_t>(rows * cols));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            if (i % 17 == 0) {
+                vals[i] = -0.0f;
+            } else if (i % 23 == 0) {
+                vals[i] = std::numeric_limits<float>::quiet_NaN();
+            } else if (i % 31 == 0) {
+                vals[i] = -14.5f;
+            } else if (i % 37 == 0) {
+                vals[i] = 14.5f;
+            } else {
+                vals[i] = static_cast<float>(static_cast<int>((i * 41 + 7) % 257) - 128) * 0.0625f;
+            }
+        }
+        Array x = mx::astype(Array(vals.data(), {rows, cols}, mx::float32), mx::bfloat16);
+        mx::eval(x);
+        Array ref = stock_gelu(x);
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_GELU", "1");
+            const uint64_t h0 = exact_gelu_fused_hit_count();
+            Array got = exact_gelu(x);
+            const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+            check(dh == (expect_hit ? 1ULL : 0ULL) && bit_equal_raw(got, ref),
+                  "anima_fused_gelu_env1_0ulp_and_hits");
+        }
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_GELU", "0");
+            const uint64_t h0 = exact_gelu_fused_hit_count();
+            Array got = exact_gelu(x);
+            const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+            check(dh == 0ULL && bit_equal_raw(got, ref),
+                  "anima_fused_gelu_env0_zero_hits_and_0ulp");
+        }
+    }
+
+    // 1b. Exhaustive 65,536 BF16 bit-pattern parity sweep (includes +-0, +-Inf, subnormals, qNaN).
+    {
+        std::vector<uint16_t> all_bits(65536u);
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            all_bits[b] = static_cast<uint16_t>(b);
+        }
+        Array x_all = mx::view(Array(all_bits.data(), {256, 256}, mx::uint16), mx::bfloat16);
+        mx::eval(x_all);
+        Array ref_all = stock_gelu(x_all);
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_GELU", "1");
+        const uint64_t h0 = exact_gelu_fused_hit_count();
+        Array got_all = exact_gelu(x_all);
+        const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+        check(dh == 1ULL && bit_equal_raw(got_all, ref_all),
+              "anima_fused_gelu_exhaustive_65536_bf16_0ulp");
+    }
+
+    // 1c. Real DiT block path hit assertion (env=1 hits once per block, env=0 hits 0, bytewise 0-ULP).
+    {
+        DitConfig cfg;
+        cfg.num_layers = 2;
+        cfg.hidden_size = 512;
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 1024;
+        cfg.adaln_rank = 64;
+        cfg.context_pad_len = 16;
+        auto raw = build_raw_dit_single(cfg, "net.", false, false, 9451u);
+        for (auto& [key, arr] : raw) {
+            if (arr.dtype() != mx::bfloat16) {
+                arr = mx::astype(arr, mx::bfloat16);
+            }
+        }
+        Weights w;
+        DitConfig inferred{};
+        normalize_anima_tensors(raw, &w, nullptr, &inferred, nullptr);
+        inferred.context_pad_len = cfg.context_pad_len;
+        const Array latent = synth_f32({1, 16, 10, 14}, 9452u, 0.35f);
+        const Array ctx = synth_f32({6, cfg.text_dim}, 9453u, 0.25f);
+        const auto rope = build_3d_ntk_rope(5, 7, inferred);
+        const auto kv = precompute_cross_kv(w, ctx, inferred, true);
+
+        Array v_fused(0.0f);
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_GELU", "1");
+            const uint64_t h0 = exact_gelu_fused_hit_count();
+            v_fused = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+            mx::eval(v_fused);
+            const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+            check(dh == static_cast<uint64_t>(inferred.num_layers),
+                  "anima_fused_gelu_dit_block_env1_hits_every_block");
+        }
+        Array v_stock(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_GELU", "0");
+            const uint64_t h0 = exact_gelu_fused_hit_count();
+            v_stock = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+            mx::eval(v_stock);
+            const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+            check(dh == 0ULL && bit_equal_raw(v_fused, v_stock),
+                  "anima_fused_gelu_dit_block_env0_zero_hits_and_0ulp");
+        }
+    }
+
+    // 2. True non-contiguous lazy transpose negative test (no length-1 axes), preceded by
+    // a contiguous positive witness of identical shape.
+    {
+        constexpr int rows = 7;
+        constexpr int cols = 11;
+        Array base = mx::astype(
+            mx::random::normal({cols, rows}, mx::float32, 0.0f, 1.5f, mx::random::key(9401)),
+            mx::bfloat16);
+        Array contig = mx::astype(
+            mx::random::normal({rows, cols}, mx::float32, 0.0f, 1.5f, mx::random::key(9402)),
+            mx::bfloat16);
+        mx::eval(base, contig);
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_GELU", "1");
+
+        const uint64_t h0 = exact_gelu_fused_hit_count();
+        Array pos = exact_gelu(contig);
+        check(exact_gelu_fused_hit_count() - h0 == 1ULL && bit_equal_raw(pos, stock_gelu(contig)),
+              "anima_fused_gelu_contiguous_positive_witness");
+
+        Array lazy_t = mx::transpose(base, {1, 0});
+        const uint64_t h1 = exact_gelu_fused_hit_count();
+        Array neg = exact_gelu(lazy_t);
+        check(exact_gelu_fused_hit_count() - h1 == 0ULL && bit_equal_raw(neg, stock_gelu(lazy_t)),
+              "anima_fused_gelu_lazy_transpose_negative");
+
+        Array lazy_cos_t = mx::astype(mx::cos(mx::astype(mx::transpose(base, {1, 0}), mx::float32)), mx::bfloat16);
+        const uint64_t h2 = exact_gelu_fused_hit_count();
+        Array neg_cos = exact_gelu(lazy_cos_t);
+        check(exact_gelu_fused_hit_count() - h2 == 0ULL && bit_equal_raw(neg_cos, stock_gelu(lazy_cos_t)),
+              "anima_fused_gelu_lazy_cos_transpose_negative");
+    }
+
+    // 3. Direct CPU negative test under env=1.
+    {
+        struct ScopedDev {
+            mx::Device prev;
+            explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+            ~ScopedDev() { mx::set_default_device(prev); }
+        };
+        ScopedDev cpu(mx::Device::cpu);
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_GELU", "1");
+        Array x_cpu = mx::astype(
+            mx::random::normal({5, 13}, mx::float32, 0.0f, 1.5f, mx::random::key(9403)),
+            mx::bfloat16);
+        mx::eval(x_cpu);
+        const uint64_t h0 = exact_gelu_fused_hit_count();
+        Array got = exact_gelu(x_cpu);
+        const uint64_t dh = exact_gelu_fused_hit_count() - h0;
+        Array ref = stock_gelu(x_cpu);
+        check(dh == 0ULL && bit_equal_raw(got, ref),
+              "anima_fused_gelu_cpu_negative_zero_hits_and_0ulp");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2498,6 +2665,7 @@ int main() {
     test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass();
     test_run_handle_parity_and_cancellation();
     test_anima_fused_layernorm_adaln_0ulp_and_guards();
+    test_anima_fused_exact_gelu_0ulp_and_guards();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

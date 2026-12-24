@@ -990,6 +990,22 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         glm_prefill_phases::charge(glm_prefill_phases::moe_down, d_out);
         return d_out;
     }();
+    const bool combine_with_shared = !fused || fuse_shared;
+    if (inverse && !fused && !routed_only &&
+        glm_prefill_moe::weighted_sum_add_enabled() &&
+        (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
+        mx::default_device() == mx::Device::gpu) {
+        auto shared_out = mlp(w, shared, x);
+        if (glm_prefill_moe::can_use_weighted_sum_add(down, *inverse, weights, shared_out)) {
+            auto result = glm_prefill_moe::weighted_sum_add(down, *inverse, weights, shared_out);
+            glm_prefill_phases::charge(glm_prefill_phases::moe_wsum, result);
+            return result;
+        }
+        ++glm_prefill_moe::usage.weighted_sum_calls;
+        auto ws = glm_prefill_moe::weighted_sum(down, *inverse, weights);
+        glm_prefill_phases::charge(glm_prefill_phases::moe_wsum, ws);
+        return ws + shared_out;
+    }
     Array mixed = [&] {
         if (inverse && glm_prefill_moe::weighted_sum_enabled() &&
             (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
@@ -1008,7 +1024,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         glm_prefill_phases::charge(glm_prefill_phases::moe_wsum, ws);
         return ws;
     }();
-    auto result = !fused || fuse_shared ? add_shared(mixed) : mixed;
+    auto result = combine_with_shared ? add_shared(mixed) : mixed;
     if (fused) {
         if (!mx::array_equal(mx::view(*fused, mx::uint16), mx::view(result, mx::uint16)).item<bool>()) {
             throw std::runtime_error("GLM fused decode MoE differs from stock MLX");
