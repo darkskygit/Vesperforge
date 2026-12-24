@@ -12226,3 +12226,260 @@ fn team_render_frame_samples_telemetry_and_schedules_250ms_timer_until_idle() {
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     assert_eq!(app.compute_next_timer_ms(), None);
 }
+
+/// A kernel snapshot of a sandbox outcome with every step open. `edit` changes it first.
+fn sandbox_app(key: &str, edit: impl Fn(&mut serde_json::Value)) -> VfWebApp {
+    let mut fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json")).expect("fixture");
+    edit(&mut fixture[key]);
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.reduced_motion = true;
+    app.load_path_snapshot(serde_json::from_value(fixture[key].take()).expect("snapshot"));
+    app.render_frame(1440.0, 900.0, 1.0);
+    app.fold.step_overrides.extend((0..20).map(|id| (id, true)));
+    app
+}
+
+fn sandbox_event(app: &mut VfWebApp, event: serde_json::Value) {
+    app.ingest_server_event(ServerEventEnvelope { seq: 0, event: serde_json::from_value(event).expect("event") });
+}
+
+fn sandbox_run(branch: &str, run: i64, epoch: u64, phase: &str) -> serde_json::Value {
+    json!({"type": "run_state", "session_uid": "sandbox-1", "branch_id": branch, "run_id": run, "epoch": epoch, "phase": phase, "turn_key": "fixture"})
+}
+
+/// The waiting denial as the event stream delivers it, which names no wait.
+fn live_sandbox_app() -> VfWebApp {
+    let mut app = sandbox_app("waiting", |snap| {
+        snap["nodes"].as_array_mut().expect("nodes").pop();
+        snap["head"] = json!(2);
+        snap["branches"][0]["head_node_id"] = json!(2);
+        snap["run"]["status"] = json!("running");
+        snap["wait_for"] = json!([]);
+    });
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json")).expect("fixture");
+    let call = |status: &str| json!({"type": "tool_call_updated", "session_uid": "sandbox-1", "branch_id": "main", "run_id": 1,
+        "call_node_id": 2, "tool": "write", "status": status});
+    for event in [
+        call("intent"),
+        json!({"type": "node_committed", "session_uid": "sandbox-1", "branch_id": "main", "node": fixture["waiting"]["nodes"][2]}),
+        call("failed"),
+        sandbox_run("main", 1, 1, "parked"),
+    ] {
+        sandbox_event(&mut app, event);
+    }
+    app
+}
+
+fn sandbox_hits(app: &mut VfWebApp, w: f32) -> (RenderedAppFrame, usize) {
+    let frame = settle_frames(app, w, 900.0);
+    let answers = frame.scene.hit_regions.iter()
+        .filter(|hit| matches!(hit.action.as_str(), "sandbox:open_elevation" | "sandbox:keep_denied")).count();
+    (frame, answers)
+}
+
+#[test]
+fn a_sandbox_denial_waits_on_a_card_only_while_its_run_is_alive() {
+    for (status, answers) in [(Some("parked"), 2), (Some("running"), 2), (None, 0)] {
+        let mut app = sandbox_app("waiting", |snap| match status {
+            Some(status) => snap["run"]["status"] = json!(status),
+            None => snap["run"] = json!(null),
+        });
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, answers, "{status:?}");
+        assert_eq!(app.state.has_pending_sandbox_grant(), answers > 0, "{status:?}");
+        assert!(!app.state.has_pending_approval(), "a grant is not an approval");
+    }
+    let mut app = sandbox_app("waiting", |_| {});
+    assert_eq!(sandbox_hits(&mut app, 1440.0).0.next_timer_ms, None);
+    let mut turn = app.stream_turns().pop().expect("turn");
+    assert!(turn.is_approval);
+    let step = sandbox_app("failed", |_| {}).stream_turns()[0].blocks[0].clone();
+    turn.blocks.insert(0, step.clone());
+    turn.blocks.push(step);
+    assert!(matches!(crate::stream::layout_turn(&turn).as_slice(),
+        [crate::stream::TurnPiece::Work(work), crate::stream::TurnPiece::Block(1)] if work.steps == 2), "the card stays out of the steps");
+
+    // A run that ends drops its offer and the answer on its way, so the next run does not bring it back.
+    for mut app in [app, live_sandbox_app()] {
+        sandbox_event(&mut app, sandbox_run("main", 1, 0, "interrupted"));
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2, "an older epoch ends nothing");
+        app.handle_hit_action("sandbox:keep_denied", "2", &mut Vec::new());
+        sandbox_event(&mut app, sandbox_run("main", 1, 1, "interrupted"));
+        assert!(app.state.pending_sandbox_ops.is_empty());
+        assert!(app.state.execs[&2].sandbox_offer().is_none());
+        sandbox_event(&mut app, sandbox_run("main", 2, 2, "running"));
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0);
+    }
+    let mut app = sandbox_app("waiting", |snap| {
+        snap["run"] = json!(null);
+        snap["wait_for"] = json!([]);
+    });
+    sandbox_event(&mut app, sandbox_run("main", 2, 2, "running"));
+    assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "a reload after the stop");
+}
+
+#[test]
+fn a_fork_neither_shows_nor_ends_the_sandbox_wait_of_its_source() {
+    let mut app = live_sandbox_app();
+    let mut fork = app.state.branches["main"].clone();
+    fork.id = "fork".to_owned();
+    app.state.branches.insert(fork.id.clone(), fork);
+    app.state.checkout_branch("fork");
+    for phase in ["running", "parked", "done"] {
+        sandbox_event(&mut app, sandbox_run("fork", 2, 2, phase));
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "{phase}");
+        assert!(!app.state.has_pending_sandbox_grant(), "{phase}");
+        assert_eq!(crate::composer::can_queue(&app.state, "fork"), phase == "running", "{phase}");
+        assert!(app.state.branch_has_sandbox_grant("main"), "{phase}");
+        assert!(crate::composer::can_queue(&app.state, "main"), "{phase}");
+    }
+    app.state.checkout_branch("main");
+    assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2, "the source still waits");
+    let mut intents = Vec::new();
+    app.handle_hit_action("sandbox:keep_denied", "2", &mut intents);
+    assert!(matches!(intents.as_slice(), [ClientIntent::SandboxKeepDenied { branch_id, .. }] if branch_id == "main"));
+
+    // The snapshot of the fork carries the grant too, but its run waits on another call.
+    let mut app = sandbox_app("waiting", |snap| {
+        snap["run"]["id"] = json!(2);
+        snap["wait_for"] = json!([{"kind": "approval", "request_id": 9}]);
+    });
+    assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0);
+    assert!(!app.state.has_pending_sandbox_grant());
+}
+
+#[test]
+fn an_allow_once_modal_closes_when_its_sandbox_denial_stops_waiting() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json")).expect("fixture");
+    for end in [fixture["kept"].clone(), sandbox_run("main", 1, 1, "aborted")] {
+        let mut app = live_sandbox_app();
+        app.focused_node_id = Some(2);
+        app.handle_hit_action("sandbox:open_elevation", "2", &mut Vec::new());
+        app.focused_node_id = None;
+        sandbox_event(&mut app, sandbox_run("fork", 2, 2, "running"));
+        assert!(app.dialogs.is_open(), "another run closes nothing");
+        sandbox_event(&mut app, end);
+        assert!(!app.dialogs.is_open());
+        assert_eq!(app.focused_node_id, Some(2));
+    }
+}
+
+#[test]
+fn settled_sandbox_outcomes_offer_only_their_details() {
+    for (key, call, tip, copied) in [
+        ("settled", 2, "Blocked by sandbox", "write /Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json\n\
+            The sandbox blocked this write.\n~/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json\n\
+            Workspace write, network off, Seatbelt"),
+        ("settled", 6, "Blocked by sandbox", "bash sh sync-cache.sh\nThe sandbox may have blocked this command.\n/usr/local/share/demo-tool\n\
+            Workspace write, network off, Seatbelt"),
+        ("failed", 18, "Sandbox failed", "bash sh publish-notes.sh\nThe sandbox stopped before it reported a result. The command may have run.\n\
+            the runner lost its connection"),
+    ] {
+        for w in [1440.0, 390.0] {
+            let mut app = sandbox_app(key, |_| {});
+            let (frame, answers) = sandbox_hits(&mut app, w);
+            assert_eq!(answers, 0, "{key} {w}");
+            assert_eq!(frame.scene.tooltips[&format!("step:sandbox:{call}")].label, tip);
+            assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "sandbox:copy_details" && hit.payload == call.to_string()));
+            assert_eq!(frame.scene.hit_regions.iter().filter(|hit| hit.action == "step:allowed_once").count(), usize::from(key == "settled"));
+            let mut intents = Vec::new();
+            app.handle_hit_action("sandbox:copy_details", &call.to_string(), &mut intents);
+            app.handle_hit_action("sandbox:keep_denied", &call.to_string(), &mut intents);
+            assert_eq!(intents, [ClientIntent::CopyText { text: copied.to_owned() }]);
+        }
+    }
+}
+
+#[test]
+fn only_an_ordinary_sandbox_grant_uses_the_accent() {
+    use vf_gpui::scene::DrawCommand;
+    let accent = Palette2026::for_mode(ThemeMode::Light).accent_bg.to_css();
+    for (key, primary) in [("waiting", true), ("protected", false)] {
+        let (frame, _) = sandbox_hits(&mut sandbox_app(key, |_| {}), 1440.0);
+        let allow = frame.scene.hit_regions.iter().find(|hit| hit.action == "sandbox:open_elevation").expect("allow").rect;
+        let filled = frame.scene.commands.iter().any(|command| matches!(command,
+            DrawCommand::FillRect { rect, color, .. } if rect.contains(allow.x + 4.0, allow.y + 14.0) && *color == accent));
+        assert_eq!(filled, primary, "{key}");
+    }
+}
+
+#[test]
+fn a_failed_sandbox_answer_enables_the_card_and_a_kernel_patch_settles_it() {
+    use vf_harness_proto::events::ActionResponse;
+    let mut app = sandbox_app("waiting", |_| {});
+    for release in [
+        Some(ActionResponse::Rejected { code: "http".to_owned(), message: "HTTP 500".to_owned() }),
+        Some(ActionResponse::StaleView { expected_revision: 1, current_revision: 2 }),
+        None,
+    ] {
+        let mut intents = Vec::new();
+        for _ in 0..2 {
+            app.handle_hit_action("sandbox:keep_denied", "2", &mut intents);
+        }
+        assert!(matches!(intents.as_slice(), [ClientIntent::SandboxKeepDenied { call_node_id: 2, .. }]), "{intents:?}");
+        app.handle_hit_action("sandbox:open_elevation", "2", &mut intents);
+        assert!(!app.dialogs.is_open(), "an answered denial opens no modal");
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 0, "the answer is on its way");
+        match release {
+            Some(response) => app.state.handle_action_response(response),
+            None => app.state.fence_stream(crate::state::ConnectionStatus::Connected),
+        }
+        assert_eq!(sandbox_hits(&mut app, 1440.0).1, 2);
+    }
+    // Escape in the dialog keeps the denial.
+    let mut app = sandbox_app("waiting", |_| {});
+    app.handle_hit_action("sandbox:open_elevation", "2", &mut Vec::new());
+    assert!(matches!(esc(&mut app).as_slice(), [ClientIntent::SandboxKeepDenied { call_node_id: 2, .. }]));
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../fixtures/sandbox-protocol.json")).expect("fixture");
+    app.ingest_server_event(ServerEventEnvelope { seq: 0, event: serde_json::from_value(fixture["kept"].clone()).expect("patch") });
+    assert!(app.state.pending_sandbox_ops.is_empty());
+    assert!(sandbox_hits(&mut app, 1440.0).0.scene.hit_regions.iter().any(|hit| hit.action == "step:sandbox"));
+}
+
+#[test]
+fn a_waiting_sandbox_denial_keeps_stop_and_lets_a_draft_steer_or_queue() {
+    for (mut app, w, h) in [
+        (sandbox_app("waiting", |_| {}), 1440.0, 900.0),
+        (live_sandbox_app(), 1440.0, 900.0),
+        (live_sandbox_app(), 390.0, 844.0),
+    ] {
+        app.state.connection = crate::state::ConnectionStatus::Connected;
+        let (_, stop, send) = deck_keys(&mut app, w, h);
+        assert!(stop.is_some() && send.is_none(), "{w}: an empty draft keeps Stop");
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:stop", "", &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::StopRun { .. }]), "{w}: {intents:?}");
+        app.composer.set_draft_text("sandbox-1", "main", "keep it in the workspace".to_owned());
+        let (texts, stop, send) = deck_keys(&mut app, w, h);
+        assert!(stop.is_some() && send.is_some() && texts.iter().any(|t| t == "Steer"), "{w}: {texts:?}");
+        assert!(app.queue_composer_draft("sandbox-1", "main"), "{w}: the queue takes the draft");
+        app.composer.set_draft_text("sandbox-1", "main", "use the cache folder".to_owned());
+        let sent = app.submit_composer("sandbox-1", "main");
+        assert!(matches!(&sent, Some(ClientIntent::Submit { submit: SubmitKind::Steer, turn_key, .. }) if turn_key == "fixture"), "{w}: {sent:?}");
+    }
+}
+
+#[test]
+fn a_waiting_sandbox_denial_reaches_the_pulse_and_a_hidden_page_but_no_shortcut() {
+    let mut app = sandbox_app("waiting", |snap| {
+        let nodes = snap["nodes"].as_array_mut().expect("nodes");
+        nodes[0]["parent_id"] = json!(101);
+        for (id, parent, kind, body) in [(101, json!(100), "assistant", "Checked an entry.\n\n".repeat(40)), (100, json!(null), "user", "Check".to_owned())] {
+            nodes.insert(0, json!({"id": id, "session_uid": "sandbox-1", "parent_id": parent, "kind": kind, "body": body, "created_ms": id}));
+        }
+    });
+    app.transcript_scroll.follow_tail = false;
+    settle_frames(&mut app, 1440.0, 600.0);
+    assert_eq!(pulse_of(&app), crate::pulse::PulseState::ApprovalOutOfView {
+        command: String::new(), approval_id: "2:sandbox".to_owned(), allow_inline: false });
+    app.handle_hit_action("pulse:jump_approval", "2:sandbox", &mut Vec::new());
+    settle_frames(&mut app, 1440.0, 600.0);
+    assert_eq!(pulse_of(&app), crate::pulse::PulseState::Idle, "jump shows the card");
+    app.focused_node_id = Some(2);
+    app.focused_card_at_ms = Some((2, app.now_ms));
+    app.now_ms += 900;
+    for shift in [false, true] {
+        assert_eq!(app.route_key_down(true, false, false, shift, "Enter".to_owned(), "sandbox-1", "main").1, []);
+    }
+    app.dispatch_ui_event(UiEvent::Visibility { hidden: true });
+    assert_eq!(app.away_mark(), Some(AwayMark::Waiting));
+}

@@ -363,6 +363,10 @@ function modelServer(state) {
         { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
         { call: ["bash", { command: "echo checking; exit 3" }] },
         { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
+      ] : lastUser.includes("SANDBOX_WRITE") ? [
+        { text: Array.from({ length: 60 }, (_, i) => `Checked entry ${i + 1}.`).join("\n\n"),
+          call: ["write", { path: state.outsideFile, content: "outside\n" }] },
+        { text: "The file stays as it was." },
       ] : lastUser.includes("ONE") ? [
         { call: ["read", { path: "fixture.txt" }] },
         { text: "ONE_DONE 里面只有一行 `before`。" },
@@ -510,6 +514,9 @@ async function main() {
     const model = `http://127.0.0.1:${mock.address().port}/v1`;
     const workspace = join(tmp, "workspace");
     await mkdir(workspace);
+    // A sibling folder, because a grant never covers a folder that holds the workspace.
+    state.outsideFile = join(tmp, "outside", "notes.txt");
+    await mkdir(join(tmp, "outside"));
     await writeFile(join(workspace, "fixture.txt"), "before\n");
     const studioHome = join(tmp, "home");
     await mkdir(studioHome);
@@ -1727,6 +1734,78 @@ async function main() {
     check(!(await hits()).some(h => h.action === "queue:focus"), "the tray empties once the follow-up is sent");
     check((await texts()).some(t => /^Thought/.test(t)), "a row opened during the run stays open after it ends");
     await shot("running-opened-then-done");
+
+    // A refused write parks its run on a card. The kernel, not the click, settles the card into a row.
+    const sandboxSession = await api("/v1/sessions", { cwd: workspace });
+    const sandboxAnswers = async () => (await hits()).filter(h => /^sandbox:(open_elevation|keep_denied)$/.test(h.action)).length;
+    const sandboxRow = async (title, sentence) => {
+      await until(`${title} row`, async () => (await sandboxAnswers()) === 0 && (await hits()).some(h => h.action === "step:sandbox"));
+      const id = (await hits()).findLast(h => h.action === "step:sandbox").id.split(":").at(-1);
+      if (!(await hit("sandbox:copy_details", id))) await click("turn:toggle_step", id);
+      await until(`${title} sentence`, () => hasText(sentence));
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 700, y: 300, deltaX: 0, deltaY: 10000 });
+      await until(`${title} details above the composer`, async () => {
+        const [copy, deck] = [await hit("sandbox:copy_details", id), await hit("deck:bg")];
+        return copy && copy.rect.y + copy.rect.h <= deck.rect.y;
+      });
+      await waitIdleFrames(`${title} row`);
+      await evaluate('navigator.clipboard.writeText("")');
+      await click("sandbox:copy_details", id);
+      const copied = await until(`${title} copied`, async () => {
+        const text = await evaluate("navigator.clipboard.readText()");
+        return text.includes(sentence) ? text : null;
+      });
+      check((await sandboxAnswers()) === 0 && !(await hasText("No single permission")), `${title}: the open row offers only Copy details`);
+      return copied;
+    };
+    await open(sandboxSession);
+    await sendPrompt("SANDBOX_WRITE first");
+    await until("sandbox card", () => hit("sandbox:keep_denied"));
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 700, y: 300, deltaX: 0, deltaY: -10000 });
+    await until("sandbox card in the pulse", async () => (await hit("pulse:jump_approval")) && await hasText("Awaiting approval"));
+    check((await sandboxAnswers()) === 0 && !(await hit("approval:allow_once")), "the pulse offers no inline answer to a sandbox denial");
+    await click("pulse:jump_approval");
+    await until("jump shows the sandbox card", () => hit("sandbox:keep_denied"));
+    await evaluate(`(() => {
+      const original = window.fetch;
+      window.vfSandbox = { commands: 0, fail: true };
+      window.fetch = (input, init) => {
+        const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+        if (path !== "/v1/commands") return original(input, init);
+        vfSandbox.commands += 1;
+        return vfSandbox.fail ? Promise.resolve(Response.json({}, { status: 500 })) : original(input, init);
+      };
+    })()`);
+    await key("Enter", "Enter", 13, process.platform === "darwin" ? 4 : 2);
+    check(await evaluate("vfSandbox.commands === 0"), "Mod+Enter sends nothing for a sandbox denial");
+    await click("sandbox:keep_denied");
+    await until("a failed answer enables the card again", async () =>
+      (await evaluate("vfSandbox.commands === 1")) && (await sandboxAnswers()) === 2);
+    await evaluate("vfSandbox.fail = false");
+    await click("sandbox:open_elevation");
+    await until("allow once dialog", () => hit("dialog:scrim"));
+    await key("Escape", "Escape", 27);
+    const keptSnap = await waitIdle(sandboxSession, "Escape keeps the denial");
+    check(keptSnap.nodes.every(n => !n.meta?.ui_details?.sandbox?.grant && !n.meta?.ui_details?.sandbox_allowed_once),
+      "Escape in the dialog keeps the write denied and lets the run end");
+    check((await sandboxRow("denied", "The sandbox blocked this write.")).includes(state.outsideFile.split("/").at(-1)),
+      "Copy details names the refused path");
+    await open(sandboxSession);
+    await sandboxRow("denied after a reload", "The sandbox blocked this write.");
+    await sendPrompt("SANDBOX_WRITE second");
+    await until("second sandbox card", () => hit("sandbox:keep_denied"));
+    await click("composer:stop");
+    await waitIdle(sandboxSession, "stopped on the sandbox card");
+    await sandboxRow("denied after a stop", "The sandbox blocked this write.");
+    const failedFixture = JSON.parse((await readFile(new URL("../web/fixtures/sandbox-protocol.json", import.meta.url), "utf8"))
+      .replaceAll("sandbox-3", sandboxSession.session)).failed;
+    // The page draws after its own loads only, so this load asks for the frame.
+    await evaluate(`vfObserved.client.load_snapshot_json(${JSON.stringify(JSON.stringify(failedFixture))});
+      window.dispatchEvent(new Event("resize"))`);
+    const failedCall = failedFixture.nodes.find(n => n.kind === "tool_call").id;
+    await until("sandbox failure drawn", async () => (await hits()).some(h => h.id === `step:sandbox:${failedCall}`));
+    await waitIdleFrames("sandbox failure");
+    await sandboxRow("failed", "The command may have run.");
 
     // The navigator reads a real causal tree, including the detached path left by rewind.
     const treeWorkspace = join(tmp, "tree-workspace");

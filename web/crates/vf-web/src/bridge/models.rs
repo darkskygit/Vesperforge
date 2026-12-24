@@ -75,7 +75,8 @@ pub fn build_pulse_state(
             };
         }
         if let Some(hidden) = &state.approval_out_of_view
-            && state.visible_approval(hidden.approval.call_node_id) == Some(&hidden.approval)
+            && (state.visible_approval(hidden.approval.call_node_id) == Some(&hidden.approval)
+                || state.active_sandbox_denials().contains(&hidden.approval.call_node_id))
         {
             return PulseState::ApprovalOutOfView {
                 command: hidden.command.clone(),

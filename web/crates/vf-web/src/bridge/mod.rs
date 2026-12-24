@@ -19,7 +19,7 @@ pub use stream::{
     StreamBuildOptions, build_stream_turns, build_stream_turns_with_open,
     build_stream_turns_with_options,
 };
-pub(crate) use stream::{prompt_attachments, search_summary, stream_attachment, turn_wall_ms, typed_prompt};
+pub(crate) use stream::{prompt_attachments, sandbox_copy_text, search_summary, stream_attachment, turn_wall_ms, typed_prompt};
 pub(crate) use team::build_bento_agents;
 pub use team::build_member_peek;
 
@@ -234,6 +234,7 @@ mod tests {
                 sandbox_failure: None,
                 sandbox_details: None,
                 sandbox_decision: Default::default(),
+                sandbox_allowed_once: false,
                 had_approval: false,
                 interrupted: false,
                 adopted_from_branch: None,

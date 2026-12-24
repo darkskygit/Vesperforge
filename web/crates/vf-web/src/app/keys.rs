@@ -857,16 +857,6 @@ impl VfWebApp {
         outcome: crate::dialogs::DialogActionOutcome,
         intents: &mut Vec<ClientIntent>,
     ) {
-        if let Some(cid) = outcome.kept_denied_call_id
-            && let Some(ov) = self.state.execs.get_mut(&cid)
-        {
-            ov.sandbox_decision = SandboxDecisionState::KeptDenied;
-        }
-        if let Some(cid) = outcome.allowed_once_call_id
-            && let Some(ov) = self.state.execs.get_mut(&cid)
-        {
-            ov.sandbox_decision = SandboxDecisionState::AllowedOnce;
-        }
         if let Some((op_id, pid, hash)) = outcome.trust_applying {
             self.state.pending_trust_op = Some((op_id, pid, hash));
         }
@@ -879,7 +869,14 @@ impl VfWebApp {
         if let Some(ret) = outcome.restore_focus_node_id {
             self.set_focused_node(Some(ret));
         }
-        intents.extend(outcome.intents);
+        // An answer to a denial that no longer waits is dropped.
+        intents.extend(outcome.intents.into_iter().filter(|intent| match intent {
+            ClientIntent::SandboxKeepDenied { call_node_id, op_id, .. } =>
+                self.state.record_sandbox_op(op_id, *call_node_id, SandboxDecisionState::KeptDenied),
+            ClientIntent::SandboxAllowOnce { call_node_id, op_id, .. } =>
+                self.state.record_sandbox_op(op_id, *call_node_id, SandboxDecisionState::AllowedOnce),
+            _ => true,
+        }));
     }
 
     pub(super) fn step_user_turn(&mut self, forward: bool) {

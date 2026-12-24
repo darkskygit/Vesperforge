@@ -360,7 +360,7 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
     out
 }
 
-fn sandbox_label(mode: vf_harness_proto::ext::SandboxMode) -> &'static str {
+pub(super) fn sandbox_label(mode: vf_harness_proto::ext::SandboxMode) -> &'static str {
     match mode {
         vf_harness_proto::ext::SandboxMode::ReadOnly => "Read only",
         vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "Workspace write",

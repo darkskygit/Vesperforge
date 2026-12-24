@@ -7,9 +7,12 @@ use vf_harness_proto::tree::{AttachmentAudience, BlobRef, NodeKind};
 
 use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
-use crate::state::ClientState;
+use crate::state::{
+    ClientState, SandboxDecisionState, SandboxFailureKind, SandboxUiDetails, abbreviate_home,
+    grant_allows_elevation,
+};
 use crate::stream::{
-    ChangedFile, CommandJob, SessionMessageMeta, StreamAttachment, StreamCard, StreamTurn,
+    ChangedFile, CommandJob, SandboxRow, SessionMessageMeta, StreamAttachment, StreamCard, StreamTurn,
     TeamMessageMeta, ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
     session_message_one_line,
 };
@@ -412,7 +415,7 @@ pub fn build_stream_turns_with_options(
                     } else {
                         let result = results_by_call.get(&node.id).copied();
                         let block = tool_block(state, node, result, wall_ms, is_running);
-                        if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
+                        if matches!(block, TurnBlock::Card(StreamCard::Approval { .. } | StreamCard::SandboxDenial { .. })) {
                             turn.is_approval = true;
                         }
                         turn.blocks.push(block);
@@ -892,6 +895,88 @@ fn tool_summary(tool: &str, details: &serde_json::Value, args: Option<&serde_jso
         .unwrap_or_default()
 }
 
+/// The main argument of a call, as its tool row shows it.
+fn exec_summary(state: &ClientState, exec: &crate::state::ExecOverlay, meta_args: Option<&serde_json::Value>) -> String {
+    let final_args = exec.record.final_args.as_ref();
+    let args = final_args.or(meta_args);
+    if matches!(exec.tool_name.as_str(), "bash" | "session_send" | "session_archive")
+        && let Some(cmd) = exec_command_str(exec)
+    {
+        cmd
+    } else if exec.tool_name == "job_wait" {
+        crate::proc_popover::wait_target(state, args)
+    } else {
+        let args = if exec.tool_name == "start_member" {
+            final_args.filter(|v| !v.is_null()).or(meta_args).or(Some(&exec.ui_details))
+        } else {
+            args
+        };
+        tool_summary(&exec.tool_name, &exec.ui_details, args)
+    }
+}
+
+/// The refused path with `~` for the home directory.
+fn sandbox_path(exec: &crate::state::ExecOverlay) -> Option<String> {
+    let Some(SandboxUiDetails::PolicyDenied { policy, denials, .. }) = &exec.sandbox_details else {
+        return None;
+    };
+    denials.first().and_then(|denial| denial.target_hint.as_deref())
+        .or_else(|| exec.ui_details.get("path")?.as_str())
+        .map(|path| abbreviate_home(path, Some(policy)))
+}
+
+/// What an open tool row says about a sandbox denial or failure.
+fn sandbox_row(exec: &crate::state::ExecOverlay) -> Option<SandboxRow> {
+    Some(match exec.sandbox_details.as_ref()? {
+        SandboxUiDetails::PolicyDenied { policy, denials, .. } => SandboxRow::PolicyDenied {
+            sentence: match denials.first().and_then(|denial| denial.access.as_deref()) {
+                Some("read") => "The sandbox blocked this read.",
+                Some("write") => "The sandbox blocked this write.",
+                _ => "The sandbox may have blocked this command.",
+            },
+            path: sandbox_path(exec),
+            protected: denials.iter().any(|denial| denial.protected),
+            policy_line: format!(
+                "{}, network {}, {}",
+                super::sessions::sandbox_label(policy.mode),
+                if policy.allow_network { "on" } else { "off" },
+                denials.first().map(|denial| denial.backend).unwrap_or_default().display_name(),
+            ),
+        },
+        SandboxUiDetails::SandboxFailure { error, .. } => SandboxRow::Failure {
+            sentence: match error {
+                SandboxFailureKind::Unavailable | SandboxFailureKind::PolicyInvalid =>
+                    "The sandbox could not start, so the command did not run.",
+                SandboxFailureKind::RunnerCrashed =>
+                    "The sandbox stopped before it reported a result. The command may have run.",
+            },
+        },
+    })
+}
+
+/// The text `Copy details` writes for a sandbox denial or failure.
+pub(crate) fn sandbox_copy_text(state: &ClientState, call_id: i64) -> Option<String> {
+    let exec = state.execs.get(&call_id)?;
+    let meta_args = state.nodes.get(&call_id).and_then(|node| node.meta.as_ref()?.get("args"));
+    let mut lines = vec![format!("{} {}", exec.tool_name, exec_summary(state, exec, meta_args)).trim_end().to_owned()];
+    match sandbox_row(exec)? {
+        SandboxRow::PolicyDenied { sentence, path, protected, policy_line } => {
+            lines.push(sentence.to_owned());
+            lines.extend(path.map(|path| if protected { format!("{path} (protected)") } else { path }));
+            lines.push(policy_line);
+        }
+        SandboxRow::Failure { sentence } => {
+            lines.push(sentence.to_owned());
+            if let Some(SandboxUiDetails::SandboxFailure { message, .. }) = &exec.sandbox_details
+                && !message.trim().is_empty()
+            {
+                lines.push(message.trim().to_owned());
+            }
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: Option<&vf_harness_proto::tree::Node>, wall_ms: u64, run_active: bool) -> TurnBlock {
     use crate::proc_popover::{elapsed_ms, elapsed_text};
     use vf_harness_proto::jobs::JobStatus;
@@ -943,6 +1028,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
             changed: None,
             approved_by_rule: None,
             policy_blocked: false,
+            sandbox: None,
+            sandbox_allowed_once: false,
             request_preview: None,
             plugin_page: None,
             live_tail,
@@ -982,6 +1069,19 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         });
     }
     let policy_blocked = exec.policy_blocked.as_deref() == Some("plan");
+    let sandbox = exec.sandbox_details.as_ref().filter(|_| !policy_blocked);
+    if let Some(SandboxUiDetails::PolicyDenied { policy, denials, grant }) = sandbox
+        && state.sandbox_waits(state.active_branch_id().unwrap_or("main"), node.id)
+    {
+        return TurnBlock::Card(StreamCard::SandboxDenial {
+            call_node_id: node.id,
+            tool: exec.tool_name.clone(),
+            path: sandbox_path(exec),
+            protected: denials.iter().any(|denial| denial.protected),
+            allow_elevation: grant_allows_elevation(policy, denials, grant.as_ref()),
+            busy: exec.sandbox_decision != SandboxDecisionState::None,
+        });
+    }
     let failed = !policy_blocked
         && (exec.is_error
             || exec.sandbox_failure.is_some()
@@ -1007,17 +1107,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         .clone()
         .or_else(|| exec.sandbox_failure.clone())
         .unwrap_or_else(|| exec.raw_output.clone());
-    let args = exec.record.final_args.as_ref().or(meta_args);
-    let summary = if matches!(exec.tool_name.as_str(), "bash" | "session_send" | "session_archive")
-        && let Some(cmd) = exec_command_str(exec)
-    {
-        cmd
-    } else if exec.tool_name == "job_wait" {
-        crate::proc_popover::wait_target(state, args)
-    } else {
-        let args = if exec.tool_name == "start_member" { Some(effective_args) } else { args };
-        tool_summary(&exec.tool_name, &exec.ui_details, args)
-    };
+    let summary = exec_summary(state, exec, meta_args);
     let live_tail = (exec.tool_name == "bash" && !done && run_active)
         .then(|| state.live_output.get(&node.id))
         .flatten()
@@ -1052,6 +1142,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         changed,
         approved_by_rule: exec.approved_by_rule.clone(),
         policy_blocked,
+        sandbox: sandbox.and_then(|_| sandbox_row(exec)),
+        sandbox_allowed_once: exec.sandbox_allowed_once,
         request_preview,
         plugin_page,
         live_tail,

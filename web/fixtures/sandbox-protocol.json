@@ -1,0 +1,973 @@
+{
+  "failed": {
+    "addr": {
+      "branch": "main",
+      "session": "sandbox-3"
+    },
+    "approvals": [],
+    "archived": false,
+    "branch_map": [
+      {
+        "ahead": 0,
+        "fork_node_id": 20,
+        "id": "main",
+        "latest_prompt": "Run the fixture",
+        "name": "main",
+        "turns": 1,
+        "updated_ms": 1781532000000
+      }
+    ],
+    "branches": [
+      {
+        "head_node_id": 20,
+        "id": "main",
+        "name": "main",
+        "rev": 4,
+        "session_uid": "sandbox-3",
+        "updated_ms": 1781532000000
+      }
+    ],
+    "context": null,
+    "file_rollback_files": [],
+    "head": 20,
+    "jobs": [],
+    "last_seq": 74,
+    "models": [],
+    "nodes": [
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532017000,
+        "gen_id": null,
+        "id": 17,
+        "kind": "user",
+        "meta": null,
+        "parent_id": null,
+        "session_uid": "sandbox-3"
+      },
+      {
+        "blobs": [],
+        "body": "{\"command\":\"sh publish-notes.sh\"}",
+        "call_id": "op-10",
+        "call_node_id": null,
+        "created_ms": 1781532018000,
+        "gen_id": 8,
+        "id": 18,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "command": "sh publish-notes.sh"
+          },
+          "thought": null,
+          "tool": "bash"
+        },
+        "parent_id": 17,
+        "session_uid": "sandbox-3"
+      },
+      {
+        "blobs": [],
+        "body": "the runner lost its connection",
+        "call_id": "op-10",
+        "call_node_id": 18,
+        "created_ms": 1781532019000,
+        "gen_id": null,
+        "id": 19,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "command": "sh publish-notes.sh"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "bash",
+          "ui_details": {
+            "command": "sh publish-notes.sh",
+            "sandbox": {
+              "backend": "seatbelt",
+              "error": "runner_crashed",
+              "grant": null,
+              "kind": "sandbox_failure",
+              "message": "the runner lost its connection"
+            }
+          }
+        },
+        "parent_id": 18,
+        "session_uid": "sandbox-3"
+      },
+      {
+        "blobs": [],
+        "body": "done",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532020000,
+        "gen_id": 9,
+        "id": 20,
+        "kind": "assistant",
+        "meta": {
+          "finish_reason": "unknown"
+        },
+        "parent_id": 19,
+        "session_uid": "sandbox-3"
+      }
+    ],
+    "permissions": null,
+    "plugins": [],
+    "rev": 4,
+    "run": null,
+    "selection": null,
+    "session_rules": [],
+    "stage_layout": {
+      "source": "builtin",
+      "template_id": "default"
+    },
+    "steer": [],
+    "title": "",
+    "turn_summaries": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 20,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 17,
+        "uncached_in": 0
+      }
+    ],
+    "usage": null,
+    "view_revision": 75,
+    "wait_for": []
+  },
+  "kept": {
+    "branch_id": "main",
+    "key": "2",
+    "plugin_id": "core",
+    "scope": "tool_live",
+    "session_uid": "sandbox-1",
+    "type": "doc_patch",
+    "value": {
+      "sandbox": {
+        "denials": [
+          {
+            "access": "write",
+            "backend": "seatbelt",
+            "denied_op": "filesystem",
+            "exit_code": null,
+            "protected": false,
+            "stderr_excerpt": "",
+            "target_hint": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          }
+        ],
+        "grant": null,
+        "kind": "policy_denied",
+        "policy": {
+          "additional_writable_roots": [],
+          "allow_network": false,
+          "denied_read_paths": [
+            "/Users/dev/.ssh",
+            "/home/dev/.ssh",
+            "/home/dev/.aws",
+            "/home/dev/.gnupg"
+          ],
+          "mode": "workspace-write",
+          "workspace_root": "/Users/dev/notes"
+        }
+      }
+    }
+  },
+  "protected": {
+    "addr": {
+      "branch": "main",
+      "session": "sandbox-2"
+    },
+    "approvals": [],
+    "archived": false,
+    "branch_map": [
+      {
+        "ahead": 0,
+        "fork_node_id": 16,
+        "id": "main",
+        "latest_prompt": "Run the fixture",
+        "name": "main",
+        "turns": 1,
+        "updated_ms": 1781532000000
+      }
+    ],
+    "branches": [
+      {
+        "head_node_id": 16,
+        "id": "main",
+        "name": "main",
+        "rev": 3,
+        "session_uid": "sandbox-2",
+        "updated_ms": 1781532000000
+      }
+    ],
+    "context": null,
+    "file_rollback_files": [],
+    "head": 16,
+    "jobs": [],
+    "last_seq": 61,
+    "models": [],
+    "nodes": [
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532014000,
+        "gen_id": null,
+        "id": 14,
+        "kind": "user",
+        "meta": null,
+        "parent_id": null,
+        "session_uid": "sandbox-2"
+      },
+      {
+        "blobs": [],
+        "body": "{\"path\":\"/Users/dev/.ssh/config\"}",
+        "call_id": "op-8",
+        "call_node_id": null,
+        "created_ms": 1781532015000,
+        "gen_id": 7,
+        "id": 15,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "path": "/Users/dev/.ssh/config"
+          },
+          "thought": null,
+          "tool": "read"
+        },
+        "parent_id": 14,
+        "session_uid": "sandbox-2"
+      },
+      {
+        "blobs": [],
+        "body": "target is outside the permitted roots",
+        "call_id": "op-8",
+        "call_node_id": 15,
+        "created_ms": 1781532016000,
+        "gen_id": null,
+        "id": 16,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "path": "/Users/dev/.ssh/config"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "read",
+          "ui_details": {
+            "path": "/Users/dev/.ssh/config",
+            "sandbox": {
+              "denials": [
+                {
+                  "access": "read",
+                  "backend": "seatbelt",
+                  "denied_op": "filesystem",
+                  "exit_code": null,
+                  "protected": true,
+                  "stderr_excerpt": "",
+                  "target_hint": "/Users/dev/.ssh/config"
+                }
+              ],
+              "grant": {
+                "adds": [
+                  {
+                    "kind": "read",
+                    "path": "/Users/dev/.ssh/config"
+                  }
+                ],
+                "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+              },
+              "kind": "policy_denied",
+              "policy": {
+                "additional_writable_roots": [],
+                "allow_network": false,
+                "denied_read_paths": [
+                  "/Users/dev/.ssh",
+                  "/home/dev/.ssh",
+                  "/home/dev/.aws",
+                  "/home/dev/.gnupg"
+                ],
+                "mode": "workspace-write",
+                "workspace_root": "/Users/dev/notes"
+              }
+            }
+          }
+        },
+        "parent_id": 15,
+        "session_uid": "sandbox-2"
+      }
+    ],
+    "permissions": null,
+    "plugins": [],
+    "rev": 3,
+    "run": {
+      "epoch": 1,
+      "id": 4,
+      "owner": "fixture",
+      "principal": "root:4",
+      "started_ms": 1781532004000,
+      "status": "parked",
+      "turn_key": "fixture"
+    },
+    "selection": null,
+    "session_rules": [],
+    "stage_layout": {
+      "source": "builtin",
+      "template_id": "default"
+    },
+    "steer": [],
+    "title": "",
+    "turn_summaries": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 16,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 14,
+        "uncached_in": 0
+      }
+    ],
+    "usage": null,
+    "view_revision": 62,
+    "wait_for": [
+      {
+        "kind": "approval",
+        "request_id": 15
+      }
+    ]
+  },
+  "settled": {
+    "addr": {
+      "branch": "main",
+      "session": "sandbox-1"
+    },
+    "approvals": [],
+    "archived": false,
+    "branch_map": [
+      {
+        "ahead": 0,
+        "fork_node_id": 13,
+        "id": "main",
+        "latest_prompt": "Run the fixture",
+        "name": "main",
+        "turns": 3,
+        "updated_ms": 1781532000000
+      }
+    ],
+    "branches": [
+      {
+        "head_node_id": 13,
+        "id": "main",
+        "name": "main",
+        "rev": 13,
+        "session_uid": "sandbox-1",
+        "updated_ms": 1781532000000
+      }
+    ],
+    "context": null,
+    "file_rollback_files": [],
+    "head": 13,
+    "jobs": [],
+    "last_seq": 51,
+    "models": [],
+    "nodes": [
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532001000,
+        "gen_id": null,
+        "id": 1,
+        "kind": "user",
+        "meta": null,
+        "parent_id": null,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "{\"content\":\"[]\",\"path\":\"/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json\"}",
+        "call_id": "op-0",
+        "call_node_id": null,
+        "created_ms": 1781532002000,
+        "gen_id": 1,
+        "id": 2,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "thought": null,
+          "tool": "write"
+        },
+        "parent_id": 1,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "target is outside the permitted roots",
+        "call_id": "op-0",
+        "call_node_id": 2,
+        "created_ms": 1781532003000,
+        "gen_id": null,
+        "id": 3,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "write",
+          "ui_details": {
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json",
+            "sandbox": {
+              "denials": [
+                {
+                  "access": "write",
+                  "backend": "seatbelt",
+                  "denied_op": "filesystem",
+                  "exit_code": null,
+                  "protected": false,
+                  "stderr_excerpt": "",
+                  "target_hint": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+                }
+              ],
+              "grant": null,
+              "kind": "policy_denied",
+              "policy": {
+                "additional_writable_roots": [],
+                "allow_network": false,
+                "denied_read_paths": [
+                  "/Users/dev/.ssh",
+                  "/home/dev/.ssh",
+                  "/home/dev/.aws",
+                  "/home/dev/.gnupg"
+                ],
+                "mode": "workspace-write",
+                "workspace_root": "/Users/dev/notes"
+              }
+            }
+          }
+        },
+        "parent_id": 2,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "done",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532004000,
+        "gen_id": 2,
+        "id": 4,
+        "kind": "assistant",
+        "meta": {
+          "finish_reason": "unknown"
+        },
+        "parent_id": 3,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532005000,
+        "gen_id": null,
+        "id": 5,
+        "kind": "user",
+        "meta": null,
+        "parent_id": 4,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "{\"command\":\"sh sync-cache.sh\"}",
+        "call_id": "op-3",
+        "call_node_id": null,
+        "created_ms": 1781532006000,
+        "gen_id": 3,
+        "id": 6,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "command": "sh sync-cache.sh"
+          },
+          "thought": null,
+          "tool": "bash"
+        },
+        "parent_id": 5,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "\n[stderr]\ntouch: /usr/local/share/demo-tool: Operation not permitted\n\n[exit 1]",
+        "call_id": "op-3",
+        "call_node_id": 6,
+        "created_ms": 1781532007000,
+        "gen_id": null,
+        "id": 7,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "exit_code": 1,
+          "final_args": {
+            "command": "sh sync-cache.sh"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "bash",
+          "ui_details": {
+            "command": "sh sync-cache.sh",
+            "sandbox": {
+              "denials": [
+                {
+                  "backend": "seatbelt",
+                  "denied_op": "filesystem",
+                  "exit_code": 1,
+                  "protected": false,
+                  "stderr_excerpt": "touch: /usr/local/share/demo-tool: Operation not permitted",
+                  "target_hint": "/usr/local/share/demo-tool"
+                }
+              ],
+              "grant": null,
+              "kind": "policy_denied",
+              "policy": {
+                "additional_writable_roots": [],
+                "allow_network": false,
+                "denied_read_paths": [
+                  "/Users/dev/.ssh",
+                  "/home/dev/.ssh",
+                  "/home/dev/.aws",
+                  "/home/dev/.gnupg"
+                ],
+                "mode": "workspace-write",
+                "workspace_root": "/Users/dev/notes"
+              }
+            }
+          }
+        },
+        "parent_id": 6,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "done",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532008000,
+        "gen_id": 4,
+        "id": 8,
+        "kind": "assistant",
+        "meta": {
+          "finish_reason": "unknown"
+        },
+        "parent_id": 7,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532009000,
+        "gen_id": null,
+        "id": 9,
+        "kind": "user",
+        "meta": null,
+        "parent_id": 8,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "{\"content\":\"[]\",\"path\":\"/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json\"}",
+        "call_id": "op-5",
+        "call_node_id": null,
+        "created_ms": 1781532010000,
+        "gen_id": 5,
+        "id": 10,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "thought": null,
+          "tool": "write"
+        },
+        "parent_id": 9,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "target is outside the permitted roots",
+        "call_id": "op-5",
+        "call_node_id": 10,
+        "created_ms": 1781532011000,
+        "gen_id": null,
+        "id": 11,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "write",
+          "ui_details": {
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json",
+            "sandbox": {
+              "denials": [
+                {
+                  "access": "write",
+                  "backend": "seatbelt",
+                  "denied_op": "filesystem",
+                  "exit_code": null,
+                  "protected": false,
+                  "stderr_excerpt": "",
+                  "target_hint": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+                }
+              ],
+              "grant": null,
+              "kind": "policy_denied",
+              "policy": {
+                "additional_writable_roots": [],
+                "allow_network": false,
+                "denied_read_paths": [
+                  "/Users/dev/.ssh",
+                  "/home/dev/.ssh",
+                  "/home/dev/.aws",
+                  "/home/dev/.gnupg"
+                ],
+                "mode": "workspace-write",
+                "workspace_root": "/Users/dev/notes"
+              }
+            }
+          }
+        },
+        "parent_id": 10,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "wrote 2 bytes",
+        "call_id": "op-5",
+        "call_node_id": 10,
+        "created_ms": 1781532012000,
+        "gen_id": null,
+        "id": 12,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "is_error": false,
+          "status": "done",
+          "tool": "write",
+          "ui_details": {
+            "added": 1,
+            "after": "[]",
+            "before": "",
+            "bytes": 2,
+            "created": true,
+            "language": "json",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json",
+            "removed": 0,
+            "sandbox_allowed_once": true
+          }
+        },
+        "parent_id": 11,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "done",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532013000,
+        "gen_id": 6,
+        "id": 13,
+        "kind": "assistant",
+        "meta": {
+          "finish_reason": "unknown"
+        },
+        "parent_id": 12,
+        "session_uid": "sandbox-1"
+      }
+    ],
+    "permissions": null,
+    "plugins": [],
+    "rev": 13,
+    "run": null,
+    "selection": null,
+    "session_rules": [],
+    "stage_layout": {
+      "source": "builtin",
+      "template_id": "default"
+    },
+    "steer": [],
+    "title": "",
+    "turn_summaries": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 4,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 1,
+        "uncached_in": 0
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 8,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 5,
+        "uncached_in": 0
+      },
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 13,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 9,
+        "uncached_in": 0
+      }
+    ],
+    "usage": null,
+    "view_revision": 52,
+    "wait_for": []
+  },
+  "waiting": {
+    "addr": {
+      "branch": "main",
+      "session": "sandbox-1"
+    },
+    "approvals": [],
+    "archived": false,
+    "branch_map": [
+      {
+        "ahead": 0,
+        "fork_node_id": 3,
+        "id": "main",
+        "latest_prompt": "Run the fixture",
+        "name": "main",
+        "turns": 1,
+        "updated_ms": 1781532000000
+      }
+    ],
+    "branches": [
+      {
+        "head_node_id": 3,
+        "id": "main",
+        "name": "main",
+        "rev": 3,
+        "session_uid": "sandbox-1",
+        "updated_ms": 1781532000000
+      }
+    ],
+    "context": null,
+    "file_rollback_files": [],
+    "head": 3,
+    "jobs": [],
+    "last_seq": 10,
+    "models": [],
+    "nodes": [
+      {
+        "blobs": [],
+        "body": "Run the fixture",
+        "call_id": null,
+        "call_node_id": null,
+        "created_ms": 1781532001000,
+        "gen_id": null,
+        "id": 1,
+        "kind": "user",
+        "meta": null,
+        "parent_id": null,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "{\"content\":\"[]\",\"path\":\"/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json\"}",
+        "call_id": "op-0",
+        "call_node_id": null,
+        "created_ms": 1781532002000,
+        "gen_id": 1,
+        "id": 2,
+        "kind": "tool_call",
+        "meta": {
+          "args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "thought": null,
+          "tool": "write"
+        },
+        "parent_id": 1,
+        "session_uid": "sandbox-1"
+      },
+      {
+        "blobs": [],
+        "body": "target is outside the permitted roots",
+        "call_id": "op-0",
+        "call_node_id": 2,
+        "created_ms": 1781532003000,
+        "gen_id": null,
+        "id": 3,
+        "kind": "tool_result",
+        "meta": {
+          "approval_source": {
+            "kind": "auto"
+          },
+          "duration_ms": 120,
+          "final_args": {
+            "content": "[]",
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+          },
+          "is_error": true,
+          "status": "failed",
+          "tool": "write",
+          "ui_details": {
+            "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json",
+            "sandbox": {
+              "denials": [
+                {
+                  "access": "write",
+                  "backend": "seatbelt",
+                  "denied_op": "filesystem",
+                  "exit_code": null,
+                  "protected": false,
+                  "stderr_excerpt": "",
+                  "target_hint": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache/index-of-reviewed-files.json"
+                }
+              ],
+              "grant": {
+                "adds": [
+                  {
+                    "kind": "write",
+                    "path": "/Users/dev/.local/share/demo-tool/workspaces/release-checklist/cache"
+                  }
+                ],
+                "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+              },
+              "kind": "policy_denied",
+              "policy": {
+                "additional_writable_roots": [],
+                "allow_network": false,
+                "denied_read_paths": [
+                  "/Users/dev/.ssh",
+                  "/home/dev/.ssh",
+                  "/home/dev/.aws",
+                  "/home/dev/.gnupg"
+                ],
+                "mode": "workspace-write",
+                "workspace_root": "/Users/dev/notes"
+              }
+            }
+          }
+        },
+        "parent_id": 2,
+        "session_uid": "sandbox-1"
+      }
+    ],
+    "permissions": null,
+    "plugins": [],
+    "rev": 3,
+    "run": {
+      "epoch": 1,
+      "id": 1,
+      "owner": "fixture",
+      "principal": "root:1",
+      "started_ms": 1781532001000,
+      "status": "parked",
+      "turn_key": "fixture"
+    },
+    "selection": null,
+    "session_rules": [],
+    "stage_layout": {
+      "source": "builtin",
+      "template_id": "default"
+    },
+    "steer": [],
+    "title": "",
+    "turn_summaries": [
+      {
+        "cache_read": 0,
+        "cache_write": 0,
+        "changed_files": [],
+        "duration_ms": 120,
+        "model": "",
+        "prompt_tokens": 0,
+        "tip_node_id": 3,
+        "tokens_out": 0,
+        "tool_count": 1,
+        "turn_node_id": 1,
+        "uncached_in": 0
+      }
+    ],
+    "usage": null,
+    "view_revision": 11,
+    "wait_for": [
+      {
+        "kind": "approval",
+        "request_id": 2
+      }
+    ]
+  }
+}

@@ -929,6 +929,7 @@ pub fn render_workbench_frame(
             deck_rect.h = anim_h;
         }
         let deck_running = pulse_works
+            || app.state.has_pending_sandbox_grant()
             || app
                 .state
                 .active_branch_id()

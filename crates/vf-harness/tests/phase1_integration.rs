@@ -12,18 +12,21 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use vf_harness::builtin::guard::{CoreGuard, PermissionMode};
-use vf_harness::builtin::tools::core_tools_with_sandbox_policy;
+use vf_harness::builtin::tools::{core_tools_with_sandbox_backend, core_tools_with_sandbox_policy};
 use vf_harness::ext::breaker::Health;
 use vf_harness::ext::reload::{PluginHost, PluginPreview};
 use vf_harness::ext::trust::TrustStore;
-use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry};
+use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry, Tool};
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
 use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, SessionKernel,
 };
-use vf_harness::sandbox::{SandboxKind, SandboxMode, SandboxPolicy, default_backend};
+use vf_harness::sandbox::{
+    PROVIDER_RUNNER_FAILURE_CODE, ProviderBackend, ProviderLaunch, ProviderRequest, SandboxError,
+    SandboxKind, SandboxMode, SandboxPolicy, SandboxProvider, default_backend,
+};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
 
@@ -86,9 +89,17 @@ impl Harness {
         policy: Option<SandboxPolicy>,
         handshake_timeout: Option<Duration>,
     ) -> Self {
+        Self::with_tools(workspace, core_tools_with_sandbox_policy(policy), handshake_timeout).await
+    }
+
+    async fn with_tools(
+        workspace: TempDir,
+        tools: Vec<Arc<dyn Tool>>,
+        handshake_timeout: Option<Duration>,
+    ) -> Self {
         let data = tempfile::tempdir().unwrap();
         let model = Arc::new(Script::default());
-        let mut items: Vec<_> = core_tools_with_sandbox_policy(policy)
+        let mut items: Vec<_> = tools
             .into_iter()
             .map(|tool| Contribution {
                 origin: Origin::Core,
@@ -975,4 +986,117 @@ async fn short_handshake_timeout_rejects_stalled_worker_without_persisting_trust
             .unwrap()
     );
     assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());
+}
+
+/// Runs the shell command as is, so one script gives the same outcome on every platform.
+struct Passthrough;
+
+impl SandboxProvider for Passthrough {
+    fn prepare(&self, input: ProviderRequest<'_>) -> Result<ProviderLaunch, SandboxError> {
+        Ok(ProviderLaunch {
+            program: "/usr/bin/env".into(),
+            args: std::iter::once(input.program.to_str().unwrap().to_owned())
+                .chain(input.args.iter().cloned())
+                .collect(),
+            policy: input.policy.clone(),
+        })
+    }
+}
+
+fn normalize_sandbox_fixture(value: &mut Value, names: &[(String, &str)]) {
+    match value {
+        Value::String(text) => {
+            for (from, to) in names {
+                *text = text.replace(from, to);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| normalize_sandbox_fixture(item, names)),
+        Value::Object(fields) => {
+            let id = fields.get("id").and_then(Value::as_i64).unwrap_or(0);
+            for (key, value) in fields {
+                match key.as_str() {
+                    "fingerprint" => *value = json!("0123456789abcdef".repeat(4)),
+                    "backend" => *value = json!("seatbelt"),
+                    "duration_ms" => *value = json!(120),
+                    "owner" | "turn_key" if value.is_string() => *value = json!("fixture"),
+                    _ if key.ends_with("_ms") && value.is_number() => *value = json!(1_781_532_000_000 + 1000 * id),
+                    _ => normalize_sandbox_fixture(value, names),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn sandbox_outcomes_match_the_web_protocol_fixture() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    fs::create_dir(home_path.join(".ssh")).unwrap();
+    fs::write(home_path.join(".ssh/config"), "fixture").unwrap();
+    let cache = home_path.join(".local/share/demo-tool/workspaces/release-checklist/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let write = json!({"path": cache.join("index-of-reviewed-files.json"), "content": "[]"});
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    for (script, line, code) in [
+        ("sync-cache.sh", "touch: /usr/local/share/demo-tool: Operation not permitted", 1),
+        ("publish-notes.sh", "the runner lost its connection", PROVIDER_RUNNER_FAILURE_CODE),
+    ] {
+        fs::write(root.join(script), format!("echo '{line}' >&2\nexit {code}\n")).unwrap();
+    }
+    let mut policy = SandboxPolicy::workspace_write(root.to_str().unwrap());
+    policy.denied_read_paths.push(home_path.join(".ssh").to_str().unwrap().into());
+    let backend = Arc::new(ProviderBackend::new(SandboxKind::Container, Passthrough).unwrap());
+    let h = Harness::with_tools(workspace, core_tools_with_sandbox_backend(Some(policy), backend), None).await;
+    let snapshot = |addr: &SessionAddr| serde_json::to_value(h.kernel.snapshot(addr).unwrap()).unwrap();
+
+    let mut run = h.prompt(&h.addr, "write", write.clone()).await;
+    let (call, _, _) = result(&mut run).await;
+    let waiting = snapshot(&h.addr);
+    h.action(&h.addr, "sandbox_keep_denied", json!({"call_node_id": call})).await.unwrap();
+    let kept = event(&mut run, |event| {
+        matches!(event, ServerEvent::DocPatch { scope, .. } if scope == "tool_live")
+    })
+    .await;
+    done(&mut run).await;
+    let mut run = h.prompt(&h.addr, "bash", json!({"command": "sh sync-cache.sh"})).await;
+    result(&mut run).await;
+    done(&mut run).await;
+    let mut run = h.prompt(&h.addr, "write", write).await;
+    let (call, _, meta) = result(&mut run).await;
+    let grant = &meta["ui_details"]["sandbox"]["grant"];
+    h.action(&h.addr, "sandbox_allow_once", json!({"call_node_id": call, "grant": grant})).await.unwrap();
+    done(&mut run).await;
+    let settled = snapshot(&h.addr);
+
+    let mut addrs = vec![h.addr.clone()];
+    for _ in 0..2 {
+        addrs.push(h.kernel.open(root.clone(), HostInjection::default()).await.unwrap());
+    }
+    let mut run = h.prompt(&addrs[1], "read", json!({"path": home_path.join(".ssh/config")})).await;
+    result(&mut run).await;
+    let protected = snapshot(&addrs[1]);
+    let mut run = h.prompt(&addrs[2], "bash", json!({"command": "sh publish-notes.sh"})).await;
+    result(&mut run).await;
+    done(&mut run).await;
+    let failed = snapshot(&addrs[2]);
+
+    let mut fixture = json!({
+        "waiting": waiting, "kept": kept, "settled": settled, "protected": protected, "failed": failed,
+    });
+    let mut names = vec![
+        (root.to_str().unwrap().to_owned(), "/Users/dev/notes"),
+        (home_path.to_str().unwrap().to_owned(), "/Users/dev"),
+    ];
+    names.extend(std::env::var("HOME").ok().map(|home| (home, "/home/dev")));
+    names.extend(addrs.iter().zip(["sandbox-1", "sandbox-2", "sandbox-3"]).map(|(addr, name)| (addr.session.clone(), name)));
+    normalize_sandbox_fixture(&mut fixture, &names);
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap());
+    if let Some(dir) = std::env::var_os("VF_SANDBOX_FIXTURE_DIR") {
+        fs::write(PathBuf::from(dir).join("sandbox-protocol.json"), rendered).unwrap();
+    } else {
+        assert_eq!(rendered, include_str!("../../../web/fixtures/sandbox-protocol.json"));
+    }
 }

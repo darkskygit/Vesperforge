@@ -1254,6 +1254,18 @@ impl VfWebApp {
             self.palette_query.clear();
             return;
         }
+        if let Some(snapshot) = crate::demo::sandbox_snapshot(name) {
+            self.demo = crate::demo::DemoOverride::default();
+            self.now_ms = crate::demo::NOW_MS;
+            self.local_clock_ms = crate::demo::TEAM_WALL_MS;
+            self.fixture_wall_ms = Some(self.local_clock_ms);
+            self.right_stage = Default::default();
+            let steps: Vec<i64> = snapshot.nodes.iter().filter(|node| node.kind == NodeKind::ToolCall).map(|node| node.id).collect();
+            self.load_path_snapshot(snapshot);
+            self.render_frame(1440.0, 900.0, 1.0);
+            self.fold.step_overrides.extend(steps.into_iter().map(|id| (id, true)));
+            return;
+        }
         let demo = crate::demo::load_demo(name, self.mode);
         self.now_ms = crate::demo::NOW_MS;
         self.local_clock_ms = if demo.team_snapshot.is_some() { crate::demo::TEAM_WALL_MS }
@@ -3024,6 +3036,11 @@ impl VfWebApp {
         {
             self.set_focused_node(Some(ret));
         }
+        if self.dialogs.is_open()
+            && let Some(ret) = self.dialogs.prune_stale_elevation(|call| self.state.sandbox_answerable(call), self.now_ms)
+        {
+            self.set_focused_node(Some(ret));
+        }
         if is_trust_patch {
             self.sync_project_declarations();
             self.enqueue_pending_trust_if_idle();
@@ -3680,22 +3697,24 @@ impl VfWebApp {
             outside(bounds).then(|| (req.call_node_id, req.question.question.clone()))
         });
         // The bar points at an approval only while none of the drawn approval cards is in view.
-        let drawn: Vec<(&ApprovalId, (f32, f32))> = self
+        let bounds = |call_id: i64| self.fold.approval_card_bounds.get(&call_id).copied();
+        let drawn: Vec<(ApprovalId, (f32, f32))> = self
             .state
             .pending_approvals()
             .into_iter()
-            .filter_map(|(call_id, _)| {
-                Some((self.state.visible_approval(call_id)?, *self.fold.approval_card_bounds.get(&call_id)?))
-            })
+            .filter_map(|(call_id, _)| Some((self.state.visible_approval(call_id)?.clone(), bounds(call_id)?)))
+            .chain(self.state.active_sandbox_denials().into_iter().filter_map(|call_node_id| {
+                Some((ApprovalId { call_node_id, fingerprint: "sandbox".to_owned() }, bounds(call_node_id)?))
+            }))
             .collect();
-        let approval = (!drawn.iter().any(|&(_, bounds)| !outside(bounds)))
+        let approval = drawn.iter().all(|&(_, bounds)| outside(bounds))
             .then(|| {
                 drawn.iter()
-                    .find(|(approval, _)| self.focused_approval.as_ref() == Some(*approval))
+                    .find(|(approval, _)| self.focused_approval.as_ref() == Some(approval))
                     .or(drawn.first())
             })
             .flatten()
-            .and_then(|(approval, _)| self.state.hidden_approval(approval.call_node_id));
+            .and_then(|(approval, _)| self.state.hidden_approval(approval));
         let changed = self.state.question_out_of_view != question || self.state.approval_out_of_view != approval;
         self.needs_rerender |= changed;
         self.state.question_out_of_view = question;
@@ -5294,6 +5313,7 @@ impl VfWebApp {
                 self.away_busy = self.run_busy();
                 if hidden {
                     self.model_poll_at = None;
+                    self.sync_away();
                 } else {
                     self.snap_motion();
                     self.deck_pulse_started_ms = None;
@@ -6444,6 +6464,7 @@ impl VfWebApp {
         }
         let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
         let waiting = self.state.has_pending_approval()
+            || self.state.has_pending_sandbox_grant()
             || self.state.has_pending_question()
             || matches!(composer_route(&self.state, &branch), ComposerRoute::Reply { .. });
         let busy = self.run_busy();

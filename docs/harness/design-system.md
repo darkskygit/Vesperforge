@@ -473,41 +473,41 @@ diffs stay `fg2`.
 
 ## 10. Core OS sandbox denial, elevation modal and runner failure
 
-### 10.1 The two classes
+### 10.1 Waiting card and settled rows
 
 The kernel sends `ui_details.sandbox` (`policy_denied` or `sandbox_failure`). The client renders it without parsing stderr. See
 [architecture.md](architecture.md#sandbox-denial-and-single-use-elevation-rules) for the kernel `protected`, `grant` and `fingerprint`
-rules.
+rules. A call that Plan mode blocked keeps its own row.
 
-| | `PolicyDenied` | `SandboxFailure` |
-| --- | --- | --- |
-| Capsule / Left rule | `(#) Blocked by sandbox`, `deny`, shield / 2 px `deny` | `(x) Sandbox failed`, `err`, cross / 2 px `err` |
-| Command ran | Partly, up to refused op | Unknown for container/SSH/VM, startup failures prevent run |
-| Card actions | `Keep denied`, `Allow once...` (10.3), `Copy details` | `View diagnostics`, `Retry`, `Open recovery` |
-| Elevation | Once, for this exact call and args | Never (no button, shortcut or policy link) |
+| | Waiting for you | Denied | Failed |
+| --- | --- | --- | --- |
+| Source | `policy_denied` with a `grant` while the run of this branch waits on it | Any other `policy_denied` | `sandbox_failure` |
+| Form | Card that never folds into steps | Tool row that opens | Tool row that opens |
+| Mark | `amber` shield | `red` shield, `Blocked by sandbox` | `red` cross, `Sandbox failed` |
+| Actions | `Allow once…` (10.3), `Keep denied`, `Copy details` | `Copy details` | `Copy details` |
 
-### 10.2 Denial card body (`PolicyDenied`)
+### 10.2 Denial (`PolicyDenied`)
 
 ```text
-+-- [shield] bash  ./scripts/sync.sh              2.3 s   (#) Blocked by sandbox  [Raw] --+
-|  The sandbox refused 1 operation.                                                      |
-|  No single permission would fix this, so allow once is not offered.                    |
-|  write    ~/.cache/demo-tool/index.db                              Operation not permitted
-|  Policy   Workspace write   network off   3 protected paths                            |
-|  > Details                                                                             |
-|  ------------------------------------------------------------------------------------  |
-|                                                                      [Copy details]    |
-+----------------------------------------------------------------------------------------+
++-- amber_bg, radius 10, padding 12 ------------------+
+| [shield] write was blocked by the sandbox  protected |
+| ~/.cache/demo-tool/index.db                          |
+|                                                      |
+| [Allow once…] [Keep denied]  Copy details            |
++------------------------------------------------------+
 ```
 
-- **Summary & rows**: `The sandbox refused N operation(s).` Up to 5 rows of 24 px (`read`/`write`/ `network`/`unknown` in `deny`,
-  middle-truncated mono target with `~`, optional `protected` `err` tag, OS message in `ink-3`, overflow `and N more`).
-- **Policy & Details**: Mode, network state and protected-path count (hover lists paths). Closed `Details` disclosure reveals backend, exit
-  code and up to 6 lines of `stderr_excerpt`.
-- **Footer**: 40 px above a `sep` divider, 24 px capsule buttons (`Copy details` ghost, plus `Keep denied` outline and `Allow once...`
-  `accent` fill when the kernel attaches a `grant`, such as built-in `read`/`write`/`edit` matching its frozen path). When `grant` is absent
-  (including advisory `bash` filesystem denials), show only `Copy details` and the second summary line `No single permission would fix this,
-  so allow once is not offered.` `Keep denied` removes action buttons and adds a `Kept denied` badge.
+- **Waiting card**: It shares the shell of the approval card. The mono path wraps and is never cut. `protected` appears in `red` only for a
+  protected path, and `Allow once…` is then `Secondary` instead of `Primary`. A grant that may not be offered hides only `Allow once…`.
+  Read-only views show no buttons. The composer keeps `Stop`, and a draft can steer or queue.
+- **Answer**: The first answer disables both buttons until the kernel drops the `grant`. A rejected or lost command enables them again. The
+  card becomes a denied row, and an open `Allow once…` modal closes, when the grant is gone or the run ends. `Mod+Enter` never answers it.
+- **Fork**: A branch forked after the call shows a denied row. Its runs neither bring the card back nor end the wait of the first branch.
+- **Out of view**: The Pulse Bar shows `Awaiting approval` with `Jump`. A hidden page shows the waiting mark in its title.
+- **Denied row**: The open row says `The sandbox blocked this read.` or `The sandbox blocked this write.` When the kernel only infers the
+  denial from command output, it says `The sandbox may have blocked this command.` Below come the path, cut in the middle, and one `fg2`
+  line such as `Workspace write, network off, Seatbelt`. The output and `Copy details` follow.
+- **Allowed once**: Only the kernel flag `sandbox_allowed_once` draws the `ShieldCheck` mark with the tooltip `Allowed once`.
 
 ### 10.3 Allow once modal
 
@@ -520,13 +520,13 @@ Follows the Ring 0 dialog contract (section 13). Three variants by most sensitiv
 | Protected read | `Allow reading a protected path?` | `Allow read once` (`err` fill, `on-accent`) | 1500 ms | High-risk `err` callout + mandatory checkbox before `Mod+Enter` works |
 
 Fields show `Command`, `Directory`, `Refused`, `Adds` (exact kernel `grant.adds`), `Keeps` and 16-hex `Fingerprint`. Several denials grant
-all or none. State machine: `RUNNING -> BLOCKED -> DIALOG -> RERUN (Allowed once) | KEPT_DENIED`.
+all or none. State machine: `RUNNING -> BLOCKED -> DIALOG -> RERUN (Allowed once) | DENIED`.
 
-### 10.4 Runner failure card (`SandboxFailure`)
+### 10.4 Runner failure (`SandboxFailure`)
 
-Shows `The sandbox could not start, so the command did not run.` (or check-effects warning for container/SSH/VM `runner_crashed`), plus
-`Cause` and `Next` copy for `unavailable` (Landlock ABI 3 / macOS Seatbelt), `policy_invalid` and `runner_crashed`. Actions: `View
-diagnostics`, `Retry` (disabled while streaming) and `Open recovery`. Never offers `Allow once` or `Mod+Enter`.
+The open row says `The sandbox could not start, so the command did not run.` for `unavailable` and `policy_invalid`. For `runner_crashed` it
+says `The sandbox stopped before it reported a result. The command may have run.` The output holds the reason, and `Copy details` follows it.
+A failure never offers `Allow once…`, `Keep denied` or `Mod+Enter`.
 
 ## 11. Keyboard map
 

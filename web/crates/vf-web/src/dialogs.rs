@@ -255,19 +255,18 @@ impl SecurityDialogQueue {
 
     /// Removes active and queued trust dialogs for a removed plugin.
     pub fn remove_trust_for_plugin(&mut self, plugin_id: &str, now_ms: u64) -> Option<i64> {
-        self.pending.retain(|item| {
-            !matches!(
-                item,
-                QueuedSecurityDialog::Trust(t) if t.req.plugin_id == plugin_id
-            )
-        });
-        let active_matches = self.active.as_ref().is_some_and(|active| {
-            matches!(
-                &active.payload,
-                QueuedSecurityDialog::Trust(t) if t.req.plugin_id == plugin_id
-            )
-        });
-        if active_matches {
+        self.remove_items(|item| matches!(item, QueuedSecurityDialog::Trust(t) if t.req.plugin_id == plugin_id), now_ms)
+    }
+
+    /// Removes active and queued elevation dialogs whose denial no longer waits.
+    pub fn prune_stale_elevation(&mut self, waits: impl Fn(i64) -> bool, now_ms: u64) -> Option<i64> {
+        self.remove_items(|item| matches!(item, QueuedSecurityDialog::Elevation(el) if !waits(el.call_node_id)), now_ms)
+    }
+
+    /// Returns the node that takes the focus back when the last dialog closes.
+    fn remove_items(&mut self, stale: impl Fn(&QueuedSecurityDialog) -> bool, now_ms: u64) -> Option<i64> {
+        self.pending.retain(|item| !stale(item));
+        if self.active.as_ref().is_some_and(|active| stale(&active.payload)) {
             return self.advance(now_ms);
         }
         None
@@ -354,8 +353,6 @@ pub fn classify_elevation_variant(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DialogActionOutcome {
     pub intents: Vec<ClientIntent>,
-    pub kept_denied_call_id: Option<i64>,
-    pub allowed_once_call_id: Option<i64>,
     pub trust_applying: Option<(String, String, String)>,
     pub cancelled_trust_op: Option<String>,
     pub restore_focus_node_id: Option<i64>,
@@ -482,7 +479,6 @@ pub fn trigger_safe_action(
         }
         QueuedSecurityDialog::Elevation(el) => {
             let op_id = next_op_id();
-            out.kept_denied_call_id = Some(el.call_node_id);
             out.intents.push(ClientIntent::SandboxKeepDenied {
                 session_uid: session_uid.to_owned(),
                 branch_id: branch_id.to_owned(),
@@ -534,7 +530,6 @@ pub fn trigger_approve_action(
     if let Some(active) = queue.active.take()
         && let QueuedSecurityDialog::Elevation(el) = active.payload
     {
-        out.allowed_once_call_id = Some(el.call_node_id);
         out.intents.push(ClientIntent::SandboxAllowOnce {
             session_uid: session_uid.to_owned(),
             branch_id: branch_id.to_owned(),

@@ -491,7 +491,8 @@ impl FixturePath {
             }
             StreamCard::PlanCard(card) => self.plan(card.node_id, &card.title, &card.summary, &card.items, true, ms),
             StreamCard::PlanRow(row) if !proxy => self.plan(row.node_id, &row.title, &row.summary, &row.items, row.dimmed, ms),
-            StreamCard::PlanRow(_) => {}
+            // Sandbox scenes load their kernel snapshot instead.
+            StreamCard::PlanRow(_) | StreamCard::SandboxDenial { .. } => {}
             StreamCard::AskCard(card) => {
                 let question = AskUserQuestion { question: card.question.clone(), options: card.options.clone(),
                     multiple: card.multiple, allow_custom: card.allow_custom, placeholder: None };
@@ -891,6 +892,8 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
         duration_ms: Some(ms),
         approved_by_rule: None,
         policy_blocked: false,
+        sandbox: None,
+        sandbox_allowed_once: false,
         output: String::new(),
         changed: changed.map(|(path, added, removed)| ChangedFile {
             path: path.to_owned(),
@@ -1132,6 +1135,19 @@ pub fn btw_search_fixture(name: &str) -> Option<BtwSearchFixture> {
     })
 }
 
+/// The kernel snapshot behind a sandbox scene.
+pub(crate) fn sandbox_snapshot(name: &str) -> Option<crate::state::PathSnapshot> {
+    let key = match name {
+        "sandbox-denied" => "settled",
+        "sandbox-failed" => "failed",
+        "sandbox-protected" => "protected",
+        "sandbox-waiting" => "waiting",
+        _ => return None,
+    };
+    let mut fixture: serde_json::Value = serde_json::from_str(include_str!("../../../fixtures/sandbox-protocol.json")).ok()?;
+    serde_json::from_value(fixture[key].take()).ok()
+}
+
 /// Every fixture scene by name. A name outside this list loads the active session.
 pub const DEMO_SCENES: &[&str] = &[
     "active", "apply-conflict", "apply-preflight", "approval-deny-and-steer", "approval-device", "approval-plain", "approval-split",
@@ -1205,7 +1221,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
-    "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
+    "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer",
+    "sandbox-denied", "sandbox-failed", "sandbox-protected", "sandbox-waiting", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict",
@@ -2264,6 +2281,8 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         changed: None,
                         approved_by_rule: Some("cargo test".to_owned()),
                         policy_blocked: false,
+                        sandbox: None,
+                        sandbox_allowed_once: false,
                         request_preview: None,
                         plugin_page: None,
                         live_tail: None,
@@ -3165,6 +3184,8 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 changed: None,
                 approved_by_rule: None,
                 policy_blocked: true,
+                sandbox: None,
+                sandbox_allowed_once: false,
                 request_preview: None,
                 plugin_page: None,
                 live_tail: None,
@@ -3180,6 +3201,8 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 changed: None,
                 approved_by_rule: None,
                 policy_blocked: true,
+                sandbox: None,
+                sandbox_allowed_once: false,
                 request_preview: None,
                 plugin_page: None,
                 live_tail: None,

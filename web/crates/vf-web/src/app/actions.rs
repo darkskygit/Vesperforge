@@ -458,8 +458,9 @@ impl VfWebApp {
         }
         if action == "pulse:jump_approval" {
             let card = payload
-                .split_once(':')
-                .and_then(|(call_id, _)| call_id.parse::<i64>().ok())
+                .split(':')
+                .next()
+                .and_then(|call_id| call_id.parse::<i64>().ok())
                 .and_then(|call_id| self.fold.approval_card_bounds.get(&call_id));
             if let Some(&(top, bottom)) = card {
                 // Lands on the clamped offset in one frame. At the end of the stream it follows
@@ -895,64 +896,33 @@ impl VfWebApp {
                     self.copy_frozen_args(cid, intents);
                 }
             }
-            "card:toggle_sandbox_details" => {
-                if let Ok(cid) = payload.parse::<i64>() {
-                    self.set_focused_node(Some(cid));
-                    if !self.state.sandbox_details_open.insert(cid) {
-                        self.state.sandbox_details_open.remove(&cid);
-                    }
-                }
-            }
-            "card:toggle_all_denials" => {
-                if let Ok(cid) = payload.parse::<i64>() {
-                    self.set_focused_node(Some(cid));
-                    if !self.state.sandbox_all_denials_open.insert(cid) {
-                        self.state.sandbox_all_denials_open.remove(&cid);
-                    }
-                }
-            }
             "sandbox:copy_details" => {
                 if let Ok(cid) = payload.parse::<i64>()
-                    && let Some(ov) = self.state.execs.get(&cid)
-                    && let Some(SandboxUiDetails::PolicyDenied {
-                        policy, denials, ..
-                    }) = &ov.sandbox_details
+                    && let Some(text) = crate::bridge::sandbox_copy_text(&self.state, cid)
                 {
-                    let mut lines = vec![format!("{} ({})", ov.tool_name, denials.len())];
-                    for d in denials {
-                        let op = d.access.as_deref().unwrap_or(d.denied_op.as_str());
-                        let tgt = d
-                            .target_hint
-                            .as_deref()
-                            .map(|t| abbreviate_home(t, Some(policy)))
-                            .unwrap_or_else(|| "-".to_owned());
-                        lines.push(format!("{op}: {tgt} ({})", d.stderr_excerpt));
-                    }
                     self.state.toast = Some(ToastMessage {
                         text: "Copied sandbox details".to_owned(),
                         tone: ToastTone::Default,
                     });
-                    intents.push(ClientIntent::CopyText {
-                        text: lines.join("\n"),
-                    });
+                    intents.push(ClientIntent::CopyText { text });
                 }
             }
             "sandbox:keep_denied" => {
-                if let Ok(cid) = payload.parse::<i64>()
-                    && let Some(ov) = self.state.execs.get_mut(&cid)
-                {
-                    ov.sandbox_decision = SandboxDecisionState::KeptDenied;
+                if let Ok(cid) = payload.parse::<i64>() {
                     let op_id = self.state.next_op_id();
-                    intents.push(ClientIntent::SandboxKeepDenied {
-                        session_uid,
-                        branch_id,
-                        call_node_id: cid,
-                        op_id,
-                    });
+                    if self.state.record_sandbox_op(&op_id, cid, SandboxDecisionState::KeptDenied) {
+                        intents.push(ClientIntent::SandboxKeepDenied {
+                            session_uid,
+                            branch_id,
+                            call_node_id: cid,
+                            op_id,
+                        });
+                    }
                 }
             }
             "sandbox:open_elevation" => {
                 if let Ok(cid) = payload.parse::<i64>()
+                    && self.state.sandbox_answerable(cid)
                     && let Some(ov) = self.state.execs.get(&cid)
                     && let Some(SandboxUiDetails::PolicyDenied {
                         policy,

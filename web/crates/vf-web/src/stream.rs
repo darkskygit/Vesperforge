@@ -364,6 +364,14 @@ impl CardInsets {
     }
 }
 
+/// Paints the amber card and shield of a card that waits for an answer. Returns the top of its header.
+fn shield_card(scene: &mut SceneBuilder, pal: &Palette2026, card: Rect, insets: CardInsets) -> f32 {
+    scene.fill_rect(card, pal.amber_bg, R_CARD);
+    let top = card.y + insets.top;
+    scene.icon(IconId::Shield, Rect::new(card.x + insets.left, top + 6.0, CARD_HEAD_ICON, CARD_HEAD_ICON), pal.amber, ICON_STROKE);
+    top
+}
+
 /// Shared 36 px header geometry for Command and Job cards.
 struct CommandCardHead {
     head: Rect,
@@ -570,6 +578,10 @@ pub struct ToolStep {
     pub approved_by_rule: Option<String>,
     /// True when blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`).
     pub policy_blocked: bool,
+    /// The sandbox outcome an open row explains above its output.
+    pub sandbox: Option<SandboxRow>,
+    /// The kernel reran this call under a single-use sandbox grant.
+    pub sandbox_allowed_once: bool,
     /// Structured request preview shown above the result when expanded (`memory_write` and MCP/plugins).
     pub request_preview: Option<ApprovalPreview>,
     pub plugin_page: Option<String>,
@@ -577,6 +589,13 @@ pub struct ToolStep {
     pub live_tail: Option<Arc<str>>,
     /// Wall clock timestamp when this tool call started, in ms.
     pub started_ms: u64,
+}
+
+/// A sandbox outcome that needs no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SandboxRow {
+    PolicyDenied { sentence: &'static str, path: Option<String>, protected: bool, policy_line: String },
+    Failure { sentence: &'static str },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -644,6 +663,17 @@ pub enum StreamCard {
         code: String,
         has_image: bool,
         retryable: bool,
+    },
+    /// A sandbox denial that parks the run until the reader answers.
+    SandboxDenial {
+        call_node_id: i64,
+        tool: String,
+        path: Option<String>,
+        protected: bool,
+        /// Whether the grant may be offered. Without it the card still offers `Keep denied`.
+        allow_elevation: bool,
+        /// An answer is on its way to the kernel.
+        busy: bool,
     },
     Approval {
         approval_id: String,
@@ -1156,6 +1186,7 @@ fn is_pinned(block: &TurnBlock) -> bool {
         block,
         TurnBlock::Images(_) | TurnBlock::Card(
             StreamCard::Approval { .. }
+                | StreamCard::SandboxDenial { .. }
                 | StreamCard::ErrorRecovery { .. }
                 | StreamCard::PlanCard(_)
                 | StreamCard::AskCard(_)
@@ -1558,6 +1589,9 @@ pub fn render_work_stream(
                                     if let Some(cid) = approval_id.split(':').next().and_then(|id| id.parse().ok()) {
                                         fold.approval_card_bounds.insert(cid, (card_start_y - start_y, y - start_y));
                                     }
+                                }
+                                StreamCard::SandboxDenial { call_node_id, .. } => {
+                                    fold.approval_card_bounds.insert(*call_node_id, (card_start_y - start_y, y - start_y));
                                 }
                                 _ => {}
                             }
@@ -3612,6 +3646,7 @@ fn render_step(
             };
             let expandable = step.changed.is_none()
                 && (step.request_preview.is_some()
+                    || step.sandbox.is_some()
                     || !step.output.is_empty()
                     || step.live_tail.as_ref().is_some_and(|t| !t.trim().is_empty()));
             let running_elapsed = fold.bash_running_elapsed_ms(step, now_ms);
@@ -3633,6 +3668,8 @@ fn render_step(
                 if shown > 0.0 {
                     let top = y;
                     let narrow = scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
+                    let coarse = fold.coarse_pointer;
+                    let copy_sandbox = step.sandbox.is_some() && !fold.frame_read_only;
                     y = reveal_body(scene, stage, top, shown, opened, |scene| {
                         let mut y = top;
                         let body_text = if !step.output.is_empty() {
@@ -3640,10 +3677,13 @@ fn render_step(
                         } else {
                             step.live_tail.as_deref().unwrap_or("")
                         };
-                        let has_body = step.request_preview.is_some() || !body_text.is_empty();
+                        let has_body = step.request_preview.is_some() || step.sandbox.is_some() || !body_text.is_empty();
                         if has_body {
                             scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                             detail_key(scene, y, step.node_id);
+                        }
+                        if let Some(sandbox) = &step.sandbox {
+                            y = render_sandbox_row(scene, pal, measurer, sandbox, x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size);
                         }
                         if let Some(preview) = &step.request_preview {
                             let expand_key = format!("step:{}", step.node_id);
@@ -3656,6 +3696,15 @@ fn render_step(
                             let detail = format!("{}:{}", turn.node_id, step.node_id);
                             y = render_tool_output(scene, pal, measurer, body_text, step.tool == "bash",
                                 x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size, Some(&detail), key_size.max(20.0), 14);
+                        }
+                        if copy_sandbox {
+                            let copy = ButtonSpec::new(ButtonKind::Ghost.style(), "Copy details");
+                            let r = Rect::new(x + STEP_CHEVRON_SLOT, y + if coarse { 8.0 } else { 0.0 }, copy.width(measurer), 28.0);
+                            copy.render(scene, pal, measurer, r, Some(ButtonHit {
+                                target: Some(button_target(r, coarse)),
+                                ..ButtonHit::new("sandbox:copy_details", step.node_id.to_string())
+                            }));
+                            y = r.bottom() + if coarse { 8.0 } else { 6.0 };
                         }
                         y
                     })
@@ -4039,6 +4088,13 @@ fn render_tool_row(
         };
         line.right_text(scene, measurer, &elapsed, pal.fg3, meta_tm);
     }
+    // The sandbox takes the failure mark over, with the outcome as its tooltip.
+    let (fail_icon, fail_tip) = match step.sandbox {
+        Some(SandboxRow::PolicyDenied { .. }) => (IconId::Shield, "Blocked by sandbox"),
+        Some(SandboxRow::Failure { .. }) => (IconId::X, "Sandbox failed"),
+        None => (IconId::X, ""),
+    };
+    let mut fail_rect = None;
     let status_mark = |line: &mut StepRow, scene: &mut SceneBuilder, id: IconId| {
         let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
         scene.icon(id, r, pal.fg3, ICON_STROKE);
@@ -4046,6 +4102,8 @@ fn render_tool_row(
     };
     let plan_blocked_rect = step.policy_blocked.then(|| status_mark(&mut line, scene, IconId::Eye));
     let rule_shield_rect = step.approved_by_rule.as_ref().map(|_| status_mark(&mut line, scene, IconId::ShieldCheck));
+    let allowed_rect = (step.sandbox_allowed_once && step.approved_by_rule.is_none())
+        .then(|| status_mark(&mut line, scene, IconId::ShieldCheck));
     if let Some(change) = &step.changed
         && (change.added > 0 || change.removed > 0)
     {
@@ -4065,7 +4123,8 @@ fn render_tool_row(
         }
         ToolStatus::Failed => {
             let r = line.take_right(FAIL_MARK).centered(FAIL_MARK, FAIL_MARK);
-            scene.icon(IconId::X, r, pal.red, ICON_STROKE);
+            scene.icon(fail_icon, r, pal.red, ICON_STROKE);
+            fail_rect = step.sandbox.is_some().then_some(r);
         }
         ToolStatus::Done => {}
     }
@@ -4086,14 +4145,14 @@ fn render_tool_row(
             // The compact face is smaller than the row, so the key's whole slot takes the press.
             crate::ui::ButtonHit { target: Some(rect), ..crate::ui::ButtonHit::new("view:page", page) }, ("Open plugin receipts", None));
     }
-    if let Some(eye_r) = plan_blocked_rect {
-        crate::ui::inert_with_tooltip(
-            scene,
-            eye_r,
-            &format!("step:plan_blocked:{}", step.node_id),
-            "step:plan_blocked",
-            "Blocked in Plan",
-        );
+    for (rect, action, tip) in [
+        (plan_blocked_rect, "step:plan_blocked", "Blocked in Plan"),
+        (fail_rect, "step:sandbox", fail_tip),
+        (allowed_rect, "step:allowed_once", "Allowed once"),
+    ] {
+        if let Some(rect) = rect {
+            crate::ui::inert_with_tooltip(scene, rect, &format!("{action}:{}", step.node_id), action, tip);
+        }
     }
     if let (Some(shield_r), Some(rule)) = (rule_shield_rect, &step.approved_by_rule) {
         crate::ui::hit_with_tooltip(scene, shield_r, "composer:perm_menu", "", rule.clone(), None);
@@ -4101,6 +4160,48 @@ fn render_tool_row(
     row.bottom()
 }
 
+/// The hit target of a 28 px button, 44 px high for touch.
+fn button_target(r: Rect, coarse: bool) -> Rect {
+    if coarse { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r }
+}
+
+/// What the sandbox did, above the output of an open step.
+fn render_sandbox_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    row: &SandboxRow,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let (ui_tm, mono_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Mono.metrics(), TypeRole::Meta.metrics());
+    let (SandboxRow::PolicyDenied { sentence, .. } | SandboxRow::Failure { sentence }) = row;
+    for line in measurer.wrap_lines(sentence, w, ui_tm.size, false, FontWeight::Regular) {
+        crate::ui::label(scene, x, y, line, pal.fg1, ui_tm, FontWeight::Regular, w);
+        y += ui_tm.line_height;
+    }
+    if let SandboxRow::PolicyDenied { path, protected, policy_line, .. } = row {
+        if let Some(path) = path {
+            let tag_w = if *protected { measurer.measure_width(PROTECTED, meta_tm.size, false, FontWeight::Regular) } else { 0.0 };
+            let path_w = w - if *protected { tag_w + 8.0 } else { 0.0 };
+            let shown = crate::perm_rules::truncate_middle(measurer, path, mono_tm.size, mono_tm.mono, FontWeight::Regular, path_w);
+            crate::ui::label(scene, x, y, shown, pal.fg2, mono_tm, FontWeight::Regular, path_w);
+            if *protected {
+                label_in(scene, Rect::new(x + w - tag_w - 2.0, y, tag_w + 2.0, mono_tm.line_height), PROTECTED, pal.red, meta_tm, FontWeight::Regular, TextAlign::Right);
+            }
+            y += mono_tm.line_height;
+        }
+        for line in measurer.wrap_lines(policy_line, w, meta_tm.size, false, FontWeight::Regular) {
+            crate::ui::label(scene, x, y, line, pal.fg2, meta_tm, FontWeight::Regular, w);
+            y += meta_tm.line_height;
+        }
+    }
+    y + 6.0
+}
+
+/// Marks a path the sandbox policy protects, such as a key folder.
+const PROTECTED: &str = "protected";
 
 /// Output well of an open step: the first lines, or for a command the last lines.
 #[allow(clippy::too_many_arguments)]
@@ -4691,10 +4792,7 @@ fn render_stream_card(
             let extra_rows = if ds.is_some() { ds_row } else { deny_row } as f32;
             let card_h = insets.top + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + extra_rows * row_step + insets.bottom;
             let card = Rect::new(x, y, w, card_h);
-            scene.fill_rect(card, pal.amber_bg, R_CARD);
-
-            let hy = card.y + insets.top;
-            scene.icon(IconId::Shield, Rect::new(card.x + insets.left, hy + 6.0, CARD_HEAD_ICON, CARD_HEAD_ICON), pal.amber, ICON_STROKE);
+            let hy = shield_card(scene, pal, card, insets);
             for (i, line) in title_lines.iter().enumerate() {
                 scene.text(insets.title_x(card.x), hy + 2.0 + i as f32 * title_tm.line_height, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
             }
@@ -4719,7 +4817,7 @@ fn render_stream_card(
 
             // Action buttons (44 px hit targets under coarse pointer, visual height stays 28 px)
             let by = cmd_bottom + btn_top_gap;
-            let hit_btn = |r: Rect| if coarse { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
+            let hit_btn = |r: Rect| button_target(r, coarse);
             let left_x = card.x + insets.left;
             let allow_r = Rect::new(left_x, by, allow_w, 28.0);
             let main = ButtonHit { target: Some(hit_btn(allow_r)), ..ButtonHit::new("approval:allow_once", approval_id) };
@@ -4794,6 +4892,68 @@ fn render_stream_card(
             }
 
             card.bottom()
+        }
+        StreamCard::SandboxDenial { call_node_id, tool, path, protected, allow_elevation, busy } => {
+            fold.approval_collapse.sync(&format!("approval:{call_node_id}"), true, now_ms);
+            let coarse = fold.coarse_pointer;
+            let insets = CardInsets::approval(coarse);
+            let box_w = insets.content_w(w);
+            let left_x = x + insets.left;
+            let title_tm = TypeRole::Title.metrics();
+            let (mono_tm, tag_tm) = (TypeRole::Mono.metrics(), TypeRole::Meta.metrics());
+            let tag_w = if *protected { measurer.measure_width(PROTECTED, tag_tm.size, false, FontWeight::Regular) } else { 0.0 };
+            let title_w = (x + w - insets.right - insets.title_x(x) - if *protected { tag_w + 8.0 } else { 0.0 }).max(60.0);
+            let title = crate::pause_card::wrap_lines(measurer, &format!("{tool} was blocked by the sandbox"),
+                title_tm.size, FontWeight::Medium, title_w, usize::MAX);
+            let header_h = (title.len() as f32 * title_tm.line_height + 10.0).max(30.0);
+            let path = path.as_deref().map_or_else(Vec::new, |path| wrap_segments(measurer, path, box_w, box_w, mono_tm.size));
+            let body_h = header_h + path.len() as f32 * mono_tm.line_height;
+
+            // The answer that lets the run go on comes first. A protected path never gets the accent.
+            let allow_kind = if *protected { ButtonKind::Secondary } else { ButtonKind::Primary };
+            let mut buttons = Vec::new();
+            if !fold.frame_read_only {
+                if *allow_elevation {
+                    buttons.push((allow_kind.style().disabled(*busy), "Allow once…", "sandbox:open_elevation"));
+                }
+                buttons.push((ButtonKind::Secondary.style().disabled(*busy), "Keep denied", "sandbox:keep_denied"));
+                buttons.push((ButtonKind::Ghost.style(), "Copy details", "sandbox:copy_details"));
+            }
+            let row_step = if coarse { crate::tokens::TOUCH_TARGET + 8.0 } else { 36.0 };
+            let (mut bx, mut by) = (left_x, y + insets.top + body_h + if coarse { 16.0 } else { 12.0 });
+            let buttons: Vec<_> = buttons.into_iter().map(|(style, label, action)| {
+                let spec = ButtonSpec::new(style, label);
+                let width = crate::tokens::pointer_size(spec.width(measurer), coarse);
+                if bx > left_x && bx + width > left_x + box_w {
+                    (bx, by) = (left_x, by + row_step);
+                }
+                let r = Rect::new(bx, by, width, 28.0);
+                bx = r.right() + 8.0;
+                (spec, action, r)
+            }).collect();
+            let bottom = buttons.last().map_or(y + insets.top + body_h, |(_, _, r)| r.bottom()) + insets.bottom;
+            let hy = shield_card(scene, pal, Rect::new(x, y, w, bottom - y), insets);
+            for (i, line) in title.iter().enumerate() {
+                crate::ui::label(scene, insets.title_x(x), hy + 2.0 + i as f32 * title_tm.line_height, line.as_str(), pal.fg1,
+                    title_tm, FontWeight::Medium, title_w);
+            }
+            if *protected {
+                label_in(scene, Rect::new(x + w - insets.right - tag_w - 2.0, hy + 2.0, tag_w + 2.0, title_tm.line_height), PROTECTED,
+                    pal.red, tag_tm, FontWeight::Regular, TextAlign::Right);
+            }
+            for (i, (line, end)) in path.into_iter().enumerate() {
+                let start = scene.selectable_len();
+                scene.selectable_text(Rect::new(left_x, hy + header_h + i as f32 * mono_tm.line_height, 0.0, mono_tm.line_height),
+                    &line, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
+                scene.selectable_break(start, end);
+            }
+            for (spec, action, r) in buttons {
+                spec.render(scene, pal, measurer, r, Some(ButtonHit {
+                    target: Some(button_target(r, coarse)),
+                    ..ButtonHit::new(action, call_node_id.to_string())
+                }));
+            }
+            bottom
         }
         StreamCard::PlanCard(data) => {
             fold.pause_collapse.sync(&format!("plan:{}", data.node_id), true, now_ms);
@@ -5234,6 +5394,8 @@ mod tests {
                         changed: edits.then(|| ChangedFile { path: format!("f{i}.rs"), added: 3, removed: 1 }),
                         approved_by_rule: None,
                         policy_blocked: false,
+                        sandbox: None,
+                        sandbox_allowed_once: false,
                         request_preview: None,
                         plugin_page: None,
                         live_tail: None,
@@ -5938,6 +6100,8 @@ mod tests {
             changed: None,
             approved_by_rule: None,
             policy_blocked: false,
+            sandbox: None,
+            sandbox_allowed_once: false,
             request_preview: None,
             plugin_page: None,
             live_tail: None,
@@ -6192,6 +6356,8 @@ mod tests {
             changed: None,
             approved_by_rule: None,
             policy_blocked: false,
+            sandbox: None,
+            sandbox_allowed_once: false,
             request_preview: None,
             plugin_page: None,
             live_tail: None,

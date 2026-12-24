@@ -246,12 +246,12 @@ pub fn composer_route(state: &ClientState, branch_id: &str) -> ComposerRoute {
     }
 }
 
-/// Whether `branch_id` is actively running with a known `turn_key`, enabling `Queue` and `Steer now`.
+/// Whether `branch_id` is running or waits on a sandbox denial with a known `turn_key`, enabling `Queue` and `Steer now`.
 pub fn can_queue(state: &ClientState, branch_id: &str) -> bool {
     state
         .active_runs
         .get(branch_id)
-        .is_some_and(|r| r.phase == RunPhase::Running)
+        .is_some_and(|r| r.phase == RunPhase::Running || state.branch_has_sandbox_grant(branch_id))
         && state.run_turn_key(branch_id).is_some_and(|k| !k.is_empty())
 }
 

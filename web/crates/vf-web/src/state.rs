@@ -288,7 +288,10 @@ pub struct ExecOverlay {
     pub sandbox_blocked: Option<String>,
     pub sandbox_failure: Option<String>,
     pub sandbox_details: Option<SandboxUiDetails>,
+    /// The answer sent for a grant. It disables the card buttons until the kernel drops the grant.
     pub sandbox_decision: SandboxDecisionState,
+    /// The kernel reran the call under its grant.
+    pub sandbox_allowed_once: bool,
     pub had_approval: bool,
     pub interrupted: bool,
     pub adopted_from_branch: Option<String>,
@@ -1405,6 +1408,9 @@ impl ClientIntent {
                 && target
                     .is_none_or(|(sid, bid)| *sid == session.uid && *bid == session.active_branch)
         }) else {
+            if matches!(self, Self::SandboxAllowOnce { .. } | Self::SandboxKeepDenied { .. }) {
+                state.release_sandbox_ops();
+            }
             return Ok(json!({ "kind": "stale_host_view" }));
         };
         let addr = SessionAddr {
@@ -1523,8 +1529,8 @@ pub struct ClientState {
     pub reload_success: Option<(String, String, u64)>,
     pub popover_expanded_details: BTreeSet<String>,
     pub popover_overflow_plugin: Option<String>,
-    pub sandbox_details_open: BTreeSet<i64>,
-    pub sandbox_all_denials_open: BTreeSet<i64>,
+    /// Sandbox answers in flight, as `op_id -> call_node_id`.
+    pub pending_sandbox_ops: BTreeMap<String, i64>,
     pub raw_scroll_offsets: BTreeMap<i64, usize>,
     pub pending_trust_op: Option<(String, String, String)>,
     pub last_trust_error: Option<(String, String, String)>,
@@ -1653,8 +1659,7 @@ impl ClientState {
             reload_success: None,
             popover_expanded_details: BTreeSet::new(),
             popover_overflow_plugin: None,
-            sandbox_details_open: BTreeSet::new(),
-            sandbox_all_denials_open: BTreeSet::new(),
+            pending_sandbox_ops: BTreeMap::new(),
             raw_scroll_offsets: BTreeMap::new(),
             pending_trust_op: None,
             last_trust_error: None,
@@ -1893,8 +1898,7 @@ impl ClientState {
         self.reload_success = None;
         self.popover_expanded_details.clear();
         self.popover_overflow_plugin = None;
-        self.sandbox_details_open.clear();
-        self.sandbox_all_denials_open.clear();
+        self.pending_sandbox_ops.clear();
         self.raw_scroll_offsets.clear();
         self.pending_trust_op = None;
         self.last_trust_error = None;
@@ -2234,6 +2238,14 @@ impl ClientState {
             self.rollback_rows.entry(row.node_id).or_default().push(row);
         }
         self.wait_for = snap.run.as_ref().map(|run| (run.id, snap.wait_for.clone()));
+        // A snapshot path has no run ids. A fork shares the denied call, so only the wait says whose it is.
+        if let Some((run_id, edges)) = &self.wait_for {
+            for call in edges.iter().filter(|edge| edge.kind == WaitKind::Approval).filter_map(|edge| edge.request_id) {
+                if let Some(overlay) = self.execs.get_mut(&call).filter(|overlay| overlay.sandbox_offer().is_some()) {
+                    overlay.record.run_id = *run_id;
+                }
+            }
+        }
         if let Some(run) = snap.run {
             let phase = match run.status.as_str() {
                 "running" => RunPhase::Running,
@@ -2456,7 +2468,10 @@ impl ClientState {
                     && let Some(overlay) = self.execs.get_mut(&call_node_id)
                 {
                     merge_json_object(&mut overlay.ui_details, &value);
-                    overlay.sandbox_details = parse_sandbox_details(&overlay.ui_details);
+                    overlay.sync_sandbox();
+                    if overlay.sandbox_decision == SandboxDecisionState::None {
+                        self.pending_sandbox_ops.retain(|_, call| *call != call_node_id);
+                    }
                     return;
                 }
                 if scope == "plugin_trust" {
@@ -2532,7 +2547,9 @@ impl ClientState {
                 }
                 let pending_summary = phase == RunPhase::Running && self.pending_summary_branch.as_deref() == Some(&branch_id);
                 let mut cleared_wait = false;
+                let mut current = false;
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
+                    current = true;
                     active.phase = phase;
                     if matches!(phase, RunPhase::Running | RunPhase::Parked)
                         && let Some(key) = turn_key
@@ -2570,6 +2587,9 @@ impl ClientState {
                         | RunPhase::Fenced
                 ) {
                     self.pending_questions.retain(|_, q| q.run_id != run_id);
+                    if current {
+                        self.end_sandbox_offers(run_id);
+                    }
                     for overlay in self.execs.values_mut() {
                         if overlay.record.run_id == run_id
                             && (overlay.needs_approval
@@ -2637,6 +2657,7 @@ impl ClientState {
                         sandbox_failure: None,
                         sandbox_details: None,
                         sandbox_decision: SandboxDecisionState::None,
+                        sandbox_allowed_once: false,
                         had_approval: status == ExecStatus::Awaiting,
                         interrupted: false,
                         adopted_from_branch: None,
@@ -2881,6 +2902,7 @@ impl ClientState {
         match resp {
             ActionResponse::Accepted { op_id, rev } => {
                 self.view_revision = self.view_revision.max(rev);
+                self.pending_sandbox_ops.remove(&op_id);
                 if let Some((pending_op, pid, hash)) = &self.pending_trust_op
                     && pending_op == &op_id
                 {
@@ -2900,6 +2922,7 @@ impl ClientState {
                 current_revision,
             } => {
                 self.view_revision = self.view_revision.max(current_revision);
+                self.release_sandbox_ops();
                 let msg = format!(
                     "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
                 );
@@ -2917,6 +2940,7 @@ impl ClientState {
                 });
             }
             ActionResponse::Rejected { code, message } => {
+                self.release_sandbox_ops();
                 if self.fail_handoff(&message) {
                     return;
                 }
@@ -3369,6 +3393,7 @@ impl ClientState {
     /// Drops late events and probes when the stream can no longer update this address.
     pub fn fence_stream(&mut self, status: ConnectionStatus) {
         self.stream_fenced = true;
+        self.release_sandbox_ops();
         self.context_probe = None;
         self.plugin_live_state_seq.clear();
         self.connection = status;
@@ -3822,8 +3847,13 @@ impl ClientState {
     /// What the Pulse Bar may show for a pending approval whose card is out of view. Only a shell
     /// call previews its command. Only a plain `bash` call of this branch, with no reason and no
     /// scope beyond its tool, may be allowed from the bar.
-    pub(crate) fn hidden_approval(&self, call_id: i64) -> Option<HiddenApproval> {
-        let approval = self.visible_approval(call_id)?.clone();
+    pub(crate) fn hidden_approval(&self, approval: &ApprovalId) -> Option<HiddenApproval> {
+        let call_id = approval.call_node_id;
+        if self.visible_approval(call_id) != Some(approval) {
+            // A sandbox denial has no command to show and is answered on its card.
+            return Some(HiddenApproval { approval: approval.clone(), command: String::new(), allow_inline: false });
+        }
+        let approval = approval.clone();
         let exec = self.execs.get(&call_id)?;
         let tool = exec.tool_name.as_str();
         let command = if matches!(tool, "bash" | "job_start") {
@@ -3839,6 +3869,81 @@ impl ClientState {
             && exec.approval_reason.as_deref().is_none_or(|reason| reason.trim().is_empty())
             && self.approval_scope_tags.get(&call_id).is_none_or(|tags| tags.iter().all(|tag| tag == tool));
         Some(HiddenApproval { approval, command, allow_inline })
+    }
+
+    /// Whether a run of `branch_id` is running or parked, apart from a branch summary run.
+    pub(crate) fn turn_run_alive(&self, branch_id: &str) -> bool {
+        self.active_runs.get(branch_id).is_some_and(|run| matches!(run.phase, RunPhase::Running | RunPhase::Parked))
+            && !self.run_is_summary(branch_id)
+    }
+
+    /// Whether the live run of `branch_id` itself waits on the sandbox denial of `call`. A fork
+    /// keeps the denied call on its path, but its own runs never wait on it.
+    pub(crate) fn sandbox_waits(&self, branch_id: &str, call: i64) -> bool {
+        self.turn_run_alive(branch_id)
+            && self.active_runs.get(branch_id).zip(self.execs.get(&call)).is_some_and(|(run, overlay)| {
+                overlay.sandbox_offer().is_some() && overlay.record.run_id == run.run_id
+            })
+    }
+
+    /// Calls of `branch_id` whose sandbox denial waits for the reader. The grant never enters
+    /// `pending_approval`, so approval shortcuts cannot answer it.
+    pub(crate) fn branch_sandbox_denials(&self, branch_id: &str) -> Vec<i64> {
+        let waits = |call: &i64| self.sandbox_waits(branch_id, *call);
+        if self.is_read_only_member() || !self.execs.keys().any(waits) {
+            return Vec::new();
+        }
+        self.branch_path(branch_id).iter().map(|node| node.id).filter(waits).collect()
+    }
+
+    pub(crate) fn branch_has_sandbox_grant(&self, branch_id: &str) -> bool {
+        !self.branch_sandbox_denials(branch_id).is_empty()
+    }
+
+    pub(crate) fn active_sandbox_denials(&self) -> Vec<i64> {
+        self.branch_sandbox_denials(self.active_branch_id().unwrap_or("main"))
+    }
+
+    pub(crate) fn has_pending_sandbox_grant(&self) -> bool {
+        !self.active_sandbox_denials().is_empty()
+    }
+
+    /// Whether the reader may answer the sandbox denial of `call`: it waits and no answer is on its way.
+    pub(crate) fn sandbox_answerable(&self, call: i64) -> bool {
+        self.active_sandbox_denials().contains(&call)
+            && self.execs.get(&call).is_some_and(|overlay| overlay.sandbox_decision == SandboxDecisionState::None)
+    }
+
+    /// Drops the offers of an ended run. The kernel drops them with the run and sends no patch.
+    fn end_sandbox_offers(&mut self, run_id: i64) {
+        for (call, overlay) in &mut self.execs {
+            if overlay.record.run_id == run_id && overlay.sandbox_offer().is_some() {
+                overlay.ui_details["sandbox"]["grant"] = Value::Null;
+                overlay.sync_sandbox();
+                self.pending_sandbox_ops.retain(|_, pending| pending != call);
+            }
+        }
+    }
+
+    /// Records an answer to a waiting sandbox denial. Returns false when it takes no answer.
+    pub(crate) fn record_sandbox_op(&mut self, op_id: &str, call: i64, decision: SandboxDecisionState) -> bool {
+        if !self.sandbox_answerable(call) {
+            return false;
+        }
+        if let Some(overlay) = self.execs.get_mut(&call) {
+            overlay.sandbox_decision = decision;
+        }
+        self.pending_sandbox_ops.insert(op_id.to_owned(), call);
+        true
+    }
+
+    /// Makes the buttons of every unanswered sandbox command work again.
+    fn release_sandbox_ops(&mut self) {
+        for call in std::mem::take(&mut self.pending_sandbox_ops).into_values() {
+            if let Some(overlay) = self.execs.get_mut(&call) {
+                overlay.sandbox_decision = SandboxDecisionState::None;
+            }
+        }
     }
 
     pub(crate) fn visible_approval(&self, call_id: i64) -> Option<&ApprovalId> {
@@ -3907,7 +4012,10 @@ impl ClientState {
         if edges.iter().any(|edge| edge.kind == WaitKind::Question) || self.has_pending_question() {
             return Some(RunWait::Question);
         }
-        if edges.iter().any(|edge| edge.kind == WaitKind::Approval) || self.has_pending_approval() {
+        if edges.iter().any(|edge| edge.kind == WaitKind::Approval)
+            || self.has_pending_approval()
+            || self.branch_has_sandbox_grant(branch_id)
+        {
             return Some(RunWait::Approval);
         }
         None
@@ -3999,6 +4107,7 @@ impl ClientState {
             sandbox_failure: None,
             sandbox_details: None,
             sandbox_decision: SandboxDecisionState::None,
+            sandbox_allowed_once: false,
             had_approval: rec.status == ExecStatus::Awaiting,
             interrupted: false,
             adopted_from_branch: None,
@@ -4093,6 +4202,7 @@ impl ClientState {
                         .map(ToOwned::to_owned),
                     sandbox_details: parse_sandbox_details(&ui_details),
                     sandbox_decision: SandboxDecisionState::None,
+                    sandbox_allowed_once: false,
                     had_approval: status == ExecStatus::Awaiting
                         || meta
                             .get("needs_approval")
@@ -4163,6 +4273,7 @@ impl ClientState {
                     sandbox_failure: None,
                     sandbox_details: None,
                     sandbox_decision: SandboxDecisionState::None,
+                    sandbox_allowed_once: false,
                     had_approval: false,
                     interrupted: false,
                     adopted_from_branch: None,
@@ -4264,15 +4375,7 @@ impl ClientState {
                 if let Some(r) = meta.get("sandbox_failure").and_then(Value::as_str) {
                     overlay.sandbox_failure = Some(r.to_owned());
                 }
-                overlay.sandbox_details = parse_sandbox_details(&overlay.ui_details);
-                if overlay
-                    .ui_details
-                    .get("sandbox_allowed_once")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    overlay.sandbox_decision = SandboxDecisionState::AllowedOnce;
-                }
+                overlay.sync_sandbox();
                 if meta
                     .get("interrupted")
                     .and_then(Value::as_bool)
@@ -4439,6 +4542,25 @@ fn merge_json_object(target: &mut Value, patch: &Value) {
     if let (Value::Object(dst), Value::Object(src)) = (target, patch) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+impl ExecOverlay {
+    /// The single-use grant the kernel offers for this call.
+    pub(crate) fn sandbox_offer(&self) -> Option<&SandboxGrant> {
+        match &self.sandbox_details {
+            Some(SandboxUiDetails::PolicyDenied { grant, .. }) => grant.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Reads the sandbox outcome from `ui_details`. An answer settles once the grant is gone.
+    fn sync_sandbox(&mut self) {
+        self.sandbox_details = parse_sandbox_details(&self.ui_details);
+        self.sandbox_allowed_once = self.ui_details.get("sandbox_allowed_once") == Some(&Value::Bool(true));
+        if self.sandbox_offer().is_none() {
+            self.sandbox_decision = SandboxDecisionState::None;
         }
     }
 }
