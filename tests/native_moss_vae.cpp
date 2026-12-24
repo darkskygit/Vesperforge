@@ -493,6 +493,148 @@ bool check_vae_pipeline_modes() {
     return true;
 }
 
+bool check_vae_upsample_2x() {
+    auto memcmp_eq = [](const Array& a_in, const Array& b_in) {
+        if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+            return false;
+        }
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        return a.nbytes() == b.nbytes() &&
+               (a.nbytes() == 0 || std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0);
+    };
+    auto stock_upsample = [](const Array& x) {
+        return mx::repeat(mx::repeat(x, 2, 1), 2, 2);
+    };
+
+    for (const auto dt : {mx::float32, mx::bfloat16, mx::float16}) {
+        const std::vector<mx::Shape> shapes = {{1, 5, 7, 16}, {2, 3, 5, 32}};
+        for (const auto& shape : shapes) {
+            auto x = mx::astype(mx::random::normal(shape, mx::float32, mx::random::key(701)), dt);
+            mx::eval(x);
+            auto ref = stock_upsample(x);
+            const uint64_t before = vf::moss::vae_fused_upsample_count();
+            auto got = vf::moss::vae_upsample_2x(x);
+            mx::eval(ref, got);
+            if (vf::moss::vae_fused_upsample_count() != before + 1 || !memcmp_eq(got, ref)) {
+                std::fputs("vae_upsample_2x GPU positive parity failed\n", stderr);
+                return false;
+            }
+        }
+    }
+
+    // Finite extremes, negative zero, and isolated qNaN in separate rows.
+    {
+        std::vector<float> raw(1 * 4 * 5 * 8, 0.25f);
+        raw[0] = 1e30f;
+        raw[1] = -1e30f;
+        raw[2] = std::bit_cast<float>(0x80000000u);
+        raw[3] = 1e-30f;
+        raw[3 * 5 * 8 + 0] = std::bit_cast<float>(0x7fc01234u);
+        Array x(raw.data(), {1, 4, 5, 8}, mx::float32);
+        mx::eval(x);
+        auto ref = stock_upsample(x);
+        const uint64_t before = vf::moss::vae_fused_upsample_count();
+        auto got = vf::moss::vae_upsample_2x(x);
+        mx::eval(ref, got);
+        auto ref_finite = mx::slice(ref, {0, 0, 0, 0}, {1, 6, 10, 8});
+        auto got_finite = mx::slice(got, {0, 0, 0, 0}, {1, 6, 10, 8});
+        if (vf::moss::vae_fused_upsample_count() != before + 1 || !memcmp_eq(got, ref) ||
+            !mx::all(mx::isfinite(ref_finite)).item<bool>() ||
+            !mx::all(mx::isfinite(got_finite)).item<bool>()) {
+            std::fputs("vae_upsample_2x extreme/qNaN/-0.0 parity failed\n", stderr);
+            return false;
+        }
+    }
+
+    // Unaligned 1D offset slice [1, 9) reshaped to {1, 1, 1, 8} across FP32, BF16, and FP16.
+    for (const auto dt : {mx::float32, mx::bfloat16, mx::float16}) {
+        auto flat = mx::astype(mx::random::normal({9}, mx::float32, mx::random::key(709)), dt);
+        mx::eval(flat);
+        auto unaligned = mx::reshape(mx::slice(flat, {1}, {9}), {1, 1, 1, 8});
+        mx::eval(unaligned);
+        const auto addr = reinterpret_cast<std::uintptr_t>(unaligned.data<void>());
+        const size_t align_mod = dt == mx::float32 ? 16u : 8u;
+        const size_t expected_rem = dt == mx::float32 ? 4u : 2u;
+        if (!unaligned.flags().row_contiguous || (addr % align_mod) != expected_rem) {
+            std::fputs("vae_upsample_2x unaligned slice did not preserve expected offset\n", stderr);
+            return false;
+        }
+        auto ref = stock_upsample(unaligned);
+        const uint64_t before = vf::moss::vae_fused_upsample_count();
+        auto got = vf::moss::vae_upsample_2x(unaligned);
+        if (vf::moss::vae_fused_upsample_count() != before + 1 || !memcmp_eq(got, ref)) {
+            std::fputs("vae_upsample_2x unaligned 1D slice parity failed\n", stderr);
+            return false;
+        }
+    }
+
+    // Negative guards: env=0, CPU device, < 8 elements, and C % 4 != 0.
+    {
+        auto x = mx::random::normal({1, 4, 4, 16}, mx::float32, mx::random::key(719));
+        mx::eval(x);
+        auto ref = stock_upsample(x);
+        {
+            ScopedEnvVar off("VESPERFORGE_MOSS_VAE_FUSED_UPSAMPLE", "0");
+            const uint64_t before = vf::moss::vae_fused_upsample_count();
+            auto got = vf::moss::vae_upsample_2x(x);
+            if (vf::moss::vae_fused_upsample_count() != before || !memcmp_eq(got, ref)) {
+                std::fputs("vae_upsample_2x env=0 guard failed\n", stderr);
+                return false;
+            }
+        }
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            const uint64_t before = vf::moss::vae_fused_upsample_count();
+            auto got = vf::moss::vae_upsample_2x(x);
+            auto ref_cpu = stock_upsample(x);
+            if (vf::moss::vae_fused_upsample_count() != before || !memcmp_eq(got, ref_cpu)) {
+                std::fputs("vae_upsample_2x CPU guard failed\n", stderr);
+                return false;
+            }
+        }
+        auto tiny = mx::random::normal({1, 1, 1, 4}, mx::float32, mx::random::key(727));
+        auto odd_c = mx::random::normal({1, 2, 2, 6}, mx::float32, mx::random::key(733));
+        mx::eval(tiny, odd_c);
+        const uint64_t before = vf::moss::vae_fused_upsample_count();
+        auto got_tiny = vf::moss::vae_upsample_2x(tiny);
+        auto got_odd = vf::moss::vae_upsample_2x(odd_c);
+        if (vf::moss::vae_fused_upsample_count() != before ||
+            !memcmp_eq(got_tiny, stock_upsample(tiny)) ||
+            !memcmp_eq(got_odd, stock_upsample(odd_c))) {
+            std::fputs("vae_upsample_2x small/odd-C fallback failed\n", stderr);
+            return false;
+        }
+    }
+
+    // End-to-end VAE decode exercises 3 fused upsamples on GPU and 0 when disabled.
+    {
+        const auto w = build_compact_diffusers_vae(mx::float32);
+        const auto lat = mx::random::normal({1, 2, 3, 128}, mx::float32, mx::random::key(739));
+        mx::eval(lat);
+        const uint64_t before_on = vf::moss::vae_fused_upsample_count();
+        auto d_on = vf::moss::decode_image(w, lat);
+        mx::eval(d_on.image, d_on.finite);
+        if (vf::moss::vae_fused_upsample_count() != before_on + 3) {
+            std::fputs("decode_image did not invoke 3 fused upsamples\n", stderr);
+            return false;
+        }
+        ScopedEnvVar off("VESPERFORGE_MOSS_VAE_FUSED_UPSAMPLE", "0");
+        const uint64_t before_off = vf::moss::vae_fused_upsample_count();
+        auto d_off = vf::moss::decode_image(w, lat);
+        mx::eval(d_off.image, d_off.finite);
+        if (vf::moss::vae_fused_upsample_count() != before_off ||
+            !memcmp_eq(d_on.image, d_off.image)) {
+            std::fputs("decode_image fused vs disabled upsample mismatch\n", stderr);
+            return false;
+        }
+    }
+    std::puts("MOSS VAE fused 2x upsample matches stock at 0 ULP across dtypes and guards");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -505,6 +647,7 @@ int main() {
         if (!check_group_norm_peak(activate) || !check_group_norm(activate)) return 1;
     }
     if (!check_attention_without_silu()) return 1;
+    if (!check_vae_upsample_2x()) return 1;
     if (!check_vae_pipeline_modes()) return 1;
     for (const auto dtype : {mx::bfloat16, mx::float32}) {
         for (const auto* prefix : {"", "decoder."}) {

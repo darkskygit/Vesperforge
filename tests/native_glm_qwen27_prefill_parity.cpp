@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -826,6 +827,361 @@ void test_qwen_prefill_blocks() {
     unsetenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL");
 }
 
+bool memcmp_equal(const Array& a_in, const Array& b_in) {
+    if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+        return false;
+    }
+    auto a = mx::contiguous(a_in);
+    auto b = mx::contiguous(b_in);
+    mx::eval(a, b);
+    mx::synchronize();
+    return a.nbytes() == b.nbytes() &&
+           (a.nbytes() == 0 || std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0);
+}
+
+void test_gdn_prefill_prework_vec() {
+    auto run_variant = [&](auto dense_tag, int hv, const char* tag) {
+        constexpr bool Dense = decltype(dense_tag)::value;
+        const int c = (2 * vf::gdn::key_heads + hv) * vf::gdn::dim;
+        auto weight = bf16_normal({c, vf::gdn::conv_width, 1}, 41001 + hv, 0.4f);
+        auto history = bf16_normal({vf::gdn::conv_width - 1, c}, 41002 + hv, 0.8f);
+        mx::eval(weight, history);
+
+        for (int rows : {3, 64, 67}) {
+            auto qkv = bf16_normal({rows, c}, 41100 + rows + hv, 1.0f);
+            mx::eval(qkv);
+            setenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC", "0", 1);
+            const auto vec_off_before = vf::gdn::prefill_prework_vec_calls;
+            const auto all_off_before = vf::gdn::prefill_prework_calls;
+            auto ref = vf::gdn::prefill_prework<Dense>(qkv, history, weight, 1e-6f);
+            check(vf::gdn::prefill_prework_vec_calls == vec_off_before &&
+                      vf::gdn::prefill_prework_calls == all_off_before + 1,
+                  std::string("gdn::prefill_prework env=0 counter ") + tag + " rows=" + std::to_string(rows));
+
+            unsetenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+            const auto vec_on_before = vf::gdn::prefill_prework_vec_calls;
+            const auto all_on_before = vf::gdn::prefill_prework_calls;
+            auto got = vf::gdn::prefill_prework<Dense>(qkv, history, weight, 1e-6f);
+            check(vf::gdn::prefill_prework_vec_calls == vec_on_before + 1 &&
+                      vf::gdn::prefill_prework_calls == all_on_before + 1,
+                  std::string("gdn::prefill_prework vec counter ") + tag + " rows=" + std::to_string(rows));
+            check(memcmp_equal(got.q, ref.q) && memcmp_equal(got.k, ref.k) &&
+                      memcmp_equal(got.v, ref.v) && memcmp_equal(got.tail, ref.tail),
+                  std::string("gdn::prefill_prework vec 0-ULP ") + tag + " rows=" + std::to_string(rows));
+        }
+
+        // Separate finite-extreme row, negative zero row, and isolated qNaN row.
+        {
+            constexpr int rows = 5;
+            auto base = bf16_normal({rows, c}, 41200 + hv, 0.5f);
+            auto base_u16 = mx::contiguous(mx::view(base, mx::uint16));
+            mx::eval(base_u16);
+            mx::synchronize();
+            std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + base_u16.size());
+            // Row 0: finite large and subnormal patterns that keep sumsq finite.
+            raw[0] = 0x5800u;
+            raw[1] = 0xd800u;
+            raw[2] = 0x0001u;
+            // Row 1: negative zero.
+            raw[c + 0] = 0x8000u;
+            raw[c + 1] = 0x8000u;
+            // Row 4: isolated qNaN.
+            raw[4 * c + 0] = 0x7fc0u;
+            Array qkv_ext = mx::view(Array(raw.data(), {rows, c}, mx::uint16), mx::bfloat16);
+            mx::eval(qkv_ext);
+            setenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC", "0", 1);
+            auto ref = vf::gdn::prefill_prework<Dense>(qkv_ext, history, weight, 1e-6f);
+            unsetenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+            auto got = vf::gdn::prefill_prework<Dense>(qkv_ext, history, weight, 1e-6f);
+            check(memcmp_equal(got.q, ref.q) && memcmp_equal(got.k, ref.k) &&
+                      memcmp_equal(got.v, ref.v) && memcmp_equal(got.tail, ref.tail),
+                  std::string("gdn::prefill_prework vec extreme/qNaN/-0.0 0-ULP ") + tag);
+            auto finite_q = mx::slice(got.q, {0, 0, 0, 0}, {1, 2, vf::gdn::key_heads, vf::gdn::dim});
+            check(mx::all(mx::isfinite(finite_q)).template item<bool>(),
+                  std::string("gdn::prefill_prework vec finite rows stay finite ") + tag);
+        }
+
+        // All negative-zero history and qkv with +1.0 weights to check -0.0 sign-bit parity.
+        {
+            constexpr int rows = 4;
+            Array neg_zero_scalar(uint16_t{0x8000u}, mx::uint16);
+            Array pos_one_scalar(uint16_t{0x3f80u}, mx::uint16);
+            auto nz_hist = mx::view(mx::full({vf::gdn::conv_width - 1, c}, neg_zero_scalar, mx::uint16), mx::bfloat16);
+            auto nz_qkv = mx::view(mx::full({rows, c}, neg_zero_scalar, mx::uint16), mx::bfloat16);
+            auto one_w = mx::view(mx::full({c, vf::gdn::conv_width, 1}, pos_one_scalar, mx::uint16), mx::bfloat16);
+            mx::eval(nz_hist, nz_qkv, one_w);
+            setenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC", "0", 1);
+            auto ref = vf::gdn::prefill_prework<Dense>(nz_qkv, nz_hist, one_w, 1e-6f);
+            unsetenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+            auto got = vf::gdn::prefill_prework<Dense>(nz_qkv, nz_hist, one_w, 1e-6f);
+            check(memcmp_equal(got.q, ref.q) && memcmp_equal(got.k, ref.k) &&
+                      memcmp_equal(got.v, ref.v) && memcmp_equal(got.tail, ref.tail),
+                  std::string("gdn::prefill_prework vec all -0.0 raw-bit parity ") + tag);
+        }
+
+        // Unaligned 1D offset-by-1 slice reshaped to {rows, c}.
+        {
+            constexpr int rows = 13;
+            auto flat = bf16_normal({rows * c + 1}, 41300 + hv, 0.8f);
+            mx::eval(flat);
+            auto sliced = mx::reshape(mx::slice(flat, {1}, {1 + rows * c}), {rows, c});
+            mx::eval(sliced);
+            const auto addr = reinterpret_cast<std::uintptr_t>(sliced.data<void>());
+            check(sliced.flags().row_contiguous && (addr % 8u) == 2u,
+                  std::string("gdn::prefill_prework vec unaligned 1D slice offset ") + tag);
+            setenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC", "0", 1);
+            auto ref = vf::gdn::prefill_prework<Dense>(sliced, history, weight, 1e-6f);
+            unsetenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+            auto got = vf::gdn::prefill_prework<Dense>(sliced, history, weight, 1e-6f);
+            check(memcmp_equal(got.q, ref.q) && memcmp_equal(got.k, ref.k) &&
+                      memcmp_equal(got.v, ref.v) && memcmp_equal(got.tail, ref.tail),
+                  std::string("gdn::prefill_prework vec unaligned 1D slice 0-ULP ") + tag);
+        }
+    };
+
+    run_variant(std::true_type{}, vf::gdn::value_heads, "dense");
+    run_variant(std::false_type{}, vf::gdn::a3b_value_heads, "moe");
+
+    // Verify dense_exact_probe leaves both prefill_prework counters unchanged.
+    const auto before_all_probe = vf::gdn::prefill_prework_calls;
+    const auto before_vec_probe = vf::gdn::prefill_prework_vec_calls;
+    check(vf::gdn::dense_exact_probe(mx::default_stream(mx::Device::gpu)),
+          "gdn::dense_exact_probe passes");
+    check(vf::gdn::prefill_prework_calls == before_all_probe &&
+              vf::gdn::prefill_prework_vec_calls == before_vec_probe,
+          "gdn::dense_exact_probe does not pollute prefill_prework counters");
+
+    // Negative guard: CPU default device is not eligible for Metal GDN prefill_prework.
+    {
+        const int c = (2 * vf::gdn::key_heads + vf::gdn::value_heads) * vf::gdn::dim;
+        auto qkv_cpu = bf16_normal({64, c}, 41401, 0.5f);
+        auto hist_cpu = bf16_normal({vf::gdn::conv_width - 1, c}, 41402, 0.5f);
+        auto w_cpu = bf16_normal({c, vf::gdn::conv_width, 1}, 41403, 0.5f);
+        mx::eval(qkv_cpu, hist_cpu, w_cpu);
+        struct RestoreGpu {
+            ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+        } restore_gpu;
+        mx::set_default_device(mx::Device::cpu);
+        check(!vf::gdn::prefill_prework_eligible(qkv_cpu, hist_cpu, w_cpu),
+              "gdn::prefill_prework_eligible returns false on CPU");
+    }
+    unsetenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+}
+
+void test_qwen_block_fused_mlp_residual() {
+    constexpr int num_layers = 4;
+    Weights w = build_qwen_layers(num_layers);
+    vf::attention_detail::RotaryEmbedding rotary;
+
+    auto run_unfused = [&](const Array& x0, const Array& pos) {
+        std::vector<qwen::Cache> caches(num_layers);
+        Array x = x0;
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string p = "language_model.model.layers." + std::to_string(i);
+            x = qwen::block(w, p, i % 4 != 3, x, pos, caches[i], rotary);
+        }
+        std::vector<Array> roots{x};
+        for (const auto& c : caches) {
+            if (c.delta.conv_tail) roots.push_back(*c.delta.conv_tail);
+            if (c.delta.recurrent) roots.push_back(*c.delta.recurrent);
+            if (c.keys) roots.push_back(*c.keys);
+            if (c.values) roots.push_back(*c.values);
+        }
+        mx::eval(roots);
+        return std::pair{x, std::move(caches)};
+    };
+
+    auto run_fused = [&](const Array& x0, const Array& pos, bool expect_mlp_fusion) {
+        std::vector<qwen::Cache> caches(num_layers);
+        Array x = x0;
+        std::optional<Array> pre_norm;
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string p = "language_model.model.layers." + std::to_string(i);
+            const Array* next_w = (i + 1 < num_layers)
+                ? &w.get("language_model.model.layers." + std::to_string(i + 1) +
+                         ".input_layernorm.weight")
+                : nullptr;
+            auto out = qwen::block_fused(
+                w, p, i % 4 != 3, x, pos, caches[i], rotary,
+                pre_norm ? &*pre_norm : nullptr, next_w);
+            const bool want_next = expect_mlp_fusion && next_w != nullptr;
+            check(out.next_norm.has_value() == want_next,
+                  "qwen35::block_fused next_norm presence layer=" + std::to_string(i));
+            x = std::move(out.hidden);
+            pre_norm = std::move(out.next_norm);
+        }
+        std::vector<Array> roots{x};
+        for (const auto& c : caches) {
+            if (c.delta.conv_tail) roots.push_back(*c.delta.conv_tail);
+            if (c.delta.recurrent) roots.push_back(*c.delta.recurrent);
+            if (c.keys) roots.push_back(*c.keys);
+            if (c.values) roots.push_back(*c.values);
+        }
+        mx::eval(roots);
+        return std::pair{x, std::move(caches)};
+    };
+
+    const bool wide_ok = qwen::residual_rms_norm_wide_qualified(qwen::hidden_size);
+    if (mx::metal::is_nax_available()) {
+        check(wide_ok, "wide-row D=5120 residual_rms_norm probe must qualify on NAX GPU");
+    }
+
+    // Prefill threshold (>= 64) fuses MLP residual and next input_layernorm, while < 64 does not.
+    for (int rows : {4, 63, 64, 67}) {
+        auto x0 = bf16_normal({rows, qwen::hidden_size}, 42000 + rows, 0.5f);
+        auto pos = position_ids(0, rows);
+        mx::eval(x0, pos);
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        auto [ref_x, ref_caches] = run_unfused(x0, pos);
+        const uint64_t before = qwen::residual_rms_norm_dispatch_count();
+        const bool expect_fuse = rows >= 64;
+        auto [got_x, got_caches] = run_fused(x0, pos, expect_fuse);
+        const uint64_t expected_delta = wide_ok
+            ? (expect_fuse ? static_cast<uint64_t>(2 * num_layers - 1)
+                           : static_cast<uint64_t>(num_layers))
+            : 0u;
+        check(qwen::residual_rms_norm_dispatch_count() - before == expected_delta,
+              "qwen35::block_fused dispatch count rows=" + std::to_string(rows));
+        check(memcmp_equal(got_x, ref_x),
+              "qwen35::block_fused output 0-ULP rows=" + std::to_string(rows));
+        for (int i = 0; i < num_layers; ++i) {
+            if (i % 4 != 3) {
+                check(memcmp_equal(*got_caches[i].delta.conv_tail, *ref_caches[i].delta.conv_tail),
+                      "qwen35::block_fused conv_tail 0-ULP rows=" + std::to_string(rows));
+                check(memcmp_equal(*got_caches[i].delta.recurrent, *ref_caches[i].delta.recurrent),
+                      "qwen35::block_fused recurrent 0-ULP rows=" + std::to_string(rows));
+            } else {
+                check(memcmp_equal(*got_caches[i].keys, *ref_caches[i].keys),
+                      "qwen35::block_fused keys 0-ULP rows=" + std::to_string(rows));
+                check(memcmp_equal(*got_caches[i].values, *ref_caches[i].values),
+                      "qwen35::block_fused values 0-ULP rows=" + std::to_string(rows));
+            }
+        }
+    }
+
+    // Negative test: VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM=0 disables fused dispatch at rows=64.
+    {
+        constexpr int rows = 64;
+        auto x0 = bf16_normal({rows, qwen::hidden_size}, 42500, 0.5f);
+        auto pos = position_ids(0, rows);
+        mx::eval(x0, pos);
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+        auto [ref_x, ref_caches_env] = run_unfused(x0, pos);
+        const uint64_t before = qwen::residual_rms_norm_dispatch_count();
+        auto [got_x, got_caches_env] = run_fused(x0, pos, true);
+        (void)ref_caches_env;
+        (void)got_caches_env;
+        check(qwen::residual_rms_norm_dispatch_count() == before,
+              "qwen35::block_fused env=0 keeps dispatch count unchanged");
+        check(memcmp_equal(got_x, ref_x),
+              "qwen35::block_fused env=0 0-ULP");
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+    }
+
+    // Finite-extreme and negative-zero parity at rows=64 with finiteness assertions.
+    {
+        constexpr int rows = 64;
+        auto base = bf16_normal({rows, qwen::hidden_size}, 42600, 0.4f);
+        auto base_u16 = mx::contiguous(mx::view(base, mx::uint16));
+        mx::eval(base_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + base_u16.size());
+        raw[0] = 0x4600u;
+        raw[1] = 0xc600u;
+        raw[qwen::hidden_size] = 0x8000u;
+        Array x_ext = mx::view(Array(raw.data(), {rows, qwen::hidden_size}, mx::uint16), mx::bfloat16);
+        auto pos = position_ids(0, rows);
+        mx::eval(x_ext, pos);
+        auto [ref_x, ref_caches_ext] = run_unfused(x_ext, pos);
+        auto [got_x, got_caches_ext] = run_fused(x_ext, pos, true);
+        (void)ref_caches_ext;
+        (void)got_caches_ext;
+        check(mx::all(mx::isfinite(ref_x)).item<bool>() &&
+                  mx::all(mx::isfinite(got_x)).item<bool>(),
+              "qwen35::block_fused finite-extreme rows stay finite");
+        check(memcmp_equal(got_x, ref_x),
+              "qwen35::block_fused finite-extreme/-0.0 0-ULP");
+
+        // Separate qNaN case so attention 0 * NaN does not mask finite-row checks above.
+        raw[63 * qwen::hidden_size] = 0x7fc0u;
+        Array x_nan = mx::view(Array(raw.data(), {rows, qwen::hidden_size}, mx::uint16), mx::bfloat16);
+        mx::eval(x_nan);
+        auto [ref_nan, ref_caches_nan] = run_unfused(x_nan, pos);
+        auto [got_nan, got_caches_nan] = run_fused(x_nan, pos, true);
+        (void)ref_caches_nan;
+        (void)got_caches_nan;
+        check(memcmp_equal(got_nan, ref_nan),
+              "qwen35::block_fused isolated qNaN 0-ULP");
+    }
+
+    // Cohort block_with_attention_fused parity at lane_rows=64 (total 128).
+    {
+        constexpr int lane_rows = 64;
+        auto x0 = bf16_normal({2 * lane_rows, qwen::hidden_size}, 42700, 0.5f);
+        auto p0 = position_ids(0, lane_rows);
+        auto p1 = position_ids(0, lane_rows);
+        mx::eval(x0, p0, p1);
+        std::vector<qwen::Cache> rc0(num_layers), rc1(num_layers);
+        Array ref_x = x0;
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string p = "language_model.model.layers." + std::to_string(i);
+            const std::array<qwen::PrefillAttentionLane, 2> lanes{
+                qwen::PrefillAttentionLane{&rc0[i], p0},
+                qwen::PrefillAttentionLane{&rc1[i], p1},
+            };
+            ref_x = qwen::block_with_attention(w, p, ref_x, [&](const Array& in) {
+                return qwen::prefill_attention(w, p, i % 4 != 3, in, lanes, rotary);
+            });
+        }
+        std::vector<qwen::Cache> fc0(num_layers), fc1(num_layers);
+        Array got_x = x0;
+        std::optional<Array> pre_norm;
+        const uint64_t before = qwen::residual_rms_norm_dispatch_count();
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string p = "language_model.model.layers." + std::to_string(i);
+            const std::array<qwen::PrefillAttentionLane, 2> lanes{
+                qwen::PrefillAttentionLane{&fc0[i], p0},
+                qwen::PrefillAttentionLane{&fc1[i], p1},
+            };
+            const Array* next_w = (i + 1 < num_layers)
+                ? &w.get("language_model.model.layers." + std::to_string(i + 1) +
+                         ".input_layernorm.weight")
+                : nullptr;
+            auto out = qwen::block_with_attention_fused(
+                w, p, got_x,
+                [&](const Array& in) {
+                    return qwen::prefill_attention(w, p, i % 4 != 3, in, lanes, rotary);
+                },
+                pre_norm ? &*pre_norm : nullptr, next_w);
+            got_x = std::move(out.hidden);
+            pre_norm = std::move(out.next_norm);
+        }
+        mx::eval(ref_x, got_x);
+        const uint64_t expected_cohort = wide_ok ? static_cast<uint64_t>(2 * num_layers - 1) : 0u;
+        check(qwen::residual_rms_norm_dispatch_count() - before == expected_cohort,
+              "qwen35::block_with_attention_fused cohort dispatch count");
+        check(memcmp_equal(got_x, ref_x),
+              "qwen35::block_with_attention_fused cohort 0-ULP");
+    }
+
+    // Negative guard: CPU default device keeps residual_rms_norm_dispatch_count unchanged.
+    {
+        auto x_cpu = bf16_normal({64, qwen::hidden_size}, 42800, 0.5f);
+        auto y_cpu = bf16_normal({64, qwen::hidden_size}, 42801, 0.5f);
+        auto nw_cpu = bf16_normal({qwen::hidden_size}, 42802, 0.5f);
+        mx::eval(x_cpu, y_cpu, nw_cpu);
+        struct RestoreGpu {
+            ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+        } restore_gpu;
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t before = qwen::residual_rms_norm_dispatch_count();
+        auto [h_cpu, n_cpu] = qwen::residual_rms_norm_bf16(x_cpu, y_cpu, nw_cpu, vf::attention_detail::eps);
+        mx::eval(h_cpu, n_cpu);
+        check(qwen::residual_rms_norm_dispatch_count() == before,
+              "qwen35::residual_rms_norm_bf16 CPU guard keeps dispatch count unchanged");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -845,6 +1201,8 @@ int main() {
         test_qwen_gdn_norm_silu_gate();
         test_qwen_full_gate();
         test_qwen_prefill_blocks();
+        test_gdn_prefill_prework_vec();
+        test_qwen_block_fused_mlp_residual();
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 1;

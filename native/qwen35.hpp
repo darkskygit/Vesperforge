@@ -1472,14 +1472,53 @@ inline std::pair<Array, Array> residual_rms_norm_bf16(
     return {std::move(h), std::move(normed)};
 }
 
+inline constexpr int prefill_residual_norm_min_rows = 64;
+
+struct BlockOutput {
+    Array hidden;
+    std::optional<Array> next_norm;
+};
+
 template<class Attend>
-inline Array block_with_attention(const Weights& weights, const std::string& prefix,
-                                  const Array& x, Attend&& attend, bool exact_lanes = false) {
-    auto input = norm(weights, x, prefix + ".input_layernorm.weight");
+inline BlockOutput block_with_attention_fused(
+    const Weights& weights, const std::string& prefix,
+    const Array& x, Attend&& attend,
+    const Array* pre_normed = nullptr,
+    const Array* next_norm_weight = nullptr,
+    bool exact_lanes = false) {
+    auto input = pre_normed ? *pre_normed
+                            : norm(weights, x, prefix + ".input_layernorm.weight");
     auto [h, feed] = residual_rms_norm_bf16(
         x, attend(input), weights.get(prefix + ".post_attention_layernorm.weight"),
         attention_detail::eps);
-    return h + mlp(weights, prefix + ".mlp", feed, exact_lanes);
+    auto mlp_out = mlp(weights, prefix + ".mlp", feed, exact_lanes);
+    if (next_norm_weight && h.ndim() >= 2 && h.shape(0) >= prefill_residual_norm_min_rows) {
+        auto [next_h, next_n] = residual_rms_norm_bf16(
+            h, mlp_out, *next_norm_weight, attention_detail::eps);
+        return {std::move(next_h), std::move(next_n)};
+    }
+    return {h + mlp_out, std::nullopt};
+}
+
+template<class Attend>
+inline Array block_with_attention(const Weights& weights, const std::string& prefix,
+                                  const Array& x, Attend&& attend, bool exact_lanes = false) {
+    return block_with_attention_fused(
+               weights, prefix, x, std::forward<Attend>(attend), nullptr, nullptr, exact_lanes)
+        .hidden;
+}
+
+inline BlockOutput block_fused(const Weights& weights, const std::string& prefix, bool linear,
+                               const Array& x, const Array& positions, Cache& cache,
+                               const attention_detail::RotaryEmbedding& rotary,
+                               const Array* pre_normed = nullptr,
+                               const Array* next_norm_weight = nullptr) {
+    return block_with_attention_fused(
+        weights, prefix, x,
+        [&](const Array& input) {
+            return attention_block(weights, prefix, linear, input, positions, cache, rotary);
+        },
+        pre_normed, next_norm_weight);
 }
 
 inline Array block(const Weights& weights, const std::string& prefix, bool linear,

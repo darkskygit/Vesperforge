@@ -2022,12 +2022,21 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         dflash_guard.df = nullptr;
         dflash_guard.q27 = nullptr;
     };
+    std::optional<Array> qwen35_pre_norm;
     for (size_t i = 0; i < model.layers.size(); ++i) {
         const auto& layer = model.layers[i];
         auto& state = session.layers[i];
         const auto& prefix = layer.prefix;
         if (model.dense_27b) {
-            x = qwen35::block(weights, prefix, layer.linear, x, positions, state.dense, model.rotary);
+            const Array* next_norm_w = (!decoding && x.shape(0) >= qwen35::prefill_residual_norm_min_rows &&
+                                        i + 1 < model.layers.size())
+                ? &weights.get(model.layers[i + 1].prefix + ".input_layernorm.weight")
+                : nullptr;
+            auto step_out = qwen35::block_fused(
+                weights, prefix, layer.linear, x, positions, state.dense, model.rotary,
+                qwen35_pre_norm ? &*qwen35_pre_norm : nullptr, next_norm_w);
+            x = std::move(step_out.hidden);
+            qwen35_pre_norm = std::move(step_out.next_norm);
             if (qwen27_dflash_total_prompt && session.qwen27_dflash2 && session.qwen27_dflash2->valid) {
                 const bool eager_tap = !decoding && !qwen_eval;
                 if (const Array* tail = session.qwen27_dflash2->tap_buffer.observe(
@@ -2038,6 +2047,9 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                 }
             }
             if (qwen_eval) {
+                if (qwen35_pre_norm) {
+                    qwen_eval->keep(*qwen35_pre_norm);
+                }
                 qwen_eval->keep(state.dense);
                 const auto submitted = qwen_eval->submit(i + 1, x);
                 if (!qwen_decode) {
@@ -2487,16 +2499,29 @@ Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortVi
     } cohort_qwen27_guard{views, qwen27_dflash_totals};
     std::vector<qwen35::PrefillAttentionLane> lanes;
     lanes.reserve(views.size());
+    std::optional<Array> cohort_pre_norm;
     for (size_t i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
         lanes.clear();
         for (const auto& view : views) {
             lanes.push_back({&view.session.layers[i].dense, view.positions});
         }
-        x = qwen35::block_with_attention(model.weights, layer.prefix, x, [&](const Array& input) {
-            return qwen35::prefill_attention(model.weights, layer.prefix, layer.linear, input,
-                                             lanes, model.rotary);
-        });
+        const Array* next_norm_w = (x.shape(0) >= qwen35::prefill_residual_norm_min_rows &&
+                                    i + 1 < layers)
+            ? &model.weights.get(model.layers[i + 1].prefix + ".input_layernorm.weight")
+            : nullptr;
+        auto step_out = qwen35::block_with_attention_fused(
+            model.weights, layer.prefix, x,
+            [&](const Array& input) {
+                return qwen35::prefill_attention(model.weights, layer.prefix, layer.linear, input,
+                                                 lanes, model.rotary);
+            },
+            cohort_pre_norm ? &*cohort_pre_norm : nullptr, next_norm_w);
+        x = std::move(step_out.hidden);
+        cohort_pre_norm = std::move(step_out.next_norm);
+        if (cohort_pre_norm) {
+            pending.keep(*cohort_pre_norm);
+        }
         for (size_t v = 0; v < views.size(); ++v) {
             if (qwen27_dflash_totals[v] && views[v].session.qwen27_dflash2 &&
                 views[v].session.qwen27_dflash2->valid) {

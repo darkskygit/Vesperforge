@@ -66,6 +66,8 @@ struct DecodedImage {
 };
 DecodedImage clip_decoded_image(const Array& unclipped);
 DecodedImage decode_image(const Weights& w, const Array& latent);
+Array vae_upsample_2x(const Array& x);
+uint64_t vae_fused_upsample_count() noexcept;
 
 struct DenoiseStats {
     size_t fp32_inputs = 0;

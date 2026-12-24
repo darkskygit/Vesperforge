@@ -154,6 +154,129 @@ inline constexpr auto prefill_prework = R"metal(
     }
 )metal";
 
+// Vectorized 4-simdgroup GDN prefill prework using packed_bfloat4 loads and stores.
+inline constexpr auto prefill_prework_vec = R"metal(
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.y * 4u + sg;
+    const uint logical_head = threadgroup_position_in_grid.z;
+    if (row >= uint(rows)) return;
+    const bool is_q = logical_head < HK;
+    const bool is_k = logical_head >= HK && logical_head < 2 * HK;
+    const size_t first = size_t(logical_head) * size_t(DK) + size_t(lane) * 4u;
+    const size_t stride_c = size_t(C);
+
+    float4 t0, t1, t2, t3;
+    {
+        const uint r0 = row;
+        const uint r1 = row + 1u;
+        const uint r2 = row + 2u;
+        const uint r3 = row + 3u;
+        t0 = float4(r0 < 3u
+            ? *(const device packed_bfloat4*)(history + size_t(r0) * stride_c + first)
+            : *(const device packed_bfloat4*)(qkv + size_t(r0 - 3u) * stride_c + first));
+        t1 = float4(r1 < 3u
+            ? *(const device packed_bfloat4*)(history + size_t(r1) * stride_c + first)
+            : *(const device packed_bfloat4*)(qkv + size_t(r1 - 3u) * stride_c + first));
+        t2 = float4(r2 < 3u
+            ? *(const device packed_bfloat4*)(history + size_t(r2) * stride_c + first)
+            : *(const device packed_bfloat4*)(qkv + size_t(r2 - 3u) * stride_c + first));
+        const packed_bfloat4 qcur =
+            *(const device packed_bfloat4*)(qkv + size_t(r3 - 3u) * stride_c + first);
+        t3 = float4(qcur);
+        if (row + 3u >= uint(rows)) {
+            *(device packed_bfloat4*)(tail + size_t(row + 3u - uint(rows)) * stride_c + first) = qcur;
+        }
+    }
+
+    const float4 w0 = float4(*(const device packed_bfloat4*)(weight + (first + 0u) * 4u));
+    const float4 w1 = float4(*(const device packed_bfloat4*)(weight + (first + 1u) * 4u));
+    const float4 w2 = float4(*(const device packed_bfloat4*)(weight + (first + 2u) * 4u));
+    const float4 w3 = float4(*(const device packed_bfloat4*)(weight + (first + 3u) * 4u));
+
+    float accs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    accs[0] += t0.x * w0.x;
+    accs[0] += t1.x * w0.y;
+    accs[0] += t2.x * w0.z;
+    accs[0] += t3.x * w0.w;
+    accs[1] += t0.y * w1.x;
+    accs[1] += t1.y * w1.y;
+    accs[1] += t2.y * w1.z;
+    accs[1] += t3.y * w1.w;
+    accs[2] += t0.z * w2.x;
+    accs[2] += t1.z * w2.y;
+    accs[2] += t2.z * w2.z;
+    accs[2] += t3.z * w2.w;
+    accs[3] += t0.w * w3.x;
+    accs[3] += t1.w * w3.y;
+    accs[3] += t2.w * w3.z;
+    accs[3] += t3.w * w3.w;
+
+    T activated[4];
+    T partial = T(0);
+    float sumsq = 0.0f;
+    for (uint i = 0; i < 4u; ++i) {
+        const float conv_rounded = float(T(accs[i]));
+        const T conv = T(conv_rounded);
+        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
+        const T sigmoid = conv < 0 ? sy : 1 - sy;
+        const float act_rounded = float(T(conv * sigmoid));
+        const T act = T(act_rounded);
+        activated[i] = act;
+        if (is_q || is_k) {
+            if constexpr (DenseVariant) {
+                const float val = float(act);
+                sumsq += val * val;
+            } else {
+                const T squared = T(act * act);
+                partial = T(float(partial) + float(squared));
+            }
+        }
+    }
+
+    if (is_q || is_k) {
+        const uint head = is_q ? logical_head : logical_head - HK;
+        const size_t offset = (size_t(row) * size_t(HK) + size_t(head)) * size_t(DK) + size_t(lane) * 4u;
+        if constexpr (DenseVariant) {
+            sumsq = simd_sum(sumsq);
+            const float inv = metal::precise::rsqrt(sumsq / float(DK) + float(eps) / float(DK));
+            const T scale = is_q ? q_scale : k_scale;
+            const packed_bfloat4 out_v(
+                T(float(scale) * float(T(float(activated[0]) * inv))),
+                T(float(scale) * float(T(float(activated[1]) * inv))),
+                T(float(scale) * float(T(float(activated[2]) * inv))),
+                T(float(scale) * float(T(float(activated[3]) * inv))));
+            if (is_q) {
+                *(device packed_bfloat4*)(q + offset) = out_v;
+            } else {
+                *(device packed_bfloat4*)(k + offset) = out_v;
+            }
+        } else {
+            const float sum = omlx_l2_row_sum(partial);
+            const T with_eps = T(float(T(sum)) + float(T(1e-6f)));
+            const T inverse = T(metal::precise::rsqrt(float(with_eps)));
+            const packed_bfloat4 out_v(
+                is_q ? T(float(T(float(activated[0]) * float(inverse))) * float(q_scale))
+                     : T(float(activated[0]) * float(inverse)),
+                is_q ? T(float(T(float(activated[1]) * float(inverse))) * float(q_scale))
+                     : T(float(activated[1]) * float(inverse)),
+                is_q ? T(float(T(float(activated[2]) * float(inverse))) * float(q_scale))
+                     : T(float(activated[2]) * float(inverse)),
+                is_q ? T(float(T(float(activated[3]) * float(inverse))) * float(q_scale))
+                     : T(float(activated[3]) * float(inverse)));
+            if (is_q) {
+                *(device packed_bfloat4*)(q + offset) = out_v;
+            } else {
+                *(device packed_bfloat4*)(k + offset) = out_v;
+            }
+        }
+    } else {
+        const size_t offset = (size_t(row) * size_t(HV) + size_t(logical_head - 2 * HK)) * size_t(DV) + size_t(lane) * 4u;
+        *(device packed_bfloat4*)(v + offset) = packed_bfloat4(
+            activated[0], activated[1], activated[2], activated[3]);
+    }
+)metal";
+
 inline constexpr auto decode = R"metal(
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;

@@ -61,6 +61,13 @@ inline bool prefill_prework_enabled() {
 
 inline thread_local uint64_t decode_calls = 0;
 inline thread_local uint64_t prefill_prework_calls = 0;
+inline thread_local uint64_t prefill_prework_vec_calls = 0;
+
+// Set VESPERFORGE_GDN_PREFILL_PREWORK_VEC=0 to select the scalar GDN prefill prework kernel.
+inline bool prefill_prework_vec_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_GDN_PREFILL_PREWORK_VEC");
+    return !value || std::string_view(value) != "0";
+}
 
 inline bool tb12_enabled() {
     return precision::current().gdn_tb12();
@@ -156,27 +163,47 @@ inline bool prefill_prework_eligible(const Array& qkv, const Array& history, con
 
 template <bool DenseVariant = false>
 inline Prework prefill_prework(const Array& qkv, const Array& history, const Array& weight,
-                               float eps = 1e-6f, mx::StreamOrDevice stream = {}) {
+                               float eps = 1e-6f, mx::StreamOrDevice stream = {},
+                               bool record_call = true) {
     static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_prefill_prework_dense" : "vesperforge_gdn_prefill_prework",
         {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
         {"q", "k", "v", "tail"},
         metal::prefill_prework, metal::decode_header);
+    static const auto vec_kernel = vf::metal_kernel(
+        DenseVariant ? "vesperforge_gdn_prefill_prework_vec_dense" : "vesperforge_gdn_prefill_prework_vec",
+        {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
+        {"q", "k", "v", "tail"},
+        metal::prefill_prework_vec, metal::decode_header, true);
     const int rows = qkv.shape(0);
     const int hv = value_heads_of(qkv.shape(1));
-    if (hv == 0) {
-        throw std::invalid_argument("unsupported GDN prefill channel count");
+    if (hv == 0 || rows < tail) {
+        throw std::invalid_argument("unsupported GDN prefill channel count or row count");
     }
     const auto dtype = qkv.dtype();
     const float scale = 1.0f / std::sqrt(dim);
     const Array q_scale = Array(DenseVariant ? scale * scale : scale, dtype);
     const Array k_scale = Array(DenseVariant ? scale : 1.0f, dtype);
-    auto out = kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
-                      {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
-                       {1, rows, hv, dim}, history.shape()},
-                      {dtype, dtype, dtype, dtype}, {32, rows, 2 * key_heads + hv},
-                      {32, 1, 1}, geometry(dtype, DenseVariant, hv), std::nullopt, false, stream);
-    ++prefill_prework_calls;
+    const bool use_vec = prefill_prework_vec_enabled() && dtype == mx::bfloat16 &&
+                         mx::to_stream(stream).device == mx::Device::gpu && (dim % 4) == 0;
+    auto out = use_vec
+        ? vec_kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
+                     {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
+                      {1, rows, hv, dim}, history.shape()},
+                     {dtype, dtype, dtype, dtype},
+                     {32, ((rows + 3) / 4) * 4, 2 * key_heads + hv},
+                     {32, 4, 1}, geometry(dtype, DenseVariant, hv), std::nullopt, false, stream)
+        : kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
+                 {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
+                  {1, rows, hv, dim}, history.shape()},
+                 {dtype, dtype, dtype, dtype}, {32, rows, 2 * key_heads + hv},
+                 {32, 1, 1}, geometry(dtype, DenseVariant, hv), std::nullopt, false, stream);
+    if (record_call) {
+        ++prefill_prework_calls;
+        if (use_vec) {
+            ++prefill_prework_vec_calls;
+        }
+    }
     return {std::move(out[0]), std::move(out[1]), std::move(out[2]), std::move(out[3])};
 }
 
@@ -265,7 +292,7 @@ inline bool dense_exact_probe(mx::Stream stream) {
     auto qkv = bf16_wave(rows * channels, 0.037f, 0.9f, {rows, channels});
     auto history = bf16_wave(tail * channels, 0.053f, 0.7f, {tail, channels});
     auto weight = bf16_wave(channels * conv_width, 0.089f, 0.5f, {channels, conv_width, 1});
-    auto pre = prefill_prework<true>(qkv, history, weight, eps, stream);
+    auto pre = prefill_prework<true>(qkv, history, weight, eps, stream, false);
 
     auto conv_in = mx::concatenate({history, qkv}, 0, stream);
     auto ref_tail = mx::slice(conv_in, {rows, 0}, {rows + tail, channels}, stream);

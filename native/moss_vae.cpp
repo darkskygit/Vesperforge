@@ -1,15 +1,28 @@
 #include "moss.hpp"
+#include "metal_kernel.hpp"
 #include "stream_sync.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string_view>
 
 namespace vf::moss {
 namespace {
 
 thread_local uint64_t g_moss_vae_pipe_steps = 0;
+thread_local uint64_t g_moss_vae_fused_upsample_calls = 0;
+
+// Set VESPERFORGE_MOSS_VAE_FUSED_UPSAMPLE=0 to select stock repeat upsampling.
+bool moss_vae_fused_upsample_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_MOSS_VAE_FUSED_UPSAMPLE");
+    return !(value && std::string_view(value) == "0");
+}
 
 // Set VESPERFORGE_MOSS_VAE_PIPE=0 to disable 1-lag pipelined GPU evaluation
 // and fall back to per-block synchronous evaluation.
@@ -134,7 +147,7 @@ DecodedImage decode_image_impl(const Weights& w, const Array& latent, std::vecto
             }
         }
         if (stage != 3) {
-            x = conv(w, mx::repeat(mx::repeat(x, 2, 1), 2, 2),
+            x = conv(w, vae_upsample_2x(x),
                      key + (diffusers ? ".upsamplers.0.conv" : ".upsample.conv"));
             if (pipe_prev) {
                 pipe_stage_step(*pipe_prev, {x});
@@ -149,6 +162,58 @@ DecodedImage decode_image_impl(const Weights& w, const Array& latent, std::vecto
 
 uint64_t vae_pipe_stage_step_count() noexcept {
     return g_moss_vae_pipe_steps;
+}
+
+uint64_t vae_fused_upsample_count() noexcept {
+    return g_moss_vae_fused_upsample_calls;
+}
+
+Array vae_upsample_2x(const Array& x) {
+    const auto dt = x.dtype();
+    const bool dtype_ok = dt == mx::float32 || dt == mx::bfloat16 || dt == mx::float16;
+    if (moss_vae_fused_upsample_enabled() && dtype_ok && x.ndim() == 4 && x.size() >= 8) {
+        const int64_t n = x.shape(0);
+        const int64_t h = x.shape(1);
+        const int64_t w = x.shape(2);
+        const int64_t c = x.shape(3);
+        const int64_t max_i32 = std::numeric_limits<int32_t>::max();
+        if (n > 0 && h > 0 && w > 0 && c > 0 && (c % 4) == 0 &&
+            h * 2 <= max_i32 && w * 2 <= max_i32 && n * (h * 2) <= max_i32) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_moss_vae_upsample2x", {"x"}, {"out"}, R"metal(
+                const uint c4 = thread_position_in_grid.x;
+                const uint ox = thread_position_in_grid.y;
+                const uint n_oy = thread_position_in_grid.z;
+                const uint C4 = uint(C) / 4u;
+                const uint out_w = uint(W) * 2u;
+                const uint out_h = uint(H) * 2u;
+                if (c4 >= C4 || ox >= out_w || n_oy >= uint(N) * out_h) return;
+                const uint batch = n_oy / out_h;
+                const uint oy = n_oy % out_h;
+                const size_t src_off = (((size_t(batch) * size_t(H) + size_t(oy >> 1)) * size_t(W)
+                    + size_t(ox >> 1)) * size_t(C4) + size_t(c4)) * 4u;
+                const size_t dst_off = (((size_t(batch) * size_t(out_h) + size_t(oy)) * size_t(out_w)
+                    + size_t(ox)) * size_t(C4) + size_t(c4)) * 4u;
+                *(device packed_vec<T, 4>*)(out + dst_off) = *(const device packed_vec<T, 4>*)(x + src_off);
+                )metal", "", true);
+            const int c4 = static_cast<int>(c / 4);
+            const int out_w = static_cast<int>(w * 2);
+            const int out_nh = static_cast<int>(n * h * 2);
+            const int tg_x = std::min(c4, 64);
+            const int tg_y = (out_w >= 4 && tg_x * 4 <= 256) ? 4 : 1;
+            ++g_moss_vae_fused_upsample_calls;
+            return kernel(
+                {x},
+                {{static_cast<int>(n), static_cast<int>(h * 2), out_w, static_cast<int>(c)}},
+                {dt},
+                {c4, out_w, out_nh},
+                {tg_x, tg_y, 1},
+                {{"T", dt}, {"N", static_cast<int>(n)}, {"H", static_cast<int>(h)},
+                 {"W", static_cast<int>(w)}, {"C", static_cast<int>(c)}},
+                std::nullopt, false, {})[0];
+        }
+    }
+    return mx::repeat(mx::repeat(x, 2, 1), 2, 2);
 }
 
 DecodedImage clip_decoded_image(const Array& unclipped) {

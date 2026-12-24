@@ -289,8 +289,8 @@ inline constexpr auto q4_blocked_source = R"metal(
         }
         #pragma unroll
         for (int n = 0; n < outputs; ++n) {
-            const float s = sc[n * affine_stride + k / GS];
-            const float b = bs[n * affine_stride + k / GS];
+            const float s = sc[size_t(n) * affine_stride + k / GS];
+            const float b = bs[size_t(n) * affine_stride + k / GS];
             #pragma unroll
             for (int r = 0; r < TILE_R; ++r) {
                 output[n][r] += fma(s, dot[n][r], sum[r] * b);
@@ -331,16 +331,13 @@ array launch(const array& x, const array& w, const array& scales, const array& b
     int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     bool use_register_tile = false;
     if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
-        use_register_tile = (rows == 4 || rows == 6 || rows == 8 || rows == 12 || rows == 16) &&
+        use_register_tile = ((Bits == 4 && rows == 3) || rows == 4 || rows == 6 || rows == 8 ||
+                             rows == 12 || rows == 16) &&
             x.dtype() == mx::bfloat16 && rps == 4 && n >= 1536;
-        if constexpr (Bits == 8) {
-            // The wider activation reuse pays off at four rows on shorter projections.
-            use_register_tile = use_register_tile && (rows != 4 || x.shape(1) <= 5120);
-        }
         if (use_register_tile) {
             // Tile output columns and input rows while keeping the full K reduction in one SIMD group.
-            // Three rows at widths six and twelve give the grid at least as many groups as before.
-            rows_per_tile = rows == 6 || rows == 12 ? 3 : 4;
+            // Three rows at widths three, six, and twelve keep the grid full without padding.
+            rows_per_tile = (rows == 3 || rows == 6 || rows == 12) ? 3 : 4;
             if constexpr (Bits == 4) {
                 auto out = launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
                 ++register_tile_calls;
