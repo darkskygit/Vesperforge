@@ -14,6 +14,16 @@ namespace {
 
 thread_local uint64_t g_moss_vae_pipe_steps = 0;
 thread_local uint64_t g_moss_vae_fused_upsample_calls = 0;
+thread_local uint64_t g_moss_vae_fused_residual_calls = 0;
+
+// Set VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL=0 to select stock bias and shortcut adds.
+bool moss_vae_fused_residual_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL");
+    return !(value && std::string_view(value) == "0");
+}
 
 // Set VESPERFORGE_MOSS_VAE_FUSED_UPSAMPLE=0 to select stock repeat upsampling.
 bool moss_vae_fused_upsample_enabled() {
@@ -43,14 +53,17 @@ void pipe_stage_step(std::vector<Array>& prev_roots, std::vector<Array> cur) {
     prev_roots = std::move(cur);
 }
 
-Array conv(const Weights& w, const Array& x, const std::string& key) {
+Array conv_no_bias(const Weights& w, const Array& x, const std::string& key) {
     const auto weights = mx::astype(w.get(key + ".weight"), mx::float32);
     const auto kernel = weights.ndim() == 2
         ? mx::reshape(weights, {weights.shape(0), 1, 1, weights.shape(1)})
         : mx::transpose(weights, {0, 2, 3, 1});
     const int padding = kernel.shape(2) / 2;
-    return mx::conv2d(x, kernel, {1, 1}, {padding, padding})
-        + mx::astype(w.get(key + ".bias"), mx::float32);
+    return mx::conv2d(x, kernel, {1, 1}, {padding, padding});
+}
+
+Array conv(const Weights& w, const Array& x, const std::string& key) {
+    return conv_no_bias(w, x, key) + mx::astype(w.get(key + ".bias"), mx::float32);
 }
 
 std::vector<Array> group_norm_inputs(const Weights& w, const Array& x, const std::string& key) {
@@ -98,9 +111,11 @@ Array residual(const Weights& w, const Array& x, const std::string& key, bool di
     if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
         pipe_stage_step(*pipe_prev, {y});
     }
-    y = conv(w, group_norm_silu(w, y, key + ".norm2"), key + ".conv2");
     const auto shortcut = key + (diffusers ? ".conv_shortcut" : ".nin_shortcut");
-    return y + (w.has(shortcut + ".weight") ? conv(w, x, shortcut) : x);
+    const auto skip = w.has(shortcut + ".weight") ? conv(w, x, shortcut) : x;
+    const auto conv2 = key + ".conv2";
+    const auto y2 = conv_no_bias(w, group_norm_silu(w, y, key + ".norm2"), conv2);
+    return vae_bias_add_shortcut(y2, mx::astype(w.get(conv2 + ".bias"), mx::float32), skip);
 }
 
 Array middle_attention(const Weights& w, const Array& x, const std::string& key, bool diffusers) {
@@ -166,6 +181,24 @@ uint64_t vae_pipe_stage_step_count() noexcept {
 
 uint64_t vae_fused_upsample_count() noexcept {
     return g_moss_vae_fused_upsample_calls;
+}
+
+uint64_t vae_fused_residual_count() noexcept {
+    return g_moss_vae_fused_residual_calls;
+}
+
+Array vae_bias_add_shortcut(const Array& y, const Array& bias, const Array& shortcut) {
+    if (moss_vae_fused_residual_enabled() &&
+        y.dtype() == mx::float32 && bias.dtype() == mx::float32 && shortcut.dtype() == mx::float32 &&
+        y.ndim() == 4 && shortcut.shape() == y.shape() &&
+        bias.ndim() == 1 && bias.shape(0) == y.shape(-1)) {
+        static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{(inputs[0] + inputs[1]) + inputs[2]};
+        }, true);
+        ++g_moss_vae_fused_residual_calls;
+        return compiled({y, bias, shortcut})[0];
+    }
+    return (y + bias) + shortcut;
 }
 
 Array vae_upsample_2x(const Array& x) {

@@ -77,7 +77,11 @@ Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const
 // Fused FP32 packed SwiGLU for [N, 2 * ffn_inner] -> [N, ffn_inner].
 Array h3_vae_packed_swiglu(const Array& uv, int ffn_inner);
 
+// Compiled FP32 bias, scale, and residual add x + (mm + bias) * scale.
+Array h3_vae_bias_scale_residual(const Array& x, const Array& mm, const Array& bias, const Array& scale);
+
 uint64_t h3_vae_qk_norm_rope_hits() noexcept;
 uint64_t h3_vae_packed_swiglu_hits() noexcept;
+uint64_t h3_vae_fused_residual_hits() noexcept;
 
 } // namespace vf::h3

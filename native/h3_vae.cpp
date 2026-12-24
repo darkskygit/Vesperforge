@@ -25,10 +25,20 @@ namespace {
 constexpr int kVaePipeChunkLayers = 4;
 std::atomic<uint64_t> g_h3_vae_qk_norm_rope_hits{0};
 std::atomic<uint64_t> g_h3_vae_packed_swiglu_hits{0};
+std::atomic<uint64_t> g_h3_vae_fused_residual_hits{0};
 
 // Set VESPERFORGE_H3_VAE_FUSED=0 to disable fused FP32 H3 VAE Metal kernels.
 bool h3_vae_fused_enabled() {
     const char* v = std::getenv("VESPERFORGE_H3_VAE_FUSED");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// Set VESPERFORGE_H3_VAE_FUSED_RESIDUAL=0 to select stock bias, scale, and residual ops.
+bool h3_vae_fused_residual_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* v = std::getenv("VESPERFORGE_H3_VAE_FUSED_RESIDUAL");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
@@ -57,11 +67,15 @@ Array silu(const Array& x) {
     return x * mx::sigmoid(x);
 }
 
-Array linear_f32(const Weights& w, const Array& x, const std::string& prefix) {
+Array linear_f32_no_bias(const Weights& w, const Array& x, const std::string& prefix) {
     const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     const auto& wt = w.get(prefix + ".weight");
     const auto wt32 = wt.dtype() == mx::float32 ? wt : mx::astype(wt, mx::float32);
-    auto y = mx::matmul(x32, mx::transpose(wt32));
+    return mx::matmul(x32, mx::transpose(wt32));
+}
+
+Array linear_f32(const Weights& w, const Array& x, const std::string& prefix) {
+    auto y = linear_f32_no_bias(w, x, prefix);
     if (w.has(prefix + ".bias")) {
         const auto& b = w.get(prefix + ".bias");
         y = y + (b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
@@ -245,19 +259,41 @@ Array decode_tile_impl(const Weights& w,
                 q_packed, k_packed, v_packed, attn_scale, -1, "");
             const auto attended = mx::reshape(
                 mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_total, cfg.num_heads * cfg.head_dim});
-            auto attn_out = linear_f32(w, attended, blk + ".attn.to_out.0");
-            if (w.has(blk + ".scale1")) {
-                attn_out = attn_out * mx::astype(w.get(blk + ".scale1"), mx::float32);
+            const std::string out_proj = blk + ".attn.to_out.0";
+            const std::string scale1_key = blk + ".scale1";
+            Array x1(0.0f);
+            if (w.has(scale1_key) && w.has(out_proj + ".bias")) {
+                const auto mm = linear_f32_no_bias(w, attended, out_proj);
+                const auto& b = w.get(out_proj + ".bias");
+                const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
+                const auto& s1 = w.get(scale1_key);
+                const auto s1_32 = s1.dtype() == mx::float32 ? s1 : mx::astype(s1, mx::float32);
+                x1 = h3_vae_bias_scale_residual(x, mm, b32, s1_32);
+            } else {
+                auto attn_out = linear_f32(w, attended, out_proj);
+                if (w.has(scale1_key)) {
+                    attn_out = attn_out * mx::astype(w.get(scale1_key), mx::float32);
+                }
+                x1 = x + attn_out;
             }
-            const auto x1 = x + attn_out;
 
             // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
             const auto h2 = mx::fast::rms_norm(
                 x1, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
             const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
-            auto ff_out = linear_f32(w, h3_vae_packed_swiglu(uv, ffn_inner), blk + ".ff.net.2");
-            if (w.has(blk + ".scale2")) {
-                ff_out = ff_out * mx::astype(w.get(blk + ".scale2"), mx::float32);
+            const std::string ff_proj = blk + ".ff.net.2";
+            const std::string scale2_key = blk + ".scale2";
+            if (w.has(scale2_key) && w.has(ff_proj + ".bias")) {
+                const auto mm = linear_f32_no_bias(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
+                const auto& b = w.get(ff_proj + ".bias");
+                const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
+                const auto& s2 = w.get(scale2_key);
+                const auto s2_32 = s2.dtype() == mx::float32 ? s2 : mx::astype(s2, mx::float32);
+                return h3_vae_bias_scale_residual(x1, mm, b32, s2_32);
+            }
+            auto ff_out = linear_f32(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
+            if (w.has(scale2_key)) {
+                ff_out = ff_out * mx::astype(w.get(scale2_key), mx::float32);
             }
             return x1 + ff_out;
         }();
@@ -301,6 +337,26 @@ uint64_t h3_vae_qk_norm_rope_hits() noexcept {
 
 uint64_t h3_vae_packed_swiglu_hits() noexcept {
     return g_h3_vae_packed_swiglu_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t h3_vae_fused_residual_hits() noexcept {
+    return g_h3_vae_fused_residual_hits.load(std::memory_order_relaxed);
+}
+
+Array h3_vae_bias_scale_residual(const Array& x, const Array& mm, const Array& bias, const Array& scale) {
+    if (h3_vae_fused_residual_enabled() &&
+        x.dtype() == mx::float32 && mm.dtype() == mx::float32 &&
+        bias.dtype() == mx::float32 && scale.dtype() == mx::float32 &&
+        x.ndim() == 2 && mm.shape() == x.shape() &&
+        bias.ndim() == 1 && bias.shape(0) == x.shape(1) &&
+        (scale.ndim() == 0 || (scale.ndim() == 1 && scale.shape(0) == x.shape(1)))) {
+        static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{inputs[0] + (inputs[1] + inputs[2]) * inputs[3]};
+        }, true);
+        g_h3_vae_fused_residual_hits.fetch_add(1, std::memory_order_relaxed);
+        return compiled({x, mm, bias, scale})[0];
+    }
+    return x + (mm + bias) * scale;
 }
 
 Array h3_vae_qk_norm_partial_rope_pack(const Array& x, const Array& cos_t, const Array& sin_t, float eps) {

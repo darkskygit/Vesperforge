@@ -1,6 +1,8 @@
 // clang++ -std=c++20 -Werror tests/native_moss_vae.cpp
 #include "../native/moss_vae.cpp"
 
+#include <mlx/primitives.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -635,6 +637,131 @@ bool check_vae_upsample_2x() {
     return true;
 }
 
+bool check_vae_bias_add_shortcut() {
+    ScopedDefaultDevice gpu(mx::Device::gpu);
+    ScopedEnvVar residual_env("VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL", nullptr);
+    auto memcmp_eq = [](const Array& a_in, const Array& b_in) {
+        if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+            return false;
+        }
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        return a.nbytes() == b.nbytes() &&
+               (a.nbytes() == 0 || std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0);
+    };
+
+    // Real conv2d lazy upstream on GPU exercises Compiled primitive at 0 ULP.
+    {
+        auto x = mx::random::normal({1, 8, 8, 16}, mx::float32, mx::random::key(811));
+        auto k = mx::random::normal({16, 3, 3, 16}, mx::float32, mx::random::key(812)) * 0.05f;
+        auto bias = mx::random::normal({16}, mx::float32, mx::random::key(813)) * 0.1f;
+        auto skip = mx::random::normal({1, 8, 8, 16}, mx::float32, mx::random::key(814));
+        mx::eval(x, k, bias, skip);
+
+        auto conv_lazy = mx::conv2d(x, k, {1, 1}, {1, 1});
+        auto ref = (conv_lazy + bias) + skip;
+        const uint64_t before = vf::moss::vae_fused_residual_count();
+        auto got = vf::moss::vae_bias_add_shortcut(conv_lazy, bias, skip);
+        if (!got.has_primitive() || dynamic_cast<const mx::Compiled*>(&got.primitive()) == nullptr) {
+            std::fputs("vae_bias_add_shortcut did not emit a Compiled primitive on GPU\n", stderr);
+            return false;
+        }
+        if (vf::moss::vae_fused_residual_count() != before + 1 || !memcmp_eq(got, ref)) {
+            std::fputs("vae_bias_add_shortcut GPU conv2d parity failed\n", stderr);
+            return false;
+        }
+
+        // env=0 disables compiled fusion and matches stock at 0 ULP.
+        {
+            ScopedEnvVar off("VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL", "0");
+            const uint64_t b0 = vf::moss::vae_fused_residual_count();
+            auto out0 = vf::moss::vae_bias_add_shortcut(conv_lazy, bias, skip);
+            if (out0.has_primitive() && dynamic_cast<const mx::Compiled*>(&out0.primitive()) != nullptr) {
+                std::fputs("vae_bias_add_shortcut env=0 must not emit Compiled primitive\n", stderr);
+                return false;
+            }
+            if (vf::moss::vae_fused_residual_count() != b0 || !memcmp_eq(out0, ref)) {
+                std::fputs("vae_bias_add_shortcut env=0 guard failed\n", stderr);
+                return false;
+            }
+        }
+
+        // CPU device negative guard records 0 hits and matches stock.
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            auto conv_cpu = mx::conv2d(x, k, {1, 1}, {1, 1});
+            auto ref_cpu = (conv_cpu + bias) + skip;
+            const uint64_t bc = vf::moss::vae_fused_residual_count();
+            auto out_cpu = vf::moss::vae_bias_add_shortcut(conv_cpu, bias, skip);
+            if (out_cpu.has_primitive() && dynamic_cast<const mx::Compiled*>(&out_cpu.primitive()) != nullptr) {
+                std::fputs("vae_bias_add_shortcut CPU must not emit Compiled primitive\n", stderr);
+                return false;
+            }
+            if (vf::moss::vae_fused_residual_count() != bc || !memcmp_eq(out_cpu, ref_cpu)) {
+                std::fputs("vae_bias_add_shortcut CPU guard failed\n", stderr);
+                return false;
+            }
+        }
+    }
+
+    // Finite extremes, negative zero, and isolated qNaN in separate rows.
+    {
+        std::vector<float> y_raw(1 * 4 * 4 * 8, 0.25f);
+        std::vector<float> b_raw(8, 0.0f);
+        std::vector<float> s_raw(1 * 4 * 4 * 8, 0.5f);
+        y_raw[0] = 1e30f;
+        y_raw[1] = -1e30f;
+        y_raw[4 * 8 + 2] = std::bit_cast<float>(0x80000000u);
+        s_raw[4 * 8 + 2] = std::bit_cast<float>(0x80000000u);
+        b_raw[2] = std::bit_cast<float>(0x80000000u);
+        y_raw[3 * 4 * 8 + 0] = std::bit_cast<float>(0x7fc01234u);
+        Array y(y_raw.data(), {1, 4, 4, 8}, mx::float32);
+        Array b(b_raw.data(), {8}, mx::float32);
+        Array s(s_raw.data(), {1, 4, 4, 8}, mx::float32);
+        mx::eval(y, b, s);
+
+        auto ref = (y + b) + s;
+        const uint64_t before = vf::moss::vae_fused_residual_count();
+        auto got = vf::moss::vae_bias_add_shortcut(y, b, s);
+        if (!got.has_primitive() || dynamic_cast<const mx::Compiled*>(&got.primitive()) == nullptr ||
+            vf::moss::vae_fused_residual_count() != before + 1) {
+            std::fputs("vae_bias_add_shortcut special values did not use the compiled path\n", stderr);
+            return false;
+        }
+        auto got_finite = mx::slice(got, {0, 0, 0, 0}, {1, 3, 4, 8});
+        if (!memcmp_eq(got, ref) || !mx::all(mx::isfinite(got_finite)).item<bool>()) {
+            std::fputs("vae_bias_add_shortcut extreme/neg0/qNaN parity failed\n", stderr);
+            return false;
+        }
+    }
+
+    // End-to-end decode_image hits 14 fused residuals on GPU and 0 when disabled.
+    {
+        const auto w = build_compact_diffusers_vae(mx::float32);
+        const auto lat = mx::random::normal({1, 2, 3, 128}, mx::float32, mx::random::key(821));
+        mx::eval(lat);
+        const uint64_t b_on = vf::moss::vae_fused_residual_count();
+        auto d_on = vf::moss::decode_image(w, lat);
+        mx::eval(d_on.image, d_on.finite);
+        if (vf::moss::vae_fused_residual_count() != b_on + 14) {
+            std::fputs("decode_image did not invoke 14 fused residuals\n", stderr);
+            return false;
+        }
+        ScopedEnvVar off("VESPERFORGE_MOSS_VAE_FUSED_RESIDUAL", "0");
+        const uint64_t b_off = vf::moss::vae_fused_residual_count();
+        auto d_off = vf::moss::decode_image(w, lat);
+        mx::eval(d_off.image, d_off.finite);
+        if (vf::moss::vae_fused_residual_count() != b_off || !memcmp_eq(d_on.image, d_off.image)) {
+            std::fputs("decode_image fused vs disabled residual mismatch\n", stderr);
+            return false;
+        }
+    }
+    std::puts("MOSS VAE compiled bias-add-shortcut matches stock at 0 ULP across guards");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -648,6 +775,7 @@ int main() {
     }
     if (!check_attention_without_silu()) return 1;
     if (!check_vae_upsample_2x()) return 1;
+    if (!check_vae_bias_add_shortcut()) return 1;
     if (!check_vae_pipeline_modes()) return 1;
     for (const auto dtype : {mx::bfloat16, mx::float32}) {
         for (const auto* prefix : {"", "decoder."}) {

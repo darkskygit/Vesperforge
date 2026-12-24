@@ -12,12 +12,17 @@
 #include "bailing_moe.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/mlx.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace vf::bailing {
@@ -139,6 +144,130 @@ struct MtpVerifyResult {
     std::vector<int32_t> emitted;
 };
 
+inline std::atomic<uint64_t>& bailing_mtp_dual_norm_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mtp_dual_norm_dispatch_count() {
+    return bailing_mtp_dual_norm_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_BAILING_MTP_DUAL_NORM=0 to select stock separate RMSNorm and concat.
+inline bool bailing_mtp_dual_norm_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MTP_DUAL_NORM");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline Array mtp_dual_rms_norm_concat_kernel(const Array& emb, const Array& enorm,
+                                             const Array& h, const Array& hnorm, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mtp_dual_rms_norm_concat_bf16",
+        {"emb", "enorm", "h", "hnorm", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint half_id = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(emb_shape[0]);
+        const uint D = uint(emb_shape[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const device bfloat16_t* src = (half_id == 0u) ? emb : h;
+        const device bfloat16_t* w = (half_id == 0u) ? enorm : hnorm;
+        const size_t src_base = size_t(row) * size_t(D);
+        const size_t dst_base = size_t(row) * (size_t(D) * 2ul) + (half_id == 0u ? 0ul : size_t(D));
+
+        float4 vals[4];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 v = float4(*(const device packed_bfloat4*)(src + src_base + col));
+            vals[it] = v;
+            const float4 sq = v * v;
+            acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
+        }
+
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s * (1.0f / float(D)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 o = (vals[it] * inv) * wv;
+            *(device packed_bfloat4*)(out + dst_base + col) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal",
+        "", false);
+
+    const int rows = emb.shape(0);
+    const int d = emb.shape(1);
+    const int tg = bailing_rms_norm_metal_tg(d);
+    Array eps_buf(&eps, {1}, mx::float32);
+    return kernel({emb, enorm, h, hnorm, eps_buf}, {{rows, 2 * d}}, {mx::bfloat16},
+                  {rows * tg, 2, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline bool mtp_dual_rms_norm_concat_1024_launches() {
+    static const bool launched = vf::launches("Bailing MTP dual RMSNorm 1024-thread", [] {
+        auto z = mx::zeros({1, 4096}, mx::bfloat16);
+        auto w = mx::ones({4096}, mx::bfloat16);
+        auto probe = mtp_dual_rms_norm_concat_kernel(z, w, z, w, 1e-6f);
+        mx::eval(probe);
+    });
+    return launched;
+}
+
+inline Array mtp_dual_rms_norm_concat(const Array& emb, const Array& enorm,
+                                      const Array& h, const Array& hnorm, float eps) {
+    if (bailing_fused_ops_enabled() && bailing_mtp_dual_norm_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        emb.dtype() == mx::bfloat16 && enorm.dtype() == mx::bfloat16 &&
+        h.dtype() == mx::bfloat16 && hnorm.dtype() == mx::bfloat16 &&
+        emb.ndim() == 2 && h.ndim() == 2 && enorm.ndim() == 1 && hnorm.ndim() == 1 &&
+        emb.shape(0) > 0 && emb.shape(0) == h.shape(0) && emb.shape(1) == h.shape(1) &&
+        enorm.shape(0) == emb.shape(1) && hnorm.shape(0) == emb.shape(1) &&
+        emb.size() >= 8 && h.size() >= 8 && enorm.size() >= 8 && hnorm.size() >= 8 &&
+        bailing_rms_norm_metal_dim_supported(emb.shape(1))) {
+        const int rows = emb.shape(0);
+        const int d = emb.shape(1);
+        const int tg = bailing_rms_norm_metal_tg(d);
+        const bool grid_safe = static_cast<size_t>(rows) <=
+            static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(tg);
+        if (grid_safe &&
+            (tg <= 512 || mtp_dual_rms_norm_concat_1024_launches()) &&
+            vf::is_known_row_contiguous(emb) && vf::is_known_row_contiguous(h) &&
+            vf::is_known_row_contiguous(enorm) && vf::is_known_row_contiguous(hnorm)) {
+            bailing_mtp_dual_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+            return mtp_dual_rms_norm_concat_kernel(emb, enorm, h, hnorm, eps);
+        }
+    }
+    Array e_n = rms_norm(emb, enorm, eps);
+    Array h_n = rms_norm(h, hnorm, eps);
+    return mx::concatenate({e_n, h_n}, -1);
+}
+
 // Fuse token embedding and trunk hidden state via eh_proj.
 inline Array mtp_embed_fuse(const Array& word_embeddings, int32_t token_id,
                             const Array& trunk_hidden,
@@ -150,9 +279,7 @@ inline Array mtp_embed_fuse(const Array& word_embeddings, int32_t token_id,
         ? mx::reshape(trunk_hidden, {1, hidden_size})
         : trunk_hidden;
 
-    Array e_n = rms_norm(emb, mtp.enorm, config.rms_norm_eps);
-    Array h_n = rms_norm(h, mtp.hnorm, config.rms_norm_eps);
-    Array cat = mx::concatenate({e_n, h_n}, -1);  // [1, 2 * D]
+    Array cat = mtp_dual_rms_norm_concat(emb, mtp.enorm, h, mtp.hnorm, config.rms_norm_eps);
     return linear_project(cat, mtp.eh_proj, true);
 }
 
@@ -170,9 +297,7 @@ inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
     Array ids(token_ids.data(), {seq_len}, mx::int32);
     Array emb = mx::take(word_embeddings, ids, 0);
 
-    Array e_n = rms_norm(emb, mtp.enorm, config.rms_norm_eps);
-    Array h_n = rms_norm(trunk_hiddens, mtp.hnorm, config.rms_norm_eps);
-    Array cat = mx::concatenate({e_n, h_n}, -1);  // [S, 2 * D]
+    Array cat = mtp_dual_rms_norm_concat(emb, mtp.enorm, trunk_hiddens, mtp.hnorm, config.rms_norm_eps);
     return linear_project(cat, mtp.eh_proj, exact_lanes);
 }
 
@@ -195,15 +320,10 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
         mtp_kv.truncate(start_pos);
     }
 
-    const int r_kv = config.kv_lora_rank;
-    const int rope_dim = config.qk_rope_dim;
     Array x = mtp_embed_fuse_batch(word_embeddings, token_ids, trunk_hiddens, mtp, config, exact_lanes);
     Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
     Array kv_a = linear_project(u, mtp.mla.kv_a_proj_with_mqa, exact_lanes);
-    Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
-    Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
-    Array c_kv = rms_norm(c_kv_raw, mtp.mla.kv_a_layernorm, config.rms_norm_eps);
-    Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
+    auto [c_kv, k_pe_rot] = mla_kv_prep_fused(kv_a, mtp.mla.kv_a_layernorm, start_pos, config);
     mtp_kv.append(c_kv, k_pe_rot);
 }
 

@@ -14,8 +14,10 @@
 //    2*pi center-aligned [-1, 1) 2D RoPE (rope_dim_ratio=0.5).
 
 #include "h3_vae.hpp"
+#include <mlx/primitives.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -677,6 +679,195 @@ void test_h3_vae_fused_qk_rope_and_swiglu_guards() {
     }
 }
 
+void test_h3_vae_fused_residual_0ulp_and_guards() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    ScopedDefaultDevice gpu(mx::Device::gpu);
+    ScopedEnvVar residual_env("VESPERFORGE_H3_VAE_FUSED_RESIDUAL", nullptr);
+    auto memcmp_eq = [](const Array& a_in, const Array& b_in) {
+        if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+            return false;
+        }
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        mx::synchronize();
+        return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+
+    // 1. Direct operator parity on real lazy matmul upstream (1D and scalar scales).
+    {
+        const int n = 37;
+        const int d = 128;
+        const Array x = synth_f32({n, d}, 5101, 0.4f);
+        const Array a = synth_f32({n, d}, 5102, 0.3f);
+        const Array wt = synth_f32({d, d}, 5103, 0.05f);
+        const Array bias = synth_f32({d}, 5104, 0.1f);
+        const Array scale_vec = synth_f32({d}, 5105, 0.2f) + Array(1.0f);
+        const Array scale_scalar = Array(0.75f, mx::float32);
+        mx::eval({x, a, wt, bias, scale_vec, scale_scalar});
+
+        for (const Array* sc : {&scale_vec, &scale_scalar}) {
+            Array mm_lazy = mx::matmul(a, wt);
+            Array ref = x + (mm_lazy + bias) * (*sc);
+            const uint64_t b0 = h3_vae_fused_residual_hits();
+            Array got = h3_vae_bias_scale_residual(x, mm_lazy, bias, *sc);
+            check(got.has_primitive() && dynamic_cast<const mx::Compiled*>(&got.primitive()) != nullptr,
+                  "h3_vae_bias_scale_residual must emit Compiled primitive on GPU");
+            mx::eval({ref, got});
+            check(h3_vae_fused_residual_hits() == b0 + 1u,
+                  "h3_vae_bias_scale_residual GPU must increment hits");
+            check(memcmp_eq(got, ref), "h3_vae_bias_scale_residual GPU 0-ULP parity");
+        }
+
+        // A single-element scale of higher rank broadcasts the result shape and must use stock ops.
+        {
+            const Array scale_rank3 = mx::full({1, 1, 1}, 0.75f, mx::float32);
+            Array mm_lazy = mx::matmul(a, wt);
+            Array ref = x + (mm_lazy + bias) * scale_rank3;
+            const uint64_t b0 = h3_vae_fused_residual_hits();
+            Array got = h3_vae_bias_scale_residual(x, mm_lazy, bias, scale_rank3);
+            mx::eval({ref, got});
+            check(h3_vae_fused_residual_hits() == b0, "h3_vae_bias_scale_residual rank-3 scale must record 0 hits");
+            check(got.shape() == mx::Shape({1, n, d}), "h3_vae_bias_scale_residual rank-3 scale must keep stock shape");
+            check(memcmp_eq(got, ref), "h3_vae_bias_scale_residual rank-3 scale 0-ULP parity");
+        }
+
+        // env=0 negative guard.
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED_RESIDUAL", "0");
+            Array mm_lazy = mx::matmul(a, wt);
+            Array ref = x + (mm_lazy + bias) * scale_vec;
+            const uint64_t b0 = h3_vae_fused_residual_hits();
+            Array got = h3_vae_bias_scale_residual(x, mm_lazy, bias, scale_vec);
+            check(!got.has_primitive() || dynamic_cast<const mx::Compiled*>(&got.primitive()) == nullptr,
+                  "h3_vae_bias_scale_residual env=0 must not emit Compiled primitive");
+            mx::eval({ref, got});
+            check(h3_vae_fused_residual_hits() == b0, "h3_vae_bias_scale_residual env=0 must record 0 hits");
+            check(memcmp_eq(got, ref), "h3_vae_bias_scale_residual env=0 0-ULP parity");
+        }
+
+        // CPU negative guard.
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            Array mm_cpu = mx::matmul(a, wt);
+            Array ref_cpu = x + (mm_cpu + bias) * scale_vec;
+            const uint64_t bc = h3_vae_fused_residual_hits();
+            Array got_cpu = h3_vae_bias_scale_residual(x, mm_cpu, bias, scale_vec);
+            check(!got_cpu.has_primitive() || dynamic_cast<const mx::Compiled*>(&got_cpu.primitive()) == nullptr,
+                  "h3_vae_bias_scale_residual CPU must not emit Compiled primitive");
+            mx::eval({ref_cpu, got_cpu});
+            check(h3_vae_fused_residual_hits() == bc, "h3_vae_bias_scale_residual CPU must record 0 hits");
+            check(memcmp_eq(got_cpu, ref_cpu), "h3_vae_bias_scale_residual CPU 0-ULP parity");
+        }
+    }
+
+    // 2. Finite extremes, negative zero, and isolated qNaN in separate rows.
+    {
+        const int n = 4;
+        const int d = 16;
+        std::vector<float> x_raw(static_cast<size_t>(n * d), 0.25f);
+        std::vector<float> mm_raw(static_cast<size_t>(n * d), 0.125f);
+        std::vector<float> b_raw(static_cast<size_t>(d), 0.0f);
+        std::vector<float> s_raw(static_cast<size_t>(d), 1.0f);
+        x_raw[0] = 1e30f;
+        mm_raw[1] = -1e30f;
+        x_raw[d + 0] = std::bit_cast<float>(0x80000000u);
+        mm_raw[d + 0] = std::bit_cast<float>(0x80000000u);
+        b_raw[0] = std::bit_cast<float>(0x80000000u);
+        mm_raw[3 * d + 0] = std::bit_cast<float>(0x7fc01234u);
+        Array x(x_raw.data(), {n, d}, mx::float32);
+        Array mm(mm_raw.data(), {n, d}, mx::float32);
+        Array b(b_raw.data(), {d}, mx::float32);
+        Array s(s_raw.data(), {d}, mx::float32);
+        mx::eval({x, mm, b, s});
+
+        Array ref = x + (mm + b) * s;
+        const uint64_t b0 = h3_vae_fused_residual_hits();
+        Array got = h3_vae_bias_scale_residual(x, mm, b, s);
+        check(got.has_primitive() && dynamic_cast<const mx::Compiled*>(&got.primitive()) != nullptr,
+              "h3_vae_bias_scale_residual special values must emit Compiled primitive");
+        check(h3_vae_fused_residual_hits() == b0 + 1u,
+              "h3_vae_bias_scale_residual special values must increment hits");
+        mx::eval({ref, got});
+        check(memcmp_eq(got, ref), "h3_vae_bias_scale_residual extreme/neg0/qNaN 0-ULP parity");
+        Array finite_rows = mx::slice(got, {0, 0}, {3, d});
+        check(mx::all(mx::isfinite(finite_rows)).item<bool>(),
+              "h3_vae_bias_scale_residual finite rows must stay finite");
+    }
+
+    // 3. End-to-end tile decode with bias and scale, without bias, and without scale.
+    {
+        H3VaeConfig cfg{
+            .num_layers = 2,
+            .hidden_size = 128,
+            .num_heads = 2,
+            .head_dim = 64,
+            .ffn_mult = 2,
+            .latent_channels = 24,
+            .patch_pixels = 4,
+            .num_registers = 2,
+            .tile_px = 64,
+            .overlap_px = 16,
+            .norm_eps = 1e-5f,
+            .rope_theta = 100.0,
+            .rope_dim_ratio = 0.5,
+        };
+        const Weights w_bias = build_tiny_vae_weights(cfg);
+        const Array lat = synth_f32({1, cfg.latent_channels, 4, 4}, 5401, 0.35f);
+        mx::eval(lat);
+
+        Array ref_tile(0.0f), got_tile(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED_RESIDUAL", "0");
+            const uint64_t r0 = h3_vae_fused_residual_hits();
+            ref_tile = h3_vae_decode_tile(w_bias, lat, cfg);
+            mx::eval(ref_tile);
+            check(h3_vae_fused_residual_hits() == r0, "h3_vae_decode_tile env=0 must record 0 residual hits");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_H3_VAE_FUSED_RESIDUAL", "1");
+            const uint64_t r0 = h3_vae_fused_residual_hits();
+            got_tile = h3_vae_decode_tile(w_bias, lat, cfg);
+            mx::eval(got_tile);
+            check(h3_vae_fused_residual_hits() == r0 + 4u,
+                  "h3_vae_decode_tile env=1 with bias+scale must record 4 residual hits");
+        }
+        check(memcmp_eq(got_tile, ref_tile), "h3_vae_decode_tile bias+scale 0-ULP parity");
+
+        // Missing bias or scale must match a stock graph with an explicit zero bias or unit scale.
+        struct MissingCase {
+            const char* name;
+            std::array<const char*, 2> keys;
+            float identity;
+        };
+        for (const auto& c : {MissingCase{"no-bias", {".attn.to_out.0.bias", ".ff.net.2.bias"}, 0.0f},
+                              MissingCase{"no-scale", {".scale1", ".scale2"}, 1.0f}}) {
+            Weights w_missing = build_tiny_vae_weights(cfg);
+            Weights w_identity = build_tiny_vae_weights(cfg);
+            for (int i = 0; i < cfg.num_layers; ++i) {
+                const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
+                for (const char* key : c.keys) {
+                    check(w_missing.tensors.erase(blk + key) == 1u,
+                          (std::string("h3_vae_decode_tile must remove ") + key).c_str());
+                    w_identity.tensors.insert_or_assign(
+                        blk + key, mx::full({cfg.hidden_size}, c.identity, mx::float32));
+                }
+            }
+            const uint64_t r0 = h3_vae_fused_residual_hits();
+            Array got = h3_vae_decode_tile(w_missing, lat, cfg);
+            mx::eval(got);
+            check(h3_vae_fused_residual_hits() == r0,
+                  (std::string("h3_vae_decode_tile must record 0 residual hits: ") + c.name).c_str());
+            ScopedEnvVar off("VESPERFORGE_H3_VAE_FUSED_RESIDUAL", "0");
+            Array ref = h3_vae_decode_tile(w_identity, lat, cfg);
+            mx::eval(ref);
+            check(memcmp_eq(got, ref), (std::string("h3_vae_decode_tile 0-ULP parity: ") + c.name).c_str());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -684,5 +875,6 @@ int main() {
     test_imagenet_denormalize_and_half_rope();
     test_vae_pipe_stage_0_ulp_and_gating();
     test_h3_vae_fused_qk_rope_and_swiglu_guards();
+    test_h3_vae_fused_residual_0ulp_and_guards();
     return failures == 0 ? 0 : 1;
 }

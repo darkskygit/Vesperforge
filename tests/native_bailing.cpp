@@ -3045,6 +3045,30 @@ void test_bailing_fused_ops_parity() {
     std::cout << "PASS test_bailing_fused_ops_parity\n";
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had = false;
+    std::string old_val;
+    mx::Device prev_dev;
+    explicit ScopedEnv(const char* k) : name(k), prev_dev(mx::default_device()) {
+        if (const char* v = std::getenv(name)) {
+            had = true;
+            old_val = v;
+        }
+    }
+    void set(const char* v) { setenv(name, v, 1); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ~ScopedEnv() {
+        mx::set_default_device(prev_dev);
+        if (had) {
+            setenv(name, old_val.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
 void test_yarn_rope_strided_zero_copy_parity() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cout << "SKIP test_yarn_rope_strided_zero_copy_parity (non-GPU default device)\n";
@@ -3064,27 +3088,6 @@ void test_yarn_rope_strided_zero_copy_parity() {
                std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
     };
 
-    struct ScopedEnv {
-        const char* name;
-        bool had = false;
-        std::string old_val;
-        mx::Device prev_dev;
-        explicit ScopedEnv(const char* k) : name(k), prev_dev(mx::default_device()) {
-            if (const char* v = std::getenv(name)) {
-                had = true;
-                old_val = v;
-            }
-        }
-        void set(const char* v) { setenv(name, v, 1); }
-        ~ScopedEnv() {
-            mx::set_default_device(prev_dev);
-            if (had) {
-                setenv(name, old_val.c_str(), 1);
-            } else {
-                unsetenv(name);
-            }
-        }
-    };
     ScopedEnv env_guard("VESPERFORGE_BAILING_FUSED_OPS");
 
     // (a) Raw uint16_t bit-pattern extremes on non-contiguous q_pe [T, H, 64] from [T, H, 192].
@@ -3561,6 +3564,199 @@ void test_moe_weighted_sum_vec4_guards() {
     std::cout << "PASS test_moe_weighted_sum_vec4_guards\n";
 }
 
+void test_mtp_dual_rmsnorm_concat_and_kv_prep() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    ScopedEnv fused_ops("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv dual_norm("VESPERFORGE_BAILING_MTP_DUAL_NORM");
+    ScopedEnv kv_prep("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP");
+    fused_ops.set("1");
+    dual_norm.set("1");
+    kv_prep.set("1");
+    mx::set_default_device(mx::Device::gpu);
+    auto exact_memcmp = [](const Array& a_in, const Array& b_in) {
+        if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+            return false;
+        }
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        mx::synchronize();
+        return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+
+    // 1. Direct operator parity across threadgroup sizes 32, 512, 640, and 1024.
+    // D=512 fills all four vector slots per thread, and D=2560 is not a power of two.
+    // Includes finite extremes, -0.0 with positive weights preserving 0x8000, and isolated qNaN row.
+    const float eps = 1e-6f;
+    for (int d : {256, 512, 2048, 2560, 4096}) {
+        const int rows = 4;
+        std::mt19937 rng(9100 + d);
+        Array emb_base = rand_bf16({rows, d}, rng, 0.7f);
+        Array h_base = rand_bf16({rows, d}, rng, 0.7f);
+        Array enorm = mx::astype(mx::abs(rand_bf16({d}, rng, 0.4f)) + Array(0.5f, mx::float32), mx::bfloat16);
+        Array hnorm = mx::astype(mx::abs(rand_bf16({d}, rng, 0.4f)) + Array(0.5f, mx::float32), mx::bfloat16);
+        mx::eval({emb_base, h_base, enorm, hnorm});
+
+        std::vector<uint16_t> emb_bits(static_cast<size_t>(rows * d));
+        std::vector<uint16_t> h_bits(static_cast<size_t>(rows * d));
+        std::memcpy(emb_bits.data(), emb_base.data<void>(), emb_base.nbytes());
+        std::memcpy(h_bits.data(), h_base.data<void>(), h_base.nbytes());
+        // Row 0: finite extremes.
+        emb_bits[0] = 0x57f0u;
+        emb_bits[1] = 0xd7f0u;
+        h_bits[0] = 0x57f0u;
+        h_bits[1] = 0xd7f0u;
+        // Row 1: all -0.0f with positive weights must preserve 0x8000u.
+        for (int c = 0; c < d; ++c) {
+            emb_bits[static_cast<size_t>(d + c)] = 0x8000u;
+            h_bits[static_cast<size_t>(d + c)] = 0x8000u;
+        }
+        // Row 3: isolated qNaN.
+        emb_bits[static_cast<size_t>(3 * d)] = 0x7fc1u;
+        h_bits[static_cast<size_t>(3 * d + 1)] = 0x7fc1u;
+
+        Array emb = mx::view(Array(emb_bits.data(), {rows, d}, mx::uint16), mx::bfloat16);
+        Array h = mx::view(Array(h_bits.data(), {rows, d}, mx::uint16), mx::bfloat16);
+        mx::eval({emb, h});
+
+        // Independent inline stock MLX reference matching bailing rms_norm_f32.
+        auto inline_stock_rms = [&](const Array& x, const Array& w) {
+            Array xf = mx::astype(x, mx::float32);
+            Array wf = mx::astype(w, mx::float32);
+            Array inv = mx::rsqrt(mx::mean(mx::square(xf), -1, true) + Array(eps));
+            return mx::astype(xf * inv * wf, mx::bfloat16);
+        };
+        Array stock_ref = mx::concatenate({inline_stock_rms(emb, enorm), inline_stock_rms(h, hnorm)}, -1);
+        mx::eval(stock_ref);
+
+        dual_norm.set("0");
+        const uint64_t c0 = bailing_mtp_dual_norm_dispatch_count();
+        Array out_off = mtp_dual_rms_norm_concat(emb, enorm, h, hnorm, eps);
+        mx::eval(out_off);
+        check(bailing_mtp_dual_norm_dispatch_count() == c0, "mtp_dual_norm env=0 must record 0 hits");
+        check(exact_memcmp(out_off, stock_ref), "mtp_dual_norm env=0 must match inline stock at 0 ULP");
+
+        dual_norm.set("1");
+        const uint64_t c1 = bailing_mtp_dual_norm_dispatch_count();
+        Array out_on = mtp_dual_rms_norm_concat(emb, enorm, h, hnorm, eps);
+        mx::eval(out_on);
+        check(bailing_mtp_dual_norm_dispatch_count() == c1 + 1u, "mtp_dual_norm env=1 must increment hits");
+        check(exact_memcmp(out_on, stock_ref), "mtp_dual_norm env=1 must match inline stock at 0 ULP");
+        check(exact_memcmp(out_on, out_off), "mtp_dual_norm env=1 must match env=0 at 0 ULP");
+
+        // Verify -0.0 preservation on row 1 and finiteness on rows 0..2.
+        Array out_u16 = mx::view(mx::contiguous(out_on), mx::uint16);
+        mx::eval(out_u16);
+        const auto* ptr = out_u16.data<uint16_t>();
+        check(ptr[static_cast<size_t>(2 * d)] == 0x8000u &&
+                  ptr[static_cast<size_t>(2 * d + d)] == 0x8000u,
+              "mtp_dual_norm must preserve -0.0 sign bit 0x8000");
+        Array finite_rows = mx::slice(out_on, {0, 0}, {3, 2 * d});
+        check(mx::all(mx::isfinite(finite_rows)).item<bool>(), "mtp_dual_norm finite rows must stay finite");
+    }
+
+    // 2. Real lazy upstream (take + matmul), lazy non-contiguous transpose negative, and CPU negative.
+    {
+        const int rows = 5;
+        const int d = 256;
+        std::mt19937 rng(9201);
+        Array vocab = rand_bf16({64, d}, rng, 0.6f);
+        Array x_src = rand_bf16({rows, d}, rng, 0.5f);
+        Array w_up = rand_bf16({d, d}, rng, 0.05f);
+        Array enorm = rand_bf16({d}, rng, 0.3f) + Array(1.0f, mx::bfloat16);
+        Array hnorm = rand_bf16({d}, rng, 0.3f) + Array(1.0f, mx::bfloat16);
+        const int32_t ids_raw[] = {1, 7, 13, 29, 41};
+        Array ids(ids_raw, {rows}, mx::int32);
+        mx::eval({vocab, x_src, w_up, enorm, hnorm, ids});
+
+        auto inline_stock_rms = [&](const Array& x, const Array& w) {
+            Array xf = mx::astype(x, mx::float32);
+            Array wf = mx::astype(w, mx::float32);
+            Array inv = mx::rsqrt(mx::mean(mx::square(xf), -1, true) + Array(eps));
+            return mx::astype(xf * inv * wf, mx::bfloat16);
+        };
+        Array emb_lazy = mx::take(vocab, ids, 0);
+        Array h_lazy = mx::matmul(x_src, w_up);
+        check(emb_lazy.status() == Array::unscheduled && h_lazy.status() == Array::unscheduled,
+              "mtp_dual_norm lazy upstream inputs must be unscheduled");
+        Array ref_lazy = mx::concatenate({inline_stock_rms(emb_lazy, enorm), inline_stock_rms(h_lazy, hnorm)}, -1);
+        const uint64_t cl = bailing_mtp_dual_norm_dispatch_count();
+        Array got_lazy = mtp_dual_rms_norm_concat(emb_lazy, enorm, h_lazy, hnorm, eps);
+        mx::eval({ref_lazy, got_lazy});
+        check(bailing_mtp_dual_norm_dispatch_count() == cl + 1u,
+              "mtp_dual_norm real lazy take+matmul must increment hits");
+        check(exact_memcmp(got_lazy, ref_lazy), "mtp_dual_norm lazy upstream 0-ULP mismatch");
+
+        // True non-contiguous lazy transpose negative guard must record 0 hits.
+        Array h_base_t = rand_bf16({d, rows}, rng, 0.5f);
+        mx::eval(h_base_t);
+        Array h_lazy_t = mx::transpose(h_base_t);
+        check(h_lazy_t.status() == Array::unscheduled, "mtp_dual_norm lazy transpose must be unscheduled");
+        Array ref_t = mx::concatenate({inline_stock_rms(emb_lazy, enorm), inline_stock_rms(h_lazy_t, hnorm)}, -1);
+        const uint64_t ct = bailing_mtp_dual_norm_dispatch_count();
+        Array got_t = mtp_dual_rms_norm_concat(emb_lazy, enorm, h_lazy_t, hnorm, eps);
+        mx::eval({ref_t, got_t});
+        check(bailing_mtp_dual_norm_dispatch_count() == ct,
+              "mtp_dual_norm lazy non-contiguous transpose must record 0 hits");
+        check(exact_memcmp(got_t, ref_t), "mtp_dual_norm lazy transpose fallback 0-ULP mismatch");
+
+        // Direct CPU negative guard must record 0 hits.
+        mx::set_default_device(mx::Device::cpu);
+        Array emb_c = mx::take(vocab, ids, 0);
+        Array h_c = mx::matmul(x_src, w_up);
+        Array ref_cpu = mx::concatenate({inline_stock_rms(emb_c, enorm), inline_stock_rms(h_c, hnorm)}, -1);
+        const uint64_t cc = bailing_mtp_dual_norm_dispatch_count();
+        Array got_cpu = mtp_dual_rms_norm_concat(emb_c, enorm, h_c, hnorm, eps);
+        mx::eval({ref_cpu, got_cpu});
+        check(bailing_mtp_dual_norm_dispatch_count() == cc, "mtp_dual_norm CPU must record 0 hits");
+        check(exact_memcmp(got_cpu, ref_cpu), "mtp_dual_norm CPU fallback 0-ULP mismatch");
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    // 3. End-to-end mtp_cache_prefix_kv_only exercises both dual norm and mla_kv_prep_fused at 0 ULP.
+    {
+        auto cfg = BailingV3Config::mini_air();
+        cfg.hidden_size = 256;
+        cfg.kv_lora_rank = 128;
+        cfg.qk_rope_dim = 64;
+        auto model = build_synth_model(cfg, 9301, false);
+        const int mtp_layer = cfg.num_hidden_layers;
+        const std::vector<int32_t> prefix_toks = {3, 11, 19, 27, 43};
+        std::mt19937 rng(9302);
+        Array h_prefix = rand_bf16({5, cfg.hidden_size}, rng, 0.4f);
+        mx::eval(h_prefix);
+
+        BailingSession sess_off(cfg, LatentKvMode::bf16);
+        dual_norm.set("0");
+        kv_prep.set("0");
+        const uint64_t dn0 = bailing_mtp_dual_norm_dispatch_count();
+        const uint64_t kv0 = bailing_mla_kv_prep_dispatch_count();
+        forward_mtp_cache_prefix_kv_only(model, sess_off, h_prefix, prefix_toks, 0, vf::precision::exact);
+        check(bailing_mtp_dual_norm_dispatch_count() == dn0 &&
+                  bailing_mla_kv_prep_dispatch_count() == kv0,
+              "mtp_cache_prefix_kv_only env=0 must record 0 fused hits");
+
+        BailingSession sess_on(cfg, LatentKvMode::bf16);
+        dual_norm.set("1");
+        kv_prep.set("1");
+        const uint64_t dn1 = bailing_mtp_dual_norm_dispatch_count();
+        const uint64_t kv1 = bailing_mla_kv_prep_dispatch_count();
+        forward_mtp_cache_prefix_kv_only(model, sess_on, h_prefix, prefix_toks, 0, vf::precision::exact);
+        check(bailing_mtp_dual_norm_dispatch_count() == dn1 + 1u &&
+                  bailing_mla_kv_prep_dispatch_count() == kv1 + 1u,
+              "mtp_cache_prefix_kv_only env=1 must hit both dual norm and mla_kv_prep_fused");
+
+        auto [c_off, k_off] = sess_off.mla_kv(mtp_layer).read_latent(5);
+        auto [c_on, k_on] = sess_on.mla_kv(mtp_layer).read_latent(5);
+        check(exact_memcmp(c_on, c_off), "mtp_cache_prefix_kv_only c_kv 0-ULP mismatch");
+        check(exact_memcmp(k_on, k_off), "mtp_cache_prefix_kv_only k_pe 0-ULP mismatch");
+    }
+
+    std::cout << "PASS test_mtp_dual_rmsnorm_concat_and_kv_prep\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3592,6 +3788,7 @@ int main() {
     test_bailing_fused_ops_parity();
     test_yarn_rope_strided_zero_copy_parity();
     test_moe_weighted_sum_vec4_guards();
+    test_mtp_dual_rmsnorm_concat_and_kv_prep();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
