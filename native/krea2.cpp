@@ -994,160 +994,6 @@ thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
 std::atomic<uint64_t> g_gated_res_rms_adaln_cast_fused_hits{0};
 thread_local std::optional<bool> g_rms_adaln_wide_qualified_override;
 
-bool is_fresh_contiguous_op(std::string_view op) {
-    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Load" ||
-           op == "AddMM" || op == "RandomBits";
-}
-
-bool synthesize_row_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
-    if (depth > 10 || a.ndim() < 1 || a.size() == 0) {
-        return false;
-    }
-    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
-        const auto& strides = a.strides();
-        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
-            return false;
-        }
-        for (const auto st : strides) {
-            if (st < 0) {
-                return false;
-            }
-        }
-        out_strides.assign(strides.begin(), strides.end());
-        return true;
-    }
-    if (!a.has_primitive()) {
-        return false;
-    }
-    auto row_major_for = [](const mx::Shape& shape) {
-        std::vector<int64_t> st(shape.size(), 1);
-        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
-            st[static_cast<size_t>(i)] =
-                st[static_cast<size_t>(i + 1)] * static_cast<int64_t>(shape[i + 1]);
-        }
-        return st;
-    };
-    auto check_row_major = [&](const Array& x, const std::vector<int64_t>& st) {
-        int64_t expected = 1;
-        for (int ax = x.ndim() - 1; ax >= 0; --ax) {
-            if (x.shape(ax) > 1) {
-                if (st[static_cast<size_t>(ax)] != expected) {
-                    return false;
-                }
-                expected *= x.shape(ax);
-            }
-        }
-        return true;
-    };
-    const std::string_view op = a.primitive().name();
-    if (is_fresh_contiguous_op(op)) {
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    const auto& ins = a.inputs();
-    if (op == "Slice") {
-        if (ins.size() != 1) {
-            return false;
-        }
-        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
-        const auto [starts, ends, step] = sl->state();
-        (void)starts;
-        (void)ends;
-        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
-            return false;
-        }
-        for (const auto s : step) {
-            if (s <= 0) {
-                return false;
-            }
-        }
-        std::vector<int64_t> base_st;
-        if (!synthesize_row_strides(ins[0], base_st, depth + 1) || base_st.size() != step.size()) {
-            return false;
-        }
-        out_strides.resize(step.size());
-        for (size_t i = 0; i < step.size(); ++i) {
-            out_strides[i] = base_st[i] * static_cast<int64_t>(step[i]);
-        }
-        return true;
-    }
-    if (op == "Reshape" || op == "Squeeze" || op == "ExpandDims") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "AsType" || op == "Copy" || op == "Full" || op == "ErfInv") {
-        std::vector<int64_t> in_st;
-        if (ins.size() != 1 || ins[0].shape() != a.shape() ||
-            !synthesize_row_strides(ins[0], in_st, depth + 1) ||
-            !check_row_major(ins[0], in_st)) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    if (op == "Add" || op == "Multiply" || op == "Minimum" || op == "Divide") {
-        if (ins.size() != 2) {
-            return false;
-        }
-        bool any_full = false;
-        for (const auto& in : ins) {
-            if (in.size() == 1) {
-                continue;
-            }
-            if (in.has_primitive() && std::string_view(in.primitive().name()) == "Broadcast") {
-                const auto& bins = in.inputs();
-                if (bins.size() != 1) {
-                    return false;
-                }
-                if (bins[0].size() == 1) {
-                    continue;
-                }
-                std::vector<int64_t> bin_st;
-                if (!synthesize_row_strides(bins[0], bin_st, depth + 1) ||
-                    !check_row_major(bins[0], bin_st)) {
-                    return false;
-                }
-                continue;
-            }
-            std::vector<int64_t> in_st;
-            if (in.shape() != a.shape() || !synthesize_row_strides(in, in_st, depth + 1) ||
-                !check_row_major(in, in_st)) {
-                return false;
-            }
-            any_full = true;
-        }
-        if (!any_full) {
-            return false;
-        }
-        out_strides = row_major_for(a.shape());
-        return true;
-    }
-    return false;
-}
-
-bool is_row_contiguous_active_axes(const Array& a) {
-    std::vector<int64_t> strides;
-    if (!synthesize_row_strides(a, strides)) {
-        return false;
-    }
-    int64_t expected = 1;
-    for (int ax = a.ndim() - 1; ax >= 0; --ax) {
-        if (a.shape(ax) > 1) {
-            if (strides[static_cast<size_t>(ax)] != expected) {
-                return false;
-            }
-            expected *= a.shape(ax);
-        }
-    }
-    return true;
-}
-
 inline constexpr auto krea2_gated_res_rms_adaln_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     const size_t row = size_t(threadgroup_position_in_grid.y);
@@ -3016,12 +2862,12 @@ std::pair<Array, Array> gated_residual_rms_adaln_cast_fused(const Array& x,
         gain_f32.shape(gain_f32.ndim() - 1) == x.shape(1) &&
         shift_f32.size() == static_cast<size_t>(x.shape(1)) &&
         shift_f32.shape(shift_f32.ndim() - 1) == x.shape(1) &&
-        is_row_contiguous_active_axes(x) &&
-        is_row_contiguous_active_axes(proj_out) &&
-        is_row_contiguous_active_axes(gate_f32) &&
-        is_row_contiguous_active_axes(norm_weight_f32) &&
-        is_row_contiguous_active_axes(gain_f32) &&
-        is_row_contiguous_active_axes(shift_f32) &&
+        is_known_row_contiguous(x) &&
+        is_known_row_contiguous(proj_out) &&
+        is_known_row_contiguous(gate_f32) &&
+        is_known_row_contiguous(norm_weight_f32) &&
+        is_known_row_contiguous(gain_f32) &&
+        is_known_row_contiguous(shift_f32) &&
         rms_adaln_cast_wide_qualified(x.shape(1)) &&
         gated_residual_rms_adaln_launchable(x.shape(1));
     if (!supported) {

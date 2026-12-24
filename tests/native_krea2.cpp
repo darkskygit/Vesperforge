@@ -4103,13 +4103,25 @@ void test_krea2_gated_residual_rms_adaln_0ulp_and_guards() {
                        "krea2_lazy_strided_gated_res_rms_adaln_0hits_0ulp");
         check_lazy_neg([&]() { return mx::copy(mx::slice(src, {0, 0}, {8, d * 2}, {1, 2})); },
                        "krea2_lazy_copy_strided_0hits_0ulp");
-        check_lazy_neg([&]() { return mx::full({4, d}, 1.5f, mx::bfloat16); },
-                       "krea2_lazy_full_0hits_0ulp");
+        check_lazy_neg([&]() { return mx::full({4, d}, mx::slice(src_d, {0, 0}, {1, d}), mx::bfloat16); },
+                       "krea2_lazy_full_row_0hits_0ulp");
         check_lazy_neg([&]() { return mx::split(src, 2, 1)[0]; },
                        "krea2_lazy_split_0hits_0ulp");
         check_lazy_neg([&]() {
             return mx::astype(mx::transpose(mx::random::normal({d, 4}, mx::float32, 0.0f, 1.0f, mx::random::key(9423)), {1, 0}), mx::bfloat16);
         }, "krea2_lazy_astype_transpose_0hits_0ulp");
+        // AddMM with an empty inner axis scales its third input and keeps that layout.
+        const Array bias_cols = mx::random::normal({d, 4}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9428));
+        mx::eval(bias_cols);
+        auto make_empty_addmm = [&]() {
+            return mx::addmm(mx::transpose(bias_cols), mx::zeros({4, 0}, mx::bfloat16),
+                             mx::zeros({0, d}, mx::bfloat16), 1.0f, 2.0f);
+        };
+        Array empty_addmm = make_empty_addmm();
+        mx::eval(empty_addmm);
+        check(empty_addmm.flags().contiguous && !empty_addmm.flags().row_contiguous,
+              "krea2_empty_addmm_keeps_transposed_layout");
+        check_lazy_neg(make_empty_addmm, "krea2_lazy_empty_addmm_0hits_0ulp");
 
         // Unscheduled 1D norm_weight_f32 negative and positive Add guards.
         {
