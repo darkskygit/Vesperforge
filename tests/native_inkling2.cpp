@@ -8,6 +8,7 @@
 //   /tmp/native_inkling2
 
 #include "inkling2.hpp"
+#include "inkling2_dflash2.hpp"
 #include "history_copy.hpp"
 #include "history_copy_fixture.hpp"
 #include "inkling2_snapshot.hpp"
@@ -4341,6 +4342,502 @@ void test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp() {
     std::cout << "PASS: mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp\n";
 }
 
+// Synthetic Inkling-2 (no DSpark) + external DFlash2 + HistoryCopyDraft end-to-end 0-ULP parity.
+void test_external_dflash2_and_copy_history_zero_ulp() {
+    auto cfg = Inkling2Config::mini_synthetic();
+    cfg.has_mtp = false;  // Prove zero dependency on built-in DSpark weights.
+    auto model = build_synthetic_model(cfg, 9401);
+    check(!model.mtp.has_value(), "external DFlash2 fixture must not load DSpark");
+
+    auto greedy_argmax = [](const Array& logits) -> uint32_t {
+        Array idx = mx::argmax(logits, -1);
+        mx::eval(idx);
+        return idx.data<uint32_t>()[0];
+    };
+
+    auto check_memcmp = [](const Array& a, const Array& b, const std::string& label) {
+        Array ca = mx::contiguous(a);
+        Array cb = mx::contiguous(b);
+        mx::eval({ca, cb});
+        check(ca.shape() == cb.shape() && ca.dtype() == cb.dtype() && ca.nbytes() == cb.nbytes(),
+              label + ": shape/dtype mismatch");
+        check(std::memcmp(ca.data<uint8_t>(), cb.data<uint8_t>(), ca.nbytes()) == 0,
+              label + ": bit mismatch");
+    };
+
+    auto run_plain_baseline = [&](const std::vector<int32_t>& prompt, int steps) -> std::vector<uint32_t> {
+        Inkling2Session sess(cfg);
+        Array pre_logits = forward_prefill(model, sess, prompt, vf::precision::exact);
+        uint32_t tok = greedy_argmax(pre_logits);
+        std::vector<uint32_t> out;
+        out.reserve(static_cast<size_t>(steps));
+        for (int s = 0; s < steps; ++s) {
+            out.push_back(tok);
+            if (s + 1 < steps) {
+                std::vector<Inkling2Session*> lanes{&sess};
+                int32_t tok_i32 = static_cast<int32_t>(tok);
+                Array dec = forward_decode_batch(model, lanes, {&tok_i32, 1}, vf::precision::exact);
+                tok = greedy_argmax(dec);
+            }
+        }
+        return out;
+    };
+
+    std::vector<int32_t> long_prompt;
+    for (int i = 0; i < 24; ++i) {
+        long_prompt.push_back((i * 7 + 3) % (cfg.unpadded_vocab_size - 4));
+    }
+    constexpr int gen_steps = 16;
+    const auto baseline_long = run_plain_baseline(long_prompt, gen_steps);
+
+    // Build a matching synthetic DFlash2 model targeting visits {1, 7, 13, 16} with softcap after
+    // correction. Align norm.weight with unembed[favored_tok] / sign(mask_embed) and keep layer
+    // residual weights small so favored_tok is deterministically proposed and accepted.
+    auto make_dflash_model = [&](uint32_t favored_tok, int valid_vocab, int max_pos) {
+        vf::dflash2::DFlash2Config dcfg;
+        dcfg.num_hidden_layers = 2;
+        dcfg.block_size = 4;
+        dcfg.hidden_size = cfg.hidden_size;
+        dcfg.intermediate_size = 128;
+        dcfg.num_attention_heads = 4;
+        dcfg.num_key_value_heads = 2;
+        dcfg.head_dim = 32;
+        dcfg.sliding_window = 16;
+        dcfg.conv_kernel_size = 2;
+        dcfg.conv_group_size = 16;
+        dcfg.selector_rank = 16;
+        dcfg.selector_top_k = 8;
+        dcfg.vocab_size = cfg.vocab_size;
+        dcfg.valid_vocab_size = valid_vocab;
+        dcfg.mask_token_id = std::min(valid_vocab - 1, cfg.unpadded_vocab_size - 2);
+        dcfg.max_position_embeddings = max_pos;
+        dcfg.rope_theta = 10000.0f;
+        dcfg.rms_norm_eps = cfg.rms_norm_eps;
+        dcfg.final_logit_softcapping = cfg.final_logit_softcapping;
+        dcfg.is_causal = false;
+        dcfg.tap_adapter = vf::dflash2::TapAdapter::InklingUnrolled;
+        dcfg.target_layer_ids = {1, 7, 13, cfg.num_visits()};
+
+        std::mt19937 rng(9402);
+        auto bf16_t = [&](const mx::Shape& shape, float scale) {
+            return mx::astype(rand_f32(shape, rng, scale), mx::bfloat16);
+        };
+        auto gamma_t = [&](int dim) {
+            std::uniform_real_distribution<float> dist(0.9f, 1.1f);
+            std::vector<float> vals(static_cast<size_t>(dim));
+            for (float& v : vals) v = dist(rng);
+            return mx::astype(Array(vals.data(), {dim}, mx::float32), mx::bfloat16);
+        };
+
+        const int D = dcfg.hidden_size;
+        const int I = dcfg.intermediate_size;
+        const int32_t mask_id = dcfg.mask_token_id;
+        Array mask_emb = mx::astype(embed_tokens_norm(model, {&mask_id, 1}), mx::float32);
+        Array u_row = mx::astype(
+            mx::slice(model.unembed, {static_cast<int>(favored_tok), 0},
+                      {static_cast<int>(favored_tok) + 1, D}),
+            mx::float32);
+        mx::eval({mask_emb, u_row});
+        const float* m_ptr = mask_emb.data<float>();
+        const float* u_ptr = u_row.data<float>();
+        std::vector<float> norm_w(static_cast<size_t>(D));
+        for (int i = 0; i < D; ++i) {
+            const float sgn = m_ptr[i] >= 0.0f ? 1.0f : -1.0f;
+            norm_w[static_cast<size_t>(i)] = sgn * u_ptr[i] * 8.0f;
+        }
+
+        std::unordered_map<std::string, Array> dtensors;
+        dtensors.emplace("fc.weight", bf16_t({D, dcfg.tap_in_dim()}, 0.02f));
+        dtensors.emplace("hidden_norm.weight", gamma_t(D));
+        dtensors.emplace("norm.weight", mx::astype(Array(norm_w.data(), {D}, mx::float32), mx::bfloat16));
+        dtensors.emplace("candidate_selector.hidden_projection.weight",
+                         mx::zeros({dcfg.selector_rank, D}, mx::bfloat16));
+        dtensors.emplace("candidate_selector.predecessor_codebook",
+                         mx::zeros({dcfg.vocab_size, dcfg.selector_rank}, mx::bfloat16));
+        dtensors.emplace("candidate_selector.successor_codebook",
+                         mx::zeros({dcfg.vocab_size, dcfg.selector_rank}, mx::bfloat16));
+        for (int l = 0; l < dcfg.num_hidden_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            dtensors.emplace(p + "input_layernorm.weight", gamma_t(D));
+            dtensors.emplace(p + "attention_conv.base_kernel", bf16_t({2, dcfg.conv_kernel_size, D}, 0.01f));
+            dtensors.emplace(p + "attention_conv.kernel_projection.weight", bf16_t({dcfg.conv_proj_dim(), D}, 0.01f));
+            dtensors.emplace(p + "self_attn.q_proj.weight", bf16_t({dcfg.q_dim(), D}, 0.02f));
+            dtensors.emplace(p + "self_attn.k_proj.weight", bf16_t({dcfg.kv_dim(), D}, 0.02f));
+            dtensors.emplace(p + "self_attn.v_proj.weight", bf16_t({dcfg.kv_dim(), D}, 0.02f));
+            dtensors.emplace(p + "self_attn.o_proj.weight", bf16_t({D, dcfg.q_dim()}, 0.002f));
+            dtensors.emplace(p + "self_attn.q_norm.weight", gamma_t(dcfg.head_dim));
+            dtensors.emplace(p + "self_attn.k_norm.weight", gamma_t(dcfg.head_dim));
+            dtensors.emplace(p + "post_attention_layernorm.weight", gamma_t(D));
+            dtensors.emplace(p + "mlp_conv.base_kernel", bf16_t({2, dcfg.conv_kernel_size, D}, 0.01f));
+            dtensors.emplace(p + "mlp_conv.kernel_projection.weight", bf16_t({dcfg.conv_proj_dim(), D}, 0.01f));
+            dtensors.emplace(p + "mlp.gate_proj.weight", bf16_t({I, D}, 0.02f));
+            dtensors.emplace(p + "mlp.up_proj.weight", bf16_t({I, D}, 0.02f));
+            dtensors.emplace(p + "mlp.down_proj.weight", bf16_t({D, I}, 0.002f));
+        }
+        return std::make_shared<const vf::dflash2::DFlash2Model>(
+            vf::dflash2::DFlash2Model::load(dcfg, std::move(dtensors), vf::dflash2::DraftQuant::Bf16));
+    };
+
+    auto dmodel = make_dflash_model(baseline_long[1], cfg.unpadded_vocab_size, cfg.max_position_embeddings);
+
+    // 1. Pruned prefill (> sliding_window) with VESPERFORGE_INKLING2_PRUNE_LAST_VISIT skips the
+    // first 8 rows of final output while matching the unpruned tail taps, logits, and DFlash2 KV.
+    {
+        struct ScopedPruneVisitEnv {
+            std::string prev;
+            bool had = false;
+            explicit ScopedPruneVisitEnv(const char* val) {
+                if (const char* cur = std::getenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT")) {
+                    had = true;
+                    prev = cur;
+                }
+                if (val) setenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT", val, 1);
+                else unsetenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT");
+            }
+            ~ScopedPruneVisitEnv() {
+                if (had) setenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT", prev.c_str(), 1);
+                else unsetenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT");
+            }
+        };
+
+        Array logits_pruned(0.0f), logits_unpruned(0.0f);
+        Array tail_pruned(0.0f), tail_unpruned(0.0f);
+        Array ring_pruned(0.0f), ring_unpruned(0.0f);
+        std::vector<uint32_t> prop_pruned, prop_unpruned;
+
+        for (int unpruned = 0; unpruned <= 1; ++unpruned) {
+            ScopedPruneVisitEnv env(unpruned ? "0" : "1");
+            Inkling2Session sess(cfg);
+            vf::Inkling2DFlash2Session df(dmodel, cfg);
+            sess.set_external_taps(df.tap_spec());
+            df.set_expected_prompt_tokens(static_cast<int>(long_prompt.size()));
+            Array pre = forward_prefill(model, sess, long_prompt, vf::precision::exact);
+            uint32_t first = greedy_argmax(pre);
+            auto taps = sess.take_external_taps();
+            check(taps.size() == 4, "expected four captured external taps");
+            Array final_tap = taps[3];
+            Array head_part = mx::slice(final_tap, {0, 0}, {8, cfg.hidden_size});
+            Array tail_part = mx::slice(final_tap, {8, 0}, {24, cfg.hidden_size});
+            Array head_max = mx::max(mx::abs(mx::astype(head_part, mx::float32)));
+            mx::eval({head_max, tail_part});
+            if (!unpruned) {
+                check(head_max.item<float>() == 0.0f,
+                      "pruned Visit 47 must skip the first 8 rows of final output");
+                logits_pruned = pre;
+                tail_pruned = tail_part;
+            } else {
+                check(head_max.item<float>() > 0.0f,
+                      "unpruned Visit 47 must compute non-zero prefix rows");
+                logits_unpruned = pre;
+                tail_unpruned = tail_part;
+            }
+            df.commit_taps(std::move(taps), 0, static_cast<int>(long_prompt.size()), true);
+            check(df.state.next_pos == static_cast<int>(long_prompt.size()),
+                  "prefill tap commit must advance DFlash2 next_pos to prompt length");
+            check(df.propose(model, first, static_cast<int32_t>(long_prompt.size()), {}),
+                  "initial DFlash2 proposal must arm");
+            for (uint32_t dt : df.pending_draft.draft_tokens) {
+                check(dt < static_cast<uint32_t>(cfg.unpadded_vocab_size),
+                      "DFlash2 draft token must stay inside unpadded vocabulary");
+            }
+            if (!unpruned) {
+                ring_pruned = df.state.ring;
+                prop_pruned = df.pending_draft.draft_tokens;
+            } else {
+                ring_unpruned = df.state.ring;
+                prop_unpruned = df.pending_draft.draft_tokens;
+            }
+        }
+        check_memcmp(logits_pruned, logits_unpruned, "pruned vs unpruned prefill logits");
+        check_memcmp(tail_pruned, tail_unpruned, "pruned vs unpruned retained 16-row final tap");
+        check_memcmp(ring_pruned, ring_unpruned, "pruned vs unpruned committed DFlash2 KV ring");
+        check(prop_pruned == prop_unpruned,
+              "pruned Visit 47 r_out tap capture must match unpruned prefill draft proposal");
+    }
+
+    // 2. DFlash2 alone (CopyHistory disabled) achieves 0-ULP parity and deterministic acceptance.
+    {
+        Inkling2Session sess(cfg);
+        vf::Inkling2DFlash2Session df(dmodel, cfg);
+        sess.set_external_taps(df.tap_spec());
+        df.set_expected_prompt_tokens(static_cast<int>(long_prompt.size()));
+        Array pre = forward_prefill(model, sess, long_prompt, vf::precision::exact);
+        uint32_t next_tok = greedy_argmax(pre);
+        df.commit_taps(sess.take_external_taps(), 0, static_cast<int>(long_prompt.size()), true);
+
+        std::optional<vf::HistoryCopyDraft> no_copy;
+        check(df.maybe_prepropose(model, no_copy, next_tok, static_cast<int32_t>(long_prompt.size()), {}),
+              "pre-proposal must arm when CopyHistory is disabled");
+        check(df.stats.propose_calls == 1, "disabled CopyHistory must run one post-prefill propose");
+
+        std::vector<uint32_t> got;
+        got.push_back(next_tok);
+        std::vector<uint32_t> step_out;
+        while (static_cast<int>(got.size()) < gen_steps) {
+            const int remaining = gen_steps - static_cast<int>(got.size());
+            const int32_t pos = sess.position();
+            df.verify_step(model, sess, no_copy, next_tok, pos, remaining,
+                           cfg.max_position_embeddings, {}, step_out);
+            check(df.state.next_pos == sess.position(),
+                  "DFlash2 KV next_pos must track trunk position on every step");
+            for (uint32_t t : step_out) {
+                got.push_back(t);
+            }
+            next_tok = got.back();
+        }
+        check(got == baseline_long, "Inkling-2 external DFlash2 W=1 greedy must match baseline at 0-ULP");
+        check(df.stats.verify_steps > 0 && df.stats.draft_tokens > 0 && df.stats.accepted > 0 &&
+              df.stats.propose_calls > 0,
+              "Inkling-2 external DFlash2 must execute draft, verify, and accept > 0 tokens");
+    }
+
+    // 3. Orthogonal HistoryCopyDraft + external DFlash2 chaining:
+    // Verify post-prefill maybe_prepropose defers (propose_calls == 0), step 0 hits CopyHistory
+    // with accepted == 2 and kept == 3 while keeping propose_calls == 0, then divergence resumes
+    // DFlash2 with accepted > 0 and bit-identical DFlash2 KV ring vs DFlash2-only run.
+    std::vector<int32_t> copy_prompt(28);
+    for (size_t i = 0; i < copy_prompt.size(); ++i) {
+        copy_prompt[i] = static_cast<int32_t>((i * 5 + 7) % (cfg.unpadded_vocab_size - 4));
+    }
+    const auto baseline_copy = run_plain_baseline(copy_prompt, gen_steps);
+    auto dmodel_copy = make_dflash_model(baseline_copy[4], cfg.unpadded_vocab_size, cfg.max_position_embeddings);
+
+    std::vector<uint32_t> seeded_history;
+    seeded_history.reserve(copy_prompt.size());
+    for (uint32_t i = 0; i < 12; ++i) seeded_history.push_back(10u + i);
+    seeded_history.push_back(baseline_copy[0]);
+    seeded_history.push_back(baseline_copy[1]);
+    seeded_history.push_back(baseline_copy[2]);
+    seeded_history.push_back((baseline_copy[3] + 1u) % static_cast<uint32_t>(cfg.unpadded_vocab_size - 4));
+    for (uint32_t i = 0; i < 12; ++i) seeded_history.push_back(10u + i);
+
+    // Reference DFlash2-only run on copy_prompt for bit-exact KV ring parity check.
+    Array ref_copy_ring(0.0f);
+    {
+        Inkling2Session ref_sess(cfg);
+        vf::Inkling2DFlash2Session ref_df(dmodel_copy, cfg);
+        ref_sess.set_external_taps(ref_df.tap_spec());
+        ref_df.set_expected_prompt_tokens(static_cast<int>(copy_prompt.size()));
+        Array pre = forward_prefill(model, ref_sess, copy_prompt, vf::precision::exact);
+        uint32_t tok = greedy_argmax(pre);
+        ref_df.commit_taps(ref_sess.take_external_taps(), 0, static_cast<int>(copy_prompt.size()), true);
+        std::optional<vf::HistoryCopyDraft> no_copy;
+        std::vector<uint32_t> out{tok};
+        std::vector<uint32_t> step_out;
+        while (static_cast<int>(out.size()) < gen_steps) {
+            const int rem = gen_steps - static_cast<int>(out.size());
+            ref_df.verify_step(model, ref_sess, no_copy, tok, ref_sess.position(), rem,
+                               cfg.max_position_embeddings, {}, step_out);
+            for (uint32_t t : step_out) out.push_back(t);
+            tok = out.back();
+        }
+        check(out == baseline_copy, "DFlash2-only reference on copy_prompt must match baseline at 0-ULP");
+        ref_copy_ring = ref_df.state.ring;
+    }
+
+    {
+        Inkling2Session chained_sess(cfg);
+        vf::Inkling2DFlash2Session chained_df(dmodel_copy, cfg);
+        chained_sess.set_external_taps(chained_df.tap_spec());
+        std::optional<vf::HistoryCopyDraft> chained_copy;
+        chained_copy.emplace();
+        chained_copy->restart(0);
+
+        chained_df.set_expected_prompt_tokens(static_cast<int>(copy_prompt.size()));
+        Array pre = forward_prefill(model, chained_sess, copy_prompt, vf::precision::exact);
+        uint32_t next_tok = greedy_argmax(pre);
+        chained_df.commit_taps(chained_sess.take_external_taps(), 0, static_cast<int>(copy_prompt.size()), true);
+        chained_copy->restore(seeded_history, chained_sess.position());
+
+        check(!chained_df.maybe_prepropose(model, chained_copy, next_tok, chained_sess.position(), {}),
+              "post-prefill prepropose must defer when CopyHistory is enabled");
+        check(chained_df.stats.propose_calls == 0,
+              "deferred prepropose must record zero DFlash2 propose calls");
+
+        std::vector<uint32_t> got{next_tok};
+        std::vector<uint32_t> step_out;
+
+        // Step 0: CopyHistory hits (2 accepted drafts, 3 kept tokens) with zero DFlash2 propose.
+        chained_df.verify_step(model, chained_sess, chained_copy, next_tok, chained_sess.position(),
+                               gen_steps - 1, cfg.max_position_embeddings, {}, step_out);
+        check(chained_copy->stats.steps == 1 && chained_copy->stats.accepted == 2 &&
+              step_out.size() == 3 && chained_df.stats.propose_calls == 0,
+              "step 0 CopyHistory hit must accept 2 drafts, keep 3 rows, and skip DFlash2 propose");
+        check(chained_df.state.next_pos == chained_sess.position(),
+              "CopyHistory hit must advance DFlash2 KV next_pos");
+        for (uint32_t t : step_out) got.push_back(t);
+        next_tok = got.back();
+
+        // Remaining steps: history diverges so DFlash2 takes over and accepts favored token.
+        while (static_cast<int>(got.size()) < gen_steps) {
+            const int rem = gen_steps - static_cast<int>(got.size());
+            chained_df.verify_step(model, chained_sess, chained_copy, next_tok, chained_sess.position(),
+                                   rem, cfg.max_position_embeddings, {}, step_out);
+            check(chained_df.state.next_pos == chained_sess.position(),
+                  "chained CopyHistory and DFlash2 KV next_pos must stay aligned");
+            for (uint32_t t : step_out) got.push_back(t);
+            next_tok = got.back();
+        }
+        check(got == baseline_copy, "chained CopyHistory + DFlash2 must match baseline at 0-ULP");
+        check(chained_df.stats.verify_steps > 0 && chained_df.stats.propose_calls > 0 &&
+              chained_df.stats.accepted > 0,
+              "chained run must resume DFlash2 drafting and accept tokens after divergence");
+        check_memcmp(chained_df.state.ring, ref_copy_ring,
+                     "chained CopyHistory + DFlash2 KV ring must match DFlash2-only ring bit for bit");
+    }
+
+    // 4. Single-row non-finite logits rollback preserves trunk position, KV, SConv, DFlash2, and history_copy.
+    {
+        Inkling2Session nan_sess(cfg);
+        vf::Inkling2DFlash2Session nan_df(dmodel, cfg);
+        nan_sess.set_external_taps(nan_df.tap_spec());
+        std::optional<vf::HistoryCopyDraft> nan_copy;
+        nan_copy.emplace();
+        nan_copy->restart(0);
+
+        Array pre = forward_prefill(model, nan_sess, long_prompt, vf::precision::exact);
+        uint32_t tok = greedy_argmax(pre);
+        nan_df.commit_taps(nan_sess.take_external_taps(), 0, static_cast<int>(long_prompt.size()), true);
+        std::vector<uint32_t> prompt_u32(long_prompt.begin(), long_prompt.end());
+        nan_copy->append(prompt_u32);
+
+        const int pos_before = nan_sess.position();
+        const auto mark_before = nan_sess.capture_step_mark(true);
+        const int df_next_before = nan_df.state.next_pos;
+        const auto df_stats_before = nan_df.stats;
+        const auto copy_stats_before = nan_copy->stats;
+
+        Inkling2Model nan_model = model;
+        nan_model.unembed = mx::full(model.unembed.shape(), std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        mx::eval(nan_model.unembed);
+
+        bool threw = false;
+        std::vector<uint32_t> step_out;
+        try {
+            nan_df.verify_step(nan_model, nan_sess, nan_copy, tok, pos_before, 1,
+                               cfg.max_position_embeddings, {}, step_out);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "single-row NaN logits must throw");
+        check(nan_sess.position() == pos_before, "NaN single-row rollback must preserve trunk position");
+        check(nan_df.state.next_pos == df_next_before, "NaN single-row rollback must preserve DFlash2 next_pos");
+        check(nan_df.stats.committed == df_stats_before.committed &&
+              nan_df.stats.verify_steps == df_stats_before.verify_steps,
+              "NaN single-row rollback must preserve DFlash2 stats");
+        check(nan_copy->stats.steps == copy_stats_before.steps &&
+              nan_copy->stats.committed == copy_stats_before.committed,
+              "NaN single-row rollback must preserve HistoryCopyDraft stats");
+        for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+            check(nan_sess.kv_slot(cid).length() == mark_before.kv_lengths[static_cast<size_t>(cid)],
+                  "NaN single-row rollback must restore KV lengths");
+            check_memcmp(nan_sess.sconv_state(cid).k_conv, mark_before.sconv_states[static_cast<size_t>(cid)].k_conv,
+                         "NaN single-row rollback must restore k_conv");
+            check_memcmp(nan_sess.sconv_state(cid).mlp_conv, mark_before.sconv_states[static_cast<size_t>(cid)].mlp_conv,
+                         "NaN single-row rollback must restore mlp_conv");
+        }
+        // Verify history_copy base + length stayed aligned with pos_before by running a valid step next.
+        nan_df.verify_step(model, nan_sess, nan_copy, tok, pos_before, 1,
+                           cfg.max_position_embeddings, {}, step_out);
+        check(step_out.size() == 1 && step_out[0] == baseline_long[1],
+              "session after NaN single-row rollback must continue matching baseline at 0-ULP");
+    }
+
+    // 5. Short valid_vocab_size is rejected, and short draft max_position_embeddings exits cleanly.
+    {
+        auto short_vocab_model = make_dflash_model(baseline_long[1], cfg.unpadded_vocab_size - 1,
+                                                   cfg.max_position_embeddings);
+        bool rejected = false;
+        try {
+            vf::Inkling2DFlash2Session bad(short_vocab_model, cfg);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "Inkling2DFlash2Session must reject valid_vocab_size smaller than unpadded vocab");
+
+        const int short_ctx = static_cast<int>(long_prompt.size()) + 2;
+        auto short_ctx_model = make_dflash_model(baseline_long[1], cfg.unpadded_vocab_size, short_ctx);
+        Inkling2Session ctx_sess(cfg);
+        vf::Inkling2DFlash2Session ctx_df(short_ctx_model, cfg);
+        ctx_sess.set_external_taps(ctx_df.tap_spec());
+        Array pre = forward_prefill(model, ctx_sess, long_prompt, vf::precision::exact);
+        uint32_t tok = greedy_argmax(pre);
+        ctx_df.commit_taps(ctx_sess.take_external_taps(), 0, static_cast<int>(long_prompt.size()), true);
+        std::optional<vf::HistoryCopyDraft> no_copy;
+        std::vector<uint32_t> got{tok};
+        std::vector<uint32_t> step_out;
+        for (int step = 0; step < 5; ++step) {
+            if (ctx_df.valid) {
+                ctx_df.verify_step(model, ctx_sess, no_copy, tok, ctx_sess.position(),
+                                   5 - step, cfg.max_position_embeddings, {}, step_out);
+                for (uint32_t t : step_out) got.push_back(t);
+            } else {
+                std::vector<Inkling2Session*> lanes{&ctx_sess};
+                int32_t tok_i32 = static_cast<int32_t>(tok);
+                Array dec = forward_decode_batch(model, lanes, {&tok_i32, 1}, vf::precision::exact);
+                got.push_back(greedy_argmax(dec));
+            }
+            tok = got.back();
+        }
+        check(!ctx_df.valid && !ctx_sess.has_external_taps(),
+              "short draft max_position_embeddings must cleanly exit DFlash2 without throwing");
+        for (size_t i = 0; i < got.size(); ++i) {
+            check(got[i] == baseline_long[i], "short-context DFlash2 exit must preserve 0-ULP parity");
+        }
+    }
+
+    // 6. Multi-chunk prefill with remaining_after > 0 skips Visit 47 pruned zero rows via
+    // valid_tail_start, auto-clears expected_prompt_tokens, matches oneshot DFlash2 KV ring
+    // bit for bit, and preserves 0-ULP multi-step decode parity.
+    {
+        Inkling2Session chunk_sess(cfg);
+        vf::Inkling2DFlash2Session chunk_df(dmodel_copy, cfg);
+        chunk_sess.set_external_taps(chunk_df.tap_spec());
+        chunk_df.set_expected_prompt_tokens(static_cast<int>(copy_prompt.size()));
+
+        const int split = 16;
+        const int rem1 = static_cast<int>(copy_prompt.size()) - split;
+        (void)forward_prefill(model, chunk_sess,
+                              std::span<const int32_t>(copy_prompt).first(split),
+                              vf::precision::exact, false, rem1, false);
+        int tail1 = 0;
+        auto taps1 = chunk_sess.take_external_taps(&tail1);
+        check(tail1 == 12, "chunk 1 with remaining_after=12 and window=16 must report valid_tail_start=12");
+        chunk_df.commit_taps(std::move(taps1), 0, split, true, tail1);
+        check(chunk_df.state.valid_count == 4 && chunk_df.state.next_pos == split,
+              "chunk 1 commit must keep only the 4 unpruned tail rows without zero placeholders");
+
+        Array pre2 = forward_prefill(model, chunk_sess,
+                                     std::span<const int32_t>(copy_prompt).subspan(split),
+                                     vf::precision::exact, false, 0, true);
+        int tail2 = 0;
+        auto taps2 = chunk_sess.take_external_taps(&tail2);
+        check(tail2 == 0, "final chunk inside window must have valid_tail_start=0");
+        chunk_df.commit_taps(std::move(taps2), split, rem1, true, tail2);
+        check(chunk_df.expected_prompt_tokens == 0,
+              "final prefill chunk must clear expected_prompt_tokens");
+        check(chunk_df.state.valid_count == 16 && chunk_df.state.next_pos == static_cast<int>(copy_prompt.size()),
+              "multi-chunk prefill must fill the 16-row DFlash2 ring cleanly");
+
+        uint32_t tok = greedy_argmax(pre2);
+        std::optional<vf::HistoryCopyDraft> no_copy;
+        std::vector<uint32_t> got{tok};
+        std::vector<uint32_t> step_out;
+        while (static_cast<int>(got.size()) < gen_steps) {
+            const int rem = gen_steps - static_cast<int>(got.size());
+            chunk_df.verify_step(model, chunk_sess, no_copy, tok, chunk_sess.position(), rem,
+                                 cfg.max_position_embeddings, {}, step_out);
+            for (uint32_t t : step_out) got.push_back(t);
+            tok = got.back();
+        }
+        check(got == baseline_copy, "multi-chunk prefill + DFlash2 must match baseline at 0-ULP");
+        check_memcmp(chunk_df.state.ring, ref_copy_ring,
+                     "multi-chunk prefill + DFlash2 KV ring must match oneshot ring bit for bit");
+    }
+
+    std::cout << "PASS: external_dflash2_and_copy_history_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4377,6 +4874,7 @@ int main() {
     test_fused_mixing_norm_sconv_zero_ulp();
     test_mc_rms_scale_concat_bf16_zero_ulp();
     test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp();
+    test_external_dflash2_and_copy_history_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

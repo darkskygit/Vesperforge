@@ -1605,12 +1605,15 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Err("DSpark does not support --mtp-probe".into());
     }
     let non_greedy = sampling.uses_sampled_readout(false);
-    let effective_mtp_override = if non_greedy {
+    let use_external_draft = options.draft_model.is_some()
+        && sampling.supports_dflash2()
+        && !(checkpoint.inkling2 && non_greedy);
+    let effective_mtp_override = if non_greedy || use_external_draft {
         Some(false)
     } else {
         options.mtp_override
     };
-    let effective_no_mtp = options.no_mtp || non_greedy;
+    let effective_no_mtp = options.no_mtp || non_greedy || use_external_draft;
     if non_greedy
         && !options.quiet
         && (options.mtp_override == Some(true)
@@ -1619,12 +1622,15 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     {
         eprintln!("vesperforge: note: disabled greedy speculative drafting for sampled decoding");
     }
+    if options.draft_model.is_some() && !use_external_draft && !options.quiet {
+        eprintln!("vesperforge: note: disabled external DFlash2 drafting for sampled or constrained decoding");
+    }
     if random_seed_generated && !options.quiet {
         eprintln!("vesperforge: using random seed {seed}");
     }
 
     let draft_setup = if let Some(draft_dir) = &options.draft_model
-        && sampling.supports_dflash2()
+        && use_external_draft
     {
         let (_target_kind, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
@@ -1729,9 +1735,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
                 requested_context, options.wired_gib.map(|gib| gib << 30),
             )?
         } else if checkpoint.inkling2 {
-            vesperforge::text::TextModel::load_inkling2_for_context(
+            let external_draft_bytes = draft_setup
+                .as_ref()
+                .map(|(manifest, quant, _)| load_policy::dflash2_wired_reserve(&manifest.config, *quant, 1))
+                .transpose()?
+                .unwrap_or(0);
+            vesperforge::text::TextModel::load_inkling2_for_context_with_draft(
                 &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
-                requested_context, options.wired_gib.map(|gib| gib << 30),
+                requested_context, options.wired_gib.map(|gib| gib << 30), external_draft_bytes,
             )?
         } else if checkpoint.bailing {
             vesperforge::text::TextModel::load_bailing_for_context(
@@ -1990,9 +2001,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if dspark.dspark_loaded {
             result["dspark"] = json!(dspark);
-            if let Some(copy) = history_copy {
-                result["history_copy"] = json!(copy);
-            }
+        }
+        if (dspark.dspark_loaded || dflash2_receipt.is_some())
+            && let Some(copy) = history_copy
+        {
+            result["history_copy"] = json!(copy);
         }
         if let Some(receipt) = &dflash2_receipt {
             result["external_draft"] = json!(receipt);
@@ -2017,9 +2030,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if dspark.dspark_loaded {
             eprintln!("dspark {}", json!(dspark));
-            if let Some(copy) = history_copy {
-                eprintln!("history_copy {}", json!(copy));
-            }
+        }
+        if (dspark.dspark_loaded || dflash2_receipt.is_some())
+            && let Some(copy) = history_copy
+        {
+            eprintln!("history_copy {}", json!(copy));
         }
         if let Some(receipt) = &dflash2_receipt {
             eprintln!("dflash2 {}", json!(receipt));

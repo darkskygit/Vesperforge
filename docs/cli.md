@@ -117,9 +117,9 @@ every model. Heads work with greedy decoding.
   needs greedy decoding and excludes `--no-mtp` and `--draft-model`.
 - `--mtp-probe` reports how often the head is right without using it. It works with one prompt on Qwen3.8-27B,
   Qwen3.8-Flash-Next and GLM-5.3-Flash.
-- `--draft-model DIR` loads an external DFlash2 draft for Qwen3.8-27B at up to four streams, or for Qwen4-35B-A3B and
-  Qwen3.8-Flash-Next at one. It excludes `--mtp`, `--mtp-probe`, `--mtp-file` and `--image`. `--draft-quant` sets its
-  layout: `q4` (default), `q8` or `bf16`.
+- `--draft-model DIR` loads an external DFlash2 draft for Qwen3.8-27B at up to four streams, or for Qwen4-35B-A3B,
+  Qwen3.8-Flash-Next and Inkling-2-Mini (greedy exact decoding) at one. It excludes `--mtp`, `--mtp-probe`,
+  `--mtp-file` and `--image`. `--draft-quant` sets its layout: `q4` (default), `q8` or `bf16`.
 
 ## Loading and memory
 

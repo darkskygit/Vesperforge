@@ -252,6 +252,7 @@ struct TrunkResult {
     Array h_out;                           // [total_rows, D] BF16
     Array logits;                          // [rows_out, unpadded_vocab_size] F32
     std::vector<Array> target_hiddens;     // 4 tensors of [total_rows, D] BF16
+    std::vector<Array> external_taps;      // N tensors of [total_rows, D] BF16
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs;
 };
 
@@ -265,9 +266,14 @@ inline Array embed_tokens_norm_impl(const Inkling2Model& model, std::span<const 
     return rms_norm_v2(emb, model.embed_norm, model.config.rms_norm_eps);
 }
 
+inline Array compute_raw_logits_impl(const Array& h_out, const Inkling2Model& model,
+                                     bool exact_lanes) {
+    return linear_project(h_out, model.unembed, exact_lanes, mx::float32);
+}
+
 inline Array compute_softcapped_logits(const Array& h_out, const Inkling2Model& model,
                                        bool exact_lanes) {
-    Array raw = linear_project(h_out, model.unembed, exact_lanes, mx::float32);
+    Array raw = compute_raw_logits_impl(h_out, model, exact_lanes);
     const float cap = model.config.final_logit_softcapping;
     return Array(cap, mx::float32) * mx::tanh(raw / Array(cap, mx::float32));
 }
@@ -286,6 +292,8 @@ inline void run_logical_visit(const Inkling2Model& model,
                               std::vector<Array>& blocks,
                               Array& partial,
                               std::vector<Array>& captured_targets,
+                              const ExternalTapSpec* external_tap_spec,
+                              std::vector<Array>& captured_external,
                               bool exact_lanes,
                               std::vector<Array>& pending_roots,
                               std::span<std::optional<VerifySconvInputs>> verify_sconv_inputs,
@@ -303,6 +311,13 @@ inline void run_logical_visit(const Inkling2Model& model,
     for (int slot = 0; !captured_targets.empty() && slot < 3; ++slot) {
         if (visit_idx == cfg.mtp_target_layer_ids[static_cast<size_t>(slot)]) {
             captured_targets[static_cast<size_t>(slot)] = mx::astype(partial, mx::bfloat16);
+        }
+    }
+    if (external_tap_spec && !captured_external.empty()) {
+        for (size_t slot = 0; slot < external_tap_spec->layer_ids.size(); ++slot) {
+            if (visit_idx == external_tap_spec->layer_ids[slot]) {
+                captured_external[slot] = mx::astype(partial, mx::bfloat16);
+            }
         }
     }
 
@@ -915,6 +930,18 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         return !lane.session->dspark_disabled();
     });
     std::vector<Array> captured_targets(capture_targets ? 4 : 0, Array(0.0f));
+    const ExternalTapSpec* external_tap_spec = nullptr;
+    for (const auto& lane : lanes) {
+        if (const auto& spec = lane.session->external_taps()) {
+            if (!external_tap_spec) {
+                external_tap_spec = &*spec;
+            } else if (!(*external_tap_spec == *spec)) {
+                throw std::invalid_argument("Inkling2 cohort lanes have mismatched external tap specs");
+            }
+        }
+    }
+    std::vector<Array> captured_external(
+        external_tap_spec ? external_tap_spec->layer_ids.size() : 0, Array(0.0f));
     std::vector<Array> pending_roots;
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs(
         capture_sconv_inputs ? cfg.num_visits() : 0);
@@ -924,8 +951,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     // 1. Prelude: physical L0 .. core_start - 1 (pass_idx = 0).
     for (int l = 0; l < cfg.core_start; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                          single_stream_decode, nax_sdpa);
+                          blocks, partial, captured_targets, external_tap_spec, captured_external,
+                          exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
     }
 
     // Save prelude snapshot for loop passes 1..num_passes-1.
@@ -935,8 +962,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     // 2. Core Pass 0: physical core_start .. core_end - 1 (pass_idx = 0, no messages).
     for (int l = cfg.core_start; l < cfg.core_end; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                          single_stream_decode, nax_sdpa);
+                          blocks, partial, captured_targets, external_tap_spec, captured_external,
+                          exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
     }
 
     // 3. Core Passes 1 .. num_passes - 1.
@@ -976,8 +1003,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 msg_contiguous,
             };
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode, nax_sdpa);
+                              blocks, partial, captured_targets, external_tap_spec, captured_external,
+                              exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
         }
     }
 
@@ -988,21 +1015,28 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         const int last_layer = cfg.num_hidden_layers - 1;
         for (int l = cfg.core_end; l < last_layer; ++l) {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode, nax_sdpa);
+                              blocks, partial, captured_targets, external_tap_spec, captured_external,
+                              exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
         }
 
         // Check Visit 47 (final global visit) double-FIR-4 light-cone pruning.
-        const bool visit_captured_by_mtp =
+        const bool visit_captured_by_mtp = capture_targets && (
             visit_idx == cfg.mtp_target_layer_ids[0] ||
             visit_idx == cfg.mtp_target_layer_ids[1] ||
-            visit_idx == cfg.mtp_target_layer_ids[2];
+            visit_idx == cfg.mtp_target_layer_ids[2]);
+        const bool visit_captured_by_ext = external_tap_spec &&
+            std::find(external_tap_spec->layer_ids.begin(),
+                      external_tap_spec->layer_ids.end(), visit_idx) != external_tap_spec->layer_ids.end();
         const bool can_prune = cfg.is_global_physical_layer(last_layer) && !blocks.empty() &&
                                !full_logits && !capture_sconv_inputs && update_positions_and_mtp &&
-                               !visit_captured_by_mtp && prune_last_visit_enabled();
-        const int r_out = model.mtp
-            ? (std::max(cfg.mtp_window_size(1), cfg.sliding_window_size) + cfg.swa_ring_slack)
-            : 1;
+                               !visit_captured_by_mtp && !visit_captured_by_ext && prune_last_visit_enabled();
+        int r_out = 1;
+        if (model.mtp) {
+            r_out = std::max(cfg.mtp_window_size(1), cfg.sliding_window_size) + cfg.swa_ring_slack;
+        }
+        if (external_tap_spec && external_tap_spec->window_size > 0) {
+            r_out = std::max(r_out, external_tap_spec->window_size);
+        }
         const int r_mlp_need = r_out + 3;
         const int r_attn_need = r_out + 6;
         std::vector<int> attn_starts(lanes.size(), 0);
@@ -1020,12 +1054,24 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             }
         }
 
+        const auto store_final_external = [&](const Array& full_h_out) {
+            if (!external_tap_spec) return;
+            for (size_t slot = 0; slot < external_tap_spec->layer_ids.size(); ++slot) {
+                if (external_tap_spec->layer_ids[slot] == cfg.num_visits()) {
+                    captured_external[slot] = full_h_out;
+                }
+            }
+        };
+
         if (any_pruned) {
             pruned_final = run_pruned_last_visit(
                 model, lanes, ends, lane_ends, global_tau, last_layer,
                 attn_starts, mlp_starts, out_starts, blocks, partial, exact_lanes, pending_roots);
             h_out = pruned_final->h_out_tail;
-            if (capture_targets) {
+            const bool need_final_ext = external_tap_spec &&
+                std::find(external_tap_spec->layer_ids.begin(),
+                          external_tap_spec->layer_ids.end(), cfg.num_visits()) != external_tap_spec->layer_ids.end();
+            if (capture_targets || need_final_ext) {
                 std::vector<Array> full_parts;
                 full_parts.reserve(lanes.size() * 2);
                 for (size_t i = 0; i < lanes.size(); ++i) {
@@ -1038,22 +1084,32 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                         full_parts.push_back(mx::slice(pruned_final->h_out_tail, {o0, 0}, {o1, d}));
                     }
                 }
-                captured_targets[3] = full_parts.size() == 1 ? full_parts[0] : mx::concatenate(full_parts, 0);
+                Array full_h = full_parts.size() == 1 ? full_parts[0] : mx::concatenate(full_parts, 0);
+                if (capture_targets) captured_targets[3] = full_h;
+                if (need_final_ext) store_final_external(full_h);
             }
         } else {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, last_layer, 0, std::nullopt,
-                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode, nax_sdpa);
+                              blocks, partial, captured_targets, external_tap_spec, captured_external,
+                              exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
             Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
             h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
             if (capture_targets) captured_targets[3] = h_out;
+            store_final_external(h_out);
         }
     } else {
         // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
         Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
         h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
         if (capture_targets) captured_targets[3] = h_out;
+        if (external_tap_spec) {
+            for (size_t slot = 0; slot < external_tap_spec->layer_ids.size(); ++slot) {
+                if (external_tap_spec->layer_ids[slot] == cfg.num_visits()) {
+                    captured_external[slot] = h_out;
+                }
+            }
+        }
     }
 
     // 6. Readout logits (last token per lane unless full_logits is requested).
@@ -1138,6 +1194,21 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 }
                 sess.set_last_target_hiddens(std::move(lane_last_targets));
             }
+            if (external_tap_spec && sess.has_external_taps()) {
+                std::vector<Array> lane_ext;
+                lane_ext.reserve(captured_external.size());
+                for (size_t t = 0; t < captured_external.size(); ++t) {
+                    if (captured_external[t].ndim() != 2) {
+                        throw std::logic_error("missing captured external tap hidden state");
+                    }
+                    Array seg = (lanes.size() == 1)
+                        ? captured_external[t]
+                        : mx::slice(captured_external[t], {s0, 0}, {s1, d});
+                    lane_ext.push_back(std::move(seg));
+                }
+                const int valid_tail_start = pruned_final.has_value() ? pruned_final->out_starts[i] : 0;
+                sess.set_last_external_taps(std::move(lane_ext), valid_tail_start);
+            }
             sess.collect_state_roots(pending_roots);
             sess.set_position(start_pos + (s1 - s0));
         }
@@ -1145,7 +1216,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
 
     pending_roots.push_back(logits);
     mx::eval(pending_roots);
-    return {h_out, logits, std::move(captured_targets), std::move(verify_sconv_inputs)};
+    return {h_out, logits, std::move(captured_targets), std::move(captured_external), std::move(verify_sconv_inputs)};
 }
 
 // Decode and verify take the NAX remote attention only under the candidate bit on a GPU
@@ -1195,6 +1266,10 @@ Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> l
 
 Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens) {
     return embed_tokens_norm_impl(model, tokens);
+}
+
+Array compute_raw_logits(const Array& h_out, const Inkling2Model& model, bool exact_lanes) {
+    return compute_raw_logits_impl(h_out, model, exact_lanes);
 }
 
 Array forward_prefill(const Inkling2Model& model,
@@ -1408,6 +1483,14 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
             last_h.push_back(mx::slice(target, {kept - 1, 0}, {kept, cfg.hidden_size}));
         }
         session.set_last_target_hiddens(std::move(last_h));
+    }
+    if (!tr.external_taps.empty()) {
+        if (kept < seq_len) {
+            for (auto& target : tr.external_taps) {
+                target = prefix(target);
+            }
+        }
+        session.set_last_external_taps(std::move(tr.external_taps));
     }
     session.collect_state_roots(pending);
     mx::eval(pending);

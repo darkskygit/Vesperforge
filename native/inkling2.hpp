@@ -66,6 +66,9 @@ struct PrefillLane {
 // Lookup token embeddings and apply embed_norm (BF16 [S, hidden_size]).
 Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens);
 
+// Compute raw unpadded FP32 logits [S, unpadded_vocab_size] without final softcapping.
+Array compute_raw_logits(const Array& h_out, const Inkling2Model& model, bool exact_lanes);
+
 // Prefill a single session over tokens[0..S-1].
 // Returns [1, unpadded_vocab_size] FP32 logits (or [S, unpadded_vocab_size] when full_logits=true).
 Array forward_prefill(const Inkling2Model& model,

@@ -1169,7 +1169,8 @@ fn admit<'model>(
     };
     lane_core.restart(chat, &[])?;
 
-    let supports_dflash2 = lane_core.supports_dflash2();
+    let supports_dflash2 = lane_core.supports_dflash2()
+        && !(model.kind() == precision::ModelKind::Inkling2 && special);
     if model.dflash2_loaded() && !supports_dflash2 && mode != PrecisionMode::Exact
         && precision::candidate_plan_override().map_err(|err| ("precision_plan", err))?
             .is_some_and(|plan| plan.contains(Plan::C_VERIFY_NAX_QMV))
@@ -3690,11 +3691,13 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
         if matches!(
             target_kind,
-            precision::ModelKind::FlashNext | precision::ModelKind::Qwen4Moe35B
+            precision::ModelKind::FlashNext
+                | precision::ModelKind::Qwen4Moe35B
+                | precision::ModelKind::Inkling2
         ) && options.streams > 1
         {
             return Err(
-                "--draft-model on Flash-Next or Qwen4 MoE currently requires --streams 1".into(),
+                "--draft-model on Flash-Next, Qwen4 MoE, or Inkling-2 currently requires --streams 1".into(),
             );
         }
         vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
@@ -3822,8 +3825,17 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                 TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
                     options.wired_gib.map(|gib| gib << 30))?
             } else if checkpoint.inkling2 {
-                TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
-                    options.wired_gib.map(|gib| gib << 30))?
+                let external_draft_bytes = draft_setup
+                    .as_ref()
+                    .map(|(manifest, quant, _)| {
+                        load_policy::dflash2_wired_reserve(&manifest.config, *quant, options.streams)
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
+                TextModel::load_inkling2_for_context_with_draft(
+                    &path, options.streams, mtp, max_requested,
+                    options.wired_gib.map(|gib| gib << 30), external_draft_bytes,
+                )?
             } else {
                 TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested,
                     options.wired_gib.map(|gib| gib << 30))?
@@ -3981,15 +3993,19 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                     Ok(lane) => {
                         let draft_yielded = model.dflash2_loaded()
                             && !lane.session.dflash2_active()
-                            && lane.core.supports_dflash2();
+                            && lane.core.supports_dflash2()
+                            && !(model.kind() == precision::ModelKind::Inkling2 && lane.core.special);
                         if !options.quiet && draft_yielded && !run.noted_wide_draft {
                             eprintln!("vesperforge: note: using certified decode plan instead of --draft-model");
                             run.noted_wide_draft = true;
                         }
                         if !options.quiet && !run.noted_lane_draft_disabled {
-                            if model.dflash2_loaded() && !lane.core.supports_dflash2() {
+                            if model.dflash2_loaded()
+                                && (!lane.core.supports_dflash2()
+                                    || (model.kind() == precision::ModelKind::Inkling2 && lane.core.special))
+                            {
                                 eprintln!(
-                                    "vesperforge: note: disabled DFlash2 drafting for constrained batch lane"
+                                    "vesperforge: note: disabled DFlash2 drafting for sampled or constrained batch lane"
                                 );
                                 run.noted_lane_draft_disabled = true;
                             } else if model.mtp_loaded()

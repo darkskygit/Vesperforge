@@ -27,6 +27,7 @@
 #include "qwen27_mtp.hpp"
 #include "flash_mtp.hpp"
 #include "flash_dflash2.hpp"
+#include "inkling2_dflash2.hpp"
 #include "qwen27_dflash2.hpp"
 #include "glm_batch.hpp"
 #include "glm_mtp.hpp"
@@ -446,6 +447,7 @@ struct Session {
     void (*flash_hc_feature_trace)(void*, int, int, const Array&) = nullptr;
 #endif
     std::optional<Qwen27DFlash2Session> qwen27_dflash2;
+    std::optional<Inkling2DFlash2Session> inkling2_dflash2;
     std::optional<glm_mtp::State> glm_mtp_state;
     // Set while a verification check replays plain decodes that must not fold the head.
     bool fold_suppressed = false;
@@ -527,6 +529,10 @@ struct Session {
         if (qwen27_dflash2 && !keep_qwen_dflash) {
             qwen27_dflash2->invalidate();
         }
+        if (inkling2_dflash2) {
+            inkling2_dflash2->invalidate();
+            if (inkling2) inkling2->clear_external_taps();
+        }
         if (glm_mtp_state) {
             glm_mtp::invalidate(*glm_mtp_state);
         }
@@ -572,6 +578,24 @@ struct Session {
         qwen27_dflash2.emplace(std::move(dflash_model), static_cast<int>(model.layers.size()));
         if (mtp) {
             mtp->invalidate();
+        }
+    }
+
+    void attach_inkling2_dflash2(std::shared_ptr<const dflash2::DFlash2Model> dflash_model) {
+        if (!model.inkling2 || !inkling2) {
+            throw std::invalid_argument("Inkling2 DFlash2 attachment requires an Inkling-2 session");
+        }
+        if (model.inkling2->mtp) {
+            throw std::logic_error("external DFlash2 draft cannot be combined with built-in DSpark");
+        }
+        if (!dflash_model) {
+            throw std::invalid_argument("Inkling2 DFlash2 attachment requires a non-null model");
+        }
+        inkling2_dflash2.emplace(std::move(dflash_model), model.inkling2->config);
+        inkling2->set_external_taps(inkling2_dflash2->tap_spec());
+        if (!history_copy && copy_draft_enabled()) {
+            history_copy.emplace();
+            history_copy->restart(inkling2->position());
         }
     }
 
@@ -628,7 +652,11 @@ struct Session {
             } else {
                 inkling2.emplace(model.inkling2->config);
             }
-            restart_history_copy(model.inkling2->mtp.has_value());
+            restart_history_copy(model.inkling2->mtp.has_value() || model.dflash2_model != nullptr);
+            if (inkling2_dflash2) {
+                inkling2_dflash2->reset();
+                inkling2->set_external_taps(inkling2_dflash2->tap_spec());
+            }
             return;
         }
         if (model.bailing) {
@@ -731,6 +759,10 @@ struct Session {
         if (inkling2) {
             inkling2->rollback(id);
             if (history_copy) history_copy->restart(inkling2->position());
+            if (inkling2_dflash2) {
+                inkling2_dflash2->invalidate();
+                inkling2->clear_external_taps();
+            }
             return;
         }
         if (bailing) {
@@ -1600,16 +1632,30 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     auto& session = *state.inkling2;
     const bool want_readout = seed != nullptr;
     if (!decoding && (!vision.empty() || session.is_multimodal())) {
+        if (state.inkling2_dflash2) {
+            state.inkling2_dflash2->invalidate();
+            session.clear_external_taps();
+        }
         Array emb = embed_vision(inkling2::embed_tokens_norm(model, tokens), vision);
         const auto scores = inkling2::forward_prefill_multimodal(
             model, session, tokens, emb, precision::exact, false, 0, want_readout);
         if (seed) *seed = read_scores(scores, logits);
         return;
     }
+    const int start_pos = session.position();
     std::vector<inkling2::Inkling2Session*> sessions{&session};
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
         : inkling2::forward_prefill(model, session, tokens, precision::exact, false, 0, want_readout);
+    if (state.inkling2_dflash2 && state.inkling2_dflash2->valid) {
+        int valid_tail = 0;
+        auto ext_taps = session.take_external_taps(&valid_tail);
+        state.inkling2_dflash2->commit_taps(
+            std::move(ext_taps), start_pos, static_cast<int>(tokens.size()), !decoding, valid_tail);
+        if (!state.inkling2_dflash2->valid) {
+            session.clear_external_taps();
+        }
+    }
     if (state.history_copy) state.history_copy->append(ids);
     if (seed) *seed = read_scores(scores, logits);
 }
@@ -2721,23 +2767,41 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         std::vector<inkling2::PrefillLane> lanes;
         std::vector<std::vector<int32_t>> tokens;
+        std::vector<int> start_positions;
         tokens.reserve(segments.size());
+        start_positions.reserve(segments.size());
         for (const auto& segment : segments) {
             auto* state = static_cast<Session*>(segment.session);
             if (!state || &state->model != &model || std::any_of(lanes.begin(), lanes.end(),
                 [&](const auto& lane) { return lane.session == &*state->inkling2; })) {
                 throw std::invalid_argument("invalid Inkling 2 prefill lane");
             }
+            if (segments.size() > 1 && state->inkling2_dflash2) {
+                state->inkling2_dflash2->invalidate();
+                state->inkling2->clear_external_taps();
+            }
             const std::span<const uint32_t> ids{segment.tokens, segment.rows};
             inkling2_validate(*state, ids, segment.positions, 3);
+            start_positions.push_back(state->inkling2->position());
             tokens.emplace_back(ids.begin(), ids.end());
             const bool want_readout = (segment.flags & vf_cohort_emit_seed) != 0;
             lanes.push_back({&*state->inkling2, tokens.back(), 0, want_readout});
         }
         const auto logits = inkling2::forward_prefill_cohort(*model.inkling2, lanes, plan);
-        for (const auto& segment : segments) {
-            auto& copy = static_cast<Session*>(segment.session)->history_copy;
-            if (copy) copy->append({segment.tokens, segment.rows});
+        for (size_t i = 0; i < segments.size(); ++i) {
+            auto* state = static_cast<Session*>(segments[i].session);
+            if (segments.size() == 1 && state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
+                int valid_tail = 0;
+                auto ext_taps = state->inkling2->take_external_taps(&valid_tail);
+                state->inkling2_dflash2->commit_taps(
+                    std::move(ext_taps), start_positions[i],
+                    static_cast<int>(segments[i].rows), true, valid_tail);
+                if (!state->inkling2_dflash2->valid) {
+                    state->inkling2->clear_external_taps();
+                }
+            }
+            auto& copy = state->history_copy;
+            if (copy) copy->append({segments[i].tokens, segments[i].rows});
         }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
@@ -3011,6 +3075,7 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     }
     std::vector<inkling2::Inkling2Session*> sessions;
     std::array<int32_t, 4> tokens{};
+    std::array<int, 4> start_positions{};
     for (size_t i = 0; i < lanes.size(); ++i) {
         const auto& lane = lanes[i];
         auto* state = lane.session;
@@ -3018,13 +3083,28 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
             std::find(sessions.begin(), sessions.end(), &*state->inkling2) != sessions.end()) {
             throw std::invalid_argument("invalid Inkling 2 decode lane");
         }
+        if (lanes.size() > 1 && state->inkling2_dflash2) {
+            state->inkling2_dflash2->invalidate();
+            state->inkling2->clear_external_taps();
+        }
         inkling2_validate(*state, {&lane.token, 1}, &lane.position, 1);
+        start_positions[i] = state->inkling2->position();
         sessions.push_back(&*state->inkling2);
         tokens[i] = static_cast<int32_t>(lane.token);
     }
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
-    for (const auto& lane : lanes) {
-        if (lane.session->history_copy) lane.session->history_copy->append({&lane.token, 1});
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto* state = lanes[i].session;
+        if (lanes.size() == 1 && state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
+            int valid_tail = 0;
+            auto ext_taps = state->inkling2->take_external_taps(&valid_tail);
+            state->inkling2_dflash2->commit_taps(
+                std::move(ext_taps), start_positions[i], 1, false, valid_tail);
+            if (!state->inkling2_dflash2->valid) {
+                state->inkling2->clear_external_taps();
+            }
+        }
+        if (state->history_copy) state->history_copy->append({&lanes[i].token, 1});
     }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.inkling2->config.unpadded_vocab_size, "Inkling 2", sample);
@@ -10116,9 +10196,12 @@ extern "C" int vf_text_model_load_dflash2(
         if (model.dflash2_model) {
             throw std::logic_error("external DFlash2 draft is already loaded");
         }
-        if (model.glm || model.deepseek || model.bailing || model.inkling2 || model.ernie55) {
+        if (model.glm || model.deepseek || model.bailing || model.ernie55) {
             throw std::invalid_argument(
-                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B");
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, Qwen3.8-27B, and Inkling-2");
+        }
+        if (model.inkling2 && model.inkling2->mtp) {
+            throw std::logic_error("external DFlash2 draft cannot be combined with built-in DSpark");
         }
         if (tap_adapter > static_cast<uint8_t>(vf::dflash2::TapAdapter::InklingUnrolled)) {
             throw std::invalid_argument("invalid DFlash2 tap adapter");
@@ -10149,10 +10232,45 @@ extern "C" int vf_text_model_load_dflash2(
         cfg.is_causal = is_causal;
         cfg.tap_adapter = static_cast<vf::dflash2::TapAdapter>(tap_adapter);
         cfg.target_layer_ids.assign(target_layer_ids, target_layer_ids + target_layer_count);
+        if (model.inkling2) {
+            const auto& ink_cfg = model.inkling2->config;
+            if (cfg.valid_vocab_size <= 0) {
+                cfg.valid_vocab_size = ink_cfg.unpadded_vocab_size;
+            } else if (cfg.valid_vocab_size != ink_cfg.unpadded_vocab_size) {
+                throw std::invalid_argument(
+                    "DFlash2 valid_vocab_size does not match Inkling-2 unpadded vocabulary");
+            }
+            if (cfg.mask_token_id >= ink_cfg.unpadded_vocab_size) {
+                throw std::invalid_argument(
+                    "DFlash2 mask_token_id exceeds Inkling-2 unpadded vocabulary");
+            }
+        }
         cfg.validate();
 
         const int num_layers = static_cast<int>(model.layers.size());
-        if (model.dense_27b) {
+        if (model.inkling2) {
+            const auto& ink_cfg = model.inkling2->config;
+            if (cfg.tap_adapter != vf::dflash2::TapAdapter::InklingUnrolled) {
+                throw std::invalid_argument("Inkling-2 DFlash2 requires InklingUnrolled tap adapter");
+            }
+            if (cfg.hidden_size != ink_cfg.hidden_size) {
+                throw std::invalid_argument("DFlash2 hidden_size does not match Inkling-2");
+            }
+            if (cfg.vocab_size != ink_cfg.vocab_size) {
+                throw std::invalid_argument("DFlash2 vocab_size does not match Inkling-2");
+            }
+            const int tap_limit = ink_cfg.num_visits() + 1;
+            for (size_t idx = 0; idx < cfg.target_layer_ids.size(); ++idx) {
+                const int lid = cfg.target_layer_ids[idx];
+                if (lid < 0 || lid >= tap_limit) {
+                    throw std::invalid_argument("DFlash2 target_layer_id exceeds Inkling-2 visits");
+                }
+                if (idx > 0 && lid <= cfg.target_layer_ids[idx - 1]) {
+                    throw std::invalid_argument(
+                        "DFlash2 target_layer_ids must be strictly increasing without duplicates");
+                }
+            }
+        } else if (model.dense_27b) {
             if (cfg.tap_adapter != vf::dflash2::TapAdapter::SingleStreamPostLayer) {
                 throw std::invalid_argument("Qwen3.8-27B DFlash2 requires SingleStreamPostLayer tap adapter");
             }
@@ -10284,10 +10402,12 @@ extern "C" int vf_text_session_dflash2_enable(void* handle, char* error, size_t 
         if (!model.dflash2_model) {
             throw std::invalid_argument("model was loaded without external DFlash2 draft");
         }
-        if (model.glm || session.deepseek || session.bailing || session.inkling2 || session.ernie55) {
+        if (model.glm || session.deepseek || session.bailing || session.ernie55) {
             throw std::invalid_argument("external DFlash2 drafting does not support this model family");
         }
-        if (model.dense_27b) {
+        if (model.inkling2) {
+            session.attach_inkling2_dflash2(model.dflash2_model);
+        } else if (model.dense_27b) {
             session.attach_qwen27_dflash2(model.dflash2_model);
         } else {
             session.attach_flash_dflash2(model.dflash2_model);
@@ -10311,6 +10431,10 @@ extern "C" int vf_text_session_dflash2_set_expected_prompt_tokens(
             session.qwen27_dflash2->set_expected_prompt_tokens(total);
             return;
         }
+        if (session.inkling2_dflash2 && session.inkling2_dflash2->valid) {
+            session.inkling2_dflash2->set_expected_prompt_tokens(total);
+            return;
+        }
         throw std::logic_error("DFlash2 session is not active");
     });
 }
@@ -10326,9 +10450,21 @@ extern "C" int vf_text_session_dflash2_propose(
         auto& session = *static_cast<vf::Session*>(handle);
         vf::precision::Scope scope(vf::call_context(&session.model, vf::precision::exact,
                                                     vf::precision::Phase::decode, nullptr, 0));
-        const bool armed = session.model.dense_27b
-            ? vf::propose_qwen27_dflash2(session, anchor_token, position, *sample)
-            : vf::propose_flash_dflash2(session, anchor_token, position, *sample);
+        bool armed = false;
+        if (session.model.inkling2) {
+            if (sample->temperature > 0.0f) {
+                throw std::invalid_argument("Inkling-2 DFlash2 supports greedy exact decoding only");
+            }
+            if (session.inkling2_dflash2 && session.inkling2_dflash2->valid) {
+                armed = session.inkling2_dflash2->maybe_prepropose(
+                    *session.model.inkling2, session.history_copy,
+                    anchor_token, position, session.stop_ids);
+            }
+        } else if (session.model.dense_27b) {
+            armed = vf::propose_qwen27_dflash2(session, anchor_token, position, *sample);
+        } else {
+            armed = vf::propose_flash_dflash2(session, anchor_token, position, *sample);
+        }
         if (out_armed) {
             *out_armed = armed;
         }
@@ -10354,7 +10490,18 @@ extern "C" int vf_text_session_dflash2_verify_step(
                                                     vf::precision::Phase::decode, nullptr, 0));
         std::vector<uint32_t> committed;
         bool next_armed = false;
-        if (session.model.dense_27b) {
+        if (session.model.inkling2) {
+            if (sample->temperature > 0.0f) {
+                throw std::invalid_argument("Inkling-2 DFlash2 supports greedy exact decoding only");
+            }
+            if (!session.inkling2_dflash2 || !session.inkling2) {
+                throw std::logic_error("Inkling-2 DFlash2 session is not active");
+            }
+            session.inkling2_dflash2->verify_step(
+                *session.model.inkling2, *session.inkling2, session.history_copy,
+                tok0, position, static_cast<int>(remaining_budget), session.context_len,
+                session.stop_ids, committed, &next_armed);
+        } else if (session.model.dense_27b) {
             vf::verify_qwen27_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
                                            committed, *sample, &next_armed);
         } else {
@@ -10419,6 +10566,15 @@ extern "C" void vf_text_session_dflash2_stats(const void* handle, uint64_t* out)
         out[2] = s.accepted;
         out[3] = s.committed;
         out[4] = s.sentinel_disabled_steps;
+        return;
+    }
+    if (session.inkling2_dflash2) {
+        const auto& s = session.inkling2_dflash2->stats;
+        out[0] = s.verify_steps;
+        out[1] = s.draft_tokens;
+        out[2] = s.accepted;
+        out[3] = s.committed;
+        out[4] = s.sentinel_disabled_steps;
     }
 }
 
@@ -10435,7 +10591,8 @@ extern "C" bool vf_text_session_dflash2_active(const void* handle) noexcept {
     }
     const auto& session = *static_cast<const vf::Session*>(handle);
     return (session.flash_dflash2 && session.flash_dflash2->valid) ||
-           (session.qwen27_dflash2 && session.qwen27_dflash2->valid);
+           (session.qwen27_dflash2 && session.qwen27_dflash2->valid) ||
+           (session.inkling2_dflash2 && session.inkling2_dflash2->valid);
 }
 
 extern "C" bool vf_text_session_dflash2_has_draft(const void* handle, int32_t position) noexcept {
@@ -10444,7 +10601,8 @@ extern "C" bool vf_text_session_dflash2_has_draft(const void* handle, int32_t po
     }
     const auto& session = *static_cast<const vf::Session*>(handle);
     return (session.flash_dflash2 && session.flash_dflash2->has_pending_draft(position)) ||
-           (session.qwen27_dflash2 && session.qwen27_dflash2->has_pending_draft(position));
+           (session.qwen27_dflash2 && session.qwen27_dflash2->has_pending_draft(position)) ||
+           (session.inkling2_dflash2 && session.inkling2_dflash2->has_pending_draft(position));
 }
 
 // Flash MTP process totals: drafts, verify_steps, accepted, committed, folded_rows,
@@ -10697,6 +10855,11 @@ extern "C" int vf_text_session_snapshot_finish(
                 if (session.history_copy) {
                     session.history_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
                                                    session.inkling2->position());
+                }
+                if (session.inkling2_dflash2) {
+                    session.inkling2_dflash2->reset();
+                    session.inkling2_dflash2->state.next_pos = session.inkling2->position();
+                    session.inkling2->set_external_taps(session.inkling2_dflash2->tap_spec());
                 }
             } catch (...) {
                 session.reset();

@@ -709,6 +709,14 @@ struct HybridKvSlot {
     }
 };
 
+// External draft tap capture request (independent of built-in DSpark weights).
+struct ExternalTapSpec {
+    std::vector<int> layer_ids;
+    int window_size = 0;
+
+    bool operator==(const ExternalTapSpec& other) const = default;
+};
+
 // Zero-copy rollback snapshot for Inkling2Session.
 // Speculation records lengths. Turn savepoints also retain the sliding-window arrays.
 // SConv states store functional Array handles (0 bytes copied).
@@ -721,6 +729,8 @@ struct StepMark {
     std::vector<SwaRingKvCache> mtp_swa_rings;
     std::vector<Array> last_target_hiddens;
     bool has_last_target_hiddens = false;
+    std::vector<Array> last_external_taps;
+    int last_external_tap_valid_start = 0;
     bool dspark_disabled = false;
     bool multimodal = false;
 };
@@ -778,6 +788,36 @@ public:
         has_last_target_hiddens_ = !last_target_hiddens_.empty();
     }
 
+    bool has_external_taps() const { return external_taps_.has_value(); }
+    const std::optional<ExternalTapSpec>& external_taps() const { return external_taps_; }
+
+    void set_external_taps(ExternalTapSpec spec) {
+        external_taps_ = std::move(spec);
+        last_external_taps_.clear();
+        last_external_tap_valid_start_ = 0;
+    }
+
+    void clear_external_taps() {
+        external_taps_.reset();
+        last_external_taps_.clear();
+        last_external_tap_valid_start_ = 0;
+    }
+
+    void set_last_external_taps(std::vector<Array> taps, int valid_tail_start = 0) {
+        last_external_taps_ = std::move(taps);
+        last_external_tap_valid_start_ = valid_tail_start;
+    }
+
+    std::vector<Array> take_external_taps(int* out_valid_tail_start = nullptr) {
+        if (out_valid_tail_start) {
+            *out_valid_tail_start = last_external_tap_valid_start_;
+        }
+        std::vector<Array> out = std::move(last_external_taps_);
+        last_external_taps_.clear();
+        last_external_tap_valid_start_ = 0;
+        return out;
+    }
+
     size_t state_bytes() const {
         size_t total = 0;
         for (const auto& kv : kv_slots_) {
@@ -809,6 +849,9 @@ public:
         for (const auto& h : last_target_hiddens_) {
             out.push_back(h);
         }
+        for (const auto& h : last_external_taps_) {
+            out.push_back(h);
+        }
     }
 
     StepMark capture_step_mark(bool retain_rings = false) const {
@@ -827,6 +870,8 @@ public:
         }
         mark.last_target_hiddens = last_target_hiddens_;
         mark.has_last_target_hiddens = has_last_target_hiddens_;
+        mark.last_external_taps = last_external_taps_;
+        mark.last_external_tap_valid_start = last_external_tap_valid_start_;
         mark.dspark_disabled = dspark_disabled_;
         mark.multimodal = multimodal_;
         return mark;
@@ -854,6 +899,8 @@ public:
         restore(mtp_kv_slots_, mark.mtp_kv_lengths, mark.mtp_swa_rings);
         last_target_hiddens_ = mark.last_target_hiddens;
         has_last_target_hiddens_ = mark.has_last_target_hiddens;
+        last_external_taps_ = mark.last_external_taps;
+        last_external_tap_valid_start_ = mark.last_external_tap_valid_start;
         dspark_disabled_ = mark.dspark_disabled;
         multimodal_ = mark.multimodal;
     }
@@ -886,6 +933,8 @@ public:
         dspark_disabled_ = false;
         multimodal_ = false;
         set_last_target_hiddens({});
+        last_external_taps_.clear();
+        last_external_tap_valid_start_ = 0;
         savepoints_.clear();
 
         const int visits = config_.num_visits();
@@ -945,6 +994,9 @@ private:
     bool multimodal_ = false;
     bool has_last_target_hiddens_ = false;
     std::vector<Array> last_target_hiddens_;
+    std::optional<ExternalTapSpec> external_taps_;
+    std::vector<Array> last_external_taps_;
+    int last_external_tap_valid_start_ = 0;
     std::vector<HybridKvSlot> kv_slots_;
     std::vector<SconvLayerState> sconv_states_;
     std::vector<HybridKvSlot> mtp_kv_slots_;

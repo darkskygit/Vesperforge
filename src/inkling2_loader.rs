@@ -662,6 +662,74 @@ pub struct Inkling2Manifest {
     mtp_shard: Option<Shard>,
 }
 
+#[cfg(test)]
+impl Inkling2Manifest {
+    pub(crate) fn synthetic_for_budget_test(text_bytes: u64, mtp_bytes: u64) -> Self {
+        let raw: Value = serde_json::from_str(&format!(
+            r#"{{
+                "model_type": "inkling2_loop",
+                "eos_token_id": {EOS_TOKEN_ID},
+                "text_config": {{
+                    "model_type": "inkling2_loop_text",
+                    "torch_dtype": "bfloat16",
+                    "hidden_size": 2304,
+                    "num_hidden_layers": 24,
+                    "model_max_length": 1048576,
+                    "vocab_size": 201024,
+                    "unpadded_vocab_size": 200058,
+                    "num_attention_heads": 24,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "q_bias": false,
+                    "o_bias": false,
+                    "d_rel": 16,
+                    "rel_extent": 1024,
+                    "rms_norm_eps": 1e-6,
+                    "qk_l2_clip_threshold": 22.627416997969522,
+                    "rel_l2_clip_threshold": 8.0,
+                    "use_value_norm_no_gamma": true,
+                    "log_scaling_n_floor": 8192,
+                    "log_scaling_alpha": 0.1,
+                    "local_layer_ids": {LOCAL_LAYERS:?},
+                    "sconv_kernel_size": 4,
+                    "final_logit_softcapping": 30.0,
+                    "swa_head_dim": 128,
+                    "swa_num_attention_heads": 24,
+                    "swa_num_key_value_heads": 8,
+                    "sliding_window_size": 1024,
+                    "n_layers_per_attn_res_block": 6,
+                    "attn_res_normalize_values": true,
+                    "n_routed_experts": 128,
+                    "num_experts_per_tok": 8,
+                    "n_shared_experts": 0,
+                    "intermediate_size": 1152,
+                    "mlp_gate_softcap": 4.0,
+                    "mlp_up_softcap": 25.0,
+                    "route_scale": 8.0,
+                    "use_gate_bias": true,
+                    "loop_config": {{
+                        "core_start": 6,
+                        "core_end": 18,
+                        "num_passes": 3,
+                        "gate_rank": 64,
+                        "is_varloop": false
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        Self {
+            config: Inkling2Config::from_config(&raw).unwrap(),
+            skipped_vision_tensors: 0,
+            skipped_vision_bytes: 0,
+            text_bytes,
+            mtp_bytes,
+            text_shards: Vec::new(),
+            mtp_shard: None,
+        }
+    }
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let read = || -> Result<Value, Box<dyn std::error::Error>> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)

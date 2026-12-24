@@ -469,7 +469,10 @@ impl TextError {
 
     /// A DFlash2 step can fail in the verify trunk or its plain decode path.
     pub fn is_dflash2_nonfinite(&self) -> bool {
-        self.is_nonfinite_mtp_logits() || self.message == "non-finite text logits"
+        self.is_nonfinite_mtp_logits()
+            || self.message == "non-finite text logits"
+            || self.message == "non-finite Inkling2 verification logits"
+            || self.message == "non-finite Inkling2 DFlash2 decode logits"
     }
 
     /// Report non-finite copy verification after restoring the input frontier.
@@ -1380,14 +1383,34 @@ impl TextModel {
         } else {
             read_json(&path.join("config.json"))?
         };
+        if crate::inkling2_loader::Inkling2Config::recognizes(&raw) {
+            let cfg = crate::inkling2_loader::Inkling2Config::from_config(&raw)
+                .map_err(TextError::other)?;
+            let text = &cfg.text_config;
+            let topology = &text.loop_config;
+            let num_visits = text.num_hidden_layers
+                + (topology.num_passes - 1) * (topology.core_end - topology.core_start);
+            return Ok((
+                ModelKind::Inkling2,
+                crate::dflash2::TargetArchSpec {
+                    model_type: "inkling2_loop".into(),
+                    hidden_size: text.hidden_size,
+                    vocab_size: text.vocab_size,
+                    num_hidden_layers: text.num_hidden_layers,
+                    max_position_embeddings: text.model_max_length,
+                    hc_streams: 1,
+                    tap_layer_limit: Some(num_visits + 1),
+                    unpadded_vocab_size: Some(text.unpadded_vocab_size),
+                },
+            ));
+        }
         if crate::ernie55_loader::Ernie55Config::recognizes(&raw)
-            || crate::inkling2_loader::Inkling2Config::recognizes(&raw)
             || crate::bailing_loader::BailingConfig::recognizes(&raw)
             || DeepSeek41Config::recognizes(&raw)
             || raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next")
         {
             return Err(TextError::other(
-                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B".into(),
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, Qwen3.8-27B, and Inkling-2".into(),
             ));
         }
         let cfg: Config = serde_json::from_value(raw)
@@ -1407,6 +1430,7 @@ impl TextModel {
                 4
             },
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         Ok((family.kind(), spec))
     }
@@ -1458,10 +1482,10 @@ impl TextModel {
         }
         if !matches!(
             self.kind,
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Inkling2
         ) {
             return Err(TextError::other(
-                "external DFlash2 drafting supports only Qwen4, Flash-Next, and Qwen3.8-27B".into(),
+                "external DFlash2 drafting supports only Qwen4, Flash-Next, Qwen3.8-27B, and Inkling-2".into(),
             ));
         }
         let tap_adapter = crate::dflash2::check_target_compatibility(&manifest.config, target)
@@ -1492,7 +1516,7 @@ impl TextModel {
                 cfg.selector_rank as i32,
                 cfg.selector_top_k as i32,
                 cfg.vocab_size as i32,
-                cfg.valid_vocab_size.unwrap_or(cfg.vocab_size) as i32,
+                cfg.valid_vocab_size.unwrap_or(0) as i32,
                 cfg.mask_token_id as i32,
                 cfg.max_position_embeddings as i32,
                 cfg.rope_theta as f32,
@@ -2292,6 +2316,7 @@ impl TextModel {
                 0,
                 None,
                 true,
+                0,
             )
             .await;
         }
@@ -6072,6 +6097,9 @@ impl TextSession<'_> {
         }
         self.check_ids(tokens, self.consumed)?;
         let first = self.next_position;
+        if self.model.kind == ModelKind::Inkling2 && self.dflash2_active() {
+            self.set_dflash2_expected_prompt_tokens(first as usize + tokens.len())?;
+        }
         let positions: Vec<[i32; 3]> = (0..tokens.len())
             .map(|offset| i32::try_from(offset).ok().and_then(|offset| first.checked_add(offset)).map(|p| [p; 3]))
             .collect::<Option<_>>()
@@ -7190,6 +7218,11 @@ impl TextSession<'_> {
         spec: &SamplingSpec,
     ) -> Result<DFlash2Step, TextError> {
         validate_dflash2_sampling(spec)?;
+        if self.model.kind == ModelKind::Inkling2 && spec.temperature > 0.0 {
+            return Err(TextError::other(
+                "Inkling-2 DFlash2 supports greedy exact decoding only".into(),
+            ));
+        }
         if !self.plan.allows_single_dflash2(self.model.kind) {
             return Err(TextError::other(
                 "unsupported precision plan for DFlash2 verification".into(),
@@ -7237,7 +7270,15 @@ impl TextSession<'_> {
             )
         });
         if let Err(err) = result {
-            self.ready = plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_dflash2_nonfinite();
+            let inkling2_rolled_back = self.model.kind == ModelKind::Inkling2
+                && plan.is_exact()
+                && matches!(
+                    err.message.as_str(),
+                    "non-finite Inkling2 verification logits"
+                        | "non-finite Inkling2 DFlash2 decode logits"
+                );
+            self.ready = inkling2_rolled_back
+                || (plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_dflash2_nonfinite());
             return Err(err);
         }
         self.consumed += count;
@@ -18354,5 +18395,323 @@ mod tests {
             assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
             ctok = r;
         }
+    }
+
+    #[test]
+    fn probe_dflash2_target_accepts_inkling2_with_unrolled_tap_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-probe-inkling2-dflash2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = r#"{
+            "model_type": "inkling2_loop",
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "eos_token_id": 200006,
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "torch_dtype": "bfloat16",
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "model_max_length": 1048576,
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "q_bias": false,
+                "o_bias": false,
+                "d_rel": 16,
+                "rel_extent": 1024,
+                "rms_norm_eps": 1e-6,
+                "qk_l2_clip_threshold": 22.627416997969522,
+                "rel_l2_clip_threshold": 8.0,
+                "use_value_norm_no_gamma": true,
+                "log_scaling_n_floor": 8192,
+                "log_scaling_alpha": 0.1,
+                "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+                "sconv_kernel_size": 4,
+                "final_logit_softcapping": 30.0,
+                "swa_head_dim": 128,
+                "swa_num_attention_heads": 24,
+                "swa_num_key_value_heads": 8,
+                "sliding_window_size": 1024,
+                "n_layers_per_attn_res_block": 6,
+                "attn_res_normalize_values": true,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 0,
+                "intermediate_size": 1152,
+                "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0,
+                "route_scale": 8.0,
+                "use_gate_bias": true,
+                "tie_word_embeddings": false,
+                "gate_activation": "sigmoid",
+                "norm_after_topk": true,
+                "inference_moe_w13_interleaved": true,
+                "loop_config": {
+                    "core_start": 6,
+                    "core_end": 18,
+                    "num_passes": 3,
+                    "gate_rank": 64,
+                    "is_varloop": false
+                }
+            }
+        }"#;
+        std::fs::write(dir.join("config.json"), cfg).unwrap();
+
+        let (kind, target) = TextModel::probe_dflash2_target(&dir).unwrap();
+        assert_eq!(kind, ModelKind::Inkling2);
+        assert_eq!(target.hidden_size, 2304);
+        assert_eq!(target.vocab_size, 201_024);
+        assert_eq!(target.num_hidden_layers, 24);
+        assert_eq!(target.hc_streams, 1);
+        assert_eq!(target.tap_layer_limit, Some(49));
+        assert_eq!(target.unpadded_vocab_size, Some(200_058));
+
+        let draft_json: serde_json::Value = serde_json::from_str(r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "block_size": 8,
+            "hidden_size": 2304,
+            "intermediate_size": 9216,
+            "num_attention_heads": 18,
+            "num_key_value_heads": 6,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "vocab_size": 201024,
+            "valid_vocab_size": 200058,
+            "mask_token_id": 200056,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576,
+            "is_causal": false,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+            "target_layer_ids": [5, 23, 41, 48]
+        }"#).unwrap();
+        let draft_cfg = crate::dflash2::DFlash2Config::from_json(&draft_json).unwrap();
+        assert_eq!(
+            crate::dflash2::check_target_compatibility(&draft_cfg, &target),
+            Ok(crate::dflash2::TapAdapter::InklingUnrolled)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_external_dflash2_ffi_session_reset_and_copy_switch() {
+        const CHILD: &str = "VESPERFORGE_TEST_INKLING2_DFLASH2_FFI";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "text::tests::inkling2_external_dflash2_ffi_session_reset_and_copy_switch",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vf-inkling2-dflash2-ffi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let draft_json = r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 2,
+            "block_size": 4,
+            "hidden_size": 128,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "sliding_window": 16,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 8,
+            "vocab_size": 256,
+            "valid_vocab_size": 240,
+            "mask_token_id": 238,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1024,
+            "is_causal": false,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+            "target_layer_ids": [1, 3, 5, 6]
+        }"#;
+        std::fs::write(dir.join("config.json"), draft_json).unwrap();
+        std::fs::write(dir.join("LICENSE"), "Apache License\nVersion 2.0\n").unwrap();
+        let draft_cfg = crate::dflash2::DFlash2Config::from_json(
+            &serde_json::from_str(draft_json).unwrap(),
+        )
+        .unwrap();
+
+        // Write a minimal valid BF16 safetensors file matching the 6 + 15 * L topology.
+        {
+            let mut entries = serde_json::Map::new();
+            let mut data = Vec::<u8>::new();
+            let mut add = |name: String, shape: Vec<usize>| {
+                let elems: usize = shape.iter().product();
+                let bytes = elems * 2;
+                let start = data.len();
+                let end = start + bytes;
+                // Deterministic small non-zero BF16 values (0x3c80 ~ 0.015625).
+                for i in 0..elems {
+                    let bits: u16 = if (i % 7) == 0 { 0x3c80 } else { 0xbc00 };
+                    data.extend_from_slice(&bits.to_le_bytes());
+                }
+                entries.insert(
+                    name,
+                    serde_json::json!({
+                        "dtype": "BF16",
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            };
+            let d = draft_cfg.hidden_size;
+            let i_dim = draft_cfg.intermediate_size;
+            add("fc.weight".into(), vec![d, draft_cfg.tap_in_dim()]);
+            add("hidden_norm.weight".into(), vec![d]);
+            add("norm.weight".into(), vec![d]);
+            add("candidate_selector.hidden_projection.weight".into(), vec![draft_cfg.selector_rank, d]);
+            add("candidate_selector.predecessor_codebook".into(), vec![draft_cfg.vocab_size, draft_cfg.selector_rank]);
+            add("candidate_selector.successor_codebook".into(), vec![draft_cfg.vocab_size, draft_cfg.selector_rank]);
+            for l in 0..draft_cfg.num_hidden_layers {
+                let p = format!("layers.{l}.");
+                add(format!("{p}input_layernorm.weight"), vec![d]);
+                add(format!("{p}attention_conv.base_kernel"), vec![2, draft_cfg.conv_kernel_size, d]);
+                add(format!("{p}attention_conv.kernel_projection.weight"), vec![draft_cfg.conv_proj_dim(), d]);
+                add(format!("{p}self_attn.q_proj.weight"), vec![draft_cfg.q_dim(), d]);
+                add(format!("{p}self_attn.k_proj.weight"), vec![draft_cfg.kv_dim(), d]);
+                add(format!("{p}self_attn.v_proj.weight"), vec![draft_cfg.kv_dim(), d]);
+                add(format!("{p}self_attn.o_proj.weight"), vec![d, draft_cfg.q_dim()]);
+                add(format!("{p}self_attn.q_norm.weight"), vec![draft_cfg.head_dim]);
+                add(format!("{p}self_attn.k_norm.weight"), vec![draft_cfg.head_dim]);
+                add(format!("{p}post_attention_layernorm.weight"), vec![d]);
+                add(format!("{p}mlp_conv.base_kernel"), vec![2, draft_cfg.conv_kernel_size, d]);
+                add(format!("{p}mlp_conv.kernel_projection.weight"), vec![draft_cfg.conv_proj_dim(), d]);
+                add(format!("{p}mlp.gate_proj.weight"), vec![i_dim, d]);
+                add(format!("{p}mlp.up_proj.weight"), vec![i_dim, d]);
+                add(format!("{p}mlp.down_proj.weight"), vec![d, i_dim]);
+            }
+            let header = serde_json::to_vec(&serde_json::Value::Object(entries)).unwrap();
+            let mut blob = Vec::with_capacity(8 + header.len() + data.len());
+            blob.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            blob.extend_from_slice(&header);
+            blob.extend_from_slice(&data);
+            std::fs::write(dir.join("model.safetensors"), &blob).unwrap();
+        }
+
+        let target = crate::dflash2::TargetArchSpec {
+            model_type: "inkling2_loop".into(),
+            hidden_size: 128,
+            vocab_size: 256,
+            num_hidden_layers: 4,
+            max_position_embeddings: 1024,
+            hc_streams: 1,
+            tap_layer_limit: Some(7),
+            unpadded_vocab_size: Some(240),
+        };
+        let manifest = crate::dflash2::load_and_validate_manifest(&dir, false).unwrap();
+
+        // Mutual exclusion with built-in DSpark.
+        let mut with_dspark = TextModel::synthetic_inkling2_for_test(true);
+        assert!(with_dspark
+            .load_dflash2(manifest.clone(), crate::dflash2::DraftQuant::Bf16, &target)
+            .is_err());
+
+        // Plain Inkling-2 target accepts external DFlash2.
+        let mut model = TextModel::synthetic_inkling2_for_test(false);
+        model
+            .load_dflash2(manifest, crate::dflash2::DraftQuant::Bf16, &target)
+            .unwrap();
+
+        let prompt: Vec<u32> = (1..=20u32).map(|i| (i * 5 + 3) % 220).collect();
+        let greedy = SamplingSpec::default();
+
+        // Plain no-draft baseline.
+        let mut plain = model.session(128).unwrap();
+        let mut expected = vec![plain.prefill(&prompt).unwrap().token_id];
+        for _ in 1..10 {
+            expected.push(plain.decode(*expected.last().unwrap()).unwrap().token_id);
+        }
+
+        // 1. Default copy enabled: post-prefill dflash2_propose defers (returns false).
+        unsafe { std::env::remove_var("VESPERFORGE_COPY_DRAFT") };
+        let mut sess = model.session(128).unwrap();
+        sess.enable_dflash2().unwrap();
+        let first = sess.prefill(&prompt).unwrap().token_id;
+        assert!(!sess.dflash2_propose(first, &greedy).unwrap());
+        // Positive temperature on Inkling-2 DFlash2 rejects before clearing ready so the session continues.
+        let sampled = SamplingSpec { temperature: 0.7, ..SamplingSpec::default() };
+        assert!(sess.dflash2_verify_step(first, 4, &sampled).is_err());
+        let mut got_copy_on = vec![first];
+        while got_copy_on.len() < expected.len() {
+            let rem = expected.len() - got_copy_on.len();
+            let step = sess
+                .dflash2_verify_step(*got_copy_on.last().unwrap(), rem, &greedy)
+                .unwrap();
+            got_copy_on.extend_from_slice(step.committed());
+        }
+        assert_eq!(got_copy_on, expected);
+        assert!(sess.dflash2_stats().verify_steps > 0);
+
+        // 2. Real Session::reset with VESPERFORGE_COPY_DRAFT=0 drops history_copy and pre-proposes.
+        unsafe { std::env::set_var("VESPERFORGE_COPY_DRAFT", "0") };
+        sess.reset_prefill().unwrap();
+        let first_off = sess.prefill(&prompt).unwrap().token_id;
+        assert!(sess.dflash2_propose(first_off, &greedy).unwrap());
+        let mut got_copy_off = vec![first_off];
+        while got_copy_off.len() < expected.len() {
+            let rem = expected.len() - got_copy_off.len();
+            let step = sess
+                .dflash2_verify_step(*got_copy_off.last().unwrap(), rem, &greedy)
+                .unwrap();
+            got_copy_off.extend_from_slice(step.committed());
+        }
+        assert_eq!(got_copy_off, expected);
+        let stats_off_1 = sess.dflash2_stats();
+        assert!(stats_off_1.verify_steps > 0);
+        assert!(sess.history_copy_stats().is_none_or(|s| s.steps == 0));
+
+        // 3. Second real Session::reset reproduces identical tokens and stats with zero leakage.
+        sess.reset_prefill().unwrap();
+        let first_off_2 = sess.prefill(&prompt).unwrap().token_id;
+        assert!(sess.dflash2_propose(first_off_2, &greedy).unwrap());
+        let mut got_copy_off_2 = vec![first_off_2];
+        while got_copy_off_2.len() < expected.len() {
+            let rem = expected.len() - got_copy_off_2.len();
+            let step = sess
+                .dflash2_verify_step(*got_copy_off_2.last().unwrap(), rem, &greedy)
+                .unwrap();
+            got_copy_off_2.extend_from_slice(step.committed());
+        }
+        assert_eq!(got_copy_off_2, expected);
+        assert_eq!(sess.dflash2_stats().verify_steps, stats_off_1.verify_steps);
+        assert_eq!(sess.dflash2_stats().draft_tokens, stats_off_1.draft_tokens);
+        assert_eq!(sess.dflash2_stats().accepted, stats_off_1.accepted);
+
+        unsafe { std::env::remove_var("VESPERFORGE_COPY_DRAFT") };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

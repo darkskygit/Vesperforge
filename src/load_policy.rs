@@ -1401,13 +1401,15 @@ fn inkling2_scratch(
 fn inkling2_budget(
     manifest: &Inkling2Manifest,
     vision_bytes: u64,
+    external_draft_bytes: u64,
     streams: usize,
     mtp: bool,
     requested: usize,
     wired: u64,
     cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
-    let wired_for_text = wired.saturating_sub(vision_bytes);
+    let extra_resident = vision_bytes.saturating_add(external_draft_bytes);
+    let wired_for_text = wired.saturating_sub(extra_resident);
     let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
     let mut budget = if mtp && manifest.has_mtp() {
         let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
@@ -1419,8 +1421,8 @@ fn inkling2_budget(
             .memory_budget(requested, streams, false, plain)
             .map_err(TextError::other)?
     };
-    budget.resident_bytes = budget.resident_bytes.saturating_add(vision_bytes);
-    budget.peak_bytes = budget.peak_bytes.saturating_add(vision_bytes);
+    budget.resident_bytes = budget.resident_bytes.saturating_add(extra_resident);
+    budget.peak_bytes = budget.peak_bytes.saturating_add(extra_resident);
     if budget.peak_bytes > wired {
         return Err(TextError::other("Inkling 2 checkpoint exceeds available unified memory".into()));
     }
@@ -1453,6 +1455,7 @@ pub fn inkling2_preflight_with_vision(
     inkling2_budget(
         manifest,
         vision_bytes,
+        0,
         streams,
         mtp,
         0,
@@ -1471,7 +1474,35 @@ pub fn plan_inkling2_wired(
     cap: Option<u64>,
     cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
-    plan_inkling2_wired_with_vision(manifest, 0, limits, streams, mtp, requested, cap, cache_limit_bytes)
+    plan_inkling2_wired_with_draft(manifest, 0, limits, streams, mtp, requested, cap, cache_limit_bytes)
+}
+
+/// Plan the Inkling 2 wired budget including optional external DFlash2 draft bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_inkling2_wired_with_draft(
+    manifest: &Inkling2Manifest,
+    external_draft_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    mtp: bool,
+    requested: usize,
+    cap: Option<u64>,
+    cache_limit_bytes: u64,
+) -> Result<(u64, Inkling2MemoryBudget), TextError> {
+    let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
+    let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
+    let wired = cap.map_or(wired, |cap| cap.min(wired));
+    let budget = inkling2_budget(
+        manifest,
+        0,
+        external_draft_bytes,
+        streams,
+        mtp,
+        requested,
+        wired,
+        cache_limit_bytes,
+    )?;
+    Ok((wired, budget))
 }
 
 /// Plan the Inkling 2 wired budget including optional resident vision tower bytes.
@@ -1491,6 +1522,7 @@ pub fn plan_inkling2_wired_with_vision(
     let budget = inkling2_budget(
         manifest,
         vision_bytes,
+        0,
         streams,
         mtp,
         requested,
@@ -1504,11 +1536,21 @@ pub fn plan_inkling2_wired_with_vision(
 pub fn configure_inkling2_wired(
     manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, cap: Option<u64>,
 ) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
+    configure_inkling2_wired_with_draft(manifest, 0, streams, mtp, requested, cap)
+}
+
+/// Adopt a live wired budget reserving optional external DFlash2 draft bytes before allocating weights.
+pub fn configure_inkling2_wired_with_draft(
+    manifest: &Inkling2Manifest, external_draft_bytes: u64, streams: usize, mtp: bool,
+    requested: usize, cap: Option<u64>,
+) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
     let unavailable = || TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let cache_limit_bytes = text_cache_limit_for_host(crate::text::host_memory_bytes().unwrap_or(0));
-    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap, cache_limit_bytes)
-        .map_err(|error| TextError::wired_admission(error.to_string()))?;
+    let (wired, budget) = plan_inkling2_wired_with_draft(
+        manifest, external_draft_bytes, limits, streams, mtp, requested, cap, cache_limit_bytes,
+    )
+    .map_err(|error| TextError::wired_admission(error.to_string()))?;
     #[cfg(not(test))]
     if mtp && !budget.with_mtp && !crate::quant_convert::is_quiet() {
         let reason = inkling2_scratch(manifest, streams, true, cache_limit_bytes)
@@ -3102,5 +3144,65 @@ mod tests {
             let glm = resolve_for_host(&LoadPolicyInput::serve(), &GLM, &env, host);
             assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES), "host={host}");
         }
+    }
+
+    #[test]
+    fn inkling2_wired_budget_accounts_for_external_dflash2_reserve() {
+        let manifest = Inkling2Manifest::synthetic_for_budget_test(18 * GIB, 0);
+        let draft_json: serde_json::Value = serde_json::from_str(r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "block_size": 8,
+            "hidden_size": 2304,
+            "intermediate_size": 9216,
+            "num_attention_heads": 18,
+            "num_key_value_heads": 6,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "vocab_size": 201024,
+            "valid_vocab_size": 200058,
+            "mask_token_id": 200056,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576,
+            "is_causal": false,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+            "target_layer_ids": [5, 23, 41, 48]
+        }"#).unwrap();
+        let draft_cfg = crate::dflash2::DFlash2Config::from_json(&draft_json).unwrap();
+        let draft_reserve = dflash2_wired_reserve(&draft_cfg, crate::dflash2::DraftQuant::Bf16, 1).unwrap();
+        assert!(draft_reserve > 0);
+
+        let limits = [64 * GIB, 64 * GIB, 1, 0];
+        let cache = text_cache_limit_for_host(64 * GIB);
+        let (_, plain_budget) = plan_inkling2_wired_with_draft(
+            &manifest, 0, limits, 1, false, 4096, None, cache,
+        )
+        .unwrap();
+
+        // Tight cap fits the trunk alone, rejects once external DFlash2 reserve is included,
+        // and admits again when the cap grows by the reserve.
+        let tight_cap = plain_budget.peak_bytes + 16 * (1 << 20);
+        assert!(plan_inkling2_wired_with_draft(
+            &manifest, 0, limits, 1, false, 4096, Some(tight_cap), cache,
+        )
+        .is_ok());
+        assert!(plan_inkling2_wired_with_draft(
+            &manifest, draft_reserve, limits, 1, false, 4096, Some(tight_cap), cache,
+        )
+        .is_err());
+
+        let roomy_cap = plain_budget.peak_bytes + draft_reserve + 16 * (1 << 20);
+        let (_, with_draft) = plan_inkling2_wired_with_draft(
+            &manifest, draft_reserve, limits, 1, false, 4096, Some(roomy_cap), cache,
+        )
+        .unwrap();
+        assert_eq!(with_draft.resident_bytes, plain_budget.resident_bytes + draft_reserve);
+        assert_eq!(with_draft.peak_bytes, plain_budget.peak_bytes + draft_reserve);
     }
 }

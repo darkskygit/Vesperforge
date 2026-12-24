@@ -220,6 +220,24 @@ impl DFlash2Config {
         }
         let target_hidden_reduction = top_reduction.or(nested_reduction);
 
+        let softcap_mode = |value: &Value| match value.as_str() {
+            Some("after_correction") => Ok("after_correction"),
+            Some(other) => Err(format!(
+                "DFlash2 config unsupported `selector_softcap_mode`: {other}"
+            )),
+            None => Err("DFlash2 config `selector_softcap_mode` must be a string".into()),
+        };
+        let top_softcap = raw.get("selector_softcap_mode").map(softcap_mode).transpose()?;
+        let nested_softcap = nested
+            .and_then(|n| n.get("selector_softcap_mode"))
+            .map(softcap_mode)
+            .transpose()?;
+        if let (Some(top), Some(nested)) = (top_softcap, nested_softcap)
+            && top != nested
+        {
+            return Err("DFlash2 config has conflicting `selector_softcap_mode` declarations".into());
+        }
+
         let is_causal = match get_field("is_causal") {
             None => false,
             Some(v) => v
@@ -347,6 +365,7 @@ pub struct TargetArchSpec {
     pub max_position_embeddings: usize,
     pub hc_streams: usize,
     pub tap_layer_limit: Option<usize>,
+    pub unpadded_vocab_size: Option<usize>,
 }
 
 impl TargetArchSpec {
@@ -981,6 +1000,21 @@ pub fn check_target_compatibility(
             draft.vocab_size, target.vocab_size
         ));
     }
+    if let Some(unpadded) = target.unpadded_vocab_size {
+        if let Some(explicit_valid) = draft.valid_vocab_size
+            && explicit_valid != unpadded
+        {
+            return Err(format!(
+                "DFlash2 valid_vocab_size {explicit_valid} does not match target unpadded vocab {unpadded}"
+            ));
+        }
+        if draft.mask_token_id >= unpadded {
+            return Err(format!(
+                "DFlash2 mask_token_id {} exceeds target unpadded vocab {unpadded}",
+                draft.mask_token_id
+            ));
+        }
+    }
     let tap_limit = target.effective_tap_layer_limit();
     for &lid in &draft.target_layer_ids {
         if lid >= tap_limit {
@@ -990,7 +1024,17 @@ pub fn check_target_compatibility(
         }
     }
     let adapter = match target.model_type.as_str() {
-        kind if kind.starts_with("inkling2") => TapAdapter::InklingUnrolled,
+        kind if kind.starts_with("inkling2") => {
+            for pair in draft.target_layer_ids.windows(2) {
+                if pair[1] <= pair[0] {
+                    return Err(
+                        "DFlash2 target_layer_ids must be strictly increasing without duplicates"
+                            .into(),
+                    );
+                }
+            }
+            TapAdapter::InklingUnrolled
+        }
         "qwen4_exp" => {
             if target.hc_streams != 4 || draft.is_causal {
                 return Err("Flash-Next DFlash2 requires four HC streams and a noncausal draft".into());
@@ -1327,6 +1371,7 @@ pub(crate) mod tests {
             max_position_embeddings: 1_048_576,
             hc_streams: 4,
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         assert_eq!(
             check_target_compatibility(&q4_cfg, &q4_target),
@@ -1355,6 +1400,7 @@ pub(crate) mod tests {
             max_position_embeddings: 262_144,
             hc_streams: 1,
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         assert_eq!(
             check_target_compatibility(&dense_cfg, &dense_target),
@@ -1376,6 +1422,7 @@ pub(crate) mod tests {
             max_position_embeddings: 1_048_576,
             hc_streams: 1,
             tap_layer_limit: Some(49),
+            unpadded_vocab_size: Some(200_058),
         };
         assert_eq!(
             check_target_compatibility(&ink_cfg, &ink_target),
@@ -1391,6 +1438,7 @@ pub(crate) mod tests {
             max_position_embeddings: 1_048_576,
             hc_streams: 1,
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         assert_eq!(
             check_target_compatibility(&ink_cfg, &non_ink_target),
@@ -1408,6 +1456,7 @@ pub(crate) mod tests {
             max_position_embeddings: 1_048_576,
             hc_streams: 4,
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         assert_eq!(
             check_target_compatibility(&glm_cfg, &glm_target),
@@ -1428,6 +1477,7 @@ pub(crate) mod tests {
             max_position_embeddings: 262_144,
             hc_streams: 4,
             tap_layer_limit: None,
+            unpadded_vocab_size: None,
         };
         draft.hidden_size = target.hidden_size;
         draft.target_layer_ids = vec![5, 15, 25, 35, 47];
@@ -1467,6 +1517,7 @@ pub(crate) mod tests {
                 max_position_embeddings: 262_144,
                 hc_streams: 4,
                 tap_layer_limit: None,
+                unpadded_vocab_size: None,
             };
             raw["dflash_config"] = json!({"target_hidden_reduction": valid});
             let draft = DFlash2Config::from_json(&raw).unwrap();
@@ -1657,5 +1708,91 @@ pub(crate) mod tests {
             assert_eq!(serde_json::from_value::<ExternalDraftReceipt>(encoded).unwrap(), receipt);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inkling2_dflash2_selector_softcap_mode_and_tap_limit() {
+        let mut ink_json = mini_config_json();
+        ink_json["hidden_size"] = json!(2304);
+        ink_json["intermediate_size"] = json!(9216);
+        ink_json["num_attention_heads"] = json!(18);
+        ink_json["num_key_value_heads"] = json!(6);
+        ink_json["head_dim"] = json!(128);
+        ink_json["vocab_size"] = json!(201_024);
+        ink_json["valid_vocab_size"] = json!(200_058);
+        ink_json["mask_token_id"] = json!(200_056);
+        ink_json["final_logit_softcapping"] = json!(30.0);
+        ink_json["selector_softcap_mode"] = json!("after_correction");
+        ink_json["target_layer_ids"] = json!([5, 23, 41, 48]);
+        let cfg = DFlash2Config::from_json(&ink_json).unwrap();
+        assert_eq!(cfg.effective_valid_vocab_size(), 200_058);
+        assert_eq!(cfg.final_logit_softcapping, Some(30.0));
+
+        let target = TargetArchSpec {
+            model_type: "inkling2_loop".into(),
+            hidden_size: 2304,
+            vocab_size: 201_024,
+            num_hidden_layers: 24,
+            max_position_embeddings: 1_048_576,
+            hc_streams: 1,
+            tap_layer_limit: Some(49),
+            unpadded_vocab_size: Some(200_058),
+        };
+        assert_eq!(
+            check_target_compatibility(&cfg, &target),
+            Ok(TapAdapter::InklingUnrolled)
+        );
+
+        let mut short_vocab = cfg.clone();
+        short_vocab.valid_vocab_size = Some(200_057);
+        assert!(check_target_compatibility(&short_vocab, &target).is_err());
+
+        let mut wide_vocab = cfg.clone();
+        wide_vocab.valid_vocab_size = Some(200_059);
+        assert!(check_target_compatibility(&wide_vocab, &target).is_err());
+
+        let mut oob_mask = cfg.clone();
+        oob_mask.valid_vocab_size = None;
+        oob_mask.mask_token_id = 200_058;
+        assert!(check_target_compatibility(&oob_mask, &target).is_err());
+
+        let mut dup_layers = cfg.clone();
+        dup_layers.target_layer_ids = vec![5, 23, 23, 48];
+        assert!(check_target_compatibility(&dup_layers, &target).is_err());
+
+        let mut rev_layers = cfg.clone();
+        rev_layers.target_layer_ids = vec![5, 41, 23, 48];
+        assert!(check_target_compatibility(&rev_layers, &target).is_err());
+
+        // Non-Inkling models keep arbitrary valid tap layer order (for example Qwen [1, 0]).
+        let mut qwen_rev = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        qwen_rev.is_causal = false;
+        qwen_rev.target_layer_ids = vec![1, 0];
+        let qwen_target = TargetArchSpec {
+            model_type: "qwen3_5".into(),
+            hidden_size: qwen_rev.hidden_size,
+            vocab_size: qwen_rev.vocab_size,
+            num_hidden_layers: 64,
+            max_position_embeddings: 262_144,
+            hc_streams: 1,
+            tap_layer_limit: None,
+            unpadded_vocab_size: None,
+        };
+        assert_eq!(
+            check_target_compatibility(&qwen_rev, &qwen_target),
+            Ok(TapAdapter::SingleStreamPostLayer)
+        );
+
+        let mut oob_cfg = cfg.clone();
+        oob_cfg.target_layer_ids = vec![5, 23, 41, 49];
+        assert!(check_target_compatibility(&oob_cfg, &target).is_err());
+
+        let mut bad_mode = ink_json.clone();
+        bad_mode["selector_softcap_mode"] = json!("before_correction");
+        assert!(DFlash2Config::from_json(&bad_mode).is_err());
+
+        let mut nested_bad = ink_json.clone();
+        nested_bad["dflash_config"] = json!({"selector_softcap_mode": "before_correction"});
+        assert!(DFlash2Config::from_json(&nested_bad).is_err());
     }
 }

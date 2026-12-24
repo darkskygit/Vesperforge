@@ -255,7 +255,27 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
     ) -> Result<Self, TextError> {
-        Self::load_inkling2_for_context_admitted(path, streams, mtp, requested, wired_limit, true)
+        Self::load_inkling2_for_context_with_draft(path, streams, mtp, requested, wired_limit, 0)
+    }
+
+    /// Load Inkling 2 reserving additional wired memory for an external DFlash2 draft model.
+    pub fn load_inkling2_for_context_with_draft(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        external_draft_bytes: u64,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::inkling2_weight_steps(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            true,
+            external_draft_bytes,
+        ))
     }
 
     /// Load Inkling 2, optionally skipping direct wired-limit writes when an arbiter manages
@@ -275,6 +295,7 @@ impl TextModel {
             requested,
             wired_limit,
             apply_wired,
+            0,
         ))
     }
 
@@ -292,6 +313,7 @@ impl TextModel {
             0,
             wired_limit,
             false,
+            0,
         ))
     }
 
@@ -302,12 +324,14 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
         apply_wired: bool,
+        external_draft_bytes: u64,
     ) -> Result<Self, TextError> {
         let manifest = Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         let mtp_enabled = mtp && crate::load_policy::inkling2_mtp_enabled();
         let (budget, allocator_lease) = if apply_wired {
-            let (budget, lease) = crate::load_policy::configure_inkling2_wired(
+            let (budget, lease) = crate::load_policy::configure_inkling2_wired_with_draft(
                 &manifest,
+                external_draft_bytes,
                 streams,
                 mtp_enabled,
                 requested,
@@ -318,8 +342,9 @@ impl TextModel {
             let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
                 TextError::other("Inkling 2 checkpoint exceeds available unified memory".into())
             })?;
-            let (_, budget) = crate::load_policy::plan_inkling2_wired(
+            let (_, budget) = crate::load_policy::plan_inkling2_wired_with_draft(
                 &manifest,
+                external_draft_bytes,
                 limits,
                 streams,
                 mtp_enabled,
