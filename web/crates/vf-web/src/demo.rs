@@ -1220,15 +1220,14 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-rs-create-drawer", "plugin-view-studio-rs-create-four", "plugin-view-studio-rs-create-generating",
     "plugin-view-studio-rs-create-narrow", "plugin-view-studio-rs-create-narrow-top", "plugin-view-studio-rs-create-one",
     "plugin-view-studio-rs-create-picker", "plugin-view-studio-rs-create-portrait",
-    "plugin-view-studio-rs-create-precision", "plugin-view-studio-rs-create-precision-draft",
-    "plugin-view-studio-rs-create-precision-unsupported", "plugin-view-studio-rs-create-recovery",
+    "plugin-view-studio-rs-create-precision", "plugin-view-studio-rs-create-precision-unsupported", "plugin-view-studio-rs-create-recovery",
     "plugin-view-studio-rs-create-results-four", "plugin-view-studio-rs-create-results-generating",
     "plugin-view-studio-rs-create-results-twice", "plugin-view-studio-rs-create-running",
     "plugin-view-studio-rs-create-save-after", "plugin-view-studio-rs-create-save-before",
     "plugin-view-studio-rs-create-twice", "plugin-view-studio-rs-create-two", "plugin-view-studio-rs-gallery",
-    "plugin-view-studio-rs-gallery-drafts", "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-sparse",
+    "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-sparse",
     "plugin-view-studio-rs-gallery-twins", "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-continue",
-    "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-draft", "plugin-view-studio-rs-image-gallery",
+    "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery", "plugin-view-studio-rs-image-precision",
     "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-bottom", "plugin-view-studio-rs-library-files",
     "plugin-view-studio-rs-library-files-page", "plugin-view-studio-rs-library-files-r12", "plugin-view-studio-rs-library-fill",
     "plugin-view-studio-rs-library-pressure",
@@ -4143,10 +4142,8 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-rs-create-custom" => ("create", None, Some("studio_rs_custom")),
         "plugin-view-studio-rs-create-adapters" => ("create", None, Some("studio_rs")),
         "plugin-view-studio-rs-create-precision" => ("create", None, Some("studio_rs_precision_fast")),
-        "plugin-view-studio-rs-create-precision-draft" => ("create", None, Some("studio_rs_precision_draft")),
         "plugin-view-studio-rs-create-precision-unsupported" => ("create", None, Some("studio_rs_precision_unsupported")),
-        "plugin-view-studio-rs-gallery-drafts" => ("gallery", None, Some("studio_rs_precision_image")),
-        "plugin-view-studio-rs-image-draft" =>
+        "plugin-view-studio-rs-image-precision" =>
             ("image", Some(STUDIO_DEMO_IMAGES[4].0.to_owned()), Some("studio_rs_precision_image")),
         "plugin-view-studio-rs-gallery" => ("gallery", None, Some("studio_rs")),
         "plugin-view-studio-rs-gallery-two" => ("gallery", None, Some("studio_rs_two")),
@@ -4285,12 +4282,12 @@ pub fn settle_studio_demo_queries(app: &mut crate::app::VfWebApp, frame: &crate:
             status: 200, payload: reply.to_string(),
         });
     }
-    if matches!(scene, "plugin-view-studio-gallery-selected" | "plugin-view-studio-rs-gallery-drafts")
+    if scene == "plugin-view-studio-gallery-selected"
         && let Some((id, page)) = app.plugin_views.queries.iter().find(|(_, page)| page.selection_id() == Some("gallery"))
         && page.selected.is_empty()
     {
         let hits: Vec<_> = page.entries.iter().filter(|row| row.item.is_some())
-            .take(if scene == "plugin-view-studio-rs-gallery-drafts" { 1 } else { 2 }).map(|row| format!("{id}/row/{}", row.key)).collect();
+            .take(2).map(|row| format!("{id}/row/{}", row.key)).collect();
         for hit in hits {
             app.toggle_query_selection(&hit);
         }
@@ -4309,7 +4306,7 @@ pub fn settle_studio_demo_queries(app: &mut crate::app::VfWebApp, frame: &crate:
     {
         app.page_interaction.sidebar_scroll = max;
     }
-    if matches!(scene, "plugin-view-studio-rs-create-precision" | "plugin-view-studio-rs-image-draft") && frame.scene.width < 760.0 {
+    if matches!(scene, "plugin-view-studio-rs-create-precision" | "plugin-view-studio-rs-image-precision") && frame.scene.width < 760.0 {
         app.global.scroll = app.scroll_router_regions.iter().find(|region| region.id.as_str() == "global_stage")
             .map_or(0.0, |region| region.max_y);
     }

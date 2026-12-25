@@ -21,7 +21,7 @@ fn craft_ratchet_boot_js_lines() {
 
 #[test]
 fn craft_ratchet_e2e_wait_frames() {
-    const MAX_WAIT_FRAMES_CALLS: usize = 36;
+    const MAX_WAIT_FRAMES_CALLS: usize = 35;
     let count = include_str!("../../../tools/harness_interaction_e2e.mjs")
         .matches("waitFrames(")
         .count();

@@ -232,7 +232,7 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const params = resolved.params
   const choice = value => ({ value, label: value })
   const spec = precisionSpec(resolved.model)
-  const modes = (spec?.modes ?? []).filter(mode => !mode.preview)
+  const modes = spec?.modes ?? []
   const mode = modes.find(mode => mode.name === params.precision) ?? modes.find(mode => mode.name === spec.default)
   const configured = models(catalog)
   const presets = sizePresets(caps, params)

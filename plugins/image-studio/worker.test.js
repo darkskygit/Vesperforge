@@ -4394,25 +4394,29 @@ const PRECISION = { default: "auto", modes: [
   { name: "exact", steps: 50, sampler: "flow_euler", preview: false },
   { name: "auto", steps: 50, sampler: "flow_euler", preview: false },
   { name: "fast", steps: 30, sampler: "unipc", preview: false },
-  { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
+  { name: "veryfast", steps: 15, sampler: "unipc", preview: false },
 ] }
-// Recipe `sea` uses a model with precision modes, and `plain` one without them. `preview` holds the preview field of `veryfast`.
-function precisionStudio(preview = { preview: true }) {
+// Recipe `sea` uses a model with precision modes, `plain` one without them, and `sketch` stores a draft profile.
+function precisionStudio() {
   reset()
   const caps = { steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
     samplers: ["flow_euler"], supports_negative_prompt: true, supports_loras: false, weights_digest: "weights-1" }
-  const precision = clone(PRECISION)
-  delete precision.modes[3].preview
-  Object.assign(precision.modes[3], preview)
   fixture.catalog.models.push(
-    { id: "moss", kind: "image", image_capabilities: { ...caps, precision } },
+    { id: "moss", kind: "image", image_capabilities: { ...caps, precision: clone(PRECISION) } },
     { id: "krea", kind: "image", image_capabilities: { ...caps, precision: null } },
     { id: "upscale-2x", name: "x2", kind: "upscale", image_capabilities: { native_scale: 2 } },
   )
   for (const [id, model] of [["sea", "moss"], ["plain", "krea"]]) put("recipes", id, {
     schema: 1, id, name: id, model, prefix: { positive: "a stormy sea" }, slots: [], defaults: {}, params: {},
   })
+  put("recipes", "sketch", { ...fixture.collections.recipes.sea.value, id: "sketch", name: "sketch", model: "image-a", draft: { steps: 8, cfg: 1 } })
   wb("switch", { value: "sea" })
+}
+function draftStudio() {
+  precisionStudio()
+  wb("switch", { value: "sketch" })
+  wb("set_param", { field: "steps", value: 30 })
+  wb("tier", { value: "draft" })
 }
 const stageRun = () => ok("generate", { base: "workbench" }, "ui").backend_task.items
 const derive = args => ok("generate", args).backend_task.items
@@ -4425,21 +4429,21 @@ function precisionReceipt(item, ordinal) {
 }
 function samplingOf({ request }) { return [request.precision, request.steps, request.sampler] }
 
-test("Precision offers the standard modes the service lists and follows their steps", () => {
+test("Precision offers the modes the service lists and follows their steps", () => {
   precisionStudio()
   const page = () => fixture.state.workbench
-  eq(page().controls.precision_options, [{ value: "exact", label: "Exact" }, { value: "auto", label: "Auto" }, { value: "fast", label: "Fast" }])
+  eq(page().controls.precision_options, [{ value: "exact", label: "Exact" }, { value: "auto", label: "Auto" },
+    { value: "fast", label: "Fast" }, { value: "veryfast", label: "Veryfast" }])
   eq([page().controls.precision, page().fixed_message, page().controls.has_steps, page().controls.has_sampler], ["auto", "Auto · 50 steps", false, false])
   eq(page().fixed_note, null)
   wb("set_param", { field: "precision", value: "fast" })
   eq([page().controls.precision, page().fixed_message, page().footer_steps, page().ready, page().modified], ["fast", "Fast · 30 steps", 30, true, true])
   eq(samplingOf(stageRun()[0]), ["fast", undefined, undefined])
-  wb("tier", { value: "draft" })
-  eq([page().controls.precision, page().fixed_message, page().footer_steps], ["fast", "Fast · 30 steps", 15])
+  wb("set_param", { field: "precision", value: "veryfast" })
+  eq([page().controls.precision, page().fixed_message, page().footer_steps], ["veryfast", "Veryfast · 15 steps", 15])
   fixture.catalog.models.find(model => model.id === "moss").image_capabilities.precision.modes[3].steps = 12
   wb("refresh")
   eq([page().footer_steps, page().ready], [12, true])
-  wb("tier", { value: "standard" })
   wb("set_param", { field: "precision", value: "auto" })
   eq([page().modified, overrides()], [false, {}])
   eq("precision" in stageRun()[0].request, false)
@@ -4452,8 +4456,9 @@ test("Precision offers the standard modes the service lists and follows their st
   eq([page().modified, samplingOf(stageRun()[0])], [false, ["fast", undefined, undefined]])
 })
 test("A skipped upscale stays skipped when Draft shows it as skipped", () => {
-  precisionStudio()
+  draftStudio()
   const skipped = () => [fixture.collections.workbench.stage.value.skip_upscale_once, fixture.state.workbench.skip_upscale_once]
+  wb("tier", { value: "standard" })
   wb("skip_upscale_once", { value: true })
   wb("tier", { value: "draft" })
   wb("skip_upscale_once", { value: false })
@@ -4463,21 +4468,19 @@ test("A skipped upscale stays skipped when Draft shows it as skipped", () => {
   wb("skip_upscale_once", { value: false })
   eq(skipped(), [false, false])
 })
-test("A model without precision modes hides Precision and Draft and never gets a precision", () => {
+test("A model without precision modes hides Precision and never gets a precision", () => {
   const absent = item => eq("precision" in item.request, false)
   const hidden = () => {
-    const { tier, ready, controls, fixed_message, fixed_note } = fixture.state.workbench
-    eq([tier, ready, controls.precision_options, controls.precision ?? null, fixed_message], [null, true, [], null, "Fixed at 50 steps"])
+    const { ready, controls, fixed_message, fixed_note } = fixture.state.workbench
+    eq([ready, controls.precision_options, controls.precision ?? null, fixed_message], [true, [], null, "Fixed at 50 steps"])
     eq(fixed_note, fixed_message)
   }
   precisionStudio()
   wb("set_param", { field: "precision", value: "fast" })
-  wb("tier", { value: "draft" })
   wb("set_param", { field: "model", value: "krea" })
   hidden()
   absent(stageRun()[0])
   wb("reset_param", { field: "model" })
-  eq(fixture.state.workbench.tier, "draft")
   wb("set_param", { field: "precision", value: "fast" })
   wb("switch", { value: "plain" })
   hidden()
@@ -4489,69 +4492,75 @@ test("A model without precision modes hides Precision and Draft and never gets a
   hidden()
   absent(stageRun()[0])
   precisionStudio()
-  wb("tier", { value: "draft" })
   wb("set_param", { field: "precision", value: "fast" })
   wb("compare_row", { value: "model" })
   wb("vary_values", { value: ["moss", "krea"] })
-  eq([fixture.state.workbench.tier, fixture.state.workbench.ready], [null, true])
+  eq(fixture.state.workbench.ready, true)
   const cells = stageRun()
   eq(cells.map(item => item.request.precision ?? null), ["fast", null])
   absent(cells[1])
-  assert(cells.every(item => !item.provenance.draft))
   precisionReceipt(cells[0], 1)
   absent(derive({ modify_of: "#1", params: { model: "krea" } })[0])
   eq(derive({ modify_of: "#1", vary: { target: "model", values: ["moss", "krea"] } }).map(item => "precision" in item.request), [true, false])
 })
 test("Four drafts store their own standard request and leave the stage unchanged", () => {
-  precisionStudio()
-  wb("set_param", { field: "precision", value: "fast" })
+  draftStudio()
   wb("set_param", { field: "upscale", value: "upscale-2x" })
   wb("set_param", { field: "count", value: 4 })
-  wb("tier", { value: "draft" })
   const before = clone(overrides())
-  eq(fixture.state.workbench.skip_upscale_once, true)
+  eq([fixture.state.workbench.tier, fixture.state.workbench.skip_upscale_once], ["draft", true])
   const items = stageRun()
   eq(new Set(items.map(item => item.request.seed)).size, 4)
   for (const item of items) {
-    const { draft, precision, standard_request, retry_upscale, derivation } = savedOf(item)
-    eq([samplingOf(item), item.request.post_processors], [["veryfast", undefined, undefined], undefined])
-    eq([draft, precision, derivation, retry_upscale ?? null], [true, "veryfast", "draft", null])
-    eq([standard_request.seed, standard_request.precision], [item.request.seed, "fast"])
+    const { draft, standard_request, retry_upscale, derivation } = savedOf(item)
+    eq([item.request.steps, item.request.cfg, item.request.post_processors], [8, 1, undefined])
+    eq([draft, derivation, retry_upscale ?? null, item.display.draft], [true, "draft", null, true])
+    eq([standard_request.seed, standard_request.steps], [item.request.seed, 30])
     eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
-    eq([item.display.draft, item.display.precision], [true, "veryfast"])
   }
   eq(overrides(), before)
-  eq(fixture.state.workbench.controls.precision, "fast")
+  wb("compare_row", { value: "model" })
+  wb("vary_values", { value: ["image-a", "moss"] })
+  eq([fixture.state.workbench.tier, fixture.state.workbench.ready], [null, true])
+  assert(stageRun().every(item => !item.provenance.draft))
 })
 test("Refine makes a separate standard image with the same seed and the settings of its draft", () => {
-  precisionStudio()
-  wb("set_param", { field: "precision", value: "fast" })
+  draftStudio()
   wb("set_param", { field: "upscale", value: "upscale-2x" })
-  wb("tier", { value: "draft" })
   const [draft] = stageRun()
-  precisionReceipt(draft, 1)
+  receiptFrom(draft, 1)
   wb("prompt", { value: "a calm lake" })
-  wb("set_param", { field: "precision", value: "exact" })
+  wb("set_param", { field: "steps", value: 40 })
   const refined = ok("generate", { modify_of: "#1", params: { refine: true } }, "ui").backend_task.items
   eq(refined.length, 1)
-  eq([refined[0].request.seed, refined[0].request.prompt], [draft.request.seed, "a stormy sea"])
-  eq(samplingOf(refined[0]), ["fast", undefined, undefined])
+  eq([refined[0].request.seed, refined[0].request.prompt, refined[0].request.steps], [draft.request.seed, "a stormy sea", 30])
   eq(refined[0].request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
   const saved = savedOf(refined[0])
-  eq([saved.draft ?? null, saved.standard_request ?? null, saved.precision ?? null], [null, null, null])
+  eq([saved.draft ?? null, saved.standard_request ?? null], [null, null])
   eq([saved.parent_ordinal, saved.derivation, refined[0].display.draft ?? null], [1, "modify", null])
   eq(fixture.media[0].attachments[0].meta.ordinal, 1)
-  precisionReceipt(refined[0], 2)
+  receiptFrom(refined[0], 2)
   bad("generate", { modify_of: "#2", params: { refine: true } }, /Select an image made with Draft/)
 })
 test("Settings of a draft return to its standard settings", () => {
+  draftStudio()
+  receiptFrom(stageRun()[0], 1)
+  for (const op of ["use_settings", "continue_as_it_was", "continue_current"]) {
+    wb(op, { image: "#1" })
+    eq([fixture.state.workbench.tier, overrides().steps, stageRun()[0].request.steps], ["standard", 30, 30])
+    wb("clear_draft")
+  }
+  wb("save_as_recipe", { image: "#1", value: "Saved sketch" })
+  eq(fixture.collections.recipes["saved-sketch"].value.params.steps, 30)
+  eq(derive({ base: "#1" })[0].request.steps, 30)
+})
+test("Settings of an image return to the precision it chose", () => {
   precisionStudio()
   wb("set_param", { field: "precision", value: "fast" })
-  wb("tier", { value: "draft" })
   precisionReceipt(stageRun()[0], 1)
   const restored = () => {
-    const { tier, controls, ready } = fixture.state.workbench
-    eq([tier, controls.precision, ready], ["standard", "fast", true])
+    const { controls, ready } = fixture.state.workbench
+    eq([controls.precision, ready], ["fast", true])
     eq([overrides().precision, overrides().steps ?? null, overrides().sampler ?? null], ["fast", null, null])
     eq(samplingOf(stageRun()[0]), ["fast", undefined, undefined])
   }
@@ -4585,87 +4594,89 @@ test("Saving a recipe drops sampling values that its precision sets", () => {
   eq([fixture.state.workbench.ready, fixture.state.workbench.modified], [true, false])
 })
 test("Images derived from a draft keep or drop the draft as the action asks", () => {
-  precisionStudio()
-  wb("set_param", { field: "precision", value: "fast" })
-  wb("tier", { value: "draft" })
+  draftStudio()
   const [draft] = stageRun()
-  precisionReceipt(draft, 1)
+  receiptFrom(draft, 1, { effective: { model: "image-a", steps: 8, cfg: 1, sampler: "euler" } })
   const varied = derive({ vary_of: "#1", params: { count: 2, upscale: "upscale-2x" } })
   for (const item of varied) {
     const { draft, standard_request } = savedOf(item)
-    eq([draft, item.request.precision, item.request.post_processors ?? null], [true, "veryfast", null])
-    eq([standard_request.seed, standard_request.precision], [item.request.seed, "fast"])
+    eq([draft, item.request.steps, item.request.post_processors ?? null], [true, 8, null])
+    eq([standard_request.seed, standard_request.steps], [item.request.seed, 30])
     eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
   }
   assert(varied[0].request.seed !== varied[1].request.seed)
   const [modified] = derive({ modify_of: "#1", prompt: "a calm lake" })
-  eq([samplingOf(modified), savedOf(modified).draft ?? null, savedOf(modified).standard_request ?? null], [["fast", undefined, undefined], null, null])
+  eq([modified.request.steps, savedOf(modified).draft ?? null, savedOf(modified).standard_request ?? null], [30, null, null])
   const [replay] = derive({ replay_of: "#1" })
-  eq([samplingOf(replay), replay.request.seed, savedOf(replay).draft], [["veryfast", 15, "unipc"], draft.request.seed, true])
+  eq([replay.request.steps, replay.request.seed, savedOf(replay).draft], [8, draft.request.seed, true])
   const [upscaled] = ok("upscale", { image: "#1", scale: 2 }, "agent", "session-1").backend_task.items
   eq([upscaled.display.draft, upscaled.request.operation], [true, "upscale"])
   receiptFrom(upscaled, 2)
   const [refined] = derive({ modify_of: "#2", params: { refine: true } })
-  eq([samplingOf(refined), refined.request.seed, savedOf(refined).draft ?? null], [["fast", undefined, undefined], draft.request.seed, null])
+  eq([refined.request.steps, refined.request.seed, savedOf(refined).draft ?? null], [30, draft.request.seed, null])
+})
+test("Images derived from an image keep its precision and follow the current steps of the mode", () => {
+  precisionStudio()
+  wb("set_param", { field: "precision", value: "veryfast" })
+  const [source] = stageRun()
+  precisionReceipt(source, 1)
+  const varied = derive({ vary_of: "#1", params: { count: 2, upscale: "upscale-2x" } })
+  for (const item of varied) {
+    eq([item.request.precision, item.request.post_processors], ["veryfast", [{ type: "upscale", weights: "upscale-2x" }]])
+  }
+  assert(varied[0].request.seed !== varied[1].request.seed)
+  const [modified] = derive({ modify_of: "#1", prompt: "a calm lake" })
+  eq([samplingOf(modified), savedOf(modified).derivation], [["veryfast", undefined, undefined], "modify"])
+  const [replay] = derive({ replay_of: "#1" })
+  eq([samplingOf(replay), replay.request.seed], [["veryfast", 15, "unipc"], source.request.seed])
   fixture.catalog.models.find(model => model.id === "moss").image_capabilities.precision.modes[3].steps = 12
   bad("generate", { replay_of: "#1" }, /Unsupported steps/)
   eq(samplingOf(derive({ vary_of: "#1", params: { count: 1 } })[0]), ["veryfast", undefined, undefined])
 })
-test("Every Compare cell of a draft can be refined and precision can be compared", () => {
-  precisionStudio()
-  wb("set_param", { field: "precision", value: "fast" })
-  wb("tier", { value: "draft" })
+test("Every Compare cell of a draft can be refined", () => {
+  draftStudio()
   wb("compare_row", { value: "prompt" })
   wb("vary_values", { value: ["a red boat", "a blue boat"] })
   eq(fixture.state.workbench.tier, "draft")
   const cells = stageRun()
-  precisionReceipt(cells[1], 1)
-  const [refined] = derive({ modify_of: "#1", params: { refine: true } })
-  eq([refined.request.prompt, refined.request.seed, refined.request.precision], [cells[1].request.prompt, cells[1].request.seed, "fast"])
   eq(cells.map(item => savedOf(item).derivation), ["compare", "compare"])
+  receiptFrom(cells[1], 1)
+  const [{ request }] = derive({ modify_of: "#1", params: { refine: true } })
+  eq([request.prompt, request.seed, request.steps], [cells[1].request.prompt, cells[1].request.seed, 30])
+})
+test("Compare sweeps precision in new images and in changes to an image", () => {
+  precisionStudio()
+  precisionReceipt(stageRun()[0], 1)
   fixture.calls = []
   const sweep = derive({ recipe: "sea", vary: { target: "precision", values: ["exact", "fast", "veryfast"] } })
   eq(fixture.calls.filter(frame => frame.method === "vf.image.plan").length, 3)
   eq(sweep.map(samplingOf), [["exact", undefined, undefined], ["fast", undefined, undefined], ["veryfast", undefined, undefined]])
-  eq(sweep.map(item => Boolean(item.provenance.draft)), [false, false, true])
   const again = derive({ modify_of: "#1", vary: { target: "precision", values: ["exact", "veryfast"] } })
-  eq(again.map(item => [item.request.precision, Boolean(item.provenance.draft)]), [["exact", false], ["veryfast", true]])
-  eq("precision" in savedOf(again[1]).standard_request, false)
+  eq(again.map(samplingOf), [["exact", undefined, undefined], ["veryfast", undefined, undefined]])
 })
-test("The preview precision of an agent makes a draft", () => {
+test("Veryfast is a fourth precision and makes no draft", () => {
   precisionStudio()
-  const [item] = derive({ recipe: "sea", params: { precision: "veryfast", upscale: "upscale-2x" } })
-  const { draft, standard_request } = savedOf(item)
-  eq([samplingOf(item), draft, item.request.post_processors ?? null], [["veryfast", undefined, undefined], true, null])
-  eq(["precision" in standard_request, standard_request.seed], [false, item.request.seed])
-  eq(standard_request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+  const page = () => fixture.state.workbench
+  wb("tier", { value: "draft" })
+  wb("set_param", { field: "upscale", value: "upscale-2x" })
+  wb("set_param", { field: "precision", value: "veryfast" })
+  // Create shows the Draft and Standard choice only for a tier.
+  eq([page().tier, page().ready, page().skip_upscale_once, page().fixed_message], [null, true, false, "Veryfast · 15 steps"])
+  const params = { precision: "veryfast", upscale: "upscale-2x" }
+  for (const [item] of [stageRun(), derive({ recipe: "sea", params })]) {
+    const { draft = false, standard_request = null, derivation } = savedOf(item)
+    eq([samplingOf(item), draft, standard_request, derivation], [["veryfast", undefined, undefined], false, null, "single"])
+    eq(item.request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+  }
+  precisionReceipt(stageRun()[0], 1)
+  wb("open", { value: { target: "image", path: "#1" } })
+  eq([fixture.state.image.draft, fixture.state.image.precision], [false, "Veryfast"])
+  bad("generate", { modify_of: "#1", params: { refine: true } }, /Select an image made with Draft/)
+  wb("skip_upscale_once", { value: true })
+  eq(stageRun()[0].request.post_processors, undefined)
   bad("generate", { recipe: "sea", params: { precision: "turbo" } }, /Unsupported precision/)
   assert(ok("read", { section: "models" }).content.includes("moss · image · precision exact, auto, fast, veryfast"))
 })
-for (const [name, preview] of [["false", { preview: false }], ["left out", {}]]) {
-  test(`Veryfast with preview ${name} is a fourth precision and makes no draft`, () => {
-    precisionStudio(preview)
-    const page = () => fixture.state.workbench
-    eq(page().controls.precision_options.map(row => row.value), ["exact", "auto", "fast", "veryfast"])
-    eq(page().controls.precision_options.map(row => row.label), ["Exact", "Auto", "Fast", "Veryfast"])
-    wb("set_param", { field: "upscale", value: "upscale-2x" })
-    wb("set_param", { field: "precision", value: "veryfast" })
-    // Create shows the Draft and Standard choice only for a tier.
-    eq([page().tier, page().ready, page().skip_upscale_once, page().fixed_message], [null, true, false, "Veryfast · 15 steps"])
-    const params = { precision: "veryfast", upscale: "upscale-2x" }
-    for (const [item] of [stageRun(), derive({ recipe: "sea", params })]) {
-      const { draft = false, standard_request = null, derivation } = savedOf(item)
-      eq([samplingOf(item), draft, standard_request, derivation], [["veryfast", undefined, undefined], false, null, "single"])
-      eq(item.request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
-    }
-    precisionReceipt(stageRun()[0], 1)
-    wb("open", { value: { target: "image", path: "#1" } })
-    eq([fixture.state.image.draft, fixture.state.image.precision], [false, "Veryfast"])
-    bad("generate", { modify_of: "#1", params: { refine: true } }, /Select an image made with Draft/)
-    wb("skip_upscale_once", { value: true })
-    eq(stageRun()[0].request.post_processors, undefined)
-  })
-}
 test("Image details and comparisons show precision only when every image has it", () => {
   precisionStudio()
   precisionReceipt(stageRun()[0], 1)
@@ -4680,9 +4691,10 @@ test("Image details and comparisons show precision only when every image has it"
   eq([open("#1"), open("#2"), open("#3")], [["Auto", false], ["Fast", false], [null, false]])
   assert(ok("read", { images: ["#1", "#2"] }).content.includes("precision: #1=auto | #2=fast"))
   assert(!ok("read", { images: ["#2", "#3"] }).content.includes("precision"))
+  wb("switch", { value: "sketch" })
   wb("tier", { value: "draft" })
   precisionReceipt(stageRun()[0], 4)
-  eq(open("#4"), ["Veryfast", true])
+  eq(open("#4"), [null, true])
   eq(fixture.state.image.changed_since, [])
   wb("focus_image", { image: "#4" })
   eq(fixture.state.focus.images[0].draft, true)

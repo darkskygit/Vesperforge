@@ -166,9 +166,9 @@ function* modifyItems(data, catalog, args, preview, scope) {
   const cell = (request, label) => {
     const model = modelById(catalog, request.model)
     const cellReq = args.vary?.target === "model" ? stripFixedSamplingParams(request, model) : request
-    return { item: draftItem({ request: cellReq, label, provenance: {
+    return { item: { request: cellReq, label, provenance: {
       ...provBase, frozen_request: cellReq, cell_label: label ?? source.cell_label ?? null,
-    } }, model) }
+    } } }
   }
   let cells
   let summary = `Modify ${image.label}\n${choiceTree({ name: image.provenance?.recipe_name }, image.provenance?.picks ?? [])}`

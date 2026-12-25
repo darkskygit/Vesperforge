@@ -10,6 +10,18 @@ use vf_harness::sandbox::{
 
 mod support;
 
+/// Checks that the one test a child process was asked to run did run and pass. A name that matches
+/// no test also exits with success.
+#[cfg(unix)]
+fn assert_child_passed(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn seatbelt_profiles_scope_writes_and_network() {
     let dir = tempfile::tempdir().unwrap();
@@ -541,12 +553,7 @@ esac
                 .output()
                 .await
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_child_passed(&output);
             return;
         }
         let fixture = Fixture::new();
@@ -1016,12 +1023,7 @@ mod native {
             .output()
             .await
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_child_passed(&output);
     }
 
     #[cfg(target_os = "linux")]
@@ -1109,8 +1111,15 @@ mod native {
                 .unwrap();
             cmd.env("VF_TEST_SANDBOX_SOCKET", &address);
             let output = cmd.output().await.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), allow_network, "{stderr}");
+            // The child must run its test in both cases. Without network access that test exits early.
+            assert!(stdout.contains("running 1 test\n"), "{stdout}\n{stderr}");
+            assert_eq!(
+                (output.status.success(), stdout.contains("1 passed")),
+                (allow_network, allow_network),
+                "{stdout}\n{stderr}"
+            );
             if !allow_network {
                 let evidence = DenialEvidence::classify(
                     backend.kind(),

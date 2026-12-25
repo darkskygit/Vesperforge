@@ -438,26 +438,19 @@ function precisionSpec(model) {
   return spec?.modes?.length ? spec : null
 }
 function precisionLabel(name) { return name ? name[0].toUpperCase() + name.slice(1) : null }
-function draftMode(model) { return precisionSpec(model)?.modes.find(mode => mode.preview) }
 
-// A model sweep runs at standard settings because each model has its own modes.
-function draftTier(recipe, model, draft) {
+// A model sweep runs at standard settings because a draft profile fits one model.
+function draftTier(recipe, draft) {
   if (draft.mode === "compare" && draft.vary?.target === "model") return null
-  return recipe.draft || draftMode(model) ? draft.tier ?? "standard" : null
+  return recipe.draft ? draft.tier ?? "standard" : null
 }
 
-// A draft runs the preview mode without upscaling and stores the request that Refine runs.
-function draftItem(item, model, drafting, standard) {
+// A draft runs without upscaling and stores the request that Refine runs.
+function draftItem(item, standard) {
+  if (!standard) return item
   const { request, provenance } = item
-  const mode = draftMode(model)
-  if (!standard && !(mode && (drafting || request.precision === mode.name))) return item
   const run = { ...request }
   delete run.post_processors
-  if (!standard) {
-    standard = { ...request }
-    if (request.precision === mode.name) delete standard.precision
-    run.precision = mode.name
-  }
   const derivation = provenance.derivation === "single" ? "draft" : provenance.derivation
   return { ...item, request: run, provenance: { ...provenance, derivation, draft: true, precision: run.precision,
     frozen_request: run, retry_upscale: undefined, standard_request: { ...standard, seed: request.seed } } }

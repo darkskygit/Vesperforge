@@ -479,8 +479,7 @@ function orphanRow(orph, section, ownerKey, slotId) {
 function generationItems(data, catalog, recipe, draft, random = Math.random, preview = false) {
   // For model sweeps the selected model can make conditional slots appear or disappear.
   const standard = resolveGeneration(data, catalog, recipe, draft)
-  const drafting = draftTier(recipe, standard.model, draft) === "draft"
-  const profile = drafting && !draftMode(standard.model) ? draftProfile(data, catalog, recipe, standard) : null
+  const profile = draftTier(recipe, draft) === "draft" ? draftProfile(data, catalog, recipe, standard) : null
   const standardDraft = draft
   if (profile) {
     const { model, steps, cfg, file, scale } = profile
@@ -512,7 +511,7 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
       const cell = resolveGeneration(data, catalog, recipe, variant.draft)
       const item = makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare")
       const own = profile && resolveGeneration(data, catalog, recipe, variedDraft(data, standardDraft, target, value, shared).draft).request
-      return { resolved: cell, item: draftItem(item, cell.model, drafting && target.key !== "precision", own) }
+      return { resolved: cell, item: draftItem(item, own) }
     })
     issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
     const seedNote = target.key === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
@@ -524,7 +523,7 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
       const value = original != null ? seedAt(original, index) : preview ? undefined : randomSeed(random)
       const request = { ...resolved.request, seed: value }
       const item = makeImageItem(data, recipe, draft, resolved, request, undefined, "single")
-      return { resolved, item: draftItem(item, resolved.model, drafting, profile && standard.request) }
+      return { resolved, item: draftItem(item, profile && standard.request) }
     })
   }
   return { resolved, cells, summary, issues, profile }

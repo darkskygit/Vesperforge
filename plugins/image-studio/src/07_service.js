@@ -277,7 +277,7 @@ function* editWorkbench(data, args, caller) {
       if (args.field === "model") pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
       break
     case "skip_upscale_once":
-      if (draftTier(recipe, resolveDraft(data, yield* imageCatalog(true), recipe, draft).model, draft) === "draft") break
+      if (draftTier(recipe, draft) === "draft") break
       draft.skip_upscale_once = Boolean(args.value)
       break
     case "reset_param":

@@ -263,19 +263,14 @@ const PRECISION_MODES = [
   { name: "exact", steps: 50, sampler: "flow_euler", preview: false },
   { name: "auto", steps: 50, sampler: "flow_euler", preview: false },
   { name: "fast", steps: 30, sampler: "unipc", preview: false },
-  { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
+  { name: "veryfast", steps: 15, sampler: "unipc", preview: false },
 ];
-// The released engine serves every mode at full quality and marks none as a preview.
-const PRECISION_MODELS = {
-  "studio-precision": PRECISION_MODES,
-  "studio-released": PRECISION_MODES.map(mode => ({ ...mode, preview: false })),
-};
 // The service refuses a precision a model does not declare, and sampling values of another precision.
 function samplingOf(request) {
-  if (!(request.model in PRECISION_MODELS)) {
-    return "precision" in request ? { refused: "precision" } : { cfg: request.cfg ?? 4, steps: 24, sampler: "euler" };
+  if (request.model !== "studio-precision") {
+    return "precision" in request ? { refused: "precision" } : { cfg: request.cfg ?? 4, steps: request.steps ?? 24, sampler: "euler" };
   }
-  const mode = PRECISION_MODELS[request.model].find(mode => mode.name === (request.precision ?? "auto"));
+  const mode = PRECISION_MODES.find(mode => mode.name === (request.precision ?? "auto"));
   const refused = !mode ? "precision" : ["steps", "sampler"].find(field => request[field] != null && request[field] !== mode[field]);
   return refused ? { refused } : { cfg: 3, precision: mode.name, steps: mode.steps, sampler: mode.sampler };
 }
@@ -296,13 +291,13 @@ function modelServer(state) {
             weights_digest: "fixture-weights",
           },
         }] : [];
-        if (state.precisionReady) studioModels.push(...Object.entries(PRECISION_MODELS).map(([id, modes]) => ({
-          id, kind: "image", family: "fixture-precision", image_capabilities: {
+        if (state.precisionReady) studioModels.push({
+          id: "studio-precision", kind: "image", family: "fixture-precision", image_capabilities: {
             steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
             samplers: ["flow_euler"], supports_loras: false, supports_negative_prompt: true,
-            weights_digest: "fixture-weights", precision: { default: "auto", modes },
+            weights_digest: "fixture-weights", precision: { default: "auto", modes: PRECISION_MODES },
           },
-        })));
+        });
         res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [...MOCK_MODELS, ...studioModels] }));
         return;
       }
@@ -342,7 +337,7 @@ function modelServer(state) {
         const request = JSON.parse(body);
         const { refused } = samplingOf(request);
         assert.equal(refused, undefined, `the service refuses ${refused}`);
-        if (request.model in PRECISION_MODELS) assert(Number.isSafeInteger(request.seed));
+        if (state.precisionReady) assert(Number.isSafeInteger(request.seed));
         else {
           assert.equal(request.cfg, 9);
           assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
@@ -3700,21 +3695,37 @@ children = [
     // A reply can land before the frame that clears the old rows. Hold each frame for its replies to fix that order.
     // Keep the toolbar of the first grouped frame, because a later frame can hide a wrong one.
     const toolbar = await hit("view:button", "list0/a1");
-    await evaluate(`(() => {
-      const next = window.requestAnimationFrame;
-      window.__vfRestoreFrames = () => { window.requestAnimationFrame = next; delete window.__vfRestoreFrames; delete window.__vfGrouped; };
-      window.requestAnimationFrame = draw => next(function hold(at) {
-        if (vfObserved.pendingHttp) return next(hold);
-        draw(at);
-        const hits = vfObserved.frame.scene.hit_regions;
-        if (hits.some(h => h.action === "view:query_group"))
-          window.__vfGrouped ??= hits.findLast(h => h.action === "view:button" && h.payload === "list0/a1")?.rect ?? {};
-      });
-    })()`);
-    await clickStudioRow("By subject");
-    const grouped = await until("Library shows its group", () => evaluate("window.__vfGrouped"));
-    assert.deepEqual([grouped.y, grouped.h], [toolbar.rect.y, toolbar.rect.h], "grouping keeps the Library toolbar in place");
-    await evaluate("window.__vfRestoreFrames()");
+    assert.equal(toolbar.rect.h, 24, "the Library toolbar starts at its full height");
+    try {
+      await evaluate(`(() => {
+        const next = window.requestAnimationFrame;
+        const cancel = window.cancelAnimationFrame;
+        const held = new Map();
+        window.__vfRestoreFrames = () => {
+          Object.assign(window, { requestAnimationFrame: next, cancelAnimationFrame: cancel });
+          delete window.__vfRestoreFrames;
+          delete window.__vfGrouped;
+        };
+        // A held frame waits under a new id, so a cancel of its first id must reach that one.
+        window.cancelAnimationFrame = id => { cancel(held.get(id) ?? id); held.delete(id); };
+        window.requestAnimationFrame = draw => {
+          const id = next(function hold(at) {
+            if (vfObserved.pendingHttp) { held.set(id, next(hold)); return; }
+            held.delete(id);
+            draw(at);
+            const hits = vfObserved.frame.scene.hit_regions;
+            if (hits.some(h => h.action === "view:query_group"))
+              window.__vfGrouped ??= hits.findLast(h => h.action === "view:button" && h.payload === "list0/a1")?.rect ?? {};
+          });
+          return id;
+        };
+      })()`);
+      await clickStudioRow("By subject");
+      const grouped = await until("Library shows its group", () => evaluate("window.__vfGrouped"));
+      assert.deepEqual([grouped.y, grouped.h], [toolbar.rect.y, toolbar.rect.h], "grouping keeps the Library toolbar in place");
+    } finally {
+      await evaluate("window.__vfRestoreFrames?.()");
+    }
     await click("view:query_group");
     await until("Library hides the folded group rows", async () => !await hit("view:query_row"));
     await click("view:query_group");
@@ -3747,44 +3758,6 @@ children = [
     await until("Advanced shows the default precision and its steps", () => hasText("Auto · 50 steps"));
     await studioTool("workbench", { op: "set_param", field: "precision", value: "fast" });
     await until("Advanced shows the chosen precision", () => hasText("Fast · 30 steps"));
-    const jobsBefore = state.imageJobs.length;
-    const [beforeDraft] = await api(imageReceipts);
-    // The strip above the footer marks older drafts, so only labels beside Generate count.
-    const tierLabels = async () => {
-      const { rect } = await hit("view:button", "footer/primary");
-      return evaluate(`(vfObserved.frame?.scene.commands ?? []).filter(({ op, text, y }) => op === "text" &&
-        ["Draft", "Standard"].includes(text) && y > ${rect.y - 8} && y < ${rect.y + rect.h + 8}).map(command => command.text)`);
-    };
-    assert.deepEqual(await tierLabels(), ["Draft", "Standard"]);
-    await clickStudioRow("Draft");
-    await until("Draft plans the steps of the preview mode", async () => (await workbench()).footer_steps === 15 && hasText("15 steps"));
-    await click("view:button", "footer/primary");
-    const drafted = await until("Draft commits its image", () => after(beforeDraft));
-    const draftImage = drafted.attachments[0].meta;
-    check(draftImage.provenance.draft === true && draftImage.provenance.precision === "veryfast" && draftImage.result.effective.steps === 15, "the image stores its draft mark");
-    await until("the newest image offers Refine before anyone selects it", async () => await hasText("Refine") && !await hasText("Vary"));
-    await shot("studio-draft");
-    await clickStudioRow("Refine");
-    const refinedRow = await until("Refine commits a separate image", () => after(drafted));
-    const refinedImage = refinedRow.attachments[0].meta;
-    check(refinedImage.ordinal !== draftImage.ordinal && refinedImage.result.seed === draftImage.result.seed &&
-      refinedImage.result.effective.steps === 30 && refinedImage.provenance.draft === undefined, "Refine keeps the seed and drops the draft mark");
-    const sent = state.imageJobs.slice(jobsBefore).map(job => job.request);
-    assert.deepEqual(sent.map(request => [request.precision, "steps" in request, "sampler" in request]),
-      [["veryfast", false, false], ["fast", false, false]]);
-    const conflicting = await evaluate(`fetch("${studio}/tasks", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ op_id: "studio-conflict", tool: "studio.generate", args: { recipe: "harbor", params: { precision: "fast", steps: 50 } } }) })
-      .then(async reply => ({ status: reply.status, text: await reply.text() }))`);
-    check(conflicting.status === 400 && conflicting.text.includes("steps") && state.imageJobs.length === jobsBefore + 2, "a step count of another precision stops before a job starts");
-    await studioTool("workbench", { op: "switch", value: "portrait" });
-    await until("a model without a preview mode hides the tier", async () =>
-      (await workbench()).tier === null && await hit("view:button", "footer/primary") && !await hasText("Standard"));
-    log("PASS Draft and Refine send the precision each image needs");
-    await studioTool("save", { target: "recipe", path: "pier", recipe: {
-      name: "Pier", model: "studio-released", prefix: { positive: "Pier at dawn" },
-    } });
-    await studioTool("workbench", { op: "switch", value: "pier" });
-    await until("Advanced shows the default precision of the released model", () => hasText("Auto · 50 steps"));
     // The labels on the row of "Veryfast", from left to right.
     const segments = () => evaluate(`(() => {
       const labels = (vfObserved.frame?.scene.commands ?? []).filter(command => command.op === "text");
@@ -3793,26 +3766,57 @@ children = [
         .sort((a, b) => a.x - b.x).map(command => command.text).slice(-4) : [];
     })()`);
     if (!(await segments()).length) await clickStudioRow("Advanced", "view:fold");
-    await until("the released model offers Veryfast", async () => (await segments()).length > 0);
+    await until("Advanced offers Veryfast", async () => (await segments()).length > 0);
     assert.deepEqual(await segments(), ["Exact", "Auto", "Fast", "Veryfast"]);
-    check((await workbench()).tier === null && (await tierLabels()).length === 0 && !await hasText("Refine"),
-      "a released model offers four precision segments without Draft or Refine");
+    // The strip above the footer marks older drafts, so only labels beside Generate count.
+    const tierLabels = async () => {
+      const { rect } = await hit("view:button", "footer/primary");
+      return evaluate(`(vfObserved.frame?.scene.commands ?? []).filter(({ op, text, y }) => op === "text" &&
+        ["Draft", "Standard"].includes(text) && y > ${rect.y - 8} && y < ${rect.y + rect.h + 8}).map(command => command.text)`);
+    };
+    check((await workbench()).tier === null && (await tierLabels()).length === 0, "a recipe without a draft profile offers no Draft");
     await clickStudioRow("Veryfast");
     await until("Veryfast plans its own steps", async () =>
       (await workbench()).controls.precision === "veryfast" && await hasText("Veryfast · 15 steps"));
     await shot("studio-veryfast");
-    const releasedJobs = state.imageJobs.length;
+    const jobsBefore = state.imageJobs.length;
+    const [beforeVeryfast] = await api(imageReceipts);
     await click("view:button", "footer/primary");
-    const releasedRow = await until("Veryfast commits its image", () => after(refinedRow));
-    const releasedImage = releasedRow.attachments[0].meta;
-    assert.deepEqual(state.imageJobs.slice(releasedJobs).map(({ request }) =>
-      [request.model, request.precision, "steps" in request, "sampler" in request]), [["studio-released", "veryfast", false, false]]);
-    check(releasedImage.result.effective.steps === 15 && !releasedImage.provenance.draft, "Veryfast of a released model stores a full image without a draft mark");
+    const veryfastRow = await until("Veryfast commits its image", () => after(beforeVeryfast));
+    assert.deepEqual(state.imageJobs.slice(jobsBefore).map(({ request }) =>
+      [request.model, request.precision, "steps" in request, "sampler" in request]), [["studio-precision", "veryfast", false, false]]);
+    const veryfastImage = veryfastRow.attachments[0].meta;
+    check(veryfastImage.result.effective.steps === 15 && !veryfastImage.provenance.draft, "Veryfast stores a full image without a draft mark");
     await until("Generate returns beside the Veryfast image and its Vary action", async () =>
       await hasText("Vary") && await hit("view:button", "footer/primary") && !await hit("view:stop"));
-    check((await tierLabels()).length === 0 && !await hasText("Refine"), "a released image offers no Refine");
+    const conflicting = await evaluate(`fetch("${studio}/tasks", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op_id: "studio-conflict", tool: "studio.generate", args: { recipe: "harbor", params: { precision: "fast", steps: 50 } } }) })
+      .then(async reply => ({ status: reply.status, text: await reply.text() }))`);
+    check(conflicting.status === 400 && conflicting.text.includes("steps") && state.imageJobs.length === jobsBefore + 1, "a step count of another precision stops before a job starts");
+    log("PASS each precision sends its own name without sampling values");
+    await studioTool("save", { target: "recipe", path: "pier", recipe: {
+      name: "Pier", model: "studio-image", prefix: { positive: "Pier at dawn" }, draft: { steps: 8 },
+    } });
+    await studioTool("workbench", { op: "switch", value: "pier" });
+    await until("a draft profile offers Draft and a model without modes hides Precision", async () =>
+      (await workbench()).controls.precision == null && !(await segments()).length && (await tierLabels()).join() === "Draft,Standard");
+    await clickStudioRow("Draft");
+    await until("Draft plans the steps of its profile", async () => (await workbench()).footer_steps === 8 && hasText("8 steps"));
+    await click("view:button", "footer/primary");
+    const drafted = await until("Draft commits its image", () => after(veryfastRow));
+    const draftImage = drafted.attachments[0].meta;
+    check(draftImage.provenance.draft === true && draftImage.result.effective.steps === 8, "the image stores its draft mark");
+    await until("the newest image offers Refine before anyone selects it", async () => await hasText("Refine") && !await hasText("Vary"));
+    await shot("studio-draft");
+    await clickStudioRow("Refine");
+    const refinedImage = (await until("Refine commits a separate image", () => after(drafted))).attachments[0].meta;
+    check(refinedImage.ordinal !== draftImage.ordinal && refinedImage.result.seed === draftImage.result.seed &&
+      refinedImage.provenance.draft === undefined, "Refine keeps the seed and drops the draft mark");
+    assert.deepEqual(state.imageJobs.slice(jobsBefore + 1).map(({ request }) => request.steps), [8, undefined]);
+    log("PASS Draft runs the profile of its recipe and Refine the standard settings");
     await studioTool("workbench", { op: "switch", value: "portrait" });
-    await until("the workbench returns to Portrait", async () => (await workbench()).recipe_id === "portrait");
+    await until("a recipe without a draft profile hides the tier", async () =>
+      (await workbench()).tier === null && await hit("view:button", "footer/primary") && !await hasText("Standard"));
     await studioTool("workbench", { op: "refresh" });
     await click("global:return");
     await open(pluginSession);

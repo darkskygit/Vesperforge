@@ -139,7 +139,7 @@ function* workbenchProjection(data, catalog) {
   const controls = modelControls(catalog, resolved, draft, effective, defaultModelFor(catalog, recipe))
   const selectedTarget = draft.vary?.target
   const blockers = issues.filter(note => note.severity === "error")
-  const tier = draftTier(recipe, resolved.model, draft)
+  const tier = draftTier(recipe, draft)
   const summary = blockers.length === 1 ? blockers[0].message : blockers.length > 1 ? `${blockers.length} problems`
     : `${length} ${length === 1 ? "image" : "images"}`
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
