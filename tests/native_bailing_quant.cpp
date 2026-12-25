@@ -393,7 +393,9 @@ void packed_routes() {
     auto w = fp8({experts, 33, 64}, 25);
     auto s = scales({experts, 1, 1}, 26);
     auto ids = route_ids(m, top_k, experts);
-    check(!pack_fp8_expert_tiles(rows(ids, 0, 127), experts), "sparse routes use direct slots");
+    check(!pack_fp8_expert_tiles(rows(ids, 0, 1), experts), "single-token routes use direct slots");
+    auto small_tiles = pack_fp8_expert_tiles(rows(ids, 0, 127), experts);
+    check(small_tiles && small_tiles->rows == 4, "multi-token routes use four-row tiles");
     auto medium_tiles = pack_fp8_expert_tiles(rows(ids, 0, 128), experts);
     check(medium_tiles && medium_tiles->rows == 4, "reused routes use four-row tiles");
     for (const auto& route : {ids, mx::zeros({m, top_k}, mx::uint32)}) {
@@ -1116,6 +1118,288 @@ void test_fp8_linear_two_row_guards() {
     std::cout << "PASS fp8 linear two-row 0-ULP guards\n";
 }
 
+void test_fp8_expert_small_tiles_guards() {
+    constexpr int experts = 512;
+    constexpr int top_k = 8;
+    constexpr int k_dim = 256;
+    constexpr int n_dim = 128;
+
+    // 1. 1D offset == 4u (both BF16 x and uint32 expert_ids) + mx::eval + hit counter +1 + ENV=0 parity.
+    {
+        const auto g = fp8({experts, n_dim, k_dim}, 9901);
+        const auto u = fp8({experts, n_dim, k_dim}, 9902);
+        const auto d = fp8({experts, k_dim, n_dim}, 9903);
+        const auto gs = scales({experts, 1, k_dim / 128}, 9904, 0.01f);
+        const auto us = scales({experts, 1, k_dim / 128}, 9905, 0.01f);
+        const auto ds = scales({experts, k_dim / 128, 1}, 9906, 0.01f);
+        mx::eval(g, u, d, gs, us, ds);
+
+        MoeLayerWeights w;
+        w.gate_bank = ExpertBank3D::make_fp8_block(g, gs);
+        w.up_bank = ExpertBank3D::make_fp8_block(u, us);
+        w.down_bank = ExpertBank3D::make_fp8_block(d, ds);
+
+        for (int m : {2, 3, 8, 40}) {
+            const int routes = m * top_k;
+            const auto flat_x = bf16({2 + m * k_dim}, 9910u + static_cast<uint32_t>(m), 0.5f);
+            const auto x_off = mx::reshape(mx::slice(flat_x, {2}, {2 + m * k_dim}), {m, k_dim});
+            std::vector<uint32_t> flat_id_vec(static_cast<size_t>(1 + routes));
+            flat_id_vec[0] = 999u;
+            for (int i = 0; i < routes; ++i) {
+                flat_id_vec[static_cast<size_t>(1 + i)] = static_cast<uint32_t>((i * 13 + 5) % 24);
+            }
+            const Array flat_ids(flat_id_vec.data(), {1 + routes}, mx::uint32);
+            const auto ids_off = mx::reshape(mx::slice(flat_ids, {1}, {1 + routes}), {m, top_k});
+            mx::eval(x_off, ids_off);
+            check(x_off.flags().row_contiguous && x_off.offset() == 4u,
+                  "fp8 small tiles x offset view must be row_contiguous with offset == 4u");
+            check(ids_off.flags().row_contiguous && ids_off.offset() == 4u,
+                  "fp8 small tiles ids offset view must be row_contiguous with offset == 4u");
+
+            Array got_proj(0.0f), ref_proj(0.0f);
+            Array got_moe(0.0f), ref_moe(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "1");
+                const uint64_t b0 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                got_proj = fp8_expert_bank_project_metal(x_off, g, gs, ids_off, mx::bfloat16);
+                mx::eval(got_proj);
+                const uint64_t a0 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                check(a0 == b0 + 1u, "fp8 small tiles must record +1 hit on expert project");
+
+                const uint64_t b1 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                got_moe = moe_expert_project(x_off, w, ids_off, 4.0f, true);
+                mx::eval(got_moe);
+                const uint64_t a1 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                check(a1 == b1 + 1u, "fp8 small tiles must record +1 hit on moe_expert_project");
+            }
+            {
+                ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "0");
+                const uint64_t b0 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                ref_proj = fp8_expert_bank_project_metal(x_off, g, gs, ids_off, mx::bfloat16);
+                ref_moe = moe_expert_project(x_off, w, ids_off, 4.0f, true);
+                mx::eval(ref_proj, ref_moe);
+                const uint64_t a0 = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+                check(a0 == b0, "fp8 small tiles env=0 must record zero hits");
+            }
+            check(bits_equal(got_proj, ref_proj), "fp8 small tiles offset view project 0-ULP mismatch");
+            check(bits_equal(got_moe, ref_moe), "fp8 small tiles offset view moe 0-ULP mismatch");
+        }
+    }
+
+    // 2. Out-of-bounds / negative eid, all-same, all-distinct, and interleaved expert order preservation.
+    {
+        ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "1");
+
+        // All-same expert: 64 routes all targeting expert 7 -> exact 16 tiles of 4, slots 0..63 in order.
+        {
+            const auto same_ids = mx::full({8, 8}, uint32_t{7u}, mx::uint32);
+            const auto tiles = pack_fp8_expert_tiles(same_ids, experts);
+            check(tiles.has_value() && tiles->rows == 4, "all-same 64 routes must pack with 4-row tiles");
+            mx::eval(tiles->table, tiles->sorted_slots);
+            const auto* tbl = tiles->table.data<uint32_t>();
+            const auto* srt = tiles->sorted_slots.data<uint32_t>();
+            check(tbl[0] == 16u, "all-same 64 routes must produce exact 16 tiles");
+            for (uint32_t t = 0; t < 16u; ++t) {
+                check(tbl[1 + 3 * t] == 7u && tbl[2 + 3 * t] == t * 4u && tbl[3 + 3 * t] == 4u,
+                      "all-same tile descriptor mismatch");
+            }
+            for (uint32_t s = 0; s < 64u; ++s) {
+                check(srt[s] == s, "all-same sorted slots must preserve ascending slot order");
+            }
+        }
+
+        // All-distinct experts in reverse order: 64 routes -> 64 tiles, ascending eid, reversed slots.
+        {
+            std::vector<uint32_t> rev(64);
+            for (uint32_t i = 0; i < 64u; ++i) rev[i] = 63u - i;
+            const Array rev_ids(rev.data(), {8, 8}, mx::uint32);
+            const auto tiles = pack_fp8_expert_tiles(rev_ids, experts);
+            check(tiles.has_value(), "all-distinct 64 routes must pack");
+            mx::eval(tiles->table, tiles->sorted_slots);
+            const auto* tbl = tiles->table.data<uint32_t>();
+            const auto* srt = tiles->sorted_slots.data<uint32_t>();
+            check(tbl[0] == 64u, "all-distinct 64 routes must produce 64 tiles");
+            for (uint32_t t = 0; t < 64u; ++t) {
+                check(tbl[1 + 3 * t] == t && tbl[2 + 3 * t] == t && tbl[3 + 3 * t] == 1u,
+                      "all-distinct tile descriptor mismatch");
+                check(srt[t] == 63u - t, "all-distinct sorted slot mismatch");
+            }
+        }
+
+        // Out-of-bounds and negative int32 eids mixed with interleaved valid eids (Part A <= 256 and Part B > 256).
+        for (int m : {8, 40}) {
+            const int routes = m * top_k;
+            std::vector<int32_t> mixed(static_cast<size_t>(routes));
+            std::vector<std::pair<uint32_t, uint32_t>> expected_valid;
+            for (int i = 0; i < routes; ++i) {
+                if (i % 7 == 0) {
+                    mixed[static_cast<size_t>(i)] = -1;
+                } else if (i % 11 == 0) {
+                    mixed[static_cast<size_t>(i)] = experts + (i % 5);
+                } else {
+                    const int32_t eid = (i * 19 + 3) % 17;
+                    mixed[static_cast<size_t>(i)] = eid;
+                    expected_valid.emplace_back(static_cast<uint32_t>(eid), static_cast<uint32_t>(i));
+                }
+            }
+            const Array ids_i32(mixed.data(), {m, top_k}, mx::int32);
+            const auto tiles = pack_fp8_expert_tiles(ids_i32, experts);
+            check(tiles.has_value(), "mixed oob/valid routes must pack safely");
+            mx::eval(tiles->table, tiles->sorted_slots);
+            const auto* tbl = tiles->table.data<uint32_t>();
+            const auto* srt = tiles->sorted_slots.data<uint32_t>();
+            std::sort(expected_valid.begin(), expected_valid.end());
+            uint32_t cursor = 0u;
+            uint32_t prev_eid = 0u;
+            for (uint32_t t = 0; t < tbl[0]; ++t) {
+                const uint32_t eid = tbl[1 + 3 * t];
+                const uint32_t start = tbl[2 + 3 * t];
+                const uint32_t count = tbl[3 + 3 * t];
+                check(eid < static_cast<uint32_t>(experts), "packed tile eid must be in bounds");
+                check(t == 0 || eid >= prev_eid, "packed tile eids must be non-decreasing");
+                check(start == cursor && count >= 1u && count <= static_cast<uint32_t>(tiles->rows),
+                      "packed tile cursor/count mismatch");
+                prev_eid = eid;
+                for (uint32_t o = 0; o < count; ++o) {
+                    const uint32_t slot = srt[start + o];
+                    check(slot < static_cast<uint32_t>(routes) &&
+                              mixed[slot] == static_cast<int32_t>(eid),
+                          "packed slot must map back to its valid eid");
+                    if (routes <= 256) {
+                        check(expected_valid[start + o].first == eid &&
+                                  expected_valid[start + o].second == slot,
+                              "small pack must preserve exact (eid, slot) order");
+                    }
+                }
+                cursor += count;
+            }
+            check(cursor == static_cast<uint32_t>(expected_valid.size()),
+                  "packed total count must equal valid route count");
+        }
+
+        // All-invalid eids must yield 0 tiles and execute cleanly.
+        {
+            const std::vector<int32_t> bad(16, -1);
+            const Array bad_ids(bad.data(), {2, 8}, mx::int32);
+            const auto tiles = pack_fp8_expert_tiles(bad_ids, experts);
+            check(tiles.has_value(), "all-invalid small routes must return empty tile table");
+            mx::eval(tiles->table);
+            check(tiles->table.data<uint32_t>()[0] == 0u, "all-invalid routes must yield 0 tiles");
+        }
+    }
+
+    // 3. Same-tile lane 0 qNaN zero-contamination to lanes 1..3 (and M=2 lane 1), plus +/-Inf & subnormal.
+    {
+        const auto g = fp8({16, n_dim, k_dim}, 9931);
+        const auto u = fp8({16, n_dim, k_dim}, 9932);
+        const auto d = fp8({16, k_dim, n_dim}, 9933);
+        const auto gs = scales({16, 1, k_dim / 128}, 9934, 0.01f);
+        const auto us = scales({16, 1, k_dim / 128}, 9935, 0.01f);
+        const auto ds = scales({16, k_dim / 128, 1}, 9936, 0.01f);
+        mx::eval(g, u, d, gs, us, ds);
+
+        MoeLayerWeights w;
+        w.gate_bank = ExpertBank3D::make_fp8_block(g, gs);
+        w.up_bank = ExpertBank3D::make_fp8_block(u, us);
+        w.down_bank = ExpertBank3D::make_fp8_block(d, ds);
+
+        for (int m : {2, 4}) {
+            // All m tokens route to expert 3 (and expert 5), placing lane 0..m-1 in the exact same tile.
+            std::vector<uint32_t> same_e(static_cast<size_t>(m) * 2u);
+            for (int r = 0; r < m; ++r) {
+                same_e[static_cast<size_t>(r) * 2u] = 3u;
+                same_e[static_cast<size_t>(r) * 2u + 1u] = 5u;
+            }
+            const Array ids_same(same_e.data(), {m, 2}, mx::uint32);
+
+            std::vector<uint16_t> clean_u16(static_cast<size_t>(m) * k_dim);
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < k_dim; ++c) {
+                    if (r == 1 && c == 0) {
+                        clean_u16[static_cast<size_t>(r) * k_dim + c] = 0x0001u;  // BF16 subnormal
+                    } else if (r == 1 && c == 1) {
+                        clean_u16[static_cast<size_t>(r) * k_dim + c] = 0x8000u;  // -0.0
+                    } else {
+                        const float v = 0.0625f * static_cast<float>((r * 13 + c) % 9 - 4);
+                        clean_u16[static_cast<size_t>(r) * k_dim + c] =
+                            static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+                    }
+                }
+            }
+            auto poisoned_u16 = clean_u16;
+            poisoned_u16[7] = 0x7fc1u;  // qNaN in lane 0 of the shared tile
+
+            const auto x_clean = mx::view(Array(clean_u16.data(), {m, k_dim}, mx::uint16), mx::bfloat16);
+            const auto x_poison = mx::view(Array(poisoned_u16.data(), {m, k_dim}, mx::uint16), mx::bfloat16);
+            mx::eval(x_clean, x_poison, ids_same);
+
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "1");
+            const auto p_clean = fp8_expert_bank_project_metal(x_clean, g, gs, ids_same, mx::bfloat16);
+            const auto p_poison = fp8_expert_bank_project_metal(x_poison, g, gs, ids_same, mx::bfloat16);
+            const auto m_clean = moe_expert_project(x_clean, w, ids_same, 4.0f, true);
+            const auto m_poison = moe_expert_project(x_poison, w, ids_same, 4.0f, true);
+            const auto p_lane0 = mx::astype(rows(p_poison, 0, 1), mx::float32);
+            const auto m_lane0 = mx::astype(rows(m_poison, 0, 1), mx::float32);
+            mx::eval(p_clean, p_poison, m_clean, m_poison, p_lane0, m_lane0);
+
+            for (size_t i = 0; i < p_lane0.size(); ++i) {
+                check(std::isnan(p_lane0.data<float>()[i]), "poisoned lane 0 project must be NaN");
+            }
+            for (size_t i = 0; i < m_lane0.size(); ++i) {
+                check(std::isnan(m_lane0.data<float>()[i]), "poisoned lane 0 moe must be NaN");
+            }
+            check(bits_equal(rows(p_poison, 1, m), rows(p_clean, 1, m)),
+                  "same-tile lane 0 NaN must not contaminate lanes 1..3 in project");
+            check(bits_equal(rows(m_poison, 1, m), rows(m_clean, 1, m)),
+                  "same-tile lane 0 NaN must not contaminate lanes 1..3 in moe");
+        }
+    }
+
+    // 4. M=0, M=1, CPU default device, and ENV=0 fallback assertions.
+    {
+        const auto g = fp8({16, n_dim, k_dim}, 9941);
+        const auto gs = scales({16, 1, k_dim / 128}, 9942, 0.01f);
+        const auto x0 = mx::zeros({0, k_dim}, mx::bfloat16);
+        const auto ids0 = mx::zeros({0, top_k}, mx::uint32);
+        const auto ids1 = route_ids(1, top_k, 16);
+        const auto x4 = bf16({4, k_dim}, 9943, 0.5f);
+        const auto ids4 = route_ids(4, top_k, 16);
+        mx::eval(g, gs, x0, ids0, ids1, x4, ids4);
+
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "1");
+            const uint64_t before = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(!pack_fp8_expert_tiles(ids0, experts), "M=0 must not pack tiles");
+            check(!pack_fp8_expert_tiles(ids1, experts), "M=1 must not pack tiles");
+            const auto y0 = fp8_expert_bank_project_metal(x0, g, gs, ids0, mx::bfloat16);
+            mx::eval(y0);
+            check(y0.shape(0) == 0 && y0.shape(1) == top_k && y0.shape(2) == n_dim,
+                  "M=0 expert project must return empty output with expected shape");
+            const uint64_t after = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(after == before, "M=0 and M=1 must record zero small-tile hits");
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "1");
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(!pack_fp8_expert_tiles(ids4, experts), "CPU default device must return nullopt");
+            const auto y_cpu = fp8_expert_bank_project_metal(x4, g, gs, ids4, mx::bfloat16);
+            mx::eval(y_cpu);
+            const uint64_t after = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(after == before, "CPU default device must record zero small-tile hits");
+        }
+        {
+            ScopedEnv env("VESPERFORGE_BAILING_FP8_SMALL_TILES", "0");
+            const uint64_t before = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(!pack_fp8_expert_tiles(ids4, experts), "ENV=0 must disable small-route tiling");
+            const uint64_t after = fp8_expert_small_tiles_hits.load(std::memory_order_relaxed);
+            check(after == before, "ENV=0 must record zero small-tile hits");
+        }
+    }
+
+    std::cout << "PASS fp8 expert small tiles 0-ULP guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1126,6 +1410,7 @@ int main() {
     split_projection_parity();
     widen_16_row_exact_parity_isolation_and_poison();
     test_fp8_linear_two_row_guards();
+    test_fp8_expert_small_tiles_guards();
     decode();
     prefill();
     packed_routes();

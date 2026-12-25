@@ -37,6 +37,14 @@ inline bool fp8_linear_two_row_enabled() {
 
 inline std::atomic<uint64_t> fp8_linear_two_row_hits{0};
 
+// Set VESPERFORGE_BAILING_FP8_SMALL_TILES=0 to disable small-batch FP8 expert tiling.
+inline bool fp8_small_tiles_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_FP8_SMALL_TILES");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t> fp8_expert_small_tiles_hits{0};
+
 inline constexpr char bailing_sigmoid_source[] = R"metal(
 inline float vf_bailing_sigmoid_f32(float x) {
     float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
@@ -536,49 +544,202 @@ struct Fp8ExpertTiles {
 inline std::optional<Fp8ExpertTiles> pack_fp8_expert_tiles(const Array& expert_ids, int experts,
                                                         int tile_rows_override = 0) {
     if (expert_ids.shape(0) <= 1 || experts <= 0 || experts > fp8_max_bucket_experts ||
-        expert_ids.size() < 2 * size_t(experts)) {
+        expert_ids.size() == 0) {
         return std::nullopt;
     }
+    if (mx::default_device() != mx::Device::gpu) {
+        return std::nullopt;
+    }
+    const size_t routes_sz = expert_ids.size();
+    const bool small_route = routes_sz < 2 * size_t(experts);
+    const bool small_tiles_ok = fp8_small_tiles_enabled();
+    if (small_route && !small_tiles_ok) {
+        return std::nullopt;
+    }
+    const int routes = static_cast<int>(routes_sz);
+    // Four rows keep register use low and share one pipeline across W=2..4.
+    // Long, dense groups amortize an eight-row tile.
+    const int rows = tile_rows_override > 0 ? tile_rows_override : (routes / experts >= 16 ? 8 : 4);
+    const int max_tiles = std::min(routes, (routes + (rows - 1) * std::min(routes, experts)) / rows);
+    const bool use_small_kernel = small_tiles_ok && routes <= 256;
+    if (use_small_kernel || small_route) {
+        fp8_expert_small_tiles_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (use_small_kernel) {
+        static const auto small_kernel = vf::metal_kernel(
+            "vf_bailing_moe_pack_tiles_small", {"ids", "n_routes", "n_experts"}, {"sorted", "table"},
+            R"metal(
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        constexpr uint NUM_SG = THREADS / 32u;
+        threadgroup uint keys[THREADS];
+        threadgroup uint sorted_keys[THREADS];
+        threadgroup uint sg_totals[NUM_SG];
+
+        if (tid < uint(n_routes)) {
+            const uint eid = ids[tid];
+            keys[tid] = eid < uint(n_experts) ? ((eid << 8) | tid) : (0xFFFF00u | tid);
+        }
+        sorted_keys[tid] = 0xFFFFFFFFu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < uint(n_routes)) {
+            const uint my_key = keys[tid];
+            if (my_key < 0xFFFF00u) {
+                uint pos = 0u;
+                for (uint j = 0u; j < uint(n_routes); ++j) {
+                    pos += uint(keys[j] < my_key);
+                }
+                sorted_keys[pos] = my_key;
+                sorted[pos] = tid;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint sk = sorted_keys[tid];
+        const bool valid = tid < uint(n_routes) && sk < 0xFFFF00u;
+        const uint my_eid = sk >> 8;
+        bool is_tile_start = false;
+        uint tile_count = 0u;
+        if (valid) {
+            uint lo = 0u;
+            uint hi = tid;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                if ((sorted_keys[mid] >> 8) < my_eid) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (((tid - lo) % uint(TILE_ROWS)) == 0u) {
+                is_tile_start = true;
+                tile_count = 1u;
+                while (tile_count < uint(TILE_ROWS) &&
+                       (tid + tile_count) < uint(n_routes) &&
+                       sorted_keys[tid + tile_count] < 0xFFFF00u &&
+                       (sorted_keys[tid + tile_count] >> 8) == my_eid) {
+                    ++tile_count;
+                }
+            }
+        }
+
+        const uint tile_flag = uint(is_tile_start);
+        const uint in_sg = simd_prefix_exclusive_sum(tile_flag);
+        if (lid == 31u) {
+            sg_totals[sg] = in_sg + tile_flag;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_off = 0u;
+        uint total_tiles = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < NUM_SG; ++s) {
+            if (s < sg) {
+                sg_off += sg_totals[s];
+            }
+            total_tiles += sg_totals[s];
+        }
+        if (is_tile_start) {
+            const uint write = 1u + 3u * (sg_off + in_sg);
+            table[write] = my_eid;
+            table[write + 1u] = tid;
+            table[write + 2u] = tile_count;
+        }
+        if (tid == 0u) {
+            table[0] = total_tiles;
+        }
+        )metal");
+        const int threads = routes <= 64 ? 64 : 256;
+        auto arrays = small_kernel({mx::astype(expert_ids, mx::uint32), Array(routes), Array(experts)},
+                                   {{routes}, {1 + 3 * max_tiles}}, {mx::uint32, mx::uint32},
+                                   {threads, 1, 1}, {threads, 1, 1},
+                                   {{"THREADS", threads}, {"TILE_ROWS", rows}},
+                                   std::nullopt, false, {});
+        return Fp8ExpertTiles{std::move(arrays[0]), std::move(arrays[1]), rows};
+    }
+
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_moe_pack_tiles", {"ids", "n_routes", "n_experts"}, {"sorted", "table"},
         R"metal(
         const uint lane = thread_position_in_threadgroup.x;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
         threadgroup atomic_uint buckets[BUCKETS];
+        threadgroup uint sg_route_totals[8];
+        threadgroup uint sg_tile_totals[8];
         for (uint expert = lane; expert < uint(n_experts); expert += THREADS) {
             atomic_store_explicit(&buckets[expert], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint slot = lane; slot < uint(n_routes); slot += THREADS) {
-            atomic_fetch_add_explicit(&buckets[ids[slot]], 1u, memory_order_relaxed);
+            const uint eid = ids[slot];
+            if (eid < uint(n_experts)) {
+                atomic_fetch_add_explicit(&buckets[eid], 1u, memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (lane == 0) {
-            uint start = 0;
-            uint tile = 0;
-            for (uint expert = 0; expert < uint(n_experts); ++expert) {
-                const uint count = atomic_load_explicit(&buckets[expert], memory_order_relaxed);
-                atomic_store_explicit(&buckets[expert], start, memory_order_relaxed);
-                for (uint row = 0; row < count; row += TILE_ROWS) {
-                    const uint write = 1 + 3 * tile++;
-                    table[write] = expert;
-                    table[write + 1] = start + row;
-                    table[write + 2] = min(uint(TILE_ROWS), count - row);
-                }
-                start += count;
+        uint running_start = 0u;
+        uint running_tile = 0u;
+        for (uint base = 0u; base < uint(n_experts); base += THREADS) {
+            const uint expert = base + lane;
+            const uint count = expert < uint(n_experts)
+                ? atomic_load_explicit(&buckets[expert], memory_order_relaxed)
+                : 0u;
+            const uint n_tiles = (count + uint(TILE_ROWS) - 1u) / uint(TILE_ROWS);
+
+            const uint route_in_sg = simd_prefix_exclusive_sum(count);
+            const uint tile_in_sg = simd_prefix_exclusive_sum(n_tiles);
+            if (lid == 31u) {
+                sg_route_totals[sg] = route_in_sg + count;
+                sg_tile_totals[sg] = tile_in_sg + n_tiles;
             }
-            table[0] = tile;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint sg_route_off = 0u;
+            uint sg_tile_off = 0u;
+            uint pass_routes = 0u;
+            uint pass_tiles = 0u;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                if (s < sg) {
+                    sg_route_off += sg_route_totals[s];
+                    sg_tile_off += sg_tile_totals[s];
+                }
+                pass_routes += sg_route_totals[s];
+                pass_tiles += sg_tile_totals[s];
+            }
+            const uint start = running_start + sg_route_off + route_in_sg;
+            const uint tile_base = running_tile + sg_tile_off + tile_in_sg;
+
+            if (expert < uint(n_experts)) {
+                atomic_store_explicit(&buckets[expert], start, memory_order_relaxed);
+                for (uint t = 0u; t < n_tiles; ++t) {
+                    const uint row = t * uint(TILE_ROWS);
+                    const uint write = 1u + 3u * (tile_base + t);
+                    table[write] = expert;
+                    table[write + 1u] = start + row;
+                    table[write + 2u] = min(uint(TILE_ROWS), count - row);
+                }
+            }
+            running_start += pass_routes;
+            running_tile += pass_tiles;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            table[0] = running_tile;
+        }
         for (uint slot = lane; slot < uint(n_routes); slot += THREADS) {
-            const uint pos = atomic_fetch_add_explicit(&buckets[ids[slot]], 1u, memory_order_relaxed);
-            sorted[pos] = slot;
+            const uint eid = ids[slot];
+            if (eid < uint(n_experts)) {
+                const uint pos = atomic_fetch_add_explicit(&buckets[eid], 1u, memory_order_relaxed);
+                sorted[pos] = slot;
+            }
         }
         )metal");
-    const int routes = static_cast<int>(expert_ids.size());
-    // Four rows keep register use low. Long, dense groups amortize an eight-row tile.
-    const int rows = tile_rows_override > 0 ? tile_rows_override : (routes / experts >= 16 ? 8 : 4);
-    const int max_tiles = std::min(routes, (routes + (rows - 1) * std::min(routes, experts)) / rows);
     const int threads = 256;
     const int buckets = static_cast<int>(std::bit_ceil(static_cast<uint32_t>(experts)));
     auto arrays = kernel({mx::astype(expert_ids, mx::uint32), Array(routes), Array(experts)},
@@ -846,14 +1007,15 @@ inline Array fp8_expert_project_tiled(const Array& x, const Array& w, const Arra
         const int k_in = dims[1];
         const int mb = dims[2];
         const int kb = dims[3];
+        const bool tiled = dims[4] != 0;
         const int lid = int(thread_index_in_simdgroup);
-        const uint job = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
-        const uint row_group = TILED ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+        const uint job = tiled ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+        const uint row_group = tiled ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
         const int row = int(row_group) * SG + int(simdgroup_index_in_threadgroup);
         uint eid;
         uint start = job;
         uint count = 1;
-        if constexpr (TILED) {
+        if (tiled) {
             if (job >= table[0]) return;
             eid = table[1 + job * 3];
             start = table[2 + job * 3];
@@ -864,7 +1026,7 @@ inline Array fp8_expert_project_tiled(const Array& x, const Array& w, const Arra
 
         threadgroup uint tg_slots[LANES];
         threadgroup size_t tg_x_base[LANES];
-        if constexpr (TILED) {
+        if (tiled) {
             if (simdgroup_index_in_threadgroup == 0 && lid < LANES) {
                 // Pad the last tile so the dot product can unroll without row branches.
                 const uint slot = sorted[start + min(uint(lid), count - 1)];
@@ -874,89 +1036,109 @@ inline Array fp8_expert_project_tiled(const Array& x, const Array& w, const Arra
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (row >= n_out) return;
-        const size_t direct_base = TILED ? 0 : size_t(X_RANK == 3 ? job : job / TOP_K) * k_in;
+        const size_t direct_base = tiled ? 0 : size_t(X_RANK == 3 ? job : job / TOP_K) * k_in;
         const size_t w_base = (size_t(eid) * n_out + row) * k_in;
         const size_t s_base = (size_t(eid) * mb + row / 128) * kb;
-        float g_acc[LANES] = {};
-        float u_acc[FUSED ? LANES : 1] = {};
-        for (int b = 0; b < kb; ++b) {
-            const int block = b * 128;
-            const int end = min(block + 128, k_in);
-            const float g_scale = gs[s_base + b];
-            const float u_scale = FUSED ? us[s_base + b] : 0.0f;
-            if constexpr (VECTOR) {
-                const int k = block + lid * 4;
-                if (FULL_BLOCKS || k < end) {
-                    const float g_s256 = g_scale * 256.0f;
-                    const float u_s256 = u_scale * 256.0f;
-                    const float4 g_w = fp8_quad(gate + w_base + k);
-                    const float4 u_w = FUSED ? fp8_quad(up + w_base + k) : float4(0.0f);
-                    #pragma unroll
-                    for (uint m = 0; m < LANES; ++m) {
-                        const size_t base = TILED ? tg_x_base[m] : direct_base;
-                        const float4 value = read_quad(x + base + k);
-                        g_acc[m] += accumulate_quad(0.0f, value, g_w) * g_s256;
-                        if constexpr (FUSED) {
-                            u_acc[m] += accumulate_quad(0.0f, value, u_w) * u_s256;
+        const auto run = [&](auto lane_tag) {
+            constexpr uint ACTIVE = decltype(lane_tag)::value;
+            size_t x_base[ACTIVE];
+            #pragma unroll
+            for (uint m = 0; m < ACTIVE; ++m) {
+                x_base[m] = tiled ? tg_x_base[m] : direct_base;
+            }
+            float g_acc[ACTIVE] = {};
+            float u_acc[FUSED ? ACTIVE : 1] = {};
+            for (int b = 0; b < kb; ++b) {
+                const int block = b * 128;
+                const int end = min(block + 128, k_in);
+                const float g_scale = gs[s_base + b];
+                const float u_scale = FUSED ? us[s_base + b] : 0.0f;
+                if constexpr (VECTOR) {
+                    const int k = block + lid * 4;
+                    if (FULL_BLOCKS || k < end) {
+                        const float g_s256 = g_scale * 256.0f;
+                        const float u_s256 = u_scale * 256.0f;
+                        const float4 g_w = fp8_quad(gate + w_base + k);
+                        const float4 u_w = FUSED ? fp8_quad(up + w_base + k) : float4(0.0f);
+                        #pragma unroll
+                        for (uint m = 0; m < ACTIVE; ++m) {
+                            const float4 value = read_quad(x + x_base[m] + k);
+                            g_acc[m] += accumulate_quad(0.0f, value, g_w) * g_s256;
+                            if constexpr (FUSED) {
+                                u_acc[m] += accumulate_quad(0.0f, value, u_w) * u_s256;
+                            }
                         }
                     }
-                }
-            } else {
-                float g_blk[LANES] = {};
-                float u_blk[FUSED ? LANES : 1] = {};
-                for (int k = block + lid; k < end; k += 32) {
-                    const float g_w = decode_e4m3_f(gate[w_base + k]);
-                    const float u_w = FUSED ? decode_e4m3_f(up[w_base + k]) : 0.0f;
+                } else {
+                    float g_blk[ACTIVE] = {};
+                    float u_blk[FUSED ? ACTIVE : 1] = {};
+                    for (int k = block + lid; k < end; k += 32) {
+                        const float g_w = decode_e4m3_f(gate[w_base + k]);
+                        const float u_w = FUSED ? decode_e4m3_f(up[w_base + k]) : 0.0f;
+                        #pragma unroll
+                        for (uint m = 0; m < ACTIVE; ++m) {
+                            if (m >= count) break;
+                            const float value = float(x[x_base[m] + k]);
+                            g_blk[m] += value * g_w;
+                            if constexpr (FUSED) u_blk[m] += value * u_w;
+                        }
+                    }
                     #pragma unroll
-                    for (uint m = 0; m < LANES; ++m) {
+                    for (uint m = 0; m < ACTIVE; ++m) {
                         if (m >= count) break;
-                        const size_t base = TILED ? tg_x_base[m] : direct_base;
-                        const float value = float(x[base + k]);
-                        g_blk[m] += value * g_w;
-                        if constexpr (FUSED) u_blk[m] += value * u_w;
+                        g_acc[m] += g_blk[m] * g_scale;
+                        if constexpr (FUSED) u_acc[m] += u_blk[m] * u_scale;
                     }
                 }
-                #pragma unroll
-                for (uint m = 0; m < LANES; ++m) {
-                    if (m >= count) break;
-                    g_acc[m] += g_blk[m] * g_scale;
-                    if constexpr (FUSED) u_acc[m] += u_blk[m] * u_scale;
-                }
             }
-        }
 
-        #pragma unroll
-        for (uint m = 0; m < LANES; ++m) {
-            if (m >= count) break;
-            const float g_total = simd_sum(g_acc[m]);
-            float u_total = 0.0f;
-            if constexpr (FUSED) {
-                u_total = simd_sum(u_acc[m]);
-            }
-            if (lid == 0) {
-                float result = g_total;
+            #pragma unroll
+            for (uint m = 0; m < ACTIVE; ++m) {
+                if (m >= count) break;
+                const float g_total = simd_sum(g_acc[m]);
+                float u_total = 0.0f;
                 if constexpr (FUSED) {
-                    // Match the separate BF16 projections before the activation.
-                    const float g = float(bfloat16_t(g_total));
-                    float u = float(bfloat16_t(u_total));
-                    const float z = 1.0f / (1.0f + metal::precise::exp(abs(g)));
-                    float act = g * (g < 0.0f ? z : 1.0f - z);
-                    if (limit > 0.0f) {
-                        if (!metal::isnan(act)) act = min(act, limit);
-                        if (!metal::isnan(u)) u = clamp(u, -limit, limit);
-                    }
-                    result = act * u;
+                    u_total = simd_sum(u_acc[m]);
                 }
-                const uint slot = TILED ? tg_slots[m] : job;
-                y[size_t(slot) * n_out + row] = static_cast<OUT_T>(result);
+                if (lid == 0) {
+                    float result = g_total;
+                    if constexpr (FUSED) {
+                        // Match the separate BF16 projections before the activation.
+                        const float g = float(bfloat16_t(g_total));
+                        float u = float(bfloat16_t(u_total));
+                        const float z = 1.0f / (1.0f + metal::precise::exp(abs(g)));
+                        float act = g * (g < 0.0f ? z : 1.0f - z);
+                        if (limit > 0.0f) {
+                            if (!metal::isnan(act)) act = min(act, limit);
+                            if (!metal::isnan(u)) u = clamp(u, -limit, limit);
+                        }
+                        result = act * u;
+                    }
+                    const uint slot = tiled ? tg_slots[m] : job;
+                    y[size_t(slot) * n_out + row] = static_cast<OUT_T>(result);
+                }
+            }
+        };
+        if (count == 1u) {
+            run(metal::integral_constant<uint, 1u>{});
+            return;
+        }
+        if constexpr (LANES > 2) {
+            if (count == 2u) {
+                run(metal::integral_constant<uint, 2u>{});
+                return;
             }
         }
+        run(metal::integral_constant<uint, uint(LANES)>{});
         )metal", fp8_projection_header, true);
     const int m = expert_ids.shape(0);
     const int top_k = expert_ids.shape(1);
     const int n = w.shape(1);
     const int k = w.shape(2);
-    const int32_t dims[] = {n, k, scales.shape(1), scales.shape(2)};
+    if (m == 0 || top_k == 0) {
+        return mx::zeros({m, top_k, n}, out_dtype);
+    }
+    const int32_t dims[] = {n, k, scales.shape(1), scales.shape(2), tiles ? 1 : 0};
     const Array ids = mx::astype(expert_ids, mx::uint32);
     const int jobs = tiles ? (tiles->table.shape(0) - 1) / 3 : m * top_k;
     constexpr int sg = 4;
@@ -965,12 +1147,12 @@ inline Array fp8_expert_project_tiled(const Array& x, const Array& w, const Arra
     const auto grid = tiles ? std::tuple{32 * groups, jobs * sg, 1}
                             : std::tuple{32 * jobs, groups * sg, 1};
     return kernel({x, w, scales, ids, tiles ? tiles->sorted_slots : ids, tiles ? tiles->table : ids,
-                   up ? *up : w, up_scales ? *up_scales : scales, Array(dims, {4}, mx::int32), Array(limit)},
+                   up ? *up : w, up_scales ? *up_scales : scales, Array(dims, {5}, mx::int32), Array(limit)},
                   {{m, top_k, n}}, {out_dtype}, grid, {32, sg, 1},
                   {{"OUT_T", out_dtype}, {"SG", sg}, {"X_RANK", static_cast<int>(x.ndim())}, {"TOP_K", top_k},
                    {"VECTOR", k % 4 == 0}, {"FULL_BLOCKS", k % 128 == 0}, {"FUSED", up != nullptr},
-                   {"TILED", tiles.has_value()}, {"LANES", tiles ? tiles->rows : 1}},
-                  std::nullopt, false, {})[0];
+                   {"LANES", tiles ? tiles->rows : 4}},
+                  std::nullopt, false, mx::Device::gpu)[0];
 }
 
 inline Array fp8_expert_bank_project_metal(const Array& x, const Array& w, const Array& scales,
