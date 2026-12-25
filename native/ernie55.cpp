@@ -185,6 +185,8 @@ void Ernie55Model::finish_weights() {
             linear(attn + "linear_o_group_proj", w->linear_o_group_proj);
             vf::bailing::pack_fp8_parts(w->packed_qkv,
                                         std::array{&w->linear_q_down_proj, &w->linear_kv_proj}, false);
+            vf::bailing::pack_fp8_parts(w->packed_compressor,
+                                        std::array{&w->compressor_linear_wkv, &w->compressor_linear_wgate});
             w->linear_o_group_proj.weight = mx::contiguous(w->linear_o_group_proj.weight);
             w->linear_o_group_proj.scales = mx::contiguous(w->linear_o_group_proj.scales);
             const auto& groups = w->o_group_weights(attention_configs[l]);
@@ -211,9 +213,18 @@ void Ernie55Model::finish_weights() {
             load(core + "indexer.k_norm.weight", mla.indexer_k_norm_weight);
             load(core + "indexer.k_norm.bias", mla.indexer_k_norm_bias);
             linear(core + "indexer.weights_proj.weight", mla.indexer_weights_proj);
-            // The query ends on a scale block boundary. Keep the KV tail last.
-            vf::bailing::pack_fp8_parts(mla.packed_qkv,
-                                        std::array{&mla.q_a_proj, &mla.kv_a_proj_with_mqa}, false);
+            // The query and indexer key end on scale block boundaries. Keep the KV tail last.
+            vf::bailing::pack_fp8_parts(
+                mla.packed_qkv,
+                std::array{&mla.q_a_proj, &mla.indexer_wk, &mla.kv_a_proj_with_mqa}, false);
+            if (mla.packed_qkv.out_dim == 0) {
+                vf::bailing::pack_fp8_parts(
+                    mla.packed_qkv,
+                    std::array{&mla.q_a_proj, &mla.kv_a_proj_with_mqa}, false);
+            }
+            vf::bailing::pack_fp8_parts(
+                mla.packed_q_b_idx,
+                std::array{&mla.q_b_proj, &mla.indexer_wq_b}, false);
             const auto [uk, uv] = mla.decompose_kv_b(attention_configs[l]);
             const auto sink = mla.softmax_offset_f32();
             mx::eval(uk, uv, sink);

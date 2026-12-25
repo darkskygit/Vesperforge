@@ -4687,6 +4687,510 @@ void test_fused_indexer_q_and_strided_rope_0ulp() {
     std::cout << "[PASS] test_fused_indexer_q_and_strided_rope_0ulp\n";
 }
 
+void test_packed_hca_compressor_and_mla_indexer_0ulp() {
+    std::mt19937 rng(20261225);
+
+    auto make_row_isolated_special_bf16 = [&](int cols) {
+        std::vector<uint16_t> bits(static_cast<size_t>(4) * cols, 0);
+        // Row 0: finite special values (+0.0, -0.0, subnormals, small/normal values)
+        const uint16_t fin_vals[] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x3c00u, 0xbc00u, 0x3f80u, 0xbf80u};
+        for (int c = 0; c < cols; ++c) bits[static_cast<size_t>(0) * cols + c] = fin_vals[c % 8];
+        // Row 1: isolated qNaN
+        for (int c = 0; c < cols; ++c) bits[static_cast<size_t>(1) * cols + c] = (c % 7 == 0) ? 0x7fc0u : 0x3f00u;
+        // Row 2: +/-Inf mixed with finite
+        for (int c = 0; c < cols; ++c) bits[static_cast<size_t>(2) * cols + c] = (c % 11 == 0) ? 0x7f80u : ((c % 11 == 1) ? 0xff80u : 0x3e80u);
+        // Row 3: normal finite
+        for (int c = 0; c < cols; ++c) bits[static_cast<size_t>(3) * cols + c] = (c & 1) ? 0x3e00u : 0xbe00u;
+        Array u16(bits.data(), {4, cols}, mx::uint16);
+        Array bf = mx::view(u16, mx::bfloat16);
+        mx::eval(bf);
+        return bf;
+    };
+
+    // 1. HCA packed_compressor + MLA 3-way packed_qkv + MLA packed_q_b_idx:
+    //    exact nbytes delta == 0, zero-copy fp8_part_view data_shared_ptr, and real call-chain 0-ULP.
+    {
+        auto hca_cfg = Ernie55AttnConfig::mini_synthetic(256, 8, 8);
+        hca_cfg.hidden_size = 512;
+        hca_cfg.head_dim = 256;
+        hca_cfg.qk_nope_head_dim = 192;
+        hca_cfg.qk_rope_head_dim = 64;
+        hca_cfg.v_head_dim = 256;
+        hca_cfg.q_lora_rank = 256;
+        hca_cfg.num_attention_heads = 8;
+        hca_cfg.o_groups = 2;
+        hca_cfg.o_lora_rank = 128;
+        hca_cfg.validate();
+
+        auto w_hca_unpacked = make_hca_weights(hca_cfg, true, 8101);
+        w_hca_unpacked.compressor_linear_wkv = rand_fp8_lw(hca_cfg.head_dim, hca_cfg.hidden_size, rng, 0.12f);
+        w_hca_unpacked.compressor_linear_wgate = rand_fp8_lw(hca_cfg.head_dim, hca_cfg.hidden_size, rng, 0.12f);
+        auto w_hca_packed = w_hca_unpacked;
+
+        auto mla_cfg = Ernie55AttnConfig::mini_synthetic(128, 8, 8);
+        mla_cfg.hidden_size = 512;
+        mla_cfg.mla_q_lora_rank = 256;
+        mla_cfg.mla_kv_lora_rank = 128;
+        mla_cfg.mla_qk_nope_head_dim = 64;
+        mla_cfg.mla_qk_rope_head_dim = 64;
+        mla_cfg.mla_v_head_dim = 128;
+        mla_cfg.mla_num_attention_heads = 4;
+        mla_cfg.index_n_heads = 4;
+        mla_cfg.index_head_dim = 128;
+        mla_cfg.index_rope_dim = 64;
+        mla_cfg.mla_page_rows = 8;
+        mla_cfg.validate();
+
+        const int q_b_width = mla_cfg.mla_num_attention_heads * (mla_cfg.mla_qk_nope_head_dim + mla_cfg.mla_qk_rope_head_dim);
+        const int idx_qb_width = mla_cfg.index_n_heads * mla_cfg.index_head_dim;
+        const int kv_a_width = mla_cfg.mla_kv_lora_rank + mla_cfg.mla_qk_rope_head_dim;
+
+        auto w_mla_unpacked = make_mla_weights(mla_cfg, true, 8102);
+        w_mla_unpacked.indexer_wk = rand_fp8_lw(mla_cfg.index_head_dim, mla_cfg.hidden_size, rng, 0.12f);
+        w_mla_unpacked.indexer_wq_b = rand_fp8_lw(idx_qb_width, mla_cfg.mla_q_lora_rank, rng, 0.12f);
+        auto w_mla_packed = w_mla_unpacked;
+
+        // Measure true active GPU memory release on standalone weights (no external Array refs).
+        {
+            Ernie55HcaWeights hca_mem;
+            hca_mem.compressor_linear_wkv = rand_fp8_lw(hca_cfg.head_dim, hca_cfg.hidden_size, rng, 0.12f);
+            hca_mem.compressor_linear_wgate = rand_fp8_lw(hca_cfg.head_dim, hca_cfg.hidden_size, rng, 0.12f);
+            Ernie55MlaDsaWeights mla_mem;
+            mla_mem.q_a_proj = rand_fp8_lw(mla_cfg.mla_q_lora_rank, mla_cfg.hidden_size, rng, 0.12f);
+            mla_mem.indexer_wk = rand_fp8_lw(mla_cfg.index_head_dim, mla_cfg.hidden_size, rng, 0.12f);
+            mla_mem.kv_a_proj_with_mqa = rand_fp8_lw(kv_a_width, mla_cfg.hidden_size, rng, 0.12f);
+            mla_mem.q_b_proj = rand_fp8_lw(q_b_width, mla_cfg.mla_q_lora_rank, rng, 0.12f);
+            mla_mem.indexer_wq_b = rand_fp8_lw(idx_qb_width, mla_cfg.mla_q_lora_rank, rng, 0.12f);
+
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active_before = mx::get_active_memory();
+
+            vf::bailing::pack_fp8_parts(
+                hca_mem.packed_compressor,
+                std::array{&hca_mem.compressor_linear_wkv, &hca_mem.compressor_linear_wgate});
+            vf::bailing::pack_fp8_parts(
+                mla_mem.packed_qkv,
+                std::array{&mla_mem.q_a_proj, &mla_mem.indexer_wk, &mla_mem.kv_a_proj_with_mqa},
+                false);
+            vf::bailing::pack_fp8_parts(
+                mla_mem.packed_q_b_idx,
+                std::array{&mla_mem.q_b_proj, &mla_mem.indexer_wq_b},
+                false);
+
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active_after = mx::get_active_memory();
+            check(active_after <= active_before + 256,
+                  "FP8 packing active memory must not grow beyond placeholder scalar handles");
+        }
+
+        const size_t nbytes_before =
+            w_hca_packed.compressor_linear_wkv.nbytes() +
+            w_hca_packed.compressor_linear_wgate.nbytes() +
+            w_mla_packed.q_a_proj.nbytes() +
+            w_mla_packed.indexer_wk.nbytes() +
+            w_mla_packed.kv_a_proj_with_mqa.nbytes() +
+            w_mla_packed.q_b_proj.nbytes() +
+            w_mla_packed.indexer_wq_b.nbytes();
+
+        vf::bailing::pack_fp8_parts(
+            w_hca_packed.packed_compressor,
+            std::array{&w_hca_packed.compressor_linear_wkv, &w_hca_packed.compressor_linear_wgate});
+        vf::bailing::pack_fp8_parts(
+            w_mla_packed.packed_qkv,
+            std::array{&w_mla_packed.q_a_proj, &w_mla_packed.indexer_wk, &w_mla_packed.kv_a_proj_with_mqa},
+            false);
+        vf::bailing::pack_fp8_parts(
+            w_mla_packed.packed_q_b_idx,
+            std::array{&w_mla_packed.q_b_proj, &w_mla_packed.indexer_wq_b},
+            false);
+
+        const size_t nbytes_after =
+            w_hca_packed.packed_compressor.nbytes() +
+            w_mla_packed.packed_qkv.nbytes() +
+            w_mla_packed.packed_q_b_idx.nbytes();
+
+        check(w_hca_packed.packed_compressor.out_dim == 2 * hca_cfg.head_dim &&
+              w_hca_packed.compressor_linear_wkv.out_dim == 0 &&
+              w_hca_packed.compressor_linear_wgate.out_dim == 0,
+              "HCA packed_compressor must pack and release original weights");
+        check(w_mla_packed.packed_qkv.out_dim == mla_cfg.mla_q_lora_rank + mla_cfg.index_head_dim + kv_a_width &&
+              w_mla_packed.q_a_proj.out_dim == 0 &&
+              w_mla_packed.indexer_wk.out_dim == 0 &&
+              w_mla_packed.kv_a_proj_with_mqa.out_dim == 0,
+              "MLA 3-way packed_qkv must pack and release original weights");
+        check(w_mla_packed.packed_q_b_idx.out_dim == q_b_width + idx_qb_width &&
+              w_mla_packed.q_b_proj.out_dim == 0 &&
+              w_mla_packed.indexer_wq_b.out_dim == 0,
+              "MLA packed_q_b_idx must pack and release original weights");
+        check(nbytes_after == nbytes_before,
+              "FP8 packing must preserve exact weight nbytes (delta == 0 B)");
+
+        // Zero-copy fp8_part_view check for !any_sparse q_b_only
+        auto qb_view = vf::bailing::fp8_part_view(w_mla_packed.packed_q_b_idx, 0, q_b_width);
+        mx::eval(qb_view.weight, qb_view.scales);
+        mx::synchronize();
+        check(qb_view.weight.data_shared_ptr() == w_mla_packed.packed_q_b_idx.weight.data_shared_ptr() &&
+              qb_view.scales.data_shared_ptr() == w_mla_packed.packed_q_b_idx.scales.data_shared_ptr(),
+              "fp8_part_view for q_b_only must share data_shared_ptr with packed_q_b_idx");
+
+        // Real call-chain HCA forward (exact_lanes=true & false, rows=1, 8, 24, plus float32 input)
+        for (int rows : {1, 8, 24}) {
+            for (bool exact : {true, false}) {
+                Array x = (rows == 8 && exact)
+                    ? rand_f32({rows, hca_cfg.hidden_size}, rng, 0.25f)
+                    : rand_bf16({rows, hca_cfg.hidden_size}, rng, 0.25f);
+                mx::eval(x);
+                Ernie55HcaState st_u(hca_cfg), st_p1(hca_cfg), st_p0(hca_cfg);
+                const int sp[1] = {0};
+                const int rc[1] = {rows};
+                Array out_u = hca_forward_cohort(hca_cfg, w_hca_unpacked, {&st_u}, x, sp, rc, exact);
+                Array out_p1(0.0f), out_p0(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                    const uint64_t c0 = hca_packed_compressor_dispatch_count();
+                    out_p1 = hca_forward_cohort(hca_cfg, w_hca_packed, {&st_p1}, x, sp, rc, exact);
+                    mx::eval(out_p1);
+                    const uint64_t expected = (exact || rows < 16) ? 1u : 0u;
+                    check(hca_packed_compressor_dispatch_count() == c0 + expected,
+                          "HCA packed_compressor dispatch count mismatch");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                    const uint64_t c0 = hca_packed_compressor_dispatch_count();
+                    out_p0 = hca_forward_cohort(hca_cfg, w_hca_packed, {&st_p0}, x, sp, rc, exact);
+                    mx::eval(out_p0);
+                    check(hca_packed_compressor_dispatch_count() == c0,
+                          "HCA packed_compressor must record 0 dispatches when env=0");
+                }
+                check(bits_equal(out_p1, out_u), "HCA packed vs unpacked 0-ULP mismatch");
+                check(bits_equal(out_p1, out_p0), "HCA packed env=1 vs env=0 0-ULP mismatch");
+            }
+        }
+
+        // Direct hca_core_attention call-chain parity and dispatch check
+        {
+            Array x_core = rand_bf16({4, hca_cfg.hidden_size}, rng, 0.25f);
+            Array q_core = rand_bf16({4, hca_cfg.num_attention_heads, hca_cfg.head_dim}, rng, 0.25f);
+            mx::eval({x_core, q_core});
+            Ernie55HcaState st_u(hca_cfg), st_p1(hca_cfg), st_p0(hca_cfg);
+            Array out_u = hca_core_attention(hca_cfg, w_hca_unpacked, st_u, x_core, q_core, 0, true);
+            Array out_p1(0.0f), out_p0(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                const uint64_t c0 = hca_packed_compressor_dispatch_count();
+                out_p1 = hca_core_attention(hca_cfg, w_hca_packed, st_p1, x_core, q_core, 0, true);
+                mx::eval(out_p1);
+                check(hca_packed_compressor_dispatch_count() == c0 + 1u,
+                      "hca_core_attention must dispatch packed_compressor");
+            }
+            {
+                ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                const uint64_t c0 = hca_packed_compressor_dispatch_count();
+                out_p0 = hca_core_attention(hca_cfg, w_hca_packed, st_p0, x_core, q_core, 0, true);
+                mx::eval(out_p0);
+                check(hca_packed_compressor_dispatch_count() == c0,
+                      "hca_core_attention env=0 must record 0 packed_compressor dispatches");
+            }
+            check(bits_equal(out_p1, out_u), "hca_core_attention packed vs unpacked 0-ULP mismatch");
+            check(bits_equal(out_p1, out_p0), "hca_core_attention packed env=1 vs env=0 0-ULP mismatch");
+        }
+
+        // Real call-chain MLA forward: both !any_sparse (short) and any_sparse (long)
+        {
+            Array x_prefill = rand_bf16({20, mla_cfg.hidden_size}, rng, 0.25f);
+            Array x_dec = rand_bf16({4, mla_cfg.hidden_size}, rng, 0.25f);
+            mx::eval({x_prefill, x_dec});
+
+            // !any_sparse (short: start=0, rows=4 <= bypass_limit=16)
+            {
+                Ernie55MlaDsaState st_u(mla_cfg), st_p1(mla_cfg), st_p0(mla_cfg);
+                const int sp[1] = {0};
+                const int rc[1] = {4};
+                Array out_u = mla_dsa_forward_cohort(mla_cfg, w_mla_unpacked, {&st_u}, x_dec, sp, rc, true);
+                Array out_p1(0.0f), out_p0(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+                    out_p1 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p1}, x_dec, sp, rc, true);
+                    mx::eval(out_p1);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0 + 1u,
+                          "MLA !any_sparse must dispatch packed_qkv3");
+                    check(mla_packed_qb_idx_dispatch_count() == qb_0,
+                          "MLA !any_sparse must NOT dispatch packed_q_b_idx");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    out_p0 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p0}, x_dec, sp, rc, true);
+                    mx::eval(out_p0);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0,
+                          "MLA !any_sparse env=0 must record 0 packed_qkv3 dispatches");
+                }
+                check(bits_equal(out_p1, out_u), "MLA !any_sparse packed vs unpacked 0-ULP mismatch");
+                check(bits_equal(out_p1, out_p0), "MLA !any_sparse packed env=1 vs env=0 0-ULP mismatch");
+            }
+
+            // any_sparse (long: prefill 20 > bypass_limit=16, then decode 4 rows)
+            {
+                Ernie55MlaDsaState st_u(mla_cfg), st_p1(mla_cfg), st_p0(mla_cfg);
+                (void)mla_dsa_forward(mla_cfg, w_mla_unpacked, st_u, x_prefill, 0, true);
+                (void)mla_dsa_forward(mla_cfg, w_mla_packed, st_p1, x_prefill, 0, true);
+                (void)mla_dsa_forward(mla_cfg, w_mla_packed, st_p0, x_prefill, 0, true);
+                const int sp[1] = {20};
+                const int rc[1] = {4};
+                Array out_u = mla_dsa_forward_cohort(mla_cfg, w_mla_unpacked, {&st_u}, x_dec, sp, rc, true);
+                Array out_p1(0.0f), out_p0(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+                    out_p1 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p1}, x_dec, sp, rc, true);
+                    mx::eval(out_p1);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0 + 1u,
+                          "MLA any_sparse must dispatch packed_qkv3");
+                    check(mla_packed_qb_idx_dispatch_count() == qb_0 + 1u,
+                          "MLA any_sparse must dispatch packed_q_b_idx");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+                    out_p0 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p0}, x_dec, sp, rc, true);
+                    mx::eval(out_p0);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0 &&
+                          mla_packed_qb_idx_dispatch_count() == qb_0,
+                          "MLA any_sparse env=0 must record 0 packed dispatches");
+                }
+                check(bits_equal(out_p1, out_u), "MLA any_sparse packed vs unpacked 0-ULP mismatch");
+                check(bits_equal(out_p1, out_p0), "MLA any_sparse packed env=1 vs env=0 0-ULP mismatch");
+            }
+
+            // Prefill non-exact (rows=20, exact_lanes=false): must bypass packed decode split (+0) and match at 0-ULP
+            {
+                Ernie55MlaDsaState st_u(mla_cfg), st_p1(mla_cfg), st_p0(mla_cfg);
+                const int sp[1] = {0};
+                const int rc[1] = {20};
+                Array out_u = mla_dsa_forward_cohort(mla_cfg, w_mla_unpacked, {&st_u}, x_prefill, sp, rc, false);
+                Array out_p1(0.0f), out_p0(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+                    out_p1 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p1}, x_prefill, sp, rc, false);
+                    mx::eval(out_p1);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0 &&
+                          mla_packed_qb_idx_dispatch_count() == qb_0,
+                          "MLA rows=20 exact_lanes=false must record 0 packed dispatches");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                    out_p0 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p0}, x_prefill, sp, rc, false);
+                    mx::eval(out_p0);
+                }
+                check(bits_equal(out_p1, out_u), "MLA rows=20 non-exact packed vs unpacked 0-ULP mismatch");
+                check(bits_equal(out_p1, out_p0), "MLA rows=20 non-exact packed env=1 vs env=0 0-ULP mismatch");
+            }
+
+            // Mixed short/long width=2 cohort (lane 0 short <= bypass, lane 1 long > bypass -> any_sparse=true)
+            {
+                Array x_mix = rand_bf16({8, mla_cfg.hidden_size}, rng, 0.25f);
+                mx::eval(x_mix);
+                Ernie55MlaDsaState st_u0(mla_cfg), st_u1(mla_cfg);
+                Ernie55MlaDsaState st_p1_0(mla_cfg), st_p1_1(mla_cfg);
+                Ernie55MlaDsaState st_p0_0(mla_cfg), st_p0_1(mla_cfg);
+                (void)mla_dsa_forward(mla_cfg, w_mla_unpacked, st_u1, x_prefill, 0, true);
+                (void)mla_dsa_forward(mla_cfg, w_mla_packed, st_p1_1, x_prefill, 0, true);
+                (void)mla_dsa_forward(mla_cfg, w_mla_packed, st_p0_1, x_prefill, 0, true);
+                const int sp[2] = {0, 20};
+                const int rc[2] = {4, 4};
+                Array out_u = mla_dsa_forward_cohort(mla_cfg, w_mla_unpacked, {&st_u0, &st_u1}, x_mix, sp, rc, true);
+                Array out_p1(0.0f), out_p0(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+                    const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+                    const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+                    out_p1 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p1_0, &st_p1_1}, x_mix, sp, rc, true);
+                    mx::eval(out_p1);
+                    check(mla_packed_qkv3_dispatch_count() == q3_0 + 1u &&
+                          mla_packed_qb_idx_dispatch_count() == qb_0 + 1u,
+                          "MLA mixed width=2 cohort must dispatch packed_qkv3 and packed_q_b_idx");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "0");
+                    out_p0 = mla_dsa_forward_cohort(mla_cfg, w_mla_packed, {&st_p0_0, &st_p0_1}, x_mix, sp, rc, true);
+                    mx::eval(out_p0);
+                }
+                check(bits_equal(out_p1, out_u), "MLA mixed width=2 cohort packed vs unpacked 0-ULP mismatch");
+                check(bits_equal(out_p1, out_p0), "MLA mixed width=2 cohort packed env=1 vs env=0 0-ULP mismatch");
+            }
+        }
+
+        // 2. Row-isolated special values (finite special, qNaN, +/-Inf, normal) at 0-ULP + dispatch counts
+        {
+            Array x_sp = make_row_isolated_special_bf16(hca_cfg.hidden_size);
+            Array qr_sp = make_row_isolated_special_bf16(mla_cfg.mla_q_lora_rank);
+            ScopedEnv en("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+            const uint64_t c0 = hca_packed_compressor_dispatch_count();
+            auto [vu, gu] = ernie55_project_hca_compressor(x_sp, w_hca_unpacked, true);
+            auto [vp, gp] = ernie55_project_hca_compressor(x_sp, w_hca_packed, true);
+            check(hca_packed_compressor_dispatch_count() == c0 + 1u,
+                  "HCA packed_compressor special values must increment dispatch count");
+            check(bits_equal(vp, vu) && bits_equal(gp, gu),
+                  "HCA packed_compressor row-isolated special values 0-ULP mismatch");
+
+            const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+            auto [qau, iku, kvau] = ernie55_project_mla_qkv_ik(x_sp, w_mla_unpacked, mla_cfg, true);
+            auto [qap, ikp, kvap] = ernie55_project_mla_qkv_ik(x_sp, w_mla_packed, mla_cfg, true);
+            check(mla_packed_qkv3_dispatch_count() == q3_0 + 1u,
+                  "MLA packed_qkv3 special values must increment dispatch count");
+            check(bits_equal(qap, qau) && bits_equal(ikp, iku) && bits_equal(kvap, kvau),
+                  "MLA packed_qkv3 row-isolated special values 0-ULP mismatch");
+
+            const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+            auto [qbu, iqu] = ernie55_project_mla_qb_idx(qr_sp, w_mla_unpacked, q_b_width, true, true);
+            auto [qbp, iqp] = ernie55_project_mla_qb_idx(qr_sp, w_mla_packed, q_b_width, true, true);
+            check(mla_packed_qb_idx_dispatch_count() == qb_0 + 1u,
+                  "MLA packed_q_b_idx special values must increment dispatch count");
+            check(bits_equal(qbp, qbu) && bits_equal(*iqp, *iqu),
+                  "MLA packed_q_b_idx row-isolated special values 0-ULP mismatch");
+        }
+
+        // 3. Empty (rows==0 -> 0 dispatches) and strided inputs (+1 dispatches for all 3 helpers)
+        {
+            Array empty_x = mx::zeros({0, hca_cfg.hidden_size}, mx::bfloat16);
+            Array empty_qr = mx::zeros({0, mla_cfg.mla_q_lora_rank}, mx::bfloat16);
+            const uint64_t c0_e = hca_packed_compressor_dispatch_count();
+            const uint64_t q3_e = mla_packed_qkv3_dispatch_count();
+            const uint64_t qb_e = mla_packed_qb_idx_dispatch_count();
+            auto [ve, ge] = ernie55_project_hca_compressor(empty_x, w_hca_packed, true);
+            check(ve.shape() == mx::Shape({0, hca_cfg.head_dim}) && ve.dtype() == mx::float32 &&
+                  ge.shape() == mx::Shape({0, hca_cfg.head_dim}) && ge.dtype() == mx::float32,
+                  "HCA packed_compressor rows==0 guard failed");
+            auto [qae, ike, kvae] = ernie55_project_mla_qkv_ik(empty_x, w_mla_packed, mla_cfg, true);
+            check(qae.shape() == mx::Shape({0, mla_cfg.mla_q_lora_rank}) &&
+                  ike.shape() == mx::Shape({0, mla_cfg.index_head_dim}) &&
+                  kvae.shape() == mx::Shape({0, kv_a_width}),
+                  "MLA packed_qkv3 rows==0 guard failed");
+            auto [qbe, iqe] = ernie55_project_mla_qb_idx(empty_qr, w_mla_packed, q_b_width, true, true);
+            check(qbe.shape() == mx::Shape({0, q_b_width}) &&
+                  iqe.has_value() && iqe->shape() == mx::Shape({0, idx_qb_width}),
+                  "MLA packed_q_b_idx rows==0 guard failed");
+            check(hca_packed_compressor_dispatch_count() == c0_e &&
+                  mla_packed_qkv3_dispatch_count() == q3_e &&
+                  mla_packed_qb_idx_dispatch_count() == qb_e,
+                  "rows==0 must not increment packed dispatch counters");
+
+            Array big_x = rand_bf16({8, hca_cfg.hidden_size}, rng, 0.25f);
+            Array big_qr = rand_bf16({8, mla_cfg.mla_q_lora_rank}, rng, 0.25f);
+            mx::eval({big_x, big_qr});
+            Array strided_x = mx::slice(big_x, {0, 0}, {8, hca_cfg.hidden_size}, {2, 1});
+            Array strided_qr = mx::slice(big_qr, {0, 0}, {8, mla_cfg.mla_q_lora_rank}, {2, 1});
+
+            const uint64_t c0_s = hca_packed_compressor_dispatch_count();
+            auto [vs_u, gs_u] = ernie55_project_hca_compressor(strided_x, w_hca_unpacked, true);
+            auto [vs_p, gs_p] = ernie55_project_hca_compressor(strided_x, w_hca_packed, true);
+            check(hca_packed_compressor_dispatch_count() == c0_s + 1u,
+                  "HCA packed_compressor strided must increment dispatch count");
+            check(bits_equal(vs_p, vs_u) && bits_equal(gs_p, gs_u),
+                  "HCA packed_compressor strided input 0-ULP mismatch");
+
+            const uint64_t q3_s = mla_packed_qkv3_dispatch_count();
+            auto [qas_u, iks_u, kvas_u] = ernie55_project_mla_qkv_ik(strided_x, w_mla_unpacked, mla_cfg, true);
+            auto [qas_p, iks_p, kvas_p] = ernie55_project_mla_qkv_ik(strided_x, w_mla_packed, mla_cfg, true);
+            check(mla_packed_qkv3_dispatch_count() == q3_s + 1u,
+                  "MLA packed_qkv3 strided must increment dispatch count");
+            check(bits_equal(qas_p, qas_u) && bits_equal(iks_p, iks_u) && bits_equal(kvas_p, kvas_u),
+                  "MLA packed_qkv3 strided input 0-ULP mismatch");
+
+            const uint64_t qb_s = mla_packed_qb_idx_dispatch_count();
+            auto [qbs_u, iqs_u] = ernie55_project_mla_qb_idx(strided_qr, w_mla_unpacked, q_b_width, true, true);
+            auto [qbs_p, iqs_p] = ernie55_project_mla_qb_idx(strided_qr, w_mla_packed, q_b_width, true, true);
+            check(mla_packed_qb_idx_dispatch_count() == qb_s + 1u,
+                  "MLA packed_q_b_idx strided must increment dispatch count");
+            check(bits_equal(qbs_p, qbs_u) && bits_equal(*iqs_p, *iqs_u),
+                  "MLA packed_q_b_idx strided input 0-ULP mismatch");
+        }
+
+        // 4. Negative fallbacks: Dense weights (HCA + MLA) + CPU device (dense & packed) + non-128-aligned indexer_wk
+        {
+            auto w_hca_dense = make_hca_weights(hca_cfg, false, 8103);
+            vf::bailing::pack_fp8_parts(
+                w_hca_dense.packed_compressor,
+                std::array{&w_hca_dense.compressor_linear_wkv, &w_hca_dense.compressor_linear_wgate});
+            check(w_hca_dense.packed_compressor.out_dim == 0,
+                  "Dense HCA compressor must not pack into packed_compressor");
+
+            auto w_mla_dense = make_mla_weights(mla_cfg, false, 8105);
+            vf::bailing::pack_fp8_parts(
+                w_mla_dense.packed_qkv,
+                std::array{&w_mla_dense.q_a_proj, &w_mla_dense.indexer_wk, &w_mla_dense.kv_a_proj_with_mqa},
+                false);
+            vf::bailing::pack_fp8_parts(
+                w_mla_dense.packed_q_b_idx,
+                std::array{&w_mla_dense.q_b_proj, &w_mla_dense.indexer_wq_b},
+                false);
+            check(w_mla_dense.packed_qkv.out_dim == 0 && w_mla_dense.packed_q_b_idx.out_dim == 0,
+                  "Dense MLA weights must not pack into packed_qkv or packed_q_b_idx");
+
+            ScopedDevice cpu_guard(mx::Device::cpu);
+            Array x_cpu = rand_bf16({2, hca_cfg.hidden_size}, rng, 0.25f);
+            Array qr_cpu = rand_bf16({2, mla_cfg.mla_q_lora_rank}, rng, 0.25f);
+            mx::eval({x_cpu, qr_cpu});
+            const uint64_t c0 = hca_packed_compressor_dispatch_count();
+            const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+            const uint64_t qb_0 = mla_packed_qb_idx_dispatch_count();
+            auto [vc, gc] = ernie55_project_hca_compressor(x_cpu, w_hca_dense, true);
+            auto [vp_cpu, gp_cpu] = ernie55_project_hca_compressor(x_cpu, w_hca_packed, true);
+            auto [qap_cpu, ikp_cpu, kvap_cpu] = ernie55_project_mla_qkv_ik(x_cpu, w_mla_packed, mla_cfg, true);
+            auto [qbp_cpu, iqp_cpu] = ernie55_project_mla_qb_idx(qr_cpu, w_mla_packed, q_b_width, true, true);
+            mx::eval({vc, gc, vp_cpu, gp_cpu, qap_cpu, ikp_cpu, kvap_cpu, qbp_cpu, *iqp_cpu});
+            check(hca_packed_compressor_dispatch_count() == c0 &&
+                  mla_packed_qkv3_dispatch_count() == q3_0 &&
+                  mla_packed_qb_idx_dispatch_count() == qb_0 &&
+                  vc.shape() == mx::Shape({2, hca_cfg.head_dim}) &&
+                  gc.shape() == mx::Shape({2, hca_cfg.head_dim}) &&
+                  vp_cpu.shape() == mx::Shape({2, hca_cfg.head_dim}) &&
+                  qap_cpu.shape() == mx::Shape({2, mla_cfg.mla_q_lora_rank}) &&
+                  qbp_cpu.shape() == mx::Shape({2, q_b_width}),
+                  "CPU default device fallback must record 0 packed dispatches for dense and packed weights");
+        }
+        {
+            auto mla_unaligned = mla_cfg;
+            mla_unaligned.index_head_dim = 64;
+            auto w_unaligned = make_mla_weights(mla_unaligned, true, 8104);
+            w_unaligned.indexer_wk = rand_fp8_lw(64, mla_unaligned.hidden_size, rng, 0.12f);
+            auto w_unaligned_ref = w_unaligned;
+            vf::bailing::pack_fp8_parts(
+                w_unaligned.packed_qkv,
+                std::array{&w_unaligned.q_a_proj, &w_unaligned.indexer_wk, &w_unaligned.kv_a_proj_with_mqa},
+                false);
+            check(w_unaligned.packed_qkv.out_dim == 0,
+                  "Non-128-aligned indexer_wk must decline 3-way pack_fp8_parts");
+            vf::bailing::pack_fp8_parts(
+                w_unaligned.packed_qkv,
+                std::array{&w_unaligned.q_a_proj, &w_unaligned.kv_a_proj_with_mqa},
+                false);
+            check(w_unaligned.packed_qkv.out_dim == mla_unaligned.mla_q_lora_rank + kv_a_width,
+                  "2-way fallback must pack q_a_proj + kv_a_proj_with_mqa");
+            Array x = rand_bf16({2, mla_unaligned.hidden_size}, rng, 0.25f);
+            mx::eval(x);
+            const uint64_t q3_0 = mla_packed_qkv3_dispatch_count();
+            auto [qa, ik, kva] = ernie55_project_mla_qkv_ik(x, w_unaligned, mla_unaligned, true);
+            auto [qa_ref, ik_ref, kva_ref] = ernie55_project_mla_qkv_ik(x, w_unaligned_ref, mla_unaligned, true);
+            mx::eval({qa, ik, kva, qa_ref, ik_ref, kva_ref});
+            check(mla_packed_qkv3_dispatch_count() == q3_0 &&
+                  ik.shape() == mx::Shape({2, 64}) &&
+                  bits_equal(qa, qa_ref) && bits_equal(ik, ik_ref) && bits_equal(kva, kva_ref),
+                  "2-way fallback must record 0 packed_qkv3 dispatches and match unpacked at 0-ULP");
+        }
+    }
+
+    std::cout << "[PASS] test_packed_hca_compressor_and_mla_indexer_0ulp\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -4710,6 +5214,7 @@ int main() {
     test_radix_chunk_loop_0ulp_and_guards();
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
+    test_packed_hca_compressor_and_mla_indexer_0ulp();
 
     mx::synchronize();
 

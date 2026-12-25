@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -197,6 +198,7 @@ struct Ernie55AttnConfig {
 
 struct Ernie55HcaWeights {
     LinearWeight packed_qkv;
+    LinearWeight packed_compressor;
     LinearWeight linear_q_down_proj;       // [q_lora_rank, hidden_size]
     Array q_layernorm;                     // [q_lora_rank] BF16
     LinearWeight linear_q_up_proj;         // [num_attention_heads * head_dim, q_lora_rank]
@@ -272,6 +274,7 @@ struct Ernie55HcaWeights {
 
 struct Ernie55MlaDsaWeights {
     LinearWeight packed_qkv;
+    LinearWeight packed_q_b_idx;
     LinearWeight q_a_proj;               // [mla_q_lora_rank, hidden_size]
     Array q_a_layernorm;                 // [mla_q_lora_rank] BF16
     LinearWeight q_b_proj;               // [H * (nope + rope), mla_q_lora_rank]
@@ -3408,6 +3411,123 @@ inline Array hca_core_attention_from_proj(const Ernie55AttnConfig& cfg,
     return hca_attention_single_lane(cfg, w, state, q_rot, swa, start_pos, exact_lanes);
 }
 
+// Set VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ=0 to split packed HCA compressor,
+// MLA 3-way Q/indexer-K/KV, and MLA Q_b/indexer-Q projections into separate launches.
+inline bool ernie55_packed_attn_proj_enabled() {
+    if (mx::default_device() != mx::Device::gpu) return false;
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
+inline std::atomic<uint64_t>& hca_packed_compressor_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t hca_packed_compressor_dispatch_count() {
+    return hca_packed_compressor_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& mla_packed_qkv3_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t mla_packed_qkv3_dispatch_count() {
+    return mla_packed_qkv3_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& mla_packed_qb_idx_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t mla_packed_qb_idx_dispatch_count() {
+    return mla_packed_qb_idx_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::array<Array, 2> ernie55_project_hca_compressor(const Array& x,
+                                                           const Ernie55HcaWeights& w,
+                                                           bool exact_lanes) {
+    if (w.packed_compressor.out_dim == 0) {
+        return {ernie55_linear(x, w.compressor_linear_wkv, exact_lanes, mx::float32),
+                ernie55_linear(x, w.compressor_linear_wgate, exact_lanes, mx::float32)};
+    }
+    const int width = w.packed_compressor.out_dim / 2;
+    if (!ernie55_packed_attn_proj_enabled() || (!exact_lanes && x.shape(0) >= 16)) {
+        return {ernie55_linear(x, vf::bailing::fp8_part_view(w.packed_compressor, 0, width),
+                               exact_lanes, mx::float32),
+                ernie55_linear(x, vf::bailing::fp8_part_view(w.packed_compressor, width, w.packed_compressor.out_dim),
+                               exact_lanes, mx::float32)};
+    }
+    if (x.shape(0) > 0) {
+        hca_packed_compressor_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return vf::bailing::project_fp8_parts(
+        x, w.packed_compressor,
+        std::array{&w.compressor_linear_wkv, &w.compressor_linear_wgate},
+        exact_lanes, mx::float32);
+}
+
+inline std::array<Array, 3> ernie55_project_mla_qkv_ik(const Array& x,
+                                                       const Ernie55MlaDsaWeights& w,
+                                                       const Ernie55AttnConfig& cfg,
+                                                       bool exact_lanes) {
+    const int q_w = cfg.mla_q_lora_rank;
+    const int ik_w = cfg.index_head_dim;
+    const int kv_w = cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim;
+    if (w.packed_qkv.out_dim == q_w + ik_w + kv_w) {
+        if (!ernie55_packed_attn_proj_enabled() || (!exact_lanes && x.shape(0) >= 16)) {
+            return {ernie55_linear(x, vf::bailing::fp8_part_view(w.packed_qkv, 0, q_w),
+                                   exact_lanes, mx::bfloat16),
+                    ernie55_linear(x, vf::bailing::fp8_part_view(w.packed_qkv, q_w, q_w + ik_w),
+                                   exact_lanes, mx::bfloat16),
+                    ernie55_linear(x, vf::bailing::fp8_part_view(w.packed_qkv, q_w + ik_w, q_w + ik_w + kv_w),
+                                   exact_lanes, mx::bfloat16)};
+        }
+        if (x.shape(0) > 0) {
+            mla_packed_qkv3_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        }
+        const int rows = x.shape(0);
+        auto [q_ik, kv_a] = vf::bailing::fp8_block_split2_metal(
+            x, w.packed_qkv.weight, w.packed_qkv.scales, q_w + ik_w);
+        return {mx::slice(q_ik, {0, 0}, {rows, q_w}),
+                mx::slice(q_ik, {0, q_w}, {rows, q_w + ik_w}),
+                std::move(kv_a)};
+    }
+    auto [q_a, kv_a] = ernie55_project_qkv(x, w.packed_qkv, w.q_a_proj,
+                                           w.kv_a_proj_with_mqa, q_w, exact_lanes);
+    Array ik_raw = ernie55_linear(x, w.indexer_wk, exact_lanes, mx::bfloat16);
+    return {std::move(q_a), std::move(ik_raw), std::move(kv_a)};
+}
+
+inline std::pair<Array, std::optional<Array>> ernie55_project_mla_qb_idx(
+    const Array& qr, const Ernie55MlaDsaWeights& w, int q_b_width,
+    bool any_sparse, bool exact_lanes) {
+    if (w.packed_q_b_idx.out_dim == 0) {
+        Array q_b = ernie55_linear(qr, w.q_b_proj, exact_lanes, mx::bfloat16);
+        if (!any_sparse) return {std::move(q_b), std::nullopt};
+        return {std::move(q_b), ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16)};
+    }
+    if (!any_sparse) {
+        return {ernie55_linear(qr, vf::bailing::fp8_part_view(w.packed_q_b_idx, 0, q_b_width),
+                               exact_lanes, mx::bfloat16),
+                std::nullopt};
+    }
+    if (!ernie55_packed_attn_proj_enabled() || (!exact_lanes && qr.shape(0) >= 16)) {
+        return {ernie55_linear(qr, vf::bailing::fp8_part_view(w.packed_q_b_idx, 0, q_b_width),
+                               exact_lanes, mx::bfloat16),
+                ernie55_linear(qr, vf::bailing::fp8_part_view(w.packed_q_b_idx, q_b_width, w.packed_q_b_idx.out_dim),
+                               exact_lanes, mx::bfloat16)};
+    }
+    if (qr.shape(0) > 0) {
+        mla_packed_qb_idx_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    auto [q_b, iq_raw] = vf::bailing::fp8_block_split2_metal(
+        qr, w.packed_q_b_idx.weight, w.packed_q_b_idx.scales, q_b_width);
+    return {std::move(q_b), std::move(iq_raw)};
+}
+
 // Compress x [T, hidden_size] into HCA state, update SWA ring, and return [T, H, D] after
 // attention, VHA post-mixing, and inverse RoPE.
 inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
@@ -3422,8 +3542,7 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, x.dtype());
     }
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    Array v_new = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
-    Array g_proj = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
+    auto [v_new, g_proj] = ernie55_project_hca_compressor(x_bf16, w, exact_lanes);
     const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
         cfg.qk_rope_head_dim, cfg.compress_rope_theta,
         cfg.original_max_position_embeddings, cfg.yarn_factor,
@@ -3513,8 +3632,7 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false, cfg.rms_norm_eps);
 
     // Hoist lane-independent KV and compressor projections out of the lane loop.
-    Array v_all = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
-    Array g_all = ernie55_linear(x_bf16, w.compressor_linear_wgate, exact_lanes, mx::float32);
+    auto [v_all, g_all] = ernie55_project_hca_compressor(x_bf16, w, exact_lanes);
     Array swa_kv_all = hca_kv_rms_norm_rope(
         kv, w.kv_layernorm, yarn_freqs, positions,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
@@ -4534,13 +4652,20 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
     if (positions.size() != static_cast<size_t>(rows)) {
         throw std::invalid_argument("ERNIE 5.5 attention cohort row count mismatch");
     }
+    bool any_sparse = false;
+    const int bypass_limit = cfg.mla_max_selected();
+    for (int lane = 0; lane < width; ++lane) {
+        if (start_positions[lane] + row_counts[lane] > bypass_limit) {
+            any_sparse = true;
+            break;
+        }
+    }
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    auto [q_a, kv_a_all] = ernie55_project_qkv(x_bf16, w.packed_qkv, w.q_a_proj,
-                                                w.kv_a_proj_with_mqa, cfg.mla_q_lora_rank,
-                                                exact_lanes);
+    auto [q_a, ik_raw_all, kv_a_all] = ernie55_project_mla_qkv_ik(x_bf16, w, cfg, exact_lanes);
     Array qr = rms_norm(q_a, w.q_a_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-    Array q_b = ernie55_linear(qr, w.q_b_proj, exact_lanes, mx::bfloat16);
     const int q_head_dim = cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim;
+    const int q_b_width = cfg.mla_num_attention_heads * q_head_dim;
+    auto [q_b, iq_raw_flat] = ernie55_project_mla_qb_idx(qr, w, q_b_width, any_sparse, exact_lanes);
     Array q_heads = mx::reshape(q_b, {rows, cfg.mla_num_attention_heads, q_head_dim});
     Array q_nope = mx::slice(q_heads, {0, 0, 0},
                              {rows, cfg.mla_num_attention_heads, cfg.mla_qk_nope_head_dim});
@@ -4556,7 +4681,6 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
         kv_a_all, w.kv_a_layernorm, plain_freqs, positions,
         cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, cfg.rms_norm_eps);
 
-    Array ik_raw_all = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
     Array ik_had_all = indexer_k_ln_rope_hadamard(
         ik_raw_all, w.indexer_k_norm_weight, w.indexer_k_norm_bias, idx_freqs, positions,
         cfg.index_rope_dim, cfg.index_layer_norm_eps);
@@ -4564,20 +4688,10 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
     auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
     Array q_abs_all = mla_absorb_matmul(q_nope, w_uk, exact_lanes);
 
-    bool any_sparse = false;
-    const int bypass_limit = cfg.mla_max_selected();
-    for (int lane = 0; lane < width; ++lane) {
-        if (start_positions[lane] + row_counts[lane] > bypass_limit) {
-            any_sparse = true;
-            break;
-        }
-    }
     std::optional<Array> iq_had_all;
     std::optional<Array> u_all;
     if (any_sparse) {
-        Array iq_raw_all = mx::reshape(
-            ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16),
-            {rows, cfg.index_n_heads, cfg.index_head_dim});
+        Array iq_raw_all = mx::reshape(*iq_raw_flat, {rows, cfg.index_n_heads, cfg.index_head_dim});
         iq_had_all = indexer_q_rope_hadamard(iq_raw_all, idx_freqs, positions, cfg.index_rope_dim);
         const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
         u_all = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
