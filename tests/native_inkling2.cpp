@@ -4964,6 +4964,22 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
                           qr_sink_prep_1p_calls.load(), attn_decode_detail::nax_remote_launches};
     };
     const auto before = statistics();
+    {
+        const char* prior = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        const std::optional<std::string> saved = prior ? std::optional<std::string>(prior) : std::nullopt;
+        struct RestoreSkipEnv {
+            std::optional<std::string> saved;
+            ~RestoreSkipEnv() {
+                if (saved) setenv("VESPERFORGE_SKIP_DECODE_PREWARM", saved->c_str(), 1);
+                else unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+            }
+        } const env_guard{saved};
+        setenv("VESPERFORGE_SKIP_DECODE_PREWARM", "1", 1);
+        (void)pipeline_counter::take();
+        prewarm_decode(model);
+        check(pipeline_counter::take().empty(), "VESPERFORGE_SKIP_DECODE_PREWARM=1 built a pipeline");
+        check(statistics() == before, "VESPERFORGE_SKIP_DECODE_PREWARM=1 changed request statistics");
+    }
     prewarm_decode(model);
     check(statistics() == before, "the decode prewarm changed request statistics");
 

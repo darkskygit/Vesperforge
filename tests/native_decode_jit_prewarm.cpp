@@ -16,9 +16,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+
+extern char** environ;
 
 namespace {
 using namespace vf;
@@ -778,11 +783,440 @@ void test_flash_decode_prewarm() {
     check_grouped_flash_fold(model);
 }
 
+vf::inkling2::NativeConfig make_inkling2_test_config(bool with_mtp) {
+    auto c = vf::inkling2::Inkling2Config::mini_synthetic();
+    c.has_mtp = with_mtp;
+    vf::inkling2::NativeConfig nc{};
+    nc.vocab_size = c.vocab_size;
+    nc.unpadded_vocab_size = c.unpadded_vocab_size;
+    nc.hidden_size = c.hidden_size;
+    nc.num_hidden_layers = c.num_hidden_layers;
+    nc.max_position_embeddings = c.max_position_embeddings;
+    nc.num_attention_heads = c.num_attention_heads;
+    nc.num_key_value_heads = c.num_key_value_heads;
+    nc.head_dim = c.head_dim;
+    nc.sliding_window_size = c.sliding_window_size;
+    nc.swa_ring_slack = c.swa_ring_slack;
+    nc.sconv_kernel_size = c.sconv_kernel_size;
+    nc.d_rel = c.d_rel;
+    nc.rel_extent = c.rel_extent;
+    nc.log_scaling_n_floor = c.log_scaling_n_floor;
+    nc.n_layers_per_attn_res_block = c.n_layers_per_attn_res_block;
+    nc.core_start = c.core_start;
+    nc.core_end = c.core_end;
+    nc.num_passes = c.num_passes;
+    nc.gate_rank = c.gate_rank;
+    nc.n_routed_experts = c.n_routed_experts;
+    nc.num_experts_per_tok = c.num_experts_per_tok;
+    nc.intermediate_size = c.intermediate_size;
+    nc.nvfp4_layer_count = c.nvfp4_layer_count;
+    nc.kv_page_rows = c.kv_page_rows;
+    nc.has_mtp = with_mtp ? 1 : 0;
+    nc.mtp_num_layers = with_mtp ? c.mtp_num_layers : 0;
+    nc.mtp_intermediate_size = with_mtp ? c.mtp_intermediate_size : 0;
+    nc.mtp_block_size = with_mtp ? c.mtp_block_size : 0;
+    nc.mtp_markov_rank = with_mtp ? c.mtp_markov_rank : 0;
+    for (int i = 0; i < 4; ++i) {
+        nc.mtp_target_layer_ids[i] = with_mtp ? c.mtp_target_layer_ids[i] : 0;
+    }
+    nc.rms_norm_eps = c.rms_norm_eps;
+    nc.final_logit_softcapping = c.final_logit_softcapping;
+    nc.qk_l2_clip_threshold = c.qk_l2_clip_threshold;
+    nc.rel_l2_clip_threshold = c.rel_l2_clip_threshold;
+    nc.log_scaling_alpha = c.log_scaling_alpha;
+    nc.route_scale = c.route_scale;
+    nc.mlp_gate_softcap = c.mlp_gate_softcap;
+    nc.mlp_up_softcap = c.mlp_up_softcap;
+    nc.mtp_rope_theta = with_mtp ? c.mtp_rope_theta : 0.0f;
+    return nc;
+}
+
+void load_synthetic_inkling2_weights(void* handle, const vf::inkling2::Inkling2Config& c,
+                                     char* err, size_t err_cap) {
+    auto send_bf16 = [&](const std::string& name, std::initializer_list<int32_t> dims,
+                         uint32_t seed, bool mtp = false) {
+        std::vector<int32_t> shape(dims);
+        size_t count = 1;
+        for (int32_t dim : shape) count *= static_cast<size_t>(dim);
+        std::vector<uint16_t> buf(count);
+        for (size_t i = 0; i < count; ++i) {
+            const float v =
+                0.02f * static_cast<float>((static_cast<uint32_t>(i * 131 + seed) % 17) - 8) / 8.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            buf[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        vf::inkling2::TensorView tv{buf.data(), buf.size() * 2, shape.data(), shape.size(), 0};
+        const int rc = mtp ? vf_inkling2_text_load_mtp_tensor(handle, name.c_str(), &tv, err, err_cap)
+                           : vf_inkling2_text_load_tensor(handle, name.c_str(), &tv, err, err_cap);
+        check(rc == 0, name + ": " + err);
+    };
+    auto send_f32 = [&](const std::string& name, std::initializer_list<int32_t> dims, uint32_t seed) {
+        std::vector<int32_t> shape(dims);
+        size_t count = 1;
+        for (int32_t dim : shape) count *= static_cast<size_t>(dim);
+        std::vector<float> buf(count);
+        for (size_t i = 0; i < count; ++i) {
+            buf[i] =
+                0.05f * static_cast<float>((static_cast<uint32_t>(i * 97 + seed) % 19) - 9) / 9.0f;
+        }
+        vf::inkling2::TensorView tv{buf.data(), buf.size() * 4, shape.data(), shape.size(), 1};
+        check(vf_inkling2_text_load_tensor(handle, name.c_str(), &tv, err, err_cap) == 0,
+              name + ": " + err);
+    };
+
+    const int d = c.hidden_size;
+    send_bf16("model.llm.embed.weight", {c.vocab_size, d}, 1);
+    send_bf16("model.llm.embed_norm.weight", {d}, 2);
+    send_bf16("model.llm.norm.weight", {d}, 3);
+    send_bf16("model.llm.unembed.weight", {c.unpadded_vocab_size, d}, 4);
+    send_f32("model.llm.attn_res.output_query", {d}, 5);
+    send_f32("model.llm.middle_cycle_cross_pass_queries", {2 * c.core_len(), d}, 6);
+    send_f32("model.llm.middle_cycle_cross_pass_kv_queries", {2 * c.core_len(), d}, 7);
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+        const bool global = c.is_global_physical_layer(l);
+        if (l > 0) {
+            if (global) {
+                send_f32("model.llm.attn_res.attn_queries." + std::to_string(l - 1), {3, d}, 10 + l);
+            } else {
+                send_f32("model.llm.attn_res.attn_queries." + std::to_string(l - 1), {d}, 10 + l);
+            }
+        }
+        send_f32("model.llm.attn_res.mlp_queries." + std::to_string(l), {d}, 40 + l);
+        const std::string p = "model.llm.layers." + std::to_string(l) + ".";
+        if (global) {
+            send_bf16(p + "q_input_norm.weight", {d}, 100 + l);
+            send_bf16(p + "k_input_norm.weight", {d}, 110 + l);
+            send_bf16(p + "v_input_norm.weight", {d}, 120 + l);
+            send_bf16(p + "attn.k_sconv.static_w", {c.sconv_kernel_size, c.kv_dim()}, 130 + l);
+            send_bf16(p + "attn.k_sconv.weight_proj", {c.num_key_value_heads * c.sconv_kernel_size, d}, 140 + l);
+            send_bf16(p + "attn.v_sconv.static_w", {c.sconv_kernel_size, c.kv_dim()}, 150 + l);
+            send_bf16(p + "attn.v_sconv.weight_proj", {c.num_key_value_heads * c.sconv_kernel_size, d}, 160 + l);
+        } else {
+            send_bf16(p + "attn_norm.weight", {d}, 170 + l);
+            send_bf16(p + "attn.k_sconv.weight", {c.kv_dim(), 1, c.sconv_kernel_size}, 180 + l);
+            send_bf16(p + "attn.v_sconv.weight", {c.kv_dim(), 1, c.sconv_kernel_size}, 190 + l);
+        }
+        send_bf16(p + "mlp_norm.weight", {d}, 200 + l);
+        send_bf16(p + "attn_sconv.weight", {d, 1, c.sconv_kernel_size}, 210 + l);
+        send_bf16(p + "mlp_sconv.weight", {d, 1, c.sconv_kernel_size}, 220 + l);
+        send_bf16(p + "attn.wq_du.weight", {c.q_dim(), d}, 230 + l);
+        send_bf16(p + "attn.wk_dv.weight", {c.kv_dim(), d}, 240 + l);
+        send_bf16(p + "attn.wv_dv.weight", {c.kv_dim(), d}, 250 + l);
+        send_bf16(p + "attn.wr_du.weight", {c.rel_proj_in_dim(), d}, 260 + l);
+        send_bf16(p + "attn.gate_attn.weight", {c.q_dim(), d}, 270 + l);
+        send_bf16(p + "attn.attn_sink_proj.weight", {c.num_attention_heads, d}, 280 + l);
+        send_bf16(p + "attn.wo_ud.weight", {d, c.q_dim()}, 290 + l);
+        send_bf16(p + "attn.q_l2_clip.scale", {c.num_attention_heads, c.head_dim}, 300 + l);
+        send_bf16(p + "attn.rel_l2_clip.scale", {c.num_attention_heads, c.d_rel}, 310 + l);
+        send_bf16(p + "attn.rel_logits_proj.proj", {c.d_rel, c.rel_extent}, 320 + l);
+        send_bf16(p + "mlp.gate.weight", {c.n_routed_experts, d}, 330 + l);
+        send_f32(p + "mlp.gate.bias", {c.n_routed_experts}, 340 + l);
+        if (c.is_core_physical_layer(l)) {
+            for (const char* b : {"attn", "k", "v", "mlp"}) {
+                const std::string cp = p + "controllers." + b + ".";
+                send_bf16(cp + "down_weight", {c.gate_rank, 2 * d}, 350 + l);
+                send_bf16(cp + "gain_weight", {d, c.gate_rank}, 360 + l);
+                send_bf16(cp + "forget_weight", {d, c.gate_rank}, 370 + l);
+            }
+        }
+        for (int proj = 0; proj < 2; ++proj) {
+            const int out_dim = proj == 0 ? 2 * c.intermediate_size : d;
+            const int in_dim = proj == 0 ? d : c.intermediate_size;
+            if (c.is_nvfp4_layer(l)) {
+                std::vector<uint8_t> w(static_cast<size_t>(c.n_routed_experts) * out_dim * (in_dim / 2), 0x11);
+                std::vector<uint8_t> s(static_cast<size_t>(c.n_routed_experts) * out_dim * (in_dim / 16), 0x38);
+                std::vector<float> a(static_cast<size_t>(c.n_routed_experts), 1.0f);
+                int32_t wd[3] = {c.n_routed_experts, out_dim, in_dim / 2};
+                int32_t sd[3] = {c.n_routed_experts, out_dim, in_dim / 16};
+                int32_t ad[1] = {c.n_routed_experts};
+                vf::inkling2::TensorView wv{w.data(), w.size(), wd, 3, 2};
+                vf::inkling2::TensorView sv{s.data(), s.size(), sd, 3, 2};
+                vf::inkling2::TensorView av{a.data(), a.size() * 4, ad, 1, 1};
+                check(vf_inkling2_text_load_expert_nvfp4(handle, l, proj, &wv, &sv, &av, 448.0f, err, err_cap) == 0,
+                      std::string("nvfp4: ") + err);
+            } else {
+                std::vector<uint8_t> w(static_cast<size_t>(c.n_routed_experts) * out_dim * in_dim, 0x10);
+                std::vector<uint8_t> s(static_cast<size_t>(c.n_routed_experts) * out_dim * (in_dim / 32), 0x7f);
+                int32_t wd[3] = {c.n_routed_experts, out_dim, in_dim};
+                int32_t sd[3] = {c.n_routed_experts, out_dim, in_dim / 32};
+                vf::inkling2::TensorView wv{w.data(), w.size(), wd, 3, 2};
+                vf::inkling2::TensorView sv{s.data(), s.size(), sd, 3, 2};
+                check(vf_inkling2_text_load_expert_mxfp8(handle, l, proj, &wv, &sv, err, err_cap) == 0,
+                      std::string("mxfp8: ") + err);
+            }
+        }
+    }
+    if (!c.has_mtp) {
+        return;
+    }
+    send_bf16("fuse_weight", {4, 4}, 500, true);
+    send_bf16("mask_embed", {d}, 501, true);
+    send_bf16("norm.weight", {d}, 502, true);
+    send_bf16("markov_head.dflare_norm.weight", {d}, 503, true);
+    send_bf16("markov_head.markov_w1.weight", {c.unpadded_vocab_size, c.mtp_markov_rank}, 504, true);
+    send_bf16("markov_head.rnn_proj.weight", {3 * c.mtp_markov_rank, 2 * c.mtp_markov_rank + 2 * d}, 505, true);
+    send_bf16("markov_head.rnn_proj.bias", {3 * c.mtp_markov_rank}, 506, true);
+    send_bf16("markov_head.hidden_out.weight", {d, c.mtp_markov_rank}, 507, true);
+    send_bf16("markov_head.hidden_out.bias", {d}, 508, true);
+    for (int l = 0; l < c.mtp_num_layers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        send_bf16(p + "dflare_norm.weight", {d}, 600 + l, true);
+        send_bf16(p + "input_layernorm.weight", {d}, 610 + l, true);
+        send_bf16(p + "post_attention_layernorm.weight", {d}, 620 + l, true);
+        send_bf16(p + "self_attn.q_proj.weight", {c.q_dim(), d}, 630 + l, true);
+        send_bf16(p + "self_attn.k_proj.weight", {c.kv_dim(), d}, 640 + l, true);
+        send_bf16(p + "self_attn.v_proj.weight", {c.kv_dim(), d}, 650 + l, true);
+        send_bf16(p + "self_attn.k_proj_ctx.weight", {c.kv_dim(), d}, 660 + l, true);
+        send_bf16(p + "self_attn.v_proj_ctx.weight", {c.kv_dim(), d}, 670 + l, true);
+        send_bf16(p + "self_attn.o_proj.weight", {d, c.q_dim()}, 680 + l, true);
+        send_bf16(p + "self_attn.q_norm.weight", {c.head_dim}, 690 + l, true);
+        send_bf16(p + "self_attn.k_norm.weight", {c.head_dim}, 700 + l, true);
+        send_bf16(p + "self_attn.k_norm_ctx.weight", {c.head_dim}, 710 + l, true);
+        send_bf16(p + "mlp.gate_proj.weight", {c.mtp_intermediate_size, d}, 720 + l, true);
+        send_bf16(p + "mlp.up_proj.weight", {c.mtp_intermediate_size, d}, 730 + l, true);
+        send_bf16(p + "mlp.down_proj.weight", {d, c.mtp_intermediate_size}, 740 + l, true);
+    }
+}
+
+bool is_inkling2_prewarm_kernel(std::string_view name) {
+    return name.find("vf_inkling2_decode_split_p1") != std::string_view::npos ||
+           name.find("vf_inkling2_decode_split_p2") != std::string_view::npos ||
+           name.find("vf_inkling2_swa_batch_p1") != std::string_view::npos ||
+           name.find("vf_inkling2_paged_decode_split_p1") != std::string_view::npos ||
+           name.find("vf_inkling2_global_partial_") != std::string_view::npos ||
+           name.find("vf_inkling2_global_merge") != std::string_view::npos ||
+           name.find("vf_inkling2_dense_linear_exact") != std::string_view::npos ||
+           name.find("vf_inkling2_markov_argmax_p") != std::string_view::npos;
+}
+
+void write_logits_file(const std::string& path, const std::vector<float>& logits) {
+    std::FILE* out = std::fopen(path.c_str(), "wb");
+    check(out != nullptr, "could not open logits output " + path);
+    const size_t wrote = std::fwrite(logits.data(), sizeof(float), logits.size(), out);
+    std::fclose(out);
+    check(wrote == logits.size(), "short write to logits output " + path);
+}
+
+std::vector<float> read_logits_file(const std::string& path) {
+    std::FILE* in = std::fopen(path.c_str(), "rb");
+    check(in != nullptr, "could not open logits file " + path);
+    check(std::fseek(in, 0, SEEK_END) == 0, "fseek failed");
+    const long bytes = std::ftell(in);
+    check(bytes > 0 && (bytes % static_cast<long>(sizeof(float))) == 0, "invalid logits file size");
+    std::rewind(in);
+    std::vector<float> logits(static_cast<size_t>(bytes) / sizeof(float));
+    const size_t read = std::fread(logits.data(), sizeof(float), logits.size(), in);
+    std::fclose(in);
+    check(read == logits.size(), "short read from logits file " + path);
+    return logits;
+}
+
+void run_inkling2_overlap_child(const std::string& mode, const std::string& logits_out) {
+    pipeline_counter::install();
+    char err[512]{};
+
+    if (mode == "early") {
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        const auto nc = make_inkling2_test_config(true);
+        void* handle = nullptr;
+        check(vf_inkling2_model_new(&nc, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+              std::string("early vf_inkling2_model_new failed: ") + err);
+        check(static_cast<const vf::Model*>(handle)->load_prewarm.launched,
+              "early case did not launch load_prewarm");
+        vf_text_model_free(handle);
+        return;
+    }
+    if (mode == "failed") {
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        const auto nc = make_inkling2_test_config(true);
+        void* handle = nullptr;
+        check(vf_inkling2_model_new(&nc, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+              std::string("failed vf_inkling2_model_new failed: ") + err);
+        check(static_cast<const vf::Model*>(handle)->load_prewarm.launched,
+              "failed case did not launch load_prewarm");
+        check(vf_inkling2_finish(handle, err, sizeof(err)) != 0,
+              "incomplete Inkling 2 finish must fail");
+        check(!static_cast<const vf::Model*>(handle)->load_prewarm.worker.joinable(),
+              "failed Inkling 2 finish left load_prewarm worker joinable");
+        vf_text_model_free(handle);
+        return;
+    }
+
+    const bool with_mtp = (mode != "no_mtp" && mode != "no_mtp_serial");
+    const bool is_skip = (mode == "skip");
+    const bool is_overlap = (mode == "overlap" || mode == "no_mtp");
+    if (is_skip) {
+        setenv("VESPERFORGE_SKIP_DECODE_PREWARM", "1", 1);
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+    } else {
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", is_overlap ? "1" : "0", 1);
+    }
+
+    const auto nc = make_inkling2_test_config(with_mtp);
+    const auto c = nc.config();
+    const uint64_t wide_before = vf::inkling2::dense_linear_wide_calls;
+    const uint64_t nax_before = vf::inkling2::attn_decode_detail::nax_remote_launches;
+    (void)pipeline_counter::take();
+
+    void* handle = nullptr;
+    check(vf_inkling2_model_new(&nc, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+          std::string("vf_inkling2_model_new failed: ") + err);
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    check(model.load_prewarm.launched == is_overlap,
+          "unexpected load_prewarm.launched state for mode=" + mode);
+
+    load_synthetic_inkling2_weights(handle, c, err, sizeof(err));
+    check(vf_inkling2_finish(handle, err, sizeof(err)) == 0,
+          std::string("vf_inkling2_finish failed: ") + err);
+    check(vf::inkling2::dense_linear_wide_calls == wide_before &&
+              vf::inkling2::attn_decode_detail::nax_remote_launches == nax_before,
+          "Inkling 2 load prewarm perturbed thread-local counters in mode=" + mode);
+
+    const auto load_pipelines = pipeline_counter::take();
+    const bool built_prewarm_at_load = std::any_of(
+        load_pipelines.begin(), load_pipelines.end(),
+        [](const std::string& name) { return is_inkling2_prewarm_kernel(name); });
+    if (is_skip) {
+        check(!built_prewarm_at_load,
+              "VESPERFORGE_SKIP_DECODE_PREWARM=1 compiled decode prewarm kernels during load");
+    } else {
+        if (is_overlap) {
+            check(model.load_prewarm.completed.load(std::memory_order_acquire),
+                  "overlap load_prewarm did not complete before finish returned");
+        }
+        check(built_prewarm_at_load,
+              "load prewarm built no decode prewarm pipelines in mode=" + mode);
+        vf::inkling2::prewarm_decode(*model.inkling2);
+        check(pipeline_counter::take().empty(),
+              "repeated prewarm_decode built pipelines after finish in mode=" + mode);
+    }
+
+    void* session = nullptr;
+    check(vf_text_session_new(handle, &session, err, sizeof(err)) == 0 && session != nullptr,
+          std::string("vf_text_session_new failed: ") + err);
+    std::vector<float> all_logits;
+    std::vector<float> step_logits(static_cast<size_t>(c.unpadded_vocab_size), 0.0f);
+    uint32_t cur = 1;
+    for (int s = 0; s < 4; ++s) {
+        const int32_t pos[3] = {s, s, s};
+        uint32_t next = 0;
+        (void)pipeline_counter::take();
+        check(vf_text_decode_p(session, &cur, pos, 1, nullptr, 0, step_logits.data(),
+                               step_logits.size(), &next, 0, nullptr, err, sizeof(err)) == 0,
+              std::string("vf_text_decode_p failed: ") + err);
+        const auto step_built = pipeline_counter::take();
+        if (s == 0) {
+            const bool built_prewarm_at_decode = std::any_of(
+                step_built.begin(), step_built.end(),
+                [](const std::string& name) { return is_inkling2_prewarm_kernel(name); });
+            if (is_skip) {
+                check(built_prewarm_at_decode,
+                      "first decode after VESPERFORGE_SKIP_DECODE_PREWARM=1 did not compile decode kernels");
+            } else {
+                for (const auto& name : step_built) {
+                    check(!is_inkling2_prewarm_kernel(name),
+                          "first decode built prewarmed kernel " + name + " in mode=" + mode);
+                }
+            }
+        } else {
+            check(step_built.empty(),
+                  "steady decode step " + std::to_string(s) + " built pipelines in mode=" + mode);
+        }
+        all_logits.insert(all_logits.end(), step_logits.begin(), step_logits.end());
+        cur = next;
+    }
+    vf_text_session_free(session);
+    vf_text_model_free(handle);
+    if (!logits_out.empty()) {
+        write_logits_file(logits_out, all_logits);
+    }
+}
+
+void spawn_inkling2_case(const char* argv0, const std::string& mode, const std::string& logits_out = {}) {
+    const std::string arg1 = "--inkling2-overlap-case=" + mode;
+    const std::string arg2 = logits_out.empty() ? std::string() : ("--logits-out=" + logits_out);
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>(argv0));
+    argv.push_back(const_cast<char*>(arg1.c_str()));
+    if (!arg2.empty()) {
+        argv.push_back(const_cast<char*>(arg2.c_str()));
+    }
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    const int rc = posix_spawnp(&pid, argv0, nullptr, nullptr, argv.data(), environ);
+    check(rc == 0, "posix_spawnp failed for mode=" + mode);
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid, "waitpid failed for mode=" + mode);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "cold subprocess failed for mode=" + mode + " status=" + std::to_string(status));
+}
+
+void test_inkling2_load_prewarm_overlap(const char* argv0) {
+    char tmpl[] = "/tmp/vf-inkling2-prewarm-XXXXXX";
+    char* dir = mkdtemp(tmpl);
+    check(dir != nullptr, "mkdtemp failed");
+    const std::string base(dir);
+    const std::string overlap_path = base + "/overlap.bin";
+    const std::string serial_path = base + "/serial.bin";
+    const std::string skip_path = base + "/skip.bin";
+    const std::string no_mtp_path = base + "/no_mtp.bin";
+    const std::string no_mtp_serial_path = base + "/no_mtp_serial.bin";
+    struct Cleanup {
+        std::string dir;
+        std::vector<std::string> files;
+        ~Cleanup() {
+            for (const auto& f : files) std::remove(f.c_str());
+            rmdir(dir.c_str());
+        }
+    } const cleanup{base, {overlap_path, serial_path, skip_path, no_mtp_path, no_mtp_serial_path}};
+
+    spawn_inkling2_case(argv0, "early");
+    spawn_inkling2_case(argv0, "failed");
+    spawn_inkling2_case(argv0, "skip", skip_path);
+    spawn_inkling2_case(argv0, "overlap", overlap_path);
+    spawn_inkling2_case(argv0, "serial", serial_path);
+    spawn_inkling2_case(argv0, "no_mtp", no_mtp_path);
+    spawn_inkling2_case(argv0, "no_mtp_serial", no_mtp_serial_path);
+
+    const auto overlap_logits = read_logits_file(overlap_path);
+    const auto serial_logits = read_logits_file(serial_path);
+    const auto skipped_logits = read_logits_file(skip_path);
+    check(overlap_logits.size() == serial_logits.size() &&
+              std::memcmp(overlap_logits.data(), serial_logits.data(),
+                          overlap_logits.size() * sizeof(float)) == 0,
+          "cold overlap load prewarm diverged from serial load prewarm");
+    check(overlap_logits.size() == skipped_logits.size() &&
+              std::memcmp(overlap_logits.data(), skipped_logits.data(),
+                          overlap_logits.size() * sizeof(float)) == 0,
+          "cold VESPERFORGE_SKIP_DECODE_PREWARM=1 diverged from prewarmed decode");
+
+    const auto no_mtp_logits = read_logits_file(no_mtp_path);
+    const auto no_mtp_serial_logits = read_logits_file(no_mtp_serial_path);
+    check(no_mtp_logits.size() == no_mtp_serial_logits.size() &&
+              std::memcmp(no_mtp_logits.data(), no_mtp_serial_logits.data(),
+                          no_mtp_logits.size() * sizeof(float)) == 0,
+          "cold no_mtp overlap load prewarm diverged from serial");
+    std::printf("PASS inkling2 load-time overlap prewarm cold-subprocess (early, failed, skip, overlap, serial, no_mtp, 0-ULP)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc >= 2 && std::string_view(argv[1]).starts_with("--inkling2-overlap-case=")) {
+            const std::string mode = std::string(std::string_view(argv[1]).substr(24));
+            std::string logits_out;
+            if (argc >= 3 && std::string_view(argv[2]).starts_with("--logits-out=")) {
+                logits_out = std::string(std::string_view(argv[2]).substr(13));
+            }
+            run_inkling2_overlap_child(mode, logits_out);
+            return 0;
+        }
         timing_gate = argc == 2 && std::string_view(argv[1]) == "--timing-gate";
         if (argc == 2 && std::string_view(argv[1]) == "--bench-prefill") {
             bench_prefill_kernels();
@@ -795,6 +1229,7 @@ int main(int argc, char** argv) {
         pipeline_counter::install();
         test_qwen27_attention_width_pipelines();
         test_flash_decode_prewarm();
+        test_inkling2_load_prewarm_overlap(argv[0]);
         test_row_exact_qmv_jit_and_parity();
         test_router_logits_jit_and_parity();
         test_glm_mtp_dual_row_sparse_prewarm();

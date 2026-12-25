@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -68,6 +69,8 @@
 #include <string>
 #include <string_view>
 #include <sys/sysctl.h>
+#include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -93,6 +96,77 @@ thread_local std::vector<std::span<const uint32_t>> g_ple_prefill_lookahead;
 uint64_t elapsed_ns(PrefillClock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(PrefillClock::now() - start).count();
 }
+
+// Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip Inkling 2 load-time decode prewarm.
+bool skip_decode_prewarm() {
+    const char* env = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+    return env && std::string_view(env) == "1";
+}
+
+// Set VESPERFORGE_LOAD_PREWARM_OVERLAP=0 to run Inkling 2 decode prewarm serially at finish.
+bool overlap_decode_prewarm_enabled() {
+    if (mx::default_device() != mx::Device::gpu || skip_decode_prewarm()) {
+        return false;
+    }
+    const char* env = std::getenv("VESPERFORGE_LOAD_PREWARM_OVERLAP");
+    return !env || std::string_view(env) != "0";
+}
+
+struct LoadPrewarm {
+    std::thread worker;
+    bool launched = false;
+    std::atomic<bool> completed{false};
+
+    template <typename Fn>
+    void start(Fn&& fn) {
+        join();
+        launched = false;
+        completed.store(false, std::memory_order_relaxed);
+        try {
+            worker = std::thread([this, task = std::forward<Fn>(fn)]() noexcept {
+                struct ClearStreams {
+                    ~ClearStreams() {
+                        try {
+                            vf::clear_thread_streams();
+                        } catch (...) {
+                        }
+                    }
+                } const clear_streams;
+                try {
+                    const auto gpu_stream = vf::mx::default_stream(vf::mx::Device::gpu);
+                    vf::mx::StreamContext stream_ctx(gpu_stream);
+                    vf::track_default_gpu_stream();
+                    task();
+                    completed.store(true, std::memory_order_release);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "vesperforge: load-time decode prewarm failed: %s\n",
+                                 error.what());
+                } catch (...) {
+                    std::fprintf(stderr, "vesperforge: load-time decode prewarm failed\n");
+                }
+            });
+            launched = true;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: load-time decode prewarm thread unavailable: %s\n",
+                         error.what());
+        }
+    }
+
+    void join() noexcept {
+        if (worker.joinable()) {
+            try {
+                worker.join();
+            } catch (const std::system_error& error) {
+                std::fprintf(stderr, "vesperforge: load-time decode prewarm join failed: %s\n",
+                             error.what());
+            }
+        }
+    }
+
+    ~LoadPrewarm() {
+        join();
+    }
+};
 
 // Keep the qualified FP32 selector arithmetic through GPU graph encoding unless MLX TF32
 // was set explicitly (Rust routing) or a certified plan enables TF32 for this prefill.
@@ -202,6 +276,7 @@ struct Model {
     Model(bool yarn_4x, bool dense_27b) : rotary(yarn_4x), dense_27b(dense_27b) {}
 
     ~Model() {
+        load_prewarm.join();
         const uint64_t gen = weights.generation;
         glm_kda_prefill::erase_generation(gen);
         glm_kda_decode::erase_generation(gen);
@@ -224,6 +299,9 @@ struct Model {
         static const ple_detail::MappedSource empty{};
         return empty;
     }
+
+    // Must remain the last member so destruction joins before model state tears down.
+    LoadPrewarm load_prewarm;
 };
 
 struct Cache {
@@ -7256,7 +7334,14 @@ extern "C" int vf_inkling2_model_new(const vf::inkling2::NativeConfig* config,
         vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
         model->max_context = config->max_position_embeddings;
-        model->inkling2.emplace(config->config());
+        auto cfg = config->config();
+        model->inkling2.emplace(cfg);
+        if (vf::overlap_decode_prewarm_enabled()) {
+            model->load_prewarm.start([cfg = std::move(cfg)]() {
+                const vf::inkling2::Inkling2Model scratch(cfg);
+                vf::inkling2::prewarm_decode(scratch);
+            });
+        }
         *output = model.release();
     });
 }
@@ -7316,10 +7401,14 @@ extern "C" int vf_inkling2_text_load_mtp_tensor(void* handle, const char* name,
 extern "C" int vf_inkling2_finish(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = inkling2_loading_model(handle);
+        model.load_prewarm.join();
         model.inkling2->prepare_derived_weights();
         model.inkling2->validate();
         model.inkling2_identity = vf::inkling2::compute_identity(*model.inkling2);
-        vf::inkling2::prewarm_decode(*model.inkling2);
+        if (!model.load_prewarm.completed.load(std::memory_order_acquire) &&
+            !vf::skip_decode_prewarm()) {
+            vf::inkling2::prewarm_decode(*model.inkling2);
+        }
         model.inkling2_finished = true;
     });
 }

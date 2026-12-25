@@ -10,6 +10,7 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1336,6 +1337,11 @@ Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> l
 
 void prewarm_decode(const Inkling2Model& model) {
     if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    // Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip Inkling 2 load-time decode prewarm.
+    const char* skip_env = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+    if (skip_env && std::string_view(skip_env) == "1") {
         return;
     }
     struct RestoreCalls {
