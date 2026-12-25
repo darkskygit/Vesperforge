@@ -660,7 +660,7 @@ void test_nax_poisoned_pool(Shape shape) {
     std::mt19937 rng(619);
     auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
     const auto& tr = *weights.trellis_linear("proj");
-    const int kr = gpu::nax_split_k(tr), splits = k / kr;
+    const int splits = gpu::nax_nsplit(tr);
     const int xg = gpu::rotation_group(rot), xgroups = k / xg;
     for (int rows : {1, 2, 3, 4, 5, 6, 15}) {
         std::vector<Bf> values(size_t(rows) * k);
@@ -669,7 +669,7 @@ void test_nax_poisoned_pool(Shape shape) {
         const auto clean = gpu::nax_rows(tr, x);
         mx::eval(clean);
         mx::synchronize();
-        const bool fused = rot <= kr && gpu::nax_fuses_rotation(rows, kr, xg);
+        const bool fused = gpu::nax_can_fuse_rotation_nsplit(tr, rows, splits);
         const auto label = "NAX poisoned pool K=" + std::to_string(k) + " rot=" + std::to_string(rot) +
                            " M=" + std::to_string(rows) + " NSPLIT=" + std::to_string(splits);
 
@@ -703,7 +703,7 @@ void test_nax_poisoned_pool(Shape shape) {
             mx::synchronize();
         }
         const auto rotated = fused ? std::vector<Array>{} : gpu::rotate(tr, x);
-        const auto output = gpu::nax_rows_tile(tr, x, kr, rotated);
+        const auto output = gpu::nax_rows_tile_nsplit(tr, x, splits, rotated);
         mx::eval(output);
         mx::synchronize();
         const auto reused = [&](const auto* ptr, const std::vector<uintptr_t>& seeds) {
@@ -974,13 +974,23 @@ void test_trellis_decode_readout() {
         }
         {
             const uint64_t saved_calls = gpu::nax_rows_calls;
+            const uint64_t saved_grp_calls = gpu::nax_sibling_group_calls;
+            const uint64_t saved_rot_calls = gpu::nax_shared_rotate_calls;
             const uint64_t saved_exact_calls = gpu::exact_prefill_calls;
             gpu::nax_rows_calls = 41u;
+            gpu::nax_sibling_group_calls = 47u;
+            gpu::nax_shared_rotate_calls = 51u;
             gpu::exact_prefill_calls = 53u;
             const auto stats = dsv41::prewarm_decode(model);
             require(gpu::nax_rows_calls == 41u, "prewarm_decode must restore trellis::nax_rows_calls");
+            require(gpu::nax_sibling_group_calls == 47u,
+                    "prewarm_decode must restore trellis::nax_sibling_group_calls");
+            require(gpu::nax_shared_rotate_calls == 51u,
+                    "prewarm_decode must restore trellis::nax_shared_rotate_calls");
             require(gpu::exact_prefill_calls == 53u, "prewarm_decode must restore trellis::exact_prefill_calls");
             gpu::nax_rows_calls = saved_calls;
+            gpu::nax_sibling_group_calls = saved_grp_calls;
+            gpu::nax_shared_rotate_calls = saved_rot_calls;
             gpu::exact_prefill_calls = saved_exact_calls;
             prewarm_dispatches[n == 5120 ? 1 : 0] = stats.dispatches;
         }
@@ -1198,8 +1208,11 @@ void test_nax_size_bounds() {
         TrellisCode::T2, 128, 32896, 128,
         Array(0), Array(0), Array(0), Array(0), Array(0),
     };
-    require(!gpu::nax_rows_supported(extreme),
-            "extreme K=32896 rot=128 exceeding 32 KiB xsum_t TG SRAM must be rejected");
+    {
+        ScopedEnv legacy("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "0");
+        require(!gpu::nax_rows_supported(extreme),
+                "legacy extreme K=32896 rot=128 exceeding 32 KiB xsum_t TG SRAM must be rejected");
+    }
     vf::TrellisLinearEntry wide_extreme{
         TrellisCode::T2, 65536, 33024, 128,
         Array(0), Array(0), Array(0), Array(0), Array(0),
@@ -1228,26 +1241,49 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
     require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
     require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
-    // Verify nax_split_k and nax_rows_supported (K=2304 -> KR=2304, N=128, rot=512/2048/8192).
+    // Verify legacy and adaptive nax_nsplit / nax_rows_supported.
     {
         std::mt19937 rng(777);
-        for (const auto& [shape, want_kr] : {
-                 std::pair{Shape{128, 512, 128}, 512},
-                 std::pair{Shape{128, 1024, 512}, 1024},
-                 std::pair{Shape{128, 1280, 256}, 1280},
-                 std::pair{Shape{128, 2048, 2048}, 2048},
-                 std::pair{Shape{128, 2304, 256}, 2304},
-                 std::pair{Shape{128, 5120, 1024}, 1024},
-                 std::pair{Shape{128, 8192, 4096}, 2048},
-                 std::pair{Shape{128, 8192, 8192}, 2048},
-                 std::pair{Shape{5120, 2304, 256}, 2304},
+        {
+            ScopedEnv legacy("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "0");
+            for (const auto& [shape, want_kr] : {
+                     std::pair{Shape{128, 512, 128}, 512},
+                     std::pair{Shape{128, 1024, 512}, 1024},
+                     std::pair{Shape{128, 1280, 256}, 1280},
+                     std::pair{Shape{128, 2048, 2048}, 2048},
+                     std::pair{Shape{128, 2304, 256}, 2304},
+                     std::pair{Shape{128, 5120, 1024}, 1024},
+                     std::pair{Shape{128, 8192, 4096}, 2048},
+                     std::pair{Shape{128, 8192, 8192}, 2048},
+                     std::pair{Shape{5120, 2304, 256}, 2304},
+                 }) {
+                vf::TrellisLinearEntry tr{
+                    TrellisCode::T2p5, shape.n, shape.k, shape.rot,
+                    Array(0), Array(0), Array(0), Array(0), Array(0),
+                };
+                require(gpu::nax_split_k(tr) == want_kr, "legacy nax_split_k mismatch");
+                require(gpu::nax_rows_supported(tr), "legacy nax_rows_supported must accept legal shapes");
+            }
+        }
+        for (const auto& [shape, want_ns] : {
+                 std::pair{Shape{24576, 2304, 256}, 1},
+                 std::pair{Shape{129280, 5120, 1024}, 5},
+                 std::pair{Shape{24576, 5120, 1024}, 5},
+                 std::pair{Shape{5120, 8192, 4096}, 4},
+                 std::pair{Shape{5120, 2304, 256}, 5},
+                 std::pair{Shape{5120, 6656, 512}, 5},
+                 std::pair{Shape{6144, 19968, 512}, 3},
+                 std::pair{Shape{512, 5120, 1024}, 5},
+                 std::pair{Shape{1536, 5120, 1024}, 5},
              }) {
             vf::TrellisLinearEntry tr{
                 TrellisCode::T2p5, shape.n, shape.k, shape.rot,
                 Array(0), Array(0), Array(0), Array(0), Array(0),
             };
-            require(gpu::nax_split_k(tr) == want_kr, "nax_split_k mismatch");
-            require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
+            require(gpu::nax_nsplit(tr) == want_ns,
+                    "adaptive nax_nsplit mismatch for N=" + std::to_string(shape.n) +
+                        " K=" + std::to_string(shape.k));
+            require(gpu::nax_rows_supported(tr), "adaptive nax_rows_supported must accept legal shapes");
         }
         // Repeated consecutive nax_rows calls (batched in one eval and sequential evals) must not
         // suffer stale atomic arrival counters or uninitialized scratch corruption.
@@ -1354,46 +1390,49 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
             int rows;
             bool expect_fused;
         };
-        for (const SingleSplitCase& tc : {SingleSplitCase{Shape{256, 512, 512}, 4, true},
-                                          SingleSplitCase{Shape{256, 512, 512}, 6, true},
-                                          SingleSplitCase{Shape{256, 512, 512}, 8, false},
-                                          SingleSplitCase{Shape{256, 8704, 512}, 8, false}}) {
-            for (const bool same_isign : {true, false}) {
-                vf::Weights w;
-                add_trellis_weights(w, "w1", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
-                add_trellis_weights(w, "w3", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
-                auto tr1 = *w.trellis_linear("w1");
-                auto tr3 = *w.trellis_linear("w3");
-                if (same_isign) {
-                    tr3.isign = tr1.isign;
-                    tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {tc.shape.k / 32}),
-                                                        mx::reshape(tr3.osign, {tc.shape.n / 32})}, 0);
-                }
-                mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
-                          tr3.words, tr3.rscale, tr3.signs_concat});
-                require(gpu::nax_split_k(tr1) == tc.shape.k, "single-split case must use kr == K");
-                require(gpu::nax_can_fuse_rotation(tr1, tc.rows, tc.shape.k) == tc.expect_fused,
-                        "single-split case fused flag mismatch");
-                require(gpu::same_input_signs(tr1, tr3) == same_isign, "single-split same_input_signs mismatch");
-                std::vector<Bf> bx(size_t(tc.rows) * tc.shape.k);
-                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
-                const Array x(bx.data(), {tc.rows, tc.shape.k}, mx::bfloat16);
-                for (const float limit : {0.0f, 7.0f}) {
-                    const uint64_t before = gpu::nax_paired_swiglu_calls;
-                    const auto got = gpu::project_paired_swiglu(tr1, tr3, x, limit);
-                    require(got.has_value(), "single-split project_paired_swiglu must dispatch");
-                    require(gpu::nax_paired_swiglu_calls > before, "single-split nax_paired_swiglu_calls must increment");
-                    const auto g = gpu::dense_decode(tr1, x);
-                    const auto u = gpu::dense_decode(tr3, x);
-                    const auto ref = vf::dsv41::swiglu_clamped_bf16(g, u, limit, mx::bfloat16);
-                    mx::eval({*got, ref});
-                    equal_bits({got->data<Bf>(), got->size()}, {ref.data<Bf>(), ref.size()},
-                               "paired_swiglu_s1 N=" + std::to_string(tc.shape.n) +
-                                   " K=" + std::to_string(tc.shape.k) +
-                                   " rot=" + std::to_string(tc.shape.rot) +
-                                   " same=" + std::to_string(same_isign) +
-                                   " M=" + std::to_string(tc.rows) +
-                                   " lim=" + std::to_string(int(limit)));
+        {
+            ScopedEnv legacy("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "0");
+            for (const SingleSplitCase& tc : {SingleSplitCase{Shape{256, 512, 512}, 4, true},
+                                              SingleSplitCase{Shape{256, 512, 512}, 6, true},
+                                              SingleSplitCase{Shape{256, 512, 512}, 8, false},
+                                              SingleSplitCase{Shape{256, 8704, 512}, 8, false}}) {
+                for (const bool same_isign : {true, false}) {
+                    vf::Weights w;
+                    add_trellis_weights(w, "w1", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
+                    add_trellis_weights(w, "w3", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
+                    auto tr1 = *w.trellis_linear("w1");
+                    auto tr3 = *w.trellis_linear("w3");
+                    if (same_isign) {
+                        tr3.isign = tr1.isign;
+                        tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {tc.shape.k / 32}),
+                                                            mx::reshape(tr3.osign, {tc.shape.n / 32})}, 0);
+                    }
+                    mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
+                              tr3.words, tr3.rscale, tr3.signs_concat});
+                    require(gpu::nax_split_k(tr1) == tc.shape.k, "single-split case must use kr == K");
+                    require(gpu::nax_can_fuse_rotation_nsplit(tr1, tc.rows, 1) == tc.expect_fused,
+                            "single-split case fused flag mismatch");
+                    require(gpu::same_input_signs(tr1, tr3) == same_isign, "single-split same_input_signs mismatch");
+                    std::vector<Bf> bx(size_t(tc.rows) * tc.shape.k);
+                    for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                    const Array x(bx.data(), {tc.rows, tc.shape.k}, mx::bfloat16);
+                    for (const float limit : {0.0f, 7.0f}) {
+                        const uint64_t before = gpu::nax_paired_swiglu_calls;
+                        const auto got = gpu::project_paired_swiglu(tr1, tr3, x, limit);
+                        require(got.has_value(), "single-split project_paired_swiglu must dispatch");
+                        require(gpu::nax_paired_swiglu_calls > before, "single-split nax_paired_swiglu_calls must increment");
+                        const auto g = gpu::dense_decode(tr1, x);
+                        const auto u = gpu::dense_decode(tr3, x);
+                        const auto ref = vf::dsv41::swiglu_clamped_bf16(g, u, limit, mx::bfloat16);
+                        mx::eval({*got, ref});
+                        equal_bits({got->data<Bf>(), got->size()}, {ref.data<Bf>(), ref.size()},
+                                   "paired_swiglu_s1 N=" + std::to_string(tc.shape.n) +
+                                       " K=" + std::to_string(tc.shape.k) +
+                                       " rot=" + std::to_string(tc.shape.rot) +
+                                       " same=" + std::to_string(same_isign) +
+                                       " M=" + std::to_string(tc.rows) +
+                                       " lim=" + std::to_string(int(limit)));
+                    }
                 }
             }
         }
@@ -1813,6 +1852,532 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
     std::cout << "Trellis RMSNorm + ROT=512 fused 0-ULP guards passed\n";
 }
 
+void test_adaptive_nsplit_and_sibling_stacking() {
+    if (!mx::metal::is_nax_available()) return;
+    std::mt19937 rng(7036);
+
+    // 1. Adaptive NSPLIT 0-ULP parity across uneven K-splits, real NSPLIT==1 wide matrix,
+    //    and narrow high-split, plus cross-width W=1..8 consistency vs dense_decode and legacy.
+    {
+        for (const Shape shape : {Shape{512, 6656, 512}, Shape{5120, 2304, 256},
+                                  Shape{24576, 2304, 256}, Shape{1536, 5120, 1024}}) {
+            auto weights = make_weights(TrellisCode::T4, shape.n, shape.k, shape.rot, rng);
+            const auto& tr = *weights.trellis_linear("proj");
+            if (shape.n == 24576 && shape.k == 2304) {
+                require(gpu::nax_nsplit(tr) == 1, "wide N=24576 K=2304 rot=256 must exercise NSPLIT==1");
+            }
+            std::vector<Bf> bx(size_t(8) * shape.k);
+            for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x8(bx.data(), {8, shape.k}, mx::bfloat16);
+            mx::eval({tr.words, tr.rscale, tr.signs_concat, x8});
+
+            std::vector<Array> singles;
+            singles.reserve(8);
+            for (int r = 0; r < 8; ++r) {
+                singles.push_back(gpu::project_linear(tr, mx::slice(x8, {r, 0}, {r + 1, shape.k})));
+            }
+            mx::eval(singles);
+            for (int rows : {1, 2, 4, 8}) {
+                const Array xm = mx::slice(x8, {0, 0}, {rows, shape.k});
+                const uint64_t r0 = gpu::nax_rows_calls;
+                const Array got = gpu::project_linear(tr, xm);
+                require(gpu::nax_rows_calls == r0 + 1u, "project_linear must hit nax_rows_calls");
+                const Array ref = gpu::dense_decode(tr, xm);
+                Array legacy(0.0f);
+                {
+                    ScopedEnv dis("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "0");
+                    legacy = gpu::project_linear(tr, xm);
+                }
+                mx::eval({got, ref, legacy});
+                equal_bits({got.data<Bf>(), got.size()}, {ref.data<Bf>(), ref.size()},
+                           "adaptive_nsplit vs dense_decode N=" + std::to_string(shape.n) +
+                               " K=" + std::to_string(shape.k) + " M=" + std::to_string(rows));
+                equal_bits({got.data<Bf>(), got.size()}, {legacy.data<Bf>(), legacy.size()},
+                           "adaptive_nsplit vs legacy N=" + std::to_string(shape.n) +
+                               " K=" + std::to_string(shape.k) + " M=" + std::to_string(rows));
+                for (int r = 0; r < rows; ++r) {
+                    equal_bits({got.data<Bf>() + size_t(r) * shape.n, size_t(shape.n)},
+                               {singles[static_cast<size_t>(r)].data<Bf>(), size_t(shape.n)},
+                               "adaptive_nsplit width parity N=" + std::to_string(shape.n) +
+                                   " M=" + std::to_string(rows) + " r=" + std::to_string(r));
+                }
+            }
+        }
+    }
+
+    // 2. Mixed-code sibling subgroup stacking (T4 q/k/v + T3 g on uneven K=6656) across all m_cap
+    //    bucket boundaries M in {1,2,3,4,5,6,7,8,15,16,17}, compared against independent dense_decode
+    //    and CPU ref::project_h1.
+    {
+        constexpr int k = 6656, rot = 512;
+        vf::Weights w;
+        add_trellis_weights(w, "q", TrellisCode::T4, 512, k, rot, rng);
+        add_trellis_weights(w, "k", TrellisCode::T4, 256, k, rot, rng);
+        add_trellis_weights(w, "v", TrellisCode::T4, 256, k, rot, rng);
+        add_trellis_weights(w, "g", TrellisCode::T3, 256, k, rot, rng);
+        auto tr_q = *w.trellis_linear("q");
+        auto tr_k = *w.trellis_linear("k");
+        auto tr_v = *w.trellis_linear("v");
+        auto tr_g = *w.trellis_linear("g");
+        for (auto* tr : {&tr_k, &tr_v, &tr_g}) {
+            tr->isign = tr_q.isign;
+            tr->signs_concat = mx::concatenate({mx::reshape(tr_q.isign, {k / 32}),
+                                                mx::reshape(tr->osign, {tr->n / 32})}, 0);
+        }
+        mx::eval({tr_q.words, tr_q.rscale, tr_q.signs_concat,
+                  tr_k.words, tr_k.rscale, tr_k.signs_concat,
+                  tr_v.words, tr_v.rscale, tr_v.signs_concat,
+                  tr_g.words, tr_g.rscale, tr_g.signs_concat});
+        const std::array<const vf::TrellisLinearEntry*, 4> sibs{&tr_q, &tr_k, &tr_v, &tr_g};
+        std::array<std::vector<uint8_t>, 4> cpu_bytes{
+            ref::unpack(tr_q), ref::unpack(tr_k), ref::unpack(tr_v), ref::unpack(tr_g)};
+
+        for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17}) {
+            std::vector<Bf> bx(size_t(rows) * k);
+            for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x(bx.data(), {rows, k}, mx::bfloat16);
+            mx::eval(x);
+            const uint64_t rot_before = gpu::nax_shared_rotate_calls;
+            const uint64_t grp_before = gpu::nax_sibling_group_calls;
+            const uint64_t rows_before = gpu::nax_rows_calls;
+            const auto got = gpu::project_siblings(sibs, x);
+            if (rows <= gpu::nax_tile_rows) {
+                require(gpu::nax_sibling_group_calls == grp_before + 1u,
+                        "T4 q/k/v subgroup must stack into one NAX group launch");
+                require(gpu::nax_rows_calls == rows_before + 1u,
+                        "T3 g singleton must dispatch one nax_rows call");
+                const bool expect_fused = gpu::nax_fuses_rotation(rows, 512, 512);
+                require(gpu::nax_shared_rotate_calls == rot_before + uint64_t(!expect_fused),
+                        "rot=512 sibling group must fuse when it fits TG SRAM and share rotation otherwise");
+            } else {
+                require(gpu::nax_shared_rotate_calls == rot_before + 1u,
+                        "prefill mixed-code siblings must share one rotation");
+            }
+            std::vector<Array> refs;
+            refs.reserve(4);
+            for (const auto* e : sibs) {
+                if (rows <= gpu::decode_tile_rows) {
+                    refs.push_back(gpu::dense_decode(*e, x));
+                } else {
+                    std::vector<Array> chunks;
+                    for (int s = 0; s < rows; s += gpu::decode_tile_rows) {
+                        chunks.push_back(gpu::dense_decode(
+                            *e, mx::slice(x, {s, 0}, {std::min(s + gpu::decode_tile_rows, rows), k})));
+                    }
+                    refs.push_back(mx::concatenate(chunks, 0));
+                }
+            }
+            mx::eval(got);
+            mx::eval(refs);
+            for (size_t i = 0; i < 4; ++i) {
+                equal_bits({got[i].data<Bf>(), got[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                           "mixed_code_siblings vs dense_decode idx=" + std::to_string(i) +
+                               " M=" + std::to_string(rows));
+            }
+            if (rows == 4) {
+                std::vector<float> fx(k);
+                for (int r = 0; r < rows; ++r) {
+                    const auto begin = bx.begin() + size_t(r) * k;
+                    std::transform(begin, begin + k, fx.begin(), [](Bf v) { return float(v); });
+                    const auto single = gpu::project_siblings(sibs, mx::slice(x, {r, 0}, {r + 1, k}));
+                    mx::eval(single);
+                    for (size_t i = 0; i < 4; ++i) {
+                        const int n_i = sibs[i]->n;
+                        const auto cpu = ref::project_h1(*sibs[i], cpu_bytes[i], fx);
+                        equal_bits({got[i].data<Bf>() + size_t(r) * n_i, size_t(n_i)}, cpu,
+                                   "mixed_code_siblings vs CPU project_h1 idx=" + std::to_string(i));
+                        equal_bits({got[i].data<Bf>() + size_t(r) * n_i, size_t(n_i)},
+                                   {single[i].data<Bf>(), size_t(n_i)},
+                                   "mixed_code_siblings W=1..4 parity idx=" + std::to_string(i));
+                    }
+                }
+            }
+        }
+
+        // 2b. Device-rotated shared-rotation mixed-code siblings (rot=1024, K=5120, M=8 where fused exceeds TG SRAM).
+        {
+            constexpr int k1024 = 5120, rot1024 = 1024;
+            vf::Weights w1024;
+            add_trellis_weights(w1024, "q", TrellisCode::T4, 512, k1024, rot1024, rng);
+            add_trellis_weights(w1024, "k", TrellisCode::T4, 256, k1024, rot1024, rng);
+            add_trellis_weights(w1024, "idx", TrellisCode::T3, 256, k1024, rot1024, rng);
+            auto tr_q2 = *w1024.trellis_linear("q");
+            auto tr_k2 = *w1024.trellis_linear("k");
+            auto tr_i2 = *w1024.trellis_linear("idx");
+            for (auto* tr : {&tr_k2, &tr_i2}) {
+                tr->isign = tr_q2.isign;
+                tr->signs_concat = mx::concatenate({mx::reshape(tr_q2.isign, {k1024 / 32}),
+                                                    mx::reshape(tr->osign, {tr->n / 32})}, 0);
+            }
+            mx::eval({tr_q2.words, tr_q2.rscale, tr_q2.signs_concat,
+                      tr_k2.words, tr_k2.rscale, tr_k2.signs_concat,
+                      tr_i2.words, tr_i2.rscale, tr_i2.signs_concat});
+            const std::array<const vf::TrellisLinearEntry*, 3> sibs2{&tr_q2, &tr_k2, &tr_i2};
+            std::vector<Bf> bx8(size_t(8) * k1024);
+            for (auto& v : bx8) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x8(bx8.data(), {8, k1024}, mx::bfloat16);
+            mx::eval(x8);
+            const uint64_t r0 = gpu::nax_shared_rotate_calls;
+            const uint64_t g0 = gpu::nax_sibling_group_calls;
+            const auto got = gpu::project_siblings(sibs2, x8);
+            require(gpu::nax_shared_rotate_calls == r0 + 1u,
+                    "M=8 rot=1024 mixed-code siblings must share one device rotation");
+            require(gpu::nax_sibling_group_calls == g0 + 1u,
+                    "M=8 rot=1024 T4 q/k subgroup must stack into one NAX group launch");
+            std::vector<Array> refs;
+            for (const auto* e : sibs2) {
+                refs.push_back(mx::concatenate(
+                    {gpu::dense_decode(*e, mx::slice(x8, {0, 0}, {6, k1024})),
+                     gpu::dense_decode(*e, mx::slice(x8, {6, 0}, {8, k1024}))}, 0));
+            }
+            mx::eval(got);
+            mx::eval(refs);
+            for (size_t i = 0; i < 3; ++i) {
+                equal_bits({got[i].data<Bf>(), got[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                           "mixed_code_rot1024_m8 vs dense_decode idx=" + std::to_string(i));
+            }
+        }
+
+        // 2c. Real NSPLIT==1 NaxRowsGroupPrimitive (N0=12288, N1=12288, K=2304, rot=256) fused + device.
+        {
+            constexpr int k1 = 2304, rot1 = 256;
+            vf::Weights ws1;
+            add_trellis_weights(ws1, "a", TrellisCode::T3, 12288, k1, rot1, rng);
+            add_trellis_weights(ws1, "b", TrellisCode::T3, 12288, k1, rot1, rng);
+            auto tr_a = *ws1.trellis_linear("a");
+            auto tr_b = *ws1.trellis_linear("b");
+            tr_b.isign = tr_a.isign;
+            tr_b.signs_concat = mx::concatenate({mx::reshape(tr_a.isign, {k1 / 32}),
+                                                 mx::reshape(tr_b.osign, {tr_b.n / 32})}, 0);
+            mx::eval({tr_a.words, tr_a.rscale, tr_a.signs_concat,
+                      tr_b.words, tr_b.rscale, tr_b.signs_concat});
+            require(gpu::nax_nsplit_legacy(tr_a) == 1 &&
+                        gpu::nax_nsplit_for(tr_a.n + tr_b.n, k1, 256, rot1) == 1,
+                    "wide N0+N1=24576 K=2304 rot=256 group must exercise NSPLIT==1");
+            const std::array<const vf::TrellisLinearEntry*, 2> s1_sibs{&tr_a, &tr_b};
+            for (int rows : {1, 4, 8}) {
+                std::vector<Bf> bx(size_t(rows) * k1);
+                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x(bx.data(), {rows, k1}, mx::bfloat16);
+                mx::eval(x);
+                const uint64_t g0 = gpu::nax_sibling_group_calls;
+                const auto got = gpu::project_siblings(s1_sibs, x);
+                require(gpu::nax_sibling_group_calls == g0 + 1u,
+                        "NSPLIT==1 wide sibling group must launch NaxRowsGroupPrimitive");
+                std::vector<Array> refs;
+                for (const auto* e : s1_sibs) {
+                    if (rows <= gpu::decode_tile_rows) {
+                        refs.push_back(gpu::dense_decode(*e, x));
+                    } else {
+                        refs.push_back(mx::concatenate(
+                            {gpu::dense_decode(*e, mx::slice(x, {0, 0}, {6, k1})),
+                             gpu::dense_decode(*e, mx::slice(x, {6, 0}, {rows, k1}))}, 0));
+                    }
+                }
+                mx::eval(got);
+                mx::eval(refs);
+                for (size_t i = 0; i < 2; ++i) {
+                    equal_bits({got[i].data<Bf>(), got[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                               "nax_group_nsplit1 idx=" + std::to_string(i) + " M=" + std::to_string(rows));
+                }
+            }
+        }
+
+        // 2d. PARTS==4 and parts==5 (>4 chunking: 4-part group + 1 singleton) same-code siblings.
+        {
+            constexpr int k4 = 2304, rot4 = 256;
+            vf::Weights w5;
+            std::vector<vf::TrellisLinearEntry> es;
+            es.reserve(5);
+            for (int i = 0; i < 5; ++i) {
+                const std::string nm = "p" + std::to_string(i);
+                add_trellis_weights(w5, nm, TrellisCode::T4, 128 * (1 + (i % 2)), k4, rot4, rng);
+                es.push_back(*w5.trellis_linear(nm));
+            }
+            for (int i = 1; i < 5; ++i) {
+                es[static_cast<size_t>(i)].isign = es[0].isign;
+                es[static_cast<size_t>(i)].signs_concat = mx::concatenate(
+                    {mx::reshape(es[0].isign, {k4 / 32}),
+                     mx::reshape(es[static_cast<size_t>(i)].osign, {es[static_cast<size_t>(i)].n / 32})}, 0);
+            }
+            for (auto& e : es) mx::eval({e.words, e.rscale, e.signs_concat});
+            const std::array<const vf::TrellisLinearEntry*, 4> p4{&es[0], &es[1], &es[2], &es[3]};
+            const std::array<const vf::TrellisLinearEntry*, 5> p5{&es[0], &es[1], &es[2], &es[3], &es[4]};
+            for (int rows : {2, 8}) {
+                std::vector<Bf> bx(size_t(rows) * k4);
+                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x(bx.data(), {rows, k4}, mx::bfloat16);
+                mx::eval(x);
+                const uint64_t g0 = gpu::nax_sibling_group_calls;
+                const auto got4 = gpu::project_siblings(p4, x);
+                require(gpu::nax_sibling_group_calls == g0 + 1u, "PARTS==4 must launch one group");
+                const uint64_t g1 = gpu::nax_sibling_group_calls;
+                const uint64_t r1 = gpu::nax_rows_calls;
+                const auto got5 = gpu::project_siblings(p5, x);
+                require(gpu::nax_sibling_group_calls == g1 + 1u && gpu::nax_rows_calls == r1 + 1u,
+                        "parts==5 must chunk into one 4-part group + one singleton");
+                std::vector<Array> refs;
+                for (const auto* e : p5) {
+                    refs.push_back(rows <= gpu::decode_tile_rows
+                        ? gpu::dense_decode(*e, x)
+                        : mx::concatenate({gpu::dense_decode(*e, mx::slice(x, {0, 0}, {6, k4})),
+                                           gpu::dense_decode(*e, mx::slice(x, {6, 0}, {rows, k4}))}, 0));
+                }
+                mx::eval(got4);
+                mx::eval(got5);
+                mx::eval(refs);
+                for (size_t i = 0; i < 4; ++i) {
+                    equal_bits({got4[i].data<Bf>(), got4[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                               "parts4 idx=" + std::to_string(i) + " M=" + std::to_string(rows));
+                }
+                for (size_t i = 0; i < 5; ++i) {
+                    equal_bits({got5[i].data<Bf>(), got5[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                               "parts5 idx=" + std::to_string(i) + " M=" + std::to_string(rows));
+                }
+            }
+        }
+
+        // 2e. Row isolation with qNaN / +/-Inf in row 0, finite rows with -0.0 and subnormal in 1..M-1
+        //     across fused (M=4) and direct device-half (M=8) NaxRowsGroupPrimitive + uneven NSPLIT.
+        {
+            const Bf subnormal_bf = std::bit_cast<Bf>(uint16_t(0x0001u));
+            const Bf neg_zero_bf = std::bit_cast<Bf>(uint16_t(0x8000u));
+            for (int rows : {4, 8}) {
+                std::vector<Bf> bx(size_t(rows) * k);
+                for (size_t idx = 0; idx < bx.size(); ++idx) {
+                    bx[idx] = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                }
+                bx[0] = Bf(std::numeric_limits<float>::quiet_NaN());
+                bx[1] = Bf(std::numeric_limits<float>::infinity());
+                bx[2] = Bf(-std::numeric_limits<float>::infinity());
+                bx[size_t(k) + 0] = neg_zero_bf;
+                bx[size_t(k) + 1] = subnormal_bf;
+                bx[size_t(2) * k + 3] = neg_zero_bf;
+                const Array x(bx.data(), {rows, k}, mx::bfloat16);
+                mx::eval(x);
+                const auto got = gpu::project_siblings(sibs, x);
+                mx::eval(got);
+                for (int r = 1; r < rows; ++r) {
+                    const auto single = gpu::project_siblings(sibs, mx::slice(x, {r, 0}, {r + 1, k}));
+                    mx::eval(single);
+                    for (size_t i = 0; i < 4; ++i) {
+                        const int n_i = sibs[i]->n;
+                        const auto row_span = std::span(got[i].data<Bf>() + size_t(r) * n_i, size_t(n_i));
+                        for (const auto v : row_span) {
+                            require(std::isfinite(float(v)),
+                                    "row-isolation special-value finite check idx=" + std::to_string(i));
+                        }
+                        equal_bits(row_span, {single[i].data<Bf>(), size_t(n_i)},
+                                   "row-isolation special-value parity M=" + std::to_string(rows) +
+                                       " r=" + std::to_string(r) + " idx=" + std::to_string(i));
+                    }
+                }
+            }
+        }
+
+        // 2f. NaN-poisoned allocator pool reuse on NaxRowsGroupPrimitive.
+        {
+            constexpr int rows = 8;
+            std::vector<Bf> bx(size_t(rows) * k);
+            for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x(bx.data(), {rows, k}, mx::bfloat16);
+            mx::eval(x);
+            const auto clean = gpu::project_siblings(sibs, x);
+            mx::eval(clean);
+            mx::synchronize();
+            const int n_total = tr_q.n + tr_k.n + tr_v.n;
+            const int s_total = k / rot;
+            const size_t scratch_floats = size_t(n_total) * size_t(rows) * size_t(s_total);
+            {
+                std::vector<mx::allocator::Data> seeded;
+                auto& allocator = mx::allocator::allocator();
+                const auto seed = [&]<typename Bits>(size_t count, Bits bits) {
+                    size_t old_cache;
+                    do {
+                        old_cache = mx::get_cache_memory();
+                        auto data = mx::allocator::malloc(count * sizeof(Bits));
+                        auto buffer = data.buffer();
+                        auto* ptr = static_cast<Bits*>(buffer.raw_ptr());
+                        std::fill_n(ptr, allocator.size(buffer) / sizeof(Bits), bits);
+                        seeded.push_back(std::move(data));
+                    } while (mx::get_cache_memory() < old_cache);
+                };
+                seed(scratch_floats, uint32_t(0x7fc00000u));
+                seed(size_t(rows) * size_t(tr_q.n), uint16_t(0x7fc0u));
+                mx::synchronize();
+            }
+            const auto actual = gpu::project_siblings(sibs, x);
+            mx::eval(actual);
+            mx::synchronize();
+            for (size_t i = 0; i < 4; ++i) {
+                for (const auto v : std::span(actual[i].data<Bf>(), actual[i].size())) {
+                    require(std::isfinite(float(v)), "poisoned NaxRowsGroup output finite");
+                }
+                equal_bits({actual[i].data<Bf>(), actual[i].size()},
+                           {clean[i].data<Bf>(), clean[i].size()},
+                           "poisoned NaxRowsGroup parity idx=" + std::to_string(i));
+            }
+        }
+
+        // 2g. Shape, dtype, strided slice, empty-row, null-entry, and CPU fallback guards.
+        {
+            // Empty rows {0, K} and {2, 0, K}.
+            for (const mx::Shape& eshape : {mx::Shape{0, k}, mx::Shape{2, 0, k}}) {
+                const auto empty_outs = gpu::project_siblings(sibs, mx::zeros(eshape, mx::bfloat16));
+                require(empty_outs.size() == 4, "empty project_siblings count");
+                for (size_t i = 0; i < 4; ++i) {
+                    mx::Shape want = eshape;
+                    want.back() = sibs[i]->n;
+                    require(empty_outs[i].shape() == want && empty_outs[i].dtype() == mx::bfloat16,
+                            "empty project_siblings output shape/dtype");
+                }
+            }
+            // 3D {2, 3, K} and float16/float32 + non-contiguous strided slice.
+            const Array x3d_f32 = mx::random::normal({2, 3, k}, mx::float32, mx::random::key(70362));
+            const Array x3d_f16 = mx::astype(x3d_f32, mx::float16);
+            mx::eval({x3d_f32, x3d_f16});
+            for (const Array& x3d : {x3d_f32, x3d_f16}) {
+                const auto got = gpu::project_siblings(sibs, x3d);
+                std::vector<Array> refs;
+                for (const auto* e : sibs) refs.push_back(gpu::project_linear(*e, x3d));
+                mx::eval(got);
+                mx::eval(refs);
+                for (size_t i = 0; i < 4; ++i) {
+                    require(got[i].shape() == refs[i].shape() && got[i].dtype() == x3d.dtype(),
+                            "3D/dtype project_siblings shape/dtype");
+                    const Array gc = mx::contiguous(got[i]);
+                    const Array rc = mx::contiguous(refs[i]);
+                    mx::eval({gc, rc});
+                    require(std::memcmp(gc.data<uint8_t>(), rc.data<uint8_t>(), gc.nbytes()) == 0,
+                            "3D/dtype project_siblings bitwise parity");
+                }
+            }
+            const Array wide_x = mx::astype(
+                mx::random::normal({4, 2 * k}, mx::float32, mx::random::key(70363)), mx::bfloat16);
+            mx::eval(wide_x);
+            const Array strided = mx::slice(wide_x, {0, 0}, {4, k});
+            const auto got_s = gpu::project_siblings(sibs, strided);
+            std::vector<Array> refs_s;
+            for (const auto* e : sibs) refs_s.push_back(gpu::dense_decode(*e, mx::contiguous(strided)));
+            mx::eval(got_s);
+            mx::eval(refs_s);
+            for (size_t i = 0; i < 4; ++i) {
+                equal_bits({got_s[i].data<Bf>(), got_s[i].size()},
+                           {refs_s[i].data<Bf>(), refs_s[i].size()},
+                           "strided project_siblings parity idx=" + std::to_string(i));
+            }
+            // Null-entry exception guard across count==1 and count==2.
+            bool threw_null = false;
+            try {
+                const std::array<const vf::TrellisLinearEntry*, 1> bad1{nullptr};
+                (void)gpu::project_siblings(bad1, mx::zeros({1, k}, mx::bfloat16));
+            } catch (const std::invalid_argument&) {
+                threw_null = true;
+            }
+            require(threw_null, "project_siblings must reject null entry even for count==1");
+            // CPU default device fallback (0 Metal exception, 0 NAX counter increment).
+            {
+                const Array x_cpu = mx::astype(
+                    mx::random::normal({2, k}, mx::float32, mx::random::key(70364)), mx::bfloat16);
+                mx::eval(x_cpu);
+                ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+                const uint64_t r0 = gpu::nax_shared_rotate_calls;
+                const uint64_t g0 = gpu::nax_sibling_group_calls;
+                const uint64_t n0 = gpu::nax_rows_calls;
+                const auto got_cpu = gpu::project_siblings(sibs, x_cpu);
+                mx::eval(got_cpu);
+                require(gpu::nax_shared_rotate_calls == r0 &&
+                            gpu::nax_sibling_group_calls == g0 &&
+                            gpu::nax_rows_calls == n0,
+                        "CPU default device project_siblings must record zero NAX hits");
+            }
+        }
+
+        // 3. Negative guards: env=0 disables stacking/shared-rotate with 0-ULP parity; distinct isign must not share.
+        {
+            const Array x4 = mx::astype(
+                mx::random::normal({4, k}, mx::float32, mx::random::key(70361)), mx::bfloat16);
+            mx::eval(x4);
+            {
+                ScopedEnv dis("VESPERFORGE_TRELLIS_SIBLING_STACK", "0");
+                const uint64_t r0 = gpu::nax_shared_rotate_calls;
+                const uint64_t g0 = gpu::nax_sibling_group_calls;
+                const auto got = gpu::project_siblings(sibs, x4);
+                std::vector<Array> refs;
+                for (const auto* e : sibs) refs.push_back(gpu::dense_decode(*e, x4));
+                mx::eval(got);
+                mx::eval(refs);
+                require(gpu::nax_shared_rotate_calls == r0 && gpu::nax_sibling_group_calls == g0,
+                        "VESPERFORGE_TRELLIS_SIBLING_STACK=0 must record zero group/shared hits");
+                for (size_t i = 0; i < 4; ++i) {
+                    equal_bits({got[i].data<Bf>(), got[i].size()}, {refs[i].data<Bf>(), refs[i].size()},
+                               "sibling_stack_env0 parity idx=" + std::to_string(i));
+                }
+            }
+            vf::Weights w2;
+            add_trellis_weights(w2, "a", TrellisCode::T4, 256, k, rot, rng);
+            add_trellis_weights(w2, "b", TrellisCode::T4, 256, k, rot, rng);
+            const auto& tr_a = *w2.trellis_linear("a");
+            const auto& tr_b = *w2.trellis_linear("b");
+            mx::eval({tr_a.words, tr_a.rscale, tr_a.signs_concat,
+                      tr_b.words, tr_b.rscale, tr_b.signs_concat});
+            require(!gpu::same_input_signs(tr_a, tr_b), "distinct random isigns must differ");
+            const uint64_t r0 = gpu::nax_shared_rotate_calls;
+            const uint64_t g0 = gpu::nax_sibling_group_calls;
+            const std::array<const vf::TrellisLinearEntry*, 2> diff_sibs{&tr_a, &tr_b};
+            require(!gpu::nax_rows_group(diff_sibs, x4, nullptr).has_value(),
+                    "nax_rows_group must reject siblings with distinct input signs");
+            const auto got = gpu::project_siblings(diff_sibs, x4);
+            const auto ref_a = gpu::dense_decode(tr_a, x4);
+            const auto ref_b = gpu::dense_decode(tr_b, x4);
+            mx::eval({got[0], got[1], ref_a, ref_b});
+            require(gpu::nax_shared_rotate_calls == r0 && gpu::nax_sibling_group_calls == g0,
+                    "distinct isigns must not share rotation or stack");
+            equal_bits({got[0].data<Bf>(), got[0].size()}, {ref_a.data<Bf>(), ref_a.size()}, "diff_isign a");
+            equal_bits({got[1].data<Bf>(), got[1].size()}, {ref_b.data<Bf>(), ref_b.size()}, "diff_isign b");
+        }
+    }
+
+    // 4. Adaptive paired SwiGLU on uneven K=2304 (NSPLIT=5) and wide real NSPLIT==1 (N=24576, K=2304).
+    {
+        for (const Shape shape : {Shape{5120, 2304, 256}, Shape{24576, 2304, 256}}) {
+            vf::Weights w;
+            add_trellis_weights(w, "w1", TrellisCode::T3, shape.n, shape.k, shape.rot, rng);
+            add_trellis_weights(w, "w3", TrellisCode::T3, shape.n, shape.k, shape.rot, rng);
+            auto tr1 = *w.trellis_linear("w1");
+            auto tr3 = *w.trellis_linear("w3");
+            tr3.isign = tr1.isign;
+            tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {shape.k / 32}),
+                                                mx::reshape(tr3.osign, {shape.n / 32})}, 0);
+            mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
+                      tr3.words, tr3.rscale, tr3.signs_concat});
+            for (int rows : {1, 4, 8}) {
+                std::vector<Bf> bx(size_t(rows) * shape.k);
+                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x(bx.data(), {rows, shape.k}, mx::bfloat16);
+                const auto got = gpu::project_paired_swiglu(tr1, tr3, x, 7.0f);
+                require(got.has_value(), "adaptive paired SwiGLU must dispatch");
+                const auto ref = vf::dsv41::swiglu_clamped_bf16(
+                    rows <= gpu::decode_tile_rows
+                        ? gpu::dense_decode(tr1, x)
+                        : mx::concatenate({gpu::dense_decode(tr1, mx::slice(x, {0, 0}, {6, shape.k})),
+                                           gpu::dense_decode(tr1, mx::slice(x, {6, 0}, {rows, shape.k}))}, 0),
+                    rows <= gpu::decode_tile_rows
+                        ? gpu::dense_decode(tr3, x)
+                        : mx::concatenate({gpu::dense_decode(tr3, mx::slice(x, {0, 0}, {6, shape.k})),
+                                           gpu::dense_decode(tr3, mx::slice(x, {6, 0}, {rows, shape.k}))}, 0),
+                    7.0f, mx::bfloat16);
+                mx::eval({*got, ref});
+                equal_bits({got->data<Bf>(), got->size()}, {ref.data<Bf>(), ref.size()},
+                           "adaptive paired_swiglu N=" + std::to_string(shape.n) +
+                               " K=" + std::to_string(shape.k) + " M=" + std::to_string(rows));
+            }
+        }
+    }
+    std::cout << "PASS: adaptive NSPLIT (incl. NSPLIT==1), PARTS==4/>4 mixed-code sibling stacking, "
+                 "row-isolation special values, poisoned pool, and CPU/empty/3D guards\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1824,6 +2389,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nax-rows-only") {
             require(nax, "NAX rows test needs a NAX GPU");
             test_nax_rows(codes);
+            test_adaptive_nsplit_and_sibling_stacking();
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             return 0;
@@ -1835,6 +2401,7 @@ int main(int argc, char** argv) {
         }
         if (nax) {
             test_nax_rows(codes);
+            test_adaptive_nsplit_and_sibling_stacking();
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);

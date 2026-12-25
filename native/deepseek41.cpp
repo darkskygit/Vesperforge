@@ -730,7 +730,18 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
         return decode_linear(model.weights, in, key, exact_lanes, verify_nax, original_rows);
     };
-    const Array wq_a_out = project_attn_dense(x_attn, ap + ".wq_a");
+    const auto* wq_a_tr = model.weights.trellis_linear(ap + ".wq_a");
+    const auto* wkv_tr = model.weights.trellis_linear(ap + ".wkv");
+    Array wq_a_out(0.0f);
+    std::optional<Array> wkv_raw_opt;
+    if (wq_a_tr != nullptr && wkv_tr != nullptr) {
+        const std::array<const TrellisLinearEntry*, 2> sibs{wq_a_tr, wkv_tr};
+        auto outs = trellis::project_siblings(sibs, x_attn);
+        wq_a_out = std::move(outs[0]);
+        wkv_raw_opt = std::move(outs[1]);
+    } else {
+        wq_a_out = project_attn_dense(x_attn, ap + ".wq_a");
+    }
     const Array& q_norm_w = model.weights.get(ap + ".q_norm.weight");
     const auto* wq_b_tr = model.weights.trellis_linear(ap + ".wq_b");
     Array qr_all(0.0f);
@@ -743,7 +754,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         qr_all = rms_norm(wq_a_out, q_norm_w, cfg.norm_eps);
         q_flat = project_attn_dense(qr_all, ap + ".wq_b");
     }
-    const auto wkv_raw = project_attn_dense(x_attn, ap + ".wkv");
+    const auto wkv_raw = wkv_raw_opt ? std::move(*wkv_raw_opt) : project_attn_dense(x_attn, ap + ".wkv");
 
     const int ratio = cfg.compress_ratio(layer);
     const auto sparse_nax = sparse_decode_nax ? SparseDecodeNax::all_rows
@@ -2673,6 +2684,8 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_moe_folded;
     uint64_t saved_trellis_rows;
+    uint64_t saved_trellis_sibling_group;
+    uint64_t saved_trellis_shared_rotate;
     uint64_t saved_trellis_paired_swiglu;
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
@@ -2691,6 +2704,8 @@ struct RestorePrewarmCalls {
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_moe_folded(trellis_moe::folded_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
+          saved_trellis_sibling_group(trellis::nax_sibling_group_calls),
+          saved_trellis_shared_rotate(trellis::nax_shared_rotate_calls),
           saved_trellis_paired_swiglu(trellis::nax_paired_swiglu_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls),
@@ -2711,6 +2726,8 @@ struct RestorePrewarmCalls {
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis_moe::folded_calls = saved_trellis_moe_folded;
         trellis::nax_rows_calls = saved_trellis_rows;
+        trellis::nax_sibling_group_calls = saved_trellis_sibling_group;
+        trellis::nax_shared_rotate_calls = saved_trellis_shared_rotate;
         trellis::nax_paired_swiglu_calls = saved_trellis_paired_swiglu;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
@@ -3489,6 +3506,33 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     }
                 } else {
                     roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
+                }
+            }
+        }
+        if (has_nax && trellis::nax_sibling_stacking_enabled()) {
+            std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, int, bool>> trellis_attn_sibling_shapes;
+            auto warm_attn_siblings = [&](const std::string& base) {
+                const std::string ap = base + ".attn";
+                const auto* wq_a_tr = weights.trellis_linear(ap + ".wq_a");
+                const auto* wkv_tr = weights.trellis_linear(ap + ".wkv");
+                if (!wq_a_tr || !wkv_tr || wq_a_tr->k != wkv_tr->k) return;
+                const bool same_isign = trellis::same_input_signs(*wq_a_tr, *wkv_tr);
+                const auto key = std::tuple{wq_a_tr->code, wkv_tr->code, wq_a_tr->k,
+                                            wq_a_tr->n, wkv_tr->n, wq_a_tr->rot_in, wkv_tr->rot_in, same_isign};
+                if (trellis_attn_sibling_shapes.insert(key).second) {
+                    const std::array<const TrellisLinearEntry*, 2> sibs{wq_a_tr, wkv_tr};
+                    for (const int rows : {1, 3, 6, 16}) {
+                        auto outs = trellis::project_siblings(sibs, zeros_for(rows, wq_a_tr->k));
+                        for (auto& out : outs) roots.push_back(std::move(out));
+                    }
+                }
+            };
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                warm_attn_siblings(model.layer_key(layer));
+            }
+            if (cfg.has_dspark()) {
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    warm_attn_siblings(model.key("mtp." + std::to_string(s)));
                 }
             }
         }
