@@ -1371,6 +1371,661 @@ void test_k_centered_norm_rope_transpose_kernel() {
     std::puts("PASS: k_centered_norm_rope_transpose_kernel");
 }
 
+void test_verify_rows_batch_prep_index_and_gate() {
+    using namespace vf::attention_detail;
+    const std::string prefix = "l0.self_attn";
+
+    auto bytes_eq = [](Array a, Array b) {
+        a = mx::contiguous(a);
+        b = mx::contiguous(b);
+        mx::eval({a, b});
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+    auto opt_bytes_eq = [&](const std::optional<Array>& a, const std::optional<Array>& b) {
+        if (a.has_value() != b.has_value()) return false;
+        return !a || bytes_eq(*a, *b);
+    };
+    auto bf16_to_f32 = [](uint16_t u) -> float {
+        uint32_t bits = static_cast<uint32_t>(u) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    auto is_bf16_nan = [](uint16_t u) { return (u & 0x7F80u) == 0x7F80u && (u & 0x007Fu) != 0; };
+    auto all_finite_bf16 = [&](Array a) {
+        a = mx::contiguous(mx::view(mx::contiguous(a), mx::uint16));
+        mx::eval(a);
+        const auto* p = a.data<uint16_t>();
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(bf16_to_f32(p[i]))) return false;
+        }
+        return true;
+    };
+    auto make_weights = [&](uint64_t seed) {
+        Weights w;
+        dense(w, prefix + ".q_norm.weight", normal({full_head_dim}, seed + 1, 0.1f));
+        dense(w, prefix + ".k_norm.weight", normal({full_head_dim}, seed + 2, 0.1f));
+        dense(w, prefix + ".indexer.q_layernorm.weight", normal({index_head_dim}, seed + 3, 0.1f));
+        dense(w, prefix + ".indexer.k_layernorm.weight", normal({index_head_dim}, seed + 4, 0.1f));
+        return w;
+    };
+    auto make_cache = [&](int past, uint64_t seed) {
+        vf::AttentionCache c;
+        const int cap = past + 64;
+        c.keys = mx::zeros({kv_heads, cap, full_head_dim}, mx::bfloat16);
+        c.values = mx::zeros({kv_heads, cap, full_head_dim}, mx::bfloat16);
+        if (past > 0) {
+            c.keys = mx::slice_update(*c.keys, normal({kv_heads, past, full_head_dim}, seed + 10, 0.25f),
+                                      {0, 0, 0}, {kv_heads, past, full_head_dim});
+            c.values = mx::slice_update(*c.values, normal({kv_heads, past, full_head_dim}, seed + 11, 0.25f),
+                                        {0, 0, 0}, {kv_heads, past, full_head_dim});
+        }
+        c.kv_length = past;
+        const int blocks = past / block_size;
+        const int tail = past % block_size;
+        if (blocks > 0) {
+            c.index_keys = mx::zeros({blocks + 64, index_head_dim}, mx::bfloat16);
+            c.index_keys = mx::slice_update(*c.index_keys, normal({blocks, index_head_dim}, seed + 12, 0.25f),
+                                            {0, 0}, {blocks, index_head_dim});
+            c.index_bank_rows = blocks;
+        } else {
+            c.index_keys.reset();
+            c.index_bank_rows = 0;
+        }
+        if (tail > 0) {
+            c.index_tail = normal({tail, index_head_dim}, seed + 13, 0.25f);
+            std::vector<int32_t> tp(static_cast<size_t>(tail) * 3);
+            for (int i = 0; i < tail; ++i) {
+                tp[3 * i + 0] = past - tail + i;
+                tp[3 * i + 1] = past - tail + i;
+                tp[3 * i + 2] = past - tail + i;
+            }
+            c.index_tail_positions = Array(tp.data(), {tail, 3}, mx::int32);
+        }
+        mx::eval({*c.keys, *c.values});
+        if (c.index_keys) mx::eval(*c.index_keys);
+        if (c.index_tail) mx::eval({*c.index_tail, *c.index_tail_positions});
+        return c;
+    };
+    auto clone_cache = [](const vf::AttentionCache& src) {
+        vf::AttentionCache dst = src;
+        if (src.keys) dst.keys = mx::copy(*src.keys);
+        if (src.values) dst.values = mx::copy(*src.values);
+        if (src.index_keys) dst.index_keys = mx::copy(*src.index_keys);
+        if (src.index_tail) dst.index_tail = mx::copy(*src.index_tail);
+        if (src.index_tail_positions) dst.index_tail_positions = mx::copy(*src.index_tail_positions);
+        dst.index_keys_f32.reset();
+        dst.index_f32_rows = 0;
+        if (dst.keys && dst.values) mx::eval({*dst.keys, *dst.values});
+        if (dst.index_keys) mx::eval(*dst.index_keys);
+        if (dst.index_tail) mx::eval({*dst.index_tail, *dst.index_tail_positions});
+        return dst;
+    };
+    auto check_cache_index_eq = [&](const vf::AttentionCache& a, const vf::AttentionCache& b) {
+        if (a.kv_length != b.kv_length || a.index_bank_rows != b.index_bank_rows ||
+            a.index_keys.has_value() != b.index_keys.has_value()) {
+            return false;
+        }
+        if (a.index_keys && !bytes_eq(index_prefix(a), index_prefix(b))) return false;
+        return opt_bytes_eq(a.index_tail, b.index_tail) &&
+               opt_bytes_eq(a.index_tail_positions, b.index_tail_positions);
+    };
+    auto make_inputs = [](int rows, int q_heads, uint64_t seed) -> FullInputs {
+        return {
+            normal({rows, q_heads * 2 * full_head_dim}, seed + 1, 0.4f),
+            normal({rows, kv_heads * full_head_dim}, seed + 2, 0.4f),
+            normal({rows, kv_heads * full_head_dim}, seed + 3, 0.4f),
+            normal({rows, (index_heads + 1) * index_head_dim}, seed + 4, 0.4f),
+        };
+    };
+    auto make_positions = [](int start, int rows) {
+        std::vector<int32_t> p(static_cast<size_t>(rows) * 3);
+        for (int r = 0; r < rows; ++r) {
+            p[3 * r + 0] = start + r;
+            p[3 * r + 1] = start + r;
+            p[3 * r + 2] = start + r;
+        }
+        Array a(p.data(), {rows, 3}, mx::int32);
+        mx::eval(a);
+        return a;
+    };
+
+    // 1. Matrix parity + all 3 dispatch counters + rollbacks across pool=4 and dense boundaries.
+    for (int q_heads : {16, 24}) {
+        const RotaryEmbedding rotary(q_heads == 24);
+        const Weights w = make_weights(9100u + static_cast<uint64_t>(q_heads) * 17u);
+        for (int past : {2050, 2500, 2501, 2502, 2503}) {
+            for (int rows : {2, 3, 4, 5, 6, 7, 8}) {
+                const uint64_t seed = 95000u + static_cast<uint64_t>(q_heads) * 500u +
+                                      static_cast<uint64_t>(past) * 13u + static_cast<uint64_t>(rows);
+                auto base = make_cache(past, seed);
+                auto ref_cache = clone_cache(base);
+                auto test_cache = clone_cache(base);
+                const FullInputs in = make_inputs(rows, q_heads, seed + 50u);
+                const Array pos = make_positions(past, rows);
+
+                std::vector<Array> ref_outs;
+                std::vector<vf::AttentionCache> ref_frontiers;
+                for (int r = 0; r < rows; ++r) {
+                    auto out_r = full_attention_state(w, prefix, in.segment(r, 1),
+                                                      mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                                      ref_cache, rotary, true, true, true);
+                    mx::eval(out_r);
+                    ref_outs.push_back(out_r);
+                    if (r + 1 < rows) ref_frontiers.push_back(clone_cache(ref_cache));
+                }
+                Array ref_all = mx::concatenate(ref_outs, 0);
+                mx::eval(ref_all);
+
+                const uint64_t d0 = vf::flash_batch_qk_prep::dispatches[rows];
+                const uint64_t idx0 = vf::attention_detail::index_keys_fuse_calls.load();
+                const uint64_t gate0 = vf::flash_batch_qsa::gate_calls;
+                std::vector<vf::transaction::AttentionMark> marks(static_cast<size_t>(rows - 1));
+                Array got = vf::flash_mtp::full_attention_rows(
+                    w, prefix, in, pos, test_cache, rotary, true,
+                    [&](int r, const vf::AttentionCache& c) {
+                        marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+                    });
+                mx::eval(got);
+
+                if (past + 1 >= vf::flash_mtp::pair_dense_limit + 1) {
+                    CHECK(vf::flash_batch_qk_prep::dispatches[rows] == d0 + 1,
+                          "verify rows=%d qh=%d past=%d must dispatch single batched qk prep",
+                          rows, q_heads, past);
+                } else {
+                    CHECK(vf::flash_batch_qk_prep::dispatches[rows] == d0,
+                          "dense past=%d rows=%d must not dispatch batched qk prep", past, rows);
+                }
+                const bool forms_block = ((past % block_size) + rows) >= block_size;
+                CHECK(vf::attention_detail::index_keys_fuse_calls.load() == idx0 + (forms_block ? 1u : 0u),
+                      "index_keys_fuse_calls mismatch past=%d rows=%d forms_block=%d",
+                      past, rows, forms_block ? 1 : 0);
+                CHECK(vf::flash_batch_qsa::gate_calls == gate0 + 1,
+                      "rows_gate must dispatch flash_batch_qsa::gate_output rows=%d qh=%d", rows, q_heads);
+                CHECK(bytes_eq(got, ref_all),
+                      "verify rows=%d qh=%d past=%d output 0-ULP mismatch", rows, q_heads, past);
+                CHECK(check_cache_index_eq(test_cache, ref_cache),
+                      "verify rows=%d qh=%d past=%d final cache state mismatch", rows, q_heads, past);
+
+                // Gate fallback control check (VESPERFORGE_FLASH_BATCH_QSA_GATE=0).
+                if (past == 2503 && rows == 8 && q_heads == 16) {
+                    struct GateEnvGuard {
+                        std::optional<std::string> prev;
+                        GateEnvGuard() {
+                            if (const char* v = std::getenv("VESPERFORGE_FLASH_BATCH_QSA_GATE")) prev = v;
+                            setenv("VESPERFORGE_FLASH_BATCH_QSA_GATE", "0", 1);
+                        }
+                        ~GateEnvGuard() {
+                            if (prev) setenv("VESPERFORGE_FLASH_BATCH_QSA_GATE", prev->c_str(), 1);
+                            else unsetenv("VESPERFORGE_FLASH_BATCH_QSA_GATE");
+                        }
+                    } disable_gate;
+                    auto fb_cache = clone_cache(base);
+                    const uint64_t g_fb0 = vf::flash_batch_qsa::gate_calls;
+                    Array fb_out = vf::flash_mtp::full_attention_rows(
+                        w, prefix, in, pos, fb_cache, rotary, true, [](int, const vf::AttentionCache&) {});
+                    mx::eval(fb_out);
+                    CHECK(vf::flash_batch_qsa::gate_calls == g_fb0,
+                          "disabled gate_output must not increment gate_calls");
+                    CHECK(bytes_eq(fb_out, ref_all), "disabled gate_output 0-ULP mismatch");
+                }
+
+                // Rollback across prior_tail + raw concatenation boundaries (past=2501, 2502, 2503).
+                if ((past == 2501 || past == 2502 || past == 2503) && (rows == 2 || rows == 5 || rows == 8)) {
+                    const FullInputs cont_in = make_inputs(4, q_heads, seed + 400u);
+                    for (int r = 0; r + 1 < rows; ++r) {
+                        auto rb = clone_cache(test_cache);
+                        vf::transaction::restore(rb, marks[static_cast<size_t>(r)]);
+                        auto rf = clone_cache(ref_frontiers[static_cast<size_t>(r)]);
+                        CHECK(check_cache_index_eq(rb, rf),
+                              "rollback frontier past=%d r=%d rows=%d mismatch", past, r, rows);
+                        const Array cpos = make_positions(rb.kv_length, 4);
+                        for (int s = 0; s < 4; ++s) {
+                            auto o1 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                                           mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                                           rb, rotary, true, true, true);
+                            auto o2 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                                           mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                                           rf, rotary, true, true, true);
+                            CHECK(bytes_eq(o1, o2), "post-rollback step %d past=%d r=%d rows=%d mismatch",
+                                  s, past, r, rows);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Empty-index transition (past=1, rows=4: b == 0 -> 1) rollback + continuation.
+    {
+        const RotaryEmbedding rotary(false);
+        const Weights w = make_weights(9600u);
+        constexpr int past = 1;
+        constexpr int rows = 4;
+        constexpr int q_heads = 16;
+        auto base = make_cache(past, 96100u);
+        auto ref_cache = clone_cache(base);
+        auto test_cache = clone_cache(base);
+        const FullInputs in = make_inputs(rows, q_heads, 96200u);
+        const Array pos = make_positions(past, rows);
+        std::vector<Array> ref_outs;
+        std::vector<vf::AttentionCache> ref_frontiers;
+        for (int r = 0; r < rows; ++r) {
+            auto o = full_attention_state(w, prefix, in.segment(r, 1),
+                                          mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                          ref_cache, rotary, true, true, true);
+            mx::eval(o);
+            ref_outs.push_back(o);
+            if (r + 1 < rows) ref_frontiers.push_back(clone_cache(ref_cache));
+        }
+        std::vector<vf::transaction::AttentionMark> marks(static_cast<size_t>(rows - 1));
+        Array got = vf::flash_mtp::full_attention_rows(
+            w, prefix, in, pos, test_cache, rotary, true,
+            [&](int r, const vf::AttentionCache& c) {
+                marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+            });
+        CHECK(bytes_eq(got, mx::concatenate(ref_outs, 0)), "past=1 rows=4 output 0-ULP mismatch");
+        CHECK(check_cache_index_eq(test_cache, ref_cache), "past=1 rows=4 final cache mismatch");
+        const FullInputs cont_in = make_inputs(4, q_heads, 96300u);
+        for (int r = 0; r + 1 < rows; ++r) {
+            auto rb = clone_cache(test_cache);
+            vf::transaction::restore(rb, marks[static_cast<size_t>(r)]);
+            auto rf = clone_cache(ref_frontiers[static_cast<size_t>(r)]);
+            CHECK(check_cache_index_eq(rb, rf), "past=1 rows=4 rollback r=%d mismatch", r);
+            const Array cpos = make_positions(rb.kv_length, 4);
+            for (int s = 0; s < 4; ++s) {
+                auto o1 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                               mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                               rb, rotary, true, true, true);
+                auto o2 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                               mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                               rf, rotary, true, true, true);
+                CHECK(bytes_eq(o1, o2), "past=1 rows=4 post-rollback step %d r=%d mismatch", s, r);
+            }
+        }
+    }
+
+    // 3. Paged KV cache (cache.paged != nullptr) + Pool::truncate rollback parity.
+    {
+        struct MemBacking {
+            Array keys;
+            Array values;
+            static bool fault(void* ctx, const vf::qsa_paged::CellRequest* reqs, size_t count,
+                              uint8_t* const* outs) {
+                auto& b = *static_cast<MemBacking*>(ctx);
+                const auto* kp = b.keys.data<uint8_t>();
+                const auto* vp = b.values.data<uint8_t>();
+                const size_t total_rows = static_cast<size_t>(b.keys.shape(1));
+                const size_t head_stride = total_rows * vf::qsa_paged::row_bytes;
+                const size_t page_row_bytes = vf::qsa_paged::page_rows * vf::qsa_paged::row_bytes;
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t page = static_cast<size_t>(reqs[i].block_index) *
+                                            vf::qsa_paged::pages_per_block +
+                                        reqs[i].cell_index;
+                    const size_t row0 = page * vf::qsa_paged::page_rows;
+                    if (row0 + vf::qsa_paged::page_rows > total_rows) return false;
+                    uint8_t* dst = outs[i];
+                    for (int h = 0; h < vf::qsa_paged::heads; ++h) {
+                        std::memcpy(dst + static_cast<size_t>(h) * page_row_bytes,
+                                    kp + static_cast<size_t>(h) * head_stride + row0 * vf::qsa_paged::row_bytes,
+                                    page_row_bytes);
+                        std::memcpy(dst + vf::qsa_paged::plane_bytes + static_cast<size_t>(h) * page_row_bytes,
+                                    vp + static_cast<size_t>(h) * head_stride + row0 * vf::qsa_paged::row_bytes,
+                                    page_row_bytes);
+                    }
+                }
+                return true;
+            }
+        };
+        const RotaryEmbedding rotary(false);
+        const Weights w = make_weights(9700u);
+        constexpr int cold_len = 2496;  // 78 * 32
+        constexpr int extra = 5;
+        constexpr int past = cold_len + extra;  // 2501
+        constexpr int rows = 8;
+        constexpr int q_heads = 16;
+
+        auto res_base = make_cache(past, 97100u);
+        auto backing = std::make_shared<MemBacking>(MemBacking{
+            mx::contiguous(mx::slice(*res_base.keys, {0, 0, 0}, {kv_heads, cold_len, full_head_dim})),
+            mx::contiguous(mx::slice(*res_base.values, {0, 0, 0}, {kv_heads, cold_len, full_head_dim})),
+        });
+        mx::eval({backing->keys, backing->values});
+
+        vf::AttentionCache paged_cache;
+        paged_cache.kv_length = past;
+        paged_cache.index_keys = mx::copy(*res_base.index_keys);
+        paged_cache.index_bank_rows = res_base.index_bank_rows;
+        paged_cache.index_tail = mx::copy(*res_base.index_tail);
+        paged_cache.index_tail_positions = mx::copy(*res_base.index_tail_positions);
+        paged_cache.paged = std::make_shared<vf::qsa_paged::Pool>(
+            96, cold_len, 0u, &MemBacking::fault, backing);
+        paged_cache.paged->append(
+            mx::slice(*res_base.keys, {0, cold_len, 0}, {kv_heads, past, full_head_dim}),
+            mx::slice(*res_base.values, {0, cold_len, 0}, {kv_heads, past, full_head_dim}),
+            cold_len);
+        mx::eval({*paged_cache.index_keys, *paged_cache.index_tail, *paged_cache.index_tail_positions});
+
+        const FullInputs in = make_inputs(rows, q_heads, 97200u);
+        const Array pos = make_positions(past, rows);
+        auto res_ref = clone_cache(res_base);
+        std::vector<vf::transaction::AttentionMark> res_marks(static_cast<size_t>(rows - 1));
+        Array res_out = vf::flash_mtp::full_attention_rows(
+            w, prefix, in, pos, res_ref, rotary, true,
+            [&](int r, const vf::AttentionCache& c) {
+                res_marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+            });
+        std::vector<vf::transaction::AttentionMark> paged_marks(static_cast<size_t>(rows - 1));
+        Array paged_out = vf::flash_mtp::full_attention_rows(
+            w, prefix, in, pos, paged_cache, rotary, true,
+            [&](int r, const vf::AttentionCache& c) {
+                paged_marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+            });
+        CHECK(bytes_eq(paged_out, res_out), "paged KV verify rows=8 output 0-ULP mismatch");
+        CHECK(check_cache_index_eq(paged_cache, res_ref), "paged KV verify rows=8 cache mismatch");
+
+        // Rollback via Pool::truncate to r=2 (past+3=2504) and continue 4 steps.
+        vf::transaction::restore(paged_cache, paged_marks[2]);
+        vf::transaction::restore(res_ref, res_marks[2]);
+        CHECK(check_cache_index_eq(paged_cache, res_ref), "paged KV rollback r=2 mismatch");
+        const FullInputs cont_in = make_inputs(4, q_heads, 97300u);
+        const Array cpos = make_positions(paged_cache.kv_length, 4);
+        for (int s = 0; s < 4; ++s) {
+            auto o1 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                           mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                           paged_cache, rotary, true, true, true);
+            auto o2 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                           mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                           res_ref, rotary, true, true, true);
+            CHECK(bytes_eq(o1, o2), "paged KV post-rollback step %d mismatch", s);
+        }
+    }
+
+    // 4. CPU device fallback: 0 dispatches across all 3 paths + 0-ULP + rollback.
+    {
+        mx::set_default_device(mx::Device::cpu);
+        const RotaryEmbedding rotary(false);
+        const Weights w = make_weights(9800u);
+        constexpr int past = 2501;
+        constexpr int rows = 5;
+        constexpr int q_heads = 16;
+        auto base = make_cache(past, 98100u);
+        auto ref_cache = clone_cache(base);
+        auto test_cache = clone_cache(base);
+        const FullInputs in = make_inputs(rows, q_heads, 98200u);
+        const Array pos = make_positions(past, rows);
+
+        const uint64_t qk0 = vf::flash_batch_qk_prep::dispatches[rows];
+        const uint64_t idx0 = vf::attention_detail::index_keys_fuse_calls.load();
+        const uint64_t gate0 = vf::flash_batch_qsa::gate_calls;
+
+        std::vector<Array> ref_outs;
+        std::vector<vf::AttentionCache> ref_frontiers;
+        for (int r = 0; r < rows; ++r) {
+            auto o = full_attention_state(w, prefix, in.segment(r, 1),
+                                          mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                          ref_cache, rotary, true, true, true);
+            mx::eval(o);
+            ref_outs.push_back(o);
+            if (r + 1 < rows) ref_frontiers.push_back(clone_cache(ref_cache));
+        }
+        std::vector<vf::transaction::AttentionMark> marks(static_cast<size_t>(rows - 1));
+        Array got = vf::flash_mtp::full_attention_rows(
+            w, prefix, in, pos, test_cache, rotary, true,
+            [&](int r, const vf::AttentionCache& c) {
+                marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+            });
+        mx::eval(got);
+        CHECK(vf::flash_batch_qk_prep::dispatches[rows] == qk0 &&
+                  vf::attention_detail::index_keys_fuse_calls.load() == idx0 &&
+                  vf::flash_batch_qsa::gate_calls == gate0,
+              "CPU device must record 0 GPU dispatches across all 3 paths");
+        CHECK(bytes_eq(got, mx::concatenate(ref_outs, 0)), "CPU verify rows 0-ULP mismatch");
+        CHECK(check_cache_index_eq(test_cache, ref_cache), "CPU verify rows final cache mismatch");
+        vf::transaction::restore(test_cache, marks[2]);
+        CHECK(check_cache_index_eq(test_cache, ref_frontiers[2]), "CPU rollback r=2 mismatch");
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    // 5. TrellisNaxRowsSplit producer must qualify for fused append_index_keys.
+    {
+        const RotaryEmbedding rotary(false);
+        Weights w = make_weights(9850u);
+        constexpr int n = (index_heads + 1) * index_head_dim;  // 640
+        constexpr int k = 4096;
+        const int width = static_cast<int>(vf::TrellisCode::T3);
+        constexpr int rows = 8;
+        constexpr int past = 2500;  // prior_tail_rows == 0
+        std::mt19937 rng(98501u);
+        std::vector<uint32_t> words(static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+        for (auto& word : words) word = rng();
+        std::vector<float> rscale(static_cast<size_t>(n), 0.05f);
+        std::vector<uint32_t> isign(static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        const std::string tkey = prefix + ".indexer.index_qk_proj";
+        dense(w, tkey + ".tq_words", Array(words.data(), {n, (k * width) / 256}, mx::uint32));
+        dense(w, tkey + ".tq_rscale", Array(rscale.data(), {n}, mx::float32));
+        dense(w, tkey + ".tq_isign", Array(isign.data(), {k / 128, 4}, mx::uint32));
+        dense(w, tkey + ".tq_osign", Array(osign.data(), {n / 128, 4}, mx::uint32));
+        const std::array<const char*, 1> keys{tkey.c_str()};
+        const std::array<uint32_t, 1> widths{static_cast<uint32_t>(width)};
+        w.register_trellis_codes(keys, widths);
+        w.finalize_trellis();
+        const auto* tr = w.trellis_linear(tkey);
+        CHECK(tr != nullptr, "trellis index_qk_proj registered");
+        if (tr != nullptr) {
+            const Array x = normal({rows, k}, 98502u, 0.3f);
+            const Array lazy_index = vf::trellis::project_linear(*tr, x);
+            const bool is_split = lazy_index.status() == mx::array::Status::unscheduled &&
+                                  lazy_index.has_primitive() &&
+                                  std::string_view(lazy_index.primitive().name()) == "TrellisNaxRowsSplit";
+            auto base = make_cache(past, 98503u);
+            auto test_cache = clone_cache(base);
+            auto ref_cache = clone_cache(base);
+            FullInputs in = make_inputs(rows, 16, 98504u);
+            in.index = lazy_index;
+            const Array pos = make_positions(past, rows);
+            const uint64_t idx0 = vf::attention_detail::index_keys_fuse_calls.load();
+            Array got = vf::flash_mtp::full_attention_rows(
+                w, prefix, in, pos, test_cache, rotary, true, [](int, const vf::AttentionCache&) {});
+            mx::eval(got);
+            if (is_split) {
+                CHECK(vf::attention_detail::index_keys_fuse_calls.load() == idx0 + 1,
+                      "TrellisNaxRowsSplit producer must trigger fused append_index_keys");
+            }
+            FullInputs ref_in = in;
+            ref_in.index = mx::copy(lazy_index);
+            mx::eval(ref_in.index);
+            Array ref = vf::flash_mtp::full_attention_rows(
+                w, prefix, ref_in, pos, ref_cache, rotary, true, [](int, const vf::AttentionCache&) {});
+            CHECK(bytes_eq(got, ref), "TrellisNaxRowsSplit verify rows 0-ULP mismatch");
+        }
+    }
+
+    // 6. Non-contiguous strided inputs, isolated NaN/special-value checks, trailing-row poison rollback,
+    //    and MLX allocator pool 0x7FC0u pre-poisoning.
+    {
+        const RotaryEmbedding rotary(true);
+        const Weights w = make_weights(9900u);
+        constexpr int past = 2503;
+        constexpr int rows = 8;
+        constexpr int q_heads = 16;
+
+        // 6a. Pre-poison MLX allocator pool with 0x7FC0u (qNaN) before running verify rows.
+        {
+            std::vector<Array> poison_bufs;
+            for (int k = 0; k < 6; ++k) {
+                std::vector<uint16_t> nan_fill(static_cast<size_t>(rows * q_heads * full_head_dim), 0x7FC0u);
+                poison_bufs.push_back(mx::view(
+                    Array(nan_fill.data(), {rows, q_heads, full_head_dim}, mx::uint16), mx::bfloat16));
+            }
+            mx::eval(poison_bufs);
+            mx::synchronize();
+            poison_bufs.clear();
+            auto p_ref = make_cache(past, 99050u);
+            auto p_got = clone_cache(p_ref);
+            const FullInputs pin = make_inputs(rows, q_heads, 99060u);
+            const Array pos = make_positions(past, rows);
+            std::vector<Array> ro;
+            for (int r = 0; r < rows; ++r) {
+                auto o = full_attention_state(w, prefix, pin.segment(r, 1),
+                                              mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                              p_ref, rotary, true, true, true);
+                mx::eval(o);
+                ro.push_back(o);
+            }
+            Array p_out = vf::flash_mtp::full_attention_rows(
+                w, prefix, pin, pos, p_got, rotary, true, [](int, const vf::AttentionCache&) {});
+            CHECK(all_finite_bf16(p_out), "pool-poisoned verify rows produced non-finite output");
+            CHECK(bytes_eq(p_out, mx::concatenate(ro, 0)), "pool-poisoned verify rows 0-ULP mismatch");
+        }
+
+        // 6b. Non-contiguous strided inputs.
+        const FullInputs big = make_inputs(16, q_heads, 99100u);
+        const FullInputs strided{
+            mx::slice(big.q, {0, 0}, {16, big.q.shape(1)}, {2, 1}),
+            mx::slice(big.k, {0, 0}, {16, big.k.shape(1)}, {2, 1}),
+            mx::slice(big.v, {0, 0}, {16, big.v.shape(1)}, {2, 1}),
+            mx::slice(big.index, {0, 0}, {16, big.index.shape(1)}, {2, 1}),
+        };
+        const Array pos = make_positions(past, rows);
+        auto c_ref = make_cache(past, 99200u);
+        auto c_got = clone_cache(c_ref);
+        std::vector<Array> ref_outs;
+        for (int r = 0; r < rows; ++r) {
+            auto o = full_attention_state(w, prefix, strided.segment(r, 1),
+                                          mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                          c_ref, rotary, true, true, true);
+            mx::eval(o);
+            ref_outs.push_back(o);
+        }
+        Array got = vf::flash_mtp::full_attention_rows(
+            w, prefix, strided, pos, c_got, rotary, true, [](int, const vf::AttentionCache&) {});
+        CHECK(bytes_eq(got, mx::concatenate(ref_outs, 0)), "strided verify rows 0-ULP mismatch");
+
+        // 6c. Isolated NaN/special-value slots: Q[0]=qNaN on (row 0, head 0), gate specials on (row 1, head 1).
+        {
+            FullInputs nan_in = make_inputs(rows, q_heads, 99300u);
+            Array q_u16 = mx::contiguous(mx::view(nan_in.q, mx::uint16));
+            mx::eval(q_u16);
+            std::vector<uint16_t> qb(q_u16.size());
+            std::memcpy(qb.data(), q_u16.data<uint16_t>(), q_u16.nbytes());
+            const size_t row_stride = static_cast<size_t>(q_heads * 2 * full_head_dim);
+            const size_t head_stride = static_cast<size_t>(2 * full_head_dim);
+            qb[0] = 0x7FC0u;  // (row 0, head 0) Q[0] = qNaN
+            const size_t r1h1_gate = row_stride + head_stride + full_head_dim;
+            qb[r1h1_gate + 1] = 0x7FC0u;  // (row 1, head 1) gate[1] = qNaN
+            qb[r1h1_gate + 2] = 0x8000u;  // (row 1, head 1) gate[2] = -0.0
+            qb[r1h1_gate + 3] = 0x7F80u;  // (row 1, head 1) gate[3] = +Inf
+            qb[r1h1_gate + 4] = 0xFF80u;  // (row 1, head 1) gate[4] = -Inf
+            nan_in.q = mx::view(Array(qb.data(), nan_in.q.shape(), mx::uint16), mx::bfloat16);
+            mx::eval(nan_in.q);
+            auto n_ref = make_cache(past, 99400u);
+            auto n_got = clone_cache(n_ref);
+            std::vector<Array> n_outs;
+            for (int r = 0; r < rows; ++r) {
+                auto o = full_attention_state(w, prefix, nan_in.segment(r, 1),
+                                              mx::slice(pos, {r, 0}, {r + 1, 3}),
+                                              n_ref, rotary, true, true, true);
+                mx::eval(o);
+                n_outs.push_back(o);
+            }
+            Array n_ref_all = mx::contiguous(mx::view(mx::contiguous(mx::concatenate(n_outs, 0)), mx::uint16));
+            Array n_got_all = mx::contiguous(mx::view(
+                mx::contiguous(vf::flash_mtp::full_attention_rows(
+                    w, prefix, nan_in, pos, n_got, rotary, true, [](int, const vf::AttentionCache&) {})),
+                mx::uint16));
+            mx::eval({n_ref_all, n_got_all});
+            const auto* pr = n_ref_all.data<uint16_t>();
+            const auto* pg = n_got_all.data<uint16_t>();
+            bool iso_ok = true;
+            for (int r = 0; r < rows; ++r) {
+                for (int h = 0; h < q_heads; ++h) {
+                    const bool poisoned_r0h0 = (r == 0 && h == 0);
+                    for (int d = 0; d < full_head_dim; ++d) {
+                        const size_t idx = (static_cast<size_t>(r) * q_heads + h) * full_head_dim + d;
+                        const bool poisoned_gate_nan = (r == 1 && h == 1 && d == 1);
+                        if (poisoned_r0h0 || poisoned_gate_nan) {
+                            iso_ok &= (pg[idx] == pr[idx]) || (is_bf16_nan(pg[idx]) && is_bf16_nan(pr[idx]));
+                        } else {
+                            iso_ok &= std::isfinite(bf16_to_f32(pg[idx])) && (pg[idx] == pr[idx]);
+                        }
+                    }
+                }
+            }
+            CHECK(iso_ok, "isolated NaN/special-value parity or non-poisoned finiteness failed");
+        }
+
+        // 6d. Trailing rejected row (r=7) poisoned with NaN/Inf: rows 0..6 stay finite/0-ULP,
+        //     and rollback across block_size=4 boundary leaves cache & next 4 steps clean.
+        {
+            FullInputs clean_in = make_inputs(rows, q_heads, 99500u);
+            FullInputs poison_in = clean_in;
+            auto poison_last_row = [](Array a, uint16_t val) {
+                Array u = mx::contiguous(mx::view(mx::contiguous(a), mx::uint16));
+                mx::eval(u);
+                std::vector<uint16_t> buf(u.size());
+                std::memcpy(buf.data(), u.data<uint16_t>(), u.nbytes());
+                const size_t cols = static_cast<size_t>(a.shape(1));
+                const size_t off = static_cast<size_t>(a.shape(0) - 1) * cols;
+                std::fill(buf.begin() + static_cast<ptrdiff_t>(off),
+                          buf.begin() + static_cast<ptrdiff_t>(off + cols), val);
+                Array out = mx::view(Array(buf.data(), a.shape(), mx::uint16), mx::bfloat16);
+                mx::eval(out);
+                return out;
+            };
+            poison_in.q = poison_last_row(clean_in.q, 0x7FC0u);
+            poison_in.k = poison_last_row(clean_in.k, 0x7F80u);
+            poison_in.v = poison_last_row(clean_in.v, 0x7FC0u);
+            poison_in.index = poison_last_row(clean_in.index, 0x7FC0u);
+
+            auto base_c = make_cache(past, 99550u);
+            auto clean_c = clone_cache(base_c);
+            auto poison_c = clone_cache(base_c);
+            std::vector<vf::transaction::AttentionMark> clean_marks(static_cast<size_t>(rows - 1));
+            std::vector<vf::transaction::AttentionMark> poison_marks(static_cast<size_t>(rows - 1));
+            Array clean_out = vf::flash_mtp::full_attention_rows(
+                w, prefix, clean_in, pos, clean_c, rotary, true,
+                [&](int r, const vf::AttentionCache& c) {
+                    clean_marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+                });
+            Array poison_out = vf::flash_mtp::full_attention_rows(
+                w, prefix, poison_in, pos, poison_c, rotary, true,
+                [&](int r, const vf::AttentionCache& c) {
+                    poison_marks[static_cast<size_t>(r)] = vf::transaction::capture(c);
+                });
+            Array clean_prefix = mx::slice(clean_out, {0, 0}, {rows - 1, clean_out.shape(1)});
+            Array poison_prefix = mx::slice(poison_out, {0, 0}, {rows - 1, poison_out.shape(1)});
+            CHECK(all_finite_bf16(poison_prefix), "trailing-row poison leaked into rows 0..6");
+            CHECK(bytes_eq(poison_prefix, clean_prefix), "trailing-row poison altered rows 0..6 bits");
+
+            const FullInputs cont_in = make_inputs(4, q_heads, 99600u);
+            for (int rb_r : {2, 5}) {
+                auto c1 = clone_cache(clean_c);
+                auto c2 = clone_cache(poison_c);
+                vf::transaction::restore(c1, clean_marks[static_cast<size_t>(rb_r)]);
+                vf::transaction::restore(c2, poison_marks[static_cast<size_t>(rb_r)]);
+                CHECK(check_cache_index_eq(c1, c2), "trailing-row poison rollback r=%d cache mismatch", rb_r);
+                const Array cpos = make_positions(c1.kv_length, 4);
+                for (int s = 0; s < 4; ++s) {
+                    auto o1 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                                   mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                                   c1, rotary, true, true, true);
+                    auto o2 = full_attention_state(w, prefix, cont_in.segment(s, 1),
+                                                   mx::slice(cpos, {s, 0}, {s + 1, 3}),
+                                                   c2, rotary, true, true, true);
+                    CHECK(all_finite_bf16(o2) && bytes_eq(o1, o2),
+                          "trailing-row poison contaminated post-rollback step %d r=%d", s, rb_r);
+                }
+            }
+        }
+    }
+    std::puts("PASS: verify_rows_batch_prep_index_and_gate");
+}
+
 } // namespace
 
 int main() {
@@ -1382,6 +2037,7 @@ int main() {
         test_draft_head_policy_and_zero_ulp();
         test_shortlist_argmax_fused_kernel();
         test_k_centered_norm_rope_transpose_kernel();
+        test_verify_rows_batch_prep_index_and_gate();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

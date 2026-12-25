@@ -367,8 +367,8 @@ void gate_check() {
     sparse_and_pair_toggle_check();
 }
 
-int qk_check(int width, bool yarn) {
-    const auto q = bf16({width, 24, 512});
+int qk_check(int width, bool yarn, int q_heads = 24) {
+    const auto q = bf16({width, q_heads, 512});
     const auto k = bf16({width, 2, 256});
     const auto i = bf16({width, 5, 128});
     const auto qw = bf16({256});
@@ -430,9 +430,37 @@ int main() {
                 indexed_diff += indexed_check(width, base);
             }
         }
+        for (int width : {3, 5, 6, 7, 8}) {
+            qk_diff += qk_check(width, false, 16) + qk_check(width, true, 24);
+        }
         const auto& qk = vf::flash_batch_qk_prep::dispatches;
+        const auto qk_before_neg = qk;
+        const RotaryEmbedding neg_rope(false);
+        std::optional<vf::flash_qk_prep::Scales> neg_scales;
+        const auto qw = bf16({256}), kw = bf16({256}), iw = bf16({128});
+        bool neg_ok = true;
+        for (int bad_w : {1, 9}) {
+            const auto res = vf::flash_batch_qk_prep::run(
+                bf16({bad_w, 16, 512}), bf16({bad_w, 2, 256}), bf16({bad_w, 5, 128}),
+                mx::reshape(mx::arange(7537, 7537 + bad_w * 3), {bad_w, 3}),
+                neg_rope.axes, neg_rope.inv_freq, false, neg_rope.attention_scale,
+                qw, kw, iw, neg_scales);
+            neg_ok &= !res.has_value();
+        }
+        {
+            // Non-3D q_proj must be rejected before shape(0) is read.
+            const auto res = vf::flash_batch_qk_prep::run(
+                bf16({2, 16 * 512}), bf16({2, 2, 256}), bf16({2, 5, 128}),
+                mx::reshape(mx::arange(7537, 7537 + 6), {2, 3}),
+                neg_rope.axes, neg_rope.inv_freq, false, neg_rope.attention_scale,
+                qw, kw, iw, neg_scales);
+            neg_ok &= !res.has_value();
+        }
+        neg_ok &= (qk == qk_before_neg);
         const auto& qsa = vf::qsa_indexed_decode::batch_lane_calls;
-        const bool pass = qk_diff == 0 && indexed_diff == 0 && qk[2] == 2 && qk[4] == 2
+        const bool pass = qk_diff == 0 && indexed_diff == 0 && neg_ok
+                          && qk[2] == 2 && qk[3] == 2 && qk[4] == 2 && qk[5] == 2
+                          && qk[6] == 2 && qk[7] == 2 && qk[8] == 2
                           && qsa[2] == 6 && qsa[4] == 12 && vf::qsa_indexed_decode::calls == 0;
         gate_check();
         std::printf("{\"pass\":%s,\"qk_bitwise_mismatches\":%d,\"indexed_bitwise_mismatches\":%d,"

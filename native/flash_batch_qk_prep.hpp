@@ -8,7 +8,8 @@
 
 namespace vf::flash_batch_qk_prep {
 
-inline thread_local std::array<uint64_t, 5> dispatches{};
+inline constexpr int max_width = 8;
+inline thread_local std::array<uint64_t, max_width + 1> dispatches{};
 
 inline bool enabled() {
     static const auto requested = []() -> std::optional<bool> {
@@ -17,7 +18,7 @@ inline bool enabled() {
         }
         return std::nullopt;
     }();
-    // The paired-row kernel matches the existing per-row preparation.
+    // The batched-row kernel matches the existing per-row preparation.
     return requested ? *requested && mx::default_device() == mx::Device::gpu
                      : flash_qk_prep::enabled();
 }
@@ -27,9 +28,9 @@ inline std::optional<std::vector<Array>> run(
     const Array& positions, const Array& axes, const Array& inv_freq,
     bool yarn, float rope_scale, const Array& qw, const Array& kw, const Array& iw,
     std::optional<flash_qk_prep::Scales>& scales) {
-    const int width = q_proj.shape(0);
+    const int width = q_proj.ndim() == 3 ? q_proj.shape(0) : 0;
     const int heads = q_proj.ndim() == 3 ? q_proj.shape(1) : 0;
-    if ((width < 2 || width > 4) || !flash_qk_prep::supported_query_heads(heads) ||
+    if ((width < 2 || width > max_width) || !flash_qk_prep::supported_query_heads(heads) ||
         q_proj.shape() != mx::Shape{width, heads, 512}
         || k_proj.shape() != mx::Shape{width, 2, 256}
         || index_proj.shape() != mx::Shape{width, 5, 128}

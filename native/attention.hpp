@@ -1036,7 +1036,7 @@ inline bool index_keys_synthesize_strides(const Array& a, std::vector<int64_t>& 
     if (depth > 6 || a.ndim() < 1 || a.size() == 0) {
         return false;
     }
-    if (a.is_available()) {
+    if (a.status() != mx::array::Status::unscheduled) {
         const auto& strides = a.strides();
         if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
             return false;
@@ -1054,7 +1054,7 @@ inline bool index_keys_synthesize_strides(const Array& a, std::vector<int64_t>& 
     }
     const std::string_view op = a.primitive().name();
     if (op == "Concatenate" || op == "CustomKernel" || op == "Matmul" ||
-        op == "QuantizedMatmul" || op == "GatherQMM") {
+        op == "QuantizedMatmul" || op == "GatherQMM" || op == "TrellisNaxRowsSplit") {
         out_strides = index_keys_row_major_strides(a.shape());
         return true;
     }
