@@ -22,17 +22,158 @@ entries = [
 slots = ["page"]
 tasks = ["vf.image"]
 state = true
-tools = [
-  { name = "studio.read", class = "read", description = "Read assets, compose rows, images, models, changes, workbench or delete preview.", parameters = { type = "object", additionalProperties = false, properties = { section = { type = "string", enum = ["overview", "recipes", "blocks", "slots", "adapters", "subjects", "lookup", "compose", "models", "changes", "workbench", "delete_preview", "images"] }, path = { type = "string" }, base = { type = "string" }, recipe = { type = "string" }, overlays = { type = "array", items = { type = "string" } }, picks = { type = "object" }, images = { type = "array", items = { type = "string" }, minItems = 2, maxItems = 4 }, query = { type = "string" }, depth = { type = "integer", minimum = 1, maximum = 4 } } } },
-  { name = "studio.save", class = "write", description = "Save an asset, keep images or undo.", parameters = { type = "object", additionalProperties = false, properties = { target = { type = "string", enum = ["recipe", "block", "slot", "item", "adapter", "subject", "keep", "undo"] }, path = { type = "string" }, recipe = { type = "object", description = "name, model, sequence [{kind: inline(positive)|block(block_id)|slot(slot_id)|run_prompt}], params, defaults, prefix, slots, subject_ids" }, block = { type = "object", description = "name, positive, negative, sequence, slots, adapters, layout" }, slot = { type = "object", description = "label, selection, items, default, allow_none" }, item = { type = "object", description = "label, positive, negative, loras, slots" }, adapter = { type = "object", description = "file, label, model, prompt_sets, default_sets" }, subject = { type = "object", description = "name, series, aliases" }, images = { type = "array", items = { type = "string" } }, keep = { type = "boolean" }, change_id = { type = "integer" } }, required = ["target"] } },
-  { name = "studio.delete", class = "write", description = "Delete an asset, unmount a slot or delete unkept images.", parameters = { type = "object", additionalProperties = false, properties = { target = { type = "string", enum = ["recipe", "block", "slot", "item", "adapter", "adapter_set", "subject", "unmount_slot", "images"] }, path = { type = "string" }, ordinals = { type = "array", minItems = 1, maxItems = 64, items = { type = "integer", minimum = 1 } }, ids = { type = "array", minItems = 1, maxItems = 64, items = { type = "string" } }, images = { type = "array", minItems = 1, maxItems = 64, items = { type = "string" } } }, required = ["target"] }, confirm = true },
-  { name = "studio.plan", class = "read", description = "Dry-run plan without running jobs. Same inputs as studio.generate.", parameters = { type = "object", additionalProperties = false, properties = { base = { type = "string" }, lock_seed = { type = "boolean" }, recipe = { type = "string" }, overlays = { type = "array", items = { type = "string" } }, picks = { type = "object" }, prompt = { type = "string" }, negative_prompt = { type = "string" }, adapters = { type = "array", items = { type = "object" } }, params = { type = "object" }, vary = { type = "object", additionalProperties = false, properties = { target = { type = "string" }, values = { type = "array", minItems = 2, maxItems = 16 } }, required = ["target", "values"] }, vary_of = { type = "string" }, replay_of = { type = "string" }, modify_of = { type = "string" } } } },
-  { name = "studio.generate", class = "write", description = "Generate from a recipe, parts, prompt, sweep or prior image.", parameters = { type = "object", additionalProperties = false, properties = { base = { type = "string", description = "defaults, workbench or #N" }, lock_seed = { type = "boolean" }, recipe = { type = "string" }, overlays = { type = "array", items = { type = "string" } }, picks = { type = "object", description = "Slot or @part/path pick." }, prompt = { type = "string" }, negative_prompt = { type = "string" }, adapters = { type = "array", description = "{file, weights, scale, use_sets}", items = { type = "object" } }, params = { type = "object", description = "model, aspect, width, height, steps, cfg, sampler, precision, upscale, seed, count" }, vary = { type = "object", additionalProperties = false, properties = { target = { type = "string" }, values = { type = "array", minItems = 2, maxItems = 16 } }, required = ["target", "values"] }, vary_of = { type = "string" }, replay_of = { type = "string" }, modify_of = { type = "string" } } }, costly = true },
-  { name = "studio.upscale", class = "write", description = "Upscale 1 to 16 images by #number or hash.", parameters = { type = "object", additionalProperties = false, properties = { image = { type = "string" }, images = { type = "array", items = { type = "string" }, minItems = 1, maxItems = 16 }, model = { type = "string" }, scale = { type = "integer", enum = [2, 4] } } }, costly = true },
-  { name = "studio.look", class = "read", description = "Inspect 1 to 4 images from this chat by #number.", parameters = { type = "object", additionalProperties = false, properties = { images = { type = "array", items = { type = "string" }, minItems = 1, maxItems = 4 } }, required = ["images"] } },
-  { name = "studio.workbench", class = "write", description = "Edit the Image Studio draft or select a Library asset.", parameters = { type = "object", additionalProperties = false, properties = { op = { type = "string" }, path = { type = "string" }, field = { type = "string" }, file = { type = "string" }, id = { type = "string" }, image = { type = "string" }, target = { type = "string" }, token = { type = "string" }, ids = { type = "array", items = { type = "string" } }, count = { type = "integer", minimum = 0, maximum = 1024 }, value = {  } }, required = ["op"] }, ui_only = true },
-  { name = "studio.query", class = "read", description = "Query indexed assets, pickers, look previews, details, fill previews or gallery.", parameters = { type = "object", additionalProperties = true, required = ["op"] }, ui_only = true },
-]
+
+[[capabilities.tools]]
+name = "studio.read"
+class = "read"
+description = "Read assets, compose rows, images, models, changes, workbench or delete preview."
+parameters.type = "object"
+parameters.additionalProperties = false
+[capabilities.tools.parameters.properties]
+section = { type = "string", enum = ["overview", "recipes", "blocks", "slots", "adapters", "subjects", "lookup", "compose", "models",
+  "changes", "workbench", "delete_preview", "images"] }
+path.type = "string"
+base.type = "string"
+recipe.type = "string"
+overlays = { type = "array", items.type = "string" }
+picks.type = "object"
+images = { type = "array", items.type = "string", minItems = 2, maxItems = 4 }
+query.type = "string"
+depth = { type = "integer", minimum = 1, maximum = 4 }
+
+[[capabilities.tools]]
+name = "studio.save"
+class = "write"
+description = "Save an asset, keep images or undo."
+parameters.type = "object"
+parameters.additionalProperties = false
+parameters.required = ["target"]
+[capabilities.tools.parameters.properties]
+target = { type = "string", enum = ["recipe", "block", "slot", "item", "adapter", "subject", "keep", "undo"] }
+path.type = "string"
+recipe = { type = "object", description = "name, model, sequence [{kind: inline(positive)|block(block_id)|slot(slot_id)|run_prompt}], params, defaults, prefix, slots, subject_ids" }
+block = { type = "object", description = "name, positive, negative, sequence, slots, adapters, layout" }
+slot = { type = "object", description = "label, selection, items, default, allow_none" }
+item = { type = "object", description = "label, positive, negative, loras, slots" }
+adapter = { type = "object", description = "file, label, model, prompt_sets, default_sets" }
+subject = { type = "object", description = "name, series, aliases" }
+images = { type = "array", items.type = "string" }
+keep.type = "boolean"
+change_id.type = "integer"
+
+[[capabilities.tools]]
+name = "studio.delete"
+class = "write"
+description = "Delete an asset, unmount a slot or delete unkept images."
+confirm = true
+parameters.type = "object"
+parameters.additionalProperties = false
+parameters.required = ["target"]
+[capabilities.tools.parameters.properties]
+target = { type = "string", enum = ["recipe", "block", "slot", "item", "adapter", "adapter_set", "subject", "unmount_slot", "images"] }
+path.type = "string"
+ordinals = { type = "array", minItems = 1, maxItems = 64, items = { type = "integer", minimum = 1 } }
+ids = { type = "array", minItems = 1, maxItems = 64, items.type = "string" }
+images = { type = "array", minItems = 1, maxItems = 64, items.type = "string" }
+
+[[capabilities.tools]]
+name = "studio.plan"
+class = "read"
+description = "Dry-run plan without running jobs. Same inputs as studio.generate."
+parameters.type = "object"
+parameters.additionalProperties = false
+[capabilities.tools.parameters.properties]
+base.type = "string"
+lock_seed.type = "boolean"
+recipe.type = "string"
+overlays = { type = "array", items.type = "string" }
+picks.type = "object"
+prompt.type = "string"
+negative_prompt.type = "string"
+adapters = { type = "array", items.type = "object" }
+params.type = "object"
+vary.type = "object"
+vary.additionalProperties = false
+vary.properties = { target.type = "string", values = { type = "array", minItems = 2, maxItems = 16 } }
+vary.required = ["target", "values"]
+vary_of.type = "string"
+replay_of.type = "string"
+modify_of.type = "string"
+
+[[capabilities.tools]]
+name = "studio.generate"
+class = "write"
+description = "Generate from a recipe, parts, prompt, sweep or prior image."
+costly = true
+parameters.type = "object"
+parameters.additionalProperties = false
+[capabilities.tools.parameters.properties]
+base = { type = "string", description = "defaults, workbench or #N" }
+lock_seed.type = "boolean"
+recipe.type = "string"
+overlays = { type = "array", items.type = "string" }
+picks = { type = "object", description = "Slot or @part/path pick." }
+prompt.type = "string"
+negative_prompt.type = "string"
+adapters = { type = "array", description = "{file, weights, scale, use_sets}", items.type = "object" }
+params = { type = "object", description = "model, aspect, width, height, steps, cfg, sampler, precision, upscale, seed, count" }
+vary.type = "object"
+vary.additionalProperties = false
+vary.properties = { target.type = "string", values = { type = "array", minItems = 2, maxItems = 16 } }
+vary.required = ["target", "values"]
+vary_of.type = "string"
+replay_of.type = "string"
+modify_of.type = "string"
+
+[[capabilities.tools]]
+name = "studio.upscale"
+class = "write"
+description = "Upscale 1 to 16 images by #number or hash."
+costly = true
+parameters.type = "object"
+parameters.additionalProperties = false
+[capabilities.tools.parameters.properties]
+image.type = "string"
+images = { type = "array", items.type = "string", minItems = 1, maxItems = 16 }
+model.type = "string"
+scale = { type = "integer", enum = [2, 4] }
+
+[[capabilities.tools]]
+name = "studio.look"
+class = "read"
+description = "Inspect 1 to 4 images from this chat by #number."
+parameters.type = "object"
+parameters.additionalProperties = false
+parameters.required = ["images"]
+parameters.properties.images = { type = "array", items.type = "string", minItems = 1, maxItems = 4 }
+
+[[capabilities.tools]]
+name = "studio.workbench"
+class = "write"
+description = "Edit the Image Studio draft or select a Library asset."
+ui_only = true
+parameters.type = "object"
+parameters.additionalProperties = false
+parameters.required = ["op"]
+[capabilities.tools.parameters.properties]
+op.type = "string"
+path.type = "string"
+field.type = "string"
+file.type = "string"
+id.type = "string"
+image.type = "string"
+target.type = "string"
+token.type = "string"
+ids = { type = "array", items.type = "string" }
+count = { type = "integer", minimum = 0, maximum = 1024 }
+value = {}
+
+[[capabilities.tools]]
+name = "studio.query"
+class = "read"
+description = "Query indexed assets, pickers, look previews, details, fill previews or gallery."
+ui_only = true
+parameters = { type = "object", additionalProperties = true, required = ["op"] }
 
 [capabilities.docs]
 user = ["slots", "adapters", "blocks", "recipes", "subjects", "workbench"]
@@ -53,7 +194,13 @@ autostart = false
 id = "create"
 title = "Create"
 kind = "spec"
-data = { workbench = "state.workbench", drawer = "state.drawer", detail = "state.detail", focus = "state.focus", media = "receipts.media", tasks = "tasks" }
+[view.data]
+workbench = "state.workbench"
+drawer = "state.drawer"
+detail = "state.detail"
+focus = "state.focus"
+media = "receipts.media"
+tasks = "tasks"
 
 [view.spec.layout]
 kind = "stage_right_inspector"
@@ -93,9 +240,7 @@ actions = [
 
 [[view.spec.sidebar]]
 kind = "section"
-children = [
-  { kind = "input", value = '""', on_submit = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "save", "value", $local.value)' }, placeholder = "Recipe name" },
-]
+children = [{ kind = "input", value = '""', on_submit = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "save", "value", $local.value)' }, placeholder = "Recipe name" }]
 actions = [
   { kind = "button", label = "Cancel", action = { kind = "set_local", key = "save_recipe", value = "null" }, variant = "ghost" },
 ]
@@ -109,9 +254,7 @@ children = [
   { kind = "notice", tone = "warning", text = "{$doc.workbench.cut_notice}", when = "$doc.workbench.kept_byte_len != null" },
 ]
 anchor_id = "this-run"
-actions = [
-  { kind = "button", label = "Clear", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "prompt", "value", "")' }, when = '$doc.workbench.run_positive != ""', icon = "x", variant = "ghost" },
-]
+actions = [{ kind = "button", label = "Clear", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "prompt", "value", "")' }, when = '$doc.workbench.run_positive != ""', icon = "x", variant = "ghost" }]
 
 [[view.spec.sidebar]]
 kind = "section"
@@ -188,9 +331,7 @@ children = [
 ]
 anchor_id = "compare"
 summary = '{ $doc.workbench.compare_target ? $doc.workbench.compare_target : "Off" }'
-actions = [
-  { kind = "button", label = "Exit Compare", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "mode", "value", "single")' }, icon = "x", variant = "ghost", when = '$doc.workbench.draft.mode == "compare"' },
-]
+actions = [{ kind = "button", label = "Exit Compare", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "mode", "value", "single")' }, icon = "x", variant = "ghost", when = '$doc.workbench.draft.mode == "compare"' }]
 
 [[view.spec.sidebar]]
 kind = "section"
@@ -221,7 +362,15 @@ children = [
 id = "library"
 title = "Library"
 kind = "spec"
-data = { counts = "state.counts", changes = "state.changes", change = "state.change", records = "records.changes", detail = "state.detail", fill = "state.fill", preview = "state.delete_preview", workbench = "state.workbench" }
+[view.data]
+counts = "state.counts"
+changes = "state.changes"
+change = "state.change"
+records = "records.changes"
+detail = "state.detail"
+fill = "state.fill"
+preview = "state.delete_preview"
+workbench = "state.workbench"
 
 [view.spec.layout]
 kind = "three_pane"
@@ -264,9 +413,7 @@ when = "$doc.fill.count != null"
 actions = [{ kind = "button", label = 'Fill {$doc.fill.count} empty {$doc.fill.count == 1 ? "field" : "fields"}', disabled = "$doc.fill.count == 0", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "fill_apply", "ids", $doc.fill.ids)' } },
   { kind = "button", label = "Cancel", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "fill_dismiss")' } },
 ]
-children = [
-  { kind = "list", source = "$doc.fill.items", key = "$item.key", group_by = "$item.adapter", templates = [{ kind = "caption", label = "{$item.label}", previous_value = "{$item.previous_value}", value = "{$item.value}", badge = "{$item.badge}" }] },
-]
+children = [{ kind = "list", source = "$doc.fill.items", key = "$item.key", group_by = "$item.adapter", templates = [{ kind = "caption", label = "{$item.label}", previous_value = "{$item.previous_value}", value = "{$item.value}", badge = "{$item.badge}" }] }]
 
 [[view.spec.sections]]
 kind = "section"
@@ -274,7 +421,8 @@ title = "Recent changes"
 emphasis = "title"
 when = "$doc.change.recent && ($doc.viewport.split == true || $doc.change.auto != true) && $doc.fill.count == null"
 children = [
-  { kind = "list", source = "$doc.changes", templates = [{ kind = "text", label = "{$item.path}", value = "$item.diff" }], key = "$item.id", empty = "No recent changes" },
+  { kind = "list", source = "$doc.changes", templates = [
+    { kind = "text", label = "{$item.path}", value = "$item.diff" }], key = "$item.id", empty = "No recent changes" },
   { kind = "list", source = "filter($doc.changes, $item.undo_available)", template = { kind = "item", title = "{$item.path}", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "open_change", "value", $item.id)' }, actions = [{ kind = "button", label = "Undo", variant = "ghost", action = { kind = "invoke", tool = "studio.save", args = 'object("target", "undo", "change_id", $item.id)' } }] }, key = "$item.id" },
 ]
 
@@ -283,9 +431,7 @@ kind = "section"
 emphasis = "title"
 title = "{$doc.change.title}"
 when = "$doc.change.title != null && $doc.fill.count == null"
-children = [
-  { kind = "text", value = "$doc.change.content" },
-]
+children = [{ kind = "text", value = "$doc.change.content" }]
 
 [[view.spec.sections]]
 kind = "section"
@@ -360,9 +506,7 @@ collapsible = true
 open = false
 summary = "{len(filter($doc.detail.everywhere, $item.on))} on"
 when = '$doc.detail.target == "recipe" && len($doc.detail.everywhere) > 0 && $doc.fill.count == null'
-children = [
-  { kind = "list", source = "$doc.detail.everywhere", key = "$item.slot_id", templates = [{ kind = "field", label = "{$item.label}", control = { kind = "toggle", value = "$item.on", on_change = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "edit_field", "target", $doc.detail.target, "id", $doc.detail.path, "field", "everywhere", "path", $item.slot_id, "value", $local.value)' } } }] },
-]
+children = [{ kind = "list", source = "$doc.detail.everywhere", key = "$item.slot_id", templates = [{ kind = "field", label = "{$item.label}", control = { kind = "toggle", value = "$item.on", on_change = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "edit_field", "target", $doc.detail.target, "id", $doc.detail.path, "field", "everywhere", "path", $item.slot_id, "value", $local.value)' } } }] }]
 
 [[view.spec.sections]]
 kind = "section"
@@ -416,11 +560,18 @@ children = [
 id = "gallery"
 title = "Gallery"
 kind = "spec"
-data = { workbench = "state.workbench", media = "receipts.media", receipts = "receipts", tasks = "tasks", dismissed = "state.dismissed" }
+[view.data]
+workbench = "state.workbench"
+media = "receipts.media"
+receipts = "receipts"
+tasks = "tasks"
+dismissed = "state.dismissed"
 
 [[view.spec.sections]]
 kind = "section"
-lead = { kind = "choice", value = '($local.kept != null ? $local.kept : "all")', placeholder = "Images", options = [{ value = "all", label = "All" }, { value = "kept", label = "Kept" }], on_change = { kind = "set_local", key = "kept", value = "$local.value" } }
+lead = { kind = "choice", value = '($local.kept != null ? $local.kept : "all")', placeholder = "Images", options = [
+  { value = "all", label = "All" },
+  { value = "kept", label = "Kept" }], on_change = { kind = "set_local", key = "kept", value = "$local.value" } }
 actions = [
   { kind = "picker", trigger = "button", selected_label = '{$local.gallery_filters.subject.id != null ? "Subject •" : "Subject"}', query = { tool = "studio.query", args = 'object("op", "picker", "category", "subjects", "selected", $local.gallery_filters.subject.id)' }, on_select = { kind = "set_local", key = "gallery_filters", value = 'object("subject", $local.gallery_filters.subject.id == $item.id ? null : object("id", $item.id, "label", $item.label), "recipe", $local.gallery_filters.recipe, "model", $local.gallery_filters.model, "adapter", $local.gallery_filters.adapter)'  } },
   { kind = "picker", trigger = "button", selected_label = '{$local.gallery_filters.recipe.id != null ? "Recipe •" : "Recipe"}', query = { tool = "studio.query", args = 'object("op", "picker", "category", "recipes", "selected", $local.gallery_filters.recipe.id)' }, on_select = { kind = "set_local", key = "gallery_filters", value = 'object("subject", $local.gallery_filters.subject, "recipe", $local.gallery_filters.recipe.id == $item.id ? null : object("id", $item.id, "label", $item.label), "model", $local.gallery_filters.model, "adapter", $local.gallery_filters.adapter)'  } },
@@ -484,9 +635,7 @@ selection_bar = [{ kind = "button", label = "Compare", variant = "ghost", select
 [[view.spec.sections]]
 kind = "section"
 when = "$doc.viewport.offline == true"
-children = [
-  { kind = "list", source = "flat_map($doc.media, $item.attachments)", key = "$item.meta.ordinal", layout = "tiles", empty = "No cached images", template = { kind = "item", title = "#{$item.meta.ordinal}", image = "{$item.blob_hash}", action = { kind = "open", target = { kind = "viewer", hashes = "$item.blob_hash", index = "0" } } } },
-]
+children = [{ kind = "list", source = "flat_map($doc.media, $item.attachments)", key = "$item.meta.ordinal", layout = "tiles", empty = "No cached images", template = { kind = "item", title = "#{$item.meta.ordinal}", image = "{$item.blob_hash}", action = { kind = "open", target = { kind = "viewer", hashes = "$item.blob_hash", index = "0" } } } }]
 
 [[view]]
 id = "image"
@@ -543,7 +692,9 @@ kind = "section"
 title = "Selections"
 when = "$doc.image.ref == $doc.ref || $doc.image.blob_hash == $doc.ref"
 children = [
-  { kind = "list", source = "$doc.image.rows", key = "$item.key", templates = [{ kind = "notice", text = "{$item.note}", tone = "warning", detail = "{$item.label} / {$item.value}", when = '$item.note != ""' }, { kind = "caption", label = "{$item.label}", value = "{$item.value}", indent = "$item.depth", badge = "{$item.badge}" }] },
+  { kind = "list", source = "$doc.image.rows", key = "$item.key", templates = [
+    { kind = "notice", text = "{$item.note}", tone = "warning", detail = "{$item.label} / {$item.value}", when = '$item.note != ""' },
+    { kind = "caption", label = "{$item.label}", value = "{$item.value}", indent = "$item.depth", badge = "{$item.badge}" }] },
   { kind = "notice", text = "{$doc.image.replay_note}", tone = "warning", when = '$doc.image.replay_note != null && $doc.image.replay_note != ""' },
 ]
 
@@ -552,7 +703,8 @@ kind = "section"
 title = "Frozen settings"
 when = "($doc.image.ref == $doc.ref || $doc.image.blob_hash == $doc.ref) && $doc.image.has_frozen == true"
 children = [
-  { kind = "list", source = "$doc.image.frozen", key = "$item.key", templates = [{ kind = "caption", label = "{$item.label}", value = "{$item.text}", badge = "{$item.state}" }] },
+  { kind = "list", source = "$doc.image.frozen", key = "$item.key", templates = [
+    { kind = "caption", label = "{$item.label}", value = "{$item.text}", badge = "{$item.state}" }] },
   { kind = "caption", label = "Model", value = "{$doc.image.model}", when = "$doc.image.model != null" },
   { kind = "caption", label = "Size", value = "{$doc.image.size_text}", when = "$doc.image.size_text != null" },
   { kind = "caption", label = "Scale", value = "{$doc.image.upscale_scale}×", when = "$doc.image.is_upscale == true" },
@@ -561,7 +713,8 @@ children = [
   { kind = "caption", label = "Steps", value = "{$doc.image.steps}", when = "$doc.image.steps != null" },
   { kind = "caption", label = "CFG", value = "{$doc.image.cfg}", when = "$doc.image.cfg != null" },
   { kind = "caption", label = "Sampler", value = "{$doc.image.sampler}", when = "$doc.image.sampler != null" },
-  { kind = "list", source = "$doc.image.adapters", key = "$item.key", templates = [{ kind = "caption", label = "Adapters", value = "{$item.label}" }] },
+  { kind = "list", source = "$doc.image.adapters", key = "$item.key", templates = [
+    { kind = "caption", label = "Adapters", value = "{$item.label}" }] },
 ]
 
 [[view.spec.sidebar]]
@@ -569,7 +722,9 @@ kind = "section"
 title = "Regions"
 when = "($doc.image.ref == $doc.ref || $doc.image.blob_hash == $doc.ref) && len($doc.image.regions) > 0"
 children = [
-  { kind = "list", source = "$doc.image.regions", key = "$item.key", templates = [{ kind = "caption", label = "{$item.label}", value = "{$item.filled_by}", when = '$item.kind == "region"' }, { kind = "caption", label = "", value = "{$item.area}", indent = "1" }] },
+  { kind = "list", source = "$doc.image.regions", key = "$item.key", templates = [
+    { kind = "caption", label = "{$item.label}", value = "{$item.filled_by}", when = '$item.kind == "region"' },
+    { kind = "caption", label = "", value = "{$item.area}", indent = "1" }] },
   { kind = "caption", label = "Layout", value = '{$doc.image.layout_executed ? "Placed by region" : "Added in order"}' },
 ]
 
@@ -594,12 +749,8 @@ children = [
 [[view.spec.sidebar]]
 kind = "section"
 when = "$doc.image.ref != $doc.ref && $doc.image.blob_hash != $doc.ref"
-children = [
-  { kind = "caption", label = "Image", value = "{$doc.ref}" },
-]
-actions = [
-  { kind = "button", label = "Load details", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "open", "value", object("target", "image", "path", $doc.ref))' } },
-]
+children = [{ kind = "caption", label = "Image", value = "{$doc.ref}" }]
+actions = [{ kind = "button", label = "Load details", action = { kind = "invoke", tool = "studio.workbench", args = 'object("op", "open", "value", object("target", "image", "path", $doc.ref))' } }]
 
 [[view.spec.sections]]
 kind = "section"

@@ -45,7 +45,7 @@ function dismissedIdsFrom(data) {
 }
 function* publishDismissed(data) {
   const ids = dismissedIdsFrom(data)
-  yield rpc("state.publish", { entity_id: "dismissed", state: { keys: `|${ids.join("|")}|` } })
+  yield publish("dismissed", { keys: `|${ids.join("|")}|` })
 }
 function* dismissGalleryFailure(data, value, caller) {
   if (!isDismissKey(value)) fail("Receipt id must be a non-empty id up to 64 chars without '|'")
@@ -125,7 +125,7 @@ function* workbenchProjection(data, catalog) {
   let report
   let generated
   try {
-    resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+    resolved = resolveDraft(data, catalog, recipe, draft)
     generated = generationItems(data, catalog, recipe, draft, Math.random, true)
     report = yield* planItems(generated)
   } catch (error) {
@@ -144,7 +144,8 @@ function* workbenchProjection(data, catalog) {
     : `${length} ${length === 1 ? "image" : "images"}`
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
   const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
-  const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks) && !/\/region:/.test(key))
+  const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks)
+    && !/\/region:/.test(key))
   const defaultsModified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0
   const modified = defaultsModified || adaptersModified || Boolean(draft.overlays?.length)
   const adapterRows = resolved.adapters.flatMap(row => {
@@ -155,8 +156,10 @@ function* workbenchProjection(data, catalog) {
     return [adapterRow(file, "controls", {
       label, enabled, weights: Boolean(weights ?? enabled), scale, modified,
       source_summary: fromSource ? source.label.replace(/^(?:Part|Look) · /, "") : "",
-      has_words: active_sets.length > 0, missing: Boolean(missing), on_disk: Boolean(on_disk), removed: Boolean(draft.adapter_overrides?.[file]?.removed),
-      marks: [{ value: default_scale, label: "My default" }, { value: recommended_scale ?? sources.find(source => source.scale != null)?.scale ?? default_scale, label: "Recommended" }],
+      has_words: active_sets.length > 0, missing: Boolean(missing),
+      on_disk: Boolean(on_disk), removed: Boolean(draft.adapter_overrides?.[file]?.removed),
+      marks: [{ value: default_scale, label: "My default" },
+        { value: recommended_scale ?? sources.find(source => source.scale != null)?.scale ?? default_scale, label: "Recommended" }],
     }), missing && adapterRow(file, "missing", { text: `${file} is not on disk.` }), prompt_sets.length > 0 && adapterRow(file, "words", {
       active_sets, all_sets: prompt_sets.map(set => set.id), set_options: prompt_sets.map(set => ({ value: set.id, label: set.label })),
     })].filter(Boolean)
@@ -200,7 +203,8 @@ function* workbenchProjection(data, catalog) {
     rows: (resolved.rows ?? []).map(({ options, ...row }) => {
       const available = options ?? []
       const selected = available.filter(option => Array.isArray(row.value) ? row.value.includes(option.value) : row.value === option.value)
-      return { ...row, selected_label: selected[0]?.label ?? row.value, choices: row.row_kind === "single" && available.length >= 2 && available.length <= 4
+      return { ...row, selected_label: selected[0]?.label ?? row.value,
+        choices: row.row_kind === "single" && available.length >= 2 && available.length <= 4
         ? available.map(({ value, label }) => ({ value, label })) : [],
         locked: Boolean(draft.locked_from_image && !row.modified),
         ...(row.row_kind === "multi" ? { chips: selected } : {}), ...(row.row_kind === "region" ? { options } : {}) }
@@ -222,7 +226,9 @@ function* workbenchProjection(data, catalog) {
     adapter_summary_parts: adaptersSummary(resolved.adapters, adaptersModified),
     fixed_note: fixedNote,
     fixed_message: controls.precision ? `${precisionLabel(controls.precision)} · ${controls.fixed_steps} steps` : fixedNote,
-    library_filters: [["", "All"], ["needs_info", "Needs info"], ["unused", "Unused"], ["file_missing", "File missing"], ["unregistered", "Unregistered"]].map(([value, label]) => ({ value, label })),
+    library_filters: [["", "All"], ["needs_info", "Needs info"], ["unused", "Unused"],
+      ["file_missing", "File missing"], ["unregistered", "Unregistered"]]
+      .map(([value, label]) => ({ value, label })),
     summary, issues, ready: report.valid && !catalog.error,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
   }
@@ -234,13 +240,13 @@ function* refreshViews() {
   const data = yield* assets()
   const catalog = yield* imageCatalog(true)
   const workbench = yield* workbenchProjection(data, catalog)
-  yield rpc("state.publish", { entity_id: "workbench", state: workbench })
-  yield rpc("state.publish", { entity_id: "counts", state: {
+  yield publish("workbench", workbench)
+  yield publish("counts", {
     recipes: Object.keys(data.recipes).length, parts: Object.keys(data.blocks).length,
     slots: Object.values(data.slots).filter(doc => doc.value.shared).length,
     adapters: adapterFiles(data, catalog).length, models: models(catalog).length,
     subjects: Object.keys(data.subjects).length,
-  } })
+  })
   const records = yield* readRecords()
   const undone = new Set(records.filter(row => row.payload.type === "undone").map(row => row.payload.undone_of))
   const changes = records.filter(row => row.payload.type === "change").map(row => ({
@@ -248,7 +254,7 @@ function* refreshViews() {
     diff: changeText(row.payload),
     undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
   }))
-  yield rpc("state.publish", { entity_id: "changes", state: changes })
+  yield publish("changes", changes)
   yield* publishDismissed(data)
   if (!autoSelect && shownDetail) {
     try { yield* detail(data, shownDetail, catalog) } catch (error) {
@@ -268,8 +274,8 @@ function* selectDefault(data, changes, catalog) {
   shownDetail = null
   adapterLookup = null
   selectedChange = changes.length > 0
-  yield rpc("state.publish", { entity_id: "detail", state: {} })
-  yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
+  yield publish("detail")
+  yield publish("change", selectedChange ? { recent: true, auto: true } : {})
 }
 function imageRows(data, image) {
   const rows = []
@@ -299,11 +305,11 @@ function* detail(data, args, catalog) {
   const { target, path } = args
   if (target === "model") {
     catalog ??= yield* imageCatalog(true)
-    const model = models(catalog).find(model => model.id === path)
+    const model = modelById(catalog, path)
     if (!model) fail("Model is unavailable")
     shownDetail = { target, path }
     autoSelect = false
-    yield rpc("state.publish", { entity_id: "detail", state: { target, path, title: modelLabel(model), route: `model:${path}` } })
+    yield publish("detail", { target, path, title: modelLabel(model), route: `model:${path}` })
     return { content: modelLabel(model) }
   }
   if (target !== "adapter" && target !== "image") adapterLookup = null
@@ -331,14 +337,12 @@ function* detail(data, args, catalog) {
     }))
     const receipt = image.receipt ?? {}
     const batch = (receipt.attachments ?? []).slice(0, 4)
-    const compareHashes = batch.length >= 2 ? batch.map(row => row.blob_hash) : []
-    const viewerIndex = batch.findIndex(row => image.ordinal == null ? row.blob_hash === image.blob_hash : row.meta?.ordinal === image.ordinal)
-    const sessionTitle = receipt.summary?.session_title || "New session"
+    const viewerIndex = batch.findIndex(row => image.ordinal == null
+      ? row.blob_hash === image.blob_hash
+      : row.meta?.ordinal === image.ordinal)
     const promptText = saved.prompt ?? originReq.prompt ?? ""
     const negText = saved.negative_prompt ?? originReq.negative_prompt ?? ""
     const promptReport = { issues: [...(image.result?.issues ?? []), ...(provenance.prompt_issues ?? [])] }
-    const parentAvailable = Boolean(parent)
-    const settingsAvailable = Boolean(origin)
     // The page state holds what the page shows, with long texts cut. The full image stays behind `receipts.lookup`.
     const { provenance: _provenance, result: _result, receipt: _receipt, ...shown } = image
     value = {
@@ -355,14 +359,15 @@ function* detail(data, args, catalog) {
       prompt_segments: imagePromptSegments(promptText, promptReport, "positive", 12 * 1024),
       negative_segments: imagePromptSegments(negText, promptReport, "negative", 4 * 1024),
       replay_note: notes.join("\n"),
-      ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
+      ref: imageRef(image),
       title: image.ordinal != null ? `#${image.ordinal}` : "",
       recipe_name: provenance.recipe_name ?? "Image",
-      is_upscale: upscale, continued_from: provenance.derivation === "continue" && provenance.parent_ordinal ? `#${provenance.parent_ordinal}` : null,
+      is_upscale: upscale,
+      continued_from: provenance.derivation === "continue" && provenance.parent_ordinal ? `#${provenance.parent_ordinal}` : null,
       upscale_scale: scale,
       retry_upscale: !upscale && provenance.retry_upscale ? { image: path, ...provenance.retry_upscale } : null,
       viewer_index: viewerIndex,
-      session_title: sessionTitle,
+      session_title: receipt.summary?.session_title || "New session",
       call_node_id: receipt.call_node_id ?? null,
       session_uid: receipt.session_uid ?? null,
       branch_id: receipt.branch_id ?? null,
@@ -372,13 +377,11 @@ function* detail(data, args, catalog) {
       prompt: clipText(promptText, 12 * 1024),
       negative_prompt: clipText(negText, 4 * 1024),
       replay_available: !notes.length && Boolean(provenance.frozen_request || effective.prompt),
-      settings_available: settingsAvailable,
-      parent_available: parentAvailable,
-      parent_hash: parent?.blob_hash ?? null,
-      parent_ref: parent?.ordinal != null ? `#${parent.ordinal}` : parent?.blob_hash ?? null,
+      settings_available: Boolean(origin), parent_available: Boolean(parent),
+      parent_hash: parent?.blob_hash ?? null, parent_ref: parent ? imageRef(parent) ?? null : null,
       parent_label: parent?.label ?? (!upscale ? null
         : provenance.parent_ordinal ? `#${provenance.parent_ordinal} unavailable` : "Unavailable"),
-      compare_hashes: compareHashes,
+      compare_hashes: batch.length >= 2 ? batch.map(row => row.blob_hash) : [],
       ...imageDetailLayout(provenance),
     }
     shownImageState = value
@@ -401,15 +404,12 @@ function* detail(data, args, catalog) {
         : profileFor(data, catalog, file, library?.model).entry)
     const sha256 = library?.on_disk ? validSha256(library.checksum) : null
     if (!lookupMatchesAdapter(library, sha256)) adapterLookup = null
-    const civitai = adapterLookup
-      ? (adapterLookup.state.stage === "result"
-        ? {
-          ...adapterLookup.state,
-          label_applied: Boolean(adapterLookup.state.model_name && asset.label === adapterLookup.state.model_name),
-          triggers_applied: Boolean(adapterLookup.state.trigger_words && asset.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)),
-        }
-        : adapterLookup.state)
-      : null
+    const found = adapterLookup?.state
+    const civitai = found?.stage !== "result" ? found ?? null : {
+      ...found, label_applied: Boolean(found.model_name && asset.label === found.model_name),
+      triggers_applied: Boolean(found.trigger_words
+        && asset.prompt_sets.some(group => (group.positive ?? "").trim() === found.trigger_words)),
+    }
     value = { ...asset, ...library, target, path: asset.id ?? library?.key ?? file, key: library?.key ?? asset.id ?? file,
       route: library?.route ?? `adapter:${asset.id ?? file}`, asset, label: library?.label ?? asset.label,
       profile_label: library?.profile_label ?? asset.label,
@@ -484,10 +484,10 @@ function* detail(data, args, catalog) {
     value.auto = autoSelect
     if (selectedChange) {
       selectedChange = false
-      yield rpc("state.publish", { entity_id: "change", state: {} })
+      yield publish("change")
     }
   }
-  yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
+  yield publish(target === "image" ? "image" : "detail", value)
   return { content: value.label }
 }
 function decodeGalleryCursor(raw, expectedCond) {

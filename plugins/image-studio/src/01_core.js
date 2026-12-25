@@ -77,6 +77,7 @@ function recipeByName(data, name) {
   return name == null || name === "-untitled" ? EMPTY_RECIPE : choose(name, documents(data, "recipes"), "recipe").doc.value
 }
 function mountId(mount) { return mount.mount_id ?? mount.slot_id }
+function mountLabel(data, mount) { return mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id }
 function childPath(path, item, mount) { return `${path}=${item.id}/${mountId(mount)}` }
 function selection(slot, mount, raw, title, data = null) {
   return selectSlotEntries(slot, mount, raw, title, data).map(entry => entry.item)
@@ -94,6 +95,11 @@ function fileName(file) {
 function models(catalog, kind = "image") {
   return catalog.models.filter(model => (model.kind ?? model.type ?? "image") === kind)
 }
+function modelById(catalog, id) { return models(catalog).find(row => row.id === id) }
+function addTo(map, key, item) {
+  if (map.has(key)) map.get(key).push(item)
+  else map.set(key, [item])
+}
 function indexLoras(catalog) {
   const byModelFile = new Map()
   const byFile = new Map()
@@ -101,24 +107,16 @@ function indexLoras(catalog) {
     const file = fileName(item.name ?? item.file)
     const key = `${item.model ?? ""}\0${file}`
     if (!byModelFile.has(key)) byModelFile.set(key, item)
-    const list = byFile.get(file)
-    if (list) list.push(item)
-    else byFile.set(file, [item])
+    addTo(byFile, file, item)
   }
   return { byModelFile, byFile }
 }
 function findCatalogLora(catalog, file, model) {
   const { byModelFile, byFile } = indexLoras(catalog)
-  if (model) {
-    const exact = byModelFile.get(`${model}\0${file}`)
-    if (exact) return exact
-  }
-  const shared = byModelFile.get(`\0${file}`)
-  if (shared) return shared
-  const entries = byFile.get(file)
-  if (!entries?.length) return undefined
-  if (!model || !entries[0].model) return entries[0]
-  return undefined
+  const exact = model && byModelFile.get(`${model}\0${file}`) || byModelFile.get(`\0${file}`)
+  if (exact) return exact
+  const first = byFile.get(file)?.[0]
+  return !model || !first?.model ? first : undefined
 }
 function profileFor(data, catalog, file, model) {
   const entry = resolveAdapterEntry(data, file, model)
@@ -179,14 +177,20 @@ function issue(message, pointer = "", severity = "warning", action = null) {
 function slotMatchesModel(slot, model) {
   return !slot.model_families?.length || !model || slot.model_families.includes(model.family ?? model.id)
 }
+function optionalText(value, label) {
+  return value == null ? "" : typeof value === "string" ? value : fail(`${label} must be text`)
+}
 function integer(value, min, max, label) {
   if (!Number.isSafeInteger(value) || value < min || value > max) fail(`${label} must be an integer from ${min} to ${max}`)
   return value
 }
 function seed(value) { return integer(value, 0, Number.MAX_SAFE_INTEGER, "Seed") }
 function count(value) { return integer(value ?? 1, 1, MAX_IMAGES, "Images") }
+function usesPixels({ size_mode, width, height }) {
+  return size_mode == null ? width != null || height != null : ["pixels", "custom"].includes(size_mode)
+}
 function imageSize(params, model) {
-  if (["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))) {
+  if (usesPixels(params)) {
     return {
       mode: "exact",
       width: integer(params.width ?? model?.defaults?.width ?? 1024, 1, 0xffffffff, "Width"),
@@ -306,6 +310,13 @@ function assetPath(data, path, target, recipe) {
     if (item) return { id: item.id, key: path, label: item.label, path: `${doc.value.label} / ${item.label}`, doc, item }
   }
   return choose(path, targetPaths(data, recipe, target), target)
+}
+// An asset by its path, or null when no asset has it. A path that fits several assets fails.
+function findAsset(data, path, target, recipe) {
+  try { return assetPath(data, path, target, recipe) } catch (error) {
+    if (error.message.startsWith("Ambiguous")) throw error
+    return null
+  }
 }
 function findOrCreate(data, input, collection, name) {
   const candidates = documents(data, collection)
@@ -432,6 +443,7 @@ function randomSeed(random = Math.random) {
 const RPC = { next: 0, pending: new Map() }
 function emit(frame) { host.send(JSON.stringify({ jsonrpc: "2.0", ...frame })) }
 function rpc(method, params) { return { method, params } }
+function publish(entity_id, state = {}) { return rpc("state.publish", { entity_id, state }) }
 function drive(iterator, done, value, error) {
   try {
     const step = error ? iterator.throw(new Error(error.message)) : iterator.next(value)
@@ -460,6 +472,12 @@ function checkBatchedOps(ops, action = "Change", chunked = false) {
     return
   }
   checkDocBatch(ops, action)
+}
+function* writeBatch(ops, chunked) {
+  if (!chunked || ops.length <= 64) return yield documentRpc("batch", { ops })
+  let result = []
+  for (let i = 0; i < ops.length; i += 64) result = result.concat(yield documentRpc("batch", { ops: ops.slice(i, i + 64) }))
+  return result
 }
 function* commit(mutation, change, caller, log = true) {
   const ops = mutation.operations()
@@ -534,16 +552,12 @@ function* undoChange(data, changeId, caller) {
     ? [...ops.filter(op => op.collection === "subjects" && op.op === "put"),
       ...ops.filter(op => !(op.collection === "subjects" && op.op === "put"))]
     : ops
-  checkBatchedOps(ordered, "Undo", ordered.length > 64)
+  checkBatchedOps(ordered, "Undo", true)
   try {
-    if (ordered.length > 64) {
-      for (let i = 0; i < ordered.length; i += 64) yield documentRpc("batch", { ops: ordered.slice(i, i + 64) })
-    } else {
-      yield documentRpc("batch", { ops: ordered })
-    }
+    yield* writeBatch(ordered, true)
   } catch (error) {
     invalidateStudioIndex()
-    if (error.message.includes("revision changed")) fail("Changed again since then. Inspect its page.")
+    if (isRevisionConflict(error)) fail("Changed again since then. Inspect its page.")
     throw error
   }
   invalidateStudioIndex()

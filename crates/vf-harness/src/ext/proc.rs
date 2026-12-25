@@ -979,4 +979,16 @@ mod tests {
                 if reason == "plugin sandbox provider terminated without an exit code"
         ));
     }
+
+    #[test]
+    fn a_staged_entry_removes_its_own_directory_and_no_other() {
+        let staged = [b"first", b"other"].map(|body| StagedEntry::new(body, "entry.js", 0o400).unwrap());
+        let [first, other] = staged;
+        let (directory, path) = (first.directory.clone(), first.path.clone());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        drop(first);
+        assert!(!directory.exists());
+        assert_eq!(fs::read(&other.path).unwrap(), b"other");
+    }
 }

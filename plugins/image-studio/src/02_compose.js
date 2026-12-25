@@ -1,7 +1,21 @@
+// A node joins with its own separator, or with one its parent still holds. The first words use that one up.
+function inheritJoin(node, parent) {
+  return {
+    positive: node.join_before !== undefined ? node.join_before : parent?.positive,
+    negative: node.neg_join_before !== undefined ? node.neg_join_before : parent?.negative,
+  }
+}
+function settleJoin(node, parent, pending) {
+  if (parent && pending.positive === undefined && node.join_before === undefined) parent.positive = undefined
+  if (parent && pending.negative === undefined && node.neg_join_before === undefined) parent.negative = undefined
+}
+function resolveDraft(data, catalog, recipe, draft) {
+  return resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+}
 function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   const rawParams = { ...recipe.params, ...draft.param_overrides }
   const modelId = rawParams.model ?? recipe.model ?? defaultModelFor(catalog, recipe)?.id
-  const model = models(catalog).find(model => model.id === modelId)
+  const model = modelById(catalog, modelId)
   const params = { ...stripFixedSamplingParams(recipe.params ?? {}, model), ...draft.param_overrides }
   const activeModel = model ?? (modelId && { id: modelId })
   const issues = []
@@ -64,12 +78,14 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       adapterMap.set(file, {
         file, label: (entry.id ? entry.label : null) ?? file.replace(/\.(safetensors|ckpt|pt|pth|bin|gguf)$/i, ""),
         profile_id: entry.id, scale: effectiveScale, default_scale: defaultScale,
-        recommended_scale: entry.recommended_scale ?? null, sources: [], active_sets: [], default_sets: entry.default_sets ?? [], prompt_sets: entry.prompt_sets ?? [],
+        recommended_scale: entry.recommended_scale ?? null, sources: [], active_sets: [],
+        default_sets: entry.default_sets ?? [], prompt_sets: entry.prompt_sets ?? [],
         weights: wOn, enabled: wOn, modified: Boolean(override),
       })
     }
     const row = adapterMap.get(file)
-    if (recordSource) row.sources.push({ path: source.path, label: source.label, scale: bind.scale ?? null, use_sets: bind.use_sets ?? null })
+    if (recordSource) row.sources.push({ path: source.path, label: source.label,
+      scale: bind.scale ?? null, use_sets: bind.use_sets ?? null })
     if (bind.scale != null) {
       if (!Number.isFinite(bind.scale)) fail(`Invalid scale for '${file}'`)
       row.scale = bind.scale
@@ -133,7 +149,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     }
     return out
   }
-  function visit(mount, path, names, depth, indent, ancestors, ctx = {}) {
+  function visit(mount, path, names, depth, indent, ancestors, ctx) {
     const doc = data.slots[mount.slot_id]
     if (!doc || depth >= MAX_SLOT_DEPTH || ancestors.has(mount.slot_id)) {
       issues.push(issue(!doc ? `Missing slot '${mount.slot_id}'` : `Stopped expanding '${path}' at a cycle or depth limit`, "/slots"))
@@ -165,15 +181,15 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const selectedIds = selectedEntries.map(e => e.candidate_id)
     const defaultIds = new Set(defaultEntries.map(e => e.candidate_id))
     const modified = selectedIds.length !== defaultIds.size || selectedIds.some(id => !defaultIds.has(id))
-    const section = ctx.section ?? "recipe"
-    const ownerKey = ctx.ownerKey ?? (recipe.id ?? "-untitled")
+    const { section, ownerKey } = ctx
     const source = { path, depth: indent, label, pinned, modified, shared: slot.shared }
     const ancestry = new Set(ancestors).add(slot.id)
     const hasChildren = item => item.slots?.some(child => Boolean(data.slots[child.slot_id]) && !ancestry.has(child.slot_id)
       && depth + 1 < MAX_SLOT_DEPTH && slotMatchesModel(data.slots[child.slot_id].value, activeModel))
     const mode = slot.selection ?? "single"
     const allEntries = effectiveSlotItems(data, slot)
-    const options = allEntries.map(e => ({ value: e.candidate_id, label: e.item.label, badge: defaultIds.has(e.candidate_id) ? "default" : undefined }))
+    const options = allEntries.map(e => ({ value: e.candidate_id, label: e.item.label,
+      badge: defaultIds.has(e.candidate_id) ? "default" : undefined }))
     const allowNone = mount.allow_none ?? slot.allow_none
     const noneLabel = mount.none_label ?? slot.none_label ?? "None"
     if (allowNone || wasRestored) options.unshift({ value: NONE, label: noneLabel, badge: defaultEntries.length ? undefined : "default" })
@@ -215,14 +231,12 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       })),
     })
     if (pinned) build.push({ ...source, text: selectedEntries.map(e => e.item.label).join(", "), caption: true, route: `slot:${slot.id}` })
-    const slotPending = {
-      positive: mount.join_before !== undefined ? mount.join_before : ctx.pendingJoin?.positive,
-      negative: mount.neg_join_before !== undefined ? mount.neg_join_before : ctx.pendingJoin?.negative,
-    }
+    const slotPending = inheritJoin(mount, ctx.pendingJoin)
     for (const [index, entry] of selectedEntries.entries()) {
       emitDeleted(index)
       const item = entry.item
-      const itemSource = { ...source, label: `${label} · ${item.label}`, route: `item:${entry.origin_slot_id}=${item.id}`, scope: section, slot_ids: [...ancestry] }
+      const itemSource = { ...source, label: `${label} · ${item.label}`, route: `item:${entry.origin_slot_id}=${item.id}`,
+        scope: section, slot_ids: [...ancestry] }
       const words = draft.frozen_word_overrides?.[path]?.[wordKey(entry)] ?? item
       const segOpts = {
         originKey: `item:${entry.origin_slot_id}:${item.id}`, allowRepeat: Boolean(mount.allow_repeat || ctx.allowRepeat),
@@ -244,14 +258,11 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       }
     }
     emitDeleted(Infinity)
-    if (ctx.pendingJoin) {
-      if (slotPending.positive === undefined && mount.join_before === undefined) ctx.pendingJoin.positive = undefined
-      if (slotPending.negative === undefined && mount.neg_join_before === undefined) ctx.pendingJoin.negative = undefined
-    }
+    settleJoin(mount, ctx.pendingJoin, slotPending)
     return true
   }
 
-  function visitBlock(blockId, node, ctx = {}, blockAncestors = new Set()) {
+  function visitBlock(blockId, node, ctx, blockAncestors = new Set()) {
     const live = data.blocks?.[blockId]?.value
     const block = live && { ...live, ...draft.frozen_word_overrides?.[`block:${blockId}`], name: live.name }
     if (!block || blockAncestors.has(blockId) || blockAncestors.size >= MAX_SLOT_DEPTH) {
@@ -264,77 +275,64 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     }
     const nextAncestors = new Set(blockAncestors).add(blockId)
     const scopePrefix = ctx.scopePrefix ? `${ctx.scopePrefix}${block.id}/` : `@${block.id}/`
-    const pendingJoin = {
-      positive: node.join_before !== undefined ? node.join_before : ctx.pendingJoin?.positive,
-      negative: node.neg_join_before !== undefined ? node.neg_join_before : ctx.pendingJoin?.negative,
-    }
+    const pendingJoin = inheritJoin(node, ctx.pendingJoin)
     const allowRepeat = Boolean(node.allow_repeat || ctx.allowRepeat)
-    const bodySource = { path: `block:${block.id}`, depth: Math.max(0, (ctx.baseIndent ?? 0) - 1), label: `Part · ${block.name}`, route: `block:${block.id}`, scope: ctx.section ?? "recipe" }
+    const { section, ownerKey, baseIndent } = ctx
+    const route = `block:${block.id}`
+    const bodySource = { path: route, depth: Math.max(0, baseIndent - 1), label: `Part · ${block.name}`, route, scope: section }
     const blockDefaultsHost = { defaults: block.defaults ?? {} }
     for (const inner of blockSequence(block)) {
       if (inner.kind === "block_body") {
         payload({ positive: block.positive, negative: block.negative, adapters: block.adapters ?? block.loras ?? [] }, bodySource, {
-          originKey: `block:${block.id}`, allowRepeat, pendingJoin,
+          originKey: route, allowRepeat, pendingJoin,
         })
       } else if (inner.kind === "block") {
-        visitBlock(inner.block_id, inner, { ...ctx, scopePrefix, pendingJoin, allowRepeat, baseIndent: (ctx.baseIndent ?? 0) + 1 }, nextAncestors)
+        visitBlock(inner.block_id, inner, { ...ctx, scopePrefix, pendingJoin, allowRepeat, baseIndent: baseIndent + 1 }, nextAncestors)
       } else if (inner.kind === "inline") {
-        const inlinePending = {
-          positive: inner.join_before !== undefined ? inner.join_before : pendingJoin.positive,
-          negative: inner.neg_join_before !== undefined ? inner.neg_join_before : pendingJoin.negative,
-        }
+        const inlinePending = inheritJoin(inner, pendingJoin)
         payload(inner, { ...bodySource, label: inner.label ?? `Part · ${block.name}` }, {
           originKey: null, allowRepeat: true, pendingJoin: inlinePending,
         })
-        if (inlinePending.positive === undefined && inner.join_before === undefined) pendingJoin.positive = undefined
-        if (inlinePending.negative === undefined && inner.neg_join_before === undefined) pendingJoin.negative = undefined
+        settleJoin(inner, pendingJoin, inlinePending)
       } else if (inner.kind === "slot") {
         const local = mountId(inner)
-        const scopedPath = `${scopePrefix}${local}`
-        visit(inner, scopedPath, [block.name], 0, ctx.baseIndent ?? 0, new Set(), {
-          section: ctx.section ?? "recipe", ownerKey: ctx.ownerKey ?? (recipe.id ?? "-untitled"),
-          blockDefaultsHost, localPath: local, pendingJoin, allowRepeat,
+        visit(inner, `${scopePrefix}${local}`, [block.name], 0, baseIndent, new Set(), {
+          section, ownerKey, blockDefaultsHost, localPath: local, pendingJoin, allowRepeat,
         })
       }
     }
-    if (block.layout) {
-      layoutBlocks.push({ block, section: ctx.section ?? "recipe", ownerKey: ctx.ownerKey ?? (recipe.id ?? "-untitled"), baseIndent: ctx.baseIndent ?? 0, endRowIndex: rows.length })
-    }
-    if (ctx.pendingJoin) {
-      if (pendingJoin.positive === undefined && node.join_before === undefined) ctx.pendingJoin.positive = undefined
-      if (pendingJoin.negative === undefined && node.neg_join_before === undefined) ctx.pendingJoin.negative = undefined
-    }
+    if (block.layout) layoutBlocks.push({ block, section, ownerKey, baseIndent, endRowIndex: rows.length })
+    settleJoin(node, ctx.pendingJoin, pendingJoin)
   }
 
   const seq = recipeSequence(recipe)
+  const recipeCtx = { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 }
   const autoMounts = autoAttachMounts(data, recipe, activeModel)
-  const autoByAnchor = anchor => autoMounts.filter(m => autoAttachAnchor(data.slots[m.slot_id]?.value) === anchor)
-  const visitAuto = anchor => autoByAnchor(anchor).forEach(m => visit(m, mountId(m), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" }))
+  const visitAuto = anchor => autoMounts.filter(m => autoAttachAnchor(data.slots[m.slot_id]?.value) === anchor)
+    .forEach(m => visit(m, mountId(m), [], 0, 0, new Set(), recipeCtx))
   const modelDefaults = modelDefaultBlocks(data, activeModel)
-  for (const b of modelDefaults) if ((b.position ?? "first") === "first") visitBlock(b.id, {}, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
+  for (const b of modelDefaults) if ((b.position ?? "first") === "first") visitBlock(b.id, {}, recipeCtx)
   const explicitMountIds = new Set([...seq.filter(n => n.kind === "slot").map(mountId), ...autoMounts.map(mountId)])
   let beforePromptEmitted = false
   const emitBeforePrompt = () => { if (!beforePromptEmitted) { beforePromptEmitted = true; visitAuto("before_prompt") } }
-  let promptEmitted = false
+  const ownJoin = node => ({
+    originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before, scope: "recipe",
+  })
   const emitRunPrompt = (node = {}) => {
     const source = { path: "prompt", depth: 0, label: "This run", route: "", scope: "recipe" }
-    const words = { positive: draft.run_positive, negative: draft.run_negative }
-    payload(words, source, { originKey: null, allowRepeat: true, joinBefore: node.join_before,
-      negJoinBefore: node.neg_join_before, scope: "recipe" })
+    payload({ positive: draft.run_positive, negative: draft.run_negative }, source, ownJoin(node))
   }
   for (const node of seq) {
     if (node.kind === "inline") {
       const label = node.label ?? "Recipe"
       const route = recipe.id ? `recipe:${recipe.id}` : ""
       const frozen = draft.frozen_word_overrides?.[route]?.[node.id ?? "inline"]
-      payload(frozen ? { ...node, ...frozen } : node, { path: node.id ?? "inline", depth: 0, label, route, scope: "recipe" }, {
-        originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before, scope: "recipe",
-      })
+      payload(frozen ? { ...node, ...frozen } : node, { path: node.id ?? "inline", depth: 0, label, route, scope: "recipe" }, ownJoin(node))
     } else if (node.kind === "block") {
       if (recipe.saved_parts?.includes(node.block_id)) emitBeforePrompt()
-      visitBlock(node.block_id, node, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
+      visitBlock(node.block_id, node, recipeCtx)
     } else if (node.kind === "slot") {
-      visit(node, mountId(node), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" })
+      visit(node, mountId(node), [], 0, 0, new Set(), recipeCtx)
     } else if (node.kind === "overlays") {
       emitBeforePrompt()
       const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
@@ -352,7 +350,9 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
           note: tone ? { tone, text, action: { op: "remove_part", path: partKey, label: "Remove" } } : null,
         })
         if (!block) {
-          partRow("warning", draft.locked_from_image ? `Deleted since ${draft.locked_from_image}: ${label}` : `Part '${blockId}' is missing.`)
+          partRow("warning", draft.locked_from_image
+            ? `Deleted since ${draft.locked_from_image}: ${label}`
+            : `Part '${blockId}' is missing.`)
         } else if (embeddedBlocks.has(block.id)) {
           partRow("info", `${block.name} is already in ${recipe.name}.`)
         } else if (!blockMatchesModel(block, activeModel)) {
@@ -362,27 +362,25 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
           visitBlock(block.id, {}, { section: "part", ownerKey: partKey, baseIndent: 1, pendingJoin: overlaysPending })
         }
       }
-          visitAuto("overlays")
+      visitAuto("overlays")
     } else if (node.kind === "run_prompt") {
       emitBeforePrompt()
       for (const orphan of draft.orphaned_picks ?? []) {
         if (orphan.path.includes("/") || explicitMountIds.has(orphan.path)) continue
-        const topOrphans = takeOrphanRows(orphan.path, orphan.depth)
-        rows.push(...topOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", orphan.slot_id)))
+        rows.push(...takeOrphanRows(orphan.path, orphan.depth).map(orph => orphanRow(orph, "recipe", recipeCtx.ownerKey, orphan.slot_id)))
       }
-      promptEmitted = true
       emitRunPrompt(node)
     }
   }
-  if (!promptEmitted) {
+  if (!seq.some(node => node.kind === "run_prompt")) {
     emitBeforePrompt()
     emitRunPrompt()
   }
   visitAuto("tail")
-  for (const b of modelDefaults) if (b.position === "last") visitBlock(b.id, {}, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
-  const tailOrphans = takeOrphanRows(null, 0)
-  rows.push(...tailOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", null)))
-  const layoutRes = finalizeLayout(data, { layoutBlocks, build, rows, partRows, active, overrides, model, modelId, params, issues, addSegment, binding })
+  for (const b of modelDefaults) if (b.position === "last") visitBlock(b.id, {}, recipeCtx)
+  rows.push(...takeOrphanRows(null, 0).map(orph => orphanRow(orph, "recipe", recipeCtx.ownerKey, null)))
+  const layoutRes = finalizeLayout(data, { layoutBlocks, build, rows, partRows, active, overrides,
+    model, modelId, params, issues, addSegment, binding })
   for (const [file, override] of Object.entries(adapterOverrides)) {
     if (override?.from_source && !override.standalone && !adapterMap.has(file)) continue
     const source = { path: `adapter:${file}`, depth: 0, label: "This run", route: `adapter:${file}` }
@@ -397,7 +395,9 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   const incomplete = catalog.loras_complete === false
   for (const row of adapterMap.values()) {
     const { entry, adapter } = profileFor(data, catalog, row.file, modelId)
-    Object.assign(row, { on_disk: Boolean(adapter), missing: Boolean(!adapter && !incomplete && row.weights && row.scale !== 0), recommended_scale: entry.recommended_scale ?? null, subtitle: adapter ? row.file : "Not on disk" })
+    Object.assign(row, { on_disk: Boolean(adapter),
+      missing: Boolean(!adapter && !incomplete && row.weights && row.scale !== 0),
+      recommended_scale: entry.recommended_scale ?? null, subtitle: adapter ? row.file : "Not on disk" })
     if (!adapter && row.weights && row.scale !== 0) {
       if (!incomplete) {
         const relink = entry.last_seen_sha256 && catalog.loras.find(candidate => candidate.sha256 === entry.last_seen_sha256)
@@ -415,7 +415,8 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     }
   }
   const request = {
-    operation: "generate", model: modelId, prompt: joinSegmentList(build, "positive"), negative_prompt: joinSegmentList(build, "negative") || undefined,
+    operation: "generate", model: modelId, prompt: joinSegmentList(build, "positive"),
+    negative_prompt: joinSegmentList(build, "negative") || undefined,
     size: imageSize(params, model), steps: params.steps ?? undefined, cfg: params.cfg ?? undefined,
     sampler: params.sampler ?? undefined, seed: params.seed == null ? undefined : seed(params.seed),
     ...(params.precision != null && precisionSpec(model) ? { precision: params.precision } : {}),
@@ -424,8 +425,8 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   }
   const upscale = draft.skip_upscale_once ? null : upscaleWeights(catalog, params)
   if (upscale) request.post_processors = [{ type: "upscale", weights: upscale }]
-  const hasRegionPrompt = Boolean(layoutRes.request_regions?.some(r => r.prompt && r.prompt.trim()))
-  if (!request.prompt && !hasRegionPrompt && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
+  if (!request.prompt && !regionsHaveWords(layoutRes.request_regions)
+    && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
   return {
     request, model, params, active, active_regions: layoutRes.active_regions,
     rows, part_rows: partRows, adapters: [...adapterMap.values()],
@@ -439,7 +440,7 @@ function draftWithPicks(data, catalog, recipe, draft, input) {
   const remaining = Object.entries(input ?? {})
   const applied = new Set()
   while (remaining.length) {
-    const resolved = resolveGeneration(data, catalog, recipe, { ...draft, picks }, { allowEmpty: true })
+    const resolved = resolveDraft(data, catalog, recipe, { ...draft, picks })
     let candidate
     let failure
     for (const [index, pair] of remaining.entries()) {
@@ -454,23 +455,17 @@ function draftWithPicks(data, catalog, recipe, draft, input) {
       }
     }
     if (!candidate) throw failure
-    if (candidate.region) {
-      const { region, index } = candidate
-      if (applied.has(region.key)) fail(`Region '${region.path}' was selected more than once`)
-      applied.add(region.key)
-      const [, value] = remaining.splice(index, 1)[0]
-      picks[region.key] = resolveRegionBindInput(data, value, region.options)
-      continue
-    }
-    const { slot, index } = candidate
-    if (slot.pinned) fail(`Slot '${slot.path}' is pinned in this recipe`)
-    if (applied.has(slot.key)) fail(`Slot '${slot.path}' was selected more than once`)
-    applied.add(slot.key)
+    const { region, slot, index } = candidate
+    const { key, path } = region ?? slot
+    if (slot?.pinned) fail(`Slot '${path}' is pinned in this recipe`)
+    if (applied.has(key)) fail(`${region ? "Region" : "Slot"} '${path}' was selected more than once`)
+    applied.add(key)
     const [, value] = remaining.splice(index, 1)[0]
-    picks[slot.key] = selectSlotEntries(slot.slot, slot.mount, value, slot.path, data).map(entry => entry.candidate_id)
+    picks[key] = region ? resolveRegionBindInput(data, value, region.options)
+      : selectSlotEntries(slot.slot, slot.mount, value, path, data).map(entry => entry.candidate_id)
   }
   if (applied.size) {
-    const resolved = resolveGeneration(data, catalog, recipe, { ...draft, picks }, { allowEmpty: true })
+    const resolved = resolveDraft(data, catalog, recipe, { ...draft, picks })
     const activeKeys = new Set([...resolved.active.map(slot => slot.key), ...(resolved.active_regions ?? []).map(r => r.key)])
     for (const key of applied) if (!activeKeys.has(key)) fail(`Slot '${key}' is not active after applying picks`)
   }
@@ -501,7 +496,8 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
       run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
       adapters, adapter_words: resolved.adapters.map(row => ({
-        file: row.file, default_scale: row.default_scale, default_sets: row.default_sets, prompt_sets: row.prompt_sets.filter(set => row.active_sets.includes(set.id)),
+        file: row.file, default_scale: row.default_scale, default_sets: row.default_sets,
+        prompt_sets: row.prompt_sets.filter(set => row.active_sets.includes(set.id)),
       })), frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
       // Words a region took in stay listed, so Frozen settings and Save as recipe still see them.
       sources: [...resolved.consumed ?? [], ...resolved.build].filter(row => !row.deduped && !row.caption && row.full_text).map(row => ({
@@ -531,7 +527,8 @@ function mapProvenanceTexts(provenance, map) {
   }
   const next = walk(provenance, "run_positive", "run_negative", "cell_label")
   if (next.sources) next.sources = next.sources.map(row => walk(row, "text"))
-  if (next.layout) next.layout = { ...walk(next.layout, "background"), regions: next.layout.regions?.map(row => walk(row, "positive", "negative")) }
+  if (next.layout) next.layout = { ...walk(next.layout, "background"),
+    regions: next.layout.regions?.map(row => walk(row, "positive", "negative")) }
   if (next.picks) {
     const walkItems = (...fields) => next.picks.map(pick => ({
       ...pick, items: pick.items.map(item => ({ ...item, payload: walk(item.payload, ...fields) })),
@@ -540,7 +537,8 @@ function mapProvenanceTexts(provenance, map) {
     // The later field follows every older field in the compact format.
     next.picks = walkItems("after_positive")
   }
-  if (next.adapter_words) next.adapter_words = next.adapter_words.map(row => ({ ...row, prompt_sets: row.prompt_sets.map(set => walk(set, "positive", "negative")) }))
+  if (next.adapter_words) next.adapter_words = next.adapter_words.map(row => ({ ...row,
+    prompt_sets: row.prompt_sets.map(set => walk(set, "positive", "negative")) }))
   if (next.standard_request) next.standard_request = {
     ...walk(next.standard_request, "prompt", "negative_prompt"),
     ...(next.standard_request.regions ? { regions: next.standard_request.regions.map(row => walk(row, "prompt", "negative_prompt")) } : {}),

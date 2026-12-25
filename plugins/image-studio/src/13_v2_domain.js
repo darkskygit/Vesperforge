@@ -58,12 +58,7 @@ function checkItemBlocks(data, item) {
 function* executeDocBatch(ops, chunked, mutation) {
   let result
   try {
-    if (chunked && ops.length > 64) {
-      result = []
-      for (let i = 0; i < ops.length; i += 64) result.push(...(yield documentRpc("batch", { ops: ops.slice(i, i + 64) })))
-    } else {
-      result = yield documentRpc("batch", { ops })
-    }
+    result = yield* writeBatch(ops, chunked)
   } catch (error) {
     invalidateStudioIndex()
     throw error
@@ -119,7 +114,7 @@ function stripFixedSamplingParams(params, model) {
 
 function collectSourceAdapterFiles(data, catalog, recipe, draft) {
   const probe = { ...clone(draft), adapter_overrides: {} }
-  return new Set(resolveGeneration(data, catalog, recipe, probe, { allowEmpty: true }).adapters.map(a => a.file))
+  return new Set(resolveDraft(data, catalog, recipe, probe).adapters.map(a => a.file))
 }
 
 function pruneExitedSourceAdapters(data, catalog, recipe, draft) {
@@ -193,14 +188,14 @@ function* applyStageUndo(data, mutation, token, caller) {
 function computeChangedSince(data, catalog, image) {
   const prov = image.provenance ?? {}
   const changes = []
+  const add = (source, field, was, now, status = "changed") => changes.push({ ...source, field, was, now, status })
   const recipe = data.recipes?.[prov.recipe_id]
   if (prov.recipe_rev != null && recipe?.rev !== prov.recipe_rev) {
     const words = Object.values(frozenRecipeWords(prov)).map(row => row.positive).filter(Boolean)
     const current = recipe && recipeSequence(recipe.value).filter(node => node.kind === "inline")
       .map(node => node.positive).filter(Boolean)
-    changes.push({ kind: "recipe", id: prov.recipe_id, label: prov.recipe_name, field: "recipe",
-      was: words.join(", ") || prov.recipe_name, now: current?.join(", ") || recipe?.value.name || null,
-      status: recipe ? "changed" : "deleted" })
+    add({ kind: "recipe", id: prov.recipe_id, label: prov.recipe_name }, "recipe", words.join(", ") || prov.recipe_name,
+      current?.join(", ") || recipe?.value.name || null, recipe ? "changed" : "deleted")
   }
   const seenFrags = new Set()
   const seenDeleted = new Set()
@@ -215,59 +210,51 @@ function computeChangedSince(data, catalog, image) {
     if (!live) {
       if (!seenDeleted.has(bid)) {
         seenDeleted.add(bid)
-        changes.push({ kind: "part", id: bid, label: src.label, field: src.channel, was: src.text, now: null, status: "deleted" })
+        add({ kind: "part", id: bid, label: src.label }, src.channel, src.text, null, "deleted")
       }
     } else if (!Array.isArray(live.sequence)) {
-      const liveText = src.channel === "positive" ? (live.positive ?? "") : (live.negative ?? "")
-      if (liveText !== src.text) {
-        changes.push({ kind: blockKind(live), id: bid, label: live.name, field: src.channel, was: src.text, now: liveText, status: "changed" })
-      }
+      const liveText = (src.channel === "positive" ? live.positive : live.negative) ?? ""
+      if (liveText !== src.text) add({ kind: blockKind(live), id: bid, label: live.name }, src.channel, src.text, liveText)
     }
   }
   for (const entry of prov.picks ?? []) {
     const slot = data.slots?.[entry.slot_id]?.value
     for (const chosen of entry.items ?? []) {
       const live = findLiveSlotEntry(data, slot, chosen)?.item
+      const source = { kind: "item", id: `${entry.slot_id}=${chosen.id}`, label: (live ?? chosen).label }
       if (!live) {
-        changes.push({ kind: "item", id: `${entry.slot_id}=${chosen.id}`, label: chosen.label, field: "positive", was: chosen.payload?.positive ?? "", now: null, status: "deleted" })
+        add(source, "positive", chosen.payload?.positive ?? "", null, "deleted")
         continue
       }
       const was = payloadOf(chosen.payload ?? {})
       const now = payloadOf(live)
       const shown = value => Array.isArray(value) ? value.map(row => row.file ?? row).join(", ") : value
-      for (const field of payloadChanges(live, chosen.payload)) {
-        changes.push({ kind: "item", id: `${entry.slot_id}=${chosen.id}`, label: live.label, field, was: shown(was[field]), now: shown(now[field]), status: "changed" })
-      }
+      for (const field of payloadChanges(live, chosen.payload)) add(source, field, shown(was[field]), shown(now[field]))
     }
   }
   for (const [file, old] of Object.entries(frozenAdapters(data, catalog, prov, modelId))) {
     const { entry } = profileFor(data, catalog, file, modelId)
+    const source = { kind: "adapter", id: entry.id ?? file, label: entry.label ?? file }
     for (const set of old.prompt_sets) for (const field of ["positive", "negative"]) {
       const now = entry.prompt_sets.find(live => live.id === set.id)?.[field] ?? ""
-      if (now !== (set[field] ?? "")) changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field, was: set[field] ?? "", now, status: "changed" })
+      if (now !== (set[field] ?? "")) add(source, field, set[field] ?? "", now)
     }
     if (old.default_scale != null && old.default_scale !== entry.default_scale) {
-      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "default_scale",
-        was: old.default_scale, now: entry.default_scale, status: "changed" })
+      add(source, "default_scale", old.default_scale, entry.default_scale)
     }
     // Rows of an older image show only groups that have words.
-    const worded = ids => prov.adapter_words ? ids : ids.filter(id => entry.prompt_sets.some(set => set.id === id && (set.positive || set.negative)))
+    const worded = ids => prov.adapter_words ? ids :
+      ids.filter(id => entry.prompt_sets.some(set => set.id === id && (set.positive || set.negative)))
     const [was, now] = [worded(old.default_sets), worded(entry.default_sets ?? [])]
-    if ((prov.adapter_words || was.length) && !same(was, now)) {
-      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "default_sets", was: was.join(", "), now: now.join(", "), status: "changed" })
-    }
+    if ((prov.adapter_words || was.length) && !same(was, now)) add(source, "default_sets", was.join(", "), now.join(", "))
   }
   for (const a of prov.adapters ?? []) {
     const file = safeFileName(a.path ?? a.name ?? "")
     const { entry, adapter } = profileFor(data, catalog, file, modelId)
+    const source = { kind: "adapter", id: entry.id ?? file, label: entry.label ?? file }
     const checksum = image.result?.loras?.find(row => [row.name, row.path].includes(file))?.sha256
-    if (adapter?.sha256 && checksum && adapter.sha256 !== checksum) {
-      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "checksum",
-        was: checksum, now: adapter.sha256, status: "changed" })
-    }
-    if (!adapter && catalog.loras_complete !== false) {
-      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "file", was: file, now: null, status: "file_missing" })
-    }
+    if (adapter?.sha256 && checksum && adapter.sha256 !== checksum) add(source, "checksum", checksum, adapter.sha256)
+    if (!adapter && catalog.loras_complete !== false) add(source, "file", file, null, "file_missing")
   }
   return changes
 }
@@ -317,8 +304,12 @@ function frozenAdapters(data, catalog, provenance, modelId) {
     const row = out[file] ??= { default_sets: [], prompt_sets: [] }
     const { entry } = profileFor(data, catalog, file, modelId)
     // The binding tells whether the group was chosen by name or came from the defaults of that time.
-    const host = src.path?.startsWith("block:") ? data.blocks[src.path.slice(6)]?.value : recipeSequence(recipe).find(node => node.id === src.path)
-    const bindings = pick ? pick.items.slice(reached[src.path] ?? 0).flatMap(item => item.payload?.loras ?? []) : host?.adapters ?? host?.loras ?? []
+    const host = src.path?.startsWith("block:")
+      ? data.blocks[src.path.slice(6)]?.value
+      : recipeSequence(recipe).find(node => node.id === src.path)
+    const bindings = pick
+      ? pick.items.slice(reached[src.path] ?? 0).flatMap(item => item.payload?.loras ?? [])
+      : host?.adapters ?? host?.loras ?? []
     const bind = src.path === `adapter:${file}` ? provenance.adapter_overrides?.[file]
       : bindings.find(bind => resolveAdapterKey(data, bind.file, modelId).file === file)
     const chosen = Array.isArray(bind?.use_sets) ? bind.use_sets : null
@@ -384,6 +375,7 @@ function* continueFromImage(data, catalog, mutation, imageRef, mode, caller) {
   return { content: JSON.stringify({ message: label, changed_since: changedSince, undo }), changed_since: changedSince, undo }
 }
 
+function joinWords(list) { return { positive: joinSegmentList(list, "positive"), negative: joinSegmentList(list, "negative") } }
 function joinSegmentList(list, channel) {
   let acc = ""
   let bytePos = 0
@@ -392,27 +384,16 @@ function joinSegmentList(list, channel) {
     if (row.channel !== channel || row.deduped) continue
     const seg = row.full_text ?? row.text
     if (!seg || !seg.trim()) continue
-    if (!prevRow) {
-      row.byte_start = 0
-      acc = seg
-      bytePos = utf8Size(seg)
-      row.byte_end = bytePos
-    } else if (row.join_before == null) {
-      const trimmed = acc.replace(/[ \t]*,[ \t]*$/, "")
-      const trimmedBytes = utf8Size(trimmed)
+    if (prevRow && row.join_before == null) {
+      acc = acc.replace(/[ \t]*,[ \t]*$/, "")
+      const trimmedBytes = utf8Size(acc)
       if (trimmedBytes !== bytePos) prevRow.byte_end = trimmedBytes
-      bytePos = trimmedBytes + 2
-      row.byte_start = bytePos
-      acc = trimmed + ", " + seg
-      bytePos += utf8Size(seg)
-      row.byte_end = bytePos
-    } else {
-      bytePos += utf8Size(row.join_before)
-      row.byte_start = bytePos
-      acc = acc + row.join_before + seg
-      bytePos += utf8Size(seg)
-      row.byte_end = bytePos
+      bytePos = trimmedBytes
     }
+    const join = prevRow ? row.join_before ?? ", " : ""
+    row.byte_start = bytePos + utf8Size(join)
+    bytePos = row.byte_end = row.byte_start + utf8Size(seg)
+    acc += join + seg
     prevRow = row
   }
   return acc
@@ -459,19 +440,13 @@ function* fillApplyOp(data, catalog, mutation, args, caller) {
         conflicts.push({ id: liveId ?? entry.id, field: f.field, reason: "already_filled" })
         continue
       }
-      if (f.field === "label") patch.label = f.suggested
-      else if (f.field === "model" || f.field === "recommended_scale") patch[f.field] = f.suggested
+      if (["label", "model", "recommended_scale"].includes(f.field)) patch[f.field] = f.suggested
       else if (f.field === "trigger_words") {
-        if (doc?.prompt_sets?.length) {
-          const sets = clone(doc.prompt_sets)
-          const target = sets.find(s => s.id === "triggers") ?? sets.find(s => !(s.positive ?? "").trim())
-          if (target) target.positive = f.suggested
-          else sets.push({ id: "triggers", label: "Triggers", positive: f.suggested, negative: "" })
-          patch.prompt_sets = sets
-        } else {
-          patch.prompt_sets = [{ id: "triggers", label: "Triggers", positive: f.suggested, negative: "" }]
-          if (!doc) patch.default_sets = ["triggers"]
-        }
+        const sets = patch.prompt_sets = clone(doc?.prompt_sets ?? [])
+        const target = sets.find(s => s.id === "triggers") ?? sets.find(s => !(s.positive ?? "").trim())
+        if (target) target.positive = f.suggested
+        else sets.push({ id: "triggers", label: "Triggers", positive: f.suggested, negative: "" })
+        if (!doc) patch.default_sets = ["triggers"]
       }
       applied++
     }
@@ -490,7 +465,8 @@ function choiceLabel(picks) {
 }
 
 function orphanNote(text, orph) {
-  return { tone: "warning", text, action: { op: "dismiss_orphan", path: orph.key, label: "Dismiss" }, recreate: orph.can_recreate ? orph.key : null }
+  return { tone: "warning", text, action: { op: "dismiss_orphan", path: orph.key, label: "Dismiss" },
+    recreate: orph.can_recreate ? orph.key : null }
 }
 
 function orphanRow(orph, section, ownerKey, slotId) {
@@ -525,11 +501,12 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     if (!Array.isArray(vary.values) || vary.values.length < 2 || vary.values.length > MAX_IMAGES) fail("Compare needs 2 to 16 values")
     if (new Set(vary.values.map(value => JSON.stringify(value))).size !== vary.values.length) fail("Compare values must be distinct")
     const target = varyTarget(resolved, vary.target)
-    const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? (preview ? undefined : randomSeed(random))
+    const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed
+      ?? (preview ? undefined : randomSeed(random))
     cells = vary.values.map(value => {
       const variant = variedDraft(data, draft, target, value, shared)
       if (target.key === "model") {
-        const model = models(catalog).find(model => model.id === value)
+        const model = modelById(catalog, value)
         variant.draft.param_overrides = stripFixedSamplingParams(variant.draft.param_overrides, model)
       }
       const cell = resolveGeneration(data, catalog, recipe, variant.draft)
@@ -544,9 +521,7 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     const images = count(resolved.params.count)
     cells = Array.from({ length: images }, (_, index) => {
       const original = resolved.request.seed
-      const value = original == null
-        ? (preview ? undefined : randomSeed(random))
-        : (original + index <= Number.MAX_SAFE_INTEGER ? original + index : index - (Number.MAX_SAFE_INTEGER - original) - 1)
+      const value = original != null ? seedAt(original, index) : preview ? undefined : randomSeed(random)
       const request = { ...resolved.request, seed: value }
       const item = makeImageItem(data, recipe, draft, resolved, request, undefined, "single")
       return { resolved, item: draftItem(item, resolved.model, drafting, profile && standard.request) }
@@ -568,7 +543,7 @@ function compareChoices(data, catalog, resolved, vary) {
     value: String(value),
     label: options.find(entry => entry.candidate_id === value)?.item.label
       ?? (part ? data.blocks[value]?.value.name : null)
-      ?? (key === "model" ? modelLabel(models(catalog).find(model => model.id === value)) : null)
+      ?? (key === "model" ? modelLabel(modelById(catalog, value)) : null)
       ?? String(value),
   }))
   return { label, picker, chips }

@@ -71,6 +71,16 @@ fn prefill_rate(rate: Option<f64>) -> Option<String> {
     rate.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("{} tok/s", crate::pulse::format_prefill_rate(v as f32)))
 }
 
+fn approval_label(source: &ToolApprovalSource) -> Option<String> {
+    match source {
+        ToolApprovalSource::Auto => None,
+        ToolApprovalSource::ApprovedOnce => Some("approved".to_owned()),
+        ToolApprovalSource::AllowedByRule { rule } => Some(format!("allowed by rule {rule}")),
+        ToolApprovalSource::Denied => Some("denied".to_owned()),
+        ToolApprovalSource::BlockedInPlan => Some("blocked in Plan".to_owned()),
+    }
+}
+
 fn cache(prompt: u64, read: u64, write: u64) -> [Option<String>; 3] {
     [
         (prompt > 0 && read > 0).then(|| format!("{:.0}%", read as f64 * 100.0 / prompt as f64)),
@@ -419,15 +429,13 @@ impl Draw<'_> {
                         y += self.row_h;
                     }
                 }
-                let approval = match &tool.approval_source {
-                    Some(ToolApprovalSource::ApprovedOnce) => Some("approved".to_owned()),
-                    Some(ToolApprovalSource::AllowedByRule { rule }) => Some(format!("allowed by rule {rule}")),
-                    Some(ToolApprovalSource::Denied) => Some("denied".to_owned()),
-                    Some(ToolApprovalSource::BlockedInPlan) => Some("blocked in Plan".to_owned()),
-                    _ => None,
+                // The numbers of a stopped retry would be those of the attempt before it. A stop also closes an
+                // open approval as denied, though nobody denied it.
+                let (exit_code, duration_ms, approval) = if stopped.is_some() {
+                    (None, None, None)
+                } else {
+                    (tool.exit_code, tool.duration_ms, tool.approval_source.as_ref().and_then(approval_label))
                 };
-                // The numbers of a stopped retry would be those of the attempt before it.
-                let (exit_code, duration_ms) = if stopped.is_some() { (None, None) } else { (tool.exit_code, tool.duration_ms) };
                 if exit_code.is_some() || approval.is_some() {
                     let tm = TypeRole::mono_meta();
                     let exit_ink = if exit_code.is_some_and(|code| code != 0) { self.pal.red } else { self.pal.fg3 };
@@ -765,5 +773,55 @@ mod tests {
             assert_eq!(receipt.items(false), [format!("prefill {want}")]);
         }
         assert_eq!(super::prefill_rate(Some(0.0)), None);
+    }
+
+    /// The text of the open detail of one `bash` call that the kernel recorded as denied, and its stop marks.
+    fn denied_call_detail(result_kind: &str) -> (String, Vec<String>) {
+        use serde_json::json;
+        use vf_gpui::scene::DrawCommand;
+        let node = |id: i64, kind: &str, meta: serde_json::Value| json!({"id": id, "session_uid": "s", "kind": kind,
+            "parent_id": (id > 1).then_some(id - 1), "call_node_id": (id == 3).then_some(2), "body": "go", "created_ms": id, "meta": meta});
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_path_snapshot(serde_json::from_value(json!({
+            "addr": {"session": "s", "branch": "main"}, "head": 3, "rev": 1, "run": {"id": 7, "epoch": 1, "status": "aborted"},
+            "nodes": [node(1, "user", json!({})), node(2, "tool_call", json!({"tool": "bash", "args": {"command": "ls"}})),
+                node(3, result_kind, json!({"tool": "bash", "status": "denied", "is_error": true}))],
+        })).unwrap());
+        app.render_frame(1440.0, 900.0, 1.0);
+        app.handle_hit_action("turn:details", "1:2", &mut Vec::new());
+        let request = app.take_turn_detail_request().expect("detail request");
+        let summary = vf_harness_proto::tree::TurnSummary { turn_node_id: 1, tip_node_id: request.tip, ..Default::default() };
+        let telemetry = vf_harness_proto::tree::TurnStepTelemetry::default();
+        app.finish_turn_detail_request(request.generation, true, json!({
+            "turn_node_id": 1, "tip_node_id": request.tip, "prompt": "go", "created_ms": 1, "summary": summary, "files": [],
+            "steps": [{"step_index": 1, "reasoning": "", "text": "", "telemetry": telemetry, "tool_calls": [{
+                "call_node_id": 2, "result_node_id": 3, "tool": "bash", "args": {"command": "ls"}, "output": "", "output_total_bytes": 0,
+                "output_truncated": false, "is_error": true, "approval_source": {"kind": "denied"}}]}],
+        }).to_string());
+        assert!(!app.turn_detail.failed, "the response decodes");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let text = frame.scene.all_commands().filter_map(|command| match command {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n");
+        let marks = frame.scene.hit_regions.iter().filter(|hit| hit.action == "detail:stopped")
+            .map(|hit| frame.scene.tooltips[&hit.id].label.clone()).collect();
+        (text, marks)
+    }
+
+    #[test]
+    fn a_call_stopped_while_it_awaits_approval_is_not_shown_as_denied() {
+        let (text, marks) = denied_call_detail("skipped_tool_result");
+        assert_eq!(marks, ["Skipped"]);
+        assert!(text.contains("This call did not run on this branch."), "{text}");
+        assert!(!text.lines().any(|line| line == "denied"), "{text}");
+    }
+
+    #[test]
+    fn a_call_that_a_person_denies_is_shown_as_denied() {
+        let (text, marks) = denied_call_detail("tool_result");
+        assert!(marks.is_empty(), "{marks:?}");
+        assert!(text.lines().any(|line| line == "denied"), "{text}");
     }
 }

@@ -58,7 +58,8 @@ function indexEntryOf(collection, id, doc) {
     : collection === "slots" ? clipText((v.items ?? []).slice(0, 4).map(i => i.label).join(", "), 120)
     : collection === "adapters" ? (v.file ?? "")
     : collection === "subjects" ? (v.series ?? "") : (v.model ?? "")
-  const fields = [id, name, v.file, v.series, v.model, ...(v.aliases ?? []), v.positive, preview, ...(v.prompt_sets ?? []).map(set => set.positive)]
+  const fields = [id, name, v.file, v.series, v.model, ...(v.aliases ?? []), v.positive, preview,
+    ...(v.prompt_sets ?? []).map(set => set.positive)]
   return {
     id, key: `${collection}:${id}`, collection, name, name_lower: String(name).toLowerCase(), kind, model: v.model ?? null,
     subject_ids: v.subject_ids ?? [], preview,
@@ -68,15 +69,11 @@ function indexEntryOf(collection, id, doc) {
 
 function indexInsert(entry) {
   (STUDIO_INDEX.entries[entry.collection] ??= dict())[entry.id] = entry
-  for (const tok of entry.tokens) {
-    let set = STUDIO_INDEX.tokens.get(tok)
-    if (!set) STUDIO_INDEX.tokens.set(tok, set = new Set())
-    set.add(entry.key)
-  }
-  for (const sid of entry.subject_ids) {
-    let set = STUDIO_INDEX.bySubject.get(sid)
-    if (!set) STUDIO_INDEX.bySubject.set(sid, set = new Set())
-    set.add(entry.key)
+  for (const [map, keys] of [[STUDIO_INDEX.tokens, entry.tokens], [STUDIO_INDEX.bySubject, entry.subject_ids]]) {
+    for (const k of keys) {
+      if (!map.has(k)) map.set(k, new Set())
+      map.get(k).add(entry.key)
+    }
   }
 }
 
@@ -261,7 +258,7 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
   const category = queryCategory(args)
   const filter = args.filter && typeof args.filter === "object" ? args.filter : {}
   const modelId = args.model ?? filter.model
-  const model = modelId ? (models(catalog).find(m => m.id === modelId) ?? { id: modelId }) : null
+  const model = modelId ? (modelById(catalog, modelId) ?? { id: modelId }) : null
   const needUses = args.op === "collection" || args.sort === "uses"
   const col = category === "parts" ? "blocks" : category
   const matches = q ? wordMatcher(data, col, q) : () => true
@@ -270,7 +267,8 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
   const groupOf = (ids, fixed) => bySubject ? ids.find(id => data.subjects?.[id]) ?? noSubject : fixed
   const rows = []
   if (category === "models") return models(catalog).filter(model => matches(null, [model.id, modelLabel(model)]))
-    .map(model => ({ id: model.id, route: `model:${model.id}`, label: modelLabel(model), group_id: "models", key0: modelLabel(model).toLowerCase() }))
+    .map(model => ({ id: model.id, route: `model:${model.id}`, label: modelLabel(model),
+      group_id: "models", key0: modelLabel(model).toLowerCase() }))
   if (category === "slot_items") {
     const slot = data.slots?.[args.slot_id]?.value
     if (!slot) fail(`Slot '${args.slot_id}' does not exist`)
@@ -324,7 +322,8 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
     if (filter.unused && uses) continue
     const target = { recipes: "recipe", blocks: "block", slots: "slot", subjects: "subject" }[col]
     rows.push({
-      id: e.id, route: `${target}:${e.id}`, label: e.name, kind: e.kind, group_id: groupOf(e.subject_ids, e.kind ?? col), preview: e.preview,
+      id: e.id, route: `${target}:${e.id}`, label: e.name, kind: e.kind,
+      group_id: groupOf(e.subject_ids, e.kind ?? col), preview: e.preview,
       subject_ids: e.subject_ids, model: e.model,
       key0: args.sort === "uses" ? uses : e.name_lower, uses,
     })
@@ -415,11 +414,11 @@ function queryPreviewLook(data, catalog, args) {
   const recipe = activeRecipe(data)
   const draft = stageFor(data)
   const draftRev = data.workbench?.stage?.rev ?? 0
-  const resolvedNow = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+  const resolvedNow = resolveDraft(data, catalog, recipe, draft)
   const slotRow = choose(args.path ?? args.slot_id, resolvedNow.active, "slot")
   const nextDraft = draftWithPicks(data, catalog, recipe, clone(draft), { [slotRow.key]: args.item_id ?? args.value })
   pruneExitedSourceAdapters(data, catalog, recipe, nextDraft)
-  const resolvedNext = resolveGeneration(data, catalog, recipe, nextDraft, { allowEmpty: true })
+  const resolvedNext = resolveDraft(data, catalog, recipe, nextDraft)
   const nowA = new Map(resolvedNow.adapters.map(a => [a.file, a]))
   const nextA = new Map(resolvedNext.adapters.map(a => [a.file, a]))
   const nowPick = resolvedNow.picks.find(p => p.path === slotRow.key)
@@ -448,7 +447,9 @@ function queryPreviewLook(data, catalog, args) {
 function* queryDetail(data, catalog, args) {
   const target = args.category === "parts" ? "block" : (args.category ?? args.target ?? "block").replace(/s$/, "")
   const rawId = args.id ?? args.path
-  const file = target === "adapter" ? adapterFiles(data, catalog).find(f => f.key === rawId || f.profile_id === rawId || f.file === rawId) : null
+  const file = target === "adapter"
+    ? adapterFiles(data, catalog).find(f => f.key === rawId || f.profile_id === rawId || f.file === rawId)
+    : null
   let row
   let asset
   if (file && !data.adapters[file.profile_id]) {
@@ -460,7 +461,8 @@ function* queryDetail(data, catalog, args) {
     asset = row.item ? value.items.find(item => item.id === row.item.id) : value
   }
   const links = assetLinksProjection(data, catalog, target, row, asset)
-  return { rev: studioIndexRev(), target, id: row.id, asset, used_by: [...links.recipes, ...links.parts, ...links.slots, ...links.adapters] }
+  return { rev: studioIndexRev(), target, id: row.id, asset,
+    used_by: [...links.recipes, ...links.parts, ...links.slots, ...links.adapters] }
 }
 
 function adapterHasTriggerWords(doc) {

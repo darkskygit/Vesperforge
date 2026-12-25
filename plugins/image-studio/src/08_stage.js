@@ -1,10 +1,6 @@
 function joinKindOf(sep) {
   if (sep == null || sep === ", ") return "comma"
-  if (sep === " ") return "space"
-  if (sep === "\n") return "line"
-  if (sep === "\n\n") return "blank"
-  if (sep === "") return "none"
-  return "custom"
+  return Object.keys(JOINS).find(kind => JOINS[kind] === sep) ?? "custom"
 }
 
 const SEQUENCE_FIELDS = {
@@ -16,7 +12,8 @@ function normalizeSequenceNode(node, forBlock = false) {
   if (!owns(SEQUENCE_FIELDS, node.kind) || forBlock && ["run_prompt", "overlays"].includes(node.kind)) {
     fail(`Invalid sequence node kind '${node.kind}'`)
   }
-  rejectUnknownKeys(node, ["kind", "join_before", "neg_join_before", "allow_repeat", ...SEQUENCE_FIELDS[node.kind]], `${node.kind} sequence entry`)
+  rejectUnknownKeys(node, ["kind", "join_before", "neg_join_before", "allow_repeat", ...SEQUENCE_FIELDS[node.kind]],
+    `${node.kind} sequence entry`)
   const out = { kind: node.kind }
   const strings = node.kind === "inline" ? ["join_before", "neg_join_before", "positive", "negative"] : ["join_before", "neg_join_before"]
   for (const key of strings) {
@@ -41,6 +38,7 @@ function normalizeSequenceNode(node, forBlock = false) {
 
 // Every text row gets an id when it is saved, so Order addresses it by the same key afterwards.
 function normalizeSequence(nodes, forBlock) {
+  if (!Array.isArray(nodes)) fail("Sequence must be a list")
   const out = nodes.map(node => normalizeSequenceNode(node, forBlock))
   for (const node of out) if (node.kind === "inline" && !node.id) node.id = freshId("text", id => out.some(other => other.id === id))
   return out
@@ -126,44 +124,37 @@ function blockMatchesModel(block, model) {
   return !block.model_families?.length || !model
     || block.model_families.includes(model.family) || block.model_families.includes(model.id)
 }
-function autoAttachMatchesModel(slot, model) {
-  if (!slot.auto_attach) return false
-  const families = slot.auto_attach.model_families
-  if (families?.length && model && !families.includes(model.family) && !families.includes(model.id)) return false
-  return slotMatchesModel(slot, model)
-}
-function collectRecipeSlotIds(data, recipe) {
+// The slots a recipe mounts itself or through a part, the slots those include, and the parts it holds.
+function recipeContents(data, recipe) {
   const explicit = new Set()
   const absorbed = new Set()
-  const seenBlocks = new Set()
+  const blocks = new Set()
   function walkSeq(nodes) {
     for (const node of nodes) {
       if (node.kind === "slot") {
         explicit.add(node.slot_id)
         const slot = data.slots[node.slot_id]?.value
         for (const incId of slot?.include_slots ?? []) absorbed.add(incId)
-      } else if (node.kind === "block" && !seenBlocks.has(node.block_id)) {
-        seenBlocks.add(node.block_id)
+      } else if (node.kind === "block" && !blocks.has(node.block_id)) {
+        blocks.add(node.block_id)
         const block = data.blocks?.[node.block_id]?.value
         if (block) walkSeq(blockSequence(block))
       }
     }
   }
   walkSeq(recipeSequence(recipe))
-  return { explicit, absorbed }
+  return { explicit, absorbed, blocks }
+}
+function recipeEmbeddedBlockIds(data, recipe) { return recipeContents(data, recipe).blocks }
+// The slots shown in every recipe that this recipe does not already hold.
+function everywhereSlots(data, recipe, model) {
+  const { explicit, absorbed } = recipeContents(data, recipe)
+  return Object.values(data.slots ?? {}).map(doc => doc.value).filter(slot => slot.shared && slot.auto_attach
+    && !explicit.has(slot.id) && !absorbed.has(slot.id) && blockMatchesModel(slot.auto_attach, model) && slotMatchesModel(slot, model))
 }
 function autoAttachMounts(data, recipe, model) {
-  const { explicit, absorbed } = collectRecipeSlotIds(data, recipe)
-  const suppressed = new Set(recipe.suppress_slots ?? [])
-  const mounts = []
-  for (const doc of Object.values(data.slots ?? {})) {
-    const slot = doc.value
-    if (!slot.shared || !slot.auto_attach) continue
-    if (explicit.has(slot.id) || absorbed.has(slot.id) || suppressed.has(slot.id)) continue
-    if (!autoAttachMatchesModel(slot, model)) continue
-    mounts.push({ slot_id: slot.id, mount_id: slot.id, allow_none: true, default: [], auto_attached: true })
-  }
-  return mounts
+  return everywhereSlots(data, recipe, model).filter(slot => !recipe.suppress_slots?.includes(slot.id))
+    .map(slot => ({ slot_id: slot.id, mount_id: slot.id, allow_none: true, default: [], auto_attached: true }))
 }
 function emptyStage(recipeId = null) {
   return {
@@ -195,20 +186,6 @@ function findLiveSlotEntry(data, slot, chosen) {
   if (chosen.origin_slot_id) return entries.find(e => e.origin_slot_id === chosen.origin_slot_id && e.item.id === chosen.id) ?? null
   const cid = chosen.candidate_id ?? chosen.id
   return entries.find(e => e.candidate_id === cid) ?? entries.find(e => e.item.id === chosen.id) ?? null
-}
-
-function recipeEmbeddedBlockIds(data, recipe) {
-  const ids = new Set()
-  function walk(nodes) {
-    for (const node of nodes) {
-      if (node.kind !== "block" || ids.has(node.block_id)) continue
-      ids.add(node.block_id)
-      const block = data.blocks?.[node.block_id]?.value
-      if (block) walk(blockSequence(block))
-    }
-  }
-  walk(recipeSequence(recipe))
-  return ids
 }
 
 function writeStage(mutation, stage) {
@@ -294,7 +271,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
   if (prevModel !== nextModel) {
     for (const key of ["steps", "cfg", "sampler", "precision"]) delete nextParams[key]
   }
-  const nextModelObj = models(catalog).find(m => m.id === nextModel)
+  const nextModelObj = modelById(catalog, nextModel)
   const strippedParams = stripFixedSamplingParams(nextParams, nextModelObj)
   const nextStage = {
     ...clone(prevStage),
@@ -312,7 +289,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
     if (isOverlayPath(prevStage, path, prevEmbedded)) nextStage.picks[path] = clone(val)
   }
   const prevEntries = Object.entries(prevStage.picks ?? {}).filter(([path]) => !isOverlayPath(prevStage, path, prevEmbedded))
-  const nextResolved = nextRecipe.id ? resolveGeneration(data, catalog, nextRecipe, nextStage, { allowEmpty: true }) : null
+  const nextResolved = nextRecipe.id ? resolveDraft(data, catalog, nextRecipe, nextStage) : null
   if (prevStage.mode === "compare" && prevStage.vary?.target) {
     const vt = prevStage.vary.target
     const keepVary = SWEEP_PARAMETERS.includes(vt) || vt.startsWith("adapter:")
@@ -323,7 +300,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
     pruneExitedSourceAdapters(data, catalog, nextRecipe, nextStage)
     return nextStage
   }
-  const prevResolved = resolveGeneration(data, catalog, prevRecipe, prevStage, { allowEmpty: true })
+  const prevResolved = resolveDraft(data, catalog, prevRecipe, prevStage)
   for (const [path, rawVal] of prevEntries) {
     if (/\/region:/.test(path)) {
       const targetReg = nextResolved?.active_regions?.find(r => r.key === path)
@@ -356,11 +333,10 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
       continue
     }
     const targetItems = effectiveSlotItems(data, target.slot)
+    const defaults = nextResolved.picks.find(p => p.path === target.key)?.items ?? []
+    const defIds = defaults.map(i => i.candidate_id ?? i.id)
     if (!prevPick.items.length) {
-      if (target.mount.allow_none ?? target.slot.allow_none) {
-        const defIds = nextResolved.picks.find(p => p.path === target.key)?.items.map(i => i.candidate_id ?? i.id) ?? []
-        if (defIds.length) nextStage.picks[target.key] = []
-      }
+      if ((target.mount.allow_none ?? target.slot.allow_none) && defIds.length) nextStage.picks[target.key] = []
       continue
     }
     const kept = []
@@ -372,11 +348,9 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
       else dropped.push(chosen)
     }
     if (kept.length && !dropped.length) {
-      const defIds = nextResolved.picks.find(p => p.path === target.key)?.items.map(i => i.candidate_id ?? i.id) ?? []
       if (!same(kept, defIds)) nextStage.picks[target.key] = kept
     } else if (dropped.length) {
-      const targetPick = nextResolved.picks.find(p => p.path === target.key)
-      const defLabel = targetPick?.items.map(i => i.label).join(", ") || "None"
+      const defLabel = defaults.map(i => i.label).join(", ") || "None"
       const reason = `${dropped[0].label} is not in ${nextRecipe.name}. Using ${defLabel}.`
       const subjectName = recipe => data.subjects[recipe.subject_ids?.[0]]?.value.name
       const previous = subjectName(prevRecipe)
@@ -397,13 +371,15 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
   return nextStage
 }
 
+function regionsHaveWords(regions) {
+  return Array.isArray(regions) && regions.some(row => typeof row?.prompt === "string" && row.prompt.trim())
+}
 function frozenRequest(image) {
   const result = image.result ?? {}
   const effective = result.effective ?? {}
   const saved = image.provenance?.frozen_request ?? {}
   const prompt = effective.prompt ?? saved.prompt
-  const hasRegionsPrompt = Array.isArray(saved.regions) && saved.regions.some(r => typeof r?.prompt === "string" && r.prompt.trim())
-  if (!prompt && !hasRegionsPrompt && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
+  if (!prompt && !regionsHaveWords(saved.regions) && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
   if (saved.operation === "upscale") return { ...saved }
   const width = effective.width ?? result.width
   const height = effective.height ?? result.height
@@ -428,15 +404,10 @@ function replayBlockers(image, catalog) {
   if (model && result.weights_digest && digest !== result.weights_digest) {
     issues.push(issue(`Weights for '${modelId}' have changed since ${image.label}`, "/model", "error"))
   }
-  const incomplete = catalog.loras_complete === false
   for (const lora of result.loras ?? []) {
     const name = fileName(lora.name ?? lora.path)
     const found = findCatalogLora(catalog, name, modelId)
-    if (found) {
-      if (lora.sha256 && found.sha256 && found.sha256 !== lora.sha256) {
-        issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
-      }
-    } else if (!incomplete) {
+    if (found ? lora.sha256 && found.sha256 && found.sha256 !== lora.sha256 : catalog.loras_complete !== false) {
       issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
     }
   }
@@ -473,7 +444,7 @@ function settingsFromImage(data, catalog, image) {
   // A precision nobody chose stays out of the settings, unless the recipe now stores one.
   const { precision } = snapshot.draft ? request : snapshot.frozen_request ?? {}
   params.precision = precision ?? (recipe.params?.precision == null ? undefined : request.precision ?? null)
-  const model = models(catalog).find(model => model.id === request.model)
+  const model = modelById(catalog, request.model)
   const restored = {
     ...emptyStage(recipe.id), overlays: restoredOverlays, part_names: partNames,
     locked_from_image: image.label, source_blob: image.blob_hash,

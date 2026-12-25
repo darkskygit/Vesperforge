@@ -13,7 +13,7 @@ function normalizeLayout(layout) {
     }
     aspect = layout.aspect.trim()
   }
-  const background = layout.background == null ? "" : (typeof layout.background === "string" ? layout.background : fail("Layout background must be text"))
+  const background = optionalText(layout.background, "Layout background")
   if (!Array.isArray(layout.regions)) fail("Layout regions must be a list")
   const seen = new Set()
   const regions = layout.regions.map(region => {
@@ -37,57 +37,42 @@ function normalizeLayout(layout) {
       else if (trimmed.startsWith("slot:")) bind = `slot:${idOf(trimmed.slice(5))}`
       else fail(`Invalid region bind '${region.bind}'`)
     }
-    const positive = region.positive == null ? "" : (typeof region.positive === "string" ? region.positive : fail(`Region '${id}' positive must be text`))
-    const negative = region.negative == null ? "" : (typeof region.negative === "string" ? region.negative : fail(`Region '${id}' negative must be text`))
+    const positive = optionalText(region.positive, `Region '${id}' positive`)
+    const negative = optionalText(region.negative, `Region '${id}' negative`)
     return { id, label, rect: [x0, y0, x1, y1], bind, positive, negative }
   })
   return { aspect, background, regions }
 }
+// The slot a region takes its words from, or null.
+function boundSlotId(bind) { return typeof bind === "string" && bind.startsWith("slot:") ? bind.slice(5) : null }
 function checkBlockLayout(data, block) {
-  const layout = normalizeLayout(block.layout)
-  for (const region of layout.regions) {
-    if (region.bind?.startsWith("slot:")) {
-      const slotId = region.bind.slice(5)
-      if (!data.slots?.[slotId]) fail(`Region '${region.id}' in part '${block.id}' references missing slot '${slotId}'`)
-    }
+  for (const region of normalizeLayout(block.layout).regions) {
+    const slotId = boundSlotId(region.bind)
+    if (slotId && !data.slots?.[slotId]) fail(`Region '${region.id}' in part '${block.id}' references missing slot '${slotId}'`)
   }
 }
 function regionBindOptions(data, activeSlots = [], model = null, includeUnmounted = false, currentBind = null) {
   const options = [{ value: "recipe", label: "This recipe" }]
   const seen = new Set()
-  for (const row of activeSlots) {
-    const slotId = row.slot?.id ?? row.id
-    if (!slotId || seen.has(slotId)) continue
-    seen.add(slotId)
-    options.push({ value: `slot:${slotId}`, label: row.label ?? row.slot?.label ?? slotId })
+  const add = (id, label) => {
+    if (!id || seen.has(id)) return
+    seen.add(id)
+    options.push({ value: `slot:${id}`, label })
   }
-  if (includeUnmounted) {
-    for (const doc of Object.values(data.slots ?? {})) {
-      const slot = doc.value
-      if (!slot.shared || seen.has(slot.id)) continue
-      if (model && !slotMatchesModel(slot, model)) continue
-      seen.add(slot.id)
-      options.push({ value: `slot:${slot.id}`, label: slot.label })
-    }
-  } else if (typeof currentBind === "string" && currentBind.startsWith("slot:")) {
-    const slotId = currentBind.slice(5)
-    const slot = data.slots?.[slotId]?.value
-    if (slot && !seen.has(slot.id) && (!model || slotMatchesModel(slot, model))) {
-      seen.add(slot.id)
-      options.push({ value: `slot:${slot.id}`, label: slot.label })
-    }
-  }
+  for (const row of activeSlots) add(row.slot?.id ?? row.id, row.label ?? row.slot?.label ?? row.slot?.id ?? row.id)
+  const bound = boundSlotId(currentBind)
+  const others = includeUnmounted ? Object.values(data.slots ?? {}).map(doc => doc.value).filter(slot => slot.shared)
+    : bound ? [data.slots?.[bound]?.value] : []
+  for (const slot of others) if (slot && slotMatchesModel(slot, model)) add(slot.id, slot.label)
   options.push({ value: "self", label: "Its own words" })
   return options
 }
 function regionBindLabel(data, bind, activeSlots = []) {
   if (bind === "recipe") return "This recipe"
-  if (typeof bind === "string" && bind.startsWith("slot:")) {
-    const slotId = bind.slice(5)
-    const active = activeSlots.find(s => (s.slot?.id ?? s.id) === slotId)
-    return active?.label ?? data.slots?.[slotId]?.value?.label ?? slotId
-  }
-  return "Its own words"
+  const slotId = boundSlotId(bind)
+  if (slotId == null) return "Its own words"
+  const active = activeSlots.find(s => (s.slot?.id ?? s.id) === slotId)
+  return active?.label ?? data.slots?.[slotId]?.value?.label ?? slotId
 }
 function resolveRegionBindInput(data, raw, options) {
   if (raw == null || raw === "" || raw === NONE) return "self"
@@ -122,11 +107,9 @@ function effectiveAspectRatio(params, model) {
 }
 function isValidRegionBind(data, bind, model) {
   if (bind === "self" || bind === "recipe") return true
-  if (typeof bind === "string" && bind.startsWith("slot:")) {
-    const slot = data.slots?.[bind.slice(5)]?.value
-    return Boolean(slot && (!model || slotMatchesModel(slot, model)))
-  }
-  return false
+  const slotId = boundSlotId(bind)
+  const slot = slotId ? data.slots?.[slotId]?.value : null
+  return Boolean(slot && slotMatchesModel(slot, model))
 }
 
 function safeRegionBind(data, hasOverride, raw, defaultBind, options, model) {
@@ -154,27 +137,17 @@ function finalizeLayout(data, state) {
   const supportsRegions = model?.image_capabilities?.supports_regions === true
   const layoutExecution = supportsRegions ? "regions" : "unsupported_by_model"
   const layoutNote = layoutNoteFor(layoutExecution, model, modelId)
-  if (validBlocks.length > 1 && Array.isArray(partRows)) {
-    for (const earlier of validBlocks.slice(0, -1)) {
-      if (earlier.section !== "part") continue
-      const partRow = partRows.find(r => r.key === earlier.ownerKey)
-      if (partRow && partRow.note == null) {
-        partRow.note = { tone: "info", text: `${earlier.block.name} regions are replaced by ${block.name}.`, action: null }
-      }
-    }
+  const notePart = (entry, text) => {
+    const row = entry.section === "part" && partRows.find(r => r.key === entry.ownerKey)
+    if (row && row.note == null) row.note = { tone: "info", text, action: null }
   }
-  if (layoutExecution === "unsupported_by_model" && section === "part" && Array.isArray(partRows)) {
-    const partRow = partRows.find(r => r.key === ownerKey)
-    if (partRow && partRow.note == null) partRow.note = { tone: "info", text: layoutNote, action: null }
-  }
-  if (supportsRegions && layout.aspect && Array.isArray(issues)) {
+  for (const earlier of validBlocks.slice(0, -1)) notePart(earlier, `${earlier.block.name} regions are replaced by ${block.name}.`)
+  if (!supportsRegions) notePart(activeEntry, layoutNote)
+  if (supportsRegions && layout.aspect) {
     const [lw, lh] = layout.aspect.split(":").map(Number)
-    if (lw > 0 && lh > 0) {
-      const targetRatio = lw / lh
-      const actualRatio = effectiveAspectRatio(params, model)
-      if (Math.abs(actualRatio - targetRatio) / targetRatio > 0.05) {
-        issues.push(issue(`${block.name} is designed for ${layout.aspect} aspect ratio.`, "/size", "warning"))
-      }
+    const ratio = lw / lh
+    if (lw > 0 && lh > 0 && Math.abs(effectiveAspectRatio(params, model) - ratio) / ratio > 0.05) {
+      issues.push(issue(`${block.name} is designed for ${layout.aspect} aspect ratio.`, "/size", "warning"))
     }
   }
   const activeRegions = []
@@ -198,94 +171,58 @@ function finalizeLayout(data, state) {
       key: `${key}:area`, section, owner_key: ownerKey, row_kind: "region_area", label: "", slot_id: null,
       value: area, options: [], depth: baseIndent, modified: false, note: null, edit: null,
     })
-    activeRegions.push({ key, block_id: block.id, region_id: region.id, label: region.label, path: `${block.name} / ${region.label}`, defaultBind, options })
+    activeRegions.push({ key, block_id: block.id, region_id: region.id, label: region.label,
+      path: `${block.name} / ${region.label}`, defaultBind, options })
     return { ...region, key, area, effectiveBind, filledBy }
   })
-  const insertAt = activeEntry.endRowIndex != null ? Math.min(activeEntry.endRowIndex, rows.length) : rows.length
-  rows.splice(insertAt, 0, ...regionRows)
+  rows.splice(activeEntry.endRowIndex, 0, ...regionRows)
 
-  const boundSlots = new Set()
-  let recipeBound = false
-  for (const reg of effectiveRegions) {
-    if (reg.effectiveBind === "recipe") recipeBound = true
-    else if (reg.effectiveBind.startsWith("slot:")) boundSlots.add(reg.effectiveBind.slice(5))
-  }
-
+  const boundSlots = new Set(effectiveRegions.map(reg => boundSlotId(reg.effectiveBind)).filter(Boolean))
+  const recipeBound = effectiveRegions.some(reg => reg.effectiveBind === "recipe")
+  const route = `block:${block.id}`
+  const sourceOf = (path, label) => ({ path, depth: baseIndent, label, route, scope: section, region: true })
   const slotSegments = new Map()
   const recipeSegments = []
   const kept = []
   for (const seg of build) {
-    const boundSlotId = seg.slot_ids?.find(id => boundSlots.has(id))
-    if (boundSlotId) {
-      const list = slotSegments.get(boundSlotId)
-      if (list) list.push(seg)
-      else slotSegments.set(boundSlotId, [seg])
-      continue
-    }
-    const isSelfLayoutSeg = seg.path === `block:${block.id}` || (typeof seg.path === "string" && seg.path.startsWith(`@${block.id}/`))
-    if (recipeBound && seg.scope === "recipe" && !isSelfLayoutSeg) {
-      recipeSegments.push(seg)
-      continue
-    }
-    kept.push(seg)
+    const slotId = seg.slot_ids?.find(id => boundSlots.has(id))
+    const ownPart = seg.path === route || seg.path?.startsWith(`@${block.id}/`)
+    if (slotId) addTo(slotSegments, slotId, seg)
+    else if (recipeBound && seg.scope === "recipe" && !ownPart) recipeSegments.push(seg)
+    else kept.push(seg)
   }
   const consumed = build.filter(seg => !kept.includes(seg))
   build.splice(0, build.length, ...kept)
-  const layoutScope = section === "part" ? "part" : "recipe"
-
-  const recipePos = joinSegmentList(recipeSegments, "positive")
-  const recipeNeg = joinSegmentList(recipeSegments, "negative")
-  const bgSource = { path: `layout:${block.id}:background`, depth: baseIndent, label: `Part · ${block.name}`, route: `block:${block.id}`, scope: layoutScope, region: true }
-  if (layout.background && layout.background.trim()) {
-    addSegment(layout.background, bgSource, "positive", { originKey: `layout:${block.id}:background` })
-  }
+  const backgroundKey = `layout:${block.id}:background`
+  addSegment(layout.background, sourceOf(backgroundKey, `Part · ${block.name}`), "positive", { originKey: backgroundKey })
 
   const frozenRegions = []
   const requestRegions = []
   for (const reg of effectiveRegions) {
-    let pos = ""
-    let neg = ""
-    if (reg.effectiveBind === "recipe") {
-      pos = recipePos
-      neg = recipeNeg
-    } else if (reg.effectiveBind.startsWith("slot:")) {
-      const slotId = reg.effectiveBind.slice(5)
-      const segs = slotSegments.get(slotId)
-      if (segs?.length) {
-        pos = joinSegmentList(segs, "positive")
-        neg = joinSegmentList(segs, "negative")
-      } else {
-        const slot = data.slots?.[slotId]?.value
-        if (slot && slot.default?.length) {
-          const picked = selectSlotEntries(slot, { allow_none: true }, slot.default, slot.label, data)
-          pos = joinSegmentList(picked.map(e => ({ channel: "positive", text: e.item.positive })), "positive")
-          neg = joinSegmentList(picked.map(e => ({ channel: "negative", text: e.item.negative })), "negative")
-          if (binding) {
-            for (const e of picked) {
-              for (const lora of e.item.adapters ?? e.item.loras ?? []) {
-                binding(lora, { path: `slot:${slot.id}`, depth: baseIndent, label: slot.label, route: `slot:${slot.id}` })
-              }
-            }
-          }
-        }
-      }
-    } else {
-      pos = reg.positive ?? ""
-      neg = reg.negative ?? ""
+    const slotId = boundSlotId(reg.effectiveBind)
+    const slot = slotId ? data.slots?.[slotId]?.value : null
+    let words = { positive: "", negative: "" }
+    if (reg.effectiveBind === "recipe") words = joinWords(recipeSegments)
+    else if (!slotId) words = reg
+    else if (slotSegments.has(slotId)) words = joinWords(slotSegments.get(slotId))
+    else if (slot?.default?.length) {
+      const picked = selectSlotEntries(slot, { allow_none: true }, slot.default, slot.label, data).map(entry => entry.item)
+      words = joinWords(["positive", "negative"].flatMap(channel => picked.map(item => ({ channel, text: item[channel] }))))
+      const source = { path: `slot:${slot.id}`, depth: baseIndent, label: slot.label, route: `slot:${slot.id}` }
+      for (const item of picked) for (const lora of item.adapters ?? item.loras ?? []) binding(lora, source)
     }
+    const { positive, negative } = words
     frozenRegions.push({
       id: reg.id, label: reg.label, bind: reg.effectiveBind, filled_by: reg.filledBy, area: reg.area,
-      positive: pos, negative: neg,
+      positive, negative,
     })
-    if (layoutExecution === "regions") {
-      requestRegions.push({
-        id: reg.id, rect: reg.rect, prompt: pos,
-        ...(neg ? { negative_prompt: neg } : {}),
-      })
+    if (supportsRegions) {
+      requestRegions.push({ id: reg.id, rect: reg.rect, prompt: positive, ...(negative ? { negative_prompt: negative } : {}) })
     } else {
-      const regSource = { path: reg.key, depth: baseIndent, label: `${block.name} · ${reg.label}`, route: `block:${block.id}`, scope: layoutScope, region: true }
-      addSegment(pos, regSource, "positive", { originKey: `layout:${block.id}:region:${reg.id}` })
-      addSegment(neg, regSource, "negative", { originKey: `layout:${block.id}:region:${reg.id}` })
+      const source = sourceOf(reg.key, `${block.name} · ${reg.label}`)
+      const originKey = `layout:${block.id}:region:${reg.id}`
+      addSegment(positive, source, "positive", { originKey })
+      addSegment(negative, source, "negative", { originKey })
     }
   }
 
@@ -295,7 +232,7 @@ function finalizeLayout(data, state) {
   }
   return {
     layout_execution: layoutExecution, layout_note: layoutNote, layout: frozenLayout,
-    request_regions: layoutExecution === "regions" ? requestRegions : null,
+    request_regions: supportsRegions ? requestRegions : null,
     active_regions: activeRegions, consumed,
   }
 }
@@ -305,10 +242,7 @@ function blockDetailRegions(data, block) {
   const layout = normalizeLayout(block.layout)
   const options = regionBindOptions(data, [], null, true)
   return layout.regions.map(region => ({
-    id: region.id,
-    label: region.label,
-    filled_by: region.bind ?? "self",
-    filled_by_options: options,
+    id: region.id, label: region.label, filled_by: region.bind ?? "self", filled_by_options: options,
     area: formatRegionArea(region.rect),
   }))
 }
@@ -397,7 +331,7 @@ function* resolveBaseState(data, catalog, args, scope) {
   }
 
   const effectiveModel = args.params?.model ?? draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null
-  const model = models(catalog).find(model => model.id === effectiveModel)
+  const model = modelById(catalog, effectiveModel)
   draft = {
     ...draft,
     mode: args.vary ? "compare" : draft.mode,
@@ -417,7 +351,9 @@ function buildRowsFromResolved(resolved) {
     badge: row.badge ?? (row.once ? "once" : row.pinned ? "pinned" : null),
     once: Boolean(row.once), deduped: Boolean(row.deduped), depth: row.depth ?? 0, route: row.route ?? "",
     ...(row.byte_start != null ? { byte_start: row.byte_start, byte_end: row.byte_end } : {}),
-    join_prefix: row.byte_start > 0 ? (row.join_before ?? ", ") : "", rendered_cut: row.cut_from_byte == null ? null : row.cut_from_byte + (row.byte_start > 0 ? utf8Size(row.join_before ?? ", ") : 0),
+    join_prefix: row.byte_start > 0 ? (row.join_before ?? ", ") : "",
+    rendered_cut: row.cut_from_byte == null ? null
+    : row.cut_from_byte + (row.byte_start > 0 ? utf8Size(row.join_before ?? ", ") : 0),
     ...(row.truncated != null ? { truncated: row.truncated } : {}),
     ...(row.cut_from_byte != null ? { cut_from_byte: row.cut_from_byte } : {}),
     ...(row.caption ? { caption: true } : {}), ...(row.pinned ? { pinned: true } : {}),
@@ -466,7 +402,7 @@ function* readCompose(data, catalog, args, scope) {
     picks: args.picks,
   }
   const { recipe, draft, dropped_picks } = yield* resolveBaseState(data, catalog, composeArgs, scope)
-  const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+  const resolved = resolveDraft(data, catalog, recipe, draft)
   const lines = [`${recipe.name} (${recipe.id ?? "-untitled"})`]
   const activeParts = (resolved.part_rows ?? []).filter(row => row.value)
   if (activeParts.length) lines.push(`Parts: ${activeParts.map(row => row.label || row.value).join(", ")}`)
@@ -514,7 +450,7 @@ function pendingStrip(tasks) {
 let focusedImage = null
 function* publishFocus(image) {
   focusedImage = image
-  yield rpc("state.publish", { entity_id: "focus", state: image ? { images: [image] } : {} })
+  yield publish("focus", image ? { images: [image] } : {})
 }
 
 function* focusImage(ref, caller) {
@@ -532,7 +468,7 @@ function* focusImage(ref, caller) {
 function saveDraft(mutation, catalog, recipe, draft, args) {
   const chosen = { ...recipe.params, ...draft.param_overrides }
   const model = chosen.model ?? recipe.model
-  const params = { ...stripFixedSamplingParams(chosen, models(catalog).find(row => row.id === model)) }
+  const params = { ...stripFixedSamplingParams(chosen, modelById(catalog, model)) }
   delete params.model
   if (params.size_mode === "custom") params.size_mode = "pixels"
   const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
@@ -549,10 +485,7 @@ function saveDraft(mutation, catalog, recipe, draft, args) {
     else delete defaults[orphan.path]
   }
   const name = saveAs ? text(args.name, "Recipe name") : recipe.name
-  if (saveAs && Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
-    fail("A recipe with that name already exists. Choose another name.")
-  }
-  const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
+  const targetId = saveAs ? newRecipeId(mutation.data, name) : (recipe.id ?? slug(name))
   const patch = {
     name, model, defaults, params, draft: recipe.draft,
     suppress_slots: recipe.suppress_slots ?? [], subject_ids: recipe.subject_ids ?? [],

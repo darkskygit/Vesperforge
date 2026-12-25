@@ -2911,6 +2911,71 @@ async fn cross_team_send_blocks_worker_hop_laundering_and_escalation_while_allow
     kernel.shutdown().await;
 }
 
+/// A session that archives itself gets an error at once, asks nobody and stays unarchived.
+#[tokio::test]
+async fn session_archive_refuses_the_calling_session_without_an_approval() {
+    for mode in [PermissionMode::Ask, PermissionMode::SandboxAuto, PermissionMode::FullAccess] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let model = Arc::new(ScriptedModel::new(vec![]));
+        let kernel = builtin::start_kernel(
+            dir.path().join("data"),
+            model.clone(),
+            mode,
+            None,
+        )
+        .unwrap();
+        let caller = kernel.open(ws, HostInjection::default()).await.unwrap();
+        model.steps.lock().unwrap().push(ModelTurn {
+            tool_calls: vec![ToolCallReq {
+                call_id: "arch-self".to_owned(),
+                name: "session_archive".to_owned(),
+                args: json!({ "session": caller.session }),
+                thought: None,
+            }],
+            ..ModelTurn::default()
+        });
+
+        let mut events = kernel.subscribe(&caller, Cursor::Live).unwrap();
+        kernel
+            .dispatch(KernelCommand::Prompt {
+                addr: caller.clone(),
+                op: OpId("p-arch-self".to_owned()),
+                expected_head: None,
+                content: vec![ContentPart::Text {
+                    text: "archive yourself".to_owned(),
+                }],
+                turn_key: None,
+                plan_implement: false,
+            })
+            .await
+            .unwrap();
+        loop {
+            match events.next().await.expect("event stream closed").ev {
+                ServerEvent::ApprovalRequested { .. } => {
+                    panic!("the refusal must not ask for approval in {mode:?}")
+                }
+                ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+                ServerEvent::RunState {
+                    phase: phase @ (RunPhase::Failed | RunPhase::Interrupted),
+                    ..
+                } => panic!("run ended unexpectedly in {mode:?} with phase {phase:?}"),
+                _ => {}
+            }
+        }
+
+        let snap = kernel.snapshot(&caller).unwrap();
+        let result = find_tool_result(&snap, "arch-self");
+        assert!(tool_result_is_error(result), "{mode:?}");
+        assert!(result.body.contains("cannot archive the current session"), "{mode:?}: {}", result.body);
+        assert!(snap.approvals.is_empty(), "{mode:?}");
+        assert!(!snap.archived, "{mode:?}");
+
+        kernel.shutdown().await;
+    }
+}
+
 /// 11. Single-agent target with a running background_job refuses session_archive.
 #[cfg(unix)]
 #[tokio::test]

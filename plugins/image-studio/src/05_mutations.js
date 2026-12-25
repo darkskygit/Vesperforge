@@ -44,7 +44,8 @@ function itemEdit(mutation, slot, value, index, previous, previousIndex, newDefa
   })
 }
 function inlineMount(mutation, definition, owner, currentSlots = []) {
-  rejectUnknownKeys(definition, NESTED_FIELDS[definition.slot_id ? "slot mount" : "inline slot"], definition.slot_id ? "slot mount" : "inline slot")
+  rejectUnknownKeys(definition, NESTED_FIELDS[definition.slot_id ? "slot mount" : "inline slot"],
+    definition.slot_id ? "slot mount" : "inline slot")
   if (definition.slot_id) return mountFrom(definition)
   const candidateId = definition.id ? idOf(definition.id) : slug(`${owner.item_id}-${definition.label}`)
   const existingMount = (currentSlots ?? []).find(mount => {
@@ -69,15 +70,14 @@ function mergeObject(current, patch) {
   }
   return merged
 }
+function upsert(list, next, keyOf = row => row.id) {
+  const index = list.findIndex(row => keyOf(row) === keyOf(next))
+  if (index >= 0) list[index] = next
+  else list.push(next)
+}
 function mergeMounts(existing, incoming, build) {
   const merged = [...(existing ?? [])]
-  for (const definition of incoming) {
-    const next = build(definition)
-    const key = mountId(next)
-    const index = merged.findIndex(mount => mountId(mount) === key)
-    if (index >= 0) merged[index] = next
-    else merged.push(next)
-  }
+  for (const definition of incoming) upsert(merged, build(definition), mountId)
   return merged
 }
 function normalizeItem(mutation, slotId, current, input, fallbackId = null) {
@@ -108,10 +108,7 @@ function writeSlot(mutation, id, input, current, owner = null) {
       const merged = [...current.items]
       for (const definition of input.items) {
         const key = definition.id ?? slug(definition.label)
-        const index = merged.findIndex(item => item.id === key)
-        const next = normalizeItem(mutation, id, index >= 0 ? merged[index] : null, definition)
-        if (index >= 0) merged[index] = next
-        else merged.push(next)
+        upsert(merged, normalizeItem(mutation, id, merged.find(item => item.id === key), definition))
       }
       slot.items = merged
     } else {
@@ -130,19 +127,12 @@ function writeSlot(mutation, id, input, current, owner = null) {
 function ensureItemParent(mutation, parts) {
   const data = mutation.data
   const path = parts.join(" / ")
-  try {
-    return assetPath(data, path, "slot", activeRecipe(data)).doc
-  } catch (error) {
-    if (error.message.startsWith("Ambiguous") || parts.length < 3) throw error
-  }
-
+  const found = (parts.length < 3 ? assetPath : findAsset)(data, path, "slot", activeRecipe(data))
+  if (found) return found.doc
   const slotLabel = parts[parts.length - 1]
   const ownerPath = parts.slice(0, -1).join(" / ")
-  let owner
-  try {
-    owner = assetPath(data, ownerPath, "item", activeRecipe(data))
-  } catch (error) {
-    if (error.message.startsWith("Ambiguous")) throw error
+  let owner = findAsset(data, ownerPath, "item", activeRecipe(data))
+  if (!owner) {
     const { value: parent } = ensureItemParent(mutation, parts.slice(0, -2))
     const label = parts[parts.length - 2]
     const id = freshId(slug(label), id => parent.items.some(item => item.id === id))
@@ -162,10 +152,7 @@ function saveItem(mutation, args) {
   const input = args.item ?? {}
   const path = text(args.path, "Item path")
   const parts = path.split("/").map(part => part.trim())
-  let target
-  try { target = assetPath(data, path, "item", activeRecipe(data)) } catch (error) {
-    if (error.message.startsWith("Ambiguous")) throw error
-  }
+  const target = findAsset(data, path, "item", activeRecipe(data))
   if (!target && parts.length < 2) fail("Use a slot and item path to create an item")
   const name = parts.pop()
   const parent = target?.doc ?? ensureItemParent(mutation, parts)
@@ -209,10 +196,7 @@ function saveRecipe(mutation, args, catalog = null) {
   if (owns(input, "sequence")) {
     if (catalog) delete recipe.saved_parts
     if (input.sequence == null) delete recipe.sequence
-    else {
-      if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
-      recipe.sequence = normalizeSequence(input.sequence, false)
-    }
+    else recipe.sequence = normalizeSequence(input.sequence, false)
   }
   if (owns(input, "prefix")) rejectUnknownKeys(input.prefix ?? {}, NESTED_FIELDS.prefix, "prefix")
   recipe.prefix = normalizedPayload({}, owns(input, "prefix") ? mergeObject(current?.prefix, input.prefix) : recipe.prefix ?? {})
@@ -235,13 +219,8 @@ function deletePrivate(mutation, slotId, lines = []) {
 function eachBinding(value, collection, visit) {
   const list = items => { for (const item of items ?? []) visit(item.file, to => { item.file = to }) }
   if (collection === "slots") for (const item of value.items) list(item.loras)
-  if (collection === "blocks") {
-    list(value.adapters)
-    list(value.loras)
-    for (const node of value.sequence ?? []) if (node.kind === "inline") list(node.adapters ?? node.loras)
-  }
-  if (collection === "recipes") {
-    list(value.prefix?.loras)
+  if (collection === "blocks" || collection === "recipes") {
+    for (const bindings of collection === "blocks" ? [value.adapters, value.loras] : [value.prefix?.loras]) list(bindings)
     for (const node of value.sequence ?? []) if (node.kind === "inline") list(node.adapters ?? node.loras)
   }
   if (collection !== "workbench") return
@@ -290,28 +269,20 @@ function saveAdapter(mutation, catalog, args) {
   const file = rawFile ? fileName(rawFile) : ""
   if (current && current.file && file !== current.file) fail("Use Relink to change the adapter file")
   const effectiveModel = owns(input, "model") ? targetModel : (current?.model ?? targetModel ?? null)
-  const disk = file ? (findCatalogLora(catalog, file, effectiveModel) ?? (!effectiveModel ? catalog.loras.find(item => (item.name ?? item.file) === file) : null)) : null
+  const disk = file ? (findCatalogLora(catalog, file, effectiveModel)
+    ?? (!effectiveModel ? catalog.loras.find(item => (item.name ?? item.file) === file) : null)) : null
   const initial = file ? profileOf(file, null, disk).entry : profileOf("", null, null).entry
   const adapter = assignFields(current ? { ...current } : {
-    ...initial, file, label: input.label ?? (file || row.id), model: effectiveModel, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
+    ...initial, file, label: input.label ?? (file || row.id), model: effectiveModel,
+    schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
   }, input, ["label", "default_scale"])
   applyAdapterMeta(adapter, input)
   if (owns(input, "prompt_sets")) {
     if (!Array.isArray(input.prompt_sets)) fail("Word groups must be lists")
     rejectUnknownEntries(input.prompt_sets, "word group")
-    if (current) {
-      const merged = [...current.prompt_sets]
-      for (const group of input.prompt_sets) {
-        const gid = idOf(group.id ?? slug(group.label))
-        const next = { ...group, id: gid }
-        const index = merged.findIndex(existing => existing.id === gid)
-        if (index >= 0) merged[index] = { ...merged[index], ...next }
-        else merged.push(next)
-      }
-      adapter.prompt_sets = merged
-    } else {
-      adapter.prompt_sets = input.prompt_sets.map(group => ({ ...group, id: idOf(group.id ?? slug(group.label)) }))
-    }
+    const groups = input.prompt_sets.map(group => ({ ...group, id: idOf(group.id ?? slug(group.label)) }))
+    const sets = adapter.prompt_sets = current ? [...current.prompt_sets] : groups
+    if (current) for (const group of groups) upsert(sets, { ...sets.find(set => set.id === group.id), ...group })
   }
   if (owns(input, "default_sets")) {
     if (!Array.isArray(input.default_sets)) fail("Word groups must be lists")
@@ -320,7 +291,8 @@ function saveAdapter(mutation, catalog, args) {
   if (!Array.isArray(adapter.prompt_sets) || !Array.isArray(adapter.default_sets)) fail("Word groups must be lists")
   if (adapter.default_scale != null && !Number.isFinite(adapter.default_scale)) fail("Default scale must be a number")
   const groups = new Set(adapter.prompt_sets.map(group => idOf(group.id)))
-  if (groups.size !== adapter.prompt_sets.length || !adapter.default_sets.every(group => groups.has(group))) fail("Check adapter word group ids and defaults")
+  if (groups.size !== adapter.prompt_sets.length
+    || !adapter.default_sets.every(group => groups.has(group))) fail("Check adapter word group ids and defaults")
   if (input.acknowledge_sha256) {
     if (!disk?.sha256) fail("Adapter file is missing")
     adapter.last_seen_sha256 = disk.sha256
@@ -410,17 +382,13 @@ function deleteItem(mutation, target, lines) {
       .map(item => item.slots === undefined ? Object.fromEntries(Object.entries(item).filter(([key]) => key !== "slots")) : item)
     if (!same(items, value.items)) mutation.set("slots", id, { ...value, items })
   }
-  for (const [id, { value }] of Object.entries(data.blocks ?? {})) {
-    const block = { ...value, slots: resetMounts(value.slots, value.name) }
-    if (Array.isArray(value.sequence)) block.sequence = resetSeq(value.sequence, value.name)
-    block.defaults = prunePicks(value.defaults, itemId, slot.id, data, block, lines, "")
-    if (!same(block, value)) mutation.set("blocks", id, block)
-  }
-  for (const [id, { value }] of Object.entries(data.recipes)) {
-    const recipe = { ...value, slots: resetMounts(value.slots, value.name) }
-    if (Array.isArray(value.sequence)) recipe.sequence = resetSeq(value.sequence, value.name)
-    recipe.defaults = prunePicks(value.defaults, itemId, slot.id, data, recipe, lines)
-    mutation.set("recipes", id, recipe)
+  for (const [collection, prefix] of [["blocks", ""], ["recipes"]]) {
+    for (const [id, { value }] of Object.entries(data[collection] ?? {})) {
+      const next = { ...value, slots: resetMounts(value.slots, value.name) }
+      if (Array.isArray(value.sequence)) next.sequence = resetSeq(value.sequence, value.name)
+      next.defaults = prunePicks(value.defaults, itemId, slot.id, data, next, lines, prefix)
+      mutation.set(collection, id, next)
+    }
   }
   pruneStageAfterItemDelete(mutation, itemId, slot.id)
   for (const mount of target.item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
@@ -439,7 +407,7 @@ function unmountSlot(mutation, args, lines) {
   ], "mount owner")
   const asset = owner.item ?? owner.doc.value
   const selected = choose(name, (asset.slots ?? []).map(mount => {
-    const label = mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id
+    const label = mountLabel(data, mount)
     return { id: mount.slot_id, key: mountId(mount), label, path: label }
   }), "slot mount")
   const slots = asset.slots.filter(mount => mountId(mount) !== selected.key)

@@ -1,4 +1,4 @@
-function normalizeAliases(value, label = "Aliases") {
+function distinctTexts(value, label) {
   if (value == null) return []
   if (!Array.isArray(value)) fail(`${label} must be a list`)
   const out = []
@@ -28,7 +28,8 @@ function subjectDisplay(subject) {
 function saveSubject(mutation, args) {
   const input = args.subject ?? {}
   const data = mutation.data
-  let row = null
+  const create = (base, path) => ({ id: freshId(base, id => owns(data.subjects, id)), path, doc: null })
+  let row
   if (args.path != null || input.id != null) {
     const raw = args.path ?? input.id
     const candidates = documents(data, "subjects")
@@ -38,20 +39,18 @@ function saveSubject(mutation, args) {
     const matches = candidates.filter(cand => exactMatch(cand) || normalizedPath(cand.label) === normalized)
     if (matches.length === 1 && !exactMatch(matches[0]) && owns(input, "series")
       && (input.series ?? "").trim().toLowerCase() !== (matches[0].doc.value.series ?? "").toLowerCase()) {
-      const id = freshId(slug(input.name ?? raw), id => owns(data.subjects, id))
-      row = { id, path: input.name ?? raw, doc: null }
+      row = create(slug(input.name ?? raw), input.name ?? raw)
     } else if (matches.length) {
       row = choose(raw, matches, "subject")
     } else if (input.name != null) {
-      const id = freshId(/^[a-z0-9][a-z0-9_-]{0,57}$/.test(raw) ? raw : slug(input.name), id => owns(data.subjects, id))
-      row = { id, path: input.name, doc: null }
+      row = create(/^[a-z0-9][a-z0-9_-]{0,57}$/.test(raw) ? raw : slug(input.name), input.name)
     } else {
       row = choose(raw, candidates, "subject")
     }
   } else {
     const name = text(input.name, "Subject name")
     const hasSeries = owns(input, "series")
-    const series = input.series == null ? "" : typeof input.series === "string" ? input.series.trim() : fail("Subject series must be text")
+    const series = optionalText(input.series, "Subject series").trim()
     const all = Object.values(data.subjects ?? {})
     let match = all.find(doc => doc.value.name.toLowerCase() === name.toLowerCase()
       && (doc.value.series ?? "").toLowerCase() === series.toLowerCase())
@@ -65,21 +64,15 @@ function saveSubject(mutation, args) {
     }
     if (match) {
       row = { id: match.value.id, path: subjectDisplay(match.value), doc: match }
-    } else {
-      const base = slug(name)
-      const id = freshId(base, id => owns(data.subjects, id))
-      row = { id, path: series ? `${name} · ${series}` : name, doc: null }
-    }
+    } else row = create(slug(name), series ? `${name} · ${series}` : name)
   }
   const current = row.doc?.value
   const subject = assignFields(current ? { ...current } : {
     schema: 1, id: row.id, name: input.name, series: "", aliases: [],
   }, input, ["name", "series", "aliases"])
   subject.name = text(subject.name, "Subject name")
-  if (subject.series == null) subject.series = ""
-  if (typeof subject.series !== "string") fail("Subject series must be text")
-  subject.series = subject.series.trim()
-  subject.aliases = normalizeAliases(subject.aliases, "Subject aliases")
+  subject.series = optionalText(subject.series, "Subject series").trim()
+  subject.aliases = distinctTexts(subject.aliases, "Subject aliases")
   mutation.set("subjects", subject.id, subject)
   const display = subjectDisplay(subject)
   return { path: display, lines: [`${current ? "~" : "+"} ${display}`] }
@@ -153,7 +146,8 @@ function subjectLinksProjection(data, catalog, subjectId) {
 function assetLinksProjection(data, catalog, target, row, asset) {
   if (target === "subject") return subjectLinksProjection(data, catalog, row.id)
   const file = asset?.file || row.id
-  const mounts = value => [...(value.slots ?? []), ...(value.sequence ?? []).filter(node => node.kind === "slot")].some(node => node.slot_id === row.id)
+  const mounts = value => [...(value.slots ?? []), ...(value.sequence ?? []).filter(node => node.kind === "slot")]
+    .some(node => node.slot_id === row.id)
   const uses = {
     slot: value => mounts(value) || (value.layout?.regions ?? []).some(region => region.bind === `slot:${row.id}`),
     block: (value, collection) => {
@@ -170,7 +164,8 @@ function assetLinksProjection(data, catalog, target, row, asset) {
     if (target === "slot" && (value.include_slots ?? []).includes(row.id)) slots.push({ label: value.label, route: `slot:${value.id}`, note: "includes" })
     for (const item of value.items ?? []) {
       if (target === "slot" ? mounts({ slots: item.slots }) : (item.blocks ?? []).includes(row.id)) {
-        slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`, note: target === "slot" ? "" : "fragment" })
+        slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`,
+          note: target === "slot" ? "" : "fragment" })
       }
     }
   }
@@ -180,10 +175,11 @@ function assetLinksProjection(data, catalog, target, row, asset) {
 function readSubjects(data, args) {
   const list = args.path ? [assetPath(data, args.path, "subject").doc.value]
     : documents(data, "subjects").map(row => row.doc.value)
-  return list.map(subject => {
-    const aliases = subject.aliases?.length ? ` · aliases: ${subject.aliases.join(", ")}` : ""
-    return `${subjectDisplay(subject)} (${subject.id})${aliases}`
-  })
+  return list.map(subjectLine)
+}
+function subjectLine(subject) {
+  const aliases = subject.aliases?.length ? ` · aliases: ${subject.aliases.join(", ")}` : ""
+  return `${subjectDisplay(subject)} (${subject.id})${aliases}`
 }
 
 function lookupSubjects(data, catalog, args) {
@@ -199,8 +195,7 @@ function lookupSubjects(data, catalog, args) {
   if (!hits.length) return { content: "No matches" }
   const lines = []
   for (const subject of hits) {
-    const aliases = subject.aliases?.length ? ` · aliases: ${subject.aliases.join(", ")}` : ""
-    lines.push(`${subjectDisplay(subject)} (${subject.id})${aliases}`)
+    lines.push(subjectLine(subject))
     const links = subjectLinksProjection(data, catalog, subject.id)
     if (links.recipes.length) lines.push(`  Recipes: ${links.recipes.map(r => r.label).join(", ")}`)
     if (links.parts.length) lines.push(`  Parts: ${links.parts.map(p => p.label).join(", ")}`)
@@ -330,7 +325,8 @@ function relinkAdapterBindings(mutation, adapter, file, to) {
   const docModelMatches = (collection, key, value) => {
     if (!hasSibling) return true
     if (collection === "recipes") return (value.params?.model ?? value.model ?? null) === adapter.model
-    if (collection === "blocks" || collection === "slots") return Array.isArray(value.model_families) && value.model_families.includes(adapter.model)
+    if (collection === "blocks" || collection === "slots") return Array.isArray(value.model_families)
+      && value.model_families.includes(adapter.model)
     if (collection === "workbench") {
       const rid = key === "stage" ? value.active_recipe_id : (key.startsWith("draft-") ? key.slice(6) : null)
       const rec = rid ? mutation.data.recipes?.[rid]?.value : null
@@ -379,7 +375,7 @@ function applyAdapterMeta(adapter, input) {
     if (input.recommended_scale != null && !Number.isFinite(input.recommended_scale)) fail("Recommended scale must be a number")
     adapter.recommended_scale = input.recommended_scale ?? null
   }
-  if (owns(input, "aliases")) adapter.aliases = normalizeAliases(input.aliases, "Adapter aliases")
+  if (owns(input, "aliases")) adapter.aliases = distinctTexts(input.aliases, "Adapter aliases")
   if (owns(input, "subject_ids")) adapter.subject_ids = normalizeSubjectIds(input.subject_ids)
   if (owns(input, "model")) {
     if (input.model != null && typeof input.model !== "string") fail("Adapter model must be text")
@@ -395,29 +391,21 @@ function imageSubjectTokens(image, data, idsOnly = false) {
   const prov = meta?.provenance ?? {}
   const tokens = []
   const subjectIds = new Set(prov.subject_ids ?? [])
+  const link = asset => { for (const id of asset?.subject_ids ?? []) subjectIds.add(id) }
   for (const overlay of prov.overlays ?? []) {
-    if (typeof overlay === "string") {
-      tokens.push(overlay)
-      for (const sid of data?.blocks?.[overlay]?.value?.subject_ids ?? []) subjectIds.add(sid)
-    } else if (overlay) {
-      if (overlay.name) tokens.push(overlay.name)
-      for (const sid of data?.blocks?.[overlay.id]?.value?.subject_ids ?? []) subjectIds.add(sid)
-    }
+    if (!overlay) continue
+    const { id, name } = typeof overlay === "string" ? { id: overlay, name: overlay } : overlay
+    if (name) tokens.push(name)
+    link(data?.blocks?.[id]?.value)
   }
   if (data) {
-    if (prov.recipe_id) {
-      for (const sid of data.recipes?.[prov.recipe_id]?.value?.subject_ids ?? []) subjectIds.add(sid)
-    }
-    for (const pick of prov.picks ?? []) {
-      for (const sid of data.slots?.[pick.slot_id]?.value?.subject_ids ?? []) subjectIds.add(sid)
-    }
+    if (prov.recipe_id) link(data.recipes?.[prov.recipe_id]?.value)
+    for (const pick of prov.picks ?? []) link(data.slots?.[pick.slot_id]?.value)
     const imgModel = meta?.result?.effective?.model ?? prov?.frozen_request?.model ?? null
     for (const item of imageAdapters(image)) {
       let entries = matchingAdapterEntries(data, item.file, imgModel)
       if (!entries.length && item.name && item.name !== item.file) entries = matchingAdapterEntries(data, item.name, imgModel)
-      for (const entry of entries) {
-        for (const sid of entry.subject_ids ?? []) subjectIds.add(sid)
-      }
+      entries.forEach(link)
     }
     if (idsOnly) return subjectIds
     for (const sid of subjectIds) {

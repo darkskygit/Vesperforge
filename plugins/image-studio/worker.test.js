@@ -4396,13 +4396,16 @@ const PRECISION = { default: "auto", modes: [
   { name: "fast", steps: 30, sampler: "unipc", preview: false },
   { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
 ] }
-// Recipe `sea` uses a model with precision modes, and `plain` one without them.
-function precisionStudio() {
+// Recipe `sea` uses a model with precision modes, and `plain` one without them. `preview` holds the preview field of `veryfast`.
+function precisionStudio(preview = { preview: true }) {
   reset()
   const caps = { steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
     samplers: ["flow_euler"], supports_negative_prompt: true, supports_loras: false, weights_digest: "weights-1" }
+  const precision = clone(PRECISION)
+  delete precision.modes[3].preview
+  Object.assign(precision.modes[3], preview)
   fixture.catalog.models.push(
-    { id: "moss", kind: "image", image_capabilities: { ...caps, precision: clone(PRECISION) } },
+    { id: "moss", kind: "image", image_capabilities: { ...caps, precision } },
     { id: "krea", kind: "image", image_capabilities: { ...caps, precision: null } },
     { id: "upscale-2x", name: "x2", kind: "upscale", image_capabilities: { native_scale: 2 } },
   )
@@ -4639,6 +4642,30 @@ test("The preview precision of an agent makes a draft", () => {
   bad("generate", { recipe: "sea", params: { precision: "turbo" } }, /Unsupported precision/)
   assert(ok("read", { section: "models" }).content.includes("moss · image · precision exact, auto, fast, veryfast"))
 })
+for (const [name, preview] of [["false", { preview: false }], ["left out", {}]]) {
+  test(`Veryfast with preview ${name} is a fourth precision and makes no draft`, () => {
+    precisionStudio(preview)
+    const page = () => fixture.state.workbench
+    eq(page().controls.precision_options.map(row => row.value), ["exact", "auto", "fast", "veryfast"])
+    eq(page().controls.precision_options.map(row => row.label), ["Exact", "Auto", "Fast", "Veryfast"])
+    wb("set_param", { field: "upscale", value: "upscale-2x" })
+    wb("set_param", { field: "precision", value: "veryfast" })
+    // Create shows the Draft and Standard choice only for a tier.
+    eq([page().tier, page().ready, page().skip_upscale_once, page().fixed_message], [null, true, false, "Veryfast · 15 steps"])
+    const params = { precision: "veryfast", upscale: "upscale-2x" }
+    for (const [item] of [stageRun(), derive({ recipe: "sea", params })]) {
+      const { draft = false, standard_request = null, derivation } = savedOf(item)
+      eq([samplingOf(item), draft, standard_request, derivation], [["veryfast", undefined, undefined], false, null, "single"])
+      eq(item.request.post_processors, [{ type: "upscale", weights: "upscale-2x" }])
+    }
+    precisionReceipt(stageRun()[0], 1)
+    wb("open", { value: { target: "image", path: "#1" } })
+    eq([fixture.state.image.draft, fixture.state.image.precision], [false, "Veryfast"])
+    bad("generate", { modify_of: "#1", params: { refine: true } }, /Select an image made with Draft/)
+    wb("skip_upscale_once", { value: true })
+    eq(stageRun()[0].request.post_processors, undefined)
+  })
+}
 test("Image details and comparisons show precision only when every image has it", () => {
   precisionStudio()
   precisionReceipt(stageRun()[0], 1)

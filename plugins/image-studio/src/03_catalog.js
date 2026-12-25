@@ -64,36 +64,31 @@ function* lookImages(args, sessionUid) {
     const image = yield* lookupImageOptional(ref, { session_uid: sessionUid })
     if (!image) fail(`Image '${ref}' is unavailable in this chat`)
     if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
-    const key = image.ordinal != null ? `#${image.ordinal}` : image.blob_hash
+    const key = imageRef(image)
     if (seen.has(key)) continue
     seen.add(key)
     attachments.push({ blob_hash: image.blob_hash, mime: image.mime || "image/png", audience: "model_only" })
-    const effective = image.result?.effective ?? {}
-    const saved = image.provenance?.frozen_request ?? {}
-    const width = image.width ?? effective.width ?? image.result?.width
-    const height = image.height ?? effective.height ?? image.result?.height
-    const model = effective.model ?? saved.model
-    const recipe = image.provenance?.recipe_name
-    lines.push([image.label, width && height ? `${width}x${height}` : null, model, recipe].filter(Boolean).join(" · "))
+    const { size, model } = imageSummaryFields(image)
+    lines.push([image.label, size, model, image.provenance?.recipe_name].filter(Boolean).join(" · "))
   }
   return { content: lines.join("\n"), attachments }
 }
+function imageRef(image) { return image.ordinal != null ? `#${image.ordinal}` : image.blob_hash }
+function* parentImage(image, scope) {
+  const { parent_ordinal, parent_blob_hash } = image.provenance ?? {}
+  const ref = parent_ordinal != null ? `#${parent_ordinal}` : parent_blob_hash
+  return ref ? yield* lookupImageOptional(ref, scope) : null
+}
 // An upscale names its direct parent and the first generated image up its chain. A deleted link resolves to null.
 function* resolveUpscaleLineage(image, scope) {
-  const parentOf = function* (child) {
-    const ref = child.provenance?.parent_ordinal != null
-      ? `#${child.provenance.parent_ordinal}` : child.provenance?.parent_blob_hash
-    return ref ? yield* lookupImageOptional(ref, scope) : null
-  }
-  const parent = yield* parentOf(image)
-  const identity = row => row.ordinal != null ? `#${row.ordinal}` : row.blob_hash
-  const seen = new Set([identity(image)])
+  const parent = yield* parentImage(image, scope)
+  const seen = new Set([imageRef(image)])
   let origin = parent
   while (origin?.provenance?.derivation === "upscale") {
-    const key = identity(origin)
+    const key = imageRef(origin)
     if (seen.size > 8 || seen.has(key)) return { parent, origin: null }
     seen.add(key)
-    origin = yield* parentOf(origin)
+    origin = yield* parentImage(origin, scope)
   }
   return { parent, origin }
 }
@@ -138,13 +133,7 @@ function adapterFiles(data, catalog) {
   for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const doc of Object.values(data[collection])) {
     eachBinding(doc.value, collection, file => counts.set(file, (counts.get(file) ?? 0) + 1))
   }
-  const byFile = new Map()
-  for (const row of catalog.loras) {
-    const file = fileName(row.name ?? row.file)
-    const list = byFile.get(file)
-    if (list) list.push(row)
-    else byFile.set(file, [row])
-  }
+  const { byFile } = indexLoras(catalog)
   const coveredAll = new Set()
   const coveredModel = new Set()
   const files = []
@@ -190,7 +179,8 @@ function adapterFiles(data, catalog) {
       pushRow(file, profileOf(file, null, adapter).entry, adapter, multi)
     }
   }
-  files.sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
+  files.sort((a, b) => b.references - a.references || byText(a.label, b.label)
+    || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
   adapterFilesMemo.set(data, { catalog, files })
   return files
 }
@@ -234,7 +224,8 @@ function sizePresets(caps, params) {
 function defaultModelFor(catalog, recipe) {
   const configured = models(catalog)
   const wanted = recipe.params?.model ?? recipe.model
-  return wanted ? configured.find(model => model.id === wanted) : configured.find(model => model.default) ?? (configured.length === 1 ? configured[0] : null)
+  return wanted ? configured.find(model => model.id === wanted)
+    : configured.find(model => model.default) ?? (configured.length === 1 ? configured[0] : null)
 }
 function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const caps = resolved.model?.image_capabilities ?? {}
@@ -245,7 +236,7 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const mode = modes.find(mode => mode.name === params.precision) ?? modes.find(mode => mode.name === spec.default)
   const configured = models(catalog)
   const presets = sizePresets(caps, params)
-  const pixels = ["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))
+  const pixels = usesPixels(params)
   const width = params.width ?? resolved.model?.defaults?.width ?? 1024
   const height = params.height ?? resolved.model?.defaults?.height ?? 1024
   const preset = pixels ? presets.find(row => row.width === width && row.height === height) : null
@@ -254,7 +245,8 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
       ...configured.map(model => ({ value: model.id, label: modelLabel(model) }))],
     single_model: configured.length === 1 ? modelLabel(configured[0]) : null,
     upscale_options: [{ value: "", label: "Off" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: modelLabel(model) }))],
-    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: [...presets.map(row => ({ value: row.value, label: `${row.value} · ${row.width} × ${row.height}` })), choice("Custom")],
+    sampler_options: (caps.samplers ?? []).map(choice),
+    aspect_options: [...presets.map(row => ({ value: row.value, label: `${row.value} · ${row.width} × ${row.height}` })), choice("Custom")],
     width: effective?.width ?? width,
     height: effective?.height ?? height,
     size: effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : "",
@@ -264,7 +256,8 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: !spec && caps.steps?.fixed == null,
     has_sampler: !spec && (caps.samplers ?? []).length > 1, fixed_steps: mode?.steps ?? caps.steps?.fixed,
     precision: mode?.name, precision_options: modes.map(({ name }) => ({ value: name, label: precisionLabel(name) })),
-    steps_default: caps.steps?.default, cfg_default: caps.cfg?.default == null ? null : cfgText(caps.cfg.default), sampler_default: caps.samplers?.[0],
+    steps_default: caps.steps?.default, cfg_default: caps.cfg?.default == null ? null : cfgText(caps.cfg.default),
+    sampler_default: caps.samplers?.[0],
     active: resolved.request.model ?? "Default",
     params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params, upscale: params.upscale ?? "" },
   }
@@ -345,31 +338,20 @@ function parseCivitaiResponse(response) {
   const status = Number(response?.status)
   if (status === 404) return { stage: "not_found", message: "No match found on Civitai for this checksum." }
   if (!Number.isFinite(status) || status < 200 || status >= 300) {
-    return { stage: "error", message: status === 429 ? "Civitai rate limit reached. Try again later." : `Civitai returned HTTP ${Number.isFinite(status) ? status : "error"}.` }
+    return { stage: "error",
+      message: status === 429 ? "Civitai rate limit reached. Try again later."
+      : `Civitai returned HTTP ${Number.isFinite(status) ? status : "error"}.` }
   }
-  const textBody = decodeBase64Utf8(response?.body_base64)
-  if (textBody == null) return { stage: "error", message: "Civitai returned an unreadable response." }
   let parsed
-  try { parsed = JSON.parse(textBody) } catch { return { stage: "error", message: "Civitai returned an unreadable response." } }
+  try { parsed = JSON.parse(decodeBase64Utf8(response?.body_base64)) } catch {}
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { stage: "error", message: "Civitai returned an unreadable response." }
   }
   const model_name = cleanCivitaiText(parsed.model?.name, 160)
   const version_name = cleanCivitaiText(parsed.name, 160)
   const base_model = cleanCivitaiText(parsed.baseModel, 80)
-  const words = []
-  const seen = new Set()
-  if (Array.isArray(parsed.trainedWords)) {
-    for (const item of parsed.trainedWords) {
-      if (words.length >= 32) break
-      const word = cleanCivitaiText(item, 200)
-      if (!word) continue
-      const key = word.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      words.push(word)
-    }
-  }
+  const trained = Array.isArray(parsed.trainedWords) ? parsed.trainedWords : []
+  const words = distinctTexts(trained.map(item => cleanCivitaiText(item, 200)).filter(Boolean)).slice(0, 32)
   const trigger_words = words.length ? words.join(", ") : null
   if (!model_name && !version_name && !base_model && !trigger_words) {
     return { stage: "not_found", message: "No match found on Civitai for this checksum." }
@@ -382,10 +364,7 @@ function resolveAdapterLibrary(data, catalog, path) {
   let file = library?.file
   if (!library) {
     const { path: basePath, model: pathModel } = splitAdapterPath(catalog, path)
-    let row
-    try { row = assetPath(data, basePath, "adapter") } catch (error) {
-      if (error.message.startsWith("Ambiguous")) throw error
-    }
+    const row = findAsset(data, basePath, "adapter")
     file = row?.doc.value.file ?? basePath
     library = (row?.id ? files.find(item => item.profile_id === row.id) : null)
       ?? files.find(item => item.file === file && (!pathModel || item.model === pathModel))
@@ -452,10 +431,9 @@ function* editDetailField(data, args, caller) {
   detailErrors = null
   let value = field === "aliases" && typeof args.value === "string"
     ? args.value.split(",").map(alias => alias.trim()).filter(Boolean) : args.value
-  let asset
   let saveAt = args.id
-  try { asset = assetPath(data, args.id, target).doc.value } catch (error) {
-    if (target !== "adapter" || error.message.startsWith("Ambiguous")) throw error
+  let asset = (target === "adapter" ? findAsset : assetPath)(data, args.id, target)?.doc.value
+  if (!asset) {
     // A file without a profile gets one for its own model, so a same-named file of another model stays apart.
     const { library, file } = resolveAdapterLibrary(data, yield* imageCatalog(true), args.id)
     asset = { file, ...(library?.model ? { model: library.model } : {}) }
@@ -491,17 +469,24 @@ function detailExtras(data, catalog, value) {
   const self = value.target === "slot" ? data.slots[value.key]?.value : null
   const includedBy = self && Object.values(data.slots).some(doc => (doc.value.include_slots ?? []).includes(self.id))
   return {
-    link_rows: groups.flatMap(([group, key]) => (value.links?.[key] ?? []).map((link, index) => ({ ...link, group, key: `${key}:${index}` }))),
-    family_options: [...new Set(models(catalog).map(model => model.family).filter(Boolean))].map(family => ({ value: family, label: family })),
+    link_rows: groups.flatMap(([group, key]) =>
+      (value.links?.[key] ?? []).map((link, index) => ({ ...link, group, key: `${key}:${index}` }))),
+    family_options: [...new Set(models(catalog).map(model => model.family).filter(Boolean))]
+      .map(family => ({ value: family, label: family })),
     also_offers_options: self ? documents(data, "slots").filter(row => (self.include_slots ?? []).includes(row.id) || (!includedBy
       && row.id !== self.id && row.doc.value.shared && !(row.doc.value.include_slots ?? []).length)).map(row => ({ value: row.id, label: row.label })) : [],
     aliases_text: (value.fields?.aliases ?? []).join(", "),
-    sampling: Object.entries(value.target === "recipe" ? value.asset?.params ?? {} : {}).map(([key, param]) => `${key} ${param}`).join(" · "),
+    sampling: Object.entries(value.target === "recipe" ? value.asset?.params ?? {} : {})
+      .map(([key, param]) => `${key} ${param}`).join(" · "),
     errors: detailErrors && detailErrors.route === value.route ? detailErrors.errors : [],
-    more: value.target !== "adapter" || Boolean(value.checksum || value.trigger_words || value.civitai_eligible || value.relink || value.checksum_changed || value.catalog_incomplete),
+    more: value.target !== "adapter" || Boolean(value.checksum || value.trigger_words || value.civitai_eligible
+      || value.relink || value.checksum_changed || value.catalog_incomplete),
     order: value.order ?? [], everywhere: value.everywhere ?? [],
-    region_rows: (value.regions ?? []).flatMap(region => [{ ...region, key: region.id, kind: "region" }, { key: `${region.id}:area`, kind: "area", area: region.area }]),
-    set_rows: (value.target === "adapter" ? value.sets ?? [] : []).map(set => ({ ...set, default: (value.asset?.default_sets ?? []).includes(set.id) })),
+    region_rows: (value.regions ?? []).flatMap(region => [
+      { ...region, key: region.id, kind: "region" },
+      { key: `${region.id}:area`, kind: "area", area: region.area }]),
+    set_rows: (value.target === "adapter" ? value.sets ?? [] : [])
+      .map(set => ({ ...set, default: (value.asset?.default_sets ?? []).includes(set.id) })),
   }
 }
 
@@ -515,7 +500,8 @@ function frozenProjection(data, image) {
     if (kind === "recipe") return !recipe ? "deleted" : inline.has(source.text) ? "" : "changed"
     if (kind === "block") {
       const block = data.blocks?.[id]?.value
-      return !block ? "deleted" : source.region || !source.label.startsWith("Part · ") || (block.positive ?? "") === source.text ? "" : "changed"
+      return !block ? "deleted" : source.region || !source.label.startsWith("Part · ")
+        || (block.positive ?? "") === source.text ? "" : "changed"
     }
     if (kind === "item") {
       const [slotId, itemId] = id.split("=")
@@ -533,7 +519,8 @@ function frozenProjection(data, image) {
 // Recipe adapters live on the recipe's first text row once it has an order.
 function recipeAdapterNode(recipe) {
   if (!Array.isArray(recipe.sequence)) return recipe.prefix ?? {}
-  return recipe.sequence.find(node => node.kind === "inline" && node.id === "prefix") ?? recipe.sequence.find(node => node.kind === "inline") ?? {}
+  return recipe.sequence.find(node => node.kind === "inline" && node.id === "prefix")
+    ?? recipe.sequence.find(node => node.kind === "inline") ?? {}
 }
 function recipeAdapterPatch(recipe, loras) {
   if (!Array.isArray(recipe.sequence)) return { prefix: { ...recipe.prefix, loras } }

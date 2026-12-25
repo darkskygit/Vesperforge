@@ -17,16 +17,8 @@ function saveBlock(mutation, args) {
     : owns(input, "loras") ? input.loras : block.adapters ?? [])
   if (owns(input, "defaults")) block.defaults = mergeObject(current?.defaults, input.defaults)
   block.slots = savedMounts(input, current)
-  if (owns(input, "sequence")) {
-    if (input.sequence == null) block.sequence = null
-    else {
-      if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
-      block.sequence = normalizeSequence(input.sequence, true)
-    }
-  }
-  if (owns(input, "layout")) {
-    block.layout = input.layout == null ? null : normalizeLayout(input.layout)
-  }
+  if (owns(input, "sequence")) block.sequence = input.sequence == null ? null : normalizeSequence(input.sequence, true)
+  if (owns(input, "layout")) block.layout = input.layout == null ? null : normalizeLayout(input.layout)
   reconcileSequence(input, block, "Parts", { positive: "", negative: "", slots: [] })
   mutation.set("blocks", block.id, block)
   return { path: block.name, lines: [`${current ? "~" : "+"} ${block.name}`] }
@@ -158,47 +150,30 @@ function checkAutoAttach(slot) {
 
 function everywhereProjection(data, recipe, catalog) {
   const modelId = recipe.params?.model ?? recipe.model
-  const model = catalog ? models(catalog).find(m => m.id === modelId) : (modelId ? { id: modelId } : null)
-  const { explicit, absorbed } = collectRecipeSlotIds(data, recipe)
-  const suppressed = new Set(recipe.suppress_slots ?? [])
-  const rows = []
-  for (const doc of Object.values(data.slots ?? {})) {
-    const slot = doc.value
-    if (!slot.shared || !slot.auto_attach) continue
-    if (explicit.has(slot.id) || absorbed.has(slot.id)) continue
-    if (!autoAttachMatchesModel(slot, model)) continue
-    rows.push({ slot_id: slot.id, label: slot.label, on: !suppressed.has(slot.id) })
-  }
-  return rows
+  const model = catalog ? modelById(catalog, modelId) : (modelId ? { id: modelId } : null)
+  return everywhereSlots(data, recipe, model)
+    .map(slot => ({ slot_id: slot.id, label: slot.label, on: !recipe.suppress_slots?.includes(slot.id) }))
 }
 
 function detailFieldsProjection(target, asset, extra = null) {
   if (target === "recipe") return { model: asset.model ?? null }
-  if (target === "block") {
-    return {
-      positive: asset.positive ?? "", negative: asset.negative ?? "",
-      show_in_create: Boolean(asset.overlayable), works_with: asset.model_families ?? [],
-    }
+  if (target === "block") return {
+    positive: asset.positive ?? "", negative: asset.negative ?? "",
+    show_in_create: Boolean(asset.overlayable), works_with: asset.model_families ?? [],
   }
-  if (target === "slot") {
-    return {
-      selection: asset.selection ?? "single", default: asset.default ?? [],
-      allow_none: asset.allow_none ?? true, none_label: asset.none_label ?? "None",
-      show_everywhere: Boolean(asset.auto_attach),
-      works_with: asset.auto_attach?.model_families ?? asset.model_families ?? [],
-      also_offers: asset.include_slots ?? [],
-    }
+  if (target === "slot") return {
+    selection: asset.selection ?? "single", default: asset.default ?? [],
+    allow_none: asset.allow_none ?? true, none_label: asset.none_label ?? "None",
+    show_everywhere: Boolean(asset.auto_attach),
+    works_with: asset.auto_attach?.model_families ?? asset.model_families ?? [],
+    also_offers: asset.include_slots ?? [],
   }
-  if (target === "adapter") {
-    return {
-      file: asset.file ?? "", on_disk: Boolean(extra?.on_disk),
-      aliases: asset.aliases ?? [], default_scale: asset.default_scale ?? 1,
-      recommended_scale: asset.recommended_scale ?? null,
-    }
+  if (target === "adapter") return {
+    file: asset.file ?? "", on_disk: Boolean(extra?.on_disk),
+    aliases: asset.aliases ?? [], default_scale: asset.default_scale ?? 1,
+    recommended_scale: asset.recommended_scale ?? null,
   }
-  if (target === "subject") {
-    return { name: asset.name ?? "", series: asset.series ?? "", aliases: asset.aliases ?? [] }
-  }
+  if (target === "subject") return { name: asset.name ?? "", series: asset.series ?? "", aliases: asset.aliases ?? [] }
   return {}
 }
 
@@ -262,7 +237,9 @@ function diffLines(mutation, change) {
       emit("Items", previous.items.map(item => item.label).join(", "), current.items.map(item => item.label).join(", "))
     }
     if (current.prompt_sets) {
-      const sets = profile => profile.prompt_sets.map(set => `${set.label}: ${set.positive ?? ""}${set.negative ? ` · Avoid ${set.negative}` : ""}`).join("\n")
+      const sets = profile => profile.prompt_sets
+        .map(set => `${set.label}: ${set.positive ?? ""}${set.negative ? ` · Avoid ${set.negative}` : ""}`)
+        .join("\n")
       emit("Word groups", sets(previous), sets(current))
     }
   }
@@ -281,7 +258,9 @@ function orderKey(node, index) {
 function orderProjection(data, nodes, asset) {
   return nodes.map((node, index) => {
     const row = {
-      key: orderKey(node, index), kind: node.kind, label: "", value: "", first: index === 0, last: index === nodes.length - 1, removable: node.kind !== "overlays" && node.kind !== "run_prompt",
+      key: orderKey(node, index), kind: node.kind, label: "", value: "",
+      first: index === 0, last: index === nodes.length - 1,
+      removable: node.kind !== "overlays" && node.kind !== "run_prompt",
       join: joinKindOf(node.join_before), join_text: node.join_before ?? ", ", edit_route: "",
     }
     if (node.kind === "block") {
@@ -299,7 +278,8 @@ function orderProjection(data, nodes, asset) {
       }
     }
     if (node.kind === "inline") {
-      return { ...row, label: "Text", value: (node.positive ?? "").split("\n")[0].slice(0, 60), positive: node.positive ?? "", negative: node.negative ?? "" }
+      return { ...row, label: "Text", value: (node.positive ?? "").split("\n")[0].slice(0, 60),
+        positive: node.positive ?? "", negative: node.negative ?? "" }
     }
     return { ...row, label: node.kind === "overlays" ? "Parts from Create" : "This run" }
   })
@@ -345,7 +325,8 @@ function editOrder(mutation, args) {
     if (field === "block") nodes.push({ kind: "block", block_id: assetPath(data, args.value, "block").id })
     else if (field === "slot" || field === "new_slot") {
       const slotId = field === "slot" ? sharedSlotId(data, args.value) : newSharedSlot(mutation, args.value)
-      nodes.push({ kind: "slot", slot_id: slotId, mount_id: freshId(slotId, id => nodes.some(node => node.kind === "slot" && mountId(node) === id)) })
+      nodes.push({ kind: "slot", slot_id: slotId,
+        mount_id: freshId(slotId, id => nodes.some(node => node.kind === "slot" && mountId(node) === id)) })
     } else if (field === "text") nodes.push({ kind: "inline", id: fresh("text"), positive: text(args.value, "Text") })
     else fail("Choose a part, a shared slot, a new slot or text")
   } else if (!node) fail("Choose a row in Order")
@@ -435,7 +416,7 @@ function frozenWords(data, provenance) {
     const once = rows.filter((src, at) => rows.findIndex(row => row.channel === src.channel && row.text === src.text) === at)
     frozen[`block:${id}`] = {
       name: rows[0]?.label.replace("Part · ", "") ?? block?.name ?? id,
-      positive: joinSegmentList(once, "positive"), negative: joinSegmentList(once, "negative"),
+      ...joinWords(once),
     }
   }
   return frozen

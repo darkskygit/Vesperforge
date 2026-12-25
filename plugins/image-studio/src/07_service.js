@@ -1,3 +1,10 @@
+function toggled(list, value) { return list.includes(value) ? list.filter(row => row !== value) : [...list, value] }
+function newRecipeId(data, name) {
+  if (Object.values(data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
+    fail("A recipe with that name already exists. Choose another name.")
+  }
+  return freshId(slug(name), id => owns(data.recipes, id))
+}
 function* editWorkbench(data, args, caller) {
   if (caller !== "ui") fail("Workbench actions are available from Image Studio")
   if (["open_change", "show_changes"].includes(args.op)) {
@@ -7,9 +14,9 @@ function* editWorkbench(data, args, caller) {
     adapterLookup = null
     selectedChange = true
     autoSelect = false
-    yield rpc("state.publish", { entity_id: "detail", state: {} })
-    yield rpc("state.publish", { entity_id: "fill", state: {} })
-    yield rpc("state.publish", { entity_id: "change", state })
+    yield publish("detail")
+    yield publish("fill")
+    yield publish("change", state)
     return { content: payload?.path ?? "Recent changes" }
   }
   if (args.op === "gallery_dismiss") return yield* dismissGalleryFailure(data, args.value, caller)
@@ -17,10 +24,10 @@ function* editWorkbench(data, args, caller) {
     const view = args.op === "fill_preview" ? queryFillPreview(data, yield* imageCatalog(true), args) : null
     if (view) {
       selectedChange = false
-      yield rpc("state.publish", { entity_id: "change", state: {} })
+      yield publish("change")
     }
     const state = view ? { ids: args.ids, items: view.items, count: view.fill_count } : {}
-    yield rpc("state.publish", { entity_id: "fill", state })
+    yield publish("fill", state)
     return { content: view ? `${view.fill_count} empty fields` : "Dismissed" }
   }
   if (args.op === "civitai_dismiss") {
@@ -67,7 +74,8 @@ function* editWorkbench(data, args, caller) {
     }
     if (args.field === "triggers") {
       if (!adapterLookup.state.trigger_words) fail("No Civitai trigger words available")
-      const adapter = (library.profile_id && data.adapters[library.profile_id]?.value) ?? profileFor(data, catalog, library.file, library.model).entry
+      const adapter = (library.profile_id && data.adapters[library.profile_id]?.value)
+        ?? profileFor(data, catalog, library.file, library.model).entry
       if (adapter.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)) {
         yield* detail(data, { target: "adapter", path: library.key }, catalog)
         return { content: "Trigger words already added" }
@@ -87,20 +95,19 @@ function* editWorkbench(data, args, caller) {
     const colon = typeof route === "string" ? route.indexOf(":") : -1
     const target = colon > 0 ? route.slice(0, colon) : null
     if (route && !["recipe", "block", "slot", "item", "adapter", "subject", "model"].includes(target)) fail(`Unknown asset route '${route}'`)
-    if (args.op === "open") yield rpc("state.publish", { entity_id: "fill", state: {} })
+    if (args.op === "open") yield publish("fill")
     const result = yield* detail(data, target ? { target, path: route.slice(colon + 1) } : args.value)
-    if (args.op === "open_drawer") yield rpc("state.publish", { entity_id: "drawer", state: { route } })
+    if (args.op === "open_drawer") yield publish("drawer", { route })
     return result
   }
   if (args.op === "close_drawer") {
-    yield rpc("state.publish", { entity_id: "drawer", state: {} })
+    yield publish("drawer")
     return { content: "Closed" }
   }
   if (args.op === "focus_image") return yield* focusImage(args.image, caller)
   if (args.op === "toggle_subject") {
     const asset = assetPath(data, args.id, args.target, activeRecipe(data)).doc.value
-    const ids = asset.subject_ids ?? []
-    const value = ids.includes(args.value) ? ids.filter(id => id !== args.value) : [...ids, args.value]
+    const value = toggled(asset.subject_ids ?? [], args.value)
     return yield* editWorkbench(data, { ...args, op: "edit_field", field: "subject_ids", value }, caller)
   }
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value }, imageScope(caller))
@@ -127,7 +134,7 @@ function* editWorkbench(data, args, caller) {
   }
   if (args.op === "fill_apply") {
     const result = yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
-    yield rpc("state.publish", { entity_id: "fill", state: {} })
+    yield publish("fill")
     return result
   }
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
@@ -136,18 +143,13 @@ function* editWorkbench(data, args, caller) {
     if (args.op === "save_as_recipe") {
       const request = frozenRequest(image)
       const name = text(args.value, "Recipe name")
-      if (Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
-        fail("A recipe with that name already exists. Choose another name.")
-      }
-      const recipeId = freshId(slug(name), id => owns(data.recipes, id))
+      const recipeId = newRecipeId(data, name)
+      const words = image.provenance?.sources?.filter(source => source.scope !== "part" && !source.region)
       const params = { ...draft.param_overrides }
       delete params.model
       saveRecipe(mutation, { path: recipeId, recipe: {
         name, model: request.model, params, prefix: {
-          ...(image.provenance?.sources ? {
-            positive: joinSegmentList(image.provenance.sources.filter(source => source.scope !== "part" && !source.region), "positive"),
-            negative: joinSegmentList(image.provenance.sources.filter(source => source.scope !== "part" && !source.region), "negative"),
-          } : { positive: request.prompt, negative: request.negative_prompt ?? "" }),
+          ...(words ? joinWords(words) : { positive: request.prompt, negative: request.negative_prompt ?? "" }),
           loras: request.loras?.map(layer => ({ file: layer.path, scale: layer.scale, use_sets: [] })) ?? [],
         },
       } })
@@ -215,7 +217,7 @@ function* editWorkbench(data, args, caller) {
     case "toggle_pick":
     case "set_pick": {
       const catalog = yield* imageCatalog(true)
-      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const resolved = resolveDraft(data, catalog, recipe, draft)
       const reg = resolved.active_regions?.find(r => r.key === args.path)
       if (reg) {
         const bound = resolveRegionBindInput(data, args.value, reg.options)
@@ -226,10 +228,7 @@ function* editWorkbench(data, args, caller) {
       const row = choose(args.path, resolved.active, "slot")
       if (row.pinned) fail(`Slot '${row.path}' is pinned in this recipe`)
       if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
-      if (args.op === "toggle_pick") {
-        const ids = row.selectedIds
-        args = { ...args, value: ids.includes(args.value) ? ids.filter(id => id !== args.value) : [...ids, args.value] }
-      }
+      if (args.op === "toggle_pick") args = { ...args, value: toggled(row.selectedIds, args.value) }
       const value = Array.isArray(args.value) && args.value.includes(NONE) ? [] : args.value
       draft = draftWithPicks(data, catalog, recipe, draft, { [row.key]: value })
       if (same(draft.picks[row.key], row.defaultIds)) delete draft.picks[row.key]
@@ -248,7 +247,7 @@ function* editWorkbench(data, args, caller) {
       if (args.value === "Custom") {
         // Custom starts from the pixels of the size in use.
         const catalog = yield* imageCatalog(true)
-        const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+        const resolved = resolveDraft(data, catalog, recipe, draft)
         const size = resolved.request.size
         const preset = sizePresets(resolved.model?.image_capabilities ?? {}, resolved.params)
           .find(row => row.value === (resolved.params.aspect ?? "1:1"))
@@ -271,14 +270,14 @@ function* editWorkbench(data, args, caller) {
       break
     case "set_param":
       if (args.field === "precision") {
-        const { model } = resolveGeneration(data, yield* imageCatalog(true), recipe, draft, { allowEmpty: true })
+        const { model } = resolveDraft(data, yield* imageCatalog(true), recipe, draft)
         if (args.value === (recipe.params?.precision ?? precisionSpec(model)?.default)) args = { ...args, value: null }
       }
       setDraftParam(draft, args.field, args.value)
       if (args.field === "model") pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
       break
     case "skip_upscale_once":
-      if (draftTier(recipe, resolveGeneration(data, yield* imageCatalog(true), recipe, draft, { allowEmpty: true }).model, draft) === "draft") break
+      if (draftTier(recipe, resolveDraft(data, yield* imageCatalog(true), recipe, draft).model, draft) === "draft") break
       draft.skip_upscale_once = Boolean(args.value)
       break
     case "reset_param":
@@ -320,8 +319,9 @@ function* editWorkbench(data, args, caller) {
     case "reset_adapter": delete draft.adapter_overrides[args.file]; break
     case "disable_adapters": {
       const catalog = yield* imageCatalog(true)
-      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
-      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], weights: false, enabled: false, keep_words: false }
+      const resolved = resolveDraft(data, catalog, recipe, draft)
+      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file],
+        weights: false, enabled: false, keep_words: false }
       break
     }
     case "upscale_scale":
@@ -333,7 +333,7 @@ function* editWorkbench(data, args, caller) {
     case "compare_row":
     case "vary_target": {
       const catalog = yield* imageCatalog(true)
-      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const resolved = resolveDraft(data, catalog, recipe, draft)
       const target = varyTarget(resolved, args.value)
       if (args.op === "compare_row") draft.mode = "compare"
       draft.vary = { target: target.key, values: [] }
@@ -344,10 +344,7 @@ function* editWorkbench(data, args, caller) {
     case "vary_values": {
       if (!draft.vary) fail("Choose what to vary")
       const target = draft.vary.target
-      const current = draft.vary.values
-      const input = args.op === "toggle_vary_value"
-        ? (current.includes(args.value) ? current.filter(value => value !== args.value) : [...current, args.value])
-        : args.value
+      const input = args.op === "toggle_vary_value" ? toggled(draft.vary.values, args.value) : args.value
       const values = typeof input === "string"
         ? (target === "prompt" ? input.split("|").map(part => part.trim()).filter(Boolean) : splitClauses(input))
         : input
@@ -373,7 +370,8 @@ function* editWorkbench(data, args, caller) {
       if (!orphan || !slot) fail("The original slot no longer exists")
       if (slot.items.some(item => item.id === orphan.item.id)) fail("An item already uses this id")
       const { payload } = orphan.item
-      const item = { ...payload, blocks: (payload.blocks ?? []).filter(id => data.blocks[id]), id: orphan.item.id, label: orphan.item.label, slots: [] }
+      const item = { ...payload, blocks: (payload.blocks ?? []).filter(id => data.blocks[id]),
+        id: orphan.item.id, label: orphan.item.label, slots: [] }
       itemEdit(mutation, slot, item, slot.items.length, null, null)
       draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path)
       draft.picks[orphan.path] = slot.selection === "multi"
@@ -387,10 +385,9 @@ function* editWorkbench(data, args, caller) {
     }
     case "delete_preview": {
       const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target }, caller)
-      yield rpc("state.publish", { entity_id: "delete_preview", state: {
-        path: args.path, target: args.target, route: `${args.target}:${args.path}`,
-        content: result.content,
-      } })
+      yield publish("delete_preview", {
+        path: args.path, target: args.target, route: `${args.target}:${args.path}`, content: result.content,
+      })
       return result
     }
     default: fail(`Unknown workbench action '${args.op}'`)
@@ -420,10 +417,9 @@ function* editLibrary(data, args, caller) {
   if (!target || !path) fail("Specify target and path for Library edits")
   if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
     if (target !== "adapter") fail("Select an adapter first")
-    let adapter
+    let adapter = findAsset(data, path, "adapter")?.doc.value
     let saveAt = path
-    try { adapter = assetPath(data, path, "adapter").doc.value } catch (error) {
-      if (error.message.startsWith("Ambiguous")) throw error
+    if (!adapter) {
       const catalog = yield* imageCatalog(true)
       const { library, file } = resolveAdapterLibrary(data, catalog, path)
       adapter = { ...profileFor(data, catalog, file, library?.model).entry, ...(library?.model ? { model: library.model } : {}) }
@@ -435,7 +431,7 @@ function* editLibrary(data, args, caller) {
       const group = adapter.prompt_sets.find(group => group.id === args.path)
       if (!group) fail("Choose a word group")
       const row = { path: `${path}/${group.id}`, target: "adapter_set", content: `- ${adapter.label} / ${group.label}\nUndo available` }
-      yield rpc("state.publish", { entity_id: "delete_preview", state: row })
+      yield publish("delete_preview", row)
       return { content: row.content }
     }
     if (args.op === "set_group_defaults") {
@@ -482,7 +478,9 @@ function* editLibrary(data, args, caller) {
         loras[index] = { ...loras[index], use_sets: modes[args.value] }
       } else fail("Choose an editable adapter field")
     }
-    return yield* applied(target, path, target === "recipe" ? recipeAdapterPatch(asset, loras) : target === "block" ? { adapters: loras } : { loras })
+    return yield* applied(target, path,
+      target === "recipe" ? recipeAdapterPatch(asset, loras)
+      : target === "block" ? { adapters: loras } : { loras })
   }
   if (target !== "item") fail("Select an item first")
   const slot = data.slots[args.value]?.value
@@ -522,7 +520,7 @@ function* toolCall(name, args, caller, sessionUid = null) {
           path: `Delete ${changes.length} assets`, lines: changes.flatMap(row => row.lines),
         }
         const result = yield* commit(mutation, change, caller)
-        yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
+        yield publish("delete_preview")
         return result
       })
     case "studio.plan":

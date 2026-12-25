@@ -112,6 +112,8 @@ struct Scripted {
     create_pressure: std::sync::atomic::AtomicBool,
     // The catalog of `PRECISION_MODES`.
     precision: bool,
+    // The `preview` field of `veryfast` in that catalog. `None` leaves the field out.
+    veryfast_preview: Option<bool>,
     // A process that has no image service, and how many cancel requests fail. An even count gets no
     // answer and an odd one the answer of another job.
     offline: bool,
@@ -125,9 +127,9 @@ struct Scripted {
 const REAL_SCALE_MODEL: &str = "anima-turbo";
 const REAL_SCALE_SECOND_MODEL: &str = "anima-xl";
 
-/// The precision modes of `moss-image`: name, steps, sampler and whether the mode is a preview. `krea-2` has none.
-const PRECISION_MODES: [(&str, u64, &str, bool); 4] = [("exact", 50, "flow_euler", false), ("auto", 50, "flow_euler", false),
-    ("fast", 30, "unipc", false), ("veryfast", 15, "unipc", true)];
+/// The precision modes of `moss-image`: name, steps and sampler. `krea-2` has none.
+const PRECISION_MODES: [(&str, u64, &str); 4] =
+    [("exact", 50, "flow_euler"), ("auto", 50, "flow_euler"), ("fast", 30, "unipc"), ("veryfast", 15, "unipc")];
 
 /// Pixels for a size request, rounded as the image backend rounds an aspect preset.
 fn fixture_pixels(request: &Value) -> (u64, u64) {
@@ -152,8 +154,12 @@ impl ImageBackend for &Scripted {
 
     fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
         if self.precision {
-            let modes: Vec<_> = PRECISION_MODES.iter().map(|(name, steps, sampler, preview)|
-                json!({"name":name,"steps":steps,"sampler":sampler,"preview":preview})).collect();
+            let modes: Vec<_> = PRECISION_MODES.iter().map(|&(name, steps, sampler)| {
+                let mut mode = json!({"name":name,"steps":steps,"sampler":sampler});
+                let preview = if name == "veryfast" { self.veryfast_preview } else { Some(false) };
+                if let Some(preview) = preview { mode["preview"] = json!(preview); }
+                mode
+            }).collect();
             let image = |id: &str, name: &str, precision: Value| json!({"id":id,"display_name":name,"kind":"image",
                 "default":id == "moss-image","family":"full","image_capabilities":{
                     "operations":["generate"],"steps":{"default":50,"min":50,"max":50,"fixed":50},
@@ -1891,22 +1897,24 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     overlays
 }
 
-/// A recipe of a model with precision modes makes two images and two drafts, and another uses a model without
-/// modes. Each overlay applies on top of `studio_rs`.
-async fn precision_studio(home: &Path) -> serde_json::Map<String, Value> {
-    let data = home.join("data-precision");
-    let root = home.join("workspace-precision");
-    std::fs::create_dir_all(&data).unwrap();
+/// Starts a studio whose `veryfast` mode has this `preview` field, with recipe `harbor` of a model with precision
+/// modes on the stage and recipe `pier` of a model without them.
+async fn start_precision_studio(data: &Path, root: PathBuf, veryfast_preview: Option<bool>)
+    -> (SessionKernel, SessionAddr, Arc<Scripted>, vf_harness::kernel::EventStream, u32)
+{
+    std::fs::create_dir_all(data).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
     let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
-    let backend = Arc::new(Scripted { distinct_images: true, real_scale: true, precision: true, ..Scripted::default() });
+    let backend = Arc::new(Scripted {
+        distinct_images: true, real_scale: true, precision: true, veryfast_preview, ..Scripted::default()
+    });
     let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data.clone(), model: backend.clone(), streams: None, log_poll: None,
+        data_dir: data.to_owned(), model: backend.clone(), streams: None, log_poll: None,
         registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
     }, Arc::new(host)).unwrap();
     let addr = kernel.open(root, HostInjection::default()).await.unwrap();
-    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let events = kernel.subscribe(&addr, Cursor::Live).unwrap();
     studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["models"] == 2).await;
     let mut serial = 0;
     for (id, name, model, prompt) in [
@@ -1917,6 +1925,61 @@ async fn precision_studio(home: &Path) -> serde_json::Map<String, Value> {
         }})).await;
     }
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"harbor"})).await;
+    (kernel, addr, backend, events, serial)
+}
+
+/// The shipped image service lists `veryfast` with `preview: false`, and an older one leaves the field out.
+#[cfg(unix)]
+#[tokio::test]
+async fn veryfast_without_preview_is_a_fourth_precision_and_makes_no_draft() {
+    const CHILD: &str = "VF_TEST_VERYFAST_PREVIEW_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "veryfast_without_preview_is_a_fourth_precision_and_makes_no_draft", "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
+            .env("RUST_MIN_STACK", (16 << 20).to_string())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
+            .expect("veryfast preview subprocess did not exit").unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    write_studio_plugin(&home.join("plugins").join(STUDIO), "");
+    for (name, preview) in [("false", Some(false)), ("unset", None)] {
+        let (kernel, addr, backend, mut events, mut serial) =
+            start_precision_studio(&home.join(format!("data-{name}")), home.join(name), preview).await;
+        studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"precision","value":"veryfast"})).await;
+        run_studio(&kernel, &addr, &mut events, &mut serial, "veryfast", 1).await;
+        let state = studio_view(&kernel, &addr, |state| {
+            state["recent_media_receipts"][0]["attachments"][0]["meta"]["ordinal"] == 1
+                && state["live_state"]["workbench"]["fixed_message"] == "Veryfast · 15 steps"
+        }).await;
+        let workbench = &state["live_state"]["workbench"];
+        assert_eq!(each(&workbench["controls"]["precision_options"], "/value"), ["exact", "auto", "fast", "veryfast"], "{name}");
+        assert_eq!([&workbench["tier"], &workbench["skip_upscale_once"]], [&Value::Null, &json!(false)], "{name}");
+        let provenance = &state["recent_media_receipts"][0]["attachments"][0]["meta"]["provenance"];
+        assert_ne!(provenance["draft"], json!(true), "{name}");
+        studio_call(&kernel, &mut serial, "workbench",
+            json!({"op":"open","value":{"target":"image","path":"#1","filters":{}}})).await;
+        let image = studio_view(&kernel, &addr, |state| state["live_state"]["image"]["ref"] == "#1").await;
+        assert_eq!([&image["live_state"]["image"]["draft"], &image["live_state"]["image"]["precision"]],
+            [&json!(false), &json!("Veryfast")], "{name}: the page offers Vary, not Refine");
+        let sent = backend.submitted.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{name}");
+        assert_eq!(sent[0]["precision"], "veryfast", "{name}");
+        assert_eq!(sent[0]["post_processors"], json!([{"type":"upscale","weights":"upscale-2x"}]), "{name}");
+        kernel.shutdown().await;
+    }
+}
+
+/// A recipe of a model with precision modes makes two images and two drafts, and another uses a model without
+/// modes. Each overlay applies on top of `studio_rs`.
+async fn precision_studio(home: &Path) -> serde_json::Map<String, Value> {
+    let data = home.join("data-precision");
+    let (kernel, addr, backend, mut events, mut serial) =
+        start_precision_studio(&data, home.join("workspace-precision"), Some(true)).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":"A courier waits by the crane"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"precision","value":"fast"})).await;
     run_studio(&kernel, &addr, &mut events, &mut serial, "precision-fast", 2).await;

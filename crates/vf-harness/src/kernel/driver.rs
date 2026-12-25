@@ -1975,6 +1975,22 @@ async fn run_tool(
             Some(Denial::Rejected),
         ).await;
     }
+    // No approval can let a session archive itself, so refuse before a person is asked.
+    if !plan
+        && origin == Origin::Core
+        && tool_id == SESSION_TOOLS
+        && call.name == SESSION_ARCHIVE
+        && args["session"].as_str() == Some(addr.session.as_str())
+    {
+        return kernel.commit_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            ToolOutput::error("cannot archive the current session"),
+            None,
+        ).await;
+    }
     // Set when the session entered plan mode while the call waited for its approval.
     let mut switched = false;
     let actuation = declaration.filter(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate)
