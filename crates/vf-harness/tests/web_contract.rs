@@ -390,6 +390,14 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "GET",
+        "/v1/plugins/events",
+        "global_plugin_events",
+        "/v1/plugins/events",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
         "/v1/plugins/{plugin}/view-state",
         "global_plugin_view_state",
         "/v1/plugins/p/view-state",

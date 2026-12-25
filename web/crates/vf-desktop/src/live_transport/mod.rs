@@ -55,11 +55,13 @@ pub enum FenceScope {
 enum ConnectionTarget {
     Branch { session: String, branch: String },
     Team { team: i64 },
+    GlobalPlugins,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamSlot {
     MainBranch,
     MainTeam,
+    MainGlobal,
     TeamLead,
     MemberPeek,
 }
@@ -790,6 +792,17 @@ impl LiveTransport {
             .mutate_in_memory(|state| state.notify_when_away = enabled);
     }
 
+    pub(super) fn connect_global_plugins_stream(&mut self) {
+        self.connection_target = Some(ConnectionTarget::GlobalPlugins);
+        self.spawn_sse_slot(
+            StreamSlot::MainGlobal,
+            self.address_generation,
+            "/v1/plugins/events".to_owned(),
+            0,
+            String::new(),
+        );
+    }
+
     fn reload_current_or_boot(&mut self, app: &mut VfWebApp) {
         match self.connection_target.clone() {
             Some(ConnectionTarget::Branch { session, branch }) => {
@@ -801,6 +814,13 @@ impl LiveTransport {
             }
             Some(ConnectionTarget::Team { team }) => {
                 self.open_team(app, team);
+                let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+            }
+            Some(ConnectionTarget::GlobalPlugins) => {
+                self.connect_global_plugins_stream();
                 let g = self.address_generation;
                 self.fetch_model_catalog(g, None);
                 self.fetch_global_settings(g);

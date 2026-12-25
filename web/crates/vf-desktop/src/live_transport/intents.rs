@@ -588,7 +588,7 @@ impl LiveTransport {
                 app.clear_peek_stream();
                 self.address_loading = false;
                 self.address_generation = self.address_generation.saturating_add(1);
-                self.connection_target = None;
+                self.connect_global_plugins_stream();
             }
             ClientIntent::ReconnectStream if g == self.address_generation => {
                 self.failed_images.clear();
@@ -599,6 +599,10 @@ impl LiveTransport {
                     }
                     Some(ConnectionTarget::Branch { session, branch }) => {
                         self.load_branch_snapshot(app, &session, &branch, AfterLoad::Nothing)
+                    }
+                    Some(ConnectionTarget::GlobalPlugins) => {
+                        self.connect_global_plugins_stream();
+                        self.fetch_global_settings(g);
                     }
                     None => self.boot(app, None),
                 }
@@ -852,7 +856,16 @@ impl LiveTransport {
             ),
             ClientIntent::EvictModel { model } => self.fetch_model_catalog(g, Some(model)),
             ClientIntent::RefreshModels => self.fetch_model_catalog(g, None),
-            ClientIntent::SetGlobalRoute { .. } => self.fetch_global_settings(g),
+            ClientIntent::SetGlobalRoute { route } => {
+                self.fetch_global_settings(g);
+                if route.is_some()
+                    && self.connection_target.is_none()
+                    && !self.address_loading
+                    && self.streams[0].is_none()
+                {
+                    self.connect_global_plugins_stream();
+                }
+            }
             ClientIntent::SignOut => {
                 self.flush_drafts(app, true);
                 self.request_http(

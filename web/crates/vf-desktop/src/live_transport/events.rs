@@ -34,11 +34,14 @@ impl LiveTransport {
             TransportEventInner::SseOpened { g, slot, stream_id }
                 if self.is_current_stream(g, slot, stream_id) =>
             {
-                if matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam) {
+                if matches!(
+                    slot,
+                    StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::MainGlobal
+                ) {
                     self.failed_images.clear();
                     set_connection_connected(app);
                 }
-                if slot == StreamSlot::MainBranch {
+                if matches!(slot, StreamSlot::MainBranch | StreamSlot::MainGlobal) {
                     self.dispatch_and_execute(app, UiEvent::EventStreamOpened);
                 }
                 true
@@ -46,8 +49,10 @@ impl LiveTransport {
             TransportEventInner::SseActivity { g, slot, stream_id }
                 if self.is_current_stream(g, slot, stream_id) =>
             {
-                matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam)
-                    && set_connection_connected(app)
+                matches!(
+                    slot,
+                    StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::MainGlobal
+                ) && set_connection_connected(app)
             }
             TransportEventInner::SseReconnecting {
                 g,
@@ -55,7 +60,10 @@ impl LiveTransport {
                 stream_id,
                 retry_in_s,
             } if self.is_current_stream(g, slot, stream_id) => {
-                if !matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam) {
+                if !matches!(
+                    slot,
+                    StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::MainGlobal
+                ) {
                     return false;
                 }
                 if matches!(app.state.connection, ConnectionStatus::Connected)
@@ -119,6 +127,10 @@ impl LiveTransport {
                     }
                     (flags & EVENT_NEEDS_RENDER) != 0
                 }
+                StreamSlot::MainGlobal => {
+                    serde_json::from_str::<vf_harness_proto::events::PluginViewPatch>(&data)
+                        .is_ok_and(|patch| app.ingest_global_plugin_patch(patch))
+                }
                 StreamSlot::MemberPeek => serde_json::from_str::<Envelope>(&data)
                     .is_ok_and(|env| app.ingest_peek_event(&session_uid, env)),
             },
@@ -135,7 +147,10 @@ impl LiveTransport {
                 Ok(SseStreamExit::HttpError { status, body })
                     if matches!(
                         slot,
-                        StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::TeamLead
+                        StreamSlot::MainBranch
+                            | StreamSlot::MainTeam
+                            | StreamSlot::MainGlobal
+                            | StreamSlot::TeamLead
                     ) =>
                 {
                     self.show_connection_error(

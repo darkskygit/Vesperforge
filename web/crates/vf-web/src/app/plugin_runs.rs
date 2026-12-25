@@ -257,7 +257,6 @@ impl VfWebApp {
             if self.task_runs.len() != count && !seen { self.mark_plugin_done(plugin); }
         }
         flush_pending_task_stops(&mut self.task_runs, &mut self.cancelling_tasks, intents);
-        self.read_tasks_after(plugin, 0);
         // The patches of this task can come before the stream of this conversation opens.
         if ended || !listed { self.read_missing_receipt(plugin, task); }
     }
@@ -1078,7 +1077,8 @@ mod tests {
             let first = asks(&mut app).remove(0);
             let read = view_reply(&mut app, first, 200, json!({"active_tasks":[task("t1", Some(12))]}));
             assert!(read.is_empty());
-            app.now_ms += 1_000;
+            assert_eq!(app.next_task_read(), None);
+            app.dispatch_ui_event(crate::app::UiEvent::EventStreamOpened);
             let pending = asks(&mut app).remove(0);
             patch(&mut app, json!([]), json!([receipt("t1")]));
             assert!(view_reply(&mut app, pending, status, json!({})).is_empty());
@@ -1120,34 +1120,39 @@ mod tests {
         reply(&mut app, "again", 200, json!({"task_id":"t9","status":"done"}));
         assert_eq!((app.task_runs.len(), asks(&mut app).len()), (0, 1));
 
-        // Without a conversation nothing streams, so the page reads until the task ends.
+        // Without a conversation, global plugin patches drive task progress with zero polling timers.
         let mut app = self::app();
+        app.set_reduced_motion(true);
         let mut asked = asks(&mut app);
         assert!(view_reply(&mut app, asked.remove(0), 200, json!({"active_tasks":[]})).is_empty());
         app.start_page_run(run(), &mut Vec::new());
         reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"queued"}));
         let mut asked = asks(&mut app);
-        app.read_tasks_after("audio", 0);
-        assert_eq!(app.next_task_read(), None, "the read is on its way");
-        // One failed read does not end the reads. A task in both lists is read until it leaves the active list.
-        let (running, ended) = (json!([task("t1", Some(3))]), json!([receipt("t1")]));
-        for (status, view, more) in [(200, json!({"active_tasks":running}), true), (503, json!({}), true),
-            (200, json!({"active_tasks":running,"recent_receipts":ended}), true), (200, json!({"active_tasks":[],"recent_receipts":ended}), false)]
-        {
-            assert!(view_reply(&mut app, asked.remove(0), status, view).is_empty());
-            assert_eq!(app.next_task_read(), more.then_some(app.now_ms + 1_000));
-            if !more { break; }
-            app.now_ms += 1_000;
-            use ConnectionStatus::{AuthRequired, Connected, Reconnecting};
-            for (connection, loading, disabled, due) in [(AuthRequired, false, false, false), (Reconnecting { retry_in_s: 1 }, false, false, false),
-                (Connected, true, false, false), (Connected, false, true, false), (Connected, false, false, true)]
-            {
-                (app.state.connection, app.address_loading) = (connection, loading);
-                app.state.plugin_registrations.get_mut("audio").unwrap().disabled = disabled;
-                assert_eq!(app.compute_next_timer_ms() == Some(1), due, "a blocked read needs no timer");
-            }
-            asked = asks(&mut app);
-        }
+        assert!(view_reply(&mut app, asked.remove(0), 200, json!({"active_tasks":[task("t1", Some(1))]})).is_empty());
+        assert_eq!(app.next_task_read(), None);
+        app.render_frame(1080.0, 740.0, 2.0);
+        assert_eq!(app.compute_next_timer_ms(), None);
+
+        assert!(app.ingest_global_plugin_patch(vf_harness_proto::events::PluginViewPatch {
+            plugin_id: "audio".into(),
+            active_tasks: Some(vec![serde_json::from_value(task("t1", Some(3))).unwrap()]),
+            ..Default::default()
+        }));
+        assert!(asks(&mut app).is_empty());
+        assert_eq!(app.next_task_read(), None);
+        app.render_frame(1080.0, 740.0, 2.0);
+        assert_eq!(app.compute_next_timer_ms(), None);
+
+        assert!(app.ingest_global_plugin_patch(vf_harness_proto::events::PluginViewPatch {
+            plugin_id: "audio".into(),
+            active_tasks: Some(Vec::new()),
+            task_receipts: vec![serde_json::from_value(receipt("t1")).unwrap()],
+            ..Default::default()
+        }));
+        assert!(asks(&mut app).is_empty());
+        assert_eq!(app.next_task_read(), None);
+        app.render_frame(1080.0, 740.0, 2.0);
+        assert_eq!(app.compute_next_timer_ms(), None);
         assert_eq!(app.page_run_action("audio/review/"), None);
     }
 }

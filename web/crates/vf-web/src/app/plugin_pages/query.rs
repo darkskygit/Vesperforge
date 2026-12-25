@@ -144,6 +144,26 @@ impl QueryPage {
 
     pub(super) fn clear_origin(&mut self) { self.origin_y = None; }
 
+    #[cfg(test)]
+    pub(super) fn seed_test_plan(&mut self, args: Value, sources: Vec<String>, selection_id: Option<String>) {
+        self.plan = Some(QueryPlan {
+            id: String::new(), tool: "studio.query".into(), args, height: 48.0, media: None,
+            key: None, selection_id, group_by: None, doc: Arc::new(Value::Null), local: Value::Null,
+            near_end: false, viewport_bottom: 900.0, anchor: None, scroll_anchor: None,
+            expansion: None, sidebar: false, sources,
+        });
+        self.dirty = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_dirty(&self) -> bool { self.dirty }
+
+    #[cfg(test)]
+    pub(super) fn select_test_key(&mut self, key: &str) {
+        self.selected.keys.push(key.to_owned());
+        self.selected.set.insert(key.to_owned());
+    }
+
     /// Drops everything that belongs to the previous filters.
     fn restart(&mut self) {
         *self = Self { plan: self.plan.take(), collapsed: std::mem::take(&mut self.collapsed), ..Self::default() };

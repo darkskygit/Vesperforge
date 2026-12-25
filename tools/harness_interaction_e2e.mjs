@@ -3574,6 +3574,33 @@ children = [
     await until("Results shows the image of the task", () => hasText(`#${ordinal}`));
     check(await sessionList() === sessionsBefore && await evaluate(`!new URL(location).searchParams.has("session")`),
       "tasks without a conversation open none");
+    await click("global:tab", "image-studio/gallery");
+    const sessionlessCell = await galleryCell(ordinal);
+    const viewStateReads = () => evaluate(
+      `performance.getEntriesByType("resource").filter(entry => entry.name.endsWith("/v1/plugins/image-studio/view-state")).length`);
+    const idleBefore = await waitIdleFrames("sessionless Gallery idle");
+    check(idleBefore.nextTimer === null, "sessionless Gallery schedules zero polling timers");
+    const readsBefore = await viewStateReads();
+    const extTop = await api(`${studio}/tasks`, { op_id: "ext-gallery-top", tool: "studio.generate", args: { base: "workbench" } });
+    assert(extTop.task_id, "external global task starts");
+    const topUpdated = await until("external global task commits image at top", () => after(single));
+    const topOrdinal = topUpdated.attachments[0].meta.ordinal;
+    await galleryCell(topOrdinal);
+    const readsAfterTop = await viewStateReads();
+    check(readsAfterTop === readsBefore, "sessionless Gallery refreshes via /v1/plugins/events without view-state polling");
+    await move(...center(await galleryCell(ordinal)));
+    const keepSelect = await until("sessionless Gallery shows selection affordance", async () =>
+      (await hits()).find(h => h.action === "view:query_select" && h.payload === sessionlessCell.payload));
+    await click(keepSelect.action, keepSelect.payload);
+    await until("sessionless Gallery marks 1 selected", () => hasText("1 selected"));
+    const extSel = await api(`${studio}/tasks`, { op_id: "ext-gallery-sel", tool: "studio.generate", args: { base: "workbench" } });
+    assert(extSel.task_id, "second external global task starts");
+    const selUpdated = await until("second external global task commits image while selected", () => after(topUpdated));
+    await galleryCell(selUpdated.attachments[0].meta.ordinal);
+    check(await hasText("1 selected"), "external Gallery refresh preserves selection without a session");
+    check((await waitIdleFrames("sessionless Gallery post-refresh idle")).nextTimer === null,
+      "sessionless Gallery stays timer-free after live refresh");
+    await click("view:query_clear");
     await open(pluginSession);
     await click("global:plugin", "image-studio");
     const kept = async () => (await api(imageReceipts)).flatMap(row => row.attachments).find(image => image.meta.ordinal === ordinal)?.pinned;

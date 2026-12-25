@@ -345,9 +345,10 @@ readers), bound to the registered plugin ID and scoped to `user` or the SHA-256 
   sequentially with 53-bit seeds, checkpointed job IDs for crash resume, `user_only` blob storage and `summary.task = {total, done,
   cancelled, error?}`. The capability also enables `vf.image.catalog` (with `loras_complete` flag), `vf.image.plan` and `blobs.pin`.
 - **Global `plugin_task`**: Global pages start `costly` tools without a session via `POST /v1/plugins/{plugin}/tasks` (`{op_id, tool,
-  args}`) and cancel via `POST /v1/plugins/{plugin}/tasks/{task_id}/cancel` (`{}` or `{"slot_id"}`). Each plugin allows 1 running and 8
-  queued tasks across processes (`429` when full), coordinated by `plugin-tasks/{plugin}.lock`. Unconfirmed submits retain input hashes
-  until a job ID or terminal state arrives, remote jobs time out after 12 missed polls, and dead-owner recovery keeps `job_id` only on the same image endpoint (clearing it on endpoint switch).
+  args}`), cancel via `POST /v1/plugins/{plugin}/tasks/{task_id}/cancel` (`{}` or `{"slot_id"}`), and receive live patches over `GET
+  /v1/plugins/events`. Each plugin allows 1 running and 8 queued tasks (`429` when full) via `plugin-tasks/{plugin}.lock`. Unconfirmed
+  submits keep input hashes until a job ID or terminal state arrives, remote jobs time out after 12 missed polls, and dead-owner recovery
+  keeps `job_id` only on the same image endpoint.
 
 ## 8. Plugin Services
 

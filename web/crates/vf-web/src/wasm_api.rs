@@ -463,6 +463,11 @@ impl WasmClient {
         Ok(state.last_seq as f64)
     }
 
+    pub fn ingest_plugin_patch_json(&mut self, raw: &str) -> bool {
+        serde_json::from_str::<vf_harness_proto::events::PluginViewPatch>(raw)
+            .is_ok_and(|patch| self.app.ingest_global_plugin_patch(patch))
+    }
+
     pub fn ingest_peek_event_json(&mut self, session_uid: &str, raw: &str) -> Result<bool, JsValue> {
         let env: Envelope = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid member event: {err}")))?;

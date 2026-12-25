@@ -4150,6 +4150,7 @@ async fn global_tasks_queue_in_order_without_writing_to_any_chat() {
         assert_eq!(before[0] == 0, chat == "none");
 
         host.hold_after(0);
+        let mut global_stream = (chat == "none").then(|| host.kernel.subscribe_global_plugins());
         assert_eq!(host.submit("empty", 0).await.0, StatusCode::BAD_REQUEST);
         let (first, retry) = tokio::join!(host.submit("op-0", 1), host.submit("op-0", 1));
         let mut tasks = each(&json!([first.1, retry.1]), "/task_id");
@@ -4174,6 +4175,10 @@ async fn global_tasks_queue_in_order_without_writing_to_any_chat() {
         host.finish().await;
         let last = bridge_rpc(&host.app, "receipts.lookup", json!({"ordinal":9,"include_global":true})).await;
         assert_eq!(last["meta"]["provenance"]["call"], 111);
+        if let Some(mut stream) = global_stream.take() {
+            let patch = stream.next().await.expect("global plugin patch without a session");
+            assert_eq!(patch.plugin_id, "bridge");
+        }
         assert_eq!(chat_rows(), before, "{chat}");
         host.kernel.shutdown().await;
     }

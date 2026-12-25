@@ -1825,3 +1825,53 @@ async fn web_team_post_to_lead_never_waits_for_approval_or_a_question() {
         assert_eq!(node.meta.as_ref().unwrap()["is_error"], true);
     }
 }
+
+#[tokio::test]
+async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revocation() {
+    let data = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(store.path(), Arc::new(Echo));
+    let base = serve_router(
+        guard(
+            router_with_web_dir(kernel.clone(), Some(data.path().to_path_buf())),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(AccessToken::new(Secret::new(BROWSER_TOKEN.to_owned())).unwrap()),
+        )
+        .unwrap(),
+    )
+    .await;
+    let client = browser_client();
+    let events_url = format!("{base}/v1/plugins/events");
+
+    // Unauthenticated request returns 401.
+    let unauth = client.get(&events_url).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authenticated browser session receives live global plugin patches.
+    let cookie = browser_login(&client, &base).await;
+    let mut stream = client
+        .get(&events_url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    assert!(
+        stream
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+
+    // Revoking the browser lease closes the stream immediately.
+    let logout = client
+        .post(format!("{base}/auth/logout?app=true"))
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_cleared(logout, "/", false);
+    assert_event_stream_closed(&mut stream).await;
+}

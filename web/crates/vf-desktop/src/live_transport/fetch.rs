@@ -188,7 +188,7 @@ impl LiveTransport {
     }
     pub(super) fn slot_index(slot: StreamSlot) -> usize {
         match slot {
-            StreamSlot::MainBranch | StreamSlot::MainTeam => 0,
+            StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::MainGlobal => 0,
             StreamSlot::TeamLead => 1,
             StreamSlot::MemberPeek => 2,
         }

@@ -2728,6 +2728,18 @@ impl VfWebApp {
         flags
     }
 
+    pub fn ingest_global_plugin_patch(
+        &mut self,
+        patch: vf_harness_proto::events::PluginViewPatch,
+    ) -> bool {
+        if !self.state.plugin_registrations.contains_key(&patch.plugin_id) {
+            return false;
+        }
+        self.queue_plugin_patch(patch);
+        self.needs_rerender = true;
+        true
+    }
+
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
         if let vf_harness_proto::events::ServerEvent::PluginViewPatch(patch) = env.event {
             self.queue_plugin_patch(patch);
@@ -5342,6 +5354,9 @@ impl VfWebApp {
                 self.streaming_reveal = crate::ui::StreamingReveal::default();
                 self.streaming_reveal.set_reduced_motion(self.reduced_motion);
                 self.resync_review(&mut intents);
+                self.plugin_views.refresh();
+                self.plugin_views.check_tasks = true;
+                self.needs_rerender = true;
             }
             UiEvent::ExportSnapshotLoaded {
                 snapshot,

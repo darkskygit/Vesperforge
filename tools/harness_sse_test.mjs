@@ -1068,3 +1068,77 @@ test("an image refused with 401 asks for sign-in, and a reopened stream retries 
   assert.deepEqual([page.drawn.has(1), page.fetches(1)], [true, 2]);
   page.context.closeEventStream();
 });
+
+test("sessionless global plugin stream delivers patches, handles 401/BFCache/reconnect, and yields to sessions", async () => {
+  const patches = [];
+  let renders = 0;
+  let settingsReads = 0;
+  let initialSessionCalls = 0;
+  let status = 200;
+  let mode = "open";
+  const { context, calls, events, advance } = browser((url) => {
+    if (url === "/v1/plugins/events") {
+      if (status !== 200) return new Response("Unauthorized", { status });
+      if (mode === "patch-and-close") {
+        return stream([encoder.encode('data: {"plugin_id":"image-studio","live_state_seq":7}\n\n')], false);
+      }
+      return stream([encoder.encode('data: {"plugin_id":"image-studio","live_state_seq":8}\n\n')], true);
+    }
+    return stream([], true);
+  });
+  vm.runInContext(`let cachedAddress = null;\n${source("function leavePage(", "// The cursor is committed")}`, context);
+  context.scheduleRender = () => { renders += 1; };
+  context.readGlobalSettings = () => { settingsReads += 1; };
+  context.openInitialSession = () => { initialSessionCalls += 1; };
+  context.flushDrafts = () => {};
+  context.client.ingest_plugin_patch_json = (raw) => { patches.push(JSON.parse(raw)); return true; };
+
+  // clear_session_address connects /v1/plugins/events and dispatches event_stream_opened.
+  await context.executeIntent({ kind: "clear_session_address" }, 0);
+  await turn();
+  assert.equal(calls.at(-1).url, "/v1/plugins/events");
+  assert.equal(patches.at(-1).plugin_id, "image-studio");
+  assert.ok(events.includes("event_stream_opened"));
+  assert.ok(renders > 0);
+
+  // leavePage + returnToPage reconnects /v1/plugins/events and refreshes settings without opening a session.
+  const firstStream = calls.at(-1);
+  context.leavePage();
+  assert.equal(firstStream.options.signal.aborted, true);
+  context.returnToPage();
+  await turn();
+  assert.equal(calls.at(-1).url, "/v1/plugins/events");
+  assert.equal(settingsReads, 1);
+  assert.equal(initialSessionCalls, 0);
+
+  // reconnectNow on global target reconnects /v1/plugins/events without calling openInitialSession.
+  context.reconnectNow();
+  await turn();
+  assert.equal(calls.at(-1).url, "/v1/plugins/events");
+  assert.equal(settingsReads, 2);
+  assert.equal(initialSessionCalls, 0);
+
+  // Silent 250ms reconnect when server closes stream after activity (e.g. slow subscriber Lagged).
+  mode = "patch-and-close";
+  context.reconnectNow();
+  await turn();
+  const countBeforeRetry = calls.length;
+  mode = "open";
+  await advance(250);
+  assert.equal(calls.length, countBeforeRetry + 1);
+  assert.equal(calls.at(-1).url, "/v1/plugins/events");
+
+  // Switching to a session stream aborts the global stream so no dual stream exists.
+  const globalStream = calls.at(-1);
+  context.connectEventStream("sess-1", "main");
+  await turn();
+  assert.equal(globalStream.options.signal.aborted, true);
+  assert.equal(calls.at(-1).url, "/v1/sessions/sess-1/branches/main/events?after=0");
+
+  // 401 on /v1/plugins/events requires sign-in.
+  status = 401;
+  context.connectGlobalEventStream();
+  await turn();
+  assert.equal(context.client.connection, "auth");
+  context.closeEventStream();
+});

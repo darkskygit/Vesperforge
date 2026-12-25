@@ -33,6 +33,7 @@ pub(super) enum TeamSignal {
 pub(super) struct ShardedBus {
     pub sessions: Shards<String, BusEvent, 512>,
     pub teams: Shards<i64, TeamSignal, 256>,
+    pub global_plugins: Shards<(), Arc<vf_harness_proto::events::PluginViewPatch>, 256>,
 }
 
 pub(super) struct Shards<K, T, const N: usize>(Arc<Mutex<HashMap<K, (PathBuf, broadcast::WeakSender<T>)>>>);
@@ -75,7 +76,8 @@ impl<K: Clone + Eq + Hash, T: Clone, const N: usize> Shards<K, T, N> {
 
 impl ShardedBus {
     pub(super) fn has_plugin_subscribers(&self, workspace: Option<&Path>) -> bool {
-        lock(&self.sessions.0).values().any(|(root, _)| workspace.is_none_or(|path| root == path))
+        (workspace.is_none() && !lock(&self.global_plugins.0).is_empty())
+            || lock(&self.sessions.0).values().any(|(root, _)| workspace.is_none_or(|path| root == path))
     }
 
     pub(super) fn plugin_view(&self, workspace: &Path, patch: vf_harness_proto::events::PluginViewPatch) {
@@ -87,7 +89,11 @@ impl ShardedBus {
     }
 
     fn send_plugin_view(&self, workspace: Option<&Path>, patch: vf_harness_proto::events::PluginViewPatch) {
-        let event = BusEvent::PluginView(Arc::new(patch));
+        let patch = Arc::new(patch);
+        if workspace.is_none() {
+            self.global_plugins.send(&(), || Arc::clone(&patch));
+        }
+        let event = BusEvent::PluginView(patch);
         for (_, sender) in lock(&self.sessions.0).values().filter(|(root, _)| workspace.is_none_or(|path| root == path)) {
             if let Some(sender) = sender.upgrade() { let _ = sender.send(event.clone()); }
         }
@@ -144,5 +150,43 @@ mod tests {
         assert_eq!(lock(&bus.0).len(), 1);
         drop(quiet);
         assert!(lock(&bus.0).is_empty());
+    }
+
+    #[test]
+    fn global_plugin_subscribers_are_isolated_from_workspace_patches_and_tolerate_lag() {
+        let bus = ShardedBus::default();
+        let ws = PathBuf::from("/tmp/ws-a");
+        assert!(!bus.has_plugin_subscribers(None));
+        assert!(!bus.has_plugin_subscribers(Some(&ws)));
+
+        let mut slow = bus.global_plugins.subscribe((), PathBuf::new());
+        let mut fast = bus.global_plugins.subscribe((), PathBuf::new());
+        assert!(bus.has_plugin_subscribers(None));
+        assert!(!bus.has_plugin_subscribers(Some(&ws)));
+
+        let patch = |seq| vf_harness_proto::events::PluginViewPatch {
+            plugin_id: "image-studio".into(),
+            live_state_seq: Some(seq),
+            ..Default::default()
+        };
+        bus.plugin_view(&ws, patch(1));
+        assert!(matches!(
+            fast.receiver.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        for seq in 1..=300 {
+            bus.plugin_view_global(patch(seq));
+            let got = fast.receiver.as_mut().unwrap().try_recv().unwrap();
+            assert_eq!(got.live_state_seq, Some(seq));
+        }
+        assert!(matches!(
+            slow.receiver.as_mut().unwrap().try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        drop(slow);
+        assert!(bus.has_plugin_subscribers(None));
+        drop(fast);
+        assert!(!bus.has_plugin_subscribers(None));
     }
 }

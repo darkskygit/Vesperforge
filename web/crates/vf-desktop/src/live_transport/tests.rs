@@ -343,6 +343,21 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
         send_json(&mut sock, &j);
         return;
     }
+    if method == "GET" && path == "/v1/plugins/events" {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if sock.write_all(head.as_bytes()).is_ok() {
+            let _ = sock.flush();
+            if let Ok(mut g) = state.lock() {
+                g.sse_connects += 1;
+                if let Ok(clone) = sock.try_clone() {
+                    g.subscribers.push(clone);
+                }
+            }
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf);
+        }
+        return;
+    }
     if method == "GET"
         && (path.starts_with("/v1/sessions/sess-1/branches/main/events")
             || path.starts_with("/v1/sessions/sess-2/branches/main/events")
@@ -2494,5 +2509,101 @@ fn plugin_query_intent_reaches_the_transport() {
             .iter()
             .any(|(path, _)| path == "/v1/plugins/catalog/ui-call")
     });
+    transport.shutdown();
+}
+
+#[test]
+fn global_plugins_stream_connects_delivers_patches_reconnects_and_closes_on_session_open() {
+    let (url, harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        url,
+        None,
+        None,
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id: "image-studio".into(),
+        content_hash: "hash".into(),
+        origin: vf_harness_proto::ext::Origin::UserGlobal,
+        ..Default::default()
+    });
+
+    // ClearSessionAddress opens /v1/plugins/events.
+    transport.execute_intents(&mut app, vec![ClientIntent::ClearSessionAddress]);
+    pump_until(&rx, &mut transport, &mut app, |app, _| {
+        app.state.connection == ConnectionStatus::Connected
+            && harness
+                .lock()
+                .unwrap()
+                .request_auth_headers
+                .iter()
+                .any(|(path, _)| path == "/v1/plugins/events")
+    });
+
+    // Global PluginViewPatch arrives and updates vf-web state.
+    let patch = serde_json::to_string(&vf_harness_proto::events::PluginViewPatch {
+        plugin_id: "image-studio".into(),
+        live_state_seq: Some(2),
+        live_state: std::collections::BTreeMap::from([("status".into(), json!("ready"))]),
+        ..Default::default()
+    })
+    .unwrap();
+    let chunk = sse_chunk(&format!("data: {patch}\n\n"));
+    for mut sub in harness
+        .lock()
+        .unwrap()
+        .subscribers
+        .iter()
+        .filter_map(|s| s.try_clone().ok())
+    {
+        let _ = sub.write_all(chunk.as_bytes());
+        let _ = sub.flush();
+    }
+    pump_until(&rx, &mut transport, &mut app, |app, _| {
+        app.state
+            .plugin_view_data
+            .get("image-studio")
+            .is_some_and(|v| v["live_state"]["status"] == "ready")
+    });
+
+    // ReconnectStream reconnects /v1/plugins/events without opening a session.
+    let connects_before = harness.lock().unwrap().sse_connects;
+    transport.execute_intents(&mut app, vec![ClientIntent::ReconnectStream]);
+    pump_until(&rx, &mut transport, &mut app, |_, _| {
+        harness.lock().unwrap().sse_connects > connects_before
+    });
+    assert!(
+        !harness
+            .lock()
+            .unwrap()
+            .request_auth_headers
+            .iter()
+            .any(|(path, _)| path == "/v1/sessions")
+    );
+
+    // Opening a session replaces slot 0 (no dual stream).
+    transport.execute_intents(
+        &mut app,
+        vec![ClientIntent::CheckoutBranch {
+            session_uid: "sess-1".into(),
+            branch_id: "main".into(),
+        }],
+    );
+    pump_until(&rx, &mut transport, &mut app, |_, _| {
+        harness
+            .lock()
+            .unwrap()
+            .request_auth_headers
+            .iter()
+            .any(|(path, _)| path.starts_with("/v1/sessions/sess-1/branches/main/events"))
+    });
+    assert!(matches!(
+        transport.connection_target,
+        Some(super::ConnectionTarget::Branch { .. })
+    ));
     transport.shutdown();
 }

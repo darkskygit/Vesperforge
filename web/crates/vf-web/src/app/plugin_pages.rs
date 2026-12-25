@@ -79,8 +79,8 @@ pub(crate) struct PluginViewStore {
     loading: BTreeMap<String, (String, PluginViewPatch, bool)>,
     pub(super) refreshed: Option<String>,
     /// Patches were missed, so tasks that still show as unfinished may have ended.
-    check_tasks: bool,
-    /// When to read a plugin's tasks again, because no conversation streams them or a result is missing.
+    pub(super) check_tasks: bool,
+    /// When to read a plugin's tasks again because a result is missing.
     pub(super) task_reads: BTreeMap<String, u64>,
     health_reads: BTreeMap<String, u64>,
     ready: BTreeMap<String, (Value, PluginViewPatch)>,
@@ -255,8 +255,15 @@ impl VfWebApp {
 
     fn apply_plugin_patch(&mut self, patch: PluginViewPatch) {
         let plugin = patch.plugin_id.clone();
+        let was_waking = self.plugin_service_waking(&plugin);
         let before = self.listed_tasks(&plugin);
         self.state.apply_plugin_view_patch(patch);
+        if self.active_plugin() == Some(plugin.as_str())
+            && was_waking
+            && self.plugin_service_health(&plugin) == Some(&ServiceHealthView::Running)
+        {
+            self.clear_plugin_queries();
+        }
         self.settle_ended_tasks(&plugin, &before);
     }
 
@@ -379,8 +386,8 @@ impl VfWebApp {
             let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
             session
         };
-        self.plugin_views.refreshed = Some(id.clone());
         if self.plugin_views.loading(&id) || self.plugin_views.ready.contains_key(&id) { return; }
+        self.plugin_views.refreshed = Some(id.clone());
         let intent = self.request_plugin_view_state(session, id);
         self.frame_intents.push(intent);
     }
@@ -394,13 +401,6 @@ impl VfWebApp {
             .filter(|id| !self.plugin_views.loading(id) && !self.plugin_views.ready.contains_key(*id))
             .and_then(|id| self.plugin_views.health_reads.get(id).copied());
         tasks.chain(health).min()
-    }
-
-    /// Only a conversation streams task progress. Without one the page reads it until its tasks end.
-    pub(super) fn read_tasks_after(&mut self, plugin: &str, delay: u64) {
-        if self.state.session.is_none() && self.has_global_task(plugin) {
-            self.plugin_views.task_reads.insert(plugin.to_owned(), self.now_ms.saturating_add(delay));
-        }
     }
 
     fn request_plugin_view_state(&mut self, session_uid: String, plugin_id: String) -> ClientIntent {
@@ -499,7 +499,6 @@ impl VfWebApp {
                     let active = replay.active_tasks.as_ref().map_or_else(|| self.has_global_task(&plugin), |tasks| !tasks.is_empty());
                     if !replay.task_receipts.is_empty() && !active { return; }
                     if tasks { self.plugin_views.task_reads.insert(plugin, self.now_ms.saturating_add(1_000)); }
-                    else { self.read_tasks_after(&plugin, 1_000); }
                     return;
                 }
                 self.plugin_views.ready.insert(plugin, (payload, replay));
@@ -685,11 +684,28 @@ impl VfWebApp {
         if !accept_live {
             payload["live_state"] = std::mem::take(&mut data["live_state"]);
         }
-        if current && self.state.session.is_none() && (payload["recent_media_receipts"] != data["recent_media_receipts"]
-            || payload["recent_receipts"].as_array().is_some_and(|fresh| fresh.iter().any(|receipt|
-                !data["recent_receipts"].as_array().is_some_and(|saved| saved.contains(receipt)))))
-        {
+        let was_empty = data.as_object().is_none_or(serde_json::Map::is_empty);
+        let media_changed = if was_empty {
+            payload["recent_media_receipts"].as_array().is_some_and(|rows| !rows.is_empty())
+                || payload["recent_receipts"].as_array().is_some_and(|rows| !rows.is_empty())
+        } else {
+            payload["recent_media_receipts"] != data["recent_media_receipts"]
+                || payload["recent_receipts"].as_array().is_some_and(|fresh| fresh.iter().any(|receipt|
+                    !data["recent_receipts"].as_array().is_some_and(|saved| saved.contains(receipt))))
+        };
+        if current && media_changed {
             for page in self.plugin_views.queries.values_mut() { page.invalidate_media(); }
+        }
+        if current && !was_empty && payload["user_docs"] != data["user_docs"] {
+            let mut docs_patch = PluginViewPatch { plugin_id: plugin.clone(), ..Default::default() };
+            for map in [data["user_docs"].as_object(), payload["user_docs"].as_object()].into_iter().flatten() {
+                for key in map.keys() {
+                    if payload["user_docs"][key] != data["user_docs"][key] {
+                        docs_patch.user_docs.entry(key.clone()).or_default();
+                    }
+                }
+            }
+            for page in self.plugin_views.queries.values_mut() { page.invalidate(&docs_patch); }
         }
         let saved = std::mem::take(&mut data["recent_receipts"]);
         let fresh = payload["recent_receipts"].as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
@@ -710,7 +726,6 @@ impl VfWebApp {
         }
         self.schedule_health_read(&plugin);
         self.settle_ended_tasks(&plugin, &before);
-        self.read_tasks_after(&plugin, 1_000);
         if self.plugin_views.pending.is_none() && self.plugin_views.confirmation.is_none()
             && self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == plugin)
             && let Some(mut run) = self.plugin_views.run_after_edit.take()
@@ -1215,5 +1230,119 @@ mod tests {
         app.prepare_plugin_frame();
         assert_eq!(app.state.plugin_view_data["home"]["live_state"]["lamp"], true);
         assert_eq!(app.plugin_views.anchor, Some(("s0/0/key:17".into(), 132.0)));
+    }
+
+    #[test]
+    fn event_stream_opened_reconciles_media_and_docs_and_waking_patch_clears_queries() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut registration = PluginRegistration {
+            plugin_id: "studio".into(),
+            content_hash: "test".into(),
+            origin: vf_harness_proto::ext::Origin::UserGlobal,
+            ..Default::default()
+        };
+        registration.views.push(serde_json::from_value(json!({"id":"gallery","title":"Gallery","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"item","title":"Image"}]}
+        ]}})).unwrap());
+        app.state.register_plugin_entry(registration);
+        app.global.catalog_loaded = true;
+        app.global.route = Some(crate::global_stage::GlobalRoute::Page {
+            plugin: "studio".into(),
+            view: "gallery".into(),
+            param: None,
+        });
+        app.state.connection = ConnectionStatus::Connected;
+        app.prepare_plugin_frame();
+        let req1 = match app.frame_intents.pop() {
+            Some(ClientIntent::PluginViewState { request, .. }) => request,
+            other => panic!("expected initial view-state request, got {other:?}"),
+        };
+
+        // Patch arriving during in-flight view-state is replayed on top of snapshot without regressing seq.
+        assert!(app.ingest_global_plugin_patch(PluginViewPatch {
+            plugin_id: "studio".into(),
+            live_state_seq: Some(5),
+            live_state: BTreeMap::from([("count".into(), json!(2))]),
+            service_health: Some(ServiceHealthView::Starting),
+            ..Default::default()
+        }));
+        app.plugin_reply(
+            PluginRequest::ViewState,
+            "studio".into(),
+            req1,
+            200,
+            json!({
+                "plugin_id": "studio",
+                "live_state_seq": 4,
+                "live_state": {"count": 1},
+                "service_health": "starting",
+                "recent_media_receipts": [],
+                "recent_receipts": [],
+                "user_docs": {"recipes": {"r1": {"rev": 1}}}
+            }),
+            &mut Vec::new(),
+        );
+        app.prepare_plugin_frame();
+        assert_eq!(app.state.plugin_view_data["studio"]["live_state"]["count"], 2);
+
+        // Waking -> Running patch clears cached plugin queries.
+        let mut media_page = QueryPage::default();
+        media_page.seed_test_plan(
+            json!({"collection": "recipes"}),
+            vec!["receipts.media".into(), "docs.user.recipes".into()],
+            Some("gallery".into()),
+        );
+        app.plugin_views.queries.insert("q-media".into(), media_page);
+        assert!(app.ingest_global_plugin_patch(PluginViewPatch {
+            plugin_id: "studio".into(),
+            service_health: Some(ServiceHealthView::Running),
+            ..Default::default()
+        }));
+        app.prepare_plugin_frame();
+        assert!(app.plugin_views.queries.is_empty(), "Running transition clears waking query failures");
+
+        // Re-seed query page and verify silent EventStreamOpened refreshes and invalidates media + user_docs.
+        let mut media_page = QueryPage::default();
+        media_page.seed_test_plan(
+            json!({"collection": "recipes"}),
+            vec!["receipts.media".into()],
+            Some("gallery".into()),
+        );
+        media_page.select_test_key("#1");
+        app.plugin_views.queries.insert("q-media".into(), media_page);
+        let mut docs_page = QueryPage::default();
+        docs_page.seed_test_plan(
+            json!({"collection": "recipes"}),
+            vec!["docs.user.recipes".into()],
+            None,
+        );
+        app.plugin_views.queries.insert("q-docs".into(), docs_page);
+
+        app.dispatch_ui_event(crate::app::UiEvent::EventStreamOpened);
+        app.prepare_plugin_frame();
+        let req2 = match app.frame_intents.pop() {
+            Some(ClientIntent::PluginViewState { request, .. }) => request,
+            other => panic!("expected reconnect view-state request, got {other:?}"),
+        };
+        app.plugin_reply(
+            PluginRequest::ViewState,
+            "studio".into(),
+            req2,
+            200,
+            json!({
+                "plugin_id": "studio",
+                "live_state_seq": 6,
+                "live_state": {"count": 3},
+                "service_health": "running",
+                "recent_media_receipts": [{"task_id": "t2", "call_node_id": 2}],
+                "recent_receipts": [],
+                "user_docs": {"recipes": {"r1": {"rev": 2}}}
+            }),
+            &mut Vec::new(),
+        );
+        app.prepare_plugin_frame();
+        assert!(app.plugin_views.queries["q-media"].is_dirty());
+        assert!(app.plugin_views.queries["q-media"].selected.contains("#1"));
+        assert!(app.plugin_views.queries["q-docs"].is_dirty());
     }
 }

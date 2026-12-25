@@ -279,6 +279,17 @@ impl EventStream {
     }
 }
 
+/// Live global plugin view patches for clients without an open session.
+pub struct GlobalPluginStream {
+    rx: bus::Subscription<(), Arc<vf_harness_proto::events::PluginViewPatch>>,
+}
+
+impl GlobalPluginStream {
+    pub async fn next(&mut self) -> Option<Arc<vf_harness_proto::events::PluginViewPatch>> {
+        self.rx.recv().await.ok()
+    }
+}
+
 /// Command receipt.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Ack {
@@ -3979,6 +3990,13 @@ impl SessionKernel {
     /// for both solo and team member sessions.
     pub fn node_raw_body(&self, session_uid: &str, node_id: i64) -> Result<String, KernelError> {
         self.with_db(|conn| tree::node_raw_body(conn, session_uid, node_id))
+    }
+
+    /// Subscribes to live global plugin view patches without opening a session.
+    pub fn subscribe_global_plugins(&self) -> GlobalPluginStream {
+        GlobalPluginStream {
+            rx: self.inner.bus.global_plugins.subscribe((), PathBuf::new()),
+        }
     }
 
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.

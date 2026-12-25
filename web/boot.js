@@ -2171,9 +2171,8 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       if (intentGeneration !== addressGeneration) break;
       flushDrafts();
       abortAddressLoad();
-      closeEventStream();
       addressGeneration += 1;
-      connectionTarget = null;
+      connectGlobalEventStream();
       syncUrlLocation(null, "main");
       break;
     case "set_global_route":
@@ -2721,8 +2720,8 @@ function leavePage() {
     cachedAddress = { ...connectionTarget, load: true };
     abortAddressLoad();
   } else if (eventStream || reconnectTimer !== null) {
-    cachedAddress = activeTeam != null
-      ? { team: Math.trunc(activeTeam), load: false }
+    cachedAddress = connectionTarget?.global ? { global: true, load: false }
+      : activeTeam != null ? { team: Math.trunc(activeTeam), load: false }
       : { session: client.active_session_uid(), branch: client.active_branch_id(), load: false };
   }
   closeEventStream();
@@ -2738,7 +2737,8 @@ function returnToPage() {
     else if (address.session) loadBranchSnapshot(address.session, address.branch);
     return;
   }
-  if (typeof address.team === "number") connectTeamEventStream(address.team);
+  if (address.global) { connectGlobalEventStream(); void readGlobalSettings(); }
+  else if (typeof address.team === "number") connectTeamEventStream(address.team);
   else if (address.session) connectEventStream(address.session, address.branch);
   else return;
   // Sessions may have changed while the page was away.
@@ -2857,6 +2857,7 @@ function reconnectNow() {
   abortAddressLoad();
   closeEventStream();
   reconnectSeconds = 1;
+  if (connectionTarget?.global) { connectGlobalEventStream(); void readGlobalSettings(); return; }
   if (connectionTarget?.team) return loadTeamSnapshot(connectionTarget.team);
   if (connectionTarget?.session) return loadBranchSnapshot(connectionTarget.session, connectionTarget.branch);
   return openInitialSession();
@@ -2923,6 +2924,9 @@ function connectStream(target, url, after, onEvent, onOpen, lifetime) {
 }
 const EVENT_NEEDS_RENDER = 1, EVENT_REFRESH_DIFF = 1 << 1, EVENT_SURFACE_DOC_PATCH = 1 << 2;
 const TEAM_EVENT_NEEDS_SNAPSHOT = 1 << 1;
+function connectGlobalEventStream() {
+  connectStream({ global: true }, "/v1/plugins/events", 0, (data) => { if (client.ingest_plugin_patch_json(data)) scheduleRender(); }, () => dispatchAndExecute({ type: "event_stream_opened" }));
+}
 function connectTeamEventStream(teamId) {
   const after = Number(client.team_last_seq()), lead = client.active_session_uid();
   connectStream({ team: teamId }, `${teamPath(teamId)}/events?after=${after}`, after, (data, generation) => {
@@ -3736,7 +3740,7 @@ async function boot() {
     if (teamParam && /^\d+$/.test(teamParam)) await loadTeamSnapshot(Number(teamParam));
     else if (sessionParam) await loadBranchSnapshot(sessionParam, params.get("branch") || "main");
     else if (route) {
-      client.set_connection_connected();
+      connectGlobalEventStream();
       dispatchAndExecute({ type: "sessions_stale" });
       readModelCatalog(addressGeneration);
     } else await openInitialSession();

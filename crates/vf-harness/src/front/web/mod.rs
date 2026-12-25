@@ -446,6 +446,7 @@ fn router_with_assets(
         .route("/v1/sessions/{session}/files", get(session_files))
         .route("/v1/sessions/{session}/skills", get(session_skills))
         .route("/v1/settings", get(settings).post(update_settings))
+        .route("/v1/plugins/events", get(global_plugin_events))
         .route("/v1/plugins/{plugin}/view-state", get(global_plugin_view_state))
         .route("/v1/plugins/{plugin}/receipts", get(global_plugin_receipts))
         .route("/v1/plugins/{plugin}/ui-call", post(global_plugin_ui_call))
@@ -1478,6 +1479,41 @@ async fn events(
                     event = event.id(seq.to_string());
                 }
                 Some(event)
+            };
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                event = async {
+                    match lease.as_mut() {
+                        Some(lease) => lease.next(next_event).await,
+                        None => next_event.await,
+                    }
+                } => event?,
+            };
+            Some((Ok::<Event, Infallible>(event), (stream, lease, shutdown)))
+        },
+    );
+    Sse::new(body)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn global_plugin_events(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthSource>>,
+) -> Response {
+    let stream = state.kernel.subscribe_global_plugins();
+    let lease = match auth {
+        Some(Extension(AuthSource::Browser(lease))) => Some(lease),
+        Some(Extension(AuthSource::Bearer)) | None => None,
+    };
+    let shutdown = state.kernel.shutdown_token();
+    let body = futures_util::stream::unfold(
+        (stream, lease, shutdown),
+        |(mut stream, mut lease, shutdown)| async move {
+            let next_event = async {
+                let patch = stream.next().await?;
+                Some(Event::default().data(serde_json::to_string(&*patch).unwrap_or_default()))
             };
             let event = tokio::select! {
                 biased;
