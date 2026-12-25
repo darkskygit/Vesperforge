@@ -97,13 +97,13 @@ uint64_t elapsed_ns(PrefillClock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(PrefillClock::now() - start).count();
 }
 
-// Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip Inkling 2 load-time decode prewarm.
+// Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip load-time decode prewarm.
 bool skip_decode_prewarm() {
     const char* env = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
     return env && std::string_view(env) == "1";
 }
 
-// Set VESPERFORGE_LOAD_PREWARM_OVERLAP=0 to run Inkling 2 decode prewarm serially at finish.
+// Set VESPERFORGE_LOAD_PREWARM_OVERLAP=0 to run load-time decode prewarm serially at finish.
 bool overlap_decode_prewarm_enabled() {
     if (mx::default_device() != mx::Device::gpu || skip_decode_prewarm()) {
         return false;
@@ -7426,8 +7426,15 @@ int vf_bailing_model_new(const vf::bailing::NativeConfig* config, uint32_t kv_mo
         model->max_context = config->max_position_embeddings;
         model->bailing_kv_mode = static_cast<vf::bailing::LatentKvMode>(kv_mode);
         model->bailing_shared_size = config->shared_inter_size;
-        model->bailing.emplace(config->config());
+        auto cfg = config->config();
+        model->bailing.emplace(cfg);
         vf::bailing::initialize_weights(*model->bailing);
+        if (vf::overlap_decode_prewarm_enabled()) {
+            model->load_prewarm.start([cfg = std::move(cfg)]() {
+                const vf::bailing::BailingModel scratch(cfg);
+                vf::bailing::prewarm_decode(scratch);
+            });
+        }
         *output = model.release();
     });
 }
@@ -7458,9 +7465,15 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle) throw std::invalid_argument("invalid Bailing model");
         auto& model = *static_cast<vf::Model*>(handle);
+        if (!model.bailing) throw std::invalid_argument("invalid Bailing model");
+        if (model.bailing_finished) return;
+        model.load_prewarm.join();
         vf::bailing::finish_weights(model.bailing.value(), model.bailing_shared_size);
         model.bailing_identity = vf::bailing::compute_identity(model.bailing.value(), model.bailing_kv_mode);
-        vf::bailing::prewarm_decode(*model.bailing);
+        if (!model.load_prewarm.completed.load(std::memory_order_acquire) &&
+            !vf::skip_decode_prewarm()) {
+            vf::bailing::prewarm_decode(*model.bailing);
+        }
         model.bailing_finished = true;
     });
 }

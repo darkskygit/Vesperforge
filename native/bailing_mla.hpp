@@ -955,6 +955,22 @@ inline uint64_t bailing_mla_kv_prep_dispatch_count() {
     return bailing_mla_kv_prep_dispatch_counter().load(std::memory_order_relaxed);
 }
 
+inline bool& bailing_mla_kv_prep_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+// Pauses the process-wide MLA KV prep dispatch counter on this thread while a prewarm runs.
+struct PauseMlaKvPrepDispatchCounter {
+    bool saved = bailing_mla_kv_prep_dispatch_counter_paused();
+    PauseMlaKvPrepDispatchCounter() noexcept {
+        bailing_mla_kv_prep_dispatch_counter_paused() = true;
+    }
+    ~PauseMlaKvPrepDispatchCounter() noexcept {
+        bailing_mla_kv_prep_dispatch_counter_paused() = saved;
+    }
+};
+
 inline bool bailing_mla_kv_prep_enabled() {
     // Select stock slice, RMSNorm, and YaRN RoPE with VESPERFORGE_BAILING_FUSED_MLA_KV_PREP=0.
     const char* value = std::getenv("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP");
@@ -1086,7 +1102,9 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
     Array params_f(pf.data(), {8}, mx::float32);
     Array inv_c = mx::contiguous(inv_freq);
 
-    bailing_mla_kv_prep_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (!bailing_mla_kv_prep_dispatch_counter_paused()) {
+        bailing_mla_kv_prep_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
     auto outs = kernel(
         {kv_a, kv_a_layernorm, inv_c, params_i, params_f},
         {{seq_len, r_kv}, {seq_len, rope_dim}},

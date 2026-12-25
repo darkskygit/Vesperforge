@@ -1203,6 +1203,377 @@ void test_inkling2_load_prewarm_overlap(const char* argv0) {
     std::printf("PASS inkling2 load-time overlap prewarm cold-subprocess (early, failed, skip, overlap, serial, no_mtp, 0-ULP)\n");
 }
 
+struct BailingTestConfig {
+    vf::bailing::BailingV3Config cfg;
+    vf::bailing::NativeConfig nc{};
+
+    explicit BailingTestConfig(vf::bailing::BailingV3Config c) : cfg(std::move(c)) {
+        nc.vocab_size = cfg.vocab_size;
+        nc.hidden_size = cfg.hidden_size;
+        nc.num_hidden_layers = cfg.num_hidden_layers;
+        nc.num_nextn_layers = cfg.num_nextn_layers;
+        nc.layer_group_size = cfg.layer_group_size;
+        nc.first_k_dense_replace = cfg.first_k_dense_replace;
+        nc.num_heads = cfg.num_heads;
+        nc.head_dim = cfg.head_dim;
+        nc.dense_inter_size = cfg.dense_inter_size;
+        nc.moe_inter_size = cfg.moe_inter_size;
+        nc.shared_inter_size = cfg.moe_inter_size * cfg.num_shared_experts;
+        nc.num_experts = cfg.num_experts;
+        nc.top_k = cfg.top_k;
+        nc.n_group = cfg.n_group;
+        nc.topk_group = cfg.topk_group;
+        nc.num_shared_experts = cfg.num_shared_experts;
+        nc.q_lora_rank = cfg.q_lora_rank.value_or(0);
+        nc.kv_lora_rank = cfg.kv_lora_rank;
+        nc.qk_nope_dim = cfg.qk_nope_dim;
+        nc.qk_rope_dim = cfg.qk_rope_dim;
+        nc.v_head_dim = cfg.v_head_dim;
+        nc.short_conv_kernel_size = cfg.short_conv_kernel_size;
+        nc.max_position_embeddings = cfg.max_position_embeddings;
+        nc.original_max_position_embeddings = cfg.original_max_position_embeddings;
+        nc.routed_scaling_factor = cfg.routed_scaling_factor;
+        nc.kda_lower_bound = cfg.kda_lower_bound;
+        nc.rms_norm_eps = cfg.rms_norm_eps;
+        nc.rope_theta = cfg.rope_theta;
+        nc.yarn_factor = cfg.yarn_factor;
+        nc.yarn_mscale = cfg.yarn_mscale;
+        nc.yarn_mscale_all_dim = cfg.yarn_mscale_all_dim;
+        nc.routed_limits = cfg.routed_swiglu_limits.empty() ? nullptr : cfg.routed_swiglu_limits.data();
+        nc.routed_count = cfg.routed_swiglu_limits.size();
+        nc.shared_limits = cfg.shared_swiglu_limits.empty() ? nullptr : cfg.shared_swiglu_limits.data();
+        nc.shared_count = cfg.shared_swiglu_limits.size();
+        nc.q3_draft_head = 0;
+        nc.mrope_section[0] = cfg.mrope_section[0];
+        nc.mrope_section[1] = cfg.mrope_section[1];
+        nc.mrope_section[2] = cfg.mrope_section[2];
+    }
+};
+
+BailingTestConfig make_bailing_test_config() {
+    auto c = vf::bailing::BailingV3Config::mini_air();
+    // Use kv_lora_rank >= 128 so mla_kv_prep_fused compiles vf_bailing_mla_kv_prep_bf16.
+    c.kv_lora_rank = 128;
+    // Cover both a full KV page and a trailing partial page during load prewarm.
+    c.max_position_embeddings = c.kv_page_rows + 16;
+    return BailingTestConfig(std::move(c));
+}
+
+void load_synthetic_bailing_weights(void* handle, const vf::bailing::BailingV3Config& c,
+                                    int shared_size, char* err, size_t err_cap) {
+    auto send_bf16 = [&](int32_t layer, const char* name, std::initializer_list<int32_t> dims,
+                         uint32_t seed) {
+        std::vector<int32_t> shape(dims);
+        size_t count = 1;
+        for (int32_t dim : shape) count *= static_cast<size_t>(dim);
+        std::vector<uint16_t> buf(count);
+        for (size_t i = 0; i < count; ++i) {
+            const float v =
+                0.02f * static_cast<float>(static_cast<int>(static_cast<uint32_t>(i * 131 + seed) % 17) - 8) / 8.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            buf[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        vf::bailing::TensorView tv{buf.data(), buf.size() * 2, shape.data(), shape.size(), 0};
+        check(vf_bailing_load_tensor(handle, layer, name, &tv, nullptr, err, err_cap) == 0,
+              std::string(name) + ": " + err);
+    };
+    auto send_f32 = [&](int32_t layer, const char* name, std::initializer_list<int32_t> dims,
+                        uint32_t seed) {
+        std::vector<int32_t> shape(dims);
+        size_t count = 1;
+        for (int32_t dim : shape) count *= static_cast<size_t>(dim);
+        std::vector<float> buf(count);
+        for (size_t i = 0; i < count; ++i) {
+            buf[i] =
+                0.05f * static_cast<float>(static_cast<int>(static_cast<uint32_t>(i * 97 + seed) % 19) - 9) / 9.0f;
+        }
+        vf::bailing::TensorView tv{buf.data(), buf.size() * 4, shape.data(), shape.size(), 1};
+        check(vf_bailing_load_tensor(handle, layer, name, &tv, nullptr, err, err_cap) == 0,
+              std::string(name) + ": " + err);
+    };
+    auto send_mla = [&](int32_t layer, uint32_t base_seed) {
+        const int d = c.hidden_size;
+        const int q = c.num_heads * c.qk_head_dim();
+        if (c.q_lora_rank) {
+            send_bf16(layer, "attention.q_a_proj.weight", {*c.q_lora_rank, d}, base_seed + 1);
+            send_bf16(layer, "attention.q_a_layernorm.weight", {*c.q_lora_rank}, base_seed + 2);
+            send_bf16(layer, "attention.q_b_proj.weight", {q, *c.q_lora_rank}, base_seed + 3);
+        } else {
+            send_bf16(layer, "attention.q_proj.weight", {q, d}, base_seed + 1);
+        }
+        send_bf16(layer, "attention.kv_a_proj_with_mqa.weight", {c.latent_dim(), d}, base_seed + 4);
+        send_bf16(layer, "attention.kv_a_layernorm.weight", {c.kv_lora_rank}, base_seed + 5);
+        send_bf16(layer, "attention.kv_b_proj.weight",
+                  {c.num_heads * (c.qk_nope_dim + c.v_head_dim), c.kv_lora_rank}, base_seed + 6);
+        send_bf16(layer, "attention.g_proj.weight", {c.num_heads, d}, base_seed + 7);
+        send_bf16(layer, "attention.dense.weight", {d, c.num_heads * c.v_head_dim}, base_seed + 8);
+    };
+    auto send_moe = [&](int32_t layer, uint32_t base_seed) {
+        const int d = c.hidden_size;
+        send_bf16(layer, "mlp.gate.weight", {c.num_experts, d}, base_seed + 1);
+        send_f32(layer, "mlp.gate.expert_bias", {c.num_experts}, base_seed + 2);
+        send_bf16(layer, "mlp.shared_experts.gate_proj.weight", {shared_size, d}, base_seed + 3);
+        send_bf16(layer, "mlp.shared_experts.up_proj.weight", {shared_size, d}, base_seed + 4);
+        send_bf16(layer, "mlp.shared_experts.down_proj.weight", {d, shared_size}, base_seed + 5);
+        for (int proj = 0; proj < 3; ++proj) {
+            const int rows = proj == 2 ? d : c.moe_inter_size;
+            const int cols = proj == 2 ? c.moe_inter_size : d;
+            std::vector<uint8_t> w(static_cast<size_t>(c.num_experts) * rows * cols, 0x10);
+            std::vector<float> s(
+                static_cast<size_t>(c.num_experts) * ((rows + 127) / 128) * ((cols + 127) / 128),
+                0.01f);
+            int32_t wd[3] = {c.num_experts, rows, cols};
+            int32_t sd[3] = {c.num_experts, (rows + 127) / 128, (cols + 127) / 128};
+            vf::bailing::TensorView wv{w.data(), w.size(), wd, 3, 2};
+            vf::bailing::TensorView sv{s.data(), s.size() * 4, sd, 3, 1};
+            check(vf_bailing_load_expert_bank(handle, layer, proj, 0, &wv, &sv, nullptr, err, err_cap) == 0,
+                  std::string("bailing expert bank: ") + err);
+        }
+    };
+
+    const int d = c.hidden_size;
+    send_bf16(-1, "word_embeddings.weight", {c.vocab_size, d}, 1);
+    send_bf16(-1, "norm.weight", {d}, 2);
+    send_bf16(-1, "lm_head.weight", {c.vocab_size, d}, 3);
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+        const uint32_t base = static_cast<uint32_t>(100 + l * 50);
+        send_bf16(l, "input_layernorm.weight", {d}, base);
+        send_bf16(l, "post_attention_layernorm.weight", {d}, base + 1);
+        if (c.is_mla_layer(l)) {
+            send_mla(l, base + 10);
+        } else {
+            const int p = c.kda_proj_dim();
+            send_bf16(l, "attention.q_proj.weight", {p, d}, base + 10);
+            send_bf16(l, "attention.k_proj.weight", {p, d}, base + 11);
+            send_bf16(l, "attention.v_proj.weight", {p, d}, base + 12);
+            send_bf16(l, "attention.f_proj.weight", {p, d}, base + 13);
+            send_bf16(l, "attention.g_proj.weight", {p, d}, base + 14);
+            send_bf16(l, "attention.b_proj.weight", {c.num_heads, d}, base + 15);
+            send_bf16(l, "attention.o_proj.weight", {d, p}, base + 16);
+            send_bf16(l, "attention.q_conv1d.weight", {p, 1, c.short_conv_kernel_size}, base + 17);
+            send_bf16(l, "attention.k_conv1d.weight", {p, 1, c.short_conv_kernel_size}, base + 18);
+            send_bf16(l, "attention.v_conv1d.weight", {p, 1, c.short_conv_kernel_size}, base + 19);
+            send_f32(l, "attention.A_log", {c.num_heads}, base + 20);
+            send_f32(l, "attention.dt_bias", {p}, base + 21);
+            send_bf16(l, "attention.o_norm.weight", {c.head_dim}, base + 22);
+        }
+        if (c.is_moe_layer(l)) {
+            send_moe(l, base + 30);
+        } else {
+            send_bf16(l, "mlp.gate_proj.weight", {c.dense_inter_size, d}, base + 30);
+            send_bf16(l, "mlp.up_proj.weight", {c.dense_inter_size, d}, base + 31);
+            send_bf16(l, "mlp.down_proj.weight", {d, c.dense_inter_size}, base + 32);
+        }
+    }
+    if (c.num_nextn_layers > 0) {
+        const int l = c.num_hidden_layers;
+        send_bf16(l, "enorm.weight", {d}, 500);
+        send_bf16(l, "hnorm.weight", {d}, 501);
+        send_bf16(l, "eh_proj.weight", {d, 2 * d}, 502);
+        send_bf16(l, "final_layernorm.weight", {d}, 503);
+        send_bf16(l, "input_layernorm.weight", {d}, 504);
+        send_bf16(l, "post_attention_layernorm.weight", {d}, 505);
+        send_mla(l, 510);
+        send_moe(l, 530);
+    }
+}
+
+bool is_bailing_prewarm_kernel(std::string_view name) {
+    return name.find("vf_bailing_mla_kv_prep_bf16") != std::string_view::npos;
+}
+
+void run_bailing_overlap_child(const std::string& mode, const std::string& logits_out) {
+    pipeline_counter::install();
+    char err[512]{};
+
+    if (mode == "early") {
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        const auto tc = make_bailing_test_config();
+        void* handle = nullptr;
+        check(vf_bailing_model_new(&tc.nc, 0, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+              std::string("early vf_bailing_model_new failed: ") + err);
+        check(static_cast<const vf::Model*>(handle)->load_prewarm.launched,
+              "early Bailing case did not launch load_prewarm");
+        vf_text_model_free(handle);
+        return;
+    }
+    if (mode == "failed") {
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        const auto tc = make_bailing_test_config();
+        void* handle = nullptr;
+        check(vf_bailing_model_new(&tc.nc, 0, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+              std::string("failed vf_bailing_model_new failed: ") + err);
+        check(static_cast<const vf::Model*>(handle)->load_prewarm.launched,
+              "failed Bailing case did not launch load_prewarm");
+        check(vf_bailing_finish(handle, err, sizeof(err)) != 0,
+              "incomplete Bailing finish must fail");
+        check(!static_cast<const vf::Model*>(handle)->load_prewarm.worker.joinable(),
+              "failed Bailing finish left load_prewarm worker joinable");
+        vf_text_model_free(handle);
+        return;
+    }
+
+    const bool is_skip = (mode == "skip");
+    const bool is_overlap = (mode == "overlap");
+    if (is_skip) {
+        setenv("VESPERFORGE_SKIP_DECODE_PREWARM", "1", 1);
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", "1", 1);
+    } else {
+        unsetenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+        setenv("VESPERFORGE_LOAD_PREWARM_OVERLAP", is_overlap ? "1" : "0", 1);
+    }
+
+    const auto tc = make_bailing_test_config();
+    const uint64_t kv_prep_before = vf::bailing::bailing_mla_kv_prep_dispatch_count();
+    (void)pipeline_counter::take();
+
+    void* handle = nullptr;
+    check(vf_bailing_model_new(&tc.nc, 0, &handle, err, sizeof(err)) == 0 && handle != nullptr,
+          std::string("vf_bailing_model_new failed: ") + err);
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    check(model.load_prewarm.launched == is_overlap,
+          "unexpected Bailing load_prewarm.launched state for mode=" + mode);
+
+    load_synthetic_bailing_weights(handle, tc.cfg, tc.nc.shared_inter_size, err, sizeof(err));
+    check(vf_bailing_finish(handle, err, sizeof(err)) == 0,
+          std::string("vf_bailing_finish failed: ") + err);
+    // Repeated finish must be idempotent.
+    check(vf_bailing_finish(handle, err, sizeof(err)) == 0,
+          std::string("repeated vf_bailing_finish failed: ") + err);
+    check(vf::bailing::bailing_mla_kv_prep_dispatch_count() == kv_prep_before,
+          "Bailing load prewarm perturbed bailing_mla_kv_prep_dispatch_count in mode=" + mode);
+
+    const auto load_pipelines = pipeline_counter::take();
+    const bool built_prewarm_at_load = std::any_of(
+        load_pipelines.begin(), load_pipelines.end(),
+        [](const std::string& name) { return is_bailing_prewarm_kernel(name); });
+    if (is_skip) {
+        check(!built_prewarm_at_load,
+              "VESPERFORGE_SKIP_DECODE_PREWARM=1 compiled Bailing decode prewarm kernels during load");
+    } else {
+        if (is_overlap) {
+            check(model.load_prewarm.completed.load(std::memory_order_acquire),
+                  "Bailing overlap load_prewarm did not complete before finish returned");
+        }
+        check(built_prewarm_at_load,
+              "Bailing load prewarm built no vf_bailing_mla_kv_prep_bf16 pipeline in mode=" + mode);
+        vf::bailing::prewarm_decode(*model.bailing);
+        check(pipeline_counter::take().empty(),
+              "repeated Bailing prewarm_decode built pipelines after finish in mode=" + mode);
+        check(vf::bailing::bailing_mla_kv_prep_dispatch_count() == kv_prep_before,
+              "repeated Bailing prewarm_decode perturbed bailing_mla_kv_prep_dispatch_count in mode=" + mode);
+    }
+
+    void* session = nullptr;
+    check(vf_text_session_new(handle, &session, err, sizeof(err)) == 0 && session != nullptr,
+          std::string("vf_text_session_new failed: ") + err);
+    std::vector<float> all_logits;
+    std::vector<float> step_logits(static_cast<size_t>(tc.cfg.vocab_size), 0.0f);
+    uint32_t cur = 1;
+    for (int s = 0; s < 4; ++s) {
+        const int32_t pos[3] = {s, s, s};
+        uint32_t next = 0;
+        (void)pipeline_counter::take();
+        check(vf_text_decode_p(session, &cur, pos, 1, nullptr, 0, step_logits.data(),
+                               step_logits.size(), &next, 0, nullptr, err, sizeof(err)) == 0,
+              std::string("Bailing vf_text_decode_p failed: ") + err);
+        const auto step_built = pipeline_counter::take();
+        if (s == 0) {
+            const bool built_prewarm_at_decode = std::any_of(
+                step_built.begin(), step_built.end(),
+                [](const std::string& name) { return is_bailing_prewarm_kernel(name); });
+            if (is_skip) {
+                check(built_prewarm_at_decode,
+                      "first Bailing decode after VESPERFORGE_SKIP_DECODE_PREWARM=1 did not compile vf_bailing_mla_kv_prep_bf16");
+            } else {
+                for (const auto& name : step_built) {
+                    check(!is_bailing_prewarm_kernel(name),
+                          "first Bailing decode built prewarmed kernel " + name + " in mode=" + mode);
+                }
+            }
+        } else {
+            for (const auto& name : step_built) {
+                check(!is_bailing_prewarm_kernel(name),
+                      "Bailing decode step " + std::to_string(s) + " built prewarmed kernel " + name +
+                          " in mode=" + mode);
+            }
+            if (s >= 2 && !step_built.empty()) {
+                check(false,
+                      "steady Bailing decode step " + std::to_string(s) + " built pipelines (" +
+                          step_built.front() + ") in mode=" + mode);
+            }
+        }
+        all_logits.insert(all_logits.end(), step_logits.begin(), step_logits.end());
+        cur = next;
+    }
+    check(vf::bailing::bailing_mla_kv_prep_dispatch_count() > kv_prep_before,
+          "Bailing decode did not increment bailing_mla_kv_prep_dispatch_count in mode=" + mode);
+    vf_text_session_free(session);
+    vf_text_model_free(handle);
+    if (!logits_out.empty()) {
+        write_logits_file(logits_out, all_logits);
+    }
+}
+
+void spawn_bailing_case(const char* argv0, const std::string& mode, const std::string& logits_out = {}) {
+    const std::string arg1 = "--bailing-overlap-case=" + mode;
+    const std::string arg2 = logits_out.empty() ? std::string() : ("--logits-out=" + logits_out);
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>(argv0));
+    argv.push_back(const_cast<char*>(arg1.c_str()));
+    if (!arg2.empty()) {
+        argv.push_back(const_cast<char*>(arg2.c_str()));
+    }
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    const int rc = posix_spawnp(&pid, argv0, nullptr, nullptr, argv.data(), environ);
+    check(rc == 0, "posix_spawnp failed for Bailing mode=" + mode);
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid, "waitpid failed for Bailing mode=" + mode);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "cold Bailing subprocess failed for mode=" + mode + " status=" + std::to_string(status));
+}
+
+void test_bailing_load_prewarm_overlap(const char* argv0) {
+    char tmpl[] = "/tmp/vf-bailing-prewarm-XXXXXX";
+    char* dir = mkdtemp(tmpl);
+    check(dir != nullptr, "mkdtemp failed");
+    const std::string base(dir);
+    const std::string overlap_path = base + "/overlap.bin";
+    const std::string serial_path = base + "/serial.bin";
+    const std::string skip_path = base + "/skip.bin";
+    struct Cleanup {
+        std::string dir;
+        std::vector<std::string> files;
+        ~Cleanup() {
+            for (const auto& f : files) std::remove(f.c_str());
+            rmdir(dir.c_str());
+        }
+    } const cleanup{base, {overlap_path, serial_path, skip_path}};
+
+    spawn_bailing_case(argv0, "early");
+    spawn_bailing_case(argv0, "failed");
+    spawn_bailing_case(argv0, "skip", skip_path);
+    spawn_bailing_case(argv0, "overlap", overlap_path);
+    spawn_bailing_case(argv0, "serial", serial_path);
+
+    const auto overlap_logits = read_logits_file(overlap_path);
+    const auto serial_logits = read_logits_file(serial_path);
+    const auto skipped_logits = read_logits_file(skip_path);
+    check(overlap_logits.size() == serial_logits.size() &&
+              std::memcmp(overlap_logits.data(), serial_logits.data(),
+                          overlap_logits.size() * sizeof(float)) == 0,
+          "cold Bailing overlap load prewarm diverged from serial load prewarm");
+    check(overlap_logits.size() == skipped_logits.size() &&
+              std::memcmp(overlap_logits.data(), skipped_logits.data(),
+                          overlap_logits.size() * sizeof(float)) == 0,
+          "cold Bailing VESPERFORGE_SKIP_DECODE_PREWARM=1 diverged from prewarmed decode");
+    std::printf("PASS bailing load-time overlap prewarm cold-subprocess (early, failed, skip, overlap, serial, 0-ULP)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1215,6 +1586,15 @@ int main(int argc, char** argv) {
                 logits_out = std::string(std::string_view(argv[2]).substr(13));
             }
             run_inkling2_overlap_child(mode, logits_out);
+            return 0;
+        }
+        if (argc >= 2 && std::string_view(argv[1]).starts_with("--bailing-overlap-case=")) {
+            const std::string mode = std::string(std::string_view(argv[1]).substr(23));
+            std::string logits_out;
+            if (argc >= 3 && std::string_view(argv[2]).starts_with("--logits-out=")) {
+                logits_out = std::string(std::string_view(argv[2]).substr(13));
+            }
+            run_bailing_overlap_child(mode, logits_out);
             return 0;
         }
         timing_gate = argc == 2 && std::string_view(argv[1]) == "--timing-gate";
@@ -1230,6 +1610,7 @@ int main(int argc, char** argv) {
         test_qwen27_attention_width_pipelines();
         test_flash_decode_prewarm();
         test_inkling2_load_prewarm_overlap(argv[0]);
+        test_bailing_load_prewarm_overlap(argv[0]);
         test_row_exact_qmv_jit_and_parity();
         test_router_logits_jit_and_parity();
         test_glm_mtp_dual_row_sparse_prewarm();

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace vf::bailing {
@@ -635,9 +636,11 @@ void BailingModel::validate() const {
 
 void prewarm_decode(const BailingModel& model) {
     if (mx::default_device() != mx::Device::gpu) return;
+    // Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip Bailing load-time decode prewarm.
+    const char* skip_env = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
+    if (skip_env && std::string_view(skip_env) == "1") return;
     // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
-    auto& dispatches = bailing_mla_kv_prep_dispatch_counter();
-    const uint64_t before = dispatches.load(std::memory_order_relaxed);
+    const PauseMlaKvPrepDispatchCounter pause_dispatches;
     try {
         const auto& cfg = model.config;
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
@@ -663,7 +666,6 @@ void prewarm_decode(const BailingModel& model) {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
     }
-    dispatches.store(before, std::memory_order_relaxed);
 }
 
 Array forward_prefill(const BailingModel& model,
