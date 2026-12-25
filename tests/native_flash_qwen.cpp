@@ -9,6 +9,7 @@
 //   tests/native_flash_qwen.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //   -o target/native_flash_qwen
 
+#include "attention.hpp"
 #include "qsa_singleton.hpp"
 #include "qwen35_decode_eval.hpp"
 #include "text_readout.hpp"
@@ -17,10 +18,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -445,6 +448,469 @@ static void c5_decode_eval() {
                 t_old / 6, t_new / 6);
 }
 
+static bool equal_bits_cpu(const array& a, const array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    if (a.size() == 0) {
+        return true;
+    }
+    auto ca = mx::contiguous(a);
+    auto cb = mx::contiguous(b);
+    mx::eval(ca, cb);
+    return std::memcmp(ca.data<uint8_t>(), cb.data<uint8_t>(), ca.nbytes()) == 0;
+}
+
+static bool equal_bits_nan_aware(const array& a, const array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    if (a.size() == 0) {
+        return true;
+    }
+    auto ca = mx::contiguous(a);
+    auto cb = mx::contiguous(b);
+    mx::eval(ca, cb);
+    if (ca.dtype() == mx::bfloat16) {
+        const auto* pa = ca.data<uint16_t>();
+        const auto* pb = cb.data<uint16_t>();
+        for (size_t i = 0; i < ca.size(); ++i) {
+            const bool na = (pa[i] & 0x7fffu) > 0x7f80u;
+            const bool nb = (pb[i] & 0x7fffu) > 0x7f80u;
+            if (na != nb) return false;
+            if (!na && pa[i] != pb[i]) return false;
+        }
+        return true;
+    }
+    return std::memcmp(ca.data<uint8_t>(), cb.data<uint8_t>(), ca.nbytes()) == 0;
+}
+
+static void add_affine_weight(vf::Weights& w, const std::string& prefix, int n, int k,
+                              int group_size, int bits, uint32_t seed) {
+    auto wf = mx::astype(
+        mx::random::normal({n, k}, mx::float32, 0.0f, 0.04f, mx::random::key(seed)),
+        mx::bfloat16);
+    auto q = mx::quantize(wf, group_size, bits);
+    mx::eval(q[0], q[1], q[2]);
+    w.tensors.emplace(prefix + ".weight", std::move(q[0]));
+    w.tensors.emplace(prefix + ".scales", std::move(q[1]));
+    w.tensors.emplace(prefix + ".biases", std::move(q[2]));
+    w.overrides.emplace(prefix, vf::Quant{group_size, bits});
+}
+
+static void add_bf16_weight(vf::Weights& w, const std::string& prefix, int n, int k,
+                            uint32_t seed) {
+    auto wf = mx::astype(
+        mx::random::normal({n, k}, mx::float32, 0.0f, 0.04f, mx::random::key(seed)),
+        mx::bfloat16);
+    mx::eval(wf);
+    w.tensors.emplace(prefix + ".weight", std::move(wf));
+}
+
+struct EnvGuard {
+    std::string name;
+    std::optional<std::string> prev;
+    EnvGuard(std::string n, const char* val) : name(std::move(n)) {
+        if (const char* p = std::getenv(name.c_str())) {
+            prev = p;
+        }
+        if (val) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+    ~EnvGuard() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+static void test_attn_multi_qmv() {
+    std::printf("== attention multi_qmv (GDN delta_inputs + QSA full_inputs)\n");
+    using namespace vf::attention_detail;
+    const int fail_start = failures;
+
+    // Poison GPU scratch pool with qNaN before running.
+    {
+        std::vector<float> nans(1024 * 1024, std::numeric_limits<float>::quiet_NaN());
+        auto poison = mx::astype(array(nans.data(), {1024, 1024}, mx::float32), mx::bfloat16);
+        mx::eval(poison);
+        mx::synchronize();
+    }
+
+    // 1. Matrix of (bits, group_size) x rows x exact_lanes for delta_inputs & full_inputs.
+    const std::array<std::pair<int, int>, 6> formats = {{
+        {4, 64}, {4, 32}, {4, 128}, {5, 64}, {6, 64}, {8, 64}
+    }};
+    for (const auto& [bits, gs] : formats) {
+        vf::Weights w;
+        const int k = 1024;
+        add_affine_weight(w, "gdn.in_proj_qkv", 256, k, gs, bits, 100u + bits * 10u + gs);
+        add_affine_weight(w, "gdn.in_proj_z", 128, k, gs, bits, 200u + bits * 10u + gs);
+        add_affine_weight(w, "gdn.in_proj_a", 32, k, gs, bits, 300u + bits * 10u + gs);
+        add_affine_weight(w, "gdn.in_proj_b", 32, k, gs, bits, 400u + bits * 10u + gs);
+        add_affine_weight(w, "qsa.q_proj", 512, k, gs, bits, 500u + bits * 10u + gs);
+        add_affine_weight(w, "qsa.k_proj", 128, k, gs, bits, 600u + bits * 10u + gs);
+        add_affine_weight(w, "qsa.v_proj", 128, k, gs, bits, 700u + bits * 10u + gs);
+        add_affine_weight(w, "qsa.indexer.index_qk_proj", 160, k, gs, bits, 800u + bits * 10u + gs);
+
+        for (int rows : {1, 2, 4, 5, 8}) {
+            auto x = mx::astype(
+                mx::random::normal({rows, k}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(900u + rows * 31u + bits)),
+                mx::bfloat16);
+            mx::eval(x);
+            const bool exact = rows > 1;
+            const uint64_t expected_calls = rows == 1 ? 0 : 2;
+            uint64_t before = multi_qmv::counts.calls[rows];
+            auto d_fused = delta_inputs(w, "gdn", x, exact);
+            auto f_fused = full_inputs(w, "qsa", x, exact);
+            uint64_t after = multi_qmv::counts.calls[rows];
+            CHECK(after - before == expected_calls,
+                  "b=%d g=%d rows=%d expected %llu multi_qmv calls, got %llu",
+                  bits, gs, rows, (unsigned long long)expected_calls,
+                  (unsigned long long)(after - before));
+
+            EnvGuard off("VESPERFORGE_ATTN_MULTI_QMV", "0");
+            uint64_t stock_before = multi_qmv::counts.calls[rows];
+            auto d_stock = delta_inputs(w, "gdn", x, exact);
+            auto f_stock = full_inputs(w, "qsa", x, exact);
+            CHECK(multi_qmv::counts.calls[rows] == stock_before,
+                  "ENV=0 should not dispatch multi_qmv");
+            CHECK(equal_bits_cpu(d_fused.qkv, d_stock.qkv) &&
+                  equal_bits_cpu(d_fused.z, d_stock.z) &&
+                  equal_bits_cpu(d_fused.a, d_stock.a) &&
+                  equal_bits_cpu(d_fused.b, d_stock.b),
+                  "delta_inputs 0-ULP mismatch b=%d g=%d rows=%d", bits, gs, rows);
+            CHECK(equal_bits_cpu(f_fused.q, f_stock.q) &&
+                  equal_bits_cpu(f_fused.k, f_stock.k) &&
+                  equal_bits_cpu(f_fused.v, f_stock.v) &&
+                  equal_bits_cpu(f_fused.index, f_stock.index),
+                  "full_inputs 0-ULP mismatch b=%d g=%d rows=%d", bits, gs, rows);
+        }
+    }
+    if (failures == fail_start) {
+        std::printf("PASS attn_multi_qmv_0ulp_matrix\n");
+    }
+    const int fail_bf16 = failures;
+
+    // 2. BF16 unquantized {in_proj_a, in_proj_b} probe & 0-ULP check (Qwen4 K=2048 & Qwen27 K=5120).
+    for (auto [k, n] : std::array<std::pair<int, int>, 2>{{{2048, 32}, {5120, 48}}}) {
+        vf::Weights w;
+        add_affine_weight(w, "gdn.in_proj_qkv", 256, k, 64, 4, 1101u + k);
+        add_affine_weight(w, "gdn.in_proj_z", 128, k, 64, 4, 1102u + k);
+        add_bf16_weight(w, "gdn.in_proj_a", n, k, 1103u + k);
+        add_bf16_weight(w, "gdn.in_proj_b", n, k, 1104u + k);
+        for (int rows : {1, 2, 4, 5, 7, 8}) {
+            auto x = mx::astype(
+                mx::random::normal({rows, k}, mx::float32, 0.0f, 1.0f, mx::random::key(1110u + rows)),
+                mx::bfloat16);
+            mx::eval(x);
+            const uint64_t before = multi_qmv::counts.bf16_pair_calls[rows];
+            auto d_fused = delta_inputs(w, "gdn", x, rows > 1);
+            const uint64_t after = multi_qmv::counts.bf16_pair_calls[rows];
+            CHECK(after - before == 1, "BF16 a/b K=%d N=%d rows=%d did not activate", k, n, rows);
+            EnvGuard off("VESPERFORGE_ATTN_MULTI_QMV", "0");
+            const uint64_t stock_before = multi_qmv::counts.bf16_pair_calls[rows];
+            auto d_stock = delta_inputs(w, "gdn", x, rows > 1);
+            CHECK(multi_qmv::counts.bf16_pair_calls[rows] == stock_before,
+                  "BF16 ENV=0 should not dispatch bf16_pair_gemv");
+            CHECK(equal_bits_cpu(d_fused.a, d_stock.a) && equal_bits_cpu(d_fused.b, d_stock.b),
+                  "BF16 a/b 0-ULP mismatch K=%d rows=%d", k, rows);
+        }
+    }
+    if (failures == fail_bf16) {
+        std::printf("PASS attn_multi_qmv_bf16_pair\n");
+    }
+    const int fail_special = failures;
+
+    // 3. Row-isolated special values (normal / qNaN / +-Inf / subnormal+signed-zero) across
+    //    affine 2-way GDN, affine 3-way QSA, BF16 pair, and offset()==4 contiguous view.
+    {
+        vf::Weights w;
+        const int k = 1024;
+        add_affine_weight(w, "gdn.in_proj_qkv", 256, k, 64, 4, 2101u);
+        add_affine_weight(w, "gdn.in_proj_z", 128, k, 64, 4, 2102u);
+        add_affine_weight(w, "gdn.in_proj_a", 32, k, 64, 4, 2103u);
+        add_affine_weight(w, "gdn.in_proj_b", 32, k, 64, 4, 2104u);
+        add_affine_weight(w, "qsa.q_proj", 512, k, 64, 4, 2111u);
+        add_affine_weight(w, "qsa.k_proj", 128, k, 64, 4, 2112u);
+        add_affine_weight(w, "qsa.v_proj", 128, k, 64, 4, 2113u);
+        add_affine_weight(w, "qsa.indexer.index_qk_proj", 160, k, 64, 4, 2114u);
+        add_affine_weight(w, "gdnb.in_proj_qkv", 256, k, 64, 4, 2121u);
+        add_affine_weight(w, "gdnb.in_proj_z", 128, k, 64, 4, 2122u);
+        add_bf16_weight(w, "gdnb.in_proj_a", 32, k, 2123u);
+        add_bf16_weight(w, "gdnb.in_proj_b", 32, k, 2124u);
+
+        std::vector<float> host(4 * k, 0.0f);
+        std::mt19937 rng(2105u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        for (int c = 0; c < k; ++c) host[0 * k + c] = dist(rng);
+        for (int c = 0; c < k; ++c) host[1 * k + c] = dist(rng);
+        host[1 * k + 17] = std::numeric_limits<float>::quiet_NaN();
+        for (int c = 0; c < k; ++c) {
+            host[2 * k + c] = (c % 2 == 0) ? std::numeric_limits<float>::infinity()
+                                           : -std::numeric_limits<float>::infinity();
+        }
+        for (int c = 0; c < k; ++c) {
+            host[3 * k + c] = (c % 3 == 0) ? -0.0f : (c % 3 == 1 ? 0.0f : 1e-40f);
+        }
+        auto x = mx::astype(array(host.data(), {4, k}, mx::float32), mx::bfloat16);
+        mx::eval(x);
+
+        const uint64_t aff_before = multi_qmv::counts.calls[4];
+        const uint64_t bf16_before = multi_qmv::counts.bf16_pair_calls[4];
+        auto d_fused = delta_inputs(w, "gdn", x, true);
+        auto f_fused = full_inputs(w, "qsa", x, true);
+        auto db_fused = delta_inputs(w, "gdnb", x, true);
+        CHECK(multi_qmv::counts.calls[4] - aff_before == 2,
+              "special values expected 2 affine multi_qmv calls");
+        CHECK(multi_qmv::counts.bf16_pair_calls[4] - bf16_before == 1,
+              "special values expected 1 bf16_pair call");
+
+        EnvGuard off("VESPERFORGE_ATTN_MULTI_QMV", "0");
+        auto d_stock = delta_inputs(w, "gdn", x, true);
+        auto f_stock = full_inputs(w, "qsa", x, true);
+        auto db_stock = delta_inputs(w, "gdnb", x, true);
+        CHECK(equal_bits_nan_aware(d_fused.a, d_stock.a) &&
+              equal_bits_nan_aware(d_fused.b, d_stock.b) &&
+              equal_bits_nan_aware(f_fused.k, f_stock.k) &&
+              equal_bits_nan_aware(f_fused.v, f_stock.v) &&
+              equal_bits_nan_aware(f_fused.index, f_stock.index) &&
+              equal_bits_nan_aware(db_fused.a, db_stock.a) &&
+              equal_bits_nan_aware(db_fused.b, db_stock.b),
+              "row-isolated special values mismatch");
+        // Verify finite rows (row 0 normal, row 3 subnormal/+-0) stay finite with zero NaN bleed.
+        auto check_finite_rows = [&](const array& fa, const array& sa, int n, const char* tag) {
+            auto r0_f = mx::slice(fa, {0, 0}, {1, n});
+            auto r0_s = mx::slice(sa, {0, 0}, {1, n});
+            auto r3_f = mx::slice(fa, {3, 0}, {4, n});
+            auto r3_s = mx::slice(sa, {3, 0}, {4, n});
+            CHECK(mx::all(mx::isfinite(r0_f)).item<bool>() &&
+                  mx::all(mx::isfinite(r3_f)).item<bool>() &&
+                  equal_bits_cpu(r0_f, r0_s) && equal_bits_cpu(r3_f, r3_s),
+                  "qNaN row bled into finite rows (%s)", tag);
+        };
+        check_finite_rows(d_fused.a, d_stock.a, 32, "gdn.a");
+        check_finite_rows(f_fused.k, f_stock.k, 128, "qsa.k");
+        check_finite_rows(db_fused.a, db_stock.a, 32, "gdnb.a");
+
+        // Contiguous view with non-16B-aligned byte offset (offset() == 4 bytes = 2 bf16 elems).
+        auto flat = mx::astype(
+            mx::random::normal({4 * k + 2}, mx::float32, 0.0f, 1.0f, mx::random::key(2199u)),
+            mx::bfloat16);
+        mx::eval(flat);
+        auto x_off = mx::reshape(mx::slice(flat, {2}, {4 * k + 2}), {4, k});
+        mx::eval(x_off);
+        CHECK(x_off.flags().row_contiguous && x_off.offset() == 4,
+              "expected contiguous offset()==4 view, got rc=%d offset=%lld",
+              int(x_off.flags().row_contiguous), static_cast<long long>(x_off.offset()));
+        {
+            EnvGuard on("VESPERFORGE_ATTN_MULTI_QMV", "1");
+            const uint64_t oa = multi_qmv::counts.calls[4];
+            const uint64_t ob = multi_qmv::counts.bf16_pair_calls[4];
+            auto do_f = delta_inputs(w, "gdn", x_off, true);
+            auto dbo_f = delta_inputs(w, "gdnb", x_off, true);
+            CHECK(multi_qmv::counts.calls[4] - oa == 1 &&
+                  multi_qmv::counts.bf16_pair_calls[4] - ob == 1,
+                  "offset()==4 view did not dispatch fused kernels");
+            EnvGuard off2("VESPERFORGE_ATTN_MULTI_QMV", "0");
+            auto do_s = delta_inputs(w, "gdn", x_off, true);
+            auto dbo_s = delta_inputs(w, "gdnb", x_off, true);
+            CHECK(equal_bits_cpu(do_f.a, do_s.a) && equal_bits_cpu(do_f.b, do_s.b) &&
+                  equal_bits_cpu(dbo_f.a, dbo_s.a) && equal_bits_cpu(dbo_f.b, dbo_s.b),
+                  "offset()==4 view 0-ULP mismatch");
+        }
+    }
+    if (failures == fail_special) {
+        std::printf("PASS attn_multi_qmv_special_values\n");
+    }
+    const int fail_vram = failures;
+
+    // 4. NAX Verify QMV non-interference + zero-copy data_shared_ptr + DeltaVRAM == 0 B.
+    {
+        vf::Weights w;
+        const int k = 2048;
+        add_affine_weight(w, "gdn.in_proj_qkv", 256, k, 64, 4, 3101u);
+        add_affine_weight(w, "gdn.in_proj_z", 256, k, 64, 4, 3102u);
+        add_affine_weight(w, "gdn.in_proj_a", 32, k, 64, 4, 3103u);
+        add_affine_weight(w, "gdn.in_proj_b", 32, k, 64, 4, 3104u);
+        add_affine_weight(w, "qsa.q_proj", 512, k, 64, 4, 3105u);
+        add_affine_weight(w, "qsa.k_proj", 128, k, 64, 4, 3106u);
+        add_affine_weight(w, "qsa.v_proj", 128, k, 64, 4, 3107u);
+        add_affine_weight(w, "qsa.indexer.index_qk_proj", 256, k, 64, 4, 3108u);
+
+        const auto ptr_a_before = w.get("gdn.in_proj_a.weight").data_shared_ptr();
+        const auto ptr_k_before = w.get("qsa.k_proj.weight").data_shared_ptr();
+        auto x = mx::astype(
+            mx::random::normal({4, k}, mx::float32, 0.0f, 1.0f, mx::random::key(3110u)),
+            mx::bfloat16);
+        mx::eval(x);
+        // Warm up probes first so memory measurement reflects steady-state residency.
+        {
+            auto d = delta_inputs(w, "gdn", x, true);
+            auto f = full_inputs(w, "qsa", x, true);
+            mx::eval(d.qkv, d.z, d.a, d.b, f.q, f.k, f.v, f.index);
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_before = mx::get_active_memory();
+        {
+            auto d = delta_inputs(w, "gdn", x, true);
+            auto f = full_inputs(w, "qsa", x, true);
+            mx::eval(d.qkv, d.z, d.a, d.b, f.q, f.k, f.v, f.index);
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_after = mx::get_active_memory();
+        CHECK(active_after == active_before,
+              "VRAM delta non-zero: before=%zu after=%zu", active_before, active_after);
+        CHECK(w.get("gdn.in_proj_a.weight").data_shared_ptr() == ptr_a_before &&
+              w.get("qsa.k_proj.weight").data_shared_ptr() == ptr_k_before,
+              "weight data_shared_ptr changed (not zero-copy)");
+
+        if (vf::nax_verify_qmv::available()) {
+            vf::precision::Context nax_ctx;
+            nax_ctx.plan = vf::precision::c_verify_nax_qmv;
+            nax_ctx.phase = vf::precision::Phase::decode;
+            vf::precision::Scope nax_scope{nax_ctx};
+            const uint64_t nax_before = vf::nax_verify_qmv::calls[4];
+            const uint64_t mq_before = multi_qmv::counts.calls[4];
+            auto d = delta_inputs(w, "gdn", x, true);
+            auto f = full_inputs(w, "qsa", x, true);
+            mx::eval(d.qkv, d.z, d.a, d.b, f.q, f.k, f.v, f.index);
+            const uint64_t nax_delta = vf::nax_verify_qmv::calls[4] - nax_before;
+            const uint64_t mq_delta = multi_qmv::counts.calls[4] - mq_before;
+            CHECK(nax_delta == 6,
+                  "expected 6 NAX calls (qkv,z,q,k,v,idx), got %llu",
+                  (unsigned long long)nax_delta);
+            CHECK(mq_delta == 1,
+                  "expected 1 multi_qmv call ({a,b}) under NAX, got %llu",
+                  (unsigned long long)mq_delta);
+        }
+    }
+    if (failures == fail_vram) {
+        std::printf("PASS attn_multi_qmv_vram_zerocopy_nax\n");
+    }
+    const int fail_fallback = failures;
+
+    // 5. Fallback negative tests: rows==0, rows==9, float16, strided x, exact_lanes=false (rows=4), CPU.
+    {
+        vf::Weights w;
+        const int k = 1024;
+        add_affine_weight(w, "gdn.in_proj_qkv", 256, k, 64, 4, 4101u);
+        add_affine_weight(w, "gdn.in_proj_z", 128, k, 64, 4, 4102u);
+        add_affine_weight(w, "gdn.in_proj_a", 32, k, 64, 4, 4103u);
+        add_affine_weight(w, "gdn.in_proj_b", 32, k, 64, 4, 4104u);
+
+        auto total_calls = [] {
+            uint64_t s = 0;
+            for (auto c : multi_qmv::counts.calls) s += c;
+            for (auto c : multi_qmv::counts.bf16_pair_calls) s += c;
+            return s;
+        };
+
+        // rows == 0
+        {
+            const uint64_t b = total_calls();
+            auto x0 = mx::zeros({0, k}, mx::bfloat16);
+            auto d = delta_inputs(w, "gdn", x0, true);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b && d.a.shape(0) == 0, "rows==0 fallback failed");
+        }
+        // rows == 9 (> max_rows)
+        {
+            const uint64_t b = total_calls();
+            auto x9 = mx::zeros({9, k}, mx::bfloat16);
+            auto d = delta_inputs(w, "gdn", x9, true);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b, "rows==9 fallback failed");
+        }
+        // exact_lanes == false with rows == 4
+        {
+            const uint64_t b = total_calls();
+            auto x4 = mx::zeros({4, k}, mx::bfloat16);
+            auto d = delta_inputs(w, "gdn", x4, false);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b, "rows==4 exact_lanes=false fallback failed");
+        }
+        // strided x (step-2 column slice of [4, 2*k])
+        {
+            const uint64_t b = total_calls();
+            auto base = mx::astype(
+                mx::random::normal({4, 2 * k}, mx::float32, 0.0f, 1.0f, mx::random::key(4199u)),
+                mx::bfloat16);
+            mx::eval(base);
+            auto xt = mx::slice(base, {0, 0}, {4, 2 * k}, {1, 2});
+            mx::eval(xt);
+            CHECK(!xt.flags().row_contiguous, "expected non-contiguous strided x");
+            auto d = delta_inputs(w, "gdn", xt, true);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b, "strided x fallback failed");
+        }
+        // non-default dtype float16 with otherwise-qualifying rows==4, exact_lanes==true
+        {
+            vf::Weights wf16;
+            auto make_f16 = [&](const std::string& p, int n, uint32_t seed) {
+                auto mat = mx::astype(
+                    mx::random::normal({n, k}, mx::float32, 0.0f, 0.04f, mx::random::key(seed)),
+                    mx::float16);
+                auto q = mx::quantize(mat, 64, 4);
+                mx::eval(q[0], q[1], q[2]);
+                wf16.tensors.emplace(p + ".weight", std::move(q[0]));
+                wf16.tensors.emplace(p + ".scales", std::move(q[1]));
+                wf16.tensors.emplace(p + ".biases", std::move(q[2]));
+                wf16.overrides.emplace(p, vf::Quant{64, 4});
+            };
+            make_f16("gdn.in_proj_qkv", 256, 4201u);
+            make_f16("gdn.in_proj_z", 128, 4202u);
+            make_f16("gdn.in_proj_a", 32, 4203u);
+            make_f16("gdn.in_proj_b", 32, 4204u);
+            const uint64_t b = total_calls();
+            auto xf16 = mx::zeros({4, k}, mx::float16);
+            auto d = delta_inputs(wf16, "gdn", xf16, true);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b, "float16 fallback failed");
+        }
+        // Routing::row_exact_qmv == Override::disabled fallback
+        {
+            vf::precision::Context dis_ctx;
+            dis_ctx.routing.row_exact_qmv = vf::precision::Override::disabled;
+            vf::precision::Scope dis_scope{dis_ctx};
+            const uint64_t b = total_calls();
+            auto x4 = mx::zeros({4, k}, mx::bfloat16);
+            auto d = delta_inputs(w, "gdn", x4, true);
+            mx::eval(d.qkv, d.z, d.a, d.b);
+            CHECK(total_calls() == b, "Override::disabled fallback failed");
+        }
+        // CPU default device fallback (RAII ScopedDefaultDevice) with qualifying rows==4, exact_lanes==true
+        {
+            struct ScopedDefaultDevice {
+                mx::Device prev;
+                explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+                    mx::set_default_device(next);
+                }
+                ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+            };
+            const uint64_t b = total_calls();
+            {
+                ScopedDefaultDevice cpu_scope(mx::Device::cpu);
+                auto xcpu = mx::zeros({4, k}, mx::bfloat16);
+                auto d = delta_inputs(w, "gdn", xcpu, true);
+                mx::eval(d.qkv, d.z, d.a, d.b);
+            }
+            CHECK(total_calls() == b, "CPU fallback failed");
+        }
+    }
+    if (failures == fail_fallback) {
+        std::printf("PASS attn_multi_qmv_fallbacks\n");
+    }
+}
+
 int main() {
     if (!mx::metal::is_available()) {
         std::printf("Metal GPU required\n");
@@ -455,6 +921,7 @@ int main() {
     c2_pair();
     c4_readout();
     c5_decode_eval();
+    test_attn_multi_qmv();
     c1_bench();
     std::printf("selected pair rows: %llu\n", (unsigned long long)vf::qsa_singleton::pair_rows);
     if (failures) {

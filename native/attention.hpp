@@ -14,17 +14,22 @@
 #include "text_weights.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mlx/primitives.h>
+#include <mutex>
 #include <numbers>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -602,12 +607,676 @@ struct DeltaInputs {
     }
 };
 
+namespace multi_qmv {
+
+using KernelFunction = decltype(vf::metal_kernel("", {}, {}, ""));
+
+inline constexpr int max_rows = 8;
+inline constexpr int max_tile_rows = 4;
+
+inline constexpr int tile_rows(int rows) {
+    return rows <= max_tile_rows ? rows : (rows + 1) / 2;
+}
+
+struct Projection {
+    Array weight;
+    Array scales;
+    Array biases;
+    Quant quant;
+};
+
+struct Counts {
+    std::array<uint64_t, max_rows + 1> calls{};
+    std::array<uint64_t, max_rows + 1> bf16_pair_calls{};
+    uint64_t matrices = 0;
+    uint64_t probes = 0;
+    uint64_t probe_failures = 0;
+};
+inline thread_local Counts counts;
+
+// Set VESPERFORGE_ATTN_MULTI_QMV=0 to select stock per-projection Weights::linear calls.
+inline bool enabled() {
+    const auto* value = std::getenv("VESPERFORGE_ATTN_MULTI_QMV");
+    return !value || std::string_view(value) != "0";
+}
+
+inline bool usable(const Array& a) {
+    return a.is_available() && a.flags().row_contiguous && a.data_size() == a.size();
+}
+
+inline bool input_ok(const Array& x, bool exact_lanes, bool allow_row1 = false) {
+    if (mx::default_device() != mx::Device::gpu || x.ndim() != 2 ||
+        x.dtype() != mx::bfloat16 || !x.flags().row_contiguous) {
+        return false;
+    }
+    const int rows = x.shape(0);
+    if (rows < 1 || rows > max_rows) {
+        return false;
+    }
+    return rows == 1 ? allow_row1 : exact_lanes;
+}
+
+inline bool nax_verify_active(int group_size) {
+    const auto& ctx = precision::current();
+    return ctx.phase == precision::Phase::decode &&
+           ctx.has(precision::nax_verify_qmv_bit(group_size)) &&
+           nax_verify_qmv::available();
+}
+
+inline std::optional<Projection> bind_affine(const Weights& w, const std::string& prefix, int k,
+                                             mx::Dtype dtype) {
+    if (w.trellis_linear(prefix) != nullptr || w.is_iq4_nl(prefix) || w.has_fast(prefix) ||
+        !w.has(prefix + ".weight") || !w.has(prefix + ".scales") || !w.has(prefix + ".biases") ||
+        !w.affine(prefix)) {
+        return std::nullopt;
+    }
+    Projection p{w.get(prefix + ".weight"), w.get(prefix + ".scales"), w.get(prefix + ".biases"),
+                 w.quant(prefix)};
+    const int bits = p.quant.bits;
+    const int group = p.quant.group_size;
+    if ((bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
+        (group != 32 && group != 64 && group != 128)) {
+        return std::nullopt;
+    }
+    const int pack = (bits == 5) ? 8 : (bits == 6 ? 4 : 32 / bits);
+    const int lane_k = pack * 2;
+    if (k <= 0 || k % (32 * lane_k) != 0 || k % group != 0 || group % lane_k != 0 ||
+        (int64_t(k) * bits) % 32 != 0) {
+        return std::nullopt;
+    }
+    if (p.weight.dtype() != mx::uint32 || p.scales.dtype() != dtype ||
+        p.biases.dtype() != dtype || p.weight.ndim() != 2 || p.scales.ndim() != 2 ||
+        p.biases.ndim() != 2) {
+        return std::nullopt;
+    }
+    const int n = p.weight.shape(0);
+    if (n <= 0 || n % 8 != 0 || p.weight.shape(1) != int64_t(k) * bits / 32 ||
+        p.scales.shape() != mx::Shape{n, k / group} || p.biases.shape() != p.scales.shape() ||
+        !usable(p.weight) || !usable(p.scales) || !usable(p.biases)) {
+        return std::nullopt;
+    }
+    return p;
+}
+
+inline std::optional<Array> bind_bf16_narrow(const Weights& w, const std::string& prefix, int k) {
+    if (w.trellis_linear(prefix) != nullptr || w.is_iq4_nl(prefix) || w.has_fast(prefix) ||
+        w.has(prefix + ".scales") || !w.has(prefix + ".weight")) {
+        return std::nullopt;
+    }
+    const auto& weight = w.get(prefix + ".weight");
+    if (weight.ndim() != 2 || weight.dtype() != mx::bfloat16 ||
+        weight.shape(1) != k || weight.shape(0) <= 0 || weight.shape(0) > 64 ||
+        weight.shape(0) % 8 != 0 || k <= 0 || k % 128 != 0 || !usable(weight)) {
+        return std::nullopt;
+    }
+    return weight;
+}
+
+inline constexpr auto tile_header = R"metal(
+template <typename T, int K, int ROWS, int RPS>
+METAL_FUNC void vf_attn_proj_rows(
+    const device T* x,
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    int out_row,
+    uint simd_lid,
+    thread float* result) {
+  constexpr size_t in_vec_size_w = size_t(K) * BYTES_PER_PACK / PACK_FACTOR;
+  constexpr size_t in_vec_size_g = size_t(K) / GS;
+  const device uint8_t* ws = (const device uint8_t*)w + size_t(out_row) * in_vec_size_w +
+      size_t(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;
+  const device T* sc = scales + size_t(out_row) * in_vec_size_g +
+      size_t(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* bs = biases + size_t(out_row) * in_vec_size_g +
+      size_t(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* xp = x + size_t(simd_lid) * VALUES_PER_THREAD;
+
+  ROW_EXACT_UNROLL
+  for (int i = 0; i < ROWS * RPS; i++) {
+    result[i] = 0;
+  }
+  for (int k = 0; k < K; k += BLOCK_SIZE) {
+    float xs[ROWS][VALUES_PER_THREAD];
+    float sums[ROWS];
+    ROW_EXACT_UNROLL
+    for (int i = 0; i < ROWS; i++) {
+      sums[i] = load_vector<T>(xp + size_t(i) * size_t(K), xs[i]);
+    }
+    ROW_EXACT_UNROLL
+    for (int r = 0; r < RPS; r++) {
+      float wq[W_TERMS];
+      decode_w(ws + size_t(r) * in_vec_size_w, wq);
+      float s = sc[size_t(r) * in_vec_size_g];
+      float b = bs[size_t(r) * in_vec_size_g];
+      ROW_EXACT_UNROLL
+      for (int i = 0; i < ROWS; i++) {
+        result[i * RPS + r] += s * wdot(wq, xs[i]) + sums[i] * b;
+      }
+    }
+    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    sc += BLOCK_SIZE / GS;
+    bs += BLOCK_SIZE / GS;
+    xp += BLOCK_SIZE;
+  }
+  ROW_EXACT_UNROLL
+  for (int i = 0; i < ROWS * RPS; i++) {
+    result[i] = simd_sum(result[i]);
+  }
+}
+)metal";
+
+inline std::string qmv_header(int bits, int group) {
+    std::string code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+    const auto set = [&code](std::string_view key, int value) {
+        code.replace(code.find(key), key.size(), std::to_string(value));
+    };
+    set("__BITS__", bits);
+    set("__GS__", group);
+    set("__FAST__", 1);
+    return code + tile_header;
+}
+
+inline constexpr int bits_index(int bits) {
+    return bits == 4 ? 0 : bits == 5 ? 1 : bits == 6 ? 2 : 3;
+}
+
+inline constexpr int group_index(int group) {
+    return group == 32 ? 0 : group == 64 ? 1 : 2;
+}
+
+inline const KernelFunction& affine_kernel(int count, int bits, int group) {
+    static std::once_flag flags[2][4][3];
+    static std::optional<KernelFunction> table[2][4][3];
+    const int ci = count - 2;
+    const int bi = bits_index(bits);
+    const int gi = group_index(group);
+    std::call_once(flags[ci][bi][gi], [&] {
+        const auto name = "vf_attn_multi_qmv" + std::to_string(count) + "_b" +
+            std::to_string(bits) + "_g" + std::to_string(group);
+        std::vector<std::string> inputs{"x"};
+        std::vector<std::string> outputs;
+        std::string body = (bits == 4) ? "        #pragma clang fp contract(off)\n" : "";
+        body += R"metal(
+        int tile = int(threadgroup_position_in_grid.z);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const device uint32_t* w = w0;
+        const device T* s = s0;
+        const device T* b = b0;
+        device T* y = y0;
+        int n = N0;
+)metal";
+        for (int i = 0; i < count; ++i) {
+            const auto idx = std::to_string(i);
+            inputs.insert(inputs.end(), {"w" + idx, "s" + idx, "b" + idx});
+            outputs.push_back("y" + idx);
+            if (i > 0) {
+                const auto prev = std::to_string(i - 1);
+                body += "        if (tile >= N" + prev + " / 8) {\n"
+                        "          tile -= N" + prev + " / 8;\n"
+                        "          w = w" + idx + "; s = s" + idx + "; b = b" + idx +
+                        "; y = y" + idx + "; n = N" + idx + ";\n";
+            }
+        }
+        for (int i = 1; i < count; ++i) {
+            body += "        }\n";
+        }
+        if (bits == 4) {
+            body += R"metal(
+        const int out_row = tile * 8 + int(sg) * 4;
+        const bool second = TOTAL > ROWS && threadgroup_position_in_grid.y > 0;
+        const int first_row = second ? TOTAL - ROWS : 0;
+        const int skip = second ? 2 * ROWS - TOTAL : 0;
+        constexpr int outputs_n = 4;
+        constexpr int values = 16;
+        constexpr int block = 32 * values;
+        constexpr int packs = values / 4;
+        constexpr size_t weight_stride = size_t(K) / 8;
+        constexpr size_t affine_stride = size_t(K) / GS;
+        constexpr size_t input_stride = size_t(K) / 4;
+        const auto wp = w + size_t(out_row) * weight_stride + size_t(lane) * 2;
+        const auto xp = (const device packed_bfloat4*)x + size_t(first_row) * input_stride +
+            size_t(lane) * packs;
+        const auto sc = s + size_t(out_row) * affine_stride + size_t(lane) / (GS / values);
+        const auto bs = b + size_t(out_row) * affine_stride + size_t(lane) / (GS / values);
+        float output[outputs_n][ROWS] = {};
+        for (int k = 0; k < K; k += block) {
+          uint2 packed[outputs_n];
+          #pragma unroll
+          for (int rn = 0; rn < outputs_n; ++rn) {
+            packed[rn] = uint2(*(const device packed_uint2*)(wp + size_t(rn) * weight_stride +
+                                                             size_t(k) / 8));
+          }
+          float sum[ROWS] = {};
+          float dot[outputs_n][ROWS] = {};
+          #pragma unroll
+          for (int p = 0; p < packs; ++p) {
+            float4 decoded[outputs_n];
+            #pragma unroll
+            for (int rn = 0; rn < outputs_n; ++rn) {
+              const uint16_t q = uint16_t(packed[rn][p / 2] >> (16 * (p % 2)));
+              decoded[rn] = float4(q & 0x000f, q & 0x00f0, q & 0x0f00, q & 0xf000);
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+              float4 in = float4(bfloat4(xp[size_t(r) * input_stride + size_t(k) / 4 + p]));
+              sum[r] += in.x + in.y + in.z + in.w;
+              in *= float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+              #pragma unroll
+              for (int rn = 0; rn < outputs_n; ++rn) {
+                dot[rn][r] += in.x * decoded[rn].x + in.y * decoded[rn].y +
+                              in.z * decoded[rn].z + in.w * decoded[rn].w;
+              }
+            }
+          }
+          #pragma unroll
+          for (int rn = 0; rn < outputs_n; ++rn) {
+            const float sv = float(sc[size_t(rn) * affine_stride + size_t(k) / GS]);
+            const float bv = float(bs[size_t(rn) * affine_stride + size_t(k) / GS]);
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+              output[rn][r] += fma(sv, dot[rn][r], sum[r] * bv);
+            }
+          }
+        }
+        #pragma unroll
+        for (int rn = 0; rn < outputs_n; ++rn) {
+          #pragma unroll
+          for (int r = 0; r < ROWS; ++r) {
+            const float value = simd_sum(output[rn][r]);
+            if (lane == 0 && r >= skip) {
+              y[size_t(first_row + r) * size_t(n) + size_t(out_row + rn)] = static_cast<T>(value);
+            }
+          }
+        }
+)metal";
+            table[ci][bi][gi].emplace(vf::metal_kernel(
+                name, inputs, outputs, body,
+                "constant constexpr int GS = " + std::to_string(group) + ";\n", true));
+            return;
+        }
+        body += R"metal(
+        const int out_row = tile * 8 + int(sg) * 4;
+        const bool second = TOTAL > ROWS && threadgroup_position_in_grid.y > 0;
+        const int first_row = second ? TOTAL - ROWS : 0;
+        const int skip = second ? 2 * ROWS - TOTAL : 0;
+        float result[ROWS * 4];
+        vf_attn_proj_rows<T, K, ROWS, 4>(x + size_t(first_row) * size_t(K), w, s, b, out_row,
+                                         lane, result);
+        if (lane == 0) {
+          for (int i = skip; i < ROWS; i++) {
+            for (int r = 0; r < 4; r++) {
+              y[size_t(first_row + i) * size_t(n) + size_t(out_row + r)] =
+                  static_cast<T>(result[i * 4 + r]);
+            }
+          }
+        }
+)metal";
+        table[ci][bi][gi].emplace(
+            vf::metal_kernel(name, inputs, outputs, body, qmv_header(bits, group), true));
+    });
+    return *table[ci][bi][gi];
+}
+
+inline const KernelFunction& bf16_pair_kernel() {
+    static const auto kernel = vf::metal_kernel(
+        "vf_attn_bf16_pair_gemv", {"x", "w0", "w1"}, {"y0", "y1"}, R"metal(
+        int tile = int(threadgroup_position_in_grid.z);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const device bfloat* w = w0;
+        device bfloat* y = y0;
+        int n = N0;
+        if (tile >= N0 / 8) {
+          tile -= N0 / 8;
+          w = w1;
+          y = y1;
+          n = N1;
+        }
+        const int out_row = tile * 8 + int(sg) * 4;
+        const bool second = TOTAL > ROWS && threadgroup_position_in_grid.y > 0;
+        const int first_row = second ? TOTAL - ROWS : 0;
+        const int skip = second ? 2 * ROWS - TOTAL : 0;
+        const device bfloat* xp = x + size_t(first_row) * size_t(K) + size_t(lane) * 4;
+        const device bfloat* wp = w + size_t(out_row) * size_t(K) + size_t(lane) * 4;
+        float result[ROWS * 4];
+        for (int i = 0; i < ROWS * 4; ++i) {
+          result[i] = 0.0f;
+        }
+        for (int k = 0; k < K; k += 128) {
+          float4 xs[ROWS];
+          for (int i = 0; i < ROWS; ++i) {
+            const auto v = *reinterpret_cast<const device packed_bfloat4*>(
+                xp + size_t(i) * size_t(K) + size_t(k));
+            xs[i] = float4(v);
+          }
+          for (int r = 0; r < 4; ++r) {
+            const auto wv = float4(*reinterpret_cast<const device packed_bfloat4*>(
+                wp + size_t(r) * size_t(K) + size_t(k)));
+            for (int i = 0; i < ROWS; ++i) {
+              float acc = result[i * 4 + r];
+              acc += xs[i].x * wv.x;
+              acc += xs[i].y * wv.y;
+              acc += xs[i].z * wv.z;
+              acc += xs[i].w * wv.w;
+              result[i * 4 + r] = acc;
+            }
+          }
+        }
+        for (int i = 0; i < ROWS * 4; ++i) {
+          result[i] = simd_sum(result[i]);
+        }
+        if (lane == 0) {
+          for (int i = skip; i < ROWS; ++i) {
+            for (int r = 0; r < 4; ++r) {
+              y[size_t(first_row + i) * size_t(n) + size_t(out_row + r)] =
+                  bfloat(result[i * 4 + r]);
+            }
+          }
+        }
+)metal", "", true);
+    return kernel;
+}
+
+inline std::vector<Array> dispatch_affine(const Array& x, std::span<const Projection> ps) {
+    const int rows = x.shape(0);
+    const int k = x.shape(1);
+    const int count = static_cast<int>(ps.size());
+    std::vector<Array> inputs{x};
+    inputs.reserve(1 + size_t(count) * 3);
+    std::vector<mx::Shape> shapes;
+    shapes.reserve(count);
+    std::vector<mx::Dtype> dtypes;
+    dtypes.reserve(count);
+    static constexpr const char* kNNames[3] = {"N0", "N1", "N2"};
+    std::vector<std::pair<std::string, mx::fast::TemplateArg>> args;
+    args.reserve(4 + size_t(count));
+    args.emplace_back("T", x.dtype());
+    args.emplace_back("K", k);
+    args.emplace_back("ROWS", tile_rows(rows));
+    args.emplace_back("TOTAL", rows);
+    const int row_tiles = rows > max_tile_rows ? 2 : 1;
+    int tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& p = ps[i];
+        inputs.push_back(p.weight);
+        inputs.push_back(p.scales);
+        inputs.push_back(p.biases);
+        const int n = p.weight.shape(0);
+        shapes.push_back({rows, n});
+        dtypes.push_back(x.dtype());
+        args.emplace_back(kNNames[i], n);
+        tiles += n / 8;
+    }
+    const auto& kernel = affine_kernel(count, ps[0].quant.bits, ps[0].quant.group_size);
+    ++counts.calls[rows];
+    counts.matrices += count;
+    if (rows >= 2 && static_cast<size_t>(rows) < vf::row_exact_qmv::calls.size()) {
+        vf::row_exact_qmv::calls[rows] += static_cast<uint64_t>(count);
+    }
+    return kernel(inputs, shapes, dtypes, {32, 2 * row_tiles, tiles}, {32, 2, 1}, args,
+                  std::nullopt, false, {});
+}
+
+inline std::vector<Array> dispatch_bf16_pair(const Array& x, const Array& w0, const Array& w1) {
+    const int rows = x.shape(0);
+    const int k = x.shape(1);
+    const int n0 = w0.shape(0);
+    const int n1 = w1.shape(0);
+    const int row_tiles = rows > max_tile_rows ? 2 : 1;
+    const int tiles = (n0 + n1) / 8;
+    ++counts.bf16_pair_calls[rows];
+    counts.matrices += 2;
+    return bf16_pair_kernel()(
+        {x, w0, w1}, {{rows, n0}, {rows, n1}}, {mx::bfloat16, mx::bfloat16},
+        {32, 2 * row_tiles, tiles}, {32, 2, 1},
+        {{"K", k}, {"ROWS", tile_rows(rows)}, {"TOTAL", rows}, {"N0", n0}, {"N1", n1}},
+        std::nullopt, false, {});
+}
+
+inline bool same_bits(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    const auto bits = a.itemsize() == 2 ? mx::uint16 : mx::uint32;
+    return mx::array_equal(mx::view(a, bits), mx::view(b, bits)).item<bool>();
+}
+
+struct ProbeKey {
+    int k = 0;
+    int rows = 0;
+    int bits = 0;
+    int gs = 0;
+    int count = 0;
+    bool exact = false;
+    bool bf16 = false;
+    std::array<int, 3> ns{};
+    auto operator<=>(const ProbeKey&) const = default;
+};
+
+inline std::mutex& status_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::map<ProbeKey, bool>& statuses() {
+    static std::map<ProbeKey, bool> map;
+    return map;
+}
+
+inline mx::Stream probe_stream() {
+    static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+    return stream;
+}
+
+template <class Check>
+bool qualified(const ProbeKey& key, Check&& check) {
+    thread_local std::map<ProbeKey, bool> tl_cache;
+    if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+        return it->second;
+    }
+    {
+        std::lock_guard lock(status_mutex());
+        if (auto it = statuses().find(key); it != statuses().end()) {
+            tl_cache.emplace(key, it->second);
+            return it->second;
+        }
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        mx::synchronize();
+        const auto stream = probe_stream();
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        ok = check();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: attention multi_qmv probe threw: %s\n", error.what());
+        ok = false;
+    }
+    ++counts.probes;
+    if (!ok) {
+        ++counts.probe_failures;
+    }
+    bool verdict = ok;
+    {
+        std::lock_guard lock(status_mutex());
+        verdict = statuses().emplace(key, ok).first->second;
+    }
+    tl_cache.emplace(key, verdict);
+    return verdict;
+}
+
+inline std::optional<std::vector<Array>> try_affine(const Weights& weights, const Array& x,
+                                                    bool exact_lanes,
+                                                    std::span<const std::string> prefixes) {
+    if (prefixes.size() < 2 || prefixes.size() > 3 ||
+        precision::current().routing.row_exact_qmv == precision::Override::disabled) {
+        return std::nullopt;
+    }
+    const int rows = x.shape(0);
+    const int k = x.shape(1);
+    std::vector<Projection> ps;
+    ps.reserve(prefixes.size());
+    bool any_wide = false;
+    ProbeKey key{};
+    key.k = k;
+    key.rows = rows;
+    key.count = static_cast<int>(prefixes.size());
+    key.exact = exact_lanes;
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        auto bound = bind_affine(weights, prefixes[i], k, x.dtype());
+        if (!bound) {
+            return std::nullopt;
+        }
+        if (!ps.empty() && (bound->quant.bits != ps[0].quant.bits ||
+                            bound->quant.group_size != ps[0].quant.group_size)) {
+            return std::nullopt;
+        }
+        const int n = bound->weight.shape(0);
+        if (n >= 128 && n % 128 == 0) {
+            any_wide = true;
+        }
+        key.ns[i] = n;
+        ps.push_back(std::move(*bound));
+    }
+    key.bits = ps[0].quant.bits;
+    key.gs = ps[0].quant.group_size;
+    if (any_wide && nax_verify_active(key.gs)) {
+        return std::nullopt;
+    }
+    struct RestoreRowExactCounters {
+        int r;
+        uint64_t calls;
+        uint64_t paired_four;
+        uint64_t register_tile;
+        uint64_t multi_calls;
+        uint64_t multi_matrices;
+        explicit RestoreRowExactCounters(int rows_)
+            : r(rows_),
+              calls(vf::row_exact_qmv::calls[rows_]),
+              paired_four(vf::row_exact_qmv::paired_four_calls),
+              register_tile(vf::row_exact_qmv::register_tile_calls),
+              multi_calls(counts.calls[rows_]),
+              multi_matrices(counts.matrices) {}
+        ~RestoreRowExactCounters() {
+            vf::row_exact_qmv::calls[r] = calls;
+            vf::row_exact_qmv::paired_four_calls = paired_four;
+            vf::row_exact_qmv::register_tile_calls = register_tile;
+            counts.calls[r] = multi_calls;
+            counts.matrices = multi_matrices;
+        }
+    };
+    const bool ok = qualified(key, [&] {
+        const RestoreRowExactCounters restore(rows);
+        const auto probe_x = mx::astype(
+            mx::random::normal({rows, k}, mx::float32, 0.0f, 1.0f,
+                               mx::random::key(0x6174746eu + k + rows)),
+            x.dtype());
+        mx::eval(probe_x);
+        const auto fused = dispatch_affine(probe_x, ps);
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const auto stock = weights.linear(probe_x, prefixes[i], exact_lanes);
+            if (!same_bits(fused[i], stock)) {
+                return false;
+            }
+        }
+        return true;
+    });
+    if (!ok) {
+        return std::nullopt;
+    }
+    return dispatch_affine(x, ps);
+}
+
+inline std::optional<std::vector<Array>> try_bf16_pair(const Weights& weights, const Array& x,
+                                                       bool exact_lanes,
+                                                       const std::string& prefix_a,
+                                                       const std::string& prefix_b) {
+    const int rows = x.shape(0);
+    const int k = x.shape(1);
+    auto wa = bind_bf16_narrow(weights, prefix_a, k);
+    auto wb = bind_bf16_narrow(weights, prefix_b, k);
+    if (!wa || !wb) {
+        return std::nullopt;
+    }
+    ProbeKey key{};
+    key.k = k;
+    key.rows = rows;
+    key.count = 2;
+    key.exact = exact_lanes;
+    key.bf16 = true;
+    key.ns[0] = wa->shape(0);
+    key.ns[1] = wb->shape(0);
+    const int trials = (rows * (wa->shape(0) + wb->shape(0)) < 256) ? 4 : 1;
+    const bool ok = qualified(key, [&] {
+        const uint64_t saved_calls = counts.bf16_pair_calls[rows];
+        const uint64_t saved_matrices = counts.matrices;
+        struct RestoreBf16 {
+            int r;
+            uint64_t c;
+            uint64_t m;
+            ~RestoreBf16() {
+                counts.bf16_pair_calls[r] = c;
+                counts.matrices = m;
+            }
+        } restore{rows, saved_calls, saved_matrices};
+        for (int t = 0; t < trials; ++t) {
+            const auto probe_x = mx::astype(
+                mx::random::normal({rows, k}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(0x61626266u + k + rows + uint32_t(t) * 997u)),
+                mx::bfloat16);
+            mx::eval(probe_x);
+            const auto fused = dispatch_bf16_pair(probe_x, *wa, *wb);
+            if (!same_bits(fused[0], weights.linear(probe_x, prefix_a, exact_lanes)) ||
+                !same_bits(fused[1], weights.linear(probe_x, prefix_b, exact_lanes))) {
+                return false;
+            }
+        }
+        return true;
+    });
+    if (!ok) {
+        return std::nullopt;
+    }
+    return dispatch_bf16_pair(x, *wa, *wb);
+}
+
+} // namespace multi_qmv
+
 inline DeltaInputs delta_inputs(const Weights& weights, const std::string& prefix, const Array& x,
                                 bool exact_lanes = false) {
-    return {weights.linear(x, prefix + ".in_proj_qkv", exact_lanes),
-            weights.linear(x, prefix + ".in_proj_z", exact_lanes),
-            weights.linear(x, prefix + ".in_proj_a", exact_lanes),
-            weights.linear(x, prefix + ".in_proj_b", exact_lanes)};
+    const std::string p_qkv = prefix + ".in_proj_qkv";
+    const std::string p_z = prefix + ".in_proj_z";
+    const std::string p_a = prefix + ".in_proj_a";
+    const std::string p_b = prefix + ".in_proj_b";
+    if (multi_qmv::enabled() && multi_qmv::input_ok(x, exact_lanes, true)) {
+        if (auto fused = multi_qmv::try_bf16_pair(weights, x, exact_lanes, p_a, p_b)) {
+            return {weights.linear(x, p_qkv, exact_lanes),
+                    weights.linear(x, p_z, exact_lanes),
+                    std::move((*fused)[0]), std::move((*fused)[1])};
+        }
+        if (multi_qmv::input_ok(x, exact_lanes, false)) {
+            const std::array<std::string, 2> ab{p_a, p_b};
+            if (auto fused = multi_qmv::try_affine(weights, x, exact_lanes, ab)) {
+                return {weights.linear(x, p_qkv, exact_lanes),
+                        weights.linear(x, p_z, exact_lanes),
+                        std::move((*fused)[0]), std::move((*fused)[1])};
+            }
+        }
+    }
+    return {weights.linear(x, p_qkv, exact_lanes),
+            weights.linear(x, p_z, exact_lanes),
+            weights.linear(x, p_a, exact_lanes),
+            weights.linear(x, p_b, exact_lanes)};
 }
 
 inline gdn::Prework delta_prework_stock(const Array& qkv, const Array& history,
@@ -1696,10 +2365,21 @@ inline int query_heads_of(const Array& q_proj) {
 
 inline FullInputs full_inputs(const Weights& weights, const std::string& prefix, const Array& x,
                               bool exact_lanes = false) {
-    return {weights.linear(x, prefix + ".q_proj", exact_lanes),
-            weights.linear(x, prefix + ".k_proj", exact_lanes),
-            weights.linear(x, prefix + ".v_proj", exact_lanes),
-            weights.linear(x, prefix + ".indexer.index_qk_proj", exact_lanes)};
+    const std::string p_q = prefix + ".q_proj";
+    const std::string p_k = prefix + ".k_proj";
+    const std::string p_v = prefix + ".v_proj";
+    const std::string p_idx = prefix + ".indexer.index_qk_proj";
+    if (multi_qmv::enabled() && multi_qmv::input_ok(x, exact_lanes, false)) {
+        const std::array<std::string, 3> kvi{p_k, p_v, p_idx};
+        if (auto fused = multi_qmv::try_affine(weights, x, exact_lanes, kvi)) {
+            return {weights.linear(x, p_q, exact_lanes),
+                    std::move((*fused)[0]), std::move((*fused)[1]), std::move((*fused)[2])};
+        }
+    }
+    return {weights.linear(x, p_q, exact_lanes),
+            weights.linear(x, p_k, exact_lanes),
+            weights.linear(x, p_v, exact_lanes),
+            weights.linear(x, p_idx, exact_lanes)};
 }
 
 inline bool qsa_out_gate_enabled() {

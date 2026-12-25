@@ -6633,8 +6633,8 @@ void prewarm_qwen27_decode(const Model& model) {
     }
     const RestoreWarmupCounters restore(
         row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
-        fast_hot_weight_calls, dense_stock_m4_projection_calls, verify_device_readouts,
-        qwen35::qk_norm_rope_kernel_calls);
+        attention_detail::multi_qmv::counts, fast_hot_weight_calls, dense_stock_m4_projection_calls,
+        verify_device_readouts, qwen35::qk_norm_rope_kernel_calls);
     try {
         precision::Context context;
         context.phase = precision::Phase::decode;
@@ -6706,6 +6706,33 @@ void prewarm_qwen27_decode(const Model& model) {
         }
         // Three lanes read one row each when they decode or draft.
         project(std::string(head_name), 3, true);
+        // Warm fused narrow GDN {in_proj_a, in_proj_b} pipelines (affine rows 2,3,4,6,8 and BF16 rows 1,2,3,4,6,8).
+        std::set<std::array<int, 7>> delta_warmed;
+        for (const auto& layer : model.layers) {
+            if (!layer.linear) {
+                continue;
+            }
+            const auto name = layer.prefix + ".linear_attn";
+            const auto pa = name + ".in_proj_a";
+            const auto pb = name + ".in_proj_b";
+            const bool aff = w.has(pa + ".scales") && w.affine(pa) &&
+                             w.has(pb + ".scales") && w.affine(pb);
+            const auto qa = aff ? w.quant(pa) : Quant{0, 0};
+            const int na = w.get(pa + ".weight").shape(0);
+            const int nb = w.get(pb + ".weight").shape(0);
+            for (const int rows : {1, 2, 3, 4, 6, 8}) {
+                const bool exact = rows > 1;
+                if (rows == 1 && aff) {
+                    continue;
+                }
+                if (delta_warmed.insert({hidden, na, nb, aff ? 1 : 0, qa.bits, qa.group_size, rows}).second) {
+                    auto d = attention_detail::delta_inputs(
+                        w, name, mx::zeros({rows, hidden}, mx::bfloat16), exact);
+                    roots.push_back(std::move(d.a));
+                    roots.push_back(std::move(d.b));
+                }
+            }
+        }
         // MLX binds positions of one or two rows as constants, which needs its own pipeline.
         const auto full = std::find_if(model.layers.begin(), model.layers.end(),
                                        [](const Layer& layer) { return !layer.linear; });
@@ -6777,7 +6804,8 @@ void prewarm_flash_mtp(const Model& model) {
     }
     const RestoreWarmupCounters restore(
         row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
-        fast_hot_weight_calls, dense_stock_m4_projection_calls, flash_decode_moe::counts, flash_decode_moe::router_gemv_calls,
+        attention_detail::multi_qmv::counts, fast_hot_weight_calls, dense_stock_m4_projection_calls,
+        flash_decode_moe::counts, flash_decode_moe::router_gemv_calls,
         flash_decode_moe::router_select_calls, flash_decode_moe::router_softmax_calls,
         flash_hc_v2::calls, flash_hc_v2::write_calls, hc_cross_writes, hc_cross_flushes,
         flash_mtp::totals, flash_mtp::pair_lane_layers, flash_batch_qk_prep::dispatches,
