@@ -330,10 +330,28 @@ inline void finish_weights(BailingModel& model, int shared_size) {
             }
         }
     }
+    const auto pack_mla = [](MlaLayerWeights& m, bool keep_kv_view) {
+        LinearWeight* q_ptr = m.q_a_proj ? &*m.q_a_proj : (m.q_proj ? &*m.q_proj : nullptr);
+        if (!q_ptr) return;
+        const int q_dim = q_ptr->out_dim;
+        const int kv_dim = m.kv_a_proj_with_mqa.out_dim;
+        pack_fp8_parts(m.packed_qkv, std::array{q_ptr, &m.kv_a_proj_with_mqa}, false);
+        if (keep_kv_view && m.packed_qkv.out_dim == q_dim + kv_dim && q_dim % kFp8BlockSize == 0) {
+            m.kv_a_proj_with_mqa = fp8_part_view(m.packed_qkv, q_dim, q_dim + kv_dim);
+            mx::eval(m.kv_a_proj_with_mqa.weight, m.kv_a_proj_with_mqa.scales);
+        }
+    };
     for (auto& layer : model.layers) {
         if (layer.kda) {
             auto& w = *layer.kda;
             pack_fp8_parts(w.qkvfg_proj, std::array{&w.q_proj, &w.k_proj, &w.v_proj, &w.f_proj, &w.g_proj});
+        }
+        if (layer.mla) {
+            pack_mla(*layer.mla, false);
+        }
+        if (layer.dense_mlp) {
+            auto& w = *layer.dense_mlp;
+            pack_fp8_parts(layer.packed_dense_gate_up, std::array{&w.gate_proj, &w.up_proj});
         }
         if (layer.moe) {
             auto& w = *layer.moe;
@@ -341,6 +359,7 @@ inline void finish_weights(BailingModel& model, int shared_size) {
         }
     }
     if (model.mtp) {
+        pack_mla(model.mtp->mla, true);
         auto& w = model.mtp->moe;
         pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
     }

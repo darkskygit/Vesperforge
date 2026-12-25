@@ -458,6 +458,331 @@ void test_mla_kv_prep_fused_0ulp_and_guards() {
         check(bailing_mla_kv_prep_dispatch_count() == h0, "mla_kv_prep cpu zero hits");
         check(memcmp_eq(c_cpu, c_ref) && memcmp_eq(k_cpu, k_ref), "mla_kv_prep cpu 0-ULP");
     }
+    std::puts("PASS mla_kv_prep_fused 0-ULP and guards");
+}
+
+void test_mla_packed_qkv_0ulp_and_vram_parity() {
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(name)) {
+                had = true;
+                old_val = cur;
+            }
+            if (v) setenv(name, v, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, old_val.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    std::mt19937 rng(91234);
+    const int d_in = 256;
+    for (bool use_lora : {true, false}) {
+        for (bool keep_kv_view : {false, true}) {
+            BailingV3Config cfg{};
+            cfg.hidden_size = d_in;
+            cfg.num_heads = 8;
+            cfg.qk_nope_dim = 128;
+            cfg.qk_rope_dim = 64;
+            cfg.kv_lora_rank = 512;
+            cfg.q_lora_rank = use_lora ? std::optional<int>{1536} : std::nullopt;
+            const int q_dim = use_lora ? 1536 : (cfg.num_heads * cfg.qk_head_dim());
+            const int kv_dim = cfg.latent_dim();
+
+            auto [qw, qs] = quantize_fp8_block_128(random_array({q_dim, d_in}, rng, 0.25f));
+            auto [kvw, kvs] = quantize_fp8_block_128(random_array({kv_dim, d_in}, rng, 0.25f));
+            mx::eval(qw, qs, kvw, kvs);
+
+            MlaLayerWeights unpacked;
+            if (use_lora) unpacked.q_a_proj = LinearWeight::make_fp8_block(qw, qs);
+            else unpacked.q_proj = LinearWeight::make_fp8_block(qw, qs);
+            unpacked.kv_a_proj_with_mqa = LinearWeight::make_fp8_block(kvw, kvs);
+
+            MlaLayerWeights packed = unpacked;
+            const size_t bytes_before = packed.nbytes();
+            LinearWeight* q_ptr = use_lora ? &*packed.q_a_proj : &*packed.q_proj;
+            pack_fp8_parts(packed.packed_qkv, std::array{q_ptr, &packed.kv_a_proj_with_mqa}, false);
+            if (keep_kv_view) {
+                packed.kv_a_proj_with_mqa = fp8_part_view(packed.packed_qkv, q_dim, q_dim + kv_dim);
+                mx::eval(packed.kv_a_proj_with_mqa.weight, packed.kv_a_proj_with_mqa.scales);
+            }
+            check(packed.packed_qkv.out_dim == q_dim + kv_dim, "packed_qkv out_dim");
+            check(packed.nbytes() == bytes_before, "packed_qkv delta_nbytes == 0");
+
+            for (int m : {0, 1, 4, 8, 17}) {
+                Array x = m == 0
+                    ? mx::zeros({0, d_in}, mx::bfloat16)
+                    : mx::astype(random_array({m, d_in}, rng, 0.5f), mx::bfloat16);
+                mx::eval(x);
+                auto [q_ref, kv_ref] = mla_project_q_and_kv_a(x, unpacked, cfg, true);
+                {
+                    ScopedEnv en("VESPERFORGE_BAILING_PACKED_MLA_QKV", "1");
+                    const uint64_t h0 = bailing_mla_packed_qkv_dispatch_count();
+                    auto [q_got, kv_got] = mla_project_q_and_kv_a(x, packed, cfg, true);
+                    check(bailing_mla_packed_qkv_dispatch_count() == h0 + 1u, "packed_qkv env=1 hit");
+                    check(memcmp_eq(q_got, q_ref), "packed_qkv q 0-ULP");
+                    check(memcmp_eq(kv_got, kv_ref), "packed_qkv kv_a 0-ULP");
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_BAILING_PACKED_MLA_QKV", "0");
+                    const uint64_t h0 = bailing_mla_packed_qkv_dispatch_count();
+                    auto [q_got, kv_got] = mla_project_q_and_kv_a(x, packed, cfg, true);
+                    check(bailing_mla_packed_qkv_dispatch_count() == h0, "packed_qkv env=0 zero hits");
+                    check(memcmp_eq(q_got, q_ref), "packed_qkv env=0 q 0-ULP");
+                    check(memcmp_eq(kv_got, kv_ref), "packed_qkv env=0 kv_a 0-ULP");
+                }
+                if (keep_kv_view && m > 0) {
+                    Array kv_view_out = linear_project(x, packed.kv_a_proj_with_mqa, true);
+                    check(memcmp_eq(kv_view_out, kv_ref), "packed_qkv mtp kv_a view 0-ULP");
+                }
+            }
+            {
+                Array x = mx::astype(random_array({4, d_in}, rng, 0.5f), mx::bfloat16);
+                mx::eval(x);
+                ScopedEnv en("VESPERFORGE_BAILING_PACKED_MLA_QKV", "1");
+                ScopedDev cpu(mx::Device::cpu);
+                const uint64_t h0 = bailing_mla_packed_qkv_dispatch_count();
+                auto [q_got, kv_got] = mla_project_q_and_kv_a(x, packed, cfg, true);
+                auto [q_ref, kv_ref] = mla_project_q_and_kv_a(x, unpacked, cfg, true);
+                check(bailing_mla_packed_qkv_dispatch_count() == h0, "packed_qkv cpu zero hits");
+                check(memcmp_eq(q_got, q_ref) && memcmp_eq(kv_got, kv_ref), "packed_qkv cpu 0-ULP");
+            }
+        }
+    }
+    std::puts("PASS mla packed_qkv 0-ULP, delta_nbytes=0, and cpu/env=0 guards");
+}
+
+void test_mla_kv_prep_and_rope_spans_0ulp_and_guards() {
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(name)) {
+                had = true;
+                old_val = cur;
+            }
+            if (v) setenv(name, v, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, old_val.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    BailingV3Config cfg{};
+    cfg.num_heads = 8;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.kv_lora_rank = 512;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 6000000.0f;
+    cfg.yarn_factor = 4.0f;
+    cfg.yarn_mscale = 1.0f;
+    cfg.yarn_mscale_all_dim = 0.0f;
+    const int total_d = cfg.kv_lora_rank + cfg.qk_rope_dim;
+    const int qk_dim = cfg.qk_head_dim();
+
+    std::vector<float> w_host(static_cast<size_t>(cfg.kv_lora_rank));
+    for (int i = 0; i < cfg.kv_lora_rank; ++i) {
+        w_host[static_cast<size_t>(i)] = 0.7f + 0.003f * static_cast<float>(i % 97);
+    }
+    const Array w = mx::astype(Array(w_host.data(), {cfg.kv_lora_rank}, mx::float32), mx::bfloat16);
+    mx::eval(w);
+
+    auto ref_kv_spans = [&](const Array& kv_a, std::span<const MlaRopeSpan> spans) -> std::pair<Array, Array> {
+        const int T = kv_a.shape(0);
+        Array c_kv = rms_norm(mx::slice(kv_a, {0, 0}, {T, cfg.kv_lora_rank}), w, cfg.rms_norm_eps);
+        std::vector<Array> kp;
+        int begin = 0;
+        for (const auto& sp : spans) {
+            kp.push_back(apply_interleaved_yarn_rope(
+                mx::slice(kv_a, {begin, cfg.kv_lora_rank}, {sp.end_row, total_d}), sp.start_pos, cfg));
+            begin = sp.end_row;
+        }
+        return {std::move(c_kv), kp.size() == 1 ? std::move(kp[0]) : mx::concatenate(kp, 0)};
+    };
+
+    auto ref_q_spans = [&](const Array& q_pe, std::span<const MlaRopeSpan> spans) -> Array {
+        std::vector<Array> qp;
+        int begin = 0;
+        for (const auto& sp : spans) {
+            qp.push_back(apply_interleaved_yarn_rope(
+                mx::slice(q_pe, {begin, 0, 0}, {sp.end_row, cfg.num_heads, cfg.qk_rope_dim}),
+                sp.start_pos, cfg));
+            begin = sp.end_row;
+        }
+        return qp.size() == 1 ? std::move(qp[0]) : mx::concatenate(qp, 0);
+    };
+
+    // 1. Multi-span W=1..4 with ragged lengths and distinct start positions + row-isolated specials.
+    const std::vector<std::vector<MlaRopeSpan>> span_cases = {
+        {{1, 0}},
+        {{1, 7}, {2, 1025}},
+        {{1, 13}, {2, 4096}, {3, 32768}, {4, 131071}},
+        {{1, 5}, {4, 512}, {6, 2048}, {11, 65536}},
+    };
+    {
+        ScopedEnv en("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "1");
+        for (const auto& spans : span_cases) {
+            const int T = spans.back().end_row;
+            std::vector<uint16_t> kv_bits(static_cast<size_t>(T * total_d));
+            std::vector<float> kv_f(static_cast<size_t>(T * total_d));
+            for (size_t i = 0; i < kv_f.size(); ++i) {
+                kv_f[i] = static_cast<float>(static_cast<int>(i % 41) - 20) * 0.12f;
+            }
+            Array kv_base = mx::astype(Array(kv_f.data(), {T, total_d}, mx::float32), mx::bfloat16);
+            mx::eval(kv_base);
+            std::memcpy(kv_bits.data(), kv_base.data<uint16_t>(), kv_bits.size() * sizeof(uint16_t));
+            // Row 0: finite + -0.0 + true BF16 subnormal (0x0001, 0x8001).
+            kv_bits[0] = 0x8000u;
+            kv_bits[1] = 0x0001u;
+            kv_bits[2] = 0x8001u;
+            kv_bits[static_cast<size_t>(cfg.kv_lora_rank)] = 0x0001u;
+            // Row 1: +/-Inf (isolated).
+            if (T > 1) {
+                kv_bits[static_cast<size_t>(total_d)] = 0x7f80u;
+                kv_bits[static_cast<size_t>(total_d) + 1u] = 0xff80u;
+            }
+            // Row 2: qNaN (isolated so row 0 and row 3 stay finite).
+            if (T > 2) {
+                kv_bits[static_cast<size_t>(2 * total_d) + 3u] = 0x7fc0u;
+                kv_bits[static_cast<size_t>(2 * total_d) + static_cast<size_t>(cfg.kv_lora_rank)] = 0x7fc0u;
+            }
+            Array kv_a = mx::view(Array(kv_bits.data(), {T, total_d}, mx::uint16), mx::bfloat16);
+
+            std::vector<float> q_f(static_cast<size_t>(T * cfg.num_heads * qk_dim));
+            for (size_t i = 0; i < q_f.size(); ++i) {
+                q_f[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.1f;
+            }
+            Array q_h = mx::astype(Array(q_f.data(), {T, cfg.num_heads, qk_dim}, mx::float32), mx::bfloat16);
+            mx::eval(kv_a, q_h);
+            Array q_pe_strided = mx::slice(q_h, {0, 0, cfg.qk_nope_dim}, {T, cfg.num_heads, qk_dim});
+
+            const uint64_t kv_h0 = bailing_mla_kv_prep_dispatch_count();
+            const uint64_t rq_h0 = bailing_yarn_rope_spans_dispatch_count();
+            const uint64_t rs_h0 = bailing_yarn_rope_strided_dispatch_count();
+            auto [c_got, k_got] = mla_kv_prep_spans_fused(kv_a, w, spans, cfg);
+            Array q_got = apply_interleaved_yarn_rope_spans(q_pe_strided, spans, cfg, false);
+            check(bailing_mla_kv_prep_dispatch_count() == kv_h0 + 1u, "kv_prep_spans hit");
+            check(bailing_yarn_rope_spans_dispatch_count() == rq_h0 + 1u, "rope_spans hit");
+            check(bailing_yarn_rope_strided_dispatch_count() == rs_h0 + 1u, "rope_spans strided hit");
+
+            auto [c_ref, k_ref] = ref_kv_spans(kv_a, spans);
+            Array q_ref = ref_q_spans(q_pe_strided, spans);
+            check(memcmp_eq(c_got, c_ref), "kv_prep_spans c_kv 0-ULP");
+            check(memcmp_eq(k_got, k_ref), "kv_prep_spans k_pe 0-ULP");
+            check(memcmp_eq(q_got, q_ref), "rope_spans q_pe 0-ULP");
+        }
+
+        // 2. Empty input guard (T == 0 -> 0 hits).
+        const uint64_t kv_empty0 = bailing_mla_kv_prep_dispatch_count();
+        const uint64_t rq_empty0 = bailing_yarn_rope_spans_dispatch_count();
+        auto [c_e, k_e] = mla_kv_prep_spans_fused(mx::zeros({0, total_d}, mx::bfloat16), w, {}, cfg);
+        Array q_e = apply_interleaved_yarn_rope_spans(
+            mx::zeros({0, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16), {}, cfg, false);
+        check(bailing_mla_kv_prep_dispatch_count() == kv_empty0, "kv_prep_spans empty zero hits");
+        check(bailing_yarn_rope_spans_dispatch_count() == rq_empty0, "rope_spans empty zero hits");
+        check(c_e.shape() == mx::Shape({0, cfg.kv_lora_rank}) &&
+              k_e.shape() == mx::Shape({0, cfg.qk_rope_dim}) &&
+              q_e.shape() == mx::Shape({0, cfg.num_heads, cfg.qk_rope_dim}),
+              "empty span shapes");
+
+        // 3. 4B non-16B aligned mx::slice view (2 BF16 elements = 4 bytes offset).
+        Array padded = mx::astype(
+            mx::random::normal({1, total_d + 4}, mx::float32, mx::random::key(9911)), mx::bfloat16);
+        mx::eval(padded);
+        Array kv_4b = mx::slice(padded, {0, 2}, {1, 2 + total_d});
+        const std::array<MlaRopeSpan, 1> sp1{MlaRopeSpan{1, 23}};
+        auto [c_4b, k_4b] = mla_kv_prep_spans_fused(kv_4b, w, sp1, cfg);
+        auto [c_4b_ref, k_4b_ref] = ref_kv_spans(kv_4b, sp1);
+        check(memcmp_eq(c_4b, c_4b_ref) && memcmp_eq(k_4b, k_4b_ref), "kv_prep 4B-offset slice 0-ULP");
+
+        // 4. Non-default dtype (float32) fallback -> 0 hits.
+        Array kv_f32 = mx::random::normal({4, total_d}, mx::float32, mx::random::key(9912));
+        Array q_f32 = mx::random::normal({4, cfg.num_heads, cfg.qk_rope_dim}, mx::float32, mx::random::key(9913));
+        mx::eval(kv_f32, q_f32);
+        const std::array<MlaRopeSpan, 4> sp4{
+            MlaRopeSpan{1, 3}, MlaRopeSpan{2, 9}, MlaRopeSpan{3, 27}, MlaRopeSpan{4, 81}};
+        const uint64_t kv_f0 = bailing_mla_kv_prep_dispatch_count();
+        const uint64_t rq_f0 = bailing_yarn_rope_spans_dispatch_count();
+        auto [cf, kf] = mla_kv_prep_spans_fused(kv_f32, w, sp4, cfg);
+        Array qf = apply_interleaved_yarn_rope_spans(q_f32, sp4, cfg, false);
+        check(bailing_mla_kv_prep_dispatch_count() == kv_f0, "kv_prep f32 zero hits");
+        check(bailing_yarn_rope_spans_dispatch_count() == rq_f0, "rope_spans f32 zero hits");
+        auto [cf_ref, kf_ref] = ref_kv_spans(kv_f32, sp4);
+        Array qf_ref = ref_q_spans(q_f32, sp4);
+        check(memcmp_eq(cf, cf_ref) && memcmp_eq(kf, kf_ref) && memcmp_eq(qf, qf_ref),
+              "non-default f32 fallback parity");
+    }
+
+    // 5. env=0 and CPU fallback negative guards.
+    Array kv4 = mx::astype(
+        mx::random::normal({4, total_d}, mx::float32, mx::random::key(9914)), mx::bfloat16);
+    Array q4 = mx::astype(
+        mx::random::normal({4, cfg.num_heads, cfg.qk_rope_dim}, mx::float32, mx::random::key(9915)),
+        mx::bfloat16);
+    mx::eval(kv4, q4);
+    const std::array<MlaRopeSpan, 4> sp4{
+        MlaRopeSpan{1, 11}, MlaRopeSpan{2, 22}, MlaRopeSpan{3, 33}, MlaRopeSpan{4, 44}};
+    {
+        ScopedEnv dis("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "0");
+        const uint64_t kv0 = bailing_mla_kv_prep_dispatch_count();
+        const uint64_t rq0 = bailing_yarn_rope_spans_dispatch_count();
+        auto [c_o, k_o] = mla_kv_prep_spans_fused(kv4, w, sp4, cfg);
+        Array q_o = apply_interleaved_yarn_rope_spans(q4, sp4, cfg, false);
+        check(bailing_mla_kv_prep_dispatch_count() == kv0, "kv_prep_spans env=0 zero hits");
+        check(bailing_yarn_rope_spans_dispatch_count() == rq0, "rope_spans env=0 zero hits");
+        auto [c_r, k_r] = ref_kv_spans(kv4, sp4);
+        Array q_r = ref_q_spans(q4, sp4);
+        check(memcmp_eq(c_o, c_r) && memcmp_eq(k_o, k_r) && memcmp_eq(q_o, q_r), "env=0 spans 0-ULP");
+    }
+    {
+        ScopedEnv en("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP", "1");
+        ScopedDev cpu(mx::Device::cpu);
+        const uint64_t kv0 = bailing_mla_kv_prep_dispatch_count();
+        const uint64_t rq0 = bailing_yarn_rope_spans_dispatch_count();
+        auto [c_o, k_o] = mla_kv_prep_spans_fused(kv4, w, sp4, cfg);
+        Array q_o = apply_interleaved_yarn_rope_spans(q4, sp4, cfg, false);
+        check(bailing_mla_kv_prep_dispatch_count() == kv0, "kv_prep_spans cpu zero hits");
+        check(bailing_yarn_rope_spans_dispatch_count() == rq0, "rope_spans cpu zero hits");
+        auto [c_r, k_r] = ref_kv_spans(kv4, sp4);
+        Array q_r = ref_q_spans(q4, sp4);
+        check(memcmp_eq(c_o, c_r) && memcmp_eq(k_o, k_r) && memcmp_eq(q_o, q_r), "cpu spans 0-ULP");
+    }
+    std::puts("PASS mla multi-span kv_prep and q_pe yarn_rope 0-ULP, 4B-slice, row-isolated NaN/subnormal, and guards");
 }
 
 }  // namespace
@@ -479,6 +804,8 @@ int main(int argc, char** argv) {
         const auto swap_start = swap_bytes();
         test_q8_single_buffer_dequant(rng);
         test_mla_kv_prep_fused_0ulp_and_guards();
+        test_mla_packed_qkv_0ulp_and_vram_parity();
+        test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
                              {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);

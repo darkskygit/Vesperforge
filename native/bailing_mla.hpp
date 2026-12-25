@@ -23,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -44,6 +45,7 @@ struct MlaLayerWeights {
     std::optional<LinearWeight> q_proj;
 
     LinearWeight kv_a_proj_with_mqa;  // [576, D] (tail block: 64 rows in FP8 block 4)
+    LinearWeight packed_qkv;          // Packed [q_a_proj|q_proj, kv_a_proj_with_mqa] FP8 weights
     Array kv_a_layernorm;             // [512] BF16
     LinearWeight kv_b_proj;           // [H * (qk_nope_dim + v_head_dim), 512]
     LinearWeight g_proj;              // [H, D] (BF16 in trunk, FP8 tail block in MTP)
@@ -66,12 +68,17 @@ struct MlaLayerWeights {
     }
 
     size_t nbytes() const {
-        size_t total = kv_a_proj_with_mqa.nbytes() + kv_a_layernorm.nbytes() +
-                       kv_b_proj.nbytes() + g_proj.nbytes() + dense.nbytes();
-        if (q_a_proj) total += q_a_proj->nbytes();
+        size_t total = kv_a_layernorm.nbytes() + kv_b_proj.nbytes() +
+                       g_proj.nbytes() + dense.nbytes();
+        if (packed_qkv.out_dim != 0) {
+            total += packed_qkv.nbytes();
+        } else {
+            total += kv_a_proj_with_mqa.nbytes();
+            if (q_a_proj) total += q_a_proj->nbytes();
+            if (q_proj) total += q_proj->nbytes();
+        }
         if (q_a_layernorm) total += q_a_layernorm->nbytes();
         if (q_b_proj) total += q_b_proj->nbytes();
-        if (q_proj) total += q_proj->nbytes();
         return total;
     }
 };
@@ -341,9 +348,15 @@ inline bool bailing_yarn_rope_strided_eligible(const Array& x) {
     return !bailing_yarn_rope_is_row_contiguous(x.shape(), strides);
 }
 
-inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
-                                               const Array& inv_freq, float cos_sin_scale,
-                                               bool transpose_ht) {
+struct MlaRopeSpan {
+    int end_row;
+    int start_pos;
+};
+
+inline Array apply_interleaved_yarn_rope_spans_metal(const Array& x,
+                                                     std::span<const MlaRopeSpan> spans,
+                                                     const Array& inv_freq, float cos_sin_scale,
+                                                     bool transpose_ht) {
     static const auto contig_kernel = vf::metal_kernel(
         "vf_bailing_yarn_rope_bf16",
         {"x", "inv_freq", "params_i", "params_f"},
@@ -351,15 +364,23 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
         R"metal(
         #pragma clang fp contract(off)
         const uint k = thread_position_in_threadgroup.x;
-        const uint t = threadgroup_position_in_grid.x;
-        const uint h = threadgroup_position_in_grid.y;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint h = threadgroup_position_in_grid.z;
         const uint T = uint(params_i[0]);
         const uint H = uint(params_i[1]);
         const uint half_d = uint(params_i[2]);
-        const int start_pos = params_i[3];
         if (t >= T || h >= H || k >= half_d) return;
 
-        const float pos = float(start_pos + int(t));
+        int span_begin = 0;
+        int span_pos = params_i[8];
+        const int t_i = int(t);
+        const int n_spans = params_i[3];
+        if (n_spans > 1) {
+            if (t_i >= params_i[4]) { span_begin = params_i[4]; span_pos = params_i[9]; }
+            if (n_spans > 2 && t_i >= params_i[5]) { span_begin = params_i[5]; span_pos = params_i[10]; }
+            if (n_spans > 3 && t_i >= params_i[6]) { span_begin = params_i[6]; span_pos = params_i[11]; }
+        }
+        const float pos = float(span_pos + (t_i - span_begin));
         const float angle = pos * inv_freq[k];
         const float cs = params_f[0];
         const float c = metal::precise::cos(angle) * cs;
@@ -389,15 +410,23 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
         R"metal(
         #pragma clang fp contract(off)
         const uint k = thread_position_in_threadgroup.x;
-        const uint t = threadgroup_position_in_grid.x;
-        const uint h = threadgroup_position_in_grid.y;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint h = threadgroup_position_in_grid.z;
         const uint T = uint(params_i[0]);
         const uint H = uint(params_i[1]);
         const uint half_d = uint(params_i[2]);
-        const int start_pos = params_i[3];
         if (t >= T || h >= H || k >= half_d) return;
 
-        const float pos = float(start_pos + int(t));
+        int span_begin = 0;
+        int span_pos = params_i[8];
+        const int t_i = int(t);
+        const int n_spans = params_i[3];
+        if (n_spans > 1) {
+            if (t_i >= params_i[4]) { span_begin = params_i[4]; span_pos = params_i[9]; }
+            if (n_spans > 2 && t_i >= params_i[5]) { span_begin = params_i[5]; span_pos = params_i[10]; }
+            if (n_spans > 3 && t_i >= params_i[6]) { span_begin = params_i[6]; span_pos = params_i[11]; }
+        }
+        const float pos = float(span_pos + (t_i - span_begin));
         const float angle = pos * inv_freq[k];
         const float cs = params_f[0];
         const float c = metal::precise::cos(angle) * cs;
@@ -431,8 +460,13 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
     const int num_heads = x.ndim() == 3 ? x.shape(1) : 1;
     const int rope_dim = x.shape(-1);
     const int half_d = rope_dim / 2;
-    const std::array<int32_t, 4> pi{seq_len, num_heads, half_d, start_pos};
-    Array params_i(pi.data(), {4}, mx::int32);
+    std::array<int32_t, 12> pi{seq_len, num_heads, half_d, static_cast<int32_t>(spans.size()),
+                               seq_len, seq_len, seq_len, seq_len, 0, 0, 0, 0};
+    for (size_t i = 0; i < spans.size(); ++i) {
+        pi[4 + i] = spans[i].end_row;
+        pi[8 + i] = spans[i].start_pos;
+    }
+    Array params_i(pi.data(), {12}, mx::int32);
     Array params_f(&cos_sin_scale, {1}, mx::float32);
     Array inv_c = mx::contiguous(inv_freq);
 
@@ -443,7 +477,7 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
     if (bailing_yarn_rope_strided_eligible(x)) {
         bailing_yarn_rope_strided_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
         return strided_kernel({x, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
-                              {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
+                              {half_d, seq_len, num_heads}, {half_d, 1, 1},
                               {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3},
                                {"NDIM", static_cast<int>(x.ndim())}},
                               std::nullopt, false, {})[0];
@@ -451,9 +485,164 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
 
     Array x_c = mx::contiguous(x);
     return contig_kernel({x_c, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
-                         {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
+                         {half_d, seq_len, num_heads}, {half_d, 1, 1},
                          {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3}},
                          std::nullopt, false, {})[0];
+}
+
+inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
+                                               const Array& inv_freq, float cos_sin_scale,
+                                               bool transpose_ht) {
+    const std::array<MlaRopeSpan, 1> span{MlaRopeSpan{x.shape(0), start_pos}};
+    return apply_interleaved_yarn_rope_spans_metal(x, span, inv_freq, cos_sin_scale, transpose_ht);
+}
+
+inline bool bailing_mla_packed_qkv_enabled() {
+    // Select separate q and kv_a projections with VESPERFORGE_BAILING_PACKED_MLA_QKV=0.
+    const char* value = std::getenv("VESPERFORGE_BAILING_PACKED_MLA_QKV");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline std::atomic<uint64_t>& bailing_mla_packed_qkv_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_packed_qkv_dispatch_count() {
+    return bailing_mla_packed_qkv_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::pair<Array, Array> mla_project_q_and_kv_a(const Array& x,
+                                                      const MlaLayerWeights& weights,
+                                                      const BailingV3Config& config,
+                                                      bool exact_lanes) {
+    const int q_dim = config.q_lora_rank.has_value()
+        ? *config.q_lora_rank
+        : config.num_heads * config.qk_head_dim();
+    const int kv_dim = config.latent_dim();
+    if (weights.packed_qkv.out_dim == q_dim + kv_dim && q_dim % kFp8BlockSize == 0) {
+        if (!bailing_mla_packed_qkv_enabled() || mx::default_device() != mx::Device::gpu) {
+            return {linear_project(x, fp8_part_view(weights.packed_qkv, 0, q_dim), exact_lanes),
+                    linear_project(x, fp8_part_view(weights.packed_qkv, q_dim, q_dim + kv_dim),
+                                   exact_lanes)};
+        }
+        if (!exact_lanes && x.shape(0) >= 16) {
+            const bool q_fast = size_t(q_dim) * weights.packed_qkv.in_dim * sizeof(uint16_t) <=
+                                fp8_prefill_budget;
+            const bool kv_fast = size_t(kv_dim) * weights.packed_qkv.in_dim * sizeof(uint16_t) <=
+                                 fp8_prefill_budget;
+            if (q_fast || kv_fast) {
+                return {linear_project(x, fp8_part_view(weights.packed_qkv, 0, q_dim), false),
+                        linear_project(x, fp8_part_view(weights.packed_qkv, q_dim, q_dim + kv_dim),
+                                       false)};
+            }
+        }
+        bailing_mla_packed_qkv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        auto [q_in, kv_a] = fp8_block_split2_metal(
+            x, weights.packed_qkv.weight, weights.packed_qkv.scales, q_dim);
+        return {std::move(q_in), std::move(kv_a)};
+    }
+    if (config.q_lora_rank.has_value()) {
+        if (!weights.q_a_proj) {
+            throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
+        }
+        return {linear_project(x, *weights.q_a_proj, exact_lanes),
+                linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes)};
+    }
+    if (!weights.q_proj) {
+        throw std::invalid_argument("air MLA requires q_proj");
+    }
+    return {linear_project(x, *weights.q_proj, exact_lanes),
+            linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes)};
+}
+
+inline std::atomic<uint64_t>& bailing_yarn_rope_spans_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_yarn_rope_spans_dispatch_count() {
+    return bailing_yarn_rope_spans_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline bool bailing_mla_kv_prep_enabled() {
+    // Select stock slice, RMSNorm, and YaRN RoPE with VESPERFORGE_BAILING_FUSED_MLA_KV_PREP=0.
+    const char* value = std::getenv("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
+                                         const BailingV3Config& config,
+                                         bool transpose_ht = false);
+
+// Apply odd-even interleaved YaRN RoPE across 1..4 contiguous row spans with distinct
+// start positions in one 3D Metal dispatch. Matches per-span apply_interleaved_yarn_rope at 0 ULP.
+inline Array apply_interleaved_yarn_rope_spans(const Array& x,
+                                               std::span<const MlaRopeSpan> spans,
+                                               const BailingV3Config& config,
+                                               bool transpose_ht = false) {
+    const int seq_len = x.ndim() >= 2 ? x.shape(0) : 0;
+    const int rope_dim = config.qk_rope_dim;
+    const int half = rope_dim / 2;
+    const mx::Shape out_shape = (transpose_ht && x.ndim() == 3)
+        ? mx::Shape{x.shape(1), seq_len, rope_dim}
+        : x.shape();
+    if (seq_len == 0) {
+        return mx::zeros(out_shape, x.dtype());
+    }
+    if (spans.empty() || spans.size() > 4) {
+        throw std::invalid_argument("apply_interleaved_yarn_rope_spans supports 1..4 spans");
+    }
+    int prev_end = 0;
+    for (const auto& sp : spans) {
+        if (sp.end_row < prev_end || sp.end_row > seq_len) {
+            throw std::invalid_argument("invalid RoPE span boundary");
+        }
+        prev_end = sp.end_row;
+    }
+    if (prev_end != seq_len) {
+        throw std::invalid_argument("RoPE spans must cover all rows");
+    }
+
+    const auto fallback = [&]() -> Array {
+        if (spans.size() == 1) {
+            return apply_interleaved_yarn_rope(x, spans[0].start_pos, config, transpose_ht);
+        }
+        std::vector<Array> parts;
+        parts.reserve(spans.size());
+        int begin = 0;
+        for (const auto& sp : spans) {
+            if (sp.end_row == begin) continue;
+            Array seg = x.ndim() == 3
+                ? mx::slice(x, {begin, 0, 0}, {sp.end_row, x.shape(1), rope_dim})
+                : mx::slice(x, {begin, 0}, {sp.end_row, rope_dim});
+            parts.push_back(apply_interleaved_yarn_rope(seg, sp.start_pos, config, false));
+            begin = sp.end_row;
+        }
+        Array out = parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
+        if (transpose_ht && x.ndim() == 3) {
+            return mx::contiguous(mx::transpose(out, {1, 0, 2}));
+        }
+        return out;
+    };
+
+    if (!bailing_fused_ops_enabled() || !bailing_mla_kv_prep_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 ||
+        (x.ndim() != 2 && x.ndim() != 3) ||
+        x.shape(-1) != rope_dim ||
+        rope_dim < 16 || (rope_dim % 2) != 0 || half > 128 ||
+        (x.ndim() == 3 && x.shape(1) <= 0)) {
+        return fallback();
+    }
+
+    auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(config);
+    if (inv_freq.size() < 8) {
+        return fallback();
+    }
+
+    bailing_yarn_rope_spans_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return apply_interleaved_yarn_rope_spans_metal(x, spans, inv_freq, cos_sin_scale, transpose_ht);
 }
 
 // Apply odd-even interleaved YaRN RoPE to x [T, ..., rope_dim] at positions
@@ -461,7 +650,7 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
 // returns [H, T, D] directly.
 inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
                                          const BailingV3Config& config,
-                                         bool transpose_ht = false) {
+                                         bool transpose_ht) {
     const int seq_len = x.shape(0);
     const int rope_dim = config.qk_rope_dim;
     const int half = rope_dim / 2;
@@ -971,27 +1160,51 @@ struct PauseMlaKvPrepDispatchCounter {
     }
 };
 
-inline bool bailing_mla_kv_prep_enabled() {
-    // Select stock slice, RMSNorm, and YaRN RoPE with VESPERFORGE_BAILING_FUSED_MLA_KV_PREP=0.
-    const char* value = std::getenv("VESPERFORGE_BAILING_FUSED_MLA_KV_PREP");
-    return !(value && std::string_view(value) == "0");
-}
-
-// Fused MLA kv_a [T, r_kv + rope_dim] split, RMSNorm(c_kv), and interleaved YaRN RoPE(k_pe).
-inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
-                                                 const Array& kv_a_layernorm,
-                                                 int start_pos,
-                                                 const BailingV3Config& config) {
+// Fused MLA kv_a [T, r_kv + rope_dim] split, RMSNorm(c_kv), and multi-span interleaved YaRN RoPE(k_pe).
+inline std::pair<Array, Array> mla_kv_prep_spans_fused(const Array& kv_a,
+                                                       const Array& kv_a_layernorm,
+                                                       std::span<const MlaRopeSpan> spans,
+                                                       const BailingV3Config& config) {
     const int seq_len = kv_a.ndim() == 2 ? kv_a.shape(0) : 0;
     const int r_kv = config.kv_lora_rank;
     const int rope_dim = config.qk_rope_dim;
     const int half_d = rope_dim / 2;
 
+    if (kv_a.ndim() == 2 && seq_len == 0) {
+        return {mx::zeros({0, r_kv}, kv_a.dtype()), mx::zeros({0, rope_dim}, kv_a.dtype())};
+    }
+    if (spans.empty() || spans.size() > 4) {
+        throw std::invalid_argument("mla_kv_prep_spans_fused supports 1..4 spans");
+    }
+    int prev_end = 0;
+    for (const auto& sp : spans) {
+        if (sp.end_row < prev_end || sp.end_row > seq_len) {
+            throw std::invalid_argument("invalid MLA KV prep span boundary");
+        }
+        prev_end = sp.end_row;
+    }
+    if (prev_end != seq_len) {
+        throw std::invalid_argument("MLA KV prep spans must cover all rows");
+    }
+
     const auto fallback = [&]() -> std::pair<Array, Array> {
         Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
         Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
         Array c_kv = rms_norm(c_kv_raw, kv_a_layernorm, config.rms_norm_eps);
-        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
+        if (spans.size() == 1) {
+            Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, spans[0].start_pos, config);
+            return {std::move(c_kv), std::move(k_pe_rot)};
+        }
+        std::vector<Array> k_parts;
+        k_parts.reserve(spans.size());
+        int begin = 0;
+        for (const auto& sp : spans) {
+            if (sp.end_row == begin) continue;
+            Array seg = mx::slice(k_pe_raw, {begin, 0}, {sp.end_row, rope_dim});
+            k_parts.push_back(apply_interleaved_yarn_rope(seg, sp.start_pos, config));
+            begin = sp.end_row;
+        }
+        Array k_pe_rot = k_parts.size() == 1 ? std::move(k_parts[0]) : mx::concatenate(k_parts, 0);
         return {std::move(c_kv), std::move(k_pe_rot)};
     };
 
@@ -1009,8 +1222,6 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
 
     const int tg = bailing_rms_norm_metal_tg(r_kv);
     if (half_d > tg || (tg > 512 && !rms_norm_metal_1024_launches()) ||
-        static_cast<size_t>(seq_len) * static_cast<size_t>(tg) >
-            static_cast<size_t>(std::numeric_limits<int>::max()) ||
         !is_known_row_contiguous(kv_a) ||
         !is_known_row_contiguous(kv_a_layernorm)) {
         return fallback();
@@ -1027,14 +1238,13 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
         {"c_kv", "k_pe_rot"},
         R"metal(
         #pragma clang fp contract(off)
-        const uint row = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
         const uint tid = thread_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint T = uint(params_i[0]);
         const uint R_KV = uint(params_i[1]);
         const uint HALF_D = uint(params_i[2]);
-        const int start_pos = params_i[3];
         const uint TG = threads_per_threadgroup.x;
         if (row >= T) return;
 
@@ -1078,7 +1288,16 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
         }
 
         if (tid < HALF_D) {
-            const float pos = float(start_pos + int(row));
+            int span_begin = 0;
+            int span_pos = params_i[8];
+            const int r_i = int(row);
+            const int n_spans = params_i[3];
+            if (n_spans > 1) {
+                if (r_i >= params_i[4]) { span_begin = params_i[4]; span_pos = params_i[9]; }
+                if (n_spans > 2 && r_i >= params_i[5]) { span_begin = params_i[5]; span_pos = params_i[10]; }
+                if (n_spans > 3 && r_i >= params_i[6]) { span_begin = params_i[6]; span_pos = params_i[11]; }
+            }
+            const float pos = float(span_pos + (r_i - span_begin));
             const float angle = pos * inv_freq[tid];
             const float cs = params_f[0];
             const float c = metal::precise::cos(angle) * cs;
@@ -1096,9 +1315,14 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
         "",
         true);
 
-    const std::array<int32_t, 8> pi{seq_len, r_kv, half_d, start_pos, 0, 0, 0, 0};
+    std::array<int32_t, 12> pi{seq_len, r_kv, half_d, static_cast<int32_t>(spans.size()),
+                               seq_len, seq_len, seq_len, seq_len, 0, 0, 0, 0};
+    for (size_t i = 0; i < spans.size(); ++i) {
+        pi[4 + i] = spans[i].end_row;
+        pi[8 + i] = spans[i].start_pos;
+    }
     const std::array<float, 8> pf{cos_sin_scale, config.rms_norm_eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    Array params_i(pi.data(), {8}, mx::int32);
+    Array params_i(pi.data(), {12}, mx::int32);
     Array params_f(pf.data(), {8}, mx::float32);
     Array inv_c = mx::contiguous(inv_freq);
 
@@ -1109,13 +1333,23 @@ inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
         {kv_a, kv_a_layernorm, inv_c, params_i, params_f},
         {{seq_len, r_kv}, {seq_len, rope_dim}},
         {mx::bfloat16, mx::bfloat16},
-        {seq_len * tg, 1, 1},
+        {tg, seq_len, 1},
         {tg, 1, 1},
         {},
         std::nullopt,
         false,
         {});
     return {std::move(outs[0]), std::move(outs[1])};
+}
+
+// Fused MLA kv_a [T, r_kv + rope_dim] split, RMSNorm(c_kv), and interleaved YaRN RoPE(k_pe).
+inline std::pair<Array, Array> mla_kv_prep_fused(const Array& kv_a,
+                                                 const Array& kv_a_layernorm,
+                                                 int start_pos,
+                                                 const BailingV3Config& config) {
+    const int seq_len = kv_a.ndim() == 2 ? kv_a.shape(0) : 0;
+    const std::array<MlaRopeSpan, 1> span{MlaRopeSpan{seq_len, start_pos}};
+    return mla_kv_prep_spans_fused(kv_a, kv_a_layernorm, span, config);
 }
 
 // Forward pass for one Head-Wise Gated MLA layer.
@@ -1135,28 +1369,24 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     const int rope_dim = config.qk_rope_dim;
     const int r_kv = config.kv_lora_rank;
 
-    // 1. Parameterized Q projection (Q-LoRA for flash, direct q_proj for air).
+    // 1. Parameterized Q + latent KV_a projection (Q-LoRA for flash, direct q_proj for air).
+    auto [q_in, kv_a] = mla_project_q_and_kv_a(x, weights, config, exact_lanes);
     Array q_flat = Array(0.0f);
     if (config.q_lora_rank.has_value()) {
-        if (!weights.q_a_proj || !weights.q_a_layernorm || !weights.q_b_proj) {
+        if (!weights.q_a_layernorm || !weights.q_b_proj) {
             throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
         }
-        Array qa = linear_project(x, *weights.q_a_proj, exact_lanes);
-        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        Array qa_norm = rms_norm(q_in, *weights.q_a_layernorm, config.rms_norm_eps);
         q_flat = linear_project(qa_norm, *weights.q_b_proj, exact_lanes);
     } else {
-        if (!weights.q_proj) {
-            throw std::invalid_argument("air MLA requires q_proj");
-        }
-        q_flat = linear_project(x, *weights.q_proj, exact_lanes);
+        q_flat = std::move(q_in);
     }
 
     Array q_h = mx::reshape(q_flat, {seq_len, num_heads, qk_dim});
     Array q_nope = mx::slice(q_h, {0, 0, 0}, {seq_len, num_heads, nope_dim});
     Array q_pe = mx::slice(q_h, {0, 0, nope_dim}, {seq_len, num_heads, qk_dim});
 
-    // 2. Latent KV compression [576, D] -> split (512, 64) + RMSNorm(512) + YaRN RoPE(64).
-    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
+    // 2. Latent KV split (512, 64) + RMSNorm(512) + YaRN RoPE(64).
     auto [c_kv, k_pe_rot] = mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, start_pos, config);
 
     const bool use_flash = (path == MlaExecPath::auto_select && !exact_lanes && seq_len > 8 &&
@@ -1223,26 +1453,22 @@ inline Array mla_layer_forward_mrope(const Array& x, const MlaLayerWeights& weig
     const int rope_dim = config.qk_rope_dim;
     const int r_kv = config.kv_lora_rank;
 
+    auto [q_in, kv_a] = mla_project_q_and_kv_a(x, weights, config, true);
     Array q_flat = Array(0.0f);
     if (config.q_lora_rank.has_value()) {
-        if (!weights.q_a_proj || !weights.q_a_layernorm || !weights.q_b_proj) {
+        if (!weights.q_a_layernorm || !weights.q_b_proj) {
             throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
         }
-        Array qa = linear_project(x, *weights.q_a_proj, true);
-        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        Array qa_norm = rms_norm(q_in, *weights.q_a_layernorm, config.rms_norm_eps);
         q_flat = linear_project(qa_norm, *weights.q_b_proj, true);
     } else {
-        if (!weights.q_proj) {
-            throw std::invalid_argument("air MLA requires q_proj");
-        }
-        q_flat = linear_project(x, *weights.q_proj, true);
+        q_flat = std::move(q_in);
     }
 
     Array q_h = mx::reshape(q_flat, {seq_len, num_heads, qk_dim});
     Array q_nope = mx::slice(q_h, {0, 0, 0}, {seq_len, num_heads, nope_dim});
     Array q_pe = mx::slice(q_h, {0, 0, nope_dim}, {seq_len, num_heads, qk_dim});
 
-    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, true);
     Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
     Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
     Array c_kv = rms_norm(c_kv_raw, weights.kv_a_layernorm, config.rms_norm_eps);

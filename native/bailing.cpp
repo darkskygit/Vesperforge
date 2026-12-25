@@ -16,6 +16,17 @@ namespace vf::bailing {
 
 namespace {
 
+inline Array bailing_dense_mlp_forward(const Array& x, const BailingLayerWeights& lw,
+                                       float swiglu_limit, bool exact_lanes) {
+    const auto& w = *lw.dense_mlp;
+    if (lw.packed_dense_gate_up.out_dim == 0) {
+        return dense_mlp_forward(x, w, swiglu_limit, exact_lanes);
+    }
+    auto [g, u] = project_fp8_parts(
+        x, lw.packed_dense_gate_up, std::array{&w.gate_proj, &w.up_proj}, exact_lanes);
+    return linear_project(clip_swiglu(g, u, swiglu_limit), w.down_proj, exact_lanes);
+}
+
 inline Array embed_tokens(const Array& word_embeddings, std::span<const int32_t> tokens) {
     Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
     return mx::take(word_embeddings, ids, 0);
@@ -112,33 +123,30 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
     const int r_kv = config.kv_lora_rank;
 
     // Shared-weight batched Q, KV_a, and gate projections across all W lanes.
+    auto [q_in, kv_a] = mla_project_q_and_kv_a(x, weights, config, exact_lanes);
     Array q_flat = Array(0.0f);
     if (config.q_lora_rank.has_value()) {
-        Array qa = linear_project(x, *weights.q_a_proj, exact_lanes);
-        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        Array qa_norm = rms_norm(q_in, *weights.q_a_layernorm, config.rms_norm_eps);
         q_flat = linear_project(qa_norm, *weights.q_b_proj, exact_lanes);
     } else {
-        q_flat = linear_project(x, *weights.q_proj, exact_lanes);
+        q_flat = std::move(q_in);
     }
 
-    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
-    std::optional<std::pair<Array, Array>> single_kv_prep;
-    Array c_kv_all_lanes(0.0f);
-    Array k_pe_all_lanes(0.0f);
-    if (width == 1) {
-        single_kv_prep.emplace(
-            mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, sessions[0]->rope_pos(), config));
-    } else {
-        c_kv_all_lanes = rms_norm(
-            mx::slice(kv_a, {0, 0}, {width, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
-        k_pe_all_lanes = mx::slice(kv_a, {0, r_kv}, {width, r_kv + rope_dim});
+    std::array<MlaRopeSpan, 4> spans{};
+    for (int lane = 0; lane < width; ++lane) {
+        spans[static_cast<size_t>(lane)] = {lane + 1, sessions[static_cast<size_t>(lane)]->rope_pos()};
     }
+    const std::span<const MlaRopeSpan> span_view(spans.data(), static_cast<size_t>(width));
+    auto [c_kv_all_lanes, k_pe_rot_all_lanes] =
+        mla_kv_prep_spans_fused(kv_a, weights.kv_a_layernorm, span_view, config);
     Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, exact_lanes, mx::float32));
 
     auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
     Array w_uv_t = mla_cached_w_uv_t(weights, config);
     const float scale = mla_softmax_scale(config);
     Array q_h_all = mx::reshape(q_flat, {width, num_heads, qk_dim});
+    Array q_pe_rot_all = apply_interleaved_yarn_rope_spans(
+        mx::slice(q_h_all, {0, 0, nope_dim}, {width, num_heads, qk_dim}), span_view, config, false);
 
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(static_cast<size_t>(width));
@@ -146,20 +154,18 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
         auto* sess = sessions[static_cast<size_t>(lane)];
         auto& kv_pool = sess->mla_kv(layer);
         const int kv_pos = sess->position();
-        const int rope_pos = sess->rope_pos();
 
         Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
-        Array q_pe = mx::slice(q_h_all, {lane, 0, nope_dim}, {lane + 1, num_heads, qk_dim});
-        Array c_kv = single_kv_prep
-            ? single_kv_prep->first
+        Array q_pe_rot = width == 1
+            ? q_pe_rot_all
+            : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
+        Array c_kv = width == 1
+            ? c_kv_all_lanes
             : mx::slice(c_kv_all_lanes, {lane, 0}, {lane + 1, r_kv});
+        Array k_pe_rot = width == 1
+            ? k_pe_rot_all_lanes
+            : mx::slice(k_pe_rot_all_lanes, {lane, 0}, {lane + 1, rope_dim});
         Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
-
-        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, rope_pos, config);
-        Array k_pe_rot = single_kv_prep
-            ? single_kv_prep->second
-            : apply_interleaved_yarn_rope(
-                mx::slice(k_pe_all_lanes, {lane, 0}, {lane + 1, rope_dim}), rope_pos, config);
 
         kv_pool.append(c_kv, k_pe_rot);
 
@@ -393,25 +399,30 @@ inline Array mla_layer_draft_batch(const Array& x, const MlaLayerWeights& weight
     const int rope_dim = config.qk_rope_dim;
     const int r_kv = config.kv_lora_rank;
 
+    auto [q_in, kv_a] = mla_project_q_and_kv_a(x, weights, config, true);
     Array q_flat = Array(0.0f);
     if (config.q_lora_rank.has_value()) {
-        Array qa = linear_project(x, *weights.q_a_proj, true);
-        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        Array qa_norm = rms_norm(q_in, *weights.q_a_layernorm, config.rms_norm_eps);
         q_flat = linear_project(qa_norm, *weights.q_b_proj, true);
     } else {
-        q_flat = linear_project(x, *weights.q_proj, true);
+        q_flat = std::move(q_in);
     }
 
-    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, true);
-    Array c_kv_all = rms_norm(
-        mx::slice(kv_a, {0, 0}, {width, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
-    Array k_pe_all = mx::slice(kv_a, {0, r_kv}, {width, r_kv + rope_dim});
+    std::array<MlaRopeSpan, 4> spans{};
+    for (int lane = 0; lane < width; ++lane) {
+        spans[static_cast<size_t>(lane)] = {lane + 1, lanes[static_cast<size_t>(lane)].position};
+    }
+    const std::span<const MlaRopeSpan> span_view(spans.data(), static_cast<size_t>(width));
+    auto [c_kv_all, k_pe_rot_all] =
+        mla_kv_prep_spans_fused(kv_a, weights.kv_a_layernorm, span_view, config);
     Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, true, mx::float32));
 
     auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
     Array w_uv_t = mla_cached_w_uv_t(weights, config);
     const float scale = mla_softmax_scale(config);
     Array q_h_all = mx::reshape(q_flat, {width, num_heads, qk_dim});
+    Array q_pe_rot_all = apply_interleaved_yarn_rope_spans(
+        mx::slice(q_h_all, {0, 0, nope_dim}, {width, num_heads, qk_dim}), span_view, config, false);
 
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(static_cast<size_t>(width));
@@ -423,13 +434,17 @@ inline Array mla_layer_draft_batch(const Array& x, const MlaLayerWeights& weight
         }
 
         Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
-        Array q_pe = mx::slice(q_h_all, {lane, 0, nope_dim}, {lane + 1, num_heads, qk_dim});
-        Array c_kv = mx::slice(c_kv_all, {lane, 0}, {lane + 1, r_kv});
-        Array k_pe = mx::slice(k_pe_all, {lane, 0}, {lane + 1, rope_dim});
+        Array q_pe_rot = width == 1
+            ? q_pe_rot_all
+            : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
+        Array c_kv = width == 1
+            ? c_kv_all
+            : mx::slice(c_kv_all, {lane, 0}, {lane + 1, r_kv});
+        Array k_pe_rot = width == 1
+            ? k_pe_rot_all
+            : mx::slice(k_pe_rot_all, {lane, 0}, {lane + 1, rope_dim});
         Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
 
-        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, pos, config);
-        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, pos, config);
         kv_pool.append(c_kv, k_pe_rot);
 
         if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
@@ -458,34 +473,26 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
     const int r_kv = config.kv_lora_rank;
     const bool single = lanes.size() == 1;
 
-    // Share Q, KV_a + kv_a_layernorm, and sigmoid gate projections across the cohort.
+    // Share Q, KV_a + kv_a_layernorm + RoPE, and sigmoid gate projections across the cohort.
+    auto [q_in, kv_a] = mla_project_q_and_kv_a(x, weights, config, exact_lanes);
     Array q_flat = Array(0.0f);
     if (config.q_lora_rank.has_value()) {
-        if (!weights.q_a_proj || !weights.q_a_layernorm || !weights.q_b_proj) {
+        if (!weights.q_a_layernorm || !weights.q_b_proj) {
             throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
         }
-        Array qa = linear_project(x, *weights.q_a_proj, exact_lanes);
-        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        Array qa_norm = rms_norm(q_in, *weights.q_a_layernorm, config.rms_norm_eps);
         q_flat = linear_project(qa_norm, *weights.q_b_proj, exact_lanes);
     } else {
-        if (!weights.q_proj) {
-            throw std::invalid_argument("air MLA requires q_proj");
-        }
-        q_flat = linear_project(x, *weights.q_proj, exact_lanes);
+        q_flat = std::move(q_in);
     }
 
-    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
-    std::optional<std::pair<Array, Array>> single_kv_prep;
-    Array c_kv_all(0.0f);
-    Array k_pe_all(0.0f);
-    if (single) {
-        single_kv_prep.emplace(
-            mla_kv_prep_fused(kv_a, weights.kv_a_layernorm, lanes[0].session->position(), config));
-    } else {
-        c_kv_all = rms_norm(
-            mx::slice(kv_a, {0, 0}, {total_rows, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
-        k_pe_all = mx::slice(kv_a, {0, r_kv}, {total_rows, r_kv + rope_dim});
+    std::array<MlaRopeSpan, 4> spans{};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        spans[i] = {ends[i + 1], lanes[i].session->position()};
     }
+    const std::span<const MlaRopeSpan> span_view(spans.data(), lanes.size());
+    auto [c_kv_all, k_pe_rot_all] =
+        mla_kv_prep_spans_fused(kv_a, weights.kv_a_layernorm, span_view, config);
     Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, exact_lanes, mx::float32));
 
     const float scale = mla_softmax_scale(config);
@@ -493,6 +500,21 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
                           mla_prefill_flash_supported(nope_dim, rope_dim, config.v_head_dim);
     std::optional<Array> kv_b_bf16;
     Array q_h_all = mx::reshape(q_flat, {total_rows, num_heads, qk_dim});
+    bool any_flash = false;
+    if (flash_ok) {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (ends[i + 1] - ends[i] > 8) {
+                any_flash = true;
+                break;
+            }
+        }
+    }
+    std::optional<Array> q_pe_rot_all;
+    if (!any_flash) {
+        q_pe_rot_all.emplace(apply_interleaved_yarn_rope_spans(
+            mx::slice(q_h_all, {0, 0, nope_dim}, {total_rows, num_heads, qk_dim}),
+            span_view, config, false));
+    }
 
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(lanes.size());
@@ -505,10 +527,8 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         const int lane_len = s1 - s0;
 
         Array q_nope = mx::slice(q_h_all, {s0, 0, 0}, {s1, num_heads, nope_dim});
-        Array q_pe = mx::slice(q_h_all, {s0, 0, nope_dim}, {s1, num_heads, qk_dim});
-        Array c_kv = single_kv_prep
-            ? single_kv_prep->first
-            : mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
+        Array c_kv = single ? c_kv_all : mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
+        Array k_pe_rot = single ? k_pe_rot_all : mx::slice(k_pe_rot_all, {s0, 0}, {s1, rope_dim});
         Array g_lane = single ? g_gate_all : mx::slice(g_gate_all, {s0, 0}, {s1, num_heads});
 
         const bool use_flash = flash_ok && lane_len > 8;
@@ -516,16 +536,12 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         const int skip = use_flash && prune_queries && !sess.mtp_enabled
             ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
 
-        Array k_pe_rot = single_kv_prep
-            ? single_kv_prep->second
-            : apply_interleaved_yarn_rope(
-                mx::slice(k_pe_all, {s0, 0}, {s1, rope_dim}), start_pos, config);
-
         kv_pool.append(c_kv, k_pe_rot);
         kv_pool.retain_append_roots(start_pos, pending);
         const int total_k = kv_pool.length();
 
         if (use_flash) {
+            Array q_pe = mx::slice(q_h_all, {s0, 0, nope_dim}, {s1, num_heads, qk_dim});
             if (!kv_b_bf16) {
                 kv_b_bf16 = mla_cached_kv_b_bf16(weights);
             }
@@ -549,7 +565,10 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
                 attn_lanes.push_back(mx::concatenate({prefix, tail}, 0));
             }
         } else {
-            Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config);
+            Array q_pe_rot = q_pe_rot_all
+                ? (single ? *q_pe_rot_all : mx::slice(*q_pe_rot_all, {s0, 0, 0}, {s1, num_heads, rope_dim}))
+                : apply_interleaved_yarn_rope(
+                    mx::slice(q_h_all, {s0, 0, nope_dim}, {s1, num_heads, qk_dim}), start_pos, config);
             if (lane_len >= 1 && lane_len <= 8 &&
                 mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
                 auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
@@ -725,7 +744,7 @@ Array forward_prefill_multimodal(const BailingModel& model,
             h = std::move(h_mid);
             Array ffn = cfg.is_moe_layer(l)
                 ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-                : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
+                : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
             const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
                 ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
                 : model.final_norm;
@@ -806,7 +825,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         h = std::move(h_mid);
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
-            : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), exact_lanes);
+            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
@@ -913,7 +932,7 @@ Array forward_decode_batch(const BailingModel& model,
 
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
-            : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), exact_lanes);
+            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
@@ -1033,7 +1052,7 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
 
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-            : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
+            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
@@ -1305,7 +1324,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
 
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-            : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
+            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;

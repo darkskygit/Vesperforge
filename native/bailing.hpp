@@ -24,6 +24,7 @@ struct BailingLayerWeights {
     std::optional<KdaLayerWeights> kda;
     std::optional<MlaLayerWeights> mla;
     std::optional<DenseMlpWeights> dense_mlp;
+    LinearWeight packed_dense_gate_up;
     std::optional<MoeLayerWeights> moe;
 
     BailingLayerWeights()
@@ -34,6 +35,7 @@ struct BailingLayerWeights {
         if (kda) total += kda->nbytes();
         if (mla) total += mla->nbytes();
         if (dense_mlp) total += dense_mlp->nbytes();
+        total += packed_dense_gate_up.nbytes();
         if (moe) total += moe->nbytes();
         return total;
     }
