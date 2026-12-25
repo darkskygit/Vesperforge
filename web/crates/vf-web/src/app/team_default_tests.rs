@@ -268,6 +268,50 @@ fn a_refused_brief_restores_the_picked_preset_only_while_the_conversation_is_emp
 }
 
 #[test]
+fn fail_team_create_clears_send_waiting_restores_draft_and_handles_late_sse() {
+    let mut app = launchpad_app();
+    app.set_reduced_motion(false);
+    app.render_frame(1440.0, 900.0, 1.0);
+    app.composer
+        .set_draft_text("launchpad", "main", "Brief the crew".to_owned());
+    attach_ready(&mut app, "att-1", "image/png");
+
+    let intent = app.submit_composer("launchpad", "main");
+    let Some(ClientIntent::CreateTeam { op_id, .. }) = intent else {
+        panic!("brief: {intent:?}");
+    };
+    assert!(app.launchpad_send_waiting);
+
+    // Simulate a local 409 arriving before the SSE node_committed event.
+    app.fail_team_create(&op_id, "Session already has messages");
+    assert!(
+        !app.launchpad_send_waiting,
+        "fail_team_create must clear launchpad_send_waiting"
+    );
+    assert!(app.team.is_none());
+    assert!(app.team_create.is_none());
+    let draft = app.composer.draft_for("launchpad", "main");
+    assert_eq!(draft.text, "Brief the crew");
+    assert_eq!(draft.attachments.len(), 1);
+    let toast = app.state.toast.as_ref().expect("danger toast");
+    assert_eq!(toast.tone, ToastTone::Danger);
+    assert_eq!(toast.text, "Session already has messages");
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+
+    app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!app.launchpad_prompt_waiting);
+    assert!(app.launchpad_deck_y.position().abs() < 1e-6);
+    assert!(!app.launchpad_deck_y.is_animating());
+
+    // Late SSE node_committed settles launchpad out of team mode while keeping the restored draft.
+    commit_node(&mut app, 1, 1, None, "user");
+    assert_eq!(app.launchpad_team, None);
+    let draft = app.composer.draft_for("launchpad", "main");
+    assert_eq!(draft.text, "Brief the crew");
+    assert_eq!(draft.attachments.len(), 1);
+}
+
+#[test]
 fn a_team_post_carries_its_files_shows_them_at_once_and_a_refused_post_gives_them_back() {
     let mut app = active_team(image_models(), json!([member("lead", true, "model-a"), member("w1", false, "model-a")]));
     assert_eq!(app.active_composer_draft_key(), Some(("team:4".to_owned(), "main".to_owned())));

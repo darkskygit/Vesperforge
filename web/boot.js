@@ -2313,10 +2313,11 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       const { status, data } = await postJsonWithStatus("/v1/commands", command);
       if (intentGeneration !== addressGeneration || client?.active_session_uid() !== command.session_uid) break;
       if (status >= 200 && status < 300 && typeof data?.team === "number") {
-        syncUrlLocation(command.session_uid, "main", data.team);
+        syncUrlLocation(data.lead || command.session_uid, "main", data.team);
         await loadTeamSnapshot(data.team);
       } else {
         client?.fail_team_create(command.op, data?.message || "Unable to create the team");
+        scheduleDraftWrites();
         if (status === 401) requireSignIn(intentGeneration);
         scheduleRender();
       }

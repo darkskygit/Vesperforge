@@ -274,6 +274,7 @@ impl VfWebApp {
             return;
         };
         self.team = None;
+        self.launchpad_send_waiting = false;
         // A message that arrived meanwhile keeps the conversation with a single agent.
         self.settle_launchpad_team();
         if self.is_team_launchpad() && (pending.preset != team::TeamPresetOption::Full || self.team_full_allowed()) {

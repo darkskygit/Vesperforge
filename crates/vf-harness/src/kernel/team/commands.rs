@@ -115,27 +115,79 @@ impl SessionKernel {
                 return Ok((ack, envs, lead, None));
             }
             let selection = self.validate_team_selection(selection)?;
-            let convertible = if let Some(uid) = session_uid {
-                let id: Option<i64> = tx.query_row(
-                    "SELECT s.id FROM session s WHERE s.uid = ?1 AND s.archived = 0
-                        AND s.workspace_root = ?2 AND s.source_workspace IS NULL AND s.active_branch = 'main'
-                        AND (SELECT COUNT(*) FROM branch WHERE session_id = s.id) = 1
-                        AND NOT EXISTS (SELECT 1 FROM member WHERE session_id = s.id)
-                        AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = s.id)
-                        AND NOT EXISTS (SELECT 1 FROM node WHERE session_id = s.id AND kind <> 'config')",
-                    params![uid, workspace], |row| row.get(0),
-                ).optional()?;
-                if let Some(id) = id && self.isolation_of(uid)?.is_none() {
-                    Some((id, uid.to_owned()))
-                } else {
-                    None
+            let (lead, uid, promoted) = if let Some(uid) = session_uid {
+                struct Candidate {
+                    id: i64,
+                    archived: i64,
+                    workspace_root: String,
+                    source_workspace: Option<String>,
+                    active_branch: String,
+                    branches: i64,
+                    in_team: bool,
+                    has_run: bool,
+                    has_nodes: bool,
                 }
-            } else {
-                None
-            };
-            let promoted = convertible.as_ref().map(|(_, uid)| uid.clone());
-            let (lead, uid) = if let Some(existing) = convertible {
-                existing
+                let candidate = tx
+                    .query_row(
+                        "SELECT s.id, s.archived, s.workspace_root, s.source_workspace, s.active_branch,
+                                (SELECT COUNT(*) FROM branch WHERE session_id = s.id),
+                                EXISTS (SELECT 1 FROM member WHERE session_id = s.id),
+                                EXISTS (SELECT 1 FROM run WHERE session_id = s.id),
+                                EXISTS (SELECT 1 FROM node WHERE session_id = s.id AND kind <> 'config')
+                         FROM session s WHERE s.uid = ?1",
+                        [uid],
+                        |row| {
+                            Ok(Candidate {
+                                id: row.get(0)?,
+                                archived: row.get(1)?,
+                                workspace_root: row.get(2)?,
+                                source_workspace: row.get(3)?,
+                                active_branch: row.get(4)?,
+                                branches: row.get(5)?,
+                                in_team: row.get(6)?,
+                                has_run: row.get(7)?,
+                                has_nodes: row.get(8)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(c) = candidate else {
+                    return Err(KernelError::NotFound(format!("session {uid} not found")));
+                };
+                if c.archived != 0 {
+                    return Err(KernelError::NotFound(format!("session {uid} is archived")));
+                }
+                if c.workspace_root != workspace {
+                    return Err(KernelError::Invalid(format!(
+                        "session {uid} belongs to a different workspace"
+                    )));
+                }
+                if c.source_workspace.is_some() || self.isolation_of(uid)?.is_some() {
+                    return Err(KernelError::Conflict(format!(
+                        "session {uid} runs in an isolated worktree"
+                    )));
+                }
+                if c.in_team {
+                    return Err(KernelError::Conflict(format!(
+                        "session {uid} already belongs to a team"
+                    )));
+                }
+                if c.has_run {
+                    return Err(KernelError::Conflict(format!(
+                        "session {uid} already has a run"
+                    )));
+                }
+                if c.has_nodes {
+                    return Err(KernelError::Conflict(format!(
+                        "session {uid} already has messages"
+                    )));
+                }
+                if c.active_branch != "main" || c.branches != 1 {
+                    return Err(KernelError::Conflict(format!(
+                        "session {uid} is not on a single main branch"
+                    )));
+                }
+                (c.id, uid.to_owned(), Some(uid.to_owned()))
             } else {
                 let uid = uuid::Uuid::now_v7().to_string();
                 let now = db::now_ms();
@@ -149,7 +201,7 @@ impl SessionKernel {
                      VALUES (?1, 'main', 'main', NULL, 0, ?2)",
                     params![lead, now],
                 )?;
-                (lead, uid)
+                (lead, uid, None)
             };
             super::set_initial_selection(tx, lead, &uid, selection.as_ref(), &mut envs)?;
             // The team names its lead and the lead row names the team. The foreign key that

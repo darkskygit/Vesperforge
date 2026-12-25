@@ -2001,3 +2001,197 @@ async fn team_wave_survives_member_wait_and_reply_then_restarts_after_idle() {
     assert_eq!(ended(&mut lead_events, next_run).await, RunPhase::Done);
     assert!(snapshot(&kernel, team)["wave_started_ms"].is_null());
 }
+
+#[tokio::test]
+async fn create_team_rejects_inconvertible_session_uid_without_orphan_rows() {
+    use reqwest::StatusCode;
+    use vf_harness::kernel::HostInjection;
+    use vf_harness::kernel::sessions::SessionUpdate;
+    use vf_harness_proto::events::ContentPart;
+
+    let dir = tempfile::tempdir().unwrap();
+    let permits = Arc::new(Semaphore::new(0));
+    let (kernel, workspace) = kernel(dir.path(), Arc::new(Gated(permits.clone())));
+    let other_workspace = dir.path().join("other-workspace");
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    let other_workspace = other_workspace.to_string_lossy().into_owned();
+    let db_path = dir.path().join("data/harness.sqlite");
+    let counts = || -> (i64, i64) {
+        let conn = db::open(&db_path).unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
+            .unwrap();
+        let teams: i64 = conn
+            .query_row("SELECT COUNT(*) FROM team", [], |row| row.get(0))
+            .unwrap();
+        (sessions, teams)
+    };
+    let create_cmd = |op_id: &str, ws: &str, session_uid: Option<String>| KernelCommand::CreateTeam {
+        op: op(op_id),
+        workspace: ws.to_owned(),
+        preset: TeamPreset::WorkspaceWrite,
+        brief: "plan the release".to_owned(),
+        selection: None,
+        session_uid,
+        attachments: Vec::new(),
+    };
+
+    // 1. Session with an active run and first message returns Conflict and maps to HTTP 409.
+    let busy = kernel
+        .open(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut busy_events = kernel.subscribe(&busy, Cursor::After(0)).unwrap();
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: busy.clone(),
+            op: op("solo-prompt"),
+            content: vec![ContentPart::Text {
+                text: "solo hello".to_owned(),
+            }],
+            expected_head: None,
+            turn_key: None,
+            plan_implement: false,
+        })
+        .await
+        .unwrap();
+    let busy_run = kernel.snapshot(&busy).unwrap().run.unwrap().id;
+    let before = counts();
+    let err = kernel
+        .dispatch(create_cmd("busy-conflict", &workspace, Some(busy.session.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Conflict(_)), "expected Conflict, got {err:?}");
+    assert_eq!(counts(), before, "rejected CreateTeam must not create orphan rows");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = vf_harness::front::web::router(kernel.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let http_resp = client
+        .post(format!("{base}/v1/commands"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_string(&create_cmd(
+                "busy-conflict-http",
+                &workspace,
+                Some(busy.session.clone()),
+            ))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_str(&http_resp.text().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "conflict");
+    assert_eq!(counts(), before);
+
+    // After the run completes, the session still has messages and returns Conflict.
+    permits.add_permits(1);
+    assert_eq!(ended(&mut busy_events, busy_run).await, RunPhase::Done);
+    let err = kernel
+        .dispatch(create_cmd("msg-conflict", &workspace, Some(busy.session.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Conflict(_)), "expected Conflict, got {err:?}");
+    assert_eq!(counts(), before);
+
+    // 2. Missing and archived sessions return NotFound without orphan rows.
+    let err = kernel
+        .dispatch(create_cmd("missing-uid", &workspace, Some("missing-session".to_owned())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::NotFound(_)), "expected NotFound, got {err:?}");
+    assert_eq!(counts(), before);
+
+    let archived = kernel
+        .open(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let meta_rev = kernel
+        .list_sessions(&SessionQuery::default())
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|s| s.uid == archived.session)
+        .unwrap()
+        .meta_rev;
+    kernel
+        .update_session(
+            &archived.session,
+            SessionUpdate {
+                expected_meta_rev: meta_rev,
+                title: None,
+                archived: Some(true),
+                force: false,
+                cwd: None,
+            },
+        )
+        .unwrap();
+    let before = counts();
+    let err = kernel
+        .dispatch(create_cmd("archived-uid", &workspace, Some(archived.session.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::NotFound(_)), "expected NotFound, got {err:?}");
+    assert_eq!(counts(), before);
+
+    // 3. Mismatched workspace_root returns Invalid without orphan rows.
+    let clean = kernel
+        .open(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let before = counts();
+    let err = kernel
+        .dispatch(create_cmd("wrong-ws", &other_workspace, Some(clean.session.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Invalid(_)), "expected Invalid, got {err:?}");
+    assert_eq!(counts(), before);
+
+    // 4. Isolated worktree session returns Conflict without orphan rows.
+    let isolated = kernel
+        .open_isolated(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let isolated_root = kernel.session_worktree(&isolated.session).unwrap().root;
+    let before = counts();
+    let err = kernel
+        .dispatch(create_cmd(
+            "isolated-uid",
+            &isolated_root,
+            Some(isolated.session.clone()),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Conflict(_)), "expected Conflict, got {err:?}");
+    assert_eq!(counts(), before);
+
+    // 5. Converting a clean session succeeds, same-op replay stays idempotent, and a new op returns Conflict.
+    let start_cmd = create_cmd("promote-clean", &workspace, Some(clean.session.clone()));
+    let ack = kernel.dispatch(start_cmd.clone()).await.unwrap();
+    let (_, lead) = team_of(&ack);
+    assert_eq!(lead, clean.session);
+    let replay = kernel.dispatch(start_cmd).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.result, ack.result);
+
+    let before = counts();
+    let err = kernel
+        .dispatch(create_cmd("already-member", &workspace, Some(clean.session.clone())))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, KernelError::Conflict(_)), "expected Conflict, got {err:?}");
+    assert_eq!(counts(), before);
+
+    // 6. session_uid: None still creates a fresh lead session and team.
+    let fresh = kernel
+        .dispatch(create_cmd("fresh-none", &workspace, None))
+        .await
+        .unwrap();
+    let (_, fresh_lead) = team_of(&fresh);
+    assert_ne!(fresh_lead, clean.session);
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+}
