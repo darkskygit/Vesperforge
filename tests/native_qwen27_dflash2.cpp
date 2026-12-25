@@ -1314,6 +1314,421 @@ void sampled_session_coupling_case() {
     for (size_t n = 0; n < lanes.size(); ++n) check_frontier(n);
 }
 
+void decode_cross_norm_parity_and_guards_case() {
+    struct EnvGuard {
+        std::optional<std::string> prev_fused;
+        std::optional<std::string> prev_cross;
+        EnvGuard() {
+            if (const char* v = std::getenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM")) {
+                prev_fused = v;
+            }
+            if (const char* v = std::getenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM")) {
+                prev_cross = v;
+            }
+        }
+        ~EnvGuard() {
+            if (prev_fused) {
+                setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", prev_fused->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+            }
+            if (prev_cross) {
+                setenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM", prev_cross->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM");
+            }
+            mx::set_default_device(mx::Device::gpu);
+        }
+    } env_guard;
+
+    // 1. DFlash2 production call chain (> eval_group=8 layers) with lanes in {1,4} x rows in {2,8}.
+    Fixture fixture;
+    constexpr size_t num_layers = 10;
+    std::vector<Driver::Layer> layers;
+    layers.reserve(num_layers);
+    for (size_t i = 0; i < num_layers; ++i) {
+        layers.push_back(fixture.layers[i % 2]);
+    }
+    auto draft = fixture.draft_model();
+    draft.config.target_layer_ids = {7, 9};
+    draft.config.mask_token_id = 0;
+
+    for (int nlanes : {1, 4}) {
+        for (int rows : {2, 8}) {
+            auto run_dflash = [&](const char* fused_env, const char* cross_env) {
+                setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", fused_env, 1);
+                setenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM", cross_env, 1);
+                std::vector<std::vector<qwen35::Cache>> all_caches(nlanes, std::vector<qwen35::Cache>(num_layers));
+                std::vector<dflash2::DFlash2State> states;
+                std::vector<dflash2::DFlash2Proposal> props(nlanes);
+                std::vector<Driver::Lane> lanes;
+                for (int n = 0; n < nlanes; ++n) {
+                    states.push_back(draft.create_state());
+                    props[n].draft_tokens.assign(rows - 1, static_cast<uint32_t>(4 + n));
+                }
+                for (int n = 0; n < nlanes; ++n) {
+                    lanes.push_back({all_caches[n], static_cast<uint32_t>(8 + n), props[n], 0, {}, states[n]});
+                }
+                Driver driver(fixture.weights, layers, fixture.rotary, draft);
+                const uint64_t before = qwen35::residual_rms_norm_dispatch_count();
+                auto res = driver.verify(lanes, rows);
+                const uint64_t delta = qwen35::residual_rms_norm_dispatch_count() - before;
+                return std::tuple{std::move(res), std::move(states), std::move(all_caches), delta};
+            };
+
+            auto [r_stock, s_stock, c_stock, d_stock] = run_dflash("0", "0");
+            auto base_run = run_dflash("1", "0");
+            const auto& r_base = std::get<0>(base_run);
+            const auto& s_base = std::get<1>(base_run);
+            const uint64_t d_base = std::get<3>(base_run);
+            auto [r_fused, s_fused, c_fused, d_fused] = run_dflash("1", "1");
+
+            require(d_stock == 0, "DFlash2 pure stock baseline must have 0 fused residual norm dispatches");
+            require(d_base == num_layers, "DFlash2 cross-norm off must dispatch num_layers fused norms");
+            require(d_fused == 2 * num_layers, "DFlash2 cross-norm on must dispatch 2*num_layers fused norms");
+            for (int n = 0; n < nlanes; ++n) {
+                const auto tag = "DFlash2 cross-norm L=" + std::to_string(nlanes) + " R=" + std::to_string(rows);
+                require(!r_fused[n].nonfinite && !r_fused[n].tokens.empty(), tag + " finite non-empty tokens");
+                require(r_fused[n].tokens == r_stock[n].tokens && r_fused[n].tokens == r_base[n].tokens,
+                        tag + " tokens");
+                require(r_fused[n].next_draft.has_value() == r_stock[n].next_draft.has_value() &&
+                        r_fused[n].next_draft.has_value() == r_base[n].next_draft.has_value(),
+                        tag + " next_draft presence");
+                if (r_fused[n].next_draft) {
+                    require(r_fused[n].next_draft->draft_tokens == r_stock[n].next_draft->draft_tokens &&
+                            r_fused[n].next_draft->draft_tokens == r_base[n].next_draft->draft_tokens,
+                            tag + " next_draft tokens");
+                }
+                compare_draft(s_fused[n], s_stock[n], tag + " vs stock");
+                compare_draft(s_fused[n], s_base[n], tag + " vs base");
+                for (size_t l = 0; l < num_layers; ++l) {
+                    if (layers[l].linear) {
+                        same_bits(*c_fused[n][l].delta.conv_tail, *c_stock[n][l].delta.conv_tail, tag + " conv");
+                        same_bits(*c_fused[n][l].delta.recurrent, *c_stock[n][l].delta.recurrent, tag + " rec");
+                    } else {
+                        const int len = c_stock[n][l].length;
+                        require(c_fused[n][l].length == len, tag + " kv len");
+                        auto live = [len](const Array& kv) {
+                            return mx::slice(kv, {0, 0, 0}, {sdpa::kv_heads, len, sdpa::head_dim});
+                        };
+                        same_bits(live(*c_fused[n][l].keys), live(*c_stock[n][l].keys), tag + " keys");
+                        same_bits(live(*c_fused[n][l].values), live(*c_stock[n][l].values), tag + " values");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Batch MTP production call chain (> eval_group=8 layers) for width in {2, 4} and both pre_norm_hidden modes.
+    {
+        Fixture mtp_fixture;
+        vf::Model model(false, true);
+        model.weights = std::move(mtp_fixture.weights);
+        model.eos = vocab - 1;
+        model.mtp_requested = true;
+        for (size_t i = 0; i < num_layers; ++i) {
+            model.layers.push_back({layers[i].prefix, layers[i].linear, false});
+        }
+        const std::string mtp = "language_model.mtp";
+        auto add_t = [&](const std::string& key, const mx::Shape& shape, float scale, bool norm) {
+            auto v = random_bf16(shape, mtp_fixture.seed++, scale);
+            if (norm) v = v + Array(1.0f, mx::bfloat16);
+            model.weights.tensors.emplace(key, v);
+        };
+        auto add_q = [&](const std::string& key, int out, int in) {
+            auto q = mx::quantize(random_bf16({out, in}, mtp_fixture.seed++, 0.02f), 64, 4);
+            model.weights.tensors.emplace(key + ".weight", q[0]);
+            model.weights.tensors.emplace(key + ".scales", q[1]);
+            model.weights.tensors.emplace(key + ".biases", q[2]);
+            model.weights.overrides.emplace(key, Quant{64, 4});
+        };
+        add_t(mtp + ".norm.weight", {hidden}, 0.1f, true);
+        add_t(mtp + ".pre_fc_norm_embedding.weight", {hidden}, 0.1f, true);
+        add_t(mtp + ".pre_fc_norm_hidden.weight", {hidden}, 0.1f, true);
+        add_t(mtp + ".fc.weight", {hidden, 2 * hidden}, 0.02f, false);
+        const std::string m0 = mtp + ".layers.0";
+        add_t(m0 + ".input_layernorm.weight", {hidden}, 0.1f, true);
+        add_t(m0 + ".post_attention_layernorm.weight", {hidden}, 0.1f, true);
+        add_q(m0 + ".mlp.gate_proj", hidden, hidden);
+        add_q(m0 + ".mlp.up_proj", hidden, hidden);
+        add_q(m0 + ".mlp.down_proj", hidden, hidden);
+        const std::string m0a = m0 + ".self_attn";
+        add_q(m0a + ".q_proj", 2 * qwen35::query_width, hidden);
+        add_q(m0a + ".k_proj", qwen35::kv_heads * qwen35::head_dim, hidden);
+        add_q(m0a + ".v_proj", qwen35::kv_heads * qwen35::head_dim, hidden);
+        add_q(m0a + ".o_proj", hidden, qwen35::query_width);
+        add_t(m0a + ".q_norm.weight", {qwen35::head_dim}, 0.1f, true);
+        add_t(m0a + ".k_norm.weight", {qwen35::head_dim}, 0.1f, true);
+        std::vector<Array> mat;
+        for (const auto& [k, v] : model.weights.tensors) mat.push_back(v);
+        mx::eval(mat);
+
+        for (bool pre_norm_hidden : {false, true}) {
+            for (size_t width : {size_t{2}, size_t{4}}) {
+                auto run_mtp = [&](const char* fused_env, const char* cross_env) {
+                    setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", fused_env, 1);
+                    setenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM", cross_env, 1);
+                    std::vector<std::unique_ptr<vf::Session>> sessions;
+                    std::vector<vf::MtpLane> mtp_lanes;
+                    for (size_t n = 0; n < width; ++n) {
+                        auto s = std::make_unique<vf::Session>(model, 64);
+                        s->mtp.emplace();
+                        s->mtp->valid = true;
+                        s->mtp->options.pre_norm_hidden = pre_norm_hidden;
+                        s->mtp->pending = random_bf16({1, hidden}, 3000 + n, 0.1f);
+                        s->mtp->pending_position = 0;
+                        s->mtp->consumed = true;
+                        mx::eval(*s->mtp->pending);
+                        for (size_t l = 0; l < num_layers; ++l) {
+                            if (!layers[l].linear) {
+                                s->layers[l].dense.length = 1;
+                                s->layers[l].dense.keys = random_bf16({sdpa::kv_heads, 16, sdpa::head_dim}, 4000 + n * 100 + l, 0.05f);
+                                s->layers[l].dense.values = random_bf16({sdpa::kv_heads, 16, sdpa::head_dim}, 5000 + n * 100 + l, 0.05f);
+                                mx::eval(*s->layers[l].dense.keys, *s->layers[l].dense.values);
+                            }
+                        }
+                        mtp_lanes.push_back({s.get(), static_cast<uint32_t>(5 + n), static_cast<uint32_t>(9 + n), 1, 8});
+                        sessions.push_back(std::move(s));
+                    }
+                    std::vector<vf::MtpStep> out(width);
+                    const uint64_t before = qwen35::residual_rms_norm_dispatch_count();
+                    verify_qwen27_mtp_lanes(mtp_lanes, out, nullptr);
+                    const uint64_t delta = qwen35::residual_rms_norm_dispatch_count() - before;
+                    return std::tuple{std::move(out), std::move(sessions), delta};
+                };
+
+                auto [o_stock, ss_stock, d_stock] = run_mtp("0", "0");
+                auto base_run = run_mtp("1", "0");
+                const auto& o_base = std::get<0>(base_run);
+                const uint64_t d_base = std::get<2>(base_run);
+                auto [o_fused, ss_fused, d_fused] = run_mtp("1", "1");
+
+                require(d_stock == 0, "batch MTP pure stock baseline must have 0 fused residual norm dispatches");
+                require(d_base >= num_layers, "batch MTP cross-norm off must still dispatch post-attention norms");
+                require(d_fused == d_base + num_layers,
+                        "batch MTP cross-norm on must add exactly num_layers fused dispatches");
+                for (size_t n = 0; n < width; ++n) {
+                    const auto tag = "batch MTP W=" + std::to_string(width) +
+                        " pre_norm=" + std::to_string(pre_norm_hidden);
+                    require(o_fused[n].count >= 1, tag + " non-empty committed count");
+                    require(o_fused[n].count == o_stock[n].count && o_fused[n].count == o_base[n].count &&
+                            o_fused[n].tokens[0] == o_stock[n].tokens[0] &&
+                            o_fused[n].tokens[0] == o_base[n].tokens[0] &&
+                            o_fused[n].tokens[1] == o_stock[n].tokens[1] &&
+                            o_fused[n].tokens[1] == o_base[n].tokens[1] &&
+                            o_fused[n].draft == o_stock[n].draft &&
+                            o_fused[n].draft == o_base[n].draft,
+                            tag + " step parity");
+                    same_bits(*ss_fused[n]->mtp->pending, *ss_stock[n]->mtp->pending, tag + " pending");
+                    for (size_t l = 0; l < num_layers; ++l) {
+                        if (layers[l].linear) {
+                            same_bits(*ss_fused[n]->layers[l].dense.delta.conv_tail,
+                                      *ss_stock[n]->layers[l].dense.delta.conv_tail, tag + " conv");
+                            same_bits(*ss_fused[n]->layers[l].dense.delta.recurrent,
+                                      *ss_stock[n]->layers[l].dense.delta.recurrent, tag + " rec");
+                        } else {
+                            const int len = ss_stock[n]->layers[l].dense.length;
+                            require(ss_fused[n]->layers[l].dense.length == len, tag + " kv len");
+                            auto live = [len](const Array& kv) {
+                                return mx::slice(kv, {0, 0, 0}, {sdpa::kv_heads, len, sdpa::head_dim});
+                            };
+                            same_bits(live(*ss_fused[n]->layers[l].dense.keys),
+                                      live(*ss_stock[n]->layers[l].dense.keys), tag + " keys");
+                            same_bits(live(*ss_fused[n]->layers[l].dense.values),
+                                      live(*ss_stock[n]->layers[l].dense.values), tag + " values");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Gate cascade (decode_cross_norm_enabled) and block_with_attention_fused min_next_norm_rows thresholds.
+    {
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        unsetenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM");
+        require(qwen35::decode_cross_norm_enabled(), "decode_cross_norm_enabled must default to true on GPU");
+
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+        setenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM", "1", 1);
+        require(!qwen35::decode_cross_norm_enabled(),
+                "FUSED_RESIDUAL_NORM=0 must override DECODE_CROSS_NORM=1");
+
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "1", 1);
+        setenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM", "0", 1);
+        require(!qwen35::decode_cross_norm_enabled(),
+                "DECODE_CROSS_NORM=0 must disable cross-layer fusion");
+
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        unsetenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM");
+        mx::set_default_device(mx::Device::cpu);
+        require(!qwen35::decode_cross_norm_enabled(), "CPU device must disable decode_cross_norm_enabled");
+        mx::set_default_device(mx::Device::gpu);
+
+        const std::string prefix = fixture.layers[0].prefix;
+        const auto& next_w = fixture.weights.get(qwen35::norm_name);
+        auto zero_attend = [](const Array& in) { return mx::zeros_like(in); };
+
+        // Default min_next_norm_rows (64) at rows=4 < 64 returns nullopt next_norm and 1 fused dispatch.
+        {
+            auto x4 = random_bf16({4, hidden}, 6050, 0.2f);
+            mx::eval(x4);
+            const uint64_t before = qwen35::residual_rms_norm_dispatch_count();
+            auto out = qwen35::block_with_attention_fused(
+                fixture.weights, prefix, x4, zero_attend, nullptr, &next_w, true);
+            mx::eval(out.hidden);
+            require(!out.next_norm.has_value(),
+                    "default min_next_norm_rows=64 must leave next_norm empty at rows=4");
+            require(qwen35::residual_rms_norm_dispatch_count() == before + 1,
+                    "default min_next_norm_rows=64 at rows=4 must dispatch only post-attention norm");
+        }
+
+        // Explicit min_next_norm_rows=1 at rows=1 returns next_norm and 2 fused dispatches at 0-ULP.
+        {
+            auto x1 = random_bf16({1, hidden}, 6051, 0.2f);
+            mx::eval(x1);
+            setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+            auto ref_h = qwen35::block_with_attention(fixture.weights, prefix, x1, zero_attend, true);
+            auto ref_n = mx::fast::rms_norm(ref_h, next_w, attention_detail::eps);
+            unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+            const uint64_t before = qwen35::residual_rms_norm_dispatch_count();
+            auto out = qwen35::block_with_attention_fused(
+                fixture.weights, prefix, x1, zero_attend, nullptr, &next_w, true, 1);
+            require(out.next_norm.has_value(), "min_next_norm_rows=1 must populate next_norm at rows=1");
+            mx::eval(ref_h, ref_n, out.hidden, *out.next_norm);
+            require(qwen35::residual_rms_norm_dispatch_count() == before + 2,
+                    "min_next_norm_rows=1 at rows=1 must dispatch both fused residual norms");
+            same_bits(out.hidden, ref_h, "block_with_attention_fused rows=1 hidden");
+            same_bits(*out.next_norm, ref_n, "block_with_attention_fused rows=1 next_norm");
+        }
+
+        // Explicit min_next_norm_rows=1 at rows=0 leaves next_norm empty and dispatches 0 fused kernels.
+        {
+            auto x0 = mx::zeros({0, hidden}, mx::bfloat16);
+            const uint64_t before = qwen35::residual_rms_norm_dispatch_count();
+            auto out = qwen35::block_with_attention_fused(
+                fixture.weights, prefix, x0, zero_attend, nullptr, &next_w, true, 1);
+            mx::eval(out.hidden);
+            require(!out.next_norm.has_value() && out.hidden.shape() == mx::Shape{0, hidden},
+                    "min_next_norm_rows=1 at rows=0 must leave next_norm empty");
+            require(qwen35::residual_rms_norm_dispatch_count() == before,
+                    "rows=0 must bypass fused residual norm");
+        }
+    }
+
+    // 4. Isolated finite-extreme/-0.0 vs qNaN row parity with dispatch_count and exact bit checks.
+    unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+    unsetenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM");
+    {
+        constexpr int rows = 4;
+        const auto& nw = fixture.weights.get(qwen35::norm_name);
+        auto base_x = random_bf16({rows, hidden}, 6100, 0.25f);
+        auto base_y = random_bf16({rows, hidden}, 6101, 0.25f);
+        auto x_u16 = mx::contiguous(mx::view(base_x, mx::uint16));
+        auto y_u16 = mx::contiguous(mx::view(base_y, mx::uint16));
+        mx::eval(x_u16, y_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw_x(x_u16.data<uint16_t>(), x_u16.data<uint16_t>() + x_u16.size());
+        std::vector<uint16_t> raw_y(y_u16.data<uint16_t>(), y_u16.data<uint16_t>() + y_u16.size());
+        raw_x[0] = 0x4600u;
+        raw_x[1] = 0xc600u;
+        raw_x[hidden] = 0x8000u; // -0.0 in both x[1, 0] and y[1, 0] so -0.0 + -0.0 keeps sign bit
+        raw_y[hidden] = 0x8000u;
+        Array x_ext = mx::view(Array(raw_x.data(), {rows, hidden}, mx::uint16), mx::bfloat16);
+        Array y_ext = mx::view(Array(raw_y.data(), {rows, hidden}, mx::uint16), mx::bfloat16);
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+        auto [h_ref, n_ref] = qwen35::residual_rms_norm_bf16(x_ext, y_ext, nw, attention_detail::eps);
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        const uint64_t c_ext = qwen35::residual_rms_norm_dispatch_count();
+        auto [h_fus, n_fus] = qwen35::residual_rms_norm_bf16(x_ext, y_ext, nw, attention_detail::eps);
+        mx::eval(h_ref, n_ref, h_fus, n_fus);
+        require(qwen35::residual_rms_norm_dispatch_count() == c_ext + 1,
+                "finite-extreme/-0.0 case must dispatch fused kernel");
+        require(mx::all(mx::isfinite(h_fus)).item<bool>() && mx::all(mx::isfinite(n_fus)).item<bool>(),
+                "finite-extreme/-0.0 rows must stay finite");
+        same_bits(h_fus, h_ref, "finite-extreme/-0.0 h_out");
+        same_bits(n_fus, n_ref, "finite-extreme/-0.0 norm_out");
+        auto h_fus_u16 = mx::contiguous(mx::view(h_fus, mx::uint16));
+        auto n_fus_u16 = mx::contiguous(mx::view(n_fus, mx::uint16));
+        mx::eval(h_fus_u16, n_fus_u16);
+        mx::synchronize();
+        require(h_fus_u16.data<uint16_t>()[hidden] == 0x8000u &&
+                n_fus_u16.data<uint16_t>()[hidden] == 0x8000u,
+                "-0.0 + (-0.0) must preserve -0.0 sign bit in both h_out and norm_out");
+
+        // Isolated qNaN row check: row 3 col 0 is qNaN while rows 0..2 stay finite.
+        raw_x[3 * hidden] = 0x7fc0u;
+        Array x_nan = mx::view(Array(raw_x.data(), {rows, hidden}, mx::uint16), mx::bfloat16);
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+        auto [hn_ref, nn_ref] = qwen35::residual_rms_norm_bf16(x_nan, y_ext, nw, attention_detail::eps);
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        const uint64_t c_nan = qwen35::residual_rms_norm_dispatch_count();
+        auto [hn_fus, nn_fus] = qwen35::residual_rms_norm_bf16(x_nan, y_ext, nw, attention_detail::eps);
+        mx::eval(hn_ref, nn_ref, hn_fus, nn_fus);
+        require(qwen35::residual_rms_norm_dispatch_count() == c_nan + 1,
+                "isolated qNaN case must dispatch fused kernel");
+        same_bits(hn_fus, hn_ref, "isolated qNaN h_out");
+        same_bits(nn_fus, nn_ref, "isolated qNaN norm_out");
+        require(mx::all(mx::isfinite(mx::slice(hn_fus, {0, 0}, {3, hidden}))).item<bool>() &&
+                mx::all(mx::isfinite(mx::slice(nn_fus, {0, 0}, {3, hidden}))).item<bool>(),
+                "healthy rows 0..2 must remain finite when row 3 has qNaN");
+        require(mx::all(mx::isnan(mx::slice(nn_fus, {3, 0}, {4, hidden}))).item<bool>(),
+                "qNaN row 3 norm_out must be all NaN");
+        require(mx::isnan(mx::slice(hn_fus, {3, 0}, {4, 1})).item<bool>() &&
+                mx::all(mx::isfinite(mx::slice(hn_fus, {3, 1}, {4, hidden}))).item<bool>(),
+                "qNaN row 3 h_out must keep col 0 NaN and remaining cols finite");
+    }
+
+    // 5. Negative guards: non-default float32 dtype, empty size==0, transposed non-contiguous view, CPU device.
+    {
+        const auto& nw = fixture.weights.get(qwen35::norm_name);
+        auto x_bf = random_bf16({4, hidden}, 6200, 0.25f);
+        auto y_bf = random_bf16({4, hidden}, 6201, 0.25f);
+        mx::eval(x_bf, y_bf);
+
+        // Non-default float32 dtype must fall back without incrementing dispatch count.
+        auto x_f32 = mx::astype(x_bf, mx::float32);
+        auto y_f32 = mx::astype(y_bf, mx::float32);
+        auto w_f32 = mx::astype(nw, mx::float32);
+        const uint64_t c0 = qwen35::residual_rms_norm_dispatch_count();
+        auto [hf32, nf32] = qwen35::residual_rms_norm_bf16(x_f32, y_f32, w_f32, attention_detail::eps);
+        mx::eval(hf32, nf32);
+        require(qwen35::residual_rms_norm_dispatch_count() == c0, "float32 dtype must bypass fused kernel");
+        same_bits(nf32, mx::fast::rms_norm(x_f32 + y_f32, w_f32, attention_detail::eps), "float32 fallback");
+
+        // size==0 empty rows must bypass fused kernel cleanly.
+        auto x_empty = mx::zeros({0, hidden}, mx::bfloat16);
+        const uint64_t c1 = qwen35::residual_rms_norm_dispatch_count();
+        auto [he, ne] = qwen35::residual_rms_norm_bf16(x_empty, x_empty, nw, attention_detail::eps);
+        mx::eval(he, ne);
+        require(qwen35::residual_rms_norm_dispatch_count() == c1 && he.shape() == mx::Shape{0, hidden},
+                "empty size==0 must bypass fused kernel");
+
+        // Transposed non-contiguous BF16 view must dispatch fused kernel and stay 0-ULP with packed_bfloat4 alignment.
+        auto xt = mx::transpose(random_bf16({hidden, 4}, 6202, 0.25f), {1, 0});
+        auto yt = mx::transpose(random_bf16({hidden, 4}, 6203, 0.25f), {1, 0});
+        setenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM", "0", 1);
+        auto [ht_ref, nt_ref] = qwen35::residual_rms_norm_bf16(xt, yt, nw, attention_detail::eps);
+        unsetenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+        const uint64_t c_tr = qwen35::residual_rms_norm_dispatch_count();
+        auto [ht_fus, nt_fus] = qwen35::residual_rms_norm_bf16(xt, yt, nw, attention_detail::eps);
+        mx::eval(ht_ref, nt_ref, ht_fus, nt_fus);
+        require(qwen35::residual_rms_norm_dispatch_count() == c_tr + 1,
+                "transposed non-contiguous BF16 view must dispatch fused kernel");
+        same_bits(ht_fus, ht_ref, "transposed view h_out");
+        same_bits(nt_fus, nt_ref, "transposed view norm_out");
+
+        // CPU default device must bypass fused kernel.
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t c2 = qwen35::residual_rms_norm_dispatch_count();
+        auto [hc, nc] = qwen35::residual_rms_norm_bf16(x_bf, y_bf, nw, attention_detail::eps);
+        mx::eval(hc, nc);
+        require(qwen35::residual_rms_norm_dispatch_count() == c2, "CPU device must bypass fused kernel");
+        mx::set_default_device(mx::Device::gpu);
+    }
+    std::puts("PASS DFlash2 and batch MTP cross-layer residual RMSNorm parity and guards");
+}
+
 } // namespace
 
 int main() {
@@ -1330,6 +1745,7 @@ int main() {
         nax_projection_session_case();
         nax_projection_admission_case();
         dual_block_and_savepoint_case();
+        decode_cross_norm_parity_and_guards_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

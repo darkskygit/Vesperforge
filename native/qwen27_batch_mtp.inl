@@ -89,11 +89,18 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         int length = 0;
     };
     std::vector<Savepoint> saved(layers * width);
-    qwen35::DecodeEvaluation pending(8, layers, 2 * width);
+    constexpr int eval_group = 8;
+    qwen35::DecodeEvaluation pending(eval_group, layers, 2 * width);
     const bool fused_gdn = gdn::decode_enabled();
+    const bool fuse_cross = qwen35::decode_cross_norm_enabled();
+    std::optional<Array> pre_norm;
     for (size_t i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
-        x = qwen35::block_with_attention(w, layer.prefix, x, [&](const Array& input) {
+        const Array* next_norm_w = fuse_cross
+            ? &w.get(i + 1 < layers ? model.layers[i + 1].prefix + ".input_layernorm.weight"
+                                    : qwen35::norm_name)
+            : nullptr;
+        auto step_out = qwen35::block_with_attention_fused(w, layer.prefix, x, [&](const Array& input) {
             std::vector<Array> states;
             states.reserve(rows);
             if (layer.linear) {
@@ -144,14 +151,20 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             auto state = qwen35::full_state_pair_batch(
                 w, name, projected, all_positions, {pair_lanes.data(), width}, model.rotary);
             return w.linear(state, name + ".o_proj", true);
-        }, true);
+        }, pre_norm ? &*pre_norm : nullptr, next_norm_w, true, 1);
+        x = std::move(step_out.hidden);
+        pre_norm = std::move(step_out.next_norm);
+        if (pre_norm && layers > eval_group && i + 1 < layers && (i + 1) % eval_group == 0) {
+            pending.keep(*pre_norm);
+        }
         for (const auto& lane : lanes) {
             pending.keep(lane.session->layers[i].dense);
         }
         pending.submit(i + 1, x);
     }
 
-    auto normed = qwen35::norm(w, x, qwen35::norm_name);
+    auto normed = pre_norm ? std::move(*pre_norm)
+                           : qwen35::norm(w, x, qwen35::norm_name);
     auto scores = w.linear(normed, head_name, true);
     const int vocab = w.get(std::string(head_name) + ".weight").shape(0);
     if (scores.shape() != mx::Shape{rows, vocab}) {

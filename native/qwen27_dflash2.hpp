@@ -568,9 +568,16 @@ private:
         }
         constexpr int eval_group = 8;
         qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
+        const bool fuse_cross = qwen35::decode_cross_norm_enabled();
+        std::optional<Array> pre_norm;
         for (size_t layer = 0; layer < layers_.size(); ++layer) {
             const auto& [prefix, linear] = layers_[layer];
-            x = qwen35::block_with_attention(weights_, prefix, x, [&](const Array& input) {
+            const Array* next_norm_w = fuse_cross
+                ? &weights_.get(layer + 1 < layers_.size()
+                                    ? layers_[layer + 1].prefix + ".input_layernorm.weight"
+                                    : qwen35::norm_name)
+                : nullptr;
+            auto step_out = qwen35::block_with_attention_fused(weights_, prefix, x, [&](const Array& input) {
                 if (linear) {
                     const auto name = prefix + ".linear_attn";
                     auto out = delta_rows(name, input, lanes, layer, rows,
@@ -588,17 +595,25 @@ private:
                     : qwen35::full_state_rows_batch(weights_, name, inputs, positions,
                                                    {caches.data(), lanes.size()}, rows, rotary_);
                 return weights_.linear(state, name + ".o_proj", exact_lanes);
-            }, exact_lanes);
+            }, pre_norm ? &*pre_norm : nullptr, next_norm_w, exact_lanes, 1);
+            x = std::move(step_out.hidden);
+            pre_norm = std::move(step_out.next_norm);
             for (size_t n = 0; n < taps.size(); ++n) {
                 if (draft_.config.target_layer_ids[n] == static_cast<int>(layer)) {
                     taps[n] = x;
                     pending.keep(x);
                 }
             }
+            if (pre_norm && layers_.size() > eval_group &&
+                layer + 1 < layers_.size() && (layer + 1) % eval_group == 0) {
+                pending.keep(*pre_norm);
+            }
             for (const auto& lane : lanes) pending.keep(lane.caches[layer]);
             if (layers_.size() > eval_group) pending.submit(layer + 1, x);
         }
-        auto scores = weights_.linear(qwen35::norm(weights_, x, qwen35::norm_name), head_name_, exact_lanes);
+        auto normed = pre_norm ? std::move(*pre_norm)
+                               : qwen35::norm(weights_, x, qwen35::norm_name);
+        auto scores = weights_.linear(normed, head_name_, exact_lanes);
         auto result = finish(pending, scores);
         if (nax && nax_verify_qmv::calls[8] <= nax_before) {
             throw std::runtime_error("DFlash2 target did not use an eight-row NAX projection");

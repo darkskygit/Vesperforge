@@ -1474,6 +1474,16 @@ inline std::pair<Array, Array> residual_rms_norm_bf16(
 
 inline constexpr int prefill_residual_norm_min_rows = 64;
 
+// Set VESPERFORGE_QWEN35_DECODE_CROSS_NORM=0 to select stock MLP residual add and next RMSNorm
+// in multi-row speculative verification.
+inline bool decode_cross_norm_enabled() {
+    if (!residual_rms_norm_enabled()) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_QWEN35_DECODE_CROSS_NORM");
+    return !value || std::string_view(value) != "0";
+}
+
 struct BlockOutput {
     Array hidden;
     std::optional<Array> next_norm;
@@ -1485,14 +1495,15 @@ inline BlockOutput block_with_attention_fused(
     const Array& x, Attend&& attend,
     const Array* pre_normed = nullptr,
     const Array* next_norm_weight = nullptr,
-    bool exact_lanes = false) {
+    bool exact_lanes = false,
+    int min_next_norm_rows = prefill_residual_norm_min_rows) {
     auto input = pre_normed ? *pre_normed
                             : norm(weights, x, prefix + ".input_layernorm.weight");
     auto [h, feed] = residual_rms_norm_bf16(
         x, attend(input), weights.get(prefix + ".post_attention_layernorm.weight"),
         attention_detail::eps);
     auto mlp_out = mlp(weights, prefix + ".mlp", feed, exact_lanes);
-    if (next_norm_weight && h.ndim() >= 2 && h.shape(0) >= prefill_residual_norm_min_rows) {
+    if (next_norm_weight && h.ndim() >= 2 && h.shape(0) >= min_next_norm_rows) {
         auto [next_h, next_n] = residual_rms_norm_bf16(
             h, mlp_out, *next_norm_weight, attention_detail::eps);
         return {std::move(next_h), std::move(next_n)};
