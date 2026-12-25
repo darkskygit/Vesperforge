@@ -32,6 +32,13 @@ inline bool fused_mc_triple_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_FUSED_SCONV_PREP=0 to select separate
+// sconv_batch and qkv_r_prep launches in A/B runs.
+inline bool fused_sconv_prep_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_SCONV_PREP");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 inline thread_local uint64_t block_attn_res_fused_calls = 0;
 inline thread_local uint64_t block_attn_res_rms_norm_calls = 0;
 inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
@@ -42,6 +49,7 @@ inline thread_local uint64_t gate_attn_vec_calls = 0;
 inline std::atomic<uint64_t> qkv_r_prep_1p_calls{0};
 inline std::atomic<uint64_t> kv_prep_1p_calls{0};
 inline std::atomic<uint64_t> qr_sink_prep_1p_calls{0};
+inline std::atomic<uint64_t> sconv_qkv_r_prep_calls{0};
 inline thread_local uint64_t softcap_logits_fused_calls = 0;
 
 // Describe columns of a contiguous projection without making a strided MLX input.
@@ -957,6 +965,836 @@ inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> s
 inline SconvBatch static_sconv_batch(const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
                                      const StaticSconvWeights& weight) {
     return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1);
+}
+
+struct SconvQkvRPrepResult {
+    Array q;
+    Array k;
+    Array v;
+    Array r;
+    Array sink;
+    Array kv_history;
+    int lanes = 0;
+
+    Array k_state(int lane) const {
+        return mx::slice(kv_history, {lane * 3, 0}, {(lane + 1) * 3, kv_history.shape(1)});
+    }
+    Array v_state(int lane) const {
+        const int base = (lanes + lane) * 3;
+        return mx::slice(kv_history, {base, 0}, {base + 3, kv_history.shape(1)});
+    }
+};
+
+// Single-pass fused K/V short convolution + Q/K/V/R/sink preparation.
+// Eliminates the two separate K/V sconv_batch launches and intermediate [rows, kv_dim]
+// buffers while matching sconv_batch(K) + sconv_batch(V) + qkv_r_prep at 0 ULP.
+inline SconvQkvRPrepResult sconv_qkv_r_prep(
+    const ProjectionSlice& q, const ProjectionSlice& k, const ProjectionSlice& v,
+    const ProjectionSlice& r, const ProjectionSlice& sink,
+    std::span<const Array> k_states, std::span<const Array> v_states,
+    const Array& ends, const Array& k_weight, const Array& v_weight,
+    const std::optional<Array>& k_dynamic, const std::optional<Array>& v_dynamic,
+    const Array& q_scale, const Array& r_scale, const std::optional<Array>& tau,
+    const Inkling2Config& cfg) {
+    const int lanes = static_cast<int>(k_states.size());
+    if (lanes < 1 || lanes > 4 || v_states.size() != k_states.size()) {
+        throw std::invalid_argument("Inkling 2 fused sconv_qkv_r_prep needs one to four lanes");
+    }
+    const bool is_dynamic = k_dynamic.has_value() || v_dynamic.has_value();
+    if (k_dynamic.has_value() != v_dynamic.has_value()) {
+        throw std::invalid_argument("Inkling 2 fused sconv_qkv_r_prep requires matched dynamic weights");
+    }
+    const int rows = q.source.shape(0);
+    const int nq = cfg.num_attention_heads;
+    const int nkv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim;
+    const int dr = cfg.d_rel;
+    const int kv_cols = nkv * hd;
+    auto fallback = [&]() -> SconvQkvRPrepResult {
+        auto k_conv = sconv_batch(k, k_states, ends, k_weight, k_dynamic,
+                                  is_dynamic ? hd : 1, is_dynamic ? nkv : 1);
+        auto v_conv = sconv_batch(v, v_states, ends, v_weight, v_dynamic,
+                                  is_dynamic ? hd : 1, is_dynamic ? nkv : 1);
+        auto prepared = qkv_r_prep(q, k_conv.output, v_conv.output, r, sink,
+                                   q_scale, r_scale, tau, cfg);
+        Array kv_hist = mx::concatenate({k_conv.history, v_conv.history}, 0);
+        return {std::move(prepared[0]), std::move(prepared[1]), std::move(prepared[2]),
+                std::move(prepared[3]), std::move(prepared[4]), std::move(kv_hist), lanes};
+    };
+    if (rows == 0) {
+        std::vector<Array> parts;
+        parts.reserve(static_cast<size_t>(lanes * 2));
+        for (int i = 0; i < lanes; ++i) parts.push_back(k_states[i]);
+        for (int i = 0; i < lanes; ++i) parts.push_back(v_states[i]);
+        return {mx::zeros({0, nq, hd}, mx::bfloat16), mx::zeros({0, nkv, hd}, mx::bfloat16),
+                mx::zeros({0, nkv, hd}, mx::bfloat16), mx::zeros({0, nq, dr}, mx::bfloat16),
+                mx::zeros({0, nq}, mx::bfloat16), mx::concatenate(parts, 0), lanes};
+    }
+    if (!fused_mixing_enabled() || !fused_sconv_prep_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        hd <= 0 || hd > 128 || dr <= 0 || dr > 128 || nq <= 0 || nkv <= 0 ||
+        k.width != kv_cols || v.width != kv_cols ||
+        q.source.dtype() != mx::bfloat16 || k.source.dtype() != mx::bfloat16 ||
+        v.source.dtype() != mx::bfloat16 || r.source.dtype() != mx::bfloat16 ||
+        sink.source.dtype() != mx::bfloat16 || q_scale.dtype() != mx::bfloat16 ||
+        r_scale.dtype() != mx::bfloat16 || k_weight.dtype() != mx::bfloat16 ||
+        v_weight.dtype() != mx::bfloat16 || ends.dtype() != mx::int32 ||
+        (is_dynamic && (k_dynamic->dtype() != mx::bfloat16 || v_dynamic->dtype() != mx::bfloat16)) ||
+        (tau.has_value() && tau->dtype() != mx::float32)) {
+        return fallback();
+    }
+    for (int i = 0; i < lanes; ++i) {
+        if (k_states[i].dtype() != mx::bfloat16 || v_states[i].dtype() != mx::bfloat16) {
+            return fallback();
+        }
+    }
+
+    static const auto kernel_vec_static_1l = vf::metal_kernel(
+        "vf_inkling2_static_sconv_qkv_r_prep_1l_v128",
+        {"q", "k", "v", "r", "sink", "qs", "rs",
+         "ks0", "vs0", "kw", "vw", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out", "kv_hist"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], dr = dims[3];
+        const uint rows = dims[14];
+        const uint kv_cols = nkv * 128u;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint y = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        if (y >= rows) return;
+
+        threadgroup float sbuf[128];
+
+        if (h < nq) {
+            if (lid == 0u) {
+                sink_out[size_t(y) * nq + h] = sink[size_t(y) * dims[12] + dims[13] + h];
+            }
+            const float4 sc = float4(*(const device packed_bfloat4*)(qs + h * 128u + lid * 4u));
+            const size_t off = size_t(y) * dims[4] + dims[5] + h * 128u + lid * 4u;
+            const float4 xv = float4(*(const device packed_bfloat4*)(q + off)) * sc;
+            sbuf[lid * 4u + 0u] = xv.x;
+            sbuf[lid * 4u + 1u] = xv.y;
+            sbuf[lid * 4u + 2u] = xv.z;
+            sbuf[lid * 4u + 3u] = xv.w;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                const float e = sbuf[s * 32u + lid];
+                sq += e * e;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, params[0] / (sqrt(total) + params[2]));
+            const float4 ov = xv * factor;
+            const size_t out_off = (size_t(y) * nq + h) * 128u + lid * 4u;
+            *(device packed_bfloat4*)(qo + out_off) = packed_bfloat4(
+                bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+        } else if (h < nq + 2u * nkv) {
+            const bool is_v = (h >= nq + nkv);
+            const uint kvh = is_v ? (h - nq - nkv) : (h - nq);
+            const device bfloat16_t* src = is_v ? v : k;
+            const uint src_stride = is_v ? dims[8] : dims[6];
+            const uint src_off = is_v ? dims[9] : dims[7];
+            const device bfloat16_t* st = is_v ? vs0 : ks0;
+            const device bfloat16_t* weight = is_v ? vw : kw;
+            device bfloat16_t* dst = is_v ? vo : ko;
+            const uint col = kvh * 128u + lid * 4u;
+            const int yi = int(y);
+
+            const packed_bfloat4 b0 = (yi < 3)
+                ? *(const device packed_bfloat4*)(st + size_t(yi) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 3) * src_stride + src_off + col);
+            const packed_bfloat4 b1 = (yi < 2)
+                ? *(const device packed_bfloat4*)(st + size_t(yi + 1) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 2) * src_stride + src_off + col);
+            const packed_bfloat4 b2 = (yi < 1)
+                ? *(const device packed_bfloat4*)(st + size_t(yi + 2) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 1) * src_stride + src_off + col);
+            const packed_bfloat4 b3 = *(const device packed_bfloat4*)(src + size_t(yi) * src_stride + src_off + col);
+
+            float4 wt[4];
+            #pragma unroll
+            for (int ch = 0; ch < 4; ++ch) {
+                const float4 wc = float4(*(const device packed_bfloat4*)(weight + size_t(col + uint(ch)) * 4u));
+                wt[0][ch] = wc.x; wt[1][ch] = wc.y; wt[2][ch] = wc.z; wt[3][ch] = wc.w;
+            }
+            const float4 r0 = float4(b0), r1 = float4(b1), r2 = float4(b2), r3 = float4(b3);
+            float4 acc = float4(0.0f);
+            acc += wt[0] * r0;
+            acc += wt[1] * r1;
+            acc += wt[2] * r2;
+            acc += wt[3] * r3;
+            const float4 conv_f = (r3 + acc) * 0.44721359549995793928f;
+            const float4 xv = float4(
+                float(bfloat16_t(conv_f.x)), float(bfloat16_t(conv_f.y)),
+                float(bfloat16_t(conv_f.z)), float(bfloat16_t(conv_f.w)));
+            sbuf[lid * 4u + 0u] = xv.x;
+            sbuf[lid * 4u + 1u] = xv.y;
+            sbuf[lid * 4u + 2u] = xv.z;
+            sbuf[lid * 4u + 3u] = xv.w;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                const float e = sbuf[s * 32u + lid];
+                sq += e * e;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_v
+                ? rsqrt(total / 128.0f + params[2])
+                : min(1.0f, params[0] / (sqrt(total) + params[2]));
+            const float4 ov = xv * factor;
+            const size_t out_off = (size_t(y) * nkv + kvh) * 128u + lid * 4u;
+            *(device packed_bfloat4*)(dst + out_off) = packed_bfloat4(
+                bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+            if (y + 1u == rows) {
+                const size_t hb = size_t(is_v ? 3u : 0u) * kv_cols + col;
+                *(device packed_bfloat4*)(kv_hist + hb) = b1;
+                *(device packed_bfloat4*)(kv_hist + hb + kv_cols) = b2;
+                *(device packed_bfloat4*)(kv_hist + hb + 2u * kv_cols) = b3;
+            }
+        } else {
+            const uint rh = h - nq - 2u * nkv;
+            const size_t off = size_t(y) * dims[10] + dims[11] + rh * dr;
+            const size_t out_off = (size_t(y) * nq + rh) * dr;
+            float cached[4];
+            float sq = 0.0f;
+            uint n = 0u;
+            for (uint i = lid; i < dr; i += 32u) {
+                const float x = float(r[off + i]) * float(rs[rh * dr + i]);
+                cached[n++] = x;
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, params[1] / (sqrt(total) + params[2]));
+            n = 0u;
+            for (uint i = lid; i < dr; i += 32u) {
+                ro[out_off + i] = bfloat16_t(cached[n++] * factor);
+            }
+        }
+        )metal", "", true);
+
+    static const auto kernel_vec_static_ml = vf::metal_kernel(
+        "vf_inkling2_static_sconv_qkv_r_prep_ml_v128",
+        {"q", "k", "v", "r", "sink", "qs", "rs",
+         "ks0", "ks1", "ks2", "ks3", "vs0", "vs1", "vs2", "vs3",
+         "ends", "kw", "vw", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out", "kv_hist"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], dr = dims[3];
+        const uint rows = dims[14], lanes = dims[15];
+        const uint kv_cols = nkv * 128u;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint y = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        if (y >= rows) return;
+
+        threadgroup float sbuf[128];
+
+        if (h < nq) {
+            if (lid == 0u) {
+                sink_out[size_t(y) * nq + h] = sink[size_t(y) * dims[12] + dims[13] + h];
+            }
+            const float4 sc = float4(*(const device packed_bfloat4*)(qs + h * 128u + lid * 4u));
+            const size_t off = size_t(y) * dims[4] + dims[5] + h * 128u + lid * 4u;
+            const float4 xv = float4(*(const device packed_bfloat4*)(q + off)) * sc;
+            sbuf[lid * 4u + 0u] = xv.x;
+            sbuf[lid * 4u + 1u] = xv.y;
+            sbuf[lid * 4u + 2u] = xv.z;
+            sbuf[lid * 4u + 3u] = xv.w;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                const float e = sbuf[s * 32u + lid];
+                sq += e * e;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, params[0] / (sqrt(total) + params[2]));
+            const float4 ov = xv * factor;
+            const size_t out_off = (size_t(y) * nq + h) * 128u + lid * 4u;
+            *(device packed_bfloat4*)(qo + out_off) = packed_bfloat4(
+                bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+        } else if (h < nq + 2u * nkv) {
+            const bool is_v = (h >= nq + nkv);
+            const uint kvh = is_v ? (h - nq - nkv) : (h - nq);
+            const device bfloat16_t* src = is_v ? v : k;
+            const uint src_stride = is_v ? dims[8] : dims[6];
+            const uint src_off = is_v ? dims[9] : dims[7];
+            const device bfloat16_t* weight = is_v ? vw : kw;
+            device bfloat16_t* dst = is_v ? vo : ko;
+            const uint hist_base = is_v ? (lanes * 3u) : 0u;
+            const uint col = kvh * 128u + lid * 4u;
+
+            auto lane_state = [&](int ln) -> const device bfloat16_t* {
+                if (is_v) return (ln == 0) ? vs0 : ((ln == 1) ? vs1 : ((ln == 2) ? vs2 : vs3));
+                return (ln == 0) ? ks0 : ((ln == 1) ? ks1 : ((ln == 2) ? ks2 : ks3));
+            };
+
+            if (y == 0u) {
+                for (int ln = 0; ln < int(lanes); ++ln) {
+                    if (ends[ln] == ends[ln + 1]) {
+                        const device bfloat16_t* st_e = lane_state(ln);
+                        for (uint r_h = 0u; r_h < 3u; ++r_h) {
+                            const size_t dst_row = size_t(hist_base + uint(ln) * 3u + r_h) * kv_cols + col;
+                            *(device packed_bfloat4*)(kv_hist + dst_row) =
+                                *(const device packed_bfloat4*)(st_e + size_t(r_h) * kv_cols + col);
+                        }
+                    }
+                }
+            }
+
+            int lane = 0;
+            while (lane + 1 < int(lanes) && int(y) >= ends[lane + 1]) ++lane;
+            const int t_l = int(y) - ends[lane];
+            const device bfloat16_t* st = lane_state(lane);
+            const int yi = int(y);
+
+            const packed_bfloat4 b0 = (t_l < 3)
+                ? *(const device packed_bfloat4*)(st + size_t(t_l) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 3) * src_stride + src_off + col);
+            const packed_bfloat4 b1 = (t_l < 2)
+                ? *(const device packed_bfloat4*)(st + size_t(t_l + 1) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 2) * src_stride + src_off + col);
+            const packed_bfloat4 b2 = (t_l < 1)
+                ? *(const device packed_bfloat4*)(st + size_t(t_l + 2) * kv_cols + col)
+                : *(const device packed_bfloat4*)(src + size_t(yi - 1) * src_stride + src_off + col);
+            const packed_bfloat4 b3 = *(const device packed_bfloat4*)(src + size_t(yi) * src_stride + src_off + col);
+
+            float4 wt[4];
+            #pragma unroll
+            for (int ch = 0; ch < 4; ++ch) {
+                const float4 wc = float4(*(const device packed_bfloat4*)(weight + size_t(col + uint(ch)) * 4u));
+                wt[0][ch] = wc.x; wt[1][ch] = wc.y; wt[2][ch] = wc.z; wt[3][ch] = wc.w;
+            }
+            const float4 r0 = float4(b0), r1 = float4(b1), r2 = float4(b2), r3 = float4(b3);
+            float4 acc = float4(0.0f);
+            acc += wt[0] * r0;
+            acc += wt[1] * r1;
+            acc += wt[2] * r2;
+            acc += wt[3] * r3;
+            const float4 conv_f = (r3 + acc) * 0.44721359549995793928f;
+            const float4 xv = float4(
+                float(bfloat16_t(conv_f.x)), float(bfloat16_t(conv_f.y)),
+                float(bfloat16_t(conv_f.z)), float(bfloat16_t(conv_f.w)));
+            sbuf[lid * 4u + 0u] = xv.x;
+            sbuf[lid * 4u + 1u] = xv.y;
+            sbuf[lid * 4u + 2u] = xv.z;
+            sbuf[lid * 4u + 3u] = xv.w;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                const float e = sbuf[s * 32u + lid];
+                sq += e * e;
+            }
+            const float total = simd_sum(sq);
+            const float factor = is_v
+                ? rsqrt(total / 128.0f + params[2])
+                : min(1.0f, params[0] / (sqrt(total) + params[2]));
+            const float4 ov = xv * factor;
+            const size_t out_off = (size_t(y) * nkv + kvh) * 128u + lid * 4u;
+            *(device packed_bfloat4*)(dst + out_off) = packed_bfloat4(
+                bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+            if (int(y) == ends[lane + 1] - 1) {
+                const size_t hb = size_t(hist_base + uint(lane) * 3u) * kv_cols + col;
+                *(device packed_bfloat4*)(kv_hist + hb) = b1;
+                *(device packed_bfloat4*)(kv_hist + hb + kv_cols) = b2;
+                *(device packed_bfloat4*)(kv_hist + hb + 2u * kv_cols) = b3;
+            }
+        } else {
+            const uint rh = h - nq - 2u * nkv;
+            const size_t off = size_t(y) * dims[10] + dims[11] + rh * dr;
+            const size_t out_off = (size_t(y) * nq + rh) * dr;
+            float cached[4];
+            float sq = 0.0f;
+            uint n = 0u;
+            for (uint i = lid; i < dr; i += 32u) {
+                const float x = float(r[off + i]) * float(rs[rh * dr + i]);
+                cached[n++] = x;
+                sq += x * x;
+            }
+            const float total = simd_sum(sq);
+            const float factor = min(1.0f, params[1] / (sqrt(total) + params[2]));
+            n = 0u;
+            for (uint i = lid; i < dr; i += 32u) {
+                ro[out_off + i] = bfloat16_t(cached[n++] * factor);
+            }
+        }
+        )metal", "", true);
+
+    static const auto kernel_vec_hd128 = vf::metal_kernel(
+        "vf_inkling2_sconv_qkv_r_prep_vec128",
+        {"q", "k", "v", "r", "sink", "qs", "rs",
+         "ks0", "ks1", "ks2", "ks3", "vs0", "vs1", "vs2", "vs3",
+         "ends", "kw", "vw", "kdyn", "vdyn", "tau", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out", "kv_hist"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], dr = dims[3];
+        const uint rows = dims[14], lanes = dims[15];
+        const uint kv_cols = nkv * 128u;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint ty = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const uint y0 = ty * uint(TILE_Y);
+        if (y0 >= rows) return;
+        const uint y1 = min(y0 + uint(TILE_Y), rows);
+
+        threadgroup float sbuf[128];
+
+        if (h < nq) {
+            const float4 sc = float4(*(const device packed_bfloat4*)(qs + h * 128u + lid * 4u));
+            for (uint y = y0; y < y1; ++y) {
+                if (lid == 0u) {
+                    sink_out[size_t(y) * nq + h] = sink[size_t(y) * dims[12] + dims[13] + h];
+                }
+                const size_t off = size_t(y) * dims[4] + dims[5] + h * 128u + lid * 4u;
+                const float4 xv = float4(*(const device packed_bfloat4*)(q + off)) * sc;
+                sbuf[lid * 4u + 0u] = xv.x;
+                sbuf[lid * 4u + 1u] = xv.y;
+                sbuf[lid * 4u + 2u] = xv.z;
+                sbuf[lid * 4u + 3u] = xv.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                float sq = 0.0f;
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) {
+                    const float e = sbuf[s * 32u + lid];
+                    sq += e * e;
+                }
+                const float total = simd_sum(sq);
+                const float factor = min(1.0f, params[0] / (sqrt(total) + params[2]));
+                float4 ov = xv * factor;
+                if constexpr (TAU) ov = ov * tau[y];
+                const size_t out_off = (size_t(y) * nq + h) * 128u + lid * 4u;
+                *(device packed_bfloat4*)(qo + out_off) = packed_bfloat4(
+                    bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else if (h < nq + 2u * nkv) {
+            const bool is_v = (h >= nq + nkv);
+            const uint kvh = is_v ? (h - nq - nkv) : (h - nq);
+            const device bfloat16_t* src = is_v ? v : k;
+            const uint src_stride = is_v ? dims[8] : dims[6];
+            const uint src_off = is_v ? dims[9] : dims[7];
+            const device bfloat16_t* weight = is_v ? vw : kw;
+            const device bfloat16_t* dyn = is_v ? vdyn : kdyn;
+            device bfloat16_t* dst = is_v ? vo : ko;
+            const uint hist_base = is_v ? (lanes * 3u) : 0u;
+            const uint col = kvh * 128u + lid * 4u;
+
+            auto lane_state = [&](int ln) -> const device bfloat16_t* {
+                if (is_v) return (ln == 0) ? vs0 : ((ln == 1) ? vs1 : ((ln == 2) ? vs2 : vs3));
+                return (ln == 0) ? ks0 : ((ln == 1) ? ks1 : ((ln == 2) ? ks2 : ks3));
+            };
+
+            if (y0 == 0u) {
+                for (int ln = 0; ln < int(lanes); ++ln) {
+                    if (ends[ln] == ends[ln + 1]) {
+                        const device bfloat16_t* st_e = lane_state(ln);
+                        for (uint r_h = 0u; r_h < 3u; ++r_h) {
+                            const size_t dst_row = size_t(hist_base + uint(ln) * 3u + r_h) * kv_cols + col;
+                            *(device packed_bfloat4*)(kv_hist + dst_row) =
+                                *(const device packed_bfloat4*)(st_e + size_t(r_h) * kv_cols + col);
+                        }
+                    }
+                }
+            }
+
+            float4 wt[4];
+            if constexpr (DYNAMIC) {
+                #pragma unroll
+                for (int tap = 0; tap < 4; ++tap) {
+                    wt[tap] = float4(*(const device packed_bfloat4*)(weight + size_t(tap) * kv_cols + col));
+                }
+            } else {
+                #pragma unroll
+                for (int ch = 0; ch < 4; ++ch) {
+                    const float4 wc = float4(*(const device packed_bfloat4*)(weight + size_t(col + uint(ch)) * 4u));
+                    wt[0][ch] = wc.x;
+                    wt[1][ch] = wc.y;
+                    wt[2][ch] = wc.z;
+                    wt[3][ch] = wc.w;
+                }
+            }
+
+            int lane = 0;
+            while (lane + 1 < int(lanes) && int(y0) >= ends[lane + 1]) ++lane;
+            const device bfloat16_t* st = lane_state(lane);
+
+            auto load_b4 = [&](int y_pos, int ln, const device bfloat16_t* st_ptr) -> packed_bfloat4 {
+                const int t_l = y_pos - ends[ln];
+                if (t_l < 0) return *(const device packed_bfloat4*)(st_ptr + size_t(3 + t_l) * kv_cols + col);
+                return *(const device packed_bfloat4*)(src + size_t(y_pos) * src_stride + src_off + col);
+            };
+
+            packed_bfloat4 b0 = load_b4(int(y0) - 3, lane, st);
+            packed_bfloat4 b1 = load_b4(int(y0) - 2, lane, st);
+            packed_bfloat4 b2 = load_b4(int(y0) - 1, lane, st);
+            const float inv = DYNAMIC ? (1.0f / 3.0f) : 0.44721359549995793928f;
+
+            for (uint y = y0; y < y1; ++y) {
+                if (int(y) >= ends[lane + 1]) {
+                    while (lane + 1 < int(lanes) && int(y) >= ends[lane + 1]) ++lane;
+                    st = lane_state(lane);
+                    b0 = load_b4(int(y) - 3, lane, st);
+                    b1 = load_b4(int(y) - 2, lane, st);
+                    b2 = load_b4(int(y) - 1, lane, st);
+                }
+                const packed_bfloat4 b3 = *(const device packed_bfloat4*)(src + size_t(y) * src_stride + src_off + col);
+                const float4 r0 = float4(b0), r1 = float4(b1), r2 = float4(b2), r3 = float4(b3);
+                float4 acc = float4(0.0f);
+                if constexpr (DYNAMIC) {
+                    const float4 dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nkv + kvh) * 4u));
+                    acc += (wt[0] + dv.x) * r3;
+                    acc += (wt[1] + dv.y) * r2;
+                    acc += (wt[2] + dv.z) * r1;
+                    acc += (wt[3] + dv.w) * r0;
+                } else {
+                    acc += wt[0] * r0;
+                    acc += wt[1] * r1;
+                    acc += wt[2] * r2;
+                    acc += wt[3] * r3;
+                }
+                const float4 conv_f = (r3 + acc) * inv;
+                const float4 xv = float4(
+                    float(bfloat16_t(conv_f.x)), float(bfloat16_t(conv_f.y)),
+                    float(bfloat16_t(conv_f.z)), float(bfloat16_t(conv_f.w)));
+                sbuf[lid * 4u + 0u] = xv.x;
+                sbuf[lid * 4u + 1u] = xv.y;
+                sbuf[lid * 4u + 2u] = xv.z;
+                sbuf[lid * 4u + 3u] = xv.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                float sq = 0.0f;
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) {
+                    const float e = sbuf[s * 32u + lid];
+                    sq += e * e;
+                }
+                const float total = simd_sum(sq);
+                const float factor = is_v
+                    ? rsqrt(total / 128.0f + params[2])
+                    : min(1.0f, params[0] / (sqrt(total) + params[2]));
+                const float4 ov = xv * factor;
+                const size_t out_off = (size_t(y) * nkv + kvh) * 128u + lid * 4u;
+                *(device packed_bfloat4*)(dst + out_off) = packed_bfloat4(
+                    bfloat16_t(ov.x), bfloat16_t(ov.y), bfloat16_t(ov.z), bfloat16_t(ov.w));
+                if (int(y) == ends[lane + 1] - 1) {
+                    const size_t hb = size_t(hist_base + uint(lane) * 3u) * kv_cols + col;
+                    *(device packed_bfloat4*)(kv_hist + hb) = b1;
+                    *(device packed_bfloat4*)(kv_hist + hb + kv_cols) = b2;
+                    *(device packed_bfloat4*)(kv_hist + hb + 2u * kv_cols) = b3;
+                }
+                b0 = b1;
+                b1 = b2;
+                b2 = b3;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            const uint rh = h - nq - 2u * nkv;
+            float sc[4];
+            uint n = 0u;
+            for (uint i = lid; i < dr; i += 32u) sc[n++] = float(rs[rh * dr + i]);
+            for (uint y = y0; y < y1; ++y) {
+                const size_t off = size_t(y) * dims[10] + dims[11] + rh * dr;
+                const size_t out_off = (size_t(y) * nq + rh) * dr;
+                float cached[4];
+                float sq = 0.0f;
+                n = 0u;
+                for (uint i = lid; i < dr; i += 32u) {
+                    const float x = float(r[off + i]) * sc[n];
+                    cached[n++] = x;
+                    sq += x * x;
+                }
+                const float total = simd_sum(sq);
+                const float factor = min(1.0f, params[1] / (sqrt(total) + params[2]));
+                n = 0u;
+                if constexpr (TAU) {
+                    const float tau_v = tau[y];
+                    for (uint i = lid; i < dr; i += 32u) {
+                        ro[out_off + i] = bfloat16_t((cached[n++] * factor) * tau_v);
+                    }
+                } else {
+                    for (uint i = lid; i < dr; i += 32u) {
+                        ro[out_off + i] = bfloat16_t(cached[n++] * factor);
+                    }
+                }
+            }
+        }
+        )metal", "", true);
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_sconv_qkv_r_prep",
+        {"q", "k", "v", "r", "sink", "qs", "rs",
+         "ks0", "ks1", "ks2", "ks3", "vs0", "vs1", "vs2", "vs3",
+         "ends", "kw", "vw", "kdyn", "vdyn", "tau", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out", "kv_hist"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], hd = dims[2], dr = dims[3];
+        const uint rows = dims[14], lanes = dims[15];
+        const uint kv_cols = nkv * hd;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint ty = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const uint y0 = ty * uint(TILE_Y);
+        if (y0 >= rows) return;
+        const uint y1 = min(y0 + uint(TILE_Y), rows);
+
+        if (h < nq) {
+            float sc[4];
+            uint n = 0u;
+            for (uint i = lid; i < hd; i += 32u) sc[n++] = float(qs[h * hd + i]);
+            for (uint y = y0; y < y1; ++y) {
+                if (lid == 0u) {
+                    sink_out[size_t(y) * nq + h] = sink[size_t(y) * dims[12] + dims[13] + h];
+                }
+                const size_t off = size_t(y) * dims[4] + dims[5] + h * hd;
+                const size_t out_off = (size_t(y) * nq + h) * hd;
+                float cached[4];
+                float sq = 0.0f;
+                n = 0u;
+                for (uint i = lid; i < hd; i += 32u) {
+                    const float x = float(q[off + i]) * sc[n];
+                    cached[n++] = x;
+                    sq += x * x;
+                }
+                const float total = simd_sum(sq);
+                const float factor = min(1.0f, params[0] / (sqrt(total) + params[2]));
+                n = 0u;
+                if constexpr (TAU) {
+                    const float tau_v = tau[y];
+                    for (uint i = lid; i < hd; i += 32u) {
+                        qo[out_off + i] = bfloat16_t((cached[n++] * factor) * tau_v);
+                    }
+                } else {
+                    for (uint i = lid; i < hd; i += 32u) {
+                        qo[out_off + i] = bfloat16_t(cached[n++] * factor);
+                    }
+                }
+            }
+        } else if (h < nq + 2u * nkv) {
+            const bool is_v = (h >= nq + nkv);
+            const uint kvh = is_v ? (h - nq - nkv) : (h - nq);
+            const device bfloat16_t* src = is_v ? v : k;
+            const uint src_stride = is_v ? dims[8] : dims[6];
+            const uint src_off = is_v ? dims[9] : dims[7];
+            const device bfloat16_t* weight = is_v ? vw : kw;
+            const device bfloat16_t* dyn = is_v ? vdyn : kdyn;
+            device bfloat16_t* dst = is_v ? vo : ko;
+            const uint hist_base = is_v ? (lanes * 3u) : 0u;
+
+            auto lane_state = [&](int ln) -> const device bfloat16_t* {
+                if (is_v) {
+                    return (ln == 0) ? vs0 : ((ln == 1) ? vs1 : ((ln == 2) ? vs2 : vs3));
+                }
+                return (ln == 0) ? ks0 : ((ln == 1) ? ks1 : ((ln == 2) ? ks2 : ks3));
+            };
+
+            if (y0 == 0u) {
+                for (int ln = 0; ln < int(lanes); ++ln) {
+                    if (ends[ln] == ends[ln + 1]) {
+                        const device bfloat16_t* st = lane_state(ln);
+                        for (uint r_h = 0u; r_h < 3u; ++r_h) {
+                            const size_t dst_row = size_t(hist_base + uint(ln) * 3u + r_h) * kv_cols;
+                            for (uint i = lid; i < hd; i += 32u) {
+                                const uint col = kvh * hd + i;
+                                kv_hist[dst_row + col] = st[size_t(r_h) * kv_cols + col];
+                            }
+                        }
+                    }
+                }
+            }
+
+            float4 wt[4];
+            uint n = 0u;
+            for (uint i = lid; i < hd; i += 32u) {
+                const uint col = kvh * hd + i;
+                if constexpr (DYNAMIC) {
+                    wt[n++] = float4(
+                        float(weight[size_t(0) * kv_cols + col]),
+                        float(weight[size_t(1) * kv_cols + col]),
+                        float(weight[size_t(2) * kv_cols + col]),
+                        float(weight[size_t(3) * kv_cols + col]));
+                } else {
+                    wt[n++] = float4(*(const device packed_bfloat4*)(weight + size_t(col) * 4u));
+                }
+            }
+
+            int lane = 0;
+            while (lane + 1 < int(lanes) && int(y0) >= ends[lane + 1]) ++lane;
+            const device bfloat16_t* st = lane_state(lane);
+
+            auto load_row_b16 = [&](int y_pos, int ln, const device bfloat16_t* st_ptr, thread bfloat16_t out_b[4]) {
+                const int t_l = y_pos - ends[ln];
+                uint k_n = 0u;
+                if (t_l < 0) {
+                    const size_t base = size_t(3 + t_l) * kv_cols + kvh * hd;
+                    for (uint i = lid; i < hd; i += 32u) out_b[k_n++] = st_ptr[base + i];
+                } else {
+                    const size_t base = size_t(y_pos) * src_stride + src_off + kvh * hd;
+                    for (uint i = lid; i < hd; i += 32u) out_b[k_n++] = src[base + i];
+                }
+            };
+
+            bfloat16_t b0[4], b1[4], b2[4];
+            load_row_b16(int(y0) - 3, lane, st, b0);
+            load_row_b16(int(y0) - 2, lane, st, b1);
+            load_row_b16(int(y0) - 1, lane, st, b2);
+
+            const float inv = DYNAMIC ? (1.0f / 3.0f) : 0.44721359549995793928f;
+            for (uint y = y0; y < y1; ++y) {
+                if (int(y) >= ends[lane + 1]) {
+                    while (lane + 1 < int(lanes) && int(y) >= ends[lane + 1]) ++lane;
+                    st = lane_state(lane);
+                    load_row_b16(int(y) - 3, lane, st, b0);
+                    load_row_b16(int(y) - 2, lane, st, b1);
+                    load_row_b16(int(y) - 1, lane, st, b2);
+                }
+                const size_t src_base = size_t(y) * src_stride + src_off + kvh * hd;
+                float4 dv = float4(0.0f);
+                if constexpr (DYNAMIC) {
+                    dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nkv + kvh) * 4u));
+                }
+                const bool write_hist = (int(y) == ends[lane + 1] - 1);
+                const size_t h0_row = size_t(hist_base + uint(lane) * 3u + 0u) * kv_cols + kvh * hd;
+                const size_t h1_row = size_t(hist_base + uint(lane) * 3u + 1u) * kv_cols + kvh * hd;
+                const size_t h2_row = size_t(hist_base + uint(lane) * 3u + 2u) * kv_cols + kvh * hd;
+
+                float cached[4];
+                float sq = 0.0f;
+                n = 0u;
+                for (uint i = lid; i < hd; i += 32u) {
+                    const bfloat16_t c3 = src[src_base + i];
+                    const float r0 = float(b0[n]);
+                    const float r1 = float(b1[n]);
+                    const float r2 = float(b2[n]);
+                    const float r3 = float(c3);
+                    float acc = 0.0f;
+                    if constexpr (DYNAMIC) {
+                        acc += (wt[n].x + dv.x) * r3;
+                        acc += (wt[n].y + dv.y) * r2;
+                        acc += (wt[n].z + dv.z) * r1;
+                        acc += (wt[n].w + dv.w) * r0;
+                    } else {
+                        acc += wt[n].x * r0;
+                        acc += wt[n].y * r1;
+                        acc += wt[n].z * r2;
+                        acc += wt[n].w * r3;
+                    }
+                    const float x = float(bfloat16_t((r3 + acc) * inv));
+                    cached[n] = x;
+                    sq += x * x;
+                    if (write_hist) {
+                        kv_hist[h0_row + i] = b1[n];
+                        kv_hist[h1_row + i] = b2[n];
+                        kv_hist[h2_row + i] = c3;
+                    }
+                    b0[n] = b1[n];
+                    b1[n] = b2[n];
+                    b2[n] = c3;
+                    ++n;
+                }
+                const float total = simd_sum(sq);
+                const float factor = is_v
+                    ? rsqrt(total / float(hd) + params[2])
+                    : min(1.0f, params[0] / (sqrt(total) + params[2]));
+                const size_t out_off = (size_t(y) * nkv + kvh) * hd;
+                n = 0u;
+                for (uint i = lid; i < hd; i += 32u) {
+                    dst[out_off + i] = bfloat16_t(cached[n++] * factor);
+                }
+            }
+        } else {
+            const uint rh = h - nq - 2u * nkv;
+            float sc[4];
+            uint n = 0u;
+            for (uint i = lid; i < dr; i += 32u) sc[n++] = float(rs[rh * dr + i]);
+            for (uint y = y0; y < y1; ++y) {
+                const size_t off = size_t(y) * dims[10] + dims[11] + rh * dr;
+                const size_t out_off = (size_t(y) * nq + rh) * dr;
+                float cached[4];
+                float sq = 0.0f;
+                n = 0u;
+                for (uint i = lid; i < dr; i += 32u) {
+                    const float x = float(r[off + i]) * sc[n];
+                    cached[n++] = x;
+                    sq += x * x;
+                }
+                const float total = simd_sum(sq);
+                const float factor = min(1.0f, params[1] / (sqrt(total) + params[2]));
+                n = 0u;
+                if constexpr (TAU) {
+                    const float tau_v = tau[y];
+                    for (uint i = lid; i < dr; i += 32u) {
+                        ro[out_off + i] = bfloat16_t((cached[n++] * factor) * tau_v);
+                    }
+                } else {
+                    for (uint i = lid; i < dr; i += 32u) {
+                        ro[out_off + i] = bfloat16_t(cached[n++] * factor);
+                    }
+                }
+            }
+        }
+        )metal", "", true);
+
+    const int tile_y = (rows >= 64) ? 8 : 1;
+    const int num_row_tiles = (rows + tile_y - 1) / tile_y;
+    const int32_t dims_data[] = {
+        nq, nkv, hd, dr,
+        q.stride(), q.offset, k.stride(), k.offset,
+        v.stride(), v.offset, r.stride(), r.offset,
+        sink.stride(), sink.offset, rows, lanes};
+    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
+    Array dims(dims_data, {16}, mx::int32);
+    Array params(p, {3}, mx::float32);
+
+    sconv_qkv_r_prep_calls.fetch_add(1, std::memory_order_relaxed);
+    if (hd == 128 && !is_dynamic && !tau.has_value() && rows < 64) {
+        if (lanes == 1) {
+            auto out = kernel_vec_static_1l(
+                {q.source, k.source, v.source, r.source, sink.source, q_scale, r_scale,
+                 k_states[0], v_states[0], k_weight, v_weight, dims, params},
+                {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr},
+                 {rows, nq}, {6, kv_cols}},
+                {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                {(2 * nq + 2 * nkv) * 32, rows, 1}, {32, 1, 1},
+                {}, std::nullopt, false, {});
+            return {std::move(out[0]), std::move(out[1]), std::move(out[2]),
+                    std::move(out[3]), std::move(out[4]), std::move(out[5]), 1};
+        }
+        std::vector<Array> sargs;
+        sargs.reserve(20);
+        sargs.insert(sargs.end(), {q.source, k.source, v.source, r.source, sink.source, q_scale, r_scale});
+        for (int i = 0; i < 4; ++i) sargs.push_back(k_states[i < lanes ? i : 0]);
+        for (int i = 0; i < 4; ++i) sargs.push_back(v_states[i < lanes ? i : 0]);
+        sargs.insert(sargs.end(), {ends, k_weight, v_weight, dims, params});
+        auto out = kernel_vec_static_ml(
+            sargs,
+            {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr},
+             {rows, nq}, {2 * lanes * 3, kv_cols}},
+            {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+            {(2 * nq + 2 * nkv) * 32, rows, 1}, {32, 1, 1},
+            {}, std::nullopt, false, {});
+        return {std::move(out[0]), std::move(out[1]), std::move(out[2]),
+                std::move(out[3]), std::move(out[4]), std::move(out[5]), lanes};
+    }
+
+    std::vector<Array> args;
+    args.reserve(23);
+    args.insert(args.end(), {q.source, k.source, v.source, r.source, sink.source, q_scale, r_scale});
+    for (int i = 0; i < 4; ++i) args.push_back(k_states[i < lanes ? i : 0]);
+    for (int i = 0; i < 4; ++i) args.push_back(v_states[i < lanes ? i : 0]);
+    args.insert(args.end(), {ends, k_weight, v_weight,
+                             k_dynamic ? *k_dynamic : k_weight,
+                             v_dynamic ? *v_dynamic : v_weight,
+                             tau ? *tau : params, dims, params});
+
+    auto& selected = (hd == 128) ? kernel_vec_hd128 : kernel;
+    auto out = selected(
+        args,
+        {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr},
+         {rows, nq}, {2 * lanes * 3, kv_cols}},
+        {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {(2 * nq + 2 * nkv) * 32, num_row_tiles, 1}, {32, 1, 1},
+        {{"DYNAMIC", is_dynamic}, {"TAU", tau.has_value()}, {"TILE_Y", tile_y}},
+        std::nullopt, false, {});
+    return {std::move(out[0]), std::move(out[1]), std::move(out[2]),
+            std::move(out[3]), std::move(out[4]), std::move(out[5]), lanes};
 }
 
 inline SconvBatch static_sconv_batch_add_residual_vec_metal(

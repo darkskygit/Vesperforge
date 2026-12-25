@@ -1194,6 +1194,369 @@ void test_bar_norm_and_mc_triple_zero_ulp() {
     std::cout << "PASS: block_attn_res_rms_norm and mc_rms_scale_concat_triple 0-ULP\n";
 }
 
+void test_sconv_qkv_r_prep_zero_ulp() {
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+    auto all_finite = [](const Array& a) {
+        auto ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+        mx::eval(ok);
+        return ok.item<bool>();
+    };
+    // Build a 1D-flattened view whose underlying byte offset is exactly 4u (2 BF16 / 1 FP32 element).
+    auto make_offset4 = [](const Array& src, const mx::Shape& shape) {
+        const int pad = (src.dtype().size() == 2) ? 2 : 1;
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({pad}, src.dtype()), flat}, 0);
+        mx::eval(cat);
+        Array sliced = mx::reshape(mx::slice(cat, {pad}, {pad + static_cast<int>(src.size())}), shape);
+        mx::eval(sliced);
+        check(sliced.flags().row_contiguous, "offset4 view must stay row_contiguous");
+        check(reinterpret_cast<uintptr_t>(sliced.data<uint8_t>()) -
+                  reinterpret_cast<uintptr_t>(cat.data<uint8_t>()) == 4u,
+              "offset4 view must have exact 4-byte offset");
+        check(reinterpret_cast<uintptr_t>(sliced.data<uint8_t>()) % 16u == 4u,
+              "offset4 view must satisfy uintptr_t % 16u == 4u");
+        return sliced;
+    };
+
+    // 1. Both production head_dim=128 (vec128 static_1l, static_ml, tiled_8, dynamic)
+    //    and generic head_dim=32 across rows {1, 4, 8, 70} and lanes {1, 4}.
+    for (int hd_mode : {128, 32}) {
+        Inkling2Config cfg = (hd_mode == 128) ? Inkling2Config::inkling2_mini()
+                                              : Inkling2Config::mini_synthetic();
+        const int nq = cfg.num_attention_heads;
+        const int nkv = cfg.num_key_value_heads;
+        const int hd = cfg.head_dim;
+        const int dr = cfg.d_rel;
+        const int q_dim = cfg.q_dim();
+        const int kv_dim = cfg.kv_dim();
+        const int r_dim = cfg.rel_proj_in_dim();
+        Array qs = sample({nq, hd}, 1400 + hd) + Array(1.0f, mx::bfloat16);
+        Array rs = sample({nq, dr}, 1401 + hd) + Array(1.0f, mx::bfloat16);
+        Array sw_k = sample({kv_dim, 1, 4}, 1402 + hd);
+        Array sw_v = sample({kv_dim, 1, 4}, 1403 + hd);
+        Array dw_k = sample({4, kv_dim}, 1404 + hd);
+        Array dw_v = sample({4, kv_dim}, 1405 + hd);
+
+        for (int rows : {1, 4, 8, 70}) {
+            const int lanes = (rows == 1) ? 1 : 4;
+            std::vector<int32_t> ends_vec =
+                (rows == 1) ? std::vector<int32_t>{0, 1} :
+                (rows == 4) ? std::vector<int32_t>{0, 1, 2, 3, 4} :
+                (rows == 8) ? std::vector<int32_t>{0, 0, 3, 3, 8} :
+                              std::vector<int32_t>{0, 5, 21, 43, 70};
+            Array ends(ends_vec.data(), {static_cast<int>(ends_vec.size())}, mx::int32);
+            const int packed_width = 2 * q_dim + r_dim + nq + 2 * kv_dim;
+            Array packed = sample({rows, packed_width}, 1410 + hd + rows);
+            ProjectionSlice q_sl(packed, 0, q_dim);
+            ProjectionSlice r_sl(packed, q_dim, r_dim);
+            ProjectionSlice sink_sl(packed, 2 * q_dim + r_dim, nq);
+            ProjectionSlice k_sl(packed, 2 * q_dim + r_dim + nq, kv_dim);
+            ProjectionSlice v_sl(packed, 2 * q_dim + r_dim + nq + kv_dim, kv_dim);
+            Array k_dyn = sample({rows, nkv * 4}, 1420 + hd + rows);
+            Array v_dyn = sample({rows, nkv * 4}, 1421 + hd + rows);
+            Array tau = mx::random::uniform(0.6f, 1.4f, {rows}, mx::float32, mx::random::key(1422 + hd + rows));
+            std::vector<Array> ks, vs;
+            for (int l = 0; l < lanes; ++l) {
+                ks.push_back(sample({3, kv_dim}, 1430 + hd + rows + l));
+                vs.push_back(sample({3, kv_dim}, 1440 + hd + rows + l));
+            }
+
+            for (bool is_dyn : {false, true}) {
+                for (bool use_tau : {false, true}) {
+                    if (!is_dyn && use_tau && rows == 70) continue;
+                    const Array& kw = is_dyn ? dw_k : sw_k;
+                    const Array& vw = is_dyn ? dw_v : sw_v;
+                    const std::optional<Array> kd = is_dyn ? std::optional<Array>(k_dyn) : std::nullopt;
+                    const std::optional<Array> vd = is_dyn ? std::optional<Array>(v_dyn) : std::nullopt;
+                    const std::optional<Array> t = use_tau ? std::optional<Array>(tau) : std::nullopt;
+
+                    SconvQkvRPrepResult ref{Array(0.0f), Array(0.0f), Array(0.0f),
+                                            Array(0.0f), Array(0.0f), Array(0.0f), lanes};
+                    {
+                        ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", "0");
+                        const uint64_t b0 = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+                        ref = sconv_qkv_r_prep(q_sl, k_sl, v_sl, r_sl, sink_sl, ks, vs, ends,
+                                               kw, vw, kd, vd, qs, rs, t, cfg);
+                        check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b0,
+                              "VESPERFORGE_INKLING2_FUSED_SCONV_PREP=0 must bypass fused kernel");
+                    }
+                    const uint64_t b1 = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+                    auto got = sconv_qkv_r_prep(q_sl, k_sl, v_sl, r_sl, sink_sl, ks, vs, ends,
+                                                kw, vw, kd, vd, qs, rs, t, cfg);
+                    check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b1 + 1,
+                          "sconv_qkv_r_prep must increment dispatch counter");
+                    check(memcmp_equal(got.q, ref.q) && memcmp_equal(got.k, ref.k) &&
+                              memcmp_equal(got.v, ref.v) && memcmp_equal(got.r, ref.r) &&
+                              memcmp_equal(got.sink, ref.sink) &&
+                              memcmp_equal(got.kv_history, ref.kv_history),
+                          "sconv_qkv_r_prep 0-ULP mismatch against unfused baseline");
+                    for (int l = 0; l < lanes; ++l) {
+                        check(memcmp_equal(got.k_state(l), ref.k_state(l)) &&
+                                  memcmp_equal(got.v_state(l), ref.v_state(l)),
+                              "sconv_qkv_r_prep per-lane history state mismatch");
+                    }
+                }
+            }
+        }
+
+        // 2. 1D flat offset == 4u + mx::eval parity check on all inputs across static_1l, static_ml, and dynamic.
+        if (hd_mode == 128) {
+            Array qs_u = make_offset4(qs, {nq, hd});
+            Array rs_u = make_offset4(rs, {nq, dr});
+            Array sw_k_u = make_offset4(sw_k, {kv_dim, 1, 4});
+            Array sw_v_u = make_offset4(sw_v, {kv_dim, 1, 4});
+            Array dw_k_u = make_offset4(dw_k, {4, kv_dim});
+            Array dw_v_u = make_offset4(dw_v, {4, kv_dim});
+
+            auto run_offset4_case = [&](int rows, int lanes, const std::vector<int32_t>& ev,
+                                        bool is_dyn, bool use_tau, uint64_t seed_base,
+                                        const char* label) {
+                Array ends = make_offset4(Array(ev.data(), {static_cast<int>(ev.size())}, mx::int32),
+                                          {static_cast<int>(ev.size())});
+                Array q_u = make_offset4(sample({rows, q_dim}, seed_base + 0), {rows, q_dim});
+                Array k_u = make_offset4(sample({rows, kv_dim}, seed_base + 1), {rows, kv_dim});
+                Array v_u = make_offset4(sample({rows, kv_dim}, seed_base + 2), {rows, kv_dim});
+                Array r_u = make_offset4(sample({rows, r_dim}, seed_base + 3), {rows, r_dim});
+                Array s_u = make_offset4(sample({rows, nq}, seed_base + 4), {rows, nq});
+                std::optional<Array> kd_u, vd_u, tau_u;
+                if (is_dyn) {
+                    kd_u = make_offset4(sample({rows, nkv * 4}, seed_base + 5), {rows, nkv * 4});
+                    vd_u = make_offset4(sample({rows, nkv * 4}, seed_base + 6), {rows, nkv * 4});
+                }
+                if (use_tau) {
+                    tau_u = make_offset4(
+                        mx::random::uniform(0.7f, 1.3f, {rows}, mx::float32,
+                                            mx::random::key(seed_base + 7)),
+                        {rows});
+                }
+                std::vector<Array> ks_u, vs_u;
+                for (int l = 0; l < lanes; ++l) {
+                    ks_u.push_back(make_offset4(sample({3, kv_dim}, seed_base + 8 + l), {3, kv_dim}));
+                    vs_u.push_back(make_offset4(sample({3, kv_dim}, seed_base + 12 + l), {3, kv_dim}));
+                }
+                const Array& kw_u = is_dyn ? dw_k_u : sw_k_u;
+                const Array& vw_u = is_dyn ? dw_v_u : sw_v_u;
+
+                SconvQkvRPrepResult ref_u{Array(0.0f), Array(0.0f), Array(0.0f),
+                                          Array(0.0f), Array(0.0f), Array(0.0f), lanes};
+                {
+                    ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", "0");
+                    ref_u = sconv_qkv_r_prep(q_u, k_u, v_u, r_u, s_u, ks_u, vs_u, ends,
+                                             kw_u, vw_u, kd_u, vd_u, qs_u, rs_u, tau_u, cfg);
+                }
+                const uint64_t b = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+                auto got_u = sconv_qkv_r_prep(q_u, k_u, v_u, r_u, s_u, ks_u, vs_u, ends,
+                                              kw_u, vw_u, kd_u, vd_u, qs_u, rs_u, tau_u, cfg);
+                check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b + 1, label);
+                check(memcmp_equal(got_u.q, ref_u.q) && memcmp_equal(got_u.k, ref_u.k) &&
+                          memcmp_equal(got_u.v, ref_u.v) && memcmp_equal(got_u.r, ref_u.r) &&
+                          memcmp_equal(got_u.sink, ref_u.sink) &&
+                          memcmp_equal(got_u.kv_history, ref_u.kv_history),
+                      label);
+            };
+
+            run_offset4_case(1, 1, {0, 1}, false, false, 1480,
+                             "sconv_qkv_r_prep static_1l 1D offset==4u dispatch/0-ULP mismatch");
+            run_offset4_case(4, 2, {0, 2, 4}, false, false, 1490,
+                             "sconv_qkv_r_prep static_ml 1D offset==4u dispatch/0-ULP mismatch");
+            run_offset4_case(4, 2, {0, 2, 4}, true, true, 1500,
+                             "sconv_qkv_r_prep dynamic 1D offset==4u dispatch/0-ULP mismatch");
+        }
+
+        // 3. Row-isolated qNaN / +/-Inf / subnormal / -0.0f across 4 lanes (no cross-lane contamination).
+        {
+            const int rows = 4, lanes = 4;
+            const std::array<int32_t, 5> ev{0, 1, 2, 3, 4};
+            Array ends(ev.data(), {5}, mx::int32);
+            auto make_poisoned = [&](int width, uint64_t seed) {
+                Array base = sample({rows, width}, seed);
+                mx::eval(base);
+                std::vector<uint16_t> u16(base.size());
+                std::memcpy(u16.data(), base.data<void>(), base.nbytes());
+                // Lane 0 (row 0): qNaN in element 5
+                u16[0 * width + std::min(5, width - 1)] = 0x7fc0u;
+                // Lane 1 (row 1): +Inf / -Inf
+                u16[1 * width + 0] = 0x7f80u;
+                u16[1 * width + std::min(1, width - 1)] = 0xff80u;
+                // Lane 2 (row 2): -0.0 and subnormal
+                for (int c = 0; c < width; ++c) {
+                    u16[2 * width + c] = (c % 2 == 0) ? 0x8000u : 0x0001u;
+                }
+                // Lane 3 (row 3): normal finite values from sample()
+                return mx::view(Array(u16.data(), {rows, width}, mx::uint16), mx::bfloat16);
+            };
+            Array qp = make_poisoned(q_dim, 1520 + hd);
+            Array kp = make_poisoned(kv_dim, 1521 + hd);
+            Array vp = make_poisoned(kv_dim, 1522 + hd);
+            Array rp = make_poisoned(r_dim, 1523 + hd);
+            Array sp = sample({rows, nq}, 1524 + hd);
+            std::vector<Array> ks, vs;
+            for (int l = 0; l < lanes; ++l) {
+                ks.push_back(sample({3, kv_dim}, 1530 + hd + l));
+                vs.push_back(sample({3, kv_dim}, 1540 + hd + l));
+            }
+            for (bool is_dyn : {false, true}) {
+                Array kd = sample({rows, nkv * 4}, 1550 + hd);
+                Array vd = sample({rows, nkv * 4}, 1551 + hd);
+                const Array& kw = is_dyn ? dw_k : sw_k;
+                const Array& vw = is_dyn ? dw_v : sw_v;
+                SconvQkvRPrepResult ref_p{Array(0.0f), Array(0.0f), Array(0.0f),
+                                          Array(0.0f), Array(0.0f), Array(0.0f), lanes};
+                {
+                    ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", "0");
+                    ref_p = sconv_qkv_r_prep(
+                        qp, kp, vp, rp, sp, ks, vs, ends, kw, vw,
+                        is_dyn ? std::optional<Array>(kd) : std::nullopt,
+                        is_dyn ? std::optional<Array>(vd) : std::nullopt,
+                        qs, rs, std::nullopt, cfg);
+                }
+                auto got_p = sconv_qkv_r_prep(
+                    qp, kp, vp, rp, sp, ks, vs, ends, kw, vw,
+                    is_dyn ? std::optional<Array>(kd) : std::nullopt,
+                    is_dyn ? std::optional<Array>(vd) : std::nullopt,
+                    qs, rs, std::nullopt, cfg);
+                check(memcmp_equal(got_p.q, ref_p.q) && memcmp_equal(got_p.k, ref_p.k) &&
+                          memcmp_equal(got_p.v, ref_p.v) && memcmp_equal(got_p.r, ref_p.r) &&
+                          memcmp_equal(got_p.sink, ref_p.sink) &&
+                          memcmp_equal(got_p.kv_history, ref_p.kv_history),
+                      "sconv_qkv_r_prep poisoned special-value rows 0-ULP mismatch");
+                // Lane 2 (-0.0 / subnormal) and Lane 3 (normal finite) must remain 100% finite.
+                check(all_finite(mx::slice(got_p.q, {2, 0, 0}, {4, nq, hd})) &&
+                          all_finite(mx::slice(got_p.k, {2, 0, 0}, {4, nkv, hd})) &&
+                          all_finite(mx::slice(got_p.v, {2, 0, 0}, {4, nkv, hd})) &&
+                          all_finite(mx::slice(got_p.r, {2, 0, 0}, {4, nq, dr})) &&
+                          all_finite(got_p.k_state(3)) && all_finite(got_p.v_state(3)),
+                      "qNaN/Inf in lane 0..1 contaminated finite lanes 2..3");
+            }
+        }
+    }
+
+    // 4. Negative guards (rows==0, hd>128, FUSED_MIXING=0, CPU device) + production call chain.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        const int nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads;
+        const int hd = cfg.head_dim, dr = cfg.d_rel;
+        const std::array<int32_t, 2> e0{0, 0}, e1{0, 2};
+        std::vector<Array> st{sample({3, nkv * hd}, 1600)};
+        Array qs = sample({nq, hd}, 1601), rs = sample({nq, dr}, 1602);
+        Array sw = sample({nkv * hd, 1, 4}, 1603);
+        const uint64_t b0 = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+        auto z = sconv_qkv_r_prep(
+            mx::zeros({0, nq * hd}, mx::bfloat16), mx::zeros({0, nkv * hd}, mx::bfloat16),
+            mx::zeros({0, nkv * hd}, mx::bfloat16), mx::zeros({0, nq * dr}, mx::bfloat16),
+            mx::zeros({0, nq}, mx::bfloat16), st, st, Array(e0.data(), {2}, mx::int32),
+            sw, sw, std::nullopt, std::nullopt, qs, rs, std::nullopt, cfg);
+        mx::eval({z.q, z.k, z.v, z.r, z.sink, z.kv_history});
+        check(z.q.shape() == mx::Shape{0, nq, hd} &&
+                  sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b0,
+              "rows==0 must return cleanly without dispatching");
+        {
+            ScopedEnv env_mix("VESPERFORGE_INKLING2_FUSED_MIXING", "0");
+            auto fb = sconv_qkv_r_prep(
+                sample({2, nq * hd}, 1610), sample({2, nkv * hd}, 1611),
+                sample({2, nkv * hd}, 1612), sample({2, nq * dr}, 1613),
+                sample({2, nq}, 1614), st, st, Array(e1.data(), {2}, mx::int32),
+                sw, sw, std::nullopt, std::nullopt, qs, rs, std::nullopt, cfg);
+            mx::eval({fb.q, fb.k, fb.v, fb.r, fb.sink, fb.kv_history});
+        }
+        check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b0,
+              "FUSED_MIXING=0 must bypass sconv_qkv_r_prep");
+
+        // hd = 160 (> 128) GPU fallback must bypass fused kernel and stay 0-ULP vs env=0.
+        {
+            Inkling2Config cfg160 = cfg;
+            cfg160.head_dim = 160;
+            const int hd160 = cfg160.head_dim;
+            std::vector<Array> st160{sample({3, nkv * hd160}, 1615)};
+            Array q160 = sample({2, nq * hd160}, 1616);
+            Array k160 = sample({2, nkv * hd160}, 1617);
+            Array v160 = sample({2, nkv * hd160}, 1618);
+            Array r160 = sample({2, nq * dr}, 1619);
+            Array s160 = sample({2, nq}, 1620);
+            Array qs160 = sample({nq, hd160}, 1621);
+            Array sw160 = sample({nkv * hd160, 1, 4}, 1622);
+            SconvQkvRPrepResult ref160{Array(0.0f), Array(0.0f), Array(0.0f),
+                                       Array(0.0f), Array(0.0f), Array(0.0f), 1};
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", "0");
+                ref160 = sconv_qkv_r_prep(q160, k160, v160, r160, s160, st160, st160,
+                                          Array(e1.data(), {2}, mx::int32), sw160, sw160,
+                                          std::nullopt, std::nullopt, qs160, rs, std::nullopt, cfg160);
+            }
+            auto got160 = sconv_qkv_r_prep(q160, k160, v160, r160, s160, st160, st160,
+                                           Array(e1.data(), {2}, mx::int32), sw160, sw160,
+                                           std::nullopt, std::nullopt, qs160, rs, std::nullopt, cfg160);
+            check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b0,
+                  "hd=160 must bypass sconv_qkv_r_prep on GPU");
+            check(memcmp_equal(got160.q, ref160.q) && memcmp_equal(got160.k, ref160.k) &&
+                      memcmp_equal(got160.v, ref160.v) && memcmp_equal(got160.r, ref160.r) &&
+                      memcmp_equal(got160.sink, ref160.sink) &&
+                      memcmp_equal(got160.kv_history, ref160.kv_history),
+                  "hd=160 GPU fallback 0-ULP mismatch");
+        }
+
+        // CPU device guard must bypass fused Metal kernel.
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            auto fb_cpu = sconv_qkv_r_prep(
+                sample({2, nq * hd}, 1625), sample({2, nkv * hd}, 1626),
+                sample({2, nkv * hd}, 1627), sample({2, nq * dr}, 1628),
+                sample({2, nq}, 1629), st, st, Array(e1.data(), {2}, mx::int32),
+                sw, sw, std::nullopt, std::nullopt, qs, rs, std::nullopt, cfg);
+            mx::eval({fb_cpu.q, fb_cpu.k, fb_cpu.v, fb_cpu.r, fb_cpu.sink, fb_cpu.kv_history});
+        }
+        check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == b0,
+              "CPU device must bypass sconv_qkv_r_prep");
+
+        // Production forward_prefill + forward_decode_batch 0-ULP parity + prewarm_decode counter guard.
+        cfg.has_mtp = false;
+        Inkling2Model model = build_fused_synthetic_model(cfg, 1620);
+        {
+            const uint64_t sconv_before = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+            const uint64_t qkv_before = qkv_r_prep_1p_calls.load(std::memory_order_relaxed);
+            prewarm_decode(model);
+            check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == sconv_before &&
+                      qkv_r_prep_1p_calls.load(std::memory_order_relaxed) == qkv_before,
+                  "prewarm_decode must not perturb sconv_qkv_r_prep / qkv_r_prep_1p counters");
+        }
+        const std::vector<int32_t> prompt = {4, 15, 29, 7, 61, 11, 38, 2};
+        Inkling2Session s_ref0(cfg), s_ref1(cfg);
+        Array ref_p(0.0f), ref_d(0.0f);
+        {
+            ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", "0");
+            const uint64_t c0 = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+            ref_p = forward_prefill(model, s_ref0, prompt, vf::precision::exact, true);
+            (void)forward_prefill(model, s_ref1, std::vector<int32_t>{9, 22, 5}, vf::precision::exact, false);
+            std::vector<Inkling2Session*> batch_ref{&s_ref0, &s_ref1};
+            ref_d = forward_decode_batch(model, batch_ref, std::vector<int32_t>{13, 27}, vf::precision::exact);
+            mx::eval({ref_p, ref_d});
+            check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) == c0,
+                  "env=0 must keep sconv_qkv_r_prep_calls unchanged on production path");
+        }
+        Inkling2Session s_got0(cfg), s_got1(cfg);
+        const uint64_t c1 = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+        Array got_p = forward_prefill(model, s_got0, prompt, vf::precision::exact, true);
+        (void)forward_prefill(model, s_got1, std::vector<int32_t>{9, 22, 5}, vf::precision::exact, false);
+        std::vector<Inkling2Session*> batch_got{&s_got0, &s_got1};
+        Array got_d = forward_decode_batch(model, batch_got, std::vector<int32_t>{13, 27}, vf::precision::exact);
+        mx::eval({got_p, got_d});
+        check(sconv_qkv_r_prep_calls.load(std::memory_order_relaxed) > c1,
+              "production forward path must dispatch sconv_qkv_r_prep");
+        check(memcmp_equal(got_p, ref_p),
+              "production forward_prefill diverged with fused sconv_qkv_r_prep");
+        check(memcmp_equal(got_d, ref_d),
+              "production forward_decode_batch diverged with fused sconv_qkv_r_prep");
+    }
+
+    std::cout << "PASS: sconv_qkv_r_prep 0-ULP (offset==4u, row-isolated qNaN, guards, production)\n";
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -1292,6 +1655,7 @@ int main(int argc, char** argv) {
         test_message_controller_and_sconv_residual_zero_ulp();
         test_prep_1p_reduce_vec_and_softcap_zero_ulp();
         test_bar_norm_and_mc_triple_zero_ulp();
+        test_sconv_qkv_r_prep_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);

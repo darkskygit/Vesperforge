@@ -574,18 +574,36 @@ inline void run_logical_visit(const Inkling2Model& model,
             return static_sconv_batch(x, states, lane_ends, weights);
         });
     };
-    const auto kv_conv = [&](const ProjectionSlice& x, const Array& h, Array SconvLayerState::*field,
-                             const auto& static_weights, const auto& dynamic_weights) {
-        if (!is_global) return static_conv(x, field, *static_weights);
-        return convolution(field, [&](const auto& states) {
-            return dynamic_sconv_batch(x, h, states, lane_ends, *dynamic_weights, num_kv, hd, exact_lanes);
-        });
-    };
-    Array k_conv = kv_conv(k_all, h_k, &SconvLayerState::k_conv, aw.k_sconv_static, aw.k_sconv_dynamic);
-    Array v_conv = kv_conv(v_all, h_v, &SconvLayerState::v_conv, aw.v_sconv_static, aw.v_sconv_dynamic);
+    std::vector<Array> k_states;
+    std::vector<Array> v_states;
+    k_states.reserve(lanes.size());
+    v_states.reserve(lanes.size());
+    for (const auto& lane : lanes) {
+        const auto& sc = lane.session->sconv_state(cid);
+        k_states.push_back(sc.k_conv);
+        v_states.push_back(sc.v_conv);
+    }
+    std::optional<Array> k_dyn;
+    std::optional<Array> v_dyn;
+    if (is_global) {
+        k_dyn = linear_project(h_k, aw.k_sconv_dynamic->weight_proj, exact_lanes);
+        v_dyn = linear_project(h_v, aw.v_sconv_dynamic->weight_proj, exact_lanes);
+    }
+    const Array& k_w = is_global ? aw.k_sconv_dynamic->static_w : aw.k_sconv_static->weight;
+    const Array& v_w = is_global ? aw.v_sconv_dynamic->static_w : aw.v_sconv_static->weight;
     const std::optional<Array> no_tau;
-    auto prepared = qkv_r_prep(q_all, k_conv, v_conv, r_all, sink_all, aw.q_l2_clip_scale,
-                               aw.rel_l2_clip_scale, is_global ? global_tau : no_tau, cfg);
+    auto fused_prep = sconv_qkv_r_prep(
+        q_all, k_all, v_all, r_all, sink_all, k_states, v_states, lane_ends,
+        k_w, v_w, k_dyn, v_dyn, aw.q_l2_clip_scale, aw.rel_l2_clip_scale,
+        is_global ? global_tau : no_tau, cfg);
+    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+        auto& sc = lanes[lane].session->sconv_state(cid);
+        sc.k_conv = fused_prep.k_state(static_cast<int>(lane));
+        sc.v_conv = fused_prep.v_state(static_cast<int>(lane));
+    }
+    const std::array<Array, 5> prepared{
+        std::move(fused_prep.q), std::move(fused_prep.k), std::move(fused_prep.v),
+        std::move(fused_prep.r), std::move(fused_prep.sink)};
 
     bool all_single_token = !single_lane && lanes.size() <= 4;
     if (all_single_token) {
@@ -1665,6 +1683,8 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t q_hits = cross_pass_q_cache_hits;
         uint64_t shortlist = markov_shortlist_calls;
         uint64_t rnn_fused = markov_rnn_fused_calls;
+        uint64_t sconv_prep = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
+        uint64_t qkv_prep = qkv_r_prep_1p_calls.load(std::memory_order_relaxed);
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1673,6 +1693,8 @@ void prewarm_decode(const Inkling2Model& model) {
             cross_pass_q_cache_hits = q_hits;
             markov_shortlist_calls = shortlist;
             markov_rnn_fused_calls = rnn_fused;
+            sconv_qkv_r_prep_calls.store(sconv_prep, std::memory_order_relaxed);
+            qkv_r_prep_1p_calls.store(qkv_prep, std::memory_order_relaxed);
         }
     } const restore;
     try {
@@ -1738,6 +1760,68 @@ void prewarm_decode(const Inkling2Model& model) {
             const Array gate = mx::zeros({1, rank}, mx::float32);
             roots.push_back(mx::sigmoid(gate));
             roots.push_back(mx::tanh(gate));
+        }
+
+        // Prewarm fused K/V SConv + Q/K/V/R/sink prep pipelines for single-lane, multi-lane, and
+        // Global (device-address-space tau/sink) decode paths.
+        {
+            const int q_dim = heads * hd;
+            const int kv_dim = kv_heads * hd;
+            const int r_dim = heads * dr;
+            const int packed_width = 2 * q_dim + r_dim + heads + 2 * kv_dim;
+            auto make_slices = [&](const Array& packed) {
+                return std::tuple<ProjectionSlice, ProjectionSlice, ProjectionSlice,
+                                  ProjectionSlice, ProjectionSlice>{
+                    ProjectionSlice(packed, 0, q_dim),
+                    ProjectionSlice(packed, 2 * q_dim + r_dim + heads, kv_dim),
+                    ProjectionSlice(packed, 2 * q_dim + r_dim + heads + kv_dim, kv_dim),
+                    ProjectionSlice(packed, q_dim, r_dim),
+                    ProjectionSlice(packed, 2 * q_dim + r_dim, heads),
+                };
+            };
+            const Array packed1 = mx::zeros({1, packed_width}, mx::bfloat16);
+            const Array packed2 = mx::zeros({2, packed_width}, mx::bfloat16);
+            const Array packed8 = mx::zeros({8, packed_width}, mx::bfloat16);
+            const auto [pq1, pk1, pv1, pr1, ps1] = make_slices(packed1);
+            const auto [pq2, pk2, pv2, pr2, ps2] = make_slices(packed2);
+            const auto [pq8, pk8, pv8, pr8, ps8] = make_slices(packed8);
+            const Array pqs = mx::zeros({heads, hd}, mx::bfloat16);
+            const Array prs = mx::zeros({heads, dr}, mx::bfloat16);
+            const Array pst = mx::zeros({3, kv_dim}, mx::bfloat16);
+            const Array psw = mx::zeros({kv_dim, 1, 4}, mx::bfloat16);
+            const Array pdw = mx::zeros({4, kv_dim}, mx::bfloat16);
+            const Array pdyn1 = mx::zeros({1, kv_heads * 4}, mx::bfloat16);
+            const Array pdyn8 = mx::zeros({8, kv_heads * 4}, mx::bfloat16);
+            const Array ptau1 = mx::ones({1}, mx::float32);
+            const Array ptau8 = mx::ones({8}, mx::float32);
+            const int32_t e1_data[] = {0, 1};
+            const int32_t e2_data[] = {0, 1, 2};
+            const int32_t e8_data[] = {0, 4, 8};
+            const Array e1(e1_data, {2}, mx::int32);
+            const Array e2(e2_data, {3}, mx::int32);
+            const Array e8(e8_data, {3}, mx::int32);
+            const std::array<Array, 1> st1{pst};
+            const std::array<Array, 2> st2{pst, pst};
+            auto p1 = sconv_qkv_r_prep(
+                pq1, pk1, pv1, pr1, ps1, st1, st1, e1, psw, psw,
+                std::nullopt, std::nullopt, pqs, prs, std::nullopt, cfg);
+            roots.push_back(std::move(p1.q));
+            auto p2 = sconv_qkv_r_prep(
+                pq2, pk2, pv2, pr2, ps2, st2, st2, e2, psw, psw,
+                std::nullopt, std::nullopt, pqs, prs, std::nullopt, cfg);
+            roots.push_back(std::move(p2.q));
+            for (bool with_tau : {false, true}) {
+                auto pd1 = sconv_qkv_r_prep(
+                    pq1, pk1, pv1, pr1, ps1, st1, st1, e1, pdw, pdw,
+                    pdyn1, pdyn1, pqs, prs,
+                    with_tau ? std::optional<Array>(ptau1) : std::nullopt, cfg);
+                roots.push_back(std::move(pd1.q));
+                auto pd8 = sconv_qkv_r_prep(
+                    pq8, pk8, pv8, pr8, ps8, st2, st2, e8, pdw, pdw,
+                    pdyn8, pdyn8, pqs, prs,
+                    with_tau ? std::optional<Array>(ptau8) : std::nullopt, cfg);
+                roots.push_back(std::move(pd8.q));
+            }
         }
 
         // One lane, several lanes, and one or more splits and pages each take their own attention
