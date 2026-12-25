@@ -2712,6 +2712,572 @@ void constrained_greedy_dflash2_parity_case() {
         static_cast<unsigned long long>(fast_delta), static_cast<unsigned long long>(fb_delta));
 }
 
+void dflash2_batch_commit_propose_case() {
+    struct EnvRestore {
+        std::optional<std::string> prev;
+        EnvRestore() {
+            if (const char* v = std::getenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE")) {
+                prev = std::string(v);
+            }
+        }
+        ~EnvRestore() {
+            if (prev) setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", prev->c_str(), 1);
+            else unsetenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE");
+        }
+    } env_guard;
+
+    Fixture fixture;
+    const auto draft = fixture.draft_model(dflash2::DraftQuant::Q4);
+    const auto& embeds = fixture.weights.get(std::string(embed_name) + ".weight");
+    const int D = draft.config.hidden_size;
+    const int tap_dim = draft.config.tap_in_dim();
+    const int B = draft.config.block_size;
+
+    // 1. 1D offset()==4u sliced view input check + exact_lanes 0-ULP parity on commit & propose.
+    {
+        setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+        constexpr int W = 4;
+        const std::array<int, W> keep_ns = {1, 3, 5, 8};
+        std::vector<dflash2::DFlash2State> st_batch, st_ref;
+        std::vector<Array> tap_views, emb_views;
+        std::vector<std::vector<int>> positions(W);
+        for (int w = 0; w < W; ++w) {
+            st_batch.push_back(draft.create_state());
+            st_ref.push_back(draft.create_state());
+            const int total_tap = keep_ns[w] * tap_dim;
+            Array flat_tap = random_bf16({total_tap + 4}, 5100 + w, 0.1f);
+            mx::eval(flat_tap);
+            Array tap_view = mx::reshape(mx::slice(flat_tap, {2}, {2 + total_tap}), {keep_ns[w], tap_dim});
+            mx::eval(tap_view);
+            require(tap_view.flags().row_contiguous && tap_view.offset() == 4u,
+                    "1D sliced tap_view must be row_contiguous with offset()==4u");
+            tap_views.push_back(tap_view);
+
+            const int total_emb = B * D;
+            Array flat_emb = random_bf16({total_emb + 4}, 5200 + w, 0.1f);
+            mx::eval(flat_emb);
+            Array emb_view = mx::reshape(mx::slice(flat_emb, {2}, {2 + total_emb}), {B, D});
+            mx::eval(emb_view);
+            require(emb_view.flags().row_contiguous && emb_view.offset() == 4u,
+                    "1D sliced emb_view must be row_contiguous with offset()==4u");
+            emb_views.push_back(emb_view);
+
+            positions[w].resize(keep_ns[w]);
+            for (int i = 0; i < keep_ns[w]; ++i) positions[w][i] = i;
+        }
+        std::vector<dflash2::DFlash2Model::CommitItem> c_items;
+        for (int w = 0; w < W; ++w) {
+            c_items.push_back({&st_batch[w], tap_views[w], positions[w]});
+            draft.commit_context(st_ref[w], tap_views[w], positions[w]);
+        }
+        const auto c_before = dflash2::batch_commit_dispatch_count();
+        draft.commit_context_batch(c_items, nullptr, /*exact_lanes=*/true);
+        require(dflash2::batch_commit_dispatch_count() == c_before + 1,
+                "commit_context_batch must dispatch batch path on offset()==4u input");
+        for (int w = 0; w < W; ++w) {
+            compare_draft(st_batch[w], st_ref[w], "offset4 commit lane " + std::to_string(w));
+        }
+
+        std::vector<dflash2::DFlash2Model::ProposeItem> p_items;
+        std::vector<dflash2::DFlash2Proposal> ref_props;
+        for (int w = 0; w < W; ++w) {
+            const uint32_t anchor = static_cast<uint32_t>(2 + w);
+            p_items.push_back({&st_batch[w], anchor, emb_views[w], {}, -1});
+            ref_props.push_back(draft.propose_block_with_embeddings(
+                st_ref[w], anchor, emb_views[w],
+                [&](const Array& h) { return fixture.weights.linear(h, head_name, true); }));
+        }
+        uint64_t batch_lm_calls = 0;
+        const auto p_before = dflash2::batch_propose_dispatch_count();
+        auto batch_props = draft.propose_blocks_with_embeddings_batch(
+            p_items,
+            [&](const Array& h) {
+                ++batch_lm_calls;
+                return fixture.weights.linear(h, head_name, true);
+            },
+            {}, /*exact_lanes=*/true);
+        require(dflash2::batch_propose_dispatch_count() == p_before + 1 && batch_lm_calls == 1,
+                "propose_blocks_with_embeddings_batch must dispatch once with 1 lm_head call");
+        require(batch_props.size() == W, "batch_props size mismatch");
+        for (int w = 0; w < W; ++w) {
+            require(batch_props[w].draft_tokens == ref_props[w].draft_tokens,
+                    "exact_lanes batch proposal must match single-lane 0-ULP");
+        }
+    }
+
+    // 2 & 3. Variable keep_n in {1..8} + mixed copy/propose_next_fn + W=2/3/4 parity + W=4 lm_head 5->2 hard check + W=1 zero change.
+    {
+        auto build_lane_state = [&](int lane_idx, int position, int want_accept) {
+            Fixture::Caches cache;
+            const mx::Shape shape{sdpa::kv_heads, position + steps + 4, sdpa::head_dim};
+            cache[1].length = position - 1;
+            cache[1].keys = random_bf16(shape, 6000 + lane_idx * 10, 0.2f);
+            cache[1].values = random_bf16(shape, 6001 + lane_idx * 10, 0.2f);
+            auto [anchor, tap] = fixture.serial(cache, static_cast<uint32_t>(3 + lane_idx), position - 1);
+            auto st = draft.create_state();
+            draft.commit_context(st, tap, position - 1);
+
+            auto ref = cache;
+            std::vector<uint32_t> gold;
+            uint32_t cur = anchor;
+            for (int r = 0; r < want_accept; ++r) {
+                auto [tok, _t] = fixture.serial(ref, cur, position + r);
+                gold.push_back(tok);
+                cur = tok;
+            }
+            dflash2::DFlash2Proposal prop;
+            prop.draft_tokens.assign(steps - 1, (gold.back() + 1) % (vocab - 1));
+            for (int r = 0; r + 1 < want_accept && r < steps - 1; ++r) {
+                prop.draft_tokens[r] = gold[r];
+            }
+            return std::tuple{std::move(cache), anchor, std::move(prop), std::move(st), std::move(gold)};
+        };
+
+        // W=4 all-proposing: verify lm_head calls drop from 5 (ENV=0) to 2 (ENV=1) and tokens/caches/draft match.
+        {
+            const std::array<int, 4> want_keeps = {1, 3, 5, 8};
+            const std::array<int, 4> pos_list = {16, 20, 24, 28};
+            std::vector<Fixture::Caches> c_ser(4), c_bat(4);
+            std::vector<dflash2::DFlash2State> s_ser(4), s_bat(4);
+            std::vector<uint32_t> anchors(4);
+            std::vector<dflash2::DFlash2Proposal> props(4);
+            std::vector<std::vector<uint32_t>> golds(4);
+            for (int w = 0; w < 4; ++w) {
+                auto [cache, anchor, prop, st, gold] = build_lane_state(w, pos_list[w], want_keeps[w]);
+                c_ser[w] = cache; c_bat[w] = std::move(cache);
+                s_ser[w] = st; s_bat[w] = std::move(st);
+                anchors[w] = anchor;
+                props[w] = std::move(prop);
+                golds[w] = std::move(gold);
+            }
+
+            setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "0", 1);
+            Driver drv_ser(fixture.weights, fixture.layers, fixture.rotary, draft);
+            std::vector<Driver::Lane> l_ser;
+            for (int w = 0; w < 4; ++w) l_ser.push_back({c_ser[w], anchors[w], props[w], pos_list[w], {}, s_ser[w]});
+            const auto bc0 = dflash2::batch_commit_dispatch_count();
+            const auto bp0 = dflash2::batch_propose_dispatch_count();
+            const auto r_ser = drv_ser.verify(l_ser, steps);
+            require(dflash2::batch_commit_dispatch_count() == bc0 && dflash2::batch_propose_dispatch_count() == bp0,
+                    "ENV=0 must not dispatch batch commit or propose");
+            require(drv_ser.stats().lm_head_calls == 5,
+                    "W=4 ENV=0 single step must invoke lm_head 5 times (1 trunk + 4 draft)");
+
+            setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+            Driver drv_bat(fixture.weights, fixture.layers, fixture.rotary, draft);
+            std::vector<Driver::Lane> l_bat;
+            for (int w = 0; w < 4; ++w) l_bat.push_back({c_bat[w], anchors[w], props[w], pos_list[w], {}, s_bat[w]});
+            const auto bc1 = dflash2::batch_commit_dispatch_count();
+            const auto bp1 = dflash2::batch_propose_dispatch_count();
+            const auto r_bat = drv_bat.verify(l_bat, steps);
+            require(dflash2::batch_commit_dispatch_count() == bc1 + 1 && dflash2::batch_propose_dispatch_count() == bp1 + 1,
+                    "W=4 batch mode must dispatch batch commit and batch propose once");
+            require(drv_bat.stats().lm_head_calls == 2,
+                    "W=4 batch mode single step must invoke lm_head exactly 2 times (1 trunk + 1 draft)");
+
+            auto compare_draft_q4_batched = [](const dflash2::DFlash2State& actual,
+                                               const dflash2::DFlash2State& expected,
+                                               const std::string& tag) {
+                require(actual.next_pos == expected.next_pos &&
+                        actual.valid_count == expected.valid_count &&
+                        actual.write_cursor == expected.write_cursor &&
+                        actual.ring_positions == expected.ring_positions,
+                        tag + " draft ring metadata");
+                require(actual.ring.shape() == expected.ring.shape() &&
+                        actual.ring.dtype() == expected.ring.dtype(),
+                        tag + " draft ring shape/dtype");
+                Array diff = mx::abs(mx::subtract(mx::astype(actual.ring, mx::float32),
+                                                  mx::astype(expected.ring, mx::float32)));
+                const float max_err = mx::max(diff).item<float>();
+                require(std::isfinite(max_err) && max_err <= 5e-2f,
+                        tag + " draft ring max_err=" + std::to_string(max_err));
+            };
+            for (int w = 0; w < 4; ++w) {
+                require(r_bat[w].tokens == golds[w] && r_bat[w].tokens == r_ser[w].tokens,
+                        "W=4 variable keep_n tokens mismatch on lane " + std::to_string(w));
+                require(static_cast<int>(r_bat[w].tokens.size()) == want_keeps[w],
+                        "W=4 keep_n count mismatch on lane " + std::to_string(w));
+                require(r_bat[w].next_draft.has_value() && r_bat[w].next_draft->draft_tokens.size() == static_cast<size_t>(B - 1),
+                        "W=4 batch lane must produce full next_draft");
+                compare_cache(c_bat[w], c_ser[w], "W=4 batch cache lane " + std::to_string(w));
+                compare_draft_q4_batched(s_bat[w], s_ser[w], "W=4 batch draft lane " + std::to_string(w));
+            }
+        }
+
+        // Mixed W=2, W=3, W=4 with copy hit (pending_bonus), suppressed propose_next_fn, and normal draft.
+        // Use a fixture with all-finite embeddings so no random seed accidentally hits the poisoned vocab-1 row.
+        Fixture clean_fix;
+        {
+            auto& clean_emb = clean_fix.weights.tensors.at(std::string(embed_name) + ".weight");
+            clean_emb = random_bf16({vocab, hidden}, 6500, 0.12f);
+            mx::eval(clean_emb);
+        }
+        const auto clean_draft = clean_fix.draft_model(dflash2::DraftQuant::Q4);
+        auto build_clean_lane = [&](int lane_idx, int position, int want_accept) {
+            Fixture::Caches cache;
+            const mx::Shape shape{sdpa::kv_heads, position + steps + 4, sdpa::head_dim};
+            cache[1].length = position - 1;
+            cache[1].keys = random_bf16(shape, 6100 + lane_idx * 10, 0.2f);
+            cache[1].values = random_bf16(shape, 6101 + lane_idx * 10, 0.2f);
+            auto [anchor, tap] = clean_fix.serial(cache, static_cast<uint32_t>(3 + lane_idx), position - 1);
+            auto st = clean_draft.create_state();
+            clean_draft.commit_context(st, tap, position - 1);
+
+            auto ref = cache;
+            std::vector<uint32_t> gold;
+            uint32_t cur = anchor;
+            for (int r = 0; r < want_accept; ++r) {
+                auto [tok, _t] = clean_fix.serial(ref, cur, position + r);
+                gold.push_back(tok);
+                cur = tok;
+            }
+            dflash2::DFlash2Proposal prop;
+            prop.draft_tokens.assign(steps - 1, (gold.back() + 1) % vocab);
+            for (int r = 0; r + 1 < want_accept && r < steps - 1; ++r) {
+                prop.draft_tokens[r] = gold[r];
+            }
+            return std::tuple{std::move(cache), anchor, std::move(prop), std::move(st), std::move(gold)};
+        };
+        for (int W : {2, 3, 4}) {
+            std::vector<Fixture::Caches> c_ser(W), c_bat(W);
+            std::vector<dflash2::DFlash2State> s_ser(W), s_bat(W);
+            std::vector<uint32_t> anchors(W);
+            std::vector<dflash2::DFlash2Proposal> props(W);
+            for (int w = 0; w < W; ++w) {
+                auto [cache, anchor, prop, st, _g] = build_clean_lane(10 + w, 18 + w * 3, 1 + (w * 2) % 7);
+                c_ser[w] = cache; c_bat[w] = std::move(cache);
+                s_ser[w] = st; s_bat[w] = std::move(st);
+                anchors[w] = anchor;
+                props[w] = std::move(prop);
+            }
+            auto make_lanes = [&](std::vector<Fixture::Caches>& cs, std::vector<dflash2::DFlash2State>& ss) {
+                std::vector<Driver::Lane> ls;
+                for (int w = 0; w < W; ++w) {
+                    Driver::Lane l{cs[w], anchors[w], props[w], 18 + w * 3, {}, ss[w]};
+                    if (w == 0) {
+                        // Simulate pending_bonus / history copy hit on lane 0.
+                        l.try_copy_next_fn = [](int, uint32_t, int32_t) -> std::optional<dflash2::DFlash2Proposal> {
+                            dflash2::DFlash2Proposal cp;
+                            cp.draft_tokens = {1, 2, 3, 4, 5, 6, 7};
+                            return cp;
+                        };
+                    } else if (W == 4 && w == 1) {
+                        // Suppress draft proposal on lane 1.
+                        l.propose_next_fn = [](int) { return false; };
+                    }
+                    ls.push_back(std::move(l));
+                }
+                return ls;
+            };
+            setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "0", 1);
+            Driver d_ser(clean_fix.weights, clean_fix.layers, clean_fix.rotary, clean_draft);
+            auto r_ser = d_ser.verify(make_lanes(c_ser, s_ser), steps);
+            setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+            Driver d_bat(clean_fix.weights, clean_fix.layers, clean_fix.rotary, clean_draft);
+            auto r_bat = d_bat.verify(make_lanes(c_bat, s_bat), steps);
+            // Active neural proposals: W=2 -> 1 (lane 1), W=3 -> 2 (lanes 1,2), W=4 -> 2 (lanes 2,3).
+            const uint64_t expected_ser_calls = (W == 2) ? 2u : 3u;
+            require(d_ser.stats().lm_head_calls == expected_ser_calls,
+                    "mixed W=" + std::to_string(W) + " serial lm_head_calls mismatch");
+            require(d_bat.stats().lm_head_calls == 2,
+                    "mixed W=" + std::to_string(W) + " must invoke lm_head 2 times (1 trunk + 1 draft)");
+            for (int w = 0; w < W; ++w) {
+                require(r_bat[w].tokens == r_ser[w].tokens &&
+                        r_bat[w].next_from_copy == r_ser[w].next_from_copy &&
+                        r_bat[w].next_draft.has_value() == r_ser[w].next_draft.has_value(),
+                        "mixed W=" + std::to_string(W) + " lane " + std::to_string(w) + " mismatch");
+                if (r_bat[w].next_from_copy) {
+                    require(r_bat[w].next_draft->draft_tokens == r_ser[w].next_draft->draft_tokens,
+                            "copy proposal mismatch");
+                }
+                compare_cache(c_bat[w], c_ser[w], "mixed W=" + std::to_string(W) + " cache");
+                require(s_bat[w].next_pos == s_ser[w].next_pos &&
+                        s_bat[w].valid_count == s_ser[w].valid_count &&
+                        s_bat[w].write_cursor == s_ser[w].write_cursor &&
+                        s_bat[w].ring_positions == s_ser[w].ring_positions,
+                        "mixed W=" + std::to_string(W) + " draft metadata");
+                const float max_err = mx::max(mx::abs(mx::subtract(
+                    mx::astype(s_bat[w].ring, mx::float32),
+                    mx::astype(s_ser[w].ring, mx::float32)))).item<float>();
+                require(std::isfinite(max_err) && max_err <= 5e-2f,
+                        "mixed W=" + std::to_string(W) + " draft ring max_err=" + std::to_string(max_err));
+            }
+        }
+
+        // W=1 zero change check.
+        {
+            setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+            auto [c1, a1, p1, s1, _g1] = build_lane_state(30, 16, 3);
+            Driver d1(fixture.weights, fixture.layers, fixture.rotary, draft);
+            const std::array<Driver::Lane, 1> l1{{{c1, a1, p1, 16, {}, s1}}};
+            const auto bc = dflash2::batch_commit_dispatch_count();
+            const auto bp = dflash2::batch_propose_dispatch_count();
+            const auto r1 = d1.verify(l1, steps);
+            require(dflash2::batch_commit_dispatch_count() == bc && dflash2::batch_propose_dispatch_count() == bp &&
+                    d1.stats().lm_head_calls == 2 && r1[0].next_draft.has_value(),
+                    "W=1 must bypass batch commit/propose completely");
+        }
+    }
+
+    // 4. NaN / +-Inf row isolation in commit_context_batch & propose_blocks_with_embeddings_batch + Driver rollback.
+    {
+        setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+        constexpr int W = 4;
+        std::vector<dflash2::DFlash2State> st_bat, st_clean;
+        std::vector<Array> taps_poison, taps_clean, embs_poison, embs_clean;
+        std::vector<std::vector<int>> positions(W);
+        for (int w = 0; w < W; ++w) {
+            st_bat.push_back(draft.create_state());
+            st_clean.push_back(draft.create_state());
+            Array t = random_bf16({3, tap_dim}, 7100 + w, 0.1f);
+            Array e = random_bf16({B, D}, 7200 + w, 0.1f);
+            mx::eval(t, e);
+            taps_clean.push_back(t);
+            embs_clean.push_back(e);
+            if (w == 0) {
+                t = mx::slice_update(t, mx::full({1, tap_dim}, NAN, mx::bfloat16), {0, 0}, {1, tap_dim});
+                t = mx::slice_update(t, mx::full({1, tap_dim}, INFINITY, mx::bfloat16), {1, 0}, {2, tap_dim});
+                t = mx::slice_update(t, mx::full({1, tap_dim}, -INFINITY, mx::bfloat16), {2, 0}, {3, tap_dim});
+                e = mx::slice_update(e, mx::full({1, D}, NAN, mx::bfloat16), {0, 0}, {1, D});
+                e = mx::slice_update(e, mx::full({1, D}, INFINITY, mx::bfloat16), {1, 0}, {2, D});
+                e = mx::slice_update(e, mx::full({1, D}, -INFINITY, mx::bfloat16), {2, 0}, {3, D});
+                mx::eval(t, e);
+            }
+            taps_poison.push_back(std::move(t));
+            embs_poison.push_back(std::move(e));
+            positions[w] = {0, 1, 2};
+        }
+        std::vector<dflash2::DFlash2Model::CommitItem> c_poison, c_clean;
+        for (int w = 0; w < W; ++w) {
+            c_poison.push_back({&st_bat[w], taps_poison[w], positions[w]});
+            c_clean.push_back({&st_clean[w], taps_clean[w], positions[w]});
+        }
+        draft.commit_context_batch(c_poison, nullptr, /*exact_lanes=*/true);
+        draft.commit_context_batch(c_clean, nullptr, /*exact_lanes=*/true);
+        for (int w = 1; w < W; ++w) {
+            compare_draft(st_bat[w], st_clean[w], "NaN/Inf commit isolation lane " + std::to_string(w));
+        }
+
+        // Propose isolation: lane 0 poisoned with NaN/+-Inf in blk_embeds; capture h_prop inside lm_head_fn
+        // to prove lanes 1..3 hidden states are 0-ULP bit-exact, while lane 0's NaN triggers clean throw.
+        std::vector<dflash2::DFlash2Model::ProposeItem> p_poison, p_clean;
+        for (int w = 0; w < W; ++w) {
+            p_poison.push_back({&st_bat[w], static_cast<uint32_t>(2 + w), embs_poison[w], {}, -1});
+            p_clean.push_back({&st_clean[w], static_cast<uint32_t>(2 + w), embs_clean[w], {}, -1});
+        }
+        const int prop_steps = B - 1;
+        std::optional<Array> h_poison_rest, h_clean_rest;
+        auto props_clean = draft.propose_blocks_with_embeddings_batch(
+            p_clean,
+            [&](const Array& h) {
+                h_clean_rest = mx::slice(h, {prop_steps, 0}, {W * prop_steps, D});
+                return fixture.weights.linear(h, head_name, true);
+            },
+            {}, /*exact_lanes=*/true);
+        bool threw = false;
+        try {
+            (void)draft.propose_blocks_with_embeddings_batch(
+                p_poison,
+                [&](const Array& h) {
+                    h_poison_rest = mx::slice(h, {prop_steps, 0}, {W * prop_steps, D});
+                    return fixture.weights.linear(h, head_name, true);
+                },
+                {}, /*exact_lanes=*/true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "all-NaN candidate row in batch propose must throw");
+        require(h_poison_rest.has_value() && h_clean_rest.has_value(), "lm_head_fn must capture h_prop");
+        mx::eval(*h_poison_rest, *h_clean_rest);
+        same_bits(*h_poison_rest, *h_clean_rest, "NaN/Inf propose h_prop isolation lanes 1..3");
+
+        // Partial-logit NaN/+-Inf isolation on lane 0 through top_candidates + select_candidates_batch.
+        auto props_partial_nan = draft.propose_blocks_with_embeddings_batch(
+            p_clean,
+            [&](const Array& h) {
+                Array raw = fixture.weights.linear(h, head_name, true);
+                raw = mx::slice_update(raw, mx::full({prop_steps, 1}, NAN, raw.dtype()), {0, 0}, {prop_steps, 1});
+                raw = mx::slice_update(raw, mx::full({prop_steps, 1}, INFINITY, raw.dtype()), {0, 1}, {prop_steps, 2});
+                raw = mx::slice_update(raw, mx::full({prop_steps, 1}, -INFINITY, raw.dtype()), {0, 2}, {prop_steps, 3});
+                return raw;
+            },
+            {}, /*exact_lanes=*/true);
+        for (int w = 1; w < W; ++w) {
+            require(props_partial_nan[w].draft_tokens == props_clean[w].draft_tokens,
+                    "partial-logit NaN/Inf propose isolation failed on lane " + std::to_string(w));
+        }
+
+        // Driver rollback: lane 0 poisoned trunk row (vocab-1) rolls back while lanes 1..3 succeed in batch.
+        Fixture::Caches c_bad, c_bad_ref, c_ok1, c_ok2;
+        auto [a0, t0] = fixture.serial(c_bad, 3, 0);
+        auto [a1, t1] = fixture.serial(c_ok1, 4, 0);
+        auto [a2, t2] = fixture.serial(c_ok2, 5, 0);
+        c_bad_ref = c_bad;
+        auto s_bad = draft.create_state(); draft.commit_context(s_bad, t0, 0);
+        auto s_bad_ref = s_bad;
+        auto s_ok1 = draft.create_state(); draft.commit_context(s_ok1, t1, 0);
+        auto s_ok2 = draft.create_state(); draft.commit_context(s_ok2, t2, 0);
+        dflash2::DFlash2Proposal p_bad, p_ok;
+        p_bad.draft_tokens.assign(steps - 1, vocab - 1);
+        p_ok.draft_tokens.assign(steps - 1, 2);
+        Driver drv(fixture.weights, fixture.layers, fixture.rotary, draft);
+        const std::array<Driver::Lane, 3> mix_lanes{{
+            {c_bad, a0, p_bad, 1, {}, s_bad},
+            {c_ok1, a1, p_ok, 1, {}, s_ok1},
+            {c_ok2, a2, p_ok, 1, {}, s_ok2},
+        }};
+        const auto res = drv.verify(mix_lanes, steps);
+        require(res[0].nonfinite && res[0].tokens.empty() && !res[0].next_draft.has_value(),
+                "poisoned lane 0 must report nonfinite");
+        require(!res[1].nonfinite && res[1].next_draft.has_value() &&
+                !res[2].nonfinite && res[2].next_draft.has_value(),
+                "clean lanes 1..2 must succeed alongside poisoned lane 0");
+        compare_cache(c_bad, c_bad_ref, "poisoned lane 0 cache rollback");
+        compare_draft(s_bad, s_bad_ref, "poisoned lane 0 draft rollback");
+        (void)embeds;
+    }
+
+    // 5. Dedicated attend_tiled_source() parity: 1D offset()==4u & addr%16==4, hist_len>256 (splits>1),
+    //    GQA_TILE=4, 2D strided v_blk, causal=true/false, and NaN query row isolation.
+    {
+        constexpr int H_q = 8, H_kv = 2, d_h = 128, B_att = 8, hist_len = 600;
+        dflash2::DFlash2Config acfg;
+        acfg.num_hidden_layers = 1;
+        acfg.block_size = B_att;
+        acfg.hidden_size = 512;
+        acfg.intermediate_size = 512;
+        acfg.num_attention_heads = H_q;
+        acfg.num_key_value_heads = H_kv;
+        acfg.head_dim = d_h;
+        acfg.sliding_window = 512;
+        acfg.vocab_size = 64;
+        acfg.mask_token_id = 63;
+        acfg.target_layer_ids = {0};
+
+        dflash2::DFlash2State ast(acfg);
+        ast.ring = random_bf16({1, 2, H_kv, ast.ring_capacity, d_h}, 8100, 0.2f);
+        // Wrap cursor across ring_capacity to exercise both ring spans and splits > 1.
+        ast.write_cursor = 173;
+        ast.valid_count = hist_len;
+        ast.next_pos = 1000;
+        for (int i = 0; i < hist_len; ++i) {
+            const int slot = (ast.write_cursor - hist_len + i + 2 * ast.ring_capacity) % ast.ring_capacity;
+            ast.ring_positions[static_cast<size_t>(slot)] = ast.next_pos - hist_len + i;
+        }
+        mx::eval(ast.ring);
+        Array ring_pos(ast.ring_positions.data(), {ast.ring_capacity}, mx::int32);
+
+        auto make_offset4 = [&](const mx::Shape& shape, uint64_t s) {
+            int total = 1;
+            for (int dim : shape) total *= dim;
+            Array flat = random_bf16({total + 4}, s, 0.2f);
+            mx::eval(flat);
+            Array view = mx::reshape(mx::slice(flat, {2}, {2 + total}), shape);
+            mx::eval(view);
+            const auto addr = reinterpret_cast<uintptr_t>(view.data<mx::bfloat16_t>());
+            require(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+                    "1D sliced attend input must have offset()==4u and uintptr_t%16u==4u");
+            return view;
+        };
+        Array q_view = make_offset4({B_att, H_q, d_h}, 8200);
+        Array k_view = make_offset4({B_att, H_kv, d_h}, 8201);
+        Array kv_view = make_offset4({B_att, 2 * H_kv * d_h}, 8202);
+        const int v_stride = 2 * H_kv * d_h;
+        const int v_off = H_kv * d_h;
+        Array v_3d = mx::reshape(mx::slice(kv_view, {0, v_off}, {B_att, v_stride}), {B_att, H_kv, d_h});
+
+        for (bool causal : {false, true}) {
+            acfg.is_causal = causal;
+            Array out_tiled = dflash2::attend_ring_swa(
+                q_view, k_view, kv_view, ast, ring_pos, 0, ast.next_pos, hist_len, acfg,
+                v_stride, v_off, /*row_tiled=*/true);
+            Array out_base = dflash2::attend_ring_swa(
+                q_view, k_view, kv_view, ast, ring_pos, 0, ast.next_pos, hist_len, acfg,
+                v_stride, v_off, /*row_tiled=*/false);
+            Array out_ref = dflash2::attend_ring_reference(
+                q_view, k_view, v_3d, ast, 0, ast.next_pos, hist_len, acfg);
+            mx::eval(out_tiled, out_base, out_ref);
+            const float err_base = mx::max(mx::abs(mx::subtract(
+                mx::astype(out_tiled, mx::float32), mx::astype(out_base, mx::float32)))).item<float>();
+            const float err_ref = mx::max(mx::abs(mx::subtract(
+                mx::astype(out_tiled, mx::float32), mx::astype(out_ref, mx::float32)))).item<float>();
+            require(std::isfinite(err_base) && err_base <= 2e-2f &&
+                    std::isfinite(err_ref) && err_ref <= 2e-2f,
+                    std::string("attend_tiled_source parity failed (causal=") + (causal ? "true" : "false") +
+                    ") err_base=" + std::to_string(err_base) + " err_ref=" + std::to_string(err_ref));
+        }
+
+        // NaN / +-Inf query row isolation in attend_tiled_source (row 0 poisoned -> rows 1..B-1 0-ULP).
+        acfg.is_causal = false;
+        Array q_poison = mx::slice_update(q_view, mx::full({1, H_q, d_h}, NAN, mx::bfloat16),
+                                          {0, 0, 0}, {1, H_q, d_h});
+        q_poison = mx::slice_update(q_poison, mx::full({1, 1, d_h}, INFINITY, mx::bfloat16),
+                                    {0, 1, 0}, {1, 2, d_h});
+        mx::eval(q_poison);
+        Array clean_t = dflash2::attend_ring_swa(
+            q_view, k_view, kv_view, ast, ring_pos, 0, ast.next_pos, hist_len, acfg,
+            v_stride, v_off, /*row_tiled=*/true);
+        Array poison_t = dflash2::attend_ring_swa(
+            q_poison, k_view, kv_view, ast, ring_pos, 0, ast.next_pos, hist_len, acfg,
+            v_stride, v_off, /*row_tiled=*/true);
+        mx::eval(clean_t, poison_t);
+        same_bits(mx::slice(poison_t, {1, 0}, {B_att, H_q * d_h}),
+                  mx::slice(clean_t, {1, 0}, {B_att, H_q * d_h}),
+                  "attend_tiled_source NaN query row isolation");
+    }
+
+    // 6. Empty batch, B==0 grouped_conv_apply, and CPU fallback (guards against GPU-only stacked kernel on CPU).
+    {
+        setenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE", "1", 1);
+        draft.commit_context_batch({});
+        auto empty_props = draft.propose_blocks_with_embeddings_batch(
+            {}, [&](const Array& h) { return fixture.weights.linear(h, head_name, true); });
+        require(empty_props.empty(), "empty propose_blocks_with_embeddings_batch must return empty");
+
+        Array empty_x = mx::zeros({0, D}, mx::bfloat16);
+        Array empty_d = mx::zeros({0, 2, draft.config.conv_kernel_size, draft.config.conv_groups()}, mx::bfloat16);
+        Array conv0 = dflash2::grouped_conv_apply(
+            empty_x, draft.weights.layers[0].attn_conv_base, empty_d, 0, draft.config, std::nullopt, B);
+        mx::eval(conv0);
+        require(conv0.shape() == mx::Shape({0, D}), "grouped_conv_apply B==0 must return empty [0, D]");
+
+        struct CpuGuard {
+            mx::Device prev = mx::default_device();
+            CpuGuard() { mx::set_default_device(mx::Device::cpu); }
+            ~CpuGuard() { mx::set_default_device(prev); }
+        } cpu_guard;
+
+        dflash2::DFlash2State s0 = draft.create_state(), s1 = draft.create_state();
+        Array t0 = random_bf16({2, tap_dim}, 8500, 0.1f);
+        Array t1 = random_bf16({3, tap_dim}, 8501, 0.1f);
+        Array e0 = random_bf16({B, D}, 8502, 0.1f);
+        Array e1 = random_bf16({B, D}, 8503, 0.1f);
+        Array lm_w = random_bf16({vocab, D}, 8504, 0.05f);
+        mx::eval(t0, t1, e0, e1, lm_w);
+        const std::array<dflash2::DFlash2Model::CommitItem, 2> cpu_c{{
+            {&s0, t0, {0, 1}},
+            {&s1, t1, {0, 1, 2}},
+        }};
+        draft.commit_context_batch(cpu_c, nullptr, /*exact_lanes=*/true);
+        require(s0.committed_length() == 2 && s1.committed_length() == 3,
+                "CPU fallback commit_context_batch must commit all lanes");
+        const std::array<dflash2::DFlash2Model::ProposeItem, 2> cpu_p{{
+            {&s0, 2u, e0, {}, -1},
+            {&s1, 3u, e1, {}, -1},
+        }};
+        auto cpu_props = draft.propose_blocks_with_embeddings_batch(
+            cpu_p,
+            [&](const Array& h) { return mx::matmul(mx::astype(h, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32))); },
+            {}, /*exact_lanes=*/true);
+        require(cpu_props.size() == 2 &&
+                cpu_props[0].draft_tokens.size() == static_cast<size_t>(B - 1) &&
+                cpu_props[1].draft_tokens.size() == static_cast<size_t>(B - 1),
+                "CPU fallback propose_blocks_with_embeddings_batch must succeed without GPU stacked kernels");
+    }
+
+    std::printf("PASS dflash2_batch_commit_propose_case (offset4=PASS keep_n_mixed=PASS lm_head_5_to_2=PASS nan_isolation_and_rollback=PASS attend_tiled=PASS empty_and_cpu=PASS)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2731,6 +3297,7 @@ int main() {
         decode_cross_norm_parity_and_guards_case();
         history_copy_session_case();
         constrained_greedy_dflash2_parity_case();
+        dflash2_batch_commit_propose_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

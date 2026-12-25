@@ -364,6 +364,7 @@ public:
         uint64_t draft_tokens = 0;
         uint64_t accepted = 0;
         uint64_t committed = 0;
+        uint64_t lm_head_calls = 0;
     };
 
     Qwen27DFlash2Driver(const Weights& weights, std::span<const Layer> layers,
@@ -765,6 +766,7 @@ private:
         results.reserve(lanes.size());
         std::vector<std::optional<dflash2::DFlash2State>> drafts(lanes.size());
         Stats stats = stats_;
+        ++stats.lm_head_calls;
         for (size_t n = 0; n < lanes.size(); ++n) {
             results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats,
                                      kept_scores ? &*kept_scores : nullptr, static_cast<int>(n) * rows));
@@ -800,21 +802,43 @@ private:
         };
         std::vector<std::optional<DraftCursor>> cursors(lanes.size());
         try {
+            std::vector<size_t> finite_lanes;
+            finite_lanes.reserve(lanes.size());
             for (size_t n = 0; n < lanes.size(); ++n) {
                 auto& result = results[n];
                 if (result.nonfinite) continue;
                 const auto& lane = lanes[n];
-                const int count = static_cast<int>(result.tokens.size());
                 const auto& before = lane.dflash_state;
                 DraftCursor cursor{before.write_cursor, before.valid_count, before.next_pos, before.ring_positions};
-                auto& draft_state = drafts[n].emplace(std::move(lane.dflash_state));
+                drafts[n].emplace(std::move(lane.dflash_state));
                 cursors[n] = std::move(cursor);
-                draft_.commit_context(draft_state, take_rows(tap_concat, static_cast<int>(n) * rows, count),
-                                      lane.position, &deferred_eval);
+                finite_lanes.push_back(n);
             }
-            for (size_t n = 0; n < lanes.size(); ++n) {
+            if (finite_lanes.size() >= 2 && dflash2::batch_propose_enabled()) {
+                std::vector<dflash2::DFlash2Model::CommitItem> commit_items;
+                commit_items.reserve(finite_lanes.size());
+                for (size_t n : finite_lanes) {
+                    const auto& lane = lanes[n];
+                    const int count = static_cast<int>(results[n].tokens.size());
+                    std::vector<int> pos(static_cast<size_t>(count));
+                    for (int i = 0; i < count; ++i) pos[static_cast<size_t>(i)] = lane.position + i;
+                    commit_items.push_back(dflash2::DFlash2Model::CommitItem{
+                        &*drafts[n], take_rows(tap_concat, static_cast<int>(n) * rows, count), std::move(pos)});
+                }
+                draft_.commit_context_batch(commit_items, &deferred_eval);
+            } else {
+                for (size_t n : finite_lanes) {
+                    const auto& lane = lanes[n];
+                    const int count = static_cast<int>(results[n].tokens.size());
+                    draft_.commit_context(*drafts[n], take_rows(tap_concat, static_cast<int>(n) * rows, count),
+                                          lane.position, &deferred_eval);
+                }
+            }
+
+            std::vector<size_t> propose_lanes;
+            propose_lanes.reserve(finite_lanes.size());
+            for (size_t n : finite_lanes) {
                 auto& result = results[n];
-                if (result.nonfinite) continue;
                 const auto& lane = lanes[n];
                 const auto& draft_state = *drafts[n];
                 const uint32_t anchor = result.tokens.back();
@@ -832,23 +856,74 @@ private:
                     }
                     if (draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
                         (!lane.propose_next_fn || lane.propose_next_fn(committed))) {
-                        const int B = draft_.config.block_size;
-                        std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
-                                                      static_cast<uint32_t>(draft_.config.mask_token_id));
-                        blk_ids[0] = anchor;
-                        Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
-                        auto sample = lane.sample;
-                        sample.flags &= ~sampling::flag_mask;
-                        sample.abs_pos += result.tokens.size();
-                        auto context = precision::current();
-                        context.plan = precision::exact;
-                        const precision::Scope exact(context);
-                        result.next_draft = draft_.propose_block_with_embeddings(
-                            draft_state, anchor, blk_embeds,
-                            [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
-                            sample, -1, deferred_eval);
-                        deferred_eval.clear();
+                        propose_lanes.push_back(n);
                     }
+                }
+            }
+
+            if (propose_lanes.size() >= 2 && dflash2::batch_propose_enabled()) {
+                const int B = draft_.config.block_size;
+                const int W_p = static_cast<int>(propose_lanes.size());
+                std::vector<uint32_t> all_blk_ids(static_cast<size_t>(W_p) * static_cast<size_t>(B),
+                                                  static_cast<uint32_t>(draft_.config.mask_token_id));
+                for (int w = 0; w < W_p; ++w) {
+                    all_blk_ids[static_cast<size_t>(w) * static_cast<size_t>(B)] =
+                        results[propose_lanes[static_cast<size_t>(w)]].tokens.back();
+                }
+                Array all_blk_embeds = weights_.embedding(
+                    Array(all_blk_ids.data(), {W_p * B}, mx::uint32), embedding_name_);
+                std::vector<dflash2::DFlash2Model::ProposeItem> propose_items;
+                propose_items.reserve(static_cast<size_t>(W_p));
+                for (int w = 0; w < W_p; ++w) {
+                    const size_t n = propose_lanes[static_cast<size_t>(w)];
+                    const auto& lane = lanes[n];
+                    auto sample = lane.sample;
+                    sample.flags &= ~sampling::flag_mask;
+                    sample.abs_pos += results[n].tokens.size();
+                    propose_items.push_back(dflash2::DFlash2Model::ProposeItem{
+                        &*drafts[n], results[n].tokens.back(),
+                        take_rows(all_blk_embeds, w * B, B), sample, -1});
+                }
+                auto context = precision::current();
+                context.plan = precision::exact;
+                const precision::Scope exact(context);
+                auto proposals = draft_.propose_blocks_with_embeddings_batch(
+                    propose_items,
+                    [&](const Array& hidden) {
+                        ++stats.lm_head_calls;
+                        return weights_.linear(hidden, head_name_, false);
+                    },
+                    deferred_eval);
+                deferred_eval.clear();
+                for (int w = 0; w < W_p; ++w) {
+                    results[propose_lanes[static_cast<size_t>(w)]].next_draft =
+                        std::move(proposals[static_cast<size_t>(w)]);
+                }
+            } else {
+                for (size_t n : propose_lanes) {
+                    auto& result = results[n];
+                    const auto& lane = lanes[n];
+                    const auto& draft_state = *drafts[n];
+                    const uint32_t anchor = result.tokens.back();
+                    const int B = draft_.config.block_size;
+                    std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
+                                                  static_cast<uint32_t>(draft_.config.mask_token_id));
+                    blk_ids[0] = anchor;
+                    Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
+                    auto sample = lane.sample;
+                    sample.flags &= ~sampling::flag_mask;
+                    sample.abs_pos += result.tokens.size();
+                    auto context = precision::current();
+                    context.plan = precision::exact;
+                    const precision::Scope exact(context);
+                    result.next_draft = draft_.propose_block_with_embeddings(
+                        draft_state, anchor, blk_embeds,
+                        [&](const Array& hidden) {
+                            ++stats.lm_head_calls;
+                            return weights_.linear(hidden, head_name_, false);
+                        },
+                        sample, -1, deferred_eval);
+                    deferred_eval.clear();
                 }
             }
 
