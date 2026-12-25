@@ -4384,6 +4384,348 @@ void test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp() {
     std::cout << "PASS test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp\n";
 }
 
+void test_moe_fast_epilogue_and_no_raw_p_0ulp() {
+    if (!mx::metal::is_available()) {
+        return;
+    }
+    const mx::Device prev_dev = mx::default_device();
+    struct ScopedEnv {
+        std::string key;
+        std::string prev;
+        bool had = false;
+        explicit ScopedEnv(const char* k) : key(k) {
+            if (const char* old = std::getenv(k)) {
+                had = true;
+                prev = old;
+            }
+        }
+        void set(const char* v) const { setenv(key.c_str(), v, 1); }
+        ~ScopedEnv() {
+            if (had) setenv(key.c_str(), prev.c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+    struct DevGuard {
+        mx::Device dev;
+        ~DevGuard() { mx::set_default_device(dev); }
+    } dev_guard{prev_dev};
+
+    ScopedEnv env_fast("VESPERFORGE_BAILING_MOE_FAST_EPILOGUE");
+    ScopedEnv env_fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv env_vec("VESPERFORGE_BAILING_MOE_WSUM_VEC");
+    env_fast.set("1");
+    env_fused.set("1");
+    env_vec.set("1");
+    mx::set_default_device(mx::Device::gpu);
+
+    auto exact_memcmp = [](const Array& a_in, const Array& b_in) {
+        if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+            return false;
+        }
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        mx::synchronize();
+        return a.nbytes() == b.nbytes() &&
+               (a.nbytes() == 0 || std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0);
+    };
+
+    // (b) rows == 0 guards on both alf_lb_route_metal and moe_weighted_sum_add (BF16 & FP32).
+    {
+        Array empty_logits = mx::zeros({0, 512}, mx::float32);
+        Array bias = mx::zeros({512}, mx::float32);
+        const uint64_t r0 = bailing_moe_route_no_raw_p_dispatch_count();
+        auto r_no_p = alf_lb_route_metal(empty_logits, bias, 2.5f, false);
+        auto r_with_p = alf_lb_route_metal(empty_logits, bias, 2.5f, true);
+        mx::eval({r_no_p.expert_ids, r_no_p.weights, r_with_p.expert_ids, r_with_p.weights, r_with_p.raw_p});
+        check(bailing_moe_route_no_raw_p_dispatch_count() == r0,
+              "alf_lb_route_metal rows==0 must record 0 dispatches");
+        check(r_no_p.expert_ids.shape() == mx::Shape{0, 8} &&
+                  r_no_p.weights.shape() == mx::Shape{0, 8} &&
+                  r_with_p.raw_p.shape() == mx::Shape{0, 512},
+              "alf_lb_route_metal rows==0 output shape mismatch");
+
+        Array empty_r = mx::zeros({0, 8, 64}, mx::bfloat16);
+        Array empty_w = mx::zeros({0, 8}, mx::float32);
+        Array empty_s_bf16 = mx::zeros({0, 64}, mx::bfloat16);
+        Array empty_s_f32 = mx::zeros({0, 64}, mx::float32);
+        const uint64_t b0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array o_bf16 = moe_weighted_sum_add(empty_r, empty_w, empty_s_bf16);
+        Array o_f32 = moe_weighted_sum_add(empty_r, empty_w, empty_s_f32);
+        Array o_direct = moe_weighted_sum_add_vec4_metal(empty_r, empty_w, empty_s_bf16);
+        mx::eval({o_bf16, o_f32, o_direct});
+        check(bailing_moe_wsum_add_bf16_dispatch_count() == b0,
+              "moe_weighted_sum_add rows==0 must record 0 BF16 dispatches");
+        check(o_bf16.shape() == mx::Shape{0, 64} && o_bf16.dtype() == mx::bfloat16 &&
+                  o_f32.shape() == mx::Shape{0, 64} && o_direct.shape() == mx::Shape{0, 64},
+              "moe_weighted_sum_add rows==0 output shape mismatch");
+    }
+
+    // (a) 1D flat slice mx::eval with hard assertion row_contiguous && offset()==4u &&
+    //     uintptr_t%16u==4u + dispatch counter +1 + ENV=0 0-ULP parity.
+    {
+        constexpr int M = 16, K = 8, D = 2048;  // D/4 = 512 > tg(256) exercises multi-TG 2D grid.x
+        std::mt19937 rng(9801);
+        Array logits_base = rand_f32({M, 512}, rng, 6.0f);
+        Array bias = rand_f32({512}, rng, 0.5f);
+        Array r_base = rand_bf16({M, K, D}, rng, 0.7f);
+        Array w_base = rand_f32({M, K}, rng, 0.3f);
+        Array s_bf16_base = rand_bf16({M, D}, rng, 0.7f);
+        mx::eval({logits_base, bias, r_base, w_base, s_bf16_base});
+
+        // 1D flat slice for FP32 logits (shift by 1 float = 4 bytes) and BF16 r/s (shift by 2 bf16 = 4 bytes).
+        const int ln = static_cast<int>(logits_base.size());
+        const int rn = static_cast<int>(r_base.size());
+        const int sn = static_cast<int>(s_bf16_base.size());
+        Array l_cat = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(logits_base, {ln})}, 0);
+        Array r_cat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(r_base, {rn})}, 0);
+        Array s_cat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(s_bf16_base, {sn})}, 0);
+        mx::eval({l_cat, r_cat, s_cat});
+        Array l_off4 = mx::reshape(mx::slice(l_cat, {1}, {1 + ln}), {M, 512});
+        Array r_off4 = mx::reshape(mx::slice(r_cat, {2}, {2 + rn}), {M, K, D});
+        Array s_off4 = mx::reshape(mx::slice(s_cat, {2}, {2 + sn}), {M, D});
+        mx::eval({l_off4, r_off4, s_off4});
+
+        check(l_off4.flags().row_contiguous && l_off4.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(l_off4.data<void>()) % 16u) == 4u,
+              "logits 1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+        check(r_off4.flags().row_contiguous && r_off4.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(r_off4.data<void>()) % 16u) == 4u,
+              "r_down 1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+        check(s_off4.flags().row_contiguous && s_off4.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(s_off4.data<void>()) % 16u) == 4u,
+              "s_down bf16 1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+
+        // Route no_raw_p offset=4u + counter +1 + 0-ULP vs emit_raw_p=true.
+        const uint64_t r0 = bailing_moe_route_no_raw_p_dispatch_count();
+        auto r_fast = alf_lb_route_metal(l_off4, bias, 2.5f, false);
+        check(bailing_moe_route_no_raw_p_dispatch_count() == r0 + 1u,
+              "alf_lb_route_metal(emit_raw_p=false) must increment route_no_raw_p counter +1");
+        auto r_ref = alf_lb_route_metal(l_off4, bias, 2.5f, true);
+        check(exact_memcmp(r_fast.expert_ids, r_ref.expert_ids) &&
+                  exact_memcmp(r_fast.weights, r_ref.weights),
+              "alf_lb_route_metal no_raw_p offset=4u 0-ULP mismatch");
+
+        // wsum_add BF16 offset=4u + counter +1 + ENV=0 0-ULP.
+        env_fast.set("1");
+        const uint64_t b0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        const uint64_t v0 = bailing_moe_wsum_add_vec_dispatch_count();
+        Array got_bf16 = moe_weighted_sum_add(r_off4, w_base, s_off4);
+        check(bailing_moe_wsum_add_bf16_dispatch_count() == b0 + 1u &&
+                  bailing_moe_wsum_add_vec_dispatch_count() == v0 + 1u,
+              "moe_weighted_sum_add BF16 offset=4u must increment bf16 and vec4 counters +1");
+
+        env_fast.set("0");
+        const uint64_t b_off = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array ref_env0 = moe_weighted_sum_add(r_off4, w_base, s_off4);
+        check(bailing_moe_wsum_add_bf16_dispatch_count() == b_off,
+              "moe_weighted_sum_add BF16 ENV=0 must record 0 bf16 hits");
+        Array ref_f32 = moe_weighted_sum_add(r_off4, w_base, mx::astype(s_off4, mx::float32));
+        check(exact_memcmp(got_bf16, ref_env0) && exact_memcmp(got_bf16, ref_f32),
+              "moe_weighted_sum_add BF16 offset=4u must match ENV=0 and FP32 at 0-ULP");
+
+        // Also verify scalar BF16 path (M < 16 and non-multiple-of-4 D=10) via 2D grid.
+        env_fast.set("1");
+        for (const auto [sm, sd] : std::array<std::pair<int, int>, 2>{{{4, 64}, {16, 10}}}) {
+            Array rs = rand_bf16({sm, K, sd}, rng, 0.5f);
+            Array ws = rand_f32({sm, K}, rng, 0.3f);
+            Array ss = rand_bf16({sm, sd}, rng, 0.5f);
+            mx::eval({rs, ws, ss});
+            const uint64_t bs0 = bailing_moe_wsum_add_bf16_dispatch_count();
+            Array os_got = moe_weighted_sum_add(rs, ws, ss);
+            check(bailing_moe_wsum_add_bf16_dispatch_count() == bs0 + 1u,
+                  "scalar BF16 moe_weighted_sum_add must increment bf16 counter +1");
+            Array os_ref = moe_weighted_sum_add(rs, ws, mx::astype(ss, mx::float32));
+            check(exact_memcmp(os_got, os_ref), "scalar BF16 moe_weighted_sum_add 0-ULP mismatch");
+        }
+    }
+
+    // (c) Row isolation for qNaN / +Inf / -Inf / 0x0001 subnormal / -0.0.
+    {
+        constexpr int M = 16, K = 8, D = 64;
+        std::vector<uint16_t> r_u16(static_cast<size_t>(M * K * D), 0u);
+        std::vector<float> w_f32(static_cast<size_t>(M * K), 0.125f);
+        std::vector<uint16_t> s_u16(static_cast<size_t>(M * D), 0u);
+        auto f32_to_bf16_bits = [](float v) -> uint16_t {
+            const uint32_t u = std::bit_cast<uint32_t>(v);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                w_f32[static_cast<size_t>(m * K + k)] =
+                    (m == 5) ? 0.0f : (0.05f * static_cast<float>((m + k) % 7 + 1));
+                for (int d = 0; d < D; ++d) {
+                    const size_t idx = static_cast<size_t>((m * K + k) * D + d);
+                    if (m == 1) r_u16[idx] = 0x8000u;              // -0.0
+                    else if (m == 2 && k == 3 && d == 5) r_u16[idx] = 0x7fc0u;  // qNaN
+                    else if (m == 3 && k == 1 && d == 7) r_u16[idx] = 0x7f80u;  // +Inf
+                    else if (m == 4 && k == 2 && d == 9) r_u16[idx] = 0xff80u;  // -Inf
+                    else if (m == 5) r_u16[idx] = 0x0000u;         // +0.0 so s_down 0x0001 survives
+                    else r_u16[idx] = f32_to_bf16_bits(static_cast<float>((idx % 17u) - 8) * 0.25f);
+                }
+            }
+            for (int d = 0; d < D; ++d) {
+                const size_t idx = static_cast<size_t>(m * D + d);
+                if (m == 1) s_u16[idx] = 0x8000u;                  // -0.0
+                else if (m == 2 && d == 11) s_u16[idx] = 0x7fc0u;  // qNaN
+                else if (m == 3 && d == 13) s_u16[idx] = 0x7f80u;  // +Inf
+                else if (m == 4 && d == 15) s_u16[idx] = 0xff80u;  // -Inf
+                else if (m == 5) s_u16[idx] = 0x0001u;             // smallest positive BF16 subnormal
+                else s_u16[idx] = f32_to_bf16_bits(static_cast<float>((idx % 13u) - 6) * 0.25f);
+            }
+        }
+        Array r_arr = mx::view(Array(r_u16.data(), {M, K, D}, mx::uint16), mx::bfloat16);
+        Array w_arr(w_f32.data(), {M, K}, mx::float32);
+        Array s_arr = mx::view(Array(s_u16.data(), {M, D}, mx::uint16), mx::bfloat16);
+        mx::eval({r_arr, w_arr, s_arr});
+
+        env_fast.set("1");
+        Array got = moe_weighted_sum_add(r_arr, w_arr, s_arr);
+        Array ref_f32 = moe_weighted_sum_add(r_arr, w_arr, mx::astype(s_arr, mx::float32));
+        check(exact_memcmp(got, ref_f32), "row isolation BF16 wsum_add must match FP32 at 0-ULP");
+
+        // Verify -0.0 row yields +0.0, 0x0001 subnormal row matches FP32 ref bit-for-bit and stays finite,
+        // and finite rows remain unpoisoned by qNaN/Inf rows.
+        Array row1_u16 = mx::view(mx::contiguous(mx::slice(got, {1, 0}, {2, D})), mx::uint16);
+        Array row5_u16 = mx::view(mx::contiguous(mx::slice(got, {5, 0}, {6, D})), mx::uint16);
+        Array row5_ref_u16 = mx::view(mx::contiguous(mx::slice(ref_f32, {5, 0}, {6, D})), mx::uint16);
+        Array fin_rows = mx::slice(got, {5, 0}, {M, D});
+        mx::eval({row1_u16, row5_u16, row5_ref_u16, fin_rows});
+        for (int d = 0; d < D; ++d) {
+            check(row1_u16.data<uint16_t>()[d] == 0x0000u,
+                  "row 1 (-0.0 with positive weights) must produce +0.0");
+            check(row5_u16.data<uint16_t>()[d] == row5_ref_u16.data<uint16_t>()[d],
+                  "row 5 (0x0001 subnormal) must match FP32 ref bit-for-bit");
+        }
+        check(mx::all(mx::isfinite(mx::astype(fin_rows, mx::float32))).item<bool>(),
+              "finite and subnormal rows must remain unpoisoned by qNaN/Inf rows");
+
+        // Router row isolation with qNaN, +Inf, -Inf, subnormal, -0.0.
+        std::vector<float> l_iso(static_cast<size_t>(M * 512), 0.1f);
+        for (int e = 0; e < 512; ++e) {
+            l_iso[static_cast<size_t>(1 * 512 + e)] = -0.0f;
+            l_iso[static_cast<size_t>(2 * 512 + e)] = std::numeric_limits<float>::quiet_NaN();
+            l_iso[static_cast<size_t>(3 * 512 + e)] = std::numeric_limits<float>::infinity();
+            l_iso[static_cast<size_t>(4 * 512 + e)] = -std::numeric_limits<float>::infinity();
+            l_iso[static_cast<size_t>(5 * 512 + e)] = std::bit_cast<float>(0x00010000u);
+        }
+        Array l_iso_arr(l_iso.data(), {M, 512}, mx::float32);
+        Array b_zero = mx::zeros({512}, mx::float32);
+        auto rt_no_p = alf_lb_route_metal(l_iso_arr, b_zero, 2.5f, false);
+        auto rt_with_p = alf_lb_route_metal(l_iso_arr, b_zero, 2.5f, true);
+        check(exact_memcmp(rt_no_p.expert_ids, rt_with_p.expert_ids) &&
+                  exact_memcmp(rt_no_p.weights, rt_with_p.weights),
+              "router row isolation no_raw_p vs with_raw_p 0-ULP mismatch");
+        Array r2_ids = mx::slice(rt_no_p.expert_ids, {2, 0}, {3, 8});
+        Array r_fin_w = mx::slice(rt_no_p.weights, {6, 0}, {M, 8});
+        mx::eval({r2_ids, r_fin_w});
+        check(bits_equal(r2_ids, mx::reshape(mx::arange(8, mx::uint32), {1, 8})),
+              "router qNaN row must still emit valid expert IDs [0..7]");
+        check(mx::all(mx::isfinite(r_fin_w)).item<bool>(),
+              "router finite rows must stay unpoisoned");
+    }
+
+    // (d) FP32 vs BF16 shared_down 0-ULP through moe_layer_forward + CPU negative guard.
+    {
+        BailingV3Config cfg = BailingV3Config::ling32_air();
+        cfg.hidden_size = 128;
+        cfg.moe_inter_size = 128;
+        cfg.num_hidden_layers = 2;
+        cfg.first_k_dense_replace = 0;
+        cfg.routed_swiglu_limits = {5.0f, 5.0f};
+        cfg.shared_swiglu_limits = {5.0f, 5.0f};
+
+        std::mt19937 rng(9802);
+        MoeLayerWeights moe;
+        moe.gate = make_dense_linear(cfg.num_experts, cfg.hidden_size, rng, 0.2f);
+        moe.expert_bias = rand_f32({cfg.num_experts}, rng, 0.1f);
+        // Use small affine expert bank to keep 512-expert synthetic test fast.
+        Array wg = rand_f32({cfg.num_experts, cfg.moe_inter_size, cfg.hidden_size}, rng, 0.1f);
+        Array wu = rand_f32({cfg.num_experts, cfg.moe_inter_size, cfg.hidden_size}, rng, 0.1f);
+        Array wd = rand_f32({cfg.num_experts, cfg.hidden_size, cfg.moe_inter_size}, rng, 0.1f);
+        moe.gate_bank = quantize_expert_bank_affine(wg, 4, 64);
+        moe.up_bank = quantize_expert_bank_affine(wu, 4, 64);
+        moe.down_bank = quantize_expert_bank_affine(wd, 4, 64);
+        moe.shared_gate = make_fp8_linear(cfg.moe_inter_size, cfg.hidden_size, rng);
+        moe.shared_up = make_fp8_linear(cfg.moe_inter_size, cfg.hidden_size, rng);
+        moe.shared_down = make_fp8_linear(cfg.hidden_size, cfg.moe_inter_size, rng);
+
+        Array x = rand_bf16({16, cfg.hidden_size}, rng, 0.4f);
+        mx::eval(x);
+
+        // 1. FP8 shared_down in prefill (exact_lanes=false, rows=16): hits both counters +1, 0-ULP vs ENV=0.
+        env_fast.set("1");
+        const uint64_t r0 = bailing_moe_route_no_raw_p_dispatch_count();
+        const uint64_t b0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array out_fp8_on = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(bailing_moe_route_no_raw_p_dispatch_count() == r0 + 1u &&
+                  bailing_moe_wsum_add_bf16_dispatch_count() == b0 + 1u,
+              "moe_layer_forward FP8 shared_down prefill must hit route_no_raw_p and bf16 epilogue");
+        env_fast.set("0");
+        const uint64_t r_off = bailing_moe_route_no_raw_p_dispatch_count();
+        const uint64_t b_off = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array out_fp8_off = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(bailing_moe_route_no_raw_p_dispatch_count() == r_off &&
+                  bailing_moe_wsum_add_bf16_dispatch_count() == b_off,
+              "moe_layer_forward ENV=0 must record 0 fast hits");
+        check(exact_memcmp(out_fp8_on, out_fp8_off),
+              "moe_layer_forward FP8 shared_down BF16 vs FP32 must be 0-ULP");
+
+        // 2. Affine BF16-scale shared_down: hits both counters +1, 0-ULP vs ENV=0.
+        auto q_aff = mx::quantize(rand_bf16({cfg.hidden_size, cfg.moe_inter_size}, rng, 0.15f),
+                                  64, 4, "affine");
+        moe.shared_down = LinearWeight::make_affine(q_aff[0], q_aff[1], q_aff[2], 4, 64);
+        env_fast.set("1");
+        const uint64_t ra0 = bailing_moe_route_no_raw_p_dispatch_count();
+        const uint64_t ba0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array out_aff_on = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(bailing_moe_route_no_raw_p_dispatch_count() == ra0 + 1u &&
+                  bailing_moe_wsum_add_bf16_dispatch_count() == ba0 + 1u,
+              "moe_layer_forward affine BF16 shared_down must hit both fast counters");
+        env_fast.set("0");
+        Array out_aff_off = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(exact_memcmp(out_aff_on, out_aff_off),
+              "moe_layer_forward affine shared_down BF16 vs FP32 must be 0-ULP");
+
+        // 3. Dense FP32 shared_down: retains FP32 epilogue branch (+0 bf16 hits), 0-ULP vs ENV=0.
+        moe.shared_down = LinearWeight::make_dense(
+            rand_f32({cfg.hidden_size, cfg.moe_inter_size}, rng, 0.15f));
+        env_fast.set("1");
+        const uint64_t rf0 = bailing_moe_route_no_raw_p_dispatch_count();
+        const uint64_t bf0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        Array out_f32w_on = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(bailing_moe_route_no_raw_p_dispatch_count() == rf0 + 1u &&
+                  bailing_moe_wsum_add_bf16_dispatch_count() == bf0,
+              "moe_layer_forward FP32 dense shared_down must keep FP32 epilogue (+0 bf16 hits)");
+        env_fast.set("0");
+        Array out_f32w_off = moe_layer_forward(x, moe, cfg, 0, /*exact_lanes=*/false);
+        check(exact_memcmp(out_f32w_on, out_f32w_off),
+              "moe_layer_forward FP32 dense shared_down must be 0-ULP vs ENV=0");
+
+        // 4. CPU negative guard: 0 fast hits on both route_no_raw_p and bf16 epilogue, 0-ULP vs FP32.
+        env_fast.set("1");
+        mx::set_default_device(mx::Device::cpu);
+        Array r_cpu = rand_bf16({16, 8, 64}, rng, 0.4f);
+        Array w_cpu = rand_f32({16, 8}, rng, 0.2f);
+        Array s_cpu_bf16 = rand_bf16({16, 64}, rng, 0.4f);
+        Array x_cpu = rand_bf16({4, cfg.hidden_size}, rng, 0.4f);
+        mx::eval({r_cpu, w_cpu, s_cpu_bf16, x_cpu});
+        const uint64_t cr0 = bailing_moe_route_no_raw_p_dispatch_count();
+        const uint64_t cb0 = bailing_moe_wsum_add_bf16_dispatch_count();
+        auto cpu_route = alf_lb_route(x_cpu, moe.gate, moe.expert_bias, cfg, true, false);
+        Array cpu_add_bf16 = moe_weighted_sum_add(r_cpu, w_cpu, s_cpu_bf16);
+        Array cpu_add_f32 = moe_weighted_sum_add(r_cpu, w_cpu, mx::astype(s_cpu_bf16, mx::float32));
+        mx::eval({cpu_route.expert_ids, cpu_route.weights, cpu_add_bf16, cpu_add_f32});
+        check(bailing_moe_route_no_raw_p_dispatch_count() == cr0 &&
+                  bailing_moe_wsum_add_bf16_dispatch_count() == cb0,
+              "CPU negative guard must record 0 fast hits");
+        check(exact_memcmp(cpu_add_bf16, cpu_add_f32),
+              "CPU fallback BF16 vs FP32 s_down must be 0-ULP");
+    }
+
+    std::cout << "PASS test_moe_fast_epilogue_and_no_raw_p_0ulp\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4423,6 +4765,7 @@ int main(int argc, char** argv) {
     test_mtp_dual_rmsnorm_concat_and_kv_prep();
     test_kda_head128_cohort_and_epilogue_production_entrypoints();
     test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp();
+    test_moe_fast_epilogue_and_no_raw_p_0ulp();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

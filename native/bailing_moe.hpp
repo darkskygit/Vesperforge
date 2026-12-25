@@ -202,12 +202,27 @@ inline RouterOutput alf_lb_route_ref(const Array& logits, const Array& expert_bi
     return {expert_ids, weights, p};
 }
 
-inline RouterOutput alf_lb_route_metal(const Array& logits, const Array& expert_bias,
-                                       float route_scale) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_bailing_alf_lb_route", {"logits", "bias", "route_scale"}, {"ids", "weights", "p"},
+// Set VESPERFORGE_BAILING_MOE_FAST_EPILOGUE=0 to keep the stock raw_p router
+// output and FP32 shared_down epilogue path.
+inline bool bailing_moe_fast_epilogue_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MOE_FAST_EPILOGUE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t>& bailing_moe_route_no_raw_p_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_route_no_raw_p_dispatch_count() {
+    return bailing_moe_route_no_raw_p_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline auto make_alf_lb_route_kernel(bool emit_raw_p) {
+    const std::string write_p = emit_raw_p ? "            p[base + e] = prob;\n" : "";
+    const std::string body =
         R"metal(
-        const int row = int(threadgroup_position_in_grid.x);
+        const int row = int(threadgroup_position_in_grid.y);
         const uint lane = thread_index_in_simdgroup;
         threadgroup float biased[512];
         threadgroup float probs[512];
@@ -216,8 +231,9 @@ inline RouterOutput alf_lb_route_metal(const Array& logits, const Array& expert_
         const size_t base = size_t(row) * 512;
         for (uint e = lane; e < 512; e += 32) {
             const float prob = vf_bailing_sigmoid_f32(logits[base + e]);
-            p[base + e] = prob;
-            probs[e] = prob;
+)metal" +
+        write_p +
+        R"metal(            probs[e] = prob;
             biased[e] = vf_bailing_router_score(prob + float(bias[e]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -270,26 +286,55 @@ inline RouterOutput alf_lb_route_metal(const Array& logits, const Array& expert_
             for (uint k = 0; k < 8; ++k) sum += selected[k];
             weights[size_t(row) * 8 + lane] = (selected[lane] * route_scale) / (sum + 1e-20f);
         }
-        )metal", std::string(bailing_sigmoid_source) + R"metal(
+        )metal";
+    const std::string header = std::string(bailing_sigmoid_source) + R"metal(
         inline float vf_bailing_router_score(float score) {
             // Treat NaNs as the lowest score so even a poisoned row writes valid IDs.
             return (as_type<uint>(score) & 0x7fffffffu) > 0x7f800000u ? -INFINITY : score;
         }
-        )metal");
+        )metal";
+    if (emit_raw_p) {
+        return vf::metal_kernel(
+            "vf_bailing_alf_lb_route", {"logits", "bias", "route_scale"}, {"ids", "weights", "p"},
+            body, header);
+    }
+    return vf::metal_kernel(
+        "vf_bailing_alf_lb_route_no_p", {"logits", "bias", "route_scale"}, {"ids", "weights"},
+        body, header);
+}
+
+inline RouterOutput alf_lb_route_metal(const Array& logits, const Array& expert_bias,
+                                       float route_scale, bool emit_raw_p = true) {
     const int rows = logits.shape(0);
+    if (rows == 0) {
+        return {mx::zeros({0, 8}, mx::uint32),
+                mx::zeros({0, 8}, mx::float32),
+                emit_raw_p ? mx::zeros({0, 512}, mx::float32) : Array(0.0f)};
+    }
+    if (!emit_raw_p) {
+        static const auto kernel = make_alf_lb_route_kernel(false);
+        bailing_moe_route_no_raw_p_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        auto out = kernel({logits, expert_bias, Array(route_scale)},
+                          {{rows, 8}, {rows, 8}},
+                          {mx::uint32, mx::float32},
+                          {32, rows, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+        return {out[0], out[1], Array(0.0f)};
+    }
+    static const auto kernel = make_alf_lb_route_kernel(true);
     auto out = kernel({logits, expert_bias, Array(route_scale)},
                       {{rows, 8}, {rows, 8}, {rows, 512}},
                       {mx::uint32, mx::float32, mx::float32},
-                      {rows * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+                      {32, rows, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
     return {out[0], out[1], out[2]};
 }
 
 inline RouterOutput alf_lb_route(const Array& x, const LinearWeight& gate, const Array& expert_bias,
-                                const BailingV3Config& config, bool exact_lanes = true) {
+                                const BailingV3Config& config, bool exact_lanes = true,
+                                bool emit_raw_p = true) {
     Array logits = linear_project(x, gate, exact_lanes, mx::float32);
     if (mx::default_device() == mx::Device::gpu && config.num_experts == 512 &&
         config.n_group == 8 && config.topk_group == 4 && config.top_k == 8) {
-        return alf_lb_route_metal(logits, expert_bias, config.routed_scaling_factor);
+        return alf_lb_route_metal(logits, expert_bias, config.routed_scaling_factor, emit_raw_p);
     }
     return alf_lb_route_ref(logits, expert_bias, config);
 }
@@ -489,21 +534,30 @@ inline uint64_t bailing_moe_wsum_add_dispatch_count() {
     return bailing_moe_wsum_add_dispatch_counter().load(std::memory_order_relaxed);
 }
 
-inline Array moe_weighted_sum_add_vec4_metal(const Array& r_down, const Array& weights,
-                                             const Array& s_down) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_bailing_moe_wsum_add_bf16_vec4", {"r_down", "weights", "s_down"}, {"out"},
+inline std::atomic<uint64_t>& bailing_moe_wsum_add_bf16_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_add_bf16_dispatch_count() {
+    return bailing_moe_wsum_add_bf16_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline auto make_moe_wsum_add_vec4_kernel(bool s_bf16) {
+    const std::string load_s = s_bf16
+        ? "        const float4 sv = float4(*(const device packed_bfloat4*)(s_down + s_off));\n"
+        : "        const float4 sv = float4(*(const device packed_float4*)(s_down + s_off));\n";
+    const std::string body =
         R"metal(
         #pragma clang fp contract(off)
-        const size_t vidx = size_t(thread_position_in_grid.x);
+        const size_t vcol = size_t(thread_position_in_grid.x);
+        const size_t m = size_t(thread_position_in_grid.y);
         const size_t M = size_t(r_down_shape[0]);
         const size_t K = size_t(r_down_shape[1]);
         const size_t D = size_t(r_down_shape[2]);
         const size_t D4 = D >> 2;
-        const size_t total4 = M * D4;
-        if (vidx >= total4) return;
-        const size_t m = vidx / D4;
-        const size_t col = (vidx % D4) << 2;
+        if (m >= M || vcol >= D4) return;
+        const size_t col = vcol << 2;
         const size_t w_base = m * K;
         const size_t r_base = (m * K) * D + col;
         float a0 = 0.0f;
@@ -519,39 +573,53 @@ inline Array moe_weighted_sum_add_vec4_metal(const Array& r_down, const Array& w
             a3 = (rv.w * wk) + a3;
         }
         const size_t s_off = m * D + col;
-        const float4 sv = float4(*(const device packed_float4*)(s_down + s_off));
-        *(device packed_bfloat4*)(out + s_off) = packed_bfloat4(
+)metal" +
+        load_s +
+        R"metal(        *(device packed_bfloat4*)(out + s_off) = packed_bfloat4(
             bfloat16_t(a0 + sv.x), bfloat16_t(a1 + sv.y),
             bfloat16_t(a2 + sv.z), bfloat16_t(a3 + sv.w));
-        )metal");
-    const int m_rows = r_down.shape(0);
-    const int d_dim = r_down.shape(2);
-    const size_t total4 = (static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim)) / 4u;
-    constexpr int tg = 256;
-    const int grid = static_cast<int>(((total4 + static_cast<size_t>(tg) - 1u) / static_cast<size_t>(tg)) *
-                                      static_cast<size_t>(tg));
-    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-    bailing_moe_wsum_add_vec_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-    return kernel({r_down, weights, s_down}, {{m_rows, d_dim}}, {mx::bfloat16},
-                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+        )metal";
+    return vf::metal_kernel(
+        s_bf16 ? "vf_bailing_moe_wsum_add_bf16_sbf16_vec4" : "vf_bailing_moe_wsum_add_bf16_vec4",
+        {"r_down", "weights", "s_down"}, {"out"}, body);
 }
 
-// Fuses routed expert weighted sum, shared expert FP32 addition, and BF16 cast
+inline Array moe_weighted_sum_add_vec4_metal(const Array& r_down, const Array& weights,
+                                             const Array& s_down) {
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    if (m_rows == 0) {
+        return mx::zeros({0, d_dim}, mx::bfloat16);
+    }
+    const bool s_bf16 = s_down.dtype() == mx::bfloat16;
+    const size_t d4 = static_cast<size_t>(d_dim) / 4u;
+    constexpr int tg = 256;
+    const int grid_x = static_cast<int>(((d4 + static_cast<size_t>(tg) - 1u) / static_cast<size_t>(tg)) *
+                                        static_cast<size_t>(tg));
+    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    bailing_moe_wsum_add_vec_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (s_bf16) {
+        static const auto kernel = make_moe_wsum_add_vec4_kernel(true);
+        bailing_moe_wsum_add_bf16_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return kernel({r_down, weights, s_down}, {{m_rows, d_dim}}, {mx::bfloat16},
+                      {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+    }
+    static const auto kernel = make_moe_wsum_add_vec4_kernel(false);
+    return kernel({r_down, weights, s_down}, {{m_rows, d_dim}}, {mx::bfloat16},
+                  {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Fuses routed expert weighted sum, shared expert FP32/BF16 addition, and BF16 cast
 // in sequential k order without materializing [M, D] FP32 intermediates.
-inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weights,
-                                        const Array& s_down) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_bailing_moe_wsum_add_bf16", {"r_down", "weights", "s_down"}, {"out"},
-        R"metal(
+inline auto make_moe_wsum_add_scalar_kernel(bool s_bf16) {
+    const std::string body = R"metal(
         #pragma clang fp contract(off)
-        const uint idx = thread_position_in_grid.x;
+        const size_t d = size_t(thread_position_in_grid.x);
+        const size_t m = size_t(thread_position_in_grid.y);
         const size_t M = size_t(r_down_shape[0]);
         const size_t K = size_t(r_down_shape[1]);
         const size_t D = size_t(r_down_shape[2]);
-        const size_t total = M * D;
-        if (size_t(idx) >= total) return;
-        const size_t m = size_t(idx) / D;
-        const size_t d = size_t(idx) % D;
+        if (m >= M || d >= D) return;
         const size_t w_base = m * K;
         const size_t r_base = (m * K) * D + d;
         float acc = 0.0f;
@@ -559,29 +627,55 @@ inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weight
             const float prod = float(r_down[r_base + k * D]) * weights[w_base + k];
             acc = prod + acc;
         }
-        out[idx] = bfloat16_t(acc + s_down[idx]);
-        )metal");
+        const size_t idx = m * D + d;
+        out[idx] = bfloat16_t(acc + float(s_down[idx]));
+        )metal";
+    return vf::metal_kernel(
+        s_bf16 ? "vf_bailing_moe_wsum_add_bf16_sbf16" : "vf_bailing_moe_wsum_add_bf16",
+        {"r_down", "weights", "s_down"}, {"out"}, body);
+}
+
+inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weights,
+                                        const Array& s_down) {
     const int m_rows = r_down.shape(0);
     const int d_dim = r_down.shape(2);
-    const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
+    if (m_rows == 0) {
+        return mx::zeros({0, d_dim}, mx::bfloat16);
+    }
+    const bool s_bf16 = s_down.dtype() == mx::bfloat16;
     constexpr int tg = 256;
-    const int grid = static_cast<int>(((total + static_cast<size_t>(tg) - 1) / static_cast<size_t>(tg)) *
-                                      static_cast<size_t>(tg));
+    const int grid_x = static_cast<int>(((static_cast<size_t>(d_dim) + static_cast<size_t>(tg) - 1u) /
+                                         static_cast<size_t>(tg)) *
+                                        static_cast<size_t>(tg));
     Array r_c = mx::contiguous(r_down);
     Array w_c = mx::contiguous(weights);
     Array s_c = mx::contiguous(s_down);
     bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (s_bf16) {
+        static const auto kernel = make_moe_wsum_add_scalar_kernel(true);
+        bailing_moe_wsum_add_bf16_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return kernel({r_c, w_c, s_c}, {{m_rows, d_dim}}, {mx::bfloat16},
+                      {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+    }
+    static const auto kernel = make_moe_wsum_add_scalar_kernel(false);
     return kernel({r_c, w_c, s_c}, {{m_rows, d_dim}}, {mx::bfloat16},
-                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+                  {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
                                   const Array& s_down) {
+    if (r_down.ndim() == 3 && weights.ndim() == 2 && s_down.ndim() == 2 &&
+        r_down.shape(0) == 0 && weights.shape(0) == 0 && s_down.shape(0) == 0 &&
+        weights.shape(1) == r_down.shape(1) && s_down.shape(1) == r_down.shape(2)) {
+        return mx::zeros({0, r_down.shape(2)}, mx::bfloat16);
+    }
+    const bool s_bf16 = s_down.dtype() == mx::bfloat16;
     if (bailing_fused_ops_enabled() &&
+        (!s_bf16 || bailing_moe_fast_epilogue_enabled()) &&
         mx::default_device() == mx::Device::gpu &&
         r_down.ndim() == 3 && weights.ndim() == 2 && s_down.ndim() == 2 &&
         r_down.dtype() == mx::bfloat16 && weights.dtype() == mx::float32 &&
-        s_down.dtype() == mx::float32 &&
+        (s_down.dtype() == mx::float32 || s_bf16) &&
         r_down.shape(0) > 0 && r_down.shape(1) > 1 && r_down.shape(1) <= 8 &&
         r_down.shape(2) >= 8 &&
         weights.shape(0) == r_down.shape(0) && weights.shape(1) == r_down.shape(1) &&
@@ -589,18 +683,36 @@ inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
         const int m_rows = r_down.shape(0);
         const int d_dim = r_down.shape(2);
         const size_t w_elems = static_cast<size_t>(m_rows) * static_cast<size_t>(r_down.shape(1));
-        const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
         if (m_rows >= 16 && (d_dim % 4) == 0 && w_elems >= 8 &&
-            (total / 4u) <= static_cast<size_t>(std::numeric_limits<int>::max() - 255) &&
+            (static_cast<size_t>(d_dim) / 4u) <=
+                static_cast<size_t>(std::numeric_limits<int>::max() - 255) &&
             bailing_moe_wsum_vec_enabled()) {
             return moe_weighted_sum_add_vec4_metal(r_down, weights, s_down);
         }
-        if (w_elems >= 8 && total <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
+        if (w_elems >= 8 &&
+            static_cast<size_t>(d_dim) <=
+                static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
             return moe_weighted_sum_add_metal(r_down, weights, s_down);
         }
     }
     Array routed_out = moe_weighted_sum(r_down, weights);
-    return mx::astype(routed_out + s_down, mx::bfloat16);
+    Array s_f32 = s_down.dtype() == mx::float32 ? s_down : mx::astype(s_down, mx::float32);
+    return mx::astype(routed_out + s_f32, mx::bfloat16);
+}
+
+inline bool shared_down_native_bf16(const Array& s_act, const LinearWeight& w, bool exact_lanes) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if (w.format == WeightFormat::fp8_block_128) {
+        return !exact_lanes && s_act.shape(0) >= 16 &&
+               static_cast<size_t>(w.out_dim) * static_cast<size_t>(w.in_dim) * sizeof(uint16_t) <=
+                   fp8_prefill_budget;
+    }
+    if (w.format == WeightFormat::affine) {
+        return w.scales.dtype() == mx::bfloat16;
+    }
+    return false;
 }
 
 inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
@@ -608,16 +720,23 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
                                bool exact_lanes = true) {
     const float routed_limit = config.routed_swiglu_limit(layer_idx);
     const float shared_limit = config.shared_swiglu_limit(layer_idx);
+    const bool fast_epilogue = bailing_moe_fast_epilogue_enabled();
 
     // 1. Routed experts via ALF-LB router + 3D expert bank.
-    RouterOutput route = alf_lb_route(x, w.gate, w.expert_bias, config, exact_lanes);
+    RouterOutput route = alf_lb_route(
+        x, w.gate, w.expert_bias, config, exact_lanes, /*emit_raw_p=*/!fast_epilogue);
     Array r_down = moe_expert_project(x, w, route.expert_ids, routed_limit, exact_lanes);
 
     // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
     auto [s_gate, s_up] = project_fp8_parts(
         x, w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up}, exact_lanes);
     Array s_act = clip_swiglu(s_gate, s_up, shared_limit);
-    Array s_down = linear_project(s_act, w.shared_down, exact_lanes, mx::float32);
+    const mx::Dtype shared_down_dtype =
+        (fast_epilogue && bailing_fused_ops_enabled() &&
+         shared_down_native_bf16(s_act, w.shared_down, exact_lanes))
+            ? mx::bfloat16
+            : mx::float32;
+    Array s_down = linear_project(s_act, w.shared_down, exact_lanes, shared_down_dtype);
 
     return moe_weighted_sum_add(r_down, route.weights, s_down);
 }
