@@ -9427,9 +9427,9 @@ extern "C" bool vf_ernie55_dspark_ready(const void* handle) noexcept {
     return state.ernie55 && state.model.ernie55->dspark && state.ernie55->dspark_ready();
 }
 
-// Verify the history copies or DSpark drafts of one to four lanes in one trunk pass. A lane alone
-// falls back to DSpark. A lane of a wider cohort without a copy runs one row. A step without any
-// draft is a plain batched decode.
+// Verify the history copies or DSpark drafts of one to four lanes in one trunk pass. Lanes without
+// a history copy run batched DSpark proposal across active lanes. A step without any draft is a
+// plain batched decode.
 static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_t plan,
                                vf::dsv41::CopyBatchStep* out) {
     using vf::dsv41::MAX_COPY_BATCH_EMIT;
@@ -9452,9 +9452,15 @@ static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_
     const auto& model = *owner.ernie55;
     const bool draft_exact_lanes = (plan & vf::precision::c_ernie55_prefill) == 0;
     std::array<std::array<int32_t, MAX_COPY_BATCH_EMIT>, 4> tokens{};
+    std::array<size_t, 4> row_counts{};
+    std::array<int, 4> draft_limits{};
     std::array<int, 4> copied{};
     std::array<bool, 4> dspark_proposed{};
-    std::vector<vf::ernie55::VerifyLane> verify;
+    std::vector<size_t> propose_indices;
+    std::vector<vf::ernie55::DsparkProposeLane> propose_lanes;
+    propose_indices.reserve(lanes.size());
+    propose_lanes.reserve(lanes.size());
+
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto& state = *lanes[i].session;
         const auto& session = *state.ernie55;
@@ -9462,6 +9468,7 @@ static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_
         const int row_limit = std::min({lanes[i].max_emit - 1, capacity_rows - session.position() - 1,
                                         vf::ernie55::kDefaultSwaSlack - 1, MAX_COPY_BATCH_EMIT - 1});
         const int draft_limit = std::min(model.config.dspark_block_size, row_limit);
+        draft_limits[i] = draft_limit;
         tokens[i][0] = static_cast<int32_t>(lanes[i].token);
         if (state.history_copy) {
             copied[i] = state.history_copy->propose(
@@ -9469,20 +9476,45 @@ static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_
                 std::min(draft_limit, vf::ernie55::ernie55_copy_cap(static_cast<int>(lanes.size()))),
                 std::span{tokens[i]}.subspan(1), [&](uint32_t next) { return state.stops(next); });
         }
-        size_t rows = 1 + static_cast<size_t>(copied[i]);
-        if (lanes.size() == 1 && copied[i] == 0 && draft_limit > 0) {
-            dspark_proposed[i] = true;
-            const auto opts = vf::ernie55::dspark_probe_options(draft_limit, draft_exact_lanes);
-            const auto draft = vf::ernie55::propose_dspark_block(
-                model.config, *model.dspark, model.embed_tokens, model.lm_head,
-                model.config.use_multimax ? &model.multimax : nullptr,
-                *session.dspark_state, lanes[i].token, opts);
-            for (const uint32_t next : draft.draft_tokens) {
-                if (rows > static_cast<size_t>(draft_limit) || state.stops(next)) break;
-                tokens[i][rows++] = static_cast<int32_t>(next);
+        row_counts[i] = 1 + static_cast<size_t>(copied[i]);
+        if (copied[i] == 0 && draft_limit > 0) {
+            if (lanes.size() == 1) {
+                dspark_proposed[i] = true;
+                const auto opts = vf::ernie55::dspark_probe_options(draft_limit, draft_exact_lanes);
+                const auto draft = vf::ernie55::propose_dspark_block(
+                    model.config, *model.dspark, model.embed_tokens, model.lm_head,
+                    model.config.use_multimax ? &model.multimax : nullptr,
+                    *session.dspark_state, lanes[i].token, opts);
+                for (const uint32_t next : draft.draft_tokens) {
+                    if (row_counts[i] > static_cast<size_t>(draft_limit) || state.stops(next)) break;
+                    tokens[i][row_counts[i]++] = static_cast<int32_t>(next);
+                }
+            } else if (vf::ernie55::ernie55_batch_propose_enabled()) {
+                dspark_proposed[i] = true;
+                const auto opts = vf::ernie55::dspark_probe_options(draft_limit, /*exact_lanes=*/true);
+                propose_indices.push_back(i);
+                propose_lanes.push_back({&*session.dspark_state, lanes[i].token, opts});
             }
         }
-        verify.push_back({&*state.ernie55, {tokens[i].data(), rows}, state.stop_ids});
+    }
+    if (!propose_lanes.empty()) {
+        const auto drafts = vf::ernie55::propose_dspark_block_batch(
+            model.config, *model.dspark, model.embed_tokens, model.lm_head,
+            model.config.use_multimax ? &model.multimax : nullptr, propose_lanes);
+        for (size_t p = 0; p < propose_indices.size(); ++p) {
+            const size_t i = propose_indices[p];
+            const auto& state = *lanes[i].session;
+            for (const uint32_t next : drafts[p].draft_tokens) {
+                if (row_counts[i] > static_cast<size_t>(draft_limits[i]) || state.stops(next)) break;
+                tokens[i][row_counts[i]++] = static_cast<int32_t>(next);
+            }
+        }
+    }
+    std::vector<vf::ernie55::VerifyLane> verify;
+    verify.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& state = *lanes[i].session;
+        verify.push_back({&*state.ernie55, {tokens[i].data(), row_counts[i]}, state.stop_ids});
     }
     if (std::all_of(verify.begin(), verify.end(), [](const auto& lane) { return lane.tokens.size() == 1; })) {
         std::array<vf::ernie55::Ernie55Session*, 4> sessions{};

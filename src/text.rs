@@ -17828,10 +17828,10 @@ mod tests {
                 let dspark = sessions[lane].dspark_stats();
                 let drafted = stats.committed + dspark.committed;
                 match (model.kind(), width) {
-                    // A lane alone skips DSpark only when one token is left.
-                    (ModelKind::Ernie55, 1) => assert!((half as u64 - 1..=half as u64).contains(&drafted)),
+                    // A lane skips DSpark only when one token is left.
                     (ModelKind::Ernie55, _) => {
-                        assert_eq!([dspark.steps, dspark.committed], [0, 0], "W={width} lane {lane} ran no DSpark");
+                        assert!((half as u64 - 1..=half as u64).contains(&drafted));
+                        assert!(dspark.steps > 0, "W={width} lane {lane} ran no DSpark");
                     }
                     _ => assert_eq!(drafted, half as u64, "each committed token belongs to one drafter"),
                 }
@@ -17925,12 +17925,13 @@ mod tests {
         type Lane = (bool, usize, u64, u64, Vec<u32>);
         if std::env::var_os(CHILD).is_none() {
             // A session reads the switch when it is created, so each setting gets its own process.
-            let run = |copy: &str| -> (Vec<Lane>, [u64; 2]) {
+            let run = |copy: &str, batch_propose: &str| -> (Vec<Lane>, [u64; 2]) {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "text::tests::copy_switch_keeps_greedy_tokens_and_reset_isolates_history",
                            "--nocapture"])
                     .env(CHILD, "1")
                     .env("VESPERFORGE_COPY_DRAFT", copy)
+                    .env("VESPERFORGE_ERNIE55_BATCH_PROPOSE", batch_propose)
                     .output()
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -17938,22 +17939,31 @@ mod tests {
                 let line = stderr.lines().find_map(|line| line.strip_prefix("copy switch ")).expect("child result");
                 serde_json::from_str(line).unwrap()
             };
-            let (on, [undrafted, mixed]) = run("1");
-            let (off, [off_undrafted, off_mixed]) = run("0");
-            assert!(undrafted > 0 && mixed > 0, "the cohort must miss in all lanes and in one lane");
-            assert!(off_undrafted > 0 && off_mixed == 0, "a cohort without copies must decode one row per lane");
+            let (on, _) = run("1", "1");
+            let (off, _) = run("0", "1");
+            let (on_serial, [undrafted, mixed]) = run("1", "0");
+            let (off_serial, [off_undrafted, off_mixed]) = run("0", "0");
+            assert!(undrafted > 0 && mixed > 0, "the serial cohort must miss in all lanes and in one lane");
+            assert!(off_undrafted > 0 && off_mixed == 0, "a serial cohort without copies must decode one row per lane");
             assert_eq!(on.len(), off.len());
-            for (on, off) in on.iter().zip(&off) {
-                let &(ernie55, width, copies, dspark, ref tokens) = on;
+            assert_eq!(on.len(), on_serial.len());
+            assert_eq!(on.len(), off_serial.len());
+            for (((on, off), on_s), off_s) in on.iter().zip(&off).zip(&on_serial).zip(&off_serial) {
+                let &(ernie55, width, copies, _dspark, ref tokens) = on;
                 let &(_, _, off_copies, off_dspark, ref off_tokens) = off;
+                let &(_, _, _, s_dspark, ref s_tokens) = on_s;
+                let &(_, _, _, off_s_dspark, ref off_s_tokens) = off_s;
                 let lane = format!("ernie55={ernie55} W={width}");
                 assert_eq!(tokens, off_tokens, "{lane}");
+                assert_eq!(tokens, s_tokens, "{lane} serial");
+                assert_eq!(tokens, off_s_tokens, "{lane} off serial");
                 assert!(copies > 0, "{lane} must copy by default");
                 assert_eq!(off_copies, 0, "{lane} must not copy when the switch is off");
+                assert!(off_dspark > 0, "{lane} must fall back to DSpark");
                 if ernie55 && width > 1 {
-                    assert_eq!([dspark, off_dspark], [0, 0], "{lane} runs no DSpark");
+                    assert_eq!([s_dspark, off_s_dspark], [0, 0], "{lane} runs no DSpark when batch propose is off");
                 } else {
-                    assert!(off_dspark > 0, "{lane} must fall back to DSpark");
+                    assert!(off_s_dspark > 0, "{lane} must fall back to DSpark");
                 }
             }
             return;

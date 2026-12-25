@@ -279,6 +279,13 @@ inline bool ernie55_dspark_cohort_commit_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+// VESPERFORGE_ERNIE55_BATCH_PROPOSE=0 disables multi-lane batched DSpark
+// block proposals for stock comparison.
+inline bool ernie55_batch_propose_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_BATCH_PROPOSE");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
 namespace dspark_detail {
 
 inline std::atomic<uint64_t> fold_mean_hits{0};
@@ -286,6 +293,7 @@ inline std::atomic<uint64_t> add_multimax_readout_hits{0};
 inline std::atomic<uint64_t> prefill_tail_skipped_rows{0};
 inline std::atomic<uint64_t> cohort_commit_hits{0};
 inline std::atomic<uint64_t> markov_w1_t_hits{0};
+inline std::atomic<uint64_t> batch_propose_hits{0};
 
 }  // namespace dspark_detail
 
@@ -307,6 +315,10 @@ inline uint64_t dspark_cohort_commit_hit_count() noexcept {
 
 inline uint64_t dspark_markov_w1_t_hit_count() noexcept {
     return dspark_detail::markov_w1_t_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_batch_propose_hit_count() noexcept {
+    return dspark_detail::batch_propose_hits.load(std::memory_order_relaxed);
 }
 
 // Fold 4-stream target hidden state [T, hc_mult, D] into [T, D] BF16 using
@@ -1257,6 +1269,385 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
     }
 
     return proposal;
+}
+
+struct DsparkProposeLane {
+    const Ernie55DsparkState* state = nullptr;
+    uint32_t anchor_token = 0;
+    DsparkProposeOptions opts{};
+};
+
+// Run the 3-stage DSpark drafter for multiple lanes in one batched pass,
+// reading backbone, lm_head, and Markov weights once across active lanes while
+// keeping each lane's SWA-128 ring attention independent and read-only.
+inline std::vector<DsparkProposal> propose_dspark_block_batch(
+    const Ernie55Config& cfg,
+    const Ernie55DsparkWeights& w,
+    const Array& embed_tokens,
+    const LinearWeight& lm_head,
+    const MultiMaxWeights* multimax,
+    std::span<const DsparkProposeLane> lanes) {
+    std::vector<DsparkProposal> proposals(lanes.size());
+    if (lanes.empty() || cfg.dspark_num_stages <= 0) {
+        return proposals;
+    }
+    if (static_cast<int>(w.stages.size()) != cfg.dspark_num_stages) {
+        throw std::logic_error("propose_dspark_block_batch: stage count mismatch");
+    }
+    bool has_markov_w1_t = false;
+    if (w.markov_w1_t.has_value()) {
+        if (w.markov_w1_t->ndim() != 2 ||
+            w.markov_w1_t->shape(0) != cfg.vocab_size ||
+            w.markov_w1_t->shape(1) != cfg.dspark_markov_rank) {
+            throw std::invalid_argument(
+                "propose_dspark_block_batch: markov_w1_t must be [vocab_size, rank]");
+        }
+        has_markov_w1_t = true;
+    } else if (w.markov_w1.ndim() != 2 ||
+               w.markov_w1.shape(0) != cfg.dspark_markov_rank ||
+               w.markov_w1.shape(1) != cfg.vocab_size) {
+        throw std::invalid_argument(
+            "propose_dspark_block_batch: markov_w1 must be [rank, vocab_size]");
+    }
+    if (w.markov_w2.out_dim != cfg.vocab_size || w.markov_w2.in_dim != cfg.dspark_markov_rank) {
+        throw std::invalid_argument(
+            "propose_dspark_block_batch: markov_w2 must be [vocab_size, rank]");
+    }
+
+    const size_t num_lanes = lanes.size();
+    std::vector<int> gammas(num_lanes, 0);
+    std::vector<int> row_offs(num_lanes, 0);
+    int total_rows = 0;
+    int max_gamma = 0;
+    bool can_batch = (num_lanes >= 2) &&
+                     ernie55_batch_propose_enabled() &&
+                     (mx::default_device() == mx::Device::gpu);
+    const bool exact_lanes = lanes[0].opts.exact_lanes;
+    const bool causal_block = lanes[0].opts.causal_block_for_test;
+    bool any_eval_conf = false;
+    bool any_keep_logits = false;
+
+    for (size_t i = 0; i < num_lanes; ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.state ||
+            static_cast<int>(lane.state->stage_rings.size()) != cfg.dspark_num_stages) {
+            throw std::logic_error("propose_dspark_block_batch: stage count mismatch");
+        }
+        if (lane.anchor_token >= static_cast<uint32_t>(cfg.vocab_size)) {
+            throw std::out_of_range("propose_dspark_block_batch: anchor_token out of vocab range");
+        }
+        const int g = (lane.opts.gamma > 0) ? lane.opts.gamma : cfg.dspark_block_size;
+        if (g < 1 || g > cfg.dspark_block_size) {
+            throw std::invalid_argument(
+                "propose_dspark_block_batch: gamma must be in [1, dspark_block_size]");
+        }
+        if (lane.state->total_tokens + g > cfg.max_position_embeddings) {
+            throw std::length_error(
+                "propose_dspark_block_batch: block exceeds max_position_embeddings");
+        }
+        gammas[i] = g;
+        row_offs[i] = total_rows;
+        total_rows += g;
+        max_gamma = std::max(max_gamma, g);
+        proposals[i].raw_block_size = g;
+        if (lane.opts.temperature > 0.0f ||
+            !lane.opts.exact_lanes ||
+            lane.opts.exact_lanes != exact_lanes ||
+            lane.opts.causal_block_for_test != causal_block) {
+            can_batch = false;
+        }
+        if (lane.opts.eval_confidence || lane.opts.confidence_threshold > 0.0f) {
+            any_eval_conf = true;
+        }
+        if (lane.opts.return_step_logits) {
+            any_keep_logits = true;
+        }
+    }
+
+    if (!can_batch) {
+        for (size_t i = 0; i < num_lanes; ++i) {
+            proposals[i] = propose_dspark_block(
+                cfg, w, embed_tokens, lm_head, multimax,
+                *lanes[i].state, lanes[i].anchor_token, lanes[i].opts);
+        }
+        return proposals;
+    }
+
+    dspark_detail::batch_propose_hits.fetch_add(1, std::memory_order_relaxed);
+
+    // 1. Construct concatenated draft block inputs [total_rows] and expand to 4 streams.
+    std::vector<int32_t> block_ids(static_cast<size_t>(total_rows), cfg.dspark_noise_token_id);
+    std::vector<int> block_positions(static_cast<size_t>(total_rows), 0);
+    for (size_t i = 0; i < num_lanes; ++i) {
+        const int base_row = row_offs[i];
+        const int start_pos = lanes[i].state->total_tokens;
+        block_ids[static_cast<size_t>(base_row)] = static_cast<int32_t>(lanes[i].anchor_token);
+        for (int j = 0; j < gammas[i]; ++j) {
+            block_positions[static_cast<size_t>(base_row + j)] = start_pos + j;
+        }
+    }
+    Array tok_arr = detail::make_int32_array(block_ids.data(), {total_rows});
+    Array emb = mx::take(embed_tokens, tok_arr, 0);
+    if (emb.dtype() != mx::bfloat16) {
+        emb = mx::astype(emb, mx::bfloat16);
+    }
+    Array x = mhc_expand_streams(emb, cfg.hc_mult);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+
+    // 2. Batched 3-stage backbone with per-lane SWA-128 ring attention.
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& st = w.stages[static_cast<size_t>(s)];
+        const auto& sa = st.attn;
+
+        MhcMixes attn_mix = mhc_compute_mixes(x, st.attn_mhc, cfg, exact_lanes);
+        Array x_attn = mhc_pre_norm(x, attn_mix.pre, st.input_layernorm, cfg.rms_norm_eps);
+
+        auto [q_down, kv_proj] = ernie55_project_qkv(
+            x_attn, sa.packed_qkv, sa.linear_q_down_proj,
+            sa.linear_kv_proj, cfg.q_lora_rank, exact_lanes);
+        Array qr = rms_norm(q_down, sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+        Array q_up = ernie55_linear(qr, sa.linear_q_up_proj, exact_lanes, mx::bfloat16);
+        Array q_heads = mx::reshape(q_up, {total_rows, cfg.num_attention_heads, cfg.head_dim});
+        Array q_rot = rms_norm_hca_q_512_rope(
+            q_heads, plain_freqs, block_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false, cfg.rms_norm_eps);
+
+        Array kv_blk = hca_kv_rms_norm_rope(
+            kv_proj, sa.kv_layernorm, plain_freqs, block_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
+
+        std::vector<Array> attn_parts;
+        attn_parts.reserve(num_lanes);
+        for (size_t i = 0; i < num_lanes; ++i) {
+            const int r0 = row_offs[i];
+            const int r1 = r0 + gammas[i];
+            Array q_i = mx::slice(q_rot, {r0, 0, 0}, {r1, cfg.num_attention_heads, cfg.head_dim});
+            Array kv_blk_i = mx::slice(kv_blk, {r0, 0}, {r1, cfg.head_dim});
+            Array kv_hist_i = lanes[i].state->stage_rings[static_cast<size_t>(s)]
+                                  .read_recent_chronological(cfg.sliding_window);
+            attn_parts.push_back(dspark_swa_block_attention(
+                q_i, kv_hist_i, kv_blk_i, sa.attn_sink, cfg.head_dim, causal_block));
+        }
+        Array attn_out = mx::concatenate(attn_parts, 0);
+
+        Array o_inv = cfg.use_vha_attention
+            ? apply_vha_coalesced_opt_rope(
+                  attn_out, sa.vha_postmix_U, sa.vha_postmix_V,
+                  &plain_freqs, &block_positions,
+                  cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, true)
+            : apply_partial_rope_positions(
+                  attn_out, plain_freqs, block_positions,
+                  cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, true);
+
+        Array wo_a = grouped_wo_a_project(o_inv, sa.linear_o_group_proj, exact_lanes, mx::bfloat16);
+        Array gate_logits = ernie55_linear(qr, sa.gate_proj, exact_lanes, mx::float32);
+        Array gated = gate_sigmoid_bf16_mul(wo_a, gate_logits);
+        Array attn_proj = ernie55_linear(gated, sa.o_proj, exact_lanes, mx::bfloat16);
+
+        x = mhc_post_combine(x, attn_proj, attn_mix.post, attn_mix.comb);
+
+        MhcMixes mlp_mix = mhc_compute_mixes(x, st.mlp_mhc, cfg, exact_lanes);
+        Array x_mlp = mhc_pre_norm(x, mlp_mix.pre, st.post_attention_layernorm, cfg.rms_norm_eps);
+        auto [routed_y, shared_y] = latent_moe_forward_split(x_mlp, st.moe, cfg, exact_lanes);
+        x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
+    }
+
+    // 3. Draft contract + norm + single batched LM head across all lanes.
+    Array h_pre_norm = mhc_contract_collapse(x, w.mhc_contract, cfg, std::nullopt, exact_lanes);
+    Array h_normed = mx::fast::rms_norm(h_pre_norm, w.norm, cfg.rms_norm_eps);
+    Array base_logits = ernie55_linear(h_normed, lm_head, exact_lanes, mx::float32);
+
+    const bool apply_mm = cfg.use_multimax && (multimax != nullptr);
+    std::vector<Array> step_readouts;
+    step_readouts.reserve(static_cast<size_t>(max_gamma));
+    std::vector<Array> step_latents;
+    std::vector<int32_t> conf_row_order;
+    if (any_eval_conf) {
+        step_latents.reserve(static_cast<size_t>(max_gamma));
+        conf_row_order.reserve(static_cast<size_t>(total_rows));
+    }
+    std::vector<Array> all_step_logits;
+    if (any_keep_logits) {
+        all_step_logits.reserve(static_cast<size_t>(max_gamma));
+    }
+
+    // 4. Batched greedy Markov recursion across draft positions j = 0 .. max_gamma - 1.
+    std::vector<size_t> active_j(num_lanes);
+    std::vector<int32_t> init_prev(num_lanes);
+    for (size_t i = 0; i < num_lanes; ++i) {
+        active_j[i] = i;
+        init_prev[i] = static_cast<int32_t>(lanes[i].anchor_token);
+    }
+    Array prev_tok_gpu = detail::make_int32_array(init_prev.data(), {static_cast<int>(num_lanes)});
+    std::vector<std::vector<size_t>> step_active_lanes;
+    step_active_lanes.reserve(static_cast<size_t>(max_gamma));
+
+    for (int j = 0; j < max_gamma; ++j) {
+        step_active_lanes.push_back(active_j);
+        const int m_j = static_cast<int>(active_j.size());
+
+        Array e_j(0.0f);
+        if (has_markov_w1_t) {
+            dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+            e_j = mx::take(*w.markov_w1_t, prev_tok_gpu, 0);  // [m_j, rank]
+        } else {
+            Array e_col = mx::take(w.markov_w1, prev_tok_gpu, 1);  // [rank, m_j]
+            e_j = mx::transpose(e_col, {1, 0});                    // [m_j, rank]
+        }
+        if (e_j.dtype() != mx::bfloat16) {
+            e_j = mx::astype(e_j, mx::bfloat16);
+        }
+        if (any_eval_conf) {
+            step_latents.push_back(e_j);
+            for (const size_t lane_idx : active_j) {
+                conf_row_order.push_back(row_offs[lane_idx] + j);
+            }
+        }
+
+        Array bias_j = ernie55_linear(e_j, w.markov_w2, exact_lanes, mx::float32);
+        Array row_base_j(0.0f);
+        if (m_j == 1) {
+            const int r = row_offs[active_j[0]] + j;
+            row_base_j = mx::slice(base_logits, {r, 0}, {r + 1, cfg.vocab_size});
+        } else {
+            std::vector<int32_t> row_idx(static_cast<size_t>(m_j));
+            for (int k = 0; k < m_j; ++k) {
+                row_idx[static_cast<size_t>(k)] = row_offs[active_j[static_cast<size_t>(k)]] + j;
+            }
+            row_base_j = mx::take(base_logits, detail::make_int32_array(row_idx.data(), {m_j}), 0);
+        }
+
+        Array readout_j(0u);
+        if (!any_keep_logits && apply_mm) {
+            readout_j = dspark_add_multimax_readout(row_base_j, bias_j, *multimax);
+        } else {
+            Array raw_j = mx::add(row_base_j, bias_j);
+            Array logits_j = apply_mm ? multimax_apply(raw_j, *multimax) : raw_j;
+            if (any_keep_logits) {
+                all_step_logits.push_back(logits_j);
+            }
+            readout_j = vf::verify_readout(logits_j);
+        }
+        step_readouts.push_back(readout_j);
+
+        if (j + 1 < max_gamma) {
+            std::vector<size_t> next_active;
+            std::vector<int32_t> keep_pos;
+            next_active.reserve(active_j.size());
+            keep_pos.reserve(active_j.size());
+            for (size_t k = 0; k < active_j.size(); ++k) {
+                if (j + 1 < gammas[active_j[k]]) {
+                    next_active.push_back(active_j[k]);
+                    keep_pos.push_back(static_cast<int32_t>(k));
+                }
+            }
+            const int m_next = static_cast<int>(next_active.size());
+            Array readout_next = (next_active.size() == active_j.size())
+                ? readout_j
+                : mx::take(readout_j, detail::make_int32_array(keep_pos.data(), {m_next}), 0);
+            Array ok = mx::greater(mx::slice(readout_next, {0, 0}, {m_next, 1}), Array(0u, mx::uint32));
+            Array next_id = mx::astype(mx::slice(readout_next, {0, 1}, {m_next, 2}), mx::int32);
+            prev_tok_gpu = mx::reshape(mx::where(ok, next_id, Array(0, mx::int32)), {m_next});
+            active_j = std::move(next_active);
+        }
+    }
+
+    Array readouts_cat = (step_readouts.size() == 1)
+        ? step_readouts[0]
+        : mx::concatenate(step_readouts, 0);
+
+    Array conf_logits(0.0f);
+    std::vector<Array> to_eval;
+    to_eval.push_back(readouts_cat);
+    if (any_eval_conf) {
+        Array e_all = (step_latents.size() == 1)
+            ? step_latents[0]
+            : mx::concatenate(step_latents, 0);
+        Array h_bf16 = h_pre_norm.dtype() == mx::bfloat16
+            ? h_pre_norm
+            : mx::astype(h_pre_norm, mx::bfloat16);
+        Array h_ordered = mx::take(
+            h_bf16, detail::make_int32_array(conf_row_order.data(), {total_rows}), 0);
+        Array conf_in = mx::concatenate({h_ordered, e_all}, -1);
+        conf_logits = mx::squeeze(
+            ernie55_linear(conf_in, w.confidence_proj, exact_lanes, mx::float32), -1);
+        to_eval.push_back(conf_logits);
+    }
+    Array logits_cat(0.0f);
+    if (any_keep_logits) {
+        logits_cat = (all_step_logits.size() == 1)
+            ? all_step_logits[0]
+            : mx::concatenate(all_step_logits, 0);
+        to_eval.push_back(logits_cat);
+    }
+    mx::eval(to_eval);
+
+    // 5. Unpack per-lane draft tokens, confidence scores, and optional logits with row isolation.
+    const uint32_t* sel = readouts_cat.data<uint32_t>();
+    const float* cptr = any_eval_conf ? conf_logits.data<float>() : nullptr;
+    std::vector<bool> lane_nonfinite(num_lanes, false);
+    std::vector<std::vector<int32_t>> lane_logit_rows;
+    if (any_keep_logits) {
+        lane_logit_rows.resize(num_lanes);
+    }
+    for (size_t i = 0; i < num_lanes; ++i) {
+        proposals[i].draft_tokens.reserve(static_cast<size_t>(gammas[i]));
+        if (lanes[i].opts.eval_confidence || lanes[i].opts.confidence_threshold > 0.0f) {
+            proposals[i].confidence_logits.reserve(static_cast<size_t>(gammas[i]));
+            proposals[i].confidence_probs.reserve(static_cast<size_t>(gammas[i]));
+        }
+    }
+
+    int flat = 0;
+    for (int j = 0; j < max_gamma; ++j) {
+        for (const size_t lane_idx : step_active_lanes[static_cast<size_t>(j)]) {
+            const uint32_t ok = sel[2 * flat];
+            const uint32_t tok = sel[2 * flat + 1];
+            if (!ok) {
+                lane_nonfinite[lane_idx] = true;
+            } else if (!lane_nonfinite[lane_idx]) {
+                proposals[lane_idx].draft_tokens.push_back(tok);
+            }
+            if (any_eval_conf &&
+                (lanes[lane_idx].opts.eval_confidence || lanes[lane_idx].opts.confidence_threshold > 0.0f)) {
+                const float logit = cptr[flat];
+                const float prob = 1.0f / (1.0f + std::exp(-logit));
+                proposals[lane_idx].confidence_logits.push_back(logit);
+                proposals[lane_idx].confidence_probs.push_back(prob);
+            }
+            if (any_keep_logits && lanes[lane_idx].opts.return_step_logits) {
+                lane_logit_rows[lane_idx].push_back(flat);
+            }
+            ++flat;
+        }
+    }
+
+    for (size_t i = 0; i < num_lanes; ++i) {
+        if (lane_nonfinite[i]) {
+            proposals[i].draft_tokens.clear();
+            proposals[i].confidence_logits.clear();
+            proposals[i].confidence_probs.clear();
+            continue;
+        }
+        if (any_keep_logits && lanes[i].opts.return_step_logits) {
+            Array idx = detail::make_int32_array(
+                lane_logit_rows[i].data(), {static_cast<int>(lane_logit_rows[i].size())});
+            proposals[i].step_logits = mx::take(logits_cat, idx, 0);
+        }
+        if (lanes[i].opts.confidence_threshold > 0.0f) {
+            int keep_count = gammas[i];
+            for (int j = 0; j < gammas[i]; ++j) {
+                const float prob = proposals[i].confidence_probs[static_cast<size_t>(j)];
+                if (!std::isfinite(prob) || prob < lanes[i].opts.confidence_threshold) {
+                    keep_count = j;
+                    break;
+                }
+            }
+            proposals[i].draft_tokens.resize(static_cast<size_t>(keep_count));
+        }
+    }
+
+    return proposals;
 }
 
 // ---------------------------------------------------------------------------

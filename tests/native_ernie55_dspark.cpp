@@ -2762,6 +2762,569 @@ void test_markov_w1_t_0ulp_and_zero_vram() {
     std::cout << "[PASS] test_markov_w1_t_0ulp_and_zero_vram\n";
 }
 
+// ---------------------------------------------------------------------------
+// Test 13: Batched DSpark Propose 0-ULP Parity & 1D offset()==4u Views
+// ---------------------------------------------------------------------------
+
+void test_batch_propose_0ulp_and_offset_4u_view() {
+    auto f = make_fixture(8700u, true);
+    f.dspark.finish_weights();
+    const auto& cfg = f.cfg;
+    const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+    // Build 4 independent DSpark states at distinct committed lengths.
+    std::vector<Ernie55DsparkState> states;
+    std::vector<std::vector<Array>> snap_rings(4);
+    for (int i = 0; i < 4; ++i) {
+        states.emplace_back(cfg);
+        Array cap = make_bf16({16 + i * 7, cap_dim}, 8710u + static_cast<uint32_t>(i), 0.3f);
+        commit_context(cfg, f.dspark, states[static_cast<size_t>(i)], cap, 0, true);
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            snap_rings[static_cast<size_t>(i)].push_back(
+                mx::copy(states[static_cast<size_t>(i)].stage_rings[static_cast<size_t>(s)].ring_array()));
+        }
+    }
+    for (auto& v : snap_rings) mx::eval(v);
+
+    // 1. Uniform and ragged gamma_i across W=2, 3, 4 with confidence + logits enabled and disabled.
+    for (int W : {2, 3, 4}) {
+        for (bool ragged : {false, true}) {
+            for (bool with_meta : {false, true}) {
+                std::vector<DsparkProposeLane> lanes;
+                for (int i = 0; i < W; ++i) {
+                    DsparkProposeOptions opts;
+                    opts.gamma = ragged ? std::min(cfg.dspark_block_size, 1 + i * 2) : 4;
+                    opts.exact_lanes = true;
+                    opts.eval_confidence = with_meta;
+                    opts.return_step_logits = with_meta;
+                    if (with_meta && i == 1) {
+                        opts.confidence_threshold = 0.5f;
+                    }
+                    lanes.push_back({&states[static_cast<size_t>(i)],
+                                     static_cast<uint32_t>(3 + i * 11), opts});
+                }
+                uint64_t hits = 0;
+                std::vector<DsparkProposal> got;
+                {
+                    ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+                    const uint64_t h0 = dspark_batch_propose_hit_count();
+                    got = propose_dspark_block_batch(
+                        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, lanes);
+                    hits = dspark_batch_propose_hit_count() - h0;
+                }
+                check(hits == 1u, "batch_propose: expected batch_propose_hits +1");
+                for (int i = 0; i < W; ++i) {
+                    auto ref = propose_dspark_block(
+                        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax,
+                        *lanes[static_cast<size_t>(i)].state,
+                        lanes[static_cast<size_t>(i)].anchor_token,
+                        lanes[static_cast<size_t>(i)].opts);
+                    check(got[static_cast<size_t>(i)].draft_tokens == ref.draft_tokens,
+                          "batch_propose: draft_tokens must match serial at 0-ULP");
+                    check(got[static_cast<size_t>(i)].raw_block_size == ref.raw_block_size,
+                          "batch_propose: raw_block_size mismatch");
+                    if (with_meta) {
+                        check(got[static_cast<size_t>(i)].confidence_logits.size() ==
+                                  ref.confidence_logits.size() &&
+                                  std::memcmp(got[static_cast<size_t>(i)].confidence_logits.data(),
+                                              ref.confidence_logits.data(),
+                                              ref.confidence_logits.size() * sizeof(float)) == 0,
+                              "batch_propose: confidence_logits must match serial at 0-ULP");
+                        check(got[static_cast<size_t>(i)].step_logits.has_value() &&
+                                  ref.step_logits.has_value() &&
+                                  bytes_equal_dspark(*got[static_cast<size_t>(i)].step_logits,
+                                                     *ref.step_logits),
+                              "batch_propose: step_logits must match serial at 0-ULP");
+                    }
+                }
+            }
+        }
+    }
+    // Verify committed SWA rings are never mutated by propose_dspark_block_batch.
+    for (int i = 0; i < 4; ++i) {
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            check(bytes_equal_dspark(
+                      states[static_cast<size_t>(i)].stage_rings[static_cast<size_t>(s)].ring_array(),
+                      snap_rings[static_cast<size_t>(i)][static_cast<size_t>(s)]),
+                  "batch_propose: committed SWA ring must remain read-only");
+        }
+    }
+
+    // 2. Mechanical Check 1: 1D offset() == 4u views on batched dspark_add_multimax_readout
+    // and batched stage projections (embed_tokens / markov_w1_t).
+    {
+        const int lanes_n = 4;
+        const int vocab = cfg.vocab_size;
+        const int total = lanes_n * vocab;
+        Array flat_base = make_f32({total + 2}, 8750u, 8.0f);
+        Array flat_bias = make_f32({total + 2}, 8751u, 4.0f);
+        Array base_off = mx::reshape(mx::slice(flat_base, {1}, {1 + total}), {lanes_n, vocab});
+        Array bias_off = mx::reshape(mx::slice(flat_bias, {1}, {1 + total}), {lanes_n, vocab});
+        mx::eval(base_off, bias_off);
+        check(base_off.flags().row_contiguous && base_off.offset() == 4u &&
+                  bias_off.flags().row_contiguous && bias_off.offset() == 4u,
+              "offset4u: expected row_contiguous float32 views with offset()==4u");
+
+        uint64_t ro_hits = 0;
+        Array got_ro(0u), ref_ro(0u);
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_add_multimax_readout_hit_count();
+            got_ro = dspark_add_multimax_readout(base_off, bias_off, f.multimax);
+            ro_hits = dspark_add_multimax_readout_hit_count() - h0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            ref_ro = dspark_add_multimax_readout(base_off, bias_off, f.multimax);
+        }
+        check(ro_hits == 1u && bytes_equal_dspark(got_ro, ref_ro),
+              "offset4u: batched dspark_add_multimax_readout must hit fused kernel at 0-ULP");
+
+        // 4-byte offset (2 BF16 elements) embed_tokens and markov_w1_t into propose_dspark_block_batch.
+        const int emb_elems = cfg.vocab_size * cfg.hidden_size;
+        Array emb_flat = mx::concatenate({mx::zeros({2}, mx::bfloat16),
+                                          mx::reshape(f.embed_tokens, {emb_elems})}, 0);
+        Array emb_off = mx::reshape(mx::slice(emb_flat, {2}, {2 + emb_elems}),
+                                    {cfg.vocab_size, cfg.hidden_size});
+        const int w1_elems = cfg.vocab_size * cfg.dspark_markov_rank;
+        Array w1_flat = mx::concatenate({mx::zeros({2}, mx::bfloat16),
+                                         mx::reshape(*f.dspark.markov_w1_t, {w1_elems})}, 0);
+        Array w1_off = mx::reshape(mx::slice(w1_flat, {2}, {2 + w1_elems}),
+                                   {cfg.vocab_size, cfg.dspark_markov_rank});
+        mx::eval(emb_off, w1_off);
+        check(emb_off.flags().row_contiguous && emb_off.offset() == 4u &&
+                  w1_off.flags().row_contiguous && w1_off.offset() == 4u,
+              "offset4u: expected row_contiguous bf16 views with offset()==4u");
+
+        auto dspark_off = f.dspark;
+        dspark_off.markov_w1_t = w1_off;
+        std::vector<DsparkProposeLane> off_lanes;
+        for (int i = 0; i < 4; ++i) {
+            DsparkProposeOptions opts;
+            opts.gamma = 3;
+            opts.exact_lanes = true;
+            opts.eval_confidence = false;
+            off_lanes.push_back({&states[static_cast<size_t>(i)],
+                                 static_cast<uint32_t>(5 + i * 7), opts});
+        }
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        const uint64_t bp0 = dspark_batch_propose_hit_count();
+        auto got_off = propose_dspark_block_batch(
+            cfg, dspark_off, emb_off, f.lm_head, &f.multimax, off_lanes);
+        check(dspark_batch_propose_hit_count() == bp0 + 1u,
+              "offset4u: batch_propose_hits must increment on offset()==4u views");
+        for (int i = 0; i < 4; ++i) {
+            auto ref_i = propose_dspark_block(
+                cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax,
+                *off_lanes[static_cast<size_t>(i)].state,
+                off_lanes[static_cast<size_t>(i)].anchor_token,
+                off_lanes[static_cast<size_t>(i)].opts);
+            check(got_off[static_cast<size_t>(i)].draft_tokens == ref_i.draft_tokens,
+                  "offset4u: batched propose with offset()==4u views must match serial at 0-ULP");
+        }
+    }
+
+    std::cout << "[PASS] test_batch_propose_0ulp_and_offset_4u_view\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 14: Mixed Batch (HistoryCopy + DSpark + draft_limit=1/Stop) vs Greedy
+// ---------------------------------------------------------------------------
+
+void test_batch_propose_mixed_batch_and_stop_0ulp() {
+    auto model = make_mini_e2e_dspark_model(8800u);
+    const auto& cfg = model.config;
+
+    // 4 lanes: prefill distinct prompts on both batch sessions and single-step reference sessions.
+    std::vector<Ernie55Session> sess_bat, sess_ref;
+    sess_bat.reserve(4);
+    sess_ref.reserve(4);
+    std::array<uint32_t, 4> anchors{};
+    for (int i = 0; i < 4; ++i) {
+        sess_bat.emplace_back(model);
+        sess_ref.emplace_back(model);
+        auto prompt = make_token_seq(20 + i * 5, cfg.vocab_size, 8810u + static_cast<uint32_t>(i));
+        Array lb = forward_prefill(model, sess_bat[static_cast<size_t>(i)], prompt,
+                                   vf::precision::exact, false, true, true);
+        Array lr = forward_prefill(model, sess_ref[static_cast<size_t>(i)], prompt,
+                                   vf::precision::exact, false, true, true);
+        auto tb = read_verify_targets(lb);
+        auto tr = read_verify_targets(lr);
+        check(tb == tr, "mixed_batch: prefill anchor mismatch");
+        anchors[static_cast<size_t>(i)] = tb[0];
+    }
+
+    // Obtain single-step ground-truth next 5 tokens for each lane.
+    std::array<std::vector<uint32_t>, 4> gt;
+    for (int i = 0; i < 4; ++i) {
+        auto mark = sess_ref[static_cast<size_t>(i)].capture_mark();
+        int32_t cur = static_cast<int32_t>(anchors[static_cast<size_t>(i)]);
+        for (int step = 0; step < 5; ++step) {
+            Ernie55Session* ptr = &sess_ref[static_cast<size_t>(i)];
+            Array sc = forward_decode_batch(model, {&ptr, 1}, {&cur, 1}, vf::precision::exact, true);
+            uint32_t nxt = read_verify_targets(sc)[0];
+            gt[static_cast<size_t>(i)].push_back(nxt);
+            cur = static_cast<int32_t>(nxt);
+        }
+        sess_ref[static_cast<size_t>(i)].restore_mark(mark);
+    }
+
+    // Lane 0: HistoryCopy drafts (2 tokens, 1 matching + 1 mismatching).
+    std::vector<int32_t> tok0 = {
+        static_cast<int32_t>(anchors[0]),
+        static_cast<int32_t>(gt[0][0]),
+        static_cast<int32_t>((gt[0][1] + 1u) % static_cast<uint32_t>(cfg.vocab_size))
+    };
+
+    // Lane 1, Lane 2, Lane 3: batched DSpark neural proposals (Lane 3 has draft_limit = 1).
+    DsparkProposeOptions opt1, opt2, opt3;
+    opt1.gamma = 4;
+    opt1.exact_lanes = true;
+    opt1.eval_confidence = false;
+    opt2.gamma = 3;
+    opt2.exact_lanes = true;
+    opt2.eval_confidence = false;
+    opt3.gamma = 1;
+    opt3.exact_lanes = true;
+    opt3.eval_confidence = false;
+
+    std::array<DsparkProposeLane, 3> p_lanes = {
+        DsparkProposeLane{&*sess_bat[1].dspark_state, anchors[1], opt1},
+        DsparkProposeLane{&*sess_bat[2].dspark_state, anchors[2], opt2},
+        DsparkProposeLane{&*sess_bat[3].dspark_state, anchors[3], opt3},
+    };
+    std::vector<DsparkProposal> drafts;
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        drafts = propose_dspark_block_batch(
+            cfg, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax, p_lanes);
+        check(dspark_batch_propose_hit_count() == h0 + 1u,
+              "mixed_batch: batched DSpark propose must hit for lanes 1..3");
+    }
+
+    // Lane 3 stops on its first emitted ground-truth token (gt[3][0]).
+    const std::vector<uint32_t> stop3 = {gt[3][0]};
+    std::array<std::vector<int32_t>, 4> v_toks;
+    v_toks[0] = tok0;
+    for (int p = 0; p < 3; ++p) {
+        const size_t i = static_cast<size_t>(p + 1);
+        v_toks[i].push_back(static_cast<int32_t>(anchors[i]));
+        for (uint32_t d : drafts[static_cast<size_t>(p)].draft_tokens) {
+            if (i == 3 && d == stop3[0]) break;
+            v_toks[i].push_back(static_cast<int32_t>(d));
+        }
+    }
+
+    std::array<VerifyLane, 4> verify_lanes = {
+        VerifyLane{&sess_bat[0], v_toks[0], {}},
+        VerifyLane{&sess_bat[1], v_toks[1], {}},
+        VerifyLane{&sess_bat[2], v_toks[2], {}},
+        VerifyLane{&sess_bat[3], v_toks[3], stop3},
+    };
+    auto res = forward_dspark_verify(model, verify_lanes, vf::precision::exact, true);
+
+    // Every emitted token across all 4 mixed lanes must match single-step greedy at 0-ULP.
+    check(res[0].accepted_drafts == 1 && res[0].emitted_tokens.size() == 2,
+          "mixed_batch: Lane 0 HistoryCopy expected 1 accepted draft + 1 correction");
+    check(res[3].emitted_tokens.size() == 1 && res[3].emitted_tokens[0] == stop3[0],
+          "mixed_batch: Lane 3 must truncate immediately at stop token");
+    for (int i = 0; i < 4; ++i) {
+        const auto& em = res[static_cast<size_t>(i)].emitted_tokens;
+        check(!em.empty(), "mixed_batch: emitted tokens must be non-empty");
+        for (size_t k = 0; k < em.size(); ++k) {
+            check(em[k] == gt[static_cast<size_t>(i)][k],
+                  "mixed_batch: emitted token mismatch vs single-step greedy");
+        }
+    }
+
+    // Advance reference sessions by the exact same emitted tokens and verify next step is 0-ULP identical.
+    for (int i = 0; i < 4; ++i) {
+        const auto& em = res[static_cast<size_t>(i)].emitted_tokens;
+        int32_t cur = static_cast<int32_t>(anchors[static_cast<size_t>(i)]);
+        for (size_t k = 0; k < em.size(); ++k) {
+            Ernie55Session* ptr = &sess_ref[static_cast<size_t>(i)];
+            Array sc = forward_decode_batch(model, {&ptr, 1}, {&cur, 1}, vf::precision::exact, true);
+            check(read_verify_targets(sc)[0] == em[k], "mixed_batch: ref step mismatch");
+            cur = static_cast<int32_t>(em[k]);
+        }
+        Ernie55Session* pb = &sess_bat[static_cast<size_t>(i)];
+        Ernie55Session* pr = &sess_ref[static_cast<size_t>(i)];
+        int32_t next_in = static_cast<int32_t>(res[static_cast<size_t>(i)].next_anchor);
+        Array sb = forward_decode_batch(model, {&pb, 1}, {&next_in, 1}, vf::precision::exact, true);
+        Array sr = forward_decode_batch(model, {&pr, 1}, {&next_in, 1}, vf::precision::exact, true);
+        check(read_verify_targets(sb)[0] == read_verify_targets(sr)[0],
+              "mixed_batch: post-verify next token must match single-step greedy at 0-ULP");
+    }
+
+    std::cout << "[PASS] test_batch_propose_mixed_batch_and_stop_0ulp\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 15: NaN/Inf Row Isolation & W=1 / ENV=0 / Empty / Sampled / CPU Guards
+// ---------------------------------------------------------------------------
+
+void test_batch_propose_nan_inf_isolation_and_guards() {
+    auto f = make_fixture(8900u, true);
+    f.dspark.finish_weights();
+    const auto& cfg = f.cfg;
+    const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+    auto make_row_bf16 = [&](uint16_t bits, int rows) {
+        std::vector<uint16_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(cap_dim), bits);
+        return make_bf16_u16_dspark(buf, {rows, cap_dim});
+    };
+
+    // Lane 0: finite normal, Lane 1: qNaN poisoned context, Lane 2: +/-Inf poisoned context, Lane 3: finite normal.
+    std::vector<Ernie55DsparkState> states;
+    for (int i = 0; i < 4; ++i) states.emplace_back(cfg);
+    commit_context(cfg, f.dspark, states[0], make_bf16({12, cap_dim}, 8901u, 0.3f), 0, true);
+    commit_context(cfg, f.dspark, states[1], make_row_bf16(0x7fc0u, 8), 0, true);
+    commit_context(cfg, f.dspark, states[2],
+                   mx::concatenate({make_row_bf16(0x7f80u, 4), make_row_bf16(0xff80u, 4)}, 0), 0, true);
+    commit_context(cfg, f.dspark, states[3], make_bf16({15, cap_dim}, 8902u, 0.3f), 0, true);
+
+    DsparkProposeOptions opts;
+    opts.gamma = 4;
+    opts.exact_lanes = true;
+    opts.eval_confidence = true;
+    std::array<DsparkProposeLane, 4> lanes = {
+        DsparkProposeLane{&states[0], 3u, opts},
+        DsparkProposeLane{&states[1], 7u, opts},
+        DsparkProposeLane{&states[2], 11u, opts},
+        DsparkProposeLane{&states[3], 17u, opts},
+    };
+
+    auto ref0 = propose_dspark_block(cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 3u, opts);
+    auto ref3 = propose_dspark_block(cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[3], 17u, opts);
+
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        auto got = propose_dspark_block_batch(cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, lanes);
+        check(dspark_batch_propose_hit_count() == h0 + 1u,
+              "nan_isolation: expected batch_propose_hits +1");
+        check(got[1].draft_tokens.empty() && got[2].draft_tokens.empty(),
+              "nan_isolation: poisoned qNaN/+Inf/-Inf lanes must clear draft_tokens");
+        check(got[0].draft_tokens == ref0.draft_tokens && !got[0].draft_tokens.empty() &&
+                  got[3].draft_tokens == ref3.draft_tokens && !got[3].draft_tokens.empty(),
+              "nan_isolation: finite neighbor lanes must match clean serial at 0-ULP");
+    }
+
+    // Guards: empty lanes, W=1, ENV=0, temperature > 0, and CPU device must keep batch_propose_hits +0.
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        auto empty_res = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, {});
+        check(empty_res.empty() && dspark_batch_propose_hit_count() == h0,
+              "guards: empty lanes must return empty with +0 batch hits");
+
+        auto w1_res = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, {&lanes[0], 1});
+        check(w1_res.size() == 1 && w1_res[0].draft_tokens == ref0.draft_tokens &&
+                  dspark_batch_propose_hit_count() == h0,
+              "guards: W=1 must bypass batch path with +0 batch hits");
+
+        DsparkProposeOptions samp_opts = opts;
+        samp_opts.temperature = 0.7f;
+        samp_opts.sample_seed = 42u;
+        std::array<DsparkProposeLane, 2> samp_lanes = {
+            DsparkProposeLane{&states[0], 3u, samp_opts},
+            DsparkProposeLane{&states[3], 17u, samp_opts},
+        };
+        auto samp_res = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, samp_lanes);
+        auto sref0 = propose_dspark_block(cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 3u, samp_opts);
+        auto sref3 = propose_dspark_block(cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[3], 17u, samp_opts);
+        check(samp_res[0].draft_tokens == sref0.draft_tokens &&
+                  samp_res[1].draft_tokens == sref3.draft_tokens &&
+                  dspark_batch_propose_hit_count() == h0,
+              "guards: temperature>0 must fall back with +0 batch hits");
+    }
+    {
+        ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "0");
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        std::array<DsparkProposeLane, 2> clean2 = {lanes[0], lanes[3]};
+        auto env0_res = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, clean2);
+        check(dspark_batch_propose_hit_count() == h0 &&
+                  env0_res[0].draft_tokens == ref0.draft_tokens &&
+                  env0_res[1].draft_tokens == ref3.draft_tokens,
+              "guards: ENV=0 must fall back to serial with +0 batch hits");
+    }
+    // Non-exact guard (exact_lanes=false, W=4, gamma=7 -> total_rows=28) must fall back to serial at 0-ULP.
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        DsparkProposeOptions non_exact = opts;
+        non_exact.gamma = cfg.dspark_block_size;
+        non_exact.exact_lanes = false;
+        non_exact.eval_confidence = false;
+        std::array<DsparkProposeLane, 4> ne_lanes = {
+            DsparkProposeLane{&states[0], 3u, non_exact},
+            DsparkProposeLane{&states[3], 7u, non_exact},
+            DsparkProposeLane{&states[0], 11u, non_exact},
+            DsparkProposeLane{&states[3], 17u, non_exact},
+        };
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        auto ne_got = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, ne_lanes);
+        check(dspark_batch_propose_hit_count() == h0,
+              "guards: exact_lanes=false must fall back to serial with +0 batch hits");
+        for (size_t i = 0; i < ne_lanes.size(); ++i) {
+            auto ne_ref = propose_dspark_block(
+                cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax,
+                *ne_lanes[i].state, ne_lanes[i].anchor_token, ne_lanes[i].opts);
+            check(ne_got[i].draft_tokens == ne_ref.draft_tokens,
+                  "guards: exact_lanes=false fallback must match serial at 0-ULP");
+        }
+    }
+    // CPU device guard must fall back to serial with +0 batch hits.
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        ScopedDeviceDspark cpu(mx::Device::cpu);
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        std::array<DsparkProposeLane, 2> cpu_lanes = {lanes[0], lanes[3]};
+        auto cpu_got = propose_dspark_block_batch(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, cpu_lanes);
+        auto cpu_ref0 = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 3u, opts);
+        auto cpu_ref3 = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[3], 17u, opts);
+        check(dspark_batch_propose_hit_count() == h0 &&
+                  cpu_got[0].draft_tokens == cpu_ref0.draft_tokens &&
+                  cpu_got[1].draft_tokens == cpu_ref3.draft_tokens,
+              "guards: CPU device must fall back to serial with +0 batch hits");
+    }
+
+    std::cout << "[PASS] test_batch_propose_nan_inf_isolation_and_guards\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 16: Full accepted in [0..gamma] Rollback Parity on W=4 Cohort
+// ---------------------------------------------------------------------------
+
+void test_batch_propose_accepted_0_to_gamma_rollback_0ulp() {
+    auto model = make_mini_e2e_dspark_model(9000u);
+    const auto& cfg = model.config;
+    constexpr int gamma = 3;
+
+    std::vector<Ernie55Session> sess_bat, sess_ref;
+    sess_bat.reserve(4);
+    sess_ref.reserve(4);
+    std::array<int, 4> base_pos{};
+    std::array<uint32_t, 4> anchors{};
+    for (int i = 0; i < 4; ++i) {
+        sess_bat.emplace_back(model);
+        sess_ref.emplace_back(model);
+        auto prompt = make_token_seq(18 + i * 4, cfg.vocab_size, 9010u + static_cast<uint32_t>(i));
+        Array lb = forward_prefill(model, sess_bat[static_cast<size_t>(i)], prompt,
+                                   vf::precision::exact, false, true, true);
+        Array lr = forward_prefill(model, sess_ref[static_cast<size_t>(i)], prompt,
+                                   vf::precision::exact, false, true, true);
+        anchors[static_cast<size_t>(i)] = read_verify_targets(lb)[0];
+        check(anchors[static_cast<size_t>(i)] == read_verify_targets(lr)[0],
+              "rollback_0_gamma: prefill anchor mismatch");
+        base_pos[static_cast<size_t>(i)] = sess_bat[static_cast<size_t>(i)].position();
+    }
+
+    // Collect ground-truth greedy sequence of length gamma + 1 for each lane.
+    std::array<std::vector<uint32_t>, 4> gt;
+    for (int i = 0; i < 4; ++i) {
+        auto mark = sess_ref[static_cast<size_t>(i)].capture_mark();
+        int32_t cur = static_cast<int32_t>(anchors[static_cast<size_t>(i)]);
+        for (int step = 0; step < gamma + 1; ++step) {
+            Ernie55Session* ptr = &sess_ref[static_cast<size_t>(i)];
+            Array sc = forward_decode_batch(model, {&ptr, 1}, {&cur, 1}, vf::precision::exact, true);
+            uint32_t nxt = read_verify_targets(sc)[0];
+            gt[static_cast<size_t>(i)].push_back(nxt);
+            cur = static_cast<int32_t>(nxt);
+        }
+        sess_ref[static_cast<size_t>(i)].restore_mark(mark);
+    }
+
+    // Run batched DSpark proposal across all 4 lanes, then construct verify lanes exercising
+    // every accepted count in {0, 1, 2, 3} (= 0..gamma) simultaneously.
+    DsparkProposeOptions opts;
+    opts.gamma = gamma;
+    opts.exact_lanes = true;
+    opts.eval_confidence = false;
+    std::array<DsparkProposeLane, 4> p_lanes = {
+        DsparkProposeLane{&*sess_bat[0].dspark_state, anchors[0], opts},
+        DsparkProposeLane{&*sess_bat[1].dspark_state, anchors[1], opts},
+        DsparkProposeLane{&*sess_bat[2].dspark_state, anchors[2], opts},
+        DsparkProposeLane{&*sess_bat[3].dspark_state, anchors[3], opts},
+    };
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_BATCH_PROPOSE", "1");
+        const uint64_t h0 = dspark_batch_propose_hit_count();
+        auto drafts = propose_dspark_block_batch(
+            cfg, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax, p_lanes);
+        check(dspark_batch_propose_hit_count() == h0 + 1u && drafts.size() == 4,
+              "rollback_0_gamma: expected batch propose hit");
+    }
+
+    std::array<std::vector<int32_t>, 4> v_toks;
+    std::array<VerifyLane, 4> v_lanes;
+    for (int i = 0; i < 4; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        v_toks[idx].push_back(static_cast<int32_t>(anchors[idx]));
+        for (int j = 0; j < gamma; ++j) {
+            // Lane i matches exactly i drafts (0, 1, 2, 3) and mismatches at j == i.
+            uint32_t tok = (j < i)
+                ? gt[idx][static_cast<size_t>(j)]
+                : ((gt[idx][static_cast<size_t>(j)] + 1u) % static_cast<uint32_t>(cfg.vocab_size));
+            v_toks[idx].push_back(static_cast<int32_t>(tok));
+        }
+        v_lanes[idx] = VerifyLane{&sess_bat[idx], v_toks[idx], {}};
+    }
+
+    auto vres = forward_dspark_verify(model, v_lanes, vf::precision::exact, true);
+    for (int i = 0; i < 4; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const int expected_kept = i + 1;
+        check(vres[idx].accepted_drafts == i &&
+                  vres[idx].kept_verify_rows == expected_kept &&
+                  static_cast<int>(vres[idx].emitted_tokens.size()) == expected_kept,
+              "rollback_0_gamma: accepted_drafts / kept_verify_rows mismatch");
+        check(sess_bat[idx].position() == base_pos[idx] + expected_kept &&
+                  sess_bat[idx].dspark_state->committed_length() == base_pos[idx] + expected_kept,
+              "rollback_0_gamma: session cursor or DSpark ring committed_length mismatch");
+        for (int k = 0; k < expected_kept; ++k) {
+            check(vres[idx].emitted_tokens[static_cast<size_t>(k)] == gt[idx][static_cast<size_t>(k)],
+                  "rollback_0_gamma: emitted token mismatch");
+        }
+
+        // Advance single-step reference by the exact same kept rows and compare SWA rings + next token.
+        int32_t cur = static_cast<int32_t>(anchors[idx]);
+        for (int k = 0; k < expected_kept; ++k) {
+            Ernie55Session* ptr = &sess_ref[idx];
+            Array sc = forward_decode_batch(model, {&ptr, 1}, {&cur, 1}, vf::precision::exact, true);
+            check(read_verify_targets(sc)[0] == gt[idx][static_cast<size_t>(k)],
+                  "rollback_0_gamma: ref greedy mismatch");
+            cur = static_cast<int32_t>(gt[idx][static_cast<size_t>(k)]);
+        }
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            check(bytes_equal_dspark(
+                      sess_bat[idx].dspark_state->stage_rings[static_cast<size_t>(s)]
+                          .read_recent_chronological(cfg.sliding_window),
+                      sess_ref[idx].dspark_state->stage_rings[static_cast<size_t>(s)]
+                          .read_recent_chronological(cfg.sliding_window)),
+                  "rollback_0_gamma: post-rollback DSpark SWA ring must match ref at 0-ULP");
+        }
+        // Verify follow-up batched proposal + decode matches reference at 0-ULP.
+        Ernie55Session* pb = &sess_bat[idx];
+        Ernie55Session* pr = &sess_ref[idx];
+        int32_t nxt_in = static_cast<int32_t>(vres[idx].next_anchor);
+        Array sb = forward_decode_batch(model, {&pb, 1}, {&nxt_in, 1}, vf::precision::exact, true);
+        Array sr = forward_decode_batch(model, {&pr, 1}, {&nxt_in, 1}, vf::precision::exact, true);
+        check(read_verify_targets(sb)[0] == read_verify_targets(sr)[0],
+              "rollback_0_gamma: post-rollback next token must match ref at 0-ULP");
+    }
+
+    std::cout << "[PASS] test_batch_propose_accepted_0_to_gamma_rollback_0ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2778,6 +3341,10 @@ int main() {
         test_cohort_commit_fp8_hd512_non_exact_0ulp();
         test_cohort_commit_row_isolated_special_values();
         test_markov_w1_t_0ulp_and_zero_vram();
+        test_batch_propose_0ulp_and_offset_4u_view();
+        test_batch_propose_mixed_batch_and_stop_0ulp();
+        test_batch_propose_nan_inf_isolation_and_guards();
+        test_batch_propose_accepted_0_to_gamma_rollback_0ulp();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {
