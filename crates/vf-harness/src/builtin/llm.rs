@@ -2915,6 +2915,76 @@ mod tests {
     }
 
     #[test]
+    fn responses_provisional_item_id_merges_into_authoritative_call_id() {
+        let frames = [
+            (
+                "response.created",
+                json!({"type":"response.created","response":{"id":"resp_wait","model":"vf","status":"in_progress"}}),
+            ),
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"read","arguments":""}}),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"a.txt\"}"}),
+            ),
+            (
+                "response.function_call_arguments.done",
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"path\":\"a.txt\"}"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+            ),
+            (
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_wait","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+            ),
+        ];
+        let mut parser = IncrementalStreamParser::new(&ChatProtocol::OpenaiResponses);
+        let mut collector = Collector::new(ModelTurn::default(), true);
+        let mut seen_events = Vec::new();
+        for (event, data) in frames {
+            let frame = SseFrame {
+                event: Some(event.to_owned()),
+                data: data.to_string(),
+            };
+            let events = parser.push_frame(frame).unwrap();
+            seen_events.extend(events.iter().cloned());
+            collector.apply(events, &|_| {}).unwrap();
+        }
+        let tail = parser.finish();
+        seen_events.extend(tail.iter().cloned());
+        collector.apply(tail, &|_| {}).unwrap();
+
+        assert!(
+            !seen_events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. }
+                    if call_id == "fc_1"
+            )),
+            "provisional item_id leaked into stream events: {seen_events:#?}"
+        );
+        assert!(
+            !collector.calls.contains_key("fc_1"),
+            "provisional item_id slot left in collector: {:?}",
+            collector.calls
+        );
+        assert_eq!(collector.calls.len(), 1, "unexpected collector slots: {:?}", collector.calls);
+        assert_eq!(collector.calls.get("call_1").map(|(_, done)| *done), Some(true));
+        let turn = collector.finish();
+        assert_eq!(turn.tool_calls.len(), 1, "unexpected tool calls: {:?}", turn.tool_calls);
+        assert_eq!(turn.tool_calls[0].call_id, "call_1");
+        assert_eq!(turn.tool_calls[0].name, "read");
+        assert_eq!(turn.tool_calls[0].args, json!({"path": "a.txt"}));
+    }
+
+    #[test]
     fn load_progress_reports_queued_with_memory_detail() {
         let queued_cold = json!({"state": "cold", "queued_requests": 2});
         assert_eq!(
