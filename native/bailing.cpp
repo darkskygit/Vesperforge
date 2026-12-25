@@ -310,7 +310,8 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
                                     std::span<const PrefillLane> lanes,
                                     const std::vector<int>& ends, int layer,
                                     const BailingV3Config& config,
-                                    std::vector<std::vector<KdaReplayRecord>>& records) {
+                                    std::vector<std::vector<KdaReplayRecord>>& records,
+                                    std::vector<KdaCohortReplayRecord>& cohort_records) {
     const int num_heads = config.num_heads;
     const int head_dim = config.head_dim;
     const int proj_dim = num_heads * head_dim;
@@ -335,23 +336,29 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
         }
     }
     if (equal_short_lanes && kda_cohort_eligible(width, t0, head_dim)) {
+        KdaCohortReplayRecord crec;
+        crec.q_raw = q_raw;
+        crec.k_raw = k_raw;
+        crec.v_raw = v_raw;
+        crec.f_raw = f_raw;
+        crec.b_raw = b_raw;
+        crec.width = width;
+        crec.t0 = t0;
+        cohort_records[static_cast<size_t>(slot)] = std::move(crec);
+
         std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
         for (int i = 0; i < width; ++i) {
-            const int s0 = ends[static_cast<size_t>(i)];
-            const int s1 = ends[static_cast<size_t>(i + 1)];
-            KdaReplayRecord rec;
-            rec.q_raw = mx::slice(q_raw, {s0, 0}, {s1, proj_dim});
-            rec.k_raw = mx::slice(k_raw, {s0, 0}, {s1, proj_dim});
-            rec.v_raw = mx::slice(v_raw, {s0, 0}, {s1, proj_dim});
-            rec.f_raw = mx::slice(f_raw, {s0, 0}, {s1, proj_dim});
-            rec.b_raw = mx::slice(b_raw, {s0, 0}, {s1, num_heads});
-            records[static_cast<size_t>(i)][static_cast<size_t>(slot)] = std::move(rec);
             states[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(layer);
         }
         Array gated = vf_bailing_kda_cohort_apply_lanes(
             q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
             weights, states, width, t0, config, false, false);
         return linear_project(gated, weights.o_proj, true);
+    }
+
+    if (records.empty()) {
+        records.assign(lanes.size(),
+                       std::vector<KdaReplayRecord>(static_cast<size_t>(config.num_kda_slots())));
     }
 
     std::vector<Array> gated_lanes;
@@ -772,6 +779,38 @@ void prewarm_decode(const BailingModel& model) {
                 const int width = held.shape(1);
                 mx::eval(mx::slice_update(held, mx::zeros({1, width}, held.dtype()), {0, 0}, {1, width}));
             }
+        }
+        // Prewarm the single W=2..4 KDA cohort rs_replay commit pipeline so narrowing W=4->3->2
+        // triggers zero new pipeline builds, keeping dispatch counters untouched.
+        if (cfg.short_conv_kernel_size == 4 && cfg.head_dim == 128 &&
+            cfg.num_kda_slots() > 0 && kda_cohort_commit_eligible(2, 2, cfg.head_dim)) {
+            const uint64_t saved_commit = kda_cohort_commit_dispatch_counter();
+            struct CommitCounterRestore {
+                uint64_t saved;
+                ~CommitCounterRestore() { kda_cohort_commit_dispatch_counter() = saved; }
+            } commit_restore{saved_commit};
+
+            const int p = cfg.kda_proj_dim();
+            KdaCohortReplayRecord crec;
+            crec.q_raw = mx::zeros({4, p}, mx::bfloat16);
+            crec.k_raw = mx::zeros({4, p}, mx::bfloat16);
+            crec.v_raw = mx::zeros({4, p}, mx::bfloat16);
+            crec.f_raw = mx::zeros({4, p}, mx::bfloat16);
+            crec.b_raw = mx::zeros({4, cfg.num_heads}, mx::bfloat16);
+            crec.width = 2;
+            crec.t0 = 2;
+            KdaLayerWeights kw;
+            kw.k_conv1d = mx::zeros({p, 4}, mx::bfloat16);
+            kw.v_conv1d = mx::zeros({p, 4}, mx::bfloat16);
+            kw.a_log = mx::zeros({cfg.num_heads}, mx::float32);
+            kw.dt_bias = mx::zeros({p}, mx::float32);
+            KdaLayerState st0(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+            KdaLayerState st1(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+            std::array<KdaLayerState*, 4> st_ptrs = {&st0, &st1, nullptr, nullptr};
+            std::array<int, 4> kept_arr = {2, 1, 0, 0};
+            std::vector<Array> roots;
+            vf_bailing_kda_cohort_commit_lanes(crec, kw, st_ptrs, kept_arr, cfg, &roots);
+            mx::eval(roots);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
@@ -1420,8 +1459,8 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     } guard{lanes, saved_pos, saved_mtp_len, cfg, false};
 
-    std::vector<std::vector<KdaReplayRecord>> kda_records(
-        lanes.size(), std::vector<KdaReplayRecord>(static_cast<size_t>(cfg.num_kda_slots())));
+    std::vector<std::vector<KdaReplayRecord>> kda_records;
+    std::vector<KdaCohortReplayRecord> kda_cohort_records(static_cast<size_t>(cfg.num_kda_slots()));
     std::vector<Array> unused_pending;
 
     Array h = embed_tokens(model.word_embeddings, flat_tokens);
@@ -1432,7 +1471,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         const auto& lw = model.layers[static_cast<size_t>(l)];
         Array attn = cfg.is_mla_layer(l)
             ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending, false)
-            : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records);
+            : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records, kda_cohort_records);
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
 
@@ -1506,10 +1545,6 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             if (cfg.is_mla_layer(l)) {
                 sess.mla_kv(l).truncate(saved_pos[i] + kept);
-            } else {
-                const int slot = cfg.kda_slot(l);
-                kda_commit_replay(sess.kda_state(l), *model.layers[static_cast<size_t>(l)].kda,
-                                  cfg, kda_records[i][static_cast<size_t>(slot)], kept);
             }
         }
         if (sess.mtp_enabled && kept > 1) {
@@ -1518,6 +1553,45 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
                                  lanes[i].tokens.subspan(1, static_cast<size_t>(kept - 1)),
                                  saved_pos[i]});
             mtp_lane_indices.push_back(i);
+        }
+    }
+
+    const int num_lanes = static_cast<int>(lanes.size());
+    const int proj_dim = cfg.kda_proj_dim();
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_mla_layer(l)) {
+            continue;
+        }
+        const int slot = cfg.kda_slot(l);
+        const auto& crec = kda_cohort_records[static_cast<size_t>(slot)];
+        const auto& lw_kda = *model.layers[static_cast<size_t>(l)].kda;
+        if (crec.width == num_lanes && cfg.short_conv_kernel_size == 4 &&
+            kda_cohort_commit_eligible(num_lanes, crec.t0, cfg.head_dim)) {
+            std::array<KdaLayerState*, 4> st_ptrs = {nullptr, nullptr, nullptr, nullptr};
+            std::array<int, 4> kept_arr = {0, 0, 0, 0};
+            for (int i = 0; i < num_lanes; ++i) {
+                st_ptrs[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(l);
+                kept_arr[static_cast<size_t>(i)] = kept_counts[static_cast<size_t>(i)];
+            }
+            vf_bailing_kda_cohort_commit_lanes(crec, lw_kda, st_ptrs, kept_arr, cfg);
+        } else if (crec.width == num_lanes) {
+            for (int i = 0; i < num_lanes; ++i) {
+                const int s0 = i * crec.t0;
+                const int s1 = s0 + crec.t0;
+                KdaReplayRecord rec;
+                rec.q_raw = mx::slice(crec.q_raw, {s0, 0}, {s1, proj_dim});
+                rec.k_raw = mx::slice(crec.k_raw, {s0, 0}, {s1, proj_dim});
+                rec.v_raw = mx::slice(crec.v_raw, {s0, 0}, {s1, proj_dim});
+                rec.f_raw = mx::slice(crec.f_raw, {s0, 0}, {s1, proj_dim});
+                rec.b_raw = mx::slice(crec.b_raw, {s0, 0}, {s1, cfg.num_heads});
+                kda_commit_replay(lanes[static_cast<size_t>(i)].session->kda_state(l),
+                                  lw_kda, cfg, rec, kept_counts[static_cast<size_t>(i)]);
+            }
+        } else {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                kda_commit_replay(lanes[i].session->kda_state(l), lw_kda, cfg,
+                                  kda_records[i][static_cast<size_t>(slot)], kept_counts[i]);
+            }
         }
     }
 

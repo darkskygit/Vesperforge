@@ -1255,6 +1255,354 @@ void test_kda_isolated_special_values() {
     std::cout << "PASS test_kda_isolated_special_values\n";
 }
 
+void test_cohort_commit_zero_ulp_and_controls() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::mt19937 rng(9053);
+
+    const int h = 32;
+    const int d = 128;
+    const int p = h * d;
+    const float eps = 1e-6f;
+    const float lb = -5.0f;
+
+    BailingV3Config cfg = BailingV3Config::mini_air();
+    cfg.num_heads = h;
+    cfg.head_dim = d;
+    cfg.hidden_size = 64;
+    cfg.short_conv_kernel_size = 4;
+    cfg.rms_norm_eps = eps;
+    cfg.kda_lower_bound = lb;
+    auto lw = build_synth_kda(cfg, rng);
+
+    auto make_offset4_bf16 = [&](const mx::Shape& shape, float scale) -> Array {
+        size_t n = 1;
+        for (int dim : shape) n *= static_cast<size_t>(dim);
+        // 2 bf16 elements = 4 bytes -> offset() == 4u
+        Array flat = rand_bf16({static_cast<int>(n + 2)}, rng, scale);
+        Array sliced = mx::slice(flat, {2}, {static_cast<int>(n + 2)});
+        Array reshaped = mx::reshape(sliced, shape);
+        mx::eval(reshaped);
+        check(reshaped.offset() == 4u, "1D flat bf16 slice must have offset() == 4u");
+        return reshaped;
+    };
+    auto make_offset4_f32 = [&](const mx::Shape& shape, float scale) -> Array {
+        size_t n = 1;
+        for (int dim : shape) n *= static_cast<size_t>(dim);
+        // 1 float32 element = 4 bytes -> offset() == 4u
+        Array flat = rand_f32({static_cast<int>(n + 1)}, rng, scale);
+        Array sliced = mx::slice(flat, {1}, {static_cast<int>(n + 1)});
+        Array reshaped = mx::reshape(sliced, shape);
+        mx::eval(reshaped);
+        check(reshaped.offset() == 4u, "1D flat f32 slice must have offset() == 4u");
+        return reshaped;
+    };
+
+    // 1. 1D flat 4B-offset slices (offset() == 4u) across W in {2, 3, 4} + heterogeneous kept + narrowing W=4->3->2.
+    const std::array<std::pair<int, std::array<int, 4>>, 4> cases = {{
+        {4, {2, 1, 0, 2}},
+        {3, {2, 1, 0, 0}},
+        {2, {1, 2, 0, 0}},
+        {4, {0, 0, 0, 0}},
+    }};
+    for (const auto& [width, kept] : cases) {
+        const int t0 = 2;
+        const int total_t = width * t0;
+        KdaCohortReplayRecord crec;
+        crec.q_raw = make_offset4_bf16({total_t, p}, 0.35f);
+        crec.k_raw = make_offset4_bf16({total_t, p}, 0.35f);
+        crec.v_raw = make_offset4_bf16({total_t, p}, 0.35f);
+        crec.f_raw = make_offset4_bf16({total_t, p}, 0.35f);
+        crec.b_raw = make_offset4_bf16({total_t, h}, 0.35f);
+        crec.width = width;
+        crec.t0 = t0;
+
+        std::vector<KdaLayerState> st_coh, st_ref;
+        st_coh.reserve(static_cast<size_t>(width));
+        st_ref.reserve(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            KdaLayerState st(h, d, 3);
+            st.conv_q = make_offset4_bf16({3, p}, 0.25f);
+            st.conv_k = make_offset4_bf16({3, p}, 0.25f);
+            st.conv_v = make_offset4_bf16({3, p}, 0.25f);
+            st.recurrent = make_offset4_f32({h, d, d}, 0.1f);
+            st_coh.push_back(st);
+            st_ref.push_back(st);
+        }
+
+        std::array<KdaLayerState*, 4> ptrs = {nullptr, nullptr, nullptr, nullptr};
+        for (int w = 0; w < width; ++w) {
+            ptrs[static_cast<size_t>(w)] = &st_coh[static_cast<size_t>(w)];
+        }
+        bool any_kept = false;
+        for (int w = 0; w < width; ++w) {
+            if (kept[static_cast<size_t>(w)] > 0) any_kept = true;
+        }
+        const uint64_t before = kda_cohort_commit_dispatch_count();
+        vf_bailing_kda_cohort_commit_lanes(crec, lw, ptrs, kept, cfg);
+        const uint64_t after = kda_cohort_commit_dispatch_count();
+        check(after == before + (any_kept ? 1u : 0u),
+              "cohort commit_lanes dispatch count mismatch for W=" + std::to_string(width));
+
+        // Reference via per-lane kda_commit_replay with ENV=0
+        {
+            ScopedEnvVar disable_commit("VESPERFORGE_BAILING_KDA_COHORT_COMMIT", "0");
+            check(!kda_cohort_commit_eligible(width, t0, d),
+                  "VESPERFORGE_BAILING_KDA_COHORT_COMMIT=0 must disable cohort commit");
+            for (int w = 0; w < width; ++w) {
+                const int s0 = w * t0;
+                const int s1 = s0 + t0;
+                KdaReplayRecord rec;
+                rec.q_raw = mx::slice(crec.q_raw, {s0, 0}, {s1, p});
+                rec.k_raw = mx::slice(crec.k_raw, {s0, 0}, {s1, p});
+                rec.v_raw = mx::slice(crec.v_raw, {s0, 0}, {s1, p});
+                rec.f_raw = mx::slice(crec.f_raw, {s0, 0}, {s1, p});
+                rec.b_raw = mx::slice(crec.b_raw, {s0, 0}, {s1, h});
+                kda_commit_replay(st_ref[static_cast<size_t>(w)], lw, cfg, rec,
+                                  kept[static_cast<size_t>(w)]);
+            }
+        }
+        for (int w = 0; w < width; ++w) {
+            check(bits_equal(st_coh[static_cast<size_t>(w)].conv_q,
+                             st_ref[static_cast<size_t>(w)].conv_q) &&
+                      bits_equal(st_coh[static_cast<size_t>(w)].conv_k,
+                                 st_ref[static_cast<size_t>(w)].conv_k) &&
+                      bits_equal(st_coh[static_cast<size_t>(w)].conv_v,
+                                 st_ref[static_cast<size_t>(w)].conv_v) &&
+                      bits_equal(st_coh[static_cast<size_t>(w)].recurrent,
+                                 st_ref[static_cast<size_t>(w)].recurrent),
+                  "cohort commit_lanes 4B-offset slice must match per-lane kda_commit_replay at 0 ULP");
+        }
+    }
+
+    // 2. W=1 must never be eligible for cohort commit (+0 dispatches).
+    check(!kda_cohort_commit_eligible(1, 2, d), "W=1 must not be eligible for cohort commit");
+
+    // 3. Cross-lane NaN/Inf/subnormal/-0.0f isolation + poisoned uncommitted tail rows + poisoned pool reuse.
+    {
+        const int width = 4;
+        const int t0 = 2;
+        const int total_t = width * t0;
+        const std::array<int, 4> kept = {2, 2, 0, 1};
+        auto f32_to_bf16_bits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            return static_cast<uint16_t>(u >> 16);
+        };
+        const uint16_t bf16_qnan = 0x7fc0u;
+        const uint16_t bf16_pinf = 0x7f80u;
+        const uint16_t bf16_ninf = 0xff80u;
+
+        std::vector<uint16_t> q_bits(static_cast<size_t>(total_t) * p, f32_to_bf16_bits(0.15f));
+        std::vector<uint16_t> k_bits(static_cast<size_t>(total_t) * p, f32_to_bf16_bits(-0.15f));
+        std::vector<uint16_t> v_bits(static_cast<size_t>(total_t) * p, f32_to_bf16_bits(0.2f));
+        std::vector<uint16_t> f_bits(static_cast<size_t>(total_t) * p, f32_to_bf16_bits(0.1f));
+        std::vector<uint16_t> b_bits(static_cast<size_t>(total_t) * h, f32_to_bf16_bits(0.05f));
+
+        // Lane 0: finite edge values (subnormal 0x0001, -0.0f 0x8000, normal).
+        for (int col = 0; col < p; ++col) {
+            v_bits[col] = (col % 3 == 0) ? 0x0001u : ((col % 3 == 1) ? 0x8000u : f32_to_bf16_bits(0.25f));
+        }
+        // Lane 1 (rows 2, 3): inject qNaN, +Inf, -Inf.
+        for (int col = 0; col < p; ++col) {
+            v_bits[2 * p + col] = (col % 3 == 0) ? bf16_qnan : ((col % 3 == 1) ? bf16_pinf : bf16_ninf);
+            q_bits[2 * p + col] = bf16_qnan;
+        }
+        // Lane 2 (rows 4, 5, kept=0): poison ALL rows with qNaN -> must be completely untouched.
+        for (int r = 4; r < 6; ++r) {
+            for (int col = 0; col < p; ++col) {
+                q_bits[r * p + col] = bf16_qnan;
+                k_bits[r * p + col] = bf16_qnan;
+                v_bits[r * p + col] = bf16_qnan;
+                f_bits[r * p + col] = bf16_qnan;
+            }
+            for (int head = 0; head < h; ++head) b_bits[r * h + head] = bf16_qnan;
+        }
+        // Lane 3 (rows 6, 7, kept=1): row 6 finite, uncommitted tail row 7 poisoned with qNaN -> must stay clean.
+        for (int col = 0; col < p; ++col) {
+            q_bits[7 * p + col] = bf16_qnan;
+            k_bits[7 * p + col] = bf16_qnan;
+            v_bits[7 * p + col] = bf16_qnan;
+            f_bits[7 * p + col] = bf16_qnan;
+        }
+        for (int head = 0; head < h; ++head) b_bits[7 * h + head] = bf16_qnan;
+
+        KdaCohortReplayRecord crec;
+        crec.q_raw = mx::view(Array(q_bits.data(), {total_t, p}, mx::uint16), mx::bfloat16);
+        crec.k_raw = mx::view(Array(k_bits.data(), {total_t, p}, mx::uint16), mx::bfloat16);
+        crec.v_raw = mx::view(Array(v_bits.data(), {total_t, p}, mx::uint16), mx::bfloat16);
+        crec.f_raw = mx::view(Array(f_bits.data(), {total_t, p}, mx::uint16), mx::bfloat16);
+        crec.b_raw = mx::view(Array(b_bits.data(), {total_t, h}, mx::uint16), mx::bfloat16);
+        crec.width = width;
+        crec.t0 = t0;
+
+        std::vector<KdaLayerState> st_coh, st_ref, st_init;
+        for (int w = 0; w < width; ++w) {
+            KdaLayerState st(h, d, 3);
+            st.conv_q = rand_bf16({3, p}, rng, 0.2f);
+            st.conv_k = rand_bf16({3, p}, rng, 0.2f);
+            st.conv_v = rand_bf16({3, p}, rng, 0.2f);
+            st.recurrent = rand_f32({h, d, d}, rng, 0.1f);
+            st_coh.push_back(st);
+            st_ref.push_back(st);
+            st_init.push_back(st);
+        }
+
+        // Poison allocator pool before direct kernel call to verify every output byte is written.
+        mx::synchronize();
+        std::set<uintptr_t> poisoned_s;
+        mx::clear_cache();
+        {
+            const std::vector<float> nan_s(static_cast<size_t>(h) * d * d, std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) junk.push_back(Array(nan_s.data(), {h, d, d}, mx::float32));
+            mx::eval(junk);
+            mx::synchronize();
+            for (const auto& a : junk) poisoned_s.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+        }
+
+        std::array<KdaLayerState*, 4> ptrs = {&st_coh[0], &st_coh[1], &st_coh[2], &st_coh[3]};
+        vf_bailing_kda_cohort_commit_lanes(crec, lw, ptrs, kept, cfg);
+        std::vector<Array> eval_out;
+        for (int w = 0; w < width; ++w) st_coh[static_cast<size_t>(w)].collect_roots(eval_out);
+        mx::eval(eval_out);
+        mx::synchronize();
+
+        for (int w : {0, 1, 3}) {
+            check(poisoned_s.contains(reinterpret_cast<uintptr_t>(st_coh[static_cast<size_t>(w)].recurrent.data<void>())),
+                  "cohort commit poisoned-pool state_out must reuse a freed buffer");
+        }
+
+        for (int w = 0; w < width; ++w) {
+            const int s0 = w * t0;
+            const int s1 = s0 + t0;
+            KdaReplayRecord rec;
+            rec.q_raw = mx::slice(crec.q_raw, {s0, 0}, {s1, p});
+            rec.k_raw = mx::slice(crec.k_raw, {s0, 0}, {s1, p});
+            rec.v_raw = mx::slice(crec.v_raw, {s0, 0}, {s1, p});
+            rec.f_raw = mx::slice(crec.f_raw, {s0, 0}, {s1, p});
+            rec.b_raw = mx::slice(crec.b_raw, {s0, 0}, {s1, h});
+            kda_commit_replay(st_ref[static_cast<size_t>(w)], lw, cfg, rec, kept[static_cast<size_t>(w)]);
+        }
+
+        // Lanes 0, 2, 3 must remain completely finite and bit-exact 0-ULP!
+        for (int w : {0, 2, 3}) {
+            const auto& sc = st_coh[static_cast<size_t>(w)];
+            const auto& sr = st_ref[static_cast<size_t>(w)];
+            check(all_finite(sc.recurrent) && all_finite(sc.conv_q) &&
+                      all_finite(sc.conv_k) && all_finite(sc.conv_v),
+                  "cohort commit clean lane " + std::to_string(w) + " must stay finite");
+            check(bits_equal(sc.recurrent, sr.recurrent) &&
+                      bits_equal(sc.conv_q, sr.conv_q) &&
+                      bits_equal(sc.conv_k, sr.conv_k) &&
+                      bits_equal(sc.conv_v, sr.conv_v),
+                  "cohort commit clean lane " + std::to_string(w) + " must match ref at 0 ULP");
+        }
+        // Lane 2 (kept=0) must be bit-identical to initial state.
+        check(bits_equal(st_coh[2].recurrent, st_init[2].recurrent) &&
+                  bits_equal(st_coh[2].conv_q, st_init[2].conv_q),
+              "cohort commit kept=0 lane must preserve initial state unchanged");
+        // Lane 1 must preserve injected NaN.
+        Array l1_nan = mx::any(mx::isnan(st_coh[1].recurrent));
+        mx::eval(l1_nan);
+        check(l1_nan.item<bool>(), "cohort commit lane 1 must preserve injected qNaN");
+    }
+
+    // 4. Multi-step cohort verify + commit state evolution vs per-lane verify + kda_commit_replay + CPU fallback.
+    {
+        const int width = 3;
+        const int t0 = 2;
+        std::vector<KdaLayerState> st_coh, st_ref;
+        for (int w = 0; w < width; ++w) {
+            KdaLayerState st(h, d, 3);
+            st.conv_q = rand_bf16({3, p}, rng, 0.2f);
+            st.conv_k = rand_bf16({3, p}, rng, 0.2f);
+            st.conv_v = rand_bf16({3, p}, rng, 0.2f);
+            st.recurrent = rand_f32({h, d, d}, rng, 0.05f);
+            st_coh.push_back(st);
+            st_ref.push_back(st);
+        }
+        const std::array<std::array<int, 4>, 3> step_kepts = {{
+            {2, 1, 2, 0},
+            {1, 2, 1, 0},
+            {2, 2, 1, 0},
+        }};
+        for (const auto& kept : step_kepts) {
+            Array x = rand_bf16({width * t0, cfg.hidden_size}, rng, 0.3f);
+            auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, lw, true);
+            Array b_raw = linear_project(x, lw.b_proj, true);
+            KdaCohortReplayRecord crec;
+            crec.q_raw = q_raw; crec.k_raw = k_raw; crec.v_raw = v_raw;
+            crec.f_raw = f_raw; crec.b_raw = b_raw;
+            crec.width = width; crec.t0 = t0;
+
+            std::array<KdaLayerState*, 4> ptrs = {&st_coh[0], &st_coh[1], &st_coh[2], nullptr};
+            Array gated_coh = vf_bailing_kda_cohort_apply_lanes(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, lw, ptrs, width, t0, cfg, false, false);
+            Array out_coh = linear_project(gated_coh, lw.o_proj, true);
+            vf_bailing_kda_cohort_commit_lanes(crec, lw, ptrs, kept, cfg);
+
+            std::vector<Array> out_refs;
+            for (int w = 0; w < width; ++w) {
+                Array xw = mx::slice(x, {w * t0, 0}, {(w + 1) * t0, cfg.hidden_size});
+                auto [ow, rec] = kda_layer_verify_forward(xw, lw, st_ref[static_cast<size_t>(w)], cfg);
+                out_refs.push_back(std::move(ow));
+                kda_commit_replay(st_ref[static_cast<size_t>(w)], lw, cfg, rec, kept[static_cast<size_t>(w)]);
+            }
+            Array out_ref = mx::concatenate(out_refs, 0);
+            check(bits_equal(out_coh, out_ref), "multi-step cohort verify output must match per-lane at 0 ULP");
+            for (int w = 0; w < width; ++w) {
+                check(bits_equal(st_coh[static_cast<size_t>(w)].recurrent,
+                                 st_ref[static_cast<size_t>(w)].recurrent) &&
+                          bits_equal(st_coh[static_cast<size_t>(w)].conv_q,
+                                     st_ref[static_cast<size_t>(w)].conv_q) &&
+                          bits_equal(st_coh[static_cast<size_t>(w)].conv_k,
+                                     st_ref[static_cast<size_t>(w)].conv_k) &&
+                          bits_equal(st_coh[static_cast<size_t>(w)].conv_v,
+                                     st_ref[static_cast<size_t>(w)].conv_v),
+                      "multi-step cohort commit state must match per-lane at 0 ULP");
+            }
+        }
+    }
+
+    // 5. Validation guards + CPU fallback check.
+    {
+        KdaLayerState s0(h, d, 3);
+        KdaCohortReplayRecord crec;
+        crec.q_raw = mx::zeros({4, p}, mx::bfloat16);
+        crec.k_raw = crec.q_raw;
+        crec.v_raw = crec.q_raw;
+        crec.f_raw = crec.q_raw;
+        crec.b_raw = mx::zeros({4, h}, mx::bfloat16);
+        crec.width = 2;
+        crec.t0 = 2;
+
+        std::array<KdaLayerState*, 4> bad_ptrs = {&s0, nullptr, nullptr, nullptr};
+        std::array<int, 4> ok_kept = {2, 1, 0, 0};
+        bool threw = false;
+        try {
+            vf_bailing_kda_cohort_commit_lanes(crec, lw, bad_ptrs, ok_kept, cfg);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "cohort commit_lanes must reject null lane state pointer");
+
+        std::array<KdaLayerState*, 4> ok_ptrs = {&s0, &s0, nullptr, nullptr};
+        std::array<int, 4> bad_kept = {3, 1, 0, 0};
+        threw = false;
+        try {
+            vf_bailing_kda_cohort_commit_lanes(crec, lw, ok_ptrs, bad_kept, cfg);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "cohort commit_lanes must reject kept_steps > t0");
+
+        ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+        check(!kda_cohort_commit_eligible(4, 2, d), "CPU default device must disable cohort commit");
+    }
+
+    std::cout << "PASS test_cohort_commit_zero_ulp_and_controls\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1265,6 +1613,7 @@ int main() {
     test_percore_v_epilogue_zero_ulp_and_controls();
     test_cohort_batch_zero_ulp_and_controls();
     test_kda_isolated_special_values();
+    test_cohort_commit_zero_ulp_and_controls();
     run_microbenchmarks();
     std::cout << "ALL native_bailing_kda TESTS PASSED\n";
     return 0;
