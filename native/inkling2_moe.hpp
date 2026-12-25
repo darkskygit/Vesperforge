@@ -13,11 +13,15 @@
 
 #include <mlx/mlx.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace vf::inkling2 {
 
@@ -26,79 +30,247 @@ struct RouterOutput {
     Array weights;     // [T, top_k] float32 (unbiased sigmoid * route_scale)
 };
 
+// VESPERFORGE_INKLING2_FAST_ROUTE=0 forces the stock single-lane router kernel.
+inline bool inkling2_fast_route_enabled() noexcept {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FAST_ROUTE");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+inline std::atomic<uint64_t> inkling2_fast_route_calls{0};
+
 // Deterministic FP32 sigmoid top-k router with lowest-index tie breaking.
 // Bias is used only for expert selection, never for the weight value.
 inline RouterOutput inkling2_route_metal(const Array& h_norm, const Array& gate_weight,
                                          const Array& gate_bias, int top_k, float route_scale,
                                          bool exact_lanes) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_inkling2_sigmoid_topk_route", {"logits", "bias", "params", "fparams"},
-        {"indices", "weights"},
-        R"metal(
-        const int t_len = params[0];
-        const int n_exp = params[1];
-        const int top_k = params[2];
-        const float route_scale = fparams[0];
+    const int t_len = h_norm.shape(0);
+    const int n_exp = gate_weight.shape(0);
+    if (n_exp > 256 || top_k > 16) {
+        throw std::invalid_argument("Inkling2 router exceeds supported expert or top_k bounds");
+    }
+    if (t_len == 0 || top_k == 0) {
+        return {mx::zeros({t_len, top_k}, mx::uint32), mx::zeros({t_len, top_k}, mx::float32)};
+    }
 
-        const int row = int(threadgroup_position_in_grid.x);
-        const int lid = int(thread_index_in_simdgroup);
-        if (row >= t_len) return;
-
-        const device float* row_logits = logits + size_t(row) * n_exp;
-        threadgroup float tg_scores[256];
-        threadgroup float tg_biased[256];
-        threadgroup bool tg_used[256];
-
-        for (int e = lid; e < n_exp; e += 32) {
-            const float s = 1.0f / (1.0f + exp(-row_logits[e]));
-            tg_scores[e] = s;
-            tg_biased[e] = s + bias[e];
-            tg_used[e] = false;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (lid == 0) {
+    Array logits = linear_project(h_norm, gate_weight, exact_lanes, mx::float32);
+    if (mx::default_device() != mx::Device::gpu) {
+        Array scores = mx::sigmoid(logits);
+        Array bias_f = gate_bias.dtype() == mx::float32 ? gate_bias : mx::astype(gate_bias, mx::float32);
+        Array biased = scores + bias_f;
+        Array scores_c = mx::contiguous(scores);
+        Array biased_c = mx::contiguous(biased);
+        mx::eval({scores_c, biased_c});
+        const float* s_ptr = scores_c.data<float>();
+        const float* b_ptr = biased_c.data<float>();
+        std::vector<uint32_t> out_ids(static_cast<size_t>(t_len) * static_cast<size_t>(top_k));
+        std::vector<float> out_w(static_cast<size_t>(t_len) * static_cast<size_t>(top_k));
+        std::vector<bool> used(static_cast<size_t>(n_exp));
+        std::vector<float> sel_scores(static_cast<size_t>(top_k));
+        for (int row = 0; row < t_len; ++row) {
+            std::fill(used.begin(), used.end(), false);
             float w_sum = 0.0f;
-            float sel_scores[16];
+            const float* rs = s_ptr + static_cast<size_t>(row) * static_cast<size_t>(n_exp);
+            const float* rb = b_ptr + static_cast<size_t>(row) * static_cast<size_t>(n_exp);
             for (int k = 0; k < top_k; ++k) {
                 int best_idx = -1;
-                float best_val = -INFINITY;
+                float best_val = -std::numeric_limits<float>::infinity();
                 for (int e = 0; e < n_exp; ++e) {
-                    if (tg_used[e]) continue;
-                    const float v = tg_biased[e];
+                    if (used[static_cast<size_t>(e)]) continue;
+                    const float v = rb[e];
+                    if (std::isnan(v)) continue;
                     if (best_idx < 0 || v > best_val) {
                         best_val = v;
                         best_idx = e;
                     }
                 }
-                tg_used[best_idx] = true;
-                indices[size_t(row) * top_k + k] = uint(best_idx);
-                sel_scores[k] = tg_scores[best_idx];
-                w_sum += sel_scores[k];
+                if (best_idx < 0) {
+                    for (int e = 0; e < n_exp; ++e) {
+                        if (!used[static_cast<size_t>(e)]) {
+                            best_idx = e;
+                            break;
+                        }
+                    }
+                }
+                used[static_cast<size_t>(best_idx)] = true;
+                out_ids[static_cast<size_t>(row) * static_cast<size_t>(top_k) + static_cast<size_t>(k)] =
+                    static_cast<uint32_t>(best_idx);
+                sel_scores[static_cast<size_t>(k)] = rs[best_idx];
+                w_sum += sel_scores[static_cast<size_t>(k)];
             }
             const float denom = w_sum + 1e-20f;
             for (int k = 0; k < top_k; ++k) {
-                weights[size_t(row) * top_k + k] = (sel_scores[k] / denom) * route_scale;
+                out_w[static_cast<size_t>(row) * static_cast<size_t>(top_k) + static_cast<size_t>(k)] =
+                    (sel_scores[static_cast<size_t>(k)] / denom) * route_scale;
             }
         }
-        )metal",
-        "", true);
-
-    Array logits = linear_project(h_norm, gate_weight, exact_lanes, mx::float32);
-    Array bias_f = gate_bias.dtype() == mx::float32 ? gate_bias : mx::astype(gate_bias, mx::float32);
-    const int t_len = logits.shape(0);
-    const int n_exp = logits.shape(1);
-    if (n_exp > 256 || top_k > 16) {
-        throw std::invalid_argument("Inkling2 router exceeds supported expert or top_k bounds");
+        return {Array(out_ids.data(), {t_len, top_k}, mx::uint32),
+                Array(out_w.data(), {t_len, top_k}, mx::float32)};
     }
+
     const int32_t params_buf[] = {t_len, n_exp, top_k};
     const float fparams_buf[] = {route_scale};
     Array params(params_buf, {3}, mx::int32);
     Array fparams(fparams_buf, {1}, mx::float32);
-    auto outs = kernel({logits, bias_f, params, fparams},
+
+    if (!inkling2_fast_route_enabled()) {
+        static const auto stock_kernel = vf::metal_kernel(
+            "vf_inkling2_sigmoid_topk_route_stock", {"logits", "bias", "params", "fparams"},
+            {"indices", "weights"},
+            R"metal(
+            #pragma clang fp contract(off)
+            const int t_len = params[0];
+            const int n_exp = params[1];
+            const int top_k = params[2];
+            const float route_scale = fparams[0];
+
+            const int row = int(threadgroup_position_in_grid.x);
+            const int lid = int(thread_index_in_simdgroup);
+            if (row >= t_len) return;
+
+            const device float* row_logits = logits + size_t(row) * n_exp;
+            threadgroup float tg_scores[256];
+            threadgroup float tg_biased[256];
+            threadgroup bool tg_used[256];
+
+            for (int e = lid; e < n_exp; e += 32) {
+                const float s = 1.0f / (1.0f + exp(-row_logits[e]));
+                tg_scores[e] = s;
+                tg_biased[e] = s + bias[e];
+                tg_used[e] = false;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (lid == 0) {
+                float w_sum = 0.0f;
+                float sel_scores[16];
+                for (int k = 0; k < top_k; ++k) {
+                    int best_idx = -1;
+                    float best_val = -INFINITY;
+                    for (int e = 0; e < n_exp; ++e) {
+                        if (tg_used[e]) continue;
+                        const float v = tg_biased[e];
+                        if (best_idx < 0 || v > best_val) {
+                            best_val = v;
+                            best_idx = e;
+                        }
+                    }
+                    tg_used[best_idx] = true;
+                    indices[size_t(row) * top_k + k] = uint(best_idx);
+                    sel_scores[k] = tg_scores[best_idx];
+                    w_sum += sel_scores[k];
+                }
+                const float denom = w_sum + 1e-20f;
+                for (int k = 0; k < top_k; ++k) {
+                    weights[size_t(row) * top_k + k] = (sel_scores[k] / denom) * route_scale;
+                }
+            }
+            )metal",
+            "", true);
+
+        Array bias_f = gate_bias.dtype() == mx::float32 ? gate_bias : mx::astype(gate_bias, mx::float32);
+        auto outs = stock_kernel({logits, bias_f, params, fparams},
+                                 {{t_len, top_k}, {t_len, top_k}},
+                                 {mx::uint32, mx::float32},
+                                 {t_len * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+        return {outs[0], outs[1]};
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_sigmoid_topk_route", {"logits", "bias", "params", "fparams"},
+        {"indices", "weights"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint t_len = uint(params[0]);
+        const uint n_exp = uint(params[1]);
+        const uint top_k = uint(params[2]);
+        const float route_scale = fparams[0];
+
+        const uint row = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        if (row >= t_len) return;
+
+        const device float* row_logits = logits + size_t(row) * size_t(n_exp);
+        float reg_score[8];
+        float reg_biased[8];
+        uint used_mask = 0u;
+
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint e = lid + j * 32u;
+            if (e < n_exp) {
+                const float s = 1.0f / (1.0f + exp(-row_logits[e]));
+                reg_score[j] = s;
+                reg_biased[j] = s + float(bias[e]);
+            } else {
+                reg_score[j] = 0.0f;
+                reg_biased[j] = -INFINITY;
+                used_mask |= (1u << j);
+            }
+        }
+
+        float w_sum = 0.0f;
+        uint my_idx = 0u;
+        float my_score = 0.0f;
+
+        for (uint k = 0u; k < top_k; ++k) {
+            bool has_valid = false;
+            float local_val = -INFINITY;
+            uint local_idx = 0xFFFFFFFFu;
+            for (uint j = 0u; j < 8u; ++j) {
+                if ((used_mask & (1u << j)) != 0u) continue;
+                const float v = reg_biased[j];
+                if (!isnan(v)) {
+                    if (!has_valid || v > local_val) {
+                        has_valid = true;
+                        local_val = v;
+                        local_idx = lid + j * 32u;
+                    }
+                }
+            }
+            const float global_max = simd_max(local_val);
+            const uint cand_idx = (has_valid && local_val == global_max) ? local_idx : 0xFFFFFFFFu;
+            uint best_idx = simd_min(cand_idx);
+            if (best_idx == 0xFFFFFFFFu) {
+                uint first_unused = 0xFFFFFFFFu;
+                for (uint j = 0u; j < 8u; ++j) {
+                    if ((used_mask & (1u << j)) == 0u) {
+                        first_unused = lid + j * 32u;
+                        break;
+                    }
+                }
+                best_idx = simd_min(first_unused);
+            }
+
+            const uint win_lane = best_idx & 31u;
+            const uint win_j = best_idx >> 5u;
+            float win_score = 0.0f;
+            if (lid == win_lane) {
+                used_mask |= (1u << win_j);
+                win_score = reg_score[win_j];
+            }
+            const float s_k = simd_shuffle(win_score, ushort(win_lane));
+            w_sum += s_k;
+            if (lid == k) {
+                my_idx = best_idx;
+                my_score = s_k;
+            }
+        }
+
+        const float denom = w_sum + 1e-20f;
+        if (lid < top_k) {
+            indices[size_t(row) * size_t(top_k) + size_t(lid)] = my_idx;
+            weights[size_t(row) * size_t(top_k) + size_t(lid)] = (my_score / denom) * route_scale;
+        }
+        )metal",
+        "", true);
+
+    Array bias_in = (gate_bias.dtype() == mx::float32 || gate_bias.dtype() == mx::bfloat16)
+        ? gate_bias
+        : mx::astype(gate_bias, mx::float32);
+    inkling2_fast_route_calls.fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel({logits, bias_in, params, fparams},
                        {{t_len, top_k}, {t_len, top_k}},
                        {mx::uint32, mx::float32},
-                       {t_len * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+                       {32, t_len, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
     return {outs[0], outs[1]};
 }
 

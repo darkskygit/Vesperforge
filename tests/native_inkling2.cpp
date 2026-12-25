@@ -6146,6 +6146,281 @@ void test_moe_fast_route_sort_mechanical_gates() {
     std::cout << "PASS: moe_fast_route_sort_mechanical_gates\n";
 }
 
+// 37. 32-lane register parallel MoE router mechanical gates:
+//     (1) 1D offset==4u + mx::eval + call counter +1 + ENV=0 0-ULP parity;
+//     (2) exact tied-score lowest-index tie-breaking (finite and +/-Inf);
+//     (3) qNaN / +/-Inf / subnormal 0x0001 / -0.0f row isolation;
+//     (4) non-multiple-of-32 E, T=0, CPU fallback, and BF16 + FP32 gate_bias.
+void test_moe_fast_route_mechanical_gates() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+    struct ScopedDevice {
+        mx::Device prev = mx::default_device();
+        explicit ScopedDevice(mx::Device next) { mx::set_default_device(next); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    std::mt19937 rng(3701);
+
+    // 37a. 1D offset() == 4u slice + mx::eval + call counter +1 + ENV=0 parity.
+    {
+        const int t_len = 5;
+        const int d = 64;
+        const int n_exp = 128;
+        const int top_k = 8;
+
+        Array h_flat = rand_bf16({2 + t_len * d}, rng, 0.3f);
+        Array h_off = mx::reshape(mx::slice(h_flat, {2}, {2 + t_len * d}), {t_len, d});
+        mx::eval(h_off);
+        check(h_off.flags().row_contiguous && h_off.offset() == 4u,
+              "h_off must be row_contiguous with byte offset == 4u");
+
+        Array w_gate = rand_bf16({n_exp, d}, rng, 0.2f);
+        Array b_f32_flat = rand_f32({1 + n_exp}, rng, 0.15f);
+        Array b_f32_off = mx::slice(b_f32_flat, {1}, {1 + n_exp});
+        mx::eval(b_f32_off);
+        check(b_f32_off.flags().row_contiguous && b_f32_off.offset() == 4u,
+              "b_f32_off must be row_contiguous with byte offset == 4u");
+
+        Array b_bf16_flat = rand_bf16({2 + n_exp}, rng, 0.15f);
+        Array b_bf16_off = mx::slice(b_bf16_flat, {2}, {2 + n_exp});
+        mx::eval(b_bf16_off);
+        check(b_bf16_off.flags().row_contiguous && b_bf16_off.offset() == 4u,
+              "b_bf16_off must be row_contiguous with byte offset == 4u");
+
+        for (const bool bf16_bias : {false, true}) {
+            const Array& bias_arr = bf16_bias ? b_bf16_off : b_f32_off;
+            RouterOutput fast{Array(0u), Array(0.0f)};
+            RouterOutput stock{Array(0u), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+                const uint64_t c0 = inkling2_fast_route_calls.load(std::memory_order_relaxed);
+                fast = inkling2_route_metal(h_off, w_gate, bias_arr, top_k, 8.0f, true);
+                check(inkling2_fast_route_calls.load(std::memory_order_relaxed) == c0 + 1,
+                      "offset==4u route must dispatch 32-lane fast router (+1)");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE", "0");
+                const uint64_t c0 = inkling2_fast_route_calls.load(std::memory_order_relaxed);
+                stock = inkling2_route_metal(h_off, w_gate, bias_arr, top_k, 8.0f, true);
+                check(inkling2_fast_route_calls.load(std::memory_order_relaxed) == c0,
+                      "ENV=0 must bypass 32-lane fast router (+0)");
+            }
+            check(bits_equal(fast.expert_ids, stock.expert_ids) &&
+                  bits_equal(fast.weights, stock.weights),
+                  "offset==4u 32-lane router must match stock at 0 ULP");
+        }
+    }
+
+    // 37b. Tied-score lowest-index tie-break (all-equal, intra/cross-lane partial ties, +/-Inf ties).
+    {
+        const int d = 32;
+        const int n_exp = 256;
+        const int top_k = 8;
+        Array h_zero = mx::zeros({3, d}, mx::bfloat16);
+        Array w_zero = mx::zeros({n_exp, d}, mx::bfloat16);
+        mx::eval({h_zero, w_zero});
+
+        auto run_tie_case = [&](const std::vector<float>& bias_vec,
+                                const std::vector<uint32_t>& expected_ids,
+                                const char* label) {
+            Array bias(bias_vec.data(), {n_exp}, mx::float32);
+            mx::eval(bias);
+            RouterOutput fast{Array(0u), Array(0.0f)};
+            RouterOutput stock{Array(0u), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+                fast = inkling2_route_metal(h_zero, w_zero, bias, top_k, 8.0f, true);
+            }
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE", "0");
+                stock = inkling2_route_metal(h_zero, w_zero, bias, top_k, 8.0f, true);
+            }
+            check(bits_equal(fast.expert_ids, stock.expert_ids) &&
+                  bits_equal(fast.weights, stock.weights),
+                  std::string(label) + " must match stock at 0 ULP");
+            Array ids_c = mx::contiguous(fast.expert_ids);
+            mx::eval(ids_c);
+            const uint32_t* p = ids_c.data<uint32_t>();
+            for (int r = 0; r < 3; ++r) {
+                for (int k = 0; k < top_k; ++k) {
+                    check(p[r * top_k + k] == expected_ids[static_cast<size_t>(k)],
+                          std::string(label) + " lowest-index tie-break mismatch");
+                }
+            }
+        };
+
+        // All 256 experts tied at 0.0.
+        run_tie_case(std::vector<float>(n_exp, 0.0f), {0, 1, 2, 3, 4, 5, 6, 7}, "all-equal-zero");
+
+        // Intra-lane (3, 35, 67) and cross-lane (5, 37, 100) ties at +10.0, plus (1, 2, 33) at +5.0.
+        {
+            std::vector<float> b(n_exp, 0.0f);
+            for (int idx : {3, 35, 67, 5, 37, 100}) b[static_cast<size_t>(idx)] = 10.0f;
+            for (int idx : {1, 33, 2}) b[static_cast<size_t>(idx)] = 5.0f;
+            run_tie_case(b, {3, 5, 35, 37, 67, 100, 1, 2}, "partial-ties");
+        }
+
+        // All -Inf ties.
+        run_tie_case(std::vector<float>(n_exp, -std::numeric_limits<float>::infinity()),
+                     {0, 1, 2, 3, 4, 5, 6, 7}, "all-neg-inf");
+
+        // Multiple +Inf ties across lanes.
+        {
+            std::vector<float> b(n_exp, 0.0f);
+            for (int idx : {9, 41, 2, 34}) b[static_cast<size_t>(idx)] = std::numeric_limits<float>::infinity();
+            run_tie_case(b, {2, 9, 34, 41, 0, 1, 3, 4}, "pos-inf-ties");
+        }
+    }
+
+    // 37c. qNaN / +/-Inf / subnormal 0x0001 / -0.0f row isolation.
+    {
+        const int t_len = 8;
+        const int d = 64;
+        const int n_exp = 100;
+        const int top_k = 8;
+
+        Array w_gate = rand_bf16({n_exp, d}, rng, 0.2f);
+        Array bias = rand_f32({n_exp}, rng, 0.1f);
+        Array base_bf16 = rand_bf16({t_len, d}, rng, 0.25f);
+        mx::eval({w_gate, bias, base_bf16});
+
+        std::vector<uint16_t> bits(static_cast<size_t>(t_len * d));
+        std::memcpy(bits.data(), base_bf16.data<uint16_t>(), bits.size() * sizeof(uint16_t));
+        bits[0 * d + 5] = 0x7FC0u;  // row 0: qNaN
+        bits[1 * d + 0] = 0x7F80u;  // row 1: +Inf
+        bits[1 * d + 1] = 0xFF80u;  // row 1: -Inf
+        for (int c = 0; c < d; ++c) {
+            bits[2 * d + c] = 0x0001u;                       // row 2: BF16 subnormal
+            bits[3 * d + c] = (c % 2 == 0) ? 0x8000u : 0u;   // row 3: -0.0f / +0.0f
+        }
+        Array h_special = mx::view(Array(bits.data(), {t_len, d}, mx::uint16), mx::bfloat16);
+        mx::eval(h_special);
+
+        RouterOutput fast{Array(0u), Array(0.0f)};
+        RouterOutput stock{Array(0u), Array(0.0f)};
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+            fast = inkling2_route_metal(h_special, w_gate, bias, top_k, 8.0f, true);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE", "0");
+            stock = inkling2_route_metal(h_special, w_gate, bias, top_k, 8.0f, true);
+        }
+
+        // Row 0 qNaN must stay in-bounds [0, n_exp).
+        Array row0_ids = mx::contiguous(mx::slice(fast.expert_ids, {0, 0}, {1, top_k}));
+        mx::eval(row0_ids);
+        const uint32_t* r0 = row0_ids.data<uint32_t>();
+        for (int k = 0; k < top_k; ++k) {
+            check(r0[k] < static_cast<uint32_t>(n_exp), "qNaN row expert_id must stay in bounds");
+        }
+
+        // Rows 2..7 must be finite and 0-ULP identical to stock.
+        Array fin_ids_fast = mx::slice(fast.expert_ids, {2, 0}, {t_len, top_k});
+        Array fin_ids_stock = mx::slice(stock.expert_ids, {2, 0}, {t_len, top_k});
+        Array fin_w_fast = mx::slice(fast.weights, {2, 0}, {t_len, top_k});
+        Array fin_w_stock = mx::slice(stock.weights, {2, 0}, {t_len, top_k});
+        Array all_fin = mx::all(mx::isfinite(fin_w_fast));
+        mx::eval(all_fin);
+        check(all_fin.item<bool>(), "qNaN and +/-Inf rows must not contaminate rows 2..7");
+        check(bits_equal(fin_ids_fast, fin_ids_stock) && bits_equal(fin_w_fast, fin_w_stock),
+              "subnormal, -0.0f and finite rows must match stock at 0 ULP");
+    }
+
+    // 37d. Non-multiple-of-32 E, T=0, CPU fallback, and BF16 + FP32 gate_bias.
+    {
+        struct Case {
+            int t_len;
+            int n_exp;
+            int top_k;
+            bool bf16_bias;
+        };
+        const Case cases[] = {
+            {1, 16, 4, false},
+            {4, 33, 8, true},
+            {7, 100, 8, false},
+            {17, 128, 8, true},
+            {4, 255, 8, false},
+            {33, 256, 8, true},
+        };
+        const int d = 64;
+        for (const auto& tc : cases) {
+            Array h = rand_bf16({tc.t_len, d}, rng, 0.25f);
+            Array w_gate = rand_bf16({tc.n_exp, d}, rng, 0.2f);
+            Array bias = tc.bf16_bias ? rand_bf16({tc.n_exp}, rng, 0.15f)
+                                      : rand_f32({tc.n_exp}, rng, 0.15f);
+            mx::eval({h, w_gate, bias});
+
+            RouterOutput fast{Array(0u), Array(0.0f)};
+            RouterOutput stock{Array(0u), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+                const uint64_t c0 = inkling2_fast_route_calls.load(std::memory_order_relaxed);
+                fast = inkling2_route_metal(h, w_gate, bias, tc.top_k, 8.0f, true);
+                check(inkling2_fast_route_calls.load(std::memory_order_relaxed) == c0 + 1,
+                      "non-32/BF16/FP32 case must dispatch 32-lane router (+1)");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE", "0");
+                stock = inkling2_route_metal(h, w_gate, bias, tc.top_k, 8.0f, true);
+            }
+            check(bits_equal(fast.expert_ids, stock.expert_ids) &&
+                  bits_equal(fast.weights, stock.weights),
+                  "non-32/BF16/FP32 router must match stock at 0 ULP");
+        }
+
+        // T=0 guard.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+            Array h_empty = mx::zeros({0, d}, mx::bfloat16);
+            Array w_gate = rand_bf16({33, d}, rng, 0.2f);
+            Array bias = rand_f32({33}, rng, 0.1f);
+            const uint64_t c0 = inkling2_fast_route_calls.load(std::memory_order_relaxed);
+            RouterOutput out = inkling2_route_metal(h_empty, w_gate, bias, 8, 8.0f, true);
+            check(inkling2_fast_route_calls.load(std::memory_order_relaxed) == c0 &&
+                  out.expert_ids.shape() == mx::Shape{0, 8} && out.expert_ids.dtype() == mx::uint32 &&
+                  out.weights.shape() == mx::Shape{0, 8} && out.weights.dtype() == mx::float32,
+                  "T=0 must return empty router outputs without launching GPU kernel");
+        }
+
+        // CPU device fallback.
+        {
+            Array h = rand_bf16({4, d}, rng, 0.25f);
+            Array w_gate = rand_bf16({33, d}, rng, 0.2f);
+            Array bias_bf16 = rand_bf16({33}, rng, 0.15f);
+            mx::eval({h, w_gate, bias_bf16});
+
+            RouterOutput gpu_out{Array(0u), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+                gpu_out = inkling2_route_metal(h, w_gate, bias_bf16, 8, 8.0f, true);
+                mx::eval({gpu_out.expert_ids, gpu_out.weights});
+            }
+            RouterOutput cpu_out{Array(0u), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE", "1");
+                const ScopedDevice cpu_guard(mx::Device::cpu);
+                const uint64_t c0 = inkling2_fast_route_calls.load(std::memory_order_relaxed);
+                cpu_out = inkling2_route_metal(h, w_gate, bias_bf16, 8, 8.0f, true);
+                check(inkling2_fast_route_calls.load(std::memory_order_relaxed) == c0,
+                      "CPU default device must bypass Metal router (+0)");
+            }
+            check(bits_equal(cpu_out.expert_ids, gpu_out.expert_ids),
+                  "CPU fallback expert_ids must match GPU 32-lane router");
+            Array w_diff = mx::max(mx::abs(cpu_out.weights - gpu_out.weights));
+            mx::eval(w_diff);
+            check(w_diff.item<float>() <= 1e-6f,
+                  "CPU fallback weights must match GPU 32-lane router");
+        }
+    }
+
+    std::cout << "PASS: moe_fast_route_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6191,6 +6466,7 @@ int main(int argc, char** argv) {
     test_mtp_prefill_tail_window_pruning_and_boundaries();
     test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates();
     test_moe_fast_route_sort_mechanical_gates();
+    test_moe_fast_route_mechanical_gates();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }
