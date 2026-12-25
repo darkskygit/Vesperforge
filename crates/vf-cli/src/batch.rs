@@ -1329,6 +1329,7 @@ struct Stats {
     deepseek_copy_accepted: u64,
     deepseek_copy_committed: u64,
     history_copy: HistoryCopyStats,
+    dflash2_copy: HistoryCopyStats,
     deepseek_dspark_loaded: bool,
     deepseek_dspark_steps: u64,
     deepseek_dspark_draft_tokens: u64,
@@ -1632,11 +1633,18 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             self.stats.deepseek_copy_draft_tokens += dsv_copy.draft_tokens;
             self.stats.deepseek_copy_accepted += dsv_copy.accepted;
             self.stats.deepseek_copy_committed += dsv_copy.committed;
-            if let Some(copy) = session.history_copy_stats() {
+            let copy_stats = session.history_copy_stats();
+            if let Some(copy) = copy_stats {
                 self.stats.history_copy.steps += copy.steps;
                 self.stats.history_copy.draft_tokens += copy.draft_tokens;
                 self.stats.history_copy.accepted += copy.accepted;
                 self.stats.history_copy.committed += copy.committed;
+                if external_draft_enabled {
+                    self.stats.dflash2_copy.steps += copy.steps;
+                    self.stats.dflash2_copy.draft_tokens += copy.draft_tokens;
+                    self.stats.dflash2_copy.accepted += copy.accepted;
+                    self.stats.dflash2_copy.committed += copy.committed;
+                }
             }
             let dsv_dspark = session.dspark_stats();
             self.stats.deepseek_dspark_loaded |= dsv_dspark.dspark_loaded;
@@ -1645,8 +1653,11 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             self.stats.deepseek_dspark_accepted += dsv_dspark.accepted;
             self.stats.deepseek_dspark_committed += dsv_dspark.committed;
             self.stats.deepseek_dspark_copy_short_circuits += dsv_dspark.copy_short_circuits;
+            let copy_steps = copy_stats.map_or(0, |copy| copy.steps);
             self.stats.record_dflash2(external_draft_enabled.then(|| session.dflash2_stats()),
                                       admit_seq, &generation.ids, core.spec.temperature > 0.0);
+            self.stats.dflash2_sampling_active |=
+                external_draft_enabled && copy_steps > 0 && core.spec.temperature > 0.0;
             self.stats.dflash2_verify_plan = self.stats.dflash2_verify_plan | dflash2_verify_plan;
         }
         self.observer.finish(plan, &session);
@@ -2387,7 +2398,10 @@ fn decode_dflash2_step<'model>(
     let token = *lane.generation.ids.last().expect("decode input token");
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let lossy_plan = !lane.plan.for_decode().is_exact();
-    let previous_verify_steps = lossy_plan.then(|| lane.session.dflash2_stats().verify_steps);
+    let previous_verify_steps = lossy_plan.then(|| {
+        lane.session.dflash2_stats().verify_steps
+            .saturating_add(lane.session.history_copy_stats().map_or(0, |copy| copy.steps))
+    });
     let qmv_before = lane.plan.contains(Plan::C_VERIFY_NAX_QMV)
         .then(|| vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
     let start = Instant::now();
@@ -2409,9 +2423,14 @@ fn decode_dflash2_step<'model>(
         Ok(step) => {
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
-            lane.guard.decoded_lossy |= lane.plan == Plan::C_VERIFY_NAX_SDPA;
+            lane.guard.decoded_lossy |= lane.plan.contains(Plan::C_VERIFY_NAX_SDPA)
+                && !lane.plan.contains(Plan::C_VERIFY_NAX_QMV);
             if !lane.plan.for_decode().is_exact()
-                && previous_verify_steps.is_some_and(|steps| lane.session.dflash2_stats().verify_steps > steps)
+                && previous_verify_steps.is_some_and(|steps| {
+                    lane.session.dflash2_stats().verify_steps
+                        .saturating_add(lane.session.history_copy_stats().map_or(0, |copy| copy.steps))
+                        > steps
+                })
             {
                 let committed_plan = committed_dflash2_plan(lane.plan, qmv_before,
                     || vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
@@ -4433,14 +4452,35 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         summary["glm_post_load_memory"] = json!(memory);
     }
     if let (Some(loaded), Some(output_streams)) = (&loaded_dflash2, stats.dflash2_output_streams()) {
+        let merge_copy = model.kind() == precision::ModelKind::Qwen27;
+        let verify_steps = if merge_copy {
+            stats.dflash2_verify_steps.saturating_add(stats.dflash2_copy.steps)
+        } else {
+            stats.dflash2_verify_steps
+        };
+        let draft_tokens = if merge_copy {
+            stats.dflash2_draft_tokens.saturating_add(stats.dflash2_copy.draft_tokens)
+        } else {
+            stats.dflash2_draft_tokens
+        };
+        let accepted = if merge_copy {
+            stats.dflash2_accepted.saturating_add(stats.dflash2_copy.accepted)
+        } else {
+            stats.dflash2_accepted
+        };
+        let committed = if merge_copy {
+            stats.dflash2_committed.saturating_add(stats.dflash2_copy.committed)
+        } else {
+            stats.dflash2_committed
+        };
         summary["external_draft"] = json!(vesperforge::dflash2::ExternalDraftReceipt::from_run(
             &loaded.manifest,
             loaded.quant,
             loaded.resident_bytes,
-            stats.dflash2_verify_steps,
-            stats.dflash2_draft_tokens,
-            stats.dflash2_accepted,
-            stats.dflash2_committed,
+            verify_steps,
+            draft_tokens,
+            accepted,
+            committed,
             stats.dflash2_sentinel_disabled_steps,
             &output_streams,
             stats.dflash2_sampling_active,

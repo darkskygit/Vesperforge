@@ -198,6 +198,7 @@ struct Qwen27DFlash2Session {
     flash_dflash2::FlashDFlash2Sentinel sentinel;
     dflash2::DFlash2Proposal pending_draft;
     int32_t pending_position = -1;
+    bool pending_from_copy = false;
     Stats stats{};
     bool valid = true;
     int expected_prompt_tokens = 0;
@@ -219,6 +220,7 @@ struct Qwen27DFlash2Session {
     void clear_pending() noexcept {
         pending_draft.draft_tokens.clear();
         pending_position = -1;
+        pending_from_copy = false;
     }
 
     std::optional<Qwen27DFlash2Mark> capture(bool preserve) {
@@ -339,6 +341,10 @@ public:
         // sampled decode draws. A grammar mask is not supported.
         sampling::Params sample{};
         std::function<bool(int committed)> propose_next_fn = {};
+        // Optional callback invoked after `commit_context` and before DFlash2 head proposal.
+        // Returns a non-empty copy proposal to skip the DFlash2 head pass, or `std::nullopt`.
+        std::function<std::optional<dflash2::DFlash2Proposal>(int committed, uint32_t anchor,
+                                                              int32_t next_pos)> try_copy_next_fn = {};
     };
 
     struct Result {
@@ -346,6 +352,7 @@ public:
         // The final prediction is the anchor of the next block.
         std::vector<uint32_t> tokens;
         std::optional<dflash2::DFlash2Proposal> next_draft;
+        bool next_from_copy = false;
         bool stopped = false;
         bool nonfinite = false;
     };
@@ -756,25 +763,36 @@ private:
                 const auto& lane = lanes[n];
                 const auto& draft_state = *drafts[n];
                 const uint32_t anchor = result.tokens.back();
+                const int committed = static_cast<int>(result.tokens.size());
                 if (!result.stopped &&
-                    draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
-                    anchor < static_cast<uint32_t>(draft_.config.vocab_size) &&
-                    (!lane.propose_next_fn || lane.propose_next_fn(static_cast<int>(result.tokens.size())))) {
-                    const int B = draft_.config.block_size;
-                    std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
-                                                  static_cast<uint32_t>(draft_.config.mask_token_id));
-                    blk_ids[0] = anchor;
-                    Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
-                    auto sample = lane.sample;
-                    sample.abs_pos += result.tokens.size();
-                    auto context = precision::current();
-                    context.plan = precision::exact;
-                    const precision::Scope exact(context);
-                    result.next_draft = draft_.propose_block_with_embeddings(
-                        draft_state, anchor, blk_embeds,
-                        [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
-                        sample, -1, deferred_eval);
-                    deferred_eval.clear();
+                    anchor < static_cast<uint32_t>(draft_.config.vocab_size)) {
+                    if (lane.try_copy_next_fn) {
+                        if (auto copied = lane.try_copy_next_fn(committed, anchor, lane.position + committed)) {
+                            if (!copied->draft_tokens.empty()) {
+                                result.next_draft = std::move(*copied);
+                                result.next_from_copy = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if (draft_state.next_pos <= draft_.config.max_position_embeddings - draft_.config.block_size &&
+                        (!lane.propose_next_fn || lane.propose_next_fn(committed))) {
+                        const int B = draft_.config.block_size;
+                        std::vector<uint32_t> blk_ids(static_cast<size_t>(B),
+                                                      static_cast<uint32_t>(draft_.config.mask_token_id));
+                        blk_ids[0] = anchor;
+                        Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
+                        auto sample = lane.sample;
+                        sample.abs_pos += result.tokens.size();
+                        auto context = precision::current();
+                        context.plan = precision::exact;
+                        const precision::Scope exact(context);
+                        result.next_draft = draft_.propose_block_with_embeddings(
+                            draft_state, anchor, blk_embeds,
+                            [&](const Array& hidden) { return weights_.linear(hidden, head_name_, false); },
+                            sample, -1, deferred_eval);
+                        deferred_eval.clear();
+                    }
                 }
             }
 

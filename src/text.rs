@@ -7434,15 +7434,16 @@ impl TextSession<'_> {
         }
     }
 
-    /// Inkling 2 or ERNIE 5.5 history copy counters of this session. `dspark_stats` leaves these
-    /// steps out.
+    /// History copy counters of this session (DSpark and external DFlash2 heads).
     pub fn history_copy_stats(&self) -> Option<HistoryCopyStats> {
-        matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55).then(|| {
-            let mut out = [0u64; 4];
-            unsafe { vf_history_copy_stats(self.native.as_ptr(), out.as_mut_ptr()) };
-            let [steps, draft_tokens, accepted, committed] = out;
-            HistoryCopyStats { steps, draft_tokens, accepted, committed }
-        })
+        (matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55)
+            || self.model.dflash2_loaded())
+            .then(|| {
+                let mut out = [0u64; 4];
+                unsafe { vf_history_copy_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+                let [steps, draft_tokens, accepted, committed] = out;
+                HistoryCopyStats { steps, draft_tokens, accepted, committed }
+            })
     }
 
     /// Draft counters for the active DSpark head.

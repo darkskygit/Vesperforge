@@ -1729,6 +1729,675 @@ void decode_cross_norm_parity_and_guards_case() {
     std::puts("PASS DFlash2 and batch MTP cross-layer residual RMSNorm parity and guards");
 }
 
+void history_copy_session_case() {
+    struct EnvRestore {
+        std::optional<std::string> prev;
+        EnvRestore() {
+            if (const char* v = std::getenv("VESPERFORGE_COPY_DRAFT")) prev = v;
+        }
+        ~EnvRestore() {
+            if (prev) setenv("VESPERFORGE_COPY_DRAFT", prev->c_str(), 1);
+            else unsetenv("VESPERFORGE_COPY_DRAFT");
+        }
+    } env_guard;
+
+    Fixture fixture;
+    vf::Model model(false, true);
+    model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model());
+    model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+    for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+    model.weights = std::move(fixture.weights);
+
+    // Production attach_qwen27_dflash2 must still enforce hidden_size == 5120 without mutating history_copy.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session geom_check(model, 256);
+        bool threw = false;
+        try {
+            geom_check.attach_qwen27_dflash2(model.dflash2_model);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw && !geom_check.qwen27_dflash2.has_value() && !geom_check.history_copy.has_value(),
+                "attach_qwen27_dflash2 must reject 512 != 5120 hidden_size cleanly");
+    }
+
+    auto attach_fixture = [&](vf::Session& sess, std::shared_ptr<const dflash2::DFlash2Model> dmodel) {
+        sess.qwen27_dflash2.emplace(std::move(dmodel), static_cast<int>(model.layers.size()));
+        if (sess.mtp) sess.mtp->invalidate();
+        int64_t trunk_pos = 0;
+        for (size_t i = 0; i < sess.layers.size() && i < model.layers.size(); ++i) {
+            if (!model.layers[i].linear) {
+                trunk_pos = sess.layers[i].dense.length;
+                break;
+            }
+        }
+        sess.restart_history_copy(true);
+        if (sess.history_copy && trunk_pos > 0) {
+            sess.history_copy->restart(trunk_pos);
+        }
+    };
+
+    constexpr int prompt_len = 44;
+    const uint32_t safe_vocab = static_cast<uint32_t>(vocab - 2);
+    std::vector<uint32_t> prompt(prompt_len);
+    for (int i = 0; i < prompt_len; ++i) {
+        prompt[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 7 + 3) % safe_vocab);
+    }
+
+    auto run_prefill = [&](vf::Session& sess, std::span<const uint32_t> toks) -> uint32_t {
+        std::vector<int32_t> pos(toks.size() * 3);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const auto p = static_cast<int32_t>(i);
+            pos[3 * i] = p;
+            pos[3 * i + 1] = p;
+            pos[3 * i + 2] = p;
+        }
+        uint32_t next = 0;
+        vf::forward(sess, toks, pos.data(), {}, {}, vocab, &next, false);
+        return next;
+    };
+
+    // Build exact greedy reference trajectory (`gold[0]` is first token after prompt).
+    std::vector<uint32_t> gold;
+    {
+        vf::Session ref(model, 256);
+        uint32_t tok = run_prefill(ref, prompt);
+        gold.push_back(tok);
+        for (int step = 0; step < 20; ++step) {
+            const int32_t p = prompt_len + step;
+            const std::array<int32_t, 3> pos3{p, p, p};
+            uint32_t next = 0;
+            vf::forward(ref, {&tok, 1}, pos3.data(), {}, {}, vocab, &next, true);
+            tok = next;
+            gold.push_back(tok);
+        }
+    }
+
+    auto make_matching_history = [&](int pos, uint32_t anchor, std::span<const uint32_t> follow) {
+        std::vector<uint32_t> hist(static_cast<size_t>(pos), 1u);
+        const size_t tail = static_cast<size_t>(pos) - 12;
+        const size_t span = std::max<size_t>(22, 13 + follow.size());
+        require(tail >= span, "make_matching_history: pos too small for follow span");
+        const size_t earlier = tail - span;
+        for (size_t i = 0; i < 12; ++i) {
+            const uint32_t tok = static_cast<uint32_t>((20 + i) % safe_vocab);
+            hist[earlier + i] = tok;
+            hist[tail + i] = tok;
+        }
+        hist[earlier + 12] = anchor;
+        for (size_t i = 0; i < follow.size(); ++i) {
+            hist[earlier + 13 + i] = follow[i];
+        }
+        return hist;
+    };
+
+    // 1. Deterministic two-phase natural continuation (forward + prefill_dense_cohort + verify)
+    //    WITHOUT manual history_copy->restore(): unconditionally verifies real append() chain.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        const std::vector<uint32_t> expected_follow7(gold.begin() + 1, gold.begin() + 8);
+        auto run_chunk_forward = [&](vf::Session& sess, std::span<const uint32_t> toks, int start_pos) -> uint32_t {
+            std::vector<int32_t> pos(toks.size() * 3);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const auto p = static_cast<int32_t>(start_pos + static_cast<int>(i));
+                pos[3 * i] = p;
+                pos[3 * i + 1] = p;
+                pos[3 * i + 2] = p;
+            }
+            uint32_t next = 0;
+            vf::forward(sess, toks, pos.data(), {}, {}, vocab, &next, false);
+            return next;
+        };
+        auto run_chunk_cohort = [&](vf::Session& sess, std::span<const uint32_t> toks, int start_pos) {
+            std::vector<int32_t> pos(toks.size() * 3);
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const auto p = static_cast<int32_t>(start_pos + static_cast<int>(i));
+                pos[3 * i] = p;
+                pos[3 * i + 1] = p;
+                pos[3 * i + 2] = p;
+            }
+            Array x = model.weights.embedding(
+                Array(toks.data(), {static_cast<int>(toks.size())}, mx::uint32), embedding_name);
+            Array positions(pos.data(), {static_cast<int>(toks.size()), 3}, mx::int32);
+            const vf::CohortView view{sess, toks, pos.data(), positions, 0,
+                                      static_cast<int>(toks.size()), true};
+            Array out = vf::prefill_dense_cohort(model, x, {&view, 1});
+            mx::eval(out);
+        };
+
+        // Session A: forward prefill [0..44) -> verify_qwen27_dflash2_step to 60 (covers fallback append
+        // on final budget<=2 step) -> forward append prompt[32..44) at [60..72) -> unconditional copy hit!
+        vf::Session nat(model, 256);
+        attach_fixture(nat, model.dflash2_model);
+        require(run_chunk_forward(nat, prompt, 0) == gold[0], "natural phase1 seed mismatch");
+        int nat_pos = prompt_len;
+        uint32_t nat_tok = gold[0];
+        require(vf::propose_qwen27_dflash2(nat, nat_tok, nat_pos, sample_params(0.f, 1, nat_pos + 1)),
+                "natural phase1 propose must arm");
+        int budget = 16;
+        while (budget > 0) {
+            std::vector<uint32_t> step_toks;
+            vf::verify_qwen27_dflash2_step(nat, nat_tok, nat_pos, budget, step_toks,
+                                           sample_params(0.f, 1, nat_pos + 1), nullptr);
+            require(!step_toks.empty(), "natural phase1 verify must commit");
+            nat_pos += static_cast<int>(step_toks.size());
+            nat_tok = step_toks.back();
+            budget -= static_cast<int>(step_toks.size());
+        }
+        require(nat_pos == prompt_len + 16, "natural phase1 must reach prompt_len + 16");
+        const std::span<const uint32_t> suffix12(prompt.data() + prompt_len - 12, 12);
+        (void)run_chunk_forward(nat, suffix12, nat_pos);
+        nat_pos += 12;
+        require(vf::propose_qwen27_dflash2(nat, gold[0], nat_pos, sample_params(0.f, 1, nat_pos + 1)) &&
+                nat.qwen27_dflash2->pending_from_copy &&
+                nat.qwen27_dflash2->pending_draft.draft_tokens == expected_follow7,
+                "natural forward+verify+forward continuation must unconditionally arm exact copy draft");
+        std::vector<uint32_t> nat_copy_out;
+        vf::verify_qwen27_dflash2_step(nat, gold[0], nat_pos, 16, nat_copy_out,
+                                       sample_params(0.f, 1, nat_pos + 1), nullptr);
+        require(!nat_copy_out.empty() && nat.history_copy->stats.steps >= 1,
+                "natural continuation copy verify must commit and increment history_copy stats");
+
+        // Session B: prefill_dense_cohort prefill [0..44) -> verify to 60 -> prefill_dense_cohort
+        // append prompt[32..44) at [60..72) -> unconditional copy hit!
+        vf::Session coh(model, 256);
+        attach_fixture(coh, model.dflash2_model);
+        run_chunk_cohort(coh, prompt, 0);
+        int coh_pos = prompt_len;
+        uint32_t coh_tok = gold[0];
+        require(vf::propose_qwen27_dflash2(coh, coh_tok, coh_pos, sample_params(0.f, 1, coh_pos + 1)),
+                "cohort phase1 propose must arm");
+        int coh_budget = 16;
+        while (coh_budget > 0) {
+            std::vector<uint32_t> step_toks;
+            vf::verify_qwen27_dflash2_step(coh, coh_tok, coh_pos, coh_budget, step_toks,
+                                           sample_params(0.f, 1, coh_pos + 1), nullptr);
+            require(!step_toks.empty(), "cohort phase1 verify must commit");
+            coh_pos += static_cast<int>(step_toks.size());
+            coh_tok = step_toks.back();
+            coh_budget -= static_cast<int>(step_toks.size());
+        }
+        run_chunk_cohort(coh, suffix12, coh_pos);
+        coh_pos += 12;
+        require(vf::propose_qwen27_dflash2(coh, gold[0], coh_pos, sample_params(0.f, 1, coh_pos + 1)) &&
+                coh.qwen27_dflash2->pending_from_copy &&
+                coh.qwen27_dflash2->pending_draft.draft_tokens == expected_follow7,
+                "prefill_dense_cohort continuation must unconditionally arm exact copy draft");
+    }
+
+    // 2. VESPERFORGE_COPY_DRAFT=0 disables history_copy; reset() drops old history and honors env.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session s_off(model, 256);
+        attach_fixture(s_off, model.dflash2_model);
+        require(!s_off.history_copy.has_value(), "VESPERFORGE_COPY_DRAFT=0 must disable history_copy");
+        const uint32_t seed_tok = run_prefill(s_off, prompt);
+        require(seed_tok == gold[0], "off prefill seed mismatch");
+        require(vf::propose_qwen27_dflash2(s_off, seed_tok, prompt_len, sample_params(0.f, 1, prompt_len + 1)),
+                "off propose must arm DFlash2");
+        require(!s_off.qwen27_dflash2->pending_from_copy && s_off.qwen27_dflash2->stats.propose_calls == 1,
+                "off propose must use DFlash2 head");
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        s_off.reset();
+        require(s_off.history_copy.has_value() && !s_off.qwen27_dflash2->pending_from_copy,
+                "reset() with COPY_DRAFT=1 must re-enable history_copy");
+        // Seed old history, reset(), and verify old history cannot leak into the new session.
+        const std::vector<uint32_t> follow7(gold.begin() + 1, gold.begin() + 8);
+        s_off.history_copy->restore(make_matching_history(prompt_len, gold[0], follow7), prompt_len);
+        s_off.reset();
+        require(run_prefill(s_off, prompt) == gold[0], "post-reset prefill seed mismatch");
+        require(vf::propose_qwen27_dflash2(s_off, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                !s_off.qwen27_dflash2->pending_from_copy,
+                "reset() must isolate old history from new session");
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        s_off.reset();
+        require(!s_off.history_copy.has_value(), "reset() with COPY_DRAFT=0 must drop history_copy");
+    }
+
+    // 3. Full copy hit, partial acceptance (1 < committed < 8) + next DFlash2 0-ULP parity,
+    //    mid-session COPY_DRAFT=0 via has_draft/pending_inputs/verify_lanes/verify_step,
+    //    budget clamp, cooldown, and sentinel.bypass isolation.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session ctrl(model, 256);
+        attach_fixture(ctrl, model.dflash2_model);
+        require(run_prefill(ctrl, prompt) == gold[0], "ctrl prefill seed mismatch");
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session subj(model, 256);
+        attach_fixture(subj, model.dflash2_model);
+        require(subj.history_copy.has_value(), "COPY_DRAFT=1 must initialize history_copy");
+        require(run_prefill(subj, prompt) == gold[0], "subj prefill seed mismatch");
+
+        // Partial acceptance: first 3 copied drafts match gold[1..3], 4th mismatches -> committed == 4.
+        std::vector<uint32_t> partial_follow(7, 2u);
+        partial_follow[0] = gold[1];
+        partial_follow[1] = gold[2];
+        partial_follow[2] = gold[3];
+        partial_follow[3] = (gold[4] + 3u) % safe_vocab;
+        subj.history_copy->restore(make_matching_history(prompt_len, gold[0], partial_follow), prompt_len);
+        require(vf::propose_qwen27_dflash2(subj, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)),
+                "partial copy propose must arm");
+        require(subj.qwen27_dflash2->pending_from_copy && subj.qwen27_dflash2->stats.propose_calls == 0,
+                "partial copy propose must skip DFlash2");
+
+        std::vector<uint32_t> committed;
+        bool next_armed = false;
+        vf::verify_qwen27_dflash2_step(subj, gold[0], prompt_len, 16, committed,
+                                       sample_params(0.f, 1, prompt_len + 1), &next_armed);
+        require(committed.size() == 4, "partial copy hit must commit 4 tokens (1 anchor + 3 accepted)");
+        for (size_t i = 0; i < 4; ++i) {
+            require(committed[i] == gold[i + 1], "partial copy token mismatch at " + std::to_string(i));
+        }
+        require(subj.history_copy->stats.steps == 1 && subj.history_copy->stats.draft_tokens == 7 &&
+                subj.history_copy->stats.accepted == 3 && subj.history_copy->stats.committed == 4,
+                "history_copy stats mismatch after partial copy hit");
+        require(subj.qwen27_dflash2->stats.verify_steps == 0 && next_armed &&
+                !subj.qwen27_dflash2->pending_from_copy && subj.qwen27_dflash2->stats.propose_calls == 1,
+                "partial copy step must immediately arm DFlash2 for next step");
+
+        // Follow-up DFlash2 step after partial copy hit must stay 0-ULP against control session.
+        const int pos2 = prompt_len + 4;
+        vf::verify_qwen27_dflash2_step(subj, gold[4], pos2, 12, committed,
+                                       sample_params(0.f, 1, pos2 + 1), &next_armed);
+        require(!committed.empty() && subj.qwen27_dflash2->stats.verify_steps == 1,
+                "follow-up DFlash2 verify step must commit and increment verify_steps");
+        const int total_advanced = 4 + static_cast<int>(committed.size());
+        for (size_t i = 0; i < committed.size(); ++i) {
+            require(committed[i] == gold[5 + i], "follow-up DFlash2 token mismatch");
+        }
+        for (int s = 0; s < total_advanced; ++s) {
+            const int32_t p = prompt_len + s;
+            const std::array<int32_t, 3> pos3{p, p, p};
+            uint32_t next = 0;
+            vf::forward(ctrl, {&gold[static_cast<size_t>(s)], 1}, pos3.data(), {}, {}, vocab, &next, true);
+            require(next == gold[static_cast<size_t>(s + 1)], "ctrl step mismatch");
+        }
+        compare_cache({subj.layers[0].dense, subj.layers[1].dense},
+                      {ctrl.layers[0].dense, ctrl.layers[1].dense}, "partial copy + DFlash2 caches");
+        require(subj.qwen27_dflash2->state.next_pos == ctrl.qwen27_dflash2->state.next_pos &&
+                subj.qwen27_dflash2->state.valid_count == ctrl.qwen27_dflash2->state.valid_count &&
+                subj.qwen27_dflash2->state.write_cursor == ctrl.qwen27_dflash2->state.write_cursor &&
+                subj.qwen27_dflash2->state.ring_positions == ctrl.qwen27_dflash2->state.ring_positions,
+                "partial copy + DFlash2 state metadata");
+        require(mx::allclose(subj.qwen27_dflash2->state.ring, ctrl.qwen27_dflash2->state.ring, 1e-2, 1e-2).item<bool>(),
+                "partial copy + DFlash2 state ring parity");
+
+        // Mid-session disable: arm copy draft, then set VESPERFORGE_COPY_DRAFT=0.
+        // C FFI has_draft and pending_inputs must report false, verify_lanes must reject, and verify_step falls back.
+        const int mid_pos = prompt_len + total_advanced;
+        const uint32_t mid_anchor = gold[static_cast<size_t>(total_advanced)];
+        std::vector<uint32_t> bad_follow(7, (gold[static_cast<size_t>(total_advanced + 1)] + 3u) % safe_vocab);
+        subj.history_copy->restore(make_matching_history(mid_pos, mid_anchor, bad_follow), mid_pos);
+        subj.qwen27_dflash2->clear_pending();
+        require(vf::propose_qwen27_dflash2(subj, mid_anchor, mid_pos, sample_params(0.f, 1, mid_pos + 1)) &&
+                subj.qwen27_dflash2->pending_from_copy,
+                "expected copy draft before mid-session disable");
+        require(vf_text_session_dflash2_has_draft(&subj, mid_pos), "has_draft must be true while copy enabled");
+        std::array<uint32_t, 8> ids_buf{};
+        require(vf_text_session_qwen27_dflash2_pending_inputs(&subj, mid_anchor, mid_pos, 8, ids_buf.data()),
+                "pending_inputs must succeed while copy enabled");
+
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        require(!vf_text_session_dflash2_has_draft(&subj, mid_pos),
+                "has_draft must return false after mid-session COPY_DRAFT=0");
+        require(!vf_text_session_qwen27_dflash2_pending_inputs(&subj, mid_anchor, mid_pos, 8, ids_buf.data()),
+                "pending_inputs must return false after mid-session COPY_DRAFT=0");
+        bool lanes_threw = false;
+        try {
+            const vf::DFlash2BatchLane stale_lane{&subj, mid_anchor, mid_pos, 8, sample_params(0.f, 1, mid_pos + 1)};
+            vf::DFlash2BatchStep stale_step{};
+            vf::verify_qwen27_dflash2_lanes({&stale_lane, 1}, {&stale_step, 1});
+        } catch (const std::invalid_argument&) {
+            lanes_threw = true;
+        }
+        require(lanes_threw && !subj.qwen27_dflash2->pending_from_copy,
+                "verify_qwen27_dflash2_lanes must reject stale copy lane when COPY_DRAFT=0");
+        const uint64_t copy_steps_before_off = subj.history_copy->stats.steps;
+        vf::verify_qwen27_dflash2_step(subj, mid_anchor, mid_pos, 8, committed,
+                                       sample_params(0.f, 1, mid_pos + 1), &next_armed);
+        require(committed.size() == 1 && committed[0] == gold[static_cast<size_t>(total_advanced + 1)],
+                "mid-session COPY_DRAFT=0 must fall back to exact plain decode");
+        require(subj.history_copy->stats.steps == copy_steps_before_off &&
+                !subj.qwen27_dflash2->pending_from_copy,
+                "mid-session COPY_DRAFT=0 must not count a copy step");
+
+        // Budget clamp (remaining_budget = 4 => 3 drafts, 4 rows) with full reject.
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        const int clamp_pos = mid_pos + 1;
+        const uint32_t clamp_anchor = gold[static_cast<size_t>(total_advanced + 1)];
+        std::vector<uint32_t> clamp_follow(7, (gold[static_cast<size_t>(total_advanced + 2)] + 5u) % safe_vocab);
+        subj.history_copy->restore(make_matching_history(clamp_pos, clamp_anchor, clamp_follow), clamp_pos);
+        subj.qwen27_dflash2->clear_pending();
+        vf::verify_qwen27_dflash2_step(subj, clamp_anchor, clamp_pos, 4, committed,
+                                       sample_params(0.f, 1, clamp_pos + 1), &next_armed);
+        require(committed.size() == 1 && committed[0] == gold[static_cast<size_t>(total_advanced + 2)],
+                "clamped full-reject copy step must emit exact token");
+        require(subj.history_copy->stats.steps == 2 && subj.history_copy->stats.draft_tokens == 7 + 3,
+                "remaining_budget=4 must clamp copy verify to 3 drafts");
+
+        // Cooldown: repeated 0-accept copy steps suppress copy and fall back to DFlash2.
+        const int cd_pos = clamp_pos + 1;
+        const uint32_t cd_anchor = gold[static_cast<size_t>(total_advanced + 2)];
+        subj.history_copy->restore(make_matching_history(cd_pos, cd_anchor, clamp_follow), cd_pos);
+        subj.qwen27_dflash2->clear_pending();
+        require(vf::propose_qwen27_dflash2(subj, cd_anchor, cd_pos, sample_params(0.f, 1, cd_pos + 1)) &&
+                subj.qwen27_dflash2->pending_from_copy,
+                "expected copy proposal before cooldown");
+        bool cooled_down = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            subj.history_copy->settle(7, 0, 0);
+            subj.qwen27_dflash2->clear_pending();
+            const uint64_t calls_before = subj.qwen27_dflash2->stats.propose_calls;
+            const bool armed = vf::propose_qwen27_dflash2(
+                subj, cd_anchor, cd_pos, sample_params(0.f, 1, cd_pos + 1));
+            if (armed && !subj.qwen27_dflash2->pending_from_copy &&
+                subj.qwen27_dflash2->stats.propose_calls == calls_before + 1) {
+                cooled_down = true;
+                break;
+            }
+        }
+        require(cooled_down, "HistoryCopyDraft cooldown must yield to DFlash2 after rejections");
+    }
+
+    // 4. sentinel.bypass = true (lossy_gate isolation) skips copy and increments DFlash2 verify_steps.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session s_bypass(model, 256);
+        attach_fixture(s_bypass, model.dflash2_model);
+        require(run_prefill(s_bypass, prompt) == gold[0], "bypass prefill seed mismatch");
+        s_bypass.qwen27_dflash2->sentinel.bypass = true;
+        const std::vector<uint32_t> follow7(gold.begin() + 1, gold.begin() + 8);
+        s_bypass.history_copy->restore(make_matching_history(prompt_len, gold[0], follow7), prompt_len);
+        require(vf::propose_qwen27_dflash2(s_bypass, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)),
+                "bypass propose must arm DFlash2");
+        require(!s_bypass.qwen27_dflash2->pending_from_copy && s_bypass.qwen27_dflash2->stats.propose_calls == 1,
+                "sentinel.bypass must skip HistoryCopyDraft");
+        std::vector<uint32_t> committed;
+        vf::verify_qwen27_dflash2_step(s_bypass, gold[0], prompt_len, 16, committed,
+                                       sample_params(0.f, 1, prompt_len + 1), nullptr);
+        require(!committed.empty() && s_bypass.qwen27_dflash2->stats.verify_steps == 1 &&
+                s_bypass.history_copy->stats.steps == 0 && !s_bypass.qwen27_dflash2->pending_from_copy,
+                "sentinel.bypass verify must keep pure DFlash2 stats and skip copy");
+    }
+
+    // 5. block_size < 8 boundary: copy caps drafts at block_size - 1 (3 drafts / 4 rows).
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        auto small_draft = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model());
+        small_draft->config.block_size = 4;
+        auto saved_dflash = model.dflash2_model;
+        struct RestoreDraft {
+            vf::Model& m;
+            std::shared_ptr<const dflash2::DFlash2Model> prev;
+            ~RestoreDraft() { m.dflash2_model = std::move(prev); }
+        } restore_draft{model, saved_dflash};
+        model.dflash2_model = small_draft;
+
+        vf::Session s_small(model, 256);
+        attach_fixture(s_small, small_draft);
+        require(run_prefill(s_small, prompt) == gold[0], "small block prefill seed mismatch");
+        const std::vector<uint32_t> follow7(gold.begin() + 1, gold.begin() + 8);
+        s_small.history_copy->restore(make_matching_history(prompt_len, gold[0], follow7), prompt_len);
+        require(vf::propose_qwen27_dflash2(s_small, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                s_small.qwen27_dflash2->pending_from_copy &&
+                s_small.qwen27_dflash2->pending_draft.draft_tokens.size() == 3,
+                "block_size=4 must cap copied drafts at 3");
+        std::array<uint32_t, 8> ids_buf{};
+        require(vf_text_session_qwen27_dflash2_pending_inputs(&s_small, gold[0], prompt_len, 4, ids_buf.data()) &&
+                !vf_text_session_qwen27_dflash2_pending_inputs(&s_small, gold[0], prompt_len, 5, ids_buf.data()),
+                "pending_inputs must respect block_size=4 cap");
+        std::vector<uint32_t> committed;
+        vf::verify_qwen27_dflash2_step(s_small, gold[0], prompt_len, 16, committed,
+                                       sample_params(0.f, 1, prompt_len + 1), nullptr);
+        require(committed.size() == 4 && s_small.history_copy->stats.draft_tokens == 3 &&
+                s_small.history_copy->stats.accepted == 3,
+                "block_size=4 copy verify must commit 4 exact tokens");
+        for (size_t i = 0; i < 4; ++i) {
+            require(committed[i] == gold[i + 1], "block_size=4 copy token mismatch");
+        }
+    }
+
+    // 6. Sentinel expiry (63 -> 64) on a full-reject copy step immediately re-arms DFlash2.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+        vf::Session s_ctrl(model, 256);
+        attach_fixture(s_ctrl, model.dflash2_model);
+        require(run_prefill(s_ctrl, prompt) == gold[0], "sent_ctrl seed mismatch");
+        s_ctrl.qwen27_dflash2->sentinel.disabled = true;
+        s_ctrl.qwen27_dflash2->sentinel.cooldown_tokens = 63;
+
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session s_subj(model, 256);
+        attach_fixture(s_subj, model.dflash2_model);
+        require(run_prefill(s_subj, prompt) == gold[0], "sent_subj seed mismatch");
+        s_subj.qwen27_dflash2->sentinel.disabled = true;
+        s_subj.qwen27_dflash2->sentinel.cooldown_tokens = 63;
+
+        std::vector<uint32_t> rej_follow(7, (gold[1] + 9u) % safe_vocab);
+        s_subj.history_copy->restore(make_matching_history(prompt_len, gold[0], rej_follow), prompt_len);
+        require(vf::propose_qwen27_dflash2(s_subj, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                s_subj.qwen27_dflash2->pending_from_copy && s_subj.qwen27_dflash2->stats.propose_calls == 0,
+                "copy must still arm while DFlash2 sentinel is disabled");
+
+        std::vector<uint32_t> out_subj, out_ctrl;
+        vf::verify_qwen27_dflash2_step(s_subj, gold[0], prompt_len, 12, out_subj,
+                                       sample_params(0.f, 1, prompt_len + 1), nullptr);
+        vf::verify_qwen27_dflash2_step(s_ctrl, gold[0], prompt_len, 12, out_ctrl,
+                                       sample_params(0.f, 1, prompt_len + 1), nullptr);
+        require(out_subj.size() == 1 && out_subj[0] == gold[1] && out_ctrl == out_subj,
+                "sentinel expiry copy step must emit exact token");
+        require(s_subj.qwen27_dflash2->sentinel.cooldown_tokens == 64 &&
+                s_subj.qwen27_dflash2->stats.propose_calls == 1 &&
+                s_subj.qwen27_dflash2->has_pending_draft(prompt_len + 1) &&
+                !s_subj.qwen27_dflash2->pending_from_copy,
+                "sentinel expiry on copy step must immediately arm DFlash2");
+        compare_draft(s_subj.qwen27_dflash2->state, s_ctrl.qwen27_dflash2->state, "sentinel 63->64");
+        require(s_subj.qwen27_dflash2->pending_draft.draft_tokens ==
+                s_ctrl.qwen27_dflash2->pending_draft.draft_tokens,
+                "next DFlash2 draft must match control after sentinel expiry copy step");
+    }
+
+    // 7. Savepoint & rollback (preserve_dflash_on_savepoint = true/false) + snapshot_finish restore.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session sess(model, 256);
+        attach_fixture(sess, model.dflash2_model);
+        require(run_prefill(sess, prompt) == gold[0], "rollback prefill seed mismatch");
+        const std::vector<uint32_t> follow7(gold.begin() + 1, gold.begin() + 8);
+        sess.history_copy->restore(make_matching_history(prompt_len, gold[0], follow7), prompt_len);
+
+        sess.preserve_dflash_on_savepoint = true;
+        const uint64_t sp = sess.savepoint(false);
+        const Fixture::Caches caches_before{sess.layers[0].dense, sess.layers[1].dense};
+        const auto draft_before = sess.qwen27_dflash2->state;
+
+        require(vf::propose_qwen27_dflash2(sess, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                sess.qwen27_dflash2->pending_from_copy,
+                "savepoint test must arm copy draft");
+        std::vector<uint32_t> committed;
+        vf::verify_qwen27_dflash2_step(sess, gold[0], prompt_len, 16, committed,
+                                       sample_params(0.f, 1, prompt_len + 1), nullptr);
+        require(committed.size() == 8, "savepoint copy step must commit 8 tokens");
+
+        sess.rollback(sp);
+        require(sess.qwen27_dflash2->valid && !sess.qwen27_dflash2->pending_from_copy &&
+                !sess.qwen27_dflash2->has_pending_draft(prompt_len),
+                "preserved rollback must keep qwen27_dflash2 valid and clear copy pending");
+        compare_cache({sess.layers[0].dense, sess.layers[1].dense}, caches_before, "preserved rollback caches");
+        compare_draft(sess.qwen27_dflash2->state, draft_before, "preserved rollback draft");
+        require(vf::propose_qwen27_dflash2(sess, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                !sess.qwen27_dflash2->pending_from_copy,
+                "post-rollback propose must not reuse discarded post-savepoint history");
+
+        sess.preserve_dflash_on_savepoint = false;
+        const uint64_t sp2 = sess.savepoint(false);
+        sess.rollback(sp2);
+        require(!sess.qwen27_dflash2->valid && !sess.qwen27_dflash2->pending_from_copy,
+                "non-preserved rollback must invalidate qwen27_dflash2 and copy flag");
+
+        // Snapshot export/import (`vf_text_session_snapshot_export` -> `begin` -> `block` -> `finish`)
+        // must restore history_copy and clear pending_from_copy (snapshot length is a multiple of 256).
+        constexpr int snap_len = 256;
+        std::vector<uint32_t> snap_prompt(snap_len);
+        for (int i = 0; i < snap_len; ++i) {
+            snap_prompt[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 5 + 1) % safe_vocab);
+        }
+        vf::Session snap_src(model, 512);
+        attach_fixture(snap_src, model.dflash2_model);
+        const uint32_t snap_seed = run_prefill(snap_src, snap_prompt);
+        struct SnapBuf {
+            std::vector<uint8_t> anchor;
+            std::vector<std::vector<uint8_t>> blocks;
+        } sbuf;
+        auto collect_snap = [](void* user, uint32_t kind, uint64_t, const uint8_t* data, size_t size,
+                               uint32_t) -> bool {
+            auto* b = static_cast<SnapBuf*>(user);
+            if (kind == 1) b->anchor.assign(data, data + size);
+            else b->blocks.emplace_back(data, data + size);
+            return true;
+        };
+        const uint64_t snap_end = snap_len;
+        char err[256]{};
+        require(vf_text_session_snapshot_export(&snap_src, snap_len, &snap_end, 1, true,
+                                                collect_snap, &sbuf, err, sizeof(err)) == 0, err);
+        require(sbuf.blocks.size() == 1, "snapshot export must emit 1 block for length 256");
+        vf::Session snap(model, 512);
+        attach_fixture(snap, model.dflash2_model);
+        const auto snap_hist = make_matching_history(snap_len, snap_seed, follow7);
+        void* imp = nullptr;
+        require(vf_text_session_snapshot_begin(&snap, snap_len, sbuf.anchor.data(), sbuf.anchor.size(),
+                                               0, nullptr, nullptr, nullptr, &imp, err, sizeof(err)) == 0 &&
+                imp != nullptr, err);
+        require(vf_text_session_snapshot_block(imp, 0, sbuf.blocks[0].data(), sbuf.blocks[0].size(),
+                                               err, sizeof(err)) == 0, err);
+        require(vf_text_session_snapshot_finish(imp, snap_hist.data(), err, sizeof(err)) == 0, err);
+        require(snap.qwen27_dflash2->state.committed_length() == snap_len &&
+                !snap.qwen27_dflash2->pending_from_copy,
+                "snapshot_finish must set next_pos and clear pending_from_copy");
+        require(vf::propose_qwen27_dflash2(snap, snap_seed, snap_len, sample_params(0.f, 1, snap_len + 1)) &&
+                snap.qwen27_dflash2->pending_from_copy &&
+                snap.qwen27_dflash2->pending_draft.draft_tokens == follow7,
+                "snapshot_finish must restore history_copy so copy fires immediately");
+    }
+
+    // 8. NaN boundary on copied draft row + mixed W=2 batch (copy lane + DFlash2 lane) with
+    //    compare_cache/compare_draft and step 2 continuation.
+    {
+        setenv("VESPERFORGE_COPY_DRAFT", "1", 1);
+        vf::Session s_nan(model, 256);
+        attach_fixture(s_nan, model.dflash2_model);
+        require(run_prefill(s_nan, prompt) == gold[0], "nan prefill seed mismatch");
+        std::vector<uint32_t> nan_follow(7, 2u);
+        nan_follow.back() = static_cast<uint32_t>(vocab - 1);
+        s_nan.history_copy->restore(make_matching_history(prompt_len, gold[0], nan_follow), prompt_len);
+        require(vf::propose_qwen27_dflash2(s_nan, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                s_nan.qwen27_dflash2->pending_from_copy,
+                "nan test must arm copy draft");
+        const Fixture::Caches caches_before{s_nan.layers[0].dense, s_nan.layers[1].dense};
+        const auto draft_before = s_nan.qwen27_dflash2->state;
+        const vf::DFlash2BatchLane lane{&s_nan, gold[0], prompt_len, 16, sample_params(0.f, 1, prompt_len + 1)};
+        vf::DFlash2BatchStep step{};
+        vf::verify_qwen27_dflash2_lanes({&lane, 1}, {&step, 1});
+        require(step.nonfinite && !s_nan.qwen27_dflash2->valid && !s_nan.qwen27_dflash2->pending_from_copy &&
+                s_nan.history_copy->stats.steps == 0,
+                "exact non-finite copy step must roll back, invalidate, and not count copy steps");
+        compare_cache({s_nan.layers[0].dense, s_nan.layers[1].dense}, caches_before, "nan copy rollback caches");
+        compare_draft(s_nan.qwen27_dflash2->state, draft_before, "nan copy rollback draft");
+
+        // Mixed W=2 batch: lane 0 uses HistoryCopyDraft across 2 consecutive copy steps (covering
+        // try_copy_next_fn append + re-arm), lane 1 uses DFlash2 head.
+        vf::Session lane0(model, 256);
+        attach_fixture(lane0, model.dflash2_model);
+        require(run_prefill(lane0, prompt) == gold[0], "w2 lane0 seed mismatch");
+        const std::vector<uint32_t> follow15(gold.begin() + 1, gold.begin() + 16);
+        lane0.history_copy->restore(make_matching_history(prompt_len, gold[0], follow15), prompt_len);
+        require(vf::propose_qwen27_dflash2(lane0, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                lane0.qwen27_dflash2->pending_from_copy,
+                "w2 lane0 must arm from copy");
+
+        vf::Session lane1(model, 256);
+        attach_fixture(lane1, model.dflash2_model);
+        require(run_prefill(lane1, prompt) == gold[0], "w2 lane1 seed mismatch");
+        require(vf::propose_qwen27_dflash2(lane1, gold[0], prompt_len, sample_params(0.f, 1, prompt_len + 1)) &&
+                !lane1.qwen27_dflash2->pending_from_copy,
+                "w2 lane1 must arm from DFlash2");
+
+        const std::array<vf::DFlash2BatchLane, 2> batch_lanes{{
+            {&lane0, gold[0], prompt_len, 20, sample_params(0.f, 1, prompt_len + 1)},
+            {&lane1, gold[0], prompt_len, 20, sample_params(0.f, 1, prompt_len + 1)},
+        }};
+        std::array<vf::DFlash2BatchStep, 2> batch_steps{};
+        vf::verify_qwen27_dflash2_lanes(batch_lanes, batch_steps);
+        require(!batch_steps[0].nonfinite && batch_steps[0].count == 8 && batch_steps[0].next_armed &&
+                lane0.qwen27_dflash2->pending_from_copy &&
+                lane0.history_copy->stats.steps == 1 && lane0.history_copy->stats.accepted == 7 &&
+                lane0.qwen27_dflash2->stats.verify_steps == 0,
+                "w2 copy lane step 1 must commit 8 exact tokens and re-arm next step from copy");
+        require(!batch_steps[1].nonfinite && batch_steps[1].count >= 1 && batch_steps[1].next_armed &&
+                lane1.history_copy->stats.steps == 0 && lane1.qwen27_dflash2->stats.verify_steps == 1,
+                "w2 DFlash2 lane must record DFlash2 stats");
+        for (uint32_t i = 0; i < batch_steps[0].count; ++i) {
+            require(batch_steps[0].tokens[i] == gold[i + 1], "w2 lane0 token mismatch");
+        }
+        for (uint32_t i = 0; i < batch_steps[1].count; ++i) {
+            require(batch_steps[1].tokens[i] == gold[i + 1], "w2 lane1 token mismatch");
+        }
+
+        // Step 2 continuation on W=2 mixed batch + 0-ULP cache/draft parity against serial reference.
+        const int pos0_next = prompt_len + static_cast<int>(batch_steps[0].count);
+        const int pos1_next = prompt_len + static_cast<int>(batch_steps[1].count);
+        const std::array<vf::DFlash2BatchLane, 2> batch_lanes2{{
+            {&lane0, batch_steps[0].tokens[batch_steps[0].count - 1], pos0_next,
+             20u - batch_steps[0].count, sample_params(0.f, 1, pos0_next + 1)},
+            {&lane1, batch_steps[1].tokens[batch_steps[1].count - 1], pos1_next,
+             20u - batch_steps[1].count, sample_params(0.f, 1, pos1_next + 1)},
+        }};
+        std::array<vf::DFlash2BatchStep, 2> batch_steps2{};
+        vf::verify_qwen27_dflash2_lanes(batch_lanes2, batch_steps2);
+        require(!batch_steps2[0].nonfinite && batch_steps2[0].count == 8 &&
+                lane0.history_copy->stats.steps == 2 && lane0.history_copy->stats.accepted == 14 &&
+                !batch_steps2[1].nonfinite && batch_steps2[1].count >= 1,
+                "w2 step 2 must commit 8 copied tokens (steps==2, accepted==14) on lane0 and commit on lane1");
+        const int total0 = static_cast<int>(batch_steps[0].count + batch_steps2[0].count);
+        const int total1 = static_cast<int>(batch_steps[1].count + batch_steps2[1].count);
+        for (uint32_t i = 0; i < batch_steps2[0].count; ++i) {
+            require(batch_steps2[0].tokens[i] == gold[batch_steps[0].count + 1 + i], "w2 lane0 step2 mismatch");
+        }
+        for (uint32_t i = 0; i < batch_steps2[1].count; ++i) {
+            require(batch_steps2[1].tokens[i] == gold[batch_steps[1].count + 1 + i], "w2 lane1 step2 mismatch");
+        }
+        auto check_lane_against_serial = [&](const vf::Session& s, int total, const char* tag) {
+            setenv("VESPERFORGE_COPY_DRAFT", "0", 1);
+            vf::Session ref(model, 256);
+            attach_fixture(ref, model.dflash2_model);
+            require(run_prefill(ref, prompt) == gold[0], "w2 ref seed mismatch");
+            for (int k = 0; k < total; ++k) {
+                const int32_t p = prompt_len + k;
+                const std::array<int32_t, 3> pos3{p, p, p};
+                uint32_t nxt = 0;
+                vf::forward(ref, {&gold[static_cast<size_t>(k)], 1}, pos3.data(), {}, {}, vocab, &nxt, true);
+                require(nxt == gold[static_cast<size_t>(k + 1)], "w2 ref step mismatch");
+            }
+            compare_cache({s.layers[0].dense, s.layers[1].dense},
+                          {ref.layers[0].dense, ref.layers[1].dense}, tag);
+            require(s.qwen27_dflash2->state.next_pos == ref.qwen27_dflash2->state.next_pos &&
+                    s.qwen27_dflash2->state.valid_count == ref.qwen27_dflash2->state.valid_count &&
+                    s.qwen27_dflash2->state.write_cursor == ref.qwen27_dflash2->state.write_cursor &&
+                    s.qwen27_dflash2->state.ring_positions == ref.qwen27_dflash2->state.ring_positions,
+                    std::string(tag) + " draft metadata");
+            require(mx::allclose(s.qwen27_dflash2->state.ring, ref.qwen27_dflash2->state.ring, 1e-2, 1e-2).item<bool>(),
+                    std::string(tag) + " draft ring parity");
+        };
+        check_lane_against_serial(lane0, total0, "w2 lane0 after 2 steps");
+        check_lane_against_serial(lane1, total1, "w2 lane1 after 2 steps");
+    }
+
+    std::puts("PASS Qwen27 DFlash2 HistoryCopyDraft parity, rollback, env toggle, NaN and W=2 batch");
+}
+
 } // namespace
 
 int main() {
@@ -1746,6 +2415,7 @@ int main() {
         nax_projection_admission_case();
         dual_block_and_savepoint_case();
         decode_cross_norm_parity_and_guards_case();
+        history_copy_session_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

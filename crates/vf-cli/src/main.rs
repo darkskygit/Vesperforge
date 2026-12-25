@@ -302,6 +302,7 @@ impl PromptSession for TextSession<'_> {
 
     fn dflash2_verify_steps(&self) -> u64 {
         self.dflash2_stats().verify_steps
+            .saturating_add(self.history_copy_stats().map_or(0, |copy| copy.steps))
     }
 
     fn dflash2_qmv_calls(&self) -> u64 {
@@ -1953,17 +1954,26 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let history_copy = session.history_copy_stats();
     let dflash2_receipt = loaded_dflash2.as_ref().map(|loaded| {
         let stats = session.dflash2_stats();
+        let copy = if model.kind() == precision::ModelKind::Qwen27 {
+            history_copy.unwrap_or_default()
+        } else {
+            vesperforge::text::HistoryCopyStats::default()
+        };
+        let verify_steps = stats.verify_steps.saturating_add(copy.steps);
+        let draft_tokens = stats.draft_tokens.saturating_add(copy.draft_tokens);
+        let accepted = stats.accepted.saturating_add(copy.accepted);
+        let committed = stats.committed.saturating_add(copy.committed);
         vesperforge::dflash2::ExternalDraftReceipt::from_run(
             &loaded.manifest,
             loaded.quant,
             loaded.resident_bytes,
-            stats.verify_steps,
-            stats.draft_tokens,
-            stats.accepted,
-            stats.committed,
+            verify_steps,
+            draft_tokens,
+            accepted,
+            committed,
             stats.sentinel_disabled_steps,
             &[(0, &generated)],
-            stats.verify_steps > 0 && sampling_active,
+            verify_steps > 0 && sampling_active,
             decoder.dflash2_verify_plan(),
         )
     });
