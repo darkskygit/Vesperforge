@@ -9,6 +9,7 @@
 #include "inkling2_fused.hpp"
 #include "inkling2_load.hpp"
 #include "precision.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/config.h>
 #include <mlx/mlx.h>
@@ -19,6 +20,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -26,10 +30,16 @@
 
 namespace vf::inkling2 {
 
-// Set VESPERFORGE_INKLING2_MTP_FUSE=0 to disable fused MTP context norm, dual KV projection
-// and cross-lane batching in A/B runs.
+// Set VESPERFORGE_INKLING2_MTP_FUSE=0 to disable fused MTP context norm, dual KV projection,
+// fused Markov RNN pack/step and cross-lane batching in A/B runs.
 inline bool mtp_fuse_enabled() {
     const char* env = std::getenv("VESPERFORGE_INKLING2_MTP_FUSE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_INKLING2_MARKOV_SHORTLIST=0 to scan the full Markov head at every step.
+inline bool markov_shortlist_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_MARKOV_SHORTLIST");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -37,6 +47,8 @@ inline thread_local uint64_t mtp_fuse4_rms_norm_calls = 0;
 inline thread_local uint64_t mtp_dual_kv_proj_calls = 0;
 inline thread_local uint64_t mtp_prefill_pruned_chunks = 0;
 inline thread_local uint64_t cross_pass_q_cache_hits = 0;
+inline thread_local uint64_t markov_shortlist_calls = 0;
+inline thread_local uint64_t markov_rnn_fused_calls = 0;
 
 struct MtpDraftResult {
     std::vector<int32_t> draft_tokens;  // length block_size - 1
@@ -658,22 +670,289 @@ inline Array mtp_noncausal_attention(const Array& q,
     return inkling2_mtp_attention_splitk(q, kv_chunks, num_q_heads, num_kv_heads, head_dim);
 }
 
+// Cache the maximum L2 row norm of fold_w [vocab, 256] BF16 for Cauchy-Schwarz shortlist bounds.
+inline float inkling2_markov_max_row_norm(const Array& fold_w) {
+    struct Entry {
+        std::weak_ptr<void> owner;
+        int64_t offset = 0;
+        int vocab = 0;
+        int rank = 0;
+        float norm = 0.0f;
+    };
+    static std::mutex mu;
+    static Entry cache;
+
+    const Array fw_c = vf::is_known_row_contiguous(fold_w) ? fold_w : mx::contiguous(fold_w);
+    const int vocab = fw_c.shape(0);
+    const int rank = fw_c.shape(1);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (auto owner = cache.owner.lock();
+            owner && owner.get() == fw_c.data_shared_ptr().get() &&
+            cache.offset == fw_c.offset() && cache.vocab == vocab && cache.rank == rank) {
+            return cache.norm;
+        }
+    }
+
+    constexpr int groups = 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_norm", {"weights", "dims"}, {"out"}, R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint group = threadgroup_position_in_grid.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint span = (vocab + 255u) / 256u;
+        const uint end = min(vocab, (group + 1u) * span);
+        float hi = 0.0f;
+        for (uint row = group * span + sg; row < end; row += 8u) {
+            const device bfloat16_t* w_row = weights + size_t(row) * 256u;
+            const float4 a = float4(*(const device packed_bfloat4*)(w_row + lane * 4u));
+            const float4 b = float4(*(const device packed_bfloat4*)(w_row + lane * 4u + 128u));
+            const float partial = dot(a, a) + dot(b, b);
+            const float norm2 = simd_sum(partial);
+            const bool finite = (as_type<uint>(norm2) & 0x7f800000u) != 0x7f800000u;
+            hi = max(hi, finite ? norm2 : INFINITY);
+        }
+        threadgroup float maxima[8];
+        if (lane == 0u) maxima[sg] = hi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            hi = simd_max(lane < 8u ? maxima[lane] : 0.0f);
+            if (lane == 0u) out[group] = hi;
+        }
+        )metal");
+    const int32_t dims_buf[] = {vocab};
+    Array parts = kernel({fw_c, Array(dims_buf, {1}, mx::int32)}, {{groups}}, {mx::float32},
+                         {groups * 256, 1, 1}, {256, 1, 1}, {}, std::nullopt, false, {})[0];
+    const float squared = mx::max(parts).item<float>();
+    const float norm = std::sqrt(squared) + 4.0e-18f;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        cache = {fw_c.data_shared_ptr(), fw_c.offset(), vocab, rank, norm};
+    }
+    return norm;
+}
+
+struct Inkling2MarkovShortlist {
+    Array tokens;      // [rows, 256] uint32
+    Array limits;      // [rows, 2] float32 {max_omitted, max_abs}
+    Array head_norm;   // [1] float32
+    Array base_logits; // [rows, base_stride] float32 (row-contiguous, zero-copy un-sliced)
+    int vocab = 0;
+    int base_stride = 0;
+};
+
+// Build 256-interval Cauchy-Schwarz shortlist over base_logits + fold_b once before the
+// serial Markov RNN loop. Reads base_logits in place using base_stride without copying.
+inline std::optional<Inkling2MarkovShortlist> inkling2_markov_shortlist(
+    const Array& base_logits,
+    const Array& fold_b,
+    const Array& fold_w,
+    int vocab = -1) {
+    if (!markov_shortlist_enabled() || mx::default_device() != mx::Device::gpu ||
+        base_logits.ndim() != 2 || fold_b.ndim() != 1 || fold_w.ndim() != 2 ||
+        base_logits.dtype() != mx::float32 || fold_b.dtype() != mx::float32 ||
+        fold_w.dtype() != mx::bfloat16) {
+        return std::nullopt;
+    }
+    const int rows = base_logits.shape(0);
+    const int v = (vocab > 0) ? vocab : fold_w.shape(0);
+    if (rows <= 0 || v < 512 || fold_w.shape(0) != v || fold_w.shape(1) != 256 ||
+        base_logits.shape(1) < v || fold_b.shape(0) < v) {
+        return std::nullopt;
+    }
+    const float norm = inkling2_markov_max_row_norm(fold_w);
+    if (!std::isfinite(norm)) {
+        return std::nullopt;
+    }
+
+    static const auto select = vf::metal_kernel(
+        "vf_inkling2_markov_intervals", {"base", "fold_b", "dims"}, {"tokens", "bounds"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint base_stride = uint(dims[1]);
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tile = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint begin = uint(size_t(tile) * size_t(vocab) / 256u);
+        const uint end = uint(size_t(tile + 1u) * size_t(vocab) / 256u);
+        const device float* logits = base + size_t(row) * size_t(base_stride);
+        uint first = 0u, second = 0u, index = 0xffffffffu, abs_bits = 0u;
+        for (uint id = begin + lane; id < end; id += 32u) {
+            const float b = add2_exact(logits[id], fold_b[id]);
+            const uint bits = as_type<uint>(b);
+            const uint norm_bits = (bits == 0x80000000u) ? 0u : bits;
+            const uint key = norm_bits ^ ((norm_bits >> 31) ? 0xffffffffu : 0x80000000u);
+            abs_bits = max(abs_bits, bits & 0x7fffffffu);
+            if (key > first || index == 0xffffffffu) {
+                second = first;
+                first = key;
+                index = id;
+            } else {
+                second = max(second, key);
+            }
+        }
+        const uint best = simd_max(first);
+        const uint token = simd_min(first == best ? index : 0xffffffffu);
+        const uint omitted = simd_max(index == token ? second : first);
+        const uint magnitude = simd_max(abs_bits);
+        if (lane == 0u) {
+            tokens[row * 256u + tile] = token;
+            bounds[row * 512u + tile] = omitted;
+            bounds[row * 512u + 256u + tile] = magnitude;
+        }
+        )metal",
+        R"metal(
+inline float add2_exact(float a, float b) {
+#pragma clang fp reassociate(off) contract(off)
+    return a + b;
+}
+)metal");
+
+    static const auto reduce = vf::metal_kernel(
+        "vf_inkling2_markov_limits", {"bounds"}, {"limits"},
+        R"metal(
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lane = thread_index_in_simdgroup;
+        uint key = 0x007fffffu, abs_bits = 0u;
+        for (uint i = lane; i < 256u; i += 32u) {
+            key = max(key, bounds[row * 512u + i]);
+            abs_bits = max(abs_bits, bounds[row * 512u + 256u + i]);
+        }
+        key = simd_max(key);
+        abs_bits = simd_max(abs_bits);
+        if (lane == 0u) {
+            limits[row * 2u] = as_type<float>(key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu));
+            limits[row * 2u + 1u] = as_type<float>(abs_bits);
+        }
+        )metal");
+
+    Array base_c = vf::is_known_row_contiguous(base_logits) ? base_logits : mx::contiguous(base_logits);
+    Array fb_c = vf::is_known_row_contiguous(fold_b) ? fold_b : mx::contiguous(fold_b);
+    const int base_stride = base_c.shape(1);
+    const int32_t dims_buf[] = {v, base_stride};
+    auto selected = select({base_c, fb_c, Array(dims_buf, {2}, mx::int32)},
+                           {{rows, 256}, {rows, 512}}, {mx::uint32, mx::uint32},
+                           {256 * 32, rows, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+    auto limits = reduce({selected[1]}, {{rows, 2}}, {mx::float32},
+                         {rows * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+    return Inkling2MarkovShortlist{
+        std::move(selected[0]), std::move(limits[0]), Array(&norm, {1}, mx::float32),
+        std::move(base_c), v, base_stride};
+}
+
+// Evaluate only the 256 shortlisted rows of fold_w per lane (128 KiB/lane) and certify exact argmax.
+inline Array inkling2_markov_shortlist_winner_metal(const Array& base_logits,
+                                                    const Array& fold_b,
+                                                    const Array& latent_bf16,
+                                                    const Array& fold_w,
+                                                    const Inkling2MarkovShortlist& shortlist,
+                                                    int row_offset,
+                                                    int count) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_shortlist_winner",
+        {"base", "fold_b", "latent", "fold_w", "ids", "limits", "head_norm", "dims"},
+        {"candidate"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint base_stride = uint(dims[1]);
+        const uint row_offset = uint(dims[2]);
+        const uint w = threadgroup_position_in_grid.y;
+        const uint row = row_offset + w;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+
+        const device bfloat16_t* lat_row = latent + size_t(w) * 256u;
+        const float4 l0 = float4(*(const device packed_bfloat4*)(lat_row + lid * 4u));
+        const float4 l1 = float4(*(const device packed_bfloat4*)(lat_row + lid * 4u + 128u));
+        const float norm2 = simd_sum(dot(l0, l0) + dot(l1, l1));
+        const float bias_bound = (sqrt(norm2) + 4.0e-18f) * head_norm[0] * 1.0078125f;
+        const auto is_fin = [](float y) { return (as_type<uint>(y) & 0x7f800000u) != 0x7f800000u; };
+        bool ok = is_fin(norm2) && bias_bound < 3.38953139e38f &&
+                  is_fin(limits[row * 2u + 1u] + bias_bound);
+
+        float best = -INFINITY;
+        uint index = vocab;
+        for (uint j = sg; j < 256u; j += 8u) {
+            const uint id = ids[row * 256u + j];
+            const device bfloat16_t* w_row = fold_w + size_t(id) * 256u;
+            const float4 w0 = float4(*(const device packed_bfloat4*)(w_row + lid * 4u));
+            const float4 w1 = float4(*(const device packed_bfloat4*)(w_row + lid * 4u + 128u));
+            float acc = 0.0f;
+            acc += dot(l0, w0);
+            acc += dot(l1, w1);
+            const float delta = simd_sum(acc);
+            if (lid == 0u) {
+                const float score = add3_left(base[size_t(row) * size_t(base_stride) + id],
+                                              fold_b[id], delta);
+                ok &= is_fin(score);
+                if (score > best || (score == best && id < index)) {
+                    best = score;
+                    index = id;
+                }
+            }
+        }
+        threadgroup float scores[8];
+        threadgroup uint indices[8];
+        threadgroup uint valid[8];
+        if (lid == 0u) {
+            scores[sg] = best;
+            indices[sg] = index;
+            valid[sg] = uint(ok);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lid == 0u) {
+            for (uint i = 1u; i < 8u; ++i) {
+                ok &= (valid[i] != 0u);
+                if (scores[i] > best || (scores[i] == best && indices[i] < index)) {
+                    best = scores[i];
+                    index = indices[i];
+                }
+            }
+            const uint base_out = w * 4u;
+            candidate[base_out + 0u] = !ok ? 0u : (best > limits[row * 2u] + bias_bound ? 1u : 2u);
+            candidate[base_out + 1u] = index;
+            candidate[base_out + 2u] = as_type<uint>(best);
+            candidate[base_out + 3u] = as_type<uint>(bias_bound);
+        }
+        )metal",
+        R"metal(
+inline float add3_left(float a, float b, float c) {
+#pragma clang fp reassociate(off) contract(off)
+    return (a + b) + c;
+}
+)metal");
+    const int32_t dims_buf[] = {shortlist.vocab, shortlist.base_stride, row_offset};
+    return kernel({base_logits, fold_b, latent_bf16, fold_w, shortlist.tokens, shortlist.limits,
+                   shortlist.head_norm, Array(dims_buf, {3}, mx::int32)},
+                  {{count, 4}}, {mx::uint32}, {256, count, 1}, {256, 1, 1}, {},
+                  std::nullopt, false, {})[0];
+}
+
 // 2-Pass monotonic fused argmax kernel for Markov RNN step (supports W = 1..4 lanes):
-// computes argmax_v (base_k[w, v] + fold_b[v] + dot(latent[w], fold_w[v])) with lowest-ID
-// tie-breaking. Because softcap * tanh(x / softcap) is strictly increasing on finite reals,
-// argmax of the raw sum is 0-ULP identical to argmax of the softcapped logits, avoiding
-// [W, 200058] DRAM writeback and tanh evaluation while reading fold_w once across W lanes.
-inline Array inkling2_markov_fused_argmax_metal(const Array& base_k,
-                                                const Array& fold_b,
-                                                const Array& latent_bf16,
-                                                const Array& fold_w) {
+// computes argmax_v ((base_k[w, v] + fold_b[v]) + dot(latent[w], fold_w[v])) with lowest-ID
+// tie-breaking. When a Top-256 Cauchy-Schwarz shortlist certifies all lanes, Pass 1 exits
+// immediately with 0 bytes of fold_w DRAM traffic.
+inline Array inkling2_markov_fused_argmax_metal(
+    const Array& base_k,
+    const Array& fold_b,
+    const Array& latent_bf16,
+    const Array& fold_w,
+    const Inkling2MarkovShortlist* shortlist = nullptr,
+    int row_offset = 0,
+    const Array* precomputed_candidate = nullptr) {
     static const std::string score_header = std::string(kQuadHelperHeader) + R"metal(
+inline float add3_left_scan(float a, float b, float c) {
+#pragma clang fp reassociate(off) contract(off)
+    return (a + b) + c;
+}
 // Each simdgroup evaluates one vocab row per step using 32 lanes across rank.
 template <int W_LANES, bool VECTOR>
 inline void markov_scores(const device float* base_k, const device float* fold_b,
                           const device bfloat16_t* fold_w, const threadgroup float* tg_lat,
                           threadgroup float (*sg_val)[4], threadgroup int (*sg_idx)[4],
-                          int vocab, int rank, int first, int step, int sg, int lid) {
+                          int vocab, int rank, int base_stride, int row_offset,
+                          int first, int step, int sg, int lid) {
     float best_v[W_LANES];
     int best_i[W_LANES];
     #pragma unroll
@@ -713,7 +992,8 @@ inline void markov_scores(const device float* base_k, const device float* fold_b
         for (int w = 0; w < W_LANES; ++w) {
             const float delta = simd_sum(acc[w]);
             if (lid == 0) {
-                const float score = base_k[size_t(w) * vocab + v] + fb + delta;
+                const float score = add3_left_scan(
+                    base_k[size_t(row_offset + w) * size_t(base_stride) + v], fb, delta);
                 if (score > best_v[w] || (score == best_v[w] && v < best_i[w])) {
                     best_v[w] = score;
                     best_i[w] = v;
@@ -732,19 +1012,37 @@ inline void markov_scores(const device float* base_k, const device float* fold_b
 )metal";
     static const auto pass1 = vf::metal_kernel(
         "vf_inkling2_markov_argmax_p1",
-        {"base_k", "fold_b", "latent", "fold_w", "dims"},
+        {"base_k", "fold_b", "latent", "fold_w", "dims", "candidate"},
         {"block_val", "block_idx"},
         R"metal(
         const int vocab = dims[0];
         const int rank = dims[1];
         const int n_blocks = dims[2];
         const int count = dims[3];
+        const int base_stride = dims[4];
+        const int row_offset = dims[5];
 
         const int lid = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
         const int tid = sg * 32 + lid;
         const int block = int(threadgroup_position_in_grid.x);
         if (block >= n_blocks) return;
+
+        if constexpr (SHORTLIST) {
+            bool all_cert = true;
+            for (int w = 0; w < count; ++w) {
+                all_cert &= (candidate[w * 4] == 1u);
+            }
+            if (all_cert) {
+                if (tid < count) {
+                    block_val[tid * n_blocks + block] =
+                        (block == 0) ? as_type<float>(candidate[tid * 4 + 2]) : -INFINITY;
+                    block_idx[tid * n_blocks + block] =
+                        (block == 0) ? int(candidate[tid * 4 + 1]) : vocab;
+                }
+                return;
+            }
+        }
 
         // Cache latent [count, rank] in TG SRAM (count <= 4, rank <= 512 => 8 KiB).
         threadgroup float tg_lat[4 * 512];
@@ -762,7 +1060,7 @@ inline void markov_scores(const device float* base_k, const device float* fold_b
         const int step = n_blocks * 4;
         )metal" + select_unrolled(1, 4, "markov_scores", ", VECTOR",
                                   "base_k, fold_b, fold_w, tg_lat, sg_val, sg_idx, "
-                                  "vocab, rank, first, step, sg, lid") + R"metal(
+                                  "vocab, rank, base_stride, row_offset, first, step, sg, lid") + R"metal(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid < count) {
@@ -820,30 +1118,474 @@ inline void markov_scores(const device float* base_k, const device float* fold_b
     if (rank > 512) {
         throw std::invalid_argument("Inkling2 Markov fused argmax supports rank <= 512");
     }
-    const int batch_w = base_k.ndim() >= 2 ? base_k.shape(0) : 1;
+    const int batch_w = latent_bf16.ndim() >= 2 ? latent_bf16.shape(0)
+                                                : (base_k.ndim() >= 2 ? base_k.shape(0) : 1);
+    if (batch_w == 0) {
+        return mx::zeros({0}, mx::int32);
+    }
     if (batch_w < 1 || batch_w > 4) {
         throw std::invalid_argument("Inkling2 Markov fused argmax supports 1..4 lanes");
     }
+    if (mx::default_device() != mx::Device::gpu) {
+        Array bk = (shortlist != nullptr)
+                       ? mx::slice(shortlist->base_logits, {row_offset, 0}, {row_offset + batch_w, vocab})
+                       : mx::reshape(base_k, {batch_w, vocab});
+        Array lat = mx::reshape(latent_bf16, {batch_w, rank});
+        Array delta = mx::matmul(mx::astype(lat, mx::float32),
+                                 mx::transpose(mx::astype(fold_w, mx::float32)));
+        Array raw = (bk + mx::reshape(mx::slice(fold_b, {0}, {vocab}), {1, vocab})) + delta;
+        return mx::astype(mx::argmax(raw, -1), mx::int32);
+    }
+
     const int n_blocks = std::min(256, std::max(1, (vocab + 3) / 4));
     const bool vector = (rank % 4) == 0;
-    const int32_t dims1_buf[] = {vocab, rank, n_blocks, batch_w};
-    Array dims1(dims1_buf, {4}, mx::int32);
-    Array bk_c = base_k.flags().row_contiguous ? base_k : mx::contiguous(base_k);
-    Array fb_c = fold_b.flags().row_contiguous ? fold_b : mx::contiguous(fold_b);
-    Array lat_c = latent_bf16.flags().row_contiguous ? latent_bf16 : mx::contiguous(latent_bf16);
-    Array bk_2d = mx::reshape(bk_c, {batch_w, vocab});
-    Array fb_1d = mx::reshape(fb_c, {vocab});
+    Array fb_c = vf::is_known_row_contiguous(fold_b) ? fold_b : mx::contiguous(fold_b);
+    Array lat_c = vf::is_known_row_contiguous(latent_bf16) ? latent_bf16 : mx::contiguous(latent_bf16);
+    Array fw_c = vf::is_known_row_contiguous(fold_w) ? fold_w : mx::contiguous(fold_w);
+    Array fb_1d = (fb_c.ndim() == 1 && fb_c.shape(0) >= vocab) ? fb_c : mx::reshape(fb_c, {vocab});
     Array lat_2d = mx::reshape(lat_c, {batch_w, rank});
-    Array fw_c = fold_w.flags().row_contiguous ? fold_w : mx::contiguous(fold_w);
 
-    auto p1 = pass1({bk_2d, fb_1d, lat_2d, fw_c, dims1},
+    const bool use_shortlist =
+        shortlist != nullptr && markov_shortlist_enabled() &&
+        rank == 256 && vocab >= 512 && shortlist->vocab == vocab &&
+        row_offset >= 0 && row_offset + batch_w <= shortlist->tokens.shape(0);
+
+    Array base_arg = base_k;
+    int base_stride = vocab;
+    int base_row_offset = 0;
+    Array candidate = mx::zeros({1}, mx::uint32);
+
+    if (use_shortlist) {
+        ++markov_shortlist_calls;
+        base_arg = shortlist->base_logits;
+        base_stride = shortlist->base_stride;
+        base_row_offset = row_offset;
+        candidate = (precomputed_candidate != nullptr)
+                        ? *precomputed_candidate
+                        : inkling2_markov_shortlist_winner_metal(
+                              base_arg, fb_1d, lat_2d, fw_c, *shortlist, row_offset, batch_w);
+    } else {
+        Array bk_c = vf::is_known_row_contiguous(base_k) ? base_k : mx::contiguous(base_k);
+        if (bk_c.ndim() == 2 && bk_c.shape(0) == batch_w && bk_c.shape(1) >= vocab) {
+            base_arg = bk_c;
+            base_stride = bk_c.shape(1);
+        } else {
+            base_arg = mx::reshape(bk_c, {batch_w, vocab});
+            base_stride = vocab;
+        }
+    }
+
+    const int32_t dims1_buf[] = {vocab, rank, n_blocks, batch_w, base_stride, base_row_offset};
+    Array dims1(dims1_buf, {6}, mx::int32);
+    auto p1 = pass1({base_arg, fb_1d, lat_2d, fw_c, dims1, candidate},
                     {{batch_w, n_blocks}, {batch_w, n_blocks}}, {mx::float32, mx::int32},
                     {n_blocks * 128, 1, 1}, {128, 1, 1},
-                    {{"VECTOR", vector}}, std::nullopt, false, {});
+                    {{"VECTOR", vector}, {"SHORTLIST", use_shortlist}}, std::nullopt, false, {});
     const int32_t dims2_buf[] = {n_blocks};
     Array dims2(dims2_buf, {1}, mx::int32);
     return pass2({p1[0], p1[1], dims2}, {{batch_w}}, {mx::int32},
                  {256, batch_w, 1}, {256, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Fused Markov RNN input packer: gathers w1[prev_tok], casts s_rnn FP32->BF16, slices
+// h_draft[h_row_offset..+W] and concatenates {s_bf16, w1_tok, hk, f_rnn} in one launch.
+inline Array inkling2_markov_rnn_pack_metal(const Array& s_rnn,
+                                            const Array& markov_w1,
+                                            const Array& prev_tok,
+                                            const Array& h_draft,
+                                            int h_row_offset,
+                                            const Array& f_rnn) {
+    const int w_lanes = s_rnn.shape(0);
+    const int rank = s_rnn.shape(1);
+    const int d = f_rnn.shape(1);
+    const int vocab = markov_w1.shape(0);
+    if (w_lanes == 0) {
+        return mx::zeros({0, 2 * rank + 2 * d}, mx::bfloat16);
+    }
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        s_rnn.dtype() != mx::float32 || markov_w1.dtype() != mx::bfloat16 ||
+        prev_tok.dtype() != mx::int32 || h_draft.dtype() != mx::bfloat16 ||
+        f_rnn.dtype() != mx::bfloat16 || (rank % 4) != 0 || (d % 4) != 0 ||
+        rank <= 0 || d <= 0 || vocab <= 0) {
+        Array w1_tok = mx::take(markov_w1, prev_tok, 0);
+        Array hk = mx::slice(h_draft, {h_row_offset, 0}, {h_row_offset + w_lanes, d});
+        return mx::concatenate({mx::astype(s_rnn, mx::bfloat16), w1_tok, hk, f_rnn}, -1);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_rnn_pack",
+        {"s_rnn", "w1", "prev_tok", "h_draft", "f_rnn", "dims"},
+        {"inp"},
+        R"metal(
+        const uint rank = uint(dims[0]);
+        const uint d = uint(dims[1]);
+        const int vocab = dims[2];
+        const uint h_row_offset = uint(dims[3]);
+        const uint total_cols = 2u * rank + 2u * d;
+        const uint col4 = uint(thread_position_in_grid.x) * 4u;
+        const uint w = uint(thread_position_in_grid.y);
+        if (col4 >= total_cols) return;
+
+        packed_bfloat4 val;
+        if (col4 < rank) {
+            const float4 sv = float4(*(const device packed_float4*)(s_rnn + size_t(w) * size_t(rank) + col4));
+            val = packed_bfloat4(bfloat16_t(sv.x), bfloat16_t(sv.y), bfloat16_t(sv.z), bfloat16_t(sv.w));
+        } else if (col4 < 2u * rank) {
+            int tok = prev_tok[w];
+            if (tok < 0) tok += vocab;
+            tok = clamp(tok, 0, vocab - 1);
+            val = *(const device packed_bfloat4*)(w1 + size_t(tok) * size_t(rank) + (col4 - rank));
+        } else if (col4 < 2u * rank + d) {
+            val = *(const device packed_bfloat4*)(
+                h_draft + size_t(h_row_offset + w) * size_t(d) + (col4 - 2u * rank));
+        } else {
+            val = *(const device packed_bfloat4*)(
+                f_rnn + size_t(w) * size_t(d) + (col4 - 2u * rank - d));
+        }
+        *(device packed_bfloat4*)(inp + size_t(w) * size_t(total_cols) + col4) = val;
+        )metal");
+
+    Array s_c = vf::is_known_row_contiguous(s_rnn) ? s_rnn : mx::contiguous(s_rnn);
+    Array w1_c = vf::is_known_row_contiguous(markov_w1) ? markov_w1 : mx::contiguous(markov_w1);
+    Array tok_c = vf::is_known_row_contiguous(prev_tok) ? prev_tok : mx::contiguous(prev_tok);
+    Array h_c = vf::is_known_row_contiguous(h_draft) ? h_draft : mx::contiguous(h_draft);
+    Array f_c = vf::is_known_row_contiguous(f_rnn) ? f_rnn : mx::contiguous(f_rnn);
+    const int total_cols = 2 * rank + 2 * d;
+    const int n_quads = total_cols / 4;
+    const int tg_x = std::min(n_quads, 256);
+    const int32_t dims_buf[] = {rank, d, vocab, h_row_offset};
+    ++markov_rnn_fused_calls;
+    return kernel({s_c, w1_c, tok_c, h_c, f_c, Array(dims_buf, {4}, mx::int32)},
+                  {{w_lanes, total_cols}}, {mx::bfloat16},
+                  {n_quads, w_lanes, 1}, {tg_x, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Fused Markov RNN gate update: fuses + rnn_bias, 3-way split, sigmoid, 2x tanh,
+// s_next = gate * s_prev + (1 - gate) * tanh(c), and latent = bf16(tanh(o)).
+inline std::pair<Array, Array> inkling2_markov_rnn_step_metal(const Array& proj_raw,
+                                                              const Array& rnn_bias_f32,
+                                                              const Array& s_prev) {
+    const int w_lanes = s_prev.shape(0);
+    const int rank = s_prev.shape(1);
+    if (w_lanes == 0) {
+        return {mx::zeros({0, rank}, mx::float32), mx::zeros({0, rank}, mx::bfloat16)};
+    }
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        proj_raw.dtype() != mx::float32 || rnn_bias_f32.dtype() != mx::float32 ||
+        s_prev.dtype() != mx::float32 || rank <= 0 || proj_raw.shape(1) != 3 * rank) {
+        Array proj = proj_raw + mx::reshape(rnn_bias_f32, {1, 3 * rank});
+        Array g_part = mx::slice(proj, {0, 0}, {w_lanes, rank});
+        Array c_part = mx::slice(proj, {0, rank}, {w_lanes, 2 * rank});
+        Array o_part = mx::slice(proj, {0, 2 * rank}, {w_lanes, 3 * rank});
+        Array gate = mx::sigmoid(g_part);
+        Array s_next = gate * s_prev + (Array(1.0f, mx::float32) - gate) * mx::tanh(c_part);
+        Array latent = mx::astype(mx::tanh(o_part), mx::bfloat16);
+        return {std::move(s_next), std::move(latent)};
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_rnn_step",
+        {"proj", "bias", "s_prev", "dims"},
+        {"s_next", "latent"},
+        R"metal(
+        const uint rank = uint(dims[0]);
+        const uint col = uint(thread_position_in_grid.x);
+        const uint w = uint(thread_position_in_grid.y);
+        if (col >= rank) return;
+        const size_t p_base = size_t(w) * size_t(3u * rank);
+        const size_t s_idx = size_t(w) * size_t(rank) + col;
+        const float2 res = rnn_step_exact(
+            proj[p_base + col], bias[col],
+            proj[p_base + rank + col], bias[rank + col],
+            proj[p_base + 2u * rank + col], bias[2u * rank + col],
+            s_prev[s_idx]);
+        s_next[s_idx] = res.x;
+        latent[s_idx] = bfloat16_t(res.y);
+        )metal",
+        R"metal(
+inline float vf_inkling2_sigmoid_f32(float x) {
+    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : 1.0f - y;
+}
+inline float2 rnn_step_exact(float pg, float bg, float pc, float bc, float po, float bo, float s_old) {
+#pragma clang fp reassociate(off) contract(off)
+    const float g = pg + bg;
+    const float c = pc + bc;
+    const float o = po + bo;
+    const float gate = vf_inkling2_sigmoid_f32(g);
+    const float c_tanh = metal::precise::tanh(c);
+    const float o_tanh = metal::precise::tanh(o);
+    const float s_val = (gate * s_old) + ((1.0f - gate) * c_tanh);
+    return float2(s_val, o_tanh);
+}
+)metal");
+
+    Array proj_c = vf::is_known_row_contiguous(proj_raw) ? proj_raw : mx::contiguous(proj_raw);
+    Array bias_c = vf::is_known_row_contiguous(rnn_bias_f32) ? rnn_bias_f32 : mx::contiguous(rnn_bias_f32);
+    Array s_c = vf::is_known_row_contiguous(s_prev) ? s_prev : mx::contiguous(s_prev);
+    const int tg_x = std::min(rank, 256);
+    const int32_t dims_buf[] = {rank};
+    ++markov_rnn_fused_calls;
+    auto out = kernel({proj_c, mx::reshape(bias_c, {3 * rank}), s_c, Array(dims_buf, {1}, mx::int32)},
+                      {{w_lanes, rank}, {w_lanes, rank}}, {mx::float32, mx::bfloat16},
+                      {rank, w_lanes, 1}, {tg_x, 1, 1}, {}, std::nullopt, false, {});
+    return {std::move(out[0]), std::move(out[1])};
+}
+
+// Fused Markov RNN input packer + row-exact BF16 projection: gathers w1[prev_tok],
+// casts s_rnn FP32->BF16, slices h_draft[h_row_offset..+W], and computes
+// {s_bf16, w1_tok, hk, f_rnn} @ rnn_proj_weight^T in one launch (0 B SRAM, 0-ULP).
+inline Array inkling2_markov_rnn_pack_proj_metal(const Array& s_rnn,
+                                                 const Array& markov_w1,
+                                                 const Array& prev_tok,
+                                                 const Array& h_draft,
+                                                 int h_row_offset,
+                                                 const Array& f_rnn,
+                                                 const Array& rnn_proj_weight) {
+    const int w_lanes = s_rnn.shape(0);
+    const int rank = s_rnn.shape(1);
+    const int d = f_rnn.shape(1);
+    const int vocab = markov_w1.shape(0);
+    const int n_out = rnn_proj_weight.shape(0);
+    if (w_lanes == 0) {
+        return mx::zeros({0, n_out}, mx::float32);
+    }
+    const int total_cols = 2 * rank + 2 * d;
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        w_lanes < 1 || w_lanes > 4 ||
+        s_rnn.dtype() != mx::float32 || markov_w1.dtype() != mx::bfloat16 ||
+        prev_tok.dtype() != mx::int32 || h_draft.dtype() != mx::bfloat16 ||
+        f_rnn.dtype() != mx::bfloat16 || rnn_proj_weight.dtype() != mx::bfloat16 ||
+        (rank % 4) != 0 || (d % 4) != 0 || rank <= 0 || d <= 0 || vocab <= 0 ||
+        rnn_proj_weight.ndim() != 2 || rnn_proj_weight.shape(1) != total_cols) {
+        Array inp = inkling2_markov_rnn_pack_metal(
+            s_rnn, markov_w1, prev_tok, h_draft, h_row_offset, f_rnn);
+        return linear_project(inp, rnn_proj_weight, true, mx::float32);
+    }
+
+    static const std::string proj_header = R"metal(
+template <int W_LANES>
+inline void markov_rnn_pack_proj_rows(const device float* s_rnn,
+                                      const device bfloat16_t* w1,
+                                      int4 toks_v,
+                                      const device bfloat16_t* h_draft,
+                                      const device bfloat16_t* f_rnn,
+                                      const device bfloat16_t* proj_w,
+                                      device float* out_proj,
+                                      int n_out, int rank, int d, int h_row_offset,
+                                      int row, int lid) {
+    const int total_cols = 2 * rank + 2 * d;
+    const int toks[4] = {toks_v.x, toks_v.y, toks_v.z, toks_v.w};
+    const device bfloat16_t* w_row = proj_w + size_t(row) * size_t(total_cols);
+    float acc[W_LANES];
+    #pragma unroll
+    for (int w = 0; w < W_LANES; ++w) {
+        acc[w] = 0.0f;
+    }
+    for (int k = lid * 4; k < total_cols; k += 128) {
+        const float4 wq = float4(*(const device packed_bfloat4*)(w_row + k));
+        #pragma unroll
+        for (int w = 0; w < W_LANES; ++w) {
+            float4 xv;
+            if (k < rank) {
+                const float4 sv = float4(*(const device packed_float4*)(s_rnn + size_t(w) * size_t(rank) + k));
+                xv = float4(float(bfloat16_t(sv.x)), float(bfloat16_t(sv.y)),
+                            float(bfloat16_t(sv.z)), float(bfloat16_t(sv.w)));
+            } else if (k < 2 * rank) {
+                xv = float4(*(const device packed_bfloat4*)(w1 + size_t(toks[w]) * size_t(rank) + (k - rank)));
+            } else if (k < 2 * rank + d) {
+                xv = float4(*(const device packed_bfloat4*)(
+                    h_draft + size_t(h_row_offset + w) * size_t(d) + (k - 2 * rank)));
+            } else {
+                xv = float4(*(const device packed_bfloat4*)(
+                    f_rnn + size_t(w) * size_t(d) + (k - 2 * rank - d)));
+            }
+            acc[w] += dot(xv, wq);
+        }
+    }
+    #pragma unroll
+    for (int w = 0; w < W_LANES; ++w) {
+        const float total = simd_sum(acc[w]);
+        if (lid == 0) {
+            out_proj[size_t(w) * size_t(n_out) + size_t(row)] = total;
+        }
+    }
+}
+)metal";
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_rnn_pack_proj",
+        {"s_rnn", "w1", "prev_tok", "h_draft", "f_rnn", "proj_w", "dims"},
+        {"out_proj"},
+        R"metal(
+        const int n_out = dims[0];
+        const int rank = dims[1];
+        const int d = dims[2];
+        const int vocab = dims[3];
+        const int h_row_offset = dims[4];
+        const int count = dims[5];
+        const int lid = int(thread_index_in_simdgroup);
+        const int row = int(threadgroup_position_in_grid.y) * 4 + int(simdgroup_index_in_threadgroup);
+        if (row >= n_out) return;
+        const auto norm_tok = [&](int w) {
+            int t = (w < count) ? prev_tok[w] : 0;
+            if (t < 0) t += vocab;
+            return clamp(t, 0, vocab - 1);
+        };
+        const int4 toks_v = int4(norm_tok(0), norm_tok(1), norm_tok(2), norm_tok(3));
+        )metal" + select_unrolled(1, 4, "markov_rnn_pack_proj_rows", "",
+                                  "s_rnn, w1, toks_v, h_draft, f_rnn, proj_w, out_proj, "
+                                  "n_out, rank, d, h_row_offset, row, lid"),
+        proj_header, true);
+
+    Array s_c = vf::is_known_row_contiguous(s_rnn) ? s_rnn : mx::contiguous(s_rnn);
+    Array w1_c = vf::is_known_row_contiguous(markov_w1) ? markov_w1 : mx::contiguous(markov_w1);
+    Array tok_c = vf::is_known_row_contiguous(prev_tok) ? prev_tok : mx::contiguous(prev_tok);
+    Array h_c = vf::is_known_row_contiguous(h_draft) ? h_draft : mx::contiguous(h_draft);
+    Array f_c = vf::is_known_row_contiguous(f_rnn) ? f_rnn : mx::contiguous(f_rnn);
+    Array pw_c = vf::is_known_row_contiguous(rnn_proj_weight) ? rnn_proj_weight : mx::contiguous(rnn_proj_weight);
+
+    constexpr int sg = 4;
+    const int num_tgs_y = (n_out + sg - 1) / sg;
+    const int32_t dims_buf[] = {n_out, rank, d, vocab, h_row_offset, w_lanes};
+    ++markov_rnn_fused_calls;
+    return kernel({s_c, w1_c, tok_c, h_c, f_c, pw_c, Array(dims_buf, {6}, mx::int32)},
+                  {{w_lanes, n_out}}, {mx::float32},
+                  {32, num_tgs_y * sg, 1}, {32, sg, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Fused Markov RNN gate update + Top-256 shortlist certification in a single launch (rank == 256):
+// writes s_next [W, 256] FP32, latent [W, 256] BF16 (for rare fallback), and candidate [W, 4] U32.
+inline std::tuple<Array, Array, Array> inkling2_markov_rnn_step_shortlist_winner_metal(
+    const Array& proj_raw,
+    const Array& rnn_bias_f32,
+    const Array& s_prev,
+    const Array& fold_b,
+    const Array& fold_w,
+    const Inkling2MarkovShortlist& shortlist,
+    int row_offset) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_markov_rnn_step_shortlist",
+        {"proj", "bias", "s_prev", "base", "fold_b", "fold_w", "ids", "limits", "head_norm", "dims"},
+        {"s_next", "latent", "candidate"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint base_stride = uint(dims[1]);
+        const uint row_offset = uint(dims[2]);
+        const uint w = threadgroup_position_in_grid.y;
+        const uint row = row_offset + w;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint tid = sg * 32u + lid;
+
+        threadgroup bfloat16_t tg_lat[256];
+        {
+            const size_t p_base = size_t(w) * 768u;
+            const size_t s_idx = size_t(w) * 256u + tid;
+            const float2 res = step_sl_rnn_exact(
+                proj[p_base + tid], bias[tid],
+                proj[p_base + 256u + tid], bias[256u + tid],
+                proj[p_base + 512u + tid], bias[512u + tid],
+                s_prev[s_idx]);
+            const bfloat16_t lat_bf = bfloat16_t(res.y);
+            s_next[s_idx] = res.x;
+            latent[s_idx] = lat_bf;
+            tg_lat[tid] = lat_bf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 l0 = float4(float(tg_lat[lid * 4u + 0u]), float(tg_lat[lid * 4u + 1u]),
+                                 float(tg_lat[lid * 4u + 2u]), float(tg_lat[lid * 4u + 3u]));
+        const float4 l1 = float4(float(tg_lat[lid * 4u + 128u + 0u]), float(tg_lat[lid * 4u + 128u + 1u]),
+                                 float(tg_lat[lid * 4u + 128u + 2u]), float(tg_lat[lid * 4u + 128u + 3u]));
+        const float norm2 = simd_sum(dot(l0, l0) + dot(l1, l1));
+        const float bias_bound = (sqrt(norm2) + 4.0e-18f) * head_norm[0] * 1.0078125f;
+        const auto is_fin = [](float y) { return (as_type<uint>(y) & 0x7f800000u) != 0x7f800000u; };
+        bool ok = is_fin(norm2) && bias_bound < 3.38953139e38f &&
+                  is_fin(limits[row * 2u + 1u] + bias_bound);
+
+        float best = -INFINITY;
+        uint index = vocab;
+        for (uint j = sg; j < 256u; j += 8u) {
+            const uint id = ids[row * 256u + j];
+            const device bfloat16_t* w_row = fold_w + size_t(id) * 256u;
+            const float4 w0 = float4(*(const device packed_bfloat4*)(w_row + lid * 4u));
+            const float4 w1 = float4(*(const device packed_bfloat4*)(w_row + lid * 4u + 128u));
+            float acc = 0.0f;
+            acc += dot(l0, w0);
+            acc += dot(l1, w1);
+            const float delta = simd_sum(acc);
+            if (lid == 0u) {
+                const float score = step_sl_add3(base[size_t(row) * size_t(base_stride) + id],
+                                                 fold_b[id], delta);
+                ok &= is_fin(score);
+                if (score > best || (score == best && id < index)) {
+                    best = score;
+                    index = id;
+                }
+            }
+        }
+        threadgroup float scores[8];
+        threadgroup uint indices[8];
+        threadgroup uint valid[8];
+        if (lid == 0u) {
+            scores[sg] = best;
+            indices[sg] = index;
+            valid[sg] = uint(ok);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lid == 0u) {
+            for (uint i = 1u; i < 8u; ++i) {
+                ok &= (valid[i] != 0u);
+                if (scores[i] > best || (scores[i] == best && indices[i] < index)) {
+                    best = scores[i];
+                    index = indices[i];
+                }
+            }
+            const uint base_out = w * 4u;
+            candidate[base_out + 0u] = !ok ? 0u : (best > limits[row * 2u] + bias_bound ? 1u : 2u);
+            candidate[base_out + 1u] = index;
+            candidate[base_out + 2u] = as_type<uint>(best);
+            candidate[base_out + 3u] = as_type<uint>(bias_bound);
+        }
+        )metal",
+        R"metal(
+inline float step_sl_sigmoid_f32(float x) {
+    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : 1.0f - y;
+}
+inline float2 step_sl_rnn_exact(float pg, float bg, float pc, float bc, float po, float bo, float s_old) {
+#pragma clang fp reassociate(off) contract(off)
+    const float g = pg + bg;
+    const float c = pc + bc;
+    const float o = po + bo;
+    const float gate = step_sl_sigmoid_f32(g);
+    const float c_tanh = metal::precise::tanh(c);
+    const float o_tanh = metal::precise::tanh(o);
+    const float s_val = (gate * s_old) + ((1.0f - gate) * c_tanh);
+    return float2(s_val, o_tanh);
+}
+inline float step_sl_add3(float a, float b, float c) {
+#pragma clang fp reassociate(off) contract(off)
+    return (a + b) + c;
+}
+)metal");
+
+    const int w_lanes = s_prev.shape(0);
+    Array proj_c = vf::is_known_row_contiguous(proj_raw) ? proj_raw : mx::contiguous(proj_raw);
+    Array bias_c = vf::is_known_row_contiguous(rnn_bias_f32) ? rnn_bias_f32 : mx::contiguous(rnn_bias_f32);
+    Array s_c = vf::is_known_row_contiguous(s_prev) ? s_prev : mx::contiguous(s_prev);
+    Array fb_c = vf::is_known_row_contiguous(fold_b) ? fold_b : mx::contiguous(fold_b);
+    Array fw_c = vf::is_known_row_contiguous(fold_w) ? fold_w : mx::contiguous(fold_w);
+    const int32_t dims_buf[] = {shortlist.vocab, shortlist.base_stride, row_offset};
+    ++markov_rnn_fused_calls;
+    auto out = kernel(
+        {proj_c, mx::reshape(bias_c, {768}), s_c, shortlist.base_logits, fb_c, fw_c,
+         shortlist.tokens, shortlist.limits, shortlist.head_norm, Array(dims_buf, {3}, mx::int32)},
+        {{w_lanes, 256}, {w_lanes, 256}, {w_lanes, 4}},
+        {mx::float32, mx::bfloat16, mx::uint32},
+        {256, w_lanes, 1}, {256, 1, 1}, {}, std::nullopt, false, {});
+    return {std::move(out[0]), std::move(out[1]), std::move(out[2])};
 }
 
 // Run DSpark 3-layer draft forward + zero-sync Markov RNN head to propose up to block_size - 1 tokens.
@@ -914,16 +1656,15 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
     // Markov RNN head: precomputed fuse_alpha[3] mixes the 4 last target hidden states.
     const float* rnn_alpha = mtp.fuse_alpha.data() + 3 * 4;
     const auto& last_h = session.last_target_hiddens();
-    Array f_mix = mx::astype(last_h[0], mx::float32) * Array(rnn_alpha[0], mx::float32);
-    for (int s = 1; s < 4; ++s) {
-        f_mix = f_mix + mx::astype(last_h[static_cast<size_t>(s)], mx::float32) *
-                        Array(rnn_alpha[s], mx::float32);
-    }
-    Array f_rnn = rms_norm_v2(f_mix, mtp.markov_dflare_norm, cfg.rms_norm_eps);  // [1, D]
+    Array f_rnn = mtp_fuse4_rms_norm_metal(
+        last_h[0], last_h[1], last_h[2], last_h[3],
+        rnn_alpha, mtp.markov_dflare_norm, cfg.rms_norm_eps);  // [1, D]
 
     const int rank = cfg.mtp_markov_rank;
     Array s_rnn = mx::zeros({1, rank}, mx::float32);
-    Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {1, 3 * rank});
+    Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {3 * rank});
+    const auto shortlist = inkling2_markov_shortlist(
+        base_logits, mtp.fold_b, mtp.fold_w, cfg.unpadded_vocab_size);
 
     // Zero-sync GPU loop: chain prev_tok_arr directly without per-step mx::eval.
     Array prev_tok_arr = anchor_idx;
@@ -931,21 +1672,27 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
     draft_args.reserve(static_cast<size_t>(req_k));
 
     for (int k = 1; k <= req_k; ++k) {
-        Array w1_tok = mx::take(mtp.markov_w1, prev_tok_arr, 0);  // [1, rank] BF16
-        Array hk = mx::slice(h_draft_tail, {k - 1, 0}, {k, d});   // [1, D] BF16
-        Array inp = mx::concatenate({mx::astype(s_rnn, mx::bfloat16), w1_tok, hk, f_rnn}, -1);
-        Array proj = linear_project(inp, mtp.markov_rnn_proj_weight, true, mx::float32) + rnn_bias;
-
-        Array g_part = mx::slice(proj, {0, 0}, {1, rank});
-        Array c_part = mx::slice(proj, {0, rank}, {1, 2 * rank});
-        Array o_part = mx::slice(proj, {0, 2 * rank}, {1, 3 * rank});
-
-        Array gate = mx::sigmoid(g_part);
-        s_rnn = gate * s_rnn + (Array(1.0f, mx::float32) - gate) * mx::tanh(c_part);
-        Array latent = mx::astype(mx::tanh(o_part), mx::bfloat16);
-
-        Array base_k = mx::slice(base_logits, {k - 1, 0}, {k, cfg.unpadded_vocab_size});
-        prev_tok_arr = inkling2_markov_fused_argmax_metal(base_k, mtp.fold_b, latent, mtp.fold_w);
+        Array proj_raw = inkling2_markov_rnn_pack_proj_metal(
+            s_rnn, mtp.markov_w1, prev_tok_arr, h_draft_tail, k - 1, f_rnn,
+            mtp.markov_rnn_proj_weight);
+        if (shortlist && mtp_fuse_enabled() && rank == 256) {
+            Array latent(0.0f);
+            Array cand(0.0f);
+            std::tie(s_rnn, latent, cand) = inkling2_markov_rnn_step_shortlist_winner_metal(
+                proj_raw, rnn_bias, s_rnn, mtp.fold_b, mtp.fold_w, *shortlist, k - 1);
+            prev_tok_arr = inkling2_markov_fused_argmax_metal(
+                shortlist->base_logits, mtp.fold_b, latent, mtp.fold_w, &*shortlist, k - 1, &cand);
+        } else {
+            Array latent(0.0f);
+            std::tie(s_rnn, latent) = inkling2_markov_rnn_step_metal(proj_raw, rnn_bias, s_rnn);
+            if (shortlist) {
+                prev_tok_arr = inkling2_markov_fused_argmax_metal(
+                    shortlist->base_logits, mtp.fold_b, latent, mtp.fold_w, &*shortlist, k - 1);
+            } else {
+                Array base_k = mx::slice(base_logits, {k - 1, 0}, {k, cfg.unpadded_vocab_size});
+                prev_tok_arr = inkling2_markov_fused_argmax_metal(base_k, mtp.fold_b, latent, mtp.fold_w);
+            }
+        }
         draft_args.push_back(prev_tok_arr);
     }
 
@@ -1078,44 +1825,55 @@ inline std::vector<MtpDraftResult> forward_mtp_propose_batch(
 
     // Markov RNN head: precomputed fuse_alpha[3] mixes each lane's 4 last target hidden states.
     const float* rnn_alpha = mtp.fuse_alpha.data() + 3 * 4;
-    std::vector<Array> f_parts;
-    f_parts.reserve(static_cast<size_t>(w_lanes));
-    for (int i = 0; i < w_lanes; ++i) {
-        const auto& last_h = lanes[static_cast<size_t>(i)].session->last_target_hiddens();
-        Array f_mix = mx::astype(last_h[0], mx::float32) * Array(rnn_alpha[0], mx::float32);
-        for (int s = 1; s < 4; ++s) {
-            f_mix = f_mix + mx::astype(last_h[static_cast<size_t>(s)], mx::float32) *
-                            Array(rnn_alpha[s], mx::float32);
+    std::array<std::vector<Array>, 4> tap_lanes;
+    for (int s = 0; s < 4; ++s) {
+        tap_lanes[static_cast<size_t>(s)].reserve(static_cast<size_t>(w_lanes));
+        for (int i = 0; i < w_lanes; ++i) {
+            tap_lanes[static_cast<size_t>(s)].push_back(
+                lanes[static_cast<size_t>(i)].session->last_target_hiddens()[static_cast<size_t>(s)]);
         }
-        f_parts.push_back(rms_norm_v2(f_mix, mtp.markov_dflare_norm, cfg.rms_norm_eps));
     }
-    Array f_rnn = mx::concatenate(std::move(f_parts), 0);  // [W, D]
+    Array f_rnn = mtp_fuse4_rms_norm_metal(
+        mx::concatenate(std::move(tap_lanes[0]), 0),
+        mx::concatenate(std::move(tap_lanes[1]), 0),
+        mx::concatenate(std::move(tap_lanes[2]), 0),
+        mx::concatenate(std::move(tap_lanes[3]), 0),
+        rnn_alpha, mtp.markov_dflare_norm, cfg.rms_norm_eps);  // [W, D]
 
     const int rank = cfg.mtp_markov_rank;
     Array s_rnn = mx::zeros({w_lanes, rank}, mx::float32);
-    Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {1, 3 * rank});
+    Array rnn_bias = mx::reshape(mx::astype(mtp.markov_rnn_proj_bias, mx::float32), {3 * rank});
+    const auto shortlist = inkling2_markov_shortlist(
+        base_logits_step_major, mtp.fold_b, mtp.fold_w, cfg.unpadded_vocab_size);
 
     Array prev_tok_arr = anchor_idx;  // [W]
     std::vector<Array> draft_args;
     draft_args.reserve(static_cast<size_t>(max_k));
 
     for (int k = 1; k <= max_k; ++k) {
-        Array w1_tok = mx::take(mtp.markov_w1, prev_tok_arr, 0);  // [W, rank] BF16
-        Array hk = mx::slice(h_draft_step_major, {(k - 1) * w_lanes, 0}, {k * w_lanes, d});  // [W, D]
-        Array inp = mx::concatenate({mx::astype(s_rnn, mx::bfloat16), w1_tok, hk, f_rnn}, -1);
-        Array proj = linear_project(inp, mtp.markov_rnn_proj_weight, true, mx::float32) + rnn_bias;
-
-        Array g_part = mx::slice(proj, {0, 0}, {w_lanes, rank});
-        Array c_part = mx::slice(proj, {0, rank}, {w_lanes, 2 * rank});
-        Array o_part = mx::slice(proj, {0, 2 * rank}, {w_lanes, 3 * rank});
-
-        Array gate = mx::sigmoid(g_part);
-        s_rnn = gate * s_rnn + (Array(1.0f, mx::float32) - gate) * mx::tanh(c_part);
-        Array latent = mx::astype(mx::tanh(o_part), mx::bfloat16);
-
-        Array base_k = mx::slice(
-            base_logits_step_major, {(k - 1) * w_lanes, 0}, {k * w_lanes, cfg.unpadded_vocab_size});
-        prev_tok_arr = inkling2_markov_fused_argmax_metal(base_k, mtp.fold_b, latent, mtp.fold_w);
+        const int row_off = (k - 1) * w_lanes;
+        Array proj_raw = inkling2_markov_rnn_pack_proj_metal(
+            s_rnn, mtp.markov_w1, prev_tok_arr, h_draft_step_major, row_off, f_rnn,
+            mtp.markov_rnn_proj_weight);
+        if (shortlist && mtp_fuse_enabled() && rank == 256) {
+            Array latent(0.0f);
+            Array cand(0.0f);
+            std::tie(s_rnn, latent, cand) = inkling2_markov_rnn_step_shortlist_winner_metal(
+                proj_raw, rnn_bias, s_rnn, mtp.fold_b, mtp.fold_w, *shortlist, row_off);
+            prev_tok_arr = inkling2_markov_fused_argmax_metal(
+                shortlist->base_logits, mtp.fold_b, latent, mtp.fold_w, &*shortlist, row_off, &cand);
+        } else {
+            Array latent(0.0f);
+            std::tie(s_rnn, latent) = inkling2_markov_rnn_step_metal(proj_raw, rnn_bias, s_rnn);
+            if (shortlist) {
+                prev_tok_arr = inkling2_markov_fused_argmax_metal(
+                    shortlist->base_logits, mtp.fold_b, latent, mtp.fold_w, &*shortlist, row_off);
+            } else {
+                Array base_k = mx::slice(
+                    base_logits_step_major, {row_off, 0}, {k * w_lanes, cfg.unpadded_vocab_size});
+                prev_tok_arr = inkling2_markov_fused_argmax_metal(base_k, mtp.fold_b, latent, mtp.fold_w);
+            }
+        }
         draft_args.push_back(mx::reshape(prev_tok_arr, {1, w_lanes}));
     }
 

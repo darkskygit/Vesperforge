@@ -1650,6 +1650,210 @@ void test_mtp_noncausal_and_fused_markov_argmax() {
               << " markov_7step_0ulp=1)\n";
 }
 
+void test_markov_shortlist_and_fused_rnn() {
+    std::mt19937 rng(4707);
+    constexpr int vocab = 2048;
+    constexpr int padded_vocab = 2112;
+    constexpr int rank = 256;
+    constexpr int d = 512;
+    constexpr int w_lanes = 4;
+
+    // Helper: produce an evaluated 1D flat 4B-offset slice (offset() == 4u) reshaped to `shape`.
+    auto make_offset4 = [](const Array& src) -> Array {
+        const size_t elem_bytes = src.itemsize();
+        const int pad_elems = static_cast<int>(4u / elem_bytes);
+        Array flat = mx::reshape(src, {static_cast<int>(src.size())});
+        Array pad = mx::zeros({pad_elems}, src.dtype());
+        Array big = mx::concatenate({pad, flat}, 0);
+        mx::eval(big);
+        Array sliced = mx::slice(big, {pad_elems}, {pad_elems + static_cast<int>(src.size())});
+        Array shaped = mx::reshape(sliced, src.shape());
+        mx::eval(shaped);
+        check(shaped.offset() == 4u, "expected 4-byte slice offset");
+        return shaped;
+    };
+
+    auto bit_equal = [](const Array& a, const Array& b) -> bool {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Real evaluated 1D flat 4B slice (offset() == 4u) + padded_vocab > vocab zero-copy 0-ULP.
+    {
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> base_buf(static_cast<size_t>(w_lanes) * padded_vocab);
+        for (float& v : base_buf) v = nd(rng);
+        for (int w = 0; w < w_lanes; ++w) {
+            base_buf[static_cast<size_t>(w) * padded_vocab + 100 + w * 400] = 24.0f;
+        }
+        Array base_pad = make_offset4(Array(base_buf.data(), {w_lanes, padded_vocab}, mx::float32));
+        Array fold_b = make_offset4(rand_f32({vocab}, rng, 0.4f));
+        Array fold_w = make_offset4(rand_bf16({vocab, rank}, rng, 0.04f));
+        Array latent = make_offset4(rand_bf16({w_lanes, rank}, rng, 0.3f));
+
+        Array s_rnn = make_offset4(rand_f32({w_lanes, rank}, rng, 0.5f));
+        Array markov_w1 = make_offset4(rand_bf16({vocab, rank}, rng, 0.05f));
+        Array h_draft = make_offset4(rand_bf16({w_lanes * 2, d}, rng, 0.2f));
+        Array f_rnn = make_offset4(rand_bf16({w_lanes, d}, rng, 0.2f));
+        Array rnn_proj_w = make_offset4(rand_bf16({3 * rank, 2 * rank + 2 * d}, rng, 0.03f));
+        Array rnn_bias = make_offset4(rand_f32({3 * rank}, rng, 0.1f));
+        const int32_t tok_vals[w_lanes] = {0, 17, vocab - 1, -1};
+        Array prev_tok(tok_vals, {w_lanes}, mx::int32);
+        mx::eval(prev_tok);
+
+        // Verify fused pack + pack_proj + rnn_step + step_shortlist_winner against stock MLX at 0-ULP.
+        Array w1_tok_ref = mx::take(markov_w1, prev_tok, 0);
+        Array hk_ref = mx::slice(h_draft, {w_lanes, 0}, {2 * w_lanes, d});
+        Array inp_ref = mx::concatenate({mx::astype(s_rnn, mx::bfloat16), w1_tok_ref, hk_ref, f_rnn}, -1);
+        Array proj_raw_ref = linear_project(inp_ref, rnn_proj_w, true, mx::float32);
+        Array proj_ref = proj_raw_ref + mx::reshape(rnn_bias, {1, 3 * rank});
+        Array g_ref = mx::slice(proj_ref, {0, 0}, {w_lanes, rank});
+        Array c_ref = mx::slice(proj_ref, {0, rank}, {w_lanes, 2 * rank});
+        Array o_ref = mx::slice(proj_ref, {0, 2 * rank}, {w_lanes, 3 * rank});
+        Array gate_ref = mx::sigmoid(g_ref);
+        Array s_next_ref = gate_ref * s_rnn + (Array(1.0f, mx::float32) - gate_ref) * mx::tanh(c_ref);
+        Array lat_ref = mx::astype(mx::tanh(o_ref), mx::bfloat16);
+
+        const uint64_t rnn_before = markov_rnn_fused_calls;
+        Array inp_got = inkling2_markov_rnn_pack_metal(s_rnn, markov_w1, prev_tok, h_draft, w_lanes, f_rnn);
+        check(bit_equal(inp_got, inp_ref), "markov_rnn_pack offset()==4u 0-ULP mismatch");
+
+        Array proj_got = inkling2_markov_rnn_pack_proj_metal(
+            s_rnn, markov_w1, prev_tok, h_draft, w_lanes, f_rnn, rnn_proj_w);
+        check(bit_equal(proj_got, proj_raw_ref), "markov_rnn_pack_proj offset()==4u 0-ULP mismatch");
+
+        auto [s_step_got, lat_step_got] = inkling2_markov_rnn_step_metal(proj_got, rnn_bias, s_rnn);
+        check(bit_equal(s_step_got, s_next_ref), "markov_rnn_step s_next offset()==4u 0-ULP mismatch");
+        check(bit_equal(lat_step_got, lat_ref), "markov_rnn_step latent offset()==4u 0-ULP mismatch");
+
+        auto sl = inkling2_markov_shortlist(base_pad, fold_b, fold_w, vocab);
+        check(sl.has_value(), "expected shortlist to be active for vocab=2048 rank=256");
+        check(sl->base_stride == padded_vocab, "shortlist must keep padded base_stride without copy");
+        check(sl->base_logits.offset() == 4u, "shortlist must keep zero-copy offset()==4u base_logits");
+
+        auto [s_sl_got, lat_sl_got, cand_got] = inkling2_markov_rnn_step_shortlist_winner_metal(
+            proj_got, rnn_bias, s_rnn, fold_b, fold_w, *sl, 0);
+        check(bit_equal(s_sl_got, s_next_ref), "markov_rnn_step_shortlist s_next 0-ULP mismatch");
+        check(bit_equal(lat_sl_got, lat_ref), "markov_rnn_step_shortlist latent 0-ULP mismatch");
+        check(markov_rnn_fused_calls > rnn_before, "markov_rnn_fused_calls did not increment");
+
+        mx::eval(cand_got);
+        const uint32_t* cptr = cand_got.data<uint32_t>();
+        for (int w = 0; w < w_lanes; ++w) {
+            check(cptr[w * 4] == 1u, "expected shortlist certification on peaked lane " + std::to_string(w));
+        }
+
+        const uint64_t sl_before = markov_shortlist_calls;
+        Array tok_sl = inkling2_markov_fused_argmax_metal(
+            sl->base_logits, fold_b, lat_sl_got, fold_w, &*sl, 0, &cand_got);
+        check(markov_shortlist_calls == sl_before + 1, "markov_shortlist_calls did not increment by 1");
+        Array base_unpad = mx::slice(base_pad, {0, 0}, {w_lanes, vocab});
+        Array tok_full = inkling2_markov_fused_argmax_metal(base_unpad, fold_b, lat_sl_got, fold_w);
+        check(bit_equal(tok_sl, tok_full), "shortlist argmax offset()==4u 0-ULP mismatch vs full scan");
+    }
+
+    // 2. Non-finite isolation (qNaN, +Inf, -Inf, -0.0f) and exact cross-interval tie-breaking.
+    {
+        std::vector<float> base_buf(static_cast<size_t>(w_lanes) * vocab, -1.0f);
+        // Lane 0: finite clear peak at 311.
+        base_buf[0 * vocab + 311] = 20.0f;
+        // Lane 1: qNaN injected at 700, finite peak at 500.
+        base_buf[1 * vocab + 500] = 18.0f;
+        base_buf[1 * vocab + 700] = std::numeric_limits<float>::quiet_NaN();
+        // Lane 2: +Inf at 900 and 1200 (lowest-ID +Inf must win), -Inf at 42.
+        base_buf[2 * vocab + 900] = std::numeric_limits<float>::infinity();
+        base_buf[2 * vocab + 1200] = std::numeric_limits<float>::infinity();
+        base_buf[2 * vocab + 42] = -std::numeric_limits<float>::infinity();
+        // Lane 3: exact tie across intervals with -0.0f vs +0.0f (lowest ID 13 must win).
+        for (int v = 0; v < vocab; ++v) base_buf[3 * vocab + v] = -5.0f;
+        base_buf[3 * vocab + 13] = -0.0f;
+        base_buf[3 * vocab + 14] = 0.0f;
+        base_buf[3 * vocab + 1025] = 0.0f;
+
+        Array base_nf(base_buf.data(), {w_lanes, vocab}, mx::float32);
+        Array fold_b = mx::zeros({vocab}, mx::float32);
+        Array fold_w = mx::zeros({vocab, rank}, mx::bfloat16);
+        Array latent = mx::zeros({w_lanes, rank}, mx::bfloat16);
+        mx::eval({base_nf, fold_b, fold_w, latent});
+
+        auto sl = inkling2_markov_shortlist(base_nf, fold_b, fold_w, vocab);
+        check(sl.has_value(), "shortlist build failed on non-finite isolation test");
+        Array cand = inkling2_markov_shortlist_winner_metal(
+            sl->base_logits, fold_b, latent, fold_w, *sl, 0, w_lanes);
+        Array tok_sl = inkling2_markov_fused_argmax_metal(
+            sl->base_logits, fold_b, latent, fold_w, &*sl, 0, &cand);
+        Array tok_full = inkling2_markov_fused_argmax_metal(base_nf, fold_b, latent, fold_w);
+        mx::eval({cand, tok_sl, tok_full});
+
+        const uint32_t* cptr = cand.data<uint32_t>();
+        check(cptr[0 * 4] == 1u, "lane 0 finite peak must certify without cross-lane contamination");
+        check(cptr[1 * 4] == 0u, "lane 1 qNaN must reject shortlist certification");
+        check(cptr[2 * 4] == 0u, "lane 2 +-Inf must reject shortlist certification");
+        check(cptr[3 * 4] == 2u, "lane 3 exact tie must not certify shortlist");
+        check(bit_equal(tok_sl, tok_full), "non-finite/tie shortlist fallback mismatch vs full scan");
+        const int32_t* tptr = tok_sl.data<int32_t>();
+        check(tptr[0] == 311, "lane 0 expected 311");
+        check(tptr[2] == 900, "lane 2 expected lowest-ID +Inf 900");
+        check(tptr[3] == 13, "lane 3 expected lowest-ID tie 13 (-0.0f == +0.0f)");
+    }
+
+    // 3. Fallback guards: W=0, vocab < 512, VESPERFORGE_INKLING2_MARKOV_SHORTLIST=0, CPU device.
+    {
+        Array empty_base = mx::zeros({0, vocab}, mx::float32);
+        Array empty_lat = mx::zeros({0, rank}, mx::bfloat16);
+        Array empty_s = mx::zeros({0, rank}, mx::float32);
+        Array empty_tok = mx::zeros({0}, mx::int32);
+        Array empty_h = mx::zeros({0, d}, mx::bfloat16);
+        Array empty_f = mx::zeros({0, d}, mx::bfloat16);
+        Array empty_proj = mx::zeros({0, 3 * rank}, mx::float32);
+        Array fb = mx::zeros({vocab}, mx::float32);
+        Array fw = mx::zeros({vocab, rank}, mx::bfloat16);
+        Array pw = mx::zeros({3 * rank, 2 * rank + 2 * d}, mx::bfloat16);
+        Array rb = mx::zeros({3 * rank}, mx::float32);
+
+        check(inkling2_markov_fused_argmax_metal(empty_base, fb, empty_lat, fw).shape(0) == 0,
+              "W=0 argmax must return empty");
+        check(inkling2_markov_rnn_pack_metal(empty_s, fw, empty_tok, empty_h, 0, empty_f).shape(0) == 0,
+              "W=0 rnn_pack must return empty");
+        check(inkling2_markov_rnn_pack_proj_metal(empty_s, fw, empty_tok, empty_h, 0, empty_f, pw).shape(0) == 0,
+              "W=0 rnn_pack_proj must return empty");
+        check(inkling2_markov_rnn_step_metal(empty_proj, rb, empty_s).first.shape(0) == 0,
+              "W=0 rnn_step must return empty");
+
+        // vocab < 512 must return nullopt shortlist.
+        Array small_b = mx::zeros({1, 256}, mx::float32);
+        Array small_fb = mx::zeros({256}, mx::float32);
+        Array small_fw = mx::zeros({256, rank}, mx::bfloat16);
+        check(!inkling2_markov_shortlist(small_b, small_fb, small_fw, 256).has_value(),
+              "vocab < 512 must disable shortlist");
+
+        // VESPERFORGE_INKLING2_MARKOV_SHORTLIST=0 must disable shortlist.
+        Array b1 = mx::zeros({1, vocab}, mx::float32);
+        setenv("VESPERFORGE_INKLING2_MARKOV_SHORTLIST", "0", 1);
+        check(!inkling2_markov_shortlist(b1, fb, fw, vocab).has_value(),
+              "VESPERFORGE_INKLING2_MARKOV_SHORTLIST=0 must disable shortlist");
+        unsetenv("VESPERFORGE_INKLING2_MARKOV_SHORTLIST");
+
+        // CPU device guard.
+        {
+            mx::Device prev_dev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            check(!inkling2_markov_shortlist(b1, fb, fw, vocab).has_value(),
+                  "CPU device must disable shortlist");
+            Array lat1 = mx::zeros({1, rank}, mx::bfloat16);
+            Array cpu_tok = inkling2_markov_fused_argmax_metal(b1, fb, lat1, fw);
+            mx::eval(cpu_tok);
+            check(cpu_tok.item<int32_t>() == 0, "CPU fallback argmax expected 0");
+            mx::set_default_device(prev_dev);
+        }
+    }
+
+    std::cout << "PASS: markov_shortlist_and_fused_rnn (offset4=0ulp, nan_tie=0ulp, guards=ok)\n";
+}
+
 // ---------------------------------------------------------------------------
 // Same-process ABBA Microbenchmark (--bench [--200k])
 // ---------------------------------------------------------------------------
@@ -2636,6 +2840,7 @@ int main(int argc, char** argv) {
     test_nax_remote_decode();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();
+    test_markov_shortlist_and_fused_rnn();
     std::cout << "ALL INKLING2 ATTENTION & MTP TESTS PASSED\n";
     if (bench) {
         run_benchmarks(include_200k);

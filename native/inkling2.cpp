@@ -1663,12 +1663,16 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t dual_kv = mtp_dual_kv_proj_calls;
         uint64_t pruned = mtp_prefill_pruned_chunks;
         uint64_t q_hits = cross_pass_q_cache_hits;
+        uint64_t shortlist = markov_shortlist_calls;
+        uint64_t rnn_fused = markov_rnn_fused_calls;
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
             mtp_dual_kv_proj_calls = dual_kv;
             mtp_prefill_pruned_chunks = pruned;
             cross_pass_q_cache_hits = q_hits;
+            markov_shortlist_calls = shortlist;
+            markov_rnn_fused_calls = rnn_fused;
         }
     } const restore;
     try {
@@ -1706,6 +1710,30 @@ void prewarm_decode(const Inkling2Model& model) {
             roots.push_back(inkling2_markov_fused_argmax_metal(
                 mx::zeros({1, vocab}, mx::float32), mx::zeros({vocab}, mx::float32),
                 mx::zeros({1, rank}, mx::bfloat16), mx::zeros({vocab, rank}, mx::bfloat16)));
+            const Array s_rnn = mx::zeros({1, rank}, mx::float32);
+            const Array prev_tok = mx::zeros({1}, mx::int32);
+            const Array w1_small = mx::zeros({vocab, rank}, mx::bfloat16);
+            const Array rnn_pw = mx::zeros({3 * rank, 2 * rank + 2 * cfg.hidden_size}, mx::bfloat16);
+            const Array rnn_b = mx::zeros({3 * rank}, mx::float32);
+            const Array rnn_proj = inkling2_markov_rnn_pack_proj_metal(
+                s_rnn, w1_small, prev_tok, h, 0, h, rnn_pw);
+            auto [s_next, lat_out] = inkling2_markov_rnn_step_metal(rnn_proj, rnn_b, s_rnn);
+            roots.push_back(std::move(s_next));
+            roots.push_back(std::move(lat_out));
+            if (rank == 256) {
+                constexpr int sl_vocab = 512;
+                const Array sl_base = mx::zeros({1, sl_vocab}, mx::float32);
+                const Array sl_fb = mx::zeros({sl_vocab}, mx::float32);
+                const Array sl_fw = mx::zeros({sl_vocab, 256}, mx::bfloat16);
+                if (const auto sl = inkling2_markov_shortlist(sl_base, sl_fb, sl_fw, sl_vocab)) {
+                    auto [sn, lo, cand] = inkling2_markov_rnn_step_shortlist_winner_metal(
+                        rnn_proj, rnn_b, s_rnn, sl_fb, sl_fw, *sl, 0);
+                    roots.push_back(std::move(sn));
+                    roots.push_back(std::move(lo));
+                    roots.push_back(inkling2_markov_fused_argmax_metal(
+                        sl->base_logits, sl_fb, mx::zeros({1, 256}, mx::bfloat16), sl_fw, &*sl, 0, &cand));
+                }
+            }
             // MLX takes a dense loop for the gate slices of one lane and a strided loop for more lanes.
             const Array gate = mx::zeros({1, rank}, mx::float32);
             roots.push_back(mx::sigmoid(gate));
