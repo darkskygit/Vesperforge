@@ -61,6 +61,29 @@ Array block_attn_res(const std::vector<Array>& blocks,
 
 namespace {
 
+Array block_attn_res_rms_norm_bf16(const std::vector<Array>& blocks,
+                                   const std::optional<Array>& partial,
+                                   const Array& query,
+                                   const Array& norm_weight,
+                                   float eps) {
+    std::vector<Array> stack_items;
+    stack_items.reserve(blocks.size() + (partial.has_value() ? 1u : 0u));
+    for (const auto& b : blocks) {
+        stack_items.push_back(b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    if (partial.has_value()) {
+        stack_items.push_back(
+            partial->dtype() == mx::float32 ? *partial : mx::astype(*partial, mx::float32));
+    }
+    if (stack_items.empty()) {
+        throw std::invalid_argument("BlockAttnRes requires at least one block state");
+    }
+    if (stack_items.size() <= 6 && mx::default_device() == mx::Device::gpu) {
+        return block_attn_res_rms_norm_bf16_metal(stack_items, query, norm_weight, eps);
+    }
+    return rms_norm_v2(block_attn_res(blocks, partial, query, eps), norm_weight, eps);
+}
+
 std::vector<Array> block_attn_res_split(const std::vector<Array>& blocks,
                                         const std::optional<Array>& partial,
                                         const Array& query,
@@ -135,6 +158,21 @@ Array message_controller_mix_with_inv(const Array& x_f,
     return (Array(1.0f, mx::float32) - forget) * x_f + gain * m_f;
 }
 
+Array message_controller_finish_rms_norm(const Array& u_bf16,
+                                         const Array& x_kernel,
+                                         const Array& m_kernel,
+                                         const MessageControllerWeights& w,
+                                         const Array& norm_weight,
+                                         float eps,
+                                         bool exact_lanes) {
+    Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
+    Array raw_gates = w.forget_gain
+        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
+        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
+                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
+    return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
+}
+
 Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
                                                const Array& x_inv,
                                                const Array& message,
@@ -165,12 +203,8 @@ Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
     const Array x_kernel = row_major(x_f, x_contiguous);
     const Array m_kernel = row_major(m_f, m_contiguous);
     Array u_bf16 = mc_scale_concat_bf16_metal(x_kernel, x_inv, m_kernel, m_inv);
-    Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
-    Array raw_gates = w.forget_gain
-        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
-        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
-                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
-    return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
+    return message_controller_finish_rms_norm(
+        u_bf16, x_kernel, m_kernel, w, norm_weight, eps, exact_lanes);
 }
 
 inline bool use_fused_mc_rms_scale_concat(const Array& x, const Array& m,
@@ -201,12 +235,8 @@ Array message_controller_mix_rms_norm(const Array& x,
         const Array x_kernel = row_major(x_f, x_contiguous);
         const Array m_kernel = row_major(m_f, m_contiguous);
         Array u_bf16 = mc_rms_scale_concat_bf16_metal(x_kernel, m_kernel, eps);
-        Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
-        Array raw_gates = w.forget_gain
-            ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
-            : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
-                               linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
-        return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
+        return message_controller_finish_rms_norm(
+            u_bf16, x_kernel, m_kernel, w, norm_weight, eps, exact_lanes);
     }
     Array x_inv = unweighted_rms_inv_f32(x_f, eps);
     return message_controller_mix_rms_norm_with_inv(
@@ -363,24 +393,42 @@ inline void run_logical_visit(const Inkling2Model& model,
             h_v = rms_norm_v2(v_in, *lw.v_input_norm, cfg.rms_norm_eps);
         }
     } else {
-        Array a_in = blocks.empty()
-            ? partial
-            : block_attn_res(blocks, partial,
-                             model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
-                             cfg.rms_norm_eps);
         if (messages.has_value()) {
+            Array a_in = blocks.empty()
+                ? partial
+                : block_attn_res(blocks, partial,
+                                 model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+                                 cfg.rms_norm_eps);
             Array a_f = a_in.dtype() == mx::float32 ? a_in : mx::astype(a_in, mx::float32);
             const bool a_contiguous = true;
-            if (use_fused_mc_rms_scale_concat(a_f, messages->m_q, *lw.attn_norm)) {
-                h_q = message_controller_mix_rms_norm(
-                    a_f, messages->m_q, lw.controllers->attn, *lw.attn_norm,
-                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
-                h_k = message_controller_mix_rms_norm(
-                    a_f, messages->m_k, lw.controllers->k, *lw.attn_norm,
-                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
-                h_v = message_controller_mix_rms_norm(
-                    a_f, messages->m_v, lw.controllers->v, *lw.attn_norm,
-                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            if (use_fused_mc_rms_scale_concat(a_f, messages->m_q, *lw.attn_norm) &&
+                messages->m_k.shape() == a_f.shape() && messages->m_v.shape() == a_f.shape()) {
+                const auto row_major = [](const Array& input, bool known_contiguous) {
+                    return known_contiguous || input.shape(0) == 1 ||
+                           (input.is_available() && input.flags().row_contiguous)
+                        ? input : mx::contiguous(input);
+                };
+                Array mq_f = messages->m_q.dtype() == mx::float32
+                    ? messages->m_q : mx::astype(messages->m_q, mx::float32);
+                Array mk_f = messages->m_k.dtype() == mx::float32
+                    ? messages->m_k : mx::astype(messages->m_k, mx::float32);
+                Array mv_f = messages->m_v.dtype() == mx::float32
+                    ? messages->m_v : mx::astype(messages->m_v, mx::float32);
+                const Array x_k = row_major(a_f, a_contiguous);
+                const Array mq_k = row_major(mq_f, messages->contiguous);
+                const Array mk_k = row_major(mk_f, messages->contiguous);
+                const Array mv_k = row_major(mv_f, messages->contiguous);
+                auto u_triple = mc_rms_scale_concat_triple_bf16_metal(
+                    x_k, mq_k, mk_k, mv_k, cfg.rms_norm_eps);
+                h_q = message_controller_finish_rms_norm(
+                    u_triple[0], x_k, mq_k, lw.controllers->attn, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes);
+                h_k = message_controller_finish_rms_norm(
+                    u_triple[1], x_k, mk_k, lw.controllers->k, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes);
+                h_v = message_controller_finish_rms_norm(
+                    u_triple[2], x_k, mv_k, lw.controllers->v, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes);
             } else {
                 Array a_inv = unweighted_rms_inv_f32(a_f, cfg.rms_norm_eps);
                 h_q = message_controller_mix_rms_norm_with_inv(
@@ -394,7 +442,12 @@ inline void run_logical_visit(const Inkling2Model& model,
                     cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
             }
         } else {
-            Array h_shared = rms_norm_v2(a_in, *lw.attn_norm, cfg.rms_norm_eps);
+            Array h_shared = blocks.empty()
+                ? rms_norm_v2(partial, *lw.attn_norm, cfg.rms_norm_eps)
+                : block_attn_res_rms_norm_bf16(
+                      blocks, partial,
+                      model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+                      *lw.attn_norm, cfg.rms_norm_eps);
             h_q = h_shared;
             h_k = h_shared;
             h_v = h_shared;
@@ -581,30 +634,45 @@ inline void run_logical_visit(const Inkling2Model& model,
 
     // 4. MLP input via BlockAttnRes + optional MessageController + mlp_norm.
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
-    Array m_in(0.0f);
+    Array h_mlp(0.0f);
     Array attn_residual(0.0f);
     if (block_boundary) {
         Array attn_out = static_conv(attn_proj, &SconvLayerState::attn_conv, lw.attn_sconv);
         std::vector<Array> tmp_blocks = blocks;
         tmp_blocks.push_back(partial);
         attn_residual = mx::astype(attn_out, mx::float32);
-        m_in = block_attn_res(tmp_blocks, attn_residual,
-                              model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
-                              cfg.rms_norm_eps);
+        if (messages.has_value()) {
+            Array m_in = block_attn_res(tmp_blocks, attn_residual,
+                                        model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
+                                        cfg.rms_norm_eps);
+            h_mlp = message_controller_mix_rms_norm(
+                m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
+                cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous);
+        } else {
+            h_mlp = block_attn_res_rms_norm_bf16(
+                tmp_blocks, attn_residual,
+                model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
+                lw.mlp_norm, cfg.rms_norm_eps);
+        }
     } else {
         attn_residual = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
             return static_sconv_batch_add_residual(
                 attn_proj, states, lane_ends, lw.attn_sconv, partial);
         });
-        m_in = block_attn_res(blocks, attn_residual,
-                              model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
-                              cfg.rms_norm_eps);
+        if (messages.has_value()) {
+            Array m_in = block_attn_res(blocks, attn_residual,
+                                        model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
+                                        cfg.rms_norm_eps);
+            h_mlp = message_controller_mix_rms_norm(
+                m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
+                cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous);
+        } else {
+            h_mlp = block_attn_res_rms_norm_bf16(
+                blocks, attn_residual,
+                model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
+                lw.mlp_norm, cfg.rms_norm_eps);
+        }
     }
-    Array h_mlp = messages.has_value()
-        ? message_controller_mix_rms_norm(
-              m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
-              cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous)
-        : rms_norm_v2(m_in, lw.mlp_norm, cfg.rms_norm_eps);
 
     // 5. Shared MoE forward across all lanes, then fused post-MLP static SConv + FP32 residual.
     Array moe_raw = inkling2_moe_forward(h_mlp, lw.moe, cfg, exact_lanes);
@@ -847,11 +915,10 @@ inline PrunedFinalResult run_pruned_last_visit(
     if (block_boundary) {
         mlp_blocks_tail.push_back(gather_rows(partial, mlp_starts));
     }
-    Array m_in_tail = block_attn_res(
+    Array h_mlp_tail = block_attn_res_rms_norm_bf16(
         mlp_blocks_tail, tmp_partial_mlp,
         model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
-        cfg.rms_norm_eps);
-    Array h_mlp_tail = rms_norm_v2(m_in_tail, lw.mlp_norm, cfg.rms_norm_eps);
+        lw.mlp_norm, cfg.rms_norm_eps);
     Array moe_raw_tail = inkling2_moe_forward(h_mlp_tail, lw.moe, cfg, exact_lanes);
 
     const Array mlp_ends_arr(mlp_ends.data(), {static_cast<int>(mlp_ends.size())}, mx::int32);
@@ -875,10 +942,9 @@ inline PrunedFinalResult run_pruned_last_visit(
     if (block_boundary) {
         out_blocks_tail.push_back(gather_rows(partial, out_starts));
     }
-    Array h_final_tail = block_attn_res(
+    Array h_out_tail = block_attn_res_rms_norm_bf16(
         out_blocks_tail, next_partial_out,
-        model.attn_res_output_query, cfg.rms_norm_eps);
-    Array h_out_tail = rms_norm_v2(h_final_tail, model.norm, cfg.rms_norm_eps);
+        model.attn_res_output_query, model.norm, cfg.rms_norm_eps);
     return {h_out_tail, out_ends, out_starts};
 }
 
@@ -1097,15 +1163,15 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                               blocks, partial, captured_targets, external_tap_spec, captured_external,
                               exact_lanes, pending_roots, verify_sconv_inputs, single_stream_decode, nax_sdpa);
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
-            Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
-            h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
+            h_out = block_attn_res_rms_norm_bf16(
+                blocks, partial, model.attn_res_output_query, model.norm, cfg.rms_norm_eps);
             if (capture_targets) captured_targets[3] = h_out;
             store_final_external(h_out);
         }
     } else {
         // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
-        Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
-        h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
+        h_out = block_attn_res_rms_norm_bf16(
+            blocks, partial, model.attn_res_output_query, model.norm, cfg.rms_norm_eps);
         if (capture_targets) captured_targets[3] = h_out;
         if (external_tap_spec) {
             for (size_t slot = 0; slot < external_tap_spec->layer_ids.size(); ++slot) {

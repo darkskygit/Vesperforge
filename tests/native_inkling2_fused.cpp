@@ -1,10 +1,10 @@
 // Standalone Metal parity and ABBA microbenchmarks for the Inkling 2 fused kernels.
 // clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_inkling2_fused.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" native/inkling2.cpp tests/native_inkling2_fused.cpp \
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2_fused
 // /tmp/native_inkling2_fused [--bench]
 
-#include "inkling2_moe.hpp"
+#include "inkling2.hpp"
 
 #include <mlx/config.h>
 
@@ -731,6 +731,469 @@ void test_prep_1p_reduce_vec_and_softcap_zero_ulp() {
     std::cout << "PASS: prep 1-pass, reduce_expert_routes vec, and softcap_logits 0-ULP\n";
 }
 
+Inkling2Model build_fused_synthetic_model(const Inkling2Config& cfg, uint64_t seed) {
+    Inkling2Model m(cfg);
+    const int d = cfg.hidden_size;
+    uint64_t s = seed;
+    auto bf16 = [&](const mx::Shape& sh) { return sample(sh, s++, mx::bfloat16); };
+    auto f32 = [&](const mx::Shape& sh) { return sample(sh, s++, mx::float32); };
+    auto make_bank = [&](int e, int out_dim, int in_dim, bool nvfp4) {
+        std::vector<Array> wl, sl;
+        std::vector<float> amax(static_cast<size_t>(e), 2688.0f * 0.25f);
+        for (int i = 0; i < e; ++i) {
+            auto q = mx::quantize(bf16({out_dim, in_dim}), nvfp4 ? 16 : 32, nvfp4 ? 4 : 8,
+                                  nvfp4 ? "nvfp4" : "mxfp8");
+            wl.push_back(mx::view(mx::contiguous(q[0]), mx::uint8));
+            sl.push_back(mx::view(mx::contiguous(q[1]), mx::uint8));
+        }
+        Array w_u8 = mx::stack(wl, 0);
+        Array s_u8 = mx::stack(sl, 0);
+        if (nvfp4) {
+            Array a_arr(amax.data(), {e}, mx::float32);
+            mx::eval({w_u8, s_u8, a_arr});
+            return ExpertBank::make_nvfp4(w_u8, s_u8, a_arr, 2688.0f);
+        }
+        mx::eval({w_u8, s_u8});
+        return ExpertBank::make_mxfp8(w_u8, s_u8);
+    };
+
+    m.embed = bf16({cfg.vocab_size, d});
+    m.embed_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+    m.norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+    m.unembed = bf16({cfg.unpadded_vocab_size, d});
+    for (int l = 1; l < cfg.num_hidden_layers; ++l) {
+        const mx::Shape sh = cfg.is_global_physical_layer(l) ? mx::Shape{3, d} : mx::Shape{d};
+        m.attn_res_attn_queries[static_cast<size_t>(l - 1)] = f32(sh);
+    }
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        m.attn_res_mlp_queries[static_cast<size_t>(l)] = f32({d});
+    }
+    m.attn_res_output_query = f32({d});
+    m.middle_cycle_cross_pass_queries = f32({2 * cfg.core_len(), d});
+    m.middle_cycle_cross_pass_kv_queries = f32({2 * cfg.core_len(), d});
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = m.layers[static_cast<size_t>(l)];
+        const bool is_global = cfg.is_global_physical_layer(l);
+        if (is_global) {
+            lw.q_input_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+            lw.k_input_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+            lw.v_input_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+        } else {
+            lw.attn_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+        }
+        lw.mlp_norm = bf16({d}) + Array(1.0f, mx::bfloat16);
+        lw.attn_sconv.weight = bf16({d, 1, cfg.sconv_kernel_size});
+        lw.mlp_sconv.weight = bf16({d, 1, cfg.sconv_kernel_size});
+        lw.attn.wq_du = bf16({cfg.q_dim(), d});
+        lw.attn.wk_dv = bf16({cfg.kv_dim(), d});
+        lw.attn.wv_dv = bf16({cfg.kv_dim(), d});
+        lw.attn.wr_du = bf16({cfg.rel_proj_in_dim(), d});
+        lw.attn.gate_attn = bf16({cfg.q_dim(), d});
+        lw.attn.attn_sink_proj = bf16({cfg.num_attention_heads, d});
+        lw.attn.wo_ud = bf16({d, cfg.q_dim()});
+        lw.attn.q_l2_clip_scale = bf16({cfg.num_attention_heads, cfg.head_dim}) + Array(1.0f, mx::bfloat16);
+        lw.attn.rel_l2_clip_scale = bf16({cfg.num_attention_heads, cfg.d_rel}) + Array(1.0f, mx::bfloat16);
+        lw.attn.rel_logits_proj = bf16({cfg.d_rel, cfg.rel_extent});
+        if (is_global) {
+            lw.attn.k_sconv_dynamic->static_w = bf16({cfg.sconv_kernel_size, cfg.kv_dim()});
+            lw.attn.k_sconv_dynamic->weight_proj = bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d});
+            lw.attn.v_sconv_dynamic->static_w = bf16({cfg.sconv_kernel_size, cfg.kv_dim()});
+            lw.attn.v_sconv_dynamic->weight_proj = bf16({cfg.num_key_value_heads * cfg.sconv_kernel_size, d});
+        } else {
+            lw.attn.k_sconv_static->weight = bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size});
+            lw.attn.v_sconv_static->weight = bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size});
+        }
+        if (lw.controllers) {
+            auto fill_mc = [&](MessageControllerWeights& mc) {
+                mc.down_weight = bf16({cfg.gate_rank, 2 * d});
+                mc.gain_weight = bf16({d, cfg.gate_rank});
+                mc.forget_weight = bf16({d, cfg.gate_rank});
+            };
+            fill_mc(lw.controllers->attn);
+            fill_mc(lw.controllers->k);
+            fill_mc(lw.controllers->v);
+            fill_mc(lw.controllers->mlp);
+        }
+        lw.moe.gate_weight = bf16({cfg.n_routed_experts, d});
+        lw.moe.gate_bias = f32({cfg.n_routed_experts});
+        const bool nvfp4 = cfg.is_nvfp4_layer(l);
+        lw.moe.w13 = make_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, nvfp4);
+        lw.moe.w2 = make_bank(cfg.n_routed_experts, d, cfg.intermediate_size, nvfp4);
+    }
+    m.prepare_derived_weights();
+    return m;
+}
+
+void test_bar_norm_and_mc_triple_zero_ulp() {
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+    auto make_unaligned = [](const Array& src, const mx::Shape& shape) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({1}, src.dtype()), flat}, 0);
+        mx::eval(cat);
+        return mx::reshape(mx::slice(cat, {1}, {1 + static_cast<int>(src.size())}), shape);
+    };
+
+    auto all_finite = [](const Array& a) {
+        auto ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+        mx::eval(ok);
+        return ok.item<bool>();
+    };
+
+    // 1. BlockAttnRes + RMSNorm_v2 fused kernel: 0-ULP across d, M, rows, unaligned slices,
+    //    rows==0 guard, isolated special-value rows, and negative guard fallbacks.
+    for (int d : {128, 2304, 2560}) {
+        Array q = sample({d}, 1001 + d, mx::float32);
+        Array w = sample({d}, 1002 + d, mx::bfloat16) + Array(1.0f, mx::bfloat16);
+        for (int rows : {1, 8}) {
+            std::vector<Array> all_blocks;
+            for (int i = 0; i < 6; ++i) {
+                all_blocks.push_back(sample({rows, d}, 1010 + d + rows * 7 + i, mx::float32));
+            }
+            for (int m : {1, 2, 4, 6}) {
+                std::vector<Array> active(all_blocks.begin(), all_blocks.begin() + m);
+                Array ref(0.0f);
+                {
+                    ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
+                    const uint64_t b0 = block_attn_res_rms_norm_calls;
+                    ref = block_attn_res_rms_norm_bf16_metal(active, q, w, 1e-6f);
+                    check(block_attn_res_rms_norm_calls == b0,
+                          "VESPERFORGE_INKLING2_FUSED_BAR_NORM=0 must bypass fused BAR+norm");
+                }
+                const uint64_t b1 = block_attn_res_rms_norm_calls;
+                Array got = block_attn_res_rms_norm_bf16_metal(active, q, w, 1e-6f);
+                check(block_attn_res_rms_norm_calls == b1 + 1,
+                      "block_attn_res_rms_norm_bf16_metal must increment dispatch counter");
+                check(memcmp_equal(got, ref),
+                      "block_attn_res_rms_norm_bf16_metal 0-ULP mismatch");
+
+                // Unaligned row_contiguous slices (packed_float4 / packed_bfloat4 alignment check).
+                if (rows == 1 && (m == 1 || m == 6)) {
+                    std::vector<Array> unaligned;
+                    for (const auto& blk : active) unaligned.push_back(make_unaligned(blk, {rows, d}));
+                    Array w_u = make_unaligned(w, {d});
+                    const uint64_t bu = block_attn_res_rms_norm_calls;
+                    Array got_u = block_attn_res_rms_norm_bf16_metal(unaligned, q, w_u, 1e-6f);
+                    check(block_attn_res_rms_norm_calls == bu + 1,
+                          "block_attn_res_rms_norm_bf16_metal unaligned slice must hit fused kernel");
+                    check(memcmp_equal(got_u, ref),
+                          "block_attn_res_rms_norm_bf16_metal unaligned slice 0-ULP mismatch");
+                }
+            }
+        }
+
+        // rows == 0 guard must return empty {0, d} BF16 without dispatching.
+        {
+            std::vector<Array> empty_blocks{mx::zeros({0, d}, mx::float32)};
+            const uint64_t b0 = block_attn_res_rms_norm_calls;
+            Array empty_out = block_attn_res_rms_norm_bf16_metal(empty_blocks, q, w, 1e-6f);
+            mx::eval(empty_out);
+            check(empty_out.shape() == mx::Shape{0, d} && empty_out.dtype() == mx::bfloat16 &&
+                      block_attn_res_rms_norm_calls == b0,
+                  "block_attn_res_rms_norm_bf16_metal rows==0 must return cleanly without dispatch");
+        }
+
+        // Isolated special-value rows: row 0 = qNaN, row 1 = +/-Inf, row 2 = subnormals,
+        // row 3 = -0.0f/+0.0f, row 4 = normal finite.
+        {
+            constexpr int srows = 5;
+            std::vector<Array> sblocks;
+            for (int m_i = 0; m_i < 3; ++m_i) {
+                std::vector<float> vals(static_cast<size_t>(srows * d), 0.125f * float(m_i + 1));
+                for (int c = 0; c < d; ++c) {
+                    vals[0 * d + c] = (c == 7) ? std::numeric_limits<float>::quiet_NaN() : 0.25f;
+                    vals[1 * d + c] = (c % 2 == 0) ? std::numeric_limits<float>::infinity()
+                                                   : -std::numeric_limits<float>::infinity();
+                    vals[2 * d + c] = (c % 2 == 0) ? 1e-40f : -1e-40f;
+                    vals[3 * d + c] = (c % 2 == 0) ? -0.0f : 0.0f;
+                    vals[4 * d + c] = ((c % 7) - 3) * 0.125f * float(m_i + 1);
+                }
+                sblocks.emplace_back(vals.data(), mx::Shape{srows, d}, mx::float32);
+            }
+            Array ref_s(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
+                ref_s = block_attn_res_rms_norm_bf16_metal(sblocks, q, w, 1e-6f);
+            }
+            const uint64_t bs = block_attn_res_rms_norm_calls;
+            Array got_s = block_attn_res_rms_norm_bf16_metal(sblocks, q, w, 1e-6f);
+            check(block_attn_res_rms_norm_calls == bs + 1,
+                  "block_attn_res_rms_norm_bf16_metal special-value rows must hit fused kernel");
+            check(memcmp_equal(got_s, ref_s),
+                  "block_attn_res_rms_norm_bf16_metal isolated special-value rows 0-ULP mismatch");
+            check(all_finite(mx::slice(got_s, {2, 0}, {srows, d})),
+                  "block_attn_res_rms_norm_bf16_metal finite special rows must stay finite");
+
+            // M=1 isolated -0.0f and single-block qNaN parity.
+            std::vector<Array> m1_blocks{sblocks[0]};
+            Array ref_m1(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
+                ref_m1 = block_attn_res_rms_norm_bf16_metal(m1_blocks, q, w, 1e-6f);
+            }
+            const uint64_t bm1 = block_attn_res_rms_norm_calls;
+            Array got_m1 = block_attn_res_rms_norm_bf16_metal(m1_blocks, q, w, 1e-6f);
+            check(block_attn_res_rms_norm_calls == bm1 + 1,
+                  "block_attn_res_rms_norm_bf16_metal M=1 special rows must hit fused kernel");
+            check(memcmp_equal(got_m1, ref_m1),
+                  "block_attn_res_rms_norm_bf16_metal M=1 special rows 0-ULP mismatch");
+            check(all_finite(mx::slice(got_m1, {2, 0}, {srows, d})),
+                  "block_attn_res_rms_norm_bf16_metal M=1 finite special rows must stay finite");
+        }
+    }
+
+    // Negative guard checks: FP32 norm_weight, non-128-multiple width, mismatched shapes,
+    // master toggle, lazy transpose, and direct CPU device fallback.
+    {
+        Array b128 = sample({2, 128}, 1101, mx::float32);
+        Array q128 = sample({128}, 1102, mx::float32);
+        Array w_f32 = sample({128}, 1103, mx::float32);
+        Array w_bf16 = sample({128}, 1104, mx::bfloat16) + Array(1.0f, mx::bfloat16);
+        Array b64 = sample({2, 64}, 1105, mx::float32);
+        Array q64 = sample({64}, 1106, mx::float32);
+        Array w64 = sample({64}, 1107, mx::bfloat16) + Array(1.0f, mx::bfloat16);
+        std::vector<Array> v128{b128};
+        std::vector<Array> v64{b64};
+
+        Array ref_r1 = rms_norm_v2(block_attn_res_metal(v128, q128, 1e-6f), w_f32, 1e-6f);
+        Array ref_r2 = rms_norm_v2(block_attn_res_metal(v64, q64, 1e-6f), w64, 1e-6f);
+        const uint64_t b0 = block_attn_res_rms_norm_calls;
+        Array r1 = block_attn_res_rms_norm_bf16_metal(v128, q128, w_f32, 1e-6f);
+        Array r2 = block_attn_res_rms_norm_bf16_metal(v64, q64, w64, 1e-6f);
+        check(memcmp_equal(r1, ref_r1), "FP32 weight BAR+norm fallback mismatch");
+        check(memcmp_equal(r2, ref_r2), "non-128 width BAR+norm fallback mismatch");
+        {
+            ScopedEnv env_mix("VESPERFORGE_INKLING2_FUSED_MIXING", "0");
+            Array r_mix = block_attn_res_rms_norm_bf16_metal(v128, q128, w_bf16, 1e-6f);
+            Array ref_mix = rms_norm_v2(block_attn_res_metal(v128, q128, 1e-6f), w_bf16, 1e-6f);
+            check(memcmp_equal(r_mix, ref_mix), "FUSED_MIXING=0 BAR+norm fallback mismatch");
+        }
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array r3 = block_attn_res_rms_norm_bf16_metal(v128, q128, w_bf16, 1e-6f);
+            Array ref_cpu = rms_norm_v2(block_attn_res(v128, std::nullopt, q128, 1e-6f), w_bf16, 1e-6f);
+            check(memcmp_equal(r3, ref_cpu), "CPU fallback BAR+norm mismatch");
+        }
+        check(block_attn_res_rms_norm_calls == b0,
+              "FP32 weight, non-128 width, FUSED_MIXING=0, and CPU must bypass fused BAR+norm");
+
+        // Mismatched block shape guard must throw std::invalid_argument.
+        bool threw = false;
+        try {
+            std::vector<Array> bad{b128, sample({3, 128}, 1110, mx::float32)};
+            (void)block_attn_res_rms_norm_bf16_metal(bad, q128, w_bf16, 1e-6f);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "mismatched block shapes must throw std::invalid_argument");
+
+        // Lazy non-contiguous (transposed) distinct blocks must hit fused kernel at 0 ULP.
+        Array base_t0 = sample({128, 3}, 1108, mx::float32);
+        Array base_t1 = sample({128, 3}, 1109, mx::float32);
+        mx::eval({base_t0, base_t1});
+        Array lazy_t0 = mx::transpose(base_t0);
+        Array lazy_t1 = mx::transpose(base_t1);
+        check(!lazy_t0.is_available() && !lazy_t1.is_available(),
+              "lazy transposed BAR+norm inputs must remain unevaluated before call");
+        std::vector<Array> vt{lazy_t0, lazy_t1};
+        const uint64_t bt = block_attn_res_rms_norm_calls;
+        Array got_t = block_attn_res_rms_norm_bf16_metal(vt, q128, w_bf16, 1e-6f);
+        check(block_attn_res_rms_norm_calls == bt + 1,
+              "lazy transpose BAR+norm must dispatch fused kernel");
+        Array ref_t(0.0f);
+        {
+            ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
+            ref_t = block_attn_res_rms_norm_bf16_metal(vt, q128, w_bf16, 1e-6f);
+        }
+        check(memcmp_equal(got_t, ref_t),
+              "block_attn_res_rms_norm_bf16_metal lazy transpose 0-ULP mismatch");
+    }
+
+    // 2. Triple MC RMS scale+concat kernel: 0-ULP across d, rows, unaligned slices,
+    //    rows==0, isolated special-value rows (including single-lane qNaN), lazy transpose,
+    //    and negative guard fallbacks.
+    for (int d : {128, 2304}) {
+        for (int rows : {1, 8}) {
+            Array xf = sample({rows, d}, 1201 + d + rows, mx::float32);
+            Array mq = sample({rows, d}, 1202 + d + rows, mx::float32);
+            Array mk = sample({rows, d}, 1203 + d + rows, mx::float32);
+            Array mv = sample({rows, d}, 1204 + d + rows, mx::float32);
+            std::array<Array, 3> ref{Array(0.0f), Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE", "0");
+                const uint64_t b0 = mc_rms_scale_concat_triple_calls;
+                ref = mc_rms_scale_concat_triple_bf16_metal(xf, mq, mk, mv, 1e-6f);
+                check(mc_rms_scale_concat_triple_calls == b0,
+                      "VESPERFORGE_INKLING2_FUSED_MC_TRIPLE=0 must bypass fused triple kernel");
+            }
+            const uint64_t b1 = mc_rms_scale_concat_triple_calls;
+            auto got = mc_rms_scale_concat_triple_bf16_metal(xf, mq, mk, mv, 1e-6f);
+            check(mc_rms_scale_concat_triple_calls == b1 + 1,
+                  "mc_rms_scale_concat_triple_bf16_metal must increment dispatch counter");
+            for (int k = 0; k < 3; ++k) {
+                check(memcmp_equal(got[k], ref[k]),
+                      "mc_rms_scale_concat_triple_bf16_metal 0-ULP mismatch");
+            }
+            if (rows == 1) {
+                const uint64_t bu = mc_rms_scale_concat_triple_calls;
+                auto got_u = mc_rms_scale_concat_triple_bf16_metal(
+                    make_unaligned(xf, {rows, d}), make_unaligned(mq, {rows, d}),
+                    make_unaligned(mk, {rows, d}), make_unaligned(mv, {rows, d}), 1e-6f);
+                check(mc_rms_scale_concat_triple_calls == bu + 1,
+                      "mc_rms_scale_concat_triple_bf16_metal unaligned slice must hit fused kernel");
+                for (int k = 0; k < 3; ++k) {
+                    check(memcmp_equal(got_u[k], ref[k]),
+                          "mc_rms_scale_concat_triple_bf16_metal unaligned slice 0-ULP mismatch");
+                }
+            }
+        }
+        // rows == 0 guard.
+        {
+            Array z = mx::zeros({0, d}, mx::float32);
+            const uint64_t b0 = mc_rms_scale_concat_triple_calls;
+            auto got = mc_rms_scale_concat_triple_bf16_metal(z, z, z, z, 1e-6f);
+            mx::eval({got[0], got[1], got[2]});
+            check(got[0].shape() == mx::Shape{0, d * 2} && got[0].dtype() == mx::bfloat16 &&
+                      mc_rms_scale_concat_triple_calls == b0,
+                  "mc_rms_scale_concat_triple_bf16_metal rows==0 must return cleanly");
+        }
+        // Isolated special-value rows + single-lane qNaN (only mk row 0 has qNaN; x/mq/mv finite).
+        {
+            constexpr int srows = 5;
+            auto make_special = [&](float scale, bool inject_nan) {
+                std::vector<float> vals(static_cast<size_t>(srows * d), 0.1f * scale);
+                for (int c = 0; c < d; ++c) {
+                    vals[0 * d + c] = (inject_nan && c == 5)
+                        ? std::numeric_limits<float>::quiet_NaN()
+                        : 0.25f * scale;
+                    vals[1 * d + c] = (c % 2 == 0) ? std::numeric_limits<float>::infinity()
+                                                   : -std::numeric_limits<float>::infinity();
+                    vals[2 * d + c] = (c % 2 == 0) ? 1e-40f : -1e-40f;
+                    vals[3 * d + c] = (c % 2 == 0) ? -0.0f : 0.0f;
+                    vals[4 * d + c] = ((c % 5) - 2) * 0.2f * scale;
+                }
+                return Array(vals.data(), mx::Shape{srows, d}, mx::float32);
+            };
+            Array sx = make_special(1.0f, false);
+            Array sq = make_special(1.5f, false);
+            Array sk = make_special(2.0f, true);
+            Array sv = make_special(2.5f, false);
+            std::array<Array, 3> ref{Array(0.0f), Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE", "0");
+                ref = mc_rms_scale_concat_triple_bf16_metal(sx, sq, sk, sv, 1e-6f);
+            }
+            const uint64_t bs = mc_rms_scale_concat_triple_calls;
+            auto got = mc_rms_scale_concat_triple_bf16_metal(sx, sq, sk, sv, 1e-6f);
+            check(mc_rms_scale_concat_triple_calls == bs + 1,
+                  "mc_rms_scale_concat_triple_bf16_metal special-value rows must hit fused kernel");
+            for (int k = 0; k < 3; ++k) {
+                check(memcmp_equal(got[k], ref[k]),
+                      "mc_rms_scale_concat_triple_bf16_metal isolated special-value rows 0-ULP mismatch");
+                check(all_finite(mx::slice(got[k], {2, 0}, {srows, d * 2})),
+                      "mc_rms_scale_concat_triple_bf16_metal finite special rows must stay finite");
+            }
+            check(all_finite(mx::slice(got[0], {0, 0}, {1, d * 2})) &&
+                      all_finite(mx::slice(got[2], {0, 0}, {1, d * 2})),
+                  "single-lane qNaN in mk row 0 must not contaminate oq or ov row 0");
+        }
+    }
+    // Negative guard checks and lazy transpose for triple MC kernel.
+    {
+        Array x64 = sample({2, 64}, 1250, mx::float32);
+        Array x128 = sample({2, 128}, 1251, mx::float32);
+        const uint64_t b0 = mc_rms_scale_concat_triple_calls;
+        auto r1 = mc_rms_scale_concat_triple_bf16_metal(x64, x64, x64, x64, 1e-6f);
+        mx::eval({r1[0], r1[1], r1[2]});
+        {
+            ScopedEnv env_mix("VESPERFORGE_INKLING2_FUSED_MIXING", "0");
+            auto r_mix = mc_rms_scale_concat_triple_bf16_metal(x128, x128, x128, x128, 1e-6f);
+            mx::eval({r_mix[0], r_mix[1], r_mix[2]});
+        }
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            auto r2 = mc_rms_scale_concat_triple_bf16_metal(x128, x128, x128, x128, 1e-6f);
+            mx::eval({r2[0], r2[1], r2[2]});
+        }
+        check(mc_rms_scale_concat_triple_calls == b0,
+              "unsupported width, FUSED_MIXING=0, and CPU must bypass fused triple MC kernel");
+
+        Array bx = sample({128, 3}, 1260, mx::float32);
+        Array bq = sample({128, 3}, 1261, mx::float32);
+        Array bk = sample({128, 3}, 1262, mx::float32);
+        Array bv = sample({128, 3}, 1263, mx::float32);
+        mx::eval({bx, bq, bk, bv});
+        Array lx = mx::transpose(bx), lq = mx::transpose(bq),
+              lk = mx::transpose(bk), lv = mx::transpose(bv);
+        check(!lx.is_available() && !lq.is_available() && !lk.is_available() && !lv.is_available(),
+              "lazy transposed triple MC inputs must remain unevaluated before call");
+        const uint64_t bt = mc_rms_scale_concat_triple_calls;
+        auto got_t = mc_rms_scale_concat_triple_bf16_metal(lx, lq, lk, lv, 1e-6f);
+        check(mc_rms_scale_concat_triple_calls == bt + 1,
+              "lazy transpose triple MC must dispatch fused kernel");
+        std::array<Array, 3> ref_t{Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv env_off("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE", "0");
+            ref_t = mc_rms_scale_concat_triple_bf16_metal(lx, lq, lk, lv, 1e-6f);
+        }
+        for (int k = 0; k < 3; ++k) {
+            check(memcmp_equal(got_t[k], ref_t[k]),
+                  "mc_rms_scale_concat_triple_bf16_metal lazy transpose 0-ULP mismatch");
+        }
+    }
+
+    // 3. Real production call chain (inkling2.cpp forward_prefill full + pruned last visit + decode):
+    //    assert counters increment, env=0 stays at 0, and end-to-end logits match at 0 ULP.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = false;
+        Inkling2Model model = build_fused_synthetic_model(cfg, 1300);
+        const std::vector<int32_t> prompt = {3, 17, 42, 9, 88, 12, 55, 7};
+        const std::vector<int32_t> long_prompt = {
+            3, 17, 42, 9, 88, 12, 55, 7, 19, 64, 5, 31, 77, 14, 28, 93, 41, 6, 52, 11};
+
+        Inkling2Session sess_ref(cfg), sess_ref_pruned(cfg);
+        Array ref_prefill(0.0f), ref_decode(0.0f), ref_pruned(0.0f);
+        {
+            ScopedEnv env_bar("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
+            ScopedEnv env_mc("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE", "0");
+            const uint64_t bar0 = block_attn_res_rms_norm_calls;
+            const uint64_t mc0 = mc_rms_scale_concat_triple_calls;
+            ref_prefill = forward_prefill(model, sess_ref, prompt, vf::precision::exact, true);
+            ref_decode = forward_prefill(model, sess_ref, std::vector<int32_t>{24}, vf::precision::exact, false);
+            ref_pruned = forward_prefill(model, sess_ref_pruned, long_prompt, vf::precision::exact, false);
+            mx::eval({ref_prefill, ref_decode, ref_pruned});
+            check(block_attn_res_rms_norm_calls == bar0 && mc_rms_scale_concat_triple_calls == mc0,
+                  "env=0 must keep both fused counters unchanged on production forward path");
+        }
+
+        Inkling2Session sess_fused(cfg), sess_fused_pruned(cfg);
+        const uint64_t bar1 = block_attn_res_rms_norm_calls;
+        const uint64_t mc1 = mc_rms_scale_concat_triple_calls;
+        Array got_prefill = forward_prefill(model, sess_fused, prompt, vf::precision::exact, true);
+        Array got_decode = forward_prefill(model, sess_fused, std::vector<int32_t>{24}, vf::precision::exact, false);
+        Array got_pruned = forward_prefill(model, sess_fused_pruned, long_prompt, vf::precision::exact, false);
+        mx::eval({got_prefill, got_decode, got_pruned});
+        check(block_attn_res_rms_norm_calls > bar1,
+              "production forward path must dispatch block_attn_res_rms_norm_bf16_metal");
+        check(mc_rms_scale_concat_triple_calls > mc1,
+              "production forward path must dispatch mc_rms_scale_concat_triple_bf16_metal");
+        check(memcmp_equal(got_prefill, ref_prefill),
+              "production forward_prefill logits diverged from env=0 baseline");
+        check(memcmp_equal(got_decode, ref_decode),
+              "production forward_decode logits diverged from env=0 baseline");
+        check(memcmp_equal(got_pruned, ref_pruned),
+              "production pruned last-visit forward_prefill logits diverged from env=0 baseline");
+    }
+
+    std::cout << "PASS: block_attn_res_rms_norm and mc_rms_scale_concat_triple 0-ULP\n";
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -764,6 +1227,58 @@ void benchmark() {
     }, [&] {
         return inkling2_reduce_sorted_routes(route.sorted, route.order, route.weights, route.experts, route.alpha);
     });
+
+    // ABBA microprobe for fused BlockAttnRes + RMSNorm v2 and triple MC concat
+    // at width d=2304 across prefill (rows=4096), verify (rows=8), and decode (rows=1).
+    for (int rows : {4096, 8, 1}) {
+        constexpr int d = 2304;
+        std::vector<Array> b_states;
+        for (int i = 0; i < 6; ++i) b_states.push_back(sample({rows, d}, 2000 + rows + i, mx::float32));
+        Array q_bar = sample({d}, 2100 + rows, mx::float32);
+        Array w_norm = sample({d}, 2101 + rows, mx::bfloat16) + Array(1.0f, mx::bfloat16);
+        Array a_f = sample({rows, d}, 2102 + rows, mx::float32);
+        Array m_q = sample({rows, d}, 2103 + rows, mx::float32);
+        Array m_k = sample({rows, d}, 2104 + rows, mx::float32);
+        Array m_v = sample({rows, d}, 2105 + rows, mx::float32);
+        mx::eval(b_states);
+        mx::eval({q_bar, w_norm, a_f, m_q, m_k, m_v});
+
+        const auto run_bar_norm_48v = [&](bool fused) {
+            std::vector<Array> outs;
+            outs.reserve(50);
+            for (int site = 0; site < 50; ++site) {
+                const int m = 2 + (site % 5);
+                std::span<const Array> span(b_states.data(), static_cast<size_t>(m));
+                if (fused) {
+                    outs.push_back(block_attn_res_rms_norm_bf16_metal(span, q_bar, w_norm, 1e-6f));
+                } else {
+                    outs.push_back(rms_norm_v2(block_attn_res_metal(span, q_bar, 1e-6f), w_norm, 1e-6f));
+                }
+            }
+            return outs;
+        };
+        const auto run_mc_triple_12v = [&](bool fused) {
+            std::vector<Array> outs;
+            outs.reserve(36);
+            for (int site = 0; site < 12; ++site) {
+                if (fused) {
+                    auto t = mc_rms_scale_concat_triple_bf16_metal(a_f, m_q, m_k, m_v, 1e-6f);
+                    outs.push_back(t[0]);
+                    outs.push_back(t[1]);
+                    outs.push_back(t[2]);
+                } else {
+                    outs.push_back(mc_rms_scale_concat_bf16_metal(a_f, m_q, 1e-6f));
+                    outs.push_back(mc_rms_scale_concat_bf16_metal(a_f, m_k, 1e-6f));
+                    outs.push_back(mc_rms_scale_concat_bf16_metal(a_f, m_v, 1e-6f));
+                }
+            }
+            return outs;
+        };
+        const std::string bar_name = "bar_norm_50sites_r" + std::to_string(rows) + "_d2304";
+        const std::string mc_name = "mc_triple_12sites_r" + std::to_string(rows) + "_d2304";
+        abba(bar_name.c_str(), [&] { return run_bar_norm_48v(false); }, [&] { return run_bar_norm_48v(true); });
+        abba(mc_name.c_str(), [&] { return run_mc_triple_12v(false); }, [&] { return run_mc_triple_12v(true); });
+    }
 }
 }
 
@@ -776,6 +1291,7 @@ int main(int argc, char** argv) {
         test_prep_and_sconv();
         test_message_controller_and_sconv_residual_zero_ulp();
         test_prep_1p_reduce_vec_and_softcap_zero_ulp();
+        test_bar_norm_and_mc_triple_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);

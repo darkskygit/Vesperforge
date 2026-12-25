@@ -18,8 +18,24 @@ inline bool fused_mixing_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_FUSED_BAR_NORM=0 to select the unfused BlockAttnRes
+// plus RMSNorm v2 path in A/B runs.
+inline bool fused_bar_norm_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_BAR_NORM");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_INKLING2_FUSED_MC_TRIPLE=0 to select three separate
+// mc_rms_scale_concat_bf16_metal launches in A/B runs.
+inline bool fused_mc_triple_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 inline thread_local uint64_t block_attn_res_fused_calls = 0;
+inline thread_local uint64_t block_attn_res_rms_norm_calls = 0;
 inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
+inline thread_local uint64_t mc_rms_scale_concat_triple_calls = 0;
 inline thread_local uint64_t rms_norm_v2_fused_calls = 0;
 inline thread_local uint64_t sconv_vec_calls = 0;
 inline thread_local uint64_t gate_attn_vec_calls = 0;
@@ -349,6 +365,193 @@ inline Array block_attn_res_metal(std::span<const Array> blocks, const Array& qu
         return mx::stack(parts, 1);
     }
     return block_attn_res_stock_metal(blocks, query, eps);
+}
+
+// Single-pass fused BlockAttnRes (NQ=1) + weighted RMSNorm v2 -> BF16.
+// Eliminates the intermediate [rows, d] FP32 round-trip while matching
+// rms_norm_v2(block_attn_res_metal(blocks, query, eps), norm_weight, eps) at 0 ULP.
+inline Array block_attn_res_rms_norm_bf16_metal(std::span<const Array> blocks,
+                                                const Array& query,
+                                                const Array& norm_weight,
+                                                float eps) {
+    if (blocks.empty() || blocks.size() > 6) {
+        throw std::invalid_argument("invalid Inkling 2 residual block count");
+    }
+    const int m = static_cast<int>(blocks.size());
+    if (blocks.front().ndim() != 2) {
+        throw std::invalid_argument("block_attn_res_rms_norm_bf16_metal requires 2D block states");
+    }
+    const auto expected_shape = blocks.front().shape();
+    for (int i = 1; i < m; ++i) {
+        if (blocks[i].ndim() != 2 || blocks[i].shape() != expected_shape) {
+            throw std::invalid_argument("block_attn_res_rms_norm_bf16_metal: mismatched block shape");
+        }
+    }
+    const int rows = expected_shape[0];
+    const int d = expected_shape[1];
+    auto cpu_fallback = [&]() -> Array {
+        std::vector<Array> stack_items;
+        stack_items.reserve(static_cast<size_t>(m));
+        for (const auto& b : blocks) {
+            stack_items.push_back(b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+        }
+        Array s = mx::stack(stack_items, 1);
+        Array s_hat = unweighted_rms_norm_f32(s, eps);
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d));
+        Array q_f = query.dtype() == mx::float32 ? query : mx::astype(query, mx::float32);
+        const bool single_query = (q_f.ndim() == 1);
+        if (single_query) q_f = mx::reshape(q_f, {1, d});
+        Array scores = mx::matmul(s_hat, mx::transpose(q_f)) * Array(inv_sqrt_d, mx::float32);
+        Array alpha = mx::softmax(scores, 1);
+        Array y = mx::matmul(mx::transpose(alpha, {0, 2, 1}), s_hat);
+        if (single_query) y = mx::squeeze(y, 1);
+        return rms_norm_v2(y, norm_weight, eps);
+    };
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    if (query.ndim() != 1 || query.shape(0) != d) {
+        return on_gpu ? rms_norm_v2(block_attn_res_metal(blocks, query, eps), norm_weight, eps)
+                      : cpu_fallback();
+    }
+    if (rows == 0) {
+        return mx::zeros({0, d}, mx::bfloat16);
+    }
+    if (!on_gpu) {
+        return cpu_fallback();
+    }
+    if (!fused_mixing_enabled() || !fused_bar_norm_enabled() ||
+        norm_weight.ndim() != 1 || norm_weight.shape(0) != d ||
+        norm_weight.dtype() != mx::bfloat16 ||
+        d <= 0 || (d % 128) != 0 || d > 4096) {
+        return rms_norm_v2(block_attn_res_metal(blocks, query, eps), norm_weight, eps);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_block_attn_res_rms_norm_bf16",
+        {"b0", "b1", "b2", "b3", "b4", "b5", "q", "w", "dims", "eps"},
+        {"out"}, R"metal(
+        const uint d = dims[0];
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+        const size_t r_base = size_t(row) * size_t(d);
+
+        const device float* states[6] = {b0, b1, b2, b3, b4, b5};
+        threadgroup float sbuf[6][128];
+        threadgroup float shared_inv[6];
+        threadgroup float shared_score[6];
+        threadgroup float local_sums[32];
+
+        const float inv_sqrt_d = rsqrt(float(d));
+
+        for (int i = int(sid); i < M; i += int(n_sg)) {
+            threadgroup float* my_buf = sbuf[sid];
+            const device float* src = states[i] + r_base;
+            float sq = 0.0f;
+            float dotp = 0.0f;
+            for (uint base = 0u; base < d; base += 128u) {
+                const float4 v4 = float4(*(const device packed_float4*)(src + base + lid * 4u));
+                my_buf[lid * 4u + 0u] = v4.x;
+                my_buf[lid * 4u + 1u] = v4.y;
+                my_buf[lid * 4u + 2u] = v4.z;
+                my_buf[lid * 4u + 3u] = v4.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint k = base + s * 32u + lid;
+                    const float a = my_buf[s * 32u + lid];
+                    sq += a * a;
+                    if constexpr (M > 1) {
+                        dotp += a * q[k];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float inv_i = rsqrt(simd_sum(sq) / float(d) + eps[0]);
+            float sc_i = 1.0f;
+            if constexpr (M > 1) {
+                sc_i = simd_sum(dotp) * inv_i * inv_sqrt_d;
+            }
+            if (lid == 0u) {
+                shared_inv[i] = inv_i;
+                shared_score[i] = sc_i;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sid == 0u && lid == 0u) {
+            if constexpr (M > 1) {
+                float peak = -INFINITY;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    peak = max(peak, shared_score[i]);
+                }
+                float norm = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    shared_score[i] = exp(shared_score[i] - peak);
+                    norm += shared_score[i];
+                }
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    shared_score[i] /= norm;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint idx = tid * 4u;
+        float4 val = float4(0.0f);
+        float acc = 0.0f;
+        if (idx < d) {
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                const float4 sv =
+                    float4(*(const device packed_float4*)(states[i] + r_base + idx)) * shared_inv[i];
+                val += shared_score[i] * sv;
+            }
+            acc += val.x * val.x;
+            acc += val.y * val.y;
+            acc += val.z * val.z;
+            acc += val.w * val.w;
+        }
+        acc = simd_sum(acc);
+        if (lid == 0u) local_sums[sid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0u) {
+            float s = (lid < n_sg) ? local_sums[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0u) local_sums[0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = local_sums[0];
+
+        if (idx < d) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + idx));
+            const float4 o = val * inv * wv;
+            *(device packed_bfloat4*)(out + r_base + idx) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal", "", true);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    std::vector<Array> args;
+    args.reserve(10);
+    for (int i = 0; i < m; ++i) {
+        const auto& block = blocks[i];
+        args.push_back(block.dtype() == mx::float32 ? block : mx::astype(block, mx::float32));
+    }
+    for (int i = m; i < 6; ++i) {
+        args.push_back(args[0]);
+    }
+    args.push_back(query.dtype() == mx::float32 ? query : mx::astype(query, mx::float32));
+    args.push_back(norm_weight);
+    const int32_t dims_data[] = {d};
+    args.emplace_back(dims_data, mx::Shape{1}, mx::int32);
+    args.emplace_back(&eps, mx::Shape{1}, mx::float32);
+    ++block_attn_res_rms_norm_calls;
+    return kernel(args, {{rows, d}}, {mx::bfloat16},
+                  {tg_size, rows, 1}, {tg_size, 1, 1},
+                  {{"M", m}, {"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
 }
 
 inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionSlice& k,
@@ -1084,6 +1287,138 @@ inline Array mc_rms_scale_concat_bf16_metal(
         {{rows, d * 2}}, {mx::bfloat16},
         {tg_size, rows, 1}, {tg_size, 1, 1},
         {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
+}
+
+// Single-pass triple fused unweighted RMS normalization, concatenation, and BF16 cast
+// sharing one read and reduction of x_f across Q, K, and V messages.
+// Matches three calls to mc_rms_scale_concat_bf16_metal at 0 ULP.
+inline std::array<Array, 3> mc_rms_scale_concat_triple_bf16_metal(
+    const Array& x_f, const Array& m_q, const Array& m_k, const Array& m_v, float eps) {
+    const Array xf = x_f.dtype() == mx::float32 ? x_f : mx::astype(x_f, mx::float32);
+    const Array mq = m_q.dtype() == mx::float32 ? m_q : mx::astype(m_q, mx::float32);
+    const Array mk = m_k.dtype() == mx::float32 ? m_k : mx::astype(m_k, mx::float32);
+    const Array mv = m_v.dtype() == mx::float32 ? m_v : mx::astype(m_v, mx::float32);
+    if (xf.ndim() != 2 || mq.shape() != xf.shape() || mk.shape() != xf.shape() ||
+        mv.shape() != xf.shape() || xf.shape(1) > std::numeric_limits<int>::max() / 2) {
+        throw std::invalid_argument("mc_rms_scale_concat_triple_bf16_metal: invalid input shape");
+    }
+    const int rows = xf.shape(0);
+    const int d = xf.shape(1);
+    if (rows == 0 || d == 0) {
+        Array empty = mx::zeros({rows, d * 2}, mx::bfloat16);
+        return {empty, empty, empty};
+    }
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    if (!fused_mixing_enabled() || !fused_mc_triple_enabled() || !on_gpu ||
+        !mc_rms_scale_concat_supported_width(d)) {
+        return {
+            mc_rms_scale_concat_bf16_metal(xf, mq, eps),
+            mc_rms_scale_concat_bf16_metal(xf, mk, eps),
+            mc_rms_scale_concat_bf16_metal(xf, mv, eps),
+        };
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mc_rms_scale_concat_triple_bf16",
+        {"x", "mq", "mk", "mv", "dims", "params"},
+        {"oq", "ok", "ov"}, R"metal(
+        const uint d = dims[0];
+        const uint row = thread_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_x[32];
+        threadgroup float local_q[32];
+        threadgroup float local_k[32];
+        threadgroup float local_v[32];
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 xv = float4(0.0f);
+        float4 qv = float4(0.0f);
+        float4 kv = float4(0.0f);
+        float4 vv = float4(0.0f);
+        float ax = 0.0f, aq = 0.0f, ak = 0.0f, av = 0.0f;
+        if (idx < d) {
+            xv = float4(*(const device packed_float4*)(x + r_base + idx));
+            qv = float4(*(const device packed_float4*)(mq + r_base + idx));
+            kv = float4(*(const device packed_float4*)(mk + r_base + idx));
+            vv = float4(*(const device packed_float4*)(mv + r_base + idx));
+            {
+                #pragma clang fp contract(off)
+                const float4 sqx = xv * xv;
+                const float4 sqq = qv * qv;
+                const float4 sqk = kv * kv;
+                const float4 sqv = vv * vv;
+                ax = (((0.0f + sqx.x) + sqx.y) + sqx.z) + sqx.w;
+                aq = (((0.0f + sqq.x) + sqq.y) + sqq.z) + sqq.w;
+                ak = (((0.0f + sqk.x) + sqk.y) + sqk.z) + sqk.w;
+                av = (((0.0f + sqv.x) + sqv.y) + sqv.z) + sqv.w;
+            }
+        }
+        ax = simd_sum(ax);
+        aq = simd_sum(aq);
+        ak = simd_sum(ak);
+        av = simd_sum(av);
+        if (lid == 0u) {
+            local_x[sid] = ax;
+            local_q[sid] = aq;
+            local_k[sid] = ak;
+            local_v[sid] = av;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0u) {
+            float sx = (lid < n_sg) ? local_x[lid] : 0.0f;
+            float sq = (lid < n_sg) ? local_q[lid] : 0.0f;
+            float sk = (lid < n_sg) ? local_k[lid] : 0.0f;
+            float sv = (lid < n_sg) ? local_v[lid] : 0.0f;
+            sx = simd_sum(sx);
+            sq = simd_sum(sq);
+            sk = simd_sum(sk);
+            sv = simd_sum(sv);
+            if (lid == 0u) {
+                #pragma clang fp contract(off)
+                local_x[0] = metal::precise::rsqrt(sx * params[1] + params[0]);
+                local_q[0] = metal::precise::rsqrt(sq * params[1] + params[0]);
+                local_k[0] = metal::precise::rsqrt(sk * params[1] + params[0]);
+                local_v[0] = metal::precise::rsqrt(sv * params[1] + params[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (idx < d) {
+            #pragma clang fp contract(off)
+            const float4 ox = xv * local_x[0];
+            const float4 oq_v = qv * local_q[0];
+            const float4 ok_v = kv * local_k[0];
+            const float4 ov_v = vv * local_v[0];
+            const packed_bfloat4 bx(bfloat16_t(ox.x), bfloat16_t(ox.y), bfloat16_t(ox.z), bfloat16_t(ox.w));
+            const size_t dst_row = size_t(row) * (size_t(d) * 2u);
+            const size_t dst_l = dst_row + size_t(idx);
+            const size_t dst_r = dst_row + size_t(d) + size_t(idx);
+            *(device packed_bfloat4*)(oq + dst_l) = bx;
+            *(device packed_bfloat4*)(ok + dst_l) = bx;
+            *(device packed_bfloat4*)(ov + dst_l) = bx;
+            *(device packed_bfloat4*)(oq + dst_r) =
+                packed_bfloat4(bfloat16_t(oq_v.x), bfloat16_t(oq_v.y), bfloat16_t(oq_v.z), bfloat16_t(oq_v.w));
+            *(device packed_bfloat4*)(ok + dst_r) =
+                packed_bfloat4(bfloat16_t(ok_v.x), bfloat16_t(ok_v.y), bfloat16_t(ok_v.z), bfloat16_t(ok_v.w));
+            *(device packed_bfloat4*)(ov + dst_r) =
+                packed_bfloat4(bfloat16_t(ov_v.x), bfloat16_t(ov_v.y), bfloat16_t(ov_v.z), bfloat16_t(ov_v.w));
+        }
+        )metal", "", true);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int32_t dims_data[] = {d};
+    const float params_data[] = {eps, static_cast<float>(1.0 / static_cast<double>(d))};
+    ++mc_rms_scale_concat_triple_calls;
+    auto res = kernel(
+        {xf, mq, mk, mv, Array(dims_data, {1}, mx::int32), Array(params_data, {2}, mx::float32)},
+        {{rows, d * 2}, {rows, d * 2}, {rows, d * 2}},
+        {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {tg_size, rows, 1}, {tg_size, 1, 1},
+        {{"TG_SIZE", tg_size}}, std::nullopt, false, {});
+    return {std::move(res[0]), std::move(res[1]), std::move(res[2])};
 }
 
 // Fused post-projection gating for MessageController (0-ULP identical to
