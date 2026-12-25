@@ -39,10 +39,9 @@ struct Plan {
     Projection shared_down;
     int routed_group = 64;
     int shared_group = 64;
-    // Rotations of an `omlx_oqh` bank, bound with its weights so that every launch applies
-    // them: gate and up read `input` rotated, down reads each routed activation rotated by
-    // `down_rotation`. The shared expert reads the unrotated input, so a rotated plan never
-    // fuses it.
+    // Rotations of an `omlx_oqh` bank, bound with its weights so every launch applies them.
+    // Gate and up read `input` rotated, down reads each routed activation rotated by
+    // `down_rotation`, and the shared expert reads the unrotated input and activation.
     std::shared_ptr<const oqh::Mask> input = nullptr;
     std::shared_ptr<const oqh::Mask> down_rotation = nullptr;
     int routed_bits = 4;
@@ -54,8 +53,19 @@ struct Plan {
 
     bool rotated() const { return input || down_rotation; }
     // Whether a launch that wants the shared expert fused can fuse it.
-    bool fuses_shared(bool want) const { return want && !rotated(); }
+    bool fuses_shared(bool want) const;
 };
+
+// VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED=0 disables fusing the shared expert into
+// rotated (`omlx_oqh`) GLM decode MoE launches, falling back to the separate shared MLP.
+inline bool rotated_shared_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+    return !value || std::string_view(value) != "0";
+}
+
+inline bool Plan::fuses_shared(bool want) const {
+    return want && (!rotated() || rotated_shared_enabled());
+}
 
 // Fused bindings derived from the weights, keyed by the call's precision plan.
 struct State {
@@ -65,6 +75,7 @@ struct State {
 struct Counts {
     uint64_t layers = 0;
     uint64_t verified = 0;
+    uint64_t rotated_shared_layers = 0;
     std::array<uint64_t, 5> batched_layers{};
     std::array<uint64_t, 5> batched_verified{};
     std::array<uint64_t, 5> shared_layers{};
@@ -181,8 +192,9 @@ inline void vf_glm_router_topk(const device float* choice, uint lane, thread uin
 )metal";
 
 // Gate/up body. R rows of gate and R rows of up per simdgroup, two simdgroups per
-// threadgroup; every row keeps the singleton flash_qmv order.
-inline std::string gate_up_source(bool select) {
+// threadgroup; every row keeps the singleton flash_qmv order. When `dual_input` is true,
+// the shared expert reads `x` and routed experts read the rotated input `xr`.
+inline std::string gate_up_source(bool select, bool dual_input = false) {
     std::string body = R"metal(
         const uint lane = thread_index_in_simdgroup;
         const uint simd = simdgroup_index_in_threadgroup;
@@ -192,12 +204,25 @@ inline std::string gate_up_source(bool select) {
         const uint slot = W == 1 ? group_y / (I / TILE) : group_y / W;
         const uint tile = W == 1 ? group_y % (I / TILE) : threadgroup_position_in_grid.z;
         const uint row = tile * TILE + simd * R;
+)metal";
+    if (dual_input) {
+        body += R"metal(
+        const device T* shared_input = x + size_t(token) * H;
+        const device T* routed_input = xr + size_t(token) * H;
+        float values[2 * R];
+        if (slot == K) {
+            flash_qmv<SB, SG, H, R, R>(sgw, sgs, sgb, suw, sus, sub, shared_input, row, lane, values);
+        } else {
+)metal";
+    } else {
+        body += R"metal(
         const device T* input = x + size_t(token) * H;
         float values[2 * R];
         if (slot == K) {
             flash_qmv<SB, SG, H, R, R>(sgw, sgs, sgb, suw, sus, sub, input, row, lane, values);
         } else {
 )metal";
+    }
     if (select) {
         body += R"metal(
             uint picked[8];
@@ -222,9 +247,18 @@ inline std::string gate_up_source(bool select) {
             const uint expert_row = ids[token * K + slot] * I + row;
 )metal";
     }
-    body += R"metal(
+    if (dual_input) {
+        body += R"metal(
+            flash_qmv<RB, RG, H, R, R>(gw, gs, gb, uw, us, ub, routed_input, expert_row, lane, values);
+        }
+)metal";
+    } else {
+        body += R"metal(
             flash_qmv<RB, RG, H, R, R>(gw, gs, gb, uw, us, ub, input, expert_row, lane, values);
         }
+)metal";
+    }
+    body += R"metal(
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
                 const float gate = float(T(values[r]));
@@ -253,29 +287,53 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
     static const auto plain = vf::metal_kernel(
         "vf_glm_decode_expert_gate_up_r",
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb", "suw", "sus", "sub"},
-        {"out"}, gate_up_source(false), flash_decode_moe::metal_header);
+        {"out"}, gate_up_source(false, false), flash_decode_moe::metal_header);
     static const auto selecting = vf::metal_kernel(
         "vf_glm_decode_expert_gate_up_select",
         {"x", "sigmoid", "biased", "gw", "gs", "gb", "uw", "us", "ub",
          "sgw", "sgs", "sgb", "suw", "sus", "sub"},
-        {"out", "ids", "weights"}, gate_up_source(true),
+        {"out", "ids", "weights"}, gate_up_source(true, false),
         std::string(flash_decode_moe::metal_header) + select_header);
-    if (shared && plan.rotated()) {
-        throw std::logic_error("a rotated GLM expert bank cannot fuse the shared expert");
-    }
+    static const auto plain_rot = vf::metal_kernel(
+        "vf_glm_decode_expert_gate_up_r_rot",
+        {"x", "xr", "ids", "gw", "gs", "gb", "uw", "us", "ub",
+         "sgw", "sgs", "sgb", "suw", "sus", "sub"},
+        {"out"}, gate_up_source(false, true), flash_decode_moe::metal_header);
+    static const auto selecting_rot = vf::metal_kernel(
+        "vf_glm_decode_expert_gate_up_select_rot",
+        {"x", "xr", "sigmoid", "biased", "gw", "gs", "gb", "uw", "us", "ub",
+         "sgw", "sgs", "sgb", "suw", "sus", "sub"},
+        {"out", "ids", "weights"}, gate_up_source(true, true),
+        std::string(flash_decode_moe::metal_header) + select_header);
     const bool select = sigmoid && biased;
-    std::vector<Array> inputs{plan.input ? oqh::fwht(x, *plan.input) : x};
+    const int slots = top_k + static_cast<int>(shared);
+    const int lanes = x.shape(0);
+    if (lanes == 0) {
+        auto empty = mx::zeros({0, slots, intermediate}, x.dtype());
+        if (!select) {
+            return {std::move(empty), std::nullopt, std::nullopt};
+        }
+        return {std::move(empty), mx::zeros({0, top_k}, mx::uint32),
+                mx::zeros({0, top_k}, mx::float32)};
+    }
+    const Array x_contig = is_known_row_contiguous(x) ? x : mx::contiguous(x);
+    const bool dual_input = shared && plan.input != nullptr;
+    std::vector<Array> inputs;
+    inputs.reserve(16);
+    if (dual_input) {
+        inputs.push_back(x_contig);
+        inputs.push_back(oqh::fwht(x_contig, *plan.input));
+    } else {
+        inputs.push_back(plan.input ? oqh::fwht(x_contig, *plan.input) : x_contig);
+    }
     if (select) {
         inputs.insert(inputs.end(), {*sigmoid, *biased});
     } else {
         inputs.push_back(*ids);
     }
-    inputs.reserve(15);
     for (const auto* p : {&plan.gate, &plan.up, &plan.shared_gate, &plan.shared_up}) {
         p->append(inputs);
     }
-    const int slots = top_k + static_cast<int>(shared);
-    const int lanes = x.shape(0);
     const int tile = 2 * rows;
     const auto shape = lanes == 1 ? mx::Shape{slots * intermediate}
                                  : mx::Shape{lanes, slots, intermediate};
@@ -287,13 +345,15 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
         {"RB", plan.routed_bits}, {"RG", plan.routed_group},
         {"SB", plan.shared_bits}, {"SG", plan.shared_group}};
     if (!select) {
-        auto out = plain(inputs, {shape}, {x.dtype()}, {grid[0], grid[1], grid[2]}, {32, 2, 1},
-                         args, std::nullopt, false, {});
+        const auto& kernel = dual_input ? plain_rot : plain;
+        auto out = kernel(inputs, {shape}, {x.dtype()}, {grid[0], grid[1], grid[2]}, {32, 2, 1},
+                          args, std::nullopt, false, {});
         return {out[0], std::nullopt, std::nullopt};
     }
-    auto out = selecting(inputs, {shape, {lanes, top_k}, {lanes, top_k}},
-                         {x.dtype(), mx::uint32, mx::float32}, {grid[0], grid[1], grid[2]},
-                         {32, 2, 1}, args, std::nullopt, false, {});
+    const auto& kernel = dual_input ? selecting_rot : selecting;
+    auto out = kernel(inputs, {shape, {lanes, top_k}, {lanes, top_k}},
+                      {x.dtype(), mx::uint32, mx::float32}, {grid[0], grid[1], grid[2]},
+                      {32, 2, 1}, args, std::nullopt, false, {});
     return {out[0], out[1], out[2]};
 }
 
@@ -301,31 +361,36 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
     return activate_rows(plan, x, &ids, shared, 2).out;
 }
 
-// Down + routed reduction without a threadgroup barrier: two simdgroups per
-// threadgroup (64 threads), each owning R consecutive output rows and walking the K
-// routed experts (then the shared expert) itself. Per row it keeps the slot kernel's
-// arithmetic: each expert's down projection rounds to T, then FP32 multiply by its
-// weight (+0.0f) and sum = product + sum in route order; the shared expert adds after
-// the routed sum rounds to T.
-inline Array combine_zero_barrier(const Plan& plan, const Array& activated, const Array& ids,
-                                  const Array& scores, bool shared, int rows) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_decode_expert_down_reduce_nsg2",
-        {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
-        R"metal(
+inline std::string zero_barrier_source(bool dual_input) {
+    std::string body = R"metal(
         const uint lane = thread_index_in_simdgroup;
         const uint simd = simdgroup_index_in_threadgroup;
         const uint token = W == 1 ? 0 : threadgroup_position_in_grid.y;
         const uint tile = W == 1 ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z;
         const uint row = tile * (2 * R) + simd * R;
-        const device T* activation = x + size_t(token) * SLOTS * I;
         const device float* weight = scores + size_t(token) * K;
         float sum[R];
         float values[R];
+)metal";
+    if (dual_input) {
+        body += R"metal(
+        const device T* routed_act = xr + size_t(token) * K * I;
+        const device T* shared_act = x + (size_t(token) * SLOTS + K) * I;
+        for (int j = 0; j < K; ++j) {
+            const uint expert_row = ids[size_t(token) * K + j] * H + row;
+            flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, routed_act + size_t(j) * I, expert_row,
+                                       lane, values);
+)metal";
+    } else {
+        body += R"metal(
+        const device T* activation = x + size_t(token) * SLOTS * I;
         for (int j = 0; j < K; ++j) {
             const uint expert_row = ids[size_t(token) * K + j] * H + row;
             flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, activation + size_t(j) * I, expert_row,
                                        lane, values);
+)metal";
+    }
+    body += R"metal(
             {
                 #pragma clang fp contract(off)
                 // Stock MLX rounds down projection to BF16, then multiplies and sums in FP32.
@@ -336,7 +401,17 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
             }
         }
         if constexpr (SHARED) {
+)metal";
+    if (dual_input) {
+        body += R"metal(
+            flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, shared_act, row, lane, values);
+)metal";
+    } else {
+        body += R"metal(
             flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + size_t(K) * I, row, lane, values);
+)metal";
+    }
+    body += R"metal(
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -347,58 +422,80 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
                 }
             }
         }
-        )metal", flash_decode_moe::metal_header);
-    std::vector<Array> inputs{activated, ids, scores};
-    inputs.reserve(9);
+)metal";
+    return body;
+}
+
+// Down + routed reduction without a threadgroup barrier: two simdgroups per
+// threadgroup (64 threads), each owning R consecutive output rows and walking the K
+// routed experts (then the shared expert) itself. Per row it keeps the slot kernel's
+// arithmetic: each expert's down projection rounds to T, then FP32 multiply by its
+// weight (+0.0f) and sum = product + sum in route order; the shared expert adds after
+// the routed sum rounds to T.
+inline Array combine_zero_barrier(const Plan& plan, const Array& activated, const Array& ids,
+                                  const Array& scores, bool shared, int rows,
+                                  const Array* routed_activated = nullptr) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_decode_expert_down_reduce_nsg2",
+        {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
+        zero_barrier_source(false), flash_decode_moe::metal_header);
+    static const auto rot_kernel = vf::metal_kernel(
+        "vf_glm_decode_expert_down_reduce_nsg2_rot",
+        {"x", "xr", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
+        zero_barrier_source(true), flash_decode_moe::metal_header);
+    const int lanes = ids.shape(0);
+    if (lanes == 0) {
+        return mx::zeros({0, width}, activated.dtype());
+    }
+    std::vector<Array> inputs;
+    inputs.reserve(routed_activated ? 10 : 9);
+    inputs.push_back(activated);
+    if (routed_activated) {
+        inputs.push_back(*routed_activated);
+    }
+    inputs.push_back(ids);
+    inputs.push_back(scores);
     plan.down.append(inputs);
     plan.shared_down.append(inputs);
     const int slots = top_k + static_cast<int>(shared);
-    const int lanes = ids.shape(0);
     const int tiles = width / (2 * rows);
     const int grid_y = 2 * (lanes == 1 ? tiles : lanes);
     const int grid_z = lanes == 1 ? 1 : tiles;
-    return kernel(inputs, {{lanes, width}}, {activated.dtype()},
-                  {32, grid_y, grid_z}, {32, 2, 1},
-                  {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
-                   {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
-                   {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
-                  std::nullopt, false, {})[0];
+    const auto& selected_kernel = routed_activated ? rot_kernel : kernel;
+    return selected_kernel(
+        inputs, {{lanes, width}}, {activated.dtype()},
+        {32, grid_y, grid_z}, {32, 2, 1},
+        {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
+         {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
+         {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
+         {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
+        std::nullopt, false, {})[0];
 }
 
 // `rows` of combine_rows: 2 or 4 rows per simdgroup on the baseline slot kernel, or
 // zero_barrier | R for combine_zero_barrier with R rows per simdgroup.
 inline constexpr int zero_barrier = 0x100;
 
-// Down + routed reduction. Each simdgroup (one per slot) computes R output rows.
-inline Array combine_rows(const Plan& plan, const Array& activated, const Array& ids,
-                          const Array& scores, bool shared, int rows) {
-    if (plan.down_rotation) {
-        // The activations of one lane lie end to end ([lanes, K, I] or [K * I] without the
-        // shared slot), and every slot of I columns reads the same signs.
-        if (shared) {
-            throw std::logic_error("a rotated GLM expert bank cannot fuse the shared expert");
-        }
-        Plan bare = plan;
-        bare.down_rotation.reset();
-        const int lanes = ids.shape(0);
-        const auto rows2d = mx::reshape(activated, {lanes, top_k * intermediate});
-        const auto rotated = mx::reshape(oqh::fwht(rows2d, *plan.down_rotation), activated.shape());
-        return combine_rows(bare, rotated, ids, scores, shared, rows);
-    }
-    if (rows & zero_barrier) {
-        return combine_zero_barrier(plan, activated, ids, scores, shared, rows & ~zero_barrier);
-    }
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_decode_expert_down_reduce_r",
-        {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
-        R"metal(
+inline std::string down_reduce_source(bool dual_input) {
+    std::string body = R"metal(
         const uint lane = thread_index_in_simdgroup;
         const uint slot = simdgroup_index_in_threadgroup;
         const uint token = W == 1 ? 0 : threadgroup_position_in_grid.y;
         const uint row = (W == 1 ? threadgroup_position_in_grid.y
                                 : threadgroup_position_in_grid.z) * R;
+)metal";
+    if (dual_input) {
+        body += R"metal(
+        const device T* activation = slot == K
+            ? (x + size_t(token * SLOTS + K) * I)
+            : (xr + size_t(token * K + slot) * I);
+)metal";
+    } else {
+        body += R"metal(
         const device T* activation = x + size_t(token * SLOTS + slot) * I;
+)metal";
+    }
+    body += R"metal(
         const device float* weight = scores + size_t(token) * K;
         threadgroup T projected[(K + 1) * R];
         float values[R];
@@ -428,22 +525,73 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
                 out[size_t(token) * H + row + lane] = T(sum);
             }
         }
-        )metal", flash_decode_moe::metal_header);
-    std::vector<Array> inputs{activated, ids, scores};
-    inputs.reserve(9);
+)metal";
+    return body;
+}
+
+// Down + routed reduction. Each simdgroup (one per slot) computes R output rows.
+inline Array combine_rows(const Plan& plan, const Array& activated, const Array& ids,
+                          const Array& scores, bool shared, int rows) {
+    const int lanes = ids.shape(0);
+    if (lanes == 0) {
+        return mx::zeros({0, width}, activated.dtype());
+    }
+    const Array act_contig = is_known_row_contiguous(activated) ? activated : mx::contiguous(activated);
+    std::optional<Array> routed_rotated;
+    if (plan.down_rotation) {
+        if (!shared) {
+            Plan bare = plan;
+            bare.down_rotation.reset();
+            const auto rows2d = mx::reshape(act_contig, {lanes, top_k * intermediate});
+            const auto rotated = mx::reshape(oqh::fwht(rows2d, *plan.down_rotation), act_contig.shape());
+            return combine_rows(bare, rotated, ids, scores, false, rows);
+        }
+        // Rotate only the leading K * I routed columns per lane and leave slot K unrotated.
+        const auto rows2d = mx::reshape(act_contig, {lanes, (top_k + 1) * intermediate});
+        routed_rotated = oqh::fwht(rows2d, *plan.down_rotation, top_k * intermediate);
+    }
+    if (rows & zero_barrier) {
+        auto out = combine_zero_barrier(plan, act_contig, ids, scores, shared, rows & ~zero_barrier,
+                                        routed_rotated ? &*routed_rotated : nullptr);
+        if (shared && plan.rotated()) {
+            ++counts.rotated_shared_layers;
+        }
+        return out;
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_decode_expert_down_reduce_r",
+        {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
+        down_reduce_source(false), flash_decode_moe::metal_header);
+    static const auto rot_kernel = vf::metal_kernel(
+        "vf_glm_decode_expert_down_reduce_r_rot",
+        {"x", "xr", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
+        down_reduce_source(true), flash_decode_moe::metal_header);
+    std::vector<Array> inputs;
+    inputs.reserve(routed_rotated ? 10 : 9);
+    inputs.push_back(act_contig);
+    if (routed_rotated) {
+        inputs.push_back(*routed_rotated);
+    }
+    inputs.push_back(ids);
+    inputs.push_back(scores);
     plan.down.append(inputs);
     plan.shared_down.append(inputs);
     const int slots = top_k + static_cast<int>(shared);
-    const int lanes = ids.shape(0);
     const int grid_y = slots * (lanes == 1 ? width / rows : lanes);
     const int grid_z = lanes == 1 ? 1 : width / rows;
-    return kernel(inputs, {{lanes, width}}, {activated.dtype()},
-                  {32, grid_y, grid_z}, {32, slots, 1},
-                  {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
-                   {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
-                   {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
-                  std::nullopt, false, {})[0];
+    const auto& selected_kernel = routed_rotated ? rot_kernel : kernel;
+    auto out = selected_kernel(
+        inputs, {{lanes, width}}, {act_contig.dtype()},
+        {32, grid_y, grid_z}, {32, slots, 1},
+        {{"T", act_contig.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
+         {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
+         {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
+         {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
+        std::nullopt, false, {})[0];
+    if (shared && plan.rotated()) {
+        ++counts.rotated_shared_layers;
+    }
+    return out;
 }
 
 inline Array combine(const Plan& plan, const Array& activated, const Array& ids,
@@ -507,11 +655,13 @@ struct V2Probe {
 };
 
 inline V2Probe& v2_probe(const Plan& plan) {
-    using Key = std::array<int, 8>;
+    using Key = std::array<int, 10>;
     static std::mutex cache_mutex;
     static std::map<Key, std::unique_ptr<V2Probe>> probes;
     const Key key{plan.routed_bits, plan.routed_group, plan.down_bits, plan.down_group,
-                  plan.shared_bits, plan.shared_group, plan.shared_down_bits, plan.shared_down_group};
+                  plan.shared_bits, plan.shared_group, plan.shared_down_bits, plan.shared_down_group,
+                  static_cast<int>(plan.input != nullptr),
+                  static_cast<int>(plan.down_rotation != nullptr)};
     std::lock_guard lock(cache_mutex);
     auto& slot = probes[key];
     if (!slot) {
@@ -532,11 +682,10 @@ inline bool v2_same(const Array& lhs, const Array& rhs) {
 // two-launch decode router.
 template<class Score, class Select>
 const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
-    // The variants differ only in their kernels, which a rotation does not change, so the
-    // probe compares them on the unrotated bank with and without the shared expert.
-    Plan plan = bound;
-    plan.input.reset();
-    plan.down_rotation.reset();
+    // Probe the bound plan directly, including any input or down rotation, with and without
+    // the shared expert so both plain and rotated kernels pass the bitwise check and compile
+    // their pipelines at load.
+    const Plan& plan = bound;
     auto& probe = v2_probe(plan);
     auto& status = probe.status;
     if (probe.done.load(std::memory_order_acquire)) {
@@ -551,6 +700,10 @@ const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
         std::atomic<bool>& done;
         ~Publish() { done.store(true, std::memory_order_release); }
     } publish{probe.done};
+    struct CounterGuard {
+        uint64_t saved = counts.rotated_shared_layers;
+        ~CounterGuard() { counts.rotated_shared_layers = saved; }
+    } counter_guard;
     const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     ++v2_counts.probes;

@@ -23,8 +23,8 @@
 //       routes, moe_decode_v2_apply and the batched MTP rows, all against stock MLX
 //       operations and the host transform bit for bit (Tier A). The routed output also
 //       matches the unrotated FP32 product of the unfolded weights within 1e-2 relative L2
-//       (Tier B), and fails it without the rotation. Unrotated banks keep the fused shared
-//       expert and match the same reference.
+//       (Tier B), and fails it without the rotation. Both rotated and unrotated banks fuse
+//       the shared expert and match the same reference.
 //   R9  DeepSeek-V4.1 rotated banks (`<ffn>.experts.{w1,w3,w2}`, H 512, I 256, 8 experts,
 //       top-4): the fused 2/3-bit g64 decode at widths 1, 2 and 6, the stock decode (4-bit g128
 //       w1/w3 with 5-bit g128 w2, split w1/w3 signs, w1/w3 only, w2 only, unrotated) at widths
@@ -36,8 +36,7 @@
 //       and refuses other banks and rotated projections that are not affine.
 //   R8  GLM bank table: NextN aliases take the canonical prefix with their rotations, the
 //       load check accepts trunk banks 3 to 44 and the NextN bank only when NextN loads, and
-//       refuses a dense layer bank, a hot weight overlay and the shared expert in a rotated
-//       fused launch.
+//       refuses a dense layer bank and a hot weight overlay.
 //
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //   -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_oqh_fwht.cpp \
@@ -806,8 +805,22 @@ void glm_fused_case(const GlmBank& b, uint64_t seed) {
     if (!plan) {
         return;
     }
+    struct EnvGuard {
+        std::optional<std::string> saved;
+        EnvGuard() {
+            if (const char* v = std::getenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED")) {
+                saved = v;
+                unsetenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+            }
+        }
+        ~EnvGuard() {
+            if (saved) {
+                setenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED", saved->c_str(), 1);
+            }
+        }
+    } env_guard;
     const bool rotated = b.rotate_gate_up || b.rotate_down;
-    CHECK(plan->rotated() == rotated && plan->fuses_shared(true) == !rotated,
+    CHECK(plan->rotated() == rotated && plan->fuses_shared(true),
           "%s: plan rotation or shared fusion is wrong", b.tag);
     const auto& gate = w.get(name + ".gate.weight");
     const auto& bias = w.get(name + ".gate.e_score_correction_bias");
@@ -842,15 +855,7 @@ void glm_fused_case(const GlmBank& b, uint64_t seed) {
             CHECK(miss == 0, "%s lanes %d in-kernel routes gate %d: %" PRIu64 " elements differ", b.tag, lanes,
                   gate_rows, miss);
         }
-        bool refused = false;
-        try {
-            mx::eval(gmoe::activate_rows(*plan, x, &ids, true, 2).out);
-        } catch (const std::logic_error&) {
-            refused = true;
-        }
-        CHECK(refused == rotated, "%s lanes %d: shared expert fusion %s", b.tag, lanes,
-              refused ? "refused" : "accepted");
-        if (!rotated) {
+        {
             const auto act = gmoe::activate_rows(*plan, x, &ids, true, 2).out;
             const auto out = gmoe::combine_rows(*plan, act, ids, weights, true, 2);
             const auto miss = mismatches(out, glm_reference(w, name, x, false, 0, true));

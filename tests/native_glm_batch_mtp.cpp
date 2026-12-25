@@ -1739,6 +1739,391 @@ void test_narrowing_batch_builds_no_pipeline() {
     std::printf("PASS narrowing_batch_builds_no_pipeline (new_pipelines=0)\n");
 }
 
+void test_rotated_shared_moe() {
+    namespace gmoe = glm_decode_moe;
+    constexpr int kExperts = 16;
+
+    auto make_sign_words = [](int cols, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::vector<uint32_t> words(static_cast<size_t>(cols / 32));
+        for (auto& w : words) {
+            w = rng();
+        }
+        return words;
+    };
+
+    auto make_q = [](std::mt19937& rng, const mx::Shape& shape, int group_size, int bits) {
+        mx::Shape wshape = shape;
+        const int in_dim = wshape.back();
+        wshape.back() = in_dim * bits / 32;
+        mx::Shape sshape = shape;
+        sshape.back() = in_dim / group_size;
+        const int64_t total_words = std::accumulate(wshape.begin(), wshape.end(), int64_t{1},
+                                                    std::multiplies<int64_t>{});
+        const int64_t total_groups = std::accumulate(sshape.begin(), sshape.end(), int64_t{1},
+                                                     std::multiplies<int64_t>{});
+        std::vector<uint32_t> packed(static_cast<size_t>(total_words));
+        for (auto& w : packed) {
+            w = rng();
+        }
+        const float denom = bits == 4 ? 16384.0f : (bits == 5 ? 32768.0f : 65536.0f);
+        const float bias_mul = bits == 4 ? -7.5f : (bits == 5 ? -15.5f : -127.5f);
+        std::vector<float> scales(static_cast<size_t>(total_groups));
+        std::vector<float> biases(static_cast<size_t>(total_groups));
+        for (size_t i = 0; i < scales.size(); ++i) {
+            const float s = static_cast<float>(16 + (rng() % 97)) / denom;
+            scales[i] = s;
+            biases[i] = bias_mul * s;
+        }
+        auto ow = Array(packed.data(), wshape, mx::uint32);
+        auto os = mx::astype(Array(scales.data(), sshape), mx::bfloat16);
+        auto ob = mx::astype(Array(biases.data(), sshape), mx::bfloat16);
+        mx::eval(ow, os, ob);
+        return std::tuple{std::move(ow), std::move(os), std::move(ob)};
+    };
+
+    auto add_q = [&](Weights& w, std::mt19937& rng, const std::string& name,
+                     const mx::Shape& shape, int group_size, int bits) {
+        auto [wt, sc, bi] = make_q(rng, shape, group_size, bits);
+        w.tensors.insert_or_assign(name + ".weight", std::move(wt));
+        w.tensors.insert_or_assign(name + ".scales", std::move(sc));
+        w.tensors.insert_or_assign(name + ".biases", std::move(bi));
+        w.overrides.insert_or_assign(name, Quant{group_size, bits});
+    };
+
+    struct Cfg {
+        const char* tag;
+        int gu_group, gu_bits, dn_group, dn_bits, block;
+        bool rot_in, rot_dn;
+    };
+    const std::vector<Cfg> cfgs{
+        {"oqh_both_b4b5g128", 128, 4, 128, 5, 256, true, true},
+        {"oqh_both_b4b4g64",   64, 4,  64, 4,  64, true, true},
+        {"oqh_in_only",       128, 4, 128, 5, 256, true, false},
+        {"oqh_dn_only",       128, 4, 128, 5, 256, false, true},
+        {"oq4e_plain",         64, 4,  64, 4,  64, false, false},
+    };
+
+    const std::string name = glm::layer_name(3) + ".mlp";
+    for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+        const auto& c = cfgs[ci];
+        Weights w;
+        std::mt19937 rng(static_cast<uint32_t>(77000 + ci * 100));
+        w.tensors.insert_or_assign(name + ".gate.weight",
+                                   random_bf16({gmoe::experts, gmoe::width}, 77001 + ci * 100, 0.02f));
+        auto bias = mx::astype(
+            mx::concatenate({mx::full({kExperts}, 4.0f),
+                             mx::zeros({gmoe::experts - kExperts})}, 0),
+            mx::bfloat16);
+        mx::eval(bias);
+        w.tensors.insert_or_assign(name + ".gate.e_score_correction_bias", bias);
+
+        const auto routed = name + ".switch_mlp.";
+        const auto shared = name + ".shared_experts.";
+        add_q(w, rng, routed + "gate_proj", {kExperts, gmoe::intermediate, gmoe::width},
+              c.gu_group, c.gu_bits);
+        add_q(w, rng, routed + "up_proj", {kExperts, gmoe::intermediate, gmoe::width},
+              c.gu_group, c.gu_bits);
+        add_q(w, rng, routed + "down_proj", {kExperts, gmoe::width, gmoe::intermediate},
+              c.dn_group, c.dn_bits);
+        add_q(w, rng, shared + "gate_proj", {gmoe::intermediate, gmoe::width}, 64, 8);
+        add_q(w, rng, shared + "up_proj", {gmoe::intermediate, gmoe::width}, 64, 8);
+        add_q(w, rng, shared + "down_proj", {gmoe::width, gmoe::intermediate}, 64, 8);
+
+        const bool rotated = c.rot_in || c.rot_dn;
+        if (rotated) {
+            w.oqh = std::make_unique<oqh::Topology>();
+            if (c.rot_in) {
+                auto words = make_sign_words(gmoe::width, static_cast<uint32_t>(77010 + ci));
+                w.oqh->add(routed + "gate_proj", c.block, gmoe::width, words.data(), words.size());
+                w.oqh->add(routed + "up_proj", c.block, gmoe::width, words.data(), words.size());
+            }
+            if (c.rot_dn) {
+                auto words = make_sign_words(gmoe::intermediate, static_cast<uint32_t>(77020 + ci));
+                w.oqh->add(routed + "down_proj", c.block, gmoe::intermediate, words.data(), words.size());
+            }
+        }
+
+        const auto rot = gmoe::fused_rotation(w, name);
+        check(rot.has_value(), std::string(c.tag) + ": fused_rotation failed");
+        using flash_decode_moe::projection;
+        auto gate = projection(w, routed + "gate_proj", gmoe::width, gmoe::intermediate,
+                               c.gu_bits, c.gu_group, kExperts, true);
+        auto up = projection(w, routed + "up_proj", gmoe::width, gmoe::intermediate,
+                             c.gu_bits, c.gu_group, kExperts, true);
+        auto down = projection(w, routed + "down_proj", gmoe::intermediate, gmoe::width,
+                               c.dn_bits, c.dn_group, kExperts, true);
+        auto sg = projection(w, shared + "gate_proj", gmoe::width, gmoe::intermediate, 8, 64, 0, false);
+        auto su = projection(w, shared + "up_proj", gmoe::width, gmoe::intermediate, 8, 64, 0, false);
+        auto sd = projection(w, shared + "down_proj", gmoe::intermediate, gmoe::width, 8, 64, 0, false);
+        check(gate && up && down && sg && su && sd, std::string(c.tag) + ": projection failed");
+        gmoe::Plan plan{*gate, *up, *down, *sg, *su, *sd, c.gu_group, 64,
+                        rot->first, rot->second, c.gu_bits, c.dn_bits, c.dn_group, 8, 8, 64};
+
+        check(plan.rotated() == rotated, std::string(c.tag) + ": rotated() mismatch");
+        setenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED", "0", 1);
+        check(plan.fuses_shared(true) == !rotated, std::string(c.tag) + ": ENV=0 fuses_shared mismatch");
+        unsetenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+        check(plan.fuses_shared(true) == true, std::string(c.tag) + ": default fuses_shared must be true");
+
+        const auto& gw = w.get(name + ".gate.weight");
+        const auto& bw = w.get(name + ".gate.e_score_correction_bias");
+
+        for (int lanes : {1, 2, 4}) {
+            const auto x = random_bf16({lanes, gmoe::width}, 78000 + ci * 10 + lanes);
+            auto sc = glm_router::score(x, gw, bw, false);
+            auto sel = glm_router::select(sc[0], sc[1]);
+            mx::eval(sc[0], sc[1], sel.ids, sel.weights);
+
+            const auto ref_act = gmoe::activate_rows(plan, x, &sel.ids, false, 2).out;
+            const auto ref_routed = gmoe::combine_rows(plan, ref_act, sel.ids, sel.weights, false, 2);
+            const auto ref_shared = lanes == 1 ? glm::mlp(w, name + ".shared_experts", x)
+                                               : glm::batch_shared_expert(w, name, x);
+            const auto ref = ref_routed + ref_shared;
+            mx::eval(ref);
+
+            for (int gr : {2, 4}) {
+                for (int dr : {2, 4, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+                    const uint64_t before = gmoe::counts.rotated_shared_layers;
+                    const auto act = gmoe::activate_rows(plan, x, &sel.ids, true, gr).out;
+                    const auto out = gmoe::combine_rows(plan, act, sel.ids, sel.weights, true, dr);
+                    mx::eval(out);
+                    compare_bits(out, ref,
+                                 std::string(c.tag) + " W=" + std::to_string(lanes) +
+                                 " gr=" + std::to_string(gr) + " dr=" + std::to_string(dr));
+                    check(gmoe::counts.rotated_shared_layers == before + (rotated ? 1u : 0u),
+                          std::string(c.tag) + ": rotated_shared_layers counter mismatch");
+                }
+                auto picked = gmoe::activate_rows(plan, x, nullptr, true, gr, &sc[0], &sc[1]);
+                const auto out = gmoe::combine_rows(plan, picked.out, *picked.ids, *picked.weights, true, 2);
+                mx::eval(out);
+                compare_bits(out, ref,
+                             std::string(c.tag) + " W=" + std::to_string(lanes) +
+                             " select gr=" + std::to_string(gr));
+            }
+        }
+
+        // Production entry points: glm::moe (W=1) and batch_moe_rows (W=2) with ENV=0 vs default.
+        {
+            const glm_schedule::Decode decode(8, 0);
+            gmoe::State state;
+            state.plans.get(precision::current().effective(),
+                            [&] { return std::optional<gmoe::Plan>(plan); });
+            const auto x1 = random_bf16({1, gmoe::width}, 79000 + ci);
+
+            setenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED", "0", 1);
+            const uint64_t c0 = gmoe::counts.rotated_shared_layers;
+            const uint64_t l0 = gmoe::counts.layers;
+            const auto out0 = glm::moe(w, name, x1, 3, false, state, &decode);
+            mx::eval(out0);
+            check(gmoe::counts.rotated_shared_layers == c0,
+                  std::string(c.tag) + ": ENV=0 must not increment rotated_shared_layers");
+            check(gmoe::counts.layers == l0 + 1u,
+                  std::string(c.tag) + ": ENV=0 must still run fused routed MoE");
+
+            unsetenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+            const uint64_t c1 = gmoe::counts.rotated_shared_layers;
+            const uint64_t l1 = gmoe::counts.layers;
+            const auto out1 = glm::moe(w, name, x1, 3, false, state, &decode);
+            mx::eval(out1);
+            check(gmoe::counts.rotated_shared_layers == c1 + (rotated ? 1u : 0u),
+                  std::string(c.tag) + ": prod glm::moe counter mismatch");
+            check(gmoe::counts.layers == l1 + 1u,
+                  std::string(c.tag) + ": prod glm::moe layers counter mismatch");
+            compare_bits(out0, out1, std::string(c.tag) + " prod glm::moe ENV=0 vs 1");
+
+            const auto x2 = random_bf16({2, gmoe::width}, 79100 + ci);
+            std::vector<gmoe::State> fb_states(2);
+            std::vector<gmoe::State*> fb{&fb_states[0], &fb_states[1]};
+            setenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED", "0", 1);
+            const uint64_t bc0 = gmoe::counts.rotated_shared_layers;
+            const uint64_t bl0 = gmoe::counts.batched_layers[2];
+            const uint64_t sl0 = gmoe::counts.shared_layers[2];
+            const auto b0 = glm_mtp::detail::batch_moe_rows(w, name, x2, state, fb, 3, decode);
+            mx::eval(b0);
+            check(gmoe::counts.rotated_shared_layers == bc0,
+                  std::string(c.tag) + ": batch ENV=0 must not increment rotated_shared_layers");
+            check(gmoe::counts.batched_layers[2] == bl0 + 1u,
+                  std::string(c.tag) + ": batch ENV=0 must still run fused routed MoE");
+            check(gmoe::counts.shared_layers[2] == sl0 + (rotated ? 0u : 1u),
+                  std::string(c.tag) + ": batch ENV=0 shared_layers counter mismatch");
+
+            unsetenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+            const uint64_t bc1 = gmoe::counts.rotated_shared_layers;
+            const uint64_t bl1 = gmoe::counts.batched_layers[2];
+            const uint64_t sl1 = gmoe::counts.shared_layers[2];
+            const auto b1 = glm_mtp::detail::batch_moe_rows(w, name, x2, state, fb, 3, decode);
+            mx::eval(b1);
+            check(gmoe::counts.rotated_shared_layers == bc1 + (rotated ? 1u : 0u),
+                  std::string(c.tag) + ": prod batch_moe_rows counter mismatch");
+            check(gmoe::counts.batched_layers[2] == bl1 + 1u,
+                  std::string(c.tag) + ": prod batch_moe_rows batched_layers counter mismatch");
+            check(gmoe::counts.shared_layers[2] == sl1 + 1u,
+                  std::string(c.tag) + ": prod batch_moe_rows shared_layers counter mismatch");
+            compare_bits(b0, b1, std::string(c.tag) + " prod batch_moe_rows ENV=0 vs 1");
+
+            // Negative fallback: non-BF16 dtype (float32) falls back to stock path.
+            const auto xf = random_fp32({1, gmoe::width}, 79200 + ci);
+            const uint64_t cf = gmoe::counts.rotated_shared_layers;
+            const uint64_t lf = gmoe::counts.layers;
+            const auto out_f = glm::moe(w, name, xf, 3, false, state, &decode);
+            mx::eval(out_f);
+            check(gmoe::counts.rotated_shared_layers == cf,
+                  std::string(c.tag) + ": float32 fallback must not increment rotated_shared_layers");
+            check(gmoe::counts.layers == lf,
+                  std::string(c.tag) + ": float32 fallback must not increment layers");
+            check(out_f.shape() == mx::Shape{1, gmoe::width},
+                  std::string(c.tag) + ": float32 fallback shape mismatch");
+            {
+                const float* fp = out_f.data<float>();
+                for (int col = 0; col < gmoe::width; ++col) {
+                    check(std::isfinite(fp[col]),
+                          std::string(c.tag) + ": float32 fallback output non-finite");
+                }
+            }
+
+            // Negative fallback: CPU device falls back to stock path and matches GPU output at 0 ULP.
+            if (ci == 0) {
+                struct DeviceGuard {
+                    mx::Device saved = mx::default_device();
+                    ~DeviceGuard() { mx::set_default_device(saved); }
+                } device_guard;
+                mx::set_default_device(mx::Device::cpu);
+                const glm_schedule::Decode cpu_decode(8, 0);
+                const uint64_t cpu_rot_before = gmoe::counts.rotated_shared_layers;
+                const uint64_t cpu_layers_before = gmoe::counts.layers;
+                const uint64_t cpu_batch_before = gmoe::counts.batched_layers[2];
+                const auto cpu_out1 = glm::moe(w, name, x1, 3, false, state, &cpu_decode);
+                const auto cpu_ref1 = glm::moe(w, name, x1, 3, false, state, nullptr);
+                const auto cpu_b1 =
+                    glm_mtp::detail::batch_moe_rows(w, name, x2, state, fb, 3, cpu_decode);
+                const auto cpu_ref_b1 =
+                    mx::concatenate(
+                        {glm::moe(w, name, glm::row_slice(x2, 0, 1), 3, false, state, nullptr, true),
+                         glm::moe(w, name, glm::row_slice(x2, 1, 2), 3, false, state, nullptr, true)},
+                        0) +
+                    glm::batch_shared_expert(w, name, x2);
+                mx::eval(cpu_out1, cpu_ref1, cpu_b1, cpu_ref_b1);
+                check(gmoe::counts.rotated_shared_layers == cpu_rot_before,
+                      "CPU fallback must not increment rotated_shared_layers");
+                check(gmoe::counts.layers == cpu_layers_before,
+                      "CPU fallback must not increment layers");
+                check(gmoe::counts.batched_layers[2] == cpu_batch_before,
+                      "CPU fallback must not increment batched_layers");
+                compare_bits(cpu_out1, cpu_ref1, "CPU fallback glm::moe vs CPU stock");
+                compare_bits(cpu_b1, cpu_ref_b1, "CPU fallback batch_moe_rows vs CPU stock");
+                auto check_close = [](const Array& a, const Array& b, const std::string& tag) {
+                    const auto af = mx::astype(a, mx::float32);
+                    const auto bf = mx::astype(b, mx::float32);
+                    const auto rel = mx::sqrt(mx::sum(mx::square(af - bf))) /
+                                     mx::maximum(mx::sqrt(mx::sum(mx::square(bf))), Array(1e-6f));
+                    mx::eval(rel);
+                    check(std::isfinite(rel.item<float>()) && rel.item<float>() < 1e-2f,
+                          tag + " relative L2 too large: " + std::to_string(rel.item<float>()));
+                };
+                check_close(cpu_out1, out1, "CPU fallback glm::moe vs GPU");
+                check_close(cpu_b1, b1, "CPU fallback batch_moe_rows vs GPU");
+            }
+        }
+
+        // Edge cases on the primary rotated b4/b5 g128 bank: lanes=0 (plain, select, zero_barrier),
+        // strided inputs to activate_rows and combine_rows, and isolated special values
+        // (qNaN / +/-Inf / subnormal / +/-0.0) across both slot and zero_barrier combine kernels.
+        if (ci == 0) {
+            const auto x0 = mx::zeros({0, gmoe::width}, mx::bfloat16);
+            const auto ids0 = mx::zeros({0, gmoe::top_k}, mx::uint32);
+            const auto sc0 = mx::zeros({0, gmoe::top_k}, mx::float32);
+            const auto sg0 = mx::zeros({0, gmoe::experts}, mx::float32);
+            const auto bi0 = mx::zeros({0, gmoe::experts}, mx::float32);
+            const auto a0 = gmoe::activate_rows(plan, x0, &ids0, true, 2);
+            const auto a0_sel = gmoe::activate_rows(plan, x0, nullptr, true, 2, &sg0, &bi0);
+            const auto c0 = gmoe::combine_rows(plan, a0.out, ids0, sc0, true, 2);
+            const auto c0_zb = gmoe::combine_rows(plan, a0.out, ids0, sc0, true,
+                                                  gmoe::zero_barrier | gmoe::zero_barrier_rows);
+            mx::eval(a0.out, a0_sel.out, *a0_sel.ids, *a0_sel.weights, c0, c0_zb);
+            check(c0.shape(0) == 0 && c0.shape(1) == gmoe::width, "lanes=0 output shape mismatch");
+            check(c0_zb.shape(0) == 0 && c0_zb.shape(1) == gmoe::width,
+                  "lanes=0 zero_barrier output shape mismatch");
+            check(a0_sel.out.shape(0) == 0 && a0_sel.ids->shape(0) == 0 &&
+                  a0_sel.weights->shape(0) == 0,
+                  "lanes=0 select output shape mismatch");
+
+            const auto x4 = random_bf16({4, gmoe::width}, 79300);
+            const auto x_strided = mx::slice(x4, {0, 0}, {4, gmoe::width}, {2, 1});
+            const auto x_contig = mx::contiguous(x_strided);
+            auto s4 = glm_router::score(x4, gw, bw, false);
+            auto sel4 = glm_router::select(s4[0], s4[1]);
+            auto s_str = glm_router::score(x_contig, gw, bw, false);
+            auto sel_str = glm_router::select(s_str[0], s_str[1]);
+            mx::eval(sel4.ids, sel4.weights, sel_str.ids, sel_str.weights);
+            const auto act_from_strided = gmoe::activate_rows(plan, x_strided, &sel_str.ids, true, 2).out;
+            const auto act_from_contig = gmoe::activate_rows(plan, x_contig, &sel_str.ids, true, 2).out;
+            const auto out_str = gmoe::combine_rows(plan, act_from_strided, sel_str.ids, sel_str.weights, true, 2);
+            const auto out_ctg = gmoe::combine_rows(plan, act_from_contig, sel_str.ids, sel_str.weights, true, 2);
+            mx::eval(out_str, out_ctg);
+            compare_bits(out_str, out_ctg, "rotated shared strided x vs contiguous");
+
+            // Non-contiguous activated tensor passed directly to combine_rows (slot and zero_barrier).
+            const auto act4 = gmoe::activate_rows(plan, x4, &sel4.ids, true, 2).out;
+            const auto act_strided = mx::slice(act4, {0, 0, 0}, {4, gmoe::top_k + 1, gmoe::intermediate}, {2, 1, 1});
+            const auto act_strided_ctg = mx::contiguous(act_strided);
+            const auto ids_even = mx::contiguous(mx::slice(sel4.ids, {0, 0}, {4, gmoe::top_k}, {2, 1}));
+            const auto wts_even = mx::contiguous(mx::slice(sel4.weights, {0, 0}, {4, gmoe::top_k}, {2, 1}));
+            for (int dr : {2, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+                const auto c_str = gmoe::combine_rows(plan, act_strided, ids_even, wts_even, true, dr);
+                const auto c_ctg = gmoe::combine_rows(plan, act_strided_ctg, ids_even, wts_even, true, dr);
+                mx::eval(c_str, c_ctg);
+                compare_bits(c_str, c_ctg, "rotated shared strided activated dr=" + std::to_string(dr));
+            }
+
+            std::vector<float> sp(4 * gmoe::width, 0.0f);
+            for (int col = 0; col < gmoe::width; ++col) {
+                sp[0 * gmoe::width + col] = std::numeric_limits<float>::quiet_NaN();
+                sp[1 * gmoe::width + col] = (col % 2 == 0) ? std::numeric_limits<float>::infinity()
+                                                           : -std::numeric_limits<float>::infinity();
+                sp[2 * gmoe::width + col] = (col % 2 == 0) ? 1e-40f : -1e-40f;
+                sp[3 * gmoe::width + col] = (col % 2 == 0) ? 0.0f : -0.0f;
+            }
+            const auto x_sp = mx::astype(Array(sp.data(), {4, gmoe::width}, mx::float32), mx::bfloat16);
+            std::vector<uint32_t> id_vec(4 * gmoe::top_k);
+            std::vector<float> wt_vec(4 * gmoe::top_k, 0.3125f);
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < gmoe::top_k; ++k) {
+                    id_vec[r * gmoe::top_k + k] = static_cast<uint32_t>((r + k) % kExperts);
+                }
+            }
+            const Array ids_sp(id_vec.data(), {4, gmoe::top_k}, mx::uint32);
+            const Array wts_sp(wt_vec.data(), {4, gmoe::top_k}, mx::float32);
+            mx::eval(x_sp, ids_sp, wts_sp);
+
+            const auto ref_sp = gmoe::combine_rows(
+                                    plan, gmoe::activate_rows(plan, x_sp, &ids_sp, false, 2).out,
+                                    ids_sp, wts_sp, false, 2) +
+                                glm::batch_shared_expert(w, name, x_sp);
+            const auto act_sp = gmoe::activate_rows(plan, x_sp, &ids_sp, true, 2).out;
+            for (int dr : {2, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+                const auto fused_sp = gmoe::combine_rows(plan, act_sp, ids_sp, wts_sp, true, dr);
+                mx::eval(ref_sp, fused_sp);
+                compare_bits(fused_sp, ref_sp,
+                             "rotated shared isolated special values dr=" + std::to_string(dr));
+                for (int r : {2, 3}) {
+                    auto rf = mx::astype(mx::slice(fused_sp, {r, 0}, {r + 1, gmoe::width}), mx::float32);
+                    mx::eval(rf);
+                    const float* p = rf.data<float>();
+                    for (int col = 0; col < gmoe::width; ++col) {
+                        check(std::isfinite(p[col]),
+                              "rotated shared special row " + std::to_string(r) +
+                              " dr=" + std::to_string(dr) + " non-finite");
+                    }
+                }
+            }
+        }
+    }
+    unsetenv("VESPERFORGE_GLM_DECODE_MOE_ROTATED_SHARED");
+    mx::clear_cache();
+    std::printf("PASS rotated_shared_moe (0 ULP, counters, special values, fallbacks)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1770,6 +2155,7 @@ int main(int argc, char** argv) {
         test_kda_lane_pairs();
         test_mla_lane_pairs();
         test_readout_rows();
+        test_rotated_shared_moe();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;
