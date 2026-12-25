@@ -377,7 +377,6 @@ void test_fused_extremes_qnan_strided_and_guards() {
     constexpr int n = 8;
     constexpr int n_txt = 3;
     constexpr int d = 5376;
-    constexpr int heads = 4;
     constexpr int ffn = 256;
     constexpr float eps = 1e-5f;
 
@@ -483,43 +482,298 @@ void test_fused_extremes_qnan_strided_and_guards() {
         check(h3_dit_fused_hit_counts().gated_residual == 1, "h3_gated_residual_hit_count");
     }
 
-    // 3. QK-norm + Partial-96 RoPE + Pack: extremes, qNaN pool reuse, hit count.
-    const auto qnw = synth_norm_bf16(128, 3010);
-    const auto angles = synth_f32({n, 1, 48}, 3011, 2.0f);
-    const auto cos_t = mx::cos(angles);
-    const auto sin_t = mx::sin(angles);
-    mx::eval(qnw, cos_t, sin_t);
-    std::vector<uint16_t> q_bits(static_cast<size_t>(n) * heads * 128, 0x3f80);
-    std::fill_n(q_bits.data() + 0 * heads * 128, heads * 128, uint16_t{0x7f7f});
-    std::fill_n(q_bits.data() + 1 * heads * 128, heads * 128, uint16_t{0x8000});
-    std::fill_n(q_bits.data() + 2 * heads * 128, heads * 128, uint16_t{0x0001});
-    Array q_ext = mx::view(Array(q_bits.data(), {n, heads, 128}, mx::uint16), mx::bfloat16);
+    // 3. Joint Q/K norm + Partial-96 RoPE + Pack: isolated middle-row qNaN, finite/special
+    //    rows with distinct per-(head, col) values, qNaN pool reuse, row-contiguous slice,
+    //    size==0, and 6-input single-point non-contiguous/FP32/head64/CPU fallbacks.
     {
-        Array q_raw = mx::view(q_ext, mx::uint16);
-        mx::eval(q_raw);
-        mx::synchronize();
-        check(q_raw.data<uint16_t>()[0] == 0x7f7f &&
-              q_raw.data<uint16_t>()[heads * 128] == 0x8000 &&
-              q_raw.data<uint16_t>()[2 * heads * 128] == 0x0001,
-              "h3_qk_extremes_raw_uint16_readback_verified");
+        constexpr int pn = 9;
+        constexpr int ph = 4;
+        constexpr int qnan_row = 4;
+        constexpr uint16_t kDistinctQnan = 0x7fe1u;
+        const auto qnw_p = synth_norm_bf16(128, 3501);
+        const auto knw_p = synth_norm_bf16(128, 3502);
+        const auto ang_p = synth_f32({pn, 1, 48}, 3503, 2.0f);
+        const auto cos_p = mx::cos(ang_p);
+        const auto sin_p = mx::sin(ang_p);
+        mx::eval(qnw_p, knw_p, cos_p, sin_p);
 
-        Array ref_qk(0.0f);
+        // Middle row holds an isolated qNaN payload distinct from poison_bf16_pool (0x7fc5).
+        // Boundary and remaining rows hold finite extremes, +/-0, subnormals, +/-Inf, and
+        // distinct normal values across every (head, col).
+        std::vector<uint16_t> q_bits_p(static_cast<size_t>(pn) * ph * 128, 0x3f80);
+        std::vector<uint16_t> k_bits_p(static_cast<size_t>(pn) * ph * 128, 0xbf80);
+        for (int r = 0; r < pn; ++r) {
+            for (int h = 0; h < ph; ++h) {
+                const size_t base = (static_cast<size_t>(r) * ph + h) * 128;
+                for (int c = 0; c < 128; ++c) {
+                    const uint16_t salt = static_cast<uint16_t>((h * 13 + c) & 0x3f);
+                    uint16_t qb = 0x3f80u;
+                    uint16_t kb = 0xbf80u;
+                    switch (r) {
+                        case 0:
+                            qb = static_cast<uint16_t>(0x7f7fu - salt);
+                            kb = static_cast<uint16_t>(0xff7fu - salt);
+                            break;
+                        case 1:
+                            qb = ((h + c) & 1) ? uint16_t{0x8000u} : uint16_t{0x0000u};
+                            kb = ((h + c) & 1) ? uint16_t{0x0000u} : uint16_t{0x8000u};
+                            break;
+                        case 2:
+                            qb = static_cast<uint16_t>(0x0001u + (salt & 0x1fu));
+                            kb = static_cast<uint16_t>(0x8001u + (salt & 0x1fu));
+                            break;
+                        case 3:
+                            qb = static_cast<uint16_t>(0xff40u + (salt & 0x1fu));
+                            kb = static_cast<uint16_t>(0x7f40u + (salt & 0x1fu));
+                            break;
+                        case qnan_row:
+                            qb = kDistinctQnan;
+                            kb = kDistinctQnan;
+                            break;
+                        case 5:
+                            qb = ((h + c) & 1) ? uint16_t{0x7f80u} : uint16_t{0xff80u};
+                            kb = ((h + c) & 1) ? uint16_t{0xff80u} : uint16_t{0x7f80u};
+                            break;
+                        default:
+                            qb = static_cast<uint16_t>(0x3e00u + ((r * 31 + h * 17 + c * 3) & 0x01ffu));
+                            kb = static_cast<uint16_t>(0xbe00u + ((r * 29 + h * 19 + c * 5) & 0x01ffu));
+                            break;
+                    }
+                    q_bits_p[base + c] = qb;
+                    k_bits_p[base + c] = kb;
+                }
+            }
+        }
+        Array q_p = mx::view(Array(q_bits_p.data(), {pn, ph, 128}, mx::uint16), mx::bfloat16);
+        Array k_p = mx::view(Array(k_bits_p.data(), {pn, ph, 128}, mx::uint16), mx::bfloat16);
+        {
+            Array q_raw = mx::view(q_p, mx::uint16);
+            Array k_raw = mx::view(k_p, mx::uint16);
+            mx::eval(q_raw, k_raw);
+            mx::synchronize();
+            const uint16_t* qp_raw = q_raw.data<uint16_t>();
+            const uint16_t* kp_raw = k_raw.data<uint16_t>();
+            check(qp_raw[0] == 0x7f7fu &&
+                  qp_raw[static_cast<size_t>(qnan_row) * ph * 128] == kDistinctQnan &&
+                  kp_raw[static_cast<size_t>(qnan_row) * ph * 128] == kDistinctQnan &&
+                  qp_raw[0] != qp_raw[128],
+                  "h3_qk_pair_raw_uint16_readback_verified");
+        }
+
+        Array ref_qp(0.0f), ref_kp(0.0f);
         {
             ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
             reset_h3_dit_fused_hit_counts();
-            ref_qk = h3_qk_norm_partial_rope_pack(q_ext, qnw, cos_t, sin_t, eps);
-            mx::eval(ref_qk);
-            check(h3_dit_fused_hit_counts().qk_norm_partial_rope == 0, "h3_qk_off_switch_zero_hits");
+            std::tie(ref_qp, ref_kp) = h3_qk_norm_partial_rope_pack_pair(
+                q_p, k_p, qnw_p, knw_p, cos_p, sin_p, eps);
+            mx::eval(ref_qp, ref_kp);
+            check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 0,
+                  "h3_qk_pair_off_switch_zero_hits");
         }
+
         reset_h3_dit_fused_hit_counts();
-        auto pool_addrs = poison_bf16_pool({1, heads, n, 128});
-        Array got_qk = h3_qk_norm_partial_rope_pack(q_ext, qnw, cos_t, sin_t, eps);
-        mx::eval(got_qk);
+        auto pool_addrs = poison_bf16_pool({1, ph, pn, 128});
+        auto [got_qp, got_kp] = h3_qk_norm_partial_rope_pack_pair(
+            q_p, k_p, qnw_p, knw_p, cos_p, sin_p, eps);
+        mx::eval(got_qp, got_kp);
         mx::synchronize();
-        const bool reused = std::find(pool_addrs.begin(), pool_addrs.end(), got_qk.data<void>()) != pool_addrs.end();
-        check(reused, "h3_qk_norm_partial_rope_reuses_qnan_pool");
-        check(memcmp_equal(ref_qk, got_qk), "h3_qk_norm_partial_rope_extremes_0_ulp");
-        check(h3_dit_fused_hit_counts().qk_norm_partial_rope == 1, "h3_qk_norm_partial_rope_hit_count");
+        const bool reused_q = std::find(pool_addrs.begin(), pool_addrs.end(), got_qp.data<void>()) != pool_addrs.end();
+        const bool reused_k = std::find(pool_addrs.begin(), pool_addrs.end(), got_kp.data<void>()) != pool_addrs.end();
+        check(reused_q && reused_k, "h3_qk_pair_reuses_qnan_pool");
+        check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 1, "h3_qk_pair_hit_count");
+
+        auto is_bf16_nan = [](uint16_t b) {
+            return ((b & 0x7f80u) == 0x7f80u) && ((b & 0x007fu) != 0u);
+        };
+        auto finite_rows_clean = [&](const Array& out_packed) {
+            Array raw = mx::contiguous(mx::view(out_packed, mx::uint16));
+            mx::eval(raw);
+            mx::synchronize();
+            const uint16_t* p = raw.data<uint16_t>();
+            for (int h = 0; h < ph; ++h) {
+                for (int r : {0, 1, 2, 3, 6, 7, 8}) {
+                    const size_t base = (static_cast<size_t>(h) * pn + r) * 128;
+                    for (int c = 0; c < 128; ++c) {
+                        if (is_bf16_nan(p[base + c])) {
+                            return false;
+                        }
+                    }
+                }
+                const size_t qnan_base = (static_cast<size_t>(h) * pn + qnan_row) * 128;
+                if (!is_bf16_nan(p[qnan_base])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        check(finite_rows_clean(got_qp) && finite_rows_clean(got_kp),
+              "h3_qk_pair_finite_rows_free_of_nan_and_middle_qnan_isolated");
+        check(memcmp_equal(ref_qp, got_qp) && memcmp_equal(ref_kp, got_kp),
+              "h3_qk_pair_extremes_and_middle_qnan_0_ulp");
+
+        // Row-contiguous leading-axis slice hits fused pair kernel and matches stock at 0-ULP.
+        {
+            const auto q_big = synth_bf16({pn + 2, ph, 128}, 3510, 0.5f);
+            const auto k_big = synth_bf16({pn + 2, ph, 128}, 3511, 0.5f);
+            mx::eval(q_big, k_big);
+            const Array q_slice = mx::slice(q_big, {1, 0, 0}, {1 + pn, ph, 128});
+            const Array k_slice = mx::slice(k_big, {1, 0, 0}, {1 + pn, ph, 128});
+            reset_h3_dit_fused_hit_counts();
+            auto [sq_f, sk_f] = h3_qk_norm_partial_rope_pack_pair(
+                q_slice, k_slice, qnw_p, knw_p, cos_p, sin_p, eps);
+            mx::eval(sq_f, sk_f);
+            check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 1,
+                  "h3_qk_pair_row_contiguous_slice_hit");
+            Array sq_s(0.0f), sk_s(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                std::tie(sq_s, sk_s) = h3_qk_norm_partial_rope_pack_pair(
+                    q_slice, k_slice, qnw_p, knw_p, cos_p, sin_p, eps);
+            }
+            check(memcmp_equal(sq_s, sq_f) && memcmp_equal(sk_s, sk_f),
+                  "h3_qk_pair_row_contiguous_slice_0_ulp");
+        }
+
+        // size==0 (n==0) safely falls back with 0 fused hits.
+        {
+            const auto q_empty = mx::zeros({0, ph, 128}, mx::bfloat16);
+            const auto k_empty = mx::zeros({0, ph, 128}, mx::bfloat16);
+            const auto c_empty = mx::zeros({0, 1, 48}, mx::float32);
+            const auto s_empty = mx::zeros({0, 1, 48}, mx::float32);
+            reset_h3_dit_fused_hit_counts();
+            auto [eq, ek] = h3_qk_norm_partial_rope_pack_pair(
+                q_empty, k_empty, qnw_p, knw_p, c_empty, s_empty, eps);
+            mx::eval(eq, ek);
+            check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 0 &&
+                  eq.shape() == mx::Shape({1, ph, 0, 128}) &&
+                  ek.shape() == mx::Shape({1, ph, 0, 128}),
+                  "h3_qk_pair_empty_size_zero_fallback");
+        }
+
+        // Single-point non-contiguous guard across all 6 inputs (1 contiguous control + 6 lazy strided slices).
+        {
+            const auto q_c = synth_bf16({pn, ph, 128}, 3530, 0.5f);
+            const auto k_c = synth_bf16({pn, ph, 128}, 3531, 0.5f);
+            const auto q_wide = synth_bf16({pn, ph, 256}, 3532, 0.5f);
+            const auto k_wide = synth_bf16({pn, ph, 256}, 3533, 0.5f);
+            const auto qnw_wide = synth_norm_bf16(256, 3534);
+            const auto knw_wide = synth_norm_bf16(256, 3535);
+            const auto cos_wide = mx::cos(synth_f32({pn, 1, 96}, 3536, 1.5f));
+            const auto sin_wide = mx::sin(synth_f32({pn, 1, 96}, 3537, 1.5f));
+            mx::eval(q_c, k_c, q_wide, k_wide, qnw_wide, knw_wide, cos_wide, sin_wide);
+
+            reset_h3_dit_fused_hit_counts();
+            auto [ctrl_q, ctrl_k] = h3_qk_norm_partial_rope_pack_pair(
+                q_c, k_c, qnw_p, knw_p, cos_p, sin_p, eps);
+            mx::eval(ctrl_q, ctrl_k);
+            check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 1,
+                  "h3_qk_pair_six_input_contiguous_control_hit");
+
+            bool all_six_ok = true;
+            for (int which = 0; which < 6; ++which) {
+                Array qa = q_c;
+                Array ka = k_c;
+                Array qna = qnw_p;
+                Array kna = knw_p;
+                Array ca = cos_p;
+                Array sa = sin_p;
+                Array lazy_nc(0.0f);
+                switch (which) {
+                    case 0:
+                        lazy_nc = mx::slice(q_wide, {0, 0, 0}, {pn, ph, 256}, {1, 1, 2});
+                        qa = lazy_nc;
+                        break;
+                    case 1:
+                        lazy_nc = mx::slice(k_wide, {0, 0, 0}, {pn, ph, 256}, {1, 1, 2});
+                        ka = lazy_nc;
+                        break;
+                    case 2:
+                        lazy_nc = mx::slice(qnw_wide, {0}, {256}, {2});
+                        qna = lazy_nc;
+                        break;
+                    case 3:
+                        lazy_nc = mx::slice(knw_wide, {0}, {256}, {2});
+                        kna = lazy_nc;
+                        break;
+                    case 4:
+                        lazy_nc = mx::slice(cos_wide, {0, 0, 0}, {pn, 1, 96}, {1, 1, 2});
+                        ca = lazy_nc;
+                        break;
+                    case 5:
+                        lazy_nc = mx::slice(sin_wide, {0, 0, 0}, {pn, 1, 96}, {1, 1, 2});
+                        sa = lazy_nc;
+                        break;
+                }
+                all_six_ok &= !lazy_nc.is_available();
+                reset_h3_dit_fused_hit_counts();
+                auto [got_q, got_k] = h3_qk_norm_partial_rope_pack_pair(
+                    qa, ka, qna, kna, ca, sa, eps);
+                mx::eval(lazy_nc, got_q, got_k);
+                mx::synchronize();
+                all_six_ok &= !lazy_nc.flags().row_contiguous;
+                all_six_ok &= (h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 0);
+                Array stock_q(0.0f), stock_k(0.0f);
+                {
+                    ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                    std::tie(stock_q, stock_k) = h3_qk_norm_partial_rope_pack_pair(
+                        qa, ka, qna, kna, ca, sa, eps);
+                }
+                all_six_ok &= memcmp_equal(stock_q, got_q) && memcmp_equal(stock_k, got_k);
+            }
+            check(all_six_ok, "h3_qk_pair_all_six_inputs_non_contiguous_fallback_0_ulp");
+        }
+
+        // FP32, unsupported head_dim=64, and CPU fallbacks.
+        {
+            const auto q_f32 = synth_f32({pn, ph, 128}, 3522, 0.5f);
+            const auto k_f32 = synth_f32({pn, ph, 128}, 3523, 0.5f);
+            const auto nw_f32 = mx::ones({128}, mx::float32);
+
+            const auto q_64 = synth_bf16({pn, ph, 64}, 3524, 0.5f);
+            const auto k_64 = synth_bf16({pn, ph, 64}, 3525, 0.5f);
+            const auto nw_64 = synth_norm_bf16(64, 3526);
+            const auto c_24 = mx::cos(synth_f32({pn, 1, 24}, 3527, 1.0f));
+            const auto s_24 = mx::sin(synth_f32({pn, 1, 24}, 3528, 1.0f));
+
+            reset_h3_dit_fused_hit_counts();
+            auto [f32_qf, f32_kf] = h3_qk_norm_partial_rope_pack_pair(
+                q_f32, k_f32, nw_f32, nw_f32, cos_p, sin_p, eps);
+            auto [h64_qf, h64_kf] = h3_qk_norm_partial_rope_pack_pair(
+                q_64, k_64, nw_64, nw_64, c_24, s_24, eps);
+            mx::eval(f32_qf, f32_kf, h64_qf, h64_kf);
+            check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 0,
+                  "h3_qk_pair_fp32_and_head64_zero_hits");
+            {
+                ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                auto [f32_qs, f32_ks] = h3_qk_norm_partial_rope_pack_pair(
+                    q_f32, k_f32, nw_f32, nw_f32, cos_p, sin_p, eps);
+                auto [h64_qs, h64_ks] = h3_qk_norm_partial_rope_pack_pair(
+                    q_64, k_64, nw_64, nw_64, c_24, s_24, eps);
+                check(memcmp_equal(f32_qs, f32_qf) && memcmp_equal(f32_ks, f32_kf),
+                      "h3_qk_pair_fp32_fallback_0_ulp");
+                check(memcmp_equal(h64_qs, h64_qf) && memcmp_equal(h64_ks, h64_kf),
+                      "h3_qk_pair_head64_fallback_0_ulp");
+            }
+
+            {
+                ScopedDevice cpu_guard(mx::Device::cpu);
+                Array cpu_qs(0.0f), cpu_ks(0.0f);
+                {
+                    ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
+                    std::tie(cpu_qs, cpu_ks) = h3_qk_norm_partial_rope_pack_pair(
+                        q_p, k_p, qnw_p, knw_p, cos_p, sin_p, eps);
+                    mx::eval(cpu_qs, cpu_ks);
+                }
+                reset_h3_dit_fused_hit_counts();
+                auto [cpu_qf, cpu_kf] = h3_qk_norm_partial_rope_pack_pair(
+                    q_p, k_p, qnw_p, knw_p, cos_p, sin_p, eps);
+                mx::eval(cpu_qf, cpu_kf);
+                check(h3_dit_fused_hit_counts().qk_norm_partial_rope_pair == 0,
+                      "h3_qk_pair_cpu_fallback_zero_hits");
+                check(memcmp_equal(cpu_qs, cpu_qf) && memcmp_equal(cpu_ks, cpu_kf),
+                      "h3_qk_pair_cpu_fallback_0_ulp");
+            }
+        }
     }
 
     // 4. Packed SwiGLU: raw uint16 readback, Compiled primitive check, qNaN pool reuse.
@@ -558,7 +812,7 @@ void test_fused_extremes_qnan_strided_and_guards() {
         check(h3_dit_fused_hit_counts().packed_swiglu == 1, "h3_packed_swiglu_hit_count");
     }
 
-    // 5. Non-contiguous lazy slices (stride {1, 2} for D=256 and D=5376, plus QK stride {1, 1, 2}).
+    // 5. Non-contiguous lazy slices (stride {1, 2} for D=256 and D=5376).
     for (int d_case : {256, d}) {
         const auto base_x = synth_bf16({n, 2 * d_case}, 3020 + d_case, 0.5f);
         const auto base_d = synth_bf16({n, 2 * d_case}, 3021 + d_case, 0.5f);
@@ -595,23 +849,6 @@ void test_fused_extremes_qnan_strided_and_guards() {
         check(memcmp_equal(ref_r, got_rms), "h3_strided_rms_adaln_matches_contiguous_stock_0_ulp");
         check(memcmp_equal(ref_g, got_gate), "h3_strided_gated_residual_matches_contiguous_stock_0_ulp");
     }
-    {
-        const auto base_q = synth_bf16({n, heads, 256}, 3090, 0.5f);
-        mx::eval(base_q);
-        Array lazy_q = mx::slice(base_q, {0, 0, 0}, {n, heads, 256}, {1, 1, 2});
-        check(!lazy_q.is_available(), "h3_strided_qk_slice_lazy_before_dispatch");
-        reset_h3_dit_fused_hit_counts();
-        Array got_q = h3_qk_norm_partial_rope_pack(lazy_q, qnw, cos_t, sin_t, eps);
-        mx::eval(lazy_q, got_q);
-        mx::synchronize();
-        check(!lazy_q.flags().row_contiguous && lazy_q.strides()[2] == 2,
-              "h3_strided_qk_slice_non_contiguous_stride_2");
-        check(h3_dit_fused_hit_counts().qk_norm_partial_rope == 1, "h3_strided_qk_slice_fused_hit");
-        Array contig_q = mx::contiguous(lazy_q);
-        ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
-        Array ref_q = h3_qk_norm_partial_rope_pack(contig_q, qnw, cos_t, sin_t, eps);
-        check(memcmp_equal(ref_q, got_q), "h3_strided_qk_matches_contiguous_stock_0_ulp");
-    }
 
     // 6. Negative guards: wide override=false, unsupported shapes (incl. {D, 1} and D=4), CPU device.
     {
@@ -624,14 +861,10 @@ void test_fused_extremes_qnan_strided_and_guards() {
         check(h3_dit_fused_hit_counts().rms_adaln == 0, "h3_wide_override_false_zero_hits");
         check(memcmp_equal(ref_rms, fallback_wide), "h3_wide_override_false_0_ulp");
 
-        // Unsupported shapes: D=130, head_dim=64, f32 uv, {D, 1} modulation, D=4 gated residual.
+        // Unsupported shapes: D=130, f32 uv, {D, 1} modulation, D=4 gated residual.
         const auto x_odd = synth_bf16({4, 130}, 3030, 0.5f);
         const auto nw_odd = synth_norm_bf16(130, 3031);
         const auto m_odd = synth_bf16({1, 130}, 3032, 0.2f);
-        const auto q_64 = synth_bf16({4, 2, 64}, 3033, 0.5f);
-        const auto qnw_64 = synth_norm_bf16(64, 3034);
-        const auto c_24 = mx::cos(synth_f32({4, 1, 24}, 3035, 1.0f));
-        const auto s_24 = mx::sin(synth_f32({4, 1, 24}, 3036, 1.0f));
         const auto uv_f32 = synth_f32({4, 32}, 3037, 0.5f);
         const auto x_d4 = synth_bf16({4, 4}, 3039, 0.5f);
         const auto m_d4 = synth_bf16({1, 4}, 3040, 0.2f);
@@ -642,15 +875,14 @@ void test_fused_extremes_qnan_strided_and_guards() {
         reset_h3_dit_fused_hit_counts();
         Array r1 = h3_rms_adaln_dual(x_odd, nw_odd, m_odd, m_odd, m_odd, m_odd, 2, eps);
         Array r2 = h3_gated_residual_dual(x_odd, x_odd, m_odd, m_odd, 2);
-        Array r3 = h3_qk_norm_partial_rope_pack(q_64, qnw_64, c_24, s_24, eps);
         Array r4 = h3_packed_swiglu(uv_f32, 16);
         Array r5 = h3_gated_residual_dual(x_d4, x_d4, m_d4, m_d4, 2);
         Array r6 = h3_rms_adaln_dual(x_col, nw_col, m_col, m_col, m_col, m_col, 128, eps);
         Array r7 = h3_gated_residual_dual(x_col, x_col, m_col, m_col, 128);
-        mx::eval(r1, r2, r3, r4, r5, r6, r7);
+        mx::eval(r1, r2, r4, r5, r6, r7);
         const auto bad_hits = h3_dit_fused_hit_counts();
         check(bad_hits.rms_adaln == 0 && bad_hits.gated_residual == 0 &&
-              bad_hits.qk_norm_partial_rope == 0 && bad_hits.packed_swiglu == 0,
+              bad_hits.qk_norm_partial_rope_pair == 0 && bad_hits.packed_swiglu == 0,
               "h3_unsupported_shapes_zero_hits");
 
         {
@@ -659,8 +891,6 @@ void test_fused_extremes_qnan_strided_and_guards() {
                   "h3_unsupported_rms_odd_0_ulp");
             check(memcmp_equal(h3_gated_residual_dual(x_odd, x_odd, m_odd, m_odd, 2), r2),
                   "h3_unsupported_gate_odd_0_ulp");
-            check(memcmp_equal(h3_qk_norm_partial_rope_pack(q_64, qnw_64, c_24, s_24, eps), r3),
-                  "h3_unsupported_qk64_0_ulp");
             check(memcmp_equal(h3_packed_swiglu(uv_f32, 16), r4),
                   "h3_unsupported_swiglu_f32_0_ulp");
             check(memcmp_equal(h3_gated_residual_dual(x_d4, x_d4, m_d4, m_d4, 2), r5),
@@ -671,35 +901,31 @@ void test_fused_extremes_qnan_strided_and_guards() {
                   "h3_unsupported_gate_col_mod_0_ulp");
         }
 
-        // CPU device guard: all 4 ops zero hits, not compiled, and 0-ULP vs FUSED=0 on CPU.
+        // CPU device guard: ops zero hits, not compiled, and 0-ULP vs FUSED=0 on CPU.
         {
             ScopedDevice cpu_guard(mx::Device::cpu);
             Array cpu_ref_rms(0.0f);
             Array cpu_ref_gate(0.0f);
-            Array cpu_ref_qk(0.0f);
             Array cpu_ref_sw(0.0f);
             {
                 ScopedEnv off("VESPERFORGE_H3_DIT_FUSED", "0");
                 cpu_ref_rms = h3_rms_adaln_dual(x_ext, nw, g_txt, b_txt, g_img, b_img, n_txt, eps);
                 cpu_ref_gate = h3_gated_residual_dual(x_ext, delta_ext, a_txt, a_img, n_txt);
-                cpu_ref_qk = h3_qk_norm_partial_rope_pack(q_ext, qnw, cos_t, sin_t, eps);
                 cpu_ref_sw = h3_packed_swiglu(uv_ext, ffn);
-                mx::eval(cpu_ref_rms, cpu_ref_gate, cpu_ref_qk, cpu_ref_sw);
+                mx::eval(cpu_ref_rms, cpu_ref_gate, cpu_ref_sw);
             }
             reset_h3_dit_fused_hit_counts();
             Array c1 = h3_rms_adaln_dual(x_ext, nw, g_txt, b_txt, g_img, b_img, n_txt, eps);
             Array c2 = h3_gated_residual_dual(x_ext, delta_ext, a_txt, a_img, n_txt);
-            Array c3 = h3_qk_norm_partial_rope_pack(q_ext, qnw, cos_t, sin_t, eps);
             Array c4 = h3_packed_swiglu(uv_ext, ffn);
             check(!is_any_compiled_primitive(c4), "h3_cpu_swiglu_not_compiled");
-            mx::eval(c1, c2, c3, c4);
+            mx::eval(c1, c2, c4);
             const auto cpu_hits = h3_dit_fused_hit_counts();
             check(cpu_hits.rms_adaln == 0 && cpu_hits.gated_residual == 0 &&
-                  cpu_hits.qk_norm_partial_rope == 0 && cpu_hits.packed_swiglu == 0,
+                  cpu_hits.qk_norm_partial_rope_pair == 0 && cpu_hits.packed_swiglu == 0,
                   "h3_cpu_device_zero_hits");
             check(memcmp_equal(cpu_ref_rms, c1), "h3_cpu_rms_adaln_0_ulp");
             check(memcmp_equal(cpu_ref_gate, c2), "h3_cpu_gated_residual_0_ulp");
-            check(memcmp_equal(cpu_ref_qk, c3), "h3_cpu_qk_norm_partial_rope_0_ulp");
             check(memcmp_equal(cpu_ref_sw, c4), "h3_cpu_packed_swiglu_0_ulp");
         }
     }
@@ -737,7 +963,8 @@ void test_fused_extremes_qnan_strided_and_guards() {
         const auto step_hits = h3_dit_fused_hit_counts();
         check(step_hits.rms_adaln == 1 && step_hits.gated_residual == 1 &&
               step_hits.gated_residual_rms_adaln == 3 &&
-              step_hits.qk_norm_partial_rope == 4 && step_hits.packed_swiglu == 2,
+              step_hits.qk_norm_partial_rope_pair == 2 &&
+              step_hits.packed_swiglu == 2,
               "h3_dit_forward_step_exact_fused_hit_counts");
 
         Array v_stock(0.0f);
@@ -749,7 +976,8 @@ void test_fused_extremes_qnan_strided_and_guards() {
             const auto off_hits = h3_dit_fused_hit_counts();
             check(off_hits.rms_adaln == 0 && off_hits.gated_residual == 0 &&
                   off_hits.gated_residual_rms_adaln == 0 &&
-                  off_hits.qk_norm_partial_rope == 0 && off_hits.packed_swiglu == 0,
+                  off_hits.qk_norm_partial_rope_pair == 0 &&
+                  off_hits.packed_swiglu == 0,
                   "h3_dit_forward_step_off_switch_zero_hits");
         }
         check(memcmp_equal(v_stock, v_fused), "h3_dit_forward_step_fused_matches_stock_at_0_ulp");

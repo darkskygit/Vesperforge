@@ -18,7 +18,7 @@ struct H3DitFusedHitCounts {
     uint64_t rms_adaln = 0;
     uint64_t gated_residual = 0;
     uint64_t gated_residual_rms_adaln = 0;
-    uint64_t qk_norm_partial_rope = 0;
+    uint64_t qk_norm_partial_rope_pair = 0;
     uint64_t packed_swiglu = 0;
 };
 
@@ -42,8 +42,10 @@ std::pair<Array, Array> h3_gated_residual_rms_adaln_dual(
     const Array& g_txt, const Array& b_txt,
     const Array& g_img, const Array& b_img,
     int n_txt, float eps);
-Array h3_qk_norm_partial_rope_pack(const Array& x, const Array& norm_w,
-                                   const Array& cos_t, const Array& sin_t, float eps);
+std::pair<Array, Array> h3_qk_norm_partial_rope_pack_pair(
+    const Array& q, const Array& k,
+    const Array& q_norm_w, const Array& k_norm_w,
+    const Array& cos_t, const Array& sin_t, float eps);
 Array h3_packed_swiglu(const Array& uv, int ffn_size);
 
 struct H3DitConfig {

@@ -23,7 +23,7 @@ namespace {
 std::atomic<uint64_t> g_h3_rms_adaln_hits{0};
 std::atomic<uint64_t> g_h3_gated_residual_hits{0};
 std::atomic<uint64_t> g_h3_gated_residual_rms_adaln_hits{0};
-std::atomic<uint64_t> g_h3_qk_norm_partial_rope_hits{0};
+std::atomic<uint64_t> g_h3_qk_norm_partial_rope_pair_hits{0};
 std::atomic<uint64_t> g_h3_packed_swiglu_hits{0};
 thread_local std::optional<bool> g_h3_rms_adaln_wide_qualified_override;
 
@@ -168,18 +168,28 @@ inline constexpr auto kH3GatedResidualRmsAdalnDualSrc = R"metal(
     }
 )metal";
 
-inline constexpr auto kH3QkNormPartialRopePackSrc = R"metal(
+inline constexpr auto kH3QkNormPartialRopePackPairSrc = R"metal(
     #pragma clang fp contract(off)
-    const size_t head = size_t(threadgroup_position_in_grid.x);
-    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const size_t h = size_t(threadgroups_per_grid.y) >> 1;
+    const size_t n = size_t(threadgroups_per_grid.z);
+    const size_t h_idx = size_t(threadgroup_position_in_grid.y);
+    const size_t row = size_t(threadgroup_position_in_grid.z);
     const uint lane = thread_index_in_simdgroup;
+    const bool is_k = (h_idx >= h);
+    const size_t head = is_k ? (h_idx - h) : h_idx;
 
-    const size_t in_base = (row * size_t(H) + head) * 128ul;
+    const device bfloat* in_ptr = is_k ? k_in : q_in;
+    const device bfloat* nw_ptr = is_k ? k_norm_w : q_norm_w;
+    device bfloat* out_ptr = is_k ? k_out : q_out;
+
+    const size_t in_base = (row * h + head) * 128ul;
+    const packed_bfloat4 xv = *(const device packed_bfloat4*)(in_ptr + in_base + size_t(lane) * 4ul);
+    const packed_bfloat4 nwv = *(const device packed_bfloat4*)(nw_ptr + size_t(lane) * 4ul);
     float x_vals[4];
     float sq = 0.0f;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 4u; ++i) {
-        const float xi = float(x[in_base + size_t(lane) * 4ul + size_t(i)]);
+        const float xi = float(xv[i]);
         x_vals[i] = xi;
         sq = metal::fma(xi, xi, sq);
     }
@@ -190,32 +200,42 @@ inline constexpr auto kH3QkNormPartialRopePackSrc = R"metal(
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 4u; ++i) {
         const uint col = lane * 4u + i;
-        smem[col] = bfloat(x_vals[i] * inv_rms) * norm_w[col];
+        smem[col] = bfloat(x_vals[i] * inv_rms) * nwv[i];
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    const size_t out_base = (head * size_t(N) + row) * 128ul;
+    const size_t out_base = (head * n + row) * 128ul;
     const size_t cs_base = row * 48ul;
-    #pragma clang loop unroll(full)
-    for (uint i = 0; i < 4u; ++i) {
-        const uint col = lane * 4u + i;
-        if (col < 48u) {
-            const float x1 = float(smem[col]);
-            const float x2 = float(smem[col + 48u]);
-            const float c = cos_t[cs_base + size_t(col)];
-            const float s = sin_t[cs_base + size_t(col)];
-            out[out_base + size_t(col)] = bfloat(x1 * c - x2 * s);
-        } else if (col < 96u) {
-            const uint f = col - 48u;
-            const float x1 = float(smem[f]);
-            const float x2 = float(smem[col]);
-            const float c = cos_t[cs_base + size_t(f)];
-            const float s = sin_t[cs_base + size_t(f)];
-            out[out_base + size_t(col)] = bfloat(x2 * c + x1 * s);
-        } else {
-            out[out_base + size_t(col)] = smem[col];
+    packed_bfloat4 ov;
+    if (lane < 12u) {
+        const uint col0 = lane * 4u;
+        const float4 c = *(const device packed_float4*)(cos_t + cs_base + size_t(col0));
+        const float4 s = *(const device packed_float4*)(sin_t + cs_base + size_t(col0));
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const float x1 = float(smem[col0 + i]);
+            const float x2 = float(smem[col0 + i + 48u]);
+            ov[i] = bfloat(x1 * c[i] - x2 * s[i]);
+        }
+    } else if (lane < 24u) {
+        const uint col0 = lane * 4u;
+        const uint f0 = col0 - 48u;
+        const float4 c = *(const device packed_float4*)(cos_t + cs_base + size_t(f0));
+        const float4 s = *(const device packed_float4*)(sin_t + cs_base + size_t(f0));
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const float x1 = float(smem[f0 + i]);
+            const float x2 = float(smem[col0 + i]);
+            ov[i] = bfloat(x2 * c[i] + x1 * s[i]);
+        }
+    } else {
+        const uint col0 = lane * 4u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            ov[i] = smem[col0 + i];
         }
     }
+    *(device packed_bfloat4*)(out_ptr + out_base + size_t(lane) * 4ul) = ov;
 )metal";
 
 Array h3_rms_adaln_dual_launch(const Array& x, const Array& norm_w,
@@ -562,12 +582,19 @@ Array block_attention(const Weights& w, const Array& x, const std::string& attn_
     const auto& q_norm_w = w.get(attn_prefix + ".norm_q.weight");
     const auto& k_norm_w = w.get(attn_prefix + ".norm_k.weight");
     const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-    if (rope && h3_dit_fused_enabled() && mx::default_device() == mx::Device::gpu &&
+    const bool rope_shape_ok =
+        rope &&
+        rope->cos.ndim() == 3 && rope->cos.shape(0) == n &&
+        rope->cos.shape(1) == 1 && rope->cos.shape(2) == 3 * cfg.rope_axes_freqs &&
+        rope->sin.ndim() == 3 && rope->sin.shape(0) == n &&
+        rope->sin.shape(1) == 1 && rope->sin.shape(2) == 3 * cfg.rope_axes_freqs &&
+        rope->cos.dtype() == mx::float32 && rope->sin.dtype() == mx::float32;
+    if (rope_shape_ok && h3_dit_fused_enabled() && mx::default_device() == mx::Device::gpu &&
         cfg.head_dim == 128 && cfg.rope_axes_freqs == 16 &&
         q.dtype() == mx::bfloat16 && k.dtype() == mx::bfloat16 &&
         q_norm_w.dtype() == mx::bfloat16 && k_norm_w.dtype() == mx::bfloat16) {
-        const auto q_packed = h3_qk_norm_partial_rope_pack(q, q_norm_w, rope->cos, rope->sin, cfg.rms_eps);
-        const auto k_packed = h3_qk_norm_partial_rope_pack(k, k_norm_w, rope->cos, rope->sin, cfg.rms_eps);
+        const auto [q_packed, k_packed] = h3_qk_norm_partial_rope_pack_pair(
+            q, k, q_norm_w, k_norm_w, rope->cos, rope->sin, cfg.rms_eps);
         const auto v_packed = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
         const auto y = mx::fast::scaled_dot_product_attention(q_packed, k_packed, v_packed, scale, -1, "");
         const auto attended = mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {n, cfg.num_heads * cfg.head_dim});
@@ -637,7 +664,7 @@ H3DitFusedHitCounts h3_dit_fused_hit_counts() noexcept {
         .rms_adaln = g_h3_rms_adaln_hits.load(std::memory_order_relaxed),
         .gated_residual = g_h3_gated_residual_hits.load(std::memory_order_relaxed),
         .gated_residual_rms_adaln = g_h3_gated_residual_rms_adaln_hits.load(std::memory_order_relaxed),
-        .qk_norm_partial_rope = g_h3_qk_norm_partial_rope_hits.load(std::memory_order_relaxed),
+        .qk_norm_partial_rope_pair = g_h3_qk_norm_partial_rope_pair_hits.load(std::memory_order_relaxed),
         .packed_swiglu = g_h3_packed_swiglu_hits.load(std::memory_order_relaxed),
     };
 }
@@ -646,7 +673,7 @@ void reset_h3_dit_fused_hit_counts() noexcept {
     g_h3_rms_adaln_hits.store(0, std::memory_order_relaxed);
     g_h3_gated_residual_hits.store(0, std::memory_order_relaxed);
     g_h3_gated_residual_rms_adaln_hits.store(0, std::memory_order_relaxed);
-    g_h3_qk_norm_partial_rope_hits.store(0, std::memory_order_relaxed);
+    g_h3_qk_norm_partial_rope_pair_hits.store(0, std::memory_order_relaxed);
     g_h3_packed_swiglu_hits.store(0, std::memory_order_relaxed);
 }
 
@@ -774,41 +801,57 @@ std::pair<Array, Array> h3_gated_residual_rms_adaln_dual(
     return {std::move(x_new), std::move(h_new)};
 }
 
-Array h3_qk_norm_partial_rope_pack(const Array& x, const Array& norm_w,
-                                   const Array& cos_t, const Array& sin_t, float eps) {
-    const bool grid_safe = x.ndim() == 3 && x.shape(1) > 0 &&
-        static_cast<int64_t>(x.shape(1)) * 32LL <= static_cast<int64_t>(std::numeric_limits<int>::max());
+std::pair<Array, Array> h3_qk_norm_partial_rope_pack_pair(
+    const Array& q, const Array& k,
+    const Array& q_norm_w, const Array& k_norm_w,
+    const Array& cos_t, const Array& sin_t, float eps) {
+    const bool shape_ok =
+        q.ndim() == 3 && k.ndim() == 3 && q.shape() == k.shape() &&
+        q.shape(0) > 0 && q.shape(1) > 0 && q.shape(2) == 128 &&
+        q.size() > 0 && k.size() > 0 &&
+        static_cast<int64_t>(q.shape(1)) * 2LL <=
+            static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+        q_norm_w.ndim() == 1 && q_norm_w.shape(0) == 128 &&
+        k_norm_w.ndim() == 1 && k_norm_w.shape(0) == 128 &&
+        cos_t.ndim() == 3 && cos_t.shape(0) == q.shape(0) &&
+        cos_t.shape(1) == 1 && cos_t.shape(2) == 48 &&
+        sin_t.ndim() == 3 && sin_t.shape(0) == q.shape(0) &&
+        sin_t.shape(1) == 1 && sin_t.shape(2) == 48;
+    const bool dtype_ok =
+        q.dtype() == mx::bfloat16 && k.dtype() == mx::bfloat16 &&
+        q_norm_w.dtype() == mx::bfloat16 && k_norm_w.dtype() == mx::bfloat16 &&
+        cos_t.dtype() == mx::float32 && sin_t.dtype() == mx::float32;
     if (h3_dit_fused_enabled() && mx::default_device() == mx::Device::gpu &&
-        grid_safe && x.shape(0) > 0 && x.shape(2) == 128 &&
-        norm_w.ndim() == 1 && norm_w.shape(0) == 128 &&
-        cos_t.ndim() == 3 && cos_t.shape(0) == x.shape(0) && cos_t.shape(1) == 1 && cos_t.shape(2) == 48 &&
-        sin_t.ndim() == 3 && sin_t.shape(0) == x.shape(0) && sin_t.shape(1) == 1 && sin_t.shape(2) == 48 &&
-        x.dtype() == mx::bfloat16 && norm_w.dtype() == mx::bfloat16 &&
-        cos_t.dtype() == mx::float32 && sin_t.dtype() == mx::float32) {
-        g_h3_qk_norm_partial_rope_hits.fetch_add(1, std::memory_order_relaxed);
-        const int n = x.shape(0);
-        const int h = x.shape(1);
-        const int grid_x = static_cast<int>(static_cast<int64_t>(h) * 32LL);
+        shape_ok && dtype_ok &&
+        is_known_row_contiguous(q) && is_known_row_contiguous(k) &&
+        is_known_row_contiguous(q_norm_w) && is_known_row_contiguous(k_norm_w) &&
+        is_known_row_contiguous(cos_t) && is_known_row_contiguous(sin_t)) {
+        const int n = q.shape(0);
+        const int h = q.shape(1);
+        const int grid_y = static_cast<int>(static_cast<int64_t>(h) * 2LL);
         static const auto kernel = vf::metal_kernel(
-            "vf_h3_qk_norm_partial_rope_pack",
-            {"x", "norm_w", "cos_t", "sin_t", "eps"},
-            {"out"},
-            kH3QkNormPartialRopePackSrc,
+            "vf_h3_qk_norm_partial_rope_pack_pair",
+            {"q_in", "k_in", "q_norm_w", "k_norm_w", "cos_t", "sin_t", "eps"},
+            {"q_out", "k_out"},
+            kH3QkNormPartialRopePackPairSrc,
             "",
             true,
             false);
-        return kernel(
-            {x, norm_w, cos_t, sin_t, Array(eps, mx::float32)},
-            {{1, h, n, 128}},
-            {mx::bfloat16},
-            {grid_x, n, 1},
+        auto outs = kernel(
+            {q, k, q_norm_w, k_norm_w, cos_t, sin_t, Array(eps, mx::float32)},
+            {{1, h, n, 128}, {1, h, n, 128}},
+            {mx::bfloat16, mx::bfloat16},
+            {32, grid_y, n},
             {32, 1, 1},
-            {{"N", n}, {"H", h}},
+            {},
             std::nullopt,
             false,
-            {})[0];
+            {});
+        g_h3_qk_norm_partial_rope_pair_hits.fetch_add(1, std::memory_order_relaxed);
+        return {std::move(outs[0]), std::move(outs[1])};
     }
-    return stock_h3_qk_norm_partial_rope_pack(x, norm_w, cos_t, sin_t, eps);
+    return {stock_h3_qk_norm_partial_rope_pack(q, q_norm_w, cos_t, sin_t, eps),
+            stock_h3_qk_norm_partial_rope_pack(k, k_norm_w, cos_t, sin_t, eps)};
 }
 
 Array h3_packed_swiglu(const Array& uv, int ffn_size) {
