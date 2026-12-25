@@ -345,14 +345,28 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
     }
     if method == "GET" && path == "/v1/plugins/events" {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-        if sock.write_all(head.as_bytes()).is_ok() {
-            let _ = sock.flush();
-            if let Ok(mut g) = state.lock() {
-                g.sse_connects += 1;
-                if let Ok(clone) = sock.try_clone() {
+        let opened = if let Ok(mut g) = state.lock() {
+            g.sse_connects += 1;
+            let pushed = match sock.try_clone() {
+                Ok(clone) => {
                     g.subscribers.push(clone);
+                    true
                 }
+                Err(_) => false,
+            };
+            if sock.write_all(head.as_bytes()).is_err() || sock.flush().is_err() {
+                if pushed {
+                    g.subscribers.pop();
+                }
+                g.sse_connects = g.sse_connects.saturating_sub(1);
+                false
+            } else {
+                true
             }
+        } else {
+            false
+        };
+        if opened {
             let mut buf = [0u8; 64];
             let _ = sock.read(&mut buf);
         }
@@ -2545,6 +2559,7 @@ fn global_plugins_stream_connects_delivers_patches_reconnects_and_closes_on_sess
     });
 
     // Global PluginViewPatch arrives and updates vf-web state.
+    assert!(!harness.lock().unwrap().subscribers.is_empty());
     let patch = serde_json::to_string(&vf_harness_proto::events::PluginViewPatch {
         plugin_id: "image-studio".into(),
         live_state_seq: Some(2),
@@ -2573,8 +2588,9 @@ fn global_plugins_stream_connects_delivers_patches_reconnects_and_closes_on_sess
     // ReconnectStream reconnects /v1/plugins/events without opening a session.
     let connects_before = harness.lock().unwrap().sse_connects;
     transport.execute_intents(&mut app, vec![ClientIntent::ReconnectStream]);
-    pump_until(&rx, &mut transport, &mut app, |_, _| {
+    pump_until(&rx, &mut transport, &mut app, |app, _| {
         harness.lock().unwrap().sse_connects > connects_before
+            && app.state.connection == ConnectionStatus::Connected
     });
     assert!(
         !harness
