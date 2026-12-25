@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PickerState {
     pub id: String,
     pub search: String,

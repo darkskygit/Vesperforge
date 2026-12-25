@@ -9,6 +9,7 @@ pub(crate) struct StageFrame {
     pub dpr: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct StagePress {
     pub id: String,
     pub index: usize,
@@ -18,6 +19,7 @@ pub(crate) struct StagePress {
     pub divider: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct StageState {
     zoom: f32,
     actual: bool,

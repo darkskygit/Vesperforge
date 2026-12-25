@@ -3697,12 +3697,24 @@ children = [
     for (const path of ["catalog-alpha", "catalog-beta"])
       await studioTool("delete", { target: "recipe", path }, true);
     await until("Library returns to the original recipe", async () => await hasText("Portrait") && !await hasText("Catalog Beta"));
+    // A reply can land before the frame that clears the old rows. Hold each frame for its replies to fix that order.
+    // Keep the toolbar of the first grouped frame, because a later frame can hide a wrong one.
+    const toolbar = await hit("view:button", "list0/a1");
+    await evaluate(`(() => {
+      const next = window.requestAnimationFrame;
+      window.__vfRestoreFrames = () => { window.requestAnimationFrame = next; delete window.__vfRestoreFrames; delete window.__vfGrouped; };
+      window.requestAnimationFrame = draw => next(function hold(at) {
+        if (vfObserved.pendingHttp) return next(hold);
+        draw(at);
+        const hits = vfObserved.frame.scene.hit_regions;
+        if (hits.some(h => h.action === "view:query_group"))
+          window.__vfGrouped ??= hits.findLast(h => h.action === "view:button" && h.payload === "list0/a1")?.rect ?? {};
+      });
+    })()`);
     await clickStudioRow("By subject");
-    // The grouped reply scrolls a page that has no room to scroll. The next pointer event brings it back,
-    // so the pointer goes over the header before the click measures it.
-    await waitIdleFrames("Library grouped by subject");
-    await move(...center(await until("Library shows its group", () => hit("view:query_group"))));
-    await until("the Library toolbar is back in view", () => hit("view:button", "list0/a1"));
+    const grouped = await until("Library shows its group", () => evaluate("window.__vfGrouped"));
+    assert.deepEqual([grouped.y, grouped.h], [toolbar.rect.y, toolbar.rect.h], "grouping keeps the Library toolbar in place");
+    await evaluate("window.__vfRestoreFrames()");
     await click("view:query_group");
     await until("Library hides the folded group rows", async () => !await hit("view:query_row"));
     await click("view:query_group");

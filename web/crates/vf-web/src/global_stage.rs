@@ -545,17 +545,24 @@ pub(crate) fn render_body(
     let Some(route) = &app.global.route else {
         return;
     };
-    let max = match route {
+    let (scroll, max) = match route {
         GlobalRoute::Settings { tab } => {
             let w = (body.w - 32.0).min(PROSE_MAX_W);
             let column = Rect::new(body.x + (body.w - w) * 0.5, body.y, w, body.h);
             scene.push_clip(body);
-            let bottom = match tab {
-                SettingsTab::General => general(app, scene, pal, &measure, column, touch),
-                SettingsTab::Plugins => plugins(app, scene, pal, &measure, column, touch),
+            let draw = |scene: &mut SceneBuilder, scroll| match tab {
+                SettingsTab::General => general(app, scene, pal, &measure, column, scroll, touch),
+                SettingsTab::Plugins => plugins(app, scene, pal, &measure, column, scroll, touch),
             };
+            let checkpoint = scene.checkpoint();
+            let old = app.global.scroll;
+            let max = (draw(scene, old) + old - body.bottom()).max(0.0);
+            if old > max {
+                scene.rollback(checkpoint);
+                draw(scene, max);
+            }
             scene.pop_clip();
-            (bottom + app.global.scroll - body.bottom()).max(0.0)
+            (old.min(max), max)
         }
         GlobalRoute::Page {
             plugin,
@@ -653,12 +660,12 @@ pub(crate) fn render_body(
                 compose_new_session: app.global_origin().is_some(),
             };
             let mut frame = crate::view_renderer::PageFrame::default();
-            let max = page.render_cached(scene, pal, &measure, body, app.global.scroll, plates, &mut frame, app);
+            let settled = page.render_settled(scene, pal, &measure, body, app.global.scroll, plates, &mut frame, app);
             app.page_frame = frame;
-            max
+            settled
         }
     };
-    app.global.scroll = app.global.scroll.min(max);
+    app.global.scroll = scroll;
     app.global.max_scroll = max;
     app.register_scroll(
         "global_stage",
@@ -736,9 +743,10 @@ fn general(
     pal: &Palette2026,
     measure: &dyn TextMeasurer,
     column: Rect,
+    scroll: f32,
     touch: bool,
 ) -> f32 {
-    let mut y = column.y + 24.0 - app.global.scroll;
+    let mut y = column.y + 24.0 - scroll;
     let h = pointer_size(44.0, touch);
     let theme = match app.state.theme_preference {
         ThemePreference::System => 0,
@@ -792,9 +800,10 @@ fn plugins(
     pal: &Palette2026,
     measure: &dyn TextMeasurer,
     column: Rect,
+    scroll: f32,
     touch: bool,
 ) -> f32 {
-    let mut y = column.y + 24.0 - app.global.scroll;
+    let mut y = column.y + 24.0 - scroll;
     let global: Vec<_> = app.state.global_plugins().collect();
     y = plugin_group(
         app,

@@ -109,6 +109,7 @@ impl InputKind {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LocalScroll {
     pub instance: String,
     pub key: String,
@@ -116,7 +117,7 @@ pub(crate) struct LocalScroll {
     pub landed: Option<(bool, f32)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PageInteraction {
     pub stages: BTreeMap<String, StageState>,
     pub stage_press: Option<StagePress>,
@@ -251,7 +252,6 @@ pub(crate) struct PageFrame {
     pub anchor_position: Option<f32>,
     pub receipts: bool,
     pub scroll_y: Option<f32>,
-    pub pre_clamp_scroll_y: Option<f32>,
 }
 
 pub(crate) fn document(state: &ClientState, plugin: &str, view: &PluginView, param: Option<&str>) -> Value {
@@ -398,7 +398,6 @@ fn clone_page_frame(s: &PageFrame) -> PageFrame {
         actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
         sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
         first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
-        pre_clamp_scroll_y: None,
     }
 }
 
@@ -422,6 +421,31 @@ fn replay_scene(scene: &mut SceneBuilder, baked: &SceneFrame) {
 }
 
 impl Page<'_> {
+    /// Draws the page and returns its offset and the largest offset. A page or sidebar offset past the end, or a moved
+    /// anchor, is known only after a draw, so the page then draws again in the same frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_settled(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+        body: Rect, old: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame, app: &VfWebApp) -> (f32, f32) {
+        let (checkpoint, old_plates) = (scene.checkpoint(), plates.clone());
+        let mut max = self.render_cached(scene, pal, measure, body, old, plates, frame, app);
+        let correction = app.plugin_views.anchor.as_ref().zip(frame.anchor_position).map_or(0.0, |((_, old), new)| new - old);
+        let scroll = (old + correction).clamp(0.0, max);
+        let old_side = self.interaction.sidebar_scroll;
+        let side = frame.sidebar_scroll.map_or(old_side, |(_, max)| old_side.min(max));
+        if (scroll - old).abs() > 0.001 || side < old_side {
+            scene.rollback(checkpoint);
+            *plates = old_plates;
+            *frame = PageFrame::default();
+            let interaction = PageInteraction { sidebar_scroll: side, ..self.interaction.clone() };
+            max = Page { interaction: &interaction, ..self.clone() }.render_cached(scene, pal, measure, body, scroll, plates, frame, app);
+            // The scroll correction for content that moved starts from the offset before the limit.
+            for plan in &mut frame.queries {
+                if let Some((_, drawn, _)) = &mut plan.scroll_anchor { *drawn = if plan.sidebar { old_side } else { old }; }
+            }
+        }
+        (scroll, max)
+    }
+
     pub(crate) fn render_cached(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame, app: &VfWebApp) -> f32 {
         let Some(spec) = self.view.spec.as_ref().filter(|_| self.view.entrypoint.is_none()) else {

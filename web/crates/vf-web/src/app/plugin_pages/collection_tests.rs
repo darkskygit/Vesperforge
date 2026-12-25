@@ -679,3 +679,100 @@ fn arrow_keys_step_a_stage_that_shows_an_image_and_follow_a_click_on_it() {
         assert_eq!(local(&app, "step"), "next", "a comparison has no current image");
     }
 }
+
+fn text_y(scene: &SceneFrame, label: &str) -> Option<f32> {
+    scene.all_commands().find_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } if text == label => Some(*y), _ => None })
+}
+
+/// Groups a list from the top, adds a row and a group header above a deep row, then leaves one row. `args` decides whether grouping changes the query.
+fn regroup(place: &str, sidebar: bool, right: bool, args: &str) {
+    use crate::inspector::RightStageMode;
+    let query = json!({"args":args,"tool":"lookup","row_height":"compact"});
+    let mut column = json!([{"kind":"section","actions":[{"kind":"button","label":"By subject","variant":"ghost","action":set("grouped")}]}]);
+    column.as_array_mut().unwrap().extend(list(json!({"query":query,"group_by":"$local.filters.grouped == true ? 'Shared' : null"}))
+        .as_array().unwrap().clone());
+    let other = json!([{"kind":"section","children":[{"kind":"text","value":"Other"}]}]);
+    let (side, sections) = if sidebar { (column, other) } else { (json!([]), column) };
+    let mut app = catalog(json!([]), false);
+    let entry = app.state.plugin_registrations.get_mut("catalog").unwrap();
+    entry.views = vec![serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"rev":"state.rev"},
+        "spec":{"sidebar":side,"sections":sections}})).unwrap()];
+    if right {
+        entry.origin = vf_harness_proto::ext::Origin::Project;
+        app.set_global_route(None);
+        app.state.session = Some(vf_harness_proto::tree::SessionMeta { uid:"session".into(), title:"Session".into(),
+            active_branch:"main".into(), archived:false, created_ms:0, workspace_root:".".into() });
+        app.right_stage = RightStageMode::PluginPanel { plugin_id:"catalog".into(), view_id:"catalog".into(), param:None };
+        app.plugin_views.full_stage = true;
+    }
+    let toolbar = |scene: &SceneFrame| scene.hit_regions.iter().find(|hit| hit.action == "view:button").map(|hit| hit.rect);
+    // A refresh keeps the first row of a long list in place. A new query starts at the top.
+    let mut top = None;
+    for count in if args == "null" { vec![1] } else { vec![1, 400] } {
+        let case = format!("{place}, args {args}, {count} rows");
+        app.state.set_local_value(ADDRESS, "filters", json!({}));
+        if app.plugin_views.queries.values().any(|page| page.total.is_some()) { refresh(&mut app); }
+        answer(&mut app, SIZE, json!({"items":rows(0..count),"total":count}));
+        let before = toolbar(&frame(&mut app, SIZE).0);
+        top = before;
+        assert!(before.is_some_and(|rect| rect.h == 24.0) && *app.plugin_scroll(sidebar) == 0.0, "{case}");
+
+        // The reply can land before the frame that clears the old rows.
+        app.state.set_local_value(ADDRESS, "filters", json!({"grouped":true}));
+        if args == "null" { refresh(&mut app); }
+        answer(&mut app, SIZE, json!({"items":rows(0..count),"total":count}));
+        let scene = frame(&mut app, SIZE).0;
+        assert!(shows(&scene, "Row 0") && scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.starts_with("Shared"))), "{case}");
+        assert_eq!((toolbar(&scene), *app.plugin_scroll(sidebar)), (before, 0.0), "{case}: the first grouped frame");
+    }
+
+    let case = format!("{place}, args {args}");
+    app.state.set_local_value(ADDRESS, "filters", json!({}));
+    refresh(&mut app);
+    answer(&mut app, SIZE, json!({"items":rows(0..400),"total":400}));
+    frame(&mut app, SIZE);
+    *app.plugin_scroll(sidebar) = 3_000.0;
+    let deep = frame(&mut app, SIZE).0;
+    let row = (0..400).map(|i| format!("Row {i}")).filter(|label| text_y(&deep, label).is_some()).nth(5).unwrap();
+    let y = text_y(&deep, &row).unwrap();
+    if args == "null" { app.state.set_local_value(ADDRESS, "filters", json!({"grouped":true})); }
+    refresh(&mut app);
+    let mut items = rows(0..400);
+    items.insert(0, rows([999]).remove(0));
+    answer(&mut app, SIZE, json!({"items":items,"total":401}));
+    for step in ["first", "second"] {
+        let now = text_y(&frame(&mut app, SIZE).0, &row).unwrap_or_else(|| panic!("{case}: {row} left the screen"));
+        assert!((now - y).abs() <= 1.0, "{case}: a new first row moved {row} from {y} to {now} in the {step} frame");
+    }
+
+    refresh(&mut app);
+    answer(&mut app, SIZE, json!({"items":rows([1]),"total":1}));
+    let scene = frame(&mut app, SIZE).0;
+    assert_eq!((toolbar(&scene), *app.plugin_scroll(sidebar)), (top, 0.0), "{case}: the first frame of a list that got short");
+}
+
+#[test]
+fn a_reply_that_adds_rows_above_never_draws_past_the_end_or_moves_a_deep_row() {
+    for (place, sidebar, right) in [("page", false, false), ("page sidebar", true, false), ("panel", false, true), ("panel sidebar", true, true)] {
+        for args in ["$local.filters", "null"] { regroup(place, sidebar, right, args); }
+    }
+}
+
+#[test]
+fn a_taller_window_draws_settings_from_the_top_at_once() {
+    let mut app = catalog(json!([]), false);
+    app.set_global_route(Some(GlobalRoute::Settings { tab: crate::global_stage::SettingsTab::Plugins }));
+    for i in 0..12 {
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:format!("extra{i}"),
+            origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+    }
+    frame(&mut app, (1000.0, 240.0));
+    assert!(app.global.max_scroll > 0.0);
+    app.global.scroll = app.global.max_scroll;
+    let texts = |scene: SceneFrame| scene.commands.into_iter().filter_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } => Some((text, y)), _ => None }).collect::<Vec<_>>();
+    let first = texts(frame(&mut app, (1000.0, 1600.0)).0);
+    assert_eq!(app.global.scroll, 0.0);
+    assert_eq!(first, texts(frame(&mut app, (1000.0, 1600.0)).0));
+}

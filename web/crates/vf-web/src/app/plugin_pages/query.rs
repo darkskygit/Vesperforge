@@ -340,7 +340,7 @@ impl VfWebApp {
         let Some(plugin_id) = self.active_plugin().map(str::to_owned) else { return; };
         let mut reset_locals = BTreeSet::new();
         let mut corrections = [None, None];
-        for plan in std::mem::take(&mut self.page_frame.queries) {
+        for mut plan in std::mem::take(&mut self.page_frame.queries) {
             let current = *self.plugin_scroll(plan.sidebar);
             let already_anchored = !plan.sidebar && self.plugin_views.anchor.is_some() && self.page_frame.anchor_position.is_some();
             let cache = self.plugin_views.queries.entry(plan.id.clone()).or_default();
@@ -354,6 +354,8 @@ impl VfWebApp {
                 if !plan.id.ends_with("/picker") && cache.plan.is_some() {
                     reset_locals.append(&mut cache.selection_locals);
                     cache.restart();
+                    // The anchor names a row of the old list, and the new list starts at its top.
+                    plan.anchor = None;
                     self.page_interaction.strip_offsets.remove(&plan.id);
                     if let Some((clip, origin, ..)) = self.page_frame.collection_viewports.get(&plan.id) {
                         let scroll = if plan.sidebar { &mut self.page_interaction.sidebar_scroll }
@@ -377,7 +379,6 @@ impl VfWebApp {
                 let max = if plan.sidebar { self.page_frame.sidebar_scroll.map_or(f32::INFINITY, |(_, max)| max) }
                     else if self.global.route.is_some() { self.global.max_scroll }
                     else { self.right_stage_metrics.max_scroll_y };
-                let drawn = if plan.sidebar { drawn } else { self.page_frame.pre_clamp_scroll_y.unwrap_or(drawn) };
                 let target = (drawn + origin - previous).clamp(0.0, max);
                 corrections[usize::from(plan.sidebar)].get_or_insert(target - current);
                 // Pick the replacement anchor after the viewport has moved.
