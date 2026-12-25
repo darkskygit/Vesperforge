@@ -19,6 +19,16 @@ use vesperforge::{
 mod fixture;
 use fixture::Fixture;
 
+fn assert_child_passed(output: &std::process::Output, context: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+}
+
 #[test]
 fn checkpoint_streaming_batch_and_snapshot_share_one_model() {
     if let Some(root) = std::env::var_os("VF_TEST_DEEPSEEK_TRUNK") {
@@ -1381,10 +1391,5 @@ fn disabled_dspark_skips_legacy_draft_tensor_validation() {
         .env("VESPERFORGE_DSV41_DSPARK", "0")
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_child_passed(&output, "disabled_dspark_skips_legacy_draft_tensor_validation");
 }

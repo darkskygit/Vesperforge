@@ -10019,6 +10019,16 @@ mod bailing_fixture;
 mod tests {
     use super::*;
 
+    fn assert_child_passed(output: &std::process::Output, context: &str) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+
     #[test]
     fn dual_decode_restores_the_nax_width_guard_on_error() {
         let fixture = bailing_fixture::session_fixture("dual-decode-guard", false, false);
@@ -10869,8 +10879,10 @@ mod tests {
                 .env_remove("VESPERFORGE_MTP")
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr));
+            assert_child_passed(
+                &output,
+                "text::tests::deepseek_copy_batch_borrows_rows_for_spliced_dspark_drafts",
+            );
             return;
         }
 
@@ -18748,11 +18760,9 @@ mod tests {
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            assert_child_passed(
+                &output,
+                "text::tests::inkling2_external_dflash2_ffi_session_reset_and_copy_switch",
             );
             return;
         }

@@ -11,6 +11,16 @@ use vesperforge::{
     text::{TextModel, TextSession},
 };
 
+fn assert_child_passed(output: &std::process::Output, context: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{context}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+}
+
 #[test]
 fn air_and_flash_prefill_and_batch_decode_are_exact() {
     for flash in [false, true] {
@@ -297,12 +307,7 @@ fn q3_draft_head_admission_controls_resident_bytes() {
                 child.env(DRAFT_ENV, mode);
             }
             let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "mode {mode:?}\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_child_passed(&output, &format!("mode {mode:?}"));
         }
         return;
     }
