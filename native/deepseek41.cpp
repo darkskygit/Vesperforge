@@ -928,6 +928,31 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 &q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
                 &inv_freqs, cfg.rope_head_dim, sparse_nax)};
         }
+        bool lane_skip_owner_compress = skip_owner_compress;
+        if (!exact_lanes && !skip_owner_compress && ratio > 0 && cfg.is_kv_source(layer) && total_n > 0) {
+            std::vector<Session*> active_sessions;
+            std::vector<int> active_starts;
+            std::vector<int> active_lengths;
+            active_sessions.reserve(sessions.size());
+            active_starts.reserve(sessions.size());
+            active_lengths.reserve(sessions.size());
+            for (size_t i = 0; i < sessions.size(); ++i) {
+                if (lane_lengths[i] <= 0) continue;
+                active_sessions.push_back(sessions[i]);
+                active_starts.push_back(start_positions[i]);
+                active_lengths.push_back(lane_lengths[i]);
+            }
+            if (!active_sessions.empty()) {
+                std::vector<Array> roots;
+                auto* profile_roots = active_profile ? &roots : nullptr;
+                append_owner_projection_cohort(x_attn, active_starts, active_lengths, layer, active_sessions,
+                                               model.weights, ap, false, inv_freqs, profile_roots);
+                if (profile_roots && !roots.empty()) {
+                    profile_eval(ProfilePhase::kv_append, roots);
+                }
+                lane_skip_owner_compress = true;
+            }
+        }
         std::vector<Array> o_parts;
         o_parts.reserve(sessions.size());
         std::vector<SparseAttnLane> split_lanes;
@@ -961,7 +986,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         split_lanes.push_back(attention_prepare_lane_after_swa(
                             x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                             start_positions[i], layer, *sessions[i], shared_attns[i],
-                            model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                            model.weights, lp, inv_freqs, exact_lanes, lane_skip_owner_compress,
                             swa_valid_start, shard_prefill));
                     }
                 } else if (exact_multi_row) {
@@ -976,7 +1001,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     const auto lane = attention_prepare_lane_after_swa(
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                         start_positions[i], layer, *sessions[i], shared_attns[i],
-                        model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                        model.weights, lp, inv_freqs, exact_lanes, lane_skip_owner_compress,
                         swa_valid_start, shard_prefill);
                     const auto o_lane = sparse_attn_split_gpu(
                         {&lane, 1}, model.weights.get(ap + ".attn_sink"),
@@ -987,7 +1012,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     const auto lane = attention_prepare_lane_after_swa(
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                         start_positions[i], layer, *sessions[i], shared_attns[i],
-                        model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                        model.weights, lp, inv_freqs, exact_lanes, lane_skip_owner_compress,
                         swa_valid_start, shard_prefill);
                     o_parts.push_back(attention_run_lane(
                         lane, cfg, model.weights.get(ap + ".attn_sink"),
@@ -1005,7 +1030,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                                      start_positions[i], layer, *sessions[i],
                                                                      shared_attns[i], model.weights, lp, inv_freqs,
-                                                                     exact_lanes, skip_owner_compress, swa_valid_start,
+                                                                     exact_lanes, lane_skip_owner_compress, swa_valid_start,
                                                                      shard_prefill));
                     }
                 } else if (exact_multi_row) {
@@ -1017,7 +1042,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                              start_positions[i], layer, *sessions[i],
                                                              shared_attns[i], model.weights, lp, inv_freqs,
-                                                             exact_lanes, skip_owner_compress, swa_valid_start,
+                                                             exact_lanes, lane_skip_owner_compress, swa_valid_start,
                                                              shard_prefill);
                     const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
                                                               cfg.swa_main_group_size, cfg.global_kv_group_size, nullptr,
@@ -1027,7 +1052,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                              start_positions[i], layer, *sessions[i],
                                                              shared_attns[i], model.weights, lp, inv_freqs,
-                                                             exact_lanes, skip_owner_compress, swa_valid_start,
+                                                             exact_lanes, lane_skip_owner_compress, swa_valid_start,
                                                              single_row_mqa8, nax_sparse_prefill, shard_prefill,
                                                              output));
                 }
@@ -1853,6 +1878,12 @@ bool forward_prefill_cohort(const Model& model,
         const std::string lp = model.layer_key(mid);
         auto x_norm = hc_pre_norm(h, pre_mix, model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
         const int owner = cfg.kv_source_index(mid);
+        {
+            ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
+            append_owner_projection_cohort(x_norm, start_positions, lane_lengths, mid, sessions,
+                                           model.weights, lp + ".attn", false,
+                                           rope_freqs.for_ratio(cfg.compress_ratio(mid)));
+        }
         std::vector<ConeCohort::LaneChunk> chunk;
         std::vector<Array> roots;
         int offset = 0;
@@ -1868,15 +1899,8 @@ bool forward_prefill_cohort(const Model& model,
                 : mx::slice(h, {offset, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size});
             auto lane_pre = sessions.size() == 1 ? pre_mix
                 : mx::slice(pre_mix, {offset, 0}, {end, cfg.hc_mult});
-            auto lane_x = sessions.size() == 1 ? x_norm
-                : mx::slice(x_norm, {offset, 0}, {end, cfg.hidden_size});
             replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, route_mask,
                                           route_masks.all_non_bos ? kRouteRowNonBos : kRouteRowDefault);
-            {
-                ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
-                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", false,
-                                          rope_freqs.for_ratio(cfg.compress_ratio(mid)));
-            }
             replay.decoder.global_pools[owner] = session.global_pools[owner];
 
             for (int t = 0; t < len; ++t) {

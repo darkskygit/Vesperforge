@@ -17,8 +17,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -40,6 +42,26 @@ void require_true(bool cond, const std::string& msg) {
         throw std::runtime_error(msg);
     }
 }
+
+struct ScopedEnv {
+    std::string key;
+    std::optional<std::string> prev;
+    ScopedEnv(std::string k, const char* val) : key(std::move(k)) {
+        if (const char* old = std::getenv(key.c_str())) prev = std::string(old);
+        if (val) {
+            setenv(key.c_str(), val, 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+    ~ScopedEnv() {
+        if (prev) {
+            setenv(key.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
 
 void require_same_bytes(const Array& got, const Array& want, const std::string& label) {
     auto g = mx::contiguous(got);
@@ -448,7 +470,178 @@ void test_fused_owner_kernels() {
         require_same_bytes(fused.main, quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size), label + " main pack");
         require_same_bytes(fused.index, quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size), label + " index pack");
     }
-    std::printf("[owner kernels] ratio-2 pool RMSNorm and RoPE FP4 packing 0-ULP with adversarial rows\n");
+
+    // Row-isolated special values: qNaN, +Inf, -Inf, subnormal and -0.0f live on distinct rows
+    // so a NaN row reduction never masks bugs on finite special-value rows.
+    {
+        constexpr int kRows = 6;
+        std::vector<float> kv_h(static_cast<size_t>(kRows * 2) * static_cast<size_t>(dim), 0.25f);
+        std::vector<float> sc_h(static_cast<size_t>(kRows * 2) * static_cast<size_t>(dim), 0.125f);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const auto fill_pair = [&](int pair_idx, float k0, float k1, float s0, float s1) {
+            for (int c = 0; c < dim; ++c) {
+                kv_h[static_cast<size_t>(pair_idx * 2) * dim + c] = k0;
+                kv_h[static_cast<size_t>(pair_idx * 2 + 1) * dim + c] = k1;
+                sc_h[static_cast<size_t>(pair_idx * 2) * dim + c] = s0;
+                sc_h[static_cast<size_t>(pair_idx * 2 + 1) * dim + c] = s1;
+            }
+        };
+        fill_pair(0, -0.0f, -0.0f, 0.0f, 0.0f);
+        // Same-sign subnormals avoid equal-weight cancellation to 0.0f.
+        fill_pair(1, 1e-39f, 1e-39f, -0.0f, 0.0f);
+        fill_pair(2, pinf, 1.0f, 1.0f, -1.0f);
+        fill_pair(3, ninf, 0.5f, -2.0f, 2.0f);
+        fill_pair(4, qnan, 0.25f, 0.5f, 0.5f);
+        fill_pair(5, 0.5f, -0.5f, qnan, 1.0f);
+        const Array kv_sp(kv_h.data(), {kRows * 2, dim}, mx::float32);
+        const Array sc_sp(sc_h.data(), {kRows * 2, dim}, mx::float32);
+        std::vector<int32_t> p_idx(static_cast<size_t>(kRows) * 2u);
+        for (int r = 0; r < kRows; ++r) {
+            p_idx[static_cast<size_t>(r) * 2u] = r * 2;
+            p_idx[static_cast<size_t>(r) * 2u + 1u] = r * 2 + 1;
+        }
+        const Array pairs_sp(p_idx.data(), {kRows, 2}, mx::int32);
+        const Array pooled_sp = ratio2_pool_norm_gpu(kv_sp, sc_sp, pairs_sp, weight, cfg.norm_eps);
+        require_same_bytes(pooled_sp, ratio2_pool_norm_stock(kv_sp, sc_sp, pairs_sp, weight, cfg.norm_eps),
+                           "special values ratio2_pool_norm");
+
+        // Separate row-isolated BF16 latent and idx inputs so main (E4M3) and index (UE8M0) both
+        // exercise -0.0, subnormal, +Inf, -Inf, qNaN and finite values without cross-row taint.
+        std::vector<float> lat_h(static_cast<size_t>(kRows) * static_cast<size_t>(dim), 0.5f);
+        for (int c = 0; c < dim; ++c) {
+            lat_h[0 * dim + c] = -0.0f;
+            lat_h[1 * dim + c] = 1e-39f;
+            lat_h[2 * dim + c] = pinf;
+            lat_h[3 * dim + c] = ninf;
+            lat_h[4 * dim + c] = qnan;
+            lat_h[5 * dim + c] = (c % 2 == 0) ? 3.5f : -3.5f;
+        }
+        const Array lat_sp = mx::astype(Array(lat_h.data(), {kRows, dim}, mx::float32), mx::bfloat16);
+        std::vector<float> idx_h(static_cast<size_t>(kRows) * static_cast<size_t>(cfg.index_head_dim), 0.5f);
+        for (int c = 0; c < cfg.index_head_dim; ++c) {
+            idx_h[0 * cfg.index_head_dim + c] = -0.0f;
+            idx_h[1 * cfg.index_head_dim + c] = 1e-39f;
+            idx_h[2 * cfg.index_head_dim + c] = pinf;
+            idx_h[3 * cfg.index_head_dim + c] = ninf;
+            idx_h[4 * cfg.index_head_dim + c] = qnan;
+            idx_h[5 * cfg.index_head_dim + c] = (c % 2 == 0) ? 3.5f : -3.5f;
+        }
+        const Array idx_sp = mx::astype(Array(idx_h.data(), {kRows, cfg.index_head_dim}, mx::float32), mx::bfloat16);
+        const Array pos_sp(std::array<int32_t, kRows>{0, 2, 1024, 65536, 131072, 262144}.data(), {kRows}, mx::int32);
+        const rope::LayerInvFreqs freqs(cfg);
+        const Array k_norm = synth_array({cfg.index_head_dim}, mx::float32, 7998u, 1.0f);
+        const auto fused_sp = owner_rope_pack_fp4(cfg, lat_sp, idx_sp, k_norm, freqs.compressed, pos_sp);
+        const auto idx_k_sp = rope::apply_partial_traditional_gpu(rms_norm(idx_sp, k_norm, cfg.norm_eps),
+                                                                  freqs.compressed, pos_sp, cfg.rope_head_dim, false);
+        const auto main_kv_sp = rope::apply_partial_traditional_gpu(lat_sp, freqs.compressed, pos_sp,
+                                                                    cfg.rope_head_dim, false);
+        require_same_bytes(fused_sp.main, quant::pack_fp4_e4m3_gpu(main_kv_sp, cfg.global_kv_group_size),
+                           "special values owner_rope_pack main");
+        require_same_bytes(fused_sp.index, quant::pack_fp4_ue8m0_gpu(idx_k_sp, cfg.index_k_group_size),
+                           "special values owner_rope_pack index");
+    }
+
+    // Negative / fallback checks: unsupported dtype, ineligible head_dim, and CPU device must
+    // bypass the fused GPU kernels without incrementing dispatch counters and match stock bytes.
+    {
+        const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+        const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+        const Array kv_bf16 = synth_array({4, dim}, mx::bfloat16, 7910u, 1.0f);
+        const Array sc_f32 = synth_array({4, dim}, mx::float32, 7911u, 1.0f);
+        const Array pairs(std::array<int32_t, 4>{0, 1, 2, 3}.data(), {2, 2}, mx::int32);
+        require_true(!ratio2_pool_norm_fusable(kv_bf16, sc_f32, pairs, weight),
+                     "bf16 kv must not be fusable for ratio2_pool_norm");
+
+        // Wrong dtype for owner_rope_pack_fp4 falls back to stock chain with 0-ULP bytes.
+        const Array lat_f32 = synth_array({2, dim}, mx::float32, 7915u, 1.0f);
+        const Array idx_f32 = synth_array({2, cfg.index_head_dim}, mx::float32, 7916u, 1.0f);
+        const Array k_norm = synth_array({cfg.index_head_dim}, mx::float32, 7917u, 1.0f);
+        const Array pos(std::array<int32_t, 2>{0, 2}.data(), {2}, mx::int32);
+        const rope::LayerInvFreqs freqs(cfg);
+        const auto fb = owner_rope_pack_fp4(cfg, lat_f32, idx_f32, k_norm, freqs.compressed, pos);
+        const auto want_idx = quant::pack_fp4_ue8m0_gpu(
+            rope::apply_partial_traditional_gpu(rms_norm(idx_f32, k_norm, cfg.norm_eps), freqs.compressed, pos,
+                                                cfg.rope_head_dim, false),
+            cfg.index_k_group_size);
+        const auto want_main = quant::pack_fp4_e4m3_gpu(
+            rope::apply_partial_traditional_gpu(lat_f32, freqs.compressed, pos, cfg.rope_head_dim, false),
+            cfg.global_kv_group_size);
+        require_same_bytes(fb.main, want_main, "float32 fallback owner_rope_pack main");
+        require_same_bytes(fb.index, want_idx, "float32 fallback owner_rope_pack index");
+        require_true(owner_fused_stats().owner_rope_pack_calls.load() == p0,
+                     "float32 fallback must not increment owner_rope_pack_calls");
+
+        // Ineligible head_dim=64 through real append_owner_projection and append_owner_projection_cohort.
+        {
+            Config cfg64 = Config::mini_4();
+            cfg64.head_dim = 64;
+            cfg64.index_head_dim = 64;
+            cfg64.rope_head_dim = 32;
+            cfg64.hidden_size = 64;
+            Weights w64;
+            uint32_t s64 = 7920u;
+            for (const int layer : {1, 2}) {
+                const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+                const bool r2 = cfg64.compress_ratio(layer) == 2;
+                insert_tensor(w64, ap + ".compressor.wkv.weight",
+                              synth_array({64, 64}, r2 ? mx::float32 : mx::bfloat16, s64 += 7u, 0.1f));
+                if (r2) insert_tensor(w64, ap + ".compressor.wgate.weight", synth_array({64, 64}, mx::float32, s64 += 7u, 0.1f));
+                insert_tensor(w64, ap + ".compressor.norm.weight", synth_array({64}, mx::bfloat16, s64 += 7u, 1.0f));
+                insert_tensor(w64, ap + ".indexer.wk.weight", synth_array({64, 64}, mx::bfloat16, s64 += 7u, 0.1f));
+                insert_tensor(w64, ap + ".indexer.k_norm.weight", synth_array({64}, mx::float32, s64 += 7u, 1.0f));
+            }
+            const rope::LayerInvFreqs f64(cfg64);
+            const Array x64 = synth_array({8, 64}, mx::bfloat16, 7960u, 0.35f);
+            mx::eval(x64);
+            Session s_st(cfg64), s_fu(cfg64), c_st0(cfg64), c_st1(cfg64), c_fu0(cfg64), c_fu1(cfg64);
+            const std::vector<Session*> p_st{&c_st0, &c_st1}, p_fu{&c_fu0, &c_fu1};
+            for (const int layer : {1, 2}) {
+                const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+                const auto& inv = f64.for_ratio(cfg64.compress_ratio(layer));
+                append_owner_projection_cohort(x64, {0, 0}, {4, 4}, layer, p_st, w64, ap, false, inv, nullptr, false);
+                append_owner_projection_cohort(x64, {0, 0}, {4, 4}, layer, p_fu, w64, ap, false, inv, nullptr, true);
+                if (cfg64.compress_ratio(layer) == 2) {
+                    auto [kv, sc] = compressor_projections(x64, w64, ap + ".compressor", false);
+                    append_owner_projection(kv, &sc, 0, layer, s_st, w64, ap, false, inv, nullptr, false);
+                    append_owner_projection(kv, &sc, 0, layer, s_fu, w64, ap, false, inv, nullptr, true);
+                } else {
+                    auto kv = decode_linear(w64, x64, ap + ".compressor.wkv", false);
+                    append_owner_projection(kv, nullptr, 0, layer, s_st, w64, ap, false, inv, nullptr, false);
+                    append_owner_projection(kv, nullptr, 0, layer, s_fu, w64, ap, false, inv, nullptr, true);
+                }
+            }
+            for (const int layer : {1, 2}) {
+                const int oidx = cfg64.kv_source_index(layer);
+                require_same_bytes(mx::slice(c_fu0.global_pools[oidx].page_ptr(0)->main_bytes, {0, 0},
+                                             {c_fu0.global_pools[oidx].length(), c_fu0.global_pools[oidx].main_stride()}),
+                                   mx::slice(c_st0.global_pools[oidx].page_ptr(0)->main_bytes, {0, 0},
+                                             {c_st0.global_pools[oidx].length(), c_st0.global_pools[oidx].main_stride()}),
+                                   "dim=64 cohort fallback main");
+                require_same_bytes(mx::slice(s_fu.global_pools[oidx].page_ptr(0)->index_bytes, {0, 0},
+                                             {s_fu.global_pools[oidx].length(), s_fu.global_pools[oidx].index_stride()}),
+                                   mx::slice(s_st.global_pools[oidx].page_ptr(0)->index_bytes, {0, 0},
+                                             {s_st.global_pools[oidx].length(), s_st.global_pools[oidx].index_stride()}),
+                                   "dim=64 single fallback index");
+            }
+        }
+
+        // CPU default device must bypass GPU fused kernels and match stock outputs on CPU.
+        mx::set_default_device(mx::Device::cpu);
+        const bool cpu_r2 = ratio2_pool_norm_fusable(sc_f32, sc_f32, pairs, weight);
+        const bool cpu_rp = owner_rope_pack_fusable(dim, cfg.index_head_dim, cfg.rope_head_dim,
+                                                    cfg.global_kv_group_size, cfg.index_k_group_size);
+        const Array cpu_out = ratio2_pool_norm_stock(sc_f32, sc_f32, pairs, weight, cfg.norm_eps);
+        mx::eval(cpu_out);
+        mx::set_default_device(mx::Device::gpu);
+        require_true(!cpu_r2 && !cpu_rp, "CPU default device must not be fusable");
+        require_true(owner_fused_stats().ratio2_pool_norm_calls.load() == r0,
+                     "negative checks must not increment ratio2_pool_norm_calls");
+        require_true(owner_fused_stats().owner_rope_pack_calls.load() == p0,
+                     "negative checks must not increment owner_rope_pack_calls");
+    }
+    std::printf("[owner kernels] ratio-2 pool RMSNorm and RoPE FP4 packing 0-ULP with adversarial, special-value and negative cases\n");
 }
 
 Config owner_config() {
@@ -626,6 +819,400 @@ void test_ragged_owner_append() {
     std::printf("[owner append] ragged cohort pools, pending rows and step tape 0-ULP vs per-lane and W=1\n");
 }
 
+enum class PrefillWeightKind { trellis_t3, affine_q4, affine_q8, mxfp8, dense };
+
+const char* prefill_kind_name(PrefillWeightKind kind) {
+    switch (kind) {
+        case PrefillWeightKind::trellis_t3: return "trellis_t3";
+        case PrefillWeightKind::affine_q4: return "affine_q4";
+        case PrefillWeightKind::affine_q8: return "affine_q8";
+        case PrefillWeightKind::mxfp8: return "mxfp8";
+        case PrefillWeightKind::dense: return "dense";
+    }
+    return "unknown";
+}
+
+Weights make_prefill_owner_weights(const Config& cfg, PrefillWeightKind kind) {
+    Weights weights;
+    uint32_t seed = 9301u + static_cast<uint32_t>(kind) * 500u;
+    uint32_t tr_rng = 7151u + static_cast<uint32_t>(kind) * 333u;
+    const auto add_trellis = [&](const std::string& key, int n, int k) {
+        const auto rng = [&] {
+            tr_rng ^= tr_rng << 13;
+            tr_rng ^= tr_rng >> 17;
+            tr_rng ^= tr_rng << 5;
+            return tr_rng;
+        };
+        const int width = static_cast<int>(vf::TrellisCode::T3);
+        std::vector<uint32_t> words(static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+        for (auto& w : words) w = rng();
+        std::vector<float> rscale(static_cast<size_t>(n));
+        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
+        std::vector<uint32_t> isign(static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        insert_tensor(weights, key + ".tq_words", Array(words.data(), {n, (k * width) / 256}, mx::uint32));
+        insert_tensor(weights, key + ".tq_rscale", Array(rscale.data(), {n}, mx::float32));
+        insert_tensor(weights, key + ".tq_isign", Array(isign.data(), {k / 128, 4}, mx::uint32));
+        insert_tensor(weights, key + ".tq_osign", Array(osign.data(), {n / 128, 4}, mx::uint32));
+        const std::array<const char*, 1> keys{key.c_str()};
+        const std::array<uint32_t, 1> widths{static_cast<uint32_t>(width)};
+        weights.register_trellis_codes(keys, widths);
+    };
+    const auto add_linear = [&](const std::string& key, int out_d, int in_d, mx::Dtype dense_dt) {
+        if (kind == PrefillWeightKind::dense) {
+            insert_tensor(weights, key + ".weight", synth_array({out_d, in_d}, dense_dt, seed += 97u, 0.08f));
+        } else if (kind == PrefillWeightKind::affine_q4 || kind == PrefillWeightKind::affine_q8) {
+            const int bits = kind == PrefillWeightKind::affine_q4 ? 4 : 8;
+            auto packed = mx::quantize(synth_array({out_d, in_d}, mx::bfloat16, seed += 97u, 0.08f), 64, bits, "affine");
+            mx::eval(packed);
+            weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+            weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+            weights.tensors.insert_or_assign(key + ".biases", std::move(packed[2]));
+            weights.overrides.insert_or_assign(key, vf::Quant{64, bits});
+            weights.modes.insert_or_assign(key, vf::QuantMode::affine);
+        } else if (kind == PrefillWeightKind::mxfp8) {
+            auto packed = mx::quantize(synth_array({out_d, in_d}, mx::bfloat16, seed += 97u, 0.08f), 32, 8, "mxfp8");
+            mx::eval(packed);
+            weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+            weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+            weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+            weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+        } else {
+            add_trellis(key, out_d, in_d);
+        }
+    };
+    for (const int layer : {1, 2}) {
+        const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+        const bool ratio2 = cfg.compress_ratio(layer) == 2;
+        add_linear(ap + ".compressor.wkv", cfg.head_dim, cfg.hidden_size, ratio2 ? mx::float32 : mx::bfloat16);
+        if (ratio2) add_linear(ap + ".compressor.wgate", cfg.head_dim, cfg.hidden_size, mx::float32);
+        insert_tensor(weights, ap + ".compressor.norm.weight",
+                      synth_array({cfg.head_dim}, mx::bfloat16, seed += 97u, 1.0f));
+        add_linear(ap + ".indexer.wk", cfg.index_head_dim, cfg.head_dim, mx::bfloat16);
+        insert_tensor(weights, ap + ".indexer.k_norm.weight",
+                      synth_array({cfg.index_head_dim}, mx::float32, seed += 97u, 1.0f));
+    }
+    if (kind == PrefillWeightKind::trellis_t3) weights.finalize_trellis();
+    return weights;
+}
+
+void test_prefill_owner_append_cohort_and_single() {
+    Config cfg = owner_config();
+    cfg.global_page_rows = 4096;
+    const rope::LayerInvFreqs freqs(cfg);
+
+    struct PrefillCase {
+        const char* name;
+        std::vector<int> starts;
+        std::vector<int> lengths;
+        bool with_tape;
+    };
+    const std::array cases{
+        PrefillCase{"aligned 128x4 (c=64)", {0, 0, 0, 0}, {128, 128, 128, 128}, false},
+        PrefillCase{"aligned 1024x4 (c=512)", {0, 256, 512, 1024}, {1024, 1024, 1024, 1024}, false},
+        PrefillCase{"last-lane unaligned >=64", {0, 0, 0, 0}, {256, 256, 256, 200}, false},
+        PrefillCase{"preunpacked >=1024 unaligned last", {0, 0, 0, 0}, {1024, 1024, 1024, 200}, false},
+        PrefillCase{"last-lane <64", {0, 0, 0, 0}, {256, 256, 256, 30}, false},
+        PrefillCase{"ragged mixed parity", {0, 1, 3, 2}, {2050, 1999, 131, 512}, false},
+        PrefillCase{"ragged with step tape", {0, 1, 3, 2}, {9, 6, 5, 4}, true},
+        PrefillCase{"all completed == 0 (ratio2)", {0, 2, 4, 6}, {1, 1, 1, 1}, false},
+        PrefillCase{"last_active != width - 1", {0, 0, 0, 2}, {128, 128, 128, 1}, false},
+        PrefillCase{"width > 1 active_lanes == 1", {0, 2, 4, 6}, {10, 1, 1, 1}, false},
+        PrefillCase{"single-lane 2051", {1}, {2051}, false},
+    };
+
+    const auto expected_layer_counts = [&](PrefillWeightKind kind, const PrefillCase& tc, int layer) {
+        const int ratio = cfg.compress_ratio(layer);
+        int active = 0;
+        int last_active = -1;
+        int total_completed = 0;
+        std::vector<int> comp(tc.starts.size(), 0);
+        for (size_t i = 0; i < tc.starts.size(); ++i) {
+            const int c = ratio == 1 ? tc.lengths[i] : (tc.lengths[i] + (tc.starts[i] % 2)) / 2;
+            comp[i] = c;
+            total_completed += c;
+            if (c > 0) {
+                ++active;
+                last_active = static_cast<int>(i);
+            }
+        }
+        bool want_wk = false;
+        if (total_completed > 0) {
+            if (active <= 1) {
+                want_wk = true;
+            } else if (kind == PrefillWeightKind::trellis_t3) {
+                want_wk = true;
+                for (size_t i = 0; i < tc.starts.size(); ++i) {
+                    if (comp[i] <= 0) continue;
+                    if (comp[i] < 64 || (static_cast<int>(i) != last_active && (comp[i] % 64) != 0)) {
+                        want_wk = false;
+                        break;
+                    }
+                }
+            }
+        }
+        return std::pair<int, bool>{total_completed, want_wk};
+    };
+
+    for (const PrefillWeightKind kind : {PrefillWeightKind::trellis_t3, PrefillWeightKind::affine_q4,
+                                         PrefillWeightKind::affine_q8, PrefillWeightKind::mxfp8,
+                                         PrefillWeightKind::dense}) {
+        const Weights weights = make_prefill_owner_weights(cfg, kind);
+        for (const auto& tc : cases) {
+            const int total = std::accumulate(tc.lengths.begin(), tc.lengths.end(), 0);
+            const Array x = synth_array({total, cfg.hidden_size}, mx::bfloat16,
+                                        9400u + static_cast<uint32_t>(total), 0.35f);
+            mx::eval(x);
+            std::vector<Session> stock, batched;
+            std::vector<Session*> stock_ptrs, batched_ptrs;
+            stock.reserve(tc.starts.size());
+            batched.reserve(tc.starts.size());
+            for (size_t i = 0; i < tc.starts.size(); ++i) {
+                stock.emplace_back(cfg);
+                batched.emplace_back(cfg);
+                if ((tc.starts[i] % 2) != 0) {
+                    const int oidx = cfg.kv_source_index(1);
+                    auto pkv = synth_array({1, cfg.head_dim}, mx::float32, 9500u + static_cast<uint32_t>(i), 0.5f);
+                    auto psc = synth_array({1, cfg.head_dim}, mx::float32, 9600u + static_cast<uint32_t>(i), 2.0f);
+                    mx::eval(pkv, psc);
+                    stock.back().ratio2_pending[oidx] = {true, tc.starts[i] - 1, pkv, psc};
+                    batched.back().ratio2_pending[oidx] = {true, tc.starts[i] - 1, pkv, psc};
+                }
+                if (tc.with_tape) {
+                    stock.back().cursor = tc.starts[i];
+                    batched.back().cursor = tc.starts[i];
+                    stock.back().save_step_mark();
+                    batched.back().save_step_mark();
+                }
+                stock_ptrs.push_back(&stock.back());
+                batched_ptrs.push_back(&batched.back());
+            }
+
+            for (const int layer : {1, 2}) {
+                const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+                const auto& inv = freqs.for_ratio(cfg.compress_ratio(layer));
+                const std::string tag = std::string(prefill_kind_name(kind)) + " " + tc.name + " L" +
+                                        std::to_string(layer);
+                const auto [total_completed, want_wk] = expected_layer_counts(kind, tc, layer);
+
+                const uint64_t b0 = owner_fused_stats().cohort_batched_calls.load();
+                const uint64_t wk0 = owner_fused_stats().cohort_batched_idx_wk_calls.load();
+                const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+                const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+
+                append_owner_projection_cohort(x, tc.starts, tc.lengths, layer, stock_ptrs, weights, ap, false, inv,
+                                               nullptr, false);
+                require_true(owner_fused_stats().cohort_batched_calls.load() == b0 &&
+                                 owner_fused_stats().cohort_batched_idx_wk_calls.load() == wk0 &&
+                                 owner_fused_stats().ratio2_pool_norm_calls.load() == r0 &&
+                                 owner_fused_stats().owner_rope_pack_calls.load() == p0,
+                             tag + " stock control must not increment fused counters");
+
+                append_owner_projection_cohort(x, tc.starts, tc.lengths, layer, batched_ptrs, weights, ap, false, inv,
+                                               nullptr, true);
+                require_true(owner_fused_stats().cohort_batched_calls.load() == b0 + 1,
+                             tag + " cohort_batched_calls did not increment");
+                const uint64_t want_r = (layer == 1 && total_completed > 0) ? 1u : 0u;
+                const uint64_t want_p = total_completed > 0 ? 1u : 0u;
+                const uint64_t want_w = want_wk ? 1u : 0u;
+                require_true(owner_fused_stats().ratio2_pool_norm_calls.load() == r0 + want_r,
+                             tag + " ratio2_pool_norm_calls mismatch");
+                require_true(owner_fused_stats().owner_rope_pack_calls.load() == p0 + want_p,
+                             tag + " owner_rope_pack_calls mismatch");
+                require_true(owner_fused_stats().cohort_batched_idx_wk_calls.load() == wk0 + want_w,
+                             tag + " cohort_batched_idx_wk_calls mismatch");
+            }
+            for (size_t i = 0; i < tc.starts.size(); ++i) {
+                require_same_owner_state(cfg, batched[i], stock[i],
+                                         std::string(prefill_kind_name(kind)) + " " + tc.name + " lane=" +
+                                             std::to_string(i),
+                                         tc.with_tape);
+            }
+        }
+
+        // Single-lane compress_and_append_owner fuses both ratio-2 pool+norm and RoPE+FP4 pack,
+        // and VESPERFORGE_DSV41_BATCH_KV_APPEND=0 through default arguments keeps all counters at 0.
+        for (const auto& [start, len] : std::array{std::pair{0, 128}, std::pair{1, 255}, std::pair{0, 1}, std::pair{1, 1}}) {
+            const Array x1 = synth_array({len, cfg.hidden_size}, mx::bfloat16,
+                                         9700u + static_cast<uint32_t>(len + start * 13), 0.35f);
+            mx::eval(x1);
+            Session s_env0(cfg), s_fused(cfg);
+            if ((start % 2) != 0) {
+                const int oidx = cfg.kv_source_index(1);
+                auto pkv = synth_array({1, cfg.head_dim}, mx::float32, 9800u, 0.5f);
+                auto psc = synth_array({1, cfg.head_dim}, mx::float32, 9801u, 2.0f);
+                mx::eval(pkv, psc);
+                s_env0.ratio2_pending[oidx] = {true, start - 1, pkv, psc};
+                s_fused.ratio2_pending[oidx] = {true, start - 1, pkv, psc};
+            }
+            for (const int layer : {1, 2}) {
+                const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+                const auto& inv = freqs.for_ratio(cfg.compress_ratio(layer));
+                {
+                    ScopedEnv env_off("VESPERFORGE_DSV41_BATCH_KV_APPEND", "0");
+                    const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+                    const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+                    compress_and_append_owner(x1, start, layer, s_env0, weights, ap, false, inv);
+                    require_true(owner_fused_stats().ratio2_pool_norm_calls.load() == r0 &&
+                                     owner_fused_stats().owner_rope_pack_calls.load() == p0,
+                                 "ENV=0 single-lane compress_and_append_owner must not increment fused counters");
+                }
+                {
+                    ScopedEnv env_default("VESPERFORGE_DSV41_BATCH_KV_APPEND", nullptr);
+                    const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+                    const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+                    compress_and_append_owner(x1, start, layer, s_fused, weights, ap, false, inv);
+                    const int completed = cfg.compress_ratio(layer) == 1 ? len : (len + (start % 2)) / 2;
+                    const uint64_t want_p = completed > 0 ? 1u : 0u;
+                    const uint64_t want_r = (cfg.compress_ratio(layer) == 2 && completed > 0) ? 1u : 0u;
+                    require_true(owner_fused_stats().owner_rope_pack_calls.load() == p0 + want_p,
+                                 "single-lane compress_and_append_owner owner_rope_pack_calls mismatch");
+                    require_true(owner_fused_stats().ratio2_pool_norm_calls.load() == r0 + want_r,
+                                 "single-lane compress_and_append_owner ratio2_pool_norm_calls mismatch");
+                }
+            }
+            require_same_owner_state(cfg, s_fused, s_env0,
+                                     std::string(prefill_kind_name(kind)) + " single-lane start=" +
+                                         std::to_string(start) + " len=" + std::to_string(len),
+                                     false);
+        }
+    }
+    std::printf("[prefill owner append] exact_lanes=false cohort, single-lane, ENV=0, tape and boundary counters 0-ULP across 5 weight kinds\n");
+}
+
+// End-to-end W=4 forward_prefill_cohort parity (use_cone=false and use_cone=true) verifying
+// production wiring of run_layer_cohort and DS_CONE midpoint against VESPERFORGE_DSV41_BATCH_KV_APPEND=0.
+void test_model_prefill_cohort_e2e() {
+    auto cfg = Config::mini_4();
+    cfg.num_heads = 16;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.index_n_heads = 32;
+    cfg.index_head_dim = 128;
+    cfg.engram_layers.clear();
+    cfg.prefill_chunk_rows = 256;
+    cfg.global_page_rows = 256;
+    cfg.cone_rows = cfg.default_cone_rows();
+    auto model = build_mini_model(cfg, 9913u);
+
+    // Replace owner layers' indexer.wk with Trellis weights so aligned W=4 prefill also exercises
+    // cohort_batched_idx_wk_calls end to end through forward_prefill_cohort.
+    uint32_t tr_rng = 8821u;
+    const auto rng = [&] {
+        tr_rng ^= tr_rng << 13;
+        tr_rng ^= tr_rng >> 17;
+        tr_rng ^= tr_rng << 5;
+        return tr_rng;
+    };
+    const int twidth = static_cast<int>(vf::TrellisCode::T3);
+    for (const int layer : {1, 2}) {
+        const std::string key = "language_model.layers." + std::to_string(layer) + ".attn.indexer.wk";
+        model.weights.tensors.erase(key + ".weight");
+        const int n = cfg.index_head_dim;
+        const int k = cfg.head_dim;
+        std::vector<uint32_t> words(static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * twidth);
+        for (auto& w : words) w = rng();
+        std::vector<float> rscale(static_cast<size_t>(n));
+        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
+        std::vector<uint32_t> isign(static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        insert_tensor(model.weights, key + ".tq_words", Array(words.data(), {n, (k * twidth) / 256}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_rscale", Array(rscale.data(), {n}, mx::float32));
+        insert_tensor(model.weights, key + ".tq_isign", Array(isign.data(), {k / 128, 4}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_osign", Array(osign.data(), {n / 128, 4}, mx::uint32));
+        const std::array<const char*, 1> keys{key.c_str()};
+        const std::array<uint32_t, 1> widths{static_cast<uint32_t>(twidth)};
+        model.weights.register_trellis_codes(keys, widths);
+    }
+    model.weights.finalize_trellis();
+
+    const SnapshotIdentity id{9913u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    constexpr int kWidth = 4;
+    // Two chunks: chunk 0 is 128 tokens/lane (64 completed ratio-2 pairs -> aligned Trellis idx.wk);
+    // chunk 1 is ragged tail [73, 64, 51, 80] and flushes DS_CONE.
+    const std::array<std::array<int, kWidth>, 2> chunk_lens{
+        std::array<int, kWidth>{128, 128, 128, 128},
+        std::array<int, kWidth>{73, 64, 51, 80},
+    };
+    const auto make_segments = [&](int chunk_idx, bool final_chunk) {
+        std::vector<PrefillSegment> segs;
+        segs.reserve(kWidth);
+        for (int lane = 0; lane < kWidth; ++lane) {
+            const int len = chunk_lens[static_cast<size_t>(chunk_idx)][static_cast<size_t>(lane)];
+            std::vector<int32_t> toks(static_cast<size_t>(len));
+            for (int t = 0; t < len; ++t) {
+                toks[static_cast<size_t>(t)] =
+                    ((chunk_idx * 128 + t) * 19 + lane * 29 + 5) % cfg.vocab_size;
+            }
+            segs.push_back({std::move(toks), {}, final_chunk, false, final_chunk});
+        }
+        return segs;
+    };
+
+    for (const bool use_cone : {false, true}) {
+        const std::string label = use_cone ? "W=4 prefill use_cone=true" : "W=4 prefill use_cone=false";
+        std::vector<Session> s_env0, s_fused;
+        std::vector<Session*> p_env0, p_fused;
+        s_env0.reserve(kWidth);
+        s_fused.reserve(kWidth);
+        for (int i = 0; i < kWidth; ++i) {
+            p_env0.push_back(&s_env0.emplace_back(cfg));
+            p_fused.push_back(&s_fused.emplace_back(cfg));
+        }
+        std::vector<Array> logits_env0, logits_fused;
+
+        {
+            ScopedEnv env_off("VESPERFORGE_DSV41_BATCH_KV_APPEND", "0");
+            const uint64_t b0 = owner_fused_stats().cohort_batched_calls.load();
+            const uint64_t wk0 = owner_fused_stats().cohort_batched_idx_wk_calls.load();
+            const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+            const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+            forward_prefill_cohort(model, p_env0, make_segments(0, false), nullptr, vf::precision::exact, use_cone,
+                                   logits_env0);
+            forward_prefill_cohort(model, p_env0, make_segments(1, true), nullptr, vf::precision::exact, use_cone,
+                                   logits_env0);
+            require_true(owner_fused_stats().cohort_batched_calls.load() == b0 &&
+                             owner_fused_stats().cohort_batched_idx_wk_calls.load() == wk0 &&
+                             owner_fused_stats().ratio2_pool_norm_calls.load() == r0 &&
+                             owner_fused_stats().owner_rope_pack_calls.load() == p0,
+                         label + " ENV=0 must keep all fused counters at 0");
+        }
+        {
+            ScopedEnv env_default("VESPERFORGE_DSV41_BATCH_KV_APPEND", nullptr);
+            const uint64_t b0 = owner_fused_stats().cohort_batched_calls.load();
+            const uint64_t wk0 = owner_fused_stats().cohort_batched_idx_wk_calls.load();
+            const uint64_t r0 = owner_fused_stats().ratio2_pool_norm_calls.load();
+            const uint64_t p0 = owner_fused_stats().owner_rope_pack_calls.load();
+            forward_prefill_cohort(model, p_fused, make_segments(0, false), nullptr, vf::precision::exact, use_cone,
+                                   logits_fused);
+            forward_prefill_cohort(model, p_fused, make_segments(1, true), nullptr, vf::precision::exact, use_cone,
+                                   logits_fused);
+            require_true(owner_fused_stats().cohort_batched_calls.load() > b0,
+                         label + " default must hit cohort_batched_calls");
+            require_true(owner_fused_stats().cohort_batched_idx_wk_calls.load() > wk0,
+                         label + " default must hit cohort_batched_idx_wk_calls on aligned Trellis chunk");
+            require_true(owner_fused_stats().ratio2_pool_norm_calls.load() > r0,
+                         label + " default must hit ratio2_pool_norm_calls");
+            require_true(owner_fused_stats().owner_rope_pack_calls.load() > p0,
+                         label + " default must hit owner_rope_pack_calls");
+        }
+
+        require_true(logits_fused.size() == kWidth && logits_env0.size() == kWidth, label + " logits count");
+        for (int lane = 0; lane < kWidth; ++lane) {
+            require_same_bytes(logits_fused[static_cast<size_t>(lane)], logits_env0[static_cast<size_t>(lane)],
+                               label + " logits lane=" + std::to_string(lane));
+            require_true(export_anchor(s_fused[static_cast<size_t>(lane)], id) ==
+                             export_anchor(s_env0[static_cast<size_t>(lane)], id),
+                         label + " anchor lane=" + std::to_string(lane));
+        }
+    }
+    std::printf("[model prefill e2e] W=4 forward_prefill_cohort (use_cone=false/true, Trellis idx.wk) 0-ULP vs ENV=0 + counters\n");
+}
+
 // Ragged cohort verify through the full model against one-row decode, with a rejected draft
 // suffix that rolls ratio-2 tape and SWA rings back before the next step.
 void test_model_ragged_verify() {
@@ -736,6 +1323,8 @@ int main() {
         test_q_tail_rope();
         test_fused_owner_kernels();
         test_ragged_owner_append();
+        test_prefill_owner_append_cohort_and_single();
+        test_model_prefill_cohort_e2e();
         test_model_ragged_verify();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAILED: %s\n", e.what());

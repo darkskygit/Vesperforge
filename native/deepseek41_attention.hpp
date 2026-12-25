@@ -1283,112 +1283,22 @@ inline void validate_ratio2_pending(const Ratio2Pending& pend, int start_pos) {
     }
 }
 
-inline void append_owner_projection(const Array& kv_new,
-                                    const Array* scores,
-                                    int start_pos,
-                                    int layer,
-                                    Session& session,
-                                    const Weights& weights,
-                                    const std::string& attn_prefix,
-                                    bool exact_lanes,
-                                    const Array& inv_freqs,
-                                    std::vector<Array>* profile_roots = nullptr) {
-    const Config& cfg = session.config;
-    const int owner_idx = cfg.kv_source_index(layer);
-    const int ratio = cfg.compress_ratio(layer);
-    const int seqlen = kv_new.shape(0);
-    auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
-    auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
-    const std::string comp_p = attn_prefix + ".compressor";
-    const std::string idx_p = attn_prefix + ".indexer";
-
-    std::optional<Array> latent;
-    int first_group_pos = 0;
-
-    if (ratio == 1) {
-        latent = rms_norm(kv_new, weights.get(comp_p + ".norm.weight"), cfg.norm_eps);
-        first_group_pos = start_pos;
-    } else {
-        const Array& sc_new = *scores;
-
-        validate_ratio2_pending(pend, start_pos);
-        const bool had_pending = pend.has_pending;
-        Array kv_all = had_pending ? mx::concatenate({*pend.kv_f32, kv_new}, 0) : kv_new;
-        Array sc_all = had_pending ? mx::concatenate({*pend.score_f32, sc_new}, 0) : sc_new;
-        const int total_rows = seqlen + (had_pending ? 1 : 0);
-        const int base_even_pos = start_pos - (had_pending ? 1 : 0);
-        const int num_pairs = total_rows / 2;
-        const int rem = total_rows % 2;
-
-        if (num_pairs > 0) {
-            auto kv_pairs = mx::reshape(mx::slice(kv_all, {0, 0}, {num_pairs * 2, cfg.head_dim}),
-                                        {num_pairs, 2, cfg.head_dim});
-            auto sc_pairs = mx::reshape(mx::slice(sc_all, {0, 0}, {num_pairs * 2, cfg.head_dim}),
-                                        {num_pairs, 2, cfg.head_dim});
-            auto weights_sm = mx::softmax(sc_pairs, 1);
-            auto pooled_f32 = mx::sum(mx::multiply(kv_pairs, weights_sm), 1);  // [num_pairs, head_dim]
-            latent = rms_norm(mx::astype(pooled_f32, mx::bfloat16),
-                              weights.get(comp_p + ".norm.weight"), cfg.norm_eps);
-            first_group_pos = base_even_pos;
-        }
-        if (rem == 1) {
-            pend.has_pending = true;
-            pend.pending_pos = start_pos + seqlen - 1;
-            if (total_rows == 1) {
-                pend.kv_f32 = kv_new;
-                pend.score_f32 = sc_new;
-            } else {
-                std::tie(pend.kv_f32, pend.score_f32) = gather_owner_row(kv_new, sc_new, seqlen - 1);
-            }
-        } else {
-            pend.has_pending = false;
-            pend.pending_pos = -1;
-            pend.kv_f32.reset();
-            pend.score_f32.reset();
-        }
-
-        if (session.active_step) {
-            for (int i = 0; i < seqlen; ++i) {
-                const int abs_pos = start_pos + i;
-                if ((abs_pos % 2) != 0) continue;
-                if (seqlen == 1) {
-                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, kv_new, sc_new);
-                } else if (rem == 1 && i == seqlen - 1) {
-                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, *pend.kv_f32, *pend.score_f32);
-                } else {
-                    auto [kv_row, score_row] = gather_owner_row(kv_new, sc_new, i);
-                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, kv_row, score_row);
-                }
-            }
-        }
-    }
-
-    if (active_profile && pend.has_pending) {
-        profile_lane_roots(ProfilePhase::kv_append, profile_roots, *pend.kv_f32, *pend.score_f32);
-    }
-    if (!latent.has_value()) return;
-
-    // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
-    auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
-                          weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
-    idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
-    auto idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
-
-    // 2. Main global KV -> RoPE at g*ratio -> FP4 (gs=16 E4M3).
-    auto main_kv = rope::apply_partial_traditional_gpu(*latent, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
-    auto main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
-
-    pool.append_gpu(main_packed, idx_packed);
-    if (active_profile) {
-        const auto* slab = pool.page_ptr(0);
-        profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
-    }
-}
-
-// VESPERFORGE_DSV41_BATCH_KV_APPEND=0 selects the per-lane owner append path for an A/B run.
+// VESPERFORGE_DSV41_BATCH_KV_APPEND=0 selects the per-lane unfused owner append path for an A/B run.
 inline bool batch_kv_append_enabled() {
     const auto* value = std::getenv("VESPERFORGE_DSV41_BATCH_KV_APPEND");
     return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+struct OwnerFusedStats {
+    std::atomic<uint64_t> ratio2_pool_norm_calls{0};
+    std::atomic<uint64_t> owner_rope_pack_calls{0};
+    std::atomic<uint64_t> cohort_batched_calls{0};
+    std::atomic<uint64_t> cohort_batched_idx_wk_calls{0};
+};
+
+inline OwnerFusedStats& owner_fused_stats() {
+    static OwnerFusedStats stats;
+    return stats;
 }
 
 // Ratio-2 pooling of row pairs into the compressor latent. `pairs` [M, 2] holds the rows of
@@ -1412,6 +1322,7 @@ inline Array ratio2_pool_norm_gpu(const Array& kv, const Array& scores, const Ar
                                   const Array& norm_weight, float eps) {
     const int dim = kv.shape(1);
     const int rows = pairs.shape(0);
+    owner_fused_stats().ratio2_pool_norm_calls.fetch_add(1, std::memory_order_relaxed);
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_ratio2_pool_norm", {"kv", "scores", "pairs", "weight", "eps"}, {"out"},
         R"metal(
@@ -1489,6 +1400,7 @@ inline OwnerPacked owner_rope_pack_fp4_gpu(const Array& latent, const Array& idx
     const int rows = latent.shape(0);
     const int dim = latent.shape(1);
     const int idx_dim = idx_raw.shape(1);
+    owner_fused_stats().owner_rope_pack_calls.fetch_add(1, std::memory_order_relaxed);
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_owner_rope_pack_fp4",
         {"latent", "idx_raw", "weight", "eps", "inv_freqs", "positions"}, {"main_out", "idx_out"},
@@ -1604,9 +1516,140 @@ inline OwnerPacked owner_rope_pack_fp4(const Config& cfg, const Array& latent, c
             quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size)};
 }
 
+inline void append_owner_projection(const Array& kv_new,
+                                    const Array* scores,
+                                    int start_pos,
+                                    int layer,
+                                    Session& session,
+                                    const Weights& weights,
+                                    const std::string& attn_prefix,
+                                    bool exact_lanes,
+                                    const Array& inv_freqs,
+                                    std::vector<Array>* profile_roots = nullptr,
+                                    bool fused = batch_kv_append_enabled()) {
+    const Config& cfg = session.config;
+    const int owner_idx = cfg.kv_source_index(layer);
+    const int ratio = cfg.compress_ratio(layer);
+    const int seqlen = kv_new.shape(0);
+    auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
+    auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
+    const std::string comp_p = attn_prefix + ".compressor";
+    const std::string idx_p = attn_prefix + ".indexer";
+
+    std::optional<Array> latent;
+    int first_group_pos = 0;
+
+    if (ratio == 1) {
+        latent = rms_norm(kv_new, weights.get(comp_p + ".norm.weight"), cfg.norm_eps);
+        first_group_pos = start_pos;
+    } else {
+        const Array& sc_new = *scores;
+
+        validate_ratio2_pending(pend, start_pos);
+        const bool had_pending = pend.has_pending;
+        Array kv_all = had_pending ? mx::concatenate({*pend.kv_f32, kv_new}, 0) : kv_new;
+        Array sc_all = had_pending ? mx::concatenate({*pend.score_f32, sc_new}, 0) : sc_new;
+        const int total_rows = seqlen + (had_pending ? 1 : 0);
+        const int base_even_pos = start_pos - (had_pending ? 1 : 0);
+        const int num_pairs = total_rows / 2;
+        const int rem = total_rows % 2;
+
+        if (num_pairs > 0) {
+            const Array& norm_weight = weights.get(comp_p + ".norm.weight");
+            if (fused) {
+                std::vector<int32_t> pair_rows(static_cast<size_t>(num_pairs) * 2u);
+                for (int g = 0; g < num_pairs; ++g) {
+                    pair_rows[static_cast<size_t>(g) * 2u] = g * 2;
+                    pair_rows[static_cast<size_t>(g) * 2u + 1u] = g * 2 + 1;
+                }
+                const Array pairs(pair_rows.data(), {num_pairs, 2}, mx::int32);
+                if (ratio2_pool_norm_fusable(kv_all, sc_all, pairs, norm_weight)) {
+                    latent = ratio2_pool_norm_gpu(kv_all, sc_all, pairs, norm_weight, cfg.norm_eps);
+                }
+            }
+            if (!latent.has_value()) {
+                auto kv_pairs = mx::reshape(mx::slice(kv_all, {0, 0}, {num_pairs * 2, cfg.head_dim}),
+                                            {num_pairs, 2, cfg.head_dim});
+                auto sc_pairs = mx::reshape(mx::slice(sc_all, {0, 0}, {num_pairs * 2, cfg.head_dim}),
+                                            {num_pairs, 2, cfg.head_dim});
+                auto weights_sm = mx::softmax(sc_pairs, 1);
+                auto pooled_f32 = mx::sum(mx::multiply(kv_pairs, weights_sm), 1);  // [num_pairs, head_dim]
+                latent = rms_norm(mx::astype(pooled_f32, mx::bfloat16), norm_weight, cfg.norm_eps);
+            }
+            first_group_pos = base_even_pos;
+        }
+        if (rem == 1) {
+            pend.has_pending = true;
+            pend.pending_pos = start_pos + seqlen - 1;
+            if (total_rows == 1) {
+                pend.kv_f32 = kv_new;
+                pend.score_f32 = sc_new;
+            } else {
+                std::tie(pend.kv_f32, pend.score_f32) = gather_owner_row(kv_new, sc_new, seqlen - 1);
+            }
+        } else {
+            pend.has_pending = false;
+            pend.pending_pos = -1;
+            pend.kv_f32.reset();
+            pend.score_f32.reset();
+        }
+
+        if (session.active_step) {
+            for (int i = 0; i < seqlen; ++i) {
+                const int abs_pos = start_pos + i;
+                if ((abs_pos % 2) != 0) continue;
+                if (seqlen == 1) {
+                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, kv_new, sc_new);
+                } else if (rem == 1 && i == seqlen - 1) {
+                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, *pend.kv_f32, *pend.score_f32);
+                } else {
+                    auto [kv_row, score_row] = gather_owner_row(kv_new, sc_new, i);
+                    session.record_ratio2_tape_gpu(owner_idx, abs_pos, kv_row, score_row);
+                }
+            }
+        }
+    }
+
+    if (active_profile && pend.has_pending) {
+        profile_lane_roots(ProfilePhase::kv_append, profile_roots, *pend.kv_f32, *pend.score_f32);
+    }
+    if (!latent.has_value()) return;
+
+    if (fused) {
+        const int count = latent->shape(0);
+        std::vector<int32_t> group_pos_vals(static_cast<size_t>(count));
+        for (int g = 0; g < count; ++g) {
+            group_pos_vals[static_cast<size_t>(g)] = static_cast<int32_t>(first_group_pos + g * ratio);
+        }
+        const Array group_positions(group_pos_vals.data(), {count}, mx::int32);
+        auto packed = owner_rope_pack_fp4(
+            cfg, *latent, decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
+            weights.get(idx_p + ".k_norm.weight"), inv_freqs, group_positions);
+        pool.append_gpu(packed.main, packed.index);
+    } else {
+        // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
+        auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
+                              weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
+        idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
+        auto idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
+
+        // 2. Main global KV -> RoPE at g*ratio -> FP4 (gs=16 E4M3).
+        auto main_kv = rope::apply_partial_traditional_gpu(*latent, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
+        auto main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
+
+        pool.append_gpu(main_packed, idx_packed);
+    }
+    if (active_profile) {
+        const auto* slab = pool.page_ptr(0);
+        profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
+    }
+}
+
 // Owner KV append for a ragged cohort. Lane `i` owns rows [sum(lengths[0..i)), +lengths[i]) of `x`.
 // The batched path projects all rows once, pools every completed ratio-2 pair in one kernel and
-// packs every compressed row in one kernel. Strict 0-ULP requires exact_lanes == true.
+// packs every compressed row in one kernel. When `exact_lanes == false` across multiple active
+// lanes, `idx.wk` batches Trellis projections when every active lane starts on a 64-row tile
+// boundary and holds at least 64 rows, and projects per lane otherwise so outputs match bit for bit.
 inline void append_owner_projection_cohort(const Array& x,
                                            const std::vector<int>& starts,
                                            const std::vector<int>& lengths,
@@ -1649,8 +1692,8 @@ inline void append_owner_projection_cohort(const Array& x,
     Array kv(0.0f);
     std::optional<Array> scores;
     if (ratio == 1) {
-        // The decode companion is selected for up to four rows.
-        if (total_rows <= 4 || !weights.has_fast(comp + ".wkv")) {
+        // The decode companion is selected for up to four rows on exact lanes.
+        if (!exact_lanes || total_rows <= 4 || !weights.has_fast(comp + ".wkv")) {
             kv = decode_linear(weights, x, comp + ".wkv", exact_lanes);
         } else {
             std::vector<Array> rows;
@@ -1667,7 +1710,7 @@ inline void append_owner_projection_cohort(const Array& x,
         throw std::invalid_argument("unsupported compress_ratio");
     }
 
-    if (!batch_append || !exact_lanes) {
+    if (!batch_append) {
         for (int i = 0; i < width; ++i) {
             const int off = offsets[static_cast<size_t>(i)];
             const int len = lengths[static_cast<size_t>(i)];
@@ -1680,10 +1723,11 @@ inline void append_owner_projection_cohort(const Array& x,
             }();
             append_owner_projection(kv_lane, score_lane ? &*score_lane : nullptr, starts[static_cast<size_t>(i)],
                                     layer, *sessions[static_cast<size_t>(i)], weights, attn_prefix,
-                                    exact_lanes, inv_freqs, profile_roots);
+                                    exact_lanes, inv_freqs, profile_roots, false);
         }
         return;
     }
+    owner_fused_stats().cohort_batched_calls.fetch_add(1, std::memory_order_relaxed);
 
     struct LaneUpdate {
         int completed = 0;
@@ -1737,12 +1781,14 @@ inline void append_owner_projection_cohort(const Array& x,
                 upd.pending = gather_owner_row(kv, *scores, off + len - 1);
                 upd.pending_pos = start + len - 1;
             }
-            for (int r = 0; r < len; ++r) {
-                if (((start + r) % 2) != 0) continue;
-                if (upd.pending && r == len - 1) {
-                    upd.tape.emplace_back(start + r, *upd.pending);
-                } else {
-                    upd.tape.emplace_back(start + r, gather_owner_row(kv, *scores, off + r));
+            if (sessions[static_cast<size_t>(i)]->active_step) {
+                for (int r = 0; r < len; ++r) {
+                    if (((start + r) % 2) != 0) continue;
+                    if (upd.pending && r == len - 1) {
+                        upd.tape.emplace_back(start + r, *upd.pending);
+                    } else {
+                        upd.tape.emplace_back(start + r, gather_owner_row(kv, *scores, off + r));
+                    }
                 }
             }
         }
@@ -1766,7 +1812,46 @@ inline void append_owner_projection_cohort(const Array& x,
     std::optional<OwnerPacked> packed;
     if (latent.has_value()) {
         const Array group_positions(group_pos_vals.data(), {static_cast<int>(group_pos_vals.size())}, mx::int32);
-        packed = owner_rope_pack_fp4(cfg, *latent, decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
+        int active_lanes = 0;
+        int last_active = -1;
+        for (int i = 0; i < width; ++i) {
+            if (updates[static_cast<size_t>(i)].completed > 0) {
+                ++active_lanes;
+                last_active = i;
+            }
+        }
+        const std::string idx_wk = idx_p + ".wk";
+        bool batch_idx_wk = exact_lanes || active_lanes <= 1;
+        if (!batch_idx_wk && weights.trellis_linear(idx_wk) != nullptr) {
+            batch_idx_wk = true;
+            for (int i = 0; i < width; ++i) {
+                const int c = updates[static_cast<size_t>(i)].completed;
+                if (c <= 0) continue;
+                if (c < 64 || (i != last_active && (c % 64) != 0)) {
+                    batch_idx_wk = false;
+                    break;
+                }
+            }
+        }
+        Array idx_raw(0.0f);
+        if (batch_idx_wk) {
+            owner_fused_stats().cohort_batched_idx_wk_calls.fetch_add(1, std::memory_order_relaxed);
+            idx_raw = decode_linear(weights, *latent, idx_wk, exact_lanes);
+        } else {
+            std::vector<Array> parts;
+            parts.reserve(static_cast<size_t>(active_lanes));
+            int off = 0;
+            for (int i = 0; i < width; ++i) {
+                const int c = updates[static_cast<size_t>(i)].completed;
+                if (c <= 0) continue;
+                parts.push_back(decode_linear(
+                    weights, mx::slice(*latent, {off, 0}, {off + c, latent->shape(1)}),
+                    idx_wk, exact_lanes));
+                off += c;
+            }
+            idx_raw = mx::concatenate(parts, 0);
+        }
+        packed = owner_rope_pack_fp4(cfg, *latent, idx_raw,
                                      weights.get(idx_p + ".k_norm.weight"), inv_freqs, group_positions);
     }
 
