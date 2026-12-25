@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -43,11 +44,20 @@ constexpr std::string_view kLayersPrefix = "model.language_model.layers.";
 constexpr std::string_view kEmbedKey = "model.language_model.embed_tokens.weight";
 
 std::atomic<uint64_t> g_moss_deltanet_rms_norm_silu_hits{0};
+std::atomic<uint64_t> g_moss_deltanet_conv1d_qkv_prep_hits{0};
+std::atomic<uint64_t> g_moss_deltanet_decay_beta_hits{0};
 
 // Set VESPERFORGE_MOSS_TEXT_FUSED=0 to disable the fused MOSS DeltaNet
 // RMSNorm and SiLU gate Metal kernel for A/B runs.
 bool moss_text_fused_enabled() {
     const char* value = std::getenv("VESPERFORGE_MOSS_TEXT_FUSED");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Set VESPERFORGE_MOSS_DELTANET_FUSED=0 to disable the fused MOSS DeltaNet
+// conv1d+unit_keys, decay+beta kernels, and 8-layer async_eval pipeline for A/B runs.
+bool moss_deltanet_fused_enabled() {
+    const char* value = std::getenv("VESPERFORGE_MOSS_DELTANET_FUSED");
     return !(value && value[0] == '0' && value[1] == '\0');
 }
 
@@ -63,6 +73,137 @@ METAL_FUNC half vf_moss_sigmoid<half>(half x) {
     const float tail = 1.0f / (1.0f + metal::precise::exp(metal::fabs(xf)));
     return half(xf < 0.0f ? tail : (1.0f - tail));
 }
+METAL_FUNC float vf_moss_logaddexp_zero(float x) {
+    if (metal::isnan(x)) {
+        return x;
+    }
+    const float maxval = metal::max(x, 0.0f);
+    const float minval = metal::min(x, 0.0f);
+    if (minval == -metal::numeric_limits<float>::infinity() ||
+        maxval == metal::numeric_limits<float>::infinity()) {
+        return maxval;
+    }
+    const float ex = metal::precise::exp(minval - maxval);
+    const float xp1 = 1.0f + ex;
+    float l1p = ex;
+    if (xp1 == metal::numeric_limits<float>::max()) {
+        l1p = metal::numeric_limits<float>::max();
+    } else if (xp1 != 1.0f) {
+        l1p = ex * (metal::precise::log(xp1) / (xp1 - 1.0f));
+    }
+    return maxval + l1p;
+}
+)metal";
+
+inline constexpr auto kMossDeltanetConv1dQkvPrepSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t group = size_t(threadgroup_position_in_grid.x);
+    const size_t row = size_t(thread_position_in_grid.y);
+    if (row >= size_t(rows)) {
+        return;
+    }
+    const uint lane = thread_index_in_simdgroup;
+    const size_t ch4 = group * 32u + size_t(lane);
+    const size_t ch_base = ch4 * 4u;
+
+    const device packed_vec<T, 4>* qkv4 = (const device packed_vec<T, 4>*)qkv;
+    const device packed_vec<T, 4>* w4 = (const device packed_vec<T, 4>*)conv_w;
+
+    const vec<T, 4> w0 = vec<T, 4>(w4[ch_base + 0u]);
+    const vec<T, 4> w1 = vec<T, 4>(w4[ch_base + 1u]);
+    const vec<T, 4> w2 = vec<T, 4>(w4[ch_base + 2u]);
+    const vec<T, 4> w3 = vec<T, 4>(w4[ch_base + 3u]);
+
+    float4 acc = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (int tap = 0; tap < 4; ++tap) {
+        const int src_r = int(row) + tap - 3;
+        const vec<T, 4> xv = (src_r < 0)
+            ? vec<T, 4>(T(0))
+            : vec<T, 4>(qkv4[size_t(src_r) * 2048u + ch4]);
+        const float4 xf = float4(xv);
+        const float4 wf = float4(float(w0[tap]), float(w1[tap]), float(w2[tap]), float(w3[tap]));
+        acc += xf * wf;
+    }
+
+    vec<T, 4> act_v;
+    float sq = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        const T conv = T(acc[i]);
+        const T sig = vf_moss_sigmoid<T>(conv);
+        const T act = conv * sig;
+        act_v[i] = act;
+        if (group < 32u) {
+            const float fv = float(act);
+            sq += fv * fv;
+        }
+    }
+
+    if (group < 16u) {
+        const float total_sq = simd_sum(sq);
+        const float root = metal::precise::sqrt(total_sq);
+        const float denom = metal::isnan(root) ? root : metal::max(root, 1e-12f);
+        const float q_div = 11.313708498984761f; // sqrt(128.0f)
+        const size_t out_base = (row * 16u + group) * 128u + size_t(lane) * 4u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            const T unit_val = T(float(act_v[i]) / denom);
+            q_out[out_base + size_t(i)] = float(unit_val) / q_div;
+        }
+    } else if (group < 32u) {
+        const float total_sq = simd_sum(sq);
+        const float root = metal::precise::sqrt(total_sq);
+        const float denom = metal::isnan(root) ? root : metal::max(root, 1e-12f);
+        const size_t k_head = group - 16u;
+        const size_t out_base = (row * 16u + k_head) * 128u + size_t(lane) * 4u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            const T unit_val = T(float(act_v[i]) / denom);
+            k_out[out_base + size_t(i)] = float(unit_val);
+        }
+    } else {
+        const size_t v_head = group - 32u;
+        const size_t out_base4 = (row * 32u + v_head) * 32u + size_t(lane);
+        device packed_vec<T, 4>* v4 = (device packed_vec<T, 4>*)v_out;
+        v4[out_base4] = packed_vec<T, 4>(act_v);
+    }
+)metal";
+
+inline constexpr auto kMossSwigluSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t idx4 = size_t(thread_position_in_grid.x);
+    if (idx4 >= size_t(n4)) {
+        return;
+    }
+    const device packed_vec<T, 4>* g4 = (const device packed_vec<T, 4>*)gate;
+    const device packed_vec<T, 4>* u4 = (const device packed_vec<T, 4>*)up;
+    device packed_vec<T, 4>* o4 = (device packed_vec<T, 4>*)out;
+    const vec<T, 4> gv = vec<T, 4>(g4[idx4]);
+    const vec<T, 4> uv = vec<T, 4>(u4[idx4]);
+    vec<T, 4> rv;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        const T g = gv[i];
+        const T sg = g * vf_moss_sigmoid<T>(g);
+        rv[i] = sg * uv[i];
+    }
+    o4[idx4] = packed_vec<T, 4>(rv);
+)metal";
+
+inline constexpr auto kMossDeltanetDecayBetaSrc = R"metal(
+    #pragma clang fp contract(off)
+    const size_t head = size_t(thread_position_in_grid.x);
+    const size_t row = size_t(thread_position_in_grid.y);
+    if (row >= size_t(rows) || head >= 32u) {
+        return;
+    }
+    const size_t idx = row * 32u + head;
+    const float step = float(a_in[idx]) + float(dt_bias[head]);
+    const float rate = metal::precise::exp(float(a_log[head]));
+    const float log_decay = (-rate) * vf_moss_logaddexp_zero(step);
+    decay_out[idx] = metal::precise::exp(log_decay);
+    beta_out[idx] = vf_moss_sigmoid<T>(b_in[idx]);
 )metal";
 
 inline constexpr auto kMossDeltanetRmsNormSiluSrc = R"metal(
@@ -106,31 +247,241 @@ Array centered_norm(const Weights& w, const Array& x, const std::string& name) {
     return attention_detail::centered_norm(x, w.get(name + ".weight"));
 }
 
-Array unit_keys(const Array& x) {
-    const auto f = mx::astype(x, mx::float32);
-    const auto norm = mx::maximum(mx::sqrt(mx::sum(mx::square(f), -1, true)), Array(1e-12f));
-    return mx::astype(mx::astype(f / norm, x.dtype()), mx::float32);
+Array unit_keys(const Array& x, mx::StreamOrDevice s = {}) {
+    const auto f = mx::astype(x, mx::float32, s);
+    const auto norm = mx::maximum(mx::sqrt(mx::sum(mx::square(f, s), -1, true, s), s),
+                                  Array(1e-12f), s);
+    return mx::astype(mx::astype(mx::divide(f, norm, s), x.dtype(), s), mx::float32, s);
+}
+
+DeltanetQkvPrep deltanet_conv1d_qkv_prep_stock(const Array& qkv, const Array& conv_w,
+                                               mx::StreamOrDevice s = {}) {
+    const int rows = qkv.shape(0);
+    if (rows == 0) {
+        return {mx::zeros({1, 0, key_heads, head_dim}, mx::float32, s),
+                mx::zeros({1, 0, key_heads, head_dim}, mx::float32, s),
+                mx::zeros({1, 0, value_heads, head_dim}, qkv.dtype(), s)};
+    }
+    auto input = mx::concatenate({mx::zeros({3, conv_width}, qkv.dtype(), s), qkv}, 0, s);
+    auto filter = mx::transpose(conv_w, {0, 2, 1}, s);
+    const auto conv = mx::squeeze(
+        mx::conv1d(mx::expand_dims(input, 0, s), filter, 1, 0, 1, conv_width, s), 0, s);
+    const auto projected = mx::multiply(conv, mx::sigmoid(conv, s), s);
+    const auto qshape = mx::Shape{1, rows, key_heads, head_dim};
+    const auto q = mx::divide(
+        unit_keys(mx::reshape(mx::slice(projected, {0, 0}, {rows, key_width}, s), qshape, s), s),
+        Array(std::sqrt(static_cast<float>(head_dim)), mx::float32), s);
+    const auto k = unit_keys(
+        mx::reshape(mx::slice(projected, {0, key_width}, {rows, 2 * key_width}, s), qshape, s), s);
+    const auto v = mx::reshape(
+        mx::slice(projected, {0, 2 * key_width}, {rows, conv_width}, s),
+        {1, rows, value_heads, head_dim}, s);
+    return {q, k, v};
+}
+
+DeltanetQkvPrep deltanet_conv1d_qkv_prep_metal(const Array& qkv, const Array& conv_w,
+                                               mx::StreamOrDevice s = {}) {
+    const int rows = qkv.shape(0);
+    const int rpt = rows >= 4 ? 4 : 1;
+    const int grid_rows = ((rows + rpt - 1) / rpt) * rpt;
+    static const auto kernel = vf::metal_kernel(
+        "vf_moss_deltanet_conv1d_qkv_prep",
+        {"qkv", "conv_w", "rows"},
+        {"q_out", "k_out", "v_out"},
+        kMossDeltanetConv1dQkvPrepSrc,
+        kMossDeltanetRmsNormSiluHeader,
+        true,
+        false);
+    auto outs = kernel(
+        {mx::contiguous(qkv, false, s), mx::contiguous(conv_w, false, s), Array(rows, mx::int32)},
+        {{1, rows, key_heads, head_dim},
+         {1, rows, key_heads, head_dim},
+         {1, rows, value_heads, head_dim}},
+        {mx::float32, mx::float32, qkv.dtype()},
+        {32 * (2 * key_heads + value_heads), grid_rows, 1},
+        {32, rpt, 1},
+        {{"T", qkv.dtype()}},
+        std::nullopt,
+        false,
+        s);
+    return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
+}
+
+std::pair<Array, Array> deltanet_decay_beta_stock(const Array& a_in, const Array& b_in,
+                                                  const Array& a_log, const Array& dt_bias,
+                                                  mx::StreamOrDevice s = {}) {
+    if (a_in.shape(0) == 0) {
+        return {mx::zeros({1, 0, value_heads}, mx::float32, s),
+                mx::zeros({1, 0, value_heads}, b_in.dtype(), s)};
+    }
+    const auto a = mx::astype(a_in, mx::float32, s);
+    const auto log_decay = mx::multiply(
+        mx::negative(mx::exp(mx::astype(a_log, mx::float32, s), s), s),
+        mx::logaddexp(mx::add(a, mx::astype(dt_bias, mx::float32, s), s), Array(0.0f), s),
+        s);
+    const auto decay = mx::expand_dims(mx::exp(log_decay, s), 0, s);
+    const auto beta = mx::expand_dims(mx::sigmoid(b_in, s), 0, s);
+    return {decay, beta};
+}
+
+std::pair<Array, Array> deltanet_decay_beta_metal(const Array& a_in, const Array& b_in,
+                                                  const Array& a_log, const Array& dt_bias,
+                                                  mx::StreamOrDevice s = {}) {
+    const int rows = a_in.shape(0);
+    const int rpt = rows >= 8 ? 8 : 1;
+    const int grid_rows = ((rows + rpt - 1) / rpt) * rpt;
+    static const auto kernel = vf::metal_kernel(
+        "vf_moss_deltanet_decay_beta",
+        {"a_in", "b_in", "a_log", "dt_bias", "rows"},
+        {"decay_out", "beta_out"},
+        kMossDeltanetDecayBetaSrc,
+        kMossDeltanetRmsNormSiluHeader,
+        true,
+        false);
+    auto outs = kernel(
+        {mx::contiguous(a_in, false, s), mx::contiguous(b_in, false, s),
+         mx::contiguous(a_log, false, s), mx::contiguous(dt_bias, false, s),
+         Array(rows, mx::int32)},
+        {{1, rows, value_heads}, {1, rows, value_heads}},
+        {mx::float32, b_in.dtype()},
+        {value_heads, grid_rows, 1},
+        {value_heads, rpt, 1},
+        {{"T", b_in.dtype()}, {"A", a_log.dtype()}, {"B", dt_bias.dtype()}},
+        std::nullopt,
+        false,
+        s);
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
+struct MossProbeStreamDrainGuard {
+    mx::Stream s;
+    ~MossProbeStreamDrainGuard() noexcept {
+        try {
+            mx::synchronize(s);
+        } catch (...) {
+        }
+    }
+};
+
+mx::Stream moss_probe_stream() {
+    static thread_local mx::Stream s = vf::new_stream(mx::Device::gpu);
+    return s;
+}
+
+bool probe_bit_equal(const Array& a, const Array& b, mx::Stream s) {
+    const auto ac = mx::contiguous(a, false, s);
+    const auto bc = mx::contiguous(b, false, s);
+    const mx::Dtype view_dt = a.dtype() == mx::float32 ? mx::uint32 : mx::uint16;
+    const auto eq = mx::array_equal(mx::view(ac, view_dt, s), mx::view(bc, view_dt, s), false, s);
+    mx::eval(eq);
+    return eq.item<bool>();
+}
+
+bool moss_deltanet_conv1d_qkv_prep_probe(mx::Dtype dt) {
+    try {
+        mx::synchronize();
+        const auto s = moss_probe_stream();
+        const MossProbeStreamDrainGuard drain{s};
+        const mx::StreamContext scope(s);
+        constexpr int rows = 7;
+        const auto qkv = mx::astype(
+            mx::random::normal({rows, conv_width}, mx::float32, 0.0f, 1.5f, mx::random::key(9101u), s),
+            dt, s);
+        const auto cw = mx::astype(
+            mx::random::normal({conv_width, 1, 4}, mx::float32, 0.0f, 0.5f, mx::random::key(9102u), s),
+            dt, s);
+        mx::eval(qkv, cw);
+        const auto fused = deltanet_conv1d_qkv_prep_metal(qkv, cw, s);
+        const auto stock = deltanet_conv1d_qkv_prep_stock(qkv, cw, s);
+        return probe_bit_equal(fused.q, stock.q, s) &&
+               probe_bit_equal(fused.k, stock.k, s) &&
+               probe_bit_equal(fused.v, stock.v, s);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool moss_deltanet_conv1d_qkv_prep_qualified(mx::Dtype dt) {
+    if (dt == mx::bfloat16) {
+        static const bool ok = moss_deltanet_conv1d_qkv_prep_probe(mx::bfloat16);
+        return ok;
+    }
+    if (dt == mx::float16) {
+        static const bool ok = moss_deltanet_conv1d_qkv_prep_probe(mx::float16);
+        return ok;
+    }
+    return false;
+}
+
+int moss_dtype_slot(mx::Dtype dt) {
+    if (dt == mx::bfloat16) return 0;
+    if (dt == mx::float16) return 1;
+    if (dt == mx::float32) return 2;
+    return -1;
+}
+
+bool moss_deltanet_decay_beta_probe(mx::Dtype dt, mx::Dtype a_log_dt, mx::Dtype bias_dt) {
+    try {
+        mx::synchronize();
+        const auto s = moss_probe_stream();
+        const MossProbeStreamDrainGuard drain{s};
+        const mx::StreamContext scope(s);
+        constexpr int rows = 13;
+        const auto a = mx::astype(
+            mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 3.0f, mx::random::key(9201u), s),
+            dt, s);
+        const auto b = mx::astype(
+            mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 4.0f, mx::random::key(9202u), s),
+            dt, s);
+        const auto a_log = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, -2.0f, 0.5f, mx::random::key(9203u), s),
+            a_log_dt, s);
+        const auto dt_bias = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, 0.0f, 1.0f, mx::random::key(9204u), s),
+            bias_dt, s);
+        mx::eval(a, b, a_log, dt_bias);
+        const auto fused = deltanet_decay_beta_metal(a, b, a_log, dt_bias, s);
+        const auto stock = deltanet_decay_beta_stock(a, b, a_log, dt_bias, s);
+        return probe_bit_equal(fused.first, stock.first, s) &&
+               probe_bit_equal(fused.second, stock.second, s);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool moss_deltanet_decay_beta_qualified(mx::Dtype dt, mx::Dtype a_log_dt, mx::Dtype bias_dt) {
+    const int i0 = moss_dtype_slot(dt);
+    const int i1 = moss_dtype_slot(a_log_dt);
+    const int i2 = moss_dtype_slot(bias_dt);
+    if (i0 < 0 || i1 < 0 || i2 < 0) {
+        return false;
+    }
+    const int idx = (i0 * 3 + i1) * 3 + i2;
+    static std::mutex mu;
+    static std::array<int8_t, 27> cache{}; // 0 = unknown, 1 = ok, -1 = fail
+    {
+        std::lock_guard lock(mu);
+        if (cache[static_cast<size_t>(idx)] != 0) {
+            return cache[static_cast<size_t>(idx)] > 0;
+        }
+    }
+    const bool ok = moss_deltanet_decay_beta_probe(dt, a_log_dt, bias_dt);
+    std::lock_guard lock(mu);
+    cache[static_cast<size_t>(idx)] = ok ? 1 : -1;
+    return ok;
 }
 
 Array delta(const Weights& w, const Array& x, const std::string& name) {
     const int rows = x.shape(0);
     const auto qkv = linear(w, x, name + ".in_proj_qkv");
     const auto z = linear(w, x, name + ".in_proj_z");
-    auto input = mx::concatenate({mx::zeros({3, conv_width}, x.dtype()), qkv}, 0);
-    auto filter = mx::transpose(w.get(name + ".conv1d.weight"), {0, 2, 1});
-    const auto projected = silu(mx::squeeze(mx::conv1d(mx::expand_dims(input, 0), filter, 1, 0, 1, conv_width), 0));
-    const auto qshape = mx::Shape{1, rows, key_heads, head_dim};
-    const auto q = unit_keys(mx::reshape(mx::slice(projected, {0, 0}, {rows, key_width}), qshape))
-        / std::sqrt(static_cast<float>(head_dim));
-    const auto k = unit_keys(mx::reshape(mx::slice(projected, {0, key_width}, {rows, 2 * key_width}), qshape));
-    const auto v = mx::reshape(mx::slice(projected, {0, 2 * key_width}, {rows, conv_width}),
-                               {1, rows, value_heads, head_dim});
-    const auto a = mx::astype(linear(w, x, name + ".in_proj_a"), mx::float32);
-    const auto log_decay = -mx::exp(mx::astype(w.get(name + ".A_log"), mx::float32))
-        * mx::logaddexp(a + mx::astype(w.get(name + ".dt_bias"), mx::float32), Array(0.0f));
-    const auto beta = mx::sigmoid(linear(w, x, name + ".in_proj_b"));
+    const auto prep = deltanet_conv1d_qkv_prep(qkv, w.get(name + ".conv1d.weight"));
+    const auto a = linear(w, x, name + ".in_proj_a");
+    const auto b = linear(w, x, name + ".in_proj_b");
+    const auto [decay, beta] = deltanet_decay_beta(
+        a, b, w.get(name + ".A_log"), w.get(name + ".dt_bias"));
     const auto scanned = attention_detail::delta_scan<value_heads>(
-        q, k, v, mx::expand_dims(mx::exp(log_decay), 0), mx::expand_dims(beta, 0), std::nullopt);
+        prep.q, prep.k, prep.v, decay, beta, std::nullopt);
     const auto out = mx::reshape(mx::astype(scanned[0], x.dtype()), {rows, value_heads, head_dim});
     const auto gated = deltanet_rms_norm_silu_gate(
         out, mx::reshape(z, out.shape()), w.get(name + ".norm.weight"), 1e-6f);
@@ -152,16 +503,67 @@ Array gated_attention(const Weights& w, const Array& x, const std::string& name,
     return linear(w, attended * mx::sigmoid(mx::reshape(gate, attended.shape())), name + ".o_proj");
 }
 
+Array moss_swiglu(const Array& gate, const Array& up) {
+    const bool dtype_ok = gate.dtype() == mx::bfloat16 || gate.dtype() == mx::float16 ||
+                          gate.dtype() == mx::float32;
+    const size_t n = gate.size();
+    const bool shape_ok =
+        mx::default_device() == mx::Device::gpu && dtype_ok &&
+        up.dtype() == gate.dtype() && gate.shape() == up.shape() &&
+        n > 0 && (n % 4u) == 0u &&
+        (n / 4u) <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+        is_known_row_contiguous(gate) && is_known_row_contiguous(up);
+    if (shape_ok && moss_deltanet_fused_enabled()) {
+        const int n4 = static_cast<int>(n / 4u);
+        const int tg = 256;
+        const int grid = ((n4 + tg - 1) / tg) * tg;
+        static const auto kernel = vf::metal_kernel(
+            "vf_moss_swiglu",
+            {"gate", "up", "n4"},
+            {"out"},
+            kMossSwigluSrc,
+            kMossDeltanetRmsNormSiluHeader,
+            true,
+            false);
+        return kernel(
+            {mx::contiguous(gate), mx::contiguous(up), Array(n4, mx::int32)},
+            {gate.shape()},
+            {gate.dtype()},
+            {grid, 1, 1},
+            {tg, 1, 1},
+            {{"T", gate.dtype()}},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    return silu(gate) * up;
+}
+
 Array run_layer(const Weights& w, const Array& x, int layer,
-                const Array& positions, const attention_detail::RotaryEmbedding& rotary) {
+                const Array& positions, const attention_detail::RotaryEmbedding& rotary,
+                std::optional<Array>* pipeline_prev = nullptr) {
     const auto name = std::string(kLayersPrefix) + std::to_string(layer);
     const auto normed = centered_norm(w, x, name + ".input_layernorm");
     auto h = x + (layer % 4 == 3
         ? gated_attention(w, normed, name + ".self_attn", positions, rotary)
         : delta(w, normed, name + ".linear_attn"));
+    if (pipeline_prev) {
+        vf::async_eval(h);
+        if (pipeline_prev->has_value()) {
+            mx::eval(**pipeline_prev);
+        }
+        *pipeline_prev = h;
+    }
     const auto y = centered_norm(w, h, name + ".post_attention_layernorm");
-    return h + linear(w, silu(linear(w, y, name + ".mlp.gate_proj"))
-                         * linear(w, y, name + ".mlp.up_proj"), name + ".mlp.down_proj");
+    auto out = h + linear(w, moss_swiglu(linear(w, y, name + ".mlp.gate_proj"),
+                                         linear(w, y, name + ".mlp.up_proj")),
+                          name + ".mlp.down_proj");
+    if (pipeline_prev) {
+        vf::async_eval(out);
+        mx::eval(**pipeline_prev);
+        *pipeline_prev = out;
+    }
+    return out;
 }
 
 Array build_positions(int rows) {
@@ -590,6 +992,64 @@ EncodedTextPair run_streaming_from_fd(int fd,
 
 } // namespace
 
+uint64_t deltanet_conv1d_qkv_prep_hit_count() noexcept {
+    return g_moss_deltanet_conv1d_qkv_prep_hits.load(std::memory_order_relaxed);
+}
+
+void reset_deltanet_conv1d_qkv_prep_hit_count() noexcept {
+    g_moss_deltanet_conv1d_qkv_prep_hits.store(0, std::memory_order_relaxed);
+}
+
+uint64_t deltanet_decay_beta_hit_count() noexcept {
+    return g_moss_deltanet_decay_beta_hits.load(std::memory_order_relaxed);
+}
+
+void reset_deltanet_decay_beta_hit_count() noexcept {
+    g_moss_deltanet_decay_beta_hits.store(0, std::memory_order_relaxed);
+}
+
+DeltanetQkvPrep deltanet_conv1d_qkv_prep(const Array& qkv, const Array& conv_w) {
+    const bool dtype_ok = qkv.dtype() == mx::bfloat16 || qkv.dtype() == mx::float16;
+    const bool shape_ok =
+        mx::default_device() == mx::Device::gpu && dtype_ok &&
+        conv_w.dtype() == qkv.dtype() &&
+        qkv.ndim() == 2 && conv_w.ndim() == 3 &&
+        qkv.shape(0) > 0 && qkv.shape(1) == conv_width &&
+        conv_w.shape(0) == conv_width && conv_w.shape(1) == 1 && conv_w.shape(2) == 4 &&
+        is_known_row_contiguous(qkv) && is_known_row_contiguous(conv_w);
+    if (shape_ok && moss_deltanet_fused_enabled() &&
+        moss_deltanet_conv1d_qkv_prep_qualified(qkv.dtype())) {
+        g_moss_deltanet_conv1d_qkv_prep_hits.fetch_add(1, std::memory_order_relaxed);
+        return deltanet_conv1d_qkv_prep_metal(qkv, conv_w);
+    }
+    return deltanet_conv1d_qkv_prep_stock(qkv, conv_w);
+}
+
+std::pair<Array, Array> deltanet_decay_beta(const Array& a, const Array& b,
+                                            const Array& a_log, const Array& dt_bias) {
+    const bool dtype_ok = a.dtype() == mx::bfloat16 || a.dtype() == mx::float16 ||
+                          a.dtype() == mx::float32;
+    const bool a_log_ok = a_log.dtype() == mx::bfloat16 || a_log.dtype() == mx::float16 ||
+                          a_log.dtype() == mx::float32;
+    const bool bias_ok = dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float16 ||
+                         dt_bias.dtype() == mx::float32;
+    const bool shape_ok =
+        mx::default_device() == mx::Device::gpu && dtype_ok && a_log_ok && bias_ok &&
+        b.dtype() == a.dtype() &&
+        a.ndim() == 2 && b.ndim() == 2 && a_log.ndim() == 1 && dt_bias.ndim() == 1 &&
+        a.shape(0) > 0 && a.shape(1) == value_heads &&
+        b.shape() == a.shape() &&
+        a_log.shape(0) == value_heads && dt_bias.shape(0) == value_heads &&
+        is_known_row_contiguous(a) && is_known_row_contiguous(b) &&
+        is_known_row_contiguous(a_log) && is_known_row_contiguous(dt_bias);
+    if (shape_ok && moss_deltanet_fused_enabled() &&
+        moss_deltanet_decay_beta_qualified(a.dtype(), a_log.dtype(), dt_bias.dtype())) {
+        g_moss_deltanet_decay_beta_hits.fetch_add(1, std::memory_order_relaxed);
+        return deltanet_decay_beta_metal(a, b, a_log, dt_bias);
+    }
+    return deltanet_decay_beta_stock(a, b, a_log, dt_bias);
+}
+
 uint64_t deltanet_rms_norm_silu_gate_hit_count() noexcept {
     return g_moss_deltanet_rms_norm_silu_hits.load(std::memory_order_relaxed);
 }
@@ -655,8 +1115,18 @@ Array encode(const Weights& w, std::span<const uint32_t> ids) {
     auto x = w.embedding(Array(ids.data(), {rows}, mx::uint32), root + "embed_tokens");
     const auto positions = build_positions(rows);
     const attention_detail::RotaryEmbedding rotary(false);
+    const bool pipelined =
+        moss_deltanet_fused_enabled() && mx::default_device() == mx::Device::gpu;
+    std::optional<Array> prev;
     for (int i = 0; i < num_layers; ++i) {
-        x = run_layer(w, x, i, positions, rotary);
+        if (!pipelined) {
+            x = run_layer(w, x, i, positions, rotary);
+            mx::eval(x);
+        } else {
+            x = run_layer(w, x, i, positions, rotary, &prev);
+        }
+    }
+    if (pipelined) {
         mx::eval(x);
     }
     return centered_norm(w, x, root + "norm");

@@ -31,6 +31,18 @@ inline Array attention_heads(const Array& q, const Array& k, const Array& v, flo
 }
 
 Array encode(const Weights& w, std::span<const uint32_t> ids);
+struct DeltanetQkvPrep {
+    Array q;
+    Array k;
+    Array v;
+};
+DeltanetQkvPrep deltanet_conv1d_qkv_prep(const Array& qkv, const Array& conv_w);
+std::pair<Array, Array> deltanet_decay_beta(const Array& a, const Array& b,
+                                            const Array& a_log, const Array& dt_bias);
+uint64_t deltanet_conv1d_qkv_prep_hit_count() noexcept;
+void reset_deltanet_conv1d_qkv_prep_hit_count() noexcept;
+uint64_t deltanet_decay_beta_hit_count() noexcept;
+void reset_deltanet_decay_beta_hit_count() noexcept;
 Array deltanet_rms_norm_silu_gate(const Array& out, const Array& z, const Array& norm_w,
                                   float eps = 1e-6f);
 uint64_t deltanet_rms_norm_silu_gate_hit_count() noexcept;

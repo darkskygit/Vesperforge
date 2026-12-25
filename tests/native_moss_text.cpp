@@ -351,11 +351,333 @@ void test_deltanet_rms_norm_silu_gate_0_ulp_and_guards() {
     }
 }
 
+Array flat_offset_slice(const Array& src, int elem_offset) {
+    const int n = static_cast<int>(src.size());
+    const auto pad = mx::full({elem_offset}, 7.0f, src.dtype());
+    const auto flat = mx::concatenate({pad, mx::reshape(mx::contiguous(src), {n})}, 0);
+    mx::eval(flat);
+    const auto sliced = mx::slice(flat, {elem_offset}, {elem_offset + n});
+    const auto reshaped = mx::reshape(sliced, src.shape());
+    mx::eval(reshaped);
+    return reshaped;
+}
+
+void test_deltanet_conv1d_qkv_prep_and_decay_beta_mechanical() {
+    ScopedDevice gpu(mx::Device::gpu);
+    constexpr int conv_width = 8192;
+    constexpr int value_heads = 32;
+
+    // 1. 1D flat slice with offset() == 4u (and 2u = 4-byte aligned for bf16/f16)
+    for (mx::Dtype dt : {mx::bfloat16, mx::float16}) {
+        for (int elem_off : {4, 2}) {
+            const int rows = 9;
+            const auto qkv_base = mx::astype(
+                mx::random::normal({rows, conv_width}, mx::float32, 0.0f, 1.2f, mx::random::key(3101 + elem_off)), dt);
+            const auto cw_base = mx::astype(
+                mx::random::normal({conv_width, 1, 4}, mx::float32, 0.0f, 0.5f, mx::random::key(3102 + elem_off)), dt);
+            const auto a_base = mx::astype(
+                mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 3.0f, mx::random::key(3103 + elem_off)), dt);
+            const auto b_base = mx::astype(
+                mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 4.0f, mx::random::key(3104 + elem_off)), dt);
+            const auto alog_base = mx::astype(
+                mx::random::normal({value_heads}, mx::float32, -2.0f, 0.5f, mx::random::key(3105 + elem_off)), dt);
+            const auto dtb_base = mx::astype(
+                mx::random::normal({value_heads}, mx::float32, 0.0f, 1.0f, mx::random::key(3106 + elem_off)), dt);
+
+            const auto qkv = flat_offset_slice(qkv_base, elem_off);
+            const auto cw = flat_offset_slice(cw_base, elem_off);
+            const auto a = flat_offset_slice(a_base, elem_off);
+            const auto b = flat_offset_slice(b_base, elem_off);
+            const auto alog = flat_offset_slice(alog_base, elem_off);
+            const auto dtb = flat_offset_slice(dtb_base, elem_off);
+
+            const size_t expected_off = static_cast<size_t>(elem_off) * mx::size_of(dt);
+            check(static_cast<size_t>(qkv.offset()) == expected_off &&
+                      static_cast<size_t>(cw.offset()) == expected_off &&
+                      static_cast<size_t>(a.offset()) == expected_off &&
+                      static_cast<size_t>(b.offset()) == expected_off &&
+                      static_cast<size_t>(alog.offset()) == expected_off &&
+                      static_cast<size_t>(dtb.offset()) == expected_off &&
+                      (elem_off != 2 || static_cast<size_t>(qkv.offset()) == 4u),
+                  "moss_deltanet_flat_slice_offset_exact");
+
+            vf::moss::DeltanetQkvPrep ref_prep{Array(0.0f), Array(0.0f), Array(0.0f)};
+            std::pair<Array, Array> ref_db{Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv off("VESPERFORGE_MOSS_DELTANET_FUSED", "0");
+                vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+                vf::moss::reset_deltanet_decay_beta_hit_count();
+                ref_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv, cw);
+                ref_db = vf::moss::deltanet_decay_beta(a, b, alog, dtb);
+                mx::eval(ref_prep.q, ref_prep.k, ref_prep.v, ref_db.first, ref_db.second);
+                check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 0 &&
+                          vf::moss::deltanet_decay_beta_hit_count() == 0,
+                      "moss_deltanet_flat_slice_env_off_zero_hits");
+            }
+            {
+                ScopedEnv on("VESPERFORGE_MOSS_DELTANET_FUSED", "1");
+                vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+                vf::moss::reset_deltanet_decay_beta_hit_count();
+                const auto fused_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv, cw);
+                const auto fused_db = vf::moss::deltanet_decay_beta(a, b, alog, dtb);
+                mx::eval(fused_prep.q, fused_prep.k, fused_prep.v, fused_db.first, fused_db.second);
+                check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 1 &&
+                          vf::moss::deltanet_decay_beta_hit_count() == 1 &&
+                          memcmp_eq(fused_prep.q, ref_prep.q) &&
+                          memcmp_eq(fused_prep.k, ref_prep.k) &&
+                          memcmp_eq(fused_prep.v, ref_prep.v) &&
+                          memcmp_eq(fused_db.first, ref_db.first) &&
+                          memcmp_eq(fused_db.second, ref_db.second),
+                      "moss_deltanet_flat_slice_hit_and_0_ulp");
+            }
+        }
+    }
+
+    // 2. Row boundaries {0, 1, 2, 3, 4, 77, 512} across bf16 and f16
+    for (mx::Dtype dt : {mx::bfloat16, mx::float16}) {
+        const auto cw = mx::astype(
+            mx::random::normal({conv_width, 1, 4}, mx::float32, 0.0f, 0.4f, mx::random::key(3201)), dt);
+        const auto alog = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, -2.0f, 0.5f, mx::random::key(3202)), dt);
+        const auto dtb = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, 0.0f, 1.0f, mx::random::key(3203)), dt);
+        mx::eval(cw, alog, dtb);
+
+        for (int rows : {0, 1, 2, 3, 4, 77, 512}) {
+            const auto qkv = rows == 0
+                ? mx::zeros({0, conv_width}, dt)
+                : mx::astype(mx::random::normal({rows, conv_width}, mx::float32, 0.0f, 1.1f, mx::random::key(3300 + rows)), dt);
+            const auto a = rows == 0
+                ? mx::zeros({0, value_heads}, dt)
+                : mx::astype(mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 3.0f, mx::random::key(3400 + rows)), dt);
+            const auto b = rows == 0
+                ? mx::zeros({0, value_heads}, dt)
+                : mx::astype(mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 4.0f, mx::random::key(3500 + rows)), dt);
+            mx::eval(qkv, a, b);
+
+            vf::moss::DeltanetQkvPrep ref_prep{Array(0.0f), Array(0.0f), Array(0.0f)};
+            std::pair<Array, Array> ref_db{Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv off("VESPERFORGE_MOSS_DELTANET_FUSED", "0");
+                ref_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv, cw);
+                ref_db = vf::moss::deltanet_decay_beta(a, b, alog, dtb);
+                mx::eval(ref_prep.q, ref_prep.k, ref_prep.v, ref_db.first, ref_db.second);
+            }
+            {
+                ScopedEnv on("VESPERFORGE_MOSS_DELTANET_FUSED", "1");
+                vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+                vf::moss::reset_deltanet_decay_beta_hit_count();
+                const auto fused_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv, cw);
+                const auto fused_db = vf::moss::deltanet_decay_beta(a, b, alog, dtb);
+                mx::eval(fused_prep.q, fused_prep.k, fused_prep.v, fused_db.first, fused_db.second);
+                const uint64_t expected_hits = rows > 0 ? 1u : 0u;
+                check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == expected_hits &&
+                          vf::moss::deltanet_decay_beta_hit_count() == expected_hits &&
+                          memcmp_eq(fused_prep.q, ref_prep.q) &&
+                          memcmp_eq(fused_prep.k, ref_prep.k) &&
+                          memcmp_eq(fused_prep.v, ref_prep.v) &&
+                          memcmp_eq(fused_db.first, ref_db.first) &&
+                          memcmp_eq(fused_db.second, ref_db.second),
+                      "moss_deltanet_row_boundary_0_ulp");
+            }
+        }
+    }
+
+    // 3. qNaN, +/-Inf, all-zero (1e-12f floor), subnormal, -0.0f isolation and 0-ULP
+    {
+        const int rows = 12;
+        auto qkv_clean = mx::astype(
+            mx::random::normal({rows, conv_width}, mx::float32, 0.0f, 1.0f, mx::random::key(3601)), mx::bfloat16);
+        auto cw = mx::astype(
+            mx::random::normal({conv_width, 1, 4}, mx::float32, 0.0f, 0.5f, mx::random::key(3602)), mx::bfloat16);
+        auto a_clean = mx::astype(
+            mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 2.0f, mx::random::key(3603)), mx::bfloat16);
+        auto b_clean = mx::astype(
+            mx::random::normal({rows, value_heads}, mx::float32, 0.0f, 2.0f, mx::random::key(3604)), mx::bfloat16);
+        auto alog = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, -2.0f, 0.5f, mx::random::key(3605)), mx::bfloat16);
+        auto dtb = mx::astype(
+            mx::random::normal({value_heads}, mx::float32, 0.0f, 1.0f, mx::random::key(3606)), mx::bfloat16);
+        mx::eval(qkv_clean, cw, a_clean, b_clean, alog, dtb);
+        mx::synchronize();
+
+        // Build poisoned qkv: row 2 has qNaN/+Inf/-Inf; rows 0..1 and 6..7 are completely unaffected
+        // by row 2's 4-tap causal window [2..5]; rows 8..11 test all-zero, -0.0f, and subnormal.
+        auto qkv_u16 = mx::contiguous(mx::view(qkv_clean, mx::uint16));
+        mx::eval(qkv_u16);
+        mx::synchronize();
+        std::vector<uint16_t> qv(qkv_u16.data<uint16_t>(), qkv_u16.data<uint16_t>() + qkv_u16.size());
+        qv[2u * conv_width + 3u] = 0x7fc1u;               // qNaN in Q
+        qv[2u * conv_width + 2048u + 7u] = 0x7f80u;       // +Inf in K
+        qv[2u * conv_width + 4096u + 11u] = 0xff80u;      // -Inf in V
+        for (int r = 8; r <= 11; ++r) {
+            std::fill(qv.begin() + static_cast<size_t>(r) * conv_width,
+                      qv.begin() + static_cast<size_t>(r + 1) * conv_width,
+                      static_cast<uint16_t>(0x0000u));
+        }
+        // Row 11: -0.0f and subnormal 0x0001u
+        qv[11u * conv_width + 0u] = 0x8000u;
+        qv[11u * conv_width + 1u] = 0x0001u;
+        qv[11u * conv_width + 2048u] = 0x8000u;
+        qv[11u * conv_width + 2049u] = 0x0001u;
+        const auto qkv_poison = mx::view(Array(qv.data(), {rows, conv_width}, mx::uint16), mx::bfloat16);
+
+        // Poison a and b on row 2 only, plus subnormal/-0.0f on row 4
+        auto a_u16 = mx::contiguous(mx::view(a_clean, mx::uint16));
+        auto b_u16 = mx::contiguous(mx::view(b_clean, mx::uint16));
+        mx::eval(a_u16, b_u16);
+        mx::synchronize();
+        std::vector<uint16_t> av(a_u16.data<uint16_t>(), a_u16.data<uint16_t>() + a_u16.size());
+        std::vector<uint16_t> bv(b_u16.data<uint16_t>(), b_u16.data<uint16_t>() + b_u16.size());
+        av[2u * value_heads + 0u] = 0x7fc1u;
+        av[2u * value_heads + 1u] = 0x7f80u;
+        av[2u * value_heads + 2u] = 0xff80u;
+        av[4u * value_heads + 0u] = 0x8000u;
+        av[4u * value_heads + 1u] = 0x0001u;
+        bv[2u * value_heads + 0u] = 0x7fc1u;
+        bv[2u * value_heads + 1u] = 0x7f80u;
+        bv[2u * value_heads + 2u] = 0xff80u;
+        bv[4u * value_heads + 0u] = 0x8000u;
+        bv[4u * value_heads + 1u] = 0x0001u;
+        const auto a_poison = mx::view(Array(av.data(), {rows, value_heads}, mx::uint16), mx::bfloat16);
+        const auto b_poison = mx::view(Array(bv.data(), {rows, value_heads}, mx::uint16), mx::bfloat16);
+        mx::eval(qkv_poison, a_poison, b_poison);
+
+        vf::moss::DeltanetQkvPrep ref_prep{Array(0.0f), Array(0.0f), Array(0.0f)};
+        std::pair<Array, Array> ref_db{Array(0.0f), Array(0.0f)};
+        vf::moss::DeltanetQkvPrep clean_prep{Array(0.0f), Array(0.0f), Array(0.0f)};
+        std::pair<Array, Array> clean_db{Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv off("VESPERFORGE_MOSS_DELTANET_FUSED", "0");
+            ref_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv_poison, cw);
+            ref_db = vf::moss::deltanet_decay_beta(a_poison, b_poison, alog, dtb);
+            clean_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv_clean, cw);
+            clean_db = vf::moss::deltanet_decay_beta(a_clean, b_clean, alog, dtb);
+            mx::eval(ref_prep.q, ref_prep.k, ref_prep.v, ref_db.first, ref_db.second,
+                     clean_prep.q, clean_prep.k, clean_prep.v, clean_db.first, clean_db.second);
+        }
+        {
+            ScopedEnv on("VESPERFORGE_MOSS_DELTANET_FUSED", "1");
+            vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+            vf::moss::reset_deltanet_decay_beta_hit_count();
+            const auto fused_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv_poison, cw);
+            const auto fused_db = vf::moss::deltanet_decay_beta(a_poison, b_poison, alog, dtb);
+            mx::eval(fused_prep.q, fused_prep.k, fused_prep.v, fused_db.first, fused_db.second);
+            check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 1 &&
+                      vf::moss::deltanet_decay_beta_hit_count() == 1 &&
+                      memcmp_eq(fused_prep.q, ref_prep.q) &&
+                      memcmp_eq(fused_prep.k, ref_prep.k) &&
+                      memcmp_eq(fused_prep.v, ref_prep.v) &&
+                      memcmp_eq(fused_db.first, ref_db.first) &&
+                      memcmp_eq(fused_db.second, ref_db.second),
+                  "moss_deltanet_qnan_inf_zero_subnormal_0_ulp");
+
+            // Check neighboring unaffected rows (rows 0..1 and 6..7 for conv1d; row 3 for decay_beta)
+            const auto fq_head = mx::slice(fused_prep.q, {0, 0, 0, 0}, {1, 2, 16, 128});
+            const auto cq_head = mx::slice(clean_prep.q, {0, 0, 0, 0}, {1, 2, 16, 128});
+            const auto fq_mid = mx::slice(fused_prep.q, {0, 6, 0, 0}, {1, 8, 16, 128});
+            const auto cq_mid = mx::slice(clean_prep.q, {0, 6, 0, 0}, {1, 8, 16, 128});
+            const auto fk_mid = mx::slice(fused_prep.k, {0, 6, 0, 0}, {1, 8, 16, 128});
+            const auto ck_mid = mx::slice(clean_prep.k, {0, 6, 0, 0}, {1, 8, 16, 128});
+            const auto fv_mid = mx::slice(fused_prep.v, {0, 6, 0, 0}, {1, 8, 32, 128});
+            const auto cv_mid = mx::slice(clean_prep.v, {0, 6, 0, 0}, {1, 8, 32, 128});
+            const auto fd_row3 = mx::slice(fused_db.first, {0, 3, 0}, {1, 4, value_heads});
+            const auto cd_row3 = mx::slice(clean_db.first, {0, 3, 0}, {1, 4, value_heads});
+            const auto fb_row3 = mx::slice(fused_db.second, {0, 3, 0}, {1, 4, value_heads});
+            const auto cb_row3 = mx::slice(clean_db.second, {0, 3, 0}, {1, 4, value_heads});
+            check(memcmp_eq(fq_head, cq_head) &&
+                      memcmp_eq(fq_mid, cq_mid) &&
+                      memcmp_eq(fk_mid, ck_mid) &&
+                      memcmp_eq(fv_mid, cv_mid) &&
+                      memcmp_eq(fd_row3, cd_row3) &&
+                      memcmp_eq(fb_row3, cb_row3),
+                  "moss_deltanet_qnan_cross_row_isolation");
+        }
+
+        // CPU fallback check
+        {
+            ScopedEnv on("VESPERFORGE_MOSS_DELTANET_FUSED", "1");
+            ScopedDevice cpu(mx::Device::cpu);
+            vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+            vf::moss::reset_deltanet_decay_beta_hit_count();
+            const auto cpu_prep = vf::moss::deltanet_conv1d_qkv_prep(qkv_clean, cw);
+            const auto cpu_db = vf::moss::deltanet_decay_beta(a_clean, b_clean, alog, dtb);
+            mx::eval(cpu_prep.q, cpu_prep.k, cpu_prep.v, cpu_db.first, cpu_db.second);
+            check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 0 &&
+                      vf::moss::deltanet_decay_beta_hit_count() == 0 &&
+                      cpu_prep.q.shape() == mx::Shape{1, rows, 16, 128} &&
+                      cpu_db.first.shape() == mx::Shape{1, rows, value_heads},
+                  "moss_deltanet_cpu_fallback_zero_hits");
+        }
+    }
+
+    // 4. Full encode() and encode_streaming() CFG pair 0-ULP vs VESPERFORGE_MOSS_DELTANET_FUSED=0
+    {
+        const std::string root = "model.language_model.";
+        auto tensors = vf::test::make_moss_text_tensors();
+        const auto dir = std::filesystem::temp_directory_path() /
+            ("vf_moss_deltanet_e2e_" + std::to_string(static_cast<long>(getpid())));
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const auto path = dir / "moss_synth_e2e.safetensors";
+        mx::save_safetensors(path.string(), tensors, {});
+        Weights w;
+        for (auto& [k, v] : tensors) {
+            if (k.starts_with(root)) {
+                w.tensors.emplace(k, std::move(v));
+            }
+        }
+        tensors.clear();
+
+        const std::vector<uint32_t> pos_ids = {1, 5, 12, 3, 27, 9, 14};
+        const std::vector<uint32_t> neg_ids = {2, 8, 19};
+
+        Array ref_pos(0.0f), ref_neg(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_MOSS_DELTANET_FUSED", "0");
+            vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+            vf::moss::reset_deltanet_decay_beta_hit_count();
+            ref_pos = vf::moss::encode(w, pos_ids);
+            ref_neg = vf::moss::encode(w, neg_ids);
+            mx::eval(ref_pos, ref_neg);
+            check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 0 &&
+                      vf::moss::deltanet_decay_beta_hit_count() == 0,
+                  "moss_deltanet_e2e_env_off_zero_hits");
+        }
+        {
+            ScopedEnv on("VESPERFORGE_MOSS_DELTANET_FUSED", "1");
+            vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+            vf::moss::reset_deltanet_decay_beta_hit_count();
+            const auto fused_pos = vf::moss::encode(w, pos_ids);
+            const auto fused_neg = vf::moss::encode(w, neg_ids);
+            mx::eval(fused_pos, fused_neg);
+            check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 48u &&
+                      vf::moss::deltanet_decay_beta_hit_count() == 48u &&
+                      memcmp_eq(fused_pos, ref_pos) &&
+                      memcmp_eq(fused_neg, ref_neg),
+                  "moss_deltanet_e2e_encode_cfg_0_ulp_and_48_hits");
+
+            vf::moss::reset_deltanet_conv1d_qkv_prep_hit_count();
+            vf::moss::reset_deltanet_decay_beta_hit_count();
+            const auto streamed = vf::moss::encode_streaming(
+                path.c_str(), pos_ids, std::span<const uint32_t>(neg_ids));
+            check(vf::moss::deltanet_conv1d_qkv_prep_hit_count() == 48u &&
+                      vf::moss::deltanet_decay_beta_hit_count() == 48u &&
+                      streamed.negative.has_value() &&
+                      memcmp_eq(streamed.positive, ref_pos) &&
+                      memcmp_eq(*streamed.negative, ref_neg),
+                  "moss_deltanet_e2e_streaming_cfg_0_ulp_and_48_hits");
+        }
+        std::filesystem::remove_all(dir);
+    }
+}
+
 } // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
     test_deltanet_rms_norm_silu_gate_0_ulp_and_guards();
+    test_deltanet_conv1d_qkv_prep_and_decay_beta_mechanical();
     vf::moss::reset_deltanet_rms_norm_silu_gate_hit_count();
     test_should_stream_budget();
     test_streaming_vs_resident_0_ulp();
