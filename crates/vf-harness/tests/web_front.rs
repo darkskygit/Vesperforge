@@ -1826,6 +1826,7 @@ async fn web_team_post_to_lead_never_waits_for_approval_or_a_question() {
     }
 }
 
+#[cfg(unix)]
 const PANEL_MANIFEST: &str = r#"
 id = "SCOPE-panel"
 version = "1"
@@ -1841,6 +1842,7 @@ parameters = { type = "object", properties = {} }
 class = "read"
 "#;
 
+#[cfg(unix)]
 const PANEL_WORKER: &str = r#"#!/bin/sh
 set -eu
 while IFS= read -r line; do
@@ -1857,6 +1859,7 @@ while IFS= read -r line; do
 done
 "#;
 
+#[cfg(unix)]
 fn write_panel_plugin(dir: &std::path::Path, scope: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("plugin.toml"), PANEL_MANIFEST.replace("SCOPE", scope)).unwrap();
@@ -1864,6 +1867,7 @@ fn write_panel_plugin(dir: &std::path::Path, scope: &str) {
 }
 
 /// Reads whole event stream frames until one carries live state. Each frame is one bare JSON patch.
+#[cfg(unix)]
 async fn next_live_state_patches(stream: &mut reqwest::Response) -> Vec<Value> {
     let mut body = String::new();
     let mut patches: Vec<Value> = Vec::new();
@@ -1886,6 +1890,7 @@ async fn next_live_state_patches(stream: &mut reqwest::Response) -> Vec<Value> {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revocation() {
     use vf_harness::ext::{reload::{PluginHost, PluginPreview}, trust::TrustStore};
@@ -1905,10 +1910,11 @@ async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revoca
             .output()
             .await
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A name that matches no test also exits with success.
         assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return;

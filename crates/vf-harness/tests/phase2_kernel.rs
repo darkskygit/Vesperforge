@@ -887,6 +887,34 @@ fn concurrent_first_opens_of_one_data_directory_all_succeed() {
 }
 
 #[test]
+fn opening_a_database_gives_up_when_the_directory_stays_locked() {
+    let data = tempfile::tempdir().unwrap();
+    let holder = fs::File::open(data.path()).unwrap();
+    holder.lock().unwrap();
+    let (send, results) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (harness, plugins) = (send.clone(), send);
+        let dir = data.path();
+        scope.spawn(move || harness.send(db::open(&dir.join("harness.sqlite")).err()));
+        scope.spawn(move || plugins.send(PluginStore::open(&dir.join("plugin_store.sqlite")).err()));
+        // The holder keeps the lock until both answers are in. The limit only ends a test whose
+        // open waits forever.
+        let answers = [(); 2].map(|()| results.recv_timeout(Duration::from_secs(30)));
+        holder.unlock().unwrap();
+        for answer in answers {
+            let err = answer.expect("the open waits forever").expect("the open ignored the lock");
+            assert!(
+                matches!(&err, KernelError::Db(db) if db.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("holds the lock on"), "{err}");
+        }
+    });
+    db::open(&data.path().join("harness.sqlite")).unwrap();
+    PluginStore::open(&data.path().join("plugin_store.sqlite")).unwrap();
+}
+
+#[test]
 fn a_file_that_is_not_a_database_fails_to_open() {
     let data = tempfile::tempdir().unwrap();
     let path = data.path().join("broken.sqlite");

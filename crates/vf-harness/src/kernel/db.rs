@@ -1,3 +1,4 @@
+use std::fs::{File, TryLockError};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -628,6 +629,9 @@ pub(super) fn database_path(path: &Path) -> Result<PathBuf, KernelError> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+/// How long an open waits for another connection, both inside SQLite and for the directory lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Opens one connection to the shared database with the multi-process settings every connection
 /// must carry: WAL, a 5 s busy timeout and foreign keys.
 pub fn open(path: &Path) -> Result<Connection, KernelError> {
@@ -647,7 +651,7 @@ pub fn open(path: &Path) -> Result<Connection, KernelError> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     let mode = enable_wal(&conn, &path)?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(KernelError::Invalid(format!(
@@ -664,10 +668,31 @@ pub fn open(path: &Path) -> Result<Connection, KernelError> {
 /// The first switch upgrades a read lock to a write lock. When two connections do that at once,
 /// SQLite fails one with `SQLITE_BUSY` without calling the busy handler, since waiting would
 /// deadlock. An OS lock on the parent directory lets one opener switch at a time. The next one
-/// finds WAL already on, which needs no write lock.
+/// finds WAL already on, which needs no write lock. A holder that never lets go, such as a suspended
+/// process, fails the open with `SQLITE_BUSY` after `BUSY_TIMEOUT`.
 fn enable_wal(conn: &Connection, path: &Path) -> Result<String, KernelError> {
-    let dir = std::fs::File::open(path.parent().expect("canonical database path has a parent"))?;
-    dir.lock()?;
+    let parent = path.parent().expect("canonical database path has a parent");
+    let dir = File::open(parent)?;
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match dir.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(KernelError::Db(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some(format!(
+                        "database is locked: another opener holds the lock on {}",
+                        parent.display()
+                    )),
+                )));
+            }
+            Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
     let mode = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
     // A child that another thread forks keeps a copy of the handle until it execs, so closing the
     // handle alone could leave the lock held.
@@ -748,7 +773,7 @@ pub(super) fn open_reader(path: &Path) -> Result<Connection, KernelError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "query_only", true)?;
     Ok(conn)
 }

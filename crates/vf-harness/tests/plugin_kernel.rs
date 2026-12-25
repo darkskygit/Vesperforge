@@ -545,10 +545,11 @@ fn sandboxed_worker_strips_credentials_times_out_and_quarantines() {
             .env(KEY, SENTINEL)
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A name that matches no test also exits with success.
         assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return;

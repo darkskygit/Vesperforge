@@ -1074,6 +1074,14 @@ fn apply_reference_overlay(state: &Value, overlay: &Value) -> Value {
     state
 }
 
+/// Checks that the one test a child process was asked to run did run and pass. A name that matches
+/// no test also exits with success.
+fn assert_child_passed(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr));
+}
+
 #[tokio::test]
 async fn reference_plugins_match_canonical_fixture_and_bindings() {
     const CHILD: &str = "VF_TEST_REFERENCE_PLUGIN_HOME";
@@ -1087,8 +1095,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(180), child.output()).await
             .expect("reference plugin fixture subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
     let root = home.join("workspace");
@@ -1942,8 +1949,7 @@ async fn veryfast_without_preview_is_a_fourth_precision_and_makes_no_draft() {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
             .expect("veryfast preview subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
     write_studio_plugin(&home.join("plugins").join(STUDIO), "");
@@ -2429,8 +2435,7 @@ async fn builtin_image_studio_loads_and_respects_installation_precedence() {
                 command.env("VESPERFORGE_HOME", home);
             }
             let output = command.output().unwrap();
-            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr));
+            assert_child_passed(&output);
         }
         return;
     };
@@ -3018,8 +3023,7 @@ async fn global_plugins_open_without_sessions_and_keep_one_service_scope() {
             .args(["--exact", "global_plugins_open_without_sessions_and_keep_one_service_scope", "--nocapture"])
             .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
             .output().unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
     let (clock, held) = std::sync::mpsc::channel::<()>();
@@ -3426,8 +3430,7 @@ async fn studio_image_with_a_long_prompt_opens_restores_and_saves_as_a_recipe() 
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
             .expect("studio long prompt subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
 
@@ -3497,8 +3500,7 @@ async fn studio_upscale_fences_agent_across_sessions_while_direct_run_uses_ui_ca
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
             .expect("studio upscale fence subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
 
@@ -3596,8 +3598,7 @@ async fn studio_delete_images_via_delete_tool_fences_agent_across_sessions() {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
             .expect("studio delete fence subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
 
@@ -3708,8 +3709,7 @@ async fn state_publish_allows_512kib_rejects_oversize_without_permission_error_a
             .args(["--exact", "state_publish_allows_512kib_rejects_oversize_without_permission_error_and_keeps_record_limit", "--nocapture"])
             .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
             .output().unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
     let (clock, held) = std::sync::mpsc::channel::<()>();
@@ -3802,8 +3802,7 @@ async fn view_state_and_sse_filter_user_docs_by_view_data_bindings() {
             .args(["--exact", "view_state_and_sse_filter_user_docs_by_view_data_bindings", "--nocapture"])
             .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
             .output().unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
     let (clock, held) = std::sync::mpsc::channel::<()>();
@@ -4107,9 +4106,9 @@ impl Global {
             return Some(home);
         }
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"])
-            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path()).status().unwrap();
-        assert!(status.success());
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path()).output().unwrap();
+        assert_child_passed(&output);
         None
     }
 
@@ -4612,8 +4611,7 @@ async fn docs_list_byte_pagination_and_studio_query_ui_call() {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
             .expect("studio query ui-call subprocess did not exit").unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_child_passed(&output);
         return;
     };
 
