@@ -567,6 +567,58 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
             span_view, config, false));
     }
 
+    bool all_paged = bailing_mla_cohort_hoist_enabled() &&
+        lanes.size() >= 2 && total_rows <= 8 && !any_flash && q_pe_rot_all.has_value();
+    if (all_paged) {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int lane_len = ends[i + 1] - ends[i];
+            const auto& kv_pool = lanes[i].session->mla_kv(layer);
+            if (lane_len < 1 || lane_len > 8 ||
+                !mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+                all_paged = false;
+                break;
+            }
+        }
+    }
+
+    if (all_paged) {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+        (void)w_uv;
+        Array w_uv_t = mla_cached_w_uv_t(weights, config);
+        Array q_nope_all = mx::slice(q_h_all, {0, 0, 0}, {total_rows, num_heads, nope_dim});
+        Array qn_h_all = mx::transpose(mx::astype(q_nope_all, mx::float32), {1, 0, 2});
+        Array qp_h_all = mx::transpose(mx::astype(*q_pe_rot_all, mx::float32), {1, 0, 2});
+        const bool exact_rows = exact_lanes && total_rows > 1 && total_rows <= 8;
+        Array q_abs_all = row_exact_matmul(qn_h_all, w_uk, exact_rows);
+
+        std::vector<Array> o_lanes;
+        o_lanes.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_pool = sess.mla_kv(layer);
+            const int start_pos = sess.position();
+            const int s0 = ends[i];
+            const int s1 = ends[i + 1];
+            Array c_kv = mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
+            Array k_pe_rot = mx::slice(k_pe_rot_all, {s0, 0}, {s1, rope_dim});
+            kv_pool.append(c_kv, k_pe_rot);
+            kv_pool.retain_append_roots(start_pos, pending);
+            Array qa_l = mx::slice(q_abs_all, {0, s0, 0}, {num_heads, s1, r_kv});
+            Array qp_l = mx::slice(qp_h_all, {0, s0, 0}, {num_heads, s1, rope_dim});
+            o_lanes.push_back(mla_decode_paged_2pass(qa_l, qp_l, kv_pool, start_pos, scale));
+        }
+
+        Array o_lat = mx::concatenate(o_lanes, 1);
+        Array g_h = mx::transpose(
+            g_gate_all.dtype() == mx::float32 ? g_gate_all : mx::astype(g_gate_all, mx::float32),
+            {1, 0});
+        o_lat = o_lat * mx::expand_dims(g_h, -1);
+        Array y_h = row_exact_matmul(o_lat, w_uv_t, exact_rows);
+        Array y = mx::transpose(y_h, {1, 0, 2});
+        Array attn_cat = mx::astype(mx::reshape(y, {total_rows, num_heads * y.shape(2)}), mx::bfloat16);
+        return linear_project(attn_cat, weights.dense, exact_lanes);
+    }
+
     std::vector<Array> attn_lanes;
     attn_lanes.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -724,6 +776,7 @@ void prewarm_decode(const BailingModel& model) {
     // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
     const PauseMlaKvPrepDispatchCounter pause_dispatches;
     const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
+    const PauseMlaAbsorbRowsDispatchCounter pause_mla_absorb;
     try {
         const auto& cfg = model.config;
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
@@ -762,6 +815,19 @@ void prewarm_decode(const BailingModel& model) {
                         std::span<const PagedLatentKvPool* const>(pools.data(), static_cast<size_t>(w)),
                         std::span<const int>(starts.data(), static_cast<size_t>(w)), scale);
                     mx::eval(out);
+                }
+            }
+            // Prewarm R = 4..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
+            // batched decode (W = 4) and MTP verify cohorts (R = 4..8) incur zero cold compiles.
+            for (const int r : {4, 5, 6, 7, 8}) {
+                Array qn_r = mx::zeros({cfg.num_heads, r, cfg.qk_nope_dim}, mx::float32);
+                Array ol_r = mx::zeros({cfg.num_heads, r, cfg.kv_lora_rank}, mx::float32);
+                mx::eval(qn_r, ol_r);
+                if (auto ok = mla_absorb_uk_rows(qn_r, w_uk)) {
+                    mx::eval(*ok);
+                }
+                if (auto ov = mla_absorb_uv_rows(ol_r, w_uv_t)) {
+                    mx::eval(*ov);
                 }
             }
         }

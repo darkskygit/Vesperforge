@@ -2,10 +2,14 @@
 
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
+#include "stream_sync.hpp"
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -45,6 +49,57 @@ inline bool bailing_mla_decode_batch_enabled() {
     const char* env = std::getenv("VESPERFORGE_BAILING_MLA_DECODE_BATCH");
     return !(env && std::string_view(env) == "0");
 }
+
+// Set VESPERFORGE_BAILING_MLA_ABSORB_ROWS=0 to keep stock row_exact_matmul for
+// multi-row (R in 4..8) FP32 MLA w_uk and w_uv_t absorption.
+inline bool bailing_mla_absorb_rows_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MLA_ABSORB_ROWS");
+    return !(env && std::string_view(env) == "0");
+}
+
+// Set VESPERFORGE_BAILING_MLA_COHORT_HOIST=0 to disable Verify-Cohort w_uk/w_uv_t hoisting.
+inline bool bailing_mla_cohort_hoist_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MLA_COHORT_HOIST");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline std::atomic<uint64_t>& bailing_mla_absorb_rows_uk_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t>& bailing_mla_absorb_rows_uv_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_absorb_rows_uk_dispatch_count() {
+    return bailing_mla_absorb_rows_uk_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline uint64_t bailing_mla_absorb_rows_uv_dispatch_count() {
+    return bailing_mla_absorb_rows_uv_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline uint64_t bailing_mla_absorb_rows_dispatch_count() {
+    return bailing_mla_absorb_rows_uk_dispatch_count() +
+        bailing_mla_absorb_rows_uv_dispatch_count();
+}
+
+inline bool& bailing_mla_absorb_rows_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+struct PauseMlaAbsorbRowsDispatchCounter {
+    bool saved = bailing_mla_absorb_rows_dispatch_counter_paused();
+    PauseMlaAbsorbRowsDispatchCounter() noexcept {
+        bailing_mla_absorb_rows_dispatch_counter_paused() = true;
+    }
+    ~PauseMlaAbsorbRowsDispatchCounter() noexcept {
+        bailing_mla_absorb_rows_dispatch_counter_paused() = saved;
+    }
+};
 
 namespace mla_decode_detail {
 
@@ -1097,6 +1152,196 @@ inline Array mla_decode_paged_2pass_batch(const Array& q_abs, const Array& q_pe,
                                           std::span<const int> start_positions, float scale) {
     const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 32 == 0 && mx::metal::is_nax_available();
     return mla_decode_detail::run_batch(q_abs, q_pe, kv_pools, start_positions, scale, nax);
+}
+
+namespace mla_absorb_detail {
+
+inline Array launch_uk(const Array& x, const Array& w) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_absorb_uk_rows", {"x", "w"}, {"out"}, R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_lane = lane & 3u;
+        const uint k_lane = lane >> 2u;
+        const uint n4 = threadgroup_position_in_grid.x * 16u + sg * 4u + n_lane;
+        const device packed_float4* wp =
+            (const device packed_float4*)(w + size_t(h) * 65536ul);
+        float4 acc[R];
+        for (uint r = 0; r < R; ++r) {
+            acc[r] = float4(0.0f);
+        }
+        for (uint step = 0; step < 4u; ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const uint k = kb + dk;
+                const float4 wv = float4(wp[size_t(k) * 128ul + size_t(n4)]);
+                for (uint r = 0; r < R; ++r) {
+                    const float xv = x[(size_t(h) * size_t(R) + size_t(r)) * 128ul + size_t(k)];
+                    acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                }
+            }
+        }
+        for (uint r = 0; r < R; ++r) {
+            float4 v = acc[r];
+            v += simd_shuffle_down(v, 16);
+            v += simd_shuffle_down(v, 8);
+            v += simd_shuffle_down(v, 4);
+            if (k_lane == 0u) {
+                device packed_float4* op =
+                    (device packed_float4*)(out + (size_t(h) * size_t(R) + size_t(r)) * 512ul);
+                op[n4] = packed_float4(v[0], v[1], v[2], v[3]);
+            }
+        }
+        )metal");
+    const int heads = x.shape(0);
+    const int rows = x.shape(1);
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    return kernel({xc, wc}, {{heads, rows, 512}}, {mx::float32},
+                  {1024, heads, 1}, {128, 1, 1}, {{"R", rows}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array launch_uv(const Array& x, const Array& w) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_absorb_uv_rows", {"x", "w"}, {"out"}, R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_lane = lane & 3u;
+        const uint k_lane = lane >> 2u;
+        const uint n4 = threadgroup_position_in_grid.x * 16u + sg * 4u + n_lane;
+        const device packed_float4* wp =
+            (const device packed_float4*)(w + size_t(h) * 65536ul);
+        float4 acc[R];
+        for (uint r = 0; r < R; ++r) {
+            acc[r] = float4(0.0f);
+        }
+        for (uint step = 0; step < 16u; ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const uint k = kb + dk;
+                const float4 wv = float4(wp[size_t(k) * 32ul + size_t(n4)]);
+                for (uint r = 0; r < R; ++r) {
+                    const float xv = x[(size_t(h) * size_t(R) + size_t(r)) * 512ul + size_t(k)];
+                    acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                }
+            }
+        }
+        for (uint r = 0; r < R; ++r) {
+            float4 v = acc[r];
+            v += simd_shuffle_down(v, 16);
+            v += simd_shuffle_down(v, 8);
+            v += simd_shuffle_down(v, 4);
+            if (k_lane == 0u) {
+                device packed_float4* op =
+                    (device packed_float4*)(out + (size_t(h) * size_t(R) + size_t(r)) * 128ul);
+                op[n4] = packed_float4(v[0], v[1], v[2], v[3]);
+            }
+        }
+        )metal");
+    const int heads = x.shape(0);
+    const int rows = x.shape(1);
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    return kernel({xc, wc}, {{heads, rows, 128}}, {mx::float32},
+                  {256, heads, 1}, {128, 1, 1}, {{"R", rows}},
+                  std::nullopt, false, {})[0];
+}
+
+inline bool qualified(bool is_uv, int rows) {
+    if (rows < 4 || rows > 8) {
+        return false;
+    }
+    static thread_local std::array<std::array<std::optional<bool>, 5>, 2> cache{};
+    auto& slot = cache[is_uv ? 1 : 0][static_cast<size_t>(rows - 4)];
+    if (slot.has_value()) {
+        return *slot;
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        const PauseMlaAbsorbRowsDispatchCounter pause_probe;
+        constexpr int probe_heads = 16;
+        const int k = is_uv ? 512 : 128;
+        const int n = is_uv ? 128 : 512;
+        const uint32_t seed = 0x62613634u + static_cast<uint32_t>(is_uv ? 32 : 0) +
+            static_cast<uint32_t>(rows);
+        Array x = mx::random::normal({probe_heads, rows, k}, mx::float32, 0.0f, 0.5f,
+                                     mx::random::key(seed));
+        Array w = mx::random::normal({probe_heads, k, n}, mx::float32, 0.0f, 0.125f,
+                                     mx::random::key(seed + 100u));
+        Array ref = mx::squeeze(mx::matmul(mx::expand_dims(x, -2), mx::expand_dims(w, -3)), -2);
+        Array got = is_uv ? launch_uv(x, w) : launch_uk(x, w);
+        Array ref_c = mx::contiguous(ref);
+        Array got_c = mx::contiguous(got);
+        mx::eval(ref_c, got_c);
+        mx::synchronize(stream);
+        ok = ref_c.shape() == got_c.shape() && ref_c.nbytes() == got_c.nbytes() &&
+            std::memcmp(ref_c.data<uint8_t>(), got_c.data<uint8_t>(), ref_c.nbytes()) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    slot = ok;
+    return ok;
+}
+
+}  // namespace mla_absorb_detail
+
+// Multi-row (R in 4..8) single-read FP32 MLA key absorption:
+// x [H, R, 128] @ w_uk [H, 128, 512] -> [H, R, 512] at exact 0-ULP parity with M=1 GEMV.
+inline std::optional<Array> mla_absorb_uk_rows(const Array& x, const Array& w) {
+    if (!bailing_mla_absorb_rows_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::float32 || w.dtype() != mx::float32 ||
+        x.ndim() != 3 || w.ndim() != 3 ||
+        x.shape(0) < 16 || x.shape(0) != w.shape(0) ||
+        x.shape(1) < 4 || x.shape(1) > 8 ||
+        x.shape(2) != 128 || w.shape(1) != 128 || w.shape(2) != 512) {
+        return std::nullopt;
+    }
+    if (!mla_absorb_detail::qualified(false, x.shape(1))) {
+        return std::nullopt;
+    }
+    Array out = mla_absorb_detail::launch_uk(x, w);
+    if (!bailing_mla_absorb_rows_dispatch_counter_paused()) {
+        bailing_mla_absorb_rows_uk_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return out;
+}
+
+// Multi-row (R in 4..8) single-read FP32 MLA value unembedding:
+// x [H, R, 512] @ w_uv_t [H, 512, 128] -> [H, R, 128] at exact 0-ULP parity with M=1 GEMV.
+inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
+    if (!bailing_mla_absorb_rows_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::float32 || w.dtype() != mx::float32 ||
+        x.ndim() != 3 || w.ndim() != 3 ||
+        x.shape(0) < 16 || x.shape(0) != w.shape(0) ||
+        x.shape(1) < 4 || x.shape(1) > 8 ||
+        x.shape(2) != 512 || w.shape(1) != 512 || w.shape(2) != 128) {
+        return std::nullopt;
+    }
+    if (!mla_absorb_detail::qualified(true, x.shape(1))) {
+        return std::nullopt;
+    }
+    Array out = mla_absorb_detail::launch_uv(x, w);
+    if (!bailing_mla_absorb_rows_dispatch_counter_paused()) {
+        bailing_mla_absorb_rows_uv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return out;
 }
 
 }  // namespace vf::bailing

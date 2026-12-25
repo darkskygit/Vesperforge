@@ -817,6 +817,12 @@ inline Array row_exact_matmul(const Array& a, const Array& b, bool exact_rows) {
     if (!exact_rows || a.shape(-2) <= 1 || a.shape(-2) > 8) {
         return mx::matmul(a, b);
     }
+    if (auto fast = mla_absorb_uk_rows(a, b)) {
+        return std::move(*fast);
+    }
+    if (auto fast = mla_absorb_uv_rows(a, b)) {
+        return std::move(*fast);
+    }
     Array ac = a.flags().row_contiguous ? a : mx::contiguous(a);
     Array a4 = mx::expand_dims(ac, -2);
     Array b4 = b.ndim() == 2 ? b : mx::expand_dims(b, -3);

@@ -3793,6 +3793,7 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     const auto statistics = [] {
         return std::tuple{bailing_mla_kv_prep_dispatch_count(), bailing_fused_norm_dispatch_count(),
                           bailing_mla_decode_batch_dispatch_count(),
+                          bailing_mla_absorb_rows_dispatch_count(),
                           bailing_mtp_prefix_kv_batch_dispatch_count(),
                           fp8_linear_two_row_hits.load()};
     };
@@ -4726,6 +4727,137 @@ void test_moe_fast_epilogue_and_no_raw_p_0ulp() {
     std::cout << "PASS test_moe_fast_epilogue_and_no_raw_p_0ulp\n";
 }
 
+void test_verify_cohort_hoist_0ulp_and_counts() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    struct ScopedEnv {
+        const char* name;
+        std::string prev;
+        bool had = false;
+        explicit ScopedEnv(const char* n) : name(n) {
+            if (const char* cur = std::getenv(n)) {
+                had = true;
+                prev = cur;
+            }
+        }
+        void set(const char* v) { setenv(name, v, 1); }
+        ~ScopedEnv() {
+            if (had) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_heads = 16;
+    cfg.head_dim = 128;
+    cfg.kv_lora_rank = 512;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.v_head_dim = 128;
+    cfg.num_hidden_layers = 4;
+    cfg.layer_group_size = 4;
+    cfg.num_nextn_layers = 1;
+    cfg.kv_page_rows = 256;
+
+    uint64_t l_mla = 0;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_mla_layer(l)) ++l_mla;
+    }
+    check(l_mla > 0, "verify cohort hoist test requires >= 1 MLA layer");
+
+    BailingModel model = build_synth_model(cfg, 28601, false);
+    finish_weights(model, cfg.moe_inter_size);
+
+    constexpr int W = 4;
+    const std::array<std::vector<int32_t>, W> prompts{{
+        {1, 5, 9, 13, 17},
+        {2, 6, 10, 14, 18, 22, 26},
+        {3, 7, 11, 15, 19, 23, 27, 31, 35},
+        {4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44},
+    }};
+    std::vector<BailingSession> base_sessions;
+    base_sessions.reserve(W);
+    std::vector<PrefillLane> prefill_lanes;
+    prefill_lanes.reserve(W);
+    for (int i = 0; i < W; ++i) {
+        base_sessions.emplace_back(cfg, LatentKvMode::bf16);
+        base_sessions.back().mtp_enabled = true;
+    }
+    for (int i = 0; i < W; ++i) {
+        prefill_lanes.push_back({&base_sessions[static_cast<size_t>(i)], prompts[static_cast<size_t>(i)]});
+    }
+    Array pf = mx::argmax(forward_prefill_cohort(model, prefill_lanes, vf::precision::exact), -1);
+    mx::eval(pf);
+
+    std::vector<MtpDraftLane> draft_lanes;
+    draft_lanes.reserve(W);
+    std::array<int32_t, W> first_tokens{};
+    for (int i = 0; i < W; ++i) {
+        first_tokens[static_cast<size_t>(i)] = static_cast<int32_t>(pf.data<uint32_t>()[i]);
+        draft_lanes.push_back({&base_sessions[static_cast<size_t>(i)],
+                               &base_sessions[static_cast<size_t>(i)].last_hidden(),
+                               first_tokens[static_cast<size_t>(i)],
+                               base_sessions[static_cast<size_t>(i)].position() - 1});
+    }
+    const auto drafts = forward_mtp_draft_batch(model, draft_lanes);
+
+    std::array<std::vector<int32_t>, W> verify_tokens{};
+    for (int i = 0; i < W; ++i) {
+        verify_tokens[static_cast<size_t>(i)] = {
+            first_tokens[static_cast<size_t>(i)],
+            drafts[static_cast<size_t>(i)].draft_token,
+        };
+    }
+
+    std::vector<BailingSession> sess_on = base_sessions;
+    std::vector<BailingSession> sess_off = base_sessions;
+    std::vector<PrefillLane> lanes_on, lanes_off;
+    for (int i = 0; i < W; ++i) {
+        lanes_on.push_back({&sess_on[static_cast<size_t>(i)], verify_tokens[static_cast<size_t>(i)]});
+        lanes_off.push_back({&sess_off[static_cast<size_t>(i)], verify_tokens[static_cast<size_t>(i)]});
+    }
+
+    ScopedEnv hoist_env("VESPERFORGE_BAILING_MLA_COHORT_HOIST");
+    hoist_env.set("1");
+    const uint64_t uk_on0 = bailing_mla_absorb_rows_uk_dispatch_count();
+    const uint64_t uv_on0 = bailing_mla_absorb_rows_uv_dispatch_count();
+    const auto res_on = forward_mtp_verify_batch(model, lanes_on);
+    check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_on0 + l_mla,
+          "HOIST=1 W=4 (lane_len=2, R=8, H=16) must increment uk dispatch count by +L_mla");
+    check(bailing_mla_absorb_rows_uv_dispatch_count() == uv_on0 + l_mla,
+          "HOIST=1 W=4 (lane_len=2, R=8, H=16) must increment uv dispatch count by +L_mla");
+
+    hoist_env.set("0");
+    const uint64_t uk_off0 = bailing_mla_absorb_rows_uk_dispatch_count();
+    const uint64_t uv_off0 = bailing_mla_absorb_rows_uv_dispatch_count();
+    const auto res_off = forward_mtp_verify_batch(model, lanes_off);
+    check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_off0,
+          "HOIST=0 W=4 (lane_len=2) must keep uk dispatch count +0");
+    check(bailing_mla_absorb_rows_uv_dispatch_count() == uv_off0,
+          "HOIST=0 W=4 (lane_len=2) must keep uv dispatch count +0");
+
+    const auto exact_memcmp = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+            ac.nbytes() == bc.nbytes() &&
+            std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+    for (size_t i = 0; i < W; ++i) {
+        check(res_on[i].argmax == res_off[i].argmax &&
+                  res_on[i].emitted == res_off[i].emitted &&
+                  res_on[i].accepted_drafts == res_off[i].accepted_drafts &&
+                  res_on[i].kept_inputs == res_off[i].kept_inputs,
+              "HOIST=1 vs HOIST=0 verify outputs must match exactly");
+        check(exact_memcmp(sess_on[i].last_hidden(), sess_off[i].last_hidden()),
+              "HOIST=1 vs HOIST=0 last_hidden must be 0-ULP bit-exact");
+    }
+
+    std::cout << "PASS test_verify_cohort_hoist_0ulp_and_counts\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4766,6 +4898,7 @@ int main(int argc, char** argv) {
     test_kda_head128_cohort_and_epilogue_production_entrypoints();
     test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp();
     test_moe_fast_epilogue_and_no_raw_p_0ulp();
+    test_verify_cohort_hoist_0ulp_and_counts();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

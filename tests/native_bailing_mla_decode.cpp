@@ -1114,6 +1114,245 @@ void test_mla_decode_batch_0ulp_and_guards(std::mt19937& rng) {
     std::puts("PASS mla_decode_paged_2pass_batch 0-ULP, 4B-slice, qNaN/Inf isolation, and guards");
 }
 
+void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
+    struct ScopedEnv {
+        const char* name;
+        std::string prev;
+        bool had = false;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(n)) {
+                had = true;
+                prev = cur;
+            }
+            setenv(n, v, 1);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev = mx::default_device();
+        explicit ScopedDev(mx::Device d) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    constexpr int nope = 128;
+
+    // 1. R in 4..8 0-ULP parity and dispatch counter +1 across H in {16, 32, 64}.
+    for (int heads : {16, 32, 64}) {
+        const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
+        const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
+        mx::eval(w_uk, w_uv_t);
+        for (int r : {4, 5, 6, 7, 8}) {
+            const Array qn = random_array({heads, r, nope}, rng, 0.5f);
+            const Array ol = random_array({heads, r, latent}, rng, 0.5f);
+            mx::eval(qn, ol);
+
+            const uint64_t uk0 = bailing_mla_absorb_rows_uk_dispatch_count();
+            const uint64_t uv0 = bailing_mla_absorb_rows_uv_dispatch_count();
+            const Array got_uk = row_exact_matmul(qn, w_uk, true);
+            const Array got_uv = row_exact_matmul(ol, w_uv_t, true);
+            mx::eval(got_uk, got_uv);
+            check(bailing_mla_absorb_rows_uk_dispatch_count() == uk0 + 1u,
+                  "R>=4 uk row_exact_matmul must dispatch +1");
+            check(bailing_mla_absorb_rows_uv_dispatch_count() == uv0 + 1u,
+                  "R>=4 uv row_exact_matmul must dispatch +1");
+
+            Array ref_uk(0.0f), ref_uv(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_BAILING_MLA_ABSORB_ROWS", "0");
+                const uint64_t d0 = bailing_mla_absorb_rows_dispatch_count();
+                ref_uk = row_exact_matmul(qn, w_uk, true);
+                ref_uv = row_exact_matmul(ol, w_uv_t, true);
+                mx::eval(ref_uk, ref_uv);
+                check(bailing_mla_absorb_rows_dispatch_count() == d0,
+                      "VESPERFORGE_BAILING_MLA_ABSORB_ROWS=0 must dispatch +0");
+            }
+            check(bits_equal(got_uk, ref_uk),
+                  "mla_absorb_uk_rows 0-ULP mismatch H=" + std::to_string(heads) +
+                  " R=" + std::to_string(r));
+            check(bits_equal(got_uv, ref_uv),
+                  "mla_absorb_uv_rows 0-ULP mismatch H=" + std::to_string(heads) +
+                  " R=" + std::to_string(r));
+        }
+    }
+
+    // 2. Strict R=1..3 negative gate (+0 dispatches), plus R=9, H<16, and PauseMlaAbsorbRowsDispatchCounter.
+    {
+        constexpr int heads = 16;
+        const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
+        const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
+        mx::eval(w_uk, w_uv_t);
+        for (int r : {1, 2, 3, 9}) {
+            const Array qn = random_array({heads, r, nope}, rng, 0.5f);
+            const Array ol = random_array({heads, r, latent}, rng, 0.5f);
+            mx::eval(qn, ol);
+            const uint64_t d0 = bailing_mla_absorb_rows_dispatch_count();
+            check(!mla_absorb_uk_rows(qn, w_uk).has_value(), "R outside 4..8 must not dispatch uk");
+            check(!mla_absorb_uv_rows(ol, w_uv_t).has_value(), "R outside 4..8 must not dispatch uv");
+            const Array yk = row_exact_matmul(qn, w_uk, true);
+            const Array yv = row_exact_matmul(ol, w_uv_t, true);
+            mx::eval(yk, yv);
+            check(bailing_mla_absorb_rows_dispatch_count() == d0,
+                  "R=" + std::to_string(r) + " must keep absorb dispatch count +0");
+        }
+        for (int bad_h : {8, 15}) {
+            const Array w_uk_small = random_array({bad_h, nope, latent}, rng, 0.1f);
+            const Array w_uv_small = random_array({bad_h, latent, nope}, rng, 0.1f);
+            const Array qn_small = random_array({bad_h, 4, nope}, rng, 0.5f);
+            const Array ol_small = random_array({bad_h, 4, latent}, rng, 0.5f);
+            mx::eval(w_uk_small, w_uv_small, qn_small, ol_small);
+            const uint64_t d0 = bailing_mla_absorb_rows_dispatch_count();
+            check(!mla_absorb_uk_rows(qn_small, w_uk_small).has_value(),
+                  "H<16 must not dispatch uk");
+            check(!mla_absorb_uv_rows(ol_small, w_uv_small).has_value(),
+                  "H<16 must not dispatch uv");
+            const Array yk = row_exact_matmul(qn_small, w_uk_small, true);
+            const Array yv = row_exact_matmul(ol_small, w_uv_small, true);
+            mx::eval(yk, yv);
+            check(bailing_mla_absorb_rows_dispatch_count() == d0,
+                  "H=" + std::to_string(bad_h) + " must keep absorb dispatch count +0");
+        }
+        const Array qn4 = random_array({heads, 4, nope}, rng, 0.5f);
+        const Array ol4 = random_array({heads, 4, latent}, rng, 0.5f);
+        mx::eval(qn4, ol4);
+        const uint64_t p0 = bailing_mla_absorb_rows_dispatch_count();
+        {
+            const PauseMlaAbsorbRowsDispatchCounter pause;
+            auto ok = mla_absorb_uk_rows(qn4, w_uk);
+            auto ov = mla_absorb_uv_rows(ol4, w_uv_t);
+            check(ok.has_value() && ov.has_value(), "paused R=4 absorb calls must still run");
+            mx::eval(*ok, *ov);
+        }
+        check(bailing_mla_absorb_rows_dispatch_count() == p0,
+              "PauseMlaAbsorbRowsDispatchCounter must preserve dispatch count");
+    }
+
+    // 3. 1D flat 4-byte-offset slices (offset()==4u, uintptr_t%16==4u) on both x and w.
+    {
+        constexpr int heads = 16;
+        const int w_elems = heads * nope * latent;
+        Array w_uk_flat = random_array({w_elems + 4}, rng, 0.1f);
+        Array w_uv_flat = random_array({w_elems + 4}, rng, 0.1f);
+        mx::eval(w_uk_flat, w_uv_flat);
+        Array w_uk_4b = mx::reshape(mx::slice(w_uk_flat, {1}, {1 + w_elems}), {heads, nope, latent});
+        Array w_uv_4b = mx::reshape(mx::slice(w_uv_flat, {1}, {1 + w_elems}), {heads, latent, nope});
+        mx::eval(w_uk_4b, w_uv_4b);
+        check(w_uk_4b.flags().row_contiguous && w_uk_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(w_uk_4b.data<uint8_t>()) % 16u) == 4u,
+              "w_uk_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+        check(w_uv_4b.flags().row_contiguous && w_uv_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(w_uv_4b.data<uint8_t>()) % 16u) == 4u,
+              "w_uv_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+
+        for (int r : {4, 8}) {
+            const int qn_elems = heads * r * nope;
+            const int ol_elems = heads * r * latent;
+            Array qn_flat = random_array({qn_elems + 4}, rng, 0.5f);
+            Array ol_flat = random_array({ol_elems + 4}, rng, 0.5f);
+            mx::eval(qn_flat, ol_flat);
+            Array qn_4b = mx::reshape(mx::slice(qn_flat, {1}, {1 + qn_elems}), {heads, r, nope});
+            Array ol_4b = mx::reshape(mx::slice(ol_flat, {1}, {1 + ol_elems}), {heads, r, latent});
+            mx::eval(qn_4b, ol_4b);
+            check(qn_4b.flags().row_contiguous && qn_4b.offset() == 4u &&
+                      (reinterpret_cast<uintptr_t>(qn_4b.data<uint8_t>()) % 16u) == 4u,
+                  "qn_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+            check(ol_4b.flags().row_contiguous && ol_4b.offset() == 4u &&
+                      (reinterpret_cast<uintptr_t>(ol_4b.data<uint8_t>()) % 16u) == 4u,
+                  "ol_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+
+            auto got_uk = mla_absorb_uk_rows(qn_4b, w_uk_4b);
+            auto got_uv = mla_absorb_uv_rows(ol_4b, w_uv_4b);
+            check(got_uk.has_value() && got_uv.has_value(), "4B-offset absorb must dispatch");
+            mx::eval(*got_uk, *got_uv);
+
+            Array ref_uk(0.0f), ref_uv(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_BAILING_MLA_ABSORB_ROWS", "0");
+                ref_uk = row_exact_matmul(qn_4b, w_uk_4b, true);
+                ref_uv = row_exact_matmul(ol_4b, w_uv_4b, true);
+                mx::eval(ref_uk, ref_uv);
+            }
+            check(bits_equal(*got_uk, ref_uk), "4B-offset uk 0-ULP mismatch R=" + std::to_string(r));
+            check(bits_equal(*got_uv, ref_uv), "4B-offset uv 0-ULP mismatch R=" + std::to_string(r));
+        }
+    }
+
+    // 4. qNaN and +/-Inf row isolation across rows, plus CPU negative guard and dActive == 0 B.
+    {
+        constexpr int heads = 16;
+        constexpr int r = 8;
+        const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
+        const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
+        mx::eval(w_uk, w_uv_t);
+
+        std::vector<float> qn_host(static_cast<size_t>(heads * r * nope));
+        std::vector<float> ol_host(static_cast<size_t>(heads * r * latent));
+        for (size_t i = 0; i < qn_host.size(); ++i) {
+            qn_host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.04f;
+        }
+        for (size_t i = 0; i < ol_host.size(); ++i) {
+            ol_host[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.04f;
+        }
+        for (int h = 0; h < heads; ++h) {
+            qn_host[static_cast<size_t>((h * r + 1) * nope)] = std::numeric_limits<float>::quiet_NaN();
+            qn_host[static_cast<size_t>((h * r + 2) * nope)] = std::numeric_limits<float>::infinity();
+            qn_host[static_cast<size_t>((h * r + 2) * nope + 1)] = -std::numeric_limits<float>::infinity();
+            ol_host[static_cast<size_t>((h * r + 1) * latent)] = std::numeric_limits<float>::quiet_NaN();
+            ol_host[static_cast<size_t>((h * r + 2) * latent)] = std::numeric_limits<float>::infinity();
+            ol_host[static_cast<size_t>((h * r + 2) * latent + 1)] = -std::numeric_limits<float>::infinity();
+        }
+        const Array qn = Array(qn_host.data(), {heads, r, nope}, mx::float32);
+        const Array ol = Array(ol_host.data(), {heads, r, latent}, mx::float32);
+        mx::eval(qn, ol);
+
+        auto got_uk = mla_absorb_uk_rows(qn, w_uk);
+        auto got_uv = mla_absorb_uv_rows(ol, w_uv_t);
+        check(got_uk.has_value() && got_uv.has_value(), "qNaN/Inf test absorb must dispatch");
+        mx::eval(*got_uk, *got_uv);
+        for (int clean_r : {0, 3, 4, 5, 6, 7}) {
+            const Array got_uk_r = mx::slice(*got_uk, {0, clean_r, 0}, {heads, clean_r + 1, latent});
+            const Array got_uv_r = mx::slice(*got_uv, {0, clean_r, 0}, {heads, clean_r + 1, nope});
+            const Array ref_uk_r = mx::matmul(mx::slice(qn, {0, clean_r, 0}, {heads, clean_r + 1, nope}), w_uk);
+            const Array ref_uv_r = mx::matmul(mx::slice(ol, {0, clean_r, 0}, {heads, clean_r + 1, latent}), w_uv_t);
+            mx::eval(got_uk_r, got_uv_r, ref_uk_r, ref_uv_r);
+            check(mx::all(mx::isfinite(got_uk_r)).item<bool>() && mx::all(mx::isfinite(got_uv_r)).item<bool>(),
+                  "clean row must stay finite under qNaN/Inf siblings");
+            check(bits_equal(got_uk_r, ref_uk_r) && bits_equal(got_uv_r, ref_uv_r),
+                  "clean row must match singleton M=1 matmul at 0-ULP");
+        }
+
+        // CPU negative guard.
+        {
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t c0 = bailing_mla_absorb_rows_dispatch_count();
+            check(!mla_absorb_uk_rows(qn, w_uk).has_value() &&
+                      !mla_absorb_uv_rows(ol, w_uv_t).has_value(),
+                  "CPU device must skip mla_absorb_uk/uv_rows");
+            check(bailing_mla_absorb_rows_dispatch_count() == c0,
+                  "CPU device must keep absorb dispatch count +0");
+        }
+
+        // Active memory delta == 0 B after releasing temporary outputs.
+        mx::synchronize();
+        const size_t active_before = mx::get_active_memory();
+        {
+            auto ok = mla_absorb_uk_rows(qn, w_uk);
+            auto ov = mla_absorb_uv_rows(ol, w_uv_t);
+            check(ok.has_value() && ov.has_value(), "active-memory check absorb must dispatch");
+            mx::eval(*ok, *ov);
+            mx::synchronize();
+        }
+        const size_t active_after = mx::get_active_memory();
+        check(active_after == active_before,
+              "mla_absorb_rows leaked active memory: delta=" +
+                  std::to_string(static_cast<int64_t>(active_after) - static_cast<int64_t>(active_before)));
+    }
+
+    std::puts("PASS mla_absorb_uk/uv_rows R=4..8 0-ULP, 4B-slice, qNaN/Inf isolation, R=1..3/ENV/CPU guards, dActive=0B");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1136,6 +1375,7 @@ int main(int argc, char** argv) {
         test_mla_packed_qkv_0ulp_and_vram_parity();
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         test_mla_decode_batch_0ulp_and_guards(rng);
+        test_mla_absorb_rows_0ulp_and_guards(rng);
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
                              {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
