@@ -123,6 +123,7 @@ inline Array lane_matmul(const Array& x, const Array& transposed) {
 struct MlaHoistStatus {
     bool probed = false;
     bool enabled = false;
+    bool absorb_bf16_rows = false;
 };
 
 inline thread_local std::array<uint64_t, max_batch_lanes + 1> mla_hoisted_layers{};
@@ -268,6 +269,17 @@ inline const MlaHoistStatus& mla_hoist_status(const Weights& w, const std::strin
                 failed += " part" + std::to_string(i);
             }
         }
+        if (failed.empty()) {
+            const auto key_fast = mla_absorb_bf16_rows_dispatch(q, key_weight, false, false);
+            const auto val_fast = mla_absorb_bf16_rows_dispatch(attended, value_weight, true, false);
+            const bool key_ok = key_fast.has_value() &&
+                glm_g6::same_bits(*key_fast, mx::reshape(batched[3], {lanes, heads, rank}));
+            const bool val_ok = val_fast.has_value() &&
+                glm_g6::same_bits(*val_fast, batched[4]);
+            absorb_bf16_rows_qualified_cache()[0] = key_ok;
+            absorb_bf16_rows_qualified_cache()[1] = val_ok;
+            status.absorb_bf16_rows = key_ok && val_ok;
+        }
     } catch (const std::exception& error) {
         failed += std::string(" error: ") + error.what();
     }
@@ -295,8 +307,11 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
     if (!packed) {
         prepare_mla_weights(w, params.absorb_key[layer], params.absorb_value[layer], prefix);
     }
-    const bool hoist = !packed && glm_decode_profile::exact_fp32() &&
-        mla_hoist_status(w, prefix, *params.absorb_key[layer], *params.absorb_value[layer]).enabled;
+    const MlaHoistStatus hoist_status = !packed
+        ? mla_hoist_status(w, prefix, *params.absorb_key[layer], *params.absorb_value[layer])
+        : MlaHoistStatus{};
+    const bool hoist = !packed && glm_decode_profile::exact_fp32() && hoist_status.enabled;
+    const bool absorb_rows = hoist && hoist_status.absorb_bf16_rows;
     const auto q_a = linear(x, prefix + "q_a_proj");
     const auto& q_norm = w.get(prefix + "q_a_layernorm.weight");
     const auto& kv_norm = w.get(prefix + "kv_a_layernorm.weight");
@@ -311,7 +326,14 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
     if (hoist) {
         kv_all = mx::fast::rms_norm(kv_a, kv_norm, eps);
         gate_all = lane_matmul(x, gate_t);
-        embedded_all = mx::matmul(mx::reshape(q, {width, heads, 1, q_dim}), *params.absorb_key[layer]);
+        if (absorb_rows) {
+            if (auto fast = mla_absorb_bf16_rows(q, *params.absorb_key[layer], false)) {
+                embedded_all = mx::expand_dims(std::move(*fast), 2);
+            }
+        }
+        if (!embedded_all) {
+            embedded_all = mx::matmul(mx::reshape(q, {width, heads, 1, q_dim}), *params.absorb_key[layer]);
+        }
     }
 
     // Only sparse lanes consume these projections. Build them once on first use.
@@ -369,10 +391,19 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
             std::span<Rows* const>(pool_caches.data(), width),
             std::span<const int>(pasts.data(), width),
             1, decode.defer_sparse());
-        auto projected = mx::matmul(mx::expand_dims(attended_all, 2),
-                                    mx::swapaxes(*params.absorb_value[layer], -1, -2));
+        auto projected = [&] {
+            if (absorb_rows) {
+                if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value[layer], true)) {
+                    return std::move(*fast);
+                }
+            }
+            return mx::reshape(
+                mx::matmul(mx::expand_dims(attended_all, 2),
+                           mx::swapaxes(*params.absorb_value[layer], -1, -2)),
+                {width, heads * q_dim});
+        }();
         ++mla_hoisted_layers[width];
-        return linear(mx::reshape(projected, {width, heads * q_dim}), prefix + "o_proj");
+        return linear(projected, prefix + "o_proj");
     }
     std::vector<Array> attended;
     for (int r = 0; r < width; ++r) {
@@ -383,10 +414,19 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
                                          caches[r][layer], decode.defer_sparse(), 1, false, true,
                                          indices(r)));
     }
-    auto projected = mx::matmul(mx::stack(attended, 0),
-                                mx::swapaxes(*params.absorb_value[layer], -1, -2));
+    auto stacked = mx::stack(attended, 0);
+    auto projected = [&] {
+        if (absorb_rows) {
+            if (auto fast = mla_absorb_bf16_rows(stacked, *params.absorb_value[layer], true)) {
+                return std::move(*fast);
+            }
+        }
+        return mx::reshape(
+            mx::matmul(stacked, mx::swapaxes(*params.absorb_value[layer], -1, -2)),
+            {width, heads * q_dim});
+    }();
     ++mla_hoisted_layers[width];
-    return linear(mx::reshape(projected, {width, heads * q_dim}), prefix + "o_proj");
+    return linear(projected, prefix + "o_proj");
 }
 
 inline Array batch_shared_expert(const Weights& w, const std::string& name, const Array& x) {

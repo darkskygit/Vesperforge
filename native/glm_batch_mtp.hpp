@@ -240,8 +240,11 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
     if (!packed) {
         prepare_mla_weights(w, key, value, p);
     }
-    const bool hoist = !packed && glm_decode_profile::exact_fp32() &&
-        mla_hoist_status(w, p, *key, *value).enabled;
+    const MlaHoistStatus hoist_status = !packed
+        ? mla_hoist_status(w, p, *key, *value)
+        : MlaHoistStatus{};
+    const bool hoist = !packed && glm_decode_profile::exact_fp32() && hoist_status.enabled;
+    const bool absorb_rows = hoist && hoist_status.absorb_bf16_rows;
     const auto norm_rows = [&](const Array& x, const Array& weight) {
         const auto norm = [&](const Array& row) { return mx::fast::rms_norm(row, weight, eps); };
         return hoist ? norm(x) : map_rows(x, [&](int, const Array& row) { return norm(row); });
@@ -277,6 +280,11 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
 
     const auto queries_all = [&] {
         if (hoist) {
+            if (absorb_rows) {
+                if (auto fast = mla_absorb_bf16_rows(q, *key, false)) {
+                    return std::move(*fast);
+                }
+            }
             return mx::reshape(
                 mx::matmul(mx::reshape(q, {rows, heads, 1, q_dim}), *key),
                 {rows, heads, rank});
@@ -387,6 +395,11 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
     }();
     auto values = [&] {
         if (hoist) {
+            if (absorb_rows) {
+                if (auto fast = mla_absorb_bf16_rows(attended_all, *value, true)) {
+                    return std::move(*fast);
+                }
+            }
             auto projected = mx::matmul(mx::expand_dims(attended_all, 2),
                                         mx::swapaxes(*value, -1, -2));
             return mx::reshape(projected, {rows, heads * q_dim});
@@ -776,8 +789,11 @@ inline void draft_batch(const Weights& w, Parameters& params,
     if (!packed) {
         prepare_mla_weights(w, params.absorb_key, params.absorb_value, attention);
     }
-    const bool hoist = !packed && glm_decode_profile::exact_fp32() &&
-        mla_hoist_status(w, attention, *params.absorb_key, *params.absorb_value).enabled;
+    const MlaHoistStatus hoist_status = !packed
+        ? mla_hoist_status(w, attention, *params.absorb_key, *params.absorb_value)
+        : MlaHoistStatus{};
+    const bool hoist = !packed && glm_decode_profile::exact_fp32() && hoist_status.enabled;
+    const bool absorb_rows = hoist && hoist_status.absorb_bf16_rows;
     const auto norm_rows = [&](const Array& val, const Array& weight) {
         const auto apply = [&](const Array& row) { return mx::fast::rms_norm(row, weight, eps); };
         return hoist ? apply(val) : map_rows(val, [&](int, const Array& row) { return apply(row); });
@@ -806,6 +822,11 @@ inline void draft_batch(const Weights& w, Parameters& params,
 
     const auto embedded_all = [&] {
         if (hoist) {
+            if (absorb_rows) {
+                if (auto fast = mla_absorb_bf16_rows(q, *params.absorb_key, false)) {
+                    return mx::expand_dims(std::move(*fast), 2);
+                }
+            }
             return mx::matmul(mx::reshape(q, {d_rows, heads, 1, q_dim}), *params.absorb_key);
         }
         std::vector<Array> parts;
@@ -862,6 +883,11 @@ inline void draft_batch(const Weights& w, Parameters& params,
                 std::span<const int>(pasts.data(), count),
                 1, schedule.defer_sparse());
             if (hoist) {
+                if (absorb_rows) {
+                    if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value, true)) {
+                        return std::move(*fast);
+                    }
+                }
                 auto projected = mx::matmul(
                     mx::expand_dims(attended_all, 2),
                     mx::swapaxes(*params.absorb_value, -1, -2));
@@ -898,8 +924,14 @@ inline void draft_batch(const Weights& w, Parameters& params,
             attended_rows.push_back(std::move(out));
         }
         if (hoist) {
+            auto stacked = mx::stack(std::move(attended_rows), 0);
+            if (absorb_rows) {
+                if (auto fast = mla_absorb_bf16_rows(stacked, *params.absorb_value, true)) {
+                    return std::move(*fast);
+                }
+            }
             auto projected = mx::matmul(
-                mx::stack(std::move(attended_rows), 0),
+                stacked,
                 mx::swapaxes(*params.absorb_value, -1, -2));
             return mx::reshape(projected, {d_rows, heads * q_dim});
         }
@@ -952,6 +984,7 @@ inline void prewarm_batch_shapes(Weights& w) {
         const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
         const FastSelectCounts select = fast_select_counts;
         const glm_mla_decode_sdpa::Counts sdpa = glm_mla_decode_sdpa::counts;
+        const AbsorbBf16RowsCounts absorb = absorb_bf16_rows_counts;
         ~CounterGuard() {
             fuse_kernel_calls = fuse;
             fast_hot_weight_calls = fast_hot;
@@ -959,12 +992,36 @@ inline void prewarm_batch_shapes(Weights& w) {
             clamped_swiglu_kernel_calls = swiglu_calls;
             fast_select_counts = select;
             glm_mla_decode_sdpa::counts = sdpa;
+            absorb_bf16_rows_counts = absorb;
         }
     } counter_guard;
 
     // Compile single-row decode pipelines and held-buffer append copies at load instead of
     // lazily during the first single-lane decode step.
     prewarm_decode(w);
+    // Prewarm multi-row BF16 MLA key/value absorption pipelines for R in {2, 3, 4, 6, 8}.
+    try {
+        const auto dummy_w = glm_proj::random_rows({heads, q_dim, rank}, 0x6d7470c0u);
+        mx::eval(dummy_w);
+        std::vector<Array> absorb_out;
+        for (int r : {2, 3, 4, 6, 8}) {
+            const auto q_in = glm_proj::random_rows({r, heads, q_dim}, 0x6d7470c1u + r);
+            const auto v_in = glm_proj::random_rows({r, heads, rank}, 0x6d7470d1u + r);
+            mx::eval(q_in, v_in);
+            if (auto ok = mla_absorb_bf16_rows(q_in, dummy_w, false)) {
+                absorb_out.push_back(std::move(*ok));
+            }
+            if (auto ov = mla_absorb_bf16_rows(v_in, dummy_w, true)) {
+                absorb_out.push_back(std::move(*ov));
+            }
+        }
+        if (!absorb_out.empty()) {
+            mx::eval(std::move(absorb_out));
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM absorb_bf16_rows prewarm skipped: %s\n",
+                     error.what());
+    }
     // Prewarm batched multi-lane sparse pool selector (rows_per_lane 1 and 2, BF16 and FP32
     // banks) and batched sparse MLA decode SDPA so narrowing across W=4..2 builds no pipelines.
     try {

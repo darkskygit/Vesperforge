@@ -241,6 +241,11 @@ inline std::array<std::optional<bool>, 8>& select_decode_batch_qualified_cache()
     return qualified;
 }
 
+inline std::array<std::optional<bool>, 2>& absorb_bf16_rows_qualified_cache() {
+    static thread_local std::array<std::optional<bool>, 2> qualified;
+    return qualified;
+}
+
 inline bool& prewarm_decode_done() {
     static thread_local bool done = false;
     return done;
@@ -250,6 +255,7 @@ inline void purge_tls_caches() {
     fp32_weight_cache().clear();
     select_decode_qualified_cache().fill(std::nullopt);
     select_decode_batch_qualified_cache().fill(std::nullopt);
+    absorb_bf16_rows_qualified_cache().fill(std::nullopt);
     prewarm_decode_done() = false;
 }
 
@@ -2650,6 +2656,164 @@ inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weig
         }
         mx::eval(*key_weight,*value_weight);
     }
+}
+
+// Set VESPERFORGE_GLM_ABSORB_BF16_ROWS=0 to keep stock 4D matmul for multi-row BF16
+// MLA key and value absorption.
+inline bool absorb_bf16_rows_enabled() {
+    const char* value = std::getenv("VESPERFORGE_GLM_ABSORB_BF16_ROWS");
+    return !(value && std::string_view(value) == "0");
+}
+
+struct AbsorbBf16RowsCounts {
+    uint64_t key_calls = 0;
+    uint64_t value_calls = 0;
+    uint64_t total_calls = 0;
+};
+inline thread_local AbsorbBf16RowsCounts absorb_bf16_rows_counts;
+
+// Multi-row BF16 MLA key/value absorption for R in [2, 8].
+//   value == false: x [R, 64, 128] or [R, 64*128], w [64, 128, 512] -> [R, 64, 512]
+//   value == true : x [R, 64, 512] or [R, 64, 1, 512], w [64, 128, 512] -> [R, 64 * 128]
+// Reads each 8 MiB head weight once across all R rows with 3 Metal buffers, 0 B TG SRAM,
+// 4B-alignment-safe packed_bfloat4 loads, and exact MLX FP32 fma + simd_shuffle_down order.
+inline std::optional<Array> mla_absorb_bf16_rows_dispatch(
+    const Array& x, const Array& w, bool value, bool count) {
+    if (mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 || w.dtype() != mx::bfloat16 ||
+        w.ndim() != 3 || w.shape(0) != heads || w.shape(1) != q_dim || w.shape(2) != rank) {
+        return std::nullopt;
+    }
+    int rows = 0;
+    if (!value) {
+        if (x.ndim() == 3 && x.shape(1) == heads && x.shape(2) == q_dim) {
+            rows = x.shape(0);
+        } else if (x.ndim() == 2 && x.shape(1) == heads * q_dim) {
+            rows = x.shape(0);
+        } else {
+            return std::nullopt;
+        }
+    } else {
+        if (x.ndim() == 3 && x.shape(1) == heads && x.shape(2) == rank) {
+            rows = x.shape(0);
+        } else if (x.ndim() == 4 && x.shape(1) == heads && x.shape(2) == 1 && x.shape(3) == rank) {
+            rows = x.shape(0);
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (rows < 2 || rows > 8) {
+        return std::nullopt;
+    }
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    if (!value) {
+        static const auto key_kernel = vf::metal_kernel(
+            "vf_glm_absorb_key_bf16_rows", {"x", "w"}, {"out"}, R"metal(
+            const uint h = threadgroup_position_in_grid.y;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint n_lane = lane & 3u;
+            const uint k_lane = lane >> 2u;
+            const uint n4 = threadgroup_position_in_grid.x * 16u + sg * 4u + n_lane;
+            const device packed_bfloat4* wp =
+                (const device packed_bfloat4*)(w + size_t(h) * 131072ul);
+            float4 acc[R];
+            for (uint r = 0; r < R; ++r) {
+                acc[r] = float4(0.0f);
+            }
+            for (uint step = 0; step < 8u; ++step) {
+                const uint kb = step * 32u + k_lane * 4u;
+                for (uint dk = 0; dk < 4u; ++dk) {
+                    const uint k = kb + dk;
+                    const float4 wv = float4(wp[size_t(k) * 128ul + size_t(n4)]);
+                    for (uint r = 0; r < R; ++r) {
+                        const float xv =
+                            float(x[(size_t(r) * 64ul + size_t(h)) * 256ul + size_t(k)]);
+                        acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                    }
+                }
+            }
+            for (uint r = 0; r < R; ++r) {
+                float4 v = acc[r];
+                v += simd_shuffle_down(v, 16);
+                v += simd_shuffle_down(v, 8);
+                v += simd_shuffle_down(v, 4);
+                if (k_lane == 0u) {
+                    device packed_bfloat4* op =
+                        (device packed_bfloat4*)(out + (size_t(r) * 64ul + size_t(h)) * 512ul);
+                    op[n4] = packed_bfloat4(bfloat16_t(v[0]), bfloat16_t(v[1]),
+                                            bfloat16_t(v[2]), bfloat16_t(v[3]));
+                }
+            }
+            )metal");
+        auto out = key_kernel({xc, wc}, {{rows, heads, rank}}, {mx::bfloat16},
+                              {1024, heads, 1}, {128, 1, 1}, {{"R", rows}},
+                              std::nullopt, false, {})[0];
+        if (count) {
+            ++absorb_bf16_rows_counts.key_calls;
+            ++absorb_bf16_rows_counts.total_calls;
+        }
+        return out;
+    }
+    static const auto val_kernel = vf::metal_kernel(
+        "vf_glm_absorb_val_bf16_rows", {"x", "w"}, {"out"}, R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n = threadgroup_position_in_grid.x * 4u + sg;
+        const device packed_bfloat4* wp =
+            (const device packed_bfloat4*)(w + (size_t(h) * 256ul + size_t(n)) * 512ul);
+        float acc[R];
+        for (uint r = 0; r < R; ++r) {
+            acc[r] = 0.0f;
+        }
+        for (uint step = 0; step < 4u; ++step) {
+            const uint k4 = step * 32u + lane;
+            const float4 wv = float4(wp[k4]);
+            for (uint r = 0; r < R; ++r) {
+                const device packed_bfloat4* xp =
+                    (const device packed_bfloat4*)(x + (size_t(r) * 64ul + size_t(h)) * 512ul);
+                const float4 xv = float4(xp[k4]);
+                float t = acc[r];
+                t = metal::fma(wv[0], xv[0], t);
+                t = metal::fma(wv[1], xv[1], t);
+                t = metal::fma(wv[2], xv[2], t);
+                t = metal::fma(wv[3], xv[3], t);
+                acc[r] = t;
+            }
+        }
+        for (uint r = 0; r < R; ++r) {
+            float v = acc[r];
+            v += simd_shuffle_down(v, 16);
+            v += simd_shuffle_down(v, 8);
+            v += simd_shuffle_down(v, 4);
+            v += simd_shuffle_down(v, 2);
+            v += simd_shuffle_down(v, 1);
+            if (lane == 0u) {
+                out[(size_t(r) * 64ul + size_t(h)) * 256ul + size_t(n)] = bfloat16_t(v);
+            }
+        }
+        )metal");
+    auto out = val_kernel({xc, wc}, {{rows, heads * q_dim}}, {mx::bfloat16},
+                          {8192, heads, 1}, {128, 1, 1}, {{"R", rows}},
+                          std::nullopt, false, {})[0];
+    if (count) {
+        ++absorb_bf16_rows_counts.value_calls;
+        ++absorb_bf16_rows_counts.total_calls;
+    }
+    return out;
+}
+
+inline std::optional<Array> mla_absorb_bf16_rows(const Array& x, const Array& w, bool value) {
+    if (!absorb_bf16_rows_enabled()) {
+        return std::nullopt;
+    }
+    const auto& qualified = absorb_bf16_rows_qualified_cache()[value ? 1 : 0];
+    if (qualified.has_value() && !*qualified) {
+        return std::nullopt;
+    }
+    return mla_absorb_bf16_rows_dispatch(x, w, value, true);
 }
 
 inline Array mla_index_weights(const Array& weights) {

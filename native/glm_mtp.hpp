@@ -855,6 +855,7 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_dense = dense_stock_m4_projection_calls;
     const auto saved_kda = glm_kda_decode::counts;
     const auto saved_hoisted = mla_hoisted_layers;
+    const auto saved_absorb = absorb_bf16_rows_counts;
     const auto saved_router = glm_router::counters;
     const auto saved_moe = glm_decode_moe::counts;
     const auto saved_moe_v2 = glm_decode_moe::v2_counts;
@@ -930,7 +931,16 @@ inline void prewarm_pair(Weights& w) {
             if (i == 3 && !packed_kv_b(w, p) && (w.has(p + "kv_b_proj.weight") || split_mla_heads(w, p))) {
                 std::optional<Array> key, value;
                 prepare_mla_weights(w, key, value, p);
-                mla_hoist_status(w, p, *key, *value);
+                const auto& status = mla_hoist_status(w, p, *key, *value);
+                if (status.absorb_bf16_rows) {
+                    const auto q2 = glm_proj::random_rows({2, heads, q_dim}, 0x6d74703bu);
+                    const auto v2 = glm_proj::random_rows({2, heads, rank}, 0x6d74703cu);
+                    mx::eval(q2, v2);
+                    std::vector<Array> out;
+                    if (auto ok = mla_absorb_bf16_rows(q2, *key, false)) out.push_back(std::move(*ok));
+                    if (auto ov = mla_absorb_bf16_rows(v2, *value, true)) out.push_back(std::move(*ov));
+                    if (!out.empty()) mx::eval(std::move(out));
+                }
             }
         }
         if (auto* hook = batch_prewarm_hook()) {
@@ -953,6 +963,7 @@ inline void prewarm_pair(Weights& w) {
     dense_stock_m4_projection_calls = saved_dense;
     glm_kda_decode::counts = saved_kda;
     mla_hoisted_layers = saved_hoisted;
+    absorb_bf16_rows_counts = saved_absorb;
     glm_router::counters = saved_router;
     glm_decode_moe::counts = saved_moe;
     glm_decode_moe::v2_counts = saved_moe_v2;
@@ -1010,8 +1021,11 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
                 if (!packed) {
                     prepare_mla_weights(w, key, value, p);
                 }
-                const bool hoist = !packed && glm_decode_profile::exact_fp32() &&
-                    mla_hoist_status(w, p, *key, *value).enabled;
+                const MlaHoistStatus hoist_status = !packed
+                    ? mla_hoist_status(w, p, *key, *value)
+                    : MlaHoistStatus{};
+                const bool hoist = !packed && glm_decode_profile::exact_fp32() && hoist_status.enabled;
+                const bool absorb_rows = hoist && hoist_status.absorb_bf16_rows;
                 const auto norm_rows = [&](const Array& x, const Array& weight) {
                     const auto norm = [&](const Array& row) { return mx::fast::rms_norm(row, weight, eps); };
                     return hoist ? norm(x) : map_rows(x, [&](int, const Array& row) { return norm(row); });
@@ -1050,6 +1064,11 @@ inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm
 
                 // Preserve singleton head contractions and their accumulation order.
                 const auto project = [&](const Array& rows, bool unembed) -> Array {
+                    if (absorb_rows) {
+                        if (auto fast = mla_absorb_bf16_rows(rows, unembed ? *value : *key, unembed)) {
+                            return std::move(*fast);
+                        }
+                    }
                     const int width = unembed ? rank : q_dim;
                     auto parts = mx::split(rows, 2, 0);
                     auto part0 = mx::reshape(parts[0], {heads, 1, width});

@@ -1446,6 +1446,10 @@ void test_narrowing_batch_builds_no_pipeline() {
               std::string(phase) + ": fast_select_counts polluted");
         check(glm_mla_decode_sdpa::counts.calls == 0,
               std::string(phase) + ": glm_mla_decode_sdpa::counts polluted");
+        check(glm::absorb_bf16_rows_counts.total_calls == 0 &&
+              glm::absorb_bf16_rows_counts.key_calls == 0 &&
+              glm::absorb_bf16_rows_counts.value_calls == 0,
+              std::string(phase) + ": absorb_bf16_rows_counts polluted");
     };
     check_zero_counters("after load prewarm");
 
@@ -2144,6 +2148,175 @@ void test_rotated_shared_moe() {
     std::printf("PASS rotated_shared_moe (0 ULP, counters, special values, fallbacks)\n");
 }
 
+void test_mla_absorb_bf16_rows() {
+    unsetenv("VESPERFORGE_GLM_ABSORB_BF16_ROWS");
+    glm::purge_tls_caches();
+
+    // (a) 1D flat slice with offset()==4u and uintptr_t%16u==4u + counter +1 + ENV=0 0-ULP.
+    auto make_4b_aligned = [](mx::Shape shape, uint64_t seed) {
+        int total = 1;
+        for (int d : shape) {
+            total *= d;
+        }
+        auto flat = mx::astype(
+            mx::random::normal({total + 2}, mx::float32, 0.f, 1.f, mx::random::key(seed)),
+            mx::bfloat16);
+        auto view = mx::reshape(mx::slice(flat, {2}, {total + 2}), shape);
+        mx::eval(view);
+        const auto addr = reinterpret_cast<std::uintptr_t>(view.data<mx::bfloat16_t>());
+        check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+              "4B-aligned fixture must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+        return view;
+    };
+
+    const auto key_w_4b = make_4b_aligned({glm::heads, glm::q_dim, glm::rank}, 0x61627301u);
+    const auto val_w_4b = make_4b_aligned({glm::heads, glm::q_dim, glm::rank}, 0x61627302u);
+    for (int r : {2, 3, 4, 6, 8}) {
+        const auto q_4b = make_4b_aligned({r, glm::heads, glm::q_dim}, 0x61627310u + r);
+        const auto a_4b = make_4b_aligned({r, glm::heads, glm::rank}, 0x61627320u + r);
+
+        const uint64_t k_before = glm::absorb_bf16_rows_counts.key_calls;
+        const uint64_t v_before = glm::absorb_bf16_rows_counts.value_calls;
+        const uint64_t t_before = glm::absorb_bf16_rows_counts.total_calls;
+        auto opt_k = glm::mla_absorb_bf16_rows(q_4b, key_w_4b, false);
+        check(opt_k.has_value(), "mla_absorb_bf16_rows key must accept 4B-aligned R=" + std::to_string(r));
+        check(glm::absorb_bf16_rows_counts.key_calls == k_before + 1 &&
+              glm::absorb_bf16_rows_counts.total_calls == t_before + 1,
+              "mla_absorb_bf16_rows key counter must increment by 1");
+        auto opt_v = glm::mla_absorb_bf16_rows(a_4b, val_w_4b, true);
+        check(opt_v.has_value(), "mla_absorb_bf16_rows value must accept 4B-aligned R=" + std::to_string(r));
+        check(glm::absorb_bf16_rows_counts.value_calls == v_before + 1 &&
+              glm::absorb_bf16_rows_counts.total_calls == t_before + 2,
+              "mla_absorb_bf16_rows value counter must increment by 1");
+
+        setenv("VESPERFORGE_GLM_ABSORB_BF16_ROWS", "0", 1);
+        check(!glm::mla_absorb_bf16_rows(q_4b, key_w_4b, false).has_value(),
+              "ENV=0 must disable key mla_absorb_bf16_rows");
+        check(!glm::mla_absorb_bf16_rows(a_4b, val_w_4b, true).has_value(),
+              "ENV=0 must disable value mla_absorb_bf16_rows");
+        check(glm::absorb_bf16_rows_counts.total_calls == t_before + 2,
+              "ENV=0 must not increment counters");
+        unsetenv("VESPERFORGE_GLM_ABSORB_BF16_ROWS");
+
+        auto ref_k = mx::reshape(
+            mx::matmul(mx::reshape(q_4b, {r, glm::heads, 1, glm::q_dim}), key_w_4b),
+            {r, glm::heads, glm::rank});
+        auto ref_v = mx::reshape(
+            mx::matmul(mx::reshape(a_4b, {r, glm::heads, 1, glm::rank}),
+                       mx::swapaxes(val_w_4b, -1, -2)),
+            {r, glm::heads * glm::q_dim});
+        mx::eval(*opt_k, *opt_v, ref_k, ref_v);
+        compare_bits(*opt_k, ref_k, "mla_absorb_bf16_rows 4B-aligned key R=" + std::to_string(r));
+        compare_bits(*opt_v, ref_v, "mla_absorb_bf16_rows 4B-aligned val R=" + std::to_string(r));
+    }
+
+    // (b) R==0, R==1, R==9, dtype and shape guards.
+    const uint64_t guard_before = glm::absorb_bf16_rows_counts.total_calls;
+    for (int bad_r : {0, 1, 9}) {
+        auto q_bad = mx::zeros({bad_r, glm::heads, glm::q_dim}, mx::bfloat16);
+        auto a_bad = mx::zeros({bad_r, glm::heads, glm::rank}, mx::bfloat16);
+        check(!glm::mla_absorb_bf16_rows(q_bad, key_w_4b, false).has_value(),
+              "key must reject R=" + std::to_string(bad_r));
+        check(!glm::mla_absorb_bf16_rows(a_bad, val_w_4b, true).has_value(),
+              "value must reject R=" + std::to_string(bad_r));
+    }
+    check(!glm::mla_absorb_bf16_rows(mx::zeros({4, glm::heads, glm::q_dim}, mx::float32),
+                                     key_w_4b, false).has_value(),
+          "must reject float32 input");
+    check(!glm::mla_absorb_bf16_rows(mx::zeros({4, glm::heads, glm::q_dim}, mx::bfloat16),
+                                     mx::zeros({glm::heads, glm::q_dim, 256}, mx::bfloat16),
+                                     false).has_value(),
+          "must reject non-512 rank weight");
+    check(glm::absorb_bf16_rows_counts.total_calls == guard_before,
+          "rejected calls must not increment counters");
+
+    // (c) Row isolation with qNaN, +Inf, -Inf, 0x0001 (subnormal), -0.0, and finite row.
+    auto fill_special_rows = [](int inner_dim, uint64_t seed) {
+        constexpr int R = 6;
+        auto base = mx::astype(
+            mx::random::normal({R, glm::heads, inner_dim}, mx::float32, 0.f, 0.5f, mx::random::key(seed)),
+            mx::bfloat16);
+        mx::eval(base);
+        std::vector<uint16_t> bits(base.size());
+        std::memcpy(bits.data(), base.data<uint16_t>(), bits.size() * sizeof(uint16_t));
+        const size_t row_elems = static_cast<size_t>(glm::heads) * static_cast<size_t>(inner_dim);
+        std::fill_n(bits.data() + 0 * row_elems, row_elems, uint16_t{0x7fc0});  // qNaN
+        std::fill_n(bits.data() + 1 * row_elems, row_elems, uint16_t{0x7f80});  // +Inf
+        std::fill_n(bits.data() + 2 * row_elems, row_elems, uint16_t{0xff80});  // -Inf
+        std::fill_n(bits.data() + 3 * row_elems, row_elems, uint16_t{0x0001});  // min subnormal
+        std::fill_n(bits.data() + 4 * row_elems, row_elems, uint16_t{0x8000});  // -0.0
+        auto raw = Array(bits.data(), {R, glm::heads, inner_dim}, mx::uint16);
+        auto out = mx::view(raw, mx::bfloat16);
+        mx::eval(out);
+        return out;
+    };
+    const auto q_sp = fill_special_rows(glm::q_dim, 0x61627330u);
+    const auto a_sp = fill_special_rows(glm::rank, 0x61627331u);
+    auto opt_ksp = glm::mla_absorb_bf16_rows(q_sp, key_w_4b, false);
+    auto opt_vsp = glm::mla_absorb_bf16_rows(a_sp, val_w_4b, true);
+    check(opt_ksp.has_value() && opt_vsp.has_value(), "special-value rows must dispatch");
+    auto ref_ksp = mx::reshape(
+        mx::matmul(mx::reshape(q_sp, {6, glm::heads, 1, glm::q_dim}), key_w_4b),
+        {6, glm::heads, glm::rank});
+    auto ref_vsp = mx::reshape(
+        mx::matmul(mx::reshape(a_sp, {6, glm::heads, 1, glm::rank}),
+                   mx::swapaxes(val_w_4b, -1, -2)),
+        {6, glm::heads * glm::q_dim});
+    mx::eval(*opt_ksp, *opt_vsp, ref_ksp, ref_vsp);
+    for (int r : {3, 4, 5}) {
+        compare_bits(mx::slice(*opt_ksp, {r, 0, 0}, {r + 1, glm::heads, glm::rank}),
+                     mx::slice(ref_ksp, {r, 0, 0}, {r + 1, glm::heads, glm::rank}),
+                     "special key row " + std::to_string(r));
+        compare_bits(mx::slice(*opt_vsp, {r, 0}, {r + 1, glm::heads * glm::q_dim}),
+                     mx::slice(ref_vsp, {r, 0}, {r + 1, glm::heads * glm::q_dim}),
+                     "special val row " + std::to_string(r));
+    }
+    auto k_row5 = mx::astype(mx::slice(*opt_ksp, {5, 0, 0}, {6, glm::heads, glm::rank}), mx::float32);
+    auto v_row5 = mx::astype(mx::slice(*opt_vsp, {5, 0}, {6, glm::heads * glm::q_dim}), mx::float32);
+    mx::eval(k_row5, v_row5);
+    for (size_t i = 0; i < k_row5.size(); ++i) {
+        check(std::isfinite(k_row5.data<float>()[i]), "key finite row 5 contaminated");
+    }
+    for (size_t i = 0; i < v_row5.size(); ++i) {
+        check(std::isfinite(v_row5.data<float>()[i]), "val finite row 5 contaminated");
+    }
+    // Verify row 0 stays NaN.
+    auto k_row0 = mx::astype(mx::slice(*opt_ksp, {0, 0, 0}, {1, glm::heads, glm::rank}), mx::float32);
+    auto v_row0 = mx::astype(mx::slice(*opt_vsp, {0, 0}, {1, glm::heads * glm::q_dim}), mx::float32);
+    mx::eval(k_row0, v_row0);
+    for (size_t i = 0; i < k_row0.size(); ++i) {
+        check(std::isnan(k_row0.data<float>()[i]), "key qNaN row 0 lost NaN");
+    }
+    for (size_t i = 0; i < v_row0.size(); ++i) {
+        check(std::isnan(v_row0.data<float>()[i]), "val qNaN row 0 lost NaN");
+    }
+
+    // (d) CPU negative test + purge_tls_caches reset.
+    glm::absorb_bf16_rows_qualified_cache()[0] = true;
+    glm::absorb_bf16_rows_qualified_cache()[1] = true;
+    glm::purge_tls_caches();
+    check(!glm::absorb_bf16_rows_qualified_cache()[0].has_value() &&
+          !glm::absorb_bf16_rows_qualified_cache()[1].has_value(),
+          "purge_tls_caches must clear absorb_bf16_rows_qualified_cache");
+    {
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t cpu_before = glm::absorb_bf16_rows_counts.total_calls;
+        auto q_cpu = mx::zeros({4, glm::heads, glm::q_dim}, mx::bfloat16);
+        auto a_cpu = mx::zeros({4, glm::heads, glm::rank}, mx::bfloat16);
+        auto w_cpu = mx::zeros({glm::heads, glm::q_dim, glm::rank}, mx::bfloat16);
+        check(!glm::mla_absorb_bf16_rows(q_cpu, w_cpu, false).has_value(),
+              "CPU device must reject key mla_absorb_bf16_rows");
+        check(!glm::mla_absorb_bf16_rows(a_cpu, w_cpu, true).has_value(),
+              "CPU device must reject value mla_absorb_bf16_rows");
+        check(glm::absorb_bf16_rows_counts.total_calls == cpu_before,
+              "CPU fallback must not increment counters");
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    mx::clear_cache();
+    std::printf("PASS mla_absorb_bf16_rows (4B-aligned 0 ULP, guards, special-row isolation, CPU fallback)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2176,6 +2349,7 @@ int main(int argc, char** argv) {
         test_mla_lane_pairs();
         test_readout_rows();
         test_rotated_shared_moe();
+        test_mla_absorb_bf16_rows();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;
@@ -2187,7 +2361,12 @@ int main(int argc, char** argv) {
         }
         test_inflight_draft(model);
         test_long_selector_bucket_reuse();
+        const uint64_t prod_k_before = glm::absorb_bf16_rows_counts.key_calls;
+        const uint64_t prod_v_before = glm::absorb_bf16_rows_counts.value_calls;
         test_batch_mtp_parity(model);
+        check(glm::absorb_bf16_rows_counts.key_calls > prod_k_before &&
+              glm::absorb_bf16_rows_counts.value_calls > prod_v_before,
+              "production batch_mtp_parity must hit mla_absorb_bf16_rows for both key and value");
         test_batch_decode_resumes_mtp(model);
         bench_batch_vs_serial(model);
         std::printf("ALL PASSED\n");
