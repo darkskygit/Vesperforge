@@ -1725,6 +1725,135 @@ void bench_cohort() {
                 width, ms, mc, mc - ms, ((mc - ms) / ms) * 100.0);
 }
 
+// Strict 0-ULP regression for wide M32_BK128 NAX scoring and packed_ushort4 rank histogram selection.
+void test_prefill_m32_and_vec4_parity() {
+    auto cfg = Config::production_40();
+    cfg.index_topk = 512;
+    cfg.candidate_topk_blocks = 128;
+
+    struct EnvGuard {
+        const char* name;
+        std::optional<std::string> prev;
+        explicit EnvGuard(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) prev = std::string(cur);
+            if (val) setenv(n, val, 1);
+            else unsetenv(n);
+        }
+        ~EnvGuard() {
+            if (prev) setenv(name, prev->c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    const auto check_case = [&](int rows, int vis, int ratio, bool store_blocks, bool uses_cands,
+                                bool inject_special_iw, uint32_t seed) {
+        const Array iq = synth_array({rows, kHeads, kDim}, mx::bfloat16, seed, 0.5f);
+        Array iw = synth_array({rows, kHeads}, mx::bfloat16, seed + 1u, 0.5f);
+        if (inject_special_iw) {
+            // Inject qNaN, +Inf and -Inf into iw so they survive ReLU and test score rank validity.
+            std::vector<uint16_t> special_rows(static_cast<size_t>(3 * kHeads), 0x3c00u);
+            std::fill_n(special_rows.data(), kHeads, uint16_t{0x7fc0u});                 // row 0: qNaN
+            std::fill_n(special_rows.data() + kHeads, kHeads, uint16_t{0x7f80u});        // row 1: +Inf
+            std::fill_n(special_rows.data() + 2 * kHeads, kHeads, uint16_t{0xff80u});    // row 2: -Inf
+            Array special_arr(special_rows.data(), {3, kHeads}, mx::uint16);
+            iw = mx::slice_update(iw, mx::view(special_arr, mx::bfloat16), {0, 0}, {3, kHeads});
+        }
+        const Array raw_k = synth_array({vis, kDim}, mx::bfloat16, seed + 2u, 0.5f);
+        const Array packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+        const int num_blocks = (vis + kBlock - 1) / kBlock;
+        const int mask_words = std::max(1, (num_blocks + 31) / 32);
+        Array mask = mx::zeros({1, 1}, mx::uint32);
+        if (uses_cands) {
+            std::vector<uint32_t> host_mask(static_cast<size_t>(rows * mask_words), 0xA5A5A5A5u);
+            mask = Array(host_mask.data(), {rows, mask_words}, mx::uint32);
+        }
+        mx::eval({iq, iw, packed, mask});
+
+        const int start = vis * ratio - rows;
+        const int sw = indexer_shard_width(64);
+        const std::string tag = "m32_vec4 r=" + std::to_string(rows) + " vis=" + std::to_string(vis) +
+            " blk=" + std::to_string(store_blocks) + " cands=" + std::to_string(uses_cands) +
+            " special_iw=" + std::to_string(inject_special_iw);
+
+        auto run_mode = [&](const char* m32_val, const char* v4_val) {
+            EnvGuard g_m32("VESPERFORGE_DSV41_INDEXER_NAX_M32", m32_val);
+            EnvGuard g_v4("VESPERFORGE_DSV41_INDEXER_TOPK_VEC4", v4_val);
+            if (store_blocks) {
+                auto sel = select_indexer_rank_tile<true>(iq, iw, packed, mask, start, ratio, cfg, false, sw);
+                Array tk = std::move(sel.topk);
+                Array mk = std::move(sel.mask);
+                Array bk = std::move(*sel.blocks);
+                mx::eval({tk, mk, bk});
+                return std::tuple{std::move(tk), std::move(mk), std::move(bk)};
+            }
+            Array tk = select_indexer_rank_tile<false>(iq, iw, packed, mask, start, ratio, cfg, uses_cands, sw);
+            mx::eval(tk);
+            return std::tuple{std::move(tk), Array(0), Array(0)};
+        };
+
+        auto [want_topk, want_mask, want_blocks] = run_mode("0", "0");
+        // Verify orthogonal (M32=1, VEC4=0), (M32=0, VEC4=1) and combined (M32=1, VEC4=1) against stock.
+        for (const auto& [m32_v, v4_v, label] : std::array<std::tuple<const char*, const char*, const char*>, 3>{{
+                 {nullptr, "0", " m32_only"},
+                 {"0", nullptr, " vec4_only"},
+                 {nullptr, nullptr, " combined"},
+             }}) {
+            auto [got_topk, got_mask, got_blocks] = run_mode(m32_v, v4_v);
+            require_same(got_topk, want_topk, tag + label + " topk");
+            if (store_blocks) {
+                require_same(got_mask, want_mask, tag + label + " cand_mask");
+                require_same(got_blocks, want_blocks, tag + label + " cand_blocks");
+            }
+        }
+    };
+
+    // Non-multiple-of-32 visible lengths (with/without split-K tail), vis=1028 (mul4, non-mul32),
+    // tail rows < 64, StoreBlocks=true/false (vis=2048 avoids size==topk early exit),
+    // uses_cands=true/false, and qNaN/±Inf in iw.
+    check_case(64, 8201, 2, false, false, false, 601u);  // non-mul32 + split-K tail (9 <= 64)
+    check_case(81, 1029, 2, false, false, false, 605u);  // tail rows < 64 (64 + 17) + unaligned vis
+    check_case(64, 1028, 2, false, false, false, 607u);  // mul4 non-mul32 vis=1028
+    check_case(64, 4096, 1, true,  false, false, 609u);  // StoreBlocks=true (L20) aligned
+    check_case(81, 8201, 1, true,  false, false, 613u);  // StoreBlocks=true + tail rows + split-K tail
+    check_case(64, 4096, 1, false, true,  false, 617u);  // uses_cands=true (L24)
+    check_case(64, 2048, 2, false, false, true,  621u);  // qNaN/±Inf in iw
+    check_case(64, 2048, 1, true,  false, true,  625u);  // qNaN/±Inf in iw + StoreBlocks=true (256 > 128 blocks)
+
+    // Direct select_indexer_ranks regression on an offset=2 (4-byte-aligned, non-8-byte-aligned)
+    // row_contiguous view to exercise packed_ushort4 reads with block_mask=false and true.
+    {
+        constexpr int rows = 8;
+        constexpr int cols = 1028;
+        constexpr int offset = 2;
+        const Array raw = synth_array({rows * cols + offset}, mx::float32, 631u, 4.0f);
+        Array flat_ranks = mx::astype(mx::clip(mx::multiply(raw, Array(4096.0f)) + Array(32768.0f),
+                                               Array(0.0f), Array(65535.0f)),
+                                      mx::uint16);
+        Array unaligned_view = mx::reshape(mx::slice(flat_ranks, {offset}, {offset + rows * cols}), {rows, cols});
+        mx::eval(unaligned_view);
+        require_true(unaligned_view.flags().row_contiguous, "offset=2 view must be row_contiguous");
+
+        for (bool block_mask : {false, true}) {
+            std::vector<Array> want, got;
+            {
+                EnvGuard g_v4("VESPERFORGE_DSV41_INDEXER_TOPK_VEC4", "0");
+                want = select_indexer_ranks(unaligned_view, nullptr, 512, block_mask);
+                mx::eval(want);
+            }
+            {
+                EnvGuard g_v4("VESPERFORGE_DSV41_INDEXER_TOPK_VEC4", nullptr);
+                got = select_indexer_ranks(unaligned_view, nullptr, 512, block_mask);
+                mx::eval(got);
+            }
+            require_same(got[0], want[0], block_mask ? "offset=2 block_mask ids" : "offset=2 token ids");
+            if (block_mask) {
+                require_same(got[1], want[1], "offset=2 block_mask bits");
+            }
+        }
+    }
+    std::puts("[indexer nax] wide M32_BK128 + packed_ushort4 rank histogram 0-ULP parity passed");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1786,6 +1915,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_prefill_rank_selection();
+        test_prefill_m32_and_vec4_parity();
         if (ranks_only) return 0;
         test_split_order();
         test_fused_candidate_block_selection();

@@ -11648,6 +11648,7 @@ void test_indexer_tile_eval_pipelining() {
             if (q0 == 0) first_tile_rows = qn;
             ++expected_tiles;
         }
+        const uint64_t expected_calls = expected_tiles > expected_lag ? expected_tiles : 0;
         const uint64_t expected_fences = expected_tiles > expected_lag ? expected_tiles - expected_lag : 0;
 
         LaneSharedAttn stock_shared;
@@ -11755,7 +11756,7 @@ void test_indexer_tile_eval_pipelining() {
             pipe_peak_mib = double(peak > base_active ? peak - base_active : 0) / (1024.0 * 1024.0);
             const uint64_t calls_delta = indexer_pipe_calls().load(std::memory_order_relaxed) - calls_before;
             const uint64_t fences_delta = indexer_pipe_fences().load(std::memory_order_relaxed) - fences_before;
-            require_true(calls_delta == expected_tiles, "pipelined indexer tile submission count mismatch");
+            require_true(calls_delta == expected_calls, "pipelined indexer tile submission count mismatch");
             require_true(fences_delta == expected_fences, "pipelined indexer backpressure fence count mismatch");
 
             if (is_cand_src) {
@@ -11800,6 +11801,8 @@ void test_indexer_tile_eval_pipelining() {
         }
     };
 
+    // W=4 prefill chunk (1024 rows = 2 tiles <= 2-lag) skips pipelining with 0-ULP parity.
+    check_layer_case(2, 1024, 32768, 905u, 2u, false, false);
     // Non-candidate-source boundary at 65,536 visible keys (2-lag: fences = tiles - 2).
     check_layer_case(2, 2048, 65536, 910u, 2u, false, false);
     // Non-candidate-source above 65,536 visible keys (1-lag: fences = tiles - 1).
