@@ -4910,6 +4910,112 @@ void test_sampled_copy_residual_distribution() {
                 counts[draft], counts[3], chi_square);
 }
 
+void test_sampled_verify_bf16_readout_parity() {
+    // 1. Direct sampling::sample_readout parity between bfloat16 and float32 inputs.
+    constexpr int vocab = 128;
+    const std::array<sampling::Params, 3> configs{
+        sampling::Params{314159, 17, 0.0f, sampling::top_p_one, 0u, 0},
+        sampling::Params{314159, 17, 0.7f, sampling::top_p_one, 11u, 0},
+        sampling::Params{314159, 17, 1.4f, sampling::top_p_one * 3 / 4, 7u, 0},
+    };
+    for (int rows : {1, 4}) {
+        const auto bf16 = synth_array({rows, vocab}, mx::bfloat16, 9400u + static_cast<uint32_t>(rows), 2.0f);
+        const auto fp32 = mx::astype(bf16, mx::float32);
+        mx::eval({bf16, fp32});
+        for (const auto& base : configs) {
+            std::vector<sampling::Params> params(static_cast<size_t>(rows), base);
+            for (int r = 0; r < rows; ++r) {
+                params[static_cast<size_t>(r)].abs_pos += static_cast<uint64_t>(r);
+            }
+            auto out_bf16 = sampling::sample_readout(bf16, params, {});
+            auto out_fp32 = sampling::sample_readout(fp32, params, {});
+            mx::eval({out_bf16, out_fp32});
+            mx::synchronize();
+            require_true(out_bf16.dtype() == mx::uint32 && out_fp32.dtype() == mx::uint32 &&
+                             out_bf16.shape() == out_fp32.shape() &&
+                             out_bf16.nbytes() == out_fp32.nbytes() &&
+                             std::memcmp(out_bf16.data<void>(), out_fp32.data<void>(), out_bf16.nbytes()) == 0,
+                         "sample_readout bf16 vs fp32 bit mismatch for rows=" + std::to_string(rows));
+        }
+    }
+
+    // 2. forward_verify_step with sample != nullptr: out_logits == nullptr keeps bf16 readout,
+    //    out_logits != nullptr casts to fp32, and both produce identical results and state.
+    const auto cfg = Config::mini_4();
+    const auto base_model = build_mini_model(cfg, 9410u);
+    auto bf16_model = make_mini_model_variant(base_model);
+    const auto head_key = bf16_model.key("head.weight");
+    bf16_model.weights.tensors.at(head_key) = mx::astype(bf16_model.weights.tensors.at(head_key), mx::bfloat16);
+    mx::eval(bf16_model.weights.tensors.at(head_key));
+
+    const std::vector<int32_t> prompt{5, 11, 23, 37, 41, 53};
+    const auto make_eng = [&](const Session& s, const std::vector<int32_t>& toks) {
+        const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        EngramLayerInput payload;
+        payload.embeddings_bf16 = synth_array({static_cast<int>(toks.size()), width}, mx::bfloat16,
+                                              9420u + static_cast<uint32_t>(s.cursor), 0.25f);
+        EngramBatchInput inputs;
+        inputs.provider = [payload](int, int, std::span<const size_t>) {
+            return std::optional<EngramLayerInput>{payload};
+        };
+        return inputs;
+    };
+    const SnapshotIdentity snap_id{0xCAFEBABE12345678ULL, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const auto assert_sessions_bit_equal = [&](const Session& got, const Session& ref, const std::string& tag) {
+        require_true(got.cursor == ref.cursor, tag + " cursor mismatch");
+        require_true(!got.active_step.has_value(), tag + " leaked active_step");
+        require_true(got.eng_hist == ref.eng_hist && got.eng_hist_image == ref.eng_hist_image,
+                     tag + " eng_hist mismatch");
+        require_true(export_anchor(got, snap_id) == export_anchor(ref, snap_id),
+                     tag + " serialized anchor bytes diverged");
+        require_true(export_blocks(got, snap_id) == export_blocks(ref, snap_id),
+                     tag + " serialized block bytes diverged");
+    };
+
+    const sampling::Params sample{271828, 7, 0.8f, sampling::top_p_one * 3 / 4, 9u, 0};
+    for (int rows : {1, 4}) {
+        std::vector<int32_t> verify_toks(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            verify_toks[static_cast<size_t>(r)] = (17 + r * 13) % cfg.vocab_size;
+        }
+        Session s_bf16(cfg), s_fp32(cfg);
+        const auto init_eng = make_eng(s_bf16, prompt);
+        std::vector<Array> unused;
+        for (Session* s : {&s_bf16, &s_fp32}) {
+            std::vector<Session*> lane{s};
+            forward_prefill_cohort(bf16_model, lane, {{prompt, {}, true, false, false}}, &init_eng,
+                                   vf::precision::exact, false, unused);
+        }
+
+        const auto ver_eng_bf16 = make_eng(s_bf16, verify_toks);
+        const auto before_bf16 = verify_bf16_readout_calls;
+        const auto res_bf16 = forward_verify_step(bf16_model, s_bf16, verify_toks, nullptr, &ver_eng_bf16,
+                                                  vf::precision::exact, rows, {}, nullptr, true, &sample);
+        require_true(verify_bf16_readout_calls == before_bf16 + 1,
+                     "sampled verify with out_logits==nullptr did not keep bf16 readout for rows=" +
+                         std::to_string(rows));
+
+        Array out_logits(0.0f);
+        const auto ver_eng_fp32 = make_eng(s_fp32, verify_toks);
+        const auto before_fp32 = verify_bf16_readout_calls;
+        const auto res_fp32 = forward_verify_step(bf16_model, s_fp32, verify_toks, nullptr, &ver_eng_fp32,
+                                                  vf::precision::exact, rows, {}, &out_logits, true, &sample);
+        require_true(verify_bf16_readout_calls == before_fp32,
+                     "sampled verify with out_logits!=nullptr unexpectedly kept bf16 readout for rows=" +
+                         std::to_string(rows));
+        require_true(out_logits.dtype() == mx::float32,
+                     "sampled verify with out_logits!=nullptr must return float32 logits");
+
+        require_true(res_bf16.emitted == res_fp32.emitted &&
+                         res_bf16.accepted_drafts == res_fp32.accepted_drafts &&
+                         res_bf16.kept_inputs == res_fp32.kept_inputs &&
+                         res_bf16.argmax == res_fp32.argmax,
+                     "sampled verify bf16 vs fp32 result mismatch for rows=" + std::to_string(rows));
+        assert_sessions_bit_equal(s_bf16, s_fp32, "sampled_verify_bf16_r" + std::to_string(rows));
+    }
+    std::puts("PASS [sampled verify bf16 readout] rows=1,4 sample_readout bf16==fp32 and out_logits null/non-null bit-exact");
+}
+
 void test_decode_engram_prefetch_order_and_zero_ulp() {
     const auto cfg = Config::mini_4();
     const auto model = build_mini_model(cfg, 7300u);
@@ -12429,6 +12535,7 @@ int main(int argc, char** argv) {
             test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
+            test_sampled_verify_bf16_readout_parity();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--prefill-pause") {
@@ -12513,6 +12620,7 @@ int main(int argc, char** argv) {
         test_single_row_cohort_kv_append_zero_ulp();
         test_single_row_indexer_topk_batching_zero_ulp();
         test_sampled_copy_residual_distribution();
+        test_sampled_verify_bf16_readout_parity();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

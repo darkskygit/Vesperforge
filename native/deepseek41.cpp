@@ -2235,7 +2235,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         session.cursor += rows;
 
-        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax, !out_logits && !sample);
+        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax, !out_logits);
         // Copy proposes a point mass at the draft token. Take the ordinary target
         // draw at each position. Equality accepts with p(draft), and conditional
         // on inequality the draw already has the normalized residual law.
