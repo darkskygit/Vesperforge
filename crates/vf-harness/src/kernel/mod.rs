@@ -5192,6 +5192,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_plugin_stream_ends_when_a_slow_client_misses_patches() {
+        let bus = bus::ShardedBus::default();
+        let mut stream = GlobalPluginStream { rx: bus.global_plugins.subscribe((), PathBuf::new()) };
+        let send = |seq| bus.plugin_view_global(vf_harness_proto::events::PluginViewPatch {
+            plugin_id: "image-studio".into(),
+            live_state_seq: Some(seq),
+            ..Default::default()
+        });
+        send(0);
+        assert_eq!(stream.next().await.unwrap().live_state_seq, Some(0));
+        // One patch more than the channel holds.
+        (1..=257).for_each(send);
+        assert!(stream.next().await.is_none(), "a stream that skips patches must end, so the client reads the state again");
+    }
+
+    #[tokio::test]
     async fn replaced_host_cannot_write_model_selection() {
         let dir = tempfile::tempdir().unwrap();
         let model = Answers {

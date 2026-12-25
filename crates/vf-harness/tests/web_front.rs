@@ -1826,14 +1826,115 @@ async fn web_team_post_to_lead_never_waits_for_approval_or_a_question() {
     }
 }
 
+const PANEL_MANIFEST: &str = r#"
+id = "SCOPE-panel"
+version = "1"
+run = ["./worker"]
+[service]
+autostart = false
+[capabilities]
+state = true
+[[capabilities.tools]]
+name = "SCOPE_publish"
+description = "Publish the panel level."
+parameters = { type = "object", properties = {} }
+class = "read"
+"#;
+
+const PANEL_WORKER: &str = r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+    id=${line#*'"id":'}; id=${id%%,*}
+    result='{"ok":true}'
+    case "$line" in
+        *'"service.shutdown"'*) exit 0 ;;
+        *'_publish"'*)
+            printf '{"jsonrpc":"2.0","method":"state.publish","params":{"entity_id":"panel","state":{"level":7}}}\n'
+            result='{"content":"published"}'
+            ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+fn write_panel_plugin(dir: &std::path::Path, scope: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), PANEL_MANIFEST.replace("SCOPE", scope)).unwrap();
+    support::write_executable(&dir.join("worker"), PANEL_WORKER, 0o700);
+}
+
+/// Reads whole event stream frames until one carries live state. Each frame is one bare JSON patch.
+async fn next_live_state_patches(stream: &mut reqwest::Response) -> Vec<Value> {
+    let mut body = String::new();
+    let mut patches: Vec<Value> = Vec::new();
+    loop {
+        let bytes = stream.chunk().await.unwrap().expect("event stream ended before the patch");
+        body.push_str(std::str::from_utf8(&bytes).unwrap());
+        while let Some((frame, rest)) = body.split_once("\n\n") {
+            // A line that starts with a colon keeps the connection alive.
+            if !frame.starts_with(':') {
+                let data = frame.strip_prefix("data: ").unwrap_or_else(|| panic!("unexpected frame {frame:?}"));
+                let patch: Value = serde_json::from_str(data).unwrap();
+                assert!(patch["plugin_id"].is_string(), "the frame must hold the bare patch: {patch}");
+                patches.push(patch);
+            }
+            body = rest.to_owned();
+        }
+        if patches.iter().any(|patch| patch.get("live_state").is_some()) {
+            return patches;
+        }
+    }
+}
+
 #[tokio::test]
 async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revocation() {
-    let data = tempfile::tempdir().unwrap();
-    let store = tempfile::tempdir().unwrap();
-    let kernel = web_kernel(store.path(), Arc::new(Echo));
+    use vf_harness::ext::{reload::{PluginHost, PluginPreview}, trust::TrustStore};
+    use vf_harness::kernel::Cursor;
+    use vf_harness_proto::{events::PluginViewPatch, ext::SandboxPolicy};
+
+    // The kernel finds global plugins under `VESPERFORGE_HOME`, so the test runs in a child process
+    // with its own home.
+    const CHILD: &str = "VF_TEST_GLOBAL_PLUGIN_EVENTS_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "global_plugin_events_enforces_auth_streams_patches_and_closes_on_revocation", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("VESPERFORGE_HOME", dir.path())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let (store, workspace) = (home.join("data"), home.join("project"));
+    std::fs::create_dir_all(&store).unwrap();
+    write_panel_plugin(&home.join("plugins/global-panel"), "global");
+    write_panel_plugin(&workspace.join(".vf"), "workspace");
+    let trust = TrustStore::json_file(store.join("plugin-trust.json")).unwrap();
+    let preview = PluginPreview::read(&workspace, std::path::Path::new(".vf")).unwrap();
+    trust.grant(&workspace, "workspace-panel", &preview.content_hash).unwrap();
+    let kernel = SessionKernel::start_with_plugin_host(
+        KernelConfig {
+            data_dir: store,
+            model: Arc::new(Echo),
+            registry: Arc::new(Registry::new(Vec::new())),
+            streams: None,
+            log_poll: None,
+        },
+        Arc::new(PluginHost::new(Arc::new(trust), SandboxPolicy::danger_full_access())),
+    )
+    .unwrap();
+    let addr = kernel.open(workspace, Default::default()).await.unwrap();
     let base = serve_router(
         guard(
-            router_with_web_dir(kernel.clone(), Some(data.path().to_path_buf())),
+            router_with_web_dir(kernel.clone(), Some(home.clone())),
             "127.0.0.1:0".parse().unwrap(),
             Some(AccessToken::new(Secret::new(BROWSER_TOKEN.to_owned())).unwrap()),
         )
@@ -1864,6 +1965,41 @@ async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revoca
             .is_some_and(|ct| ct.starts_with("text/event-stream"))
     );
 
+    let publish = |scope: &str| {
+        let tool = format!("{scope}_publish");
+        serde_json::from_value(json!({"tool": tool, "op_id": scope, "args": {}})).unwrap()
+    };
+    // The session stream delivers the workspace patch, so it left the kernel before the global one.
+    let mut session = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let reply = kernel
+        .plugin_ui_call(addr.session.clone(), "workspace-panel".into(), publish("workspace"))
+        .await
+        .unwrap();
+    assert_eq!(reply["is_error"], false, "{reply}");
+    loop {
+        let event = session.next().await.expect("session event stream ended");
+        if matches!(&event.ev, ServerEvent::PluginViewPatch(patch)
+            if patch.plugin_id == "workspace-panel" && !patch.live_state.is_empty())
+        {
+            break;
+        }
+    }
+    let reply = kernel
+        .global_plugin_ui_call("global-panel".into(), publish("global"))
+        .await
+        .unwrap();
+    assert_eq!(reply["is_error"], false, "{reply}");
+    let patches = next_live_state_patches(&mut stream).await;
+    for patch in &patches {
+        assert_eq!(patch["plugin_id"], "global-panel", "a workspace patch reached the global stream");
+        // The patch is the whole payload: no envelope around it and no empty fields in it.
+        let typed: PluginViewPatch = serde_json::from_value(patch.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(typed).unwrap(), patch);
+    }
+    let patch = patches.last().unwrap();
+    assert_eq!(patch["live_state"], json!({"panel": {"level": 7}}));
+    assert!(patch["live_state_seq"].as_u64().is_some_and(|seq| seq > 0), "{patch}");
+
     // Revoking the browser lease closes the stream immediately.
     let logout = client
         .post(format!("{base}/auth/logout?app=true"))
@@ -1874,4 +2010,5 @@ async fn global_plugin_events_enforces_auth_streams_patches_and_closes_on_revoca
         .unwrap();
     assert_cleared(logout, "/", false);
     assert_event_stream_closed(&mut stream).await;
+    kernel.shutdown().await;
 }

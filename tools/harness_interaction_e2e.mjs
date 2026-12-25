@@ -149,7 +149,7 @@ function observeFrames(observeWasmEvents) {
     if (query === "(hover: hover)") Object.defineProperty(media, "matches", { value: true });
     return media;
   };
-  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "", snapshotLoads: 0, pendingHttp: 0 };
+  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "", snapshotLoads: 0, pendingHttp: 0, viewStateReads: 0 };
   globalThis.vfObserved = observed;
   // Counts each fetch until its headers arrive and each whole-body read until it ends. The app
   // handles a response in the microtasks that follow, so a zero count seen by a later evaluation
@@ -161,7 +161,11 @@ function observeFrames(observeWasmEvents) {
     return promise;
   };
   const fetch = window.fetch;
-  window.fetch = function (...args) { return track(fetch.apply(this, args)); };
+  window.fetch = function (...args) {
+    // The resource timing buffer drops entries past its limit, so this count is the reliable one.
+    if (new URL(args[0]?.url ?? args[0], location.href).pathname.endsWith("/view-state")) observed.viewStateReads += 1;
+    return track(fetch.apply(this, args));
+  };
   for (const name of ["text", "json", "blob", "arrayBuffer"]) {
     const read = Response.prototype[name];
     Response.prototype[name] = function () { return track(read.call(this)); };
@@ -261,12 +265,17 @@ const PRECISION_MODES = [
   { name: "fast", steps: 30, sampler: "unipc", preview: false },
   { name: "veryfast", steps: 15, sampler: "unipc", preview: true },
 ];
+// The released engine serves every mode at full quality and marks none as a preview.
+const PRECISION_MODELS = {
+  "studio-precision": PRECISION_MODES,
+  "studio-released": PRECISION_MODES.map(mode => ({ ...mode, preview: false })),
+};
 // The service refuses a precision a model does not declare, and sampling values of another precision.
 function samplingOf(request) {
-  if (request.model !== "studio-precision") {
+  if (!(request.model in PRECISION_MODELS)) {
     return "precision" in request ? { refused: "precision" } : { cfg: request.cfg ?? 4, steps: 24, sampler: "euler" };
   }
-  const mode = PRECISION_MODES.find(mode => mode.name === (request.precision ?? "auto"));
+  const mode = PRECISION_MODELS[request.model].find(mode => mode.name === (request.precision ?? "auto"));
   const refused = !mode ? "precision" : ["steps", "sampler"].find(field => request[field] != null && request[field] !== mode[field]);
   return refused ? { refused } : { cfg: 3, precision: mode.name, steps: mode.steps, sampler: mode.sampler };
 }
@@ -287,13 +296,13 @@ function modelServer(state) {
             weights_digest: "fixture-weights",
           },
         }] : [];
-        if (state.precisionReady) studioModels.push({
-          id: "studio-precision", kind: "image", family: "fixture-precision", image_capabilities: {
+        if (state.precisionReady) studioModels.push(...Object.entries(PRECISION_MODELS).map(([id, modes]) => ({
+          id, kind: "image", family: "fixture-precision", image_capabilities: {
             steps: { default: 50, min: 50, max: 50, fixed: 50 }, cfg: { default: 3, min: 3, max: 3 },
             samplers: ["flow_euler"], supports_loras: false, supports_negative_prompt: true,
-            weights_digest: "fixture-weights", precision: { default: "auto", modes: PRECISION_MODES },
+            weights_digest: "fixture-weights", precision: { default: "auto", modes },
           },
-        });
+        })));
         res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [...MOCK_MODELS, ...studioModels] }));
         return;
       }
@@ -333,7 +342,7 @@ function modelServer(state) {
         const request = JSON.parse(body);
         const { refused } = samplingOf(request);
         assert.equal(refused, undefined, `the service refuses ${refused}`);
-        if (request.model === "studio-precision") assert(Number.isSafeInteger(request.seed));
+        if (request.model in PRECISION_MODELS) assert(Number.isSafeInteger(request.seed));
         else {
           assert.equal(request.cfg, 9);
           assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
@@ -674,8 +683,14 @@ async function main() {
       const step = () => { if (--left <= 0) done(true); else requestAnimationFrame(step); };
       requestAnimationFrame(step);
     })`);
+    const mac = process.platform === "darwin";
+    const mod = mac ? 4 : 2;
+    // On macOS the system turns a Command chord into an editing command, and a CDP key event skips
+    // the system. The event names the command itself. A page that prevents the key still blocks it.
+    const macEditCommands = { a: ["selectAll"], c: ["copy"] };
     const key = async (keyName, code, vk, modifiers = 0) => {
-      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk, modifiers });
+      const commands = mac && modifiers === mod ? macEditCommands[keyName] : undefined;
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk, modifiers, commands });
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk, modifiers });
       await waitFrames();
     };
@@ -910,16 +925,7 @@ async function main() {
         assert(rect.y + rect.h <= highlights.deckY, "the highlight ends above the Command Deck");
       }
     };
-    const copyChord = async () => {
-      const modifiers = await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))') ? 4 : 2;
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "keyDown", key: "c", code: "KeyC", modifiers, windowsVirtualKeyCode: 67,
-      });
-      await cdp.send("Input.dispatchKeyEvent", {
-        type: "keyUp", key: "c", code: "KeyC", modifiers, windowsVirtualKeyCode: 67,
-      });
-      await waitFrames();
-    };
+    const copyChord = () => key("c", "KeyC", 67, mod);
 
     // A real reply with Chinese prose, a fenced code block and an unpaired backtick.
     await open(codeSession);
@@ -934,6 +940,8 @@ async function main() {
     await cdp.send("Browser.grantPermissions", {
       origin: base, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
     });
+    // The committed reply still eases into place, and a drag measured before it stops misses the text.
+    await waitIdleFrames("code reply");
     await dragReplyAcrossCode();
     assert.equal(await evaluate("document.activeElement.id"), "vf-layer-content");
     await copyChord();
@@ -1233,9 +1241,8 @@ async function main() {
 
     // Command palette: open, search, run with Enter, close.
     await move(900, 500);
-    const mac = await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))');
-    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
-    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "k", code: "KeyK", modifiers: mod, windowsVirtualKeyCode: 75 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", modifiers: mod, windowsVirtualKeyCode: 75 });
     await until("palette", () => hit("palette:close"), 3000).catch(() => null);
     check(Boolean(await hit("palette:close")), "⌘K opens the palette");
     await cdp.send("Input.insertText", { text: "FAIL" });
@@ -1633,7 +1640,7 @@ async function main() {
     check(Boolean(await hit("inspector:close")) && !(await hit("inspector:scrim")) &&
       !(await hit("sessions:new")) && !(await hit("rail:scrim")) && midComposerReady,
       "800x900 docks the right pane, collapses the rail without a scrim, and keeps the composer interactive");
-    await key("b", "KeyB", 66, mac ? 4 : 2);
+    await key("b", "KeyB", 66, mod);
     await until("Mod+B opens the overlay rail at 800px", async () =>
       Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:new")) && Boolean(await hit("inspector:close")));
     check(Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:new")) && Boolean(await hit("inspector:close")),
@@ -1647,7 +1654,7 @@ async function main() {
       Boolean(await hit("inspector:close")) && !(await hit("inspector:scrim")) &&
       await evaluate("Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled)"),
       "Escape closes only the overlay rail, leaves the right pane docked, and restores composer input");
-    await key("b", "KeyB", 66, mac ? 4 : 2);
+    await key("b", "KeyB", 66, mod);
     await until("Mod+B reopens the overlay rail with another session row", async () =>
       Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:open", detailSession.session)));
     await click("sessions:open", detailSession.session);
@@ -1691,7 +1698,7 @@ async function main() {
     check((await evaluate('document.getElementById("vf-composer").value')) === onePrompt.body && (await hasText("Rewound")),
       "the prompt returns to the composer and the toast offers Undo");
     await shot("rewind-no-files");
-    await key("z", "KeyZ", 90, process.platform === "darwin" ? 4 : 2);
+    await key("z", "KeyZ", 90, mod);
     const undone = await until("rewind undone", async () => {
       const snap = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
       return snap.head === oneBefore.head ? snap : null;
@@ -1873,7 +1880,7 @@ async function main() {
         return vfSandbox.fail ? Promise.resolve(Response.json({}, { status: 500 })) : original(input, init);
       };
     })()`);
-    await key("Enter", "Enter", 13, process.platform === "darwin" ? 4 : 2);
+    await key("Enter", "Enter", 13, mod);
     check(await evaluate("vfSandbox.commands === 0"), "Mod+Enter sends nothing for a sandbox denial");
     await click("sandbox:keep_denied");
     await until("a failed answer enables the card again", async () =>
@@ -1971,7 +1978,7 @@ async function main() {
     await cdp.send("Input.insertText", { text: "new checklist" });
     await until("search finds the alternate prompt", async () =>
       await hit("nav:row", String(alternatePrompt.id)) && !(await hit("nav:row", String(second.id))));
-    await key("l", "KeyL", 76, process.platform === "darwin" ? 4 : 2);
+    await key("l", "KeyL", 76, mod);
     await until("bookmark input focused", () => evaluate('document.activeElement?.getAttribute("aria-label") === "Bookmark label"'));
     await cdp.send("Input.insertText", { text: "发布确认" });
     await key("Enter", "Enter", 13);
@@ -2027,7 +2034,7 @@ async function main() {
     await open(treeSession);
     await openWithSlash();
     await until("current tip is visible", () => hit("nav:row", String(original.head)));
-    await key("Enter", "Enter", 13, process.platform === "darwin" ? 4 : 2);
+    await key("Enter", "Enter", 13, mod);
     await until("Mod+Enter opens a new named branch", async () =>
       await evaluate(`new URLSearchParams(location.search).get("branch") !== ${JSON.stringify(treeSession.branch)}`) &&
       !(await hit("nav:panel")));
@@ -2331,9 +2338,11 @@ async function main() {
     check(await hasText("app/web") && await hasText("lib/web"), "same-named workspace labels include their parent");
     const sourceHeader = await group(appWeb);
     await move(sourceHeader.rect.x + 24, sourceHeader.rect.y + sourceHeader.rect.h / 2);
+    // The rail shortens a home directory to "~", so the label depends on where the temporary directory is.
+    const appWebLabel = appWeb.replace(/^\/(?:home|Users)\/[^/]+(?=\/)/, "~");
     await until("workspace tooltip shows the path", () => evaluate(`(() => {
       const scene = vfObserved.frame?.scene;
-      const path = ${JSON.stringify(appWeb)};
+      const path = ${JSON.stringify(appWebLabel)};
       return scene?.tooltips?.[${JSON.stringify(sourceHeader.id)}]?.label === path &&
         scene.overlay.some(c => c.op === "text" && (c.text === path ||
           (c.text.endsWith("…") && c.text.length >= 20 && path.startsWith(c.text.slice(0, -1)))));
@@ -3198,7 +3207,7 @@ async function main() {
       await key("Escape", "Escape", 27);
       await key("Escape", "Escape", 27);
     });
-    const treeShortcut = () => key("T", "KeyT", 84, (process.platform === "darwin" ? 4 : 2) | 8);
+    const treeShortcut = () => key("T", "KeyT", 84, mod | 8);
     await treeShortcut();
     const teamHitRegions = await hits();
     check(!teamHitRegions.some(({ action }) => /^(?:nav:|branch:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
@@ -3576,11 +3585,11 @@ children = [
       "tasks without a conversation open none");
     await click("global:tab", "image-studio/gallery");
     const sessionlessCell = await galleryCell(ordinal);
-    const viewStateReads = () => evaluate(
-      `performance.getEntriesByType("resource").filter(entry => entry.name.endsWith("/v1/plugins/image-studio/view-state")).length`);
+    const viewStateReads = () => evaluate("vfObserved.viewStateReads");
     const idleBefore = await waitIdleFrames("sessionless Gallery idle");
     check(idleBefore.nextTimer === null, "sessionless Gallery schedules zero polling timers");
     const readsBefore = await viewStateReads();
+    check(readsBefore > 0, "the page counts the view-state read that opened it");
     const extTop = await api(`${studio}/tasks`, { op_id: "ext-gallery-top", tool: "studio.generate", args: { base: "workbench" } });
     assert(extTop.task_id, "external global task starts");
     const topUpdated = await until("external global task commits image at top", () => after(single));
@@ -3635,7 +3644,7 @@ children = [
     await click(selection.action, selection.payload);
     await clickStudioRow("Delete");
     await until("Delete asks first", () => hit("view:confirm"));
-    await key("Enter", "Enter", 13, mac ? 4 : 2);
+    await key("Enter", "Enter", 13, mod);
     await until("Delete removes the image of a task", async () => await kept() === undefined && !((await hits()).some(h => h.action === "view:media_cell" && h.payload.endsWith(`/row/#${ordinal}`))));
     Object.assign(state, { referenceVariant: false, failImages: true });
     await click("global:tab", "image-studio/create");
@@ -3673,7 +3682,7 @@ children = [
         h.action === "view:query_row" && h.payload.endsWith(`/row/${id}`)));
       return rows.every(Boolean) ? rows : null;
     });
-    for (const [row, modifiers, expected] of [[rows[0], mac ? 4 : 2, "1 selected"], [rows[2], 8, "3 selected"]]) {
+    for (const [row, modifiers, expected] of [[rows[0], mod, "1 selected"], [rows[2], 8, "3 selected"]]) {
       await click(row.action, row.payload, false, modifiers);
       await until(`Library shows ${expected}`, () => hasText(expected));
     }
@@ -3681,7 +3690,7 @@ children = [
     await key("/", "Slash", 191);
     await cdp.send("Input.insertText", { text: "Catalog Alpha" });
     await until("Slash opens the Library search", async () => await hasText("Catalog Alpha") && !await hasText("Catalog Beta"));
-    await key("a", "KeyA", 65, mac ? 4 : 2);
+    await key("a", "KeyA", 65, mod);
     await key("Backspace", "Backspace", 8);
     await key("Enter", "Enter", 13);
     await until("Clearing Library search restores the results", () => hasText("Catalog Beta"));
@@ -3689,6 +3698,11 @@ children = [
       await studioTool("delete", { target: "recipe", path }, true);
     await until("Library returns to the original recipe", async () => await hasText("Portrait") && !await hasText("Catalog Beta"));
     await clickStudioRow("By subject");
+    // The grouped reply scrolls a page that has no room to scroll. The next pointer event brings it back,
+    // so the pointer goes over the header before the click measures it.
+    await waitIdleFrames("Library grouped by subject");
+    await move(...center(await until("Library shows its group", () => hit("view:query_group"))));
+    await until("the Library toolbar is back in view", () => hit("view:button", "list0/a1"));
     await click("view:query_group");
     await until("Library hides the folded group rows", async () => !await hit("view:query_row"));
     await click("view:query_group");
@@ -3723,6 +3737,13 @@ children = [
     await until("Advanced shows the chosen precision", () => hasText("Fast · 30 steps"));
     const jobsBefore = state.imageJobs.length;
     const [beforeDraft] = await api(imageReceipts);
+    // The strip above the footer marks older drafts, so only labels beside Generate count.
+    const tierLabels = async () => {
+      const { rect } = await hit("view:button", "footer/primary");
+      return evaluate(`(vfObserved.frame?.scene.commands ?? []).filter(({ op, text, y }) => op === "text" &&
+        ["Draft", "Standard"].includes(text) && y > ${rect.y - 8} && y < ${rect.y + rect.h + 8}).map(command => command.text)`);
+    };
+    assert.deepEqual(await tierLabels(), ["Draft", "Standard"]);
     await clickStudioRow("Draft");
     await until("Draft plans the steps of the preview mode", async () => (await workbench()).footer_steps === 15 && hasText("15 steps"));
     await click("view:button", "footer/primary");
@@ -3746,8 +3767,41 @@ children = [
     await studioTool("workbench", { op: "switch", value: "portrait" });
     await until("a model without a preview mode hides the tier", async () =>
       (await workbench()).tier === null && await hit("view:button", "footer/primary") && !await hasText("Standard"));
-    await studioTool("workbench", { op: "refresh" });
     log("PASS Draft and Refine send the precision each image needs");
+    await studioTool("save", { target: "recipe", path: "pier", recipe: {
+      name: "Pier", model: "studio-released", prefix: { positive: "Pier at dawn" },
+    } });
+    await studioTool("workbench", { op: "switch", value: "pier" });
+    await until("Advanced shows the default precision of the released model", () => hasText("Auto · 50 steps"));
+    // The labels on the row of "Veryfast", from left to right.
+    const segments = () => evaluate(`(() => {
+      const labels = (vfObserved.frame?.scene.commands ?? []).filter(command => command.op === "text");
+      const last = labels.find(command => command.text === "Veryfast");
+      return last ? labels.filter(({ x, y }) => Math.abs(y - last.y) < 1 && x <= last.x)
+        .sort((a, b) => a.x - b.x).map(command => command.text).slice(-4) : [];
+    })()`);
+    if (!(await segments()).length) await clickStudioRow("Advanced", "view:fold");
+    await until("the released model offers Veryfast", async () => (await segments()).length > 0);
+    assert.deepEqual(await segments(), ["Exact", "Auto", "Fast", "Veryfast"]);
+    check((await workbench()).tier === null && (await tierLabels()).length === 0 && !await hasText("Refine"),
+      "a released model offers four precision segments without Draft or Refine");
+    await clickStudioRow("Veryfast");
+    await until("Veryfast plans its own steps", async () =>
+      (await workbench()).controls.precision === "veryfast" && await hasText("Veryfast · 15 steps"));
+    await shot("studio-veryfast");
+    const releasedJobs = state.imageJobs.length;
+    await click("view:button", "footer/primary");
+    const releasedRow = await until("Veryfast commits its image", () => after(refinedRow));
+    const releasedImage = releasedRow.attachments[0].meta;
+    assert.deepEqual(state.imageJobs.slice(releasedJobs).map(({ request }) =>
+      [request.model, request.precision, "steps" in request, "sampler" in request]), [["studio-released", "veryfast", false, false]]);
+    check(releasedImage.result.effective.steps === 15 && !releasedImage.provenance.draft, "Veryfast of a released model stores a full image without a draft mark");
+    await until("Generate returns beside the Veryfast image and its Vary action", async () =>
+      await hasText("Vary") && await hit("view:button", "footer/primary") && !await hit("view:stop"));
+    check((await tierLabels()).length === 0 && !await hasText("Refine"), "a released image offers no Refine");
+    await studioTool("workbench", { op: "switch", value: "portrait" });
+    await until("the workbench returns to Portrait", async () => (await workbench()).recipe_id === "portrait");
+    await studioTool("workbench", { op: "refresh" });
     await click("global:return");
     await open(pluginSession);
     const wheelPlugin = async () => {
@@ -3774,7 +3828,7 @@ children = [
     await until("lock confirmation", () => hasText("Unlock Front Door?"));
     check(await hasText("lock always asks") && await hasText("Locked"), "lock confirmation keeps the device state and names its policy");
     await shot("home-lock-confirmation");
-    await key("Enter", "Enter", 13, mac ? 4 : 2);
+    await key("Enter", "Enter", 13, mod);
     await until("lock state arrived", () => hasText("Unlocked"));
     await pluginTab("home-assistant/events");
     const home = await api(`${pluginPath("home-assistant")}/view-state`);
@@ -3814,7 +3868,7 @@ children = [
     await pluginTab("recordings/takes");
     const [cellX, cellY] = center(await until("the gallery shows its cells", () => hit("view:media_cell", "s0/0/row/Room tone")));
     for (const type of ["mousePressed", "mouseReleased"])
-      await cdp.send("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, x: cellX, y: cellY, modifiers: mac ? 4 : 2 });
+      await cdp.send("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, x: cellX, y: cellY, modifiers: mod });
     await until("a click with the primary modifier selects the cell", () => hasText("1 selected"));
     await move(...center(await hit("view:media_cell", "s0/0/row/Field recorder")));
     await click("view:query_select", "s0/0/row/Field recorder");
@@ -3889,17 +3943,26 @@ children = [
     const { identifier: swatchFixture } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
       source: `(() => {
         const original = window.fetch;
+        window.vfSwatches = { fresh: [] };
+        let known, template;
         window.fetch = async (input, options) => {
           const response = await original(input, options);
           const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
           if (path !== ${JSON.stringify(studio + "/ui-call")} || !response.ok || JSON.parse(options.body).args?.op !== "gallery") return response;
           const reply = await response.json();
           const page = typeof reply.content === "string" ? JSON.parse(reply.content) : reply.content;
-          const items = ${JSON.stringify(swatchHashes)}.map((hash, index) => {
+          // Images made after the page opened come first, as the service lists them. Every image has
+          // the same shape, so a row always holds the same number of them.
+          known ??= new Set(page.items.map(({ ref }) => ref));
+          template ??= page.items[0];
+          const fresh = page.items.filter(({ ref }) => !known.has(ref)).map(item => ({ ...item, width: 2, height: 2 }));
+          vfSwatches.fresh = fresh.map(({ ref }) => ref);
+          const swatches = ${JSON.stringify(swatchHashes)}.map((hash, index) => {
             const ordinal = 2000 - index;
             const ref = "#" + ordinal;
-            return { ...page.items[0], id: ref, key: ref, ref, label: ref, ordinal, hash, width: 2, height: 2 };
+            return { ...template, id: ref, key: ref, ref, label: ref, ordinal, hash, width: 2, height: 2 };
           });
+          const items = [...fresh, ...swatches];
           return Response.json({ ...reply, content: { ...page, items, total: items.length, next_cursor: null, has_more: false } });
         };
       })()`,
@@ -3935,7 +3998,42 @@ children = [
       await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: topCell.x, y: 500, deltaX: 0, deltaY: y - 4 });
       return false;
     });
-    await allImagesDrawn("deep", 20, ([{ rect }]) => rect.y < 44 && rect.y + rect.h > 76);
+    const [deepCell] = await allImagesDrawn("deep", 20, ([{ rect }]) => rect.y < 44 && rect.y + rect.h > 76);
+    // The first image on the screen holds the scroll position when images arrive above it.
+    const deepRef = `/row/#${2000 - swatchHashes.indexOf(deepCell.hash)}`;
+    const deepHit = action => hits().then(rows => rows.find(h => h.action === action && h.payload.endsWith(deepRef)));
+    await move(deepCell.x, deepCell.rect.y + deepCell.rect.h - 8);
+    const deepSelect = await until("the deep image shows its selection control", () => deepHit("view:query_select"));
+    await click(deepSelect.action, deepSelect.payload);
+    await until("the deep image is selected", () => hasText("1 selected"));
+    await move(5, 5);
+    check((await waitIdleFrames("deep Gallery selection")).nextTimer === null, "the deep Gallery schedules no polling timer");
+    const deepBefore = await deepHit("view:media_cell");
+    const deepReads = await viewStateReads();
+    check(deepReads > 0 && await evaluate("vfSwatches.fresh.length") === 0, "the deep Gallery is open without new images");
+    // One new image for each column moves every older image down by a whole row, unless the page scrolls with them.
+    const columns = (await hits()).filter(h => h.action === "view:media_cell" && h.rect.y === deepBefore.rect.y).length;
+    assert(columns > 1, "the deep image shares its row");
+    const [newest] = await api(imageReceipts);
+    const deepTask = await api(`${studio}/tasks`, { op_id: "ext-gallery-deep", tool: "studio.generate",
+      args: { recipe: "harbor", params: { count: columns } } });
+    assert(deepTask.task_id, "the external task starts");
+    const committed = await until("the external task commits its images", () => after(newest));
+    const freshRefs = committed.attachments.map(({ meta }) => `#${meta.ordinal}`).sort();
+    assert.equal(freshRefs.length, columns);
+    await until("the event stream refreshes the deep Gallery", () =>
+      evaluate(`JSON.stringify([...vfSwatches.fresh].sort()) === ${JSON.stringify(JSON.stringify(freshRefs))}`));
+    check((await waitIdleFrames("deep Gallery refresh")).nextTimer === null, "the refreshed deep Gallery schedules no polling timer");
+    const deepAfter = await deepHit("view:media_cell");
+    const drift = deepAfter ? Math.abs(deepAfter.rect.y - deepBefore.rect.y) : Infinity;
+    check(deepAfter?.rect.x === deepBefore.rect.x && drift <= 1, `a new row of ${columns} images above moves the selected image by ${drift}px`);
+    check(await hasText("1 selected") && Boolean(await deepHit("view:query_select")), "the refresh keeps the deep image selected");
+    check(await viewStateReads() === deepReads, "the deep Gallery refreshes without a view-state read");
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: topCell.x, y: 500, deltaX: 0, deltaY: -18000 });
+    await until("the new images lead the Gallery", async () => {
+      const leading = (await hits()).filter(h => h.action === "view:media_cell").slice(0, columns);
+      return leading.length === columns && leading.every(h => freshRefs.some(ref => h.payload.endsWith(`/row/${ref}`)));
+    });
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
