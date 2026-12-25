@@ -2621,6 +2621,450 @@ void test_dspark_multilane_shortlist_and_tap_vec4_checks() {
     }
 }
 
+void test_dspark_batched_spans_and_attn_checks() {
+    std::printf("[16/16] DSpark batched KV/Q/O span kernels + 4D block attention checks...\n");
+
+    struct EnvGuard {
+        std::string name;
+        std::string prev;
+        bool had = false;
+        explicit EnvGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had = true;
+                prev = v;
+            }
+        }
+        ~EnvGuard() {
+            if (had) setenv(name.c_str(), prev.c_str(), 1);
+            else unsetenv(name.c_str());
+        }
+    };
+
+    auto make_bf16_off4 = [&](const mx::Shape& shape, uint32_t seed, float scale) {
+        size_t n = 1;
+        for (auto d : shape) n *= static_cast<size_t>(d);
+        auto flat = synth_array({static_cast<int>(n + 2)}, mx::bfloat16, seed, scale);
+        mx::eval(flat);
+        auto sliced = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), shape);
+        mx::eval(sliced);
+        require(sliced.flags().row_contiguous && sliced.offset() == 4u,
+                "expected evaluated row-contiguous offset()==4u BF16 slice");
+        return sliced;
+    };
+    auto make_f32_off4 = [&](const mx::Shape& shape, uint32_t seed, float scale) {
+        size_t n = 1;
+        for (auto d : shape) n *= static_cast<size_t>(d);
+        auto flat = synth_array({static_cast<int>(n + 1)}, mx::float32, seed, scale);
+        mx::eval(flat);
+        auto sliced = mx::reshape(mx::slice(flat, {1}, {static_cast<int>(n + 1)}), shape);
+        mx::eval(sliced);
+        require(sliced.flags().row_contiguous && sliced.offset() == 4u,
+                "expected evaluated row-contiguous offset()==4u FP32 slice");
+        return sliced;
+    };
+    auto make_i32_off4 = [&](const std::vector<int32_t>& vals, const mx::Shape& shape) {
+        std::vector<int32_t> padded(vals.size() + 1, 0);
+        std::copy(vals.begin(), vals.end(), padded.begin() + 1);
+        Array flat(padded.data(), {static_cast<int>(padded.size())}, mx::int32);
+        mx::eval(flat);
+        auto sliced = mx::reshape(mx::slice(flat, {1}, {static_cast<int>(padded.size())}), shape);
+        mx::eval(sliced);
+        require(sliced.flags().row_contiguous && sliced.offset() == 4u,
+                "expected evaluated row-contiguous offset()==4u INT32 slice");
+        return sliced;
+    };
+
+    EnvGuard g_batch("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+    unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+    // 1) 1D flat 4-byte offset slices (mx::eval + offset()==4u) + counter +1 + ENV=0 0-ULP.
+    {
+        for (const auto& [dim, rope_dim, gs] : std::vector<std::tuple<int, int, int>>{
+                 {512, 64, 32}, {512, 64, 128}, {64, 32, 32}}) {
+            constexpr int in_rows = 14;
+            constexpr int out_rows = 10;
+            auto kv_off4 = make_bf16_off4({in_rows, dim}, 9101u + static_cast<uint32_t>(dim + gs), 1.3f);
+            auto inv_off4 = make_f32_off4({rope_dim / 2}, 9102u, 0.25f);
+            std::vector<int32_t> info_vals;
+            info_vals.reserve(out_rows * 2);
+            for (int r = 0; r < out_rows; ++r) {
+                info_vals.push_back((r * 3 + 2) % in_rows);
+                info_vals.push_back(120 + r * 7);
+            }
+            auto info_off4 = make_i32_off4(info_vals, {out_rows, 2});
+
+            const uint64_t before = dspark_kv_rope_quant_spans_calls;
+            auto got = dspark_kv_rope_act_quant_spans_gpu(kv_off4, inv_off4, info_off4, rope_dim, gs);
+            require(dspark_kv_rope_quant_spans_calls == before + 1,
+                    "kv_rope_act_quant_spans must increment call counter by +1 on offset()==4u");
+
+            setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+            const uint64_t off_before = dspark_kv_rope_quant_spans_calls;
+            auto want = dspark_kv_rope_act_quant_spans_gpu(kv_off4, inv_off4, info_off4, rope_dim, gs);
+            require(dspark_kv_rope_quant_spans_calls == off_before,
+                    "ENV=0 must bypass kv_rope_act_quant_spans kernel");
+            unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+            assert_exact_bf16(got, want, "kv_rope_quant_off4_d" + std::to_string(dim) + "_gs" + std::to_string(gs));
+        }
+
+        for (bool inv_flag : {false, true}) {
+            constexpr int rows = 12;
+            constexpr int heads = 16;
+            constexpr int dim = 512;
+            constexpr int rope_dim = 64;
+            auto x_off4 = make_bf16_off4({rows, heads, dim}, inv_flag ? 9201u : 9202u, 1.1f);
+            auto inv_off4 = make_f32_off4({rope_dim / 2}, 9203u, 0.2f);
+            std::vector<int32_t> pos_vals(rows);
+            for (int r = 0; r < rows; ++r) pos_vals[static_cast<size_t>(r)] = 500 + r * 11;
+            auto pos_off4 = make_i32_off4(pos_vals, {rows});
+
+            const uint64_t before = dspark_q_o_rope_spans_calls;
+            auto got = dspark_q_o_rope_spans_gpu(x_off4, inv_off4, pos_off4, rope_dim, inv_flag);
+            require(dspark_q_o_rope_spans_calls == before + 1,
+                    "q_o_rope_spans must increment call counter by +1 on offset()==4u");
+
+            setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+            const uint64_t off_before = dspark_q_o_rope_spans_calls;
+            auto want = dspark_q_o_rope_spans_gpu(x_off4, inv_off4, pos_off4, rope_dim, inv_flag);
+            require(dspark_q_o_rope_spans_calls == off_before,
+                    "ENV=0 must bypass q_o_rope_spans kernel");
+            unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+            assert_exact_bf16(got, want, inv_flag ? "o_rope_off4" : "q_rope_off4");
+        }
+
+        for (bool causal : {false, true}) {
+            constexpr int W = 4, B = 5, H = 16, D = 512, hist_len = 256;
+            auto q_off4 = make_bf16_off4({W, B, H, D}, causal ? 9301u : 9302u, 0.6f);
+            auto kv_off4 = make_bf16_off4({W, B, D}, 9303u, 0.6f);
+            auto sink_off4 = make_f32_off4({H}, 9304u, 0.8f);
+            std::vector<Array> hists_off4;
+            for (int i = 0; i < W; ++i) {
+                hists_off4.push_back(make_bf16_off4({hist_len, D}, 9310u + static_cast<uint32_t>(i), 0.6f));
+            }
+            const uint64_t before = dspark_batch_attn_calls;
+            auto got = dspark_block_attention_batch_gpu(q_off4, hists_off4, kv_off4, sink_off4, D, causal);
+            require(dspark_batch_attn_calls == before + 1,
+                    "dspark_block_attention_batch_gpu must increment call counter by +1 on offset()==4u");
+
+            setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+            const uint64_t off_before = dspark_batch_attn_calls;
+            auto want = dspark_block_attention_batch_gpu(q_off4, hists_off4, kv_off4, sink_off4, D, causal);
+            require(dspark_batch_attn_calls == off_before,
+                    "ENV=0 must bypass dspark_block_attention_batch_gpu");
+            unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+            assert_exact_bf16(got, want, causal ? "batch_attn_off4_causal" : "batch_attn_off4_bidir");
+        }
+        // Small total_k (hist_len=16, B=5) where MLX matmul dispatch differs must auto-fallback at 0-ULP.
+        {
+            constexpr int W = 4, B = 5, H = 16, D = 512, hist_len = 16;
+            auto q_off4 = make_bf16_off4({W, B, H, D}, 9302u, 0.6f);
+            auto kv_off4 = make_bf16_off4({W, B, D}, 9303u, 0.6f);
+            auto sink_off4 = make_f32_off4({H}, 9304u, 0.8f);
+            std::vector<Array> hists_off4;
+            for (int i = 0; i < W; ++i) {
+                hists_off4.push_back(make_bf16_off4({hist_len, D}, 9310u + static_cast<uint32_t>(i), 0.6f));
+            }
+            auto got = dspark_block_attention_batch_gpu(q_off4, hists_off4, kv_off4, sink_off4, D, false);
+            setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+            auto want = dspark_block_attention_batch_gpu(q_off4, hists_off4, kv_off4, sink_off4, D, false);
+            unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+            assert_exact_bf16(got, want, "batch_attn_off4_small_totalk_fallback");
+        }
+    }
+
+    // 2) total_rows==0, W=1 zero-trigger, heterogeneous (B, H_len) mixed batch & ring wraparound.
+    {
+        auto inv_f = synth_array({32}, mx::float32, 9401u, 0.2f);
+        const uint64_t kv_before = dspark_kv_rope_quant_spans_calls;
+        const uint64_t qo_before = dspark_q_o_rope_spans_calls;
+        auto empty_kv = dspark_kv_rope_act_quant_spans_gpu(
+            mx::zeros({0, 512}, mx::bfloat16), inv_f, mx::zeros({0, 2}, mx::int32), 64, 32);
+        auto empty_qo = dspark_q_o_rope_spans_gpu(
+            mx::zeros({0, 16, 512}, mx::bfloat16), inv_f, mx::zeros({0}, mx::int32), 64, false);
+        require(empty_kv.shape() == mx::Shape({0, 512}) && empty_qo.shape() == mx::Shape({0, 16, 512}),
+                "total_rows==0 must return matching empty shapes");
+        require(dspark_kv_rope_quant_spans_calls == kv_before &&
+                dspark_q_o_rope_spans_calls == qo_before,
+                "total_rows==0 must not launch span kernels");
+
+        Config cfg = make_dspark_mini_config({1, 2, 3});
+        Model model = build_mini_dspark_model(cfg, 9455u);
+        std::vector<Session> sessions;
+        const std::vector<int> prompt_lens{12, 45, 64, 50};  // unwrapped, wrapped, exact %32==0, wrapped
+        for (int i = 0; i < 4; ++i) {
+            sessions.emplace_back(cfg);
+            std::vector<int32_t> prompt(static_cast<size_t>(prompt_lens[static_cast<size_t>(i)]));
+            for (size_t j = 0; j < prompt.size(); ++j) {
+                prompt[j] = static_cast<int32_t>((i * 31 + static_cast<int>(j) * 17 + 5) % cfg.vocab_size);
+            }
+            std::vector<Session*> sv{&sessions.back()};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+        }
+
+        // W=1 zero-trigger check on propose_dspark_block and inject_dspark_context_kv_cohort(w=1).
+        {
+            const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+            const uint64_t qo0 = dspark_q_o_rope_spans_calls;
+            const uint64_t ba0 = dspark_batch_attn_calls;
+            auto p1 = propose_dspark_block(model.weights, model.prefix, cfg, sessions[0], 19u, 5, 0.0f, true);
+            require(!p1.draft_tokens.empty(), "W=1 propose_dspark_block must succeed");
+            Session s_copy(cfg);
+            std::vector<Session*> sv1{&s_copy};
+            std::vector<Array> t1{
+                synth_array({4, cfg.hidden_size}, mx::bfloat16, 9460u, 0.2f),
+                synth_array({4, cfg.hidden_size}, mx::bfloat16, 9461u, 0.2f),
+                synth_array({4, cfg.hidden_size}, mx::bfloat16, 9462u, 0.2f),
+            };
+            inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, sv1, t1, {0}, {4}, true);
+            require(dspark_kv_rope_quant_spans_calls == kv0 &&
+                    dspark_q_o_rope_spans_calls == qo0 &&
+                    dspark_batch_attn_calls == ba0,
+                    "W=1 propose/inject must never trigger batched span/attn kernels");
+        }
+
+        // Heterogeneous (B, H_len) mixed batch: lane 0 (B=5,H=12), lane 1&2 (B=5,H=32 grouped!), lane 3 (B=3,H=32).
+        std::vector<DsparkProposeLane> het_lanes{
+            {&sessions[0], 11u, 5},
+            {&sessions[1], 23u, 5},
+            {&sessions[2], 37u, 5},
+            {&sessions[3], 53u, 3},
+        };
+        const uint64_t ba_before = dspark_batch_attn_calls;
+        auto het_batched = forward_dspark_propose_batch(model, het_lanes, 0.15f, true, false, true);
+        require(dspark_batch_attn_calls == ba_before + static_cast<uint64_t>(cfg.dspark_num_stages),
+                "heterogeneous batch must group same-shape (B=5,H=32) pair across all 3 stages");
+
+        setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+        auto het_stock = forward_dspark_propose_batch(model, het_lanes, 0.15f, true, false, true);
+        unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+        for (size_t i = 0; i < het_lanes.size(); ++i) {
+            auto single = propose_dspark_block(model.weights, model.prefix, cfg, *het_lanes[i].session,
+                                               het_lanes[i].anchor_token, het_lanes[i].max_drafts,
+                                               0.15f, true, false, true);
+            require(het_batched[i].draft_tokens == het_stock[i].draft_tokens &&
+                    het_batched[i].draft_tokens == single.draft_tokens,
+                    "heterogeneous mixed batch draft_tokens 0-ULP mismatch");
+            for (size_t j = 0; j < single.confidence_logits.size(); ++j) {
+                require(std::bit_cast<uint32_t>(het_batched[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(het_stock[i].confidence_logits[j]) &&
+                        std::bit_cast<uint32_t>(het_batched[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(single.confidence_logits[j]),
+                        "heterogeneous mixed batch confidence_logits 0-ULP mismatch");
+            }
+        }
+
+        // inject_dspark_context_kv_cohort with len > ring_size (truncation) + wraparound parity.
+        {
+            std::vector<Session> sa, sb;
+            std::vector<Session*> pa, pb;
+            for (int i = 0; i < 4; ++i) {
+                sa.emplace_back(cfg);
+                sb.emplace_back(cfg);
+            }
+            for (int i = 0; i < 4; ++i) {
+                pa.push_back(&sa[static_cast<size_t>(i)]);
+                pb.push_back(&sb[static_cast<size_t>(i)]);
+            }
+            const std::vector<int> lens{5, 40, 12, 33};  // lanes 1 & 3 exceed ring_size=32
+            const std::vector<int> starts{0, 20, 28, 30};  // lanes 2 & 3 wrap across 32
+            const int sum_len = 5 + 40 + 12 + 33;
+            std::vector<Array> taps{
+                synth_array({sum_len, cfg.hidden_size}, mx::bfloat16, 9470u, 0.25f),
+                synth_array({sum_len, cfg.hidden_size}, mx::bfloat16, 9471u, 0.25f),
+                synth_array({sum_len, cfg.hidden_size}, mx::bfloat16, 9472u, 0.25f),
+            };
+            const uint64_t kv_inj_before = dspark_kv_rope_quant_spans_calls;
+            inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pa, taps, starts, lens, true);
+            require(dspark_kv_rope_quant_spans_calls == kv_inj_before + static_cast<uint64_t>(cfg.dspark_num_stages),
+                    "inject_dspark_context_kv_cohort must hit kv_rope_quant_spans once per stage");
+
+            setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+            inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pb, taps, starts, lens, true);
+            unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+            for (int i = 0; i < 4; ++i) {
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    assert_exact_bf16(
+                        sa[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                        sb[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                        "inject_wrap_ring_lane" + std::to_string(i) + "_s" + std::to_string(s));
+                }
+            }
+        }
+    }
+
+    // 3) Lane 1 poisoned with qNaN / +Inf / -Inf / BF16 subnormal 0x0001 / -0.0f:
+    //    lanes 0, 2, 3 must remain bit-exact with zero cross-lane contamination.
+    {
+        constexpr int W = 4, B = 4, H = 8, D = 512, rope_dim = 64, gs = 32, hist_len = 8;
+        const int total_rows = W * B;
+        auto inv_f = synth_array({rope_dim / 2}, mx::float32, 9501u, 0.2f);
+        auto sink = synth_array({H}, mx::float32, 9502u, 0.7f);
+
+        auto poison_lane1_bf16 = [](const Array& src, size_t lane_elems) {
+            auto c = mx::contiguous(src);
+            mx::eval(c);
+            std::vector<uint16_t> bits(c.size());
+            std::memcpy(bits.data(), c.data<mx::bfloat16_t>(), bits.size() * sizeof(uint16_t));
+            const uint16_t specials[5] = {
+                0x7fc0u,  // qNaN
+                0x7f80u,  // +Inf
+                0xff80u,  // -Inf
+                0x0001u,  // smallest positive BF16 subnormal
+                0x8000u,  // -0.0f
+            };
+            for (size_t k = 0; k < lane_elems; ++k) {
+                bits[lane_elems + k] = specials[k % 5u];
+            }
+            auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+            std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+            return Array(std::move(buf), c.shape(), mx::bfloat16);
+        };
+
+        auto kv_clean = synth_array({total_rows, D}, mx::bfloat16, 9510u, 1.2f);
+        auto kv_bad = poison_lane1_bf16(kv_clean, static_cast<size_t>(B * D));
+        std::vector<int32_t> info_vals, pos_vals;
+        for (int p = 0; p < W; ++p) {
+            for (int r = 0; r < B; ++r) {
+                info_vals.push_back(p * B + r);
+                info_vals.push_back(200 + p * 50 + r);
+                pos_vals.push_back(200 + p * 50 + r);
+            }
+        }
+        Array info_arr(info_vals.data(), {total_rows, 2}, mx::int32);
+        Array pos_arr(pos_vals.data(), {total_rows}, mx::int32);
+
+        auto kv_out_clean = dspark_kv_rope_act_quant_spans_gpu(kv_clean, inv_f, info_arr, rope_dim, gs);
+        auto kv_out_bad = dspark_kv_rope_act_quant_spans_gpu(kv_bad, inv_f, info_arr, rope_dim, gs);
+
+        auto q_clean = synth_array({total_rows, H, D}, mx::bfloat16, 9520u, 0.8f);
+        auto q_bad = poison_lane1_bf16(q_clean, static_cast<size_t>(B * H * D));
+        auto q_out_clean = dspark_q_o_rope_spans_gpu(q_clean, inv_f, pos_arr, rope_dim, false);
+        auto q_out_bad = dspark_q_o_rope_spans_gpu(q_bad, inv_f, pos_arr, rope_dim, false);
+
+        std::vector<Array> hists_clean, hists_bad;
+        for (int p = 0; p < W; ++p) {
+            auto h = synth_array({hist_len, D}, mx::bfloat16, 9530u + static_cast<uint32_t>(p), 0.7f);
+            hists_clean.push_back(h);
+            if (p == 1) {
+                auto hb = poison_lane1_bf16(
+                    mx::concatenate({h, h}, 0), static_cast<size_t>(hist_len * D));
+                hists_bad.push_back(mx::slice(hb, {hist_len, 0}, {2 * hist_len, D}));
+            } else {
+                hists_bad.push_back(h);
+            }
+        }
+        auto o_clean = dspark_block_attention_batch_gpu(
+            mx::reshape(q_out_clean, {W, B, H, D}), hists_clean,
+            mx::reshape(kv_out_clean, {W, B, D}), sink, D, false);
+        auto o_bad = dspark_block_attention_batch_gpu(
+            mx::reshape(q_out_bad, {W, B, H, D}), hists_bad,
+            mx::reshape(kv_out_bad, {W, B, D}), sink, D, false);
+
+        for (int p : {0, 2, 3}) {
+            const int off = p * B;
+            assert_exact_bf16(
+                mx::slice(kv_out_bad, {off, 0}, {off + B, D}),
+                mx::slice(kv_out_clean, {off, 0}, {off + B, D}),
+                "poison_isolation_kv_lane" + std::to_string(p));
+            assert_exact_bf16(
+                mx::slice(q_out_bad, {off, 0, 0}, {off + B, H, D}),
+                mx::slice(q_out_clean, {off, 0, 0}, {off + B, H, D}),
+                "poison_isolation_q_lane" + std::to_string(p));
+            assert_exact_bf16(
+                mx::slice(o_bad, {p, 0, 0, 0}, {p + 1, B, H, D}),
+                mx::slice(o_clean, {p, 0, 0, 0}, {p + 1, B, H, D}),
+                "poison_isolation_attn_lane" + std::to_string(p));
+        }
+    }
+
+    // 4) End-to-end steady-state W=4 propose_dspark_block_batch + inject_dspark_context_kv_cohort
+    //    vs ENV=0 (0-ULP) + CPU fallback check.
+    {
+        Config cfg = make_dspark_mini_config({1, 2, 3});
+        Model model = build_mini_dspark_model(cfg, 9601u);
+        std::vector<Session> sessions;
+        for (int i = 0; i < 4; ++i) {
+            sessions.emplace_back(cfg);
+            std::vector<int32_t> prompt(static_cast<size_t>(cfg.dspark_ring_size + 7 + i * 3));
+            for (size_t j = 0; j < prompt.size(); ++j) {
+                prompt[j] = static_cast<int32_t>((i * 41 + static_cast<int>(j) * 19 + 3) % cfg.vocab_size);
+            }
+            std::vector<Session*> sv{&sessions.back()};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+        }
+        std::vector<DsparkProposeLane> steady_lanes{
+            {&sessions[0], 13u, 5},
+            {&sessions[1], 29u, 5},
+            {&sessions[2], 43u, 5},
+            {&sessions[3], 59u, 5},
+        };
+        const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+        const uint64_t qo0 = dspark_q_o_rope_spans_calls;
+        const uint64_t ba0 = dspark_batch_attn_calls;
+        auto got = forward_dspark_propose_batch(model, steady_lanes, 0.15f, true, false, true);
+        require(dspark_kv_rope_quant_spans_calls == kv0 + static_cast<uint64_t>(cfg.dspark_num_stages) &&
+                dspark_q_o_rope_spans_calls == qo0 + static_cast<uint64_t>(2 * cfg.dspark_num_stages) &&
+                dspark_batch_attn_calls == ba0 + static_cast<uint64_t>(cfg.dspark_num_stages),
+                "steady-state W=4 propose must hit all 3 batched span/attn paths across all 3 stages");
+
+        setenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN", "0", 1);
+        const uint64_t kv1 = dspark_kv_rope_quant_spans_calls;
+        const uint64_t qo1 = dspark_q_o_rope_spans_calls;
+        const uint64_t ba1 = dspark_batch_attn_calls;
+        auto want = forward_dspark_propose_batch(model, steady_lanes, 0.15f, true, false, true);
+        require(dspark_kv_rope_quant_spans_calls == kv1 &&
+                dspark_q_o_rope_spans_calls == qo1 &&
+                dspark_batch_attn_calls == ba1,
+                "ENV=0 must bypass all 3 batched span/attn paths in propose_dspark_block_batch");
+        unsetenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+
+        for (size_t i = 0; i < steady_lanes.size(); ++i) {
+            require(got[i].draft_tokens == want[i].draft_tokens,
+                    "steady-state W=4 propose draft_tokens 0-ULP mismatch vs ENV=0");
+            for (size_t j = 0; j < want[i].confidence_logits.size(); ++j) {
+                require(std::bit_cast<uint32_t>(got[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(want[i].confidence_logits[j]),
+                        "steady-state W=4 propose confidence_logits 0-ULP mismatch vs ENV=0");
+            }
+        }
+
+        // CPU device fallback guard on dspark_block_attention_batch_gpu.
+        {
+            mx::set_default_device(mx::Device::cpu);
+            require(!dspark_block_attention_batch_exact_ok(2, 8, 64, 4, 8, false),
+                    "CPU device must reject GPU batched attention probe");
+            auto q_cpu = synth_array({2, 4, 8, 64}, mx::bfloat16, 9701u, 0.5f);
+            auto kv_cpu = synth_array({2, 4, 64}, mx::bfloat16, 9702u, 0.5f);
+            auto sink_cpu = synth_array({8}, mx::float32, 9703u, 0.5f);
+            std::vector<Array> hists_cpu{
+                synth_array({8, 64}, mx::bfloat16, 9704u, 0.5f),
+                synth_array({8, 64}, mx::bfloat16, 9705u, 0.5f),
+            };
+            const uint64_t ba_cpu = dspark_batch_attn_calls;
+            auto got_cpu = dspark_block_attention_batch_gpu(q_cpu, hists_cpu, kv_cpu, sink_cpu, 64, false);
+            require(dspark_batch_attn_calls == ba_cpu,
+                    "CPU fallback must not increment dspark_batch_attn_calls");
+            std::vector<Array> ref_cpu;
+            for (int i = 0; i < 2; ++i) {
+                auto qi = mx::squeeze(mx::slice(q_cpu, {i, 0, 0, 0}, {i + 1, 4, 8, 64}), 0);
+                auto kvi = mx::squeeze(mx::slice(kv_cpu, {i, 0, 0}, {i + 1, 4, 64}), 0);
+                ref_cpu.push_back(dspark_block_attention(qi, hists_cpu[static_cast<size_t>(i)], kvi, sink_cpu, 64, false));
+            }
+            assert_exact_bf16(got_cpu, mx::stack(std::move(ref_cpu), 0), "cpu_fallback_batch_attn");
+            mx::set_default_device(mx::Device::gpu);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2647,6 +3091,7 @@ int main() {
         test_dspark_mxfp4_moe_zero_ulp_parity();
         test_dspark_anchored_copy16_zero_ulp();
         test_dspark_multilane_shortlist_and_tap_vec4_checks();
+        test_dspark_batched_spans_and_attn_checks();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {

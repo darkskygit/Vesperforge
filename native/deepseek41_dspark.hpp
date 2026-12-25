@@ -929,6 +929,226 @@ inline void inject_dspark_context_kv(const Weights& weights,
     inject_dspark_captured(weights, prefix, cfg, session, captured, pos_base, exact_lanes);
 }
 
+// Set VESPERFORGE_DSV41_DSPARK_BATCH_ATTN=0 to fall back to per-lane DSpark RoPE,
+// activation quantization and block attention loops.
+inline bool dspark_batch_attn_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_BATCH_ATTN");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline thread_local uint64_t dspark_kv_rope_quant_spans_calls = 0;
+inline thread_local uint64_t dspark_q_o_rope_spans_calls = 0;
+inline thread_local uint64_t dspark_batch_attn_calls = 0;
+
+// Multi-span fused partial traditional RoPE + FP8 UE8M0 act_quant on 2D [in_rows, dim] BF16.
+// row_info has shape [out_rows, 2] int32 with {src_row, pos} per output row.
+// Uses 4 simdgroups (128 threads/row for dim=512) with packed_bfloat4 loads/stores
+// (2-byte aligned, safe for offset() == 4u) and zero threadgroup memory.
+inline Array dspark_kv_rope_act_quant_spans_gpu(const Array& kv_all,
+                                                const Array& inv_freqs,
+                                                const Array& row_info,
+                                                int rope_dim,
+                                                int gs) {
+    if (kv_all.ndim() != 2 || row_info.ndim() != 2 || row_info.shape(1) != 2) {
+        throw std::invalid_argument("dspark_kv_rope_act_quant_spans_gpu expects 2D kv_all and [out_rows, 2] row_info");
+    }
+    const int dim = kv_all.shape(1);
+    const int out_rows = row_info.shape(0);
+    if (out_rows <= 0 || dim <= 0) {
+        return mx::zeros({std::max(0, out_rows), std::max(0, dim)}, mx::bfloat16);
+    }
+    auto kv_c = (kv_all.dtype() == mx::bfloat16 && vf::is_known_row_contiguous(kv_all))
+        ? kv_all
+        : mx::contiguous(kv_all.dtype() == mx::bfloat16 ? kv_all : mx::astype(kv_all, mx::bfloat16));
+    auto inv_c = (inv_freqs.dtype() == mx::float32 && vf::is_known_row_contiguous(inv_freqs))
+        ? inv_freqs
+        : mx::contiguous(inv_freqs.dtype() == mx::float32 ? inv_freqs : mx::astype(inv_freqs, mx::float32));
+    auto info_c = (row_info.dtype() == mx::int32 && vf::is_known_row_contiguous(row_info))
+        ? row_info
+        : mx::contiguous(row_info.dtype() == mx::int32 ? row_info : mx::astype(row_info, mx::int32));
+
+    const int nope_dim = dim - rope_dim;
+    const bool supported =
+        dspark_batch_attn_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_available() &&
+        dim <= 512 && (dim % 32) == 0 &&
+        rope_dim > 0 && rope_dim <= dim &&
+        (rope_dim % 4) == 0 && (nope_dim % 4) == 0 &&
+        (gs == 32 || gs == 128) && (dim % gs) == 0 &&
+        inv_c.ndim() == 1 && inv_c.shape(0) >= rope_dim / 2;
+
+    if (!supported) {
+        auto src_idx = mx::squeeze(mx::slice(info_c, {0, 0}, {out_rows, 1}), 1);
+        auto pos_idx = mx::squeeze(mx::slice(info_c, {0, 1}, {out_rows, 2}), 1);
+        auto gathered = mx::take(kv_c, src_idx, 0);
+        auto rotated = rope::apply_partial_traditional_gpu(gathered, inv_c, pos_idx, rope_dim, false);
+        return quant::act_quant_bf16_gpu(rotated, gs);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_dspark_kv_rope_act_quant_spans",
+        {"kv", "inv_freqs", "row_info"},
+        {"out"},
+        R"metal(
+        const uint qid = thread_position_in_threadgroup.x;
+        const uint out_row = threadgroup_position_in_grid.y;
+        const size_t info_base = size_t(out_row) * 2u;
+        const size_t src_row = size_t(row_info[info_base]);
+        const float pos = float(row_info[info_base + 1u]);
+        bfloat4 r = bfloat4(bfloat(0.0f));
+        if (qid < uint(QUADS)) {
+            const size_t src_elem = src_row * size_t(DIM) + size_t(qid) * 4u;
+            const packed_bfloat4 v = *reinterpret_cast<const device packed_bfloat4*>(kv + src_elem);
+            if (qid < uint(NOPE_QUADS)) {
+                r = bfloat4(v.x, v.y, v.z, v.w);
+            } else {
+                const uint rp0 = (qid - uint(NOPE_QUADS)) * 2u;
+                const float a0 = pos * inv_freqs[rp0];
+                const float c0 = cos(a0);
+                const float s0 = sin(a0);
+                const float a1 = pos * inv_freqs[rp0 + 1u];
+                const float c1 = cos(a1);
+                const float s1 = sin(a1);
+                const float re0 = float(v.x);
+                const float im0 = float(v.y);
+                const float re1 = float(v.z);
+                const float im1 = float(v.w);
+                r = bfloat4(
+                    bfloat(re0 * c0 - im0 * s0),
+                    bfloat(re0 * s0 + im0 * c0),
+                    bfloat(re1 * c1 - im1 * s1),
+                    bfloat(re1 * s1 + im1 * c1));
+            }
+        }
+        const float v0 = float(r.x);
+        const float v1 = float(r.y);
+        const float v2 = float(r.z);
+        const float v3 = float(r.w);
+        float amax = 1e-4f;
+        amax = max(amax, fabs(v0));
+        amax = max(amax, fabs(v1));
+        amax = max(amax, fabs(v2));
+        amax = max(amax, fabs(v3));
+        if (GS == 32) {
+            amax = max(amax, simd_shuffle_xor(amax, 1u));
+            amax = max(amax, simd_shuffle_xor(amax, 2u));
+            amax = max(amax, simd_shuffle_xor(amax, 4u));
+        } else {
+            amax = simd_max(amax);
+        }
+        if (qid < uint(QUADS)) {
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            const uchar q0 = dsv41_f32_to_e4m3fn(clamp(v0 / sc, -448.0f, 448.0f));
+            const uchar q1 = dsv41_f32_to_e4m3fn(clamp(v1 / sc, -448.0f, 448.0f));
+            const uchar q2 = dsv41_f32_to_e4m3fn(clamp(v2 / sc, -448.0f, 448.0f));
+            const uchar q3 = dsv41_f32_to_e4m3fn(clamp(v3 / sc, -448.0f, 448.0f));
+            const size_t dst_elem = size_t(out_row) * size_t(DIM) + size_t(qid) * 4u;
+            *reinterpret_cast<device packed_bfloat4*>(out + dst_elem) = packed_bfloat4(
+                bfloat(dsv41_e4m3fn_to_f32(q0) * sc),
+                bfloat(dsv41_e4m3fn_to_f32(q1) * sc),
+                bfloat(dsv41_e4m3fn_to_f32(q2) * sc),
+                bfloat(dsv41_e4m3fn_to_f32(q3) * sc));
+        }
+        )metal",
+        quant::kQuantMetalHeader);
+
+    const int quads = dim / 4;
+    const int tg_threads = ((quads + 31) / 32) * 32;
+    ++dspark_kv_rope_quant_spans_calls;
+    return kernel({kv_c, inv_c, info_c},
+                  {{out_rows, dim}}, {mx::bfloat16},
+                  {tg_threads, out_rows, 1}, {tg_threads, 1, 1},
+                  {{"DIM", dim}, {"QUADS", quads}, {"NOPE_QUADS", nope_dim / 4}, {"GS", gs}},
+                  std::nullopt, false, {})[0];
+}
+
+// Multi-span partial traditional RoPE (forward or conjugate inverse) on 3D [total_rows, heads, dim] BF16.
+// Writes directly to a contiguous output buffer with zero per-lane slicing or concatenation.
+inline Array dspark_q_o_rope_spans_gpu(const Array& x,
+                                       const Array& inv_freqs,
+                                       const Array& positions,
+                                       int rope_dim,
+                                       bool inverse) {
+    if (x.ndim() != 3 || positions.ndim() != 1 || positions.shape(0) != x.shape(0)) {
+        throw std::invalid_argument("dspark_q_o_rope_spans_gpu expects 3D x and matching 1D positions");
+    }
+    const int rows = x.shape(0);
+    const int heads = x.shape(1);
+    const int dim = x.shape(2);
+    auto x_c = (x.dtype() == mx::bfloat16 && vf::is_known_row_contiguous(x))
+        ? x
+        : mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    if (rows <= 0 || heads <= 0 || dim <= 0) {
+        return x_c;
+    }
+    auto inv_c = (inv_freqs.dtype() == mx::float32 && vf::is_known_row_contiguous(inv_freqs))
+        ? inv_freqs
+        : mx::contiguous(inv_freqs.dtype() == mx::float32 ? inv_freqs : mx::astype(inv_freqs, mx::float32));
+    auto pos_c = (positions.dtype() == mx::int32 && vf::is_known_row_contiguous(positions))
+        ? positions
+        : mx::contiguous(positions.dtype() == mx::int32 ? positions : mx::astype(positions, mx::int32));
+
+    const int nope_dim = dim - rope_dim;
+    const bool supported =
+        dspark_batch_attn_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_available() &&
+        dim <= 512 && (dim % 4) == 0 &&
+        rope_dim > 0 && rope_dim <= dim &&
+        (rope_dim % 4) == 0 && (nope_dim % 4) == 0 &&
+        inv_c.ndim() == 1 && inv_c.shape(0) >= rope_dim / 2;
+
+    if (!supported) {
+        return rope::apply_partial_traditional_gpu(x_c, inv_c, pos_c, rope_dim, inverse);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_dspark_q_o_rope_spans",
+        {"x", "inv_freqs", "positions"},
+        {"out"},
+        R"metal(
+        const uint qid = thread_position_in_threadgroup.x;
+        if (qid >= uint(QUADS)) return;
+        const uint head = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        const size_t elem = (size_t(row) * size_t(HEADS) + size_t(head)) * size_t(DIM) + size_t(qid) * 4u;
+        const packed_bfloat4 v = *reinterpret_cast<const device packed_bfloat4*>(x + elem);
+        if (qid < uint(NOPE_QUADS)) {
+            *reinterpret_cast<device packed_bfloat4*>(out + elem) = v;
+            return;
+        }
+        const uint rp0 = (qid - uint(NOPE_QUADS)) * 2u;
+        const float pos = float(positions[row]);
+        const float a0 = pos * inv_freqs[rp0];
+        const float c0 = cos(a0);
+        const float s0 = (INVERSE != 0) ? -sin(a0) : sin(a0);
+        const float a1 = pos * inv_freqs[rp0 + 1u];
+        const float c1 = cos(a1);
+        const float s1 = (INVERSE != 0) ? -sin(a1) : sin(a1);
+        const float re0 = float(v.x);
+        const float im0 = float(v.y);
+        const float re1 = float(v.z);
+        const float im1 = float(v.w);
+        *reinterpret_cast<device packed_bfloat4*>(out + elem) = packed_bfloat4(
+            bfloat(re0 * c0 - im0 * s0),
+            bfloat(re0 * s0 + im0 * c0),
+            bfloat(re1 * c1 - im1 * s1),
+            bfloat(re1 * s1 + im1 * c1));
+        )metal");
+
+    const int quads = dim / 4;
+    const int tg_threads = ((quads + 31) / 32) * 32;
+    ++dspark_q_o_rope_spans_calls;
+    return kernel({x_c, inv_c, pos_c},
+                  {{rows, heads, dim}}, {mx::bfloat16},
+                  {tg_threads, heads, rows}, {tg_threads, 1, 1},
+                  {{"DIM", dim}, {"HEADS", heads}, {"QUADS", quads},
+                   {"NOPE_QUADS", nope_dim / 4}, {"INVERSE", inverse ? 1 : 0}},
+                  std::nullopt, false, {})[0];
+}
+
 // Batched multi-lane context KV injection across W >= 1 sessions with arbitrary
 // per-lane row counts: runs main_proj + main_norm and each stage's wkv + kv_norm
 // once over [sum(lane_lengths), dim], then applies per-lane RoPE and FP8 round-trip.
@@ -972,10 +1192,62 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
     auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
 
     const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
+    const bool use_spans = dspark_batch_attn_enabled() &&
+                           mx::default_device() == mx::Device::gpu &&
+                           mx::metal::is_available();
+    std::vector<int32_t> row_info_vals;
+    std::vector<int> keep_offsets;
+    std::vector<int> keep_counts;
+    std::vector<int> keep_pos_bases;
+    if (use_spans) {
+        keep_offsets.resize(static_cast<size_t>(w), 0);
+        keep_counts.resize(static_cast<size_t>(w), 0);
+        keep_pos_bases.resize(static_cast<size_t>(w), 0);
+        int offset = 0;
+        int out_off = 0;
+        for (int i = 0; i < w; ++i) {
+            const int len = lane_lengths[static_cast<size_t>(i)];
+            if (len <= 0) {
+                continue;
+            }
+            const int keep = std::min(len, cfg.dspark_ring_size);
+            const int src_base = offset + (len - keep);
+            const int pos_base = start_positions[static_cast<size_t>(i)] + (len - keep);
+            keep_offsets[static_cast<size_t>(i)] = out_off;
+            keep_counts[static_cast<size_t>(i)] = keep;
+            keep_pos_bases[static_cast<size_t>(i)] = pos_base;
+            for (int r = 0; r < keep; ++r) {
+                row_info_vals.push_back(src_base + r);
+                row_info_vals.push_back(pos_base + r);
+            }
+            out_off += keep;
+            offset += len;
+        }
+    }
+    const int kept_total = static_cast<int>(row_info_vals.size() / 2);
+    Array row_info_arr = use_spans && kept_total > 0
+        ? Array(row_info_vals.data(), {kept_total, 2}, mx::int32)
+        : mx::zeros({0, 2}, mx::int32);
+
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
         auto kv_all = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
+        if (use_spans && kept_total > 0) {
+            auto kv_quant = dspark_kv_rope_act_quant_spans_gpu(
+                kv_all, inv_freqs, row_info_arr, cfg.rope_head_dim, cfg.swa_main_group_size);
+            for (int i = 0; i < w; ++i) {
+                const int keep = keep_counts[static_cast<size_t>(i)];
+                if (keep <= 0) {
+                    continue;
+                }
+                const int out_off = keep_offsets[static_cast<size_t>(i)];
+                auto kv_i = mx::slice(kv_quant, {out_off, 0}, {out_off + keep, cfg.head_dim});
+                sessions[static_cast<size_t>(i)]->dspark_rings[static_cast<size_t>(s)].write_rows_gpu(
+                    keep_pos_bases[static_cast<size_t>(i)], kv_i);
+            }
+            continue;
+        }
         int offset = 0;
         for (int i = 0; i < w; ++i) {
             const int len = lane_lengths[static_cast<size_t>(i)];
@@ -1049,6 +1321,222 @@ inline Array dspark_block_attention(const Array& q,
     auto probs = mx::slice(probs_full, {0, 0, 0}, {num_heads, block_len, total_k});
     auto out = mx::transpose(mx::matmul(probs, k_f32), {1, 0, 2});
     return mx::astype(out, mx::bfloat16);
+}
+
+inline Array dspark_block_attention_batch_impl(const Array& q_batch,
+                                               const std::vector<Array>& kv_hists,
+                                               const Array& kv_blk_batch,
+                                               const Array& attn_sink,
+                                               int head_dim,
+                                               bool causal) {
+    const int g = q_batch.shape(0);
+    const int block_len = q_batch.shape(1);
+    const int num_heads = q_batch.shape(2);
+    const int hist_len = kv_hists.empty() ? 0 : kv_hists[0].shape(0);
+    const int total_k = hist_len + block_len;
+    const int bh = block_len * num_heads;
+
+    Array kv_all = (hist_len > 0)
+        ? mx::concatenate({mx::stack(kv_hists, 0), kv_blk_batch}, 1)
+        : kv_blk_batch;
+    // Flatten [G, B, H, D] -> [G, B * H, D] so matmul runs G fat [B*H, D] x [D, T] GEMMs
+    // instead of G*H tiny [B, D] x [D, T] GEMMs, and eliminates both Q and O transposes.
+    auto q_f32 = mx::reshape(mx::astype(q_batch, mx::float32), {g, bh, head_dim});
+    auto k_f32 = mx::astype(kv_all, mx::float32);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    auto scores = mx::reshape(
+        mx::multiply(mx::matmul(q_f32, mx::transpose(k_f32, {0, 2, 1})), Array(scale, mx::float32)),
+        {g, block_len, num_heads, total_k});
+
+    if (causal && block_len > 1) {
+        std::vector<float> mask_vals(static_cast<size_t>(block_len) * static_cast<size_t>(total_k), 0.0f);
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (int qi = 0; qi < block_len; ++qi) {
+            for (int ki = hist_len + qi + 1; ki < total_k; ++ki) {
+                mask_vals[static_cast<size_t>(qi) * static_cast<size_t>(total_k) + static_cast<size_t>(ki)] =
+                    neg_inf;
+            }
+        }
+        auto mask = Array(mask_vals.data(), {1, block_len, 1, total_k}, mx::float32);
+        scores = mx::add(scores, mask);
+    }
+
+    auto sink = mx::broadcast_to(
+        mx::reshape(mx::astype(attn_sink, mx::float32), {1, 1, num_heads, 1}),
+        {g, block_len, num_heads, 1});
+    auto probs_full = mx::softmax(mx::concatenate({scores, sink}, -1), -1);
+    auto probs = mx::reshape(
+        mx::slice(probs_full, {0, 0, 0, 0}, {g, block_len, num_heads, total_k}),
+        {g, bh, total_k});
+    auto out = mx::matmul(probs, k_f32);
+    return mx::reshape(mx::astype(out, mx::bfloat16), {g, block_len, num_heads, head_dim});
+}
+
+inline bool dspark_block_attention_batch_exact_ok(int g,
+                                                  int num_heads,
+                                                  int head_dim,
+                                                  int block_len,
+                                                  int hist_len,
+                                                  bool causal) {
+    if (!dspark_batch_attn_enabled() || g < 2 ||
+        mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+        return false;
+    }
+    struct ProbeKey {
+        int g = 0;
+        int num_heads = 0;
+        int head_dim = 0;
+        int block_len = 0;
+        int hist_len = 0;
+        bool causal = false;
+        bool operator==(const ProbeKey& o) const = default;
+    };
+    static thread_local std::vector<std::pair<ProbeKey, bool>> cache;
+    const ProbeKey key{g, num_heads, head_dim, block_len, hist_len, causal};
+    for (const auto& entry : cache) {
+        if (entry.first == key) {
+            return entry.second;
+        }
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        const int total_k = hist_len + block_len;
+        const int bh = block_len * num_heads;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        auto q_batch = mx::astype(
+            mx::random::normal({g, block_len, num_heads, head_dim}, mx::float32, 0.0f, 0.6f,
+                               mx::random::key(0x64733531u)),
+            mx::bfloat16);
+        auto kv_blk_batch = mx::astype(
+            mx::random::normal({g, block_len, head_dim}, mx::float32, 0.0f, 0.6f,
+                               mx::random::key(0x64733532u)),
+            mx::bfloat16);
+        std::vector<Array> kv_hists;
+        kv_hists.reserve(static_cast<size_t>(g));
+        for (int i = 0; i < g; ++i) {
+            if (hist_len > 0) {
+                kv_hists.push_back(mx::astype(
+                    mx::random::normal({hist_len, head_dim}, mx::float32, 0.0f, 0.6f,
+                                       mx::random::key(0x64733533u + static_cast<uint32_t>(i))),
+                    mx::bfloat16));
+            } else {
+                kv_hists.push_back(mx::zeros({0, head_dim}, mx::bfloat16));
+            }
+        }
+        auto sink = mx::random::normal({num_heads}, mx::float32, -0.5f, 1.0f,
+                                       mx::random::key(0x64733539u));
+
+        // Compare FP32 scores and FP32 output before BF16 rounding so any 1-ULP
+        // matmul/softmax dispatch difference is caught deterministically.
+        Array kv_all_b = (hist_len > 0)
+            ? mx::concatenate({mx::stack(kv_hists, 0), kv_blk_batch}, 1)
+            : kv_blk_batch;
+        auto q_f32_b = mx::reshape(mx::astype(q_batch, mx::float32), {g, bh, head_dim});
+        auto k_f32_b = mx::astype(kv_all_b, mx::float32);
+        auto sc_b = mx::reshape(
+            mx::multiply(mx::matmul(q_f32_b, mx::transpose(k_f32_b, {0, 2, 1})), Array(scale, mx::float32)),
+            {g, block_len, num_heads, total_k});
+        Array sc_b_masked = sc_b;
+        if (causal && block_len > 1) {
+            std::vector<float> mask_vals(static_cast<size_t>(block_len) * static_cast<size_t>(total_k), 0.0f);
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+            for (int qi = 0; qi < block_len; ++qi) {
+                for (int ki = hist_len + qi + 1; ki < total_k; ++ki) {
+                    mask_vals[static_cast<size_t>(qi) * static_cast<size_t>(total_k) + static_cast<size_t>(ki)] =
+                        neg_inf;
+                }
+            }
+            sc_b_masked = mx::add(sc_b, Array(mask_vals.data(), {1, block_len, 1, total_k}, mx::float32));
+        }
+        auto sk_b = mx::broadcast_to(
+            mx::reshape(mx::astype(sink, mx::float32), {1, 1, num_heads, 1}),
+            {g, block_len, num_heads, 1});
+        auto pf_b = mx::softmax(mx::concatenate({sc_b_masked, sk_b}, -1), -1);
+        auto pr_b = mx::reshape(
+            mx::slice(pf_b, {0, 0, 0, 0}, {g, block_len, num_heads, total_k}),
+            {g, bh, total_k});
+        auto got_s = mx::contiguous(sc_b);
+        auto got_o = mx::contiguous(mx::reshape(mx::matmul(pr_b, k_f32_b), {g, block_len, num_heads, head_dim}));
+
+        std::vector<Array> ref_s;
+        std::vector<Array> ref_o;
+        ref_s.reserve(static_cast<size_t>(g));
+        ref_o.reserve(static_cast<size_t>(g));
+        for (int i = 0; i < g; ++i) {
+            auto q_i = mx::squeeze(mx::slice(q_batch, {i, 0, 0, 0}, {i + 1, block_len, num_heads, head_dim}), 0);
+            auto kv_i = mx::squeeze(mx::slice(kv_blk_batch, {i, 0, 0}, {i + 1, block_len, head_dim}), 0);
+            Array kv_all_i = (hist_len > 0) ? mx::concatenate({kv_hists[static_cast<size_t>(i)], kv_i}, 0) : kv_i;
+            auto q_f32_i = mx::transpose(mx::astype(q_i, mx::float32), {1, 0, 2});
+            auto k_f32_i = mx::astype(kv_all_i, mx::float32);
+            auto sc_i = mx::multiply(mx::matmul(q_f32_i, mx::transpose(k_f32_i)), Array(scale, mx::float32));
+            Array sc_i_masked = sc_i;
+            if (causal && block_len > 1) {
+                std::vector<float> mask_vals(static_cast<size_t>(block_len) * static_cast<size_t>(total_k), 0.0f);
+                const float neg_inf = -std::numeric_limits<float>::infinity();
+                for (int qi = 0; qi < block_len; ++qi) {
+                    for (int ki = hist_len + qi + 1; ki < total_k; ++ki) {
+                        mask_vals[static_cast<size_t>(qi) * static_cast<size_t>(total_k) + static_cast<size_t>(ki)] =
+                            neg_inf;
+                    }
+                }
+                sc_i_masked = mx::add(sc_i, Array(mask_vals.data(), {1, block_len, total_k}, mx::float32));
+            }
+            auto sk_i = mx::broadcast_to(
+                mx::reshape(mx::astype(sink, mx::float32), {num_heads, 1, 1}),
+                {num_heads, block_len, 1});
+            auto pf_i = mx::softmax(mx::concatenate({sc_i_masked, sk_i}, -1), -1);
+            auto pr_i = mx::slice(pf_i, {0, 0, 0}, {num_heads, block_len, total_k});
+            ref_s.push_back(mx::transpose(sc_i, {1, 0, 2}));
+            ref_o.push_back(mx::transpose(mx::matmul(pr_i, k_f32_i), {1, 0, 2}));
+        }
+        auto want_s = mx::contiguous(mx::stack(ref_s, 0));
+        auto want_o = mx::contiguous(mx::stack(ref_o, 0));
+        mx::eval({got_s, want_s, got_o, want_o});
+        ok = (got_s.shape() == want_s.shape()) &&
+             (got_o.shape() == want_o.shape()) &&
+             (std::memcmp(got_s.data<float>(), want_s.data<float>(), got_s.size() * sizeof(float)) == 0) &&
+             (std::memcmp(got_o.data<float>(), want_o.data<float>(), got_o.size() * sizeof(float)) == 0);
+    } catch (...) {
+        ok = false;
+    }
+    cache.emplace_back(key, ok);
+    return ok;
+}
+
+inline Array dspark_block_attention_batch_gpu(const Array& q_batch,
+                                              const std::vector<Array>& kv_hists,
+                                              const Array& kv_blk_batch,
+                                              const Array& attn_sink,
+                                              int head_dim,
+                                              bool causal = false) {
+    const int g = q_batch.shape(0);
+    const int block_len = q_batch.shape(1);
+    const int num_heads = q_batch.shape(2);
+    const int hist_len = kv_hists.empty() ? 0 : kv_hists[0].shape(0);
+    if (g >= 2 && dspark_block_attention_batch_exact_ok(g, num_heads, head_dim, block_len, hist_len, causal)) {
+        ++dspark_batch_attn_calls;
+        return dspark_block_attention_batch_impl(q_batch, kv_hists, kv_blk_batch, attn_sink, head_dim, causal);
+    }
+    std::vector<Array> parts;
+    parts.reserve(static_cast<size_t>(g));
+    for (int i = 0; i < g; ++i) {
+        auto q_i = mx::squeeze(mx::slice(q_batch, {i, 0, 0, 0}, {i + 1, block_len, num_heads, head_dim}), 0);
+        auto kv_i = mx::squeeze(mx::slice(kv_blk_batch, {i, 0, 0}, {i + 1, block_len, head_dim}), 0);
+        parts.push_back(dspark_block_attention(q_i, kv_hists[static_cast<size_t>(i)], kv_i, attn_sink, head_dim, causal));
+    }
+    return mx::stack(std::move(parts), 0);
 }
 
 // Run the 3-stage DSpark drafter for one session without mutating session.dspark_rings.
@@ -1370,6 +1858,32 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
     const std::vector<const std::vector<uint8_t>*> lane_image_masks(static_cast<size_t>(p_count), nullptr);
 
+    const bool use_batched_attn = dspark_batch_attn_enabled() &&
+                                  mx::default_device() == mx::Device::gpu &&
+                                  mx::metal::is_available();
+    std::vector<int32_t> pos_vals;
+    std::vector<int32_t> row_info_vals;
+    if (use_batched_attn) {
+        pos_vals.reserve(static_cast<size_t>(total_rows));
+        row_info_vals.reserve(static_cast<size_t>(total_rows) * 2u);
+        for (int p = 0; p < p_count; ++p) {
+            const int off = offsets[static_cast<size_t>(p)];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const int start_pos = lanes[active_indices[static_cast<size_t>(p)]].session->cursor;
+            for (int r = 0; r < len; ++r) {
+                pos_vals.push_back(start_pos + r);
+                row_info_vals.push_back(off + r);
+                row_info_vals.push_back(start_pos + r);
+            }
+        }
+    }
+    Array positions_arr = use_batched_attn
+        ? Array(pos_vals.data(), {total_rows}, mx::int32)
+        : mx::zeros({0}, mx::int32);
+    Array row_info_arr = use_batched_attn
+        ? Array(row_info_vals.data(), {total_rows, 2}, mx::int32)
+        : mx::zeros({0, 2}, mx::int32);
+
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string lp = dspark_key(prefix, "mtp." + std::to_string(s));
         const std::string ap = lp + ".attn";
@@ -1388,28 +1902,112 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
 
         const Array& attn_sink = weights.get(ap + ".attn_sink");
-        std::vector<Array> o_parts;
-        o_parts.reserve(static_cast<size_t>(p_count));
-        for (int p = 0; p < p_count; ++p) {
-            const int off = offsets[static_cast<size_t>(p)];
-            const int len = lane_lengths[static_cast<size_t>(p)];
-            const Session& sess = *lanes[active_indices[static_cast<size_t>(p)]].session;
-            const int start_pos = sess.cursor;
+        Array o_all(0.0f);
+        if (use_batched_attn) {
+            q_all = dspark_q_o_rope_spans_gpu(q_all, inv_freqs, positions_arr, cfg.rope_head_dim, false);
+            kv_all = dspark_kv_rope_act_quant_spans_gpu(
+                kv_all, inv_freqs, row_info_arr, cfg.rope_head_dim, cfg.swa_main_group_size);
 
-            auto q_p = mx::slice(q_all, {off, 0, 0}, {off + len, cfg.num_heads, cfg.head_dim});
-            q_p = rope::apply_partial_traditional_gpu(q_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+            std::vector<Array> kv_hists;
+            kv_hists.reserve(static_cast<size_t>(p_count));
+            bool all_same_shape = true;
+            const int first_len = lane_lengths[0];
+            int first_hist = -1;
+            for (int p = 0; p < p_count; ++p) {
+                const Session& sess = *lanes[active_indices[static_cast<size_t>(p)]].session;
+                kv_hists.push_back(sess.dspark_rings[static_cast<size_t>(s)].read_window_gpu(sess.cursor));
+                const int hlen = kv_hists.back().shape(0);
+                if (p == 0) {
+                    first_hist = hlen;
+                } else if (lane_lengths[static_cast<size_t>(p)] != first_len || hlen != first_hist) {
+                    all_same_shape = false;
+                }
+            }
 
-            auto kv_p = mx::slice(kv_all, {off, 0}, {off + len, cfg.head_dim});
-            kv_p = rope::apply_partial_traditional_gpu(kv_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
-            kv_p = quant::act_quant_bf16_gpu(kv_p, cfg.swa_main_group_size);
+            if (all_same_shape) {
+                auto q_4d = mx::reshape(q_all, {p_count, first_len, cfg.num_heads, cfg.head_dim});
+                auto kv_3d = mx::reshape(kv_all, {p_count, first_len, cfg.head_dim});
+                auto o_4d = dspark_block_attention_batch_gpu(
+                    q_4d, kv_hists, kv_3d, attn_sink, cfg.head_dim, causal_block_for_test);
+                o_all = mx::reshape(o_4d, {total_rows, cfg.num_heads, cfg.head_dim});
+            } else {
+                std::vector<Array> o_parts(static_cast<size_t>(p_count), Array(0.0f));
+                std::vector<bool> done(static_cast<size_t>(p_count), false);
+                for (int p = 0; p < p_count; ++p) {
+                    if (done[static_cast<size_t>(p)]) continue;
+                    const int len_p = lane_lengths[static_cast<size_t>(p)];
+                    const int hist_p = kv_hists[static_cast<size_t>(p)].shape(0);
+                    std::vector<int> grp{p};
+                    done[static_cast<size_t>(p)] = true;
+                    for (int q = p + 1; q < p_count; ++q) {
+                        if (!done[static_cast<size_t>(q)] &&
+                            lane_lengths[static_cast<size_t>(q)] == len_p &&
+                            kv_hists[static_cast<size_t>(q)].shape(0) == hist_p) {
+                            grp.push_back(q);
+                            done[static_cast<size_t>(q)] = true;
+                        }
+                    }
+                    if (grp.size() == 1) {
+                        const int off = offsets[static_cast<size_t>(p)];
+                        auto q_p = mx::slice(q_all, {off, 0, 0}, {off + len_p, cfg.num_heads, cfg.head_dim});
+                        auto kv_p = mx::slice(kv_all, {off, 0}, {off + len_p, cfg.head_dim});
+                        o_parts[static_cast<size_t>(p)] = dspark_block_attention(
+                            q_p, kv_hists[static_cast<size_t>(p)], kv_p, attn_sink,
+                            cfg.head_dim, causal_block_for_test);
+                    } else {
+                        std::vector<Array> q_slices;
+                        std::vector<Array> kv_slices;
+                        std::vector<Array> hist_grp;
+                        q_slices.reserve(grp.size());
+                        kv_slices.reserve(grp.size());
+                        hist_grp.reserve(grp.size());
+                        for (int idx : grp) {
+                            const int off = offsets[static_cast<size_t>(idx)];
+                            q_slices.push_back(
+                                mx::slice(q_all, {off, 0, 0}, {off + len_p, cfg.num_heads, cfg.head_dim}));
+                            kv_slices.push_back(
+                                mx::slice(kv_all, {off, 0}, {off + len_p, cfg.head_dim}));
+                            hist_grp.push_back(kv_hists[static_cast<size_t>(idx)]);
+                        }
+                        auto o_grp = dspark_block_attention_batch_gpu(
+                            mx::stack(std::move(q_slices), 0), hist_grp,
+                            mx::stack(std::move(kv_slices), 0), attn_sink,
+                            cfg.head_dim, causal_block_for_test);
+                        for (size_t gi = 0; gi < grp.size(); ++gi) {
+                            const int gi_i = static_cast<int>(gi);
+                            o_parts[static_cast<size_t>(grp[gi])] = mx::squeeze(
+                                mx::slice(o_grp, {gi_i, 0, 0, 0},
+                                          {gi_i + 1, len_p, cfg.num_heads, cfg.head_dim}), 0);
+                        }
+                    }
+                }
+                o_all = mx::concatenate(std::move(o_parts), 0);
+            }
+            o_all = dspark_q_o_rope_spans_gpu(o_all, inv_freqs, positions_arr, cfg.rope_head_dim, true);
+        } else {
+            std::vector<Array> o_parts;
+            o_parts.reserve(static_cast<size_t>(p_count));
+            for (int p = 0; p < p_count; ++p) {
+                const int off = offsets[static_cast<size_t>(p)];
+                const int len = lane_lengths[static_cast<size_t>(p)];
+                const Session& sess = *lanes[active_indices[static_cast<size_t>(p)]].session;
+                const int start_pos = sess.cursor;
 
-            auto kv_hist = sess.dspark_rings[static_cast<size_t>(s)].read_window_gpu(start_pos);
-            auto o_p = dspark_block_attention(q_p, kv_hist, kv_p, attn_sink,
-                                              cfg.head_dim, causal_block_for_test);
-            o_p = rope::apply_partial_traditional_gpu(o_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
-            o_parts.push_back(std::move(o_p));
+                auto q_p = mx::slice(q_all, {off, 0, 0}, {off + len, cfg.num_heads, cfg.head_dim});
+                q_p = rope::apply_partial_traditional_gpu(q_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+
+                auto kv_p = mx::slice(kv_all, {off, 0}, {off + len, cfg.head_dim});
+                kv_p = rope::apply_partial_traditional_gpu(kv_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+                kv_p = quant::act_quant_bf16_gpu(kv_p, cfg.swa_main_group_size);
+
+                auto kv_hist = sess.dspark_rings[static_cast<size_t>(s)].read_window_gpu(start_pos);
+                auto o_p = dspark_block_attention(q_p, kv_hist, kv_p, attn_sink,
+                                                  cfg.head_dim, causal_block_for_test);
+                o_p = rope::apply_partial_traditional_gpu(o_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
+                o_parts.push_back(std::move(o_p));
+            }
+            o_all = mx::concatenate(std::move(o_parts), 0);
         }
-        Array o_all = mx::concatenate(std::move(o_parts), 0);
 
         const auto stage_woa8 = (static_cast<size_t>(s) < dspark_woa8_policies.size())
             ? dspark_woa8_policies[static_cast<size_t>(s)]
