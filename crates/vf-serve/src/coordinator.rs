@@ -3074,6 +3074,26 @@ mod tests {
             ) -> Vec<std::result::Result<MtpStep, TextError>> {
                 unreachable!()
             }
+            fn mtp_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: u32,
+                _: usize,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<MtpStep, TextError> {
+                unreachable!()
+            }
+            fn dflash2_verify_constrained(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+                _: &Readout,
+                _: &mut vesperforge::grammar::Constraint,
+            ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+                unreachable!()
+            }
             fn copy_step(
                 &mut self,
                 _: usize,

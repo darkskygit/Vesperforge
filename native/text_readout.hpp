@@ -12,6 +12,8 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <mlx/mlx.h>
 
@@ -393,9 +395,25 @@ inline bool verify_readout_v2_launchable() {
 // [lanes, 2] uint32 {finite, argmax}: 8 bytes per lane.
 inline mlx::core::array verify_readout(const mlx::core::array& scores) {
     namespace mx = mlx::core;
+    if (scores.ndim() == 0) {
+        return mx::zeros({0, 2}, mx::uint32);
+    }
     const int vocab = scores.shape(-1);
-    const int64_t lanes64 = vocab > 0 ? static_cast<int64_t>(scores.size()) / vocab : 0;
+    if (vocab == 0) {
+        int64_t leading = 1;
+        for (size_t d = 0; d + 1 < scores.ndim(); ++d) {
+            leading *= scores.shape(static_cast<int>(d));
+        }
+        if (leading == 0) {
+            return mx::zeros({0, 2}, mx::uint32);
+        }
+        throw std::invalid_argument("verify_readout requires non-empty vocabulary");
+    }
+    const int64_t lanes64 = static_cast<int64_t>(scores.size()) / vocab;
     const int lanes = static_cast<int>(lanes64);
+    if (lanes64 == 0) {
+        return mx::zeros({0, 2}, mx::uint32);
+    }
     if (mx::default_device() != mx::Device::gpu || lanes64 < 1 ||
         lanes64 > std::numeric_limits<int>::max() || vocab < 1 ||
         !(scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 ||
@@ -596,5 +614,67 @@ inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float
     return read_text_scores(scores, logits, [](const auto&... outputs) {
         mlx::core::eval(outputs...);
     });
+}
+
+// Grammar oracle for lazy greedy speculative verification.
+// - check_and_advance: returns true and advances the grammar state when `token` is allowed
+//   at `row`, avoiding any bitmap mask upload on the fast path.
+// - fill_mask: populates the ceil(vocab / 32) word TokenMask bitmap for `row`, called only
+//   when `row_finite` is false (any NaN or +/-Inf in the row) or `check_and_advance` failed.
+// - advance_token: advances the grammar state by the masked argmax token on the slow path.
+struct GreedyGrammarOracle {
+    void* ctx = nullptr;
+    bool (*check_and_advance)(void* ctx, int row, uint32_t token) = nullptr;
+    bool (*fill_mask)(void* ctx, int row, uint32_t* out_words, size_t word_count) = nullptr;
+    bool (*advance_token)(void* ctx, int row, uint32_t token) = nullptr;
+
+    explicit operator bool() const noexcept {
+        return check_and_advance != nullptr && fill_mask != nullptr && advance_token != nullptr;
+    }
+};
+
+struct ConstrainedRowResult {
+    bool ok = false;
+    uint32_t token = 0;
+    bool used_mask = false;
+};
+
+inline std::atomic<uint64_t> lazy_mask_fast_hits{0};
+inline std::atomic<uint64_t> lazy_mask_fallback_calls{0};
+
+// Resolve one greedy row with strict 0-ULP parity against plain masked greedy readout.
+// Fast path: only when `row_finite` is true (no NaN or +/-Inf anywhere in the row) AND the
+// unconstrained argmax is allowed by the grammar. Slow path: slice only `row` from `scores`,
+// fetch its single-row TokenMask bitmap, and run `masked_argmax(row_scores, mask_words)`.
+template <class MaskedArgmaxFn>
+inline ConstrainedRowResult resolve_greedy_constrained_row(
+    const mlx::core::array& scores, int row_offset, int row, bool row_finite,
+    uint32_t unconstrained_argmax, const GreedyGrammarOracle& oracle,
+    std::vector<uint32_t>& mask_scratch, MaskedArgmaxFn&& masked_argmax) {
+    const int vocab = scores.ndim() == 2 ? scores.shape(-1) : 0;
+    if (scores.ndim() != 2 || vocab <= 0 || row_offset < 0 || row < 0 ||
+        row_offset + row >= scores.shape(0)) {
+        return {false, 0u, true};
+    }
+    if (row_finite && oracle.check_and_advance(oracle.ctx, row, unconstrained_argmax)) {
+        lazy_mask_fast_hits.fetch_add(1, std::memory_order_relaxed);
+        return {true, unconstrained_argmax, false};
+    }
+    lazy_mask_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    const size_t words = (static_cast<size_t>(vocab) + 31u) / 32u;
+    mask_scratch.resize(words);
+    if (!oracle.fill_mask(oracle.ctx, row, mask_scratch.data(), words)) {
+        return {false, 0u, true};
+    }
+    auto row_scores = mlx::core::slice(
+        scores, {row_offset + row, 0}, {row_offset + row + 1, vocab});
+    const auto [ok, token] = masked_argmax(row_scores, std::span<const uint32_t>(mask_scratch));
+    if (!ok) {
+        return {false, 0u, true};
+    }
+    if (!oracle.advance_token(oracle.ctx, row, token)) {
+        return {false, 0u, true};
+    }
+    return {true, token, true};
 }
 } // namespace vf

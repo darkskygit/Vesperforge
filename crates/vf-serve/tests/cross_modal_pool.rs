@@ -437,6 +437,12 @@ impl vesperforge::text_engine::Device for MockArbiterTextDevice {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> {
         self.inner.mtp_verify(lanes)
     }
+    fn mtp_verify_constrained(&mut self, slot: usize, token: u32, draft: u32, max_rows: usize, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError> {
+        self.inner.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+    }
+    fn dflash2_verify_constrained(&mut self, slot: usize, token: u32, max_rows: usize, readout: &vesperforge::text_engine::Readout, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<vesperforge::text::DFlash2Step, vesperforge::text::TextError> {
+        self.inner.dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
+    }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<vesperforge::text::CopyStep, vesperforge::text::TextError> {
         self.inner.copy_step(slot, token, max_rows)
     }

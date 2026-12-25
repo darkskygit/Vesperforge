@@ -701,6 +701,21 @@ fn unsupported(message: &str) -> Fault {
 
 /// Precision plan of one lane. It keys on the full prompt plus generation budget that admission
 /// reserves for the lane, the same cell the batch CLI checks.
+fn supports_greedy_constrained_spec(
+    kind: vesperforge::precision::ModelKind,
+    spec: &vesperforge::protocol::SamplingSpec,
+) -> bool {
+    spec.temperature.is_finite()
+        && spec.temperature == 0.0
+        && spec.presence_penalty == 0.0
+        && matches!(
+            kind,
+            vesperforge::precision::ModelKind::Qwen27
+                | vesperforge::precision::ModelKind::Qwen4Moe35B
+                | vesperforge::precision::ModelKind::FlashNext
+        )
+}
+
 fn request_lane_plan(
     kind: precision::ModelKind,
     mode: PrecisionMode,
@@ -2507,7 +2522,8 @@ impl TextEngineBackend for NativeText {
             self.loaded_lane_with_gen().ok_or_else(unavailable)?;
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
-            && prepared.lane.readout.mask.is_none();
+            || (prepared.lane.readout.mask.is_some()
+                && supports_greedy_constrained_spec(layout.kind(), &prepared.lane.readout.spec));
         let has_media = !prepared.lane.open.media.is_empty();
         let (plan, mtp, dflash2) =
             self.lane_plan(layout, width, &prepared.budget, greedy, has_media, dflash2_caps)?;
@@ -2546,14 +2562,15 @@ impl TextEngineBackend for NativeText {
         // Render and check the request like a real one, but read only known state: no
         // weight check, grammar compile or snapshot payload, and no record touched.
         let rendered = self.render(request)?;
-        let greedy = request.sampling.is_greedy_unconstrained()
-            && grammar_spec(request, &rendered.tools, rendered.strict_tools, rendered.starts_in_reasoning)?.is_none();
+        let has_grammar = grammar_spec(request, &rendered.tools, rendered.strict_tools, rendered.starts_in_reasoning)?.is_some();
         let Some(cache) = request.context_store.session_scope(&request.scope) else {
             return Ok(CacheProbe::disabled(rendered.count));
         };
         let Some((layout, width, streaming, dflash2_caps)) = self.loaded_lane() else {
             return Ok(CacheProbe::unknown(rendered.count));
         };
+        let greedy = request.sampling.is_greedy_unconstrained()
+            || (has_grammar && supports_greedy_constrained_spec(layout.kind(), &request.sampling));
         let has_media = !rendered.media.is_empty();
         if has_media {
             return Ok(CacheProbe::disabled(rendered.count));
@@ -2658,7 +2675,6 @@ impl NativeText {
             })
             .transpose()
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
         let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
         let parser = self.dialect.as_ref().map(|dialect| {
             StreamParser::new(ParserConfig {
@@ -2687,6 +2703,9 @@ impl NativeText {
         let mut probe_guard = None;
         let (plan, mtp, dflash2, snapshots) =
             if let Some((loaded_gen, layout, width, streaming, dflash2_caps)) = loaded_snapshot {
+                let greedy = request.sampling.is_greedy_unconstrained()
+                    || (grammar.is_some()
+                        && supports_greedy_constrained_spec(layout.kind(), &request.sampling));
                 let (plan, mtp, dflash2) =
                     self.lane_plan(layout, width, &budget, greedy, has_media, dflash2_caps)?;
                 // A changed checkpoint is an error here, never a snapshot miss.
@@ -3287,6 +3306,18 @@ impl Device for OwnedDevice {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
     }
+    fn mtp_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        constraint: &mut Constraint,
+    ) -> std::result::Result<MtpStep, TextError> {
+        self.with_dependent_mut(|_, device| {
+            device.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+        })
+    }
     fn dflash2_propose(
         &mut self,
         slot: usize,
@@ -3303,6 +3334,18 @@ impl Device for OwnedDevice {
         readout: &Readout,
     ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
         self.with_dependent_mut(|_, device| device.dflash2_verify(slot, token, max_rows, readout))
+    }
+    fn dflash2_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: &mut Constraint,
+    ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        self.with_dependent_mut(|_, device| {
+            device.dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
+        })
     }
     fn replay_exact(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
         self.with_dependent_mut(|_, device| device.replay_exact(slot, token))
@@ -3473,6 +3516,16 @@ impl Device for ArbiterDevice {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner_mut().mtp_verify(lanes)
     }
+    fn mtp_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        constraint: &mut Constraint,
+    ) -> std::result::Result<MtpStep, TextError> {
+        self.inner_mut().mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+    }
     fn dflash2_propose(
         &mut self,
         slot: usize,
@@ -3489,6 +3542,16 @@ impl Device for ArbiterDevice {
         readout: &Readout,
     ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
         self.inner_mut().dflash2_verify(slot, token, max_rows, readout)
+    }
+    fn dflash2_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: &mut Constraint,
+    ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        self.inner_mut().dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
     }
     fn replay_exact(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
         self.inner_mut().replay_exact(slot, token)
@@ -3752,6 +3815,10 @@ impl TextRun for NativeRun {
 
     fn mask(&self) -> Option<Arc<TokenMask>> {
         self.constraint.as_ref().map(Constraint::mask)
+    }
+
+    fn constraint(&self) -> Option<Constraint> {
+        self.constraint.clone()
     }
 
     fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
@@ -6726,6 +6793,26 @@ mod gguf_tests {
             &mut self,
             _: &[(usize, u32, u32, usize)],
         ) -> Vec<std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> {
+            unreachable!()
+        }
+        fn mtp_verify_constrained(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: u32,
+            _: usize,
+            _: &mut vesperforge::grammar::Constraint,
+        ) -> std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError> {
+            unreachable!()
+        }
+        fn dflash2_verify_constrained(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: usize,
+            _: &vesperforge::text_engine::Readout,
+            _: &mut vesperforge::grammar::Constraint,
+        ) -> std::result::Result<vesperforge::text::DFlash2Step, vesperforge::text::TextError> {
             unreachable!()
         }
         fn copy_step(

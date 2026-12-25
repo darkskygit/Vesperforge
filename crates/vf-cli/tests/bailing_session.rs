@@ -695,6 +695,26 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
             }
             self.inner.mtp_verify(lanes)
         }
+        fn mtp_verify_constrained(
+            &mut self,
+            slot: usize,
+            token: u32,
+            draft: u32,
+            max_rows: usize,
+            constraint: &mut vesperforge::grammar::Constraint,
+        ) -> Result<MtpStep, TextError> {
+            self.inner.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+        }
+        fn dflash2_verify_constrained(
+            &mut self,
+            slot: usize,
+            token: u32,
+            max_rows: usize,
+            readout: &Readout,
+            constraint: &mut vesperforge::grammar::Constraint,
+        ) -> Result<vesperforge::text::DFlash2Step, TextError> {
+            self.inner.dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
+        }
         fn batch_copy(&self) -> bool {
             self.inner.batch_copy()
         }
@@ -938,6 +958,8 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
         fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, vesperforge::text::TextError> { self.inner.mtp_draft(slot, token) }
         fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, vesperforge::text::TextError>> { self.inner.mtp_draft_batch(lanes) }
         fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> { self.inner.mtp_verify(lanes) }
+        fn mtp_verify_constrained(&mut self, slot: usize, token: u32, draft: u32, max_rows: usize, constraint: &mut vesperforge::grammar::Constraint) -> Result<vesperforge::text::MtpStep, vesperforge::text::TextError> { self.inner.mtp_verify_constrained(slot, token, draft, max_rows, constraint) }
+        fn dflash2_verify_constrained(&mut self, slot: usize, token: u32, max_rows: usize, readout: &Readout, constraint: &mut vesperforge::grammar::Constraint) -> Result<vesperforge::text::DFlash2Step, vesperforge::text::TextError> { self.inner.dflash2_verify_constrained(slot, token, max_rows, readout, constraint) }
         fn batch_copy(&self) -> bool { self.inner.batch_copy() }
         fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<vesperforge::text::CopyStep, vesperforge::text::TextError> { self.inner.copy_step(slot, token, max_rows) }
         fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<vesperforge::text::DeepSeekCopyStep>, vesperforge::text::TextError> { self.inner.copy_batch(lanes) }

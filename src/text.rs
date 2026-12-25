@@ -1320,13 +1320,94 @@ impl StreamingWeights {
     }
 }
 
-fn validate_dflash2_sampling(spec: &SamplingSpec) -> Result<(), TextError> {
-    if !spec.supports_dflash2() {
+fn validate_dflash2_sampling(spec: &SamplingSpec, allow_greedy_constrained: bool) -> Result<(), TextError> {
+    let greedy_constrained = allow_greedy_constrained
+        && spec.temperature.is_finite()
+        && spec.temperature == 0.0
+        && spec.presence_penalty == 0.0;
+    if !spec.supports_dflash2() && !greedy_constrained {
         return Err(TextError::other(
             "invalid or constrained DFlash2 sampling".into(),
         ));
     }
     Ok(())
+}
+
+#[repr(C)]
+struct NativeGreedyGrammarOracle {
+    ctx: *mut c_void,
+    check_and_advance: extern "C" fn(*mut c_void, i32, u32) -> bool,
+    fill_mask: extern "C" fn(*mut c_void, i32, *mut u32, usize) -> bool,
+    advance_token: extern "C" fn(*mut c_void, i32, u32) -> bool,
+}
+
+struct GrammarOracleState<'a> {
+    constraint: &'a mut crate::grammar::Constraint,
+}
+
+extern "C" fn grammar_oracle_check_and_advance(ctx: *mut c_void, _row: i32, token: u32) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &mut *(ctx as *mut GrammarOracleState<'_>) };
+        state.constraint.advance(token).is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn grammar_oracle_fill_mask(
+    ctx: *mut c_void,
+    _row: i32,
+    out_words: *mut u32,
+    word_count: usize,
+) -> bool {
+    if ctx.is_null() || out_words.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &*(ctx as *const GrammarOracleState<'_>) };
+        let mask = state.constraint.mask();
+        if mask.words.len() > word_count {
+            return false;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_words, word_count) };
+        let copy = mask.words.len();
+        dst[..copy].copy_from_slice(&mask.words[..copy]);
+        if copy < word_count {
+            dst[copy..].fill(0);
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn grammar_oracle_advance_token(ctx: *mut c_void, _row: i32, token: u32) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &mut *(ctx as *mut GrammarOracleState<'_>) };
+        state.constraint.advance(token).is_ok()
+    }))
+    .unwrap_or(false)
+}
+
+fn make_grammar_oracle(state: &mut GrammarOracleState<'_>) -> NativeGreedyGrammarOracle {
+    NativeGreedyGrammarOracle {
+        ctx: (state as *mut GrammarOracleState<'_>).cast(),
+        check_and_advance: grammar_oracle_check_and_advance,
+        fill_mask: grammar_oracle_fill_mask,
+        advance_token: grammar_oracle_advance_token,
+    }
+}
+
+/// Cumulative process-wide counters of lazy constrained verify rows: `(fast_hits, mask_fallbacks)`.
+pub fn lazy_mask_stats() -> (u64, u64) {
+    let mut fast = 0u64;
+    let mut fallback = 0u64;
+    unsafe { vf_text_lazy_mask_stats(&mut fast, &mut fallback) };
+    (fast, fallback)
 }
 
 fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
@@ -4777,7 +4858,7 @@ impl TextModel {
         let mut budgets = Vec::with_capacity(lanes.len());
         let mut positions = Vec::with_capacity(lanes.len());
         for (session, tok0, max_rows, spec) in lanes.iter() {
-            validate_dflash2_sampling(spec)?;
+            validate_dflash2_sampling(spec, false)?;
             if !std::ptr::eq(session.model, self) {
                 return Err(TextError::other(
                     "DFlash2 lanes must be sessions of one model".into(),
@@ -7066,6 +7147,63 @@ impl TextSession<'_> {
         self.mtp_verify_observed(token, draft, max_rows, None)
     }
 
+    /// Verify `[token, draft]` in one trunk step with lazy greedy grammar enforcement.
+    /// The target runs unconstrained `verify_readout` first and slices a single-row `TokenMask`
+    /// only on the first row that violates the grammar or has any non-finite logit.
+    pub fn mtp_verify_constrained(
+        &mut self,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        constraint: &mut crate::grammar::Constraint,
+    ) -> Result<MtpStep, TextError> {
+        if self.model.kind == ModelKind::Bailing || self.glm_decode_schedule.is_some() {
+            return Err(TextError::other(
+                "constrained MTP verification is unsupported for this model".into(),
+            ));
+        }
+        let plan = self.decode_plan_for_width(1).for_decode();
+        if !plan.allows_mtp(self.model.kind) {
+            return Err(TextError::other("unsupported precision plan for MTP verification".into()));
+        }
+        if !self.ready {
+            return Err(TextError::other("prefill is required before MTP verification".into()));
+        }
+        let rows = self.verify_rows(max_rows)?;
+        self.check_ids(&[token, draft], self.consumed)?;
+        self.probe_kv_growth(self.consumed, self.consumed + rows)?;
+        let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
+        let mut working = constraint.clone();
+        let mut state = GrammarOracleState { constraint: &mut working };
+        let oracle = make_grammar_oracle(&mut state);
+        self.ready = false;
+        native_call(|err, cap| unsafe {
+            vf_text_verify_mtp2_constrained(
+                self.native.as_ptr(),
+                token,
+                draft,
+                self.next_position,
+                rows as u32,
+                &mut step,
+                std::ptr::null_mut(),
+                0,
+                plan.bits(),
+                std::ptr::null_mut(),
+                &oracle,
+                err,
+                cap,
+            )
+        })?;
+        let count = step.count as usize;
+        if count > 0 {
+            *constraint = working;
+            self.consumed += count;
+            self.next_position += count as i32;
+        }
+        self.ready = true;
+        Ok(MtpStep { tokens: step.tokens, count, draft: step.draft })
+    }
+
     /// Verify a pair and optionally return the top-token probability of each committed row.
     /// Pass a probability buffer only for a non-exact MTP plan.
     pub fn mtp_verify_observed(
@@ -7189,7 +7327,7 @@ impl TextSession<'_> {
         anchor_token: u32,
         spec: &SamplingSpec,
     ) -> Result<bool, TextError> {
-        validate_dflash2_sampling(spec)?;
+        validate_dflash2_sampling(spec, true)?;
         if !self.ready {
             return Err(TextError::other(
                 "prefill is required before DFlash2 proposal".into(),
@@ -7219,8 +7357,36 @@ impl TextSession<'_> {
         max_rows: usize,
         spec: &SamplingSpec,
     ) -> Result<DFlash2Step, TextError> {
-        validate_dflash2_sampling(spec)?;
-        if self.model.kind == ModelKind::Inkling2 && spec.temperature > 0.0 {
+        self.dflash2_verify_step_inner(token, max_rows, spec, None)
+    }
+
+    /// Run one greedy DFlash2 verification step with lazy `0-ULP` grammar enforcement.
+    /// Non-greedy sampling (`temperature > 0`) is rejected and keeps the plain sampled path.
+    pub fn dflash2_verify_step_constrained(
+        &mut self,
+        token: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+        constraint: &mut crate::grammar::Constraint,
+    ) -> Result<DFlash2Step, TextError> {
+        self.dflash2_verify_step_inner(token, max_rows, spec, Some(constraint))
+    }
+
+    fn dflash2_verify_step_inner(
+        &mut self,
+        token: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+        constraint: Option<&mut crate::grammar::Constraint>,
+    ) -> Result<DFlash2Step, TextError> {
+        let has_grammar = constraint.is_some();
+        validate_dflash2_sampling(spec, has_grammar)?;
+        if has_grammar && spec.temperature > 0.0 {
+            return Err(TextError::other(
+                "invalid or constrained DFlash2 sampling".into(),
+            ));
+        }
+        if self.model.kind == ModelKind::Inkling2 && (spec.temperature > 0.0 || has_grammar) {
             return Err(TextError::other(
                 "Inkling-2 DFlash2 supports greedy exact decoding only".into(),
             ));
@@ -7254,23 +7420,47 @@ impl TextSession<'_> {
         let sample = SampleParams::new(spec, self.consumed as u64 + 1);
         let plan = self.plan.for_decode();
         self.ready = false;
-        let result = native_call(|err, cap| unsafe {
-            vf_text_session_dflash2_verify_step(
-                self.native.as_ptr(),
-                token,
-                self.next_position,
-                budget as u32,
-                plan.bits(),
-                &sample,
-                tokens.as_mut_ptr(),
-                MTP_VERIFY_ROWS,
-                &mut count,
-                &mut next_armed,
-                &mut stopped,
-                err,
-                cap,
-            )
-        });
+        let mut working = constraint.as_deref().cloned();
+        let result = if let Some(ref mut working_constraint) = working {
+            let mut state = GrammarOracleState { constraint: working_constraint };
+            let oracle = make_grammar_oracle(&mut state);
+            native_call(|err, cap| unsafe {
+                vf_text_session_dflash2_verify_step_constrained(
+                    self.native.as_ptr(),
+                    token,
+                    self.next_position,
+                    budget as u32,
+                    plan.bits(),
+                    &sample,
+                    &oracle,
+                    tokens.as_mut_ptr(),
+                    MTP_VERIFY_ROWS,
+                    &mut count,
+                    &mut next_armed,
+                    &mut stopped,
+                    err,
+                    cap,
+                )
+            })
+        } else {
+            native_call(|err, cap| unsafe {
+                vf_text_session_dflash2_verify_step(
+                    self.native.as_ptr(),
+                    token,
+                    self.next_position,
+                    budget as u32,
+                    plan.bits(),
+                    &sample,
+                    tokens.as_mut_ptr(),
+                    MTP_VERIFY_ROWS,
+                    &mut count,
+                    &mut next_armed,
+                    &mut stopped,
+                    err,
+                    cap,
+                )
+            })
+        };
         if let Err(err) = result {
             let inkling2_rolled_back = self.model.kind == ModelKind::Inkling2
                 && plan.is_exact()
@@ -7282,6 +7472,11 @@ impl TextSession<'_> {
             self.ready = inkling2_rolled_back
                 || (plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_dflash2_nonfinite());
             return Err(err);
+        }
+        if count > 0
+            && let (Some(dst), Some(src)) = (constraint, working)
+        {
+            *dst = src;
         }
         self.consumed += count;
         self.next_position += count as i32;
@@ -9344,6 +9539,23 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_text_session_dflash2_verify_step_constrained(
+        handle: *mut c_void,
+        tok0: u32,
+        position: i32,
+        remaining_budget: u32,
+        plan: u32,
+        sample: *const SampleParams,
+        grammar: *const NativeGreedyGrammarOracle,
+        out_tokens: *mut u32,
+        out_capacity: usize,
+        out_count: *mut usize,
+        out_next_armed: *mut bool,
+        out_stopped: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_lazy_mask_stats(fast_hits: *mut u64, fallbacks: *mut u64);
     fn vf_text_dflash2_verify_qwen27_batch(
         lanes: *const NativeDFlash2BatchLane,
         count: usize,
@@ -9384,6 +9596,21 @@ unsafe extern "C" {
         vocab: usize,
         plan: u32,
         probabilities: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_verify_mtp2_constrained(
+        session: *mut c_void,
+        token: u32,
+        draft: u32,
+        position: i32,
+        max_rows: u32,
+        step: *mut NativeMtpStep,
+        logits: *mut f32,
+        vocab: usize,
+        plan: u32,
+        probabilities: *mut f32,
+        grammar: *const NativeGreedyGrammarOracle,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
@@ -9870,7 +10097,7 @@ mod tests {
                 contract,
                 ..SamplingSpec::default()
             };
-            assert_eq!(validate_dflash2_sampling(&spec).is_ok(), allowed);
+            assert_eq!(validate_dflash2_sampling(&spec, false).is_ok(), allowed);
         }
     }
 
@@ -18716,5 +18943,36 @@ mod tests {
 
         unsafe { std::env::remove_var("VESPERFORGE_COPY_DRAFT") };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dflash2_sampling_validation_allows_greedy_constrained_only() {
+        let json_contract = crate::protocol::OutputContract::JsonSchema {
+            name: "result".into(),
+            canonical_schema_json: r#"{"type":"object"}"#.into(),
+            strict: true,
+        };
+        let greedy_constrained = SamplingSpec {
+            temperature: 0.0,
+            contract: json_contract.clone(),
+            ..SamplingSpec::default()
+        };
+        assert!(validate_dflash2_sampling(&greedy_constrained, true).is_ok());
+        assert!(validate_dflash2_sampling(&greedy_constrained, false).is_err());
+
+        let sampled_constrained = SamplingSpec {
+            temperature: 0.7,
+            contract: json_contract,
+            ..SamplingSpec::default()
+        };
+        assert!(validate_dflash2_sampling(&sampled_constrained, true).is_err());
+        assert!(validate_dflash2_sampling(&sampled_constrained, false).is_err());
+
+        let penalized = SamplingSpec {
+            temperature: 0.0,
+            presence_penalty: 0.5,
+            ..SamplingSpec::default()
+        };
+        assert!(validate_dflash2_sampling(&penalized, true).is_err());
     }
 }

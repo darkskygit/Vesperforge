@@ -2398,6 +2398,320 @@ void history_copy_session_case() {
     std::puts("PASS Qwen27 DFlash2 HistoryCopyDraft parity, rollback, env toggle, NaN and W=2 batch");
 }
 
+void constrained_greedy_dflash2_parity_case() {
+    Fixture fixture;
+    vf::Model model(false, true);
+    model.dflash2_model = std::make_shared<dflash2::DFlash2Model>(fixture.draft_model());
+    model.dflash2_qwen27_layers.assign(fixture.layers.begin(), fixture.layers.end());
+    for (const auto& layer : fixture.layers) model.layers.push_back({layer.prefix, layer.linear, false});
+    model.weights = std::move(fixture.weights);
+    auto attach_session = [&](vf::Session& s) {
+        s.qwen27_dflash2.emplace(model.dflash2_model, static_cast<int>(model.layers.size()));
+    };
+    const uint32_t vocab = static_cast<uint32_t>(model.dflash2_model->config.vocab_size);
+    const size_t mask_words = (vocab + 31u) / 32u;
+
+    // Deterministic multi-step grammar oracle simulating <think>+JSON state machine:
+    // - Even steps: allow all tokens (fast path: 0 mask upload, unconstrained argmax passes).
+    // - Steps 3, 7, 11: disallow the unconstrained argmax to force single-row masked fallback
+    //   onto a deterministic subset of allowed tokens.
+    struct SynthGrammar {
+        uint32_t vocab = 0;
+        size_t words = 0;
+        int step = 0;
+        std::vector<uint32_t> forbidden_at_step;
+        uint64_t fill_calls = 0;
+
+        bool allows(uint32_t tok) const {
+            if (tok >= vocab) return false;
+            if (step < static_cast<int>(forbidden_at_step.size()) && forbidden_at_step[step] == tok) {
+                return false;
+            }
+            return true;
+        }
+        void write_mask(uint32_t* out, size_t n) {
+            ++fill_calls;
+            std::fill_n(out, n, 0u);
+            for (uint32_t id = 0; id < vocab; ++id) {
+                if (allows(id)) {
+                    out[id >> 5] |= (1u << (id & 31u));
+                }
+            }
+        }
+    };
+
+    auto run_plain_masked = [&](const std::vector<uint32_t>& prompt, int total_steps,
+                                const std::vector<uint32_t>& forbidden) {
+        vf::Session ref(model, 128);
+        std::vector<uint32_t> seq;
+        const int32_t prompt_len = static_cast<int32_t>(prompt.size());
+        std::vector<int32_t> pos3(static_cast<size_t>(prompt_len) * 3);
+        for (int i = 0; i < prompt_len; ++i) {
+            pos3[3 * i] = pos3[3 * i + 1] = pos3[3 * i + 2] = i;
+        }
+        uint32_t cur = 0;
+        vf::forward(ref, prompt, pos3.data(), {}, {}, vocab, &cur, false);
+        seq.push_back(cur);
+
+        SynthGrammar g{vocab, mask_words, 0, forbidden, 0};
+        std::vector<uint32_t> mask(mask_words);
+        for (int s = 0; s < total_steps; ++s) {
+            g.write_mask(mask.data(), mask_words);
+            vf::sampling::Params p{};
+            p.temperature = 0.0f;
+            p.flags = vf::sampling::flag_mask;
+            vf::SampledReadout sr{p, mask, {}};
+            const auto* prev = vf::sampled_readout;
+            vf::sampled_readout = &sr;
+            const int32_t p3[3] = {prompt_len + s, prompt_len + s, prompt_len + s};
+            uint32_t next = 0;
+            vf::forward(ref, {&cur, 1}, p3, {}, {}, vocab, &next, true);
+            vf::sampled_readout = prev;
+            require(g.allows(next), "plain masked decode produced disallowed token");
+            seq.push_back(next);
+            cur = next;
+            ++g.step;
+        }
+        return seq;
+    };
+
+    const std::vector<uint32_t> prompt{2, 5, 9, 13, 17, 21};
+    const int total_steps = 14;
+    // First discover unconstrained trajectory so we can forbid specific unconstrained peaks.
+    const auto unconstrained = run_plain_masked(prompt, total_steps, {});
+    std::vector<uint32_t> forbidden(static_cast<size_t>(total_steps), UINT32_MAX);
+    forbidden[3] = unconstrained[4];
+    forbidden[7] = unconstrained[8];
+    forbidden[11] = unconstrained[12];
+    const auto gold = run_plain_masked(prompt, total_steps, forbidden);
+
+    // Run speculative DFlash2 with lazy greedy grammar oracle.
+    vf::Session spec(model, 128);
+    attach_session(spec);
+    const int32_t prompt_len = static_cast<int32_t>(prompt.size());
+    std::vector<int32_t> pos3(static_cast<size_t>(prompt_len) * 3);
+    for (int i = 0; i < prompt_len; ++i) {
+        pos3[3 * i] = pos3[3 * i + 1] = pos3[3 * i + 2] = i;
+    }
+    uint32_t cur = 0;
+    vf::forward(spec, prompt, pos3.data(), {}, {}, vocab, &cur, false);
+    require(cur == gold[0], "constrained DFlash2 prefill mismatch");
+
+    vf::sampling::Params greedy{};
+    greedy.temperature = 0.0f;
+    bool armed = false;
+    char err[256]{};
+    require(vf_text_session_dflash2_propose(&spec, cur, prompt_len, &greedy, &armed, err, sizeof(err)) == 0 && armed,
+            err);
+
+    // Verify non-greedy + grammar oracle is strictly rejected.
+    {
+        vf::sampling::Params sampled{};
+        sampled.temperature = 0.7f;
+        SynthGrammar dummy{vocab, mask_words, 0, forbidden, 0};
+        vf::GreedyGrammarOracle oracle{
+            &dummy,
+            [](void*, int, uint32_t) { return true; },
+            [](void*, int, uint32_t*, size_t) { return true; },
+            [](void*, int, uint32_t) { return true; },
+        };
+        uint32_t out_toks[8]{};
+        size_t out_cnt = 0;
+        require(vf_text_session_dflash2_verify_step_constrained(
+                    &spec, cur, prompt_len, 4, vf::precision::exact, &sampled, &oracle,
+                    out_toks, 8, &out_cnt, nullptr, nullptr, err, sizeof(err)) != 0,
+                "non-greedy constrained DFlash2 must be rejected");
+    }
+
+    SynthGrammar g{vocab, mask_words, 0, forbidden, 0};
+    vf::GreedyGrammarOracle oracle{
+        &g,
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<SynthGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+        [](void* ctx, int, uint32_t* out, size_t n) -> bool {
+            static_cast<SynthGrammar*>(ctx)->write_mask(out, n);
+            return true;
+        },
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<SynthGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+    };
+
+    const uint64_t fast0 = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed);
+    const uint64_t fb0 = vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed);
+    std::vector<uint32_t> got{cur};
+    int verify_calls = 0;
+    while (static_cast<int>(got.size()) - 1 < total_steps) {
+        const int done = static_cast<int>(got.size()) - 1;
+        const int rem = total_steps - done;
+        // Inject deterministic draft tokens matching gold for the first two steps so we exercise
+        // multi-token acceptance AND single-row violation fallback in the same block.
+        if (spec.qwen27_dflash2 && spec.qwen27_dflash2->has_pending_draft(prompt_len + done)) {
+            auto& d = spec.qwen27_dflash2->pending_draft.draft_tokens;
+            for (size_t k = 0; k < d.size() && done + 1 + static_cast<int>(k) < static_cast<int>(gold.size()); ++k) {
+                d[k] = gold[static_cast<size_t>(done + 1 + static_cast<int>(k))];
+            }
+        }
+        uint32_t out_toks[8]{};
+        size_t out_cnt = 0;
+        bool next_armed = false;
+        require(vf_text_session_dflash2_verify_step_constrained(
+                    &spec, got.back(), prompt_len + done, static_cast<uint32_t>(rem),
+                    vf::precision::exact, &greedy, &oracle,
+                    out_toks, 8, &out_cnt, &next_armed, nullptr, err, sizeof(err)) == 0,
+                err);
+        require(out_cnt >= 1, "expected at least one committed token");
+        for (size_t i = 0; i < out_cnt; ++i) {
+            got.push_back(out_toks[i]);
+        }
+        ++verify_calls;
+    }
+
+    require(got == gold, "constrained greedy DFlash2 must match plain masked decode 0-ULP");
+    const uint64_t fast_delta = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed) - fast0;
+    const uint64_t fb_delta = vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed) - fb0;
+    require(verify_calls < total_steps, "expected multi-token speculative acceptance under grammar");
+    require(fast_delta > 0 && fb_delta > 0 && g.fill_calls == fb_delta,
+            "expected both fast-path hits and single-row masked fallbacks");
+
+    // Mid-block stop_fn / EOS truncation under greedy grammar constraint.
+    {
+        vf::Session stop_sess(model, 128);
+        attach_session(stop_sess);
+        uint32_t stop_cur = 0;
+        vf::forward(stop_sess, prompt, pos3.data(), {}, {}, vocab, &stop_cur, false);
+        bool stop_armed = false;
+        require(vf_text_session_dflash2_propose(&stop_sess, stop_cur, prompt_len, &greedy, &stop_armed, err, sizeof(err)) == 0 && stop_armed,
+                err);
+        size_t stop_idx = 2;
+        while (stop_idx < 6 &&
+               std::find(gold.begin() + 1, gold.begin() + static_cast<ptrdiff_t>(stop_idx),
+                         gold[stop_idx]) != gold.begin() + static_cast<ptrdiff_t>(stop_idx)) {
+            ++stop_idx;
+        }
+        require(stop_idx < 6, "fixture needs a distinct mid-block token for EOS test");
+        stop_sess.stop_ids = {gold[stop_idx]};
+        auto& d = stop_sess.qwen27_dflash2->pending_draft.draft_tokens;
+        for (size_t k = 0; k < d.size() && 1 + static_cast<int>(k) < static_cast<int>(gold.size()); ++k) {
+            d[k] = gold[1 + k];
+        }
+        SynthGrammar sg{vocab, mask_words, 0, forbidden, 0};
+        vf::GreedyGrammarOracle soracle{
+            &sg,
+            [](void* ctx, int, uint32_t tok) -> bool {
+                auto& s = *static_cast<SynthGrammar*>(ctx);
+                if (!s.allows(tok)) return false;
+                ++s.step;
+                return true;
+            },
+            [](void* ctx, int, uint32_t* out, size_t n) -> bool {
+                static_cast<SynthGrammar*>(ctx)->write_mask(out, n);
+                return true;
+            },
+            [](void* ctx, int, uint32_t tok) -> bool {
+                auto& s = *static_cast<SynthGrammar*>(ctx);
+                if (!s.allows(tok)) return false;
+                ++s.step;
+                return true;
+            },
+        };
+        uint32_t out_toks[8]{};
+        size_t out_cnt = 0;
+        bool next_armed = true;
+        bool stopped = false;
+        require(vf_text_session_dflash2_verify_step_constrained(
+                    &stop_sess, stop_cur, prompt_len, 6, vf::precision::exact, &greedy, &soracle,
+                    out_toks, 8, &out_cnt, &next_armed, &stopped, err, sizeof(err)) == 0,
+                err);
+        require(out_cnt == stop_idx && out_toks[stop_idx - 1] == gold[stop_idx] && stopped && !next_armed,
+                "mid-block EOS must truncate constrained DFlash2 block cleanly");
+    }
+
+    // row > 0 non-finite rollback & mixed-batch flag_mask rejection in Qwen27DFlash2Driver.
+    {
+        Fixture f2;
+        const auto d2 = f2.draft_model();
+        Driver drv(f2.weights, f2.layers, f2.rotary, d2);
+        Fixture::Caches c_roll, c_ref;
+        auto [tok0, tap0] = f2.serial(c_roll, 4, 0);
+        auto st_roll = d2.create_state();
+        d2.commit_context(st_roll, tap0, 0);
+        c_ref = c_roll;
+        auto st_ref = st_roll;
+        auto [tok1, tap1] = f2.serial(c_ref, tok0, 1);
+        (void)tap1;
+        // Restore c_ref to pre-step state for rollback comparison.
+        c_ref = c_roll;
+
+        dflash2::DFlash2Proposal prop;
+        prop.draft_tokens.assign(steps - 1, vocab - 1);
+        // Row 0 grammar allows only `vocab - 1`, so Row 0 selects `vocab - 1` via masked fallback,
+        // accepts `draft_tokens[0] == vocab - 1`, and advances to Row 1 whose input `vocab - 1`
+        // produces NaN logits on Row 1 (`row > 0`).
+        struct Row0Poison {
+            uint32_t poison_tok = 0;
+            int calls = 0;
+        } row0_poison{vocab - 1, 0};
+        vf::GreedyGrammarOracle g_all{
+            &row0_poison,
+            [](void* ctx, int row, uint32_t tok) -> bool {
+                auto& s = *static_cast<Row0Poison*>(ctx);
+                ++s.calls;
+                return row == 0 ? (tok == s.poison_tok) : true;
+            },
+            [](void* ctx, int row, uint32_t* out, size_t n) -> bool {
+                const auto& s = *static_cast<const Row0Poison*>(ctx);
+                if (row == 0) {
+                    std::fill_n(out, n, 0u);
+                    out[s.poison_tok / 32u] = 1u << (s.poison_tok % 32u);
+                } else {
+                    std::fill_n(out, n, 0xffffffffu);
+                }
+                return true;
+            },
+            [](void*, int, uint32_t) -> bool { return true; },
+        };
+        vf::sampling::Params gp{};
+        gp.temperature = 0.0f;
+        gp.flags = vf::sampling::flag_mask;
+        const std::array<Driver::Lane, 1> bad_lanes{{{c_roll, tok0, prop, 1, {}, st_roll, gp, {}, {}, g_all}}};
+        const auto res = drv.verify(bad_lanes, steps);
+        require(res[0].nonfinite && res[0].tokens.empty() && !res[0].next_draft.has_value(),
+                "row > 0 non-finite under grammar must fail the block");
+        compare_cache(c_roll, c_ref, "constrained row>0 nonfinite rollback");
+        compare_draft(st_roll, st_ref, "constrained row>0 nonfinite draft rollback");
+
+        // Mixed-batch rejection: lane 0 greedy+grammar(flag_mask) + lane 1 temperature > 0.
+        Fixture::Caches c_other = c_roll;
+        auto st_other = st_roll;
+        vf::sampling::Params sp{};
+        sp.temperature = 0.7f;
+        const std::array<Driver::Lane, 2> mixed{{
+            {c_roll, tok0, prop, 1, {}, st_roll, gp, {}, {}, g_all},
+            {c_other, tok0, prop, 1, {}, st_other, sp},
+        }};
+        bool mixed_rejected = false;
+        try {
+            (void)drv.verify(mixed, steps);
+        } catch (const std::invalid_argument&) {
+            mixed_rejected = true;
+        }
+        require(mixed_rejected, "mixed greedy+grammar and sampled DFlash2 batch must be rejected");
+    }
+
+    std::printf(
+        "PASS constrained_greedy_dflash2_parity_case (tokens=%d verify_calls=%d speedup=%.2fx fast_hits=%llu mask_fallbacks=%llu mid_eos=PASS row_gt0_rollback=PASS mixed_reject=PASS)\n",
+        total_steps, verify_calls, static_cast<double>(total_steps) / verify_calls,
+        static_cast<unsigned long long>(fast_delta), static_cast<unsigned long long>(fb_delta));
+}
+
 } // namespace
 
 int main() {
@@ -2416,6 +2730,7 @@ int main() {
         dual_block_and_savepoint_case();
         decode_cross_norm_parity_and_guards_case();
         history_copy_session_case();
+        constrained_greedy_dflash2_parity_case();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

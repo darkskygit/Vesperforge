@@ -1,7 +1,10 @@
+#include "sampling_readout.hpp"
 #include "text_readout.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -265,6 +268,344 @@ void test_verify_readout_edge_cases() {
     }
 }
 
+void test_lazy_constrained_readout_and_mechanical_checks() {
+    ScopedDevice gpu(mx::Device::gpu);
+
+    // Check 1: 4B-offset 1D flat slice -> reshape -> eval hard-asserting
+    // flags().row_contiguous && offset() == 4u + call counter +1 + ENV=0 stock 0-ULP parity.
+    for (auto dtype : {mx::bfloat16, mx::float16}) {
+        constexpr int lanes = 4;
+        constexpr int vocab = 4098;
+        constexpr int total = lanes * vocab;
+        std::vector<float> buf(static_cast<size_t>(2 + total), -6.0F);
+        buf[0] = 999.0F;
+        buf[1] = std::numeric_limits<float>::quiet_NaN();
+        buf[2 + 0 * vocab + 19] = 4.5F;
+        buf[2 + 0 * vocab + 4097] = 4.5F;
+        buf[2 + 1 * vocab + 4097] = 7.25F;
+        buf[2 + 2 * vocab + 513] = std::numeric_limits<float>::quiet_NaN();
+        buf[2 + 3 * vocab + 1025] = std::numeric_limits<float>::infinity();
+
+        auto flat = mx::astype(mx::array(buf.data(), {2 + total}), dtype);
+        mx::eval(flat);
+        auto sliced = mx::reshape(mx::slice(flat, {2}, {2 + total}), {lanes, vocab});
+        mx::eval(sliced);
+        assert(sliced.flags().row_contiguous && sliced.offset() == 4u);
+        assert((reinterpret_cast<uintptr_t>(sliced.data<uint16_t>()) % 16u) == 4u);
+
+        mx::array out_v2 = mx::zeros({lanes, 2}, mx::uint32);
+        {
+            ScopedEnv env("VESPERFORGE_VERIFY_READOUT_V2", "1");
+            const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+            out_v2 = vf::verify_readout(sliced);
+            mx::eval(out_v2);
+            const uint64_t after = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+            assert(after == before + 1u);
+        }
+        mx::array out_stock = mx::zeros({lanes, 2}, mx::uint32);
+        {
+            ScopedEnv env("VESPERFORGE_VERIFY_READOUT_V2", "0");
+            const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+            out_stock = vf::verify_readout(sliced);
+            mx::eval(out_stock);
+            const uint64_t after = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+            assert(after == before);
+        }
+        const auto* v2 = out_v2.data<uint32_t>();
+        const auto* st = out_stock.data<uint32_t>();
+        const uint32_t exp_ok[lanes] = {1u, 1u, 0u, 0u};
+        const uint32_t exp_idx[lanes] = {19u, 4097u, 0u, 0u};
+        for (int l = 0; l < lanes; ++l) {
+            assert(v2[2 * l] == st[2 * l] && v2[2 * l] == exp_ok[l]);
+            if (exp_ok[l]) {
+                assert(v2[2 * l + 1] == st[2 * l + 1] && v2[2 * l + 1] == exp_idx[l]);
+            }
+        }
+    }
+
+    // Check 2: Row-isolated qNaN / +Inf / -Inf / smallest positive subnormal (0x0001) / -0.0.
+    for (auto dtype : {mx::float32, mx::bfloat16, mx::float16}) {
+        constexpr int lanes = 6;
+        constexpr int vocab = 4098;
+        std::vector<float> rows(lanes * vocab, -10.0F);
+        // Row 0: -0.0 vs +0.0 tie keeps lower index.
+        rows[0 * vocab + 11] = -0.0F;
+        rows[0 * vocab + 200] = 0.0F;
+        // Row 1: smallest positive subnormal (0x0001) beats negative finite background.
+        uint32_t sub_f32_bits = 0x00000001u;
+        float sub_f32 = 0.0F;
+        std::memcpy(&sub_f32, &sub_f32_bits, sizeof(sub_f32));
+        float sub_val = sub_f32;
+        if (dtype == mx::float16) {
+            sub_val = std::ldexp(1.0F, -24);  // fp16 0x0001
+        } else if (dtype == mx::bfloat16) {
+            sub_val = std::ldexp(1.0F, -133); // bf16 0x0001
+        }
+        rows[1 * vocab + 5] = -1.0F;
+        rows[1 * vocab + 3001] = sub_val;
+        // Row 2: isolated qNaN.
+        rows[2 * vocab + 77] = std::numeric_limits<float>::quiet_NaN();
+        // Row 3: isolated +Inf.
+        rows[3 * vocab + 88] = std::numeric_limits<float>::infinity();
+        // Row 4: isolated -Inf.
+        rows[4 * vocab + 99] = -std::numeric_limits<float>::infinity();
+        // Row 5: finite normal row unaffected by neighboring non-finite rows.
+        rows[5 * vocab + 4097] = 3.5F;
+
+        auto mat = mx::astype(mx::array(rows.data(), {lanes, vocab}), dtype);
+        mx::eval(mat);
+        check_verify_readout_parity(mat, {1u, 1u, 0u, 0u, 0u, 1u}, {11u, 3001u, 0u, 0u, 0u, 4097u});
+    }
+
+    // Check 3: Empty input / CPU / ENV=0 negative cases.
+    {
+        auto empty = mx::zeros({0, 64}, mx::bfloat16);
+        mx::eval(empty);
+        ScopedEnv env("VESPERFORGE_VERIFY_READOUT_V2", "1");
+        const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+        auto out = vf::verify_readout(empty);
+        mx::eval(out);
+        const uint64_t after = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+        assert(out.shape(0) == 0 && out.shape(1) == 2 && after == before);
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        auto row = mx::array({-2.0F, 5.0F, 1.0F, 5.0F}, {1, 4});
+        mx::eval(row);
+        ScopedEnv env("VESPERFORGE_VERIFY_READOUT_V2", "1");
+        const uint64_t before = vf::verify_readout_v2_calls.load(std::memory_order_relaxed);
+        auto out = vf::verify_readout(row);
+        mx::eval(out);
+        assert(vf::verify_readout_v2_calls.load(std::memory_order_relaxed) == before);
+        assert(out.data<uint32_t>()[0] == 1u && out.data<uint32_t>()[1] == 1u);
+    }
+
+    // Check 4: Lazy constrained 0-ULP parity on 248,320 vocab (31 KB TokenMask) across:
+    // (a) all-allowed fast path (0 mask uploads),
+    // (b) first violation at row 3 (single-row slice fallback),
+    // (c) artificial qNaN injected at an ALLOWED position (must reject as non-finite),
+    // (d) artificial qNaN/+Inf/-Inf injected at a DISALLOWED position (must succeed with exact allowed argmax).
+    constexpr int vocab = 248320;
+    constexpr int rows = 8;
+    constexpr size_t words = (vocab + 31) / 32;
+
+    struct RowMasks {
+        std::vector<std::vector<uint32_t>> masks;
+        std::vector<uint32_t> advanced;
+        uint64_t fill_calls = 0;
+    };
+    auto make_oracle = [](RowMasks& state) {
+        vf::GreedyGrammarOracle oracle{};
+        oracle.ctx = &state;
+        oracle.check_and_advance = [](void* ctx, int row, uint32_t tok) -> bool {
+            auto& s = *static_cast<RowMasks*>(ctx);
+            const auto& m = s.masks[static_cast<size_t>(row)];
+            const bool ok = (tok >> 5) < m.size() && ((m[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
+            if (ok) {
+                s.advanced.push_back(tok);
+            }
+            return ok;
+        };
+        oracle.fill_mask = [](void* ctx, int row, uint32_t* out, size_t n) -> bool {
+            auto& s = *static_cast<RowMasks*>(ctx);
+            ++s.fill_calls;
+            const auto& m = s.masks[static_cast<size_t>(row)];
+            std::copy_n(m.data(), std::min(m.size(), n), out);
+            return true;
+        };
+        oracle.advance_token = [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<RowMasks*>(ctx);
+            s.advanced.push_back(tok);
+            return true;
+        };
+        return oracle;
+    };
+    auto masked_row_fn = [](const mx::array& row_scores, std::span<const uint32_t> mask_words)
+        -> std::pair<bool, uint32_t> {
+        vf::sampling::Params p{};
+        p.temperature = 0.0F;
+        p.flags = vf::sampling::flag_mask;
+        auto out = vf::sampling::sample_readout(row_scores, {&p, 1}, mask_words);
+        mx::eval(out);
+        const auto* w = out.data<uint32_t>();
+        return {w[0] != 0u, w[1]};
+    };
+    auto make_mask = [&](std::initializer_list<uint32_t> allowed_ids) {
+        std::vector<uint32_t> m(words, 0u);
+        for (uint32_t id : allowed_ids) {
+            m[id >> 5] |= (1u << (id & 31u));
+        }
+        return m;
+    };
+
+    // Case 4a & 4b: 8 rows, rows 0..2 fast-path allowed, row 3 violates grammar (fallback to allowed 248319).
+    {
+        std::vector<float> logits(static_cast<size_t>(rows) * vocab, -5.0F);
+        RowMasks rm;
+        rm.masks.resize(rows);
+        for (int r = 0; r < rows; ++r) {
+            const uint32_t peak = static_cast<uint32_t>(100 + r * 37);
+            logits[static_cast<size_t>(r) * vocab + peak] = 9.0F;
+            if (r == 3) {
+                // Disallow global peak 211; allow 42 (logit 4.0) and 248319 (logit 6.5).
+                logits[static_cast<size_t>(r) * vocab + 42] = 4.0F;
+                logits[static_cast<size_t>(r) * vocab + 248319] = 6.5F;
+                rm.masks[r] = make_mask({42u, 248319u});
+            } else {
+                rm.masks[r] = make_mask({peak, 7u});
+            }
+        }
+        auto scores = mx::astype(mx::array(logits.data(), {rows, vocab}), mx::bfloat16);
+        auto readout = vf::verify_readout(scores);
+        mx::eval(readout, scores);
+        const auto* w = readout.data<uint32_t>();
+        auto oracle = make_oracle(rm);
+        std::vector<uint32_t> scratch;
+        const uint64_t fast0 = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed);
+        const uint64_t fb0 = vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed);
+        for (int r = 0; r < 4; ++r) {
+            auto res = vf::resolve_greedy_constrained_row(
+                scores, 0, r, w[2 * r] != 0u, w[2 * r + 1], oracle, scratch, masked_row_fn);
+            assert(res.ok);
+            // Compare bit-for-bit against eager plain masked readout on row r.
+            auto row_slice = mx::slice(scores, {r, 0}, {r + 1, vocab});
+            auto [ref_ok, ref_tok] = masked_row_fn(row_slice, rm.masks[r]);
+            assert(ref_ok && res.token == ref_tok);
+            assert(res.used_mask == (r == 3));
+        }
+        assert(rm.fill_calls == 1u);
+        assert(vf::lazy_mask_fast_hits.load(std::memory_order_relaxed) == fast0 + 3u);
+        assert(vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed) == fb0 + 1u);
+    }
+
+    // Case 4c: Artificial qNaN injected at ALLOWED token while another allowed token is global finite max.
+    {
+        std::vector<float> logits(vocab, -5.0F);
+        logits[100] = 12.0F; // allowed & highest finite
+        logits[200] = std::numeric_limits<float>::quiet_NaN(); // ALSO allowed!
+        auto scores = mx::astype(mx::array(logits.data(), {1, vocab}), mx::bfloat16);
+        auto readout = vf::verify_readout(scores);
+        mx::eval(readout, scores);
+        const auto* w = readout.data<uint32_t>();
+        assert(w[0] == 0u); // verify_readout detects NaN -> never takes unconstrained fast path
+        RowMasks rm;
+        rm.masks.push_back(make_mask({100u, 200u}));
+        auto oracle = make_oracle(rm);
+        std::vector<uint32_t> scratch;
+        auto res = vf::resolve_greedy_constrained_row(
+            scores, 0, 0, w[0] != 0u, w[1], oracle, scratch, masked_row_fn);
+        auto [ref_ok, ref_tok] = masked_row_fn(scores, rm.masks[0]);
+        assert(!ref_ok && !res.ok && res.used_mask && rm.fill_calls == 1u);
+    }
+
+    // Case 4d: Artificial qNaN / +Inf / -Inf injected at DISALLOWED token while allowed tokens are finite.
+    for (float bad_val : {std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity(),
+                          -std::numeric_limits<float>::infinity()}) {
+        std::vector<float> logits(vocab, -5.0F);
+        logits[100] = 8.0F;
+        logits[200] = 11.0F;
+        logits[300] = bad_val; // disallowed
+        auto scores = mx::astype(mx::array(logits.data(), {1, vocab}), mx::bfloat16);
+        auto readout = vf::verify_readout(scores);
+        mx::eval(readout, scores);
+        const auto* w = readout.data<uint32_t>();
+        assert(w[0] == 0u);
+        RowMasks rm;
+        rm.masks.push_back(make_mask({100u, 200u}));
+        auto oracle = make_oracle(rm);
+        std::vector<uint32_t> scratch;
+        auto res = vf::resolve_greedy_constrained_row(
+            scores, 0, 0, w[0] != 0u, w[1], oracle, scratch, masked_row_fn);
+        auto [ref_ok, ref_tok] = masked_row_fn(scores, rm.masks[0]);
+        assert(ref_ok && res.ok && res.token == 200u && res.token == ref_tok && res.used_mask);
+    }
+
+    // Case 4e: row_offset > 0, vocab == 0 vs empty batch, and 1D/OOB guards on resolve_greedy_constrained_row.
+    {
+        auto empty_zero = vf::verify_readout(mx::zeros({0, 0}, mx::float32));
+        mx::eval(empty_zero);
+        assert(empty_zero.shape() == (mx::Shape{0, 2}));
+
+        bool threw_vocab_zero = false;
+        try {
+            (void)vf::verify_readout(mx::zeros({2, 0}, mx::float32));
+        } catch (const std::invalid_argument&) {
+            threw_vocab_zero = true;
+        }
+        assert(threw_vocab_zero);
+
+        std::vector<float> multi(6 * static_cast<size_t>(vocab), -4.0F);
+        multi[2 * vocab + 77] = 10.0F;
+        multi[3 * vocab + 88] = 12.0F;
+        multi[3 * vocab + 99] = 9.0F;
+        auto mscores = mx::astype(mx::array(multi.data(), {6, vocab}), mx::bfloat16);
+        auto mread = vf::verify_readout(mscores);
+        mx::eval(mread, mscores);
+        const auto* mw = mread.data<uint32_t>();
+
+        RowMasks rm;
+        rm.masks.push_back(make_mask({77u, 99u})); // row 0 (offset 2): fast hit on 77
+        rm.masks.push_back(make_mask({99u}));      // row 1 (offset 3): fallback from 88 -> 99
+        auto oracle = make_oracle(rm);
+        std::vector<uint32_t> scratch;
+        const auto r0 = vf::resolve_greedy_constrained_row(
+            mscores, 2, 0, mw[2 * 2] != 0u, mw[2 * 2 + 1], oracle, scratch, masked_row_fn);
+        assert(r0.ok && !r0.used_mask && r0.token == 77u);
+        const auto r1 = vf::resolve_greedy_constrained_row(
+            mscores, 2, 1, mw[3 * 2] != 0u, mw[3 * 2 + 1], oracle, scratch, masked_row_fn);
+        assert(r1.ok && r1.used_mask && r1.token == 99u);
+
+        // Out-of-bounds row_offset and 1D scores must return ok=false without crashing.
+        const auto oob = vf::resolve_greedy_constrained_row(
+            mscores, 5, 1, true, 0u, oracle, scratch, masked_row_fn);
+        assert(!oob.ok);
+        auto one_d = mx::zeros({vocab}, mx::bfloat16);
+        const auto bad_ndim = vf::resolve_greedy_constrained_row(
+            one_d, 0, 0, true, 0u, oracle, scratch, masked_row_fn);
+        assert(!bad_ndim.ok);
+    }
+
+    // Microbenchmark: 8-row lazy verify_readout (0 KB mask upload) vs eager 8-row masked sample_readout (248 KB).
+    {
+        std::vector<float> logits(static_cast<size_t>(rows) * vocab, -2.0F);
+        for (int r = 0; r < rows; ++r) {
+            logits[static_cast<size_t>(r) * vocab + 100 + r] = 9.0F;
+        }
+        auto scores = mx::astype(mx::array(logits.data(), {rows, vocab}), mx::bfloat16);
+        mx::eval(scores);
+        std::vector<uint32_t> eager_masks(static_cast<size_t>(rows) * words, 0xffffffffu);
+        std::vector<vf::sampling::Params> eager_params(rows);
+        for (int r = 0; r < rows; ++r) {
+            eager_params[r].temperature = 0.0F;
+            eager_params[r].flags = vf::sampling::flag_mask;
+        }
+        // Warmup
+        for (int i = 0; i < 5; ++i) {
+            auto a = vf::verify_readout(scores);
+            auto b = vf::sampling::sample_readout(scores, eager_params, eager_masks);
+            mx::eval(a, b);
+        }
+        constexpr int iters = 50;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            auto a = vf::verify_readout(scores);
+            mx::eval(a);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            auto b = vf::sampling::sample_readout(scores, eager_params, eager_masks);
+            mx::eval(b);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        const double lazy_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        const double eager_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / iters;
+        std::printf(
+            "PASS lazy_constrained_readout_and_mechanical_checks (4B_offset=PASS row_iso=PASS neg=PASS qNaN_boundary=PASS lazy_8x248k=%.1fus eager_8x248k=%.1fus speedup=%.2fx)\n",
+            lazy_us, eager_us, eager_us / std::max(lazy_us, 0.1));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -361,4 +702,5 @@ int main() {
     }
 
     test_verify_readout_edge_cases();
+    test_lazy_constrained_readout_and_mechanical_checks();
 }

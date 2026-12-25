@@ -447,6 +447,8 @@ struct Host {
     opened: Opened,
     /// The lane left the engine: it finished and waits to deliver its events.
     closed: bool,
+    /// True when `TextEngine` owns a synchronized `Constraint` for this lane.
+    engine_constraint: bool,
     retained_cohort: Option<u64>,
     retired_state: bool,
     stalled_since: Option<Instant>,
@@ -530,12 +532,17 @@ impl TextBatch {
 
     pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) -> u64 {
         let TextLane { prepared: PreparedText { lane, budget, run }, reserved, mut link } = lane;
+        let initial_constraint = run.constraint();
         lease.activate();
         let outcome = self.engine.admit(lane);
         self.drop_retired_leases();
         let evicted = self.engine.take_evicted_table_bytes();
         match outcome {
             Ok((id, opened)) => {
+                let engine_constraint = initial_constraint.is_some();
+                if let Some(constraint) = initial_constraint {
+                    self.engine.set_constraint(id, Some(constraint));
+                }
                 let host = Host {
                     run,
                     link,
@@ -544,6 +551,7 @@ impl TextBatch {
                     reserved,
                     opened,
                     closed: false,
+                    engine_constraint,
                     retained_cohort: None,
                     retired_state: false,
                     stalled_since: None,
@@ -834,9 +842,11 @@ impl TextBatch {
                 self.release_drained_cohorts();
             }
             None => {
-                let mask = host.run.mask();
-                if mask.is_some() {
-                    self.engine.set_mask(id, mask);
+                if !host.engine_constraint {
+                    let mask = host.run.mask();
+                    if mask.is_some() {
+                        self.engine.set_mask(id, mask);
+                    }
                 }
             }
         }
@@ -2556,6 +2566,26 @@ mod tests {
             &mut self,
             _: &[(usize, u32, u32, usize)],
         ) -> Vec<std::result::Result<MtpStep, TextError>> {
+            unreachable!()
+        }
+        fn mtp_verify_constrained(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: u32,
+            _: usize,
+            _: &mut vesperforge::grammar::Constraint,
+        ) -> std::result::Result<MtpStep, TextError> {
+            unreachable!()
+        }
+        fn dflash2_verify_constrained(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: usize,
+            _: &Readout,
+            _: &mut vesperforge::grammar::Constraint,
+        ) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
             unreachable!()
         }
         fn copy_step(

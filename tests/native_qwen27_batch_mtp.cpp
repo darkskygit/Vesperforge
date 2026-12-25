@@ -903,6 +903,161 @@ void benchmark(const vf::Model& model) {
                 model.layers.size(), ticks, a, b, a / b);
 }
 
+void check_constrained_mtp_parity_and_lossy_rollback(vf::Model& model) {
+    constexpr size_t mask_words = (vocab + 31u) / 32u;
+    struct SimpleGrammar {
+        uint32_t forbidden = UINT32_MAX;
+        int step = 0;
+        uint64_t fills = 0;
+        bool allows(uint32_t tok) const { return tok < vocab && tok != forbidden; }
+        void write_mask(uint32_t* out, size_t n) {
+            ++fills;
+            std::fill_n(out, n, 0u);
+            for (uint32_t t = 0; t < vocab; ++t) {
+                if (allows(t)) out[t / 32u] |= (1u << (t % 32u));
+            }
+        }
+    };
+
+    // 1. Discover unconstrained next token on a fresh MTP session, then forbid it on step 0.
+    Run probe(model, 1, false, 10, false);
+    vf::MtpStep unconst_step{};
+    check(vf_text_verify_mtp2(probe.lanes[0].session, probe.lanes[0].tok0, probe.lanes[0].draft1,
+                              probe.lanes[0].position, 2, &unconst_step, nullptr, 0,
+                              vf::precision::exact, nullptr, error, sizeof error));
+    require(unconst_step.count >= 1, "unconstrained probe produced no token");
+    const uint32_t forbid_tok = unconst_step.tokens[0];
+
+    // 2. Reject logits or probabilities readout when grammar oracle is attached.
+    {
+        Run bad(model, 1, false, 10, false);
+        SimpleGrammar g{forbid_tok, 0, 0};
+        vf::GreedyGrammarOracle oracle{
+            &g,
+            [](void*, int, uint32_t) { return true; },
+            [](void*, int, uint32_t*, size_t) { return true; },
+            [](void*, int, uint32_t) { return true; },
+        };
+        vf::MtpStep step{};
+        float probs[vf::flash_mtp::max_verify_rows]{};
+        require(vf_text_verify_mtp2_constrained(
+                    bad.lanes[0].session, bad.lanes[0].tok0, bad.lanes[0].draft1, bad.lanes[0].position,
+                    2, &step, nullptr, 0, vf::precision::exact, probs, &oracle, error, sizeof error) != 0,
+                "constrained MTP must reject probabilities readout");
+        std::vector<float> logits(2 * vocab);
+        require(vf_text_verify_mtp2_constrained(
+                    bad.lanes[0].session, bad.lanes[0].tok0, bad.lanes[0].draft1, bad.lanes[0].position,
+                    2, &step, logits.data(), vocab, vf::precision::exact, nullptr, &oracle, error, sizeof error) != 0,
+                "constrained MTP must reject logits readout");
+    }
+
+    // 3. Multi-step parity: vf_text_verify_mtp2_constrained vs plain masked forward.
+    Run constrained(model, 1, false, 10, false);
+    Run reference(model, 1, false, 10, false);
+    SimpleGrammar gc{forbid_tok, 0, 0};
+    SimpleGrammar gr{forbid_tok, 0, 0};
+    vf::GreedyGrammarOracle oracle{
+        &gc,
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<SimpleGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+        [](void* ctx, int, uint32_t* out, size_t n) -> bool {
+            static_cast<SimpleGrammar*>(ctx)->write_mask(out, n);
+            return true;
+        },
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<SimpleGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+    };
+
+    std::vector<uint32_t> got, gold;
+    uint32_t cur = constrained.lanes[0].tok0;
+    uint32_t draft = constrained.lanes[0].draft1;
+    int32_t pos = constrained.lanes[0].position;
+    auto& ref_sess = *reference.sessions[0];
+    uint32_t ref_cur = cur;
+    int32_t ref_pos = pos;
+    std::vector<uint32_t> mask(mask_words);
+
+    for (int step_idx = 0; step_idx < 4; ++step_idx) {
+        vf::MtpStep step{};
+        check(vf_text_verify_mtp2_constrained(
+            constrained.lanes[0].session, cur, draft, pos, 2, &step, nullptr, 0,
+            vf::precision::exact, nullptr, &oracle, error, sizeof error));
+        require(step.count == 1 || step.count == 2, "constrained MTP step must commit 1 or 2 tokens");
+        for (uint32_t k = 0; k < step.count; ++k) {
+            got.push_back(step.tokens[k]);
+            gr.write_mask(mask.data(), mask_words);
+            vf::sampling::Params p{};
+            p.temperature = 0.0f;
+            p.flags = vf::sampling::flag_mask;
+            vf::SampledReadout sr{p, mask, {}};
+            const auto* prev = vf::sampled_readout;
+            vf::sampled_readout = &sr;
+            const int32_t p3[3] = {ref_pos, ref_pos, ref_pos};
+            uint32_t next = 0;
+            vf::forward(ref_sess, {&ref_cur, 1}, p3, {}, {}, vocab, &next, true);
+            vf::sampled_readout = prev;
+            gold.push_back(next);
+            ref_cur = next;
+            ++ref_pos;
+            ++gr.step;
+        }
+        pos += static_cast<int32_t>(step.count);
+        cur = step.tokens[step.count - 1];
+        draft = step.draft;
+    }
+    require(got == gold, "vf_text_verify_mtp2_constrained must match plain masked forward 0-ULP");
+    require(gc.fills >= 1, "expected at least one lazy mask fallback on forbidden token");
+
+    // 4. Lossy candidate plan non-finite rollback returns count == 0 and leaves MTP cleanly.
+    {
+        const auto emb_scales_name = std::string(vf::embedding_name) + ".scales";
+        const auto orig_scales = model.weights.get(emb_scales_name);
+        Run lossy(model, 1, false, 10, false), ref_lossy(model, 1, false, 10, false);
+        uint32_t poison = 0;
+        while (poison == lossy.lanes[0].tok0 || poison == lossy.lanes[0].draft1) ++poison;
+        lossy.lanes[0].draft1 = poison;
+        const auto bad = mx::full({1, orig_scales.shape(1)}, std::numeric_limits<float>::quiet_NaN(), orig_scales.dtype());
+        auto poisoned = mx::slice_update(orig_scales, bad, {static_cast<int>(poison), 0},
+                                         {static_cast<int>(poison) + 1, orig_scales.shape(1)});
+        mx::eval(poisoned);
+        model.weights.tensors.insert_or_assign(emb_scales_name, poisoned);
+
+        SimpleGrammar g_nf{UINT32_MAX, 0, 0};
+        vf::GreedyGrammarOracle nf_oracle{
+            &g_nf,
+            [](void*, int, uint32_t) { return true; },
+            [](void*, int, uint32_t* out, size_t n) {
+                std::fill_n(out, n, 0xffffffffu);
+                return true;
+            },
+            [](void*, int, uint32_t) { return true; },
+        };
+        vf::MtpStep nf_step{};
+        const int rc = vf_text_verify_mtp2_constrained(
+            lossy.lanes[0].session, lossy.lanes[0].tok0, lossy.lanes[0].draft1, lossy.lanes[0].position,
+            2, &nf_step, nullptr, 0, vf::precision::c_verify_nax_sdpa, nullptr, &nf_oracle,
+            error, sizeof error);
+        model.weights.tensors.insert_or_assign(emb_scales_name, orig_scales);
+        require(rc == 0 && nf_step.count == 0 && nf_step.draft == UINT32_MAX &&
+                !vf_text_mtp_ready(lossy.lanes[0].session),
+                "lossy candidate constrained MTP non-finite must return count=0 and leave_mtp");
+        for (size_t layer = 0; layer < model.layers.size(); ++layer) {
+            same_cache(lossy.sessions[0]->layers[layer].dense, ref_lossy.sessions[0]->layers[layer].dense,
+                       "lossy constrained MTP non-finite trunk rollback");
+        }
+    }
+    std::printf("PASS check_constrained_mtp_parity_and_lossy_rollback (tokens=%zu fills=%llu lossy_rollback=PASS)\n",
+                got.size(), static_cast<unsigned long long>(gc.fills));
+}
+
 } // namespace
 
 void check_shortlist() {
@@ -1942,6 +2097,7 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nax") {
             if (vf::nax_verify_qmv::available()) {
@@ -1979,6 +2135,7 @@ int main(int argc, char** argv) {
             }
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+            check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
             for (int bits : {4, 8}) {
                 for (bool dense_fusion : {true, false}) {

@@ -336,15 +336,17 @@ public:
         int position;
         std::function<bool(uint32_t)> stop_fn;
         dflash2::DFlash2State& dflash_state;
-        // Temperature 0 verifies greedily. Otherwise row r draws its token with the sampling
-        // readout at `sample.abs_pos + r`, so the block emits exactly the tokens a plain
-        // sampled decode draws. A grammar mask is not supported.
+        // Temperature 0 verifies greedily and may carry a lazy `grammar` oracle. Otherwise
+        // row r draws its token with the sampling readout at `sample.abs_pos + r`, so the
+        // block emits exactly the tokens a plain sampled decode draws (unconstrained only).
         sampling::Params sample{};
         std::function<bool(int committed)> propose_next_fn = {};
         // Optional callback invoked after `commit_context` and before DFlash2 head proposal.
         // Returns a non-empty copy proposal to skip the DFlash2 head pass, or `std::nullopt`.
         std::function<std::optional<dflash2::DFlash2Proposal>(int committed, uint32_t anchor,
                                                               int32_t next_pos)> try_copy_next_fn = {};
+        // Optional greedy grammar oracle for lazy unconstrained argmax + single-row masked fallback.
+        GreedyGrammarOracle grammar{};
     };
 
     struct Result {
@@ -447,15 +449,21 @@ private:
             throw std::invalid_argument("Qwen27 DFlash2 requires 1 to 4 lanes of 2 to 8 rows");
         }
         const auto vocab = static_cast<uint32_t>(weights_.get(embedding_name_ + ".weight").shape(0));
+        const bool batch_greedy = std::all_of(lanes.begin(), lanes.end(), [](const Lane& lane) {
+            return std::isfinite(lane.sample.temperature) && lane.sample.temperature == 0.0f;
+        });
         for (size_t n = 0; n < lanes.size(); ++n) {
             const auto& lane = lanes[n];
+            const bool has_grammar = static_cast<bool>(lane.grammar);
+            const uint32_t allowed_flags = (batch_greedy && has_grammar) ? sampling::flag_mask : 0u;
             if (lane.position < 0 || lane.position > draft_.config.max_position_embeddings - rows ||
                 lane.position != lane.dflash_state.committed_length() ||
                 lane.caches.size() != layers_.size() || lane.tok0 >= vocab ||
                 lane.draft.draft_tokens.size() < static_cast<size_t>(rows - 1) ||
                 !std::isfinite(lane.sample.temperature) || lane.sample.temperature < 0.0f ||
                 !std::isfinite(lane.sample.presence_penalty) || lane.sample.presence_penalty != 0.0f ||
-                (lane.sample.flags & (sampling::flag_mask | sampling::flag_seen)) != 0) {
+                (has_grammar && !batch_greedy) ||
+                (lane.sample.flags & ~allowed_flags) != 0) {
                 throw std::invalid_argument("invalid Qwen27 DFlash2 lane");
             }
             for (int r = 0; r + 1 < rows; ++r) {
@@ -517,8 +525,47 @@ private:
     }
 
     // `readout` holds {ok, token} per row: the greedy verify readout or the sampling readout.
-    static Result decide(const Lane& lane, const uint32_t* readout, int rows, Stats& stats) {
+    static Result decide(const Lane& lane, const uint32_t* readout, int rows, Stats& stats,
+                         const Array* scores = nullptr, int row_offset = 0) {
         Result result;
+        if (lane.grammar) {
+            std::vector<uint32_t> mask_scratch;
+            uint64_t accepted_here = 0;
+            for (int r = 0; r < rows; ++r) {
+                const bool row_finite = readout[2 * r] != 0;
+                const uint32_t unconstrained_tok = readout[2 * r + 1];
+                const auto resolved = resolve_greedy_constrained_row(
+                    *scores, row_offset, r, row_finite, unconstrained_tok, lane.grammar, mask_scratch,
+                    [&](const Array& row_scores, std::span<const uint32_t> mask_words) -> std::pair<bool, uint32_t> {
+                        sampling::Params p = lane.sample;
+                        p.temperature = 0.0f;
+                        p.flags = sampling::flag_mask;
+                        auto out = sampling::sample_readout(row_scores, {&p, 1}, mask_words);
+                        mx::eval(out);
+                        const auto* w = out.data<uint32_t>();
+                        return {w[0] != 0u, w[1]};
+                    });
+                if (!resolved.ok) {
+                    result.tokens.clear();
+                    result.nonfinite = true;
+                    return result;
+                }
+                const uint32_t token = resolved.token;
+                const bool accepted = r + 1 < rows && token == lane.draft.draft_tokens[r];
+                result.tokens.push_back(token);
+                if (lane.stop_fn && lane.stop_fn(token)) {
+                    result.stopped = true;
+                    break;
+                }
+                accepted_here += accepted;
+                if (!accepted) break;
+            }
+            ++stats.verify_steps;
+            stats.draft_tokens += rows - 1;
+            stats.accepted += accepted_here;
+            stats.committed += result.tokens.size();
+            return result;
+        }
         bool finite = true;
         for (int r = 0; r < rows; ++r) finite &= readout[2 * r] != 0;
         if (!finite) {
@@ -549,6 +596,7 @@ private:
         for (const auto& lane : lanes) {
             for (int r = 0; r < rows; ++r) {
                 auto p = lane.sample;
+                p.flags &= ~sampling::flag_mask;
                 p.abs_pos += static_cast<uint64_t>(r);
                 params.push_back(p);
             }
@@ -696,23 +744,30 @@ private:
         std::vector<std::optional<Array>> taps(draft_.config.target_layer_ids.size());
         const bool greedy = std::all_of(lanes.begin(), lanes.end(),
                                         [](const Lane& lane) { return !(lane.sample.temperature > 0.0f); });
-        const std::pair<Array, Array> trunk = forward_trunk_scores(lanes, rows, ids, positions, saved, taps,
+        const bool any_grammar = std::any_of(lanes.begin(), lanes.end(),
+                                             [](const Lane& lane) { return static_cast<bool>(lane.grammar); });
+        const std::tuple<Array, Array, std::optional<Array>> trunk = forward_trunk_scores(lanes, rows, ids, positions, saved, taps,
             [&](auto& pending, const Array& scores) {
                 auto readout = greedy ? verify_readout(scores) : sampled_readout(scores, lanes, rows);
                 std::vector<Array> features;
                 for (const auto& tap : taps) features.push_back(*tap);
                 auto tap_concat = mx::concatenate(std::move(features), 1);
+                if (any_grammar) {
+                    pending.finish(readout, tap_concat, scores);
+                    return std::tuple{std::move(readout), std::move(tap_concat), std::optional<Array>(scores)};
+                }
                 pending.finish(readout, tap_concat);
-                return std::pair{std::move(readout), std::move(tap_concat)};
+                return std::tuple{std::move(readout), std::move(tap_concat), std::optional<Array>{}};
             });
 
-        const auto& [readout, tap_concat] = trunk;
+        const auto& [readout, tap_concat, kept_scores] = trunk;
         std::vector<Result> results;
         results.reserve(lanes.size());
         std::vector<std::optional<dflash2::DFlash2State>> drafts(lanes.size());
         Stats stats = stats_;
         for (size_t n = 0; n < lanes.size(); ++n) {
-            results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats));
+            results.push_back(decide(lanes[n], readout.data<uint32_t>() + 2 * n * rows, rows, stats,
+                                     kept_scores ? &*kept_scores : nullptr, static_cast<int>(n) * rows));
             if (results.back().nonfinite && (precision::current().effective() & dflash2_nax_verify)) {
                 throw NonFiniteMtpLogits();
             }
@@ -783,6 +838,7 @@ private:
                         blk_ids[0] = anchor;
                         Array blk_embeds = weights_.embedding(Array(blk_ids.data(), {B}, mx::uint32), embedding_name_);
                         auto sample = lane.sample;
+                        sample.flags &= ~sampling::flag_mask;
                         sample.abs_pos += result.tokens.size();
                         auto context = precision::current();
                         context.plan = precision::exact;

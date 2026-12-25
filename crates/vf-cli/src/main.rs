@@ -2436,6 +2436,12 @@ mod batch_cli_tests {
             ..sampling
         };
         assert!(!Decoder::new(MtpMode::Off, true, constrained).dflash2);
+        let greedy_constrained = SamplingSpec {
+            temperature: 0.0,
+            contract: vesperforge::protocol::OutputContract::JsonObject,
+            ..SamplingSpec::default()
+        };
+        assert!(!Decoder::new(MtpMode::Off, true, greedy_constrained).dflash2);
     }
 
     #[test]

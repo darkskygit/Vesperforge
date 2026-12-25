@@ -495,6 +495,28 @@ impl Device for Mock {
         outcomes
     }
 
+    fn mtp_verify_constrained(
+        &mut self,
+        _: usize,
+        _: u32,
+        _: u32,
+        _: usize,
+        _: &mut vesperforge::grammar::Constraint,
+    ) -> Result<MtpStep, TextError> {
+        Err(TextError::from("mock device does not support constrained MTP"))
+    }
+
+    fn dflash2_verify_constrained(
+        &mut self,
+        _: usize,
+        _: u32,
+        _: usize,
+        _: &Readout,
+        _: &mut vesperforge::grammar::Constraint,
+    ) -> Result<vesperforge::text::DFlash2Step, TextError> {
+        Err(TextError::from("mock device does not support constrained DFlash2"))
+    }
+
     fn copy_step(&mut self, slot: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
         let mut tokens = [0; 8];
         tokens[0] = self.lane(slot).token();

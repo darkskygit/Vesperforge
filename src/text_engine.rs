@@ -43,7 +43,7 @@ use std::{
 };
 
 use crate::{
-    grammar::TokenMask,
+    grammar::{Constraint, TokenMask},
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
@@ -360,6 +360,15 @@ pub trait Device {
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
     /// `max_rows` counts the tokens the lane can still take within its limit and context.
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Verify one greedy MTP step with lazy `0-ULP` grammar enforcement.
+    fn mtp_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        constraint: &mut Constraint,
+    ) -> Result<MtpStep, TextError>;
     /// Propose an external DFlash2 draft block anchored at `token`. Returns whether a draft is armed.
     fn dflash2_propose(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<bool, TextError> {
         Ok(false)
@@ -374,6 +383,15 @@ pub trait Device {
     ) -> Result<DFlash2Step, TextError> {
         Err(TextError::other("this device does not support DFlash2 verification".into()))
     }
+    /// Verify one greedy DFlash2 step with lazy `0-ULP` grammar enforcement.
+    fn dflash2_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: &mut Constraint,
+    ) -> Result<DFlash2Step, TextError>;
     /// Replay a rejected speculative step at its restored input frontier.
     fn replay_exact(&mut self, _slot: usize, _token: u32) -> Result<u32, TextError> {
         Err(TextError::other("this device does not support exact replay".into()))
@@ -469,6 +487,8 @@ struct Lane {
     generation: u32,
     phase: Phase,
     readout: Readout,
+    /// Optional multi-step grammar constraint for greedy constrained speculative verification.
+    constraint: Option<Constraint>,
     prompt: u64,
     limit: u64,
     produced: u64,
@@ -481,6 +501,15 @@ struct Lane {
     ragged: bool,
     /// The lane prefills in the long class.
     long: bool,
+}
+
+impl Lane {
+    fn greedy_speculative(&self) -> bool {
+        self.readout.spec.temperature.is_finite()
+            && self.readout.spec.temperature == 0.0
+            && self.readout.spec.presence_penalty == 0.0
+            && (self.readout.mask.is_none() || self.constraint.is_some())
+    }
 }
 
 /// What the caller can only handle between ticks. A prefill step asks between two layers.
@@ -588,6 +617,7 @@ impl TextEngine {
             generation: self.generation,
             phase: Phase::Prefill,
             readout: spec.readout,
+            constraint: None,
             prompt,
             limit: spec.limit,
             produced: 0,
@@ -702,12 +732,28 @@ impl TextEngine {
     }
 
     /// Set the grammar mask of the lane's next readout.
+    /// Clears any multi-step engine constraint so explicit mask updates always take precedence.
     pub fn set_mask(&mut self, lane: LaneId, mask: Option<Arc<TokenMask>>) {
         if let Some(lane) = self.lane_mut(lane) {
-            let was_greedy = lane.readout.greedy();
+            let was_greedy = lane.greedy_speculative();
+            lane.constraint = None;
             lane.readout.mask = mask;
-            if was_greedy && !lane.readout.greedy() {
+            if was_greedy && !lane.greedy_speculative() {
                 lane.draft = None;
+                lane.dflash2_armed = false;
+            }
+        }
+    }
+
+    /// Attach or clear a multi-step grammar constraint for greedy speculative verification.
+    /// Keeps `readout.mask` in sync so single-row fallbacks stay constrained.
+    pub fn set_constraint(&mut self, lane: LaneId, constraint: Option<Constraint>) {
+        if let Some(lane) = self.lane_mut(lane) {
+            lane.readout.mask = constraint.as_ref().map(Constraint::mask);
+            lane.constraint = constraint;
+            if !lane.greedy_speculative() {
+                lane.draft = None;
+                lane.dflash2_armed = false;
             }
         }
     }
@@ -936,6 +982,14 @@ impl TextEngine {
     }
 
     fn start(&mut self, slot: usize, token: u32, events: &mut Vec<Event>) {
+        if let Some(constraint) = &mut self.slot(slot).constraint {
+            if let Err(err) = constraint.advance(token) {
+                self.fail(slot, TextError::other(err.to_string()), events);
+                return;
+            }
+            let mask = constraint.mask();
+            self.slot(slot).readout.mask = Some(mask);
+        }
         let lane = self.slot(slot);
         lane.phase = Phase::Decode(token);
         lane.produced = 1;
@@ -1136,7 +1190,7 @@ impl TextEngine {
         let dflash2_nax_ready = ready.iter().zip(&facts).filter(|&(&slot, facts)| {
             let lane = self.lanes[slot].as_ref().expect("open lane");
             facts.dflash2_ready
-                && lane.readout.greedy()
+                && lane.greedy_speculative()
                 && facts.plan == Plan::DFLASH2_NAX_VERIFY
                 && facts.context_left >= 2
                 && lane.remaining() >= 2
@@ -1145,15 +1199,16 @@ impl TextEngine {
             let lane = self.lanes[ready[i]].as_ref().expect("open lane");
             dflash2_nax_ready == 1
                 && facts[i].dflash2_ready
-                && lane.readout.greedy()
+                && lane.greedy_speculative()
                 && facts[i].plan == Plan::DFLASH2_NAX_VERIFY
                 && facts[i].context_left >= 2
                 && lane.remaining() >= 2
         };
         let plans: Vec<_> = ready.iter().zip(&facts).enumerate().map(|(i, (&slot, facts))| {
+            let lane = self.lanes[slot].as_ref().expect("open lane");
             if is_solo_dflash2_nax(i) {
                 facts.plan
-            } else if self.lanes[slot].as_ref().expect("open lane").readout.greedy() {
+            } else if lane.greedy_speculative() {
                 facts.plain_plan
             } else {
                 facts.plain_plan.for_sampled_decode()
@@ -1184,7 +1239,7 @@ impl TextEngine {
             }
             let lane = self.slot(slot);
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
-            if !lane.readout.greedy() {
+            if !lane.greedy_speculative() {
                 lane.draft = None;
                 lane.dflash2_armed = false;
                 sampled.push((slot, token));
@@ -1200,6 +1255,10 @@ impl TextEngine {
                 lane.dflash2_armed = false;
                 let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
                 verify.push((slot, token, max_rows));
+            } else if lane.constraint.is_some() {
+                lane.draft = None;
+                lane.dflash2_armed = false;
+                sampled.push((slot, token));
             } else {
                 lane.draft = None;
                 lane.dflash2_armed = false;
@@ -1211,14 +1270,25 @@ impl TextEngine {
         } else {
             for (slot, token, _) in dflash2.drain(..) {
                 self.slot(slot).dflash2_armed = false;
-                plain.push((slot, token));
+                if self.slot(slot).constraint.is_some() {
+                    sampled.push((slot, token));
+                } else {
+                    plain.push((slot, token));
+                }
             }
             None
         };
-        if verify.len() > 1 && !self.device.batch_mtp() {
-            for (slot, token, _) in verify.drain(..) {
-                self.slot(slot).draft = None;
-                plain.push((slot, token));
+        if verify.len() > 1 {
+            let has_constrained_verify = verify.iter().any(|&(slot, _, _)| self.slot(slot).constraint.is_some());
+            if !self.device.batch_mtp() || has_constrained_verify {
+                for (slot, token, _) in verify.drain(..) {
+                    self.slot(slot).draft = None;
+                    if self.slot(slot).constraint.is_some() {
+                        sampled.push((slot, token));
+                    } else {
+                        plain.push((slot, token));
+                    }
+                }
             }
         }
         if !sampled.is_empty() {
@@ -1230,7 +1300,22 @@ impl TextEngine {
             let slots: Vec<_> = sampled.iter().map(|&(slot, _)| slot).collect();
             for (slot, outcome) in lanes_with(&slots, outcomes) {
                 match outcome {
-                    Ok(next) => self.commit(slot, &[next], events),
+                    Ok(next) => {
+                        let mut advance_err = None;
+                        if let Some(constraint) = &mut self.slot(slot).constraint {
+                            if let Err(err) = constraint.advance(next) {
+                                advance_err = Some(TextError::other(err.to_string()));
+                            } else {
+                                let mask = constraint.mask();
+                                self.slot(slot).readout.mask = Some(mask);
+                            }
+                        }
+                        if let Some(error) = advance_err {
+                            self.fail(slot, error, events);
+                        } else {
+                            self.commit(slot, &[next], events);
+                        }
+                    }
                     Err(error) => self.fail(slot, error, events),
                 }
             }
@@ -1315,10 +1400,29 @@ impl TextEngine {
             }
             if !self.device.facts(slot).dflash2_ready {
                 self.slot(slot).dflash2_armed = false;
-                let outcomes = self.device.decode(&[(slot, token)]);
+                let outcomes = if self.slot(slot).constraint.is_some() {
+                    self.device.decode_sampled(&[(slot, token, readout)])
+                } else {
+                    self.device.decode(&[(slot, token)])
+                };
                 for (slot, outcome) in lanes_with(&[slot], outcomes) {
                     match outcome {
-                        Ok(next) => self.commit(slot, &[next], events),
+                        Ok(next) => {
+                            let mut advance_err = None;
+                            if let Some(constraint) = &mut self.slot(slot).constraint {
+                                if let Err(err) = constraint.advance(next) {
+                                    advance_err = Some(TextError::other(err.to_string()));
+                                } else {
+                                    let mask = constraint.mask();
+                                    self.slot(slot).readout.mask = Some(mask);
+                                }
+                            }
+                            if let Some(error) = advance_err {
+                                self.fail(slot, error, events);
+                            } else {
+                                self.commit(slot, &[next], events);
+                            }
+                        }
                         Err(error) => self.fail(slot, error, events),
                     }
                 }
@@ -1326,7 +1430,16 @@ impl TextEngine {
             }
         }
         self.slot(slot).dflash2_armed = false;
-        match self.device.dflash2_verify(slot, token, max_rows, &readout) {
+        let outcome = if let Some(mut constraint) = self.slot(slot).constraint.take() {
+            let res = self.device.dflash2_verify_constrained(slot, token, max_rows, &readout, &mut constraint);
+            let mask = constraint.mask();
+            self.slot(slot).readout.mask = Some(mask);
+            self.slot(slot).constraint = Some(constraint);
+            res
+        } else {
+            self.device.dflash2_verify(slot, token, max_rows, &readout)
+        };
+        match outcome {
             Ok(step) if !step.nonfinite && step.count > 0 => {
                 let active = self.device.facts(slot).dflash2_ready;
                 self.slot(slot).dflash2_armed = active && step.next_armed && !step.stopped;
@@ -1383,6 +1496,23 @@ impl TextEngine {
         }
         let pairs: Vec<_> = resolved.into_iter().flatten().collect();
         if pairs.is_empty() {
+            return;
+        }
+        if pairs.len() == 1 && self.slot(pairs[0].0).constraint.is_some() {
+            let (slot, token, draft, max_rows) = pairs[0];
+            let mut constraint = self.slot(slot).constraint.take().expect("constraint");
+            let outcome = self.device.mtp_verify_constrained(slot, token, draft, max_rows, &mut constraint);
+            let mask = constraint.mask();
+            self.slot(slot).readout.mask = Some(mask);
+            self.slot(slot).constraint = Some(constraint);
+            match outcome {
+                Ok(step) if step.count > 0 => {
+                    self.slot(slot).draft = step.proposal();
+                    self.commit(slot, step.committed(), events);
+                }
+                Ok(_) => self.fail(slot, TextError::other("the lane produced non-finite MTP verification logits".into()), events),
+                Err(error) => self.fail(slot, error, events),
+            }
             return;
         }
         let outcomes = self.device.mtp_verify(&pairs);
@@ -1815,6 +1945,29 @@ fn settle_mtp_step<S: StepSession + ?Sized>(
     })
 }
 
+/// Finish one constrained MTP step. A non-finite lossy lane returns `count == 0` at its input
+/// frontier, so it replays `token` with `Plan::EXACT` and `constraint.mask()` rather than
+/// unconstrained `replay_exact`.
+fn settle_constrained_mtp_step(
+    plan_for_width_1: Plan,
+    step: MtpStep,
+    constraint: &mut Constraint,
+    mut replay_masked: impl FnMut(&[u32]) -> Result<u32, TextError>,
+) -> Result<MtpStep, TextError> {
+    let lossy = !plan_for_width_1.for_decode().is_exact();
+    if step.count > 0 || !lossy {
+        return Ok(step);
+    }
+    let mask = constraint.mask();
+    let next = replay_masked(mask.words.as_slice())?;
+    constraint
+        .advance(next)
+        .map_err(|err| TextError::other(err.to_string()))?;
+    let mut tokens = [0; MTP_VERIFY_ROWS];
+    tokens[0] = next;
+    Ok(MtpStep { tokens, count: 1, draft: u32::MAX })
+}
+
 impl Device for ModelDevice<'_> {
     fn decode_width(&self) -> usize {
         decode_width(self.model.kind())
@@ -2142,6 +2295,23 @@ impl Device for ModelDevice<'_> {
         }
     }
 
+    fn mtp_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        constraint: &mut Constraint,
+    ) -> Result<MtpStep, TextError> {
+        let session = &mut self.lane_mut(slot).session;
+        let plan_w1 = session.decode_plan_for_width(1);
+        let step = session.mtp_verify_constrained(token, draft, max_rows, constraint)?;
+        settle_constrained_mtp_step(plan_w1, step, constraint, |mask_words| {
+            session.set_plan(Plan::EXACT)?;
+            session.decode_sampled(token, &SamplingSpec::default(), Some(mask_words), None)
+        })
+    }
+
     fn dflash2_propose(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<bool, TextError> {
         self.lane_mut(slot).session.dflash2_propose(token, &readout.spec)
     }
@@ -2159,6 +2329,24 @@ impl Device for ModelDevice<'_> {
             session,
             plan,
             |session| session.dflash2_verify_step(token, max_rows, &readout.spec),
+            |session| session.set_plan(Plan::EXACT),
+        )
+    }
+
+    fn dflash2_verify_constrained(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: &mut Constraint,
+    ) -> Result<DFlash2Step, TextError> {
+        let session = &mut self.lane_mut(slot).session;
+        let plan = session.plan();
+        settle_dflash2_step(
+            session,
+            plan,
+            |session| session.dflash2_verify_step_constrained(token, max_rows, &readout.spec, constraint),
             |session| session.set_plan(Plan::EXACT),
         )
     }
@@ -2242,10 +2430,12 @@ mod tests {
         DraftBatch(Vec<usize>),
         /// Slot and `max_rows` of each lane.
         Verify(Vec<(usize, usize)>),
+        VerifyConstrained(usize, usize),
         Copy(usize),
         CopyBatch(Vec<(usize, usize)>),
         DFlash2Propose(usize),
         DFlash2Verify(usize, usize),
+        DFlash2VerifyConstrained(usize, usize),
         ReplayExact(usize),
         Capture(usize, bool),
         Open(usize),
@@ -2473,6 +2663,30 @@ mod tests {
         }
     }
 
+    fn pick_masked_token(mask: &TokenMask) -> Option<u32> {
+        // Prefer deterministic JSON/ThinkTags progression tokens before whitespace/other bytes
+        // so constrained Fake tests drive real grammar state transitions instead of `\t` loops.
+        const PREFERRED: &[u32] = &[
+            256, // <think>
+            257, // </think>
+            b'{' as u32,
+            b'"' as u32,
+            b'o' as u32,
+            b'k' as u32,
+            b':' as u32,
+            b't' as u32,
+            b'r' as u32,
+            b'u' as u32,
+            b'e' as u32,
+            b'}' as u32,
+            258, // EOS
+        ];
+        if let Some(&id) = PREFERRED.iter().find(|&&id| mask.allows(id)) {
+            return Some(id);
+        }
+        (0u32..(mask.words.len() as u32 * 32)).find(|&id| mask.allows(id))
+    }
+
     impl Device for Fake {
         fn decode_width(&self) -> usize {
             decode_width(if self.wide_decode { ModelKind::DeepSeek41 } else { ModelKind::Qwen27 })
@@ -2594,11 +2808,17 @@ mod tests {
                 _ => self.prefill_cohort(slots),
             })
         }
-        fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+        fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
             self.check_snapshot(slot, SnapshotFaultAt::Prefill)?;
-            Ok(self.cohort_chunk(&[slot])[0])
+            let mut seed = self.cohort_chunk(&[slot])[0];
+            if let (Some(_), Some(mask)) = (seed, &readout.mask)
+                && let Some(allowed) = pick_masked_token(mask)
+            {
+                seed = Some(allowed);
+            }
+            Ok(seed)
         }
         fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
             self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
@@ -2686,7 +2906,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Sampled(slot));
             self.clock += Duration::from_millis(10);
             if let Some(mask) = &readout.mask
-                && let Some(allowed) = (0u32..(mask.words.len() as u32 * 32)).find(|&id| mask.allows(id))
+                && let Some(allowed) = pick_masked_token(mask)
             {
                 return Ok(allowed);
             }
@@ -2776,6 +2996,66 @@ mod tests {
                     Ok(())
                 },
             )
+        }
+        fn mtp_verify_constrained(
+            &mut self,
+            slot: usize,
+            _: u32,
+            _: u32,
+            max_rows: usize,
+            constraint: &mut Constraint,
+        ) -> Result<MtpStep, TextError> {
+            self.calls.borrow_mut().push(Call::VerifyConstrained(slot, max_rows));
+            self.clock += Duration::from_millis(12);
+            let commits = self.verify_commits.unwrap_or(2).min(max_rows).min(crate::text::MTP_VERIFY_ROWS);
+            let mut tokens = [0u32; crate::text::MTP_VERIFY_ROWS];
+            let mut count = 0usize;
+            for item in &mut tokens[..commits] {
+                let mask = constraint.mask();
+                let Some(next) = pick_masked_token(&mask) else {
+                    break;
+                };
+                constraint.advance(next).map_err(|err| TextError::other(err.to_string()))?;
+                *item = next;
+                count += 1;
+                if constraint.finished() || next == 258 {
+                    break;
+                }
+            }
+            Ok(MtpStep { tokens, count, draft: 7 })
+        }
+        fn dflash2_verify_constrained(
+            &mut self,
+            slot: usize,
+            _: u32,
+            max_rows: usize,
+            _: &Readout,
+            constraint: &mut Constraint,
+        ) -> Result<DFlash2Step, TextError> {
+            self.calls.borrow_mut().push(Call::DFlash2VerifyConstrained(slot, max_rows));
+            self.clock += Duration::from_millis(12);
+            let commits = self.dflash2_verify_commits.unwrap_or(3).min(max_rows).min(8);
+            let mut tokens = [0u32; 8];
+            let mut count = 0usize;
+            for item in &mut tokens[..commits] {
+                let mask = constraint.mask();
+                let Some(next) = pick_masked_token(&mask) else {
+                    break;
+                };
+                constraint.advance(next).map_err(|err| TextError::other(err.to_string()))?;
+                *item = next;
+                count += 1;
+                if constraint.finished() || next == 258 {
+                    break;
+                }
+            }
+            Ok(DFlash2Step {
+                tokens,
+                count,
+                stopped: constraint.finished() || self.dflash2_verify_stopped,
+                nonfinite: false,
+                next_armed: self.dflash2_verify_next_armed.unwrap_or(true),
+            })
         }
         fn replay_exact(&mut self, slot: usize, _: u32) -> Result<u32, TextError> {
             self.calls.borrow_mut().push(Call::ReplayExact(slot));
@@ -5621,5 +5901,307 @@ mod tests {
                 calls.borrow()
             );
         }
+    }
+
+    fn byte_grammar_vocab() -> Arc<crate::grammar::Vocabulary> {
+        let mut pieces: Vec<Option<Vec<u8>>> = (0u8..=255).map(|b| Some(vec![b])).collect();
+        pieces.push(None); // 256 = <think> special
+        pieces.push(None); // 257 = </think> special
+        pieces.push(None); // 258 = EOS special
+        Arc::new(crate::grammar::Vocabulary::new(pieces))
+    }
+
+    #[test]
+    fn greedy_json_schema_and_think_json_use_constrained_speculative_verify_with_exact_parity() {
+        let vocab = byte_grammar_vocab();
+        let schema: serde_json::Value = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let gspec = crate::grammar::GrammarSpec::Json {
+            schema: Some(schema),
+            strict: true,
+        };
+        let cases = [
+            crate::grammar::JsonReasoning::None,
+            crate::grammar::JsonReasoning::ThinkTags {
+                starts_in_reasoning: false,
+                open: Some(256),
+                close: Some(257),
+            },
+        ];
+
+        for reasoning in cases {
+            let grammar = Arc::new(
+                crate::grammar::Grammar::compile_with_reasoning(
+                    &gspec,
+                    None,
+                    vocab.clone(),
+                    &[258],
+                    reasoning,
+                )
+                .unwrap(),
+            );
+
+            // Reference: plain single-token masked greedy decode (no DFlash2, no MTP).
+            let limit = 16;
+            let (mut ref_engine, ref_calls) = engine();
+            let mut ref_spec = spec(16, limit, PrecisionMode::Exact, false, false);
+            ref_spec.readout.spec.temperature = 0.0;
+            let ref_lane = ref_engine.admit(ref_spec).unwrap().0;
+            ref_engine.set_constraint(ref_lane, Some(Constraint::new(grammar.clone())));
+            let mut ref_events = Vec::new();
+            for _ in 0..32 {
+                if !ref_engine.has_work() {
+                    break;
+                }
+                let tick = ref_engine.tick();
+                let hit_eos = tick.iter().any(|e| match e {
+                    Event::Started { token, .. } => *token == 258,
+                    Event::Tokens { tokens, .. } => tokens.contains(&258),
+                    _ => false,
+                });
+                ref_events.extend(tick);
+                if hit_eos {
+                    break;
+                }
+            }
+            let ref_tokens = tokens_of(&ref_events, ref_lane);
+            assert!(ref_tokens.contains(&258), "expected grammar to reach EOS terminal: {ref_tokens:?}");
+            // Verify real JSON Schema output parses as valid JSON matching `{"ok": true}`!
+            let json_bytes: Vec<u8> = ref_tokens
+                .iter()
+                .copied()
+                .filter(|&id| id < 256)
+                .map(|id| id as u8)
+                .collect();
+            let parsed: serde_json::Value = serde_json::from_slice(&json_bytes)
+                .unwrap_or_else(|e| panic!("invalid JSON {:?}: {e}", String::from_utf8_lossy(&json_bytes)));
+            assert_eq!(parsed, serde_json::json!({"ok": true}));
+            if matches!(reasoning, crate::grammar::JsonReasoning::ThinkTags { .. }) {
+                assert_eq!(ref_tokens[0], 256, "ThinkTags must start with <think>");
+                assert_eq!(ref_tokens[1], 257, "ThinkTags must close with </think>");
+            }
+            assert!(ref_calls.borrow().iter().any(|c| matches!(c, Call::SampledBatch(_))));
+
+            // Speculative DFlash2 greedy constrained decode: must match plain token-for-token.
+            let (mut df_engine, df_calls) = engine_with(Fake {
+                dflash2_verify_commits: Some(4),
+                ..Fake::default()
+            });
+            let df_lane = df_engine
+                .admit(dflash2_spec(16, limit, PrecisionMode::Exact, Plan::EXACT, true))
+                .unwrap()
+                .0;
+            df_engine.set_constraint(df_lane, Some(Constraint::new(grammar.clone())));
+            let mut df_events = Vec::new();
+            for _ in 0..32 {
+                if !df_engine.has_work() {
+                    break;
+                }
+                let tick = df_engine.tick();
+                let hit_eos = tick.iter().any(|e| match e {
+                    Event::Started { token, .. } => *token == 258,
+                    Event::Tokens { tokens, .. } => tokens.contains(&258),
+                    _ => false,
+                });
+                df_events.extend(tick);
+                if hit_eos {
+                    break;
+                }
+            }
+            let df_tokens = tokens_of(&df_events, df_lane);
+            assert_eq!(df_tokens, ref_tokens);
+            assert!(df_calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::DFlash2VerifyConstrained(0, _))));
+
+            // Speculative MTP greedy constrained decode: must also match plain token-for-token.
+            let (mut mtp_engine, mtp_calls) = engine();
+            let mut mtp_spec = spec(16, limit, PrecisionMode::Exact, true, true);
+            mtp_spec.readout.spec.temperature = 0.0;
+            let mtp_lane = mtp_engine.admit(mtp_spec).unwrap().0;
+            mtp_engine.set_constraint(mtp_lane, Some(Constraint::new(grammar.clone())));
+            let mut mtp_events = Vec::new();
+            for _ in 0..32 {
+                if !mtp_engine.has_work() {
+                    break;
+                }
+                let tick = mtp_engine.tick();
+                let hit_eos = tick.iter().any(|e| match e {
+                    Event::Started { token, .. } => *token == 258,
+                    Event::Tokens { tokens, .. } => tokens.contains(&258),
+                    _ => false,
+                });
+                mtp_events.extend(tick);
+                if hit_eos {
+                    break;
+                }
+            }
+            let mtp_tokens = tokens_of(&mtp_events, mtp_lane);
+            assert_eq!(mtp_tokens, ref_tokens);
+            assert!(mtp_calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::VerifyConstrained(0, _))));
+
+            // Non-greedy (temperature > 0) with constraint must keep the plain sampled path.
+            let (mut samp_engine, samp_calls) = engine_with(Fake {
+                dflash2_verify_commits: Some(4),
+                ..Fake::default()
+            });
+            let mut samp_spec = dflash2_spec(16, 6, PrecisionMode::Exact, Plan::EXACT, true);
+            samp_spec.readout.spec.temperature = 0.7;
+            let samp_lane = samp_engine.admit(samp_spec).unwrap().0;
+            samp_engine.set_constraint(samp_lane, Some(Constraint::new(grammar)));
+            for _ in 0..12 {
+                if !samp_engine.has_work() {
+                    break;
+                }
+                let _ = samp_engine.tick();
+            }
+            assert!(samp_calls
+                .borrow()
+                .iter()
+                .all(|c| !matches!(c, Call::DFlash2VerifyConstrained(_, _) | Call::DFlash2Verify(_, _))));
+            assert!(samp_calls.borrow().iter().any(|c| matches!(c, Call::SampledBatch(_))));
+        }
+    }
+
+    #[test]
+    fn set_constraint_and_set_mask_isolation_and_negative_temp_guard() {
+        let vocab = byte_grammar_vocab();
+        let gspec = crate::grammar::GrammarSpec::Json {
+            schema: None,
+            strict: true,
+        };
+        let grammar = Arc::new(
+            crate::grammar::Grammar::compile_with_reasoning(
+                &gspec,
+                None,
+                vocab,
+                &[258],
+                crate::grammar::JsonReasoning::None,
+            )
+            .unwrap(),
+        );
+
+        // 1. set_constraint -> set_mask(Some(custom)) clears constraint & dflash2_armed and routes to SampledBatch.
+        let (mut eng, calls) = engine_with(Fake {
+            dflash2_verify_commits: Some(4),
+            ..Fake::default()
+        });
+        let lane = eng
+            .admit(dflash2_spec(16, 12, PrecisionMode::Exact, Plan::EXACT, true))
+            .unwrap()
+            .0;
+        eng.set_constraint(lane, Some(Constraint::new(grammar.clone())));
+        let _ = eng.tick(); // prefill -> Started
+        let _ = eng.tick(); // DFlash2VerifyConstrained
+        assert!(calls.borrow().iter().any(|c| matches!(c, Call::DFlash2VerifyConstrained(0, _))));
+
+        calls.borrow_mut().clear();
+        let mut words = vec![0u32; 9];
+        words[0] = 1u32 << 5; // allow only token 5
+        let custom_mask = Arc::new(TokenMask { words });
+        eng.set_mask(lane, Some(custom_mask));
+        let evs = eng.tick();
+        assert!(calls.borrow().iter().any(|c| matches!(c, Call::SampledBatch(_))));
+        assert!(calls.borrow().iter().all(|c| !matches!(c, Call::DFlash2VerifyConstrained(_, _))));
+        assert_eq!(tokens_of(&evs, lane), vec![5]);
+
+        // 2. set_mask(None) returns lane to unconstrained greedy DFlash2.
+        calls.borrow_mut().clear();
+        eng.set_mask(lane, None);
+        let _ = eng.tick();
+        assert!(calls.borrow().iter().any(|c| matches!(c, Call::DFlash2Verify(0, _))));
+
+        // 3. Negative temperature (-0.1) is never treated as greedy_speculative.
+        let (mut neg_eng, neg_calls) = engine_with(Fake {
+            dflash2_verify_commits: Some(4),
+            ..Fake::default()
+        });
+        let mut neg_spec = dflash2_spec(16, 4, PrecisionMode::Exact, Plan::EXACT, true);
+        neg_spec.readout.spec.temperature = -0.1;
+        let neg_lane = neg_eng.admit(neg_spec).unwrap().0;
+        neg_eng.set_constraint(neg_lane, Some(Constraint::new(grammar)));
+        for _ in 0..8 {
+            if !neg_eng.has_work() {
+                break;
+            }
+            let _ = neg_eng.tick();
+        }
+        assert!(neg_calls
+            .borrow()
+            .iter()
+            .all(|c| !matches!(c, Call::DFlash2VerifyConstrained(_, _) | Call::DFlash2Verify(_, _))));
+        assert!(neg_calls.borrow().iter().any(|c| matches!(c, Call::SampledBatch(_))));
+    }
+
+    #[test]
+    fn constrained_mtp_lossy_replay_preserves_nax_sdpa_and_g32_under_width_guard() {
+        let vocab = byte_grammar_vocab();
+        let gspec = crate::grammar::GrammarSpec::Json {
+            schema: None,
+            strict: true,
+        };
+        let grammar = Arc::new(
+            crate::grammar::Grammar::compile_with_reasoning(
+                &gspec,
+                None,
+                vocab,
+                &[258],
+                crate::grammar::JsonReasoning::None,
+            )
+            .unwrap(),
+        );
+        let zero_step = MtpStep {
+            tokens: [0; crate::text::MTP_VERIFY_ROWS],
+            count: 0,
+            draft: u32::MAX,
+        };
+
+        // Even with guards_nax_width == true, width-1 plans carrying C_VERIFY_NAX_SDPA or
+        // C_VERIFY_NAX_QMV_G32 remain lossy and must execute exact masked replay + advance.
+        for raw_plan in [
+            Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA,
+            Plan::C_VERIFY_NAX_QMV_G32,
+        ] {
+            let plan_w1 = raw_plan.for_active_decode_width(1, true);
+            assert!(!plan_w1.for_decode().is_exact());
+            let mut constraint = Constraint::new(grammar.clone());
+            let mut replayed = false;
+            let settled = settle_constrained_mtp_step(plan_w1, zero_step, &mut constraint, |words| {
+                replayed = true;
+                let mask = TokenMask { words: words.to_vec() };
+                assert!(mask.allows(b'{' as u32));
+                Ok(b'{' as u32)
+            })
+            .unwrap();
+            assert!(replayed);
+            assert_eq!(settled.count, 1);
+            assert_eq!(settled.tokens[0], b'{' as u32);
+            assert_eq!(settled.draft, u32::MAX);
+            // Constraint must have advanced past '{', so '}' or '"' is now allowed and '{' is not.
+            assert!(!constraint.mask().allows(b'{' as u32));
+            assert!(constraint.mask().allows(b'}' as u32));
+        }
+
+        // Pure C_VERIFY_NAX_QMV with guards_nax_width == true normalizes to EXACT at width 1,
+        // so lossy == false and zero_step returns without replay.
+        let exact_w1 = Plan::C_VERIFY_NAX_QMV.for_active_decode_width(1, true);
+        assert!(exact_w1.for_decode().is_exact());
+        let mut constraint = Constraint::new(grammar);
+        let mut replayed = false;
+        let settled = settle_constrained_mtp_step(exact_w1, zero_step, &mut constraint, |_| {
+            replayed = true;
+            Ok(b'{' as u32)
+        })
+        .unwrap();
+        assert!(!replayed);
+        assert_eq!(settled.count, 0);
     }
 }

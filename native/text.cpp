@@ -3643,6 +3643,17 @@ uint32_t host_argmax(const float* scores, size_t vocab) {
     return static_cast<uint32_t>(std::max_element(scores, scores + vocab) - scores);
 }
 
+std::pair<bool, uint32_t> masked_greedy_row(const Array& row_scores,
+                                            std::span<const uint32_t> mask_words) {
+    sampling::Params p{};
+    p.temperature = 0.0f;
+    p.flags = sampling::flag_mask;
+    auto out = sampling::sample_readout(row_scores, {&p, 1}, mask_words);
+    mx::eval(out);
+    const auto* w = out.data<uint32_t>();
+    return {w[0] != 0u, w[1]};
+}
+
 // Verify [tok0, draft1] at positions [position, position + 1] with one shared
 // weight read per projection. Every projection takes the exact-lane route
 // (`row_exact_qmv` or batched M=1 QMV), whose rows match one-token QMV bit for
@@ -3652,7 +3663,8 @@ uint32_t host_argmax(const float* scores, size_t vocab) {
 // Acceptance keeps S2 and length + 2. Rejection points the caches back at S1
 // and length + 1, so the trunk state equals that of one plain decode step.
 void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
-                 MtpStep& result, std::span<float> logits, float* probabilities = nullptr) {
+                 MtpStep& result, std::span<float> logits, float* probabilities = nullptr,
+                 const GreedyGrammarOracle* grammar = nullptr) {
     const auto& model = session.model;
     if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("MTP verification requires Dense Qwen on GPU");
@@ -3689,7 +3701,11 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     };
     const int layers = static_cast<int>(model.layers.size());
     std::vector<Savepoint> saved(layers);
-    const auto before = probabilities ? std::optional{session.capture_trunk()} : std::nullopt;
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+    if (has_grammar && (!logits.empty() || probabilities != nullptr)) {
+        throw std::invalid_argument("constrained MTP verification does not support logits or probabilities readout");
+    }
+    const auto before = (probabilities || has_grammar) ? std::optional{session.capture_trunk()} : std::nullopt;
     qwen35::DecodeEvaluation pending(8, layers, 3);
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
@@ -3737,7 +3753,47 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     }
     uint32_t verified0 = 0;
     uint32_t verified1 = 0;
-    if (logits.empty() && (probabilities || !host_verify_readout())) {
+    bool accepted = false;
+    if (has_grammar) {
+        auto readout = mtp_readout(scores, probabilities != nullptr);
+        pending.finish(readout, scores);
+        ++verify_device_readouts;
+        const auto* words = readout.data<uint32_t>();
+        const int stride = readout.shape(1);
+        std::vector<uint32_t> mask_scratch;
+        const auto fail_nonfinite = [&] {
+            if (before) {
+                session.restore_trunk(*before);
+            }
+            if (probabilities) {
+                head.invalidate();
+                result = {{}, 0, UINT32_MAX};
+                return false;
+            }
+            throw NonFiniteMtpLogits();
+        };
+        const auto r0 = resolve_greedy_constrained_row(
+            scores, 0, 0, words[0] != 0u, words[1], *grammar, mask_scratch, masked_greedy_row);
+        if (!r0.ok) {
+            if (!fail_nonfinite()) return;
+        }
+        verified0 = r0.token;
+        if (probabilities) {
+            probabilities[0] = std::bit_cast<float>(words[2]);
+        }
+        accepted = verified0 == draft1 && !session.stops(verified0);
+        if (accepted) {
+            const auto r1 = resolve_greedy_constrained_row(
+                scores, 0, 1, words[stride] != 0u, words[stride + 1], *grammar, mask_scratch, masked_greedy_row);
+            if (!r1.ok) {
+                if (!fail_nonfinite()) return;
+            }
+            verified1 = r1.token;
+            if (probabilities) {
+                probabilities[1] = std::bit_cast<float>(words[stride + 2]);
+            }
+        }
+    } else if (logits.empty() && (probabilities || !host_verify_readout())) {
         auto readout = mtp_readout(scores, probabilities != nullptr);
         pending.finish(readout);
         ++verify_device_readouts;
@@ -3758,6 +3814,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
             probabilities[0] = std::bit_cast<float>(words[2]);
             probabilities[1] = std::bit_cast<float>(words[stride + 2]);
         }
+        accepted = verified0 == draft1 && !session.stops(verified0);
     } else {
         // Host readout matches the one-token path: FP32 copy, first maximum.
         auto host_scores = mx::astype(scores, mx::float32);
@@ -3771,9 +3828,8 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         }
         verified0 = host_argmax(row_scores, vocab);
         verified1 = host_argmax(row_scores + vocab, vocab);
+        accepted = verified0 == draft1 && !session.stops(verified0);
     }
-
-    const bool accepted = verified0 == draft1 && !session.stops(verified0);
     for (int i = 0; i < layers; ++i) {
         auto& cache = session.layers[i].dense;
         if (model.layers[i].linear) {
@@ -4130,25 +4186,66 @@ bool flash_mtp_check() {
     return enabled;
 }
 
-void validate_dflash2_sampling(const sampling::Params& sample) {
-    if (sample.flags != 0 || !std::isfinite(sample.temperature) || sample.temperature < 0.0f ||
-        !std::isfinite(sample.presence_penalty) || sample.presence_penalty != 0.0f) {
+void validate_dflash2_sampling(const sampling::Params& sample, bool has_grammar = false) {
+    const uint32_t allowed_flags = (has_grammar && !(sample.temperature > 0.0f)) ? sampling::flag_mask : 0u;
+    if ((sample.flags & ~allowed_flags) != 0 || !std::isfinite(sample.temperature) || sample.temperature < 0.0f ||
+        !std::isfinite(sample.presence_penalty) || sample.presence_penalty != 0.0f ||
+        (has_grammar && sample.temperature > 0.0f)) {
         throw std::invalid_argument("invalid or constrained DFlash2 sampling");
     }
 }
 
 uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
-                          const sampling::Params& sample, size_t vocab, bool rollback_nonfinite = false) {
+                          const sampling::Params& sample, size_t vocab, bool rollback_nonfinite = false,
+                          const GreedyGrammarOracle* grammar = nullptr) {
     const int32_t pos3[] = {position, position, position};
-    const SampledReadout readout{sample, {}, {}};
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+    std::vector<uint32_t> mask_words;
+    sampling::Params row_sample = sample;
+    if (has_grammar) {
+        const size_t words = (vocab + 31u) / 32u;
+        mask_words.resize(words);
+        if (!grammar->fill_mask(grammar->ctx, 0, mask_words.data(), words)) {
+            throw NonFiniteTextLogits();
+        }
+        row_sample.temperature = 0.0f;
+        row_sample.flags = sampling::flag_mask;
+    }
+    const SampledReadout readout{row_sample, mask_words, {}};
     struct RestoreReadout {
         const SampledReadout* previous;
         ~RestoreReadout() { sampled_readout = previous; }
     } restore{sampled_readout};
-    sampled_readout = sample.temperature > 0.0f ? &readout : nullptr;
+    sampled_readout = (row_sample.temperature > 0.0f || has_grammar) ? &readout : nullptr;
     uint32_t next = 0;
+    const auto is_nonfinite_error = [](const std::exception& e) {
+        if (dynamic_cast<const NonFiniteTextLogits*>(&e) != nullptr) {
+            return true;
+        }
+        const std::string_view msg(e.what());
+        return msg.find("non-finite") != std::string_view::npos ||
+               msg.find("Non-finite") != std::string_view::npos ||
+               msg.find("NaN") != std::string_view::npos;
+    };
     if (!session.qwen27_dflash2 ||
         (!rollback_nonfinite && !precision::current().has(precision::c_verify_nax_sdpa))) {
+        if (has_grammar || rollback_nonfinite) {
+            auto before = session.capture_trunk();
+            try {
+                forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+                if (has_grammar && !grammar->advance_token(grammar->ctx, 0, next)) {
+                    session.restore_trunk(before);
+                    throw NonFiniteTextLogits();
+                }
+            } catch (const std::exception& e) {
+                session.restore_trunk(before);
+                if (is_nonfinite_error(e)) {
+                    throw NonFiniteTextLogits();
+                }
+                throw;
+            }
+            return next;
+        }
         forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
         return next;
     }
@@ -4163,9 +4260,7 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
     const auto pending_position = df.pending_position;
     const bool pending_from_copy = df.pending_from_copy;
     auto pending = std::move(df.pending_draft);
-    try {
-        forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
-    } catch (const NonFiniteTextLogits&) {
+    const auto restore_qwen27 = [&] {
         for (size_t i = 0; i < before.size(); ++i) {
             transaction::restore(session.layers[i].dense, before[i]);
         }
@@ -4173,7 +4268,19 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
         df.pending_position = pending_position;
         df.pending_from_copy = pending_from_copy;
         df.pending_draft = std::move(pending);
+    };
+    try {
+        forward(session, {&token, 1}, pos3, {}, {}, vocab, &next, true);
+    } catch (const std::exception& e) {
+        restore_qwen27();
+        if (is_nonfinite_error(e)) {
+            throw NonFiniteTextLogits();
+        }
         throw;
+    }
+    if (has_grammar && !grammar->advance_token(grammar->ctx, 0, next)) {
+        restore_qwen27();
+        throw NonFiniteTextLogits();
     }
     return next;
 }
@@ -4215,7 +4322,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
     Session& session, std::span<const uint32_t> ids, int32_t position, std::span<float> logits,
     const flash_dflash2::FlashDFlash2TapBuffer* taps = nullptr, std::vector<Array>* captured_taps = nullptr,
     flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {},
-    float* probabilities = nullptr) {
+    float* probabilities = nullptr, const GreedyGrammarOracle* grammar = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
@@ -4231,6 +4338,10 @@ FlashVerifyOutput verify_flash_trunk_rows(
     }
     if (!logits.empty() && logits.size() != static_cast<size_t>(rows) * vocabulary) {
         throw std::invalid_argument("MTP verification logits need one vocabulary row per input");
+    }
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar) && !(sample.temperature > 0.0f);
+    if (has_grammar && (!logits.empty() || probabilities != nullptr)) {
+        throw std::invalid_argument("constrained MTP verification does not support logits or probabilities readout");
     }
     if (taps && captured_taps) {
         captured_taps->assign(static_cast<size_t>(taps->num_taps), Array(0.0f));
@@ -4452,7 +4563,8 @@ FlashVerifyOutput verify_flash_trunk_rows(
     };
     bool readout_parsed = false;
     int count = 1;
-    if (sample.temperature > 0.0f || (logits.empty() && (probabilities || !host_verify_readout()))) {
+    std::array<std::vector<uint32_t>, max_rows> check_masks;
+    if (has_grammar || sample.temperature > 0.0f || (logits.empty() && (probabilities || !host_verify_readout()))) {
         auto readout = [&] {
             if (!(sample.temperature > 0.0f)) return mtp_readout(scores, probabilities != nullptr);
             std::array<sampling::Params, max_rows> params;
@@ -4476,7 +4588,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
         // more to re-draft on rejections than the removed host synchronization saves.
         // VESPERFORGE_MTP_SPEC_WIDE=0 limits prediction to the draft pair.
         const auto* spec_draft = std::getenv("VESPERFORGE_MTP_SPEC_DRAFT");
-        const bool use_spec_draft = mtp_head != nullptr && (spec_draft
+        const bool use_spec_draft = !has_grammar && mtp_head != nullptr && (spec_draft
             ? std::string_view(spec_draft) != "0"
             : model.flash_geom.hidden_size <= 2048);
         const auto* spec_wide = rows > 2 ? std::getenv("VESPERFORGE_MTP_SPEC_WIDE") : nullptr;
@@ -4527,7 +4639,11 @@ FlashVerifyOutput verify_flash_trunk_rows(
                 throw;
             }
         } else {
-            if (mtp_head != nullptr) {
+            if (has_grammar && mtp_head != nullptr) {
+                pending.eval(readout, scores, out.head_rows);
+            } else if (has_grammar) {
+                pending.eval(readout, scores);
+            } else if (mtp_head != nullptr) {
                 pending.eval(readout, out.head_rows);
             } else {
                 pending.eval(readout);
@@ -4535,7 +4651,37 @@ FlashVerifyOutput verify_flash_trunk_rows(
             hot.reset();
         }
         ++verify_device_readouts;
-        if (!readout_parsed) {
+        if (has_grammar) {
+            const auto* words = readout.data<uint32_t>();
+            std::vector<uint32_t> mask_scratch;
+            const size_t mask_word_count = (static_cast<size_t>(vocabulary) + 31u) / 32u;
+            count = 0;
+            for (int r = 0; r < rows; ++r) {
+                const auto* row_res = words + stride * r;
+                if (check) {
+                    check_masks[r].resize(mask_word_count);
+                    if (!grammar->fill_mask(grammar->ctx, r, check_masks[r].data(), mask_word_count)) {
+                        session.restore_trunk(before);
+                        restore_head();
+                        throw NonFiniteMtpLogits();
+                    }
+                }
+                const auto resolved = resolve_greedy_constrained_row(
+                    scores, 0, r, row_res[0] != 0u, row_res[1], *grammar, mask_scratch, masked_greedy_row);
+                if (!resolved.ok) {
+                    session.restore_trunk(before);
+                    restore_head();
+                    throw NonFiniteMtpLogits();
+                }
+                out.verified[r] = resolved.token;
+                count = r + 1;
+                if (session.stops(resolved.token) || r + 1 >= rows || resolved.token != ids[r + 1]) {
+                    break;
+                }
+            }
+            readout_parsed = true;
+            launch_ple_stage1(out.verified[count - 1], count);
+        } else if (!readout_parsed) {
             const auto* words = readout.data<uint32_t>();
             for (int r = 0; r < rows; ++r) {
                 if (!read_row(words, r)) {
@@ -4589,7 +4735,19 @@ FlashVerifyOutput verify_flash_trunk_rows(
         std::vector<float> plain(vocabulary);
         try {
             for (int r = 0; r < count; ++r) {
-                if (sample.temperature > 0.0f) {
+                if (has_grammar) {
+                    sampling::Params row_sample = sample;
+                    row_sample.temperature = 0.0f;
+                    row_sample.flags = sampling::flag_mask;
+                    const SampledReadout row_readout{row_sample, check_masks[r], {}};
+                    struct RestoreReadout {
+                        const SampledReadout* previous;
+                        ~RestoreReadout() { sampled_readout = previous; }
+                    } restore{sampled_readout};
+                    sampled_readout = &row_readout;
+                    const int32_t row[] = {position + r, position + r, position + r};
+                    forward(session, ids.subspan(r, 1), row, {}, {}, vocabulary, &replay[r], true);
+                } else if (sample.temperature > 0.0f) {
                     auto row_sample = sample;
                     row_sample.abs_pos += static_cast<uint64_t>(r);
                     replay[r] = decode_dflash2_row(session, ids[r], position + r, row_sample, vocabulary);
@@ -4638,7 +4796,8 @@ FlashVerifyOutput verify_flash_trunk_rows(
 }
 
 void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int32_t position,
-                           MtpStep& result, std::span<float> logits, float* probabilities = nullptr) {
+                           MtpStep& result, std::span<float> logits, float* probabilities = nullptr,
+                           const GreedyGrammarOracle* grammar = nullptr) {
     constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
@@ -4655,7 +4814,8 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     if (session.flash_dflash2) {
         session.flash_dflash2->invalidate();
     }
-    auto trunk = verify_flash_trunk_rows(session, ids, position, logits, nullptr, nullptr, &head, {}, probabilities);
+    auto trunk = verify_flash_trunk_rows(session, ids, position, logits, nullptr, nullptr, &head, {},
+                                         probabilities, grammar);
     const int count = trunk.count;
     const int rows = static_cast<int>(ids.size());
 
@@ -4790,7 +4950,8 @@ bool propose_flash_dflash2(Session& session, uint32_t anchor_token, int32_t posi
 
 void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position,
                               int remaining_budget, std::vector<uint32_t>& committed_out,
-                              const sampling::Params& sample = {}) {
+                              const sampling::Params& sample = {},
+                              const GreedyGrammarOracle* grammar = nullptr) {
     committed_out.clear();
     if (session.model.dense_27b || session.model.glm || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("DFlash2 verification requires Flash-Next or Qwen4 on GPU");
@@ -4844,7 +5005,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
             ++df.stats.sentinel_disabled_steps;
         }
         df.clear_pending();
-        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary);
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocabulary, false, grammar);
         committed_out.push_back(next_tok);
         ++df.stats.committed;
         if (session.history_copy) {
@@ -4855,6 +5016,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
         }
         if (remaining_budget > 1 && !session.stops(next_tok)) {
             auto next_sample = sample;
+            next_sample.flags &= ~sampling::flag_mask;
             ++next_sample.abs_pos;
             propose_flash_dflash2(session, next_tok, position + 1, next_sample);
         }
@@ -4872,7 +5034,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
     try {
         trunk = verify_flash_trunk_rows(
             session, {ids.data(), static_cast<size_t>(rows)}, position, {},
-            &df.tap_buffer, &captured_taps, nullptr, sample);
+            &df.tap_buffer, &captured_taps, nullptr, sample, nullptr, grammar);
     } catch (...) {
         df.clear_pending();
         df.tap_buffer.clear();
@@ -4923,6 +5085,7 @@ void verify_flash_dflash2_step(Session& session, uint32_t tok0, int32_t position
     df.clear_pending();
     const uint32_t next_anchor = trunk.verified[static_cast<size_t>(count - 1)];
     auto next_sample = sample;
+    next_sample.flags &= ~sampling::flag_mask;
     next_sample.abs_pos += static_cast<uint64_t>(count);
     const bool proposed = remaining_budget - count > 1 &&
         propose_flash_dflash2(session, next_anchor, position + count, next_sample, deferred_eval,
@@ -5038,10 +5201,12 @@ struct DFlash2BatchStep {
 };
 
 void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
-                                  std::span<DFlash2BatchStep> steps) {
+                                  std::span<DFlash2BatchStep> steps,
+                                  std::span<const GreedyGrammarOracle> grammars = {}) {
     constexpr size_t max_lanes = qwen27_pair_sdpa::max_lanes;
     const size_t width = lanes.size();
-    if (width == 0 || width > max_lanes || steps.size() != width || !lanes.front().session) {
+    if (width == 0 || width > max_lanes || steps.size() != width || !lanes.front().session ||
+        (!grammars.empty() && grammars.size() != width)) {
         throw std::invalid_argument("Qwen27 DFlash2 batch requires 1 to 4 lanes");
     }
     const auto& model = lanes.front().session->model;
@@ -5058,8 +5223,10 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
     if (model.dflash2_qwen27_layers.size() != num_layers) {
         throw std::logic_error("Qwen27 DFlash2 layer metadata uninitialized");
     }
-    for (const auto& lane : lanes) {
-        validate_dflash2_sampling(lane.sample);
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        const bool has_grammar = !grammars.empty() && static_cast<bool>(grammars[n]);
+        validate_dflash2_sampling(lane.sample, has_grammar);
         if ((precision::current().effective() & dflash2_nax_verify) && lane.sample.temperature > 0.0f) {
             throw std::invalid_argument("DFlash2 NAX verification requires greedy decoding");
         }
@@ -5214,6 +5381,7 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                 }
                 return proposal;
             },
+            !grammars.empty() ? grammars[n] : GreedyGrammarOracle{},
         });
     }
 
@@ -5297,7 +5465,8 @@ void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
 
 void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t position,
                               int remaining_budget, std::vector<uint32_t>& committed_out,
-                              const sampling::Params& sample, bool* out_next_armed) {
+                              const sampling::Params& sample, bool* out_next_armed,
+                              const GreedyGrammarOracle* grammar = nullptr) {
     committed_out.clear();
     if (out_next_armed) {
         *out_next_armed = false;
@@ -5360,7 +5529,7 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
             context.plan = precision::exact;
             exact_scope.emplace(context);
         }
-        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab, exact_tail);
+        const uint32_t next_tok = decode_dflash2_row(session, tok0, position, sample, vocab, exact_tail, grammar);
         df.clear_pending();
         if (!sentinel_allowed) {
             ++df.stats.sentinel_disabled_steps;
@@ -5375,6 +5544,7 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
         }
         if (remaining_budget > 1 && !session.stops(next_tok)) {
             auto next_sample = sample;
+            next_sample.flags &= ~sampling::flag_mask;
             ++next_sample.abs_pos;
             auto context = precision::current();
             context.plan = precision::exact;
@@ -5389,7 +5559,9 @@ void verify_qwen27_dflash2_step(Session& session, uint32_t tok0, int32_t positio
 
     const DFlash2BatchLane lane{&session, tok0, position, static_cast<uint32_t>(remaining_budget), sample};
     DFlash2BatchStep step{};
-    verify_qwen27_dflash2_lanes({&lane, 1}, {&step, 1});
+    verify_qwen27_dflash2_lanes({&lane, 1}, {&step, 1},
+                                grammar ? std::span<const GreedyGrammarOracle>{grammar, 1}
+                                        : std::span<const GreedyGrammarOracle>{});
     if (step.nonfinite) {
         throw NonFiniteMtpLogits();
     }
@@ -5410,7 +5582,8 @@ bool copy_draft_enabled() {
 // draft1, the copy rows after it (4, 6 or 8 rows in all, at most `max_rows`). `max_rows`
 // bounds the rows the caller can take: its remaining tokens and the session's context.
 void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
-                       MtpStep& result, std::span<float> logits, int max_rows = 2, float* probabilities = nullptr) {
+                       MtpStep& result, std::span<float> logits, int max_rows = 2, float* probabilities = nullptr,
+                       const GreedyGrammarOracle* grammar = nullptr) {
     if (max_rows < 2) {
         throw std::invalid_argument("Flash MTP verification needs room for two rows");
     }
@@ -5428,7 +5601,8 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
         rows = even >= first_level ? even : 2;
     }
     try {
-        verify_flash_mtp_rows(session, {ids.data(), static_cast<size_t>(rows)}, position, result, logits, probabilities);
+        verify_flash_mtp_rows(session, {ids.data(), static_cast<size_t>(rows)}, position, result, logits,
+                              probabilities, grammar);
     } catch (const NonFiniteMtpLogits&) {
         if (!probabilities) {
             throw;
@@ -10641,9 +10815,11 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
 // without logits adds copy rows up to `max_rows` (the tokens the caller can still take).
 // A non-null `probabilities` receives one top-token probability per committed row and
 // provides max_verify_rows floats per lane. This readout is for greedy verification.
-extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
-                                   uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
-                                   uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
+extern "C" int vf_text_verify_mtp2_constrained(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
+                                               uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
+                                               uint32_t plan, float* probabilities,
+                                               const vf::GreedyGrammarOracle* grammar,
+                                               char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (logits && probabilities) {
             throw std::invalid_argument("MTP verification cannot combine logits and probabilities readouts");
@@ -10651,12 +10827,16 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
         if (max_rows < 2) {
             throw std::invalid_argument("MTP verification needs room for two rows");
         }
+        const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+        if (has_grammar && (logits || probabilities)) {
+            throw std::invalid_argument("constrained MTP verification does not support logits or probabilities readout");
+        }
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 1));
         const bool candidate = (plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa |
                                         vf::precision::c_verify_nax_qmv_g32)) != 0;
-        if (candidate && !logits) {
+        if (candidate && !logits && !has_grammar) {
             const vf::MtpLane lane{&state, tok0, draft1, position, max_rows};
             if (state.flash_mtp) {
                 vf::verify_flash_mtp_lanes({&lane, 1}, {step, 1}, probabilities);
@@ -10665,14 +10845,38 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
             }
             return;
         }
+        if (candidate && !logits && has_grammar) {
+            try {
+                if (state.flash_mtp) {
+                    vf::verify_flash_mtp2(state, tok0, draft1, position, *step, {},
+                                          static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)),
+                                          nullptr, grammar);
+                } else {
+                    vf::verify_mtp2(state, tok0, draft1, position, *step, {}, nullptr, grammar);
+                }
+            } catch (const vf::NonFiniteMtpLogits&) {
+                state.leave_mtp();
+                *step = {{}, 0, UINT32_MAX};
+            }
+            return;
+        }
         if (state.flash_mtp) {
             vf::verify_flash_mtp2(state, tok0, draft1, position, *step,
                                   {logits, logits ? 2 * vocab : 0},
-                                  static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)), probabilities);
+                                  static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)),
+                                  probabilities, has_grammar ? grammar : nullptr);
             return;
         }
-        vf::verify_mtp2(state, tok0, draft1, position, *step, {logits, logits ? 2 * vocab : 0}, probabilities);
+        vf::verify_mtp2(state, tok0, draft1, position, *step, {logits, logits ? 2 * vocab : 0},
+                        probabilities, has_grammar ? grammar : nullptr);
     });
+}
+
+extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
+                                   uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
+                                   uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
+    return vf_text_verify_mtp2_constrained(session, tok0, draft1, position, max_rows, step, logits, vocab,
+                                           plan, probabilities, nullptr, error, capacity);
 }
 
 // Width-W Flash MTP verification (`lanes` drafted sessions, W = 1..4), one MtpStep per lane.
@@ -11214,15 +11418,17 @@ extern "C" int vf_text_session_dflash2_propose(
     });
 }
 
-extern "C" int vf_text_session_dflash2_verify_step(
+extern "C" int vf_text_session_dflash2_verify_step_constrained(
     void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget, uint32_t plan,
-    const vf::sampling::Params* sample, uint32_t* out_tokens, size_t out_capacity,
+    const vf::sampling::Params* sample, const vf::GreedyGrammarOracle* grammar,
+    uint32_t* out_tokens, size_t out_capacity,
     size_t* out_count, bool* out_next_armed, bool* out_stopped, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !sample || !out_tokens || !out_count || out_capacity == 0 || remaining_budget == 0) {
             throw std::invalid_argument("invalid DFlash2 verify step arguments");
         }
-        vf::validate_dflash2_sampling(*sample);
+        const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+        vf::validate_dflash2_sampling(*sample, has_grammar);
         auto& session = *static_cast<vf::Session*>(handle);
         const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
         if (plan != vf::precision::exact &&
@@ -11234,7 +11440,7 @@ extern "C" int vf_text_session_dflash2_verify_step(
         std::vector<uint32_t> committed;
         bool next_armed = false;
         if (session.model.inkling2) {
-            if (sample->temperature > 0.0f) {
+            if (sample->temperature > 0.0f || has_grammar) {
                 throw std::invalid_argument("Inkling-2 DFlash2 supports greedy exact decoding only");
             }
             if (!session.inkling2_dflash2 || !session.inkling2) {
@@ -11246,10 +11452,10 @@ extern "C" int vf_text_session_dflash2_verify_step(
                 session.stop_ids, committed, &next_armed);
         } else if (session.model.dense_27b) {
             vf::verify_qwen27_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
-                                           committed, *sample, &next_armed);
+                                           committed, *sample, &next_armed, has_grammar ? grammar : nullptr);
         } else {
             vf::verify_flash_dflash2_step(session, tok0, position, static_cast<int>(remaining_budget),
-                                          committed, *sample);
+                                          committed, *sample, has_grammar ? grammar : nullptr);
             const int32_t next_pos = position + static_cast<int32_t>(committed.size());
             next_armed = session.flash_dflash2 && session.flash_dflash2->has_pending_draft(next_pos);
         }
@@ -11267,8 +11473,18 @@ extern "C" int vf_text_session_dflash2_verify_step(
     });
 }
 
-extern "C" int vf_text_dflash2_verify_qwen27_batch(
-    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
+extern "C" int vf_text_session_dflash2_verify_step(
+    void* handle, uint32_t tok0, int32_t position, uint32_t remaining_budget, uint32_t plan,
+    const vf::sampling::Params* sample, uint32_t* out_tokens, size_t out_capacity,
+    size_t* out_count, bool* out_next_armed, bool* out_stopped, char* error, size_t capacity) noexcept {
+    return vf_text_session_dflash2_verify_step_constrained(
+        handle, tok0, position, remaining_budget, plan, sample, nullptr,
+        out_tokens, out_capacity, out_count, out_next_armed, out_stopped, error, capacity);
+}
+
+extern "C" int vf_text_dflash2_verify_qwen27_batch_constrained(
+    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan,
+    const vf::GreedyGrammarOracle* grammars, vf::DFlash2BatchStep* steps,
     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!lanes || !steps || count == 0 || count > vf::qwen27_pair_sdpa::max_lanes || !lanes[0].session) {
@@ -11283,8 +11499,25 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch(
         }
         vf::precision::Scope scope(vf::call_context(model, plan,
                                                     vf::precision::Phase::decode, nullptr, 0));
-        vf::verify_qwen27_dflash2_lanes({lanes, count}, {steps, count});
+        vf::verify_qwen27_dflash2_lanes({lanes, count}, {steps, count},
+                                        grammars ? std::span<const vf::GreedyGrammarOracle>{grammars, count}
+                                                 : std::span<const vf::GreedyGrammarOracle>{});
     });
+}
+
+extern "C" int vf_text_dflash2_verify_qwen27_batch(
+    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
+    char* error, size_t capacity) noexcept {
+    return vf_text_dflash2_verify_qwen27_batch_constrained(lanes, count, plan, nullptr, steps, error, capacity);
+}
+
+extern "C" void vf_text_lazy_mask_stats(uint64_t* fast_hits, uint64_t* fallbacks) noexcept {
+    if (fast_hits) {
+        *fast_hits = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed);
+    }
+    if (fallbacks) {
+        *fallbacks = vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed);
+    }
 }
 
 extern "C" void vf_text_session_dflash2_stats(const void* handle, uint64_t* out) noexcept {

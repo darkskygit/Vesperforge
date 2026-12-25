@@ -584,8 +584,25 @@ struct LaneCore {
 }
 
 impl LaneCore {
+    fn is_greedy_constrained(&self) -> bool {
+        self.grammar.is_some()
+            && self.spec.temperature.is_finite()
+            && self.spec.temperature == 0.0
+            && self.spec.presence_penalty == 0.0
+    }
+
+    fn supports_constrained_mtp(&self, kind: precision::ModelKind) -> bool {
+        self.is_greedy_constrained()
+            && matches!(
+                kind,
+                precision::ModelKind::Qwen27
+                    | precision::ModelKind::Qwen4Moe35B
+                    | precision::ModelKind::FlashNext
+            )
+    }
+
     fn supports_dflash2(&self) -> bool {
-        self.grammar.is_none() && self.spec.supports_dflash2()
+        (self.grammar.is_none() && self.spec.supports_dflash2()) || self.is_greedy_constrained()
     }
 
     /// Restart the per-token state and replay `ids` through it without emitting.
@@ -1206,9 +1223,10 @@ fn admit<'model>(
             .enable_dflash2()
             .map_err(|err| ("dflash2", err.to_string()))?;
     }
+    let mtp_greedy = !special || lane_core.supports_constrained_mtp(model.kind());
     let mtp = !use_external_draft
         && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
-        && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, !special);
+        && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, mtp_greedy);
     if require_mtp {
         check_batch_mtp_file(model.kind(), plan, max_width, mtp)?;
     }
@@ -2147,6 +2165,39 @@ fn can_batch_sampled(kind: precision::ModelKind, plan: Plan, external_draft: boo
             ))
 }
 
+fn constrained_mtp_eligible(
+    kind: precision::ModelKind,
+    mtp_loaded: bool,
+    plan: Plan,
+    observe_margins: bool,
+    supports_constrained_mtp: bool,
+    remaining: usize,
+    can_verify_mtp_pair: bool,
+    mtp_ready: bool,
+) -> bool {
+    supports_constrained_mtp
+        && text_engine::lane_mtp(kind, mtp_loaded, plan, !observe_margins)
+        && remaining >= 2
+        && can_verify_mtp_pair
+        && mtp_ready
+}
+
+fn split_constrained_ready_slots(
+    ready: Vec<usize>,
+    mut is_constrained: impl FnMut(usize) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut constrained = Vec::new();
+    let mut unconstrained = Vec::new();
+    for slot in ready {
+        if is_constrained(slot) {
+            constrained.push(slot);
+        } else {
+            unconstrained.push(slot);
+        }
+    }
+    (constrained, unconstrained)
+}
+
 fn decode_tick<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
@@ -2158,7 +2209,19 @@ fn decode_tick<'model>(
         .enumerate()
         .filter_map(|(slot, lane)| {
             let lane = lane.as_ref()?;
-            let sampled_single = lane.core.special && !lane.can_decode_dflash2(run.observe_margins);
+            let can_constrained_mtp = constrained_mtp_eligible(
+                model.kind(),
+                model.mtp_loaded(),
+                lane.plan,
+                run.observe_margins,
+                lane.core.supports_constrained_mtp(model.kind()),
+                lane.generation.limit.saturating_sub(lane.generation.ids.len()),
+                lane.session.can_verify_mtp_pair(),
+                lane.session.mtp_ready(),
+            );
+            let sampled_single = lane.core.special
+                && !lane.can_decode_dflash2(run.observe_margins)
+                && !can_constrained_mtp;
             (!lane.generation.ids.is_empty()).then_some((slot, lane.plan, sampled_single))
         })
         .collect();
@@ -2209,7 +2272,8 @@ fn decode_tick<'model>(
             let mut fallback = Vec::new();
             for slot in dflash {
                 let lane = slots[slot].as_ref().expect("ready slot");
-                if lane.session.dflash2_has_draft()
+                if lane.core.constraint.is_none()
+                    && lane.session.dflash2_has_draft()
                     && lane.generation.limit - lane.generation.ids.len() >= 2
                     && lane.session.context_left() >= 2
                 {
@@ -2236,6 +2300,7 @@ fn decode_tick<'model>(
         // after a rollback or on their final token decode plainly.
         let mut plain = Vec::new();
         let mut verify = Vec::new();
+        let mut verify_constrained = Vec::new();
         for slot in ready {
             let lane = slots[slot].as_mut().expect("ready slot");
             let generation = &lane.generation;
@@ -2243,7 +2308,11 @@ fn decode_tick<'model>(
                 && lane.session.can_verify_mtp_pair()
                 && lane.session.mtp_ready()
             {
-                verify.push(slot);
+                if lane.core.constraint.is_some() {
+                    verify_constrained.push(slot);
+                } else {
+                    verify.push(slot);
+                }
             } else {
                 lane.mtp_draft = None;
                 plain.push(slot);
@@ -2257,8 +2326,21 @@ fn decode_tick<'model>(
                 decode_mtp_greedy(slots, slot, run)?;
             }
         }
+        for slot in verify_constrained {
+            decode_mtp_greedy(slots, slot, run)?;
+        }
         ready = plain;
     }
+    // Never let a grammar-constrained lane fall through into unconstrained copy/plain decode.
+    let (constrained_fallback, unconstrained_ready) = split_constrained_ready_slots(ready, |slot| {
+        slots[slot]
+            .as_ref()
+            .is_some_and(|lane| lane.core.constraint.is_some())
+    });
+    for slot in constrained_fallback {
+        decode_sampled(slots, slot, run)?;
+    }
+    ready = unconstrained_ready;
     if ready.len() == 1 && !run.observe_margins {
         let slot = ready[0];
         let can_copy = slots[slot].as_ref().is_some_and(|lane| {
@@ -2405,14 +2487,26 @@ fn decode_dflash2_step<'model>(
     let qmv_before = lane.plan.contains(Plan::C_VERIFY_NAX_QMV)
         .then(|| vesperforge::text::nax_verify_qmv_calls_by_width()[8]);
     let start = Instant::now();
-    let result = lane.session.dflash2_verify_step(token, remaining, &lane.core.spec);
+    let result = if let Some(constraint) = lane.core.constraint.as_ref() {
+        let mut working = constraint.clone();
+        lane.session
+            .dflash2_verify_step_constrained(token, remaining, &lane.core.spec, &mut working)
+    } else {
+        lane.session.dflash2_verify_step(token, remaining, &lane.core.spec)
+    };
     let result = if lane.plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_dflash2_nonfinite())
     {
         lane.session.set_plan(Plan::EXACT)?;
         lane.plan = Plan::EXACT;
         lane.guard.record(Trigger::NonFinite);
-        lane.session.dflash2_verify_step(token, remaining, &lane.core.spec)
+        if let Some(constraint) = lane.core.constraint.as_ref() {
+            let mut working = constraint.clone();
+            lane.session
+                .dflash2_verify_step_constrained(token, remaining, &lane.core.spec, &mut working)
+        } else {
+            lane.session.dflash2_verify_step(token, remaining, &lane.core.spec)
+        }
     } else {
         result
     };
@@ -2574,12 +2668,22 @@ fn decode_mtp_greedy<'model>(
     let start = Instant::now();
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let lossy_step = !lane.session.decode_plan_for_width(1).for_decode().is_exact();
-    let observe = run.sentinel.enabled() && lane.session.model().supports_observed_mtp()
+    let has_constraint = lane.core.constraint.is_some();
+    let observe = !has_constraint
+        && run.sentinel.enabled()
+        && lane.session.model().supports_observed_mtp()
         && (lossy_step || (lane.has_lossy_state() && lane.guard.rewound_for.is_none()));
     let mut probabilities = [0.0; MTP_VERIFY_ROWS];
     let draft = lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok);
     let result = draft.and_then(|draft| {
-        lane.session.mtp_verify_observed(token, draft, remaining, observe.then_some(&mut probabilities))
+        if let Some(constraint) = lane.core.constraint.as_ref() {
+            let mut working = constraint.clone();
+            lane.session
+                .mtp_verify_constrained(token, draft, remaining, &mut working)
+        } else {
+            lane.session
+                .mtp_verify_observed(token, draft, remaining, observe.then_some(&mut probabilities))
+        }
     });
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
@@ -5279,6 +5383,35 @@ mod tests {
         .unwrap();
         core.grammar = Some(Arc::new(grammar));
         assert!(!core.supports_dflash2());
+
+        // Regression [P0-R2-1]: constrained lane under non-MTP plan (e.g. C_QWEN_WIDE_M4) must
+        // not be treated as MTP-eligible and must be stripped out of `ready` to `decode_sampled`
+        // before unconstrained copy/plain decode.
+        let wide_m4 = Plan::C_QWEN_WIDE_M4;
+        assert!(!constrained_mtp_eligible(
+            precision::ModelKind::Qwen27,
+            true,
+            wide_m4,
+            false,
+            true,
+            16,
+            true,
+            true,
+        ));
+        assert!(constrained_mtp_eligible(
+            precision::ModelKind::Qwen27,
+            true,
+            Plan::EXACT,
+            false,
+            true,
+            16,
+            true,
+            true,
+        ));
+        let (constrained, unconstrained) =
+            split_constrained_ready_slots(vec![0, 1, 2], |slot| slot == 1);
+        assert_eq!(constrained, vec![1]);
+        assert_eq!(unconstrained, vec![0, 2]);
 
         let kind = precision::ModelKind::Qwen27;
         assert_eq!(

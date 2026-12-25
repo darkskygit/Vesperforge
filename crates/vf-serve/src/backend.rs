@@ -536,6 +536,10 @@ pub trait TextRun: Send {
     fn mask(&self) -> Option<Arc<TokenMask>> {
         None
     }
+    /// Optional multi-step grammar constraint for greedy constrained speculative verification.
+    fn constraint(&self) -> Option<vesperforge::grammar::Constraint> {
+        None
+    }
     /// Finish a partially generated response when its memory lease cannot grow.
     fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep>;
     fn interrupt(&mut self) -> SemanticEvent;

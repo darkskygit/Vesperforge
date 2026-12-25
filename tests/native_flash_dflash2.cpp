@@ -2323,6 +2323,127 @@ void test_post_layer_hc_mean4_fused_0ulp_and_guards() {
     }
 }
 
+void test_qwen4_dflash2_constrained_parity(vf::Model& model, const std::shared_ptr<DFlash2Model>& dflash) {
+    constexpr size_t vocab = vf::vocabulary;
+    constexpr size_t mask_words = (vocab + 31u) / 32u;
+    model.dflash2_model = dflash;
+
+    struct FlashGrammar {
+        int step = 0;
+        uint32_t forbidden = UINT32_MAX;
+        uint64_t fills = 0;
+        bool allows(uint32_t tok) const { return tok < vocab && tok != forbidden; }
+        void write_mask(uint32_t* out, size_t n) {
+            ++fills;
+            std::fill_n(out, n, 0xffffffffu);
+            if (forbidden < vocab && (forbidden / 32u) < n) {
+                out[forbidden / 32u] &= ~(1u << (forbidden % 32u));
+            }
+        }
+    };
+
+    const std::vector<uint32_t> prompt{5, 11, 17, 23};
+    const int32_t prompt_len = static_cast<int32_t>(prompt.size());
+    std::vector<int32_t> pos3(static_cast<size_t>(prompt_len) * 3);
+    for (int i = 0; i < prompt_len; ++i) {
+        pos3[3 * i] = pos3[3 * i + 1] = pos3[3 * i + 2] = i;
+    }
+
+    auto run_plain = [&](uint32_t forbid_tok, int steps) {
+        vf::Session ref(model, 64);
+        uint32_t cur = 0;
+        vf::forward(ref, prompt, pos3.data(), {}, {}, vocab, &cur, false);
+        std::vector<uint32_t> seq{cur};
+        FlashGrammar g{0, forbid_tok, 0};
+        std::vector<uint32_t> mask(mask_words);
+        for (int s = 0; s < steps; ++s) {
+            g.write_mask(mask.data(), mask_words);
+            vf::sampling::Params p{};
+            p.temperature = 0.0f;
+            p.flags = vf::sampling::flag_mask;
+            vf::SampledReadout sr{p, mask, {}};
+            const auto* prev = vf::sampled_readout;
+            vf::sampled_readout = &sr;
+            const int32_t p3[3] = {prompt_len + s, prompt_len + s, prompt_len + s};
+            uint32_t next = 0;
+            vf::forward(ref, {&cur, 1}, p3, {}, {}, vocab, &next, true);
+            vf::sampled_readout = prev;
+            seq.push_back(next);
+            cur = next;
+            ++g.step;
+        }
+        return seq;
+    };
+
+    constexpr int total_steps = 6;
+    const auto unconstrained = run_plain(UINT32_MAX, total_steps);
+    const uint32_t forbid_tok = unconstrained[2];
+    const auto gold = run_plain(forbid_tok, total_steps);
+
+    vf::Session spec(model, 64);
+    spec.attach_flash_dflash2(dflash);
+    uint32_t cur = 0;
+    vf::forward(spec, prompt, pos3.data(), {}, {}, vocab, &cur, false);
+    CHECK(cur == gold[0], "Flash-Next constrained DFlash2 prefill mismatch");
+
+    vf::sampling::Params greedy{};
+    greedy.temperature = 0.0f;
+    bool armed = false;
+    char err[256]{};
+    CHECK(vf_text_session_dflash2_propose(&spec, cur, prompt_len, &greedy, &armed, err, sizeof(err)) == 0 && armed,
+          "Flash-Next constrained DFlash2 propose failed: %s", err);
+
+    FlashGrammar g{0, forbid_tok, 0};
+    vf::GreedyGrammarOracle oracle{
+        &g,
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<FlashGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+        [](void* ctx, int, uint32_t* out, size_t n) -> bool {
+            static_cast<FlashGrammar*>(ctx)->write_mask(out, n);
+            return true;
+        },
+        [](void* ctx, int, uint32_t tok) -> bool {
+            auto& s = *static_cast<FlashGrammar*>(ctx);
+            if (!s.allows(tok)) return false;
+            ++s.step;
+            return true;
+        },
+    };
+
+    std::vector<uint32_t> got{cur};
+    while (static_cast<int>(got.size()) - 1 < total_steps) {
+        const int done = static_cast<int>(got.size()) - 1;
+        const int rem = total_steps - done;
+        if (spec.flash_dflash2 && spec.flash_dflash2->has_pending_draft(prompt_len + done)) {
+            auto& d = spec.flash_dflash2->pending_draft;
+            for (size_t k = 0; k < d.size() && done + 1 + static_cast<int>(k) < static_cast<int>(gold.size()); ++k) {
+                d[k] = gold[static_cast<size_t>(done + 1 + static_cast<int>(k))];
+            }
+        }
+        uint32_t out_toks[8]{};
+        size_t out_cnt = 0;
+        bool next_armed = false;
+        CHECK(vf_text_session_dflash2_verify_step_constrained(
+                  &spec, got.back(), prompt_len + done, static_cast<uint32_t>(rem),
+                  vf::precision::exact, &greedy, &oracle,
+                  out_toks, 8, &out_cnt, &next_armed, nullptr, err, sizeof(err)) == 0,
+              "Flash-Next constrained DFlash2 verify failed: %s", err);
+        CHECK(out_cnt >= 1, "Flash-Next constrained DFlash2 committed 0 tokens");
+        for (size_t i = 0; i < out_cnt; ++i) {
+            got.push_back(out_toks[i]);
+        }
+    }
+    CHECK(got == gold, "Flash-Next constrained DFlash2 must match plain masked forward 0-ULP");
+    CHECK(g.fills >= 1, "Flash-Next constrained DFlash2 must exercise lazy mask fallback");
+    model.dflash2_model.reset();
+    std::cout << "[PASS] test_qwen4_dflash2_constrained_parity (tokens=" << total_steps
+              << " fills=" << g.fills << ")\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2362,6 +2483,7 @@ int main() {
 
         test_tap_buffer_1m_window_and_hc_paths(shared_model, dflash_model);
         test_qwen4_e2e_verify_and_bit_exact_parity(shared_model, dflash_model);
+        test_qwen4_dflash2_constrained_parity(shared_model, dflash_model);
         test_qwen4_dflash2_history_copy(shared_model, dflash_model);
         test_dflash2_c_ffi_smoke(handle);
 

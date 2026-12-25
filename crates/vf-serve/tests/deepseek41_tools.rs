@@ -654,6 +654,12 @@ impl Device for DsDevice {
     fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         unreachable!()
     }
+    fn mtp_verify_constrained(&mut self, _: usize, _: u32, _: u32, _: usize, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+        unreachable!()
+    }
+    fn dflash2_verify_constrained(&mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut vesperforge::grammar::Constraint) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        unreachable!()
+    }
 
     fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
         unreachable!()
@@ -1782,6 +1788,12 @@ impl Device for CohortSpy {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner.mtp_verify(lanes)
     }
+    fn mtp_verify_constrained(&mut self, slot: usize, token: u32, draft: u32, max_rows: usize, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+        self.inner.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+    }
+    fn dflash2_verify_constrained(&mut self, slot: usize, token: u32, max_rows: usize, readout: &Readout, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+        self.inner.dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
+    }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         let outcome = self.inner.copy_step(slot, token, max_rows);
         self.refresh();
@@ -2326,6 +2338,12 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         }
         fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
             self.inner.mtp_verify(lanes)
+        }
+        fn mtp_verify_constrained(&mut self, slot: usize, token: u32, draft: u32, max_rows: usize, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<MtpStep, TextError> {
+            self.inner.mtp_verify_constrained(slot, token, draft, max_rows, constraint)
+        }
+        fn dflash2_verify_constrained(&mut self, slot: usize, token: u32, max_rows: usize, readout: &Readout, constraint: &mut vesperforge::grammar::Constraint) -> std::result::Result<vesperforge::text::DFlash2Step, TextError> {
+            self.inner.dflash2_verify_constrained(slot, token, max_rows, readout, constraint)
         }
         fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
             self.inner.copy_step(slot, token, max_rows)
