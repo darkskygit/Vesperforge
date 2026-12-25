@@ -10857,6 +10857,571 @@ void test_trellis_folded_t6_shared_model_zero_ulp() {
     std::puts("[trellis folded e2e] prewarm, M={8,12,16,17} prefill, W={1,4,9,12,13,16,17} decode, R={1,6,12,13,16} verify 0-ULP passed");
 }
 
+void test_trellis_trunk_sibling_stacking_zero_ulp() {
+    struct ScopedSibEnv {
+        std::optional<std::string> prev;
+        explicit ScopedSibEnv(const char* val) {
+            if (const char* p = std::getenv("VESPERFORGE_TRELLIS_SIBLING_STACK")) prev = p;
+            if (val != nullptr) setenv("VESPERFORGE_TRELLIS_SIBLING_STACK", val, 1);
+            else unsetenv("VESPERFORGE_TRELLIS_SIBLING_STACK");
+        }
+        ~ScopedSibEnv() {
+            if (prev) setenv("VESPERFORGE_TRELLIS_SIBLING_STACK", prev->c_str(), 1);
+            else unsetenv("VESPERFORGE_TRELLIS_SIBLING_STACK");
+        }
+    };
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device dev) : prev(mx::default_device()) {
+            mx::set_default_device(dev);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto bit_eq = [](const Array& a, const Array& b, const std::string& label) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        require_true(ac.dtype() == bc.dtype() && ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes(),
+                     label + ": shape/dtype mismatch");
+        if (ac.nbytes() > 0) {
+            require_true(std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0,
+                         label + ": non-zero ULP bit mismatch");
+        }
+    };
+
+    auto build_sibling_model = [](bool trellis_compressor, uint32_t seed) {
+        auto cfg = Config::mini_4();
+        cfg.hidden_size = 128;
+        cfg.q_lora_rank = 128;
+        cfg.num_heads = 8;
+        cfg.head_dim = 128;
+        cfg.rope_head_dim = 64;
+        cfg.o_lora_rank = 64;
+        cfg.o_groups = 1;
+        cfg.index_n_heads = 2;
+        cfg.index_head_dim = 128;
+        cfg.moe_inter_dim = 128;
+        cfg.moe_experts = 4;
+        cfg.moe_topk = 2;
+        cfg.shared_experts = 1;
+        cfg.vocab_size = 128;
+        cfg.window_size = 8;
+        cfg.swa_ring_size = 32;
+        cfg.prefill_chunk_rows = 256;
+        cfg.engram_layers.clear();
+        cfg.cone_rows = cfg.default_cone_rows();
+
+        auto model = build_mini_model(cfg, seed);
+        uint32_t rng_state = seed ^ 0x51a7u;
+        auto rng = [&]() -> uint32_t {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 17;
+            rng_state ^= rng_state << 5;
+            return rng_state;
+        };
+        std::vector<std::string> trellis_keys;
+        std::vector<uint32_t> trellis_widths;
+        auto add_tr = [&](const std::string& key, vf::TrellisCode code, int n, int k,
+                          const Array* shared_isign = nullptr) {
+            const int width = static_cast<int>(code);
+            std::vector<uint32_t> words(static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+            for (auto& w : words) w = rng();
+            std::vector<float> rscale(static_cast<size_t>(n));
+            for (auto& s : rscale) s = 0.015f + 0.004f * static_cast<float>(rng() % 7);
+            std::vector<uint32_t> osign(static_cast<size_t>(n / 32));
+            for (auto& s : osign) s = rng();
+            const int word_cols = (k * width) / 256;
+            model.weights.tensors.erase(key + ".weight");
+            insert_tensor(model.weights, key + ".tq_words",
+                          Array(words.data(), mx::Shape{n, word_cols}, mx::uint32));
+            insert_tensor(model.weights, key + ".tq_rscale",
+                          Array(rscale.data(), mx::Shape{n}, mx::float32));
+            if (shared_isign != nullptr) {
+                insert_tensor(model.weights, key + ".tq_isign", *shared_isign);
+            } else {
+                std::vector<uint32_t> isign(static_cast<size_t>(k / 32));
+                for (auto& s : isign) s = rng();
+                insert_tensor(model.weights, key + ".tq_isign",
+                              Array(isign.data(), mx::Shape{k / 128, 4}, mx::uint32));
+            }
+            insert_tensor(model.weights, key + ".tq_osign",
+                          Array(osign.data(), mx::Shape{n / 128, 4}, mx::uint32));
+            trellis_keys.push_back(key);
+            trellis_widths.push_back(static_cast<uint32_t>(width));
+        };
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string ap = model.layer_key(l) + ".attn";
+            add_tr(ap + ".wq_a", vf::TrellisCode::T3, cfg.q_lora_rank, cfg.hidden_size);
+            const Array x_isign = model.weights.get(ap + ".wq_a.tq_isign");
+            add_tr(ap + ".wkv", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, &x_isign);
+            add_tr(ap + ".wq_b", vf::TrellisCode::T3, cfg.num_heads * cfg.head_dim, cfg.q_lora_rank);
+            if (cfg.compress_ratio(l) > 0 && cfg.is_index_source(l)) {
+                const Array qr_isign = model.weights.get(ap + ".wq_b.tq_isign");
+                add_tr(ap + ".indexer.wq_b", vf::TrellisCode::T3,
+                       cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank, &qr_isign);
+            }
+            if (cfg.compress_ratio(l) == 2 && cfg.is_kv_source(l)) {
+                if (trellis_compressor) {
+                    add_tr(ap + ".compressor.wkv", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, &x_isign);
+                    add_tr(ap + ".compressor.wgate", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, &x_isign);
+                } else {
+                    for (const std::string& sub : {ap + ".compressor.wkv", ap + ".compressor.wgate"}) {
+                        auto packed = mx::quantize(model.weights.get(sub + ".weight"), 64, 8, "affine");
+                        model.weights.tensors.at(sub + ".weight") = std::move(packed[0]);
+                        insert_tensor(model.weights, sub + ".scales", std::move(packed[1]));
+                        insert_tensor(model.weights, sub + ".biases", std::move(packed[2]));
+                        model.weights.overrides[sub] = {64, 8};
+                        model.weights.modes[sub] = QuantMode::affine;
+                    }
+                }
+            }
+        }
+        std::vector<const char*> ptrs;
+        ptrs.reserve(trellis_keys.size());
+        for (const auto& k : trellis_keys) ptrs.push_back(k.c_str());
+        model.weights.register_trellis_codes(ptrs, trellis_widths);
+        model.weights.finalize_trellis();
+        return model;
+    };
+
+    const bool has_nax = mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    auto full_model = build_sibling_model(true, 9201u);
+    auto mixed_model = build_sibling_model(false, 9209u);
+    const auto& cfg = full_model.config;
+
+    // 1. prewarm_decode dispatches extra sibling shapes, restores sibling counters and frees GPU memory.
+    {
+        size_t off_dispatches = 0;
+        {
+            ScopedSibEnv off("0");
+            off_dispatches = prewarm_decode(full_model).dispatches;
+        }
+        ScopedSibEnv on("1");
+        const auto first_stats = prewarm_decode(full_model);
+        require_true(first_stats.dispatches > 0, "sibling model prewarm_decode must dispatch");
+        if (has_nax) {
+            require_true(first_stats.dispatches > off_dispatches,
+                         "sibling prewarm_decode must dispatch additional sibling shapes when enabled");
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_before = mx::get_active_memory();
+        const uint64_t saved_grp = vf::trellis::nax_sibling_group_calls;
+        const uint64_t saved_rot = vf::trellis::nax_shared_rotate_calls;
+        vf::trellis::nax_sibling_group_calls = 53u;
+        vf::trellis::nax_shared_rotate_calls = 59u;
+        const auto stats = prewarm_decode(full_model);
+        require_true(stats.dispatches == first_stats.dispatches,
+                     "sibling model prewarm_decode dispatch count must be deterministic");
+        require_true(vf::trellis::nax_sibling_group_calls == 53u,
+                     "prewarm_decode must restore trellis::nax_sibling_group_calls");
+        require_true(vf::trellis::nax_shared_rotate_calls == 59u,
+                     "prewarm_decode must restore trellis::nax_shared_rotate_calls");
+        require_true(mx::get_active_memory() <= active_before,
+                     "sibling model prewarm_decode must not leak GPU memory");
+        vf::trellis::nax_sibling_group_calls = saved_grp;
+        vf::trellis::nax_shared_rotate_calls = saved_rot;
+    }
+
+    // 2. End-to-end prefill across rows={1, 3, 6, 16, 64} (covers NaxRowsGroupPrimitive and all_prefill).
+    for (const int rows : {1, 3, 6, 16, 64}) {
+        std::vector<int32_t> toks(static_cast<size_t>(rows));
+        for (int i = 0; i < rows; ++i) toks[static_cast<size_t>(i)] = (i * 13 + 7) % cfg.vocab_size;
+        const int cap = std::max(64, rows + 32);
+
+        auto run_prefill = [&](const Model& m, const char* env_val, uint64_t& d_grp, uint64_t& d_rot) {
+            ScopedSibEnv env(env_val);
+            Session s(cfg, cap);
+            std::vector<Session*> lanes{&s};
+            std::vector<Array> out;
+            const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+            const uint64_t r0 = vf::trellis::nax_shared_rotate_calls;
+            forward_prefill_cohort(m, lanes, {{toks, {}, true, false, true}}, nullptr,
+                                   vf::precision::exact, false, out);
+            mx::eval(out[0]);
+            d_grp = vf::trellis::nax_sibling_group_calls - g0;
+            d_rot = vf::trellis::nax_shared_rotate_calls - r0;
+            return out[0];
+        };
+
+        uint64_t off_g = 0, off_r = 0, on_g = 0, on_r = 0;
+        const Array ref_full = run_prefill(full_model, "0", off_g, off_r);
+        const Array opt_full = run_prefill(full_model, "1", on_g, on_r);
+        require_true(off_g == 0u && off_r == 0u, "ENV=0 must not invoke sibling stacking");
+        if (has_nax) {
+            if (rows <= 16) {
+                // Exact 7 groups (4 x_attn with 4-way on L1 + 3 qr_all on L1..L3; distinguishes 4-way from 2+2-way=8).
+                require_true(on_g == 7u && on_r == 0u,
+                             "expected exact 7 sibling group calls for rows=" + std::to_string(rows));
+            } else {
+                // rows=64 exercises all_prefill shared rotate across 4 x_attn + 3 qr_all = 7.
+                require_true(on_r == 7u && on_g == 0u,
+                             "expected exact 7 shared rotate calls for rows=64");
+            }
+        }
+        bit_eq(ref_full, opt_full, "full trellis sibling prefill rows=" + std::to_string(rows));
+
+        // Mixed quantization (Trellis wq_a/wkv/wq_b/idx.wq_b + Q8 affine compressor)
+        uint64_t m_off_g = 0, m_off_r = 0, m_on_g = 0, m_on_r = 0;
+        const Array ref_mix = run_prefill(mixed_model, "0", m_off_g, m_off_r);
+        const Array opt_mix = run_prefill(mixed_model, "1", m_on_g, m_on_r);
+        require_true(m_off_g == 0u && m_off_r == 0u, "mixed quant ENV=0 must not invoke sibling stacking");
+        if (has_nax) {
+            if (rows <= 16) {
+                require_true(m_on_g == 7u && m_on_r == 0u,
+                             "mixed quant expected 7 sibling group calls for rows=" + std::to_string(rows));
+            } else {
+                require_true(m_on_r == 7u && m_on_g == 0u,
+                             "mixed quant expected 7 shared rotate calls for rows=64");
+            }
+        }
+        bit_eq(ref_mix, opt_mix, "mixed quant sibling prefill rows=" + std::to_string(rows));
+    }
+
+    // 2b. True two-stage DS_CONE prefill (use_cone=true, flush_cone=false -> true) triggering replay_cone_decoder.
+    {
+        std::vector<std::vector<int32_t>> chunks(3, std::vector<int32_t>(16));
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 16; ++i) {
+                chunks[static_cast<size_t>(c)][static_cast<size_t>(i)] = ((c * 16 + i) * 11 + 5) % cfg.vocab_size;
+            }
+        }
+        auto run_cone_seq = [&](const char* env_val, bool use_cone) {
+            ScopedSibEnv env(env_val);
+            Session s(cfg, 96);
+            std::vector<Session*> lanes{&s};
+            std::vector<Array> out;
+            for (int c = 0; c < 3; ++c) {
+                const bool is_final = (c == 2);
+                forward_prefill_cohort(full_model, lanes,
+                                       {{chunks[static_cast<size_t>(c)], {}, is_final, false, is_final}},
+                                       nullptr, vf::precision::exact, use_cone, out);
+                if (use_cone && !is_final) {
+                    require_true(s.cone.active != nullptr,
+                                 "DS_CONE chunk must keep active PrefillCohort before final flush");
+                }
+            }
+            if (use_cone) {
+                require_true(s.cone.skipped_upper_rows > 0u,
+                             "DS_CONE must evict upper rows before replay_cone_decoder");
+                require_true(s.cone.active == nullptr, "DS_CONE final flush must clear active cohort");
+            }
+            mx::eval(out[0]);
+            return out[0];
+        };
+        const Array stock_no_cone = run_cone_seq("0", false);
+        const Array cone_off = run_cone_seq("0", true);
+        const Array cone_on = run_cone_seq("1", true);
+        bit_eq(stock_no_cone, cone_off, "DS_CONE ENV=0 vs non-cone");
+        bit_eq(cone_off, cone_on, "DS_CONE ENV=1 vs ENV=0");
+    }
+
+    // 3. Multi-step batched decode (W=3, 3 consecutive steps: even->odd pooling->subsequent attention read).
+    {
+        const std::vector<int32_t> seed_toks{2, 5, 9, 14, 19, 23};
+        const SnapshotIdentity id{9221u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        Session base(cfg, 64);
+        {
+            ScopedSibEnv off("0");
+            std::vector<Session*> vb{&base};
+            std::vector<Array> unused;
+            forward_prefill_cohort(full_model, vb, {{seed_toks, {}, true, false, false}}, nullptr,
+                                   vf::precision::exact, false, unused);
+        }
+        const auto blocks = export_blocks(base, id);
+        const auto anchor = export_anchor(base, id);
+        auto run_dec_steps = [&](const char* env_val, std::vector<uint64_t>& step_grps) {
+            ScopedSibEnv env(env_val);
+            std::vector<Session> lanes;
+            lanes.reserve(3);
+            std::vector<Session*> ptrs;
+            ptrs.reserve(3);
+            for (int i = 0; i < 3; ++i) {
+                lanes.emplace_back(cfg, 64);
+                import_snapshot(lanes.back(), blocks, anchor, id);
+                ptrs.push_back(&lanes.back());
+            }
+            std::vector<Array> step_logits;
+            step_logits.reserve(3);
+            for (int step = 0; step < 3; ++step) {
+                std::vector<int32_t> toks{(11 + step * 3) % cfg.vocab_size,
+                                          (22 + step * 5) % cfg.vocab_size,
+                                          (33 + step * 7) % cfg.vocab_size};
+                Array logits(0.0f);
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                forward_decode_batch(full_model, ptrs, toks, nullptr, nullptr, vf::precision::exact, logits);
+                mx::eval(logits);
+                step_grps.push_back(vf::trellis::nax_sibling_group_calls - g0);
+                step_logits.push_back(std::move(logits));
+            }
+            return step_logits;
+        };
+        std::vector<uint64_t> off_grps, on_grps;
+        const auto ref_dec = run_dec_steps("0", off_grps);
+        const auto opt_dec = run_dec_steps("1", on_grps);
+        for (size_t s = 0; s < 3; ++s) {
+            require_true(off_grps[s] == 0u, "decode ENV=0 must not invoke sibling stacking");
+            if (has_nax) {
+                require_true(on_grps[s] == 7u,
+                             "decode W=3 step " + std::to_string(s) +
+                                 " must invoke 7 sibling groups (4 x_attn incl. 4-way L1 + 3 qr_all)");
+            }
+            bit_eq(ref_dec[s], opt_dec[s], "decode W=3 step " + std::to_string(s) + " sibling parity");
+        }
+    }
+
+    // 3b. Multi-lane unequal-length !exact_lanes ragged prefill & 2-lane exact forward_verify_cohort
+    //     (both SPLIT_ATTN=1 batch_ragged_cohort and SPLIT_ATTN=0 !batch_ragged_cohort 2-way compressor fallback).
+    {
+        struct ScopedSplitEnv {
+            std::optional<std::string> prev;
+            explicit ScopedSplitEnv(const char* val) {
+                if (const char* p = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN")) prev = p;
+                if (val != nullptr) setenv("VESPERFORGE_DSV41_SPLIT_ATTN", val, 1);
+                else unsetenv("VESPERFORGE_DSV41_SPLIT_ATTN");
+            }
+            ~ScopedSplitEnv() {
+                if (prev) setenv("VESPERFORGE_DSV41_SPLIT_ATTN", prev->c_str(), 1);
+                else unsetenv("VESPERFORGE_DSV41_SPLIT_ATTN");
+            }
+        };
+
+        // 2-lane unequal-length !exact_lanes ragged prefill (5 + 9 = 14 <= 16 rows)
+        {
+            const std::vector<int32_t> t0{1, 4, 7, 10, 13};
+            const std::vector<int32_t> t1{2, 5, 8, 11, 14, 17, 20, 23, 26};
+            auto run_ragged_pf = [&](const char* env_val, uint64_t& d_grp) {
+                ScopedSibEnv env(env_val);
+                Session s0(cfg, 64), s1(cfg, 64);
+                std::vector<Session*> lanes{&s0, &s1};
+                std::vector<Array> out;
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                forward_prefill_cohort(full_model, lanes,
+                                       {{t0, {}, true, false, true}, {t1, {}, true, false, true}},
+                                       nullptr, vf::precision::exact, false, out);
+                mx::eval(out[0], out[1]);
+                d_grp = vf::trellis::nax_sibling_group_calls - g0;
+                return std::pair{out[0], out[1]};
+            };
+            uint64_t off_g = 0, on_g = 0;
+            auto [r0, r1] = run_ragged_pf("0", off_g);
+            auto [o0, o1] = run_ragged_pf("1", on_g);
+            require_true(off_g == 0u, "ragged !exact_lanes prefill ENV=0 must not stack");
+            if (has_nax) {
+                require_true(on_g == 7u, "ragged !exact_lanes prefill must invoke 7 sibling groups");
+            }
+            bit_eq(r0, o0, "ragged !exact_lanes prefill lane 0");
+            bit_eq(r1, o1, "ragged !exact_lanes prefill lane 1");
+        }
+
+        // 2-lane exact forward_verify_cohort: SPLIT_ATTN=1 (4-way, on_g==7) and SPLIT_ATTN=0 (2-way comp fallback, on_g==9)
+        {
+            const std::vector<int32_t> seed_toks{2, 5, 9, 14, 19, 23};
+            const SnapshotIdentity id{9229u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+            Session base(cfg, 64);
+            {
+                ScopedSibEnv off("0");
+                std::vector<Session*> vb{&base};
+                std::vector<Array> unused;
+                forward_prefill_cohort(full_model, vb, {{seed_toks, {}, true, false, false}}, nullptr,
+                                       vf::precision::exact, false, unused);
+            }
+            const auto blocks = export_blocks(base, id);
+            const auto anchor = export_anchor(base, id);
+            const std::vector<int32_t> v0{11, 22, 33};
+            const std::vector<int32_t> v1{15, 25, 35, 45, 55};
+            for (const bool split_on : {true, false}) {
+                ScopedSplitEnv split_env(split_on ? "1" : "0");
+                auto run_vc = [&](const char* env_val, uint64_t& d_grp) {
+                    ScopedSibEnv env(env_val);
+                    Session s0(cfg, 64), s1(cfg, 64);
+                    import_snapshot(s0, blocks, anchor, id);
+                    import_snapshot(s1, blocks, anchor, id);
+                    std::vector<VerifyCohortLane> vlanes{
+                        {&s0, v0, {}, static_cast<int>(v0.size()), {}},
+                        {&s1, v1, {}, static_cast<int>(v1.size()), {}},
+                    };
+                    Array logits(0.0f);
+                    const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                    (void)forward_verify_cohort(full_model, vlanes, nullptr, vf::precision::exact, &logits, false);
+                    mx::eval(logits);
+                    d_grp = vf::trellis::nax_sibling_group_calls - g0;
+                    return logits;
+                };
+                uint64_t off_g = 0, on_g = 0;
+                const Array ref_vc = run_vc("0", off_g);
+                const Array opt_vc = run_vc("1", on_g);
+                require_true(off_g == 0u, "verify cohort ENV=0 must not stack");
+                if (has_nax) {
+                    const uint64_t want = split_on ? 7u : 9u;
+                    require_true(on_g == want,
+                                 std::string("verify cohort SPLIT_ATTN=") + (split_on ? "1" : "0") +
+                                     " expected " + std::to_string(want) + " sibling groups");
+                }
+                bit_eq(ref_vc, opt_vc, std::string("verify cohort SPLIT_ATTN=") + (split_on ? "1" : "0"));
+            }
+        }
+    }
+
+    // 4. Direct compressor_projections mechanical self-checks:
+    //    empty rows==0, strided/non-contiguous slice, float16 dtype, CPU fallback, and row-isolated qNaN/specials.
+    {
+        const std::string comp = full_model.layer_key(1) + ".attn.compressor";
+
+        // 4a. Empty rows == 0
+        {
+            ScopedSibEnv on("1");
+            const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+            const uint64_t r0 = vf::trellis::nax_shared_rotate_calls;
+            auto [kv0, gt0] = compressor_projections(mx::zeros({0, cfg.hidden_size}, mx::bfloat16),
+                                                     full_model.weights, comp, true);
+            mx::eval(kv0, gt0);
+            require_true(kv0.shape() == mx::Shape({0, cfg.head_dim}) && kv0.dtype() == mx::float32,
+                         "empty compressor_projections kv shape/dtype mismatch");
+            require_true(gt0.shape() == mx::Shape({0, cfg.head_dim}) && gt0.dtype() == mx::float32,
+                         "empty compressor_projections gate shape/dtype mismatch");
+            require_true(vf::trellis::nax_sibling_group_calls == g0 && vf::trellis::nax_shared_rotate_calls == r0,
+                         "empty compressor_projections must not launch sibling kernels");
+        }
+
+        // 4b. Strided non-contiguous slice & non-default float16 dtype
+        {
+            Array src = synth_array({12, cfg.hidden_size}, mx::bfloat16, 9231u, 0.1f);
+            Array strided = mx::slice(src, {1, 0}, {11, cfg.hidden_size}, {2, 1}); // [5, hidden] strided
+            Array f16 = mx::astype(synth_array({4, cfg.hidden_size}, mx::float32, 9232u, 0.1f), mx::float16);
+            mx::eval(src, f16);
+            for (const auto& [label, input] : std::vector<std::pair<std::string, Array>>{
+                     {"strided_bf16", strided}, {"nondefault_f16", f16}}) {
+                Array ref_kv(0.0f), ref_gt(0.0f), opt_kv(0.0f), opt_gt(0.0f);
+                {
+                    ScopedSibEnv off("0");
+                    std::tie(ref_kv, ref_gt) = compressor_projections(input, full_model.weights, comp, true);
+                }
+                {
+                    ScopedSibEnv on("1");
+                    const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                    std::tie(opt_kv, opt_gt) = compressor_projections(input, full_model.weights, comp, true);
+                    if (has_nax) {
+                        require_true(vf::trellis::nax_sibling_group_calls - g0 == 1u,
+                                     "compressor_projections " + label + " must hit sibling group");
+                    }
+                }
+                bit_eq(ref_kv, opt_kv, "compressor_projections " + label + " kv");
+                bit_eq(ref_gt, opt_gt, "compressor_projections " + label + " gate");
+            }
+        }
+
+        // 4c. ScopedDefaultDevice(cpu) negative fallback
+        {
+            Array x = synth_array({4, cfg.hidden_size}, mx::bfloat16, 9233u, 0.1f);
+            mx::eval(x);
+            Array ref_kv(0.0f), ref_gt(0.0f), opt_kv(0.0f), opt_gt(0.0f);
+            {
+                ScopedDefaultDevice cpu(mx::Device::cpu);
+                ScopedSibEnv off("0");
+                std::tie(ref_kv, ref_gt) = compressor_projections(x, full_model.weights, comp, true);
+            }
+            {
+                ScopedDefaultDevice cpu(mx::Device::cpu);
+                ScopedSibEnv on("1");
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                const uint64_t r0 = vf::trellis::nax_shared_rotate_calls;
+                std::tie(opt_kv, opt_gt) = compressor_projections(x, full_model.weights, comp, true);
+                mx::eval(opt_kv, opt_gt);
+                require_true(vf::trellis::nax_sibling_group_calls == g0 && vf::trellis::nax_shared_rotate_calls == r0,
+                             "CPU device must bypass NAX sibling stacking");
+            }
+            bit_eq(ref_kv, opt_kv, "compressor_projections cpu fallback kv");
+            bit_eq(ref_gt, opt_gt, "compressor_projections cpu fallback gate");
+        }
+
+        // 4d. Row-isolated special values: row 0 normal, row 1 finite specials (+/-0, subnormal),
+        //     row 2 +/-Inf, row 3 isolated qNaN (verifies zero NaN bleed into finite rows).
+        {
+            std::vector<float> buf(static_cast<size_t>(4 * cfg.hidden_size), 0.0f);
+            for (int c = 0; c < cfg.hidden_size; ++c) {
+                buf[static_cast<size_t>(0 * cfg.hidden_size + c)] = static_cast<float>((c % 17) - 8) * 0.05f;
+                const int m = c % 4;
+                buf[static_cast<size_t>(1 * cfg.hidden_size + c)] =
+                    (m == 0) ? 0.0f : (m == 1) ? -0.0f : (m == 2) ? 1.0e-38f : -1.0e-38f;
+                buf[static_cast<size_t>(2 * cfg.hidden_size + c)] =
+                    (c == 0) ? std::numeric_limits<float>::infinity()
+                             : (c == 1) ? -std::numeric_limits<float>::infinity() : 0.02f;
+                buf[static_cast<size_t>(3 * cfg.hidden_size + c)] =
+                    (c == 7) ? std::numeric_limits<float>::quiet_NaN() : 0.03f;
+            }
+            Array x_sp = mx::astype(Array(buf.data(), {4, cfg.hidden_size}, mx::float32), mx::bfloat16);
+            mx::eval(x_sp);
+            Array ref_kv(0.0f), ref_gt(0.0f), opt_kv(0.0f), opt_gt(0.0f);
+            {
+                ScopedSibEnv off("0");
+                std::tie(ref_kv, ref_gt) = compressor_projections(x_sp, full_model.weights, comp, true);
+            }
+            {
+                ScopedSibEnv on("1");
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                std::tie(opt_kv, opt_gt) = compressor_projections(x_sp, full_model.weights, comp, true);
+                if (has_nax) {
+                    require_true(vf::trellis::nax_sibling_group_calls - g0 == 1u,
+                                 "compressor_projections row-isolated specials must hit sibling group");
+                }
+            }
+            bit_eq(ref_kv, opt_kv, "compressor_projections row-isolated specials kv");
+            bit_eq(ref_gt, opt_gt, "compressor_projections row-isolated specials gate");
+            // Rows 0 and 1 must stay 100% finite (no NaN bleed from row 3).
+            Array r01_kv = mx::contiguous(mx::slice(opt_kv, {0, 0}, {2, cfg.head_dim}));
+            Array r01_gt = mx::contiguous(mx::slice(opt_gt, {0, 0}, {2, cfg.head_dim}));
+            mx::eval(r01_kv, r01_gt);
+            const float* pk = r01_kv.data<float>();
+            const float* pg = r01_gt.data<float>();
+            for (size_t i = 0; i < r01_kv.size(); ++i) {
+                require_true(std::isfinite(pk[i]) && std::isfinite(pg[i]),
+                             "finite rows must not receive NaN bleed from isolated qNaN row");
+            }
+        }
+
+        // 4e. Affine oQ4e control: zero sibling counter increments and bit-exact parity.
+        {
+            auto affine_model = build_mini_model(cfg, 9241u);
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                const std::string ap = affine_model.layer_key(l) + ".attn";
+                for (const std::string& sub : {ap + ".wq_a", ap + ".wkv", ap + ".wq_b"}) {
+                    auto packed = mx::quantize(affine_model.weights.get(sub + ".weight"), 64, 4, "affine");
+                    affine_model.weights.tensors.at(sub + ".weight") = std::move(packed[0]);
+                    insert_tensor(affine_model.weights, sub + ".scales", std::move(packed[1]));
+                    insert_tensor(affine_model.weights, sub + ".biases", std::move(packed[2]));
+                    affine_model.weights.overrides[sub] = {64, 4};
+                    affine_model.weights.modes[sub] = QuantMode::affine;
+                }
+            }
+            const std::vector<int32_t> toks{3, 7, 11, 15, 19, 23};
+            auto run_aff = [&](const char* env_val) {
+                ScopedSibEnv env(env_val);
+                Session s(cfg, 64);
+                std::vector<Session*> lanes{&s};
+                std::vector<Array> out;
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                const uint64_t r0 = vf::trellis::nax_shared_rotate_calls;
+                forward_prefill_cohort(affine_model, lanes, {{toks, {}, true, false, true}}, nullptr,
+                                       vf::precision::exact, false, out);
+                mx::eval(out[0]);
+                require_true(vf::trellis::nax_sibling_group_calls == g0 &&
+                                 vf::trellis::nax_shared_rotate_calls == r0,
+                             "oQ4e affine model must not invoke Trellis sibling stacking");
+                return out[0];
+            };
+            bit_eq(run_aff("0"), run_aff("1"), "oQ4e affine control parity");
+        }
+    }
+
+    std::puts("[trellis trunk sibling stacking] PASS");
+}
+
 void test_sliced_cone_replay(bool benchmark = false) {
     constexpr const char* control = "VESPERFORGE_DSV41_FULL_CONE_REPLAY";
     const char* original = std::getenv(control);
@@ -11968,6 +12533,7 @@ int main(int argc, char** argv) {
         test_dspark_batch_k_policy();
         test_trellis_full_model_end_to_end_zero_ulp();
         test_trellis_folded_t6_shared_model_zero_ulp();
+        test_trellis_trunk_sibling_stacking_zero_ulp();
 
         // Fused SWA KV RoPE + FP8-UE8M0 packing 0-ULP, negative-zero, and guard checks.
         if (mx::default_device() == mx::Device::gpu) {

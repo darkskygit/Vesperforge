@@ -1250,6 +1250,16 @@ inline std::pair<Array, Array> compressor_projections(const Array& x, const Weig
                                                       const std::string& comp, bool exact_lanes) {
     const auto kv = comp + ".wkv";
     const auto gate = comp + ".wgate";
+    const auto* kv_tr = weights.trellis_linear(kv);
+    const auto* gate_tr = kv_tr != nullptr ? weights.trellis_linear(gate) : nullptr;
+    if (kv_tr != nullptr && gate_tr != nullptr) {
+        const bool direct = x.dtype() == mx::bfloat16 || x.dtype() == mx::float32;
+        const std::array<const TrellisLinearEntry*, 2> sibs{kv_tr, gate_tr};
+        auto outs = trellis::project_siblings(sibs, direct ? x : mx::astype(x, mx::float32));
+        auto kv_out = outs[0].dtype() == mx::float32 ? std::move(outs[0]) : mx::astype(outs[0], mx::float32);
+        auto gate_out = outs[1].dtype() == mx::float32 ? std::move(outs[1]) : mx::astype(outs[1], mx::float32);
+        return {std::move(kv_out), std::move(gate_out)};
+    }
     if (auto pair = affine_gemv::project_f32_pair(x, weights, kv, gate, exact_lanes)) {
         return std::move(*pair);
     }
@@ -1660,7 +1670,8 @@ inline void append_owner_projection_cohort(const Array& x,
                                            bool exact_lanes,
                                            const Array& inv_freqs,
                                            std::vector<Array>* profile_roots = nullptr,
-                                           bool batch_append = batch_kv_append_enabled()) {
+                                           bool batch_append = batch_kv_append_enabled(),
+                                           const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const int width = static_cast<int>(sessions.size());
     if (width <= 0) return;
     if (starts.size() != sessions.size() || lengths.size() != sessions.size()) {
@@ -1705,7 +1716,12 @@ inline void append_owner_projection_cohort(const Array& x,
             kv = mx::concatenate(rows, 0);
         }
     } else if (ratio == 2) {
-        std::tie(kv, scores) = compressor_projections(x, weights, comp, exact_lanes);
+        if (precomputed_ratio2 != nullptr) {
+            kv = precomputed_ratio2->first;
+            scores = precomputed_ratio2->second;
+        } else {
+            std::tie(kv, scores) = compressor_projections(x, weights, comp, exact_lanes);
+        }
     } else {
         throw std::invalid_argument("unsupported compress_ratio");
     }
@@ -1905,7 +1921,8 @@ inline void compress_and_append_owner(const Array& x_norm,
                                       const Weights& weights,
                                       const std::string& attn_prefix,
                                       bool exact_lanes,
-                                      const Array& inv_freqs) {
+                                      const Array& inv_freqs,
+                                      const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     if (x_norm.shape(0) <= 0) return;
     const std::string comp_p = attn_prefix + ".compressor";
     const int ratio = session.config.compress_ratio(layer);
@@ -1913,8 +1930,13 @@ inline void compress_and_append_owner(const Array& x_norm,
         auto kv = decode_linear(weights, x_norm, comp_p + ".wkv", exact_lanes);
         append_owner_projection(kv, nullptr, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
     } else if (ratio == 2) {
-        auto [kv, scores] = compressor_projections(x_norm, weights, comp_p, exact_lanes);
-        append_owner_projection(kv, &scores, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
+        if (precomputed_ratio2 != nullptr) {
+            append_owner_projection(precomputed_ratio2->first, &precomputed_ratio2->second, start_pos, layer,
+                                    session, weights, attn_prefix, exact_lanes, inv_freqs);
+        } else {
+            auto [kv, scores] = compressor_projections(x_norm, weights, comp_p, exact_lanes);
+            append_owner_projection(kv, &scores, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
+        }
     } else {
         throw std::invalid_argument("unsupported compress_ratio");
     }
@@ -7807,7 +7829,8 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
                                                        bool exact_lanes,
                                                        bool skip_owner_compress = false,
                                                        int swa_valid_start = 0,
-                                                       bool shard_prefill = false) {
+                                                       bool shard_prefill = false,
+                                                       const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
@@ -7817,7 +7840,8 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
     // CSA2 compressed KV and Indexer on GPU.
     const int ratio = cfg.compress_ratio(layer);
     if (ratio > 0 && cfg.is_kv_source(layer) && !skip_owner_compress) {
-        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, exact_lanes, inv_freqs);
+        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, exact_lanes, inv_freqs,
+                                  precomputed_ratio2);
     }
 
     std::optional<Array> iq;
@@ -7986,7 +8010,8 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
                                              bool exact_lanes,
                                              bool skip_owner_compress = false,
                                              int swa_valid_start = 0,
-                                             bool shard_prefill = false) {
+                                             bool shard_prefill = false,
+                                             const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
@@ -8029,7 +8054,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
     return attention_prepare_lane_after_swa(x_norm, q, std::move(swa_src), swa_base, can_use_ring,
                                             iq_in, iw_in, start_pos, layer, session, shared, weights, layer_prefix,
                                             inv_freqs, exact_lanes, skip_owner_compress, swa_valid_start,
-                                            shard_prefill);
+                                            shard_prefill, precomputed_ratio2);
 }
 
 // Output inverse RoPE (-angle) on o[..., -rope_head_dim:] before cohort wo_a.
@@ -8098,10 +8123,11 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool single_row_mqa8 = false,
                                     bool nax_prefill = false,
                                     bool shard_prefill = false,
-                                    PrefillOutput output = PrefillOutput::inverse_rope) {
+                                    PrefillOutput output = PrefillOutput::inverse_rope,
+                                    const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const auto lane = attention_prepare_lane(x_norm, q, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, inv_freqs, exact_lanes, skip_owner_compress,
-                                             swa_valid_start, shard_prefill);
+                                             swa_valid_start, shard_prefill, precomputed_ratio2);
     return attention_run_lane(lane, session.config, weights.get(layer_prefix + ".attn.attn_sink"),
                               single_row_mqa8, nax_prefill, output);
 }
@@ -8111,7 +8137,8 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows_after_swa(
     const Array& x_norm, const Array& q, const Array& swa_src,
     const std::optional<Array>& iq_in, const std::optional<Array>& iw_in,
     int start_pos, int layer, Session& session, LaneSharedAttn& shared,
-    const Weights& weights, const std::string& layer_prefix, const Array& inv_freqs) {
+    const Weights& weights, const std::string& layer_prefix, const Array& inv_freqs,
+    const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     const int swa_valid_start = shared.swa_valid_start;
@@ -8121,7 +8148,8 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows_after_swa(
     const int ratio = cfg.compress_ratio(layer);
     const int owner_idx = (ratio > 0) ? cfg.kv_source_index(layer) : -1;
     if (ratio > 0 && cfg.is_kv_source(layer)) {
-        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, true, inv_freqs);
+        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, true, inv_freqs,
+                                  precomputed_ratio2);
     }
 
     const int max_vis_len = (ratio > 0) ? ((start_pos + seqlen) / ratio) : 0;
@@ -8281,7 +8309,8 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
     const Array& x_norm, const Array& q, const Array& wkv_in,
     const std::optional<Array>& iq_in, const std::optional<Array>& iw_in,
     int start_pos, int layer, Session& session, LaneSharedAttn& shared,
-    const Weights& weights, const std::string& layer_prefix, const Array& inv_freqs) {
+    const Weights& weights, const std::string& layer_prefix, const Array& inv_freqs,
+    const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
 
@@ -8297,7 +8326,8 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
     profile_eval(ProfilePhase::swa_write, q, swa_src);
 
     return attention_prepare_exact_rows_after_swa(x_norm, q, swa_src, iq_in, iw_in, start_pos, layer,
-                                                  session, shared, weights, layer_prefix, inv_freqs);
+                                                  session, shared, weights, layer_prefix, inv_freqs,
+                                                  precomputed_ratio2);
 }
 
 inline Array attention_run_exact_rows(const std::vector<SparseAttnLane>& row_lanes,
@@ -8341,10 +8371,11 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                           const Array& inv_freqs,
                                           bool single_row_mqa8,
                                           bool split_attn,
-                                          SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
+                                          SparseDecodeNax sparse_nax = SparseDecodeNax::disabled,
+                                          const std::pair<Array, Array>* precomputed_ratio2 = nullptr) {
     const auto row_lanes = attention_prepare_exact_rows(x_norm, q, wkv_in, iq_in, iw_in,
                                                         start_pos, layer, session, shared, weights,
-                                                        layer_prefix, inv_freqs);
+                                                        layer_prefix, inv_freqs, precomputed_ratio2);
     return attention_run_exact_rows(row_lanes, start_pos, session.config,
                                     weights.get(layer_prefix + ".attn.attn_sink"),
                                     single_row_mqa8, split_attn, sparse_nax);
