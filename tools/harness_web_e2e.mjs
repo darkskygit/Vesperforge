@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -841,7 +842,7 @@ async function main() {
     "long-title": "390x844",
   }, true);
   const chromeBin = await findChrome();
-  const tmp = await mkdtemp(join(tmpdir(), "vf-harness-e2e-"));
+  const tmp = await mkdtemp(join(realpathSync(tmpdir()), "vf-harness-e2e-"));
   const state = {
     consoleErrors: [], pageErrors: [], requests: [], titles: [], mockErrors: [],
     firstStreamInbound: false, firstStreamGate: Promise.withResolvers(),

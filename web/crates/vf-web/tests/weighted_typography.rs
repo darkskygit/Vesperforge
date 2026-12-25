@@ -1002,7 +1002,7 @@ fn weighted_typography_all_scenes_ab_invariants() {
     });
 
     let scenes = DEMO_SCENES.len() + CLICK_SUBSTATES.len();
-    assert_eq!(scenes, 333);
+    assert_eq!(scenes, 334);
     let elapsed = start.elapsed();
     eprintln!(
         "weighted_typography: {scenes} scenes x 3 viewports x 2 measurers = {} frames in {:.3}s",

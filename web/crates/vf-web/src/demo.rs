@@ -1217,7 +1217,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-recipe-confirm", "plugin-view-studio-recipes", "plugin-view-studio-recipes-empty",
     "plugin-view-studio-recipes-offline", "plugin-view-studio-restored",
     "plugin-view-studio-rs-create-adapters", "plugin-view-studio-rs-create-blocked", "plugin-view-studio-rs-create-custom",
-    "plugin-view-studio-rs-create-drawer", "plugin-view-studio-rs-create-four", "plugin-view-studio-rs-create-generating",
+    "plugin-view-studio-rs-create-draft", "plugin-view-studio-rs-create-drawer", "plugin-view-studio-rs-create-four", "plugin-view-studio-rs-create-generating",
     "plugin-view-studio-rs-create-narrow", "plugin-view-studio-rs-create-narrow-top", "plugin-view-studio-rs-create-one",
     "plugin-view-studio-rs-create-picker", "plugin-view-studio-rs-create-portrait",
     "plugin-view-studio-rs-create-precision", "plugin-view-studio-rs-create-precision-unsupported", "plugin-view-studio-rs-create-recovery",
@@ -4125,6 +4125,7 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-rs-create-blocked" => ("create", None, Some("studio_rs_blocked")),
         "plugin-view-studio-rs-create-narrow" | "plugin-view-studio-rs-create-narrow-top" => ("create", None, Some("studio_rs_narrow")),
         "plugin-view-studio-rs-create-recovery" => ("create", None, Some("studio_rs_recovery")),
+        "plugin-view-studio-rs-create-draft" => ("create", None, Some("studio_rs_draft")),
         "plugin-view-studio-rs-create-drawer" => ("create", None, Some("studio_rs_drawer")),
         "plugin-view-studio-rs-create-picker" => ("create", None, Some("studio_rs_picker")),
         "plugin-view-studio-rs-create-running" => ("create", None, Some("studio_rs_running")),
@@ -4846,6 +4847,12 @@ mod workbench_tests {
         for action in ["Compare", "Upscale", "Discuss in chat", "Delete"] {
             assert!(selected.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == action)));
         }
+        let draft = render(&mut app, "plugin-view-studio-rs-create-draft");
+        let texts: Vec<_> = draft.scene.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => Some(text.as_str()), _ => None }).collect();
+        assert!(texts.iter().any(|text| text.contains("r12-style.safetensors 0.8")), "the footer names the draft adapter");
+        assert_eq!(texts.iter().filter(|text| **text == "Draft").count(), 3, "the tier choice and a mark on each draft");
+        assert!(cell(&draft, "/row/#1") && cell(&draft, "/row/#2") && cell(&draft, "/row/#3"));
         app.load_demo_state(library);
         let narrow = app.render_frame(390.0, 844.0, 2.0);
         assert!(narrow.scene.all_commands().any(|cmd| matches!(cmd,

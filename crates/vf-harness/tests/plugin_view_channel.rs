@@ -223,7 +223,7 @@ impl ImageBackend for &Scripted {
             ],"effective":{"width":896,"height":1152,"steps":28,"prompt_tokens":512,"max_prompt_tokens":512}})
         } else if self.real_scale {
             let (width, height) = fixture_pixels(request);
-            let steps = if self.precision { fixture_sampling(request).0 } else { json!(28) };
+            let steps = if self.precision { fixture_sampling(request).0 } else { request.get("steps").cloned().unwrap_or(json!(28)) };
             json!({"valid":true,"request":request,"issues":[],
                 "effective":{"width":width,"height":height,"steps":steps,"prompt_tokens":42},
                 "estimated_memory":{"peak_bytes":9800000000u64}})
@@ -1084,7 +1084,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child.args(["--exact", "reference_plugins_match_canonical_fixture_and_bindings", "--nocapture"])
             .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
-            // Two kernels run in one unoptimized test future, which needs more than the default stack.
+            // Three kernels run in one unoptimized test future, which needs more than the default stack.
             .env("RUST_MIN_STACK", (16 << 20).to_string())
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(180), child.output()).await
@@ -1473,8 +1473,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         entry.remove("manifest_path");
     }
     kernel.shutdown().await;
-    let (real_scale, precision) = tokio::join!(
-        Box::pin(real_scale_studio(home.clone())), Box::pin(precision_studio(&home)));
+    let (real_scale, precision, draft) = tokio::join!(
+        Box::pin(real_scale_studio(home.clone())), Box::pin(precision_studio(&home)), Box::pin(draft_studio(&home)));
 
     let mut view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None, demo_color)});
     for state in view_state.as_object_mut().unwrap().values_mut() {
@@ -1504,6 +1504,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     overlays.as_object_mut().unwrap().extend(library_details);
     overlays.as_object_mut().unwrap().extend(real_scale);
     overlays.as_object_mut().unwrap().extend(precision);
+    overlays.as_object_mut().unwrap().extend(draft);
     let local = json!({"value":0.75,"mount":"outfit","group":"film","add_adapter":true,
         "new_recipe":true,"new_slot":true,"new_adapter":true,"new_part":true,"new_subject":true,"rename":true,"save_recipe":true,
         "file_query":"r12","order":"slot:style","order_add":"part"});
@@ -1612,22 +1613,29 @@ async fn run_studio(kernel: &SessionKernel, addr: &SessionAddr, events: &mut vf_
     next_done(events).await;
 }
 
+async fn start_scripted_studio(data: &Path, root: PathBuf, backend: Scripted)
+    -> (SessionKernel, SessionAddr, Arc<Scripted>, vf_harness::kernel::EventStream)
+{
+    std::fs::create_dir_all(data).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(backend);
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.to_owned(), model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
+    let events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    (kernel, addr, backend, events)
+}
+
 /// Builds the library and runs that a person has after some weeks of use: 257 adapter files with one in use,
 /// three recipes and sixteen images. Each overlay applies on top of `studio_rs`.
 async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let data = home.join("data-real-scale");
-    let root = home.join("workspace-real-scale");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&root).unwrap();
-    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
-    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
-    let backend = Arc::new(Scripted { distinct_images: true, real_scale: true, ..Scripted::default() });
-    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data.clone(), model: backend.clone(), streams: None, log_poll: None,
-        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
-    }, Arc::new(host)).unwrap();
-    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
-    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let (kernel, addr, backend, mut events) = start_scripted_studio(&data, home.join("workspace-real-scale"),
+        Scripted { distinct_images: true, real_scale: true, ..Scripted::default() }).await;
     studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["adapters"] == 257).await;
     let mut serial = 0;
     studio_call(&kernel, &mut serial, "save", json!({"target":"block","path":"coat-fabric","block":{
@@ -1903,19 +1911,9 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
 async fn start_precision_studio(data: &Path, root: PathBuf)
     -> (SessionKernel, SessionAddr, Arc<Scripted>, vf_harness::kernel::EventStream, u32)
 {
-    std::fs::create_dir_all(data).unwrap();
-    std::fs::create_dir_all(&root).unwrap();
-    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
-    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
-    let backend = Arc::new(Scripted {
+    let (kernel, addr, backend, events) = start_scripted_studio(data, root, Scripted {
         distinct_images: true, real_scale: true, precision: true, ..Scripted::default()
-    });
-    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data.to_owned(), model: backend.clone(), streams: None, log_poll: None,
-        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
-    }, Arc::new(host)).unwrap();
-    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
-    let events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    }).await;
     studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["models"] == 2).await;
     let mut serial = 0;
     for (id, name, model, prompt) in [
@@ -2012,6 +2010,38 @@ async fn precision_studio(home: &Path) -> serde_json::Map<String, Value> {
     };
     [("fast", fast), ("image", image), ("unsupported", unsupported)].into_iter()
         .map(|(name, state)| (format!("studio_rs_precision_{name}"), overlay(state))).collect()
+}
+
+/// A recipe with a draft profile makes a standard image and then two drafts with the adapter of that profile.
+/// The overlay applies on top of `studio_rs`.
+async fn draft_studio(home: &Path) -> serde_json::Map<String, Value> {
+    let (kernel, addr, backend, mut events) = start_scripted_studio(&home.join("data-draft"), home.join("workspace-draft"),
+        Scripted { distinct_images: true, real_scale: true, ..Scripted::default() }).await;
+    studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["adapters"] == 257).await;
+    let mut serial = 0;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":"sketch","recipe":{
+        "name":"Harbor Sketch","model":REAL_SCALE_MODEL,"prefix":{"positive":"harbor at dusk"},"params":{"aspect":"1:1"},
+        "draft":{"steps":8,"cfg":1,"adapter_id":"r12-style.safetensors","adapter_scale":0.8}
+    }})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"sketch"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "sketch-standard", 1).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"tier","value":"draft"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "sketch-draft", 2).await;
+    let state = studio_view(&kernel, &addr, |state| {
+        let workbench = &state["live_state"]["workbench"];
+        state["recent_media_receipts"][0]["attachments"][1]["meta"]["ordinal"] == 3
+            && workbench["tier"] == "draft" && workbench["footer_steps"] == 8
+    }).await;
+    assert_eq!(state["live_state"]["workbench"]["draft_adapter"], "r12-style.safetensors 0.8");
+    let sent = json!(*backend.submitted.lock().unwrap());
+    assert_eq!(each(&sent, "/steps"), [Value::Null, json!(8), json!(8)]);
+    assert_eq!(each(&sent, "/loras/0/scale"), [Value::Null, json!(0.8), json!(0.8)]);
+    let strip = studio_query(&kernel, &mut serial, json!({"op":"strip","limit":50})).await;
+    assert_eq!(each(&strip["items"], "/provenance/draft"), [json!(true), json!(true), Value::Null]);
+    kernel.shutdown().await;
+    let mut page = real_scale_overlay(canonical_studio_state(state, None, real_scale_hash), &STUDIO_SOURCES, true);
+    page["demo_strip"] = canonical_strip(strip);
+    [("studio_rs_draft".into(), page)].into_iter().collect()
 }
 
 async fn studio_gallery_pressure(kernel: &SessionKernel, data: &Path, serial: &mut u32) -> (Vec<Value>, Value) {

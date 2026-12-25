@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -116,7 +117,7 @@ async function connectCdp(url) {
 }
 
 const chrome = await findChrome();
-const tmp = await mkdtemp(join(tmpdir(), "vf-slash-e2e-"));
+const tmp = await mkdtemp(join(realpathSync(tmpdir()), "vf-slash-e2e-"));
 const workspace = join(tmp, "workspace");
 const otherWorkspace = join(tmp, "other-workspace");
 const pluginDir = join(workspace, ".vf");

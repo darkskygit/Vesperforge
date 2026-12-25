@@ -119,6 +119,85 @@ fn integration_tests_write_executables_through_support() {
     }
 }
 
+/// Compares, in each function, the test processes it starts with the checks that such a process ran its test.
+#[derive(Default)]
+struct ChildScan { spawns: usize, asserts: usize, calls: usize, unchecked: Vec<String> }
+
+impl ChildScan {
+    fn check_fn(&mut self, name: &syn::Ident, walk: impl FnOnce(&mut Self)) {
+        let outer = std::mem::take(self);
+        walk(self);
+        let inner = std::mem::replace(self, outer);
+        let missing = inner.spawns > inner.asserts + inner.calls || name == "assert_child_passed" && inner.asserts == 0;
+        self.unchecked.extend(inner.unchecked.into_iter().chain(missing.then(|| name.to_string())));
+    }
+}
+
+impl<'ast> Visit<'ast> for ChildScan {
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) { self.check_fn(&item.sig.ident, |scan| visit::visit_item_fn(scan, item)); }
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) { self.check_fn(&item.sig.ident, |scan| visit::visit_impl_item_fn(scan, item)); }
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) { self.check_fn(&item.sig.ident, |scan| visit::visit_trait_item_fn(scan, item)); }
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let name = &path.segments.last().unwrap().ident;
+        self.spawns += usize::from(name == "current_exe");
+        self.calls += usize::from(name == "assert_child_passed");
+        visit::visit_path(self, path);
+    }
+
+    /// A local with the name of the check, or another name for either function, can hide a missing check.
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        if pat.ident == "assert_child_passed" { self.unchecked.push(pat.ident.to_string()); }
+        visit::visit_pat_ident(self, pat);
+    }
+    fn visit_use_rename(&mut self, name: &'ast syn::UseRename) {
+        if name.ident == "current_exe" || name.rename == "assert_child_passed" { self.unchecked.push(name.ident.to_string()); }
+    }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let (name, text) = (&mac.path.segments.last().unwrap().ident, mac.tokens.to_string());
+        self.asserts += usize::from(name.to_string().starts_with("assert") && text.contains("\"1 passed\""));
+        match mac.parse_body_with(syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated) {
+            Ok(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
+            Err(_) => self.spawns += idents(&text).filter(|word| *word == "current_exe").count(),
+        }
+    }
+}
+
+fn unchecked_children(text: &str) -> Vec<String> {
+    let mut scan = ChildScan::default();
+    scan.visit_file(&syn::parse_file(text).unwrap());
+    scan.unchecked.extend((scan.spawns > scan.asserts + scan.calls).then(|| "<file>".into()));
+    scan.unchecked
+}
+
+/// A test process that matches no test name also exits with success, so its exit status proves nothing.
+#[test]
+fn integration_tests_check_that_a_child_process_ran_its_test() {
+    for (text, expected) in [
+        ("fn a() { run(current_exe()); assert!(ok); }", vec!["a"]),
+        ("fn a() { run(current_exe()); assert!(out.contains(\"1 passed\")); }", vec![]),
+        ("mod m { fn a() { run(std::env::current_exe()); super::assert_child_passed(&out); } }", vec![]),
+        ("fn a() { run(current_exe()); run(current_exe()); assert_child_passed(&out); }", vec!["a"]),
+        ("fn a() { run(current_exe()); } fn b() { assert_child_passed(&out); }", vec!["a"]),
+        ("fn assert_child_passed(out: &Output) { assert!(out.status.success()); self::assert_child_passed(out); }", vec!["assert_child_passed"]),
+        ("impl Global { fn home() { run(current_exe()); } }", vec!["home"]),
+        ("trait T { fn a() { run(current_exe()); } }", vec!["a"]),
+        ("static EXE: Lazy = Lazy::new(|| current_exe());", vec!["<file>"]),
+        ("fn a() { assert!(run(current_exe()).success()); } fn b() { println!(\"current_exe\"); } fn c() { vec![current_exe(); 2]; }", vec!["a", "c"]),
+        ("fn a() { let assert_child_passed = |_| (); run(current_exe()); assert_child_passed(&out); }", vec!["assert_child_passed"]),
+        ("use std::env::current_exe as exe; use other::check as assert_child_passed;", vec!["current_exe", "check"]),
+    ] {
+        assert_eq!(unchecked_children(text), expected, "{text}");
+    }
+    let mut files = rust_files(&root().join("tests"));
+    files.retain(|(path, text)| !path.ends_with("architecture.rs") && text.contains("current_exe"));
+    assert!(!files.is_empty());
+    for (path, text) in files {
+        let unchecked = unchecked_children(&text);
+        assert!(unchecked.is_empty(), "{}: {unchecked:?} must pass the child output to assert_child_passed", path.display());
+    }
+}
+
 #[test]
 fn proto_has_no_transport_words() {
     for (path, text) in rust_files(&root().join("../vf-harness-proto/src")) {

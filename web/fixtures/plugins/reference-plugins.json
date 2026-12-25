@@ -17625,6 +17625,538 @@
         }
       }
     },
+    "studio_rs_draft": {
+      "demo_strip": {
+        "has_more": false,
+        "items": [
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#2",
+            "key": "#2",
+            "label": "#2",
+            "ordinal": 2,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "anima-turbo"
+              },
+              "group": "Harbor Sketch",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Sketch"
+            },
+            "ref": "#2",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:5",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#3",
+            "key": "#3",
+            "label": "#3",
+            "ordinal": 3,
+            "provenance": {
+              "derivation": "draft",
+              "draft": true,
+              "frozen_request": {
+                "model": "anima-turbo"
+              },
+              "group": "Harbor Sketch",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Sketch"
+            },
+            "ref": "#3",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          },
+          {
+            "batch": "node:2",
+            "hash": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+            "height": 3,
+            "id": "#1",
+            "key": "#1",
+            "label": "#1",
+            "ordinal": 1,
+            "provenance": {
+              "derivation": "single",
+              "frozen_request": {
+                "model": "anima-turbo"
+              },
+              "group": "Harbor Sketch",
+              "group_meta": [
+                "",
+                "seed 2251800887427072"
+              ],
+              "recipe_name": "Harbor Sketch"
+            },
+            "ref": "#1",
+            "source": "chat",
+            "starred": false,
+            "width": 2
+          }
+        ],
+        "next_cursor": null,
+        "rev": "1gcmxpmo0-9:1",
+        "total": 3
+      },
+      "live_state": {
+        "change": {},
+        "changes": [
+          {
+            "caller": "You",
+            "diff": "+ Harbor Sketch",
+            "id": 1,
+            "path": "Harbor Sketch",
+            "undo_available": true,
+            "undone": false
+          }
+        ],
+        "counts": {
+          "adapters": 257,
+          "models": 1,
+          "parts": 0,
+          "recipes": 1,
+          "slots": 0,
+          "subjects": 0
+        },
+        "detail": {
+          "adapter_rows": [],
+          "aliases_text": "",
+          "also_offers_options": [],
+          "asset": {
+            "defaults": {},
+            "draft": {
+              "adapter_id": "r12-style.safetensors",
+              "adapter_scale": 0.8,
+              "cfg": 1,
+              "steps": 8
+            },
+            "id": "sketch",
+            "model": "anima-turbo",
+            "name": "Harbor Sketch",
+            "params": {
+              "aspect": "1:1"
+            },
+            "schema": 1,
+            "slots": [],
+            "subject_ids": [],
+            "suffix_positive": "",
+            "suppress_slots": []
+          },
+          "auto": true,
+          "default_options": [],
+          "errors": [],
+          "everywhere": [],
+          "family_options": [
+            {
+              "label": "full",
+              "value": "full"
+            }
+          ],
+          "fields": {
+            "model": "anima-turbo"
+          },
+          "key": "sketch",
+          "label": "Harbor Sketch",
+          "link_rows": [],
+          "links": {
+            "adapters": [],
+            "parts": [],
+            "recipes": [],
+            "slots": []
+          },
+          "more": true,
+          "mounts": [],
+          "order": [
+            {
+              "edit_route": "",
+              "first": true,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "text:prefix",
+              "kind": "inline",
+              "label": "Text",
+              "last": false,
+              "negative": "",
+              "positive": "harbor at dusk",
+              "removable": true,
+              "value": "harbor at dusk"
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "overlays",
+              "kind": "overlays",
+              "label": "Parts from Create",
+              "last": false,
+              "removable": false,
+              "value": ""
+            },
+            {
+              "edit_route": "",
+              "first": false,
+              "join": "comma",
+              "join_text": ", ",
+              "key": "run_prompt",
+              "kind": "run_prompt",
+              "label": "This run",
+              "last": true,
+              "removable": false,
+              "value": ""
+            }
+          ],
+          "parent_slot": null,
+          "path": "sketch",
+          "region_rows": [],
+          "regions": [],
+          "route": "recipe:sketch",
+          "sampling": "aspect 1:1",
+          "set_rows": [],
+          "subjects": [],
+          "target": "recipe",
+          "title": "Harbor Sketch"
+        },
+        "dismissed": {
+          "keys": "||"
+        },
+        "workbench": {
+          "adapter_rows": [],
+          "adapter_summary_parts": [],
+          "build": [
+            {
+              "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
+              "channel": "positive",
+              "deduped": false,
+              "depth": 0,
+              "join_prefix": "",
+              "key": "word-0",
+              "label": "Recipe",
+              "once": false,
+              "path": "prefix",
+              "rendered_cut": null,
+              "route": "recipe:sketch",
+              "text": "harbor at dusk",
+              "truncated": false
+            }
+          ],
+          "can_save_defaults": true,
+          "catalog_incomplete": false,
+          "compare_chips": [],
+          "compare_count": "",
+          "compare_picker": null,
+          "controls": {
+            "active": "anima-turbo",
+            "aspect_options": [
+              {
+                "label": "1:1 · 1024 × 1024",
+                "value": "1:1"
+              },
+              {
+                "label": "4:3 · 1024 × 768",
+                "value": "4:3"
+              },
+              {
+                "label": "3:4 · 768 × 1024",
+                "value": "3:4"
+              },
+              {
+                "label": "16:9 · 1024 × 576",
+                "value": "16:9"
+              },
+              {
+                "label": "9:16 · 576 × 1024",
+                "value": "9:16"
+              },
+              {
+                "label": "Custom",
+                "value": "Custom"
+              }
+            ],
+            "cfg_default": "1.0",
+            "has_cfg": true,
+            "has_sampler": true,
+            "has_steps": true,
+            "height": 1024,
+            "options": [
+              {
+                "label": "Default · anima-turbo",
+                "value": ""
+              },
+              {
+                "label": "anima-turbo",
+                "value": "anima-turbo"
+              }
+            ],
+            "params": {
+              "aspect": "1:1",
+              "count": 2,
+              "size_mode": "aspect",
+              "upscale": ""
+            },
+            "precision_options": [],
+            "sampler_default": "euler",
+            "sampler_options": [
+              {
+                "label": "euler",
+                "value": "euler"
+              },
+              {
+                "label": "er_sde",
+                "value": "er_sde"
+              }
+            ],
+            "single_model": "anima-turbo",
+            "size": "1024 × 1024",
+            "size_choice": "1:1",
+            "steps_default": 28,
+            "supports_loras": true,
+            "supports_negative": true,
+            "upscale_options": [
+              {
+                "label": "Off",
+                "value": ""
+              },
+              {
+                "label": "upscale-model",
+                "value": "upscale-model"
+              }
+            ],
+            "width": 1024
+          },
+          "cut_notice": "",
+          "draft": {
+            "locked_from_image": null,
+            "mode": "single",
+            "vary": null
+          },
+          "draft_adapter": "r12-style.safetensors 0.8",
+          "fixed_message": null,
+          "fixed_note": null,
+          "footer_model": "anima-turbo",
+          "footer_steps": 8,
+          "generate_label": "Generate 2",
+          "issues": [],
+          "kept_byte_len": null,
+          "layout_note": "",
+          "library_filters": [
+            {
+              "label": "All",
+              "value": ""
+            },
+            {
+              "label": "Needs info",
+              "value": "needs_info"
+            },
+            {
+              "label": "Unused",
+              "value": "unused"
+            },
+            {
+              "label": "File missing",
+              "value": "file_missing"
+            },
+            {
+              "label": "Unregistered",
+              "value": "unregistered"
+            }
+          ],
+          "model_words": "",
+          "modified": true,
+          "part_rows": [],
+          "positive": "harbor at dusk",
+          "primary_issue": null,
+          "prompt_summary": [
+            {
+              "modified": false,
+              "text": "1 source"
+            }
+          ],
+          "ready": true,
+          "recipe_id": "sketch",
+          "recipe_label": "Harbor Sketch",
+          "recipe_name": "Harbor Sketch",
+          "regions": [],
+          "rows": [],
+          "run_negative": "",
+          "run_positive": "",
+          "skip_upscale_once": true,
+          "summary": "2 images",
+          "tier": "draft",
+          "upscale": "off",
+          "upscale_missing": false,
+          "vary_text": "",
+          "vary_values": []
+        }
+      },
+      "recent_media_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+              "call_node_id": 1002,
+              "height": 1024,
+              "meta": {
+                "ordinal": 2,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "anima-turbo"
+                  },
+                  "group": "Harbor Sketch",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Sketch"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": 1.0,
+                    "height": 1024,
+                    "model": "anima-turbo",
+                    "sampler": null,
+                    "steps": 8,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            },
+            {
+              "blob_hash": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+              "call_node_id": 1002,
+              "height": 1024,
+              "meta": {
+                "ordinal": 3,
+                "provenance": {
+                  "derivation": "draft",
+                  "draft": true,
+                  "frozen_request": {
+                    "model": "anima-turbo"
+                  },
+                  "group": "Harbor Sketch",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Sketch"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": 1.0,
+                    "height": 1024,
+                    "model": "anima-turbo",
+                    "sampler": null,
+                    "steps": 8,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1002,
+          "created_ms": 1002,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2002,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
+          },
+          "tool_name": "studio.generate"
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+              "call_node_id": 1001,
+              "height": 1024,
+              "meta": {
+                "ordinal": 1,
+                "provenance": {
+                  "derivation": "single",
+                  "frozen_request": {
+                    "model": "anima-turbo"
+                  },
+                  "group": "Harbor Sketch",
+                  "group_meta": [
+                    "",
+                    "seed 2251800887427072"
+                  ],
+                  "recipe_name": "Harbor Sketch"
+                },
+                "result": {
+                  "effective": {
+                    "cfg": null,
+                    "height": 1024,
+                    "model": "anima-turbo",
+                    "sampler": null,
+                    "steps": null,
+                    "width": 1024
+                  },
+                  "seed": 2251800887427072
+                }
+              },
+              "mime": "image/gif",
+              "pinned": false,
+              "width": 1024
+            }
+          ],
+          "branch_id": "main",
+          "call_node_id": 1001,
+          "created_ms": 1001,
+          "session_uid": "studio-fixture",
+          "status": "done",
+          "summary": {
+            "args": {
+              "base": "workbench"
+            },
+            "result_node_id": 2001,
+            "session_archived": false,
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
+          },
+          "tool_name": "studio.generate"
+        }
+      ]
+    },
     "studio_rs_drawer": {
       "demo_strip": {
         "has_more": false,

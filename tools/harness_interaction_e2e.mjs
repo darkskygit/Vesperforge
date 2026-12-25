@@ -6,7 +6,7 @@
 // Set VF_E2E_CPU_THROTTLE to a number greater than 1 to run under CDP CPU throttling.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open as openFile, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -588,7 +588,7 @@ async function main() {
   assert(harnessBinRaw, "Usage: node tools/harness_interaction_e2e.mjs [--harness-bin PATH | VF_HARNESS_BIN=PATH] [--web-dir DIR] [--report FILE] [--shots DIR]");
   const harnessBin = resolve(harnessBinRaw);
   const webDir = values["web-dir"] ? resolve(values["web-dir"]) : null;
-  const tmp = await mkdtemp(join(tmpdir(), "vf-interaction-"));
+  const tmp = await mkdtemp(join(realpathSync(tmpdir()), "vf-interaction-"));
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
   const state = {
