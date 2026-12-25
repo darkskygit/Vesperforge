@@ -859,6 +859,30 @@ inline void prewarm_batch_shapes(Weights& w) {
     if (mx::default_device() != mx::Device::gpu) {
         return;
     }
+    struct CounterGuard {
+        const uint64_t fuse = fuse_kernel_calls;
+        const uint64_t fast_hot = fast_hot_weight_calls;
+        const decltype(nax_verify_qmv::calls) nax = nax_verify_qmv::calls;
+        const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
+        ~CounterGuard() {
+            fuse_kernel_calls = fuse;
+            fast_hot_weight_calls = fast_hot;
+            nax_verify_qmv::calls = nax;
+            clamped_swiglu_kernel_calls = swiglu_calls;
+        }
+    } counter_guard;
+
+    // Compile single-row decode pipelines and held-buffer append copies at load instead of
+    // lazily during the first single-lane decode step.
+    prewarm_decode(w);
+    if (w.has(prefix + "enorm.weight") && w.has(prefix + "hnorm.weight")) {
+        try {
+            const auto x1 = glm_proj::random_rows({1, hidden}, 0x6d74703eu);
+            mx::eval(fuse_norms(w, x1, x1));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: GLM fuse_norms prewarm skipped: %s\n", error.what());
+        }
+    }
     // Prewarm HC mix kernel for >4 rows (6, 8 share the same pipeline).
     if (w.has(layer_name(0) + ".hc_attn_fn")) {
         const auto& fn = w.get(layer_name(0) + ".hc_attn_fn");
@@ -869,9 +893,10 @@ inline void prewarm_batch_shapes(Weights& w) {
         }
     }
 
-    // Deduplicate (K, N, bits, group) linear shapes across layers 0, 3, 45, and lm_head,
-    // prewarming rows = 3 and 4 (rows = 2 covers rows = 6 and N >= 65536 rows = 8;
-    // rows = 4 covers rows = 8 for N < 65536).
+    // Deduplicate (K, N, bits, group) linear shapes across layers 0, 3, 45, and lm_head.
+    // Prewarm rows = 2, 3, 4 for every shape, plus rows = 6 and 8 when row_exact_qmv builds
+    // distinct pipelines at those widths (N >= 512, N % 8 == 0, excluding 4-bit N >= 1536
+    // where 3-row and 4-row blocked tiles already cover rows = 6 and 8).
     struct LinearShape {
         std::string name;
         int k;
@@ -921,8 +946,11 @@ inline void prewarm_batch_shapes(Weights& w) {
 
     if (!shapes.empty()) {
         std::vector<Array> out;
-        for (int r : {2, 3, 4}) {
+        for (int r : {2, 3, 4, 6, 8}) {
             for (const auto& s : shapes) {
+                if (r >= 6 && !(s.n >= 512 && s.n % 8 == 0 && !(s.bits == 4 && s.n >= 1536))) {
+                    continue;
+                }
                 const auto x = glm_proj::random_rows({r, s.k}, 0x6d747041u + r);
                 mx::eval(x);
                 if (auto y = row_exact_qmv::project(
@@ -1004,6 +1032,25 @@ inline void prewarm_batch_shapes(Weights& w) {
 
     // Prewarm router and MoE kernels for rows = 2, 3, 4, 6, 8 using layer 45 (already stacked).
     const auto moe_name = prefix + "mlp";
+    if (w.has(moe_name + ".gate.weight") &&
+        w.has(moe_name + ".gate.e_score_correction_bias")) {
+        const auto& gate_w = w.get(moe_name + ".gate.weight");
+        const auto& bias_w = w.get(moe_name + ".gate.e_score_correction_bias");
+        if (gate_w.shape() == mx::Shape{glm_router::experts, hidden} &&
+            bias_w.shape() == mx::Shape{glm_router::experts} &&
+            glm_router::supports_weight_dtype(gate_w.dtype()) &&
+            glm_router::supports_weight_dtype(bias_w.dtype())) {
+            // Prewarm stock FP32 router used by plain 3-lane batch decode fallback.
+            try {
+                const auto stock_route = glm_router::stock(
+                    glm_proj::random_rows({1, hidden}, 0x6d747068u), gate_w, bias_w);
+                mx::eval(stock_route.selected.ids, stock_route.selected.weights);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "vesperforge: GLM stock router prewarm skipped: %s\n",
+                             error.what());
+            }
+        }
+    }
     if (w.has(moe_name + ".switch_mlp.gate_proj.weight") &&
         w.has(moe_name + ".gate.weight") &&
         w.has(moe_name + ".gate.e_score_correction_bias") &&

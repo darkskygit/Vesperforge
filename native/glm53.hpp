@@ -2419,15 +2419,82 @@ inline void prewarm_decode(const Weights& w) {
         return;
     }
     done = true;
-    const auto start = std::chrono::steady_clock::now();
-    const auto saved_select = fast_select_counts;
-    const auto saved_sdpa = glm_mla_decode_sdpa::counts;
-    const auto saved_proj = glm_proj::counts;
-    const auto saved_rows = row_exact_qmv::calls;
-    const auto saved_reg = row_exact_qmv::register_tile_calls;
-    const auto saved_dense = dense_stock_m4_projection_calls;
+    struct Guard {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        const uint64_t select_calls = fast_select_counts.calls;
+        const glm_mla_decode_sdpa::Counts sdpa = glm_mla_decode_sdpa::counts;
+        const glm_proj::Counts proj = glm_proj::counts;
+        const std::array<uint64_t, 33> rows = row_exact_qmv::calls;
+        const uint64_t reg = row_exact_qmv::register_tile_calls;
+        const uint64_t dense = dense_stock_m4_projection_calls;
+        const uint64_t fast_hot = fast_hot_weight_calls;
+        const decltype(nax_verify_qmv::calls) nax = nax_verify_qmv::calls;
+        const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
+        uint64_t pool_compress_delta = 0;
+
+        ~Guard() {
+            fast_select_counts.calls = select_calls;
+            glm_mla_decode_sdpa::counts = sdpa;
+            const auto probes = glm_proj::counts.probes;
+            const auto failures = glm_proj::counts.probe_failures;
+            glm_proj::counts = proj;
+            glm_proj::counts.probes = probes;
+            glm_proj::counts.probe_failures = failures;
+            row_exact_qmv::calls = rows;
+            row_exact_qmv::register_tile_calls = reg;
+            dense_stock_m4_projection_calls = dense;
+            fast_hot_weight_calls = fast_hot;
+            nax_verify_qmv::calls = nax;
+            clamped_swiglu_kernel_calls = swiglu_calls;
+            if (pool_compress_delta > 0) {
+                pool_compress_fused_hits.fetch_sub(pool_compress_delta, std::memory_order_relaxed);
+            }
+            prewarm_counts.ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        }
+    } guard;
     try {
         std::vector<Array> outputs;
+        // An append copies the whole latent or pool buffer when a snapshot or an unfinished
+        // step holds it. MLX picks the copy pipeline by type and element count (<= 65536 vs
+        // > 65536 elements), so copy a small and a large held buffer for both BF16 and FP32.
+        // `held` must outlive the evaluation, or the update runs in place.
+        const auto prewarm_held_rows = [](int cols, int rows, mx::Dtype dtype) {
+            const Array held = mx::zeros({rows, cols}, dtype);
+            mx::eval(held);
+            mx::eval(mx::slice_update(held, mx::zeros({1, cols}, dtype), {0, 0}, {1, cols}));
+        };
+        prewarm_held_rows(rank, 64, mx::bfloat16);
+        prewarm_held_rows(rank, 129, mx::bfloat16);
+        prewarm_held_rows(index_dim, 64, mx::float32);
+        prewarm_held_rows(index_dim, 513, mx::float32);
+
+        // Decode helper ops: clamped SwiGLU, 4-row pool compression, indexer layer norm,
+        // dense MLA attention, greedy argmax, embedding gather, and BF16 elementwise/copy ops.
+        const auto sw_g = glm_proj::random_rows({2, 64}, 0x70726540u);
+        const auto sw_u = glm_proj::random_rows({2, 64}, 0x70726541u);
+        outputs.push_back(swiglu(sw_g, sw_u));
+        const auto k4 = glm_proj::random_rows({pool_width, index_dim}, 0x70726542u);
+        const auto g4 = glm_proj::random_rows({pool_width, index_dim}, 0x70726543u);
+        const auto ape = glm_proj::random_rows({pool_width, index_dim}, 0x70726544u);
+        const uint64_t hits_before = pool_compress_fused_hits.load(std::memory_order_relaxed);
+        outputs.push_back(compress_pools_4(k4, g4, ape));
+        if (pool_compress_fused_hits.load(std::memory_order_relaxed) > hits_before) {
+            guard.pool_compress_delta += 1;
+        }
+        outputs.push_back(mx::fast::layer_norm(
+            k4, mx::ones({index_dim}, mx::bfloat16), mx::zeros({index_dim}, mx::bfloat16), eps));
+        const auto dq = glm_proj::random_rows({1, heads, 2, rank}, 0x70726545u);
+        const auto dkv = glm_proj::random_rows({1, 1, 16, rank}, 0x70726546u);
+        outputs.push_back(mx::fast::scaled_dot_product_attention(dq, dkv, dkv, 0.0625f, -1, "causal"));
+        outputs.push_back(mx::argmax(glm_proj::random_rows({1, 256}, 0x70726547u), -1));
+        const auto tbl = glm_proj::random_rows({4, 16}, 0x70726548u);
+        outputs.push_back(mx::take(tbl, mx::zeros({1}, mx::uint32), 0));
+        outputs.push_back(mx::take(tbl, mx::zeros({1}, mx::int32), 0));
+        outputs.push_back(k4 + g4);
+        outputs.push_back(Array(0.5f, mx::bfloat16) * k4);
+        outputs.push_back(mx::contiguous(mx::broadcast_to(Array(0.5f, mx::bfloat16), {4})));
+
         // Sparse selector: 512 complete pools at the first sparse position (row count 1).
         const int past = pool_budget * pool_width - 1;
         const auto q = glm_proj::random_rows({1, index_heads, index_dim}, 0x70726531u);
@@ -2482,17 +2549,6 @@ inline void prewarm_decode(const Weights& w) {
         ++prewarm_counts.failures;
         std::fprintf(stderr, "vesperforge: GLM decode prewarm skipped: %s\n", error.what());
     }
-    fast_select_counts.calls = saved_select.calls;
-    glm_mla_decode_sdpa::counts = saved_sdpa;
-    const auto probes = glm_proj::counts.probes, failures = glm_proj::counts.probe_failures;
-    glm_proj::counts = saved_proj;
-    glm_proj::counts.probes = probes;
-    glm_proj::counts.probe_failures = failures;
-    row_exact_qmv::calls = saved_rows;
-    row_exact_qmv::register_tile_calls = saved_reg;
-    dense_stock_m4_projection_calls = saved_dense;
-    prewarm_counts.ms += std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count();
 }
 
 inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,

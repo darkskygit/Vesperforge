@@ -1,4 +1,5 @@
 #include "glm_batch_mtp.hpp"
+#include "metal_pipeline_counter.hpp"
 #include "mlx/config.h"
 
 #include <algorithm>
@@ -1392,6 +1393,352 @@ void bench_batch_vs_serial(SyntheticModel& model) {
                 serial_ms, batch_ms, serial_ms / batch_ms);
 }
 
+void test_narrowing_batch_builds_no_pipeline() {
+    pipeline_counter::install();
+    const auto t_load_start = std::chrono::steady_clock::now();
+    auto model = build_synthetic_model();
+    mx::synchronize();
+    const double load_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_load_start).count();
+    const auto load_built = pipeline_counter::take();
+    std::printf("INFO load_and_prewarm_ms=%.1f decode_prewarm_ms=%.1f load_pipelines=%zu\n",
+                load_ms, glm::prewarm_counts.ms, load_built.size());
+    check(!load_built.empty(), "load and prewarm must compile Metal pipelines");
+    check(glm::prewarm_counts.runs == 1 && glm::prewarm_counts.failures == 0,
+          "prewarm_decode must run once without failures");
+
+    const auto check_zero_counters = [&](const char* phase) {
+        check(glm::clamped_swiglu_kernel_calls == 0,
+              std::string(phase) + ": clamped_swiglu_kernel_calls polluted");
+        check(glm::pool_compress_fused_hits.load(std::memory_order_relaxed) == 0,
+              std::string(phase) + ": pool_compress_fused_hits polluted");
+        check(glm_mtp::fuse_kernel_calls == 0,
+              std::string(phase) + ": fuse_kernel_calls polluted");
+        check(fast_hot_weight_calls == 0,
+              std::string(phase) + ": fast_hot_weight_calls polluted");
+        check(std::all_of(nax_verify_qmv::calls.begin(), nax_verify_qmv::calls.end(),
+                          [](uint64_t v) { return v == 0; }),
+              std::string(phase) + ": nax_verify_qmv::calls polluted");
+        check(std::all_of(row_exact_qmv::calls.begin(), row_exact_qmv::calls.end(),
+                          [](uint64_t v) { return v == 0; }),
+              std::string(phase) + ": row_exact_qmv::calls polluted");
+        check(glm::fast_select_counts.calls == 0,
+              std::string(phase) + ": fast_select_counts polluted");
+        check(glm_mla_decode_sdpa::counts.calls == 0,
+              std::string(phase) + ": glm_mla_decode_sdpa::counts polluted");
+    };
+    check_zero_counters("after load prewarm");
+
+    // Second prewarm call must be idempotent and build zero new pipelines.
+    glm::prewarm_decode(model.weights);
+    glm_mtp::prewarm_pair(model.weights);
+    mx::synchronize();
+    check(glm::prewarm_counts.runs == 1 && glm::prewarm_counts.failures == 0,
+          "second prewarm_decode must stay idempotent");
+    check(pipeline_counter::take().empty(),
+          "second prewarm call must build zero new pipelines");
+    check_zero_counters("after second prewarm");
+
+    auto embed = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+
+    std::vector<std::string> built;
+    const auto collect = [&](const std::string& step) {
+        for (const auto& name : pipeline_counter::take()) {
+            built.push_back(step + " built " + name);
+        }
+    };
+
+    // 0. Cover 6-bit and non-batched N=512 shapes at r=6 and r=8 in row_exact_qmv prewarm.
+    {
+        Weights w6;
+        w6.defaults = {64, 4};
+        std::mt19937 rng6(20261225u);
+        const std::string p3 = glm::layer_name(3);
+        add_q_proj(w6, rng6, p3 + ".self_attn.kv_a_proj_with_mqa", 512, glm::hidden, 4, 64);
+        add_q_proj(w6, rng6, p3 + ".mlp.shared_experts.gate_proj", glm_decode_moe::intermediate,
+                   glm::hidden, 6, 64);
+        add_q_proj(w6, rng6, p3 + ".mlp.shared_experts.down_proj", 512,
+                   glm_decode_moe::intermediate, 6, 64);
+        glm_mtp::detail::prewarm_batch_shapes(w6);
+        mx::synchronize();
+        (void)pipeline_counter::take();
+        const std::array<std::tuple<std::string, int, int, int>, 3> extra_shapes{{
+            {p3 + ".self_attn.kv_a_proj_with_mqa", glm::hidden, 64, 4},
+            {p3 + ".mlp.shared_experts.gate_proj", glm::hidden, 64, 6},
+            {p3 + ".mlp.shared_experts.down_proj", glm_decode_moe::intermediate, 64, 6},
+        }};
+        for (int r : {2, 3, 4, 6, 8}) {
+            for (const auto& [name, k, group, bits] : extra_shapes) {
+                const auto x = glm_proj::random_rows({r, k}, 0x71000000u + r);
+                mx::eval(x);
+                (void)pipeline_counter::take();
+                auto y = row_exact_qmv::project(
+                    x, w6.get(name + ".weight"), w6.get(name + ".scales"),
+                    w6.get(name + ".biases"), group, bits);
+                check(y.has_value(), "row_exact_qmv must accept " + name);
+                mx::eval(*y);
+                mx::synchronize();
+                collect("row_exact_qmv " + name + " b" + std::to_string(bits) +
+                        " r=" + std::to_string(r));
+            }
+        }
+    }
+
+    // 1. Held Rows::append across <64K and >=64K element counts, BF16 and promoted FP32,
+    //    appending 1 row and 2 rows.
+    const auto test_held_append = [&](const std::string& label, int cols, int initial_rows,
+                                      int max_cap, bool promote_f32, int append_rows) {
+        glm::Rows rows(max_cap);
+        const Array seed = mx::ones({initial_rows, cols}, mx::bfloat16);
+        const Array add = mx::ones({append_rows, cols}, mx::bfloat16);
+        mx::eval(seed, add);
+        rows.append(seed);
+        mx::eval(*rows.storage());
+        if (promote_f32) {
+            mx::eval(rows.float32_active(true));
+        }
+        mx::synchronize();
+        (void)pipeline_counter::take();
+
+        const Array held = *rows.storage();
+        const void* const before_ptr = held.buffer().raw_ptr();
+        rows.append(add);
+        mx::eval(*rows.storage());
+        mx::synchronize();
+        check(rows.storage()->buffer().raw_ptr() != before_ptr,
+              "append to held " + label + " must copy buffer");
+        collect("held Rows::append " + label);
+    };
+
+    // latent (cols=512): cap 64 -> 32,768 (<65536), cap 256 -> 131,072 (>=65536).
+    for (int add_rows : {1, 2}) {
+        test_held_append("latent_small_bf16_r" + std::to_string(add_rows),
+                         glm::rank, 16, 64, false, add_rows);
+        test_held_append("latent_large_bf16_r" + std::to_string(add_rows),
+                         glm::rank, 16, 256, false, add_rows);
+        // pools (cols=128): cap 64 -> 8,192 (<=65536), cap 1024 -> 131,072 (>65536).
+        test_held_append("pools_small_bf16_r" + std::to_string(add_rows),
+                         glm::index_dim, 16, 64, false, add_rows);
+        test_held_append("pools_large_bf16_r" + std::to_string(add_rows),
+                         glm::index_dim, 16, 1024, false, add_rows);
+        test_held_append("pools_small_fp32_r" + std::to_string(add_rows),
+                         glm::index_dim, 16, 64, true, add_rows);
+        test_held_append("pools_large_fp32_r" + std::to_string(add_rows),
+                         glm::index_dim, 16, 1024, true, add_rows);
+    }
+
+    // 2. W=4 -> 3 -> 2 -> 1 narrowing for both dense (pos=128) and sparse (pos=2052, BF16 & FP32 pools),
+    //    covering verify_mtp2_batch, plain batch_decode + observe_cohort, W=1 forward + draft, and held KV.
+    constexpr int context = 4096;
+    struct ContextCase {
+        const char* name;
+        int start_pos;
+        bool promote_pools;
+    };
+    const std::array context_cases{
+        ContextCase{"dense_bf16", 128, false},
+        ContextCase{"sparse_bf16", 2052, false},
+        ContextCase{"sparse_fp32", 2052, true},
+    };
+
+    for (const auto& cc : context_cases) {
+        std::vector<LaneBundle> lanes;
+        lanes.reserve(4);
+        std::array<uint32_t, 4> tok0{11, 22, 33, 44};
+        std::array<uint32_t, 4> draft1{12, 23, 34, 45};
+        std::array<int, 4> pos{cc.start_pos, cc.start_pos, cc.start_pos, cc.start_pos};
+        for (int n = 0; n < 4; ++n) {
+            lanes.emplace_back(cc.start_pos, context, 20000 + n * 100 + cc.start_pos, tok0[n]);
+            if (cc.promote_pools) {
+                for (int i = 0; i < glm::layers; ++i) {
+                    if (glm::sparse(i) && lanes[n].trunk[i].pools.size() > 0) {
+                        mx::eval(lanes[n].trunk[i].pools.float32_active(true));
+                    }
+                }
+                if (lanes[n].state.cache.pools.size() > 0) {
+                    mx::eval(lanes[n].state.cache.pools.float32_active(true));
+                }
+            }
+        }
+        mx::synchronize();
+        (void)pipeline_counter::take();
+
+        auto run_verify = [&](size_t width, bool hold_kv) {
+            std::vector<Array> held_refs;
+            if (hold_kv) {
+                for (size_t n = 0; n < width; ++n) {
+                    for (int i = 0; i < glm::layers; ++i) {
+                        if (glm::sparse(i)) {
+                            if (lanes[n].trunk[i].latent.storage()) {
+                                held_refs.push_back(*lanes[n].trunk[i].latent.storage());
+                            }
+                            if (lanes[n].trunk[i].pools.storage()) {
+                                held_refs.push_back(*lanes[n].trunk[i].pools.storage());
+                            }
+                        }
+                    }
+                    if (lanes[n].state.cache.latent.storage()) {
+                        held_refs.push_back(*lanes[n].state.cache.latent.storage());
+                    }
+                    if (lanes[n].state.cache.pools.storage()) {
+                        held_refs.push_back(*lanes[n].state.cache.pools.storage());
+                    }
+                }
+            }
+            std::vector<glm_mtp::BatchVerifyLane> req;
+            req.reserve(width);
+            for (size_t n = 0; n < width; ++n) {
+                req.push_back({lanes[n].trunk, &lanes[n].state, tok0[n], draft1[n],
+                               pos[n], context, {}});
+            }
+            glm_schedule::Decode sched(schedule_flags, 8);
+            const auto res = glm_mtp::verify_mtp2_batch(
+                model.weights, model.trunk, model.nextn, req, sched, embed);
+            mx::synchronize();
+            for (size_t n = 0; n < width; ++n) {
+                check(res[n].count >= 1,
+                      std::string(cc.name) + " verify_mtp2_batch W=" + std::to_string(width) +
+                      " lane=" + std::to_string(n) + " returned count=0");
+                pos[n] += static_cast<int>(res[n].count);
+                tok0[n] = res[n].tokens[res[n].count - 1];
+                draft1[n] = res[n].next_draft;
+            }
+            collect(std::string(cc.name) + " verify_mtp2_batch W=" + std::to_string(width) +
+                    (hold_kv ? " held" : ""));
+        };
+
+        // Cover accepted in {width, 1, 0} to exercise prime_batch (multi-lane, single-lane, empty)
+        // without pre-warming pipelines before pipeline_counter::take().
+        {
+            const auto saved_lanes = lanes;
+            auto probe_lanes = saved_lanes;
+            std::vector<glm_mtp::BatchVerifyLane> probe_req;
+            probe_req.reserve(4);
+            for (size_t n = 0; n < 4; ++n) {
+                probe_req.push_back({probe_lanes[n].trunk, &probe_lanes[n].state, tok0[n],
+                                     draft1[n], pos[n], context, {}});
+            }
+            glm_schedule::Decode probe_sched(schedule_flags, 8);
+            const auto probe_res = glm_mtp::verify_mtp2_batch(
+                model.weights, model.trunk, model.nextn, probe_req, probe_sched, embed);
+            mx::synchronize();
+            collect(std::string(cc.name) + " prime_batch_probe W=4");
+            std::array<uint32_t, 4> greedy{};
+            for (size_t n = 0; n < 4; ++n) {
+                check(probe_res[n].count >= 1,
+                      std::string(cc.name) + " prime_batch probe returned count=0");
+                greedy[n] = probe_res[n].tokens[0];
+            }
+            for (const size_t width : {4u, 3u, 2u}) {
+                for (const size_t target_acc : {width, size_t{1}, size_t{0}}) {
+                    auto case_lanes = saved_lanes;
+                    std::vector<glm_mtp::BatchVerifyLane> req;
+                    req.reserve(width);
+                    for (size_t n = 0; n < width; ++n) {
+                        const uint32_t d1 = n < target_acc
+                            ? greedy[n]
+                            : static_cast<uint32_t>((greedy[n] + 1) % glm::vocabulary);
+                        req.push_back({case_lanes[n].trunk, &case_lanes[n].state, tok0[n],
+                                       d1, pos[n], context, {}});
+                    }
+                    glm_schedule::Decode csched(schedule_flags, 8);
+                    const auto res = glm_mtp::verify_mtp2_batch(
+                        model.weights, model.trunk, model.nextn, req, csched, embed);
+                    mx::synchronize();
+                    size_t accepted = 0;
+                    for (size_t n = 0; n < width; ++n) {
+                        check(res[n].count >= 1,
+                              std::string(cc.name) + " prime_batch case returned count=0");
+                        if (res[n].count == 2) {
+                            ++accepted;
+                        }
+                    }
+                    check(accepted == target_acc,
+                          std::string(cc.name) + " W=" + std::to_string(width) +
+                          " expected accepted=" + std::to_string(target_acc) +
+                          " got " + std::to_string(accepted));
+                    collect(std::string(cc.name) + " prime_batch W=" + std::to_string(width) +
+                            " acc=" + std::to_string(target_acc));
+                }
+            }
+        }
+
+        auto run_plain_decode = [&](size_t width) {
+            if (width > 1) {
+                std::vector<std::span<glm::Cache>> caches;
+                caches.reserve(width);
+                for (size_t n = 0; n < width; ++n) {
+                    caches.push_back(lanes[n].trunk);
+                }
+                auto emb = embed(std::span<const uint32_t>(tok0.data(), width));
+                glm_schedule::Decode sched(schedule_flags, 8);
+                std::optional<Array> raw_out;
+                auto scores = glm::batch_decode(
+                    model.weights, model.trunk, caches, emb, sched, &raw_out);
+                auto next_tok = mx::astype(mx::argmax(scores, -1), mx::uint32);
+                sched.readout(next_tok);
+                std::vector<glm_mtp::ObserveView> views;
+                views.reserve(width);
+                for (size_t n = 0; n < width; ++n) {
+                    views.push_back({&lanes[n].state,
+                                     mx::slice(*raw_out, {static_cast<int>(n), 0},
+                                               {static_cast<int>(n) + 1, glm::hidden}),
+                                     mx::slice(emb, {static_cast<int>(n), 0},
+                                               {static_cast<int>(n) + 1, glm::hidden}),
+                                     tok0[n]});
+                }
+                glm_mtp::observe_cohort(model.weights, views);
+                mx::synchronize();
+                const auto* ids = next_tok.data<uint32_t>();
+                for (size_t n = 0; n < width; ++n) {
+                    tok0[n] = ids[n];
+                    pos[n] += 1;
+                }
+            } else {
+                auto emb = embed(std::span<const uint32_t>(tok0.data(), 1));
+                glm_schedule::Decode sched(schedule_flags, 8);
+                std::optional<Array> raw_out;
+                auto last = glm::forward(
+                    model.weights, model.trunk, lanes[0].trunk, emb, &sched, true, &raw_out);
+                auto scores = model.weights.linear(last, "lm_head");
+                auto next_tok = mx::astype(mx::argmax(scores, -1), mx::uint32);
+                sched.readout(next_tok);
+                glm_mtp::observe(model.weights, lanes[0].state, *raw_out, emb, tok0[0]);
+                const uint32_t id = next_tok.item<uint32_t>();
+                const glm_schedule::Decode dsched(schedule_flags, 8);
+                draft1[0] = glm_mtp::draft(
+                    model.weights, model.nextn, lanes[0].state, id,
+                    embed(std::span<const uint32_t>(&id, 1)), dsched);
+                mx::synchronize();
+                tok0[0] = id;
+                pos[0] += 1;
+            }
+            collect(std::string(cc.name) + " plain_decode W=" + std::to_string(width));
+        };
+
+        for (const size_t width : {4u, 3u, 2u, 1u}) {
+            run_verify(width, false);
+            run_verify(width, true);
+        }
+        for (const size_t width : {4u, 3u, 2u, 1u}) {
+            run_plain_decode(width);
+        }
+    }
+
+    if (!built.empty()) {
+        std::fprintf(stderr, "NEW PIPELINES BUILT AT RUNTIME (%zu):\n", built.size());
+        for (const auto& entry : built) {
+            std::fprintf(stderr, "  %s\n", entry.c_str());
+        }
+        throw std::runtime_error("narrowing batch or held append built " +
+                                 std::to_string(built.size()) + " Metal pipelines");
+    }
+    std::printf("PASS narrowing_batch_builds_no_pipeline (new_pipelines=0)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1402,6 +1749,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        if (argc == 2 && std::string_view(argv[1]) == "narrow-tail") {
+            test_narrowing_batch_builds_no_pipeline();
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "inflight-draft") {
             auto model = build_synthetic_model();
             test_inflight_draft(model);

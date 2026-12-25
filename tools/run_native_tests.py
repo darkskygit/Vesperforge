@@ -90,7 +90,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         (["{work}"], {}),
         (["{work}"], {"VESPERFORGE_BATCH_ROW_EXACT_QMV": "1"}),
     ],
-    "native_glm_batch_mtp": [([], {}), (["mtp-nonfinite"], {})],
+    "native_glm_batch_mtp": [([], {}), (["narrow-tail"], {})],
     "native_session_transaction": [
         (["--structural", "--qwen-synthetic", "--flash-synthetic", "--glm"], {}),
     ],
