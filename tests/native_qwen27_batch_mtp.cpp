@@ -1701,6 +1701,328 @@ void check_q_norm_rope_kernel() {
     std::puts("PASS: q_norm_rope_kernel");
 }
 
+void check_draft_lanes_fold_batch() {
+    using namespace vf::qwen27_mtp;
+    struct ScopedEnv {
+        std::string name;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+            if (const char* old = std::getenv(name.c_str())) {
+                prev = std::string(old);
+            }
+            ::setenv(name.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                ::setenv(name.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(mx::view(a, mx::uint16));
+        Array bc = mx::contiguous(mx::view(b, mx::uint16));
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    auto u32_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        return ac.shape() == bc.shape() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    auto slice_off4_bf16 = [](const Array& src) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array pad = mx::zeros({2}, mx::bfloat16);
+        Array backing = mx::concatenate({pad, flat}, 0);
+        mx::eval(backing);
+        Array view = mx::reshape(mx::slice(backing, {2}, {2 + static_cast<int>(src.size())}), src.shape());
+        mx::eval(view);
+        require(view.flags().row_contiguous && view.offset() == 4u,
+                "expected 4-byte offset contiguous BF16 slice");
+        return view;
+    };
+    auto slice_off4_32 = [](const Array& src) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array pad = mx::zeros({1}, src.dtype());
+        Array backing = mx::concatenate({pad, flat}, 0);
+        mx::eval(backing);
+        Array view = mx::reshape(mx::slice(backing, {1}, {1 + static_cast<int>(src.size())}), src.shape());
+        mx::eval(view);
+        require(view.flags().row_contiguous && view.offset() == 4u,
+                "expected 4-byte offset contiguous 32-bit slice");
+        return view;
+    };
+
+    // 1) 1D flat 4-byte offset slices (offset() == 4u) for k_norm_rope_transpose + draft_lanes.
+    {
+        constexpr int kh = vf::qwen35::kv_heads;
+        constexpr int hd = vf::qwen35::head_dim;
+        const vf::attention_detail::RotaryEmbedding rotary(false);
+        Array kw = slice_off4_bf16(mx::astype(
+            mx::random::normal({hd}, mx::float32, 1.0f, 0.25f, mx::random::key(9201u)), mx::bfloat16));
+        Array k_in = slice_off4_bf16(mx::astype(
+            mx::random::normal({6, kh * hd}, mx::float32, 0.0f, 1.2f, mx::random::key(9202u)), mx::bfloat16));
+        std::vector<int32_t> pv(18);
+        for (int r = 0; r < 6; ++r) {
+            pv[3 * r + 0] = 300 + r;
+            pv[3 * r + 1] = 301 + r * 2;
+            pv[3 * r + 2] = 302 + r * 3;
+        }
+        Array pos = slice_off4_32(Array(pv.data(), {6, 3}, mx::int32));
+        Array got(0.0f), ref(0.0f);
+        {
+            ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "1");
+            const uint64_t c0 = k_norm_rope_transpose_dispatch_count();
+            got = k_norm_rope_transpose(k_in, kw, pos, rotary);
+            mx::eval(got);
+            require(k_norm_rope_transpose_dispatch_count() == c0 + 1,
+                    "offset==4u k_norm_rope_transpose must hit fused kernel");
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FUSED_K_ROPE", "0");
+            ref = k_norm_rope_transpose(k_in, kw, pos, rotary);
+            mx::eval(ref);
+        }
+        require(bytes_eq(got, ref), "offset==4u k_norm_rope_transpose 0-ULP mismatch");
+    }
+
+    auto make_states = [](int width, uint64_t& seed) {
+        std::vector<State> states(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            states[static_cast<size_t>(i)].valid = true;
+            const int len = 12 + i * 3;
+            states[static_cast<size_t>(i)].kv.keys = mx::astype(
+                mx::random::uniform(Array(-0.5f), Array(0.5f), {4, len + 8, 256},
+                                    mx::float32, mx::random::key(seed++)), mx::bfloat16);
+            states[static_cast<size_t>(i)].kv.values = mx::astype(
+                mx::random::uniform(Array(-0.5f), Array(0.5f), {4, len + 8, 256},
+                                    mx::float32, mx::random::key(seed++)), mx::bfloat16);
+            states[static_cast<size_t>(i)].kv.length = len;
+            mx::eval(*states[static_cast<size_t>(i)].kv.keys, *states[static_cast<size_t>(i)].kv.values);
+        }
+        return states;
+    };
+
+    auto make_pairs = [&](const std::vector<State>& states, const std::vector<int>& heights,
+                          uint64_t& seed, bool off4) {
+        std::vector<Pairs> out;
+        out.reserve(heights.size());
+        for (size_t i = 0; i < heights.size(); ++i) {
+            const int h = heights[i];
+            Array hid = mx::astype(
+                mx::random::uniform(Array(-0.5f), Array(0.5f), {h, hidden},
+                                    mx::float32, mx::random::key(seed++)), mx::bfloat16);
+            std::vector<uint32_t> toks(static_cast<size_t>(h));
+            for (int j = 0; j < h; ++j) {
+                toks[static_cast<size_t>(j)] = static_cast<uint32_t>((i * 29 + j * 7 + 5) % vocab);
+            }
+            Array tok(toks.data(), {h}, mx::uint32);
+            Array pos = position_rows(states[i].kv.length, h);
+            mx::eval(hid, tok, pos);
+            if (off4) {
+                hid = slice_off4_bf16(hid);
+                tok = slice_off4_32(tok);
+                pos = slice_off4_32(pos);
+            }
+            out.push_back(Pairs{std::move(hid), std::move(tok), std::move(pos)});
+        }
+        return out;
+    };
+
+    auto run_draft = [](const vf::Model& model, std::vector<State>& states,
+                        const std::vector<Pairs>& pairs_vec) {
+        vf::precision::Context ctx;
+        ctx.phase = vf::precision::Phase::decode;
+        ctx.default_row_exact_qmv = true;
+        const vf::precision::Scope scope(ctx);
+        std::vector<DraftLane> dl;
+        dl.reserve(states.size());
+        for (size_t i = 0; i < states.size(); ++i) {
+            dl.push_back(DraftLane{&states[i], pairs_vec[i], DraftTier::full});
+        }
+        Array proposals = draft_lanes(model.weights, qwen27, model.rotary, dl);
+        std::vector<Array> roots{proposals};
+        for (const auto& s : states) {
+            roots.push_back(*s.kv.keys);
+            roots.push_back(*s.kv.values);
+        }
+        mx::eval(roots);
+        return proposals;
+    };
+
+    // Check 1b: 1D flat offset()==4u draft_lanes with hit counters + 0-ULP vs ENV=0.
+    {
+        Fixture fixture(4, false, false);
+        uint64_t seed = 9300;
+        const std::vector<int> heights{1, 1, 1, 1};
+        auto base_states = make_states(4, seed);
+        auto pairs_vec = make_pairs(base_states, heights, seed, true);
+
+        auto st_on = base_states;
+        uint64_t k_hits_on = 0, qmv_hits_on = 0;
+        Array prop_on(0u);
+        {
+            ScopedEnv en("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "1");
+            const uint64_t k0 = k_norm_rope_transpose_dispatch_count();
+            const uint64_t q0 = vf::row_exact_qmv::calls[4];
+            prop_on = run_draft(fixture.model, st_on, pairs_vec);
+            k_hits_on = k_norm_rope_transpose_dispatch_count() - k0;
+            qmv_hits_on = vf::row_exact_qmv::calls[4] - q0;
+        }
+        auto st_off = base_states;
+        uint64_t k_hits_off = 0, qmv_hits_off = 0;
+        Array prop_off(0u);
+        {
+            ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "0");
+            const uint64_t k0 = k_norm_rope_transpose_dispatch_count();
+            const uint64_t q0 = vf::row_exact_qmv::calls[4];
+            prop_off = run_draft(fixture.model, st_off, pairs_vec);
+            k_hits_off = k_norm_rope_transpose_dispatch_count() - k0;
+            qmv_hits_off = vf::row_exact_qmv::calls[4] - q0;
+        }
+        require(k_hits_on == 1 && k_hits_off == 4,
+                "fold_batch must batch k_norm_rope_transpose to 1 dispatch vs 4");
+        require(qmv_hits_on == qmv_hits_off + 3,
+                "fold_batch must route fc, k_proj, and v_proj through row_exact_qmv");
+        require(u32_eq(prop_on, prop_off), "offset==4u draft_lanes proposal 0-ULP mismatch");
+        for (size_t i = 0; i < 4; ++i) {
+            const int len = st_on[i].kv.length;
+            require(len == st_off[i].kv.length, "offset==4u kv length mismatch");
+            require(bytes_eq(mx::slice(*st_on[i].kv.keys, {0, 0, 0}, {4, len, 256}),
+                             mx::slice(*st_off[i].kv.keys, {0, 0, 0}, {4, len, 256})),
+                    "offset==4u kv keys 0-ULP mismatch");
+            require(bytes_eq(mx::slice(*st_on[i].kv.values, {0, 0, 0}, {4, len, 256}),
+                             mx::slice(*st_off[i].kv.values, {0, 0, 0}, {4, len, 256})),
+                    "offset==4u kv values 0-ULP mismatch");
+        }
+    }
+
+    // Check 2: Mixed heights ({1,2,1,1}, {1,1,1,1}, {2,2,2,2}, {2,1,2,1}, W=1..4), Q4/Q8 + Dense FC.
+    const std::vector<std::vector<int>> height_cases{
+        {1}, {2}, {1, 1}, {1, 2}, {2, 1}, {1, 2, 1}, {1, 1, 1, 1},
+        {1, 2, 1, 1}, {2, 1, 2, 1}, {2, 2, 2, 2}};
+    for (int bits : {4, 8}) {
+        for (bool dense_fc : {false, true}) {
+            Fixture fixture(bits, false, dense_fc);
+            uint64_t seed = 9400 + static_cast<uint64_t>(bits * 100 + (dense_fc ? 50 : 0));
+            for (const auto& heights : height_cases) {
+                const int w = static_cast<int>(heights.size());
+                auto base_states = make_states(w, seed);
+                auto pairs_vec = make_pairs(base_states, heights, seed, false);
+                auto st_on = base_states;
+                auto st_off = base_states;
+                Array prop_on(0u), prop_off(0u);
+                {
+                    ScopedEnv en("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "1");
+                    prop_on = run_draft(fixture.model, st_on, pairs_vec);
+                }
+                {
+                    ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "0");
+                    prop_off = run_draft(fixture.model, st_off, pairs_vec);
+                }
+                require(u32_eq(prop_on, prop_off), "mixed height draft_lanes proposal 0-ULP mismatch");
+                for (int i = 0; i < w; ++i) {
+                    const int len = st_on[static_cast<size_t>(i)].kv.length;
+                    require(bytes_eq(mx::slice(*st_on[static_cast<size_t>(i)].kv.keys, {0, 0, 0}, {4, len, 256}),
+                                     mx::slice(*st_off[static_cast<size_t>(i)].kv.keys, {0, 0, 0}, {4, len, 256})),
+                            "mixed height draft_lanes kv keys 0-ULP mismatch");
+                    require(bytes_eq(mx::slice(*st_on[static_cast<size_t>(i)].kv.values, {0, 0, 0}, {4, len, 256}),
+                                     mx::slice(*st_off[static_cast<size_t>(i)].kv.values, {0, 0, 0}, {4, len, 256})),
+                            "mixed height draft_lanes kv values 0-ULP mismatch");
+                }
+            }
+        }
+    }
+
+    // Check 3: Lane 1 poison (qNaN / +-Inf / BF16 subnormal 0x0001 / -0.0f) zero cross-lane contamination.
+    {
+        Fixture fixture(4, false, false);
+        uint64_t seed = 9700;
+        for (const std::vector<int>& heights : {std::vector<int>{1, 1, 1, 1}, std::vector<int>{1, 2, 1, 1}}) {
+            auto base_states = make_states(4, seed);
+            auto clean_pairs = make_pairs(base_states, heights, seed, false);
+            auto poison_pairs = clean_pairs;
+            const int ph = heights[1];
+            std::vector<uint16_t> bad_bits(static_cast<size_t>(ph * hidden), 0x3f80u);
+            bad_bits[0] = 0x7fc0u; // qNaN
+            bad_bits[1] = 0x7f80u; // +Inf
+            bad_bits[2] = 0xff80u; // -Inf
+            bad_bits[3] = 0x0001u; // BF16 subnormal
+            bad_bits[4] = 0x8000u; // -0.0f
+            Array bad_u16(bad_bits.data(), {ph, hidden}, mx::uint16);
+            poison_pairs[1].hidden = mx::view(bad_u16, mx::bfloat16);
+            mx::eval(poison_pairs[1].hidden);
+
+            auto st_clean = base_states;
+            auto st_poison = base_states;
+            ScopedEnv en("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "1");
+            Array prop_clean = run_draft(fixture.model, st_clean, clean_pairs);
+            Array prop_poison = run_draft(fixture.model, st_poison, poison_pairs);
+            for (const int lane : {0, 2, 3}) {
+                require(u32_eq(mx::slice(prop_poison, {lane}, {lane + 1}),
+                               mx::slice(prop_clean, {lane}, {lane + 1})),
+                        "poisoned lane 1 contaminated healthy lane proposal");
+                const int len = st_clean[static_cast<size_t>(lane)].kv.length;
+                require(bytes_eq(mx::slice(*st_poison[static_cast<size_t>(lane)].kv.keys, {0, 0, 0}, {4, len, 256}),
+                                 mx::slice(*st_clean[static_cast<size_t>(lane)].kv.keys, {0, 0, 0}, {4, len, 256})),
+                        "poisoned lane 1 contaminated healthy lane kv keys");
+                require(bytes_eq(mx::slice(*st_poison[static_cast<size_t>(lane)].kv.values, {0, 0, 0}, {4, len, 256}),
+                                 mx::slice(*st_clean[static_cast<size_t>(lane)].kv.values, {0, 0, 0}, {4, len, 256})),
+                        "poisoned lane 1 contaminated healthy lane kv values");
+            }
+        }
+    }
+
+    // Check 4: Peak VRAM <= baseline and CPU fallback 0-ULP.
+    {
+        Fixture fixture(4, false, false);
+        uint64_t seed = 9800;
+        const std::vector<int> heights{1, 1, 1, 1};
+        auto base_states = make_states(4, seed);
+        auto pairs_vec = make_pairs(base_states, heights, seed, false);
+
+        auto measure_peak = [&](const char* env_val) {
+            ScopedEnv env("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", env_val);
+            auto warm_st = base_states;
+            (void)run_draft(fixture.model, warm_st, pairs_vec);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            auto st = base_states;
+            (void)run_draft(fixture.model, st, pairs_vec);
+            mx::synchronize();
+            return mx::get_peak_memory();
+        };
+        const size_t peak_off = measure_peak("0");
+        const size_t peak_on = measure_peak("1");
+        require(peak_on <= peak_off, "fold_batch must not increase peak VRAM");
+
+        // CPU fallback 0-ULP check.
+        mx::set_default_device(mx::Device::cpu);
+        struct RestoreGpu {
+            ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+        } restore_gpu;
+        auto st_cpu_on = base_states;
+        auto st_cpu_off = base_states;
+        Array prop_cpu_on(0u), prop_cpu_off(0u);
+        {
+            ScopedEnv en("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "1");
+            prop_cpu_on = run_draft(fixture.model, st_cpu_on, pairs_vec);
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_QWEN27_MTP_FOLD_BATCH", "0");
+            prop_cpu_off = run_draft(fixture.model, st_cpu_off, pairs_vec);
+        }
+        require(u32_eq(prop_cpu_on, prop_cpu_off), "CPU fallback draft_lanes proposal 0-ULP mismatch");
+    }
+
+    std::puts("PASS: draft_lanes_fold_batch");
+}
+
 void check_fuse_norms_kernel() {
     using namespace vf::qwen27_mtp;
     const float eps = vf::attention_detail::eps;
@@ -2124,11 +2446,14 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "context-growth") {
             Fixture fixture(4);
             check_context_growth(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "fold-batch") {
+            check_draft_lanes_fold_batch();
         } else {
             check_shortlist();
             check_fuse_norms_kernel();
             check_k_norm_rope_transpose_kernel();
             check_q_norm_rope_kernel();
+            check_draft_lanes_fold_batch();
             {
                 Fixture growth(4);
                 check_context_growth(growth.model);

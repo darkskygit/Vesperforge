@@ -913,6 +913,13 @@ inline Array attend_draft_lanes(const Weights& weights, const std::string& attn,
         qg);
 }
 
+// Set VESPERFORGE_QWEN27_MTP_FOLD_BATCH=0 to fall back to 3D quantized_matmul
+// and per-lane k_norm_rope_transpose in draft_lanes for A/B checks.
+inline bool fold_batch_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_QWEN27_MTP_FOLD_BATCH");
+    return !value || std::string_view(value) != "0";
+}
+
 inline Array draft_lanes(const Weights& weights, const Layout& layout,
                          const attention_detail::RotaryEmbedding& rotary,
                          std::span<const DraftLane> lanes) {
@@ -921,7 +928,7 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
         return weights.linear(input, projection, true);
     };
 
-    std::vector<Array> hidden, tokens;
+    std::vector<Array> hidden, tokens, all_positions;
     std::vector<int> offsets(lanes.size());
     std::array<int, 2> counts{};
     int total = 0;
@@ -936,11 +943,14 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
             ++counts[height - 1];
             hidden.push_back(pairs.hidden);
             tokens.push_back(pairs.tokens);
+            all_positions.push_back(pairs.positions);
         }
     }
 
+    const bool fold_batch = fold_batch_enabled();
     // MLX stock affine M=2 and M=1 can round differently. Batch the accepted
     // pairs with the original matrix height so the serial head KV stays exact.
+    // Single-row groups read quantized weights once via row_exact_qmv.
     const auto project_fold = [&](const Array& all, const std::string& projection) {
         std::vector<Array> outputs;
         const auto& weight = weights.get(projection + ".weight");
@@ -957,6 +967,10 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
             offset += count * height;
             if (count == 1) {
                 outputs.push_back(weights.linear(packed, projection));
+                continue;
+            }
+            if (fold_batch && height == 1 && quantized && !global) {
+                outputs.push_back(exact(packed, projection));
                 continue;
             }
             if (global) {
@@ -984,7 +998,8 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
             }();
             outputs.push_back(mx::reshape(projected, {count * height, projected.shape(-1)}));
         }
-        return mx::concatenate(std::move(outputs), 0);
+        return outputs.size() == 1 ? std::move(outputs[0])
+                                   : mx::concatenate(std::move(outputs), 0);
     };
 
     auto embedded = weights.embedding(mx::concatenate(std::move(tokens), 0),
@@ -1004,19 +1019,49 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
     auto k = project_fold(input, name(attn, "k_proj"));
     auto v = project_fold(input, name(attn, "v_proj"));
     std::vector<Array> last_fused, last_input;
-    for (size_t n = 0; n < lanes.size(); ++n) {
-        const auto& lane = lanes[n];
-        const int offset = offsets[n];
-        auto& state = *lane.state;
-        const int count = lane.pairs.hidden.shape(0);
-        const int end = offset + count;
-        append_projected(weights, attn, rotary, state, rows(k, offset, end),
-                         rows(v, offset, end), lane.pairs.positions);
-        state.stats.draft_rows += count;
-        ++state.stats.drafts;
+    last_fused.reserve(lanes.size());
+    last_input.reserve(lanes.size());
+    if (fold_batch) {
+        auto pos_cat = all_positions.size() == 1
+            ? std::move(all_positions[0])
+            : mx::concatenate(std::move(all_positions), 0);
+        auto k_hm_all = k_norm_rope_transpose(
+            k, weights.get(name(attn, "k_norm.weight")), pos_cat, rotary);
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            const auto& lane = lanes[n];
+            const int offset = offsets[n];
+            auto& state = *lane.state;
+            const int count = lane.pairs.hidden.shape(0);
+            const int end = offset + count;
+            append_kv(state.kv.keys,
+                      mx::slice(k_hm_all, {0, offset, 0}, {kv_heads, end, head_dim}),
+                      state.kv.length, state.kv.max_capacity);
+            // Keep V as a zero-copy strided transpose view directly into append_kv.
+            auto v_lane = mx::reshape(rows(v, offset, end), {count, kv_heads, head_dim});
+            append_kv(state.kv.values, mx::transpose(v_lane, {1, 0, 2}),
+                      state.kv.length, state.kv.max_capacity);
+            state.kv.length += count;
+            state.stats.draft_rows += count;
+            ++state.stats.drafts;
 
-        last_fused.push_back(rows(fused, end - 1, end));
-        last_input.push_back(rows(input, end - 1, end));
+            last_fused.push_back(rows(fused, end - 1, end));
+            last_input.push_back(rows(input, end - 1, end));
+        }
+    } else {
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            const auto& lane = lanes[n];
+            const int offset = offsets[n];
+            auto& state = *lane.state;
+            const int count = lane.pairs.hidden.shape(0);
+            const int end = offset + count;
+            append_projected(weights, attn, rotary, state, rows(k, offset, end),
+                             rows(v, offset, end), lane.pairs.positions);
+            state.stats.draft_rows += count;
+            ++state.stats.drafts;
+
+            last_fused.push_back(rows(fused, end - 1, end));
+            last_input.push_back(rows(input, end - 1, end));
+        }
     }
 
     auto qg = exact(mx::concatenate(std::move(last_input), 0), name(attn, "q_proj"));
