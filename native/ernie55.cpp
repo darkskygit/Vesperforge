@@ -402,20 +402,46 @@ Array join(const std::vector<Array>& rows) {
 
 Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, bool full_logits,
                 bool exact_prefill, bool draft_exact_lanes, bool defer_dspark_commit = false,
-                Array* verify_capture = nullptr) {
+                Array* verify_capture = nullptr, std::span<const size_t> remaining_after = {}) {
     const auto& cfg = model.config;
     std::vector<int32_t> tokens;
     std::vector<int> offsets{0};
     std::vector<int> positions;
     std::vector<int> row_counts;
+    const bool trim_tail = ernie55_prefill_tail_dspark_enabled();
+    std::vector<int> dspark_keep(lanes.size(), 0);
+    std::vector<int> dspark_skip(lanes.size(), 0);
     bool capture_targets = verify_capture != nullptr;
-    for (const auto& lane : lanes) {
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        const int count_i = static_cast<int>(lane.tokens.size());
         tokens.insert(tokens.end(), lane.tokens.begin(), lane.tokens.end());
         offsets.push_back(static_cast<int>(tokens.size()));
         positions.push_back(lane.session->position());
-        row_counts.push_back(static_cast<int>(lane.tokens.size()));
-        capture_targets |= lane.session->capture_targets ||
-                           (model.dspark && lane.session->dspark_state && !defer_dspark_commit);
+        row_counts.push_back(count_i);
+        const bool stream_dspark = model.dspark.has_value() &&
+                                   lane.session->dspark_state.has_value() &&
+                                   !defer_dspark_commit &&
+                                   cfg.dspark_num_stages > 0;
+        if (stream_dspark) {
+            const size_t rem_i = (i < remaining_after.size()) ? remaining_after[i] : 0u;
+            const int ring_cap = lane.session->dspark_state->stage_rings[0].ring_size();
+            if (trim_tail && rem_i > 0u) {
+                int keep_i = (rem_i >= static_cast<size_t>(ring_cap))
+                    ? 0
+                    : std::min(count_i, ring_cap - static_cast<int>(rem_i));
+                const int stock_keep = std::min(count_i, ring_cap);
+                if (!draft_exact_lanes && keep_i > 0 && keep_i < stock_keep && stock_keep >= 16) {
+                    keep_i = stock_keep;
+                }
+                dspark_keep[i] = keep_i;
+                dspark_skip[i] = count_i - keep_i;
+            } else {
+                dspark_keep[i] = count_i;
+                dspark_skip[i] = 0;
+            }
+        }
+        capture_targets |= lane.session->capture_targets || (dspark_keep[i] > 0);
     }
     const int rows = offsets.back();
     const bool exact_lanes = exact_prefill || (rows <= 16);
@@ -475,6 +501,13 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             stage_start = l + 1;
         }
     }
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (dspark_skip[i] > 0) {
+            lanes[i].session->dspark_state->advance_overwritten(dspark_skip[i]);
+            dspark_detail::prefill_tail_skipped_rows.fetch_add(
+                static_cast<uint64_t>(dspark_skip[i]), std::memory_order_relaxed);
+        }
+    }
     if (capture_targets) {
         std::vector<Array> parts;
         parts.reserve(captures.size());
@@ -483,18 +516,22 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         if (verify_capture != nullptr) {
             *verify_capture = features;
         } else {
+            std::vector<DsparkCommitLane> commit_lanes;
+            commit_lanes.reserve(lanes.size());
             for (size_t i = 0; i < lanes.size(); ++i) {
                 auto& sess = *lanes[i].session;
-                const bool stream_dspark =
-                    model.dspark.has_value() && sess.dspark_state.has_value() && !defer_dspark_commit;
-                if (!stream_dspark && !sess.capture_targets) continue;
-                const auto next =
-                    mx::slice(features, {offsets[i], 0}, {offsets[i + 1], features.shape(1)});
-                if (stream_dspark) {
-                    commit_context(cfg, *model.dspark, *sess.dspark_state, next, positions[i],
-                                   draft_exact_lanes);
+                if (dspark_keep[i] > 0) {
+                    const int row_begin = offsets[i] + dspark_skip[i];
+                    const int row_end = offsets[i + 1];
+                    commit_lanes.push_back({
+                        &*sess.dspark_state,
+                        mx::slice(features, {row_begin, 0}, {row_end, features.shape(1)}),
+                        positions[i] + dspark_skip[i]
+                    });
                 }
                 if (sess.capture_targets) {
+                    const auto next =
+                        mx::slice(features, {offsets[i], 0}, {offsets[i + 1], features.shape(1)});
                     if (sess.dspark_state) {
                         sess.capture = Ernie55Capture{positions[i], next};
                     } else {
@@ -503,6 +540,9 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                                     : Ernie55Capture{positions[i], next};
                     }
                 }
+            }
+            if (!commit_lanes.empty()) {
+                commit_context_cohort(cfg, *model.dspark, commit_lanes, draft_exact_lanes);
             }
         }
     }
@@ -548,16 +588,20 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
     for (size_t offset = 0;; offset += per_lane) {
         std::vector<PrefillLane> chunk;
         std::vector<size_t> active;
+        std::vector<size_t> remaining_after;
         bool more = false;
         for (size_t i = 0; i < lanes.size(); ++i) {
             const auto& lane = lanes[i];
             if (offset >= lane.tokens.size()) continue;
             const size_t count = std::min(per_lane, lane.tokens.size() - offset);
-            more |= offset + count < lane.tokens.size();
+            const size_t rem = lane.tokens.size() - (offset + count);
+            more |= rem > 0;
             chunk.push_back({lane.session, lane.tokens.subspan(offset, count), lane.want_readout});
             active.push_back(i);
+            remaining_after.push_back(rem);
         }
-        const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes);
+        const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes,
+                                      false, nullptr, remaining_after);
         int start = 0;
         std::vector<Array> roots;
         for (size_t i = 0; i < chunk.size(); ++i) {
@@ -641,6 +685,8 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
     const auto logits = run_chunk(model, chunk, true, true, draft_exact_lanes, true, &captures);
     const auto targets = read_verify_targets(logits);
     std::vector<DsparkVerifyResult> results;
+    std::vector<DsparkCommitLane> commit_lanes;
+    commit_lanes.reserve(lanes.size());
     std::vector<Array> roots;
     int start = 0;
     for (const auto& [session, tokens, stop_ids] : lanes) {
@@ -658,12 +704,21 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
             res.next_anchor = res.emitted_tokens.back();
         }
         session->truncate(res.new_committed_len);
-        commit_accepted_prefix(model.config, *model.dspark, *session->dspark_state,
-                               mx::slice(captures, {start, 0}, {start + rows, captures.shape(1)}),
-                               base_pos, res, draft_exact_lanes);
-        session->collect_roots(roots);
+        if (res.kept_verify_rows > 0) {
+            commit_lanes.push_back({
+                &*session->dspark_state,
+                mx::slice(captures, {start, 0}, {start + res.kept_verify_rows, captures.shape(1)}),
+                base_pos
+            });
+        }
         results.push_back(std::move(res));
         start += rows;
+    }
+    if (!commit_lanes.empty()) {
+        commit_context_cohort(model.config, *model.dspark, commit_lanes, draft_exact_lanes);
+    }
+    for (const auto& [session, tokens, stop_ids] : lanes) {
+        session->collect_roots(roots);
     }
     vf::async_eval(roots);
     return results;

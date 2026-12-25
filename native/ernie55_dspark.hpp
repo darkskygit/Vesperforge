@@ -21,6 +21,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -95,6 +96,7 @@ struct Ernie55DsparkWeights {
     MhcContractWeights mhc_contract;  // model.mtp.mhc_contract
     Array norm;                       // [hidden_size] BF16
     Array markov_w1;                  // [dspark_markov_rank, vocab_size] BF16
+    std::optional<Array> markov_w1_t; // [vocab_size, dspark_markov_rank] BF16 (set by finish_weights)
     LinearWeight markov_w2;           // [vocab_size, dspark_markov_rank] BF16
     LinearWeight confidence_proj;     // [1, hidden_size + dspark_markov_rank] BF16
 
@@ -105,8 +107,21 @@ struct Ernie55DsparkWeights {
 
     void finish_weights() {
         std::vector<Array> roots;
-        roots.reserve(stages.size() * 2 + 1);
+        roots.reserve(stages.size() * 2 + 2);
         mhc_contract.pretranspose(roots);
+        if (!markov_w1_t) {
+            if (markov_w1.ndim() == 2) {
+                if (markov_w1.shape(0) <= 0 || markov_w1.shape(1) <= 0) {
+                    throw std::invalid_argument(
+                        "Ernie55DsparkWeights::finish_weights: markov_w1 dimensions must be positive");
+                }
+                markov_w1_t = mx::contiguous(mx::transpose(markov_w1, {1, 0}));
+                roots.push_back(*markov_w1_t);
+            } else if (markov_w1.ndim() != 0) {
+                throw std::invalid_argument(
+                    "Ernie55DsparkWeights::finish_weights: markov_w1 must be 2D [rank, vocab_size]");
+            }
+        }
         for (auto& stage : stages) {
             auto& attn = stage.attn;
             vf::bailing::pack_fp8_parts(attn.packed_qkv,
@@ -120,6 +135,9 @@ struct Ernie55DsparkWeights {
             mx::synchronize();
         }
         mhc_contract.hc_head_fn = Array(0.0f);
+        if (markov_w1_t) {
+            markov_w1 = Array(0.0f);
+        }
         for (auto& stage : stages) {
             stage.attn_mhc.mapping_proj = Array(0.0f);
             stage.mlp_mhc.mapping_proj = Array(0.0f);
@@ -127,9 +145,10 @@ struct Ernie55DsparkWeights {
     }
 
     size_t nbytes() const {
+        const size_t markov_w1_bytes = markov_w1_t ? markov_w1_t->nbytes() : markov_w1.nbytes();
         size_t total = feature_projection.nbytes() + feature_norm.nbytes() +
                        mhc_contract.nbytes() + norm.nbytes() +
-                       markov_w1.nbytes() + markov_w2.nbytes() +
+                       markov_w1_bytes + markov_w2.nbytes() +
                        confidence_proj.nbytes();
         for (const auto& s : stages) {
             total += s.nbytes();
@@ -213,6 +232,20 @@ struct Ernie55DsparkState {
         }
     }
 
+    // Advance logical token length for prefill rows guaranteed to be overwritten
+    // before the end of a multi-chunk prefill. Keeps COW marks intact.
+    void advance_overwritten(int count) {
+        if (count <= 0) {
+            return;
+        }
+        for (auto& ring : stage_rings) {
+            auto mark = ring.capture_mark();
+            mark.length += count;
+            ring.restore_mark(mark);
+        }
+        total_tokens += count;
+    }
+
     void reset() {
         total_tokens = 0;
         for (auto& ring : stage_rings) {
@@ -232,10 +265,27 @@ inline bool ernie55_dspark_fused_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+// VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK=0 disables skipping overwritten
+// multi-chunk prefill DSpark captures for stock comparison.
+inline bool ernie55_prefill_tail_dspark_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
+// VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT=0 disables multi-lane batched
+// DSpark context projection for stock comparison.
+inline bool ernie55_dspark_cohort_commit_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
 namespace dspark_detail {
 
 inline std::atomic<uint64_t> fold_mean_hits{0};
 inline std::atomic<uint64_t> add_multimax_readout_hits{0};
+inline std::atomic<uint64_t> prefill_tail_skipped_rows{0};
+inline std::atomic<uint64_t> cohort_commit_hits{0};
+inline std::atomic<uint64_t> markov_w1_t_hits{0};
 
 }  // namespace dspark_detail
 
@@ -245,6 +295,18 @@ inline uint64_t dspark_fold_mean_hit_count() noexcept {
 
 inline uint64_t dspark_add_multimax_readout_hit_count() noexcept {
     return dspark_detail::add_multimax_readout_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_prefill_tail_skipped_rows() noexcept {
+    return dspark_detail::prefill_tail_skipped_rows.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_cohort_commit_hit_count() noexcept {
+    return dspark_detail::cohort_commit_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_markov_w1_t_hit_count() noexcept {
+    return dspark_detail::markov_w1_t_hits.load(std::memory_order_relaxed);
 }
 
 // Fold 4-stream target hidden state [T, hc_mult, D] into [T, D] BF16 using
@@ -553,7 +615,8 @@ inline void commit_context(const Ernie55Config& cfg,
     if (start_pos != state.total_tokens) {
         throw std::logic_error("commit_context: start_pos must match state.total_tokens");
     }
-    if (start_pos + n_rows > cfg.max_position_embeddings) {
+    if (start_pos < 0 || start_pos > cfg.max_position_embeddings ||
+        n_rows > cfg.max_position_embeddings - start_pos) {
         throw std::length_error("commit_context: sequence exceeds max_position_embeddings");
     }
 
@@ -598,6 +661,154 @@ inline void commit_context(const Ernie55Config& cfg,
                            bool exact_lanes = true) {
     Array cat = concat_target_captures(layer_outputs, cfg);
     commit_context(cfg, w, state, cat, start_pos, exact_lanes);
+}
+
+struct DsparkCommitLane {
+    Ernie55DsparkState* state = nullptr;
+    Array captures_cat{0.0f};
+    int start_pos = 0;
+};
+
+// Commit multiple lanes' target captures in one batched feature_projection +
+// rms_norm + per-stage kv_proj + hca_kv_rms_norm_rope pass, reading each weight
+// once across all active lanes while preserving row-exact 0-ULP parity.
+inline void commit_context_cohort(const Ernie55Config& cfg,
+                                  const Ernie55DsparkWeights& w,
+                                  std::span<const DsparkCommitLane> lanes,
+                                  bool exact_lanes = true) {
+    if (cfg.dspark_num_stages <= 0 || lanes.empty()) {
+        return;
+    }
+    if (static_cast<int>(w.stages.size()) != cfg.dspark_num_stages) {
+        throw std::logic_error("commit_context_cohort: DSpark stage count mismatch");
+    }
+    const int expected_in =
+        static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+    struct ActiveLane {
+        Ernie55DsparkState* state;
+        Array tail_bf16;
+        int pos_base;
+        int keep;
+        int final_total;
+    };
+    std::vector<ActiveLane> active;
+    active.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.state ||
+            static_cast<int>(lane.state->stage_rings.size()) != cfg.dspark_num_stages) {
+            throw std::logic_error("commit_context_cohort: DSpark stage count mismatch");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].state == lane.state) {
+                throw std::invalid_argument("commit_context_cohort: duplicate DSpark state");
+            }
+        }
+        if (lane.captures_cat.ndim() != 2 || lane.captures_cat.shape(1) != expected_in) {
+            throw std::invalid_argument(
+                "commit_context_cohort: captures_cat must be [T, K * hidden_size]");
+        }
+        const int n_rows = lane.captures_cat.shape(0);
+        if (n_rows == 0) {
+            continue;
+        }
+        if (lane.start_pos != lane.state->total_tokens) {
+            throw std::logic_error(
+                "commit_context_cohort: start_pos must match state.total_tokens");
+        }
+        if (lane.start_pos < 0 || lane.start_pos > cfg.max_position_embeddings ||
+            n_rows > cfg.max_position_embeddings - lane.start_pos) {
+            throw std::length_error(
+                "commit_context_cohort: sequence exceeds max_position_embeddings");
+        }
+        const int ring_cap = lane.state->stage_rings[0].ring_size();
+        const int keep = std::min(n_rows, ring_cap);
+        const int src_base = n_rows - keep;
+        const int pos_base = lane.start_pos + src_base;
+        Array tail = (src_base == 0)
+            ? lane.captures_cat
+            : mx::slice(lane.captures_cat, {src_base, 0}, {n_rows, expected_in});
+        Array tail_bf16 =
+            tail.dtype() == mx::bfloat16 ? tail : mx::astype(tail, mx::bfloat16);
+        active.push_back({lane.state, std::move(tail_bf16), pos_base, keep,
+                          lane.start_pos + n_rows});
+    }
+    if (active.empty()) {
+        return;
+    }
+    bool can_batch_exact = exact_lanes;
+    if (!exact_lanes) {
+        bool has_affine = (w.feature_projection.format == WeightFormat::affine);
+        for (const auto& st : w.stages) {
+            const auto& kv_w = (st.attn.packed_qkv.out_dim != 0) ? st.attn.packed_qkv
+                                                                 : st.attn.linear_kv_proj;
+            if (kv_w.format == WeightFormat::affine) {
+                has_affine = true;
+                break;
+            }
+        }
+        bool all_sub_16 = true;
+        for (const auto& item : active) {
+            if (item.keep >= 16) {
+                all_sub_16 = false;
+                break;
+            }
+        }
+        can_batch_exact = !has_affine && all_sub_16;
+    }
+    if (active.size() == 1 || !ernie55_dspark_cohort_commit_enabled() ||
+        mx::default_device() != mx::Device::gpu || !can_batch_exact) {
+        for (const auto& lane : lanes) {
+            if (lane.captures_cat.shape(0) > 0) {
+                commit_context(cfg, w, *lane.state, lane.captures_cat, lane.start_pos,
+                               exact_lanes);
+            }
+        }
+        return;
+    }
+
+    std::vector<Array> tails;
+    tails.reserve(active.size());
+    int total_keep = 0;
+    for (const auto& item : active) {
+        total_keep += item.keep;
+    }
+    std::vector<int> commit_positions;
+    commit_positions.reserve(static_cast<size_t>(total_keep));
+    for (const auto& item : active) {
+        tails.push_back(item.tail_bf16);
+        for (int r = 0; r < item.keep; ++r) {
+            commit_positions.push_back(item.pos_base + r);
+        }
+    }
+
+    // Either exact_lanes is true or every lane has <16 rows without affine weights,
+    // so proj_exact=true matches serial commit_context at 0 ULP without FP8 dequantization.
+    constexpr bool proj_exact = true;
+    dspark_detail::cohort_commit_hits.fetch_add(1, std::memory_order_relaxed);
+    Array all_tails = mx::concatenate(tails, 0);
+    Array feat_proj = ernie55_linear(all_tails, w.feature_projection, proj_exact, mx::bfloat16);
+    Array feat = rms_norm(feat_proj, w.feature_norm, cfg.rms_norm_eps, mx::bfloat16);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& sa = w.stages[static_cast<size_t>(s)].attn;
+        Array kv_proj = ernie55_project_kv(feat, sa.packed_qkv, sa.linear_kv_proj,
+                                           cfg.q_lora_rank, proj_exact);
+        Array kv_rot = hca_kv_rms_norm_rope(
+            kv_proj, sa.kv_layernorm, plain_freqs, commit_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
+        int row_off = 0;
+        for (const auto& item : active) {
+            Array lane_kv = mx::slice(kv_rot, {row_off, 0}, {row_off + item.keep, cfg.head_dim});
+            item.state->stage_rings[static_cast<size_t>(s)].write_rows(item.pos_base, lane_kv);
+            row_off += item.keep;
+        }
+    }
+    for (const auto& item : active) {
+        item.state->total_tokens = item.final_total;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -760,10 +971,20 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
     if (anchor_token >= static_cast<uint32_t>(cfg.vocab_size)) {
         throw std::out_of_range("propose_dspark_block: anchor_token out of vocab range");
     }
-    if (w.markov_w1.ndim() != 2 ||
-        w.markov_w1.shape(0) != cfg.dspark_markov_rank ||
-        w.markov_w1.shape(1) != cfg.vocab_size) {
-        throw std::invalid_argument("propose_dspark_block: markov_w1 must be [rank, vocab_size]");
+    bool has_markov_w1_t = false;
+    if (w.markov_w1_t.has_value()) {
+        if (w.markov_w1_t->ndim() != 2 ||
+            w.markov_w1_t->shape(0) != cfg.vocab_size ||
+            w.markov_w1_t->shape(1) != cfg.dspark_markov_rank) {
+            throw std::invalid_argument(
+                "propose_dspark_block: markov_w1_t must be [vocab_size, rank]");
+        }
+        has_markov_w1_t = true;
+    } else if (w.markov_w1.ndim() != 2 ||
+               w.markov_w1.shape(0) != cfg.dspark_markov_rank ||
+               w.markov_w1.shape(1) != cfg.vocab_size) {
+        throw std::invalid_argument(
+            "propose_dspark_block: markov_w1 must be [rank, vocab_size]");
     }
     if (w.markov_w2.out_dim != cfg.vocab_size || w.markov_w2.in_dim != cfg.dspark_markov_rank) {
         throw std::invalid_argument("propose_dspark_block: markov_w2 must be [vocab_size, rank]");
@@ -869,8 +1090,14 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         step_readouts.reserve(static_cast<size_t>(gamma));
 
         for (int j = 0; j < gamma; ++j) {
-            Array e_col = mx::take(w.markov_w1, prev_tok_gpu, 1);  // [rank, 1]
-            Array e_j = mx::transpose(e_col, {1, 0});              // [1, rank]
+            Array e_j(0.0f);
+            if (has_markov_w1_t) {
+                dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                e_j = mx::take(*w.markov_w1_t, prev_tok_gpu, 0);  // [1, rank]
+            } else {
+                Array e_col = mx::take(w.markov_w1, prev_tok_gpu, 1);  // [rank, 1]
+                e_j = mx::transpose(e_col, {1, 0});                    // [1, rank]
+            }
             if (e_j.dtype() != mx::bfloat16) {
                 e_j = mx::astype(e_j, mx::bfloat16);
             }
@@ -966,7 +1193,13 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         for (int j = 0; j < gamma; ++j) {
             int32_t prev_i32 = static_cast<int32_t>(prev_tok);
             Array prev_arr = detail::make_int32_array(&prev_i32, {1});
-            Array e_j = mx::transpose(mx::take(w.markov_w1, prev_arr, 1), {1, 0});
+            Array e_j(0.0f);
+            if (has_markov_w1_t) {
+                dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                e_j = mx::take(*w.markov_w1_t, prev_arr, 0);
+            } else {
+                e_j = mx::transpose(mx::take(w.markov_w1, prev_arr, 1), {1, 0});
+            }
             if (e_j.dtype() != mx::bfloat16) {
                 e_j = mx::astype(e_j, mx::bfloat16);
             }
@@ -1207,27 +1440,6 @@ inline DsparkVerifyResult verify_dspark_sampled(const std::vector<uint32_t>& dra
     std::mt19937_64 rng(seed);
     return verify_dspark_sampled(draft_tokens, draft_logits, target_logits,
                                  temperature, base_pos, rng);
-}
-
-// Commit only the accepted prefix rows [0, verify.kept_verify_rows) from the target verify
-// pass into DSpark context rings without re-running the target model.
-inline void commit_accepted_prefix(const Ernie55Config& cfg,
-                                   const Ernie55DsparkWeights& w,
-                                   Ernie55DsparkState& state,
-                                   const Array& target_captures_cat,
-                                   int base_pos,
-                                   const DsparkVerifyResult& verify,
-                                   bool exact_lanes = true) {
-    if (verify.kept_verify_rows <= 0) {
-        return;
-    }
-    if (target_captures_cat.ndim() != 2 ||
-        target_captures_cat.shape(0) < verify.kept_verify_rows) {
-        throw std::invalid_argument("commit_accepted_prefix: insufficient capture rows");
-    }
-    Array accepted_caps = mx::slice(
-        target_captures_cat, {0, 0}, {verify.kept_verify_rows, target_captures_cat.shape(1)});
-    commit_context(cfg, w, state, accepted_caps, base_pos, exact_lanes);
 }
 
 }  // namespace vf::ernie55

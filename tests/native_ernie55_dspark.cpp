@@ -1,8 +1,9 @@
 // Build on Apple silicon with MLX_ROOT set.
 // clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_dspark.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_dspark.cpp native/ernie55.cpp \
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_dspark
 
+#include "ernie55.hpp"
 #include "ernie55_dspark.hpp"
 
 #include <algorithm>
@@ -1005,9 +1006,11 @@ void test_greedy_and_sampled_verify() {
         check(static_cast<int>(vres.emitted_tokens.size()) == want_acc + 1, "test4: emitted count mismatch");
 
         // Zero-rerun commit of accepted prefix [anchor, accepted_0 .. accepted_{want_acc-1}].
-        commit_accepted_prefix(cfg, f.dspark, spec_state, verify_caps, base_pos, vres, true);
+        Array accepted_caps = mx::slice(
+            verify_caps, {0, 0}, {vres.kept_verify_rows, verify_caps.shape(1)});
+        commit_context(cfg, f.dspark, spec_state, accepted_caps, base_pos, true);
         check(spec_state.committed_length() == vres.new_committed_len,
-              "test4: spec_state length mismatch after commit_accepted_prefix");
+              "test4: spec_state length mismatch after accepted prefix commit");
 
         // Non-speculative ground-truth reference: step token by token.
         uint32_t cur_tok = anchor;
@@ -1830,6 +1833,935 @@ void test_dspark_fused_fold_and_readout_0ulp_and_guards() {
     std::cout << "[PASS] test_dspark_fused_fold_and_readout_0ulp_and_guards\n";
 }
 
+Ernie55Model make_mini_e2e_dspark_model(int max_pos = 4096) {
+    Ernie55Config cfg = make_mini_dspark_config();
+    cfg.max_position_embeddings = max_pos;
+    cfg.hybrid_mla_num_attention_heads = 4;
+    cfg.hybrid_mla_num_key_value_heads = 4;
+    cfg.hybrid_mla_q_lora_rank = 64;
+    cfg.hybrid_mla_kv_lora_rank = 64;
+    cfg.hybrid_mla_qk_nope_head_dim = 32;
+    cfg.hybrid_mla_qk_rope_head_dim = 32;
+    cfg.hybrid_mla_v_head_dim = 32;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 4;
+    cfg.validate();
+
+    Ernie55Model model(cfg, true);
+    uint32_t seed = 4242u;
+    auto load = [&](const std::string& name, const mx::Shape& shape,
+                    mx::Dtype dtype = mx::bfloat16, float amp = 0.2f) {
+        Array t = (dtype == mx::float32) ? make_f32(shape, seed++, amp)
+                                         : make_bf16(shape, seed++, amp);
+        model.load_tensor(name, std::move(t));
+    };
+    auto load_pos = [&](const std::string& name, const mx::Shape& shape) {
+        model.load_tensor(name, make_pos_bf16(shape, seed++));
+    };
+    auto load_mix = [&](const std::string& prefix) {
+        load(prefix + "mapping_proj.weight", {cfg.mhc_flat_dim(), cfg.mhc_proj_dim()}, mx::float32, 0.1f);
+        load(prefix + "alpha_pre", {1}, mx::float32, 0.2f);
+        load(prefix + "alpha_post", {1}, mx::float32, 0.2f);
+        load(prefix + "alpha_res", {1}, mx::float32, 0.2f);
+        load(prefix + "bias", {cfg.mhc_proj_dim()}, mx::float32, 0.1f);
+    };
+    auto load_moe = [&](const std::string& prefix, int layer_idx, bool draft) {
+        const std::string p = prefix + "block_sparse_moe.";
+        load(p + "gate.weight", {cfg.n_routed_experts, cfg.hidden_size});
+        load(p + "gate.weight_1", {cfg.n_routed_experts, cfg.hidden_size});
+        load(p + "e_score_correction_bias", {cfg.n_routed_experts}, mx::float32, 0.1f);
+        load(p + "gate.routed_scaling_factor_param", {cfg.n_routed_experts}, mx::float32, 0.3f);
+        load(p + "fc1_latent_proj.weight", {cfg.moe_latent_size, cfg.hidden_size});
+        load(p + "fc2_latent_proj.weight", {cfg.hidden_size, cfg.moe_latent_size});
+        load_pos(p + "latent_norm.weight", {cfg.moe_latent_size});
+        load(p + "shared_experts.w1.weight", {cfg.moe_intermediate_size, cfg.hidden_size});
+        load(p + "shared_experts.w2.weight", {cfg.hidden_size, cfg.moe_intermediate_size});
+        load(p + "shared_experts.w3.weight", {cfg.moe_intermediate_size, cfg.hidden_size});
+        auto b1 = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, seed++);
+        auto b2 = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_latent_size, cfg.moe_intermediate_size, seed++);
+        auto b3 = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, seed++);
+        model.load_expert_bank(layer_idx, 0, b1.packed, b1.scales, draft);
+        model.load_expert_bank(layer_idx, 1, b2.packed, b2.scales, draft);
+        model.load_expert_bank(layer_idx, 2, b3.packed, b3.scales, draft);
+    };
+
+    const int d = cfg.hidden_size;
+    load("model.embed_tokens.weight", {cfg.vocab_size, d});
+    load("model.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32, 0.1f);
+    load("model.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32, 0.1f);
+    load("model.mhc_contract.hc_head_scale", {1}, mx::float32, 0.3f);
+    load_pos("model.norm.weight", {d});
+    load("lm_head.weight", {cfg.vocab_size, d});
+    const float r_vals[4] = {15.625f, 15.9375f, 8.75f, 0.3671875f};
+    const float t_vals[4] = {-0.1337890625f, 0.279296875f, -0.09765625f, -0.0301513671875f};
+    model.load_tensor("model.lm_head.multimax_ranges", mx::astype(Array(r_vals, {4}, mx::float32), mx::bfloat16));
+    model.load_tensor("model.lm_head.multimax_ts", mx::astype(Array(t_vals, {4}, mx::float32), mx::bfloat16));
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        const std::string a = p + "self_attn.";
+        const std::string c = a + "core_attention.";
+        load_mix(p + "self_attention_hyper_connection.");
+        load_mix(p + "mlp_hyper_connection.");
+        load_pos(p + "input_layernorm.weight", {d});
+        load_pos(p + "post_attention_layernorm.weight", {d});
+        if (cfg.is_mla_layer(l)) {
+            const int mh = cfg.hybrid_mla_num_attention_heads;
+            const int mql = cfg.hybrid_mla_q_lora_rank;
+            const int mkvl = cfg.hybrid_mla_kv_lora_rank;
+            const int mnope = cfg.hybrid_mla_qk_nope_head_dim;
+            const int mrope = cfg.hybrid_mla_qk_rope_head_dim;
+            const int mv = cfg.hybrid_mla_v_head_dim;
+            load(a + "vha_postmix_U", {mh, cfg.vha_rank});
+            load(a + "vha_postmix_V", {mh, cfg.vha_rank});
+            load(a + "gate_proj.weight", {mh * mv, mql});
+            load(a + "o_proj.weight", {d, mh * mv});
+            load(a + "q_a_proj.weight", {mql, d});
+            load_pos(a + "q_a_layernorm.weight", {mql});
+            load(a + "q_b_proj.weight", {mh * (mnope + mrope), mql});
+            load(a + "kv_a_proj_with_mqa.weight", {mkvl + mrope, d});
+            load_pos(a + "kv_a_layernorm.weight", {mkvl});
+            load(a + "kv_b_proj.weight", {mh * (mnope + mv), mkvl});
+            load(c + "softmax_offset", {mh}, mx::float32, 0.3f);
+            load(c + "indexer.wq_b.weight", {cfg.index_n_heads * cfg.index_head_dim, mql});
+            load(c + "indexer.wk.weight", {cfg.index_head_dim, d});
+            load_pos(c + "indexer.k_norm.weight", {cfg.index_head_dim});
+            load(c + "indexer.k_norm.bias", {cfg.index_head_dim});
+            load(c + "indexer.weights_proj.weight", {cfg.index_n_heads, d});
+        } else {
+            load(a + "vha_postmix_U", {cfg.num_attention_heads, cfg.vha_rank});
+            load(a + "vha_postmix_V", {cfg.num_attention_heads, cfg.vha_rank});
+            load(a + "gate_proj.weight", {cfg.hca_o_group_total_out_dim(), cfg.q_lora_rank});
+            load(a + "o_proj.weight", {d, cfg.hca_o_group_total_out_dim()});
+            load(a + "linear_q_down_proj.weight", {cfg.q_lora_rank, d});
+            load_pos(a + "q_layernorm.weight", {cfg.q_lora_rank});
+            load(a + "linear_q_up_proj.weight", {cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank});
+            load(a + "linear_kv_proj.weight", {cfg.head_dim, d});
+            load_pos(a + "kv_layernorm.weight", {cfg.head_dim});
+            load(c + "attn_sink", {cfg.num_attention_heads}, mx::float32, 0.5f);
+            load(c + "compressor.ape", {cfg.compress_ratios[static_cast<size_t>(l)], cfg.head_dim});
+            load(c + "compressor.linear_wgate.weight", {cfg.head_dim, cfg.head_dim});
+            load(c + "compressor.linear_wkv.weight", {cfg.head_dim, cfg.head_dim});
+            load_pos(c + "compressor.norm.weight", {cfg.head_dim});
+            load(a + "linear_o_group_proj", {cfg.hca_o_group_total_out_dim(), cfg.hca_o_group_in_dim()});
+        }
+        if (cfg.is_moe_layer(l)) {
+            load_moe(p, l, false);
+        } else {
+            load(p + "mlp.gate_proj.weight", {cfg.intermediate_size, d});
+            load(p + "mlp.up_proj.weight", {cfg.intermediate_size, d});
+            load(p + "mlp.down_proj.weight", {d, cfg.intermediate_size});
+        }
+    }
+
+    const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * d;
+    load("model.mtp.feature_projection.weight", {d, cap_dim});
+    load_pos("model.mtp.feature_norm.weight", {d});
+    load("model.mtp.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32, 0.1f);
+    load("model.mtp.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32, 0.1f);
+    load("model.mtp.mhc_contract.hc_head_scale", {1}, mx::float32, 0.3f);
+    load_pos("model.mtp.norm.weight", {d});
+    load("model.mtp.markov_head.markov_w1.weight", {cfg.dspark_markov_rank, cfg.vocab_size});
+    load("model.mtp.markov_head.markov_w2.weight", {cfg.vocab_size, cfg.dspark_markov_rank});
+    load("model.mtp.confidence_head.projection.weight", {1, d + cfg.dspark_markov_rank});
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string p = "model.mtp." + std::to_string(s) + ".";
+        const std::string a = p + "self_attn.";
+        const std::string c = a + "core_attention.";
+        load_mix(p + "self_attention_hyper_connection.");
+        load_mix(p + "mlp_hyper_connection.");
+        load_pos(p + "input_layernorm.weight", {d});
+        load_pos(p + "post_attention_layernorm.weight", {d});
+        load(a + "linear_q_down_proj.weight", {cfg.q_lora_rank, d});
+        load_pos(a + "q_layernorm.weight", {cfg.q_lora_rank});
+        load(a + "linear_q_up_proj.weight", {cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank});
+        load(a + "linear_kv_proj.weight", {cfg.head_dim, d});
+        load_pos(a + "kv_layernorm.weight", {cfg.head_dim});
+        load(c + "attn_sink", {cfg.num_attention_heads}, mx::float32, 0.5f);
+        load(a + "vha_postmix_U", {cfg.num_attention_heads, cfg.vha_rank});
+        load(a + "vha_postmix_V", {cfg.num_attention_heads, cfg.vha_rank});
+        load(a + "linear_o_group_proj", {cfg.hca_o_group_total_out_dim(), cfg.hca_o_group_in_dim()});
+        load(a + "gate_proj.weight", {cfg.hca_o_group_total_out_dim(), cfg.q_lora_rank});
+        load(a + "o_proj.weight", {d, cfg.hca_o_group_total_out_dim()});
+        load_moe(p, s, true);
+    }
+    model.finish_weights();
+    return model;
+}
+
+std::vector<int32_t> make_token_seq(int len, int vocab, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int32_t> dist(0, vocab - 1);
+    std::vector<int32_t> out(static_cast<size_t>(len));
+    for (int32_t& t : out) t = dist(rng);
+    return out;
+}
+
+void test_prefill_tail_trim_and_capture_targets_0ulp() {
+    auto model = make_mini_e2e_dspark_model(4096);
+    check(model.dspark.has_value() && model.dspark->markov_w1_t.has_value() &&
+              model.dspark->markov_w1.ndim() == 0,
+          "tail_trim: finish_weights must pretranspose markov_w1 and release original");
+
+    // 1. Single-lane multi-chunk prefill across all ring_cap boundary lengths.
+    for (int len : {1, 143, 144, 145, 256, 300, 1100, 2048}) {
+        const auto toks = make_token_seq(len, model.config.vocab_size, 7000u + static_cast<uint32_t>(len));
+        Ernie55Session sess_opt(model);
+        Ernie55Session sess_ref(model);
+        Array logits_opt(0.0f), logits_ref(0.0f);
+        uint64_t skipped_opt = 0, skipped_ref = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "1");
+            const uint64_t s0 = dspark_prefill_tail_skipped_rows();
+            logits_opt = forward_prefill(model, sess_opt, toks, vf::precision::exact, false, true);
+            skipped_opt = dspark_prefill_tail_skipped_rows() - s0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
+            const uint64_t s0 = dspark_prefill_tail_skipped_rows();
+            logits_ref = forward_prefill(model, sess_ref, toks, vf::precision::exact, false, true);
+            skipped_ref = dspark_prefill_tail_skipped_rows() - s0;
+        }
+        check(skipped_ref == 0, "tail_trim: ENV=0 must skip 0 rows");
+        if (len <= 1024) {
+            check(skipped_opt == 0u, "tail_trim: single-chunk prefill must skip 0 rows");
+        } else if (len == 1100) {
+            // Chunk 0 has 1024 rows and rem=76 < 144, so keep=68 and skip=956.
+            check(skipped_opt == 956u, "tail_trim: L=1100 W=1 must skip exact 956 rows in chunk 0");
+        } else if (len == 2048) {
+            check(skipped_opt == 1024u, "tail_trim: L=2048 W=1 must skip exact 1024 rows in chunk 0");
+        }
+        check(bytes_equal_dspark(logits_opt, logits_ref), "tail_trim: single-lane logits 0-ULP");
+        check(sess_opt.dspark_state->committed_length() == len &&
+                  sess_ref.dspark_state->committed_length() == len,
+              "tail_trim: committed_length mismatch");
+        for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(sess_opt.dspark_state->stage_rings[idx].length() ==
+                      sess_ref.dspark_state->stage_rings[idx].length(),
+                  "tail_trim: ring length mismatch");
+            check(bytes_equal_dspark(sess_opt.dspark_state->stage_rings[idx].ring_array(),
+                                     sess_ref.dspark_state->stage_rings[idx].ring_array()),
+                  "tail_trim: ring_array must match stock at 0-ULP");
+        }
+        if (len == 1100) {
+            // Full slack rollback (len - 16) after partial cross-chunk trim must match baseline at 0 ULP.
+            sess_opt.truncate(len - 16);
+            sess_ref.truncate(len - 16);
+            for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(
+                          sess_opt.dspark_state->stage_rings[idx].read_recent_chronological(128),
+                          sess_ref.dspark_state->stage_rings[idx].read_recent_chronological(128)),
+                      "tail_trim: L=1100 full-slack truncate(len-16) must match at 0-ULP");
+            }
+        }
+        if (len == 2048) {
+            DsparkProposeOptions opts;
+            opts.return_step_logits = true;
+            auto p_opt = propose_dspark_block(
+                model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+                *sess_opt.dspark_state, static_cast<uint32_t>(toks.back()), opts);
+            auto p_ref = propose_dspark_block(
+                model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+                *sess_ref.dspark_state, static_cast<uint32_t>(toks.back()), opts);
+            check(p_opt.draft_tokens == p_ref.draft_tokens &&
+                      bytes_equal_dspark(*p_opt.step_logits, *p_ref.step_logits),
+                  "tail_trim: post-prefill propose_dspark_block must match at 0-ULP");
+
+            // Check capture_mark -> advance -> restore_mark -> truncate consistency after tail-trimmed prefill.
+            const auto mark_opt = sess_opt.capture_mark();
+            const auto mark_ref = sess_ref.capture_mark();
+            const auto extra = make_token_seq(5, model.config.vocab_size, 7999u);
+            (void)forward_prefill(model, sess_opt, extra, vf::precision::exact, false, true);
+            (void)forward_prefill(model, sess_ref, extra, vf::precision::exact, false, true);
+            sess_opt.restore_mark(mark_opt);
+            sess_ref.restore_mark(mark_ref);
+            check(sess_opt.dspark_state->committed_length() == len &&
+                      sess_ref.dspark_state->committed_length() == len,
+                  "tail_trim: restore_mark length mismatch");
+            sess_opt.truncate(len - 5);
+            sess_ref.truncate(len - 5);
+            for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(
+                          sess_opt.dspark_state->stage_rings[idx].read_recent_chronological(128),
+                          sess_ref.dspark_state->stage_rings[idx].read_recent_chronological(128)),
+                      "tail_trim: post-truncate chronological window must match at 0-ULP");
+            }
+        }
+    }
+
+    // 1b. Live COW savepoint spanning advance_overwritten with position > 0 continuation.
+    {
+        const auto prefix = make_token_seq(50, model.config.vocab_size, 8050u);
+        const auto cont = make_token_seq(2048, model.config.vocab_size, 8051u);
+        Ernie55Session sess_opt(model);
+        Ernie55Session sess_ref(model);
+        (void)forward_prefill(model, sess_opt, prefix, vf::precision::exact, false, true);
+        (void)forward_prefill(model, sess_ref, prefix, vf::precision::exact, false, true);
+
+        const auto live_mark_opt = sess_opt.capture_mark();
+        const auto live_mark_ref = sess_ref.capture_mark();
+        std::vector<Array> snap_rings;
+        for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+            snap_rings.push_back(mx::copy(sess_opt.dspark_state->stage_rings[static_cast<size_t>(s)].ring_array()));
+        }
+        mx::eval(snap_rings);
+
+        uint64_t skipped_cont = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "1");
+            const uint64_t s0 = dspark_prefill_tail_skipped_rows();
+            (void)forward_prefill(model, sess_opt, cont, vf::precision::exact, false, true);
+            skipped_cont = dspark_prefill_tail_skipped_rows() - s0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
+            (void)forward_prefill(model, sess_ref, cont, vf::precision::exact, false, true);
+        }
+        check(skipped_cont == 1024u, "tail_trim: position>0 continuation must skip exact 1024 rows");
+        check(sess_opt.dspark_state->committed_length() == 2098 &&
+                  sess_ref.dspark_state->committed_length() == 2098,
+              "tail_trim: position>0 continuation committed length mismatch");
+        for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(sess_opt.dspark_state->stage_rings[idx].ring_array(),
+                                     sess_ref.dspark_state->stage_rings[idx].ring_array()),
+                  "tail_trim: position>0 continuation ring_array must match stock at 0-ULP");
+        }
+        sess_opt.restore_mark(live_mark_opt);
+        sess_ref.restore_mark(live_mark_ref);
+        check(sess_opt.dspark_state->committed_length() == 50,
+              "tail_trim: live COW restore_mark length mismatch");
+        for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(sess_opt.dspark_state->stage_rings[idx].ring_array(), snap_rings[idx]),
+                  "tail_trim: live COW savepoint ring must be untouched after advance_overwritten");
+        }
+    }
+
+    // 1c. Non-exact prefill (exact_prefill=false) keeps M=stock_keep on partial chunks so GEMM tiling matches stock at 0 ULP.
+    for (int len : {1160, 1150}) {
+        // L=1160 yields keep=8 and L=1150 yields keep=18, both align to stock_keep=144 and skip 1024-144=880 rows.
+        const auto toks = make_token_seq(len, model.config.vocab_size, 8075u + static_cast<uint32_t>(len));
+        Ernie55Session sess_opt(model);
+        Ernie55Session sess_ref(model);
+        uint64_t skipped_non_exact = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "1");
+            const uint64_t s0 = dspark_prefill_tail_skipped_rows();
+            (void)forward_prefill(model, sess_opt, toks, vf::precision::exact, false, false);
+            skipped_non_exact = dspark_prefill_tail_skipped_rows() - s0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
+            (void)forward_prefill(model, sess_ref, toks, vf::precision::exact, false, false);
+        }
+        check(skipped_non_exact == 880u,
+              "tail_trim: exact_prefill=false partial chunk must keep stock_keep=144 and skip 880 rows");
+        for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(sess_opt.dspark_state->stage_rings[idx].ring_array(),
+                                     sess_ref.dspark_state->stage_rings[idx].ring_array()),
+                  "tail_trim: exact_prefill=false partial chunk guard must match stock at 0-ULP");
+        }
+    }
+
+    // 2. Ragged W=4 cohort prefill [2048, 300, 145, 50].
+    {
+        const std::array<int, 4> lens = {2048, 300, 145, 50};
+        std::array<std::vector<int32_t>, 4> seqs;
+        for (size_t i = 0; i < 4; ++i) {
+            seqs[i] = make_token_seq(lens[i], model.config.vocab_size, 8100u + static_cast<uint32_t>(i));
+        }
+        std::vector<Ernie55Session> s_opt, s_ref;
+        s_opt.reserve(4);
+        s_ref.reserve(4);
+        for (size_t i = 0; i < 4; ++i) {
+            s_opt.emplace_back(model);
+            s_ref.emplace_back(model);
+        }
+        std::vector<PrefillLane> l_opt, l_ref;
+        for (size_t i = 0; i < 4; ++i) {
+            l_opt.push_back({&s_opt[i], seqs[i], true});
+            l_ref.push_back({&s_ref[i], seqs[i], true});
+        }
+        Array out_opt(0.0f), out_ref(0.0f);
+        uint64_t skipped_opt = 0, cohort_hits_opt = 0;
+        {
+            ScopedEnvVarDspark e1("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "1");
+            ScopedEnvVarDspark e2("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t sk0 = dspark_prefill_tail_skipped_rows();
+            const uint64_t ch0 = dspark_cohort_commit_hit_count();
+            out_opt = forward_prefill_cohort(model, l_opt, vf::precision::exact, false, true);
+            skipped_opt = dspark_prefill_tail_skipped_rows() - sk0;
+            cohort_hits_opt = dspark_cohort_commit_hit_count() - ch0;
+        }
+        {
+            ScopedEnvVarDspark e1("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
+            ScopedEnvVarDspark e2("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            const uint64_t sk0 = dspark_prefill_tail_skipped_rows();
+            const uint64_t ch0 = dspark_cohort_commit_hit_count();
+            out_ref = forward_prefill_cohort(model, l_ref, vf::precision::exact, false, true);
+            check(dspark_prefill_tail_skipped_rows() == sk0 &&
+                      dspark_cohort_commit_hit_count() == ch0,
+                  "tail_trim: ragged ENV=0 must record 0 skips and 0 cohort hits");
+        }
+        // Lane 0 skips 7*256=1792 rows, Lane 1 skips 256-(144-44)=156 rows in chunk 0, Lanes 2 and 3 skip 0.
+        check(skipped_opt == 1948u, "tail_trim: ragged W=4 must skip exact 1948 overwritten rows");
+        check(cohort_hits_opt == 1u, "tail_trim: ragged W=4 chunk 0 must hit cohort commit once");
+        check(bytes_equal_dspark(out_opt, out_ref), "tail_trim: ragged W=4 logits must match at 0-ULP");
+        for (size_t i = 0; i < 4; ++i) {
+            check(s_opt[i].dspark_state->committed_length() == lens[i] &&
+                      s_ref[i].dspark_state->committed_length() == lens[i],
+                  "tail_trim: ragged W=4 committed length mismatch");
+            for (int s = 0; s < model.config.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(s_opt[i].dspark_state->stage_rings[idx].ring_array(),
+                                         s_ref[i].dspark_state->stage_rings[idx].ring_array()),
+                      "tail_trim: ragged W=4 ring_array must match stock at 0-ULP");
+            }
+        }
+    }
+
+    // 3. capture_targets=true debug session must retain full chunk capture.
+    {
+        const auto toks = make_token_seq(1200, model.config.vocab_size, 8200u);
+        Ernie55Session dbg_opt(model, true);
+        Ernie55Session dbg_ref(model, true);
+        {
+            ScopedEnvVarDspark e1("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "1");
+            (void)forward_prefill(model, dbg_opt, toks, vf::precision::exact, false, true);
+        }
+        {
+            ScopedEnvVarDspark e1("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
+            (void)forward_prefill(model, dbg_ref, toks, vf::precision::exact, false, true);
+        }
+        check(dbg_opt.capture.has_value() && dbg_ref.capture.has_value() &&
+                  dbg_opt.capture->start == dbg_ref.capture->start &&
+                  bytes_equal_dspark(dbg_opt.capture->rows, dbg_ref.capture->rows),
+              "tail_trim: capture_targets=true must preserve full capture at 0-ULP");
+    }
+
+    std::cout << "[PASS] test_prefill_tail_trim_and_capture_targets_0ulp\n";
+}
+
+void test_cohort_commit_verify_0ulp_and_guards() {
+    auto model = make_mini_e2e_dspark_model(4096);
+    const auto& cfg = model.config;
+
+    // 1. Real W=4 forward_dspark_verify batched cohort commit vs ENV=0 serial commit.
+    {
+        std::vector<Ernie55Session> s_opt, s_ref;
+        s_opt.reserve(4);
+        s_ref.reserve(4);
+        std::array<std::vector<int32_t>, 4> prompts;
+        std::array<std::vector<int32_t>, 4> verify_toks;
+        for (size_t i = 0; i < 4; ++i) {
+            s_opt.emplace_back(model);
+            s_ref.emplace_back(model);
+            prompts[i] = make_token_seq(20 + static_cast<int>(i) * 7, cfg.vocab_size, 8300u + static_cast<uint32_t>(i));
+            (void)forward_prefill(model, s_opt[i], prompts[i], vf::precision::exact, false, true);
+            (void)forward_prefill(model, s_ref[i], prompts[i], vf::precision::exact, false, true);
+            auto prop = propose_dspark_block(
+                cfg, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+                *s_opt[i].dspark_state, static_cast<uint32_t>(prompts[i].back()));
+            verify_toks[i].push_back(prompts[i].back());
+            for (size_t j = 0; j < std::min<size_t>(prop.draft_tokens.size(), 2 + i); ++j) {
+                verify_toks[i].push_back(static_cast<int32_t>(prop.draft_tokens[j]));
+            }
+        }
+        std::vector<VerifyLane> v_opt, v_ref;
+        for (size_t i = 0; i < 4; ++i) {
+            v_opt.push_back({&s_opt[i], verify_toks[i]});
+            v_ref.push_back({&s_ref[i], verify_toks[i]});
+        }
+        std::vector<DsparkVerifyResult> r_opt, r_ref;
+        uint64_t hits_opt = 0, hits_ref = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            r_opt = forward_dspark_verify(model, v_opt, vf::precision::exact, true);
+            hits_opt = dspark_cohort_commit_hit_count() - h0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            r_ref = forward_dspark_verify(model, v_ref, vf::precision::exact, true);
+            hits_ref = dspark_cohort_commit_hit_count() - h0;
+        }
+        check(hits_opt == 1u && hits_ref == 0u,
+              "cohort_verify: W=4 verify must record 1 cohort hit (0 when ENV=0)");
+        for (size_t i = 0; i < 4; ++i) {
+            check(r_opt[i].emitted_tokens == r_ref[i].emitted_tokens &&
+                      r_opt[i].new_committed_len == r_ref[i].new_committed_len,
+                  "cohort_verify: verify results mismatch");
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(s_opt[i].dspark_state->stage_rings[idx].ring_array(),
+                                         s_ref[i].dspark_state->stage_rings[idx].ring_array()),
+                      "cohort_verify: W=4 verify ring_array must match serial at 0-ULP");
+            }
+        }
+    }
+
+    // 2. Guards: empty lanes (rows==0), single lane (W=1), CPU fallback, FP32 dtype, strided view.
+    {
+        const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+        Ernie55DsparkState st0(cfg), st1(cfg), st0_ref(cfg), st1_ref(cfg);
+        Array empty_cap = mx::zeros({0, cap_dim}, mx::bfloat16);
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            std::array<DsparkCommitLane, 2> empty_lanes = {
+                DsparkCommitLane{&st0, empty_cap, 0},
+                DsparkCommitLane{&st1, empty_cap, 0}
+            };
+            commit_context_cohort(cfg, *model.dspark, empty_lanes, true);
+            check(dspark_cohort_commit_hit_count() == h0 && st0.committed_length() == 0,
+                  "cohort_guards: rows==0 must no-op with 0 hits");
+        }
+        // Single active lane (W=1) must record 0 cohort hits.
+        Array one_cap = make_bf16({3, cap_dim}, 8400u, 0.25f);
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            std::array<DsparkCommitLane, 1> single = {DsparkCommitLane{&st0, one_cap, 0}};
+            commit_context_cohort(cfg, *model.dspark, single, true);
+            check(dspark_cohort_commit_hit_count() == h0 && st0.committed_length() == 3,
+                  "cohort_guards: W=1 must use single-lane path with 0 cohort hits");
+        }
+        st0.reset();
+
+        // CPU device negative guard must fall back with 0 hits and match stock at 0 ULP.
+        Array c0_f32 = make_f32({4, cap_dim}, 8401u, 0.25f);
+        Array c1_src = make_bf16({8, cap_dim}, 8402u, 0.25f);
+        Array c1_strided = mx::slice(c1_src, {0, 0}, {8, cap_dim}, {2, 1});  // non-contiguous [4, cap_dim]
+        {
+            ScopedDeviceDspark cpu(mx::Device::cpu);
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+                const uint64_t h0 = dspark_cohort_commit_hit_count();
+                std::array<DsparkCommitLane, 2> cl = {
+                    DsparkCommitLane{&st0, c0_f32, 0},
+                    DsparkCommitLane{&st1, c1_strided, 0}
+                };
+                commit_context_cohort(cfg, *model.dspark, cl, true);
+                check(dspark_cohort_commit_hit_count() == h0,
+                      "cohort_guards: CPU device must fall back with 0 cohort hits");
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+                commit_context(cfg, *model.dspark, st0_ref, c0_f32, 0, true);
+                commit_context(cfg, *model.dspark, st1_ref, c1_strided, 0, true);
+            }
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(st0.stage_rings[idx].ring_array(), st0_ref.stage_rings[idx].ring_array()) &&
+                          bytes_equal_dspark(st1.stage_rings[idx].ring_array(), st1_ref.stage_rings[idx].ring_array()),
+                      "cohort_guards: CPU fallback must match stock at 0-ULP");
+            }
+        }
+        st0.reset();
+        st1.reset();
+        st0_ref.reset();
+        st1_ref.reset();
+
+        // GPU with non-default FP32 dtype + strided slice matches serial commit_context at 0-ULP.
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            std::array<DsparkCommitLane, 2> cl = {
+                DsparkCommitLane{&st0, c0_f32, 0},
+                DsparkCommitLane{&st1, c1_strided, 0}
+            };
+            commit_context_cohort(cfg, *model.dspark, cl, true);
+            check(dspark_cohort_commit_hit_count() == h0 + 1u,
+                  "cohort_guards: GPU FP32+strided cohort must record 1 hit");
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            commit_context(cfg, *model.dspark, st0_ref, c0_f32, 0, true);
+            commit_context(cfg, *model.dspark, st1_ref, c1_strided, 0, true);
+        }
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(st0.stage_rings[idx].ring_array(), st0_ref.stage_rings[idx].ring_array()) &&
+                      bytes_equal_dspark(st1.stage_rings[idx].ring_array(), st1_ref.stage_rings[idx].ring_array()),
+                  "cohort_guards: FP32 + strided cohort commit must match serial at 0-ULP");
+        }
+
+        // 2B-offset slice (ptr % 8 == 2) + mixed empty and over-ring_cap lanes at high start_pos.
+        {
+            Ernie55Config hi_cfg = cfg;
+            hi_cfg.max_position_embeddings = 1048576;
+            const int total_elems = 5 * cap_dim;
+            Array base_1d = make_bf16({1 + total_elems}, 8410u, 0.25f);
+            mx::eval(base_1d);
+            mx::synchronize();
+            Array off2_cap = mx::reshape(mx::slice(base_1d, {1}, {1 + total_elems}), {5, cap_dim});
+            mx::eval(off2_cap);
+            mx::synchronize();
+            const uintptr_t off2_ptr = reinterpret_cast<uintptr_t>(off2_cap.data<void>());
+            check(off2_cap.flags().row_contiguous && (off2_ptr % 8u) == 2u,
+                  "cohort_guards: 2B-offset slice must be row_contiguous with ptr%8==2");
+            Array over_cap = make_bf16({200, cap_dim}, 8411u, 0.25f);
+
+            std::vector<Ernie55DsparkState> m_opt, m_ref;
+            for (int i = 0; i < 4; ++i) {
+                m_opt.emplace_back(hi_cfg);
+                m_ref.emplace_back(hi_cfg);
+                m_opt[i].advance_overwritten(100000 + i * 17);
+                m_ref[i].advance_overwritten(100000 + i * 17);
+            }
+            std::array<DsparkCommitLane, 4> mix_lanes = {
+                DsparkCommitLane{&m_opt[0], empty_cap, 100000},
+                DsparkCommitLane{&m_opt[1], off2_cap, 100017},
+                DsparkCommitLane{&m_opt[2], empty_cap, 100034},
+                DsparkCommitLane{&m_opt[3], over_cap, 100051}
+            };
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+                const uint64_t h0 = dspark_cohort_commit_hit_count();
+                commit_context_cohort(hi_cfg, *model.dspark, mix_lanes, true);
+                check(dspark_cohort_commit_hit_count() == h0 + 1u,
+                      "cohort_guards: mixed {0,5,0,200} must hit cohort path once");
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+                commit_context(hi_cfg, *model.dspark, m_ref[1], off2_cap, 100017, true);
+                commit_context(hi_cfg, *model.dspark, m_ref[3], over_cap, 100051, true);
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                check(m_opt[i].committed_length() == m_ref[i].committed_length(),
+                      "cohort_guards: mixed {0,5,0,200} length mismatch");
+                for (int s = 0; s < hi_cfg.dspark_num_stages; ++s) {
+                    const auto idx = static_cast<size_t>(s);
+                    check(bytes_equal_dspark(m_opt[i].stage_rings[idx].ring_array(),
+                                             m_ref[i].stage_rings[idx].ring_array()),
+                          "cohort_guards: mixed {0,5,0,200} + 2B offset must match serial at 0-ULP");
+                }
+            }
+        }
+
+        // Parameter and bounds exception guards for commit_context_cohort.
+        {
+            auto check_throws_any = [](auto&& fn, const char* msg) {
+                bool threw = false;
+                try {
+                    fn();
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                check(threw, msg);
+            };
+            Ernie55DsparkState ex0(cfg), ex1(cfg);
+            Array ok_cap = make_bf16({2, cap_dim}, 8420u, 0.1f);
+            Array bad_width = make_bf16({2, cap_dim - 1}, 8421u, 0.1f);
+            check_throws_any([&]() {
+                std::array<DsparkCommitLane, 1> l = {DsparkCommitLane{nullptr, ok_cap, 0}};
+                commit_context_cohort(cfg, *model.dspark, l, true);
+            }, "cohort_guards: null state must throw");
+            check_throws_any([&]() {
+                std::array<DsparkCommitLane, 2> l = {
+                    DsparkCommitLane{&ex0, ok_cap, 0},
+                    DsparkCommitLane{&ex0, ok_cap, 0}
+                };
+                commit_context_cohort(cfg, *model.dspark, l, true);
+            }, "cohort_guards: duplicate state must throw");
+            check_throws_any([&]() {
+                std::array<DsparkCommitLane, 1> l = {DsparkCommitLane{&ex0, bad_width, 0}};
+                commit_context_cohort(cfg, *model.dspark, l, true);
+            }, "cohort_guards: bad capture width must throw");
+            check_throws_any([&]() {
+                std::array<DsparkCommitLane, 1> l = {DsparkCommitLane{&ex0, ok_cap, 5}};
+                commit_context_cohort(cfg, *model.dspark, l, true);
+            }, "cohort_guards: mismatched start_pos must throw");
+            ex1.advance_overwritten(cfg.max_position_embeddings - 1);
+            check_throws_any([&]() {
+                std::array<DsparkCommitLane, 1> l = {
+                    DsparkCommitLane{&ex1, ok_cap, cfg.max_position_embeddings - 1}
+                };
+                commit_context_cohort(cfg, *model.dspark, l, true);
+            }, "cohort_guards: exceeding max_position_embeddings must throw");
+        }
+    }
+
+    std::cout << "[PASS] test_cohort_commit_verify_0ulp_and_guards\n";
+}
+
+void test_cohort_commit_fp8_hd512_non_exact_0ulp() {
+    // Production head_dim=512 (rope_offset=448, rope_dim=64) with FP8 block-128 weights.
+    Ernie55Config cfg = make_mini_dspark_config();
+    cfg.hidden_size = 128;
+    cfg.num_attention_heads = 8;
+    cfg.head_dim = 512;
+    cfg.v_head_dim = 512;
+    cfg.q_lora_rank = 128;
+    cfg.kv_lora_rank = 512;
+    cfg.qk_nope_head_dim = 448;
+    cfg.qk_rope_head_dim = 64;
+    cfg.o_groups = 4;
+    cfg.o_lora_rank = 128;
+    cfg.moe_latent_size = 128;
+    cfg.moe_intermediate_size = 128;
+    cfg.validate();
+
+    auto make_fp8_w = [](int out_dim, int in_dim, uint32_t seed) {
+        auto [weight, scale] = vf::bailing::quantize_fp8_block_128(
+            make_f32({out_dim, in_dim}, seed, 0.15f));
+        return LinearWeight::make_fp8_block(weight, scale);
+    };
+
+    Ernie55DsparkWeights w;
+    const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+    w.feature_projection = make_fp8_w(cfg.hidden_size, cap_dim, 8450u);
+    w.feature_norm = make_pos_bf16({cfg.hidden_size}, 8451u);
+    w.mhc_contract = make_mhc_contract(cfg, 8452u);
+    w.norm = make_pos_bf16({cfg.hidden_size}, 8453u);
+    w.markov_w1 = make_bf16({cfg.dspark_markov_rank, cfg.vocab_size}, 8454u, 0.25f);
+    w.markov_w2 = make_dense_linear(cfg.vocab_size, cfg.dspark_markov_rank, 8455u, 0.25f);
+    w.confidence_proj = make_dense_linear(1, cfg.hidden_size + cfg.dspark_markov_rank, 8456u, 0.2f);
+    w.stages.resize(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const uint32_t sb = 8460u + static_cast<uint32_t>(s) * 20u;
+        auto& st = w.stages[static_cast<size_t>(s)];
+        st.attn_mhc = make_mhc_weights(cfg, sb + 1u);
+        st.mlp_mhc = make_mhc_weights(cfg, sb + 2u);
+        st.attn.linear_q_down_proj = make_fp8_w(cfg.q_lora_rank, cfg.hidden_size, sb + 3u);
+        st.attn.linear_kv_proj = make_fp8_w(cfg.head_dim, cfg.hidden_size, sb + 4u);
+        st.attn.kv_layernorm = make_pos_bf16({cfg.head_dim}, sb + 5u);
+        st.moe = make_latent_moe(cfg, sb + 6u);
+    }
+    w.finish_weights();
+    for (const auto& st : w.stages) {
+        check(st.attn.packed_qkv.out_dim == cfg.q_lora_rank + cfg.head_dim,
+              "fp8_hd512: packed_qkv must be active for fp8_part_view");
+    }
+
+    // Case A: exact_lanes=false with all lanes < 16 rows (sum = 20 >= 16) batches at 0 ULP.
+    {
+        std::vector<Ernie55DsparkState> opt, ref;
+        std::vector<Array> caps;
+        std::vector<DsparkCommitLane> lanes;
+        for (int i = 0; i < 4; ++i) {
+            opt.emplace_back(cfg);
+            ref.emplace_back(cfg);
+            opt[i].advance_overwritten(50 + i * 29);
+            ref[i].advance_overwritten(50 + i * 29);
+            caps.push_back(make_bf16({5, cap_dim}, 8480u + static_cast<uint32_t>(i), 0.3f));
+        }
+        for (int i = 0; i < 4; ++i) {
+            lanes.push_back({&opt[i], caps[i], 50 + i * 29});
+        }
+        uint64_t ch_hits = 0, rope_hits = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t c0 = dspark_cohort_commit_hit_count();
+            const uint64_t r0 = hca_kv_rms_norm_rope_dispatch_count();
+            commit_context_cohort(cfg, w, lanes, false);
+            ch_hits = dspark_cohort_commit_hit_count() - c0;
+            rope_hits = hca_kv_rms_norm_rope_dispatch_count() - r0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            for (int i = 0; i < 4; ++i) {
+                commit_context(cfg, w, ref[i], caps[i], 50 + i * 29, false);
+            }
+        }
+        check(ch_hits == 1u && rope_hits >= static_cast<uint64_t>(cfg.dspark_num_stages),
+              "fp8_hd512: exact_lanes=false sub-16 lanes must hit cohort + fused KV RoPE");
+        for (int i = 0; i < 4; ++i) {
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                const auto idx = static_cast<size_t>(s);
+                check(bytes_equal_dspark(opt[i].stage_rings[idx].ring_array(),
+                                         ref[i].stage_rings[idx].ring_array()),
+                      "fp8_hd512: exact_lanes=false sub-16 cohort must match serial at 0-ULP");
+            }
+        }
+    }
+
+    // Case B: exact_lanes=false with any lane >= 16 rows falls back to serial at 0 ULP.
+    {
+        Ernie55DsparkState o0(cfg), o1(cfg), r0(cfg), r1(cfg);
+        Array c0 = make_bf16({20, cap_dim}, 8490u, 0.3f);
+        Array c1 = make_bf16({4, cap_dim}, 8491u, 0.3f);
+        std::array<DsparkCommitLane, 2> lanes = {
+            DsparkCommitLane{&o0, c0, 0},
+            DsparkCommitLane{&o1, c1, 0}
+        };
+        uint64_t ch_hits = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_commit_hit_count();
+            commit_context_cohort(cfg, w, lanes, false);
+            ch_hits = dspark_cohort_commit_hit_count() - h0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            commit_context(cfg, w, r0, c0, 0, false);
+            commit_context(cfg, w, r1, c1, 0, false);
+        }
+        check(ch_hits == 0u, "fp8_hd512: exact_lanes=false with lane>=16 must fall back to serial");
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(o0.stage_rings[idx].ring_array(), r0.stage_rings[idx].ring_array()) &&
+                      bytes_equal_dspark(o1.stage_rings[idx].ring_array(), r1.stage_rings[idx].ring_array()),
+                  "fp8_hd512: exact_lanes=false lane>=16 fallback must match serial at 0-ULP");
+        }
+    }
+
+    std::cout << "[PASS] test_cohort_commit_fp8_hd512_non_exact_0ulp\n";
+}
+
+void test_cohort_commit_row_isolated_special_values() {
+    auto f = make_fixture(8500u);
+    f.dspark.finish_weights();
+    const auto& cfg = f.cfg;
+    const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+    // 4 lanes: Lane 0 finite extremes (subnormals, +/-0.0, +/-BF16_MAX), Lane 1 normal finite,
+    // Lane 2 isolated qNaN row, Lane 3 +/-Inf + normal row.
+    auto make_row_bf16 = [&](uint16_t bits, int rows) {
+        std::vector<uint16_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(cap_dim), bits);
+        return make_bf16_u16_dspark(buf, {rows, cap_dim});
+    };
+    Array l0 = mx::concatenate({make_row_bf16(0x0001u, 1), make_row_bf16(0x8001u, 1),
+                                make_row_bf16(0x0000u, 1), make_row_bf16(0x8000u, 1),
+                                make_row_bf16(0x7f7fu, 1), make_row_bf16(0xff7fu, 1)}, 0);
+    Array l1 = make_bf16({3, cap_dim}, 8501u, 0.35f);
+    Array l2 = make_row_bf16(0x7fc0u, 2);  // isolated qNaN lane
+    Array l3 = mx::concatenate({make_row_bf16(0x7f80u, 1), make_row_bf16(0xff80u, 1),
+                                make_bf16({1, cap_dim}, 8502u, 0.25f)}, 0);
+    mx::eval(l0, l1, l2, l3);
+    mx::synchronize();
+
+    std::vector<Ernie55DsparkState> opt, ref;
+    for (int i = 0; i < 4; ++i) {
+        opt.emplace_back(cfg);
+        ref.emplace_back(cfg);
+        opt[i].advance_overwritten(i * 19);
+        ref[i].advance_overwritten(i * 19);
+    }
+    std::array<DsparkCommitLane, 4> lanes_opt = {
+        DsparkCommitLane{&opt[0], l0, 0},
+        DsparkCommitLane{&opt[1], l1, 19},
+        DsparkCommitLane{&opt[2], l2, 38},
+        DsparkCommitLane{&opt[3], l3, 57}
+    };
+    {
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+        const uint64_t h0 = dspark_cohort_commit_hit_count();
+        commit_context_cohort(cfg, f.dspark, lanes_opt, true);
+        check(dspark_cohort_commit_hit_count() == h0 + 1u,
+              "special_values: cohort commit must hit batched path");
+    }
+    {
+        ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+        commit_context(cfg, f.dspark, ref[0], l0, 0, true);
+        commit_context(cfg, f.dspark, ref[1], l1, 19, true);
+        commit_context(cfg, f.dspark, ref[2], l2, 38, true);
+        commit_context(cfg, f.dspark, ref[3], l3, 57, true);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const auto idx = static_cast<size_t>(s);
+            check(bytes_equal_dspark(opt[i].stage_rings[idx].ring_array(),
+                                     ref[i].stage_rings[idx].ring_array()),
+                  "special_values: cohort ring_array must match serial at 0-ULP");
+        }
+    }
+    // Confirm Lane 1 (finite normal) has all-finite output with no NaN bleed from Lane 2.
+    Array l1_f32 = mx::astype(opt[1].stage_rings[0].read_recent_chronological(3), mx::float32);
+    Array l1_fin = mx::all(mx::isfinite(l1_f32));
+    mx::eval(l1_fin);
+    check(l1_fin.item<bool>(), "special_values: qNaN from Lane 2 must not bleed into Lane 1");
+
+    std::cout << "[PASS] test_cohort_commit_row_isolated_special_values\n";
+}
+
+void test_markov_w1_t_0ulp_and_zero_vram() {
+    auto f = make_fixture(8600u, true);
+    auto packed = f.dspark;
+    for (auto& stage : f.dspark.stages) {
+        stage.attn.linear_o_group_proj.stacked = LinearWeight{};
+    }
+    const size_t raw_bytes = f.dspark.nbytes();
+    packed.finish_weights();
+    check(packed.markov_w1_t.has_value() && packed.markov_w1_t->ndim() == 2 &&
+              packed.markov_w1_t->shape(0) == f.cfg.vocab_size &&
+              packed.markov_w1_t->shape(1) == f.cfg.dspark_markov_rank &&
+              packed.markov_w1_t->flags().row_contiguous &&
+              packed.markov_w1.ndim() == 0,
+          "markov_w1_t: finish_weights must produce row-contiguous [vocab, rank] and release original");
+    check(packed.nbytes() == raw_bytes, "markov_w1_t: finish_weights must preserve exact VRAM bytes");
+
+    // Idempotence check: calling finish_weights() a second time keeps markov_w1_t and VRAM intact.
+    packed.finish_weights();
+    check(packed.markov_w1_t.has_value() && packed.nbytes() == raw_bytes,
+          "markov_w1_t: repeated finish_weights must be idempotent");
+
+    Ernie55DsparkState st_raw(f.cfg), st_packed(f.cfg);
+    Array caps = make_bf16({16, 3 * f.cfg.hidden_size}, 8601u, 0.3f);
+    commit_context(f.cfg, f.dspark, st_raw, caps, 0, true);
+    commit_context(f.cfg, packed, st_packed, caps, 0, true);
+
+    for (float temperature : {0.0f, 0.8f}) {
+        DsparkProposeOptions opts;
+        opts.return_step_logits = true;
+        opts.eval_confidence = true;
+        opts.temperature = temperature;
+        opts.sample_seed = 7777ULL;
+
+        const uint64_t h0_raw = dspark_markov_w1_t_hit_count();
+        auto p_raw = propose_dspark_block(
+            f.cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, st_raw, 11u, opts);
+        const uint64_t raw_hits = dspark_markov_w1_t_hit_count() - h0_raw;
+
+        const uint64_t h0_packed = dspark_markov_w1_t_hit_count();
+        auto p_packed = propose_dspark_block(
+            f.cfg, packed, f.embed_tokens, f.lm_head, &f.multimax, st_packed, 11u, opts);
+        const uint64_t packed_hits = dspark_markov_w1_t_hit_count() - h0_packed;
+
+        check(raw_hits == 0u && packed_hits == static_cast<uint64_t>(f.cfg.dspark_block_size),
+              "markov_w1_t: hit count must equal gamma on packed and 0 on raw");
+        check(p_raw.draft_tokens == p_packed.draft_tokens &&
+                  bytes_equal_dspark(*p_raw.step_logits, *p_packed.step_logits) &&
+                  p_raw.confidence_logits.size() == p_packed.confidence_logits.size() &&
+                  std::memcmp(p_raw.confidence_logits.data(), p_packed.confidence_logits.data(),
+                              p_raw.confidence_logits.size() * sizeof(float)) == 0,
+              "markov_w1_t: greedy and sampled proposals must match raw markov_w1 at 0-ULP");
+    }
+
+    // Malformed markov_w1_t must throw std::invalid_argument rather than silently falling back.
+    {
+        auto bad = f.dspark;
+        bad.markov_w1_t = make_bf16({f.cfg.vocab_size, f.cfg.dspark_markov_rank + 1}, 8602u, 0.1f);
+        bool threw = false;
+        try {
+            (void)propose_dspark_block(
+                f.cfg, bad, f.embed_tokens, f.lm_head, &f.multimax, st_packed, 11u);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "markov_w1_t: malformed markov_w1_t must throw std::invalid_argument");
+
+        auto bad_w1 = f.dspark;
+        bad_w1.markov_w1 = make_bf16({f.cfg.vocab_size}, 8603u, 0.1f);
+        bool threw_fw = false;
+        try {
+            bad_w1.finish_weights();
+        } catch (const std::invalid_argument&) {
+            threw_fw = true;
+        }
+        check(threw_fw, "markov_w1_t: non-2D markov_w1 in finish_weights must throw std::invalid_argument");
+    }
+
+    std::cout << "[PASS] test_markov_w1_t_0ulp_and_zero_vram\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1841,6 +2773,11 @@ int main() {
         test_finish_weights_parity();
         test_fused_ops_dspark_e2e_parity();
         test_dspark_fused_fold_and_readout_0ulp_and_guards();
+        test_prefill_tail_trim_and_capture_targets_0ulp();
+        test_cohort_commit_verify_0ulp_and_guards();
+        test_cohort_commit_fp8_hd512_non_exact_0ulp();
+        test_cohort_commit_row_isolated_special_values();
+        test_markov_w1_t_0ulp_and_zero_vram();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {
