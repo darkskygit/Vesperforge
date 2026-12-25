@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -2259,17 +2261,802 @@ void check_moe_rotate_8192_guards() {
     std::cout << "PASS MoE ROT=8192 vectorized 0-ULP guards (DN=0|1, lim=0|7, ordered=0|1, env=0|1, shared)\n";
 }
 
+struct AccuracyStats {
+    double cos_sim = 0.0;
+    double rel_l2 = 0.0;
+    size_t nonfinite = 0;
+};
+
+AccuracyStats compute_bf16_accuracy(const Bf* got, const Bf* ref, size_t n) {
+    double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0;
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float gv = float(got[i]);
+        const float rv = float(ref[i]);
+        if (!std::isfinite(gv)) {
+            ++bad;
+            continue;
+        }
+        dot += double(gv) * double(rv);
+        ng += double(gv) * double(gv);
+        nr += double(rv) * double(rv);
+        const double d = double(gv) - double(rv);
+        diff2 += d * d;
+    }
+    const double denom = std::sqrt(ng) * std::sqrt(nr);
+    return {
+        denom > 0.0 ? (dot / denom) : (diff2 == 0.0 ? 1.0 : 0.0),
+        nr > 0.0 ? std::sqrt(diff2 / nr) : std::sqrt(diff2),
+        bad,
+    };
+}
+
+void check_prefill_int8_nax_guards() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP prefill_int8_nax_guards (NAX unavailable)\n";
+        return;
+    }
+
+    // 1. NaN-poisoned pool across M={16,33,65,129}, shared_gu_isign={0,1}, ROT={128,256,512,1024}.
+    {
+        std::mt19937 rng(25101);
+        constexpr int k_topk = 4;
+        constexpr int k_experts = 64;
+        for (const int rot : {128, 256, 512, 1024}) {
+            const int hidden = std::max(rot, 512);
+            const int inter = std::max(rot <= 512 ? rot : 512, 256);
+            const int rot_dn = std::min(rot, inter);
+            for (const bool shared : {true, false}) {
+                vf::Weights weights;
+                add_projection(weights, "pi8.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                               rot, k_experts, shared, rng);
+                add_projection(weights, "pi8.down_proj", TrellisCode::T3, hidden, inter,
+                               rot_dn, k_experts, false, rng);
+                weights.finalize_trellis();
+                const auto& bank = *weights.trellis_experts("pi8");
+
+                const std::vector<int> ms = (rot == 512) ? std::vector<int>{16, 33, 65, 129}
+                                                         : std::vector<int>{33, 65};
+                for (const int m : ms) {
+                    const int total_routes = m * k_topk;
+                    std::vector<Bf> xs(size_t(m) * size_t(hidden));
+                    for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                    std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+                    for (int i = 0; i < total_routes; ++i) {
+                        if (i < 40) ids[i] = uint32_t(i % k_experts);
+                        else if (i < 45) ids[i] = 50u;
+                        else ids[i] = 0u;
+                    }
+                    std::vector<float> ws(static_cast<size_t>(total_routes));
+                    for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+                    const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+                    const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+                    const Array rw(ws.data(), {m, k_topk}, mx::float32);
+                    const Array ref = mx::contiguous(gpu::trellis_moe_prefill_nax(bank, x, ix, rw, limit));
+                    mx::eval(ref);
+                    mx::synchronize();
+                    mx::clear_cache();
+
+                    // Poison allocator pool with NaN buffers matching int8/float32/bfloat16 intermediates.
+                    {
+                        const Array nan_f(std::numeric_limits<float>::quiet_NaN());
+                        const Array ones_i8(int8_t{-1});
+                        const auto p1 = mx::contiguous(mx::full({total_routes, hidden}, ones_i8, mx::int8));
+                        const auto p2 = mx::contiguous(mx::full({m, hidden}, ones_i8, mx::int8));
+                        const auto p3 = mx::contiguous(mx::full({total_routes, hidden / 128}, nan_f, mx::float32));
+                        const auto p4 = mx::contiguous(mx::full({total_routes, 2 * inter}, nan_f, mx::float32));
+                        const auto p5 = mx::contiguous(mx::full({total_routes, inter}, ones_i8, mx::int8));
+                        const auto p6 = mx::contiguous(mx::full({total_routes, hidden}, nan_f, mx::bfloat16));
+                        mx::eval({p1, p2, p3, p4, p5, p6});
+                        mx::synchronize();
+                    }
+
+                    const uint64_t c_before = gpu::prefill_int8_calls;
+                    const Array got = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, limit));
+                    mx::eval(got);
+                    require(gpu::prefill_int8_calls == c_before + 1u,
+                            "trellis_moe_prefill_int8_nax must increment prefill_int8_calls by 1");
+                    const auto st = compute_bf16_accuracy(got.data<Bf>(), ref.data<Bf>(), ref.size());
+                    require(st.nonfinite == 0,
+                            "poisoned prefill_int8 output has nonfinite values rot=" + std::to_string(rot) +
+                            " m=" + std::to_string(m));
+                    require(st.cos_sim >= 0.9995 && st.rel_l2 <= 0.03,
+                            "prefill_int8 accuracy below bound rot=" + std::to_string(rot) +
+                            " shared=" + std::to_string(shared) + " m=" + std::to_string(m) +
+                            " cos=" + std::to_string(st.cos_sim) + " rel_l2=" + std::to_string(st.rel_l2));
+                }
+            }
+        }
+    }
+
+    // 2. Row isolation (qNaN, +Inf, -Inf, 0x0001 subnormal, -0.0) across BM=64 and BM=32 tiles.
+    {
+        std::mt19937 rng(25102);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 16, m = 65;
+        const int total_routes = m * k_topk;
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "iso.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                           512, k_experts, shared, rng);
+            add_projection(weights, "iso.down_proj", TrellisCode::T3, hidden, inter,
+                           512, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("iso");
+
+            std::vector<Bf> xs(size_t(m) * size_t(hidden));
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+            for (int i = 0; i < total_routes; ++i) {
+                ids[i] = uint32_t((i / k_topk) < 40 ? 0u : ((i % 3) + 1u));
+            }
+            std::vector<float> ws(static_cast<size_t>(total_routes));
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+            const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+            const Array rw(ws.data(), {m, k_topk}, mx::float32);
+            const Array x_clean(xs.data(), {m, hidden}, mx::bfloat16);
+            // Use unclamped SwiGLU (limit=0.0f, matching DS-V4.1) so qNaN/+-Inf propagate
+            // end-to-end instead of being clamped away by metal::min/clamp.
+            constexpr float iso_limit = 0.0f;
+            const Array out_clean = mx::contiguous(
+                mx::reshape(gpu::trellis_moe_prefill_int8_nax(bank, x_clean, ix, rw, iso_limit),
+                            {m, k_topk, hidden}));
+            mx::eval(out_clean);
+
+            constexpr int r_nan = 3;
+            constexpr int r_pinf = 17;
+            constexpr int r_ninf = 31;
+            constexpr int r_sub = 33;
+            constexpr int r_nzero = 64;
+            std::vector<Bf> xs_edge = xs;
+            xs_edge[size_t(r_nan) * hidden + 7] = Bf(std::numeric_limits<float>::quiet_NaN());
+            xs_edge[size_t(r_pinf) * hidden + 131] = Bf(std::numeric_limits<float>::infinity());
+            xs_edge[size_t(r_ninf) * hidden + 259] = Bf(-std::numeric_limits<float>::infinity());
+            const Bf sub_bf16 = std::bit_cast<Bf>(uint16_t{0x0001u});
+            const Bf nzero_bf16 = std::bit_cast<Bf>(uint16_t{0x8000u});
+            for (int c = 0; c < hidden; ++c) {
+                xs_edge[size_t(r_sub) * hidden + c] = sub_bf16;
+                xs_edge[size_t(r_nzero) * hidden + c] = nzero_bf16;
+            }
+            const Array x_edge(xs_edge.data(), {m, hidden}, mx::bfloat16);
+            const Array out_edge = mx::contiguous(
+                mx::reshape(gpu::trellis_moe_prefill_int8_nax(bank, x_edge, ix, rw, iso_limit),
+                            {m, k_topk, hidden}));
+            mx::eval(out_edge);
+
+            const Bf* clean_ptr = out_clean.data<Bf>();
+            const Bf* edge_ptr = out_edge.data<Bf>();
+            const size_t row_elems = size_t(k_topk) * size_t(hidden);
+            for (int r = 0; r < m; ++r) {
+                const Bf* cr = clean_ptr + size_t(r) * row_elems;
+                const Bf* er = edge_ptr + size_t(r) * row_elems;
+                if (r == r_nan || r == r_pinf || r == r_ninf) {
+                    bool saw_nonfinite = false;
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        if (!std::isfinite(float(er[i]))) {
+                            saw_nonfinite = true;
+                            break;
+                        }
+                    }
+                    require(saw_nonfinite,
+                            "poisoned row must propagate nonfinite output r=" + std::to_string(r));
+                } else if (r == r_sub || r == r_nzero) {
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        require(std::isfinite(float(er[i])),
+                                "subnormal/neg-zero row must stay finite r=" + std::to_string(r));
+                    }
+                } else {
+                    equal_bits(er, cr, row_elems,
+                               "row isolation mismatch shared=" + std::to_string(shared) +
+                               " clean row=" + std::to_string(r));
+                }
+            }
+        }
+    }
+
+    // 3. 1D flat slice offset()==4u, uintptr_t%16u==4u + dispatch counter +1 + ENV=0 fallback.
+    {
+        std::mt19937 rng(25103);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 32, m = 65;
+        const int total_routes = m * k_topk;
+        const int total_elems = m * hidden;
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "off4.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                           512, k_experts, shared, rng);
+            add_projection(weights, "off4.down_proj", TrellisCode::T3, hidden, inter,
+                           512, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("off4");
+
+            std::vector<Bf> xs(static_cast<size_t>(total_elems));
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+            for (int i = 0; i < total_routes; ++i) ids[i] = uint32_t(i % k_experts);
+            std::vector<float> ws(static_cast<size_t>(total_routes));
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+            const Array x_aligned(xs.data(), {m, hidden}, mx::bfloat16);
+            const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+            const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+            std::vector<Bf> flat_host(size_t(total_elems + 4), Bf(0.0f));
+            std::copy(xs.begin(), xs.end(), flat_host.begin() + 2);
+            Array flat(flat_host.data(), {total_elems + 4}, mx::bfloat16);
+            mx::eval(flat);
+            Array x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + total_elems}), {m, hidden});
+            mx::eval(x_off4);
+            require(x_off4.flags().row_contiguous &&
+                        x_off4.offset() == 4u &&
+                        (reinterpret_cast<uintptr_t>(x_off4.data<uint8_t>()) % 16u) == 4u,
+                    "1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+
+            Array aligned_out(0.0f);
+            Array off4_out(0.0f);
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                gpu::PrefillInt8Scope scope(true);
+                const uint64_t b0 = gpu::prefill_int8_calls;
+                aligned_out = mx::contiguous(gpu::forward_routed(bank, x_aligned, ix, rw, limit));
+                mx::eval(aligned_out);
+                require(gpu::prefill_int8_calls == b0 + 1u, "aligned forward_routed must increment prefill_int8_calls by 1");
+
+                const uint64_t b1 = gpu::prefill_int8_calls;
+                off4_out = mx::contiguous(gpu::forward_routed(bank, x_off4, ix, rw, limit));
+                mx::eval(off4_out);
+                require(gpu::prefill_int8_calls == b1 + 1u, "offset-4 forward_routed must increment prefill_int8_calls by 1");
+            }
+            equal_bits(off4_out.data<Bf>(), aligned_out.data<Bf>(), aligned_out.size(),
+                       "offset-4 vs aligned prefill_int8 shared=" + std::to_string(shared));
+
+            // ENV=0 fallback must record 0 int8 hits and match FP16xU8 NAX bit-for-bit.
+            Array fp16_ref(0.0f);
+            Array env0_out(0.0f);
+            {
+                fp16_ref = mx::contiguous(
+                    mx::reshape(gpu::trellis_moe_prefill_nax(bank, x_aligned, ix, rw, limit),
+                                {m, k_topk, hidden}));
+                mx::eval(fp16_ref);
+
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "0");
+                gpu::PrefillInt8Scope scope(true);
+                const uint64_t c0 = gpu::prefill_int8_calls;
+                const uint64_t n0 = gpu::nax_launches;
+                env0_out = mx::contiguous(gpu::forward_routed(bank, x_off4, ix, rw, limit));
+                mx::eval(env0_out);
+                require(gpu::prefill_int8_calls == c0, "ENV=0 fallback must record 0 prefill_int8_calls");
+                require(gpu::nax_launches == n0 + 2u, "ENV=0 fallback must dispatch FP16xU8 NAX prefill");
+            }
+            equal_bits(env0_out.data<Bf>(), fp16_ref.data<Bf>(), fp16_ref.size(),
+                       "ENV=0 fallback vs FP16xU8 NAX shared=" + std::to_string(shared));
+
+            // Empty M==0 negative guard.
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                gpu::PrefillInt8Scope scope(true);
+                const uint64_t c0 = gpu::prefill_int8_calls;
+                const Array empty_x = mx::zeros({0, hidden}, mx::bfloat16);
+                const Array empty_ix = mx::zeros({0, k_topk}, mx::uint32);
+                const Array empty_rw = mx::zeros({0, k_topk}, mx::float32);
+                const auto e1 = gpu::forward_routed(bank, empty_x, empty_ix, empty_rw, limit);
+                const auto e2 = gpu::trellis_moe_prefill_int8_nax(bank, empty_x, empty_ix, empty_rw, limit);
+                mx::eval({e1, e2});
+                require(e1.shape() == mx::Shape({0, k_topk, hidden}) &&
+                            e2.shape() == mx::Shape({0, hidden}) &&
+                            gpu::prefill_int8_calls == c0,
+                        "empty M==0 input must return empty output with 0 prefill_int8_calls");
+            }
+
+            // CPU default device negative guard.
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                gpu::PrefillInt8Scope scope(true);
+                ScopedDevice cpu_dev(mx::Device::cpu);
+                const uint64_t c0 = gpu::prefill_int8_calls;
+                const auto cpu_out = gpu::forward_routed(bank, x_aligned, ix, rw, limit);
+                const auto cpu_direct = gpu::trellis_moe_prefill_int8_nax(bank, x_aligned, ix, rw, limit);
+                mx::eval({cpu_out, cpu_direct});
+                require(gpu::prefill_int8_calls == c0,
+                        "CPU default device must record 0 prefill_int8_calls");
+            }
+        }
+    }
+
+    // 4. Model prefill plan wiring: Plan::EXACT and Plan::C_DS41_PREFILL record 0 hits;
+    //    Plan::K_DS41_PREFILL_INT8 hits on stock and DS_CONE replay; ENV=0 and prewarm preserve counters.
+    {
+        namespace ds = vf::dsv41;
+        auto cfg = ds::Config::mini_4();
+        cfg.hidden_size = cfg.moe_inter_dim = cfg.q_lora_rank = cfg.head_dim = 128;
+        cfg.moe_experts = experts;
+        cfg.moe_topk = topk;
+        auto model = vf::test::build_mini_model(cfg);
+        std::mt19937 rng(25104);
+        for (const int layer : {0, cfg.candidate_source_layer}) {
+            const auto name = model.layer_key(layer) + ".ffn.experts";
+            for (const auto* suffix : {".w1.weight", ".w2.weight", ".w3.weight"}) {
+                model.weights.tensors.erase(name + suffix);
+            }
+            add_bank(model.weights, name, TrellisCode::T2p5, TrellisCode::T3,
+                     cfg.hidden_size, cfg.moe_inter_dim, 128, 128, true, rng);
+        }
+        model.weights.finalize_trellis();
+
+        const uint64_t pre_before = gpu::prefill_int8_calls;
+        require(ds::prewarm_decode(model).dispatches > 0, "prewarm must succeed on int8 test model");
+        require(gpu::prefill_int8_calls == pre_before, "prewarm must preserve prefill_int8_calls");
+
+        auto run_prefill = [&](ds::Session& session, const ds::PrefillSegment& seg, bool cone,
+                               vf::precision::Plan plan) {
+            std::vector<ds::Session*> lanes{&session};
+            std::vector<Array> logits;
+            ds::forward_prefill_cohort(model, lanes, {seg}, nullptr, plan, cone, logits);
+            return logits.at(0);
+        };
+
+        std::vector<int32_t> tokens(17);
+        std::iota(tokens.begin(), tokens.end(), 1);
+        const ds::PrefillSegment seg{.tokens = tokens, .is_image = {}, .full_logits = true};
+
+        // Plan::EXACT and Plan::C_DS41_PREFILL must have 0 int8 hits.
+        ds::Session s_exact(cfg, 32), s_c(cfg, 32);
+        const uint64_t c_exact0 = gpu::prefill_int8_calls;
+        const Array logits_exact = mx::contiguous(run_prefill(s_exact, seg, false, vf::precision::exact));
+        mx::eval(logits_exact);
+        require(gpu::prefill_int8_calls == c_exact0, "Plan::EXACT must record 0 prefill_int8_calls");
+
+        const uint64_t c_c0 = gpu::prefill_int8_calls;
+        const Array logits_c = mx::contiguous(run_prefill(s_c, seg, false, vf::precision::c_ds41_prefill));
+        mx::eval(logits_c);
+        require(gpu::prefill_int8_calls == c_c0, "Plan::C_DS41_PREFILL must record 0 prefill_int8_calls");
+
+        // Plan::K_DS41_PREFILL_INT8 must hit both stock and DS_CONE replay.
+        ds::Session s_i8(cfg, 32), s_cone(cfg, 32);
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+            const uint64_t c_i8_0 = gpu::prefill_int8_calls;
+            const Array logits_i8 = mx::contiguous(
+                run_prefill(s_i8, seg, false, vf::precision::k_ds41_prefill_int8));
+            mx::eval(logits_i8);
+            require(gpu::prefill_int8_calls >= c_i8_0 + 2u,
+                    "Plan::K_DS41_PREFILL_INT8 must dispatch INT8 prefill on Trellis MoE layers");
+            require(mx::all(mx::isfinite(logits_i8)).item<bool>(),
+                    "Plan::K_DS41_PREFILL_INT8 logits must be finite");
+
+            const ds::PrefillSegment cone_prefix{.tokens = tokens, .is_image = {}, .flush_cone = false, .emit_logits = false};
+            const ds::PrefillSegment cone_tail{.tokens = {18, 19, 20, 21, 22}, .is_image = {}};
+            const uint64_t c_cone0 = gpu::prefill_int8_calls;
+            run_prefill(s_cone, cone_prefix, true, vf::precision::k_ds41_prefill_int8);
+            const uint64_t c_cone_mid = gpu::prefill_int8_calls;
+            require(c_cone_mid > c_cone0, "DS_CONE encoder must dispatch prefill_int8");
+            const Array cone_logits = mx::contiguous(
+                run_prefill(s_cone, cone_tail, true, vf::precision::k_ds41_prefill_int8));
+            mx::eval(cone_logits);
+            require(gpu::prefill_int8_calls > c_cone_mid, "DS_CONE decoder replay must dispatch prefill_int8");
+            require(mx::all(mx::isfinite(cone_logits)).item<bool>(), "DS_CONE int8 logits must be finite");
+        }
+
+        // Plan::K_DS41_PREFILL_INT8 with ENV=0 must record 0 int8 hits and match Plan::EXACT bit-for-bit.
+        {
+            ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "0");
+            ds::Session s_env0(cfg, 32);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array logits_env0 = mx::contiguous(
+                run_prefill(s_env0, seg, false, vf::precision::k_ds41_prefill_int8));
+            mx::eval(logits_env0);
+            require(gpu::prefill_int8_calls == c0,
+                    "Plan::K_DS41_PREFILL_INT8 with ENV=0 must record 0 prefill_int8_calls");
+            require(logits_env0.nbytes() == logits_exact.nbytes() &&
+                        std::memcmp(logits_env0.data<void>(), logits_exact.data<void>(),
+                                    logits_exact.nbytes()) == 0,
+                    "Plan::K_DS41_PREFILL_INT8 with ENV=0 must match Plan::EXACT bit-for-bit");
+        }
+    }
+
+    auto compute_f32_accuracy = [](const float* gp, const float* rp, size_t n) {
+        AccuracyStats st{};
+        double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(gp[i])) {
+                ++st.nonfinite;
+                continue;
+            }
+            const double g = double(gp[i]);
+            const double r = double(rp[i]);
+            dot += g * r;
+            ng += g * g;
+            nr += r * r;
+            const double d = g - r;
+            diff2 += d * d;
+        }
+        st.cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0;
+        st.rel_l2 = (nr > 0.0) ? std::sqrt(diff2 / nr) : 0.0;
+        return st;
+    };
+
+    // 5. Low-centre codebooks (T3p5 centre=21.0, T4 centre=28.5) accuracy parity:
+    //    quantized activation group sum cancels -(128 - centre) * sum(e_k) exactly.
+    double min_low_centre_cos = 1.0;
+    double max_low_centre_l2 = 0.0;
+    {
+        std::mt19937 rng(25105);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 16, m = 65;
+        const int total_routes = m * k_topk;
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        for (int i = 0; i < total_routes; ++i) ids[i] = uint32_t(i % k_experts);
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+        auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+        auto [sorted_experts, order] = gpu::sort_routes(flat_ids, k_experts);
+        const gpu::Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_w), k_topk};
+        const auto tiles = gpu::scan_bucket_tiles(routes.experts, k_experts, true);
+
+        for (const auto code : {TrellisCode::T3p5, TrellisCode::T4}) {
+            for (const bool shared : {true, false}) {
+                vf::Weights weights;
+                add_projection(weights, "lc.gate_up_proj", code, 2 * inter, hidden,
+                               512, k_experts, shared, rng);
+                add_projection(weights, "lc.down_proj", code, hidden, inter,
+                               512, k_experts, false, rng);
+                weights.finalize_trellis();
+                const auto& bank = *weights.trellis_experts("lc");
+
+                // Per-projection GU gate (cos >= 0.9999, rel_l2 <= 0.01).
+                const auto gu_ref = mx::contiguous(gpu::prefill_tiles_nax(
+                    bank.gu,
+                    shared ? gpu::rotate_shared_prefill(bank.gu, x)
+                           : gpu::rotate(bank.gu, x, routes, false, true, hidden / 32, 0.0f),
+                    routes, tiles, shared, false));
+                const auto gu_i8 = mx::contiguous(gpu::prefill_tiles_int8_nax(
+                    bank.gu,
+                    gpu::rotate_quant_g128(bank.gu, x, routes, shared, false, hidden / 32, 0.0f),
+                    routes, tiles, shared, false));
+                // Per-projection DN gate using exact GU output as shared input.
+                const auto dn_ref = mx::contiguous(gpu::prefill_tiles_nax(
+                    bank.dn,
+                    gpu::rotate(bank.dn, gu_ref, routes, true, true, inter / 32, 0.0f),
+                    routes, tiles, false, true));
+                const auto dn_i8 = mx::contiguous(gpu::prefill_tiles_int8_nax(
+                    bank.dn,
+                    gpu::rotate_quant_g128(bank.dn, gu_ref, routes, false, true, inter / 32, 0.0f),
+                    routes, tiles, false, true));
+                mx::eval({gu_ref, gu_i8, dn_ref, dn_i8});
+
+                const auto gu_acc = compute_f32_accuracy(gu_i8.data<float>(), gu_ref.data<float>(), gu_ref.size());
+                const auto dn_acc = compute_bf16_accuracy(dn_i8.data<Bf>(), dn_ref.data<Bf>(), dn_ref.size());
+                min_low_centre_cos = std::min({min_low_centre_cos, gu_acc.cos_sim, dn_acc.cos_sim});
+                max_low_centre_l2 = std::max({max_low_centre_l2, gu_acc.rel_l2, dn_acc.rel_l2});
+                require(gu_acc.nonfinite == 0 && gu_acc.cos_sim >= 0.9999 && gu_acc.rel_l2 <= 0.01,
+                        "low-centre GU accuracy gate failed code=" + std::to_string(int(code)) +
+                        " shared=" + std::to_string(shared) + " cos=" + std::to_string(gu_acc.cos_sim) +
+                        " rel_l2=" + std::to_string(gu_acc.rel_l2));
+                require(dn_acc.nonfinite == 0 && dn_acc.cos_sim >= 0.9999 && dn_acc.rel_l2 <= 0.01,
+                        "low-centre DN accuracy gate failed code=" + std::to_string(int(code)) +
+                        " shared=" + std::to_string(shared) + " cos=" + std::to_string(dn_acc.cos_sim) +
+                        " rel_l2=" + std::to_string(dn_acc.rel_l2));
+
+                // Full two-stage E2E (GU -> SwiGLU -> DN) dispatch + compounded error bound.
+                const Array ref = mx::contiguous(gpu::trellis_moe_prefill_nax(bank, x, ix, rw, 0.0f));
+                Array got(0.0f);
+                {
+                    ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                    const uint64_t c0 = gpu::prefill_int8_calls;
+                    got = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+                    mx::eval({ref, got});
+                    require(gpu::prefill_int8_calls == c0 + 1u,
+                            "low-centre codebook must dispatch prefill_int8_nax");
+                }
+                const auto acc = compute_bf16_accuracy(got.data<Bf>(), ref.data<Bf>(), ref.size());
+                require(acc.nonfinite == 0 && acc.cos_sim >= 0.9999 && acc.rel_l2 <= 0.015,
+                        "low-centre E2E accuracy gate failed code=" +
+                        std::to_string(int(code)) + " shared=" + std::to_string(shared) +
+                        " cos=" + std::to_string(acc.cos_sim) +
+                        " rel_l2=" + std::to_string(acc.rel_l2));
+            }
+        }
+    }
+
+    // 6. ROT=2048 generic threadgroup FWHT branch in rotate_quant_g128_source.
+    double min_rot2048_cos = 1.0;
+    double max_rot2048_l2 = 0.0;
+    {
+        std::mt19937 rng(25106);
+        constexpr int hidden = 2048, inter = 2048, rot = 2048, k_topk = 4, k_experts = 8, m = 33;
+        const int total_routes = m * k_topk;
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        for (int i = 0; i < total_routes; ++i) ids[i] = uint32_t(i % k_experts);
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+        auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+        auto [sorted_experts, order] = gpu::sort_routes(flat_ids, k_experts);
+        const gpu::Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_w), k_topk};
+        const auto tiles = gpu::scan_bucket_tiles(routes.experts, k_experts, true);
+
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "r2k.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                           rot, k_experts, shared, rng);
+            add_projection(weights, "r2k.down_proj", TrellisCode::T3, hidden, inter,
+                           rot, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("r2k");
+
+            const auto gu_ref = mx::contiguous(gpu::prefill_tiles_nax(
+                bank.gu,
+                shared ? gpu::rotate_shared_prefill(bank.gu, x)
+                       : gpu::rotate(bank.gu, x, routes, false, true, hidden / 32, 0.0f),
+                routes, tiles, shared, false));
+            const auto gu_i8 = mx::contiguous(gpu::prefill_tiles_int8_nax(
+                bank.gu,
+                gpu::rotate_quant_g128(bank.gu, x, routes, shared, false, hidden / 32, 0.0f),
+                routes, tiles, shared, false));
+            const auto dn_ref = mx::contiguous(gpu::prefill_tiles_nax(
+                bank.dn,
+                gpu::rotate(bank.dn, gu_ref, routes, true, true, inter / 32, 0.0f),
+                routes, tiles, false, true));
+            const auto dn_i8 = mx::contiguous(gpu::prefill_tiles_int8_nax(
+                bank.dn,
+                gpu::rotate_quant_g128(bank.dn, gu_ref, routes, false, true, inter / 32, 0.0f),
+                routes, tiles, false, true));
+            mx::eval({gu_ref, gu_i8, dn_ref, dn_i8});
+
+            const auto gu_acc = compute_f32_accuracy(gu_i8.data<float>(), gu_ref.data<float>(), gu_ref.size());
+            const auto dn_acc = compute_bf16_accuracy(dn_i8.data<Bf>(), dn_ref.data<Bf>(), dn_ref.size());
+            min_rot2048_cos = std::min({min_rot2048_cos, gu_acc.cos_sim, dn_acc.cos_sim});
+            max_rot2048_l2 = std::max({max_rot2048_l2, gu_acc.rel_l2, dn_acc.rel_l2});
+            require(gu_acc.nonfinite == 0 && gu_acc.cos_sim >= 0.9999 && gu_acc.rel_l2 <= 0.01,
+                    "ROT=2048 GU accuracy gate failed shared=" + std::to_string(shared) +
+                    " cos=" + std::to_string(gu_acc.cos_sim) +
+                    " rel_l2=" + std::to_string(gu_acc.rel_l2));
+            require(dn_acc.nonfinite == 0 && dn_acc.cos_sim >= 0.9999 && dn_acc.rel_l2 <= 0.01,
+                    "ROT=2048 DN accuracy gate failed shared=" + std::to_string(shared) +
+                    " cos=" + std::to_string(dn_acc.cos_sim) +
+                    " rel_l2=" + std::to_string(dn_acc.rel_l2));
+
+            const Array ref = mx::contiguous(gpu::trellis_moe_prefill_nax(bank, x, ix, rw, 0.0f));
+            Array got(0.0f);
+            {
+                ScopedEnvVar env("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                const uint64_t c0 = gpu::prefill_int8_calls;
+                got = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x, ix, rw, 0.0f));
+                mx::eval({ref, got});
+                require(gpu::prefill_int8_calls == c0 + 1u,
+                        "ROT=2048 must dispatch prefill_int8_nax");
+            }
+            const auto acc = compute_bf16_accuracy(got.data<Bf>(), ref.data<Bf>(), ref.size());
+            require(acc.nonfinite == 0 && acc.cos_sim >= 0.9999 && acc.rel_l2 <= 0.015,
+                    "ROT=2048 E2E accuracy gate failed shared=" + std::to_string(shared) +
+                    " cos=" + std::to_string(acc.cos_sim) +
+                    " rel_l2=" + std::to_string(acc.rel_l2));
+        }
+    }
+
+    std::cout << "PASS prefill_int8_nax guards (NaN-poisoned pool M={16,33,65,129}, row isolation "
+                 "qNaN/+-Inf/0x0001/-0.0, offset()==4u uintptr_t%16u==4u +1/ENV=0, M==0/CPU/Plan::EXACT 0-hit, "
+                 "T3p5/T4 proj min_cos=" << min_low_centre_cos << " max_rel_l2=" << max_low_centre_l2
+              << ", ROT=2048 proj min_cos=" << min_rot2048_cos << " max_rel_l2=" << max_rot2048_l2 << ")\n";
+}
+
+void bench_prefill_int8_abba() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP bench_prefill_int8_abba (NAX unavailable)\n";
+        return;
+    }
+    constexpr int M = 4096;
+    constexpr int E = 384;
+    constexpr int TOPK = 8;
+    constexpr int TOTAL_ROUTES = M * TOPK;
+    constexpr int HIDDEN = 7168;
+    constexpr int INTER = 1024; // GU: K=7168, N=2048; DN: K=1024, N=7168 (plus K=2048, N=7168 below)
+    constexpr int ROT = 512;
+    constexpr int ROUNDS = 8;
+
+    auto make_routes = [&](bool skewed, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::vector<uint32_t> ids(static_cast<size_t>(TOTAL_ROUTES));
+        for (int t = 0; t < M; ++t) {
+            int chosen = 0;
+            while (chosen < TOPK) {
+                uint32_t e = 0;
+                if (skewed && (rng() % 100) < 40) {
+                    e = uint32_t(rng() % 32);
+                } else {
+                    e = uint32_t(rng() % E);
+                }
+                bool dup = false;
+                for (int j = 0; j < chosen; ++j) {
+                    if (ids[size_t(t) * TOPK + j] == e) { dup = true; break; }
+                }
+                if (!dup) ids[size_t(t) * TOPK + chosen++] = e;
+            }
+        }
+        std::vector<float> ws(static_cast<size_t>(TOTAL_ROUTES));
+        for (int t = 0; t < M; ++t) {
+            float s = 0.0f;
+            for (int j = 0; j < TOPK; ++j) {
+                ws[size_t(t) * TOPK + j] = float(100 + rng() % 900);
+                s += ws[size_t(t) * TOPK + j];
+            }
+            for (int j = 0; j < TOPK; ++j) ws[size_t(t) * TOPK + j] /= s;
+        }
+        Array ix(ids.data(), {M, TOPK}, mx::uint32);
+        Array rw(ws.data(), {M, TOPK}, mx::float32);
+        mx::eval({ix, rw});
+        return std::pair<Array, Array>{std::move(ix), std::move(rw)};
+    };
+
+    auto median_ms = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    std::cout << "=== prefill_int8_nax ABBA Benchmark: DS-V4.1 4096x384 top-8 oQ2.5h/oQ3h (8 rounds ABBA) ===\n";
+    struct Scenario {
+        const char* label;
+        TrellisCode code;
+        int k;
+        int n;
+        bool dn;
+    };
+    const Scenario scenarios[] = {
+        {"oQ2.5h_GU", TrellisCode::T2p5, 7168, 2048, false},
+        {"oQ3h_GU",   TrellisCode::T3,   7168, 2048, false},
+        {"oQ2.5h_DN", TrellisCode::T2p5, 2048, 7168, true},
+        {"oQ3h_DN",   TrellisCode::T3,   2048, 7168, true},
+    };
+    (void)HIDDEN;
+    (void)INTER;
+
+    const auto [ix_unif, rw_unif] = make_routes(false, 4242);
+    const auto [ix_skew, rw_skew] = make_routes(true, 4343);
+
+    for (const auto& sc : scenarios) {
+        std::mt19937 rng(sc.dn ? 7777 : 6666);
+        vf::Weights weights;
+        const bool shared_x = !sc.dn;
+        if (sc.dn) {
+            add_projection(weights, "b.gate_up_proj", TrellisCode::T2, 2 * sc.k, sc.n, ROT, E, true, rng);
+            add_projection(weights, "b.down_proj", sc.code, sc.n, sc.k, ROT, E, false, rng);
+        } else {
+            add_projection(weights, "b.gate_up_proj", sc.code, sc.n, sc.k, ROT, E, true, rng);
+            add_projection(weights, "b.down_proj", TrellisCode::T2, sc.k, sc.n / 2, ROT, E, false, rng);
+        }
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("b");
+        const auto& tr = sc.dn ? bank.dn : bank.gu;
+
+        Array x(0.0f);
+        if (sc.dn) {
+            std::vector<float> xh(size_t(TOTAL_ROUTES) * size_t(2 * sc.k));
+            for (auto& v : xh) v = float(int(rng() % 2047) - 1023) / 1024.0f;
+            x = Array(xh.data(), {TOTAL_ROUTES, 2 * sc.k}, mx::float32);
+        } else {
+            std::vector<Bf> xh(size_t(M) * size_t(sc.k));
+            for (auto& v : xh) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            x = Array(xh.data(), {M, sc.k}, mx::bfloat16);
+        }
+        mx::eval(x);
+
+        for (const bool skewed : {false, true}) {
+            const Array& ix = skewed ? ix_skew : ix_unif;
+            const Array& rw = skewed ? rw_skew : rw_unif;
+            auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+            auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+            auto [sorted_experts, order] = gpu::sort_routes(flat_ids, E);
+            const gpu::Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_w), TOPK};
+            const auto tiles = gpu::scan_bucket_tiles(routes.experts, E, true);
+            mx::eval({routes.experts, routes.order, routes.weights, tiles.tiles, tiles.meta});
+
+            auto run_base = [&]() {
+                const auto rot = shared_x
+                    ? gpu::rotate_shared_prefill(tr, x)
+                    : gpu::rotate(tr, x, routes, true, true, sc.k / 32, limit);
+                return gpu::prefill_tiles_nax(tr, rot, routes, tiles, shared_x, sc.dn);
+            };
+            auto run_i8 = [&]() {
+                const auto q = gpu::rotate_quant_g128(tr, x, routes, shared_x, sc.dn, sc.k / 32, limit);
+                return gpu::prefill_tiles_int8_nax(tr, q, routes, tiles, shared_x, sc.dn);
+            };
+
+            // Warmup + accuracy check.
+            const auto out_base = mx::contiguous(run_base());
+            const auto out_i8 = mx::contiguous(run_i8());
+            mx::eval({out_base, out_i8});
+            mx::synchronize();
+
+            AccuracyStats acc{};
+            if (sc.dn) {
+                acc = compute_bf16_accuracy(out_i8.data<Bf>(), out_base.data<Bf>(), out_base.size());
+            } else {
+                const float* gp = out_i8.data<float>();
+                const float* rp = out_base.data<float>();
+                double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0;
+                for (size_t i = 0; i < out_base.size(); ++i) {
+                    if (!std::isfinite(gp[i])) { ++acc.nonfinite; continue; }
+                    dot += double(gp[i]) * double(rp[i]);
+                    ng += double(gp[i]) * double(gp[i]);
+                    nr += double(rp[i]) * double(rp[i]);
+                    const double d = double(gp[i]) - double(rp[i]);
+                    diff2 += d * d;
+                }
+                acc.cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr));
+                acc.rel_l2 = std::sqrt(diff2 / nr);
+            }
+
+            // 8-round ABBA timing.
+            std::vector<double> t_base, t_i8;
+            t_base.reserve(ROUNDS);
+            t_i8.reserve(ROUNDS);
+            auto time_one = [](auto&& fn) {
+                mx::synchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                auto out = fn();
+                mx::eval(out);
+                mx::synchronize();
+                const auto t1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(t1 - t0).count();
+            };
+            for (int r = 0; r < ROUNDS; ++r) {
+                const bool b_first = ((r & 3) == 1 || (r & 3) == 2);
+                if (b_first) {
+                    t_i8.push_back(time_one(run_i8));
+                    t_base.push_back(time_one(run_base));
+                } else {
+                    t_base.push_back(time_one(run_base));
+                    t_i8.push_back(time_one(run_i8));
+                }
+            }
+            const double mb = median_ms(t_base);
+            const double mi = median_ms(t_i8);
+            const double speedup = mb / mi;
+            std::printf("  %-10s %-10s | K=%4d N=%4d | base=%.3fms i8=%.3fms | speedup=%.3fx | cos=%.6f rel_L2=%.6f nonfinite=%zu\n",
+                        sc.label, skewed ? "skewed_hot" : "uniform", sc.k, sc.n,
+                        mb, mi, speedup, acc.cos_sim, acc.rel_l2, acc.nonfinite);
+            std::fflush(stdout);
+            require(acc.nonfinite == 0, "prefill_int8_nax ABBA nonfinite > 0");
+            require(acc.cos_sim >= 0.9999 && acc.rel_l2 <= 0.01,
+                    "prefill_int8_nax ABBA accuracy gate failed");
+            require(speedup >= 1.30,
+                    "prefill_int8_nax ABBA speedup below 1.30x");
+        }
+        mx::clear_cache();
+    }
+    std::cout << "PASS prefill_int8_nax ABBA 8 scenarios (all >= 1.30x, cos >= 0.9999, rel_L2 <= 0.01, 0 nonfinite)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
         bool bench_decode_only = false;
+        bool bench_int8_only = false;
         for (int i = 1; i < argc; ++i) {
             if (std::string_view(argv[i]) == "--bench") run_bench = true;
             if (std::string_view(argv[i]) == "--bench-decode") bench_decode_only = true;
+            if (std::string_view(argv[i]) == "--bench-int8") bench_int8_only = true;
         }
         mx::set_default_device(mx::Device::gpu);
         if (bench_decode_only) {
             bench_decode_union();
+            mx::synchronize();
+            return 0;
+        }
+        if (bench_int8_only) {
+            bench_prefill_int8_abba();
             mx::synchronize();
             return 0;
         }
@@ -2290,6 +3077,7 @@ int main(int argc, char** argv) {
         check_prefill_nax();
         check_prefill_nax_poisoned_pool();
         check_prefill_nax_buckets();
+        check_prefill_int8_nax_guards();
         check_prefill_model();
         check_folded_t6_shared();
         check_folded_t6_wide_guards();

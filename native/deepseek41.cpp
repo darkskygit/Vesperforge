@@ -406,14 +406,15 @@ struct ConeCohort {
         bool all_non_bos;
     };
 
-    ConeCohort(uint64_t id, size_t width, bool nax_sparse_prefill, bool shard_prefill)
+    ConeCohort(uint64_t id, size_t width, bool nax_sparse_prefill, bool shard_prefill, bool prefill_int8 = false)
         : id(id), nax_sparse_prefill(nax_sparse_prefill),
-          shard_prefill(shard_prefill), lanes(width) {}
+          shard_prefill(shard_prefill), prefill_int8(prefill_int8), lanes(width) {}
 
     // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
     uint64_t id;
     const bool nax_sparse_prefill;
     const bool shard_prefill;
+    const bool prefill_int8;
     std::vector<Lane> lanes;
     std::deque<std::vector<LaneChunk>> chunks;
 };
@@ -686,7 +687,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool all_non_bos = false,
                                          std::span<const int> original_lengths = {},
                                          bool sparse_decode_nax = false,
-                                         bool capture_raw_tap = false) {
+                                         bool capture_raw_tap = false,
+                                         bool prefill_int8 = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -1135,6 +1137,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                   original_rows);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     const AttnPostInput attn_post{attn_out, attn_mix.post, attn_mix.comb};
+    const trellis_moe::PrefillInt8Scope prefill_int8_scope(prefill_int8);
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
                             model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post,
@@ -1181,10 +1184,10 @@ bool async_eval_before_engram(const Config& cfg, const EngramBatchInput* engram_
 }
 
 std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions,
-                                       bool nax_sparse_prefill, bool shard_prefill) {
+                                       bool nax_sparse_prefill, bool shard_prefill, bool prefill_int8 = false) {
     static std::atomic<uint64_t> next_id{1};
     auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed),
-                                                sessions.size(), nax_sparse_prefill, shard_prefill);
+                                                sessions.size(), nax_sparse_prefill, shard_prefill, prefill_int8);
     const int mid = cfg.candidate_source_layer;
     for (size_t i = 0; i < sessions.size(); ++i) {
         auto& lane = cohort->lanes[i];
@@ -1384,7 +1387,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        0, false, {}, false, tap_ptr,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill,
                                                        nullptr, false, nullptr,
-                                                       chunk_all_non_bos, original_lengths);
+                                                       chunk_all_non_bos, original_lengths,
+                                                       false, false, cohort.prefill_int8);
             if (tap_ptr) {
                 int offset = 0;
                 for (size_t i = 0; i < width; ++i) {
@@ -1485,7 +1489,8 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
     auto out = run_layer_cohort(model, layer, inv_freqs, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
                                 engram_inputs, false, false, 0, false, {}, false, nullptr,
                                 (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(),
-                                tap, false, nullptr);
+                                tap, false, nullptr, false, {}, false, false,
+                                (plan & vf::precision::k_ds41_prefill_int8) != 0);
     shared = std::move(shared_attns[0]);
     return out;
 }
@@ -1646,6 +1651,7 @@ bool forward_prefill_cohort(const Model& model,
 
     const Config& cfg = model.config;
     const bool nax_sparse_prefill = (plan & vf::precision::c_ds41_prefill) != 0;
+    const bool prefill_int8 = (plan & vf::precision::k_ds41_prefill_int8) != 0;
     PrefillTrunk trunk;
     if (resuming) {
         trunk = std::move(*pause->trunk);
@@ -1718,7 +1724,8 @@ bool forward_prefill_cohort(const Model& model,
         if (reuse_cohort) {
             reuse_cohort = !cohort || (cohort->lanes.size() == width &&
                                        cohort->nax_sparse_prefill == nax_sparse_prefill &&
-                                       cohort->shard_prefill == shard_prefill);
+                                       cohort->shard_prefill == shard_prefill &&
+                                       cohort->prefill_int8 == prefill_int8);
             if (cohort) caller_by_lane.resize(width, width);
             std::vector<int> heads(width);
             for (size_t caller = 0; reuse_cohort && caller < width; ++caller) {
@@ -1809,7 +1816,7 @@ bool forward_prefill_cohort(const Model& model,
                                                        engram_inputs, false, false, 0, false,
                                                        caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
                                                        nullptr, false, nullptr,
-                                                       route_masks.all_non_bos);
+                                                       route_masks.all_non_bos, {}, false, false, prefill_int8);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (l + 1 == layers) break;
@@ -1920,7 +1927,7 @@ bool forward_prefill_cohort(const Model& model,
                 const auto live = entry.lock();
                 return !live || live->chunks.empty();
             });
-            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill);
+            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill, prefill_int8);
             *free = cohort;
         }
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
@@ -2727,6 +2734,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
+    uint64_t saved_trellis_moe_prefill_int8;
     uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_moe_folded;
     uint64_t saved_trellis_rows;
@@ -2747,6 +2755,7 @@ struct RestorePrewarmCalls {
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
+          saved_trellis_moe_prefill_int8(trellis_moe::prefill_int8_calls),
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_moe_folded(trellis_moe::folded_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
@@ -2769,6 +2778,7 @@ struct RestorePrewarmCalls {
         moe_fused::w2_union_calls = saved_moe_w2_union;
         moe_fused::w2_compact_calls = saved_moe_w2_compact;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
+        trellis_moe::prefill_int8_calls = saved_trellis_moe_prefill_int8;
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis_moe::folded_calls = saved_trellis_moe_folded;
         trellis::nax_rows_calls = saved_trellis_rows;

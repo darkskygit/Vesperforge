@@ -39,8 +39,10 @@ inline constexpr Plan c_verify_nax_qmv_g32 = 1u << 23;
 inline constexpr Plan c_ds41_verify_nax = 1u << 25;
 inline constexpr Plan c_ds41_sparse_decode_nax = 1u << 26;
 inline constexpr Plan ds41_decode_nax = c_ds41_verify_nax | c_ds41_sparse_decode_nax;
-// K class: cache shadows. Decode only.
+// K class: cache shadows and prefill activation quantization.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
+inline constexpr Plan k_ds41_prefill_int8 = 1u << 10;
+inline constexpr Plan ds41_prefill_nax = c_ds41_prefill | k_ds41_prefill_int8;
 // W class: hot weight overlays. Decode only.
 inline constexpr Plan w_hot_hi6 = 1u << 12;
 inline constexpr Plan w_hot_hi4 = 1u << 13;
@@ -50,15 +52,15 @@ inline constexpr Plan c_mask = 0x06f0'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7100'0000u;
-inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
+inline constexpr Plan decode_only = k_qwen_kv_q8 | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | ds41_decode_nax;
 inline constexpr Plan prefill_only = c_tf32_prefill | c_glm_indexed_nax_long | c_bailing_prefill |
-    c_ernie55_prefill | c_ds41_prefill;
+    c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_glm_indexed_nax_long | c_moss_d1c | c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     c_verify_nax_qmv_g32 | ds41_decode_nax |
-    k_qwen_kv_q8 |
+    k_qwen_kv_q8 | k_ds41_prefill_int8 |
     w_hot_hi6 | w_hot_hi5 | w_hot_hi4;
 
 inline void check(Plan plan) {
@@ -90,6 +92,10 @@ static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long, Phase::prefill)
               (c_tf32_prefill | c_glm_indexed_nax_long));
 static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long, Phase::decode) == exact);
 static_assert(for_phase(c_tf32_prefill | c_glm_indexed_nax_long | k_qwen_kv_q8, Phase::decode) == k_qwen_kv_q8);
+static_assert(for_phase(k_ds41_prefill_int8, Phase::prefill) == k_ds41_prefill_int8);
+static_assert(for_phase(k_ds41_prefill_int8, Phase::decode) == exact);
+static_assert(for_phase(ds41_prefill_nax, Phase::prefill) == ds41_prefill_nax);
+static_assert(for_phase(ds41_prefill_nax, Phase::decode) == exact);
 
 enum class Override : uint8_t { automatic = 0, disabled = 1, enabled = 2 };
 
