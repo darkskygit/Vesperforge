@@ -1015,6 +1015,349 @@ inline const char* attend_merge_source() {
     )metal";
 }
 
+// Batched Split-KV pass across W in {2, 3, 4} independent lanes with grid.z = W * B.
+inline const char* attend_batch_source() {
+    return R"metal(
+    const int B = dims[0], HQ = dims[1], HKV = dims[2], layer = dims[3];
+    const int window = dims[4], causal = dims[5], max_splits = dims[6];
+    const int v_row_stride = dims[7], v_col_offset = dims[8];
+    const int s = int(threadgroup_position_in_grid.x);
+    const int h = int(threadgroup_position_in_grid.y);
+    const int wb = int(threadgroup_position_in_grid.z);
+    const int w = wb / B;
+    const int r = wb - w * B;
+    const int lbase = 11 + w * 4;
+    const int CAP = dims[lbase + 0], wc = dims[lbase + 1], hist = dims[lbase + 2], P = dims[lbase + 3];
+    constexpr int PER = (D + 31) / 32;
+    constexpr int SG = 8;
+    constexpr int SUB = 64;
+    const int total = hist + B;
+    if (s * SG * SUB >= total) {
+        return;
+    }
+    const device T* ring = (w == 0) ? ring0 : ((w == 1) ? ring1 : ((w == 2) ? ring2 : ring3));
+    const device int* rpos = (w == 0) ? rpos0 : ((w == 1) ? rpos1 : ((w == 2) ? rpos2 : rpos3));
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int lane = tid & 31;
+    const int sg = tid >> 5;
+    const int qp = P + r;
+    const int kvh = h / (HQ / HKV);
+    const float scale = fs[0];
+    float qv[PER];
+    float acc[PER];
+    const size_t qb = (size_t(wb) * size_t(HQ) + size_t(h)) * size_t(D);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        qv[i] = e < D ? float(q[qb + size_t(e)]) * scale : 0.0f;
+        acc[i] = 0.0f;
+    }
+    float m = 0.0f;
+    float l = 0.0f;
+    const size_t plane = size_t(CAP) * size_t(D);
+    const size_t kbase = (size_t(layer) * 2 * size_t(HKV) + size_t(kvh)) * plane;
+    const size_t vbase = kbase + size_t(HKV) * plane;
+    const int first = (s * SG + sg) * SUB;
+    const int last = metal::min(total, first + SUB);
+    for (int jp = first; jp < last; ++jp) {
+        const int j = total - 1 - jp;
+        const bool from_ring = j < hist;
+        int kp;
+        size_t koff;
+        size_t voff;
+        if (from_ring) {
+            int slot = wc - hist + j;
+            if (slot < 0) {
+                slot += CAP;
+            }
+            kp = rpos[slot];
+            koff = kbase + size_t(slot) * size_t(D);
+            voff = vbase + size_t(slot) * size_t(D);
+        } else {
+            const int b = j - hist;
+            const int wb_b = w * B + b;
+            kp = P + b;
+            koff = (size_t(wb_b) * size_t(HKV) + size_t(kvh)) * size_t(D);
+            voff = size_t(wb_b) * size_t(v_row_stride) + size_t(v_col_offset) + size_t(kvh) * size_t(D);
+        }
+        const bool ok = kp >= 0 && (!from_ring || kp < P) && (qp - kp) < window &&
+                        (causal != 0 ? kp <= qp : kp <= P + B - 1);
+        if (!ok) {
+            continue;
+        }
+        float dot = 0.0f;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                dot += qv[i] * (from_ring ? float(ring[koff + size_t(e)]) : float(kb[koff + size_t(e)]));
+            }
+        }
+        dot = simd_sum(dot);
+        const bool first_key = l == 0.0f;
+        const float mn = first_key ? dot : metal::max(m, dot);
+        const float a = first_key ? 0.0f : metal::exp(m - mn);
+        const float wgt = first_key ? 1.0f : metal::exp(dot - mn);
+        l = l * a + wgt;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                const float v = from_ring ? float(ring[voff + size_t(e)]) : float(vb[voff + size_t(e)]);
+                acc[i] = acc[i] * a + wgt * v;
+            }
+        }
+        m = mn;
+    }
+    threadgroup float tm[SG];
+    threadgroup float tl[SG];
+    threadgroup float ta[SG * D];
+    if (lane == 0) {
+        tm[sg] = m;
+        tl[sg] = l;
+    }
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            ta[sg * D + e] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) {
+        return;
+    }
+    float M = 0.0f;
+    bool any = false;
+    for (int u = 0; u < SG; ++u) {
+        if (tl[u] > 0.0f) {
+            M = any ? metal::max(M, tm[u]) : tm[u];
+            any = true;
+        }
+    }
+    float L = 0.0f;
+    float sum[PER];
+    for (int i = 0; i < PER; ++i) {
+        sum[i] = 0.0f;
+    }
+    for (int u = 0; u < SG; ++u) {
+        if (!(tl[u] > 0.0f)) {
+            continue;
+        }
+        const float wgt = metal::exp(tm[u] - M);
+        L += tl[u] * wgt;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                sum[i] += ta[u * D + e] * wgt;
+            }
+        }
+    }
+    const size_t pb = (size_t(wb) * size_t(HQ) + size_t(h)) * size_t(max_splits) + size_t(s);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            part_o[pb * size_t(D) + size_t(e)] = sum[i];
+        }
+    }
+    if (lane == 0) {
+        part_ml[pb * 2] = M;
+        part_ml[pb * 2 + 1] = L;
+    }
+    )metal";
+}
+
+// Batched row-parallel Split-KV pass across W in {2, 3, 4} independent lanes with grid.z = W.
+inline const char* attend_tiled_batch_source() {
+    return R"metal(
+    const int B = dims[0], HQ = dims[1], HKV = dims[2], layer = dims[3];
+    const int window = dims[4], causal = dims[5], max_splits = dims[6];
+    const int v_row_stride = dims[7], v_col_offset = dims[8], split_keys = dims[9];
+    const int s = int(threadgroup_position_in_grid.x);
+    const int h_group = int(threadgroup_position_in_grid.y);
+    const int w = int(threadgroup_position_in_grid.z);
+    const int lbase = 11 + w * 4;
+    const int CAP = dims[lbase + 0], wc = dims[lbase + 1], hist = dims[lbase + 2], P = dims[lbase + 3];
+    const int total = hist + B;
+    const int first = s * split_keys;
+    if (first >= total) {
+        return;
+    }
+    const device bfloat16_t* ring = (w == 0) ? ring0 : ((w == 1) ? ring1 : ((w == 2) ? ring2 : ring3));
+    const device int* rpos = (w == 0) ? rpos0 : ((w == 1) ? rpos1 : ((w == 2) ? rpos2 : rpos3));
+    const int h0 = h_group * GQA_TILE;
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int lane = tid & 31;
+    const int sg = tid >> 5;
+    constexpr int TK = 16;
+    const int kvh = h0 / (HQ / HKV);
+    const float scale = fs[0];
+
+    const bool active_row = sg < B;
+    const int wb_row = w * B + sg;
+    const int qp = P + sg;
+    const int e4 = lane * 4;
+    const bool valid_e = e4 < D;
+    float4 qv[GQA_TILE];
+    float4 acc[GQA_TILE];
+    float m[GQA_TILE];
+    float l[GQA_TILE];
+    for (int g = 0; g < GQA_TILE; ++g) {
+        if (active_row && valid_e) {
+            const size_t qb = (size_t(wb_row) * size_t(HQ) + size_t(h0 + g)) * size_t(D) + size_t(e4);
+            qv[g] = float4(*(const device packed_bfloat4*)(q + qb)) * scale;
+        } else {
+            qv[g] = float4(0.0f);
+        }
+        acc[g] = float4(0.0f);
+        m[g] = 0.0f;
+        l[g] = 0.0f;
+    }
+
+    const size_t plane = size_t(CAP) * size_t(D);
+    const size_t kbase = (size_t(layer) * 2 * size_t(HKV) + size_t(kvh)) * plane;
+    const size_t vbase = kbase + size_t(HKV) * plane;
+    const int last = metal::min(total, first + split_keys);
+
+    threadgroup bfloat16_t sk[TK * D];
+    threadgroup bfloat16_t sv[TK * D];
+    threadgroup int skp[TK];
+    threadgroup uchar sfrom[TK];
+
+    for (int tile_base = first; tile_base < last; tile_base += TK) {
+        const int tile_len = metal::min(TK, last - tile_base);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int t = sg + pass * 8;
+            if (t < tile_len) {
+                const int jp = tile_base + t;
+                const int j = total - 1 - jp;
+                const bool from_ring = j < hist;
+                int kp;
+                size_t koff;
+                size_t voff;
+                if (from_ring) {
+                    int slot = wc - hist + j;
+                    if (slot < 0) {
+                        slot += CAP;
+                    }
+                    kp = rpos[slot];
+                    koff = kbase + size_t(slot) * size_t(D);
+                    voff = vbase + size_t(slot) * size_t(D);
+                } else {
+                    const int b = j - hist;
+                    const int wb_b = w * B + b;
+                    kp = P + b;
+                    koff = (size_t(wb_b) * size_t(HKV) + size_t(kvh)) * size_t(D);
+                    voff = size_t(wb_b) * size_t(v_row_stride) + size_t(v_col_offset) + size_t(kvh) * size_t(D);
+                }
+                if (lane == 0) {
+                    skp[t] = kp;
+                    sfrom[t] = from_ring ? 1 : 0;
+                }
+                const bool any_ok = kp >= 0 && (!from_ring || kp < P) && (P - kp) < window && kp <= P + B - 1;
+                if (any_ok && valid_e) {
+                    *(threadgroup packed_bfloat4*)(sk + t * D + e4) = from_ring
+                        ? *(const device packed_bfloat4*)(ring + koff + size_t(e4))
+                        : *(const device packed_bfloat4*)(kb + koff + size_t(e4));
+                    *(threadgroup packed_bfloat4*)(sv + t * D + e4) = from_ring
+                        ? *(const device packed_bfloat4*)(ring + voff + size_t(e4))
+                        : *(const device packed_bfloat4*)(vb + voff + size_t(e4));
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active_row) {
+            for (int t = 0; t < tile_len; ++t) {
+                const int kp = skp[t];
+                const bool from_ring = sfrom[t] != 0;
+                const bool ok = kp >= 0 && (!from_ring || kp < P) && (qp - kp) < window &&
+                                (causal != 0 ? kp <= qp : kp <= P + B - 1);
+                if (!ok) {
+                    continue;
+                }
+                const float4 kv = valid_e ? float4(*(const threadgroup packed_bfloat4*)(sk + t * D + e4)) : float4(0.0f);
+                const float4 vv = valid_e ? float4(*(const threadgroup packed_bfloat4*)(sv + t * D + e4)) : float4(0.0f);
+                for (int g = 0; g < GQA_TILE; ++g) {
+                    const float dot = simd_sum(valid_e ? metal::dot(qv[g], kv) : 0.0f);
+                    const bool first_key = l[g] == 0.0f;
+                    const float mn = first_key ? dot : metal::max(m[g], dot);
+                    const float a = first_key ? 0.0f : metal::exp(m[g] - mn);
+                    const float wgt = first_key ? 1.0f : metal::exp(dot - mn);
+                    l[g] = l[g] * a + wgt;
+                    if (valid_e) {
+                        acc[g] = acc[g] * a + wgt * vv;
+                    }
+                    m[g] = mn;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!active_row) {
+        return;
+    }
+    for (int g = 0; g < GQA_TILE; ++g) {
+        const size_t pb = (size_t(wb_row) * size_t(HQ) + size_t(h0 + g)) * size_t(max_splits) + size_t(s);
+        if (valid_e) {
+            part_o[pb * size_t(D) + size_t(e4 + 0)] = acc[g].x;
+            part_o[pb * size_t(D) + size_t(e4 + 1)] = acc[g].y;
+            part_o[pb * size_t(D) + size_t(e4 + 2)] = acc[g].z;
+            part_o[pb * size_t(D) + size_t(e4 + 3)] = acc[g].w;
+        }
+        if (lane == 0) {
+            part_ml[pb * 2] = m[g];
+            part_ml[pb * 2 + 1] = l[g];
+        }
+    }
+    )metal";
+}
+
+// Batched merge pass across W in {2, 3, 4} independent lanes writing contiguous [W * B, HQ * D].
+inline const char* attend_merge_batch_source() {
+    return R"metal(
+    const int B = dims[0], HQ = dims[1], max_splits = dims[2];
+    const int h = int(threadgroup_position_in_grid.y);
+    const int wb = int(threadgroup_position_in_grid.z);
+    const int w = wb / B;
+    const int NS = dims[3 + w];
+    const int lane = int(thread_position_in_threadgroup.x);
+    constexpr int PER = (D + 31) / 32;
+    const size_t pb = (size_t(wb) * size_t(HQ) + size_t(h)) * size_t(max_splits);
+    float M = 0.0f;
+    bool any = false;
+    for (int s = 0; s < NS; ++s) {
+        if (part_ml[(pb + size_t(s)) * 2 + 1] > 0.0f) {
+            const float ms = part_ml[(pb + size_t(s)) * 2];
+            M = any ? metal::max(M, ms) : ms;
+            any = true;
+        }
+    }
+    float L = 0.0f;
+    float sum[PER];
+    for (int i = 0; i < PER; ++i) {
+        sum[i] = 0.0f;
+    }
+    for (int s = 0; s < NS; ++s) {
+        const float ls = part_ml[(pb + size_t(s)) * 2 + 1];
+        if (!(ls > 0.0f)) {
+            continue;
+        }
+        const float wgt = metal::exp(part_ml[(pb + size_t(s)) * 2] - M);
+        L += ls * wgt;
+        for (int i = 0; i < PER; ++i) {
+            const int e = lane + 32 * i;
+            if (e < D) {
+                sum[i] += part_o[(pb + size_t(s)) * size_t(D) + size_t(e)] * wgt;
+            }
+        }
+    }
+    const size_t ob = (size_t(wb) * size_t(HQ) + size_t(h)) * size_t(D);
+    for (int i = 0; i < PER; ++i) {
+        const int e = lane + 32 * i;
+        if (e < D) {
+            out[ob + size_t(e)] = T(sum[i] / L);
+        }
+    }
+    )metal";
+}
+
 // One simdgroup per (row, layer, K or V, kv head). K rows get the k_norm RMSNorm (BF16
 // rounding as `mx::fast::rms_norm`) and the precise NeoX RoPE of `apply_neox_rope_precise`.
 // The output is the ring layout [layers, 2, kv_heads, rows, head_dim].
@@ -1344,9 +1687,24 @@ inline uint64_t batch_propose_dispatch_count() {
     return batch_propose_dispatch_counter().load(std::memory_order_relaxed);
 }
 
+inline std::atomic<uint64_t>& batch_swa_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t batch_swa_dispatch_count() {
+    return batch_swa_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 // Set VESPERFORGE_DFLASH2_BATCH_PROPOSE=0 to select the per-lane commit and proposal path.
 inline bool batch_propose_enabled() {
     const auto* value = std::getenv("VESPERFORGE_DFLASH2_BATCH_PROPOSE");
+    return !value || std::string_view(value) != "0";
+}
+
+// Set VESPERFORGE_DFLASH2_BATCH_SWA=0 to select the per-lane ring attention path.
+inline bool batch_swa_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DFLASH2_BATCH_SWA");
     return !value || std::string_view(value) != "0";
 }
 
@@ -1688,6 +2046,169 @@ inline Array attend_ring_swa(const Array& q, const Array& k_blk, const Array& v_
     const int32_t merge_dims[2] = {H_q, splits};
     return merge({parts[0], parts[1], Array(merge_dims, {2}, mx::int32)}, {{B, H_q * d_h}}, {q.dtype()},
                  {32, H_q, B}, {32, 1, 1}, {{"T", q.dtype()}, {"D", d_h}}, std::nullopt, false, {})[0];
+}
+
+// Batched GPU ring attention across W in {2, 3, 4} independent lanes.
+// Reads un-sliced q [W*B, H_q, d_h], k_blk [W*B, H_kv, d_h], v_blk [W*B, ...] and each
+// lane's ring/rpos in two z-grid launches, matching per-lane attend_ring_swa at 0 ULP.
+inline Array attend_ring_swa_batch(
+    const Array& q, const Array& k_blk, const Array& v_blk,
+    std::span<const DFlash2State* const> states, std::span<const Array> ring_pos_list,
+    int layer, std::span<const int> Ps, std::span<const int> hist_lens, const DFlash2Config& cfg,
+    int v_row_stride = 0, int v_col_offset = 0, bool row_tiled = false) {
+    const int W = static_cast<int>(states.size());
+    if (W < 2 || W > 4) {
+        throw std::invalid_argument("attend_ring_swa_batch: W must be in {2, 3, 4}");
+    }
+    if (static_cast<int>(ring_pos_list.size()) != W || static_cast<int>(Ps.size()) != W ||
+        static_cast<int>(hist_lens.size()) != W) {
+        throw std::invalid_argument("attend_ring_swa_batch: lane metadata size mismatch");
+    }
+    for (int w = 0; w < W; ++w) {
+        if (!states[static_cast<size_t>(w)]) {
+            throw std::invalid_argument("attend_ring_swa_batch: null state");
+        }
+        if (ring_pos_list[static_cast<size_t>(w)].dtype() != mx::int32) {
+            throw std::invalid_argument("attend_ring_swa_batch: rpos must be int32");
+        }
+    }
+    if (q.ndim() != 3 || k_blk.ndim() != 3) {
+        throw std::invalid_argument("attend_ring_swa_batch: q and k_blk must be 3D");
+    }
+    const int WB = q.shape(0), H_q = q.shape(1), d_h = q.shape(2), H_kv = k_blk.shape(1);
+    if (H_q <= 0 || H_kv <= 0 || (H_q % H_kv) != 0 || d_h <= 0) {
+        throw std::invalid_argument("attend_ring_swa_batch: invalid head geometry");
+    }
+    if ((WB % W) != 0 || k_blk.shape(0) != WB || k_blk.shape(2) != d_h) {
+        throw std::invalid_argument("attend_ring_swa_batch: q/k_blk shape mismatch");
+    }
+    if (layer < 0) {
+        throw std::invalid_argument("attend_ring_swa_batch: negative layer");
+    }
+    for (int w = 0; w < W; ++w) {
+        const auto& st = *states[static_cast<size_t>(w)];
+        if (st.ring.ndim() != 5 || st.ring_capacity <= 0 || layer >= st.ring.shape(0) ||
+            st.ring.shape(1) != 2 || st.ring.shape(2) != H_kv ||
+            st.ring.shape(3) != st.ring_capacity || st.ring.shape(4) != d_h) {
+            throw std::invalid_argument("attend_ring_swa_batch: ring shape or layer mismatch");
+        }
+        if (st.write_cursor < 0 || st.write_cursor >= st.ring_capacity) {
+            throw std::invalid_argument("attend_ring_swa_batch: write_cursor out of range");
+        }
+        if (ring_pos_list[static_cast<size_t>(w)].ndim() != 1 ||
+            ring_pos_list[static_cast<size_t>(w)].shape(0) < st.ring_capacity) {
+            throw std::invalid_argument("attend_ring_swa_batch: rpos shape mismatch");
+        }
+        const int hlen = hist_lens[static_cast<size_t>(w)];
+        if (hlen < 0 || hlen > st.ring_capacity) {
+            throw std::invalid_argument("attend_ring_swa_batch: hist_len out of range");
+        }
+    }
+    const int B = WB / W;
+    if (B == 0) {
+        return mx::zeros({0, H_q * d_h}, q.dtype());
+    }
+    const int64_t kv_cols = static_cast<int64_t>(H_kv) * static_cast<int64_t>(d_h);
+    if (v_row_stride < 0 || v_col_offset < 0) {
+        throw std::invalid_argument("attend_ring_swa_batch: negative v_row_stride or v_col_offset");
+    }
+    const int64_t eff_v_stride = (v_row_stride > 0) ? static_cast<int64_t>(v_row_stride) : kv_cols;
+    if (eff_v_stride > std::numeric_limits<int>::max() ||
+        static_cast<int64_t>(v_col_offset) + kv_cols > eff_v_stride) {
+        throw std::invalid_argument("attend_ring_swa_batch: v_col_offset and kv width exceed v_row_stride");
+    }
+    if (v_blk.ndim() == 3) {
+        if (v_blk.shape(0) != WB || v_blk.shape(1) != H_kv || v_blk.shape(2) != d_h ||
+            v_row_stride > 0 || v_col_offset != 0) {
+            throw std::invalid_argument("attend_ring_swa_batch: 3D v_blk shape or stride mismatch");
+        }
+    } else if (v_blk.ndim() == 2) {
+        if (v_blk.shape(0) != WB || static_cast<int64_t>(v_blk.shape(1)) != eff_v_stride) {
+            throw std::invalid_argument("attend_ring_swa_batch: 2D v_blk shape does not match v_row_stride");
+        }
+    } else {
+        throw std::invalid_argument("attend_ring_swa_batch: v_blk must be 2D or 3D");
+    }
+    if (static_cast<int64_t>(WB) * eff_v_stride > static_cast<int64_t>(v_blk.size())) {
+        throw std::invalid_argument("attend_ring_swa_batch: v_blk too small for W * B * v_row_stride");
+    }
+    const auto ring_dtype = states[0]->ring.dtype();
+    for (int w = 1; w < W; ++w) {
+        if (states[static_cast<size_t>(w)]->ring.dtype() != ring_dtype) {
+            throw std::invalid_argument("attend_ring_swa_batch: mismatched ring dtypes across lanes");
+        }
+    }
+    static const auto batch_kernel = vf::metal_kernel(
+        "vf_dflash2_attend_ring_swa_batch",
+        {"q", "kb", "vb", "ring0", "ring1", "ring2", "ring3", "rpos0", "rpos1", "rpos2", "rpos3", "dims", "fs"},
+        {"part_o", "part_ml"}, detail::attend_batch_source());
+    static const auto tiled_batch_kernel = vf::metal_kernel(
+        "vf_dflash2_attend_ring_swa_tiled_batch",
+        {"q", "kb", "vb", "ring0", "ring1", "ring2", "ring3", "rpos0", "rpos1", "rpos2", "rpos3", "dims", "fs"},
+        {"part_o", "part_ml"}, detail::attend_tiled_batch_source());
+    static const auto merge_batch = vf::metal_kernel(
+        "vf_dflash2_attend_merge_batch", {"part_o", "part_ml", "dims"}, {"out"},
+        detail::attend_merge_batch_source());
+    const bool use_tiled = row_tiled && B >= 2 && B <= 8 && (d_h % 4) == 0 && d_h <= 128 &&
+                           q.dtype() == mx::bfloat16 && k_blk.dtype() == mx::bfloat16 &&
+                           v_blk.dtype() == mx::bfloat16 && ring_dtype == mx::bfloat16;
+    const int gqa = H_q / H_kv;
+    const int gqa_tile = (gqa % 4 == 0) ? 4 : ((gqa % 3 == 0) ? 3 : ((gqa % 2 == 0) ? 2 : 1));
+    const int split_keys = use_tiled ? 256 : detail::attend_span;
+    int32_t lane_splits[4] = {1, 1, 1, 1};
+    int max_splits = 1;
+    int32_t dims[27] = {};
+    for (int w = 0; w < W; ++w) {
+        const int hlen = hist_lens[static_cast<size_t>(w)];
+        const int sw = (hlen + B + split_keys - 1) / split_keys;
+        lane_splits[w] = sw;
+        if (sw > max_splits) {
+            max_splits = sw;
+        }
+        dims[11 + w * 4 + 0] = states[static_cast<size_t>(w)]->ring_capacity;
+        dims[11 + w * 4 + 1] = states[static_cast<size_t>(w)]->write_cursor;
+        dims[11 + w * 4 + 2] = hlen;
+        dims[11 + w * 4 + 3] = Ps[static_cast<size_t>(w)];
+    }
+    dims[0] = B;
+    dims[1] = H_q;
+    dims[2] = H_kv;
+    dims[3] = layer;
+    dims[4] = cfg.sliding_window;
+    dims[5] = cfg.is_causal ? 1 : 0;
+    dims[6] = max_splits;
+    dims[7] = static_cast<int32_t>(eff_v_stride);
+    dims[8] = v_col_offset;
+    dims[9] = split_keys;
+    dims[10] = W;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(d_h));
+    const Array& r0 = states[0]->ring;
+    const Array& r1 = states[1]->ring;
+    const Array& r2 = (W > 2) ? states[2]->ring : r0;
+    const Array& r3 = (W > 3) ? states[3]->ring : r0;
+    const Array& p0 = ring_pos_list[0];
+    const Array& p1 = ring_pos_list[1];
+    const Array& p2 = (W > 2) ? ring_pos_list[2] : p0;
+    const Array& p3 = (W > 3) ? ring_pos_list[3] : p0;
+    batch_swa_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    auto parts = use_tiled
+        ? tiled_batch_kernel(
+              {q, k_blk, v_blk, r0, r1, r2, r3, p0, p1, p2, p3, Array(dims, {27}, mx::int32),
+               Array(&scale, {1}, mx::float32)},
+              {{WB * H_q * max_splits * d_h}, {WB * H_q * max_splits * 2}}, {mx::float32, mx::float32},
+              {32 * detail::attend_simdgroups * max_splits, H_q / gqa_tile, W},
+              {32 * detail::attend_simdgroups, 1, 1}, {{"D", d_h}, {"GQA_TILE", gqa_tile}},
+              std::nullopt, false, {})
+        : batch_kernel(
+              {q, k_blk, v_blk, r0, r1, r2, r3, p0, p1, p2, p3, Array(dims, {27}, mx::int32),
+               Array(&scale, {1}, mx::float32)},
+              {{WB * H_q * max_splits * d_h}, {WB * H_q * max_splits * 2}}, {mx::float32, mx::float32},
+              {32 * detail::attend_simdgroups * max_splits, H_q, WB},
+              {32 * detail::attend_simdgroups, 1, 1}, {{"T", ring_dtype}, {"D", d_h}},
+              std::nullopt, false, {});
+    const int32_t merge_dims[7] = {B, H_q, max_splits, lane_splits[0], lane_splits[1], lane_splits[2], lane_splits[3]};
+    return merge_batch({parts[0], parts[1], Array(merge_dims, {7}, mx::int32)}, {{WB, H_q * d_h}}, {q.dtype()},
+                       {32, H_q, WB}, {32, 1, 1}, {{"T", q.dtype()}, {"D", d_h}}, std::nullopt, false, {})[0];
 }
 
 class DFlash2Model {
@@ -2203,28 +2724,44 @@ public:
         Array blk_pos(q_pos_vec.data(), {WB}, mx::int32);
         const int H_q = config.num_attention_heads, H_kv = config.num_key_value_heads, d_h = config.head_dim;
         const bool use_stacked = gpu && stacked_proj_enabled() && B == probed_block_size_;
+        const bool use_batch_swa = gpu && batch_swa_enabled() && W >= 2 && W <= 4;
+        std::array<const DFlash2State*, 4> state_ptrs{};
+        if (use_batch_swa) {
+            for (int w = 0; w < W; ++w) {
+                state_ptrs[static_cast<size_t>(w)] = items[static_cast<size_t>(w)].state;
+            }
+        }
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
             Array u_attn = mx::fast::rms_norm(x, lw.input_layernorm, config.rms_norm_eps);
             Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config, exact_lanes);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config, std::nullopt, B);
-            std::vector<Array> attn_lanes;
-            attn_lanes.reserve(static_cast<size_t>(W));
+            Array attn_flat(0.0f);
             if (use_stacked && static_cast<size_t>(l) < layer_kv_projs_.size()) {
                 stacked_kv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
                 Array q_raw = lw.q_proj.project(u_t, exact_lanes);
                 Array kv_raw = layer_kv_projs_[static_cast<size_t>(l)].project(u_t, exact_lanes);
                 auto [q, k_blk] = prep_qk_rope_strided(q_raw, kv_raw, lw.q_norm, lw.k_norm, blk_pos, rope_,
                                                        WB, H_q, H_kv, d_h, config.rms_norm_eps);
-                for (int w = 0; w < W; ++w) {
-                    const int r0 = w * B, r1 = r0 + B;
-                    Array qw = mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h});
-                    Array kw = mx::slice(k_blk, {r0, 0, 0}, {r1, H_kv, d_h});
-                    Array kvw = mx::slice(kv_raw, {r0, 0}, {r1, 2 * H_kv * d_h});
-                    attn_lanes.push_back(attend_ring_swa(
-                        qw, kw, kvw, *items[static_cast<size_t>(w)].state, ring_pos_list[static_cast<size_t>(w)],
-                        l, Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config,
-                        2 * H_kv * d_h, H_kv * d_h, /*row_tiled=*/!exact_lanes));
+                if (use_batch_swa) {
+                    attn_flat = attend_ring_swa_batch(
+                        q, k_blk, kv_raw, std::span<const DFlash2State* const>(state_ptrs.data(), static_cast<size_t>(W)),
+                        ring_pos_list, l, Ps, hist_lens, config,
+                        2 * H_kv * d_h, H_kv * d_h, /*row_tiled=*/!exact_lanes);
+                } else {
+                    std::vector<Array> attn_lanes;
+                    attn_lanes.reserve(static_cast<size_t>(W));
+                    for (int w = 0; w < W; ++w) {
+                        const int r0 = w * B, r1 = r0 + B;
+                        Array qw = mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h});
+                        Array kw = mx::slice(k_blk, {r0, 0, 0}, {r1, H_kv, d_h});
+                        Array kvw = mx::slice(kv_raw, {r0, 0}, {r1, 2 * H_kv * d_h});
+                        attn_lanes.push_back(attend_ring_swa(
+                            qw, kw, kvw, *items[static_cast<size_t>(w)].state, ring_pos_list[static_cast<size_t>(w)],
+                            l, Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config,
+                            2 * H_kv * d_h, H_kv * d_h, /*row_tiled=*/!exact_lanes));
+                    }
+                    attn_flat = mx::concatenate(std::move(attn_lanes), 0);
                 }
             } else {
                 auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t, exact_lanes),
@@ -2232,21 +2769,30 @@ public:
                                                lw.q_norm, lw.k_norm, blk_pos, rope_, WB, H_q, H_kv, d_h,
                                                config.rms_norm_eps);
                 Array v_blk = mx::reshape(lw.v_proj.project(u_t, exact_lanes), {WB, H_kv, d_h});
-                for (int w = 0; w < W; ++w) {
-                    const int r0 = w * B, r1 = r0 + B;
-                    Array qw = mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h});
-                    Array kw = mx::slice(k_blk, {r0, 0, 0}, {r1, H_kv, d_h});
-                    Array vw = mx::slice(v_blk, {r0, 0, 0}, {r1, H_kv, d_h});
-                    attn_lanes.push_back(gpu
-                        ? attend_ring_swa(qw, kw, vw, *items[static_cast<size_t>(w)].state,
-                                          ring_pos_list[static_cast<size_t>(w)], l,
-                                          Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config,
-                                          0, 0, /*row_tiled=*/!exact_lanes)
-                        : attend_ring_reference(qw, kw, vw, *items[static_cast<size_t>(w)].state, l,
-                                                Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config));
+                if (use_batch_swa) {
+                    attn_flat = attend_ring_swa_batch(
+                        q, k_blk, v_blk, std::span<const DFlash2State* const>(state_ptrs.data(), static_cast<size_t>(W)),
+                        ring_pos_list, l, Ps, hist_lens, config,
+                        0, 0, /*row_tiled=*/!exact_lanes);
+                } else {
+                    std::vector<Array> attn_lanes;
+                    attn_lanes.reserve(static_cast<size_t>(W));
+                    for (int w = 0; w < W; ++w) {
+                        const int r0 = w * B, r1 = r0 + B;
+                        Array qw = mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h});
+                        Array kw = mx::slice(k_blk, {r0, 0, 0}, {r1, H_kv, d_h});
+                        Array vw = mx::slice(v_blk, {r0, 0, 0}, {r1, H_kv, d_h});
+                        attn_lanes.push_back(gpu
+                            ? attend_ring_swa(qw, kw, vw, *items[static_cast<size_t>(w)].state,
+                                              ring_pos_list[static_cast<size_t>(w)], l,
+                                              Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config,
+                                              0, 0, /*row_tiled=*/!exact_lanes)
+                            : attend_ring_reference(qw, kw, vw, *items[static_cast<size_t>(w)].state, l,
+                                                    Ps[static_cast<size_t>(w)], hist_lens[static_cast<size_t>(w)], config));
+                    }
+                    attn_flat = mx::concatenate(std::move(attn_lanes), 0);
                 }
             }
-            Array attn_flat = mx::concatenate(std::move(attn_lanes), 0);
             x = grouped_conv_apply(lw.o_proj.project(attn_flat, exact_lanes), lw.attn_conv_base, d_attn, 1, config, x, B);
 
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
@@ -2263,16 +2809,17 @@ public:
                                          lw.up_proj.project(m_in, exact_lanes));
             }
             x = grouped_conv_apply(lw.down_proj.project(mlp_in, exact_lanes), lw.mlp_conv_base, d_mlp, 1, config, x, B);
+            if (use_batch_swa && (l + 1) < config.num_hidden_layers) {
+                vf::async_eval(x);
+            }
         }
 
-        std::vector<Array> prop_slices;
-        prop_slices.reserve(static_cast<size_t>(W));
-        for (int w = 0; w < W; ++w) {
-            prop_slices.push_back(mx::slice(x, {w * B + 1, 0}, {(w + 1) * B, D}));
-        }
-        Array h_prop = mx::fast::rms_norm(mx::concatenate(std::move(prop_slices), 0), weights.norm, config.rms_norm_eps);
-        Array logits = lm_head_fn(h_prop);
         const int steps = B - 1;
+        Array h_prop = mx::reshape(
+            mx::fast::rms_norm(mx::slice(mx::reshape(x, {W, B, D}), {0, 1, 0}, {W, B, D}),
+                               weights.norm, config.rms_norm_eps),
+            {W * steps, D});
+        Array logits = lm_head_fn(h_prop);
         if (logits.ndim() != 2 || logits.shape(0) != W * steps || logits.shape(1) <= 0) {
             throw std::invalid_argument("DFlash2Model::propose_blocks_with_embeddings_batch: invalid lm_head logits shape");
         }

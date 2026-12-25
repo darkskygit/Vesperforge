@@ -9,6 +9,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -996,6 +998,377 @@ void test_runtime_guards() {
     std::cout << "[PASS] test_runtime_guards\n";
 }
 
+bool arrays_bit_equal(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    mx::synchronize();
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(const char* key, const char* val) : name(key) {
+        if (const char* old = std::getenv(key)) {
+            had_prev = true;
+            prev = old;
+        }
+        setenv(name.c_str(), val, 1);
+    }
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) { mx::set_default_device(dev); }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+    ScopedDevice(const ScopedDevice&) = delete;
+    ScopedDevice& operator=(const ScopedDevice&) = delete;
+};
+
+Array slice_flat_offset4_bf16(const mx::Shape& shape, uint32_t seed, float amp = 0.25f) {
+    const size_t n = mx::zeros(shape).size();
+    Array flat = make_bf16({static_cast<int>(n + 4u)}, seed, amp);
+    mx::eval(flat);
+    Array view = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(2u + n)}), shape);
+    mx::eval(view);
+    const auto addr = reinterpret_cast<uintptr_t>(view.data<mx::bfloat16_t>());
+    check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+          "1D sliced BF16 view must be row_contiguous with offset()==4u and uintptr_t%16u==4u");
+    return view;
+}
+
+Array slice_flat_offset4_i32(const std::vector<int>& vals) {
+    std::vector<int32_t> padded(vals.size() + 4u, -7);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        padded[1u + i] = static_cast<int32_t>(vals[i]);
+    }
+    Array flat(padded.data(), {static_cast<int>(padded.size())}, mx::int32);
+    mx::eval(flat);
+    Array view = mx::slice(flat, {1}, {static_cast<int>(1u + vals.size())});
+    mx::eval(view);
+    const auto addr = reinterpret_cast<uintptr_t>(view.data<int32_t>());
+    check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+          "1D sliced int32 view must be row_contiguous with offset()==4u and uintptr_t%16u==4u");
+    return view;
+}
+
+void test_attend_ring_swa_batch_and_propose_batch() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cout << "[SKIP] test_attend_ring_swa_batch_and_propose_batch (non-GPU)\n";
+        return;
+    }
+
+    // 1) Heterogeneous valid_count {0, 129, 1024, 2048} + 1D flat offset==4u + mx::eval,
+    //    strict 0-ULP across W in {2, 3, 4}, row_tiled in {false, true}, causal in {false, true},
+    //    and both 3D v_blk and 2D strided kv_raw.
+    const std::array<int, 4> het_valid = {0, 129, 1024, 2048};
+    const std::array<int, 4> het_wc = {0, 2000, 512, 17};
+    const std::array<int, 4> het_P = {16, 4096, 8192, 20000};
+    for (bool causal : {false, true}) {
+        auto cfg = make_synthetic_config(causal, 64, 4, 2, 32, 2048, 128);
+        cfg.num_hidden_layers = 2;
+        const int L = cfg.num_hidden_layers;
+        const int B = cfg.block_size;
+        const int H_q = cfg.num_attention_heads;
+        const int H_kv = cfg.num_key_value_heads;
+        const int d_h = cfg.head_dim;
+
+        for (int W : {2, 3, 4}) {
+            const int WB = W * B;
+            std::vector<DFlash2State> states;
+            states.reserve(static_cast<size_t>(W));
+            std::vector<const DFlash2State*> ptrs(static_cast<size_t>(W));
+            std::vector<Array> rpos_list;
+            std::vector<int> Ps(static_cast<size_t>(W));
+            std::vector<int> hists(static_cast<size_t>(W));
+            for (int w = 0; w < W; ++w) {
+                states.emplace_back(cfg);
+                auto& st = states.back();
+                st.ring = slice_flat_offset4_bf16({L, 2, H_kv, st.ring_capacity, d_h},
+                                                  8100u + static_cast<uint32_t>(w) * 19u);
+                st.valid_count = het_valid[static_cast<size_t>(w)];
+                st.write_cursor = het_wc[static_cast<size_t>(w)] % st.ring_capacity;
+                st.next_pos = het_P[static_cast<size_t>(w)];
+                const int hlen = std::min(st.valid_count, cfg.sliding_window);
+                const int s0 = (st.write_cursor - hlen + st.ring_capacity) % st.ring_capacity;
+                for (int i = 0; i < hlen; ++i) {
+                    st.ring_positions[static_cast<size_t>((s0 + i) % st.ring_capacity)] = st.next_pos - hlen + i;
+                }
+                Ps[static_cast<size_t>(w)] = st.next_pos;
+                hists[static_cast<size_t>(w)] = hlen;
+                rpos_list.push_back(slice_flat_offset4_i32(st.ring_positions));
+            }
+            for (int w = 0; w < W; ++w) {
+                ptrs[static_cast<size_t>(w)] = &states[static_cast<size_t>(w)];
+            }
+
+            Array q = slice_flat_offset4_bf16({WB, H_q, d_h}, 8201u + static_cast<uint32_t>(W));
+            Array kb = slice_flat_offset4_bf16({WB, H_kv, d_h}, 8211u + static_cast<uint32_t>(W));
+            Array vb3 = slice_flat_offset4_bf16({WB, H_kv, d_h}, 8221u + static_cast<uint32_t>(W));
+            Array kv2 = slice_flat_offset4_bf16({WB, 2 * H_kv * d_h}, 8231u + static_cast<uint32_t>(W));
+
+            for (bool row_tiled : {false, true}) {
+                // 3D v_blk parity
+                Array got3 = attend_ring_swa_batch(q, kb, vb3, ptrs, rpos_list, 1, Ps, hists, cfg, 0, 0, row_tiled);
+                std::vector<Array> ref3_parts;
+                for (int w = 0; w < W; ++w) {
+                    const int r0 = w * B, r1 = r0 + B;
+                    ref3_parts.push_back(attend_ring_swa(
+                        mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h}),
+                        mx::slice(kb, {r0, 0, 0}, {r1, H_kv, d_h}),
+                        mx::slice(vb3, {r0, 0, 0}, {r1, H_kv, d_h}),
+                        states[static_cast<size_t>(w)], rpos_list[static_cast<size_t>(w)],
+                        1, Ps[static_cast<size_t>(w)], hists[static_cast<size_t>(w)], cfg, 0, 0, row_tiled));
+                }
+                check(arrays_bit_equal(got3, mx::concatenate(std::move(ref3_parts), 0)),
+                      "attend_ring_swa_batch 3D v_blk offset4 heterogenous valid_count failed 0-ULP");
+
+                // 2D strided kv_raw parity
+                Array got2 = attend_ring_swa_batch(q, kb, kv2, ptrs, rpos_list, 1, Ps, hists, cfg,
+                                                   2 * H_kv * d_h, H_kv * d_h, row_tiled);
+                std::vector<Array> ref2_parts;
+                for (int w = 0; w < W; ++w) {
+                    const int r0 = w * B, r1 = r0 + B;
+                    ref2_parts.push_back(attend_ring_swa(
+                        mx::slice(q, {r0, 0, 0}, {r1, H_q, d_h}),
+                        mx::slice(kb, {r0, 0, 0}, {r1, H_kv, d_h}),
+                        mx::slice(kv2, {r0, 0}, {r1, 2 * H_kv * d_h}),
+                        states[static_cast<size_t>(w)], rpos_list[static_cast<size_t>(w)],
+                        1, Ps[static_cast<size_t>(w)], hists[static_cast<size_t>(w)], cfg,
+                        2 * H_kv * d_h, H_kv * d_h, row_tiled));
+                }
+                check(arrays_bit_equal(got2, mx::concatenate(std::move(ref2_parts), 0)),
+                      "attend_ring_swa_batch 2D strided offset4 heterogenous valid_count failed 0-ULP");
+            }
+        }
+    }
+
+    // 2) Cross-lane qNaN / +/-Inf isolation on attend_ring_swa_batch (row_tiled false & true).
+    {
+        auto cfg = make_synthetic_config(false, 64, 4, 2, 32, 2048, 128);
+        cfg.num_hidden_layers = 1;
+        const int W = 4, B = cfg.block_size, H_q = cfg.num_attention_heads, H_kv = cfg.num_key_value_heads, d_h = cfg.head_dim;
+        std::vector<DFlash2State> clean_states;
+        std::vector<Array> rpos_list;
+        std::vector<int> Ps(4), hists(4);
+        for (int w = 0; w < W; ++w) {
+            clean_states.emplace_back(cfg);
+            auto& st = clean_states.back();
+            st.ring = make_bf16({1, 2, H_kv, st.ring_capacity, d_h}, 8300u + static_cast<uint32_t>(w) * 13u);
+            st.valid_count = het_valid[static_cast<size_t>(w)];
+            st.write_cursor = het_wc[static_cast<size_t>(w)] % st.ring_capacity;
+            st.next_pos = het_P[static_cast<size_t>(w)];
+            const int hlen = std::min(st.valid_count, cfg.sliding_window);
+            const int s0 = (st.write_cursor - hlen + st.ring_capacity) % st.ring_capacity;
+            for (int i = 0; i < hlen; ++i) {
+                st.ring_positions[static_cast<size_t>((s0 + i) % st.ring_capacity)] = st.next_pos - hlen + i;
+            }
+            Ps[static_cast<size_t>(w)] = st.next_pos;
+            hists[static_cast<size_t>(w)] = hlen;
+            rpos_list.emplace_back(st.ring_positions.data(), mx::Shape{st.ring_capacity}, mx::int32);
+            mx::eval(rpos_list.back());
+        }
+        std::vector<DFlash2State> poison_states = clean_states;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        std::vector<float> pvals(static_cast<size_t>(2 * H_kv * clean_states[1].ring_capacity * d_h), qnan);
+        for (size_t i = 0; i < pvals.size(); i += 3) pvals[i] = (i % 2 == 0) ? pinf : ninf;
+        poison_states[1].ring = mx::astype(
+            Array(pvals.data(), {1, 2, H_kv, clean_states[1].ring_capacity, d_h}, mx::float32), mx::bfloat16);
+        mx::eval(poison_states[1].ring);
+
+        Array q_clean = make_bf16({W * B, H_q, d_h}, 8401u);
+        Array k_clean = make_bf16({W * B, H_kv, d_h}, 8402u);
+        Array v_clean = make_bf16({W * B, H_kv, d_h}, 8403u);
+        Array q_poison = mx::slice_update(
+            q_clean, mx::full({B, H_q, d_h}, qnan, mx::bfloat16), {B, 0, 0}, {2 * B, H_q, d_h});
+        Array k_poison = mx::slice_update(
+            k_clean, mx::full({B, H_kv, d_h}, pinf, mx::bfloat16), {B, 0, 0}, {2 * B, H_kv, d_h});
+        Array v_poison = mx::slice_update(
+            v_clean, mx::full({B, H_kv, d_h}, ninf, mx::bfloat16), {B, 0, 0}, {2 * B, H_kv, d_h});
+        mx::eval({q_clean, k_clean, v_clean, q_poison, k_poison, v_poison});
+
+        std::array<const DFlash2State*, 4> clean_ptrs = {
+            &clean_states[0], &clean_states[1], &clean_states[2], &clean_states[3]};
+        std::array<const DFlash2State*, 4> poison_ptrs = {
+            &poison_states[0], &poison_states[1], &poison_states[2], &poison_states[3]};
+        for (bool row_tiled : {false, true}) {
+            Array out_c = attend_ring_swa_batch(q_clean, k_clean, v_clean, clean_ptrs, rpos_list,
+                                                0, Ps, hists, cfg, 0, 0, row_tiled);
+            Array out_p = attend_ring_swa_batch(q_poison, k_poison, v_poison, poison_ptrs, rpos_list,
+                                                0, Ps, hists, cfg, 0, 0, row_tiled);
+            for (int w : {0, 2, 3}) {
+                Array sl_c = mx::slice(out_c, {w * B, 0}, {(w + 1) * B, H_q * d_h});
+                Array sl_p = mx::slice(out_p, {w * B, 0}, {(w + 1) * B, H_q * d_h});
+                check(arrays_bit_equal(sl_c, sl_p),
+                      "qNaN/Inf in lane 1 leaked into another lane in attend_ring_swa_batch");
+                for (double val : to_f64_vec(sl_p)) {
+                    check(std::isfinite(val), "clean lane produced non-finite value under lane 1 poisoning");
+                }
+            }
+        }
+    }
+
+    // 3) Full propose_blocks_with_embeddings_batch 0-ULP parity (VESPERFORGE_DFLASH2_BATCH_SWA=0 vs 1),
+    //    W=1 zero dispatch, and invalid-argument guards.
+    {
+        auto cfg = make_synthetic_config(false, 64, 4, 2, 32, 2048, 128);
+        auto tensors = make_81_tensors(cfg, 8501u);
+        auto model = DFlash2Model::load(cfg, tensors, DraftQuant::Bf16);
+        Array embed = make_bf16({cfg.vocab_size, cfg.hidden_size}, 8502u, 0.25f);
+        Array lm_w = make_bf16({cfg.vocab_size, cfg.hidden_size}, 8503u, 0.25f);
+
+        std::vector<DFlash2State> states;
+        for (int w = 0; w < 4; ++w) {
+            states.push_back(model.create_state());
+            const int n_ctx = (w == 0) ? 0 : (w == 1 ? 15 : (w == 2 ? 64 : 140));
+            if (n_ctx > 0) {
+                model.commit_context(states.back(), make_bf16({n_ctx, cfg.tap_in_dim()}, 8510u + w), 0);
+            }
+        }
+        std::vector<DFlash2Model::ProposeItem> items(4);
+        for (int w = 0; w < 4; ++w) {
+            items[static_cast<size_t>(w)].state = &states[static_cast<size_t>(w)];
+            items[static_cast<size_t>(w)].anchor_token_id = static_cast<uint32_t>(5 + w);
+            items[static_cast<size_t>(w)].blk_embeds = make_bf16({cfg.block_size, cfg.hidden_size}, 8520u + w);
+        }
+        Array captured_h(0.0f);
+        auto lm_fn = [&](const Array& h) {
+            captured_h = h;
+            return mx::matmul(mx::astype(h, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+        };
+
+        // W=1 must not touch batch SWA path.
+        const uint64_t before_w1 = batch_swa_dispatch_count();
+        (void)model.propose_blocks_with_embeddings_batch(std::span<const DFlash2Model::ProposeItem>(items.data(), 1), lm_fn);
+        check(batch_swa_dispatch_count() == before_w1, "W=1 must not dispatch attend_ring_swa_batch");
+
+        // W=4: exact_lanes in {false, true} must match per-lane SWA at 0 ULP.
+        for (bool exact_lanes : {false, true}) {
+            Array h_ref(0.0f);
+            std::vector<DFlash2Proposal> p_ref;
+            {
+                ScopedEnv guard("VESPERFORGE_DFLASH2_BATCH_SWA", "0");
+                const uint64_t c0 = batch_swa_dispatch_count();
+                p_ref = model.propose_blocks_with_embeddings_batch(items, lm_fn, {}, exact_lanes);
+                h_ref = captured_h;
+                check(batch_swa_dispatch_count() == c0, "VESPERFORGE_DFLASH2_BATCH_SWA=0 must disable batch SWA");
+            }
+            Array h_bat(0.0f);
+            std::vector<DFlash2Proposal> p_bat;
+            {
+                ScopedEnv guard("VESPERFORGE_DFLASH2_BATCH_SWA", "1");
+                const uint64_t c1 = batch_swa_dispatch_count();
+                p_bat = model.propose_blocks_with_embeddings_batch(items, lm_fn, {}, exact_lanes);
+                h_bat = captured_h;
+                check(batch_swa_dispatch_count() == c1 + static_cast<uint64_t>(cfg.num_hidden_layers),
+                      "VESPERFORGE_DFLASH2_BATCH_SWA=1 must dispatch batch SWA once per layer");
+            }
+            check(arrays_bit_equal(h_ref, h_bat),
+                  "propose_blocks_with_embeddings_batch h_prop diverged from per-lane SWA");
+            for (int w = 0; w < 4; ++w) {
+                check(p_ref[static_cast<size_t>(w)].draft_tokens == p_bat[static_cast<size_t>(w)].draft_tokens,
+                      "propose_blocks_with_embeddings_batch draft_tokens diverged");
+            }
+        }
+
+        // CPU fallback negative check: must not dispatch batch SWA.
+        {
+            ScopedDevice cpu_guard(mx::Device::cpu);
+            const uint64_t before_cpu = batch_swa_dispatch_count();
+            auto p_cpu = model.propose_blocks_with_embeddings_batch(
+                std::span<const DFlash2Model::ProposeItem>(items.data(), 2), lm_fn);
+            check(batch_swa_dispatch_count() == before_cpu,
+                  "CPU fallback must not dispatch attend_ring_swa_batch");
+            check(p_cpu.size() == 2 && p_cpu[0].draft_tokens.size() == static_cast<size_t>(cfg.block_size - 1),
+                  "CPU fallback propose_blocks_with_embeddings_batch failed");
+        }
+
+        // Invalid-argument guards (W=1, W=5, layer/H_kv/write_cursor/hist_len/rpos) and B==0 empty input.
+        Array q1 = make_bf16({cfg.block_size, cfg.num_attention_heads, cfg.head_dim}, 8601u);
+        Array k1 = make_bf16({cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8602u);
+        Array v1 = make_bf16({cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8603u);
+        Array rpos0(states[0].ring_positions.data(), {states[0].ring_capacity}, mx::int32);
+        const DFlash2State* one_ptr[1] = {&states[0]};
+        const int one_p[1] = {0};
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q1, k1, v1, one_ptr, std::span<const Array>(&rpos0, 1), 0, one_p, one_p, cfg);
+        }, "W=1 must be rejected by attend_ring_swa_batch");
+
+        const DFlash2State* five_ptrs[5] = {&states[0], &states[1], &states[2], &states[3], &states[0]};
+        const std::array<Array, 5> five_rpos = {rpos0, rpos0, rpos0, rpos0, rpos0};
+        const std::array<int, 5> five_p = {0, 0, 0, 0, 0};
+        Array q5 = make_bf16({5 * cfg.block_size, cfg.num_attention_heads, cfg.head_dim}, 8604u);
+        Array k5 = make_bf16({5 * cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8605u);
+        Array v5 = make_bf16({5 * cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8606u);
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q5, k5, v5, five_ptrs, five_rpos, 0, five_p, five_p, cfg);
+        }, "W=5 must be rejected by attend_ring_swa_batch");
+
+        // B==0 empty input must return empty {0, H_q * d_h} with zero batch SWA dispatch.
+        const DFlash2State* two_ptrs[2] = {&states[0], &states[1]};
+        const std::array<Array, 2> two_rpos = {rpos0, rpos0};
+        const std::array<int, 2> two_p = {0, 0};
+        Array q0 = mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, mx::bfloat16);
+        Array k0 = mx::zeros({0, cfg.num_key_value_heads, cfg.head_dim}, mx::bfloat16);
+        Array v0 = mx::zeros({0, cfg.num_key_value_heads, cfg.head_dim}, mx::bfloat16);
+        const uint64_t before_empty = batch_swa_dispatch_count();
+        Array empty_out = attend_ring_swa_batch(q0, k0, v0, two_ptrs, two_rpos, 0, two_p, two_p, cfg);
+        check(batch_swa_dispatch_count() == before_empty, "B==0 must not dispatch batch SWA");
+        check(empty_out.ndim() == 2 && empty_out.shape(0) == 0 &&
+                  empty_out.shape(1) == cfg.num_attention_heads * cfg.head_dim && empty_out.dtype() == mx::bfloat16,
+              "B==0 output shape or dtype mismatch");
+
+        // Boundary guards: layer, H_kv, write_cursor, hist_len.
+        Array q2 = make_bf16({2 * cfg.block_size, cfg.num_attention_heads, cfg.head_dim}, 8607u);
+        Array k2 = make_bf16({2 * cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8608u);
+        Array v2 = make_bf16({2 * cfg.block_size, cfg.num_key_value_heads, cfg.head_dim}, 8609u);
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, k2, v2, two_ptrs, two_rpos, -1, two_p, two_p, cfg);
+        }, "negative layer must be rejected");
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, k2, v2, two_ptrs, two_rpos, cfg.num_hidden_layers, two_p, two_p, cfg);
+        }, "out-of-range layer must be rejected");
+        const std::array<int, 2> bad_hist_neg = {-1, 0};
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, k2, v2, two_ptrs, two_rpos, 0, two_p, bad_hist_neg, cfg);
+        }, "negative hist_len must be rejected");
+        const std::array<int, 2> bad_hist_hi = {0, states[1].ring_capacity + 1};
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, k2, v2, two_ptrs, two_rpos, 0, two_p, bad_hist_hi, cfg);
+        }, "hist_len > ring_capacity must be rejected");
+        DFlash2State bad_wc = states[1];
+        bad_wc.write_cursor = bad_wc.ring_capacity;
+        const DFlash2State* bad_wc_ptrs[2] = {&states[0], &bad_wc};
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, k2, v2, bad_wc_ptrs, two_rpos, 0, two_p, two_p, cfg);
+        }, "write_cursor >= ring_capacity must be rejected");
+        Array bad_k2 = make_bf16({2 * cfg.block_size, cfg.num_key_value_heads + 1, cfg.head_dim}, 8610u);
+        Array bad_v2 = make_bf16({2 * cfg.block_size, cfg.num_key_value_heads + 1, cfg.head_dim}, 8611u);
+        check_throws_invalid([&] {
+            (void)attend_ring_swa_batch(q2, bad_k2, bad_v2, two_ptrs, two_rpos, 0, two_p, two_p, cfg);
+        }, "H_kv mismatch must be rejected");
+    }
+
+    std::cout << "[PASS] test_attend_ring_swa_batch_and_propose_batch\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1008,6 +1381,7 @@ int main() {
         test_candidate_selector_greedy_and_keyed_gumbel();
         test_quant_modes_bf16_q8_q4();
         test_runtime_guards();
+        test_attend_ring_swa_batch_and_propose_batch();
         std::cout << "ALL DFLASH2 TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {
