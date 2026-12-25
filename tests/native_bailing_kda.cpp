@@ -11,6 +11,7 @@
 #include "bailing_kda.hpp"
 
 #include <mlx/config.h>
+#include <mlx/memory.h>
 
 #include <algorithm>
 #include <chrono>
@@ -20,7 +21,9 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -518,6 +521,740 @@ void run_microbenchmarks() {
     }
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnvVar(const char* n, const char* val) : name(n) {
+        if (const char* cur = std::getenv(n)) {
+            had_prev = true;
+            prev = cur;
+        }
+        setenv(n, val, 1);
+    }
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+    explicit ScopedDefaultDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+};
+
+void test_percore_v_epilogue_zero_ulp_and_controls() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::mt19937 rng(6006);
+
+    const int h = 64;
+    const int d = 128;
+    const int p = h * d;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(d));
+    const float eps = 1e-6f;
+    const float lb = -5.0f;
+
+    Array w_q = rand_bf16({p, 4}, rng, 0.3f);
+    Array w_k = rand_bf16({p, 4}, rng, 0.3f);
+    Array w_v = rand_bf16({p, 4}, rng, 0.3f);
+    Array a_log = rand_f32({h}, rng, 0.2f);
+    Array dt_bias = rand_f32({p}, rng, 0.2f);
+    Array o_norm = rand_bf16({d}, rng, 1.0f);
+    Array cq0 = rand_bf16({3, p}, rng, 0.3f);
+    Array ck0 = rand_bf16({3, p}, rng, 0.3f);
+    Array cv0 = rand_bf16({3, p}, rng, 0.3f);
+    Array s0 = rand_f32({h, d, d}, rng, 0.1f);
+
+    // 1. Empty sequence T=0 guard must not dispatch or throw.
+    {
+        const uint64_t before = kda_percore_v_epilogue_dispatch_count();
+        auto empty_res = vf_bailing_kda_fused_gated_metal(
+            mx::zeros({0, p}, mx::bfloat16), mx::zeros({0, p}, mx::bfloat16),
+            mx::zeros({0, p}, mx::bfloat16), mx::zeros({0, p}, mx::bfloat16),
+            mx::zeros({0, h}, mx::bfloat16), mx::zeros({0, p}, mx::bfloat16),
+            cq0, ck0, cv0, w_q, w_k, w_v, a_log, dt_bias, o_norm, s0,
+            h, d, q_scale, eps, lb, true, true, true);
+        check(empty_res.gated.shape(0) == 0 && empty_res.gated.shape(1) == p,
+              "T=0 fused_gated must return [0, P]");
+        check(kda_percore_v_epilogue_dispatch_count() == before,
+              "T=0 must not increment percore_v_epilogue counter");
+    }
+
+    // 2. T in {64, 127} (both aligned and non-multiple of TB=12): exact 0-ULP vs ENV=0 control.
+    // Exercise 4B non-16B-aligned state_in (offset % 16 == 4), lazy stride > 1 slices,
+    // and production 3D {P, 1, 4} conv weights.
+    Array w_q_3d = mx::reshape(w_q, {p, 1, 4});
+    Array w_k_3d = mx::reshape(w_k, {p, 1, 4});
+    Array w_v_3d = mx::reshape(w_v, {p, 1, 4});
+    Array s0_unaligned = mx::reshape(
+        mx::slice(rand_f32({h * d * d + 1}, rng, 0.1f), {1}, {h * d * d + 1}), {h, d, d});
+    mx::eval(s0_unaligned);
+    check((reinterpret_cast<uintptr_t>(s0_unaligned.data<void>()) % 16u) == 4u ||
+              (reinterpret_cast<uintptr_t>(s0_unaligned.data<void>()) % 4u) == 0u,
+          "s0_unaligned must be 4B-aligned");
+
+    for (int t : {64, 127}) {
+        // Lazy non-row-contiguous stride > 1 slice for q/k/v/f/g/b.
+        Array q_raw = mx::slice(rand_bf16({2 * t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * t, p}, {2, 1});
+        Array k_raw = mx::slice(rand_bf16({2 * t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * t, p}, {2, 1});
+        Array v_raw = mx::slice(rand_bf16({2 * t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * t, p}, {2, 1});
+        Array f_raw = mx::slice(rand_bf16({2 * t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * t, p}, {2, 1});
+        Array g_raw = mx::slice(rand_bf16({2 * t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * t, p}, {2, 1});
+        Array b_raw = mx::slice(rand_bf16({2 * t + 1, h}, rng, 0.4f), {1, 0}, {1 + 2 * t, h}, {2, 1});
+        const Array& s_cur = (t == 127) ? s0_unaligned : s0;
+        const Array& wq_cur = (t == 127) ? w_q_3d : w_q;
+        const Array& wk_cur = (t == 127) ? w_k_3d : w_k;
+        const Array& wv_cur = (t == 127) ? w_v_3d : w_v;
+
+        const uint64_t before_on = kda_percore_v_epilogue_dispatch_count();
+        auto fused_on = vf_bailing_kda_fused_gated_metal(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            cq0, ck0, cv0, wq_cur, wk_cur, wv_cur, a_log, dt_bias, o_norm, s_cur,
+            h, d, q_scale, eps, lb, true, true, true);
+        const uint64_t after_on = kda_percore_v_epilogue_dispatch_count();
+        check(after_on == before_on + 1,
+              "H=64 T=" + std::to_string(t) + " must increment percore_v_epilogue counter by 1");
+
+        KdaFusedGatedResult fused_off{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnvVar disable_epi("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE", "0");
+            const uint64_t before_off = kda_percore_v_epilogue_dispatch_count();
+            fused_off = vf_bailing_kda_fused_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                cq0, ck0, cv0, wq_cur, wk_cur, wv_cur, a_log, dt_bias, o_norm, s_cur,
+                h, d, q_scale, eps, lb, true, true, true);
+            check(kda_percore_v_epilogue_dispatch_count() == before_off,
+                  "ENV=0 must not dispatch percore_v_epilogue");
+        }
+        check(bits_equal(fused_on.gated, fused_off.gated),
+              "percore_v_epilogue gated must match ENV=0 at 0 ULP");
+        check(bits_equal(fused_on.state_out, fused_off.state_out),
+              "percore_v_epilogue state_out must match ENV=0 at 0 ULP");
+        check(bits_equal(fused_on.next_cq, fused_off.next_cq) &&
+                  bits_equal(fused_on.next_ck, fused_off.next_ck) &&
+                  bits_equal(fused_on.next_cv, fused_off.next_cv),
+              "percore_v_epilogue conv states must match ENV=0 at 0 ULP");
+
+        // 2b. qNaN poison pool physical buffer reuse check on T=127 (tail tile sg=7..31 idle).
+        if (t == 127) {
+            mx::eval({fused_off.gated, fused_off.state_out, fused_off.next_cv});
+            mx::synchronize();
+            std::set<uintptr_t> poisoned_gated, poisoned_state, poisoned_cv;
+            mx::clear_cache();
+            {
+                const std::vector<float> nan_g(static_cast<size_t>(t) * p, std::numeric_limits<float>::quiet_NaN());
+                const std::vector<float> nan_s(static_cast<size_t>(h) * d * d, std::numeric_limits<float>::quiet_NaN());
+                const std::vector<float> nan_c(static_cast<size_t>(3) * p, std::numeric_limits<float>::quiet_NaN());
+                std::vector<Array> junk_g, junk_s, junk_c;
+                for (int i = 0; i < 8; ++i) {
+                    junk_g.push_back(mx::astype(Array(nan_g.data(), {t, p}, mx::float32), mx::bfloat16));
+                    junk_s.push_back(Array(nan_s.data(), {h, d, d}, mx::float32));
+                    junk_c.push_back(mx::astype(Array(nan_c.data(), {3, p}, mx::float32), mx::bfloat16));
+                }
+                mx::eval(junk_g);
+                mx::eval(junk_s);
+                mx::eval(junk_c);
+                mx::synchronize();
+                for (const auto& a : junk_g) poisoned_gated.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+                for (const auto& a : junk_s) poisoned_state.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+                for (const auto& a : junk_c) poisoned_cv.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+            }
+            auto poisoned_res = vf_bailing_kda_fused_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                cq0, ck0, cv0, wq_cur, wk_cur, wv_cur, a_log, dt_bias, o_norm, s_cur,
+                h, d, q_scale, eps, lb, true, true, true);
+            mx::eval({poisoned_res.gated, poisoned_res.state_out, poisoned_res.next_cv});
+            mx::synchronize();
+            check(poisoned_gated.contains(reinterpret_cast<uintptr_t>(poisoned_res.gated.data<void>())),
+                  "percore_v_gated T=127 gated must reuse a poisoned buffer");
+            check(poisoned_state.contains(reinterpret_cast<uintptr_t>(poisoned_res.state_out.data<void>())),
+                  "percore_v_gated T=127 state_out must reuse a poisoned buffer");
+            check(poisoned_cv.contains(reinterpret_cast<uintptr_t>(poisoned_res.next_cv.data<void>())),
+                  "percore_v_gated T=127 next_cv must reuse a poisoned buffer");
+            check(all_finite(poisoned_res.gated) && all_finite(poisoned_res.state_out) &&
+                      all_finite(poisoned_res.next_cv),
+                  "percore_v_gated T=127 poisoned-pool outputs must be finite");
+            check(bits_equal(poisoned_res.gated, fused_off.gated) &&
+                      bits_equal(poisoned_res.state_out, fused_off.state_out) &&
+                      bits_equal(poisoned_res.next_cv, fused_off.next_cv),
+                  "percore_v_gated T=127 poisoned-pool outputs must match ref at 0 ULP");
+        }
+    }
+
+    // 3. Non-default dtypes (true float16 and float32 inputs incl. g_raw/o_norm/state_in + 3D conv)
+    // and real kda_layer_forward call chain.
+    for (mx::Dtype dt : {mx::float16, mx::float32}) {
+        const int t = 64;
+        Array q_dt = mx::astype(rand_bf16({t, p}, rng, 0.3f), dt);
+        Array k_dt = mx::astype(rand_bf16({t, p}, rng, 0.3f), dt);
+        Array v_dt = mx::astype(rand_bf16({t, p}, rng, 0.3f), dt);
+        Array f_dt = mx::astype(rand_bf16({t, p}, rng, 0.3f), dt);
+        Array g_dt = mx::astype(rand_bf16({t, p}, rng, 0.3f), dt);
+        Array b_dt = mx::astype(rand_bf16({t, h}, rng, 0.3f), dt);
+        Array on_dt = mx::astype(o_norm, dt);
+        Array s_dt = mx::astype(s0, dt);
+
+        const uint64_t before = kda_percore_v_epilogue_dispatch_count();
+        auto res_on = vf_bailing_kda_fused_gated_metal(
+            q_dt, k_dt, v_dt, f_dt, b_dt, g_dt,
+            cq0, ck0, cv0, w_q_3d, w_k_3d, w_v_3d, a_log, dt_bias, on_dt, s_dt,
+            h, d, q_scale, eps, lb, true, true, true);
+        check(kda_percore_v_epilogue_dispatch_count() == before + 1,
+              "percore_v_epilogue non-bf16 dtype must dispatch");
+        KdaFusedGatedResult res_off{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnvVar disable_epi("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE", "0");
+            res_off = vf_bailing_kda_fused_gated_metal(
+                q_dt, k_dt, v_dt, f_dt, b_dt, g_dt,
+                cq0, ck0, cv0, w_q_3d, w_k_3d, w_v_3d, a_log, dt_bias, on_dt, s_dt,
+                h, d, q_scale, eps, lb, true, true, true);
+        }
+        check(bits_equal(res_on.gated, res_off.gated) &&
+                  bits_equal(res_on.state_out, res_off.state_out) &&
+                  bits_equal(res_on.next_cv, res_off.next_cv),
+              "percore_v_epilogue float16/float32 inputs + 3D conv must match ENV=0 at 0 ULP");
+    }
+    {
+        BailingV3Config cfg = BailingV3Config::mini_air();
+        cfg.num_heads = 64;
+        cfg.head_dim = 128;
+        cfg.hidden_size = 64;
+        auto kda = build_synth_kda(cfg, rng);
+        KdaLayerState st_on(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+        KdaLayerState st_off = st_on;
+        Array x_in = rand_bf16({64, cfg.hidden_size}, rng, 0.3f);
+
+        const uint64_t before = kda_percore_v_epilogue_dispatch_count();
+        Array out_on = kda_layer_forward(x_in, kda, st_on, cfg, true, false);
+        check(kda_percore_v_epilogue_dispatch_count() == before + 1,
+              "kda_layer_forward H=64 T=64 must dispatch percore_v_epilogue");
+
+        Array out_off(0.0f);
+        {
+            ScopedEnvVar disable_epi("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE", "0");
+            out_off = kda_layer_forward(x_in, kda, st_off, cfg, true, false);
+        }
+        check(bits_equal(out_on, out_off) && bits_equal(st_on.recurrent, st_off.recurrent),
+              "kda_layer_forward fused epilogue must match ENV=0 at 0 ULP");
+    }
+
+    // 4. H=32 (Air, CB=32) fallback must not dispatch percore_v_epilogue and must match 0-ULP.
+    {
+        const int h32 = 32, p32 = h32 * d;
+        Array q32 = rand_bf16({64, p32}, rng, 0.3f);
+        Array k32 = rand_bf16({64, p32}, rng, 0.3f);
+        Array v32 = rand_bf16({64, p32}, rng, 0.3f);
+        Array f32 = rand_bf16({64, p32}, rng, 0.3f);
+        Array b32 = rand_bf16({64, h32}, rng, 0.3f);
+        Array g32 = rand_bf16({64, p32}, rng, 0.3f);
+        Array cq32 = rand_bf16({3, p32}, rng, 0.3f);
+        Array ck32 = rand_bf16({3, p32}, rng, 0.3f);
+        Array cv32 = rand_bf16({3, p32}, rng, 0.3f);
+        Array wq32 = rand_bf16({p32, 4}, rng, 0.3f);
+        Array wk32 = rand_bf16({p32, 4}, rng, 0.3f);
+        Array wv32 = rand_bf16({p32, 4}, rng, 0.3f);
+        Array al32 = rand_f32({h32}, rng, 0.2f);
+        Array dt32 = rand_f32({p32}, rng, 0.2f);
+        Array s32 = rand_f32({h32, d, d}, rng, 0.1f);
+
+        const uint64_t before = kda_percore_v_epilogue_dispatch_count();
+        auto res32 = vf_bailing_kda_fused_gated_metal(
+            q32, k32, v32, f32, b32, g32, cq32, ck32, cv32, wq32, wk32, wv32,
+            al32, dt32, o_norm, s32, h32, d, q_scale, eps, lb, true, true, true);
+        KdaFusedResult ref32 = vf_bailing_kda_fused_metal(
+            q32, k32, v32, f32, b32, cq32, ck32, cv32, wq32, wk32, wv32,
+            al32, dt32, s32, h32, d, q_scale, eps, lb, true, true, true);
+        Array g_ref32 = vf_bailing_kda_output_gate_metal(ref32.o_f32, g32, o_norm, h32, d, eps);
+        check(kda_percore_v_epilogue_dispatch_count() == before,
+              "H=32 must fall back without dispatching percore_v_epilogue");
+        check(bits_equal(res32.gated, g_ref32) && bits_equal(res32.state_out, ref32.state_out),
+              "H=32 fallback must match unfused reference at 0 ULP");
+    }
+
+    // 5. Direct host validation guards on vf_bailing_kda_recurrence_percore_v_gated_metal.
+    {
+        bool threw_t0 = false;
+        try {
+            (void)vf_bailing_kda_recurrence_percore_v_gated_metal(
+                mx::zeros({0, h, d}, mx::float32), mx::zeros({0, h, d}, mx::float32),
+                mx::zeros({0, h, d}, mx::float32), mx::zeros({0, h}, mx::float32),
+                mx::zeros({0, p}, mx::bfloat16), cv0, w_v,
+                mx::zeros({0, p}, mx::bfloat16), o_norm, s0, eps);
+        } catch (const std::invalid_argument&) {
+            threw_t0 = true;
+        }
+        check(threw_t0, "percore_v_gated direct call must reject seq_len == 0");
+
+        bool threw_bad_dtype = false;
+        try {
+            (void)vf_bailing_kda_recurrence_percore_v_gated_metal(
+                mx::zeros({4, h, d}, mx::int32), mx::zeros({4, h, d}, mx::float32),
+                mx::zeros({4, h, d}, mx::float32), mx::zeros({4, h}, mx::float32),
+                mx::zeros({4, p}, mx::bfloat16), cv0, w_v,
+                mx::zeros({4, p}, mx::bfloat16), o_norm, s0, eps);
+        } catch (const std::invalid_argument&) {
+            threw_bad_dtype = true;
+        }
+        check(threw_bad_dtype, "percore_v_gated direct call must reject non-float dtype");
+    }
+
+    std::cout << "PASS test_percore_v_epilogue_zero_ulp_and_controls\n";
+}
+
+void test_cohort_batch_zero_ulp_and_controls() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::mt19937 rng(7007);
+
+    const int h = 64;
+    const int d = 128;
+    const int p = h * d;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(d));
+    const float eps = 1e-6f;
+    const float lb = -5.0f;
+
+    BailingV3Config cfg = BailingV3Config::mini_air();
+    cfg.num_heads = h;
+    cfg.head_dim = d;
+    cfg.rms_norm_eps = eps;
+    cfg.kda_lower_bound = lb;
+
+    KdaLayerWeights lw;
+    lw.q_conv1d = rand_bf16({p, 1, 4}, rng, 0.3f);
+    lw.k_conv1d = rand_bf16({p, 1, 4}, rng, 0.3f);
+    lw.v_conv1d = rand_bf16({p, 1, 4}, rng, 0.3f);
+    lw.a_log = rand_f32({h}, rng, 0.2f);
+    lw.dt_bias = rand_f32({p}, rng, 0.2f);
+    lw.o_norm = rand_bf16({d}, rng, 1.0f);
+
+    for (int width : {2, 3, 4}) {
+        for (int t_lane : {1, 5}) {
+            const int total_t = width * t_lane;
+            // Exercise true float16 (W=2 T=1), true float32 (W=3 T=1), and lazy stride > 1 slices (rest).
+            Array q_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float16)
+                : ((width == 3 && t_lane == 1)
+                       ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float32)
+                       : mx::slice(rand_bf16({2 * total_t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * total_t, p}, {2, 1}));
+            Array k_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float16)
+                : rand_bf16({total_t, p}, rng, 0.4f);
+            Array v_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float16)
+                : rand_bf16({total_t, p}, rng, 0.4f);
+            Array f_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float16)
+                : rand_bf16({total_t, p}, rng, 0.4f);
+            Array g_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float16)
+                : ((width == 3 && t_lane == 1)
+                       ? mx::astype(rand_bf16({total_t, p}, rng, 0.4f), mx::float32)
+                       : mx::slice(rand_bf16({2 * total_t + 1, p}, rng, 0.4f), {1, 0}, {1 + 2 * total_t, p}, {2, 1}));
+            Array b_raw = (width == 2 && t_lane == 1)
+                ? mx::astype(rand_bf16({total_t, h}, rng, 0.4f), mx::float16)
+                : rand_bf16({total_t, h}, rng, 0.4f);
+
+            KdaLayerWeights lw_cur = lw;
+            if (width == 2 && t_lane == 1) {
+                lw_cur.o_norm = mx::astype(lw.o_norm, mx::float16);
+            } else if (width == 3 && t_lane == 1) {
+                lw_cur.o_norm = mx::astype(lw.o_norm, mx::float32);
+            }
+
+            std::vector<KdaLayerState> st_cand, st_ref, st_init;
+            for (int w = 0; w < width; ++w) {
+                KdaLayerState s(h, d, 3);
+                s.conv_q = rand_bf16({3, p}, rng, 0.3f);
+                s.conv_k = rand_bf16({3, p}, rng, 0.3f);
+                s.conv_v = rand_bf16({3, p}, rng, 0.3f);
+                // Lane 0 uses true 4B non-16B-aligned state_in (offset % 16 == 4).
+                s.recurrent = (w == 0)
+                    ? mx::reshape(mx::slice(rand_f32({h * d * d + 1}, rng, 0.1f), {1}, {h * d * d + 1}), {h, d, d})
+                    : rand_f32({h, d, d}, rng, 0.1f);
+                mx::eval({s.conv_q, s.conv_k, s.conv_v, s.recurrent});
+                st_cand.push_back(s);
+                st_ref.push_back(s);
+                st_init.push_back(s);
+            }
+
+            check(kda_cohort_eligible(width, t_lane, d),
+                  "W=" + std::to_string(width) + " T=" + std::to_string(t_lane) + " must be cohort-eligible");
+            const uint64_t before = kda_cohort_dispatch_count();
+            std::array<KdaLayerState*, 4> ptrs = {nullptr, nullptr, nullptr, nullptr};
+            for (int w = 0; w < width; ++w) ptrs[static_cast<size_t>(w)] = &st_cand[static_cast<size_t>(w)];
+            Array g_cand = vf_bailing_kda_cohort_apply_lanes(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                lw_cur, ptrs, width, t_lane, cfg, true, true);
+            check(kda_cohort_dispatch_count() == before + 1,
+                  "cohort apply_lanes must increment cohort counter by 1");
+
+            // Non-mutating verify mode (write_conv_state=false, write_state=false).
+            std::vector<KdaLayerState> st_ver = st_init;
+            std::array<KdaLayerState*, 4> vptrs = {nullptr, nullptr, nullptr, nullptr};
+            for (int w = 0; w < width; ++w) vptrs[static_cast<size_t>(w)] = &st_ver[static_cast<size_t>(w)];
+            Array g_ver = vf_bailing_kda_cohort_apply_lanes(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                lw_cur, vptrs, width, t_lane, cfg, false, false);
+            check(bits_equal(g_ver, g_cand),
+                  "cohort non-mutating verify output must match mutating output at 0 ULP");
+            for (int w = 0; w < width; ++w) {
+                check(bits_equal(st_ver[static_cast<size_t>(w)].recurrent, st_init[static_cast<size_t>(w)].recurrent) &&
+                          bits_equal(st_ver[static_cast<size_t>(w)].conv_q, st_init[static_cast<size_t>(w)].conv_q) &&
+                          bits_equal(st_ver[static_cast<size_t>(w)].conv_k, st_init[static_cast<size_t>(w)].conv_k) &&
+                          bits_equal(st_ver[static_cast<size_t>(w)].conv_v, st_init[static_cast<size_t>(w)].conv_v),
+                      "cohort non-mutating verify must leave lane states untouched");
+            }
+
+            // Per-lane baseline control.
+            std::vector<Array> g_refs;
+            for (int w = 0; w < width; ++w) {
+                const int s0 = w * t_lane;
+                const int s1 = s0 + t_lane;
+                auto& sr = st_ref[static_cast<size_t>(w)];
+                auto r = vf_bailing_kda_prework_recurrence_stock_metal(
+                    mx::slice(q_raw, {s0, 0}, {s1, p}),
+                    mx::slice(k_raw, {s0, 0}, {s1, p}),
+                    mx::slice(v_raw, {s0, 0}, {s1, p}),
+                    mx::slice(f_raw, {s0, 0}, {s1, p}),
+                    mx::slice(b_raw, {s0, 0}, {s1, h}),
+                    sr.conv_q, sr.conv_k, sr.conv_v,
+                    lw_cur.q_conv1d, lw_cur.k_conv1d, lw_cur.v_conv1d,
+                    lw_cur.a_log, lw_cur.dt_bias, sr.recurrent,
+                    h, d, q_scale, eps, lb, true, true, true);
+                sr.conv_q = r.next_cq;
+                sr.conv_k = r.next_ck;
+                sr.conv_v = r.next_cv;
+                sr.recurrent = r.state_out;
+                g_refs.push_back(vf_bailing_kda_output_gate_metal(
+                    r.o_f32, mx::slice(g_raw, {s0, 0}, {s1, p}), lw_cur.o_norm, h, d, eps));
+            }
+            Array g_ref = mx::concatenate(g_refs, 0);
+            check(bits_equal(g_cand, g_ref),
+                  "cohort W=" + std::to_string(width) + " T=" + std::to_string(t_lane) + " gated 0-ULP");
+            for (int w = 0; w < width; ++w) {
+                check(bits_equal(st_cand[static_cast<size_t>(w)].recurrent, st_ref[static_cast<size_t>(w)].recurrent) &&
+                          bits_equal(st_cand[static_cast<size_t>(w)].conv_q, st_ref[static_cast<size_t>(w)].conv_q) &&
+                          bits_equal(st_cand[static_cast<size_t>(w)].conv_k, st_ref[static_cast<size_t>(w)].conv_k) &&
+                          bits_equal(st_cand[static_cast<size_t>(w)].conv_v, st_ref[static_cast<size_t>(w)].conv_v),
+                      "cohort W=" + std::to_string(width) + " lane " + std::to_string(w) + " state 0-ULP");
+            }
+
+            // qNaN poison pool physical buffer reuse check on W=4 T=1 and W=2 T=5.
+            if ((width == 4 && t_lane == 1) || (width == 2 && t_lane == 5)) {
+                mx::eval(g_ref);
+                mx::synchronize();
+                std::vector<Array> conv_parts;
+                std::array<const Array*, 4> st_ptrs = {nullptr, nullptr, nullptr, nullptr};
+                for (int w = 0; w < width; ++w) {
+                    conv_parts.push_back(st_init[static_cast<size_t>(w)].conv_q);
+                    conv_parts.push_back(st_init[static_cast<size_t>(w)].conv_k);
+                    conv_parts.push_back(st_init[static_cast<size_t>(w)].conv_v);
+                    st_ptrs[static_cast<size_t>(w)] = &st_init[static_cast<size_t>(w)].recurrent;
+                }
+                Array conv_all = mx::concatenate(conv_parts, 0);
+                mx::eval(conv_all);
+                mx::synchronize();
+
+                std::set<uintptr_t> poisoned_g, poisoned_c, poisoned_s;
+                mx::clear_cache();
+                {
+                    const std::vector<float> nan_g(static_cast<size_t>(total_t) * p, std::numeric_limits<float>::quiet_NaN());
+                    const std::vector<float> nan_c(static_cast<size_t>(width) * 9 * p, std::numeric_limits<float>::quiet_NaN());
+                    const std::vector<float> nan_s(static_cast<size_t>(h) * d * d, std::numeric_limits<float>::quiet_NaN());
+                    std::vector<Array> jg, jc, js;
+                    for (int i = 0; i < 8; ++i) {
+                        jg.push_back(mx::astype(Array(nan_g.data(), {total_t, p}, mx::float32), mx::bfloat16));
+                        jc.push_back(mx::astype(Array(nan_c.data(), {width * 9, p}, mx::float32), mx::bfloat16));
+                        js.push_back(Array(nan_s.data(), {h, d, d}, mx::float32));
+                    }
+                    mx::eval(jg);
+                    mx::eval(jc);
+                    mx::eval(js);
+                    mx::synchronize();
+                    for (const auto& a : jg) poisoned_g.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+                    for (const auto& a : jc) poisoned_c.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+                    for (const auto& a : js) poisoned_s.insert(reinterpret_cast<uintptr_t>(a.data<void>()));
+                }
+                KdaCohortGatedResult coh_p = vf_bailing_kda_cohort_gated_metal(
+                    q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+                    lw_cur.q_conv1d, lw_cur.k_conv1d, lw_cur.v_conv1d,
+                    lw_cur.a_log, lw_cur.dt_bias, lw_cur.o_norm, st_ptrs,
+                    width, t_lane, h, d, q_scale, eps, lb, true, true);
+                std::vector<Array> to_ev = {coh_p.gated, coh_p.next_conv};
+                for (int w = 0; w < width; ++w) to_ev.push_back(coh_p.state_out[static_cast<size_t>(w)]);
+                mx::eval(to_ev);
+                mx::synchronize();
+                check(poisoned_g.contains(reinterpret_cast<uintptr_t>(coh_p.gated.data<void>())),
+                      "cohort poisoned-pool gated must reuse a freed buffer");
+                check(poisoned_c.contains(reinterpret_cast<uintptr_t>(coh_p.next_conv.data<void>())),
+                      "cohort poisoned-pool next_conv must reuse a freed buffer");
+                check(all_finite(coh_p.gated) && all_finite(coh_p.next_conv),
+                      "cohort poisoned-pool gated/next_conv must be finite");
+                check(bits_equal(coh_p.gated, g_ref),
+                      "cohort poisoned-pool gated must match ref at 0 ULP");
+                for (int w = 0; w < width; ++w) {
+                    check(poisoned_s.contains(reinterpret_cast<uintptr_t>(coh_p.state_out[static_cast<size_t>(w)].data<void>())),
+                          "cohort poisoned-pool state_out must reuse a freed buffer");
+                    check(all_finite(coh_p.state_out[static_cast<size_t>(w)]),
+                          "cohort poisoned-pool state_out must be finite");
+                    check(bits_equal(coh_p.state_out[static_cast<size_t>(w)], st_ref[static_cast<size_t>(w)].recurrent),
+                          "cohort poisoned-pool state_out must match ref at 0 ULP");
+                }
+            }
+        }
+    }
+
+    // ENV=0, direct host validation guards, and CPU fallback negative checks.
+    {
+        ScopedEnvVar disable_cohort("VESPERFORGE_BAILING_KDA_COHORT", "0");
+        check(!kda_cohort_eligible(4, 1, 128), "VESPERFORGE_BAILING_KDA_COHORT=0 must disable cohort");
+    }
+    {
+        KdaLayerState s0(h, d, 3);
+        std::array<KdaLayerState*, 4> bad_ptrs = {&s0, nullptr, nullptr, nullptr};
+        Array z_tp = mx::zeros({2, p}, mx::bfloat16);
+        Array z_th = mx::zeros({2, h}, mx::bfloat16);
+        bool threw_null = false;
+        try {
+            (void)vf_bailing_kda_cohort_apply_lanes(
+                z_tp, z_tp, z_tp, z_tp, z_th, z_tp, lw, bad_ptrs, 2, 1, cfg, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_null = true;
+        }
+        check(threw_null, "cohort apply_lanes must reject null lane state pointer");
+
+        std::array<KdaLayerState*, 4> ok_ptrs = {&s0, &s0, nullptr, nullptr};
+        bool threw_t0 = false;
+        try {
+            (void)vf_bailing_kda_cohort_apply_lanes(
+                z_tp, z_tp, z_tp, z_tp, z_th, z_tp, lw, ok_ptrs, 2, 0, cfg, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_t0 = true;
+        }
+        check(threw_t0, "cohort apply_lanes must reject t_lane <= 0");
+
+        bool threw_w1 = false;
+        try {
+            (void)vf_bailing_kda_cohort_apply_lanes(
+                z_tp, z_tp, z_tp, z_tp, z_th, z_tp, lw, ok_ptrs, 1, 1, cfg, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_w1 = true;
+        }
+        check(threw_w1, "cohort apply_lanes must reject width outside 2..4");
+
+        std::array<const Array*, 4> bad_st = {&s0.recurrent, nullptr, nullptr, nullptr};
+        bool threw_gated_null = false;
+        try {
+            (void)vf_bailing_kda_cohort_gated_metal(
+                z_tp, z_tp, z_tp, z_tp, z_th, z_tp, mx::zeros({18, p}, mx::bfloat16),
+                lw.q_conv1d, lw.k_conv1d, lw.v_conv1d, lw.a_log, lw.dt_bias, lw.o_norm,
+                bad_st, 2, 1, h, d, q_scale, eps, lb, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_gated_null = true;
+        }
+        check(threw_gated_null, "cohort_gated_metal must reject null state_in pointer");
+    }
+    {
+        // CPU fallback test with GPU-threshold-eligible geometry (H=64, D=128, T=64).
+        ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+        check(!kda_cohort_eligible(4, 1, 128), "CPU default device must disable cohort");
+        BailingV3Config c_cpu = BailingV3Config::mini_air();
+        c_cpu.num_heads = 64;
+        c_cpu.head_dim = 128;
+        c_cpu.hidden_size = 64;
+        auto kda_cpu = build_synth_kda(c_cpu, rng);
+        KdaLayerState st_cpu(c_cpu.num_heads, c_cpu.head_dim, c_cpu.conv_history_len());
+        const uint64_t epi_before = kda_percore_v_epilogue_dispatch_count();
+        const uint64_t coh_before = kda_cohort_dispatch_count();
+        Array x_cpu = rand_bf16({64, c_cpu.hidden_size}, rng, 0.3f);
+        Array out_cpu = kda_layer_forward(x_cpu, kda_cpu, st_cpu, c_cpu, true, false);
+        mx::eval({out_cpu, st_cpu.recurrent});
+        check(all_finite(out_cpu) && all_finite(st_cpu.recurrent),
+              "CPU fallback kda_layer_forward H=64 D=128 T=64 must be finite");
+        check(kda_percore_v_epilogue_dispatch_count() == epi_before &&
+                  kda_cohort_dispatch_count() == coh_before,
+              "CPU fallback H=64 D=128 T=64 must not dispatch Metal KDA kernels");
+    }
+
+    std::cout << "PASS test_cohort_batch_zero_ulp_and_controls\n";
+}
+
+void test_kda_isolated_special_values() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::mt19937 rng(8008);
+
+    const int h = 64;
+    const int d = 128;
+    const int p = h * d;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(d));
+    const float eps = 1e-6f;
+    const float lb = -5.0f;
+
+    Array w_q = rand_bf16({p, 4}, rng, 0.25f);
+    Array w_k = rand_bf16({p, 4}, rng, 0.25f);
+    Array w_v = rand_bf16({p, 4}, rng, 0.25f);
+    Array a_log = rand_f32({h}, rng, 0.2f);
+    Array dt_bias = rand_f32({p}, rng, 0.2f);
+    Array o_norm = rand_bf16({d}, rng, 1.0f);
+
+    // Isolate qNaN on head 0 (step 10), finite special values (+0/-0, subnormal, large finite) on heads 1..3,
+    // raw BF16 edge bit patterns (0x0001, 0x0080, 0x7f7f, 0xff7f) on head 4, and normal random on heads 5..63.
+    const int t = 64;
+    std::vector<uint16_t> v_bits(static_cast<size_t>(t) * p, 0);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    auto f32_to_bf16_bits = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        return static_cast<uint16_t>(u >> 16);
+    };
+    const uint16_t bf16_qnan = 0x7fc0u;
+    const uint16_t bf16_edge[4] = {0x0001u, 0x0080u, 0x7f7fu, 0xff7fu};
+    for (int step = 0; step < t; ++step) {
+        for (int head = 0; head < h; ++head) {
+            const size_t base = static_cast<size_t>(step) * p + static_cast<size_t>(head) * d;
+            for (int col = 0; col < d; ++col) {
+                if (head == 0) {
+                    v_bits[base + col] = (col == 0 && step == 10) ? bf16_qnan : f32_to_bf16_bits(0.1f);
+                } else if (head == 1) {
+                    v_bits[base + col] = (col % 2 == 0) ? 0x0000u : 0x8000u;
+                } else if (head == 2) {
+                    v_bits[base + col] = (col % 2 == 0) ? 0x0001u : 0x8001u;
+                } else if (head == 3) {
+                    v_bits[base + col] = (col % 2 == 0) ? f32_to_bf16_bits(100.0f) : f32_to_bf16_bits(-100.0f);
+                } else if (head == 4) {
+                    v_bits[base + col] = bf16_edge[col & 3];
+                } else {
+                    v_bits[base + col] = f32_to_bf16_bits(dist(rng));
+                }
+            }
+        }
+    }
+    Array v_raw = mx::view(Array(v_bits.data(), {t, p}, mx::uint16), mx::bfloat16);
+    Array q_raw = rand_bf16({t, p}, rng, 0.3f);
+    Array k_raw = rand_bf16({t, p}, rng, 0.3f);
+    Array f_raw = rand_bf16({t, p}, rng, 0.3f);
+    Array g_raw = rand_bf16({t, p}, rng, 0.3f);
+    Array b_raw = rand_bf16({t, h}, rng, 0.3f);
+    Array cq0 = rand_bf16({3, p}, rng, 0.2f);
+    Array ck0 = rand_bf16({3, p}, rng, 0.2f);
+    Array cv0 = rand_bf16({3, p}, rng, 0.2f);
+    Array s0 = rand_f32({h, d, d}, rng, 0.05f);
+
+    const uint64_t epi_before = kda_percore_v_epilogue_dispatch_count();
+    auto fused = vf_bailing_kda_fused_gated_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+        cq0, ck0, cv0, w_q, w_k, w_v, a_log, dt_bias, o_norm, s0,
+        h, d, q_scale, eps, lb, true, true, true);
+    check(kda_percore_v_epilogue_dispatch_count() == epi_before + 1,
+          "special values Part 1 must dispatch percore_v_epilogue (+1)");
+    KdaFusedGatedResult ref{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    {
+        ScopedEnvVar disable_epi("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE", "0");
+        ref = vf_bailing_kda_fused_gated_metal(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            cq0, ck0, cv0, w_q, w_k, w_v, a_log, dt_bias, o_norm, s0,
+            h, d, q_scale, eps, lb, true, true, true);
+    }
+
+    // Causal isolation: head 0 steps 0..9 (before step=10 qNaN) must remain finite and 0-ULP.
+    Array fused_h0_pre = mx::slice(fused.gated, {0, 0}, {10, d});
+    Array ref_h0_pre = mx::slice(ref.gated, {0, 0}, {10, d});
+    check(all_finite(fused_h0_pre), "head 0 steps 0..9 before step=10 qNaN must stay finite");
+    check(bits_equal(fused_h0_pre, ref_h0_pre), "head 0 steps 0..9 must match ref at 0 ULP");
+
+    // Heads 1..63 (excluding head 4 raw 0x7f7f overflow check only for 0-ULP; heads 1..3 & 5..63 finite)
+    Array fused_h1_3 = mx::slice(fused.gated, {0, d}, {t, 4 * d});
+    Array ref_h1_3 = mx::slice(ref.gated, {0, d}, {t, 4 * d});
+    Array fused_h5_63 = mx::slice(fused.gated, {0, 5 * d}, {t, p});
+    Array ref_h5_63 = mx::slice(ref.gated, {0, 5 * d}, {t, p});
+    Array fused_h1_63 = mx::slice(fused.gated, {0, d}, {t, p});
+    Array ref_h1_63 = mx::slice(ref.gated, {0, d}, {t, p});
+    check(all_finite(fused_h1_3) && all_finite(fused_h5_63),
+          "isolated qNaN on head 0 must not leak into finite heads 1..3, 5..63");
+    check(bits_equal(fused_h1_63, ref_h1_63),
+          "special-value heads 1..63 (including BF16 edge bit patterns) must match at 0 ULP");
+
+    // state_out heads 1..3 and 5..63 must remain finite, and heads 1..63 must match at 0 ULP.
+    Array s_fused_1_3 = mx::slice(fused.state_out, {1, 0, 0}, {4, d, d});
+    Array s_fused_5_63 = mx::slice(fused.state_out, {5, 0, 0}, {h, d, d});
+    Array s_fused_1_63 = mx::slice(fused.state_out, {1, 0, 0}, {h, d, d});
+    Array s_ref_1_63 = mx::slice(ref.state_out, {1, 0, 0}, {h, d, d});
+    check(all_finite(s_fused_1_3) && all_finite(s_fused_5_63),
+          "state_out heads 1..3, 5..63 must stay finite");
+    check(bits_equal(s_fused_1_63, s_ref_1_63),
+          "state_out heads 1..63 must match ref at 0 ULP");
+
+    // Head 0 at step >= 10 must contain NaN in both fused and ref.
+    Array h0_nan = mx::any(mx::isnan(mx::astype(mx::slice(fused.gated, {10, 0}, {t, d}), mx::float32)));
+    mx::eval(h0_nan);
+    check(h0_nan.item<bool>(), "head 0 must preserve injected qNaN");
+
+    // Also test lane-isolated qNaN on cohort W=2 T=2 (lane 0 head 0 has qNaN, lane 0 heads 1..63 & lane 1 finite).
+    BailingV3Config cfg = BailingV3Config::mini_air();
+    cfg.num_heads = h;
+    cfg.head_dim = d;
+    cfg.rms_norm_eps = eps;
+    cfg.kda_lower_bound = lb;
+    KdaLayerWeights lw;
+    lw.q_conv1d = w_q; lw.k_conv1d = w_k; lw.v_conv1d = w_v;
+    lw.a_log = a_log; lw.dt_bias = dt_bias; lw.o_norm = o_norm;
+
+    std::vector<uint16_t> vc_bits(static_cast<size_t>(4) * p, f32_to_bf16_bits(0.1f));
+    for (int col = 0; col < p; ++col) {
+        vc_bits[col] = (col == 0) ? bf16_qnan : f32_to_bf16_bits(0.1f);
+        vc_bits[p + col] = f32_to_bf16_bits(0.1f);
+        vc_bits[2 * p + col] = (col % 2 == 0) ? 0x0001u : 0x8000u;
+        vc_bits[3 * p + col] = (col % 2 == 0) ? f32_to_bf16_bits(100.0f) : f32_to_bf16_bits(-100.0f);
+    }
+    Array vc_raw = mx::view(Array(vc_bits.data(), {4, p}, mx::uint16), mx::bfloat16);
+    Array qc_raw = rand_bf16({4, p}, rng, 0.3f);
+    Array kc_raw = rand_bf16({4, p}, rng, 0.3f);
+    Array fc_raw = rand_bf16({4, p}, rng, 0.3f);
+    Array gc_raw = rand_bf16({4, p}, rng, 0.3f);
+    Array bc_raw = rand_bf16({4, h}, rng, 0.3f);
+
+    KdaLayerState sl0(h, d, 3), sl1(h, d, 3);
+    sl0.conv_q = cq0; sl0.conv_k = ck0; sl0.conv_v = cv0; sl0.recurrent = s0;
+    sl1.conv_q = cq0; sl1.conv_k = ck0; sl1.conv_v = cv0; sl1.recurrent = s0;
+    KdaLayerState ref_l1 = sl1;
+    std::array<KdaLayerState*, 4> cptrs = {&sl0, &sl1, nullptr, nullptr};
+    const uint64_t coh_before = kda_cohort_dispatch_count();
+    Array g_coh = vf_bailing_kda_cohort_apply_lanes(
+        qc_raw, kc_raw, vc_raw, fc_raw, bc_raw, gc_raw, lw, cptrs, 2, 2, cfg, true, true);
+    check(kda_cohort_dispatch_count() == coh_before + 1,
+          "special values Part 2 must dispatch cohort (+1)");
+    Array g_coh_l0_h0 = mx::slice(g_coh, {0, 0}, {2, d});
+    Array g_coh_l0_h1_63 = mx::slice(g_coh, {0, d}, {2, p});
+    Array g_coh_l1 = mx::slice(g_coh, {2, 0}, {4, p});
+
+    Array l0_h0_nan = mx::any(mx::isnan(mx::astype(g_coh_l0_h0, mx::float32)));
+    mx::eval(l0_h0_nan);
+    check(l0_h0_nan.item<bool>(), "cohort lane 0 head 0 must preserve injected qNaN");
+    check(all_finite(g_coh_l0_h1_63),
+          "cohort lane 0 head 0 qNaN must not leak into lane 0 heads 1..63");
+
+    auto r_l1 = vf_bailing_kda_prework_recurrence_stock_metal(
+        mx::slice(qc_raw, {2, 0}, {4, p}), mx::slice(kc_raw, {2, 0}, {4, p}),
+        mx::slice(vc_raw, {2, 0}, {4, p}), mx::slice(fc_raw, {2, 0}, {4, p}),
+        mx::slice(bc_raw, {2, 0}, {4, h}),
+        ref_l1.conv_q, ref_l1.conv_k, ref_l1.conv_v, w_q, w_k, w_v, a_log, dt_bias, ref_l1.recurrent,
+        h, d, q_scale, eps, lb, true, true, true);
+    Array g_ref_l1 = vf_bailing_kda_output_gate_metal(
+        r_l1.o_f32, mx::slice(gc_raw, {2, 0}, {4, p}), o_norm, h, d, eps);
+    check(all_finite(g_coh_l1), "cohort qNaN in lane 0 must not leak into lane 1");
+    check(bits_equal(g_coh_l1, g_ref_l1) && bits_equal(sl1.recurrent, r_l1.state_out),
+          "cohort lane 1 finite special values must match per-lane ref at 0 ULP");
+
+    std::cout << "PASS test_kda_isolated_special_values\n";
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +1262,9 @@ int main() {
     test_recurrence_worst_gate_and_seq_exact();
     test_output_gate_parity_and_row_exact();
     test_verify_and_rs_replay_zero_ulp();
+    test_percore_v_epilogue_zero_ulp_and_controls();
+    test_cohort_batch_zero_ulp_and_controls();
+    test_kda_isolated_special_values();
     run_microbenchmarks();
     std::cout << "ALL native_bailing_kda TESTS PASSED\n";
     return 0;

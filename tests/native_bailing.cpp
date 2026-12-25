@@ -3970,6 +3970,269 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     std::cout << "PASS: narrowing_batch_builds_no_pipeline " << (draft ? "draft" : "decode") << "\n";
 }
 
+void test_kda_head128_cohort_and_epilogue_production_entrypoints() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    struct ScopedEnv {
+        std::string key;
+        std::string prev;
+        bool had = false;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* old = std::getenv(k)) {
+                had = true;
+                prev = old;
+            }
+            setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (had) {
+                setenv(key.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    // Synthetic head_dim=128 model (L_kda=2, L_mla=1, MTP=1) for W=2..4 cohort entrypoints.
+    BailingV3Config cfg = BailingV3Config::mini_air();
+    cfg.head_dim = 128;
+    cfg.validate();
+    const uint64_t l_kda = static_cast<uint64_t>(cfg.num_kda_slots());
+    check(l_kda == 2, "head128 mini_air must have 2 KDA layers");
+    BailingModel model = build_synth_model(cfg, 9128, false);
+
+    // 1. forward_prefill_cohort (equal-length short T=5 hits +L_kda, ragged [3,5] falls back +0)
+    //    and forward_decode_batch (W=2..4 T=1 hits +L_kda), 0-ULP vs ENV=0 and vs W=1.
+    for (int width : {2, 3, 4}) {
+        std::vector<std::vector<int32_t>> prompts(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            prompts[static_cast<size_t>(w)] = {
+                static_cast<int32_t>(10 + w * 7),
+                static_cast<int32_t>(21 + w * 5),
+                static_cast<int32_t>(33 + w * 3),
+                static_cast<int32_t>(45 + w * 2),
+                static_cast<int32_t>(57 + w),
+            };
+        }
+
+        std::vector<BailingSession> s_on, s_off, s_w1;
+        s_on.reserve(static_cast<size_t>(width));
+        s_off.reserve(static_cast<size_t>(width));
+        s_w1.reserve(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            s_on.emplace_back(cfg, LatentKvMode::bf16);
+            s_off.emplace_back(cfg, LatentKvMode::bf16);
+            s_w1.emplace_back(cfg, LatentKvMode::bf16);
+        }
+
+        std::vector<PrefillLane> lanes_on, lanes_off;
+        for (int w = 0; w < width; ++w) {
+            lanes_on.push_back({&s_on[static_cast<size_t>(w)], prompts[static_cast<size_t>(w)]});
+            lanes_off.push_back({&s_off[static_cast<size_t>(w)], prompts[static_cast<size_t>(w)]});
+        }
+
+        const uint64_t c0 = kda_cohort_dispatch_count();
+        Array pf_on = forward_prefill_cohort(model, lanes_on, vf::precision::exact);
+        check(kda_cohort_dispatch_count() == c0 + l_kda,
+              "forward_prefill_cohort equal short W=" + std::to_string(width) + " must dispatch +L_kda");
+
+        Array pf_off(0.0f);
+        {
+            ScopedEnv disable("VESPERFORGE_BAILING_KDA_COHORT", "0");
+            const uint64_t c_off = kda_cohort_dispatch_count();
+            pf_off = forward_prefill_cohort(model, lanes_off, vf::precision::exact);
+            check(kda_cohort_dispatch_count() == c_off,
+                  "forward_prefill_cohort ENV=0 must not dispatch cohort");
+        }
+        check(bits_equal(pf_on, pf_off),
+              "forward_prefill_cohort W=" + std::to_string(width) + " must match ENV=0 at 0 ULP");
+
+        std::vector<Array> pf_w1_parts;
+        for (int w = 0; w < width; ++w) {
+            pf_w1_parts.push_back(
+                forward_prefill(model, s_w1[static_cast<size_t>(w)], prompts[static_cast<size_t>(w)], vf::precision::exact));
+        }
+        Array pf_w1 = mx::concatenate(pf_w1_parts, 0);
+        check(bits_equal(pf_on, pf_w1),
+              "forward_prefill_cohort W=" + std::to_string(width) + " must match W=1 at 0 ULP");
+
+        // forward_decode_batch (T=1, 2 steps) for W=2..4.
+        std::vector<BailingSession*> ptrs_on, ptrs_off;
+        for (int w = 0; w < width; ++w) {
+            ptrs_on.push_back(&s_on[static_cast<size_t>(w)]);
+            ptrs_off.push_back(&s_off[static_cast<size_t>(w)]);
+        }
+        for (int step = 0; step < 2; ++step) {
+            std::vector<int32_t> toks(static_cast<size_t>(width));
+            for (int w = 0; w < width; ++w) toks[static_cast<size_t>(w)] = 70 + step * 11 + w * 3;
+
+            const uint64_t d0 = kda_cohort_dispatch_count();
+            Array dec_on = forward_decode_batch(model, ptrs_on, toks, vf::precision::exact);
+            check(kda_cohort_dispatch_count() == d0 + l_kda,
+                  "forward_decode_batch W=" + std::to_string(width) + " must dispatch +L_kda");
+
+            Array dec_off(0.0f);
+            {
+                ScopedEnv disable("VESPERFORGE_BAILING_KDA_COHORT", "0");
+                const uint64_t d_off = kda_cohort_dispatch_count();
+                dec_off = forward_decode_batch(model, ptrs_off, toks, vf::precision::exact);
+                check(kda_cohort_dispatch_count() == d_off,
+                      "forward_decode_batch ENV=0 must not dispatch cohort");
+            }
+            check(bits_equal(dec_on, dec_off),
+                  "forward_decode_batch W=" + std::to_string(width) + " must match ENV=0 at 0 ULP");
+
+            std::vector<Array> dec_w1_parts;
+            for (int w = 0; w < width; ++w) {
+                std::vector<BailingSession*> one{&s_w1[static_cast<size_t>(w)]};
+                dec_w1_parts.push_back(forward_decode_batch(model, one, {&toks[static_cast<size_t>(w)], 1}, vf::precision::exact));
+            }
+            check(bits_equal(dec_on, mx::concatenate(dec_w1_parts, 0)),
+                  "forward_decode_batch W=" + std::to_string(width) + " must match W=1 at 0 ULP");
+        }
+    }
+
+    // 2. Ragged prefill_cohort ([3, 5]) must fall back (+0 cohort dispatches) at 0 ULP.
+    {
+        BailingSession r_on0(cfg, LatentKvMode::bf16), r_on1(cfg, LatentKvMode::bf16);
+        BailingSession r_w10(cfg, LatentKvMode::bf16), r_w11(cfg, LatentKvMode::bf16);
+        const std::vector<int32_t> p0{5, 11, 17};
+        const std::vector<int32_t> p1{6, 12, 18, 24, 30};
+        const std::array<PrefillLane, 2> rlanes = {{{&r_on0, p0}, {&r_on1, p1}}};
+        const uint64_t c0 = kda_cohort_dispatch_count();
+        Array r_on = forward_prefill_cohort(model, rlanes, vf::precision::exact);
+        check(kda_cohort_dispatch_count() == c0,
+              "ragged forward_prefill_cohort [3,5] must fall back with +0 cohort dispatches");
+        Array r_ref = mx::concatenate({
+            forward_prefill(model, r_w10, p0, vf::precision::exact),
+            forward_prefill(model, r_w11, p1, vf::precision::exact),
+        }, 0);
+        check(bits_equal(r_on, r_ref), "ragged forward_prefill_cohort [3,5] must match W=1 at 0 ULP");
+    }
+
+    // 3. forward_mtp_verify_batch:
+    //    3a. Equal-length T=2 across W=3 (accept, reject, stop) hits +L_kda + kda_commit_replay + next-step decode 0-ULP.
+    //    3b. Ragged [1, 2] falls back (+0 cohort dispatches) at 0-ULP.
+    {
+        const std::array<std::vector<int32_t>, 3> prompts = {{
+            {4, 15, 26, 37},
+            {9, 20, 31, 42},
+            {13, 24, 35, 46},
+        }};
+        std::vector<BailingSession> b_sess, s_sess;
+        std::array<int32_t, 3> cur_tok{};
+        std::array<int32_t, 3> truth_next{};
+        for (int i = 0; i < 3; ++i) {
+            b_sess.emplace_back(cfg, LatentKvMode::bf16);
+            s_sess.emplace_back(cfg, LatentKvMode::bf16);
+            Array l_b = forward_prefill(model, b_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            Array l_s = forward_prefill(model, s_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            check(bits_equal(l_b, l_s), "mtp head128 prefill mismatch");
+            cur_tok[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(l_b, -1).item<uint32_t>());
+
+            BailingSession probe(cfg, LatentKvMode::bf16);
+            (void)forward_prefill(model, probe, prompts[static_cast<size_t>(i)], vf::precision::exact);
+            std::vector<BailingSession*> one{&probe};
+            Array ln = forward_decode_batch(model, one, {&cur_tok[static_cast<size_t>(i)], 1}, vf::precision::exact);
+            truth_next[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(ln, -1).item<uint32_t>());
+        }
+
+        const std::vector<int32_t> t_acc{cur_tok[0], truth_next[0]};
+        const std::vector<int32_t> t_rej{cur_tok[1], (truth_next[1] + 1) % cfg.vocab_size};
+        const std::vector<int32_t> t_stp{cur_tok[2], truth_next[2]};
+        const std::vector<uint32_t> no_stop;
+        const std::vector<uint32_t> stop2{static_cast<uint32_t>(truth_next[2])};
+        const std::array<std::span<const uint32_t>, 3> stops = {no_stop, no_stop, stop2};
+        const std::array<PrefillLane, 3> vlanes = {{
+            {&b_sess[0], t_acc},
+            {&b_sess[1], t_rej},
+            {&b_sess[2], t_stp},
+        }};
+
+        const uint64_t v0 = kda_cohort_dispatch_count();
+        const auto bres = forward_mtp_verify_batch(model, vlanes, vf::precision::exact, {}, stops);
+        check(kda_cohort_dispatch_count() == v0 + l_kda,
+              "equal-length T=2 forward_mtp_verify_batch must dispatch +L_kda");
+
+        const auto s0 = forward_mtp_verify(model, s_sess[0], t_acc, vf::precision::exact);
+        const auto s1 = forward_mtp_verify(model, s_sess[1], t_rej, vf::precision::exact);
+        const auto s2 = forward_mtp_verify(model, s_sess[2], t_stp, vf::precision::exact, stop2);
+        check(bres[0].emitted == s0.emitted && bres[0].accepted_drafts == 1, "head128 verify accept mismatch");
+        check(bres[1].emitted == s1.emitted && bres[1].accepted_drafts == 0, "head128 verify reject mismatch");
+        check(bres[2].emitted == s2.emitted && bres[2].accepted_drafts == 0, "head128 verify stop mismatch");
+
+        for (int i = 0; i < 3; ++i) {
+            int32_t tok = bres[static_cast<size_t>(i)].emitted.back();
+            std::vector<BailingSession*> lb{&b_sess[static_cast<size_t>(i)]};
+            std::vector<BailingSession*> ls{&s_sess[static_cast<size_t>(i)]};
+            Array ob = forward_decode_batch(model, lb, {&tok, 1}, vf::precision::exact);
+            Array os = forward_decode_batch(model, ls, {&tok, 1}, vf::precision::exact);
+            check(bits_equal(ob, os),
+                  "head128 post-verify next-step decode must match W=1 at 0 ULP");
+        }
+
+        // 3b. Ragged [1, 2] verify must fall back (+0 cohort dispatches) at 0 ULP.
+        const std::vector<int32_t> r_one{bres[0].emitted.back()};
+        const std::vector<int32_t> r_two{bres[1].emitted.back(), (bres[1].emitted.back() + 3) % cfg.vocab_size};
+        const std::array<PrefillLane, 2> r_vlanes = {{{&b_sess[0], r_one}, {&b_sess[1], r_two}}};
+        const uint64_t rv0 = kda_cohort_dispatch_count();
+        const auto r_bres = forward_mtp_verify_batch(model, r_vlanes, vf::precision::exact);
+        check(kda_cohort_dispatch_count() == rv0,
+              "ragged [1,2] forward_mtp_verify_batch must fall back with +0 cohort dispatches");
+        s_sess[0].mtp_enabled = false;
+        std::vector<BailingSession*> one0{&s_sess[0]};
+        Array rl0 = forward_decode_batch(model, one0, r_one, vf::precision::exact);
+        s_sess[0].mtp_enabled = true;
+        const int32_t ra0 = static_cast<int32_t>(mx::argmax(rl0, -1).item<uint32_t>());
+        const auto rs1 = forward_mtp_verify(model, s_sess[1], r_two, vf::precision::exact);
+        check(r_bres[0].emitted.size() == 1 && r_bres[0].emitted[0] == ra0 &&
+                  r_bres[1].emitted == rs1.emitted,
+              "ragged [1,2] forward_mtp_verify_batch must match W=1");
+    }
+
+    // 4. H=64, head_dim=128, T=64 through forward_prefill_cohort must hit percore_v_epilogue (+L_kda) at 0 ULP.
+    {
+        BailingV3Config cfg64 = BailingV3Config::mini_air();
+        cfg64.num_hidden_layers = 1;
+        cfg64.layer_group_size = 2;
+        cfg64.first_k_dense_replace = 1;
+        cfg64.num_nextn_layers = 0;
+        cfg64.num_heads = 64;
+        cfg64.head_dim = 128;
+        cfg64.hidden_size = 128;
+        cfg64.dense_inter_size = 128;
+        cfg64.routed_swiglu_limits = {0.0f};
+        cfg64.shared_swiglu_limits = {0.0f};
+        cfg64.validate();
+        BailingModel m64 = build_synth_model(cfg64, 9164, false);
+
+        std::vector<int32_t> p64(64);
+        for (int i = 0; i < 64; ++i) p64[static_cast<size_t>(i)] = (i * 7 + 3) % cfg64.vocab_size;
+
+        BailingSession s64_on(cfg64, LatentKvMode::bf16);
+        BailingSession s64_off(cfg64, LatentKvMode::bf16);
+        const std::array<PrefillLane, 1> lane_on = {{{&s64_on, p64}}};
+        const std::array<PrefillLane, 1> lane_off = {{{&s64_off, p64}}};
+
+        const uint64_t e0 = kda_percore_v_epilogue_dispatch_count();
+        Array out_on = forward_prefill_cohort(m64, lane_on, vf::precision::exact);
+        check(kda_percore_v_epilogue_dispatch_count() == e0 + 1,
+              "forward_prefill_cohort H=64 T=64 must dispatch percore_v_epilogue (+L_kda)");
+
+        Array out_off(0.0f);
+        {
+            ScopedEnv disable("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE", "0");
+            const uint64_t e_off = kda_percore_v_epilogue_dispatch_count();
+            out_off = forward_prefill_cohort(m64, lane_off, vf::precision::exact);
+            check(kda_percore_v_epilogue_dispatch_count() == e_off,
+                  "forward_prefill_cohort H=64 T=64 ENV=0 must not dispatch percore_v_epilogue");
+        }
+        check(bits_equal(out_on, out_off),
+              "forward_prefill_cohort H=64 T=64 epilogue must match ENV=0 at 0 ULP");
+    }
+
+    std::cout << "PASS test_kda_head128_cohort_and_epilogue_production_entrypoints\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4007,6 +4270,7 @@ int main(int argc, char** argv) {
     test_yarn_rope_strided_zero_copy_parity();
     test_moe_weighted_sum_vec4_guards();
     test_mtp_dual_rmsnorm_concat_and_kv_prep();
+    test_kda_head128_cohort_and_epilogue_production_entrypoints();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

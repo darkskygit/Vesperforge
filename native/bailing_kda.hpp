@@ -1008,6 +1008,26 @@ struct KdaFusedResult {
     Array next_cv;
 };
 
+struct KdaFusedGatedResult {
+    Array gated;
+    Array state_out;
+    Array next_cq;
+    Array next_ck;
+    Array next_cv;
+};
+
+struct KdaCohortGatedResult {
+    Array gated;
+    Array next_conv;  // [W * 9, P] BF16 when write_conv_state, else [1]
+    std::array<Array, 4> state_out;
+    int width = 0;
+
+    KdaCohortGatedResult()
+        : gated(Array(0.0f)),
+          next_conv(Array(0.0f)),
+          state_out{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)} {}
+};
+
 struct KdaPreworkQkdResult {
     Array q_h;
     Array k_h;
@@ -1023,6 +1043,12 @@ struct KdaPercoreVResult {
     Array next_cv;
 };
 
+struct KdaPercoreVGatedResult {
+    Array gated;
+    Array state_out;
+    Array next_cv;
+};
+
 inline uint64_t& kda_qkd_vfuse_dispatch_counter() {
     thread_local uint64_t count = 0;
     return count;
@@ -1030,6 +1056,24 @@ inline uint64_t& kda_qkd_vfuse_dispatch_counter() {
 
 inline uint64_t kda_qkd_vfuse_dispatch_count() {
     return kda_qkd_vfuse_dispatch_counter();
+}
+
+inline uint64_t& kda_percore_v_epilogue_dispatch_counter() {
+    thread_local uint64_t count = 0;
+    return count;
+}
+
+inline uint64_t kda_percore_v_epilogue_dispatch_count() {
+    return kda_percore_v_epilogue_dispatch_counter();
+}
+
+inline uint64_t& kda_cohort_dispatch_counter() {
+    thread_local uint64_t count = 0;
+    return count;
+}
+
+inline uint64_t kda_cohort_dispatch_count() {
+    return kda_cohort_dispatch_counter();
 }
 
 inline uint64_t& kda_stock_fused_dispatch_counter() {
@@ -1044,6 +1088,18 @@ inline uint64_t kda_stock_fused_dispatch_count() {
 // Set VESPERFORGE_BAILING_KDA_FUSED=0 for the stock three-kernel KDA control path.
 inline bool kda_fused_env_enabled() {
     const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_FUSED");
+    return !(setting && std::string_view(setting) == "0");
+}
+
+// Set VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE=0 to disable the in-kernel output gate epilogue.
+inline bool kda_fused_epilogue_env_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_FUSED_EPILOGUE");
+    return !(setting && std::string_view(setting) == "0");
+}
+
+// Set VESPERFORGE_BAILING_KDA_COHORT=0 to disable W=2..4 cross-lane KDA batching.
+inline bool kda_cohort_env_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_COHORT");
     return !(setting && std::string_view(setting) == "0");
 }
 
@@ -1427,6 +1483,545 @@ inline KdaPercoreVResult vf_bailing_kda_recurrence_percore_v_metal(
     return {outs[0], outs[1], outs[2]};
 }
 
+// Percore exact serial KDA recurrence for D_k == D_v == 128 prefill (T >= 64, CB == 128)
+// with in-kernel fused output gate epilogue: RMSNorm(o_f32, o_norm, eps) * sigmoid(g_raw) -> BF16.
+// Eliminates [T, H, 128] FP32 DRAM round-trip and separate output gate dispatch at 0-ULP parity.
+inline KdaPercoreVGatedResult vf_bailing_kda_recurrence_percore_v_gated_metal(
+    const Array& q, const Array& k, const Array& decay, const Array& beta,
+    const Array& v_raw, const Array& conv_v, const Array& w_v,
+    const Array& g_raw, const Array& o_norm,
+    const Array& state_in, float eps,
+    bool write_conv_state = true, bool write_state = true) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_recurrence_percore_v_gated_metal",
+        {"q", "k", "decay", "beta", "v_raw", "conv_v", "w_v",
+         "g_raw", "o_norm", "state_in", "dims", "eps_buf"},
+        {"gated", "state_out", "next_cv"},
+        R"metal(
+        #pragma clang fp contract(off)
+        constexpr uint DK = 128;
+        constexpr uint TB = 12;
+        constexpr uint NT = 1024;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = tid & 7u;
+        const uint row = tid >> 3;
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint write_conv = uint(dims[3]);
+        const uint write_s = uint(dims[4]);
+        const uint h = threadgroup_position_in_grid.y;
+        if (T_len == 0u || h >= H || row >= DK) return;
+
+        const size_t P = size_t(H) * size_t(DK);
+        const size_t s_base = (size_t(h) * size_t(DK) + size_t(row)) * size_t(DK);
+        const uint chunk = lane * 4u;
+
+        threadgroup float4 q_s[TB][DK / 4];
+        threadgroup float4 k_s[TB][DK / 4];
+        threadgroup float4 decay_s[TB][DK / 4];
+        threadgroup float v_s[TB][DK];
+        threadgroup float beta_s[TB];
+
+        const uint sg = tid >> 5;
+        const uint sg_lane = tid & 31u;
+        const float eps_val = eps_buf[0];
+
+        float state[4][4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const packed_float4 sv = *(const device packed_float4*)(
+                state_in + s_base + size_t(chunk + j) * size_t(4));
+            state[j][0] = sv.x; state[j][1] = sv.y; state[j][2] = sv.z; state[j][3] = sv.w;
+        }
+
+        for (uint start = 0u; start < T_len; start += TB) {
+            const uint count = min(T_len - start, TB);
+            for (uint j = tid; j < count * (DK / 4); j += NT) {
+                const uint t = j / (DK / 4);
+                const uint d = j % (DK / 4);
+                const size_t token_head = size_t(start + t) * size_t(H) + size_t(h);
+                const size_t off = token_head * size_t(DK) + size_t(d) * size_t(4);
+                q_s[t][d] = float4(*(const device packed_float4*)(q + off));
+                k_s[t][d] = float4(*(const device packed_float4*)(k + off));
+                decay_s[t][d] = float4(*(const device packed_float4*)(decay + off));
+                if (d == 0u) {
+                    beta_s[t] = beta[token_head];
+                }
+            }
+            for (uint j = tid; j < count * DK; j += NT) {
+                const uint t = j / DK;
+                const uint r = j % DK;
+                const uint t_abs = start + t;
+                const size_t ch = size_t(h) * size_t(DK) + size_t(r);
+                const bool emit_tail = (write_conv != 0u) && (t_abs + 1u == T_len);
+                float acc = 0.0f;
+                for (uint tap = 0u; tap < 4u; ++tap) {
+                    const int64_t idx = int64_t(t_abs) + int64_t(tap) - 3;
+                    const T xv = (idx < 0)
+                        ? conv_v[size_t(idx + 3) * P + ch]
+                        : v_raw[size_t(idx) * P + ch];
+                    if (emit_tail && tap > 0u) {
+                        next_cv[size_t(tap - 1u) * P + ch] = xv;
+                    }
+                    acc = metal::fma(float(xv), float(w_v[ch * size_t(4) + size_t(tap)]), acc);
+                }
+                v_s[t][r] = acc * vf_bailing_sigmoid_f32(acc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0u; t < count; ++t) {
+                float prediction[4];
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 gate = decay_s[t][pos];
+                    const float4 kv = k_s[t][pos];
+                    float acc = 0.0f;
+                    state[j][0] = state[j][0] * gate.x; acc = metal::fma(state[j][0], kv.x, acc);
+                    state[j][1] = state[j][1] * gate.y; acc = metal::fma(state[j][1], kv.y, acc);
+                    state[j][2] = state[j][2] * gate.z; acc = metal::fma(state[j][2], kv.z, acc);
+                    state[j][3] = state[j][3] * gate.w; acc = metal::fma(state[j][3], kv.w, acc);
+                    prediction[j] = acc;
+                }
+                const float v_err = beta_s[t] * (v_s[t][row] - vf_bailing_percore_sum(prediction));
+                float result[4];
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 kv = k_s[t][pos];
+                    const float4 q4 = q_s[t][pos];
+                    float acc = 0.0f;
+                    state[j][0] = metal::fma(v_err, kv.x, state[j][0]); acc = metal::fma(state[j][0], q4.x, acc);
+                    state[j][1] = metal::fma(v_err, kv.y, state[j][1]); acc = metal::fma(state[j][1], q4.y, acc);
+                    state[j][2] = metal::fma(v_err, kv.z, state[j][2]); acc = metal::fma(state[j][2], q4.z, acc);
+                    state[j][3] = metal::fma(v_err, kv.w, state[j][3]); acc = metal::fma(state[j][3], q4.w, acc);
+                    result[j] = acc;
+                }
+                const float out = vf_bailing_percore_sum(result);
+                if (lane == 0u) {
+                    v_s[t][row] = out;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < count) {
+                const size_t off = (size_t(start + sg) * size_t(H) + size_t(h)) * size_t(DK);
+                float vals[4];
+                float sumsq = 0.0f;
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint col = sg_lane + i * 32u;
+                    const float v = v_s[sg][col];
+                    vals[i] = v;
+                    sumsq = metal::fma(v, v, sumsq);
+                }
+                const float inv_rms = metal::precise::rsqrt(simd_sum(sumsq) / 128.0f + eps_val);
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint col = sg_lane + i * 32u;
+                    const float normed = (vals[i] * inv_rms) * float(o_norm[col]);
+                    const float g = vf_bailing_sigmoid_f32(float(g_raw[off + size_t(col)]));
+                    gated[off + size_t(col)] = T(normed * g);
+                }
+            }
+            if (start + TB < T_len) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (write_s != 0u) {
+            for (uint j = 0u; j < 4u; ++j) {
+                *(device packed_float4*)(state_out + s_base + size_t(chunk + j) * size_t(4)) =
+                    packed_float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            }
+        }
+        )metal",
+        std::string(bailing_sigmoid_source) + R"metal(
+        inline float vf_bailing_percore_sum(const thread float* partial) {
+            #pragma clang fp contract(off)
+            float out = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+            out += simd_shuffle_xor(out, ushort(1));
+            out += simd_shuffle_xor(out, ushort(2));
+            out += simd_shuffle_xor(out, ushort(4));
+            return out;
+        }
+        )metal",
+        true);
+
+    if (q.ndim() != 3 || k.ndim() != 3 || decay.ndim() != 3 || beta.ndim() != 2) {
+        throw std::invalid_argument("bailing KDA percore_v_gated expects 3D q/k/decay and 2D beta");
+    }
+    const int seq_len = q.shape(0);
+    const int num_heads = q.shape(1);
+    const int head_dim = q.shape(2);
+    if (seq_len <= 0 || head_dim != 128 || num_heads <= 0) {
+        throw std::invalid_argument("bailing KDA percore_v_gated requires seq_len > 0, head_dim == 128, and num_heads > 0");
+    }
+    if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA percore_v_gated num_heads * head_dim overflows int");
+    }
+    const int proj_dim = num_heads * head_dim;
+    validate_kda_float_dtype(q, "q");
+    validate_kda_float_dtype(k, "k");
+    validate_kda_float_dtype(decay, "decay");
+    validate_kda_float_dtype(beta, "beta");
+    validate_kda_float_dtype(v_raw, "v_raw");
+    validate_kda_float_dtype(conv_v, "conv_v");
+    validate_kda_conv_weight(w_v, proj_dim, "w_v");
+    validate_kda_float_dtype(g_raw, "g_raw");
+    validate_kda_float_dtype(o_norm, "o_norm");
+    validate_kda_float_dtype(state_in, "state_in");
+    if (k.shape(0) != seq_len || k.shape(1) != num_heads || k.shape(2) != head_dim ||
+        decay.shape(0) != seq_len || decay.shape(1) != num_heads || decay.shape(2) != head_dim ||
+        beta.shape(0) != seq_len || beta.shape(1) != num_heads) {
+        throw std::invalid_argument("bailing KDA percore_v_gated q/k/decay/beta shape mismatch");
+    }
+    if (v_raw.ndim() != 2 || v_raw.shape(0) != seq_len || v_raw.shape(1) != proj_dim ||
+        conv_v.ndim() != 2 || conv_v.shape(0) != 3 || conv_v.shape(1) != proj_dim ||
+        g_raw.ndim() != 2 || g_raw.shape(0) != seq_len || g_raw.shape(1) != proj_dim ||
+        o_norm.ndim() != 1 || o_norm.shape(0) != head_dim ||
+        state_in.ndim() != 3 || state_in.shape(0) != num_heads ||
+        state_in.shape(1) != head_dim || state_in.shape(2) != head_dim) {
+        throw std::invalid_argument("bailing KDA percore_v_gated tensor shape mismatch");
+    }
+
+    auto to_bf16 = [](const Array& a) {
+        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    };
+    auto to_f32 = [](const Array& a) {
+        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    };
+
+    const std::array<int32_t, 5> dims_arr = {
+        seq_len, num_heads, head_dim,
+        write_conv_state ? 1 : 0, write_state ? 1 : 0};
+    Array dims(dims_arr.data(), {5}, mx::int32);
+    Array eps_buf(&eps, {1}, mx::float32);
+
+    const mx::Shape gated_shape{seq_len, proj_dim};
+    const mx::Shape s_shape = write_state ? mx::Shape{num_heads, head_dim, head_dim} : mx::Shape{1};
+    const mx::Shape conv_shape = write_conv_state ? mx::Shape{3, proj_dim} : mx::Shape{1};
+
+    ++kda_percore_v_epilogue_dispatch_counter();
+    auto outs = kernel(
+        {to_f32(q), to_f32(k), to_f32(decay), to_f32(beta),
+         to_bf16(v_raw), to_bf16(conv_v), to_bf16(w_v),
+         to_bf16(g_raw), to_bf16(o_norm), to_f32(state_in), dims, eps_buf},
+        {gated_shape, s_shape, conv_shape},
+        {mx::bfloat16, mx::float32, mx::bfloat16},
+        {1024, num_heads, 1}, {1024, 1, 1},
+        {{"T", mx::bfloat16}}, std::nullopt, false, {});
+    return {outs[0], outs[1], outs[2]};
+}
+
+// Single-launch W=2..4 cross-lane KDA prework + recurrence + output gate for D=128 (T_lane < 64).
+// Binds up to 4 per-lane recurrent states directly with zero state copy and assigns one 1024-thread
+// threadgroup per (lane, head) so each head computes prework once and fuses RMSNorm * sigmoid(g).
+inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const Array& conv_all,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias, const Array& o_norm,
+    const std::array<const Array*, 4>& state_ins,
+    int width, int t_lane, int num_heads, int head_dim,
+    float q_scale, float eps, float lower_bound,
+    bool write_conv_state = true, bool write_state = true) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_cohort_gated_metal",
+        {"q_raw", "k_raw", "v_raw", "f_raw", "b_raw", "g_raw",
+         "conv_all", "w_q", "w_k", "w_v", "a_log", "dt_bias", "o_norm",
+         "state_in0", "state_in1", "state_in2", "state_in3", "dims", "params"},
+        {"gated", "next_conv", "state_out0", "state_out1", "state_out2", "state_out3"},
+        R"metal(
+        #pragma clang fp contract(off)
+        constexpr uint D = 128;
+        constexpr uint E = 4;
+        constexpr uint R = 4;
+
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = thread_position_in_threadgroup.y;
+        const uint hw = threadgroup_position_in_grid.z;
+
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint W = uint(dims[2]);
+        const uint write_conv = uint(dims[3]);
+        const uint write_s = uint(dims[4]);
+        if (T_len == 0u || H == 0u || W == 0u || hw >= H * W) return;
+
+        const uint w = hw / H;
+        const uint h = hw - w * H;
+        const uint r0 = sg * R;
+        if (r0 >= D) return;
+
+        const size_t P = size_t(H) * size_t(D);
+        const size_t lane_t_off = size_t(w) * size_t(T_len);
+        const device T* q_lane = q_raw + lane_t_off * P;
+        const device T* k_lane = k_raw + lane_t_off * P;
+        const device T* v_lane = v_raw + lane_t_off * P;
+        const device T* f_lane = f_raw + lane_t_off * P;
+        const device T* g_lane = g_raw + lane_t_off * P;
+        const device T* b_lane = b_raw + lane_t_off * size_t(H);
+        device T* gated_lane = gated + lane_t_off * P;
+
+        const device float* s_in = (w == 0u) ? state_in0
+            : ((w == 1u) ? state_in1 : ((w == 2u) ? state_in2 : state_in3));
+        device float* s_out = (w == 0u) ? state_out0
+            : ((w == 1u) ? state_out1 : ((w == 2u) ? state_out2 : state_out3));
+
+        const uint col0 = lane * E;
+        const size_t s_base = (size_t(h) * size_t(D) + size_t(r0)) * size_t(D);
+        const float q_scale_val = params[0];
+        const float eps_val = params[1];
+        const float lb = params[2];
+        const float slope = metal::precise::exp(a_log[h]);
+
+        threadgroup float4 q_s[D / 4];
+        threadgroup float4 k_s[D / 4];
+        threadgroup float4 decay_s[D / 4];
+        threadgroup float4 v_s[D / 4];
+        threadgroup float y_row[D];
+        threadgroup float* q_sf = (threadgroup float*)q_s;
+        threadgroup float* k_sf = (threadgroup float*)k_s;
+        threadgroup float* decay_sf = (threadgroup float*)decay_s;
+        threadgroup float* v_sf = (threadgroup float*)v_s;
+        threadgroup float beta_s;
+
+        float w_norm[E];
+        if (sg == 0u) {
+            for (uint i = 0u; i < E; ++i) {
+                w_norm[i] = float(o_norm[lane + i * 32u]);
+            }
+        }
+
+        float s[R][E];
+        for (uint r = 0u; r < R; ++r) {
+            const size_t row_off = s_base + size_t(r) * size_t(D) + size_t(col0);
+            const packed_float4 sv = *(const device packed_float4*)(s_in + row_off);
+            s[r][0] = sv.x; s[r][1] = sv.y; s[r][2] = sv.z; s[r][3] = sv.w;
+        }
+
+        for (uint t = 0u; t < T_len; ++t) {
+            const bool emit_tail = (write_conv != 0u) && (t + 1u == T_len);
+            if (sg < 3u) {
+                const device T* raw = (sg == 0u) ? q_lane : ((sg == 1u) ? k_lane : v_lane);
+                const device T* cstate = conv_all + (size_t(w) * 9u + size_t(sg) * 3u) * P;
+                const device T* cw = (sg == 0u) ? w_q : ((sg == 1u) ? w_k : w_v);
+                device T* nstate = next_conv + (size_t(w) * 9u + size_t(sg) * 3u) * P;
+
+                float act[E];
+                float sumsq = 0.0f;
+                for (uint i = 0u; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    const size_t ch = size_t(h) * size_t(D) + size_t(col);
+                    float acc = 0.0f;
+                    for (uint tap = 0u; tap < 4u; ++tap) {
+                        const int64_t idx = int64_t(t) + int64_t(tap) - 3;
+                        const T xv = (idx < 0)
+                            ? cstate[size_t(idx + 3) * P + ch]
+                            : raw[size_t(idx) * P + ch];
+                        if (emit_tail && tap > 0u) {
+                            nstate[size_t(tap - 1u) * P + ch] = xv;
+                        }
+                        acc = metal::fma(float(xv), float(cw[ch * size_t(4) + size_t(tap)]), acc);
+                    }
+                    const float silu = acc * vf_bailing_sigmoid_f32(acc);
+                    act[i] = silu;
+                    if (sg < 2u) {
+                        sumsq = metal::fma(silu, silu, sumsq);
+                    }
+                }
+                if (sg == 0u) {
+                    const float inv = metal::precise::rsqrt(simd_sum(sumsq) + eps_val);
+                    for (uint i = 0u; i < E; ++i) {
+                        q_sf[lane + i * 32u] = (act[i] * inv) * q_scale_val;
+                    }
+                } else if (sg == 1u) {
+                    const float inv = metal::precise::rsqrt(simd_sum(sumsq) + eps_val);
+                    for (uint i = 0u; i < E; ++i) {
+                        k_sf[lane + i * 32u] = (act[i] * inv) * 1.0f;
+                    }
+                } else {
+                    for (uint i = 0u; i < E; ++i) {
+                        v_sf[lane + i * 32u] = act[i];
+                    }
+                }
+            } else if (sg == 3u) {
+                for (uint i = 0u; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    const size_t ch = size_t(h) * size_t(D) + size_t(col);
+                    const float shifted = float(f_lane[size_t(t) * P + ch]) + dt_bias[ch];
+                    const float g_val = lb * vf_bailing_sigmoid_f32(slope * shifted);
+                    decay_sf[col] = metal::precise::exp(g_val);
+                }
+                if (lane == 0u) {
+                    beta_s = vf_bailing_sigmoid_f32(float(b_lane[size_t(t) * size_t(H) + size_t(h)]));
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const size_t th_off = (size_t(t) * size_t(H) + size_t(h)) * size_t(D);
+            const float b = beta_s;
+            const float4 k4 = k_s[lane];
+            const float4 a4 = decay_s[lane];
+            float kv[E] = {k4.x, k4.y, k4.z, k4.w};
+            float av[E] = {a4.x, a4.y, a4.z, a4.w};
+
+            float pred[R];
+            for (uint r = 0u; r < R; ++r) {
+                float acc = 0.0f;
+                for (uint i = 0u; i < E; ++i) {
+                    s[r][i] = s[r][i] * av[i];
+                    acc = metal::fma(s[r][i], kv[i], acc);
+                }
+                pred[r] = acc;
+            }
+            const float4 q4 = q_s[lane];
+            float qv[E] = {q4.x, q4.y, q4.z, q4.w};
+            float out_acc[R];
+            for (uint r = 0u; r < R; ++r) {
+                const float sk = simd_sum(pred[r]);
+                const float v_err = b * (v_sf[r0 + r] - sk);
+                float acc = 0.0f;
+                for (uint i = 0u; i < E; ++i) {
+                    s[r][i] = metal::fma(v_err, kv[i], s[r][i]);
+                    acc = metal::fma(s[r][i], qv[i], acc);
+                }
+                out_acc[r] = acc;
+            }
+            for (uint r = 0u; r < R; ++r) {
+                const float o = simd_sum(out_acc[r]);
+                if (lane == 0u) {
+                    y_row[r0 + r] = o;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float vals[E];
+                float sumsq = 0.0f;
+                for (uint i = 0u; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    const float v = y_row[col];
+                    vals[i] = v;
+                    sumsq = metal::fma(v, v, sumsq);
+                }
+                const float inv_rms = metal::precise::rsqrt(simd_sum(sumsq) / 128.0f + eps_val);
+                for (uint i = 0u; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    const float normed = (vals[i] * inv_rms) * w_norm[i];
+                    const float g = vf_bailing_sigmoid_f32(float(g_lane[th_off + size_t(col)]));
+                    gated_lane[th_off + size_t(col)] = T(normed * g);
+                }
+            }
+
+            if (t + 1u < T_len) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (write_s != 0u) {
+            for (uint r = 0u; r < R; ++r) {
+                const size_t row_off = s_base + size_t(r) * size_t(D) + size_t(col0);
+                *(device packed_float4*)(s_out + row_off) = packed_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+            }
+        }
+        )metal",
+        bailing_sigmoid_source, true);
+
+    if (head_dim != 128 || width < 2 || width > 4 || num_heads <= 0 || t_lane <= 0) {
+        throw std::invalid_argument(
+            "bailing KDA cohort kernel requires head_dim == 128, width in 2..4, num_heads > 0, and t_lane > 0");
+    }
+    const int64_t int_max = static_cast<int64_t>(std::numeric_limits<int>::max());
+    if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) > int_max ||
+        static_cast<int64_t>(num_heads) * static_cast<int64_t>(width) > int_max ||
+        static_cast<int64_t>(width) * static_cast<int64_t>(t_lane) > int_max) {
+        throw std::invalid_argument("bailing KDA cohort kernel dimensions overflow int");
+    }
+    const int proj_dim = num_heads * head_dim;
+    const int total_t = width * t_lane;
+
+    validate_kda_float_dtype(q_raw, "q_raw");
+    validate_kda_float_dtype(k_raw, "k_raw");
+    validate_kda_float_dtype(v_raw, "v_raw");
+    validate_kda_float_dtype(f_raw, "f_raw");
+    validate_kda_float_dtype(b_raw, "b_raw");
+    validate_kda_float_dtype(g_raw, "g_raw");
+    validate_kda_float_dtype(conv_all, "conv_all");
+    validate_kda_conv_weight(w_q, proj_dim, "w_q");
+    validate_kda_conv_weight(w_k, proj_dim, "w_k");
+    validate_kda_conv_weight(w_v, proj_dim, "w_v");
+    validate_kda_float_dtype(a_log, "a_log");
+    validate_kda_float_dtype(dt_bias, "dt_bias");
+    validate_kda_float_dtype(o_norm, "o_norm");
+    if (q_raw.ndim() != 2 || q_raw.shape(0) != total_t || q_raw.shape(1) != proj_dim ||
+        k_raw.ndim() != 2 || k_raw.shape(0) != total_t || k_raw.shape(1) != proj_dim ||
+        v_raw.ndim() != 2 || v_raw.shape(0) != total_t || v_raw.shape(1) != proj_dim ||
+        f_raw.ndim() != 2 || f_raw.shape(0) != total_t || f_raw.shape(1) != proj_dim ||
+        g_raw.ndim() != 2 || g_raw.shape(0) != total_t || g_raw.shape(1) != proj_dim ||
+        b_raw.ndim() != 2 || b_raw.shape(0) != total_t || b_raw.shape(1) != num_heads ||
+        conv_all.ndim() != 2 || conv_all.shape(0) != width * 9 || conv_all.shape(1) != proj_dim ||
+        a_log.ndim() != 1 || a_log.shape(0) != num_heads ||
+        dt_bias.ndim() != 1 || dt_bias.shape(0) != proj_dim ||
+        o_norm.ndim() != 1 || o_norm.shape(0) != head_dim) {
+        throw std::invalid_argument("bailing KDA cohort kernel input shape mismatch");
+    }
+    for (int w = 0; w < width; ++w) {
+        const Array* sp = state_ins[static_cast<size_t>(w)];
+        if (sp == nullptr) {
+            throw std::invalid_argument("bailing KDA cohort kernel null state_in pointer");
+        }
+        validate_kda_float_dtype(*sp, "state_in");
+        if (sp->ndim() != 3 || sp->shape(0) != num_heads ||
+            sp->shape(1) != head_dim || sp->shape(2) != head_dim) {
+            throw std::invalid_argument("bailing KDA cohort kernel state_in shape mismatch");
+        }
+    }
+
+    auto to_bf16 = [](const Array& a) {
+        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    };
+    auto to_f32 = [](const Array& a) {
+        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    };
+
+    const std::array<int32_t, 5> dims_arr = {
+        t_lane, num_heads, width,
+        write_conv_state ? 1 : 0, write_state ? 1 : 0};
+    const std::array<float, 3> params_arr = {q_scale, eps, lower_bound};
+    Array dims(dims_arr.data(), {5}, mx::int32);
+    Array params(params_arr.data(), {3}, mx::float32);
+
+    const Array s0 = to_f32(*state_ins[0]);
+    const Array s1 = to_f32(*state_ins[1]);
+    const Array s2 = (width > 2) ? to_f32(*state_ins[2]) : s0;
+    const Array s3 = (width > 3) ? to_f32(*state_ins[3]) : s0;
+
+    const mx::Shape gated_shape{total_t, proj_dim};
+    const mx::Shape conv_shape = write_conv_state ? mx::Shape{width * 9, proj_dim} : mx::Shape{1};
+    const mx::Shape s_full{num_heads, head_dim, head_dim};
+    const mx::Shape s_dummy{1};
+
+    ++kda_cohort_dispatch_counter();
+    auto outs = kernel(
+        {to_bf16(q_raw), to_bf16(k_raw), to_bf16(v_raw), to_bf16(f_raw), to_bf16(b_raw), to_bf16(g_raw),
+         to_bf16(conv_all), to_bf16(w_q), to_bf16(w_k), to_bf16(w_v),
+         to_f32(a_log), to_f32(dt_bias), to_bf16(o_norm),
+         s0, s1, s2, s3, dims, params},
+        {gated_shape, conv_shape,
+         write_state ? s_full : s_dummy,
+         write_state ? s_full : s_dummy,
+         (write_state && width > 2) ? s_full : s_dummy,
+         (write_state && width > 3) ? s_full : s_dummy},
+        {mx::bfloat16, mx::bfloat16, mx::float32, mx::float32, mx::float32, mx::float32},
+        {32, 32, num_heads * width}, {32, 32, 1},
+        {{"T", mx::bfloat16}}, std::nullopt, false, {});
+
+    KdaCohortGatedResult res;
+    res.gated = outs[0];
+    res.next_conv = outs[1];
+    res.state_out = {outs[2], outs[3], outs[4], outs[5]};
+    res.width = width;
+    return res;
+}
+
 // Single-launch fused prework + stock recurrence for D=128 decode (T=1), verify, replay, and short prefill (T<64).
 // Maps the four prework streams onto the four simdgroups per threadgroup and keeps 0-ULP parity with stock.
 inline KdaFusedResult vf_bailing_kda_prework_recurrence_stock_metal(
@@ -1765,6 +2360,20 @@ inline std::pair<Array, Array> vf_bailing_kda_recurrence_metal(
         q, k, v, g_log, beta, state_in, write_state, write_y);
 }
 
+inline KdaFusedResult vf_bailing_kda_fused_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw,
+    const Array& conv_q, const Array& conv_k, const Array& conv_v,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias,
+    const Array& state_in,
+    int num_heads, int head_dim, float q_scale, float eps, float lower_bound,
+    bool write_conv_state, bool write_state, bool write_y);
+
+inline Array vf_bailing_kda_output_gate_metal(const Array& o_f32, const Array& g_raw,
+                                              const Array& o_norm, int num_heads,
+                                              int head_dim, float eps);
+
 // Runtime parity and pipeline launchability probe for QKD prework + V-fused percore recurrence
 // against the stock-fused kernel, keeping thread-local dispatch counters untouched.
 inline bool kda_qkd_vfuse_probe_once(int cb_rows) {
@@ -1906,6 +2515,481 @@ inline bool kda_qkd_vfuse_probe_once(int cb_rows) {
         return ok128;
     }
     return false;
+}
+
+// Runtime parity and pipeline launchability probe for QKD prework + V-fused percore recurrence
+// with in-kernel output gate epilogue (CB == 128) against stock_fused + output_gate.
+inline bool kda_qkd_vfuse_epilogue_probe_once() {
+    auto run_probe = []() -> bool {
+        const uint64_t saved_qkd = kda_qkd_vfuse_dispatch_counter();
+        const uint64_t saved_epi = kda_percore_v_epilogue_dispatch_counter();
+        const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
+        struct CounterRestore {
+            uint64_t qkd;
+            uint64_t epi;
+            uint64_t stock;
+            ~CounterRestore() {
+                kda_qkd_vfuse_dispatch_counter() = qkd;
+                kda_percore_v_epilogue_dispatch_counter() = epi;
+                kda_stock_fused_dispatch_counter() = stock;
+            }
+        } restore{saved_qkd, saved_epi, saved_stock};
+
+        try {
+            constexpr int seq_len = 29;
+            constexpr int heads = 64;
+            constexpr int head_dim = 128;
+            const int proj_dim = heads * head_dim;
+            const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+            constexpr float eps = 1e-6f;
+            constexpr float lb = -5.0f;
+            const size_t tp = static_cast<size_t>(seq_len) * static_cast<size_t>(proj_dim);
+            const size_t th = static_cast<size_t>(seq_len) * static_cast<size_t>(heads);
+            const size_t cp = size_t(3) * static_cast<size_t>(proj_dim);
+            const size_t wp = static_cast<size_t>(proj_dim) * size_t(4);
+            const size_t hdd = static_cast<size_t>(heads) * head_dim * head_dim;
+
+            std::vector<float> q_b(tp), k_b(tp), v_b(tp), f_b(tp), g_b(tp), b_b(th);
+            std::vector<float> cq_b(cp), ck_b(cp), cv_b(cp), wq_b(wp), wk_b(wp), wv_b(wp);
+            std::vector<float> al_b(static_cast<size_t>(heads)), dt_b(static_cast<size_t>(proj_dim));
+            std::vector<float> on_b(static_cast<size_t>(head_dim)), s_b(hdd);
+            uint64_t rng = 0xA24BAED4963EE407ULL;
+            auto next_unit = [&]() -> float {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const uint32_t bits = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 40);
+                return static_cast<float>(bits) * (1.0f / 16777216.0f);
+            };
+            for (size_t i = 0; i < tp; ++i) {
+                q_b[i] = (next_unit() - 0.5f) * 0.5f;
+                k_b[i] = (next_unit() - 0.5f) * 0.5f;
+                v_b[i] = (next_unit() - 0.5f) * 0.5f;
+                f_b[i] = (next_unit() - 0.5f) * 1.0f;
+                g_b[i] = (next_unit() - 0.5f) * 1.0f;
+            }
+            for (size_t i = 0; i < th; ++i) b_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < cp; ++i) {
+                cq_b[i] = (next_unit() - 0.5f) * 0.5f;
+                ck_b[i] = (next_unit() - 0.5f) * 0.5f;
+                cv_b[i] = (next_unit() - 0.5f) * 0.5f;
+            }
+            for (size_t i = 0; i < wp; ++i) {
+                wq_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wk_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wv_b[i] = (next_unit() - 0.5f) * 0.5f;
+            }
+            for (size_t i = 0; i < static_cast<size_t>(heads); ++i) al_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(proj_dim); ++i) dt_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(head_dim); ++i) on_b[i] = 0.5f + next_unit();
+            for (size_t i = 0; i < hdd; ++i) s_b[i] = (next_unit() - 0.5f) * 0.2f;
+
+            Array q_raw = mx::astype(Array(q_b.data(), {seq_len, proj_dim}, mx::float32), mx::bfloat16);
+            Array k_raw = mx::astype(Array(k_b.data(), {seq_len, proj_dim}, mx::float32), mx::bfloat16);
+            Array v_raw = mx::astype(Array(v_b.data(), {seq_len, proj_dim}, mx::float32), mx::bfloat16);
+            Array f_raw = mx::astype(Array(f_b.data(), {seq_len, proj_dim}, mx::float32), mx::bfloat16);
+            Array g_raw = mx::astype(Array(g_b.data(), {seq_len, proj_dim}, mx::float32), mx::bfloat16);
+            Array b_raw = mx::astype(Array(b_b.data(), {seq_len, heads}, mx::float32), mx::bfloat16);
+            Array conv_q = mx::astype(Array(cq_b.data(), {3, proj_dim}, mx::float32), mx::bfloat16);
+            Array conv_k = mx::astype(Array(ck_b.data(), {3, proj_dim}, mx::float32), mx::bfloat16);
+            Array conv_v = mx::astype(Array(cv_b.data(), {3, proj_dim}, mx::float32), mx::bfloat16);
+            Array w_q = mx::astype(Array(wq_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_k = mx::astype(Array(wk_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_v = mx::astype(Array(wv_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array a_log(al_b.data(), {heads}, mx::float32);
+            Array dt_bias(dt_b.data(), {proj_dim}, mx::float32);
+            Array o_norm = mx::astype(Array(on_b.data(), {head_dim}, mx::float32), mx::bfloat16);
+            Array state_in(s_b.data(), {heads, head_dim, head_dim}, mx::float32);
+
+            KdaPreworkQkdResult pqkd = vf_bailing_kda_prework_qkd_metal(
+                q_raw, k_raw, f_raw, b_raw, conv_q, conv_k, w_q, w_k,
+                a_log, dt_bias, heads, head_dim, q_scale, eps, lb, true);
+            KdaPercoreVGatedResult vp = vf_bailing_kda_recurrence_percore_v_gated_metal(
+                pqkd.q_h, pqkd.k_h, pqkd.decay, pqkd.beta, v_raw, conv_v, w_v,
+                g_raw, o_norm, state_in, eps, true, true);
+            KdaFusedResult sr = vf_bailing_kda_prework_recurrence_stock_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, conv_q, conv_k, conv_v,
+                w_q, w_k, w_v, a_log, dt_bias, state_in,
+                heads, head_dim, q_scale, eps, lb, true, true, true);
+            Array gr = vf_bailing_kda_output_gate_metal(
+                sr.o_f32, g_raw, o_norm, heads, head_dim, eps);
+
+            Array gp = mx::contiguous(vp.gated);
+            Array sp = mx::contiguous(vp.state_out);
+            Array cqp = mx::contiguous(pqkd.next_cq);
+            Array ckp = mx::contiguous(pqkd.next_ck);
+            Array cvp = mx::contiguous(vp.next_cv);
+            Array gref = mx::contiguous(gr);
+            Array sref = mx::contiguous(sr.state_out);
+            Array cqr = mx::contiguous(sr.next_cq);
+            Array ckr = mx::contiguous(sr.next_ck);
+            Array cvr = mx::contiguous(sr.next_cv);
+            mx::eval({gp, sp, cqp, ckp, cvp, gref, sref, cqr, ckr, cvr});
+
+            const bool match =
+                gp.nbytes() == gref.nbytes() &&
+                sp.nbytes() == sref.nbytes() &&
+                cqp.nbytes() == cqr.nbytes() &&
+                ckp.nbytes() == ckr.nbytes() &&
+                cvp.nbytes() == cvr.nbytes() &&
+                std::memcmp(gp.data<void>(), gref.data<void>(), gp.nbytes()) == 0 &&
+                std::memcmp(sp.data<void>(), sref.data<void>(), sp.nbytes()) == 0 &&
+                std::memcmp(cqp.data<void>(), cqr.data<void>(), cqp.nbytes()) == 0 &&
+                std::memcmp(ckp.data<void>(), ckr.data<void>(), ckp.nbytes()) == 0 &&
+                std::memcmp(cvp.data<void>(), cvr.data<void>(), cvp.nbytes()) == 0;
+            if (!match) {
+                std::fprintf(stderr,
+                             "vesperforge: bailing KDA percore_v_gated disabled: parity mismatch, falling back to unfused gate\n");
+            }
+            return match;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA percore_v_gated disabled: %s, falling back to unfused gate\n",
+                         e.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA percore_v_gated disabled: unknown error, falling back to unfused gate\n");
+            return false;
+        }
+    };
+
+    static std::once_flag flag;
+    static bool ok = false;
+    std::call_once(flag, [&] { ok = run_probe(); });
+    return ok;
+}
+
+// Runtime parity and pipeline launchability probe for W=2..4 cohort KDA kernel
+// against per-lane stock_fused + output_gate, keeping dispatch counters untouched.
+inline bool kda_cohort_probe_once() {
+    auto run_probe = []() -> bool {
+        const uint64_t saved_cohort = kda_cohort_dispatch_counter();
+        const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
+        struct CounterRestore {
+            uint64_t cohort;
+            uint64_t stock;
+            ~CounterRestore() {
+                kda_cohort_dispatch_counter() = cohort;
+                kda_stock_fused_dispatch_counter() = stock;
+            }
+        } restore{saved_cohort, saved_stock};
+
+        try {
+            constexpr int width = 2;
+            constexpr int t_lane = 3;
+            constexpr int heads = 4;
+            constexpr int head_dim = 128;
+            const int proj_dim = heads * head_dim;
+            const int total_t = width * t_lane;
+            const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+            constexpr float eps = 1e-6f;
+            constexpr float lb = -5.0f;
+            const size_t tp = static_cast<size_t>(total_t) * static_cast<size_t>(proj_dim);
+            const size_t th = static_cast<size_t>(total_t) * static_cast<size_t>(heads);
+            const size_t cp = size_t(3) * static_cast<size_t>(proj_dim);
+            const size_t wp = static_cast<size_t>(proj_dim) * size_t(4);
+            const size_t hdd = static_cast<size_t>(heads) * head_dim * head_dim;
+
+            std::vector<float> q_b(tp), k_b(tp), v_b(tp), f_b(tp), g_b(tp), b_b(th);
+            std::vector<float> wq_b(wp), wk_b(wp), wv_b(wp);
+            std::vector<float> al_b(static_cast<size_t>(heads)), dt_b(static_cast<size_t>(proj_dim));
+            std::vector<float> on_b(static_cast<size_t>(head_dim));
+            uint64_t rng = 0x517CC1B727220A95ULL;
+            auto next_unit = [&]() -> float {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const uint32_t bits = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 40);
+                return static_cast<float>(bits) * (1.0f / 16777216.0f);
+            };
+            for (size_t i = 0; i < tp; ++i) {
+                q_b[i] = (next_unit() - 0.5f) * 0.5f;
+                k_b[i] = (next_unit() - 0.5f) * 0.5f;
+                v_b[i] = (next_unit() - 0.5f) * 0.5f;
+                f_b[i] = (next_unit() - 0.5f) * 1.0f;
+                g_b[i] = (next_unit() - 0.5f) * 1.0f;
+            }
+            for (size_t i = 0; i < th; ++i) b_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < wp; ++i) {
+                wq_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wk_b[i] = (next_unit() - 0.5f) * 0.5f;
+                wv_b[i] = (next_unit() - 0.5f) * 0.5f;
+            }
+            for (size_t i = 0; i < static_cast<size_t>(heads); ++i) al_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(proj_dim); ++i) dt_b[i] = (next_unit() - 0.5f) * 1.0f;
+            for (size_t i = 0; i < static_cast<size_t>(head_dim); ++i) on_b[i] = 0.5f + next_unit();
+
+            Array q_raw = mx::astype(Array(q_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array k_raw = mx::astype(Array(k_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array v_raw = mx::astype(Array(v_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array f_raw = mx::astype(Array(f_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array g_raw = mx::astype(Array(g_b.data(), {total_t, proj_dim}, mx::float32), mx::bfloat16);
+            Array b_raw = mx::astype(Array(b_b.data(), {total_t, heads}, mx::float32), mx::bfloat16);
+            Array w_q = mx::astype(Array(wq_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_k = mx::astype(Array(wk_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array w_v = mx::astype(Array(wv_b.data(), {proj_dim, 4}, mx::float32), mx::bfloat16);
+            Array a_log(al_b.data(), {heads}, mx::float32);
+            Array dt_bias(dt_b.data(), {proj_dim}, mx::float32);
+            Array o_norm = mx::astype(Array(on_b.data(), {head_dim}, mx::float32), mx::bfloat16);
+
+            std::vector<Array> cq, ck, cv, st;
+            std::vector<Array> conv_parts;
+            for (int w = 0; w < width; ++w) {
+                std::vector<float> cqb(cp), ckb(cp), cvb(cp), sb(hdd);
+                for (size_t i = 0; i < cp; ++i) {
+                    cqb[i] = (next_unit() - 0.5f) * 0.5f;
+                    ckb[i] = (next_unit() - 0.5f) * 0.5f;
+                    cvb[i] = (next_unit() - 0.5f) * 0.5f;
+                }
+                for (size_t i = 0; i < hdd; ++i) sb[i] = (next_unit() - 0.5f) * 0.2f;
+                cq.push_back(mx::astype(Array(cqb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                ck.push_back(mx::astype(Array(ckb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                cv.push_back(mx::astype(Array(cvb.data(), {3, proj_dim}, mx::float32), mx::bfloat16));
+                st.push_back(Array(sb.data(), {heads, head_dim, head_dim}, mx::float32));
+                conv_parts.push_back(cq.back());
+                conv_parts.push_back(ck.back());
+                conv_parts.push_back(cv.back());
+            }
+            Array conv_all = mx::concatenate(conv_parts, 0);
+            std::array<const Array*, 4> st_ptrs = {&st[0], &st[1], &st[0], &st[0]};
+
+            KdaCohortGatedResult coh = vf_bailing_kda_cohort_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+                w_q, w_k, w_v, a_log, dt_bias, o_norm, st_ptrs,
+                width, t_lane, heads, head_dim, q_scale, eps, lb, true, true);
+
+            std::vector<Array> ref_g;
+            std::vector<Array> to_eval = {mx::contiguous(coh.gated), mx::contiguous(coh.next_conv)};
+            std::vector<KdaFusedResult> refs;
+            for (int w = 0; w < width; ++w) {
+                const int s0 = w * t_lane;
+                const int s1 = s0 + t_lane;
+                KdaFusedResult r = vf_bailing_kda_prework_recurrence_stock_metal(
+                    mx::slice(q_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(k_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(v_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(f_raw, {s0, 0}, {s1, proj_dim}),
+                    mx::slice(b_raw, {s0, 0}, {s1, heads}),
+                    cq[static_cast<size_t>(w)], ck[static_cast<size_t>(w)], cv[static_cast<size_t>(w)],
+                    w_q, w_k, w_v, a_log, dt_bias, st[static_cast<size_t>(w)],
+                    heads, head_dim, q_scale, eps, lb, true, true, true);
+                ref_g.push_back(vf_bailing_kda_output_gate_metal(
+                    r.o_f32, mx::slice(g_raw, {s0, 0}, {s1, proj_dim}), o_norm, heads, head_dim, eps));
+                refs.push_back(std::move(r));
+            }
+            Array gref = mx::contiguous(mx::concatenate(ref_g, 0));
+            Array gp = to_eval[0];
+            Array nc = to_eval[1];
+            std::vector<Array> eval_all = {gp, gref, nc};
+            for (int w = 0; w < width; ++w) {
+                eval_all.push_back(mx::contiguous(coh.state_out[static_cast<size_t>(w)]));
+                eval_all.push_back(mx::contiguous(refs[static_cast<size_t>(w)].state_out));
+                eval_all.push_back(mx::contiguous(refs[static_cast<size_t>(w)].next_cq));
+                eval_all.push_back(mx::contiguous(refs[static_cast<size_t>(w)].next_ck));
+                eval_all.push_back(mx::contiguous(refs[static_cast<size_t>(w)].next_cv));
+            }
+            mx::eval(eval_all);
+
+            bool match = gp.nbytes() == gref.nbytes() &&
+                         std::memcmp(gp.data<void>(), gref.data<void>(), gp.nbytes()) == 0;
+            for (int w = 0; w < width && match; ++w) {
+                const size_t base = 3 + static_cast<size_t>(w) * 5;
+                const Array& sp = eval_all[base];
+                const Array& sr = eval_all[base + 1];
+                const Array& cqr = eval_all[base + 2];
+                const Array& ckr = eval_all[base + 3];
+                const Array& cvr = eval_all[base + 4];
+                const size_t row_bytes = size_t(3) * static_cast<size_t>(proj_dim) * sizeof(uint16_t);
+                const auto* nc_bytes = static_cast<const uint8_t*>(nc.data<void>());
+                match = sp.nbytes() == sr.nbytes() &&
+                        nc.nbytes() == static_cast<size_t>(width) * 3 * row_bytes &&
+                        cqr.nbytes() == row_bytes &&
+                        ckr.nbytes() == row_bytes &&
+                        cvr.nbytes() == row_bytes &&
+                        std::memcmp(sp.data<void>(), sr.data<void>(), sp.nbytes()) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3) * row_bytes, cqr.data<void>(), row_bytes) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3 + 1) * row_bytes, ckr.data<void>(), row_bytes) == 0 &&
+                        std::memcmp(nc_bytes + static_cast<size_t>(w * 3 + 2) * row_bytes, cvr.data<void>(), row_bytes) == 0;
+            }
+            if (!match) {
+                std::fprintf(stderr,
+                             "vesperforge: bailing KDA cohort disabled: parity mismatch, falling back to per-lane\n");
+            }
+            return match;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA cohort disabled: %s, falling back to per-lane\n",
+                         e.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA cohort disabled: unknown error, falling back to per-lane\n");
+            return false;
+        }
+    };
+
+    static std::once_flag flag;
+    static bool ok = false;
+    std::call_once(flag, [&] { ok = run_probe(); });
+    return ok;
+}
+
+// Unified GPU KDA prework + recurrence + output gate entrypoint with 0-ULP parity.
+// For D=128, H>=64, T>=64 (CB==128), fuses output_gate directly inside percore_v_gated_metal
+// to eliminate [T, H, 128] FP32 DRAM materialization and the separate output_gate launch.
+inline KdaFusedGatedResult vf_bailing_kda_fused_gated_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const Array& conv_q, const Array& conv_k, const Array& conv_v,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias, const Array& o_norm,
+    const Array& state_in,
+    int num_heads, int head_dim, float q_scale, float eps, float lower_bound,
+    bool write_conv_state = true, bool write_state = true, bool write_y = true) {
+    validate_kda_fused_inputs(
+        q_raw, k_raw, v_raw, f_raw, b_raw,
+        conv_q, conv_k, conv_v, w_q, w_k, w_v,
+        a_log, dt_bias, state_in, num_heads, head_dim);
+    validate_kda_float_dtype(g_raw, "g_raw");
+    validate_kda_float_dtype(o_norm, "o_norm");
+    const int seq_len = q_raw.shape(0);
+    const int proj_dim = num_heads * head_dim;
+    if (g_raw.ndim() != 2 || g_raw.shape(0) != seq_len || g_raw.shape(1) != proj_dim) {
+        throw std::invalid_argument("bailing KDA g_raw shape mismatch");
+    }
+    if (o_norm.ndim() != 1 || o_norm.shape(0) != head_dim) {
+        throw std::invalid_argument("bailing KDA o_norm shape mismatch");
+    }
+
+    if (seq_len == 0) {
+        auto to_bf16 = [](const Array& a) {
+            return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+        };
+        auto to_f32 = [](const Array& a) {
+            return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+        };
+        return {
+            write_y ? mx::zeros({0, proj_dim}, mx::bfloat16) : Array(0.0f),
+            write_state ? to_f32(state_in) : Array(0.0f),
+            write_conv_state ? to_bf16(conv_q) : Array(0.0f),
+            write_conv_state ? to_bf16(conv_k) : Array(0.0f),
+            write_conv_state ? to_bf16(conv_v) : Array(0.0f),
+        };
+    }
+
+    if (write_y && head_dim == 128 && num_heads >= 64 && seq_len >= 64 &&
+        mx::default_device() == mx::Device::gpu &&
+        kda_fused_env_enabled() && kda_percore_env_enabled() &&
+        kda_fused_epilogue_env_enabled() && kda_qkd_vfuse_epilogue_probe_once()) {
+        KdaPreworkQkdResult pqkd = vf_bailing_kda_prework_qkd_metal(
+            q_raw, k_raw, f_raw, b_raw,
+            conv_q, conv_k, w_q, w_k,
+            a_log, dt_bias, num_heads, head_dim, q_scale, eps, lower_bound,
+            write_conv_state);
+        KdaPercoreVGatedResult vr = vf_bailing_kda_recurrence_percore_v_gated_metal(
+            pqkd.q_h, pqkd.k_h, pqkd.decay, pqkd.beta,
+            v_raw, conv_v, w_v, g_raw, o_norm, state_in, eps,
+            write_conv_state, write_state);
+        return {vr.gated, vr.state_out, pqkd.next_cq, pqkd.next_ck, vr.next_cv};
+    }
+
+    KdaFusedResult fus = vf_bailing_kda_fused_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw,
+        conv_q, conv_k, conv_v, w_q, w_k, w_v,
+        a_log, dt_bias, state_in,
+        num_heads, head_dim, q_scale, eps, lower_bound,
+        write_conv_state, write_state, write_y);
+    Array gated = write_y
+        ? vf_bailing_kda_output_gate_metal(fus.o_f32, g_raw, o_norm, num_heads, head_dim, eps)
+        : Array(0.0f);
+    return {gated, fus.state_out, fus.next_cq, fus.next_ck, fus.next_cv};
+}
+
+// Returns true when W=2..4 equal-length KDA cohort batching is eligible on GPU.
+inline bool kda_cohort_eligible(int width, int t_lane, int head_dim) {
+    return width >= 2 && width <= 4 &&
+           t_lane >= 1 && t_lane < 64 &&
+           head_dim == 128 &&
+           mx::default_device() == mx::Device::gpu &&
+           kda_fused_env_enabled() &&
+           kda_cohort_env_enabled() &&
+           kda_cohort_probe_once();
+}
+
+// Runs the W=2..4 equal-length cohort KDA kernel across lanes, updating per-lane states in place
+// when write_conv_state/write_state are true, and returns concatenated BF16 gated [W*t_lane, H*D].
+inline Array vf_bailing_kda_cohort_apply_lanes(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const KdaLayerWeights& weights,
+    const std::array<KdaLayerState*, 4>& states,
+    int width, int t_lane, const BailingV3Config& config,
+    bool write_conv_state, bool write_state,
+    std::vector<Array>* pending = nullptr) {
+    if (width < 2 || width > 4 || t_lane <= 0) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes requires width in 2..4 and t_lane > 0");
+    }
+    const int num_heads = config.num_heads;
+    const int head_dim = config.head_dim;
+    if (num_heads <= 0 || head_dim != 128) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes requires num_heads > 0 and head_dim == 128");
+    }
+    if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes num_heads * head_dim overflows int");
+    }
+    const int proj_dim = num_heads * head_dim;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::vector<Array> conv_parts;
+    conv_parts.reserve(static_cast<size_t>(width) * 3);
+    std::array<const Array*, 4> st_ptrs = {nullptr, nullptr, nullptr, nullptr};
+    for (int w = 0; w < width; ++w) {
+        const auto* st = states[static_cast<size_t>(w)];
+        if (st == nullptr) {
+            throw std::invalid_argument("bailing KDA cohort apply_lanes null lane state pointer");
+        }
+        if (st->conv_q.ndim() != 2 || st->conv_q.shape(0) != 3 || st->conv_q.shape(1) != proj_dim ||
+            st->conv_k.ndim() != 2 || st->conv_k.shape(0) != 3 || st->conv_k.shape(1) != proj_dim ||
+            st->conv_v.ndim() != 2 || st->conv_v.shape(0) != 3 || st->conv_v.shape(1) != proj_dim ||
+            st->recurrent.ndim() != 3 || st->recurrent.shape(0) != num_heads ||
+            st->recurrent.shape(1) != head_dim || st->recurrent.shape(2) != head_dim) {
+            throw std::invalid_argument("bailing KDA cohort apply_lanes lane state shape mismatch");
+        }
+        conv_parts.push_back(st->conv_q);
+        conv_parts.push_back(st->conv_k);
+        conv_parts.push_back(st->conv_v);
+        st_ptrs[static_cast<size_t>(w)] = &st->recurrent;
+    }
+    Array conv_all = mx::concatenate(conv_parts, 0);
+
+    KdaCohortGatedResult coh = vf_bailing_kda_cohort_gated_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+        weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+        weights.a_log, weights.dt_bias, weights.o_norm, st_ptrs,
+        width, t_lane, num_heads, head_dim, q_scale,
+        config.rms_norm_eps, config.kda_lower_bound,
+        write_conv_state, write_state);
+
+    if (write_conv_state || write_state) {
+        for (int w = 0; w < width; ++w) {
+            auto* st = states[static_cast<size_t>(w)];
+            if (write_conv_state) {
+                const int base = w * 9;
+                st->conv_q = mx::slice(coh.next_conv, {base, 0}, {base + 3, proj_dim});
+                st->conv_k = mx::slice(coh.next_conv, {base + 3, 0}, {base + 6, proj_dim});
+                st->conv_v = mx::slice(coh.next_conv, {base + 6, 0}, {base + 9, proj_dim});
+            }
+            if (write_state) {
+                st->recurrent = coh.state_out[static_cast<size_t>(w)];
+            }
+            if (pending) {
+                st->collect_roots(*pending);
+            }
+        }
+    }
+    return coh.gated;
 }
 
 // Unified GPU KDA prework + recurrence entrypoint with 0-ULP parity against the stock path.
@@ -2094,20 +3178,18 @@ inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
     if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-        KdaFusedResult fus = vf_bailing_kda_fused_metal(
-            q_raw, k_raw, v_raw, f_raw, b_raw,
+        KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
             state.conv_q, state.conv_k, state.conv_v,
             weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-            weights.a_log, weights.dt_bias, state.recurrent,
+            weights.a_log, weights.dt_bias, weights.o_norm, state.recurrent,
             num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
             true, true, true);
         state.conv_q = fus.next_cq;
         state.conv_k = fus.next_ck;
         state.conv_v = fus.next_cv;
         state.recurrent = fus.state_out;
-        Array gated = vf_bailing_kda_output_gate_metal(
-            fus.o_f32, g_raw, weights.o_norm, num_heads, head_dim, config.rms_norm_eps);
-        return linear_project(gated, weights.o_proj, exact_lanes);
+        return linear_project(fus.gated, weights.o_proj, exact_lanes);
     }
 
     auto [q_conv, next_cq] = kda_causal_conv1d_silu(q_raw, state.conv_q, weights.q_conv1d, k_conv);
@@ -2160,16 +3242,14 @@ inline std::pair<Array, KdaReplayRecord> kda_layer_verify_forward(
     rec.b_raw = linear_project(x, weights.b_proj, true);
 
     if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-        KdaFusedResult fus = vf_bailing_kda_fused_metal(
-            rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw,
+        KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+            rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw, g_raw,
             committed_state.conv_q, committed_state.conv_k, committed_state.conv_v,
             weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-            weights.a_log, weights.dt_bias, committed_state.recurrent,
+            weights.a_log, weights.dt_bias, weights.o_norm, committed_state.recurrent,
             num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
             false, false, true);
-        Array gated = vf_bailing_kda_output_gate_metal(
-            fus.o_f32, g_raw, weights.o_norm, num_heads, head_dim, config.rms_norm_eps);
-        Array out = linear_project(gated, weights.o_proj, true);
+        Array out = linear_project(fus.gated, weights.o_proj, true);
         return {out, rec};
     }
 

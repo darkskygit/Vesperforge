@@ -34,6 +34,17 @@ inline Array kda_layer_decode_batch(const Array& x, const KdaLayerWeights& weigh
     auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
+    if (k_conv == 4 && kda_cohort_eligible(width, 1, head_dim)) {
+        std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
+        for (int lane = 0; lane < width; ++lane) {
+            states[static_cast<size_t>(lane)] = &sessions[static_cast<size_t>(lane)]->kda_state(layer);
+        }
+        Array gated = vf_bailing_kda_cohort_apply_lanes(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            weights, states, width, 1, config, true, true);
+        return linear_project(gated, weights.o_proj, exact_lanes);
+    }
+
     std::vector<Array> gated_lanes;
     gated_lanes.reserve(static_cast<size_t>(width));
     for (int lane = 0; lane < width; ++lane) {
@@ -46,19 +57,18 @@ inline Array kda_layer_decode_batch(const Array& x, const KdaLayerWeights& weigh
         Array bl = mx::slice(b_raw, {lane, 0}, {lane + 1, num_heads});
 
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaFusedResult fus = vf_bailing_kda_fused_metal(
-                ql, kl, vl, fl, bl,
+            KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+                ql, kl, vl, fl, bl, gl,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias, st.recurrent,
+                weights.a_log, weights.dt_bias, weights.o_norm, st.recurrent,
                 num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
                 true, true, true);
             st.conv_q = fus.next_cq;
             st.conv_k = fus.next_ck;
             st.conv_v = fus.next_cv;
             st.recurrent = fus.state_out;
-            gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+            gated_lanes.push_back(std::move(fus.gated));
             continue;
         }
 
@@ -181,6 +191,29 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
     auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
+    const int width = static_cast<int>(lanes.size());
+    bool equal_short_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
+                              ends.size() == lanes.size() + 1 && ends[0] == 0);
+    const int t0 = equal_short_lanes ? (ends[1] - ends[0]) : 0;
+    if (equal_short_lanes) {
+        for (int i = 1; i < width; ++i) {
+            if (ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)] != t0) {
+                equal_short_lanes = false;
+                break;
+            }
+        }
+    }
+    if (equal_short_lanes && kda_cohort_eligible(width, t0, head_dim)) {
+        std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < width; ++i) {
+            states[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(layer);
+        }
+        Array gated = vf_bailing_kda_cohort_apply_lanes(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            weights, states, width, t0, config, true, true, &pending);
+        return linear_project(gated, weights.o_proj, exact_lanes);
+    }
+
     std::vector<Array> gated_lanes;
     gated_lanes.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -196,11 +229,11 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
         Array bl = single ? b_raw : mx::slice(b_raw, {s0, 0}, {s1, num_heads});
 
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaFusedResult fus = vf_bailing_kda_fused_metal(
-                ql, kl, vl, fl, bl,
+            KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+                ql, kl, vl, fl, bl, gl,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias, st.recurrent,
+                weights.a_log, weights.dt_bias, weights.o_norm, st.recurrent,
                 num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
                 true, true, true);
             st.conv_q = fus.next_cq;
@@ -208,8 +241,7 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
             st.conv_v = fus.next_cv;
             st.recurrent = fus.state_out;
             st.collect_roots(pending);
-            gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+            gated_lanes.push_back(std::move(fus.gated));
             continue;
         }
 
@@ -261,6 +293,38 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
     auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, true);
     Array b_raw = linear_project(x, weights.b_proj, true);
 
+    const int width = static_cast<int>(lanes.size());
+    bool equal_short_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
+                              ends.size() == lanes.size() + 1 && ends[0] == 0);
+    const int t0 = equal_short_lanes ? (ends[1] - ends[0]) : 0;
+    if (equal_short_lanes) {
+        for (int i = 1; i < width; ++i) {
+            if (ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)] != t0) {
+                equal_short_lanes = false;
+                break;
+            }
+        }
+    }
+    if (equal_short_lanes && kda_cohort_eligible(width, t0, head_dim)) {
+        std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < width; ++i) {
+            const int s0 = ends[static_cast<size_t>(i)];
+            const int s1 = ends[static_cast<size_t>(i + 1)];
+            KdaReplayRecord rec;
+            rec.q_raw = mx::slice(q_raw, {s0, 0}, {s1, proj_dim});
+            rec.k_raw = mx::slice(k_raw, {s0, 0}, {s1, proj_dim});
+            rec.v_raw = mx::slice(v_raw, {s0, 0}, {s1, proj_dim});
+            rec.f_raw = mx::slice(f_raw, {s0, 0}, {s1, proj_dim});
+            rec.b_raw = mx::slice(b_raw, {s0, 0}, {s1, num_heads});
+            records[static_cast<size_t>(i)][static_cast<size_t>(slot)] = std::move(rec);
+            states[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(layer);
+        }
+        Array gated = vf_bailing_kda_cohort_apply_lanes(
+            q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+            weights, states, width, t0, config, false, false);
+        return linear_project(gated, weights.o_proj, true);
+    }
+
     std::vector<Array> gated_lanes;
     gated_lanes.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -282,15 +346,14 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
         rec.f_raw = std::move(fl);
         rec.b_raw = std::move(bl);
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaFusedResult fus = vf_bailing_kda_fused_metal(
-                rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw,
+            KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+                rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw, gl,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias, st.recurrent,
+                weights.a_log, weights.dt_bias, weights.o_norm, st.recurrent,
                 num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
                 false, false, true);
-            gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+            gated_lanes.push_back(std::move(fus.gated));
         } else {
             auto [q_conv, unused_cq] = kda_causal_conv1d_silu(rec.q_raw, st.conv_q, weights.q_conv1d, k_conv);
             auto [k_conv_out, unused_ck] = kda_causal_conv1d_silu(rec.k_raw, st.conv_k, weights.k_conv1d, k_conv);
