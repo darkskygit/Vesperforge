@@ -3039,6 +3039,222 @@ void bench_prefill_int8_abba() {
     std::cout << "PASS prefill_int8_nax ABBA 8 scenarios (all >= 1.30x, cos >= 0.9999, rel_L2 <= 0.01, 0 nonfinite)\n";
 }
 
+void check_fused_sort_and_bucket_tiles() {
+    auto u32_equal = [](const Array& a, const Array& b, const std::string& label) {
+        require(a.size() == b.size(), label + " size mismatch");
+        require(a.dtype() == b.dtype(), label + " dtype mismatch");
+        const auto* pa = a.data<uint32_t>();
+        const auto* pb = b.data<uint32_t>();
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (pa[i] != pb[i]) {
+                throw std::runtime_error(label + " mismatch at " + std::to_string(i) + ": " +
+                                         std::to_string(pa[i]) + " != " + std::to_string(pb[i]));
+            }
+        }
+    };
+    auto tiles_equal = [&](const gpu::BucketTiles& a, const gpu::BucketTiles& b, const std::string& label) {
+        require(a.max_tiles[0] == b.max_tiles[0] && a.max_tiles[1] == b.max_tiles[1],
+                label + " max_tiles mismatch");
+        u32_equal(a.meta, b.meta, label + " meta");
+        const uint32_t* ma = a.meta.data<uint32_t>();
+        const uint32_t* ta = a.tiles.data<uint32_t>();
+        const uint32_t* tb = b.tiles.data<uint32_t>();
+        const uint32_t n0 = ma[0], n1 = ma[1], off0 = ma[2], off1 = ma[3];
+        for (uint32_t i = 0; i < n0 * 4u; ++i) {
+            if (ta[off0 * 4u + i] != tb[off0 * 4u + i]) {
+                throw std::runtime_error(label + " bucket0 tile mismatch at " + std::to_string(i));
+            }
+        }
+        for (uint32_t i = 0; i < n1 * 4u; ++i) {
+            if (ta[off1 * 4u + i] != tb[off1 * 4u + i]) {
+                throw std::runtime_error(label + " bucket1 tile mismatch at " + std::to_string(i));
+            }
+        }
+    };
+
+    std::mt19937 rng(6101u);
+
+    // 1. 1D flat 4B-offset slices (mx::eval + hard assert offset==4u and uintptr_t%16u==4u),
+    //    dispatch counters, ENV=0 fallback, uint32 & int32 dtypes, and both two_level modes.
+    for (const int n_exp : {16, 384, 512}) {
+        for (const int n_routes : {128, 512}) {
+            const bool two_level = n_routes > 256;
+            std::vector<uint32_t> backing(static_cast<size_t>(n_routes + 4));
+            std::uniform_int_distribution<uint32_t> dist(0u, static_cast<uint32_t>(n_exp - 1));
+            for (auto& v : backing) v = dist(rng);
+            backing[1] = 3u;
+            backing[2] = 3u;
+            backing[3] = 3u;
+            backing[1 + static_cast<size_t>(n_routes - 1)] = 0u;
+
+            Array ids_full(backing.data(), {n_routes + 4}, mx::uint32);
+            mx::eval(ids_full);
+            Array ids_view = mx::slice(ids_full, {1}, {1 + n_routes});
+            mx::eval(ids_view);
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(ids_view.data<void>());
+            require(ids_view.flags().row_contiguous && ids_view.offset() == 4u && (ptr % 16u) == 4u,
+                    "expected row-contiguous 1D uint32 view with offset==4u and uintptr_t%16u==4u");
+
+            gpu::SortedBucketTiles fast{Array(0.0f), Array(0.0f), {Array(0.0f), Array(0.0f), {0, 0}}};
+            gpu::SortedBucketTiles stock{Array(0.0f), Array(0.0f), {Array(0.0f), Array(0.0f), {0, 0}}};
+            {
+                ScopedEnvVar on("VESPERFORGE_TRELLIS_FUSED_SORT", "1");
+                const uint64_t c0 = gpu::fused_sort_bucket_calls;
+                fast = gpu::sort_and_bucket_tiles(ids_view, n_exp, two_level, false);
+                require(gpu::fused_sort_bucket_calls == c0 + 1u,
+                        "fused sort_and_bucket_tiles must increment counter on 4B-offset view");
+            }
+            {
+                ScopedEnvVar off("VESPERFORGE_TRELLIS_FUSED_SORT", "0");
+                const uint64_t c0 = gpu::fused_sort_bucket_calls;
+                stock = gpu::sort_and_bucket_tiles(ids_view, n_exp, two_level, false);
+                require(gpu::fused_sort_bucket_calls == c0,
+                        "VESPERFORGE_TRELLIS_FUSED_SORT=0 must bypass fused sort kernel");
+            }
+            mx::eval({fast.sorted_experts, fast.order, fast.tiles.tiles, fast.tiles.meta,
+                      stock.sorted_experts, stock.order, stock.tiles.tiles, stock.tiles.meta});
+            u32_equal(fast.sorted_experts, stock.sorted_experts, "4B-offset sorted_experts");
+            u32_equal(fast.order, stock.order, "4B-offset order");
+            tiles_equal(fast.tiles, stock.tiles, "4B-offset tiles");
+
+            // Also check int32 input view with offset==4u.
+            std::vector<int32_t> ibacking(backing.begin(), backing.end());
+            Array i_full(ibacking.data(), {n_routes + 4}, mx::int32);
+            mx::eval(i_full);
+            Array i_view = mx::slice(i_full, {1}, {1 + n_routes});
+            mx::eval(i_view);
+            require(i_view.flags().row_contiguous && i_view.offset() == 4u &&
+                        (reinterpret_cast<uintptr_t>(i_view.data<void>()) % 16u) == 4u,
+                    "expected row-contiguous 1D int32 view with offset==4u");
+            const uint64_t ic0 = gpu::fused_sort_bucket_calls;
+            auto ifast = gpu::sort_and_bucket_tiles(i_view, n_exp, two_level, false);
+            require(gpu::fused_sort_bucket_calls == ic0 + 1u,
+                    "fused sort_and_bucket_tiles must accept int32 4B-offset view");
+            mx::eval({ifast.sorted_experts, ifast.order, ifast.tiles.tiles, ifast.tiles.meta});
+            u32_equal(ifast.sorted_experts, stock.sorted_experts, "int32 4B-offset sorted_experts");
+            u32_equal(ifast.order, stock.order, "int32 4B-offset order");
+            tiles_equal(ifast.tiles, stock.tiles, "int32 4B-offset tiles");
+        }
+    }
+
+    // 2. Out-of-bounds expert ID fallback (uint32 >= num_experts and negative int32),
+    //    oversized num_experts=513, oversized total_routes=65536, empty, and CPU fallback.
+    {
+        constexpr int n_exp = 384;
+        std::vector<uint32_t> oob_vec(512);
+        for (size_t i = 0; i < oob_vec.size(); ++i) oob_vec[i] = static_cast<uint32_t>(i % n_exp);
+        oob_vec[17] = n_exp;
+        oob_vec[301] = n_exp + 42u;
+        Array oob_ids(oob_vec.data(), {512}, mx::uint32);
+        const uint64_t c0 = gpu::fused_sort_bucket_calls;
+        auto got = gpu::sort_and_bucket_tiles(oob_ids, n_exp, true, /*trusted_bounds=*/false);
+        require(gpu::fused_sort_bucket_calls == c0, "OOB uint32 eid must fall back cleanly");
+        auto ref_ord = mx::astype(mx::argsort(oob_ids), mx::uint32);
+        auto ref_exp = mx::astype(mx::take(oob_ids, ref_ord, 0), mx::uint32);
+        auto ref_tiles = gpu::scan_bucket_tiles(ref_exp, n_exp, true);
+        mx::eval({got.sorted_experts, got.order, got.tiles.tiles, got.tiles.meta,
+                  ref_exp, ref_ord, ref_tiles.tiles, ref_tiles.meta});
+        u32_equal(got.sorted_experts, ref_exp, "OOB uint32 sorted_experts");
+        u32_equal(got.order, ref_ord, "OOB uint32 order");
+        tiles_equal(got.tiles, ref_tiles, "OOB uint32 tiles");
+
+        std::vector<int32_t> neg_vec(128, 7);
+        neg_vec[63] = -1;
+        Array neg_ids(neg_vec.data(), {128}, mx::int32);
+        const uint64_t c1 = gpu::fused_sort_bucket_calls;
+        auto neg_got = gpu::sort_and_bucket_tiles(neg_ids, n_exp, false, /*trusted_bounds=*/false);
+        require(gpu::fused_sort_bucket_calls == c1, "negative int32 eid must fall back cleanly");
+        mx::eval({neg_got.sorted_experts, neg_got.order, neg_got.tiles.meta});
+
+        // Oversized num_experts = 513 and total_routes = 65536.
+        std::vector<uint32_t> e513(513);
+        std::iota(e513.begin(), e513.end(), 0u);
+        Array e513_arr(e513.data(), {513}, mx::uint32);
+        const uint64_t c2 = gpu::fused_sort_bucket_calls;
+        auto r513 = gpu::sort_and_bucket_tiles(e513_arr, 513, true, false);
+        require(gpu::fused_sort_bucket_calls == c2, "num_experts=513 must fall back");
+        mx::eval({r513.sorted_experts, r513.order, r513.tiles.meta});
+
+        Array big_arr = mx::zeros({65536}, mx::uint32);
+        const uint64_t c3 = gpu::fused_sort_bucket_calls;
+        auto rbig = gpu::sort_and_bucket_tiles(big_arr, 384, true, false);
+        require(gpu::fused_sort_bucket_calls == c3, "total_routes=65536 must fall back");
+        mx::eval({rbig.sorted_experts, rbig.order, rbig.tiles.meta});
+
+        Array empty_arr = mx::zeros({0}, mx::uint32);
+        const uint64_t c4 = gpu::fused_sort_bucket_calls;
+        auto rempty = gpu::sort_and_bucket_tiles(empty_arr, 384, false, false);
+        require(gpu::fused_sort_bucket_calls == c4, "empty routes must fall back");
+        mx::eval({rempty.sorted_experts, rempty.order, rempty.tiles.meta});
+
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array cpu_ids(oob_vec.data(), {64}, mx::uint32);
+            const uint64_t c5 = gpu::fused_sort_bucket_calls;
+            auto rcpu = gpu::sort_and_bucket_tiles(cpu_ids, n_exp, false, false);
+            require(gpu::fused_sort_bucket_calls == c5, "CPU device must fall back");
+            mx::eval({rcpu.sorted_experts, rcpu.order});
+        }
+    }
+
+    // 3. Extreme single-expert skew (all routes -> 1 expert, including exact ushort max 65535).
+    for (const auto [n_routes, n_exp, target_e] : {std::tuple{32768, 384, 0u},
+                                                    std::tuple{32768, 384, 383u},
+                                                    std::tuple{65535, 512, 511u}}) {
+        Array skew_ids = mx::full({n_routes}, target_e, mx::uint32);
+        mx::eval(skew_ids);
+        const uint64_t c0 = gpu::fused_sort_bucket_calls;
+        auto fast = gpu::sort_and_bucket_tiles(skew_ids, n_exp, true, false);
+        require(gpu::fused_sort_bucket_calls == c0 + 1u, "single-expert skew must use fused kernel");
+        auto [ref_e, ref_o] = gpu::sort_routes(skew_ids, n_exp);
+        auto ref_t = gpu::scan_bucket_tiles(ref_e, n_exp, true);
+        mx::eval({fast.sorted_experts, fast.order, fast.tiles.tiles, fast.tiles.meta,
+                  ref_e, ref_o, ref_t.tiles, ref_t.meta});
+        u32_equal(fast.sorted_experts, ref_e, "single-expert skew sorted_experts");
+        u32_equal(fast.order, ref_o, "single-expert skew order");
+        tiles_equal(fast.tiles, ref_t, "single-expert skew tiles");
+    }
+
+    // 4. End-to-end trellis_moe_prefill_nax dispatch counter + 0-ULP parity under single-expert skew.
+    if (mx::metal::is_nax_available()) {
+        constexpr int hidden = 256, inter = 256, k_topk = 4, k_experts = 16, m = 65;
+        vf::Weights weights;
+        add_projection(weights, "fskew.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden, 256, k_experts, true, rng);
+        add_projection(weights, "fskew.down_proj", TrellisCode::T3, hidden, inter, 256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("fskew");
+
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<float> ws(static_cast<size_t>(m) * k_topk, 0.25f);
+        Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        Array ix = mx::full({m, k_topk}, 11u, mx::uint32);
+        Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        Array out_fused(0.0f);
+        Array out_stock(0.0f);
+        {
+            ScopedEnvVar on("VESPERFORGE_TRELLIS_FUSED_SORT", "1");
+            const uint64_t c0 = gpu::fused_sort_bucket_calls;
+            out_fused = gpu::trellis_moe_prefill_nax(bank, x, ix, rw, limit);
+            require(gpu::fused_sort_bucket_calls == c0 + 1u,
+                    "trellis_moe_prefill_nax must dispatch fused sort_and_bucket_tiles");
+        }
+        {
+            ScopedEnvVar off("VESPERFORGE_TRELLIS_FUSED_SORT", "0");
+            const uint64_t c0 = gpu::fused_sort_bucket_calls;
+            out_stock = gpu::trellis_moe_prefill_nax(bank, x, ix, rw, limit);
+            require(gpu::fused_sort_bucket_calls == c0,
+                    "VESPERFORGE_TRELLIS_FUSED_SORT=0 must bypass fused sort in prefill_nax");
+        }
+        mx::eval({out_fused, out_stock});
+        equal_bits(out_fused.data<Bf>(), out_stock.data<Bf>(), out_stock.size(),
+                   "fused sort prefill_nax single-expert skew vs stock");
+    }
+    std::cout << "PASS fused sort_and_bucket_tiles (4B-offset uint32/int32, OOB/oversized/CPU fallback, "
+                 "single-expert skew up to 65535, prefill_nax 0-ULP)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
@@ -3077,6 +3293,7 @@ int main(int argc, char** argv) {
         check_prefill_nax();
         check_prefill_nax_poisoned_pool();
         check_prefill_nax_buckets();
+        check_fused_sort_and_bucket_tiles();
         check_prefill_int8_nax_guards();
         check_prefill_model();
         check_folded_t6_shared();

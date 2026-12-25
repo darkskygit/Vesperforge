@@ -155,7 +155,14 @@ inline thread_local uint64_t nax_launches = 0;
 inline thread_local uint64_t prefill_int8_calls = 0;
 inline thread_local uint64_t exact_prefill_calls = 0;
 inline thread_local uint64_t folded_calls = 0;
+inline thread_local uint64_t fused_sort_bucket_calls = 0;
 inline thread_local bool prefill_int8_active = false;
+
+// Set VESPERFORGE_TRELLIS_FUSED_SORT=0 to fall back to separate sort_routes and scan_bucket_tiles.
+inline bool fused_sort_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_FUSED_SORT");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
 
 // Set VESPERFORGE_TRELLIS_MOE_PREFILL_INT8=0 to fall back to the FP16xU8 NAX prefill kernel.
 inline bool prefill_int8_enabled() {
@@ -886,6 +893,279 @@ inline BucketTiles scan_bucket_tiles(const Array& sorted_ids, int experts, bool 
     return {std::move(res[0]), std::move(res[1]), {cap64, cap32}};
 }
 
+struct SortedBucketTiles {
+    Array sorted_experts;
+    Array order;
+    BucketTiles tiles;
+};
+
+// Single-TG 256-thread stable counting sort fused with {64, 32} bucket tile generation.
+// Uses 8 independent SIMD-group contiguous partitions (TG SRAM = 8,292 B <= 16 KiB) with
+// 4 threadgroup barriers total and zero atomics in the histogram/scatter loops.
+// Preserves exact lexicographic (expert, route_index) order for 0-ULP downstream NAX reduction.
+inline SortedBucketTiles sort_and_bucket_tiles(const Array& flat_ids, int num_experts,
+                                               bool two_level, bool trusted_bounds = false) {
+    auto fallback = [&](bool oob_safe) -> SortedBucketTiles {
+        if (oob_safe) {
+            auto order = mx::astype(mx::argsort(flat_ids), mx::uint32);
+            auto sorted_experts = mx::astype(mx::take(flat_ids, order, 0), mx::uint32);
+            auto tiles = scan_bucket_tiles(sorted_experts, num_experts, two_level);
+            return {std::move(sorted_experts), std::move(order), std::move(tiles)};
+        }
+        auto [sorted_experts, order] = sort_routes(flat_ids, num_experts);
+        auto tiles = scan_bucket_tiles(sorted_experts, num_experts, two_level);
+        return {std::move(sorted_experts), std::move(order), std::move(tiles)};
+    };
+
+    if (flat_ids.ndim() != 1 ||
+        (flat_ids.dtype() != mx::uint32 && flat_ids.dtype() != mx::int32)) {
+        return fallback(false);
+    }
+    const int total_routes = flat_ids.shape(0);
+    if (!fused_sort_enabled() || mx::default_device() != mx::Device::gpu ||
+        total_routes <= 0 || total_routes > 65535 ||
+        num_experts <= 0 || num_experts > 512) {
+        return fallback(false);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_trellis_moe_sort_and_bucket_tiles",
+        {"idx", "params"},
+        {"sorted_ids", "order", "tiles", "meta", "bad_flag"},
+        R"metal(
+        const uint n_routes = params[0];
+        const uint num_experts = params[1];
+        const uint cap0 = params[2];
+        const uint cap1 = params[3];
+
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        threadgroup ushort sg_hist[8][512];
+        threadgroup uint simd_tot[3][8];
+        threadgroup atomic_uint bad_tg;
+
+        if (lid == 0u) {
+            atomic_store_explicit(&bad_tg, 0u, memory_order_relaxed);
+        }
+        for (uint ex = lid; ex < num_experts; ex += 256u) {
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                sg_hist[s][ex] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint raw_chunk = (n_routes + 7u) / 8u;
+        const uint chunk = (raw_chunk + 31u) & ~31u;
+        const uint part_begin = min(sg * chunk, n_routes);
+        const uint part_end = min(part_begin + chunk, n_routes);
+
+        for (uint base = part_begin; base < part_end; base += 32u) {
+            const uint i = base + lane;
+            const bool valid = (i < part_end);
+            const uint e = valid ? uint(idx[i]) : 0xFFFFFFFFu;
+            const bool in_bounds = valid && (e < num_experts);
+            if (valid && !in_bounds) {
+                atomic_store_explicit(&bad_tg, 1u, memory_order_relaxed);
+            }
+            const uint key = in_bounds ? e : 0xFFFFFFFFu;
+            uint intra_rank = 0u;
+            uint intra_total = 0u;
+            for (uint l = 0u; l < 32u; ++l) {
+                const uint other = simd_shuffle(key, ushort(l));
+                const uint eq = uint(other == key);
+                intra_total += eq;
+                intra_rank += (l < lane) ? eq : 0u;
+            }
+            if (in_bounds && intra_rank == 0u) {
+                sg_hist[sg][e] = ushort(uint(sg_hist[sg][e]) + intra_total);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint is_bad = atomic_load_explicit(&bad_tg, memory_order_relaxed);
+        if (lid == 0u) {
+            bad_flag[0] = is_bad;
+        }
+        if (is_bad != 0u) {
+            if (lid == 0u) {
+                meta[0] = 0u;
+                meta[1] = 0u;
+                meta[2] = 0u;
+                meta[3] = cap0;
+            }
+            return;
+        }
+
+        const uint e0 = lid * 2u;
+        const uint e1 = e0 + 1u;
+
+        uint c0 = 0u;
+        if (e0 < num_experts) {
+            for (uint s = 0u; s < 8u; ++s) {
+                c0 += uint(sg_hist[s][e0]);
+            }
+        }
+        uint c1 = 0u;
+        if (e1 < num_experts) {
+            for (uint s = 0u; s < 8u; ++s) {
+                c1 += uint(sg_hist[s][e1]);
+            }
+        }
+
+        const uint n0_0 = (TWO_LEVEL && c0 > 32u) ? (c0 - 32u + 63u) / 64u : 0u;
+        const uint n1_0 = (c0 - min(c0, n0_0 * 64u) + 31u) / 32u;
+        const uint n0_1 = (TWO_LEVEL && c1 > 32u) ? (c1 - 32u + 63u) / 64u : 0u;
+        const uint n1_1 = (c1 - min(c1, n0_1 * 64u) + 31u) / 32u;
+
+        const uint pair_c = c0 + c1;
+        const uint pair_n0 = n0_0 + n0_1;
+        const uint pair_n1 = n1_0 + n1_1;
+
+        uint pref_c = simd_prefix_exclusive_sum(pair_c);
+        uint pref_n0 = simd_prefix_exclusive_sum(pair_n0);
+        uint pref_n1 = simd_prefix_exclusive_sum(pair_n1);
+
+        if (lane == 31u) {
+            simd_tot[0][sg] = pref_c + pair_c;
+            simd_tot[1][sg] = pref_n0 + pair_n0;
+            simd_tot[2][sg] = pref_n1 + pair_n1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint s = 0u; s < sg; ++s) {
+            pref_c += simd_tot[0][s];
+            pref_n0 += simd_tot[1][s];
+            pref_n1 += simd_tot[2][s];
+        }
+
+        if (lid == 0u) {
+            uint tot_n0 = 0u;
+            uint tot_n1 = 0u;
+            for (uint s = 0u; s < 8u; ++s) {
+                tot_n0 += simd_tot[1][s];
+                tot_n1 += simd_tot[2][s];
+            }
+            meta[0] = min(tot_n0, cap0);
+            meta[1] = min(tot_n1, cap1);
+            meta[2] = 0u;
+            meta[3] = cap0;
+        }
+
+        if (e0 < num_experts) {
+            const uint start0 = pref_c;
+            uint acc = start0;
+            for (uint s = 0u; s < 8u; ++s) {
+                const uint v = uint(sg_hist[s][e0]);
+                sg_hist[s][e0] = ushort(acc);
+                acc += v;
+            }
+            uint consumed = 0u;
+            for (uint j = 0u; j < n0_0; ++j) {
+                const uint rows = min(64u, c0 - consumed);
+                if (pref_n0 + j < cap0) {
+                    *((device uint4*)tiles + pref_n0 + j) = uint4(start0 + consumed, e0, rows, 0u);
+                }
+                consumed += rows;
+            }
+            for (uint j = 0u; j < n1_0; ++j) {
+                const uint rows = min(32u, c0 - consumed);
+                if (pref_n1 + j < cap1) {
+                    *((device uint4*)tiles + cap0 + pref_n1 + j) = uint4(start0 + consumed, e0, rows, 0u);
+                }
+                consumed += rows;
+            }
+        }
+
+        if (e1 < num_experts) {
+            const uint start1 = pref_c + c0;
+            uint acc = start1;
+            for (uint s = 0u; s < 8u; ++s) {
+                const uint v = uint(sg_hist[s][e1]);
+                sg_hist[s][e1] = ushort(acc);
+                acc += v;
+            }
+            const uint off_n0_1 = pref_n0 + n0_0;
+            const uint off_n1_1 = pref_n1 + n1_0;
+            uint consumed = 0u;
+            for (uint j = 0u; j < n0_1; ++j) {
+                const uint rows = min(64u, c1 - consumed);
+                if (off_n0_1 + j < cap0) {
+                    *((device uint4*)tiles + off_n0_1 + j) = uint4(start1 + consumed, e1, rows, 0u);
+                }
+                consumed += rows;
+            }
+            for (uint j = 0u; j < n1_1; ++j) {
+                const uint rows = min(32u, c1 - consumed);
+                if (off_n1_1 + j < cap1) {
+                    *((device uint4*)tiles + cap0 + off_n1_1 + j) = uint4(start1 + consumed, e1, rows, 0u);
+                }
+                consumed += rows;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint base = part_begin; base < part_end; base += 32u) {
+            const uint i = base + lane;
+            const bool valid = (i < part_end);
+            const uint e = valid ? uint(idx[i]) : 0xFFFFFFFFu;
+            uint intra_rank = 0u;
+            uint intra_total = 0u;
+            for (uint l = 0u; l < 32u; ++l) {
+                const uint other = simd_shuffle(e, ushort(l));
+                const uint eq = uint(other == e);
+                intra_total += eq;
+                intra_rank += (l < lane) ? eq : 0u;
+            }
+            uint base_pos = 0u;
+            if (valid) {
+                base_pos = uint(sg_hist[sg][e]);
+                const uint pos = base_pos + intra_rank;
+                sorted_ids[pos] = e;
+                order[pos] = i;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (valid && intra_rank == 0u) {
+                sg_hist[sg][e] = ushort(base_pos + intra_total);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        )metal",
+        "", true);
+
+    const int cap64 = two_level ? total_routes / 33 : 0;
+    const int cap32 = two_level ? std::min(num_experts, total_routes)
+                                : (total_routes + 31) / 32 + std::min(num_experts, total_routes);
+    const uint32_t params_buf[] = {
+        static_cast<uint32_t>(total_routes),
+        static_cast<uint32_t>(num_experts),
+        static_cast<uint32_t>(cap64),
+        static_cast<uint32_t>(cap32),
+    };
+    Array params(params_buf, {4}, mx::uint32);
+    auto out = kernel(
+        {flat_ids, params},
+        {{total_routes}, {total_routes}, {(cap64 + cap32) * 4}, {4}, {1}},
+        {mx::uint32, mx::uint32, mx::uint32, mx::uint32, mx::uint32},
+        {256, 1, 1}, {256, 1, 1},
+        {{"TWO_LEVEL", two_level}}, std::nullopt, false, mx::Device::gpu);
+    if (!trusted_bounds) {
+        Array bad_out = out[4];
+        mx::eval(bad_out);
+        if (bad_out.item<uint32_t>() != 0u) {
+            return fallback(true);
+        }
+    }
+    ++fused_sort_bucket_calls;
+    return {
+        std::move(out[0]),
+        std::move(out[1]),
+        BucketTiles{std::move(out[2]), std::move(out[3]), {cap64, cap32}},
+    };
+}
+
 // Runs the bucket kernels into one output so each bucket writes its own rows.
 class PrefillNaxPrimitive : public mx::Primitive {
 public:
@@ -1024,9 +1304,10 @@ inline Array trellis_moe_prefill_nax(const TrellisExpertBank& bank, const Array&
     auto flat_weights = mx::contiguous(mx::astype(mx::reshape(weights, {-1}), mx::float32));
     const int topk = ids.shape(1);
     const int total_routes = flat_ids.shape(0);
-    auto [sorted_experts, order] = sort_routes(flat_ids, bank.num_experts);
-    const Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_weights), topk};
-    const auto tiles = scan_bucket_tiles(routes.experts, bank.num_experts, total_routes > 256);
+    auto routed = sort_and_bucket_tiles(
+        flat_ids, bank.num_experts, total_routes > 256, /*trusted_bounds=*/true);
+    const Routes routes{std::move(routed.sorted_experts), std::move(routed.order), std::move(flat_weights), topk};
+    const auto& tiles = routed.tiles;
     const auto xh = bank.shared_gu_isign
         ? rotate_shared_prefill(bank.gu, x_in)
         : rotate(bank.gu, x_in, routes, false, true, bank.hidden / 32, limit);
@@ -1719,9 +2000,10 @@ inline Array trellis_moe_prefill_int8_nax(const TrellisExpertBank& bank, const A
     const int topk = ids.shape(1);
     const int total_routes = flat_ids.shape(0);
     if (total_routes == 0) return mx::zeros({0, bank.hidden}, mx::bfloat16);
-    auto [sorted_experts, order] = sort_routes(flat_ids, bank.num_experts);
-    const Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_weights), topk};
-    const auto tiles = scan_bucket_tiles(routes.experts, bank.num_experts, total_routes > 256);
+    auto routed = sort_and_bucket_tiles(
+        flat_ids, bank.num_experts, total_routes > 256, /*trusted_bounds=*/true);
+    const Routes routes{std::move(routed.sorted_experts), std::move(routed.order), std::move(flat_weights), topk};
+    const auto& tiles = routed.tiles;
     const auto xq_gu = rotate_quant_g128(
         bank.gu, x_in, routes, bank.shared_gu_isign, false, bank.hidden / 32, limit);
     const auto gu = prefill_tiles_int8_nax(bank.gu, xq_gu, routes, tiles, bank.shared_gu_isign, false);
