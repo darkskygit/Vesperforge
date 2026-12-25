@@ -9,7 +9,8 @@
 // Build on Apple silicon with MLX_ROOT set.
 // clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_dflash2_fast.cpp \
-//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dflash2_fast
+//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -framework Foundation \
+//   -framework Metal -o /tmp/native_dflash2_fast
 
 #include "dflash2.hpp"
 
@@ -897,6 +898,582 @@ void test_fused_draft_ops() {
     std::cout << "[PASS] test_fused_draft_ops\n";
 }
 
+void test_stacked_projections() {
+    using namespace vf::dflash2;
+    const float eps = 1e-6f;
+    const NeoXRoPE rope(10000.0f, 128);
+
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device dev) : prev(mx::default_device()) {
+            mx::set_default_device(dev);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto all_finite = [](const Array& a) {
+        const auto vals = host_f32(a);
+        return std::all_of(vals.begin(), vals.end(), [](float v) { return std::isfinite(v); });
+    };
+
+    // 1. Alignment safety, 2D grid, empty inputs, row-isolated qNaN / finite extremes,
+    //    poisoned allocator pool reuse, CPU fallback, and strided attend_ring_swa.
+    {
+        ScopedEnv env_f("VESPERFORGE_DFLASH2_FUSED_DRAFT", "1");
+        ScopedEnv env_s("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+
+        // Empty-input guards (rows == 0 and I == 0).
+        Array empty_gu_b = mx::zeros({0, 32}, mx::bfloat16);
+        Array empty_gu_i = mx::zeros({4, 0}, mx::bfloat16);
+        Array out_eb = swiglu_f32_bf16_stacked(empty_gu_b);
+        Array out_ei = swiglu_f32_bf16_stacked(empty_gu_i);
+        mx::eval(out_eb, out_ei);
+        check(out_eb.shape() == mx::Shape({0, 16}) && out_ei.shape() == mx::Shape({4, 0}),
+              "swiglu_f32_bf16_stacked empty shape");
+
+        Array empty_q = mx::zeros({0, 256}, mx::bfloat16);
+        Array empty_kv = mx::zeros({0, 256}, mx::bfloat16);
+        Array qn128 = make_gamma(128, 1801);
+        Array kn128 = make_gamma(128, 1802);
+        Array empty_pos = mx::zeros({0}, mx::int32);
+        auto [eq, ek] = prep_qk_rope_strided(empty_q, empty_kv, qn128, kn128, empty_pos, rope, 0, 2, 1, 128, eps);
+        mx::eval(eq, ek);
+        check(eq.shape() == mx::Shape({0, 2, 128}) && ek.shape() == mx::Shape({0, 1, 128}),
+              "prep_qk_rope_strided empty shape");
+
+        // Row-isolated special values: row 0 = qNaN, row 1 = finite extremes (+-Inf, subnormal, +-0),
+        // row 2 = normal values, non-4-aligned I = 13 and aligned I = 64.
+        const std::array<uint16_t, 11> finite_ext{
+            0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x0080u, 0x3f80u,
+            0xbf80u, 0x7f80u, 0xff80u, 0x7f7fu, 0xff7fu};
+        for (int I : {5, 13, 17, 64}) {
+            const int B = 3;
+            std::vector<uint16_t> gub(static_cast<size_t>(B * 2 * I), 0x3c00u);
+            // Row 0: isolated qNaN.
+            for (int c = 0; c < I; ++c) {
+                gub[static_cast<size_t>(c)] = (c % 3 == 0) ? 0x7fc0u : finite_ext[static_cast<size_t>(c) % finite_ext.size()];
+                gub[static_cast<size_t>(I + c)] = finite_ext[static_cast<size_t>(c + 2) % finite_ext.size()];
+            }
+            // Row 1: finite extremes only (no qNaN).
+            for (int c = 0; c < I; ++c) {
+                gub[static_cast<size_t>(2 * I + c)] = finite_ext[static_cast<size_t>(c) % finite_ext.size()];
+                gub[static_cast<size_t>(2 * I + I + c)] = finite_ext[static_cast<size_t>(c + 5) % finite_ext.size()];
+            }
+            // Row 2: normal values.
+            for (int c = 0; c < 2 * I; ++c) {
+                gub[static_cast<size_t>(4 * I + c)] = static_cast<uint16_t>(0x3d00u + ((c * 13u) % 64u));
+            }
+            Array gu = bf16_from_bits(gub, {B, 2 * I});
+            const uint64_t sb = swiglu_dispatch_count();
+            Array got = swiglu_f32_bf16_stacked(gu);
+            Array ref = swiglu_f32_bf16_stock(mx::slice(gu, {0, 0}, {B, I}), mx::slice(gu, {0, I}, {B, 2 * I}));
+            check(swiglu_dispatch_count() == sb + 1, "swiglu_f32_bf16_stacked dispatch count I=" + std::to_string(I));
+            check(memcmp_equal(got, ref), "swiglu_f32_bf16_stacked isolated special values I=" + std::to_string(I));
+        }
+
+        // 8-block qNaN poisoned allocator pool physical reuse for swiglu_f32_bf16_stacked and prep_qk_rope_strided.
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            const int Bp = 4, Hqp = 4, Hkvp = 2, dhp = 128, Ip = Hqp * dhp;
+            std::set<const void*> poisoned;
+            {
+                std::vector<Array> blocks;
+                blocks.reserve(8);
+                const std::vector<uint16_t> qnan_q(static_cast<size_t>(Bp * Ip), 0x7fc0u);
+                const std::vector<uint16_t> qnan_k(static_cast<size_t>(Bp * Hkvp * dhp), 0x7fc0u);
+                for (int i = 0; i < 4; ++i) {
+                    blocks.push_back(bf16_from_bits(qnan_q, {Bp, Ip}));
+                    blocks.push_back(bf16_from_bits(qnan_k, {Bp, Hkvp, dhp}));
+                }
+                for (const auto& blk : blocks) poisoned.insert(blk.data<void>());
+            }
+            mx::synchronize();
+            Array gu_p = make_bf16({Bp, 2 * Ip}, 1805, 1.5f);
+            mx::eval(gu_p);
+            const uint64_t sb_p = swiglu_dispatch_count();
+            Array sw_p = swiglu_f32_bf16_stacked(gu_p);
+            mx::eval(sw_p);
+            mx::synchronize();
+            check(swiglu_dispatch_count() == sb_p + 1, "swiglu_stacked poisoned pool dispatch");
+            check(poisoned.count(sw_p.data<void>()) > 0, "swiglu_stacked did not reuse poisoned pool buffer");
+            check(all_finite(sw_p), "swiglu_stacked poisoned pool output must be finite");
+            check(memcmp_equal(sw_p, swiglu_f32_bf16_stock(mx::slice(gu_p, {0, 0}, {Bp, Ip}),
+                                                           mx::slice(gu_p, {0, Ip}, {Bp, 2 * Ip}))),
+                  "swiglu_stacked poisoned pool parity");
+
+            Array q_p = make_bf16({Bp, Hqp * dhp}, 1806, 1.2f);
+            Array kv_p = make_bf16({Bp, 2 * Hkvp * dhp}, 1807, 1.2f);
+            const int32_t pvp[4] = {20, 21, 22, 23};
+            Array pos_p(pvp, {Bp}, mx::int32);
+            mx::eval(q_p, kv_p, pos_p);
+            const uint64_t pb_p = prep_qk_rope_dispatch_count();
+            auto [gqp, gkp] = prep_qk_rope_strided(q_p, kv_p, qn128, kn128, pos_p, rope, Bp, Hqp, Hkvp, dhp, eps);
+            mx::eval(gqp, gkp);
+            mx::synchronize();
+            check(prep_qk_rope_dispatch_count() == pb_p + 1, "prep_qk_rope_strided poisoned pool dispatch");
+            check(poisoned.count(gqp.data<void>()) > 0 || poisoned.count(gkp.data<void>()) > 0,
+                  "prep_qk_rope_strided did not reuse poisoned pool buffer");
+            check(all_finite(gqp) && all_finite(gkp), "prep_qk_rope_strided poisoned pool output must be finite");
+            auto [rqp, rkp] = prep_qk_rope_stock(q_p, mx::slice(kv_p, {0, 0}, {Bp, Hkvp * dhp}),
+                                                 qn128, kn128, pos_p, rope, Bp, Hqp, Hkvp, dhp, eps);
+            check(memcmp_equal(gqp, rqp) && memcmp_equal(gkp, rkp), "prep_qk_rope_strided poisoned pool parity");
+        }
+
+        // Alignment safety: 1D offset-1 row_contiguous slices (ptr % 8 == 2) + lazy non-contiguous slices.
+        const int sw_b = 4, sw_i = 33;
+        Array gu_flat = make_bf16({1 + sw_b * 2 * sw_i}, 1811, 2.0f);
+        Array gu_1d = mx::reshape(mx::slice(gu_flat, {1}, {1 + sw_b * 2 * sw_i}), {sw_b, 2 * sw_i});
+        mx::eval(gu_1d);
+        check(gu_1d.flags().row_contiguous && (reinterpret_cast<uintptr_t>(gu_1d.data<void>()) % 8u) == 2u,
+              "swiglu_stacked 1D offset-1 must be row_contiguous with ptr % 8 == 2");
+        const uint64_t sb1 = swiglu_dispatch_count();
+        Array got_gu1d = swiglu_f32_bf16_stacked(gu_1d);
+        check(swiglu_dispatch_count() == sb1 + 1, "swiglu_stacked 1D offset-1 dispatch");
+        check(memcmp_equal(got_gu1d, swiglu_f32_bf16_stock(mx::slice(gu_1d, {0, 0}, {sw_b, sw_i}),
+                                                           mx::slice(gu_1d, {0, sw_i}, {sw_b, 2 * sw_i}))),
+              "swiglu_stacked 1D offset-1 parity");
+
+        Array gu_big = make_bf16({sw_b, 4 * sw_i}, 1812, 1.5f);
+        Array gu_lazy = mx::slice(gu_big, {0, 0}, {sw_b, 4 * sw_i}, {1, 2});
+        check(!gu_lazy.is_available(), "swiglu_stacked stride-2 slice must be lazy");
+        Array got_gul = swiglu_f32_bf16_stacked(gu_lazy);
+        mx::eval(gu_lazy, got_gul);
+        check(!gu_lazy.flags().row_contiguous, "swiglu_stacked stride-2 slice stays non-contiguous");
+        check(memcmp_equal(got_gul, swiglu_f32_bf16_stock(mx::slice(gu_lazy, {0, 0}, {sw_b, sw_i}),
+                                                          mx::slice(gu_lazy, {0, sw_i}, {sw_b, 2 * sw_i}))),
+              "swiglu_stacked lazy stride-2 parity");
+
+        // prep_qk_rope_strided: row-isolated qNaN / finite extremes + 2-byte aligned offset-1 + lazy stride-2.
+        const int B = 3, Hq = 2, Hkv = 2, dh = 128;
+        std::vector<uint16_t> qb(static_cast<size_t>(B * Hq * dh), 0x3d00u);
+        std::vector<uint16_t> kvb(static_cast<size_t>(B * 2 * Hkv * dh), 0xbd00u);
+        // Row 0: qNaN isolated in K head 0, Row 1: finite extremes in K head 0, Row 2: normal.
+        qb[0] = 0x7fc0u;
+        kvb[0] = 0x7fc0u;
+        for (size_t i = 0; i < finite_ext.size(); ++i) {
+            qb[static_cast<size_t>(Hq * dh) + i] = finite_ext[i];
+            kvb[static_cast<size_t>(2 * Hkv * dh) + i] = finite_ext[(i + 3) % finite_ext.size()];
+        }
+        Array q_raw = bf16_from_bits(qb, {B, Hq * dh});
+        Array kv_raw = bf16_from_bits(kvb, {B, 2 * Hkv * dh});
+        const int32_t pv[3] = {0, 17, 4096};
+        Array pos(pv, {B}, mx::int32);
+        const uint64_t pb0 = prep_qk_rope_dispatch_count();
+        auto [gq, gk] = prep_qk_rope_strided(q_raw, kv_raw, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        auto [rq, rk] = prep_qk_rope_stock(q_raw, mx::slice(kv_raw, {0, 0}, {B, Hkv * dh}),
+                                           qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        check(prep_qk_rope_dispatch_count() == pb0 + 1, "prep_qk_rope_strided dispatch count");
+        check(memcmp_equal(gq, rq) && memcmp_equal(gk, rk), "prep_qk_rope_strided isolated special values parity");
+
+        Array q_f = make_bf16({1 + B * Hq * dh}, 1821, 1.0f);
+        Array kv_f = make_bf16({1 + B * 2 * Hkv * dh}, 1822, 1.0f);
+        Array q_1d = mx::reshape(mx::slice(q_f, {1}, {1 + B * Hq * dh}), {B, Hq * dh});
+        Array kv_1d = mx::reshape(mx::slice(kv_f, {1}, {1 + B * 2 * Hkv * dh}), {B, 2 * Hkv * dh});
+        mx::eval(q_1d, kv_1d);
+        check((reinterpret_cast<uintptr_t>(kv_1d.data<void>()) % 8u) == 2u,
+              "prep_qk_rope_strided 1D offset-1 must have ptr % 8 == 2");
+        const uint64_t pb1 = prep_qk_rope_dispatch_count();
+        auto [gq1, gk1] = prep_qk_rope_strided(q_1d, kv_1d, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        check(prep_qk_rope_dispatch_count() == pb1 + 1, "prep_qk_rope_strided 1D offset-1 dispatch");
+        auto [rq1, rk1] = prep_qk_rope_stock(q_1d, mx::slice(kv_1d, {0, 0}, {B, Hkv * dh}),
+                                             qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        check(memcmp_equal(gq1, rq1) && memcmp_equal(gk1, rk1), "prep_qk_rope_strided 1D offset-1 parity");
+
+        Array q_big = make_bf16({B, Hq * dh * 2}, 1825, 1.0f);
+        Array kv_big = make_bf16({B, 2 * Hkv * dh * 2}, 1826, 1.0f);
+        Array q_lazy = mx::slice(q_big, {0, 0}, {B, Hq * dh * 2}, {1, 2});
+        Array kv_lazy = mx::slice(kv_big, {0, 0}, {B, 2 * Hkv * dh * 2}, {1, 2});
+        check(!q_lazy.is_available() && !kv_lazy.is_available(), "prep_qk_rope_strided slices must be lazy");
+        const uint64_t pbl = prep_qk_rope_dispatch_count();
+        auto [gql, gkl] = prep_qk_rope_strided(q_lazy, kv_lazy, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        mx::eval(q_lazy, kv_lazy, gql, gkl);
+        check(prep_qk_rope_dispatch_count() == pbl + 1, "prep_qk_rope_strided lazy stride-2 dispatch");
+        check(!q_lazy.flags().row_contiguous && !kv_lazy.flags().row_contiguous,
+              "prep_qk_rope_strided lazy slices must stay non-contiguous");
+        auto [rql, rkl] = prep_qk_rope_stock(q_lazy, mx::slice(kv_lazy, {0, 0}, {B, Hkv * dh}),
+                                             qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+        check(memcmp_equal(gql, rql) && memcmp_equal(gkl, rkl), "prep_qk_rope_strided lazy stride-2 parity");
+
+        // Standalone attend_ring_swa strided V test: 2D [B, 2*H_kv*d_h], 1D offset-1, lazy stride-2,
+        // empty B == 0, and invalid stride/offset rejection.
+        {
+            const auto acfg = make_config(false, 256, 4, 2, 64);
+            DFlash2State ast(acfg);
+            const int aB = 4, aHq = acfg.num_attention_heads, aHkv = acfg.num_key_value_heads, adh = acfg.head_dim;
+            const int akv = aHkv * adh;
+            // Populate ring with 12 committed rows.
+            Array ring_fill = make_bf16({acfg.num_hidden_layers, 2, aHkv, 12, adh}, 1830, 0.3f);
+            ast.ring = mx::slice_update(ast.ring, ring_fill, {0, 0, 0, 0, 0},
+                                        {acfg.num_hidden_layers, 2, aHkv, 12, adh});
+            mx::eval(ast.ring);
+            for (int i = 0; i < 12; ++i) ast.ring_positions[static_cast<size_t>(i)] = i;
+            ast.write_cursor = 12;
+            ast.valid_count = 12;
+            ast.next_pos = 12;
+            Array ring_pos(ast.ring_positions.data(), {ast.ring_capacity}, mx::int32);
+            Array aq = make_bf16({aB, aHq, adh}, 1831, 0.4f);
+            Array ak = make_bf16({aB, aHkv, adh}, 1832, 0.4f);
+            Array akv_2d = make_bf16({aB, 2 * akv}, 1833, 0.4f);
+            Array av_ref = mx::reshape(mx::slice(akv_2d, {0, akv}, {aB, 2 * akv}), {aB, aHkv, adh});
+            Array out_strided = attend_ring_swa(aq, ak, akv_2d, ast, ring_pos, 0, 12, 12, acfg, 2 * akv, akv);
+            Array out_ref = attend_ring_reference(aq, ak, av_ref, ast, 0, 12, 12, acfg);
+            const auto got_v = host_f32(out_strided);
+            const auto ref_v = host_f32(out_ref);
+            float max_rel = 0.0f;
+            for (size_t i = 0; i < got_v.size(); ++i) {
+                const float denom = std::max(1.0f, std::fabs(ref_v[i]));
+                max_rel = std::max(max_rel, std::fabs(got_v[i] - ref_v[i]) / denom);
+            }
+            check(max_rel < 0.02f, "attend_ring_swa strided 2D parity max_rel=" + std::to_string(max_rel));
+
+            // 1D offset-1 (ptr % 8 == 2) strided V.
+            Array kv_flat = make_bf16({1 + aB * 2 * akv}, 1834, 0.4f);
+            Array kv_off1 = mx::reshape(mx::slice(kv_flat, {1}, {1 + aB * 2 * akv}), {aB, 2 * akv});
+            mx::eval(kv_off1);
+            check((reinterpret_cast<uintptr_t>(kv_off1.data<void>()) % 8u) == 2u,
+                  "attend_ring_swa 1D offset-1 must have ptr % 8 == 2");
+            Array out_off1 = attend_ring_swa(aq, ak, kv_off1, ast, ring_pos, 0, 12, 12, acfg, 2 * akv, akv);
+            Array out_off1_direct = attend_ring_swa(
+                aq, ak, mx::reshape(mx::slice(kv_off1, {0, akv}, {aB, 2 * akv}), {aB, aHkv, adh}),
+                ast, ring_pos, 0, 12, 12, acfg);
+            check(memcmp_equal(out_off1, out_off1_direct), "attend_ring_swa strided 1D offset-1 parity");
+
+            // Lazy non-contiguous stride-2 V.
+            Array kv_wide = make_bf16({aB, 4 * akv}, 1835, 0.4f);
+            Array kv_s2 = mx::slice(kv_wide, {0, 0}, {aB, 4 * akv}, {1, 2});
+            check(!kv_s2.is_available(), "attend_ring_swa stride-2 V must be lazy");
+            Array out_s2 = attend_ring_swa(aq, ak, kv_s2, ast, ring_pos, 0, 12, 12, acfg, 2 * akv, akv);
+            mx::eval(kv_s2, out_s2);
+            check(!kv_s2.flags().row_contiguous, "attend_ring_swa stride-2 V must stay non-contiguous");
+            Array out_s2_direct = attend_ring_swa(
+                aq, ak, mx::reshape(mx::slice(kv_s2, {0, akv}, {aB, 2 * akv}), {aB, aHkv, adh}),
+                ast, ring_pos, 0, 12, 12, acfg);
+            check(memcmp_equal(out_s2, out_s2_direct), "attend_ring_swa strided lazy stride-2 parity");
+
+            // Empty B == 0 guard.
+            Array out_empty = attend_ring_swa(mx::zeros({0, aHq, adh}, mx::bfloat16),
+                                              mx::zeros({0, aHkv, adh}, mx::bfloat16),
+                                              mx::zeros({0, 2 * akv}, mx::bfloat16),
+                                              ast, ring_pos, 0, 12, 12, acfg, 2 * akv, akv);
+            mx::eval(out_empty);
+            check(out_empty.shape() == mx::Shape({0, aHq * adh}), "attend_ring_swa empty B=0 shape");
+
+            // Invalid stride / offset / shape rejection.
+            auto expect_invalid = [&](auto fn, const std::string& label) {
+                bool threw = false;
+                try {
+                    (void)fn();
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, "attend_ring_swa must throw invalid_argument for " + label);
+            };
+            expect_invalid([&] { return attend_ring_swa(aq, ak, akv_2d, ast, ring_pos, 0, 12, 12, acfg, -1, 0); },
+                           "negative v_row_stride");
+            expect_invalid([&] { return attend_ring_swa(aq, ak, akv_2d, ast, ring_pos, 0, 12, 12, acfg, 2 * akv, -1); },
+                           "negative v_col_offset");
+            expect_invalid([&] { return attend_ring_swa(aq, ak, akv_2d, ast, ring_pos, 0, 12, 12, acfg, 2 * akv, akv + 1); },
+                           "v_col_offset + kv_cols > v_row_stride");
+            expect_invalid([&] { return attend_ring_swa(aq, ak, akv_2d, ast, ring_pos, 0, 12, 12, acfg, akv, 0); },
+                           "2D width mismatch");
+            expect_invalid([&] { return attend_ring_swa(aq, ak, av_ref, ast, ring_pos, 0, 12, 12, acfg, 0, 1); },
+                           "3D v_blk with nonzero v_col_offset");
+        }
+
+        // Negative guards: FP32 dtype, small numel, env=0, and CPU direct fallback -> 0 fused dispatches.
+        {
+            const uint64_t sb_neg = swiglu_dispatch_count();
+            const uint64_t pb_neg = prep_qk_rope_dispatch_count();
+            Array gu_f32 = mx::astype(gu_1d, mx::float32);
+            check(memcmp_equal(swiglu_f32_bf16_stacked(gu_f32),
+                               swiglu_f32_bf16_stock(mx::slice(gu_f32, {0, 0}, {sw_b, sw_i}),
+                                                     mx::slice(gu_f32, {0, sw_i}, {sw_b, 2 * sw_i}))),
+                  "swiglu_stacked fp32 fallback parity");
+            Array gu_small = make_bf16({1, 6}, 1823, 1.0f);
+            check(memcmp_equal(swiglu_f32_bf16_stacked(gu_small),
+                               swiglu_f32_bf16_stock(mx::slice(gu_small, {0, 0}, {1, 3}),
+                                                     mx::slice(gu_small, {0, 3}, {1, 6}))),
+                  "swiglu_stacked small fallback parity");
+            Array q_f32 = mx::astype(q_1d, mx::float32);
+            Array kv_f32 = mx::astype(kv_1d, mx::float32);
+            auto [qf_got, kf_got] = prep_qk_rope_strided(q_f32, kv_f32, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+            auto [qf_ref, kf_ref] = prep_qk_rope_stock(q_f32, mx::slice(kv_f32, {0, 0}, {B, Hkv * dh}),
+                                                       qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+            check(memcmp_equal(qf_got, qf_ref) && memcmp_equal(kf_got, kf_ref),
+                  "prep_qk_rope_strided fp32 fallback parity");
+            check(swiglu_dispatch_count() == sb_neg && prep_qk_rope_dispatch_count() == pb_neg,
+                  "negative guards must record 0 fused dispatches");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_DFLASH2_FUSED_DRAFT", "0");
+            const uint64_t sb_off = swiglu_dispatch_count();
+            const uint64_t pb_off = prep_qk_rope_dispatch_count();
+            Array sw_off = swiglu_f32_bf16_stacked(gu_1d);
+            auto [sq_off, sk_off] = prep_qk_rope_strided(q_1d, kv_1d, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+            check(swiglu_dispatch_count() == sb_off && prep_qk_rope_dispatch_count() == pb_off,
+                  "env=0 must record 0 strided/stacked fused dispatches");
+            check(memcmp_equal(sw_off, swiglu_f32_bf16_stock(mx::slice(gu_1d, {0, 0}, {sw_b, sw_i}),
+                                                             mx::slice(gu_1d, {0, sw_i}, {sw_b, 2 * sw_i}))),
+                  "env=0 swiglu_stacked parity");
+            check(memcmp_equal(sq_off, rq1) && memcmp_equal(sk_off, rk1), "env=0 prep_qk_rope_strided parity");
+        }
+        {
+            const uint64_t sb_cpu = swiglu_dispatch_count();
+            const uint64_t pb_cpu = prep_qk_rope_dispatch_count();
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            Array sw_cpu = swiglu_f32_bf16_stacked(gu_1d);
+            Array sw_cpu_ref = swiglu_f32_bf16_stock(mx::slice(gu_1d, {0, 0}, {sw_b, sw_i}),
+                                                     mx::slice(gu_1d, {0, sw_i}, {sw_b, 2 * sw_i}));
+            auto [cq, ck] = prep_qk_rope_strided(q_1d, kv_1d, qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+            auto [crq, crk] = prep_qk_rope_stock(q_1d, mx::slice(kv_1d, {0, 0}, {B, Hkv * dh}),
+                                                 qn128, kn128, pos, rope, B, Hq, Hkv, dh, eps);
+            check(memcmp_equal(sw_cpu, sw_cpu_ref), "cpu direct swiglu_stacked parity");
+            check(memcmp_equal(cq, crq) && memcmp_equal(ck, crk), "cpu direct prep_qk_rope_strided parity");
+            check(swiglu_dispatch_count() == sb_cpu && prep_qk_rope_dispatch_count() == pb_cpu,
+                  "cpu direct calls must record 0 fused dispatches");
+        }
+    }
+
+    // 2. Production DFlash2Model stacked projections across Bf16, Q8, Q4:
+    //    private-stream 0-ULP probe, real GPU active memory delta == 0 (excluding k_norms + rope),
+    //    data_shared_ptr() zero-copy alias checks, absorb_rows M in {0..9, 16, 64, 256},
+    //    probed_block_size_ immutability guard, commit_context + propose_block_with_embeddings
+    //    0-ULP parity (ENV=1 vs 0), and real CPU numerical parity against unstacked CPU reference.
+    auto make_model_tensors = [](const DFlash2Config& cfg, uint32_t seed) {
+        std::unordered_map<std::string, Array> t;
+        const int D = cfg.hidden_size, I = cfg.intermediate_size;
+        t.emplace("fc.weight", make_bf16({D, cfg.tap_in_dim()}, seed + 1, 0.12f));
+        t.emplace("hidden_norm.weight", make_gamma(D, seed + 2));
+        t.emplace("norm.weight", make_gamma(D, seed + 3));
+        t.emplace("candidate_selector.hidden_projection.weight", make_bf16({cfg.selector_rank, D}, seed + 4, 0.15f));
+        t.emplace("candidate_selector.predecessor_codebook", make_bf16({cfg.vocab_size, cfg.selector_rank}, seed + 5, 0.2f));
+        t.emplace("candidate_selector.successor_codebook", make_bf16({cfg.vocab_size, cfg.selector_rank}, seed + 6, 0.2f));
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const uint32_t sb = seed + 100u * static_cast<uint32_t>(l + 1);
+            t.emplace(p + "input_layernorm.weight", make_gamma(D, sb + 1));
+            t.emplace(p + "attention_conv.base_kernel", make_bf16({2, cfg.conv_kernel_size, D}, sb + 2, 0.2f));
+            t.emplace(p + "attention_conv.kernel_projection.weight", make_bf16({cfg.conv_proj_dim(), D}, sb + 3, 0.15f));
+            t.emplace(p + "self_attn.q_proj.weight", make_bf16({cfg.q_dim(), D}, sb + 4, 0.15f));
+            t.emplace(p + "self_attn.k_proj.weight", make_bf16({cfg.kv_dim(), D}, sb + 5, 0.15f));
+            t.emplace(p + "self_attn.v_proj.weight", make_bf16({cfg.kv_dim(), D}, sb + 6, 0.15f));
+            t.emplace(p + "self_attn.o_proj.weight", make_bf16({D, cfg.q_dim()}, sb + 7, 0.15f));
+            t.emplace(p + "self_attn.q_norm.weight", make_gamma(cfg.head_dim, sb + 8));
+            t.emplace(p + "self_attn.k_norm.weight", make_gamma(cfg.head_dim, sb + 9));
+            t.emplace(p + "post_attention_layernorm.weight", make_gamma(D, sb + 10));
+            t.emplace(p + "mlp_conv.base_kernel", make_bf16({2, cfg.conv_kernel_size, D}, sb + 11, 0.2f));
+            t.emplace(p + "mlp_conv.kernel_projection.weight", make_bf16({cfg.conv_proj_dim(), D}, sb + 12, 0.15f));
+            t.emplace(p + "mlp.gate_proj.weight", make_bf16({I, D}, sb + 13, 0.12f));
+            t.emplace(p + "mlp.up_proj.weight", make_bf16({I, D}, sb + 14, 0.12f));
+            t.emplace(p + "mlp.down_proj.weight", make_bf16({D, I}, sb + 15, 0.12f));
+        }
+        std::vector<Array> to_eval;
+        to_eval.reserve(t.size());
+        for (const auto& [_, arr] : t) to_eval.push_back(arr);
+        mx::eval(to_eval);
+        return t;
+    };
+
+    auto check_proj_alias = [](const LinearProj& view, const LinearProj& base, int row_begin, const std::string& label) {
+        auto check_arr = [&](const Array& v, const Array& b, const std::string& field) {
+            const int64_t expected_off = b.offset() + static_cast<int64_t>(row_begin) * b.shape(1) *
+                                         static_cast<int64_t>(b.itemsize());
+            check(v.data_shared_ptr() == b.data_shared_ptr() && v.offset() == expected_off,
+                  label + " " + field + " copied weights or lost row offset");
+        };
+        check_arr(view.weight, base.weight, "weight");
+        if (base.bits != 16) {
+            check_arr(view.scales, base.scales, "scales");
+            check_arr(view.biases, base.biases, "biases");
+        }
+    };
+
+    for (DraftQuant quant : {DraftQuant::Bf16, DraftQuant::Q8, DraftQuant::Q4}) {
+        const auto cfg = make_config(false, 1024, 8, 4, 256);
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, kv_dim = cfg.kv_dim();
+        const uint32_t seed = 2000u + static_cast<uint32_t>(quant) * 1000u;
+
+        mx::synchronize();
+        const size_t active_outer = mx::get_active_memory();
+        {
+        DFlash2Weights w_loaded = DFlash2Weights::load(cfg, make_model_tensors(cfg, seed), quant);
+        const size_t unstacked_bytes = w_loaded.resident_bytes();
+        mx::synchronize();
+        const size_t active_before = mx::get_active_memory();
+        DFlash2Model model(cfg, std::move(w_loaded));
+        mx::synchronize();
+        const size_t active_after = mx::get_active_memory();
+        const size_t expected_meta_bytes =
+            static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t) +
+            static_cast<size_t>(cfg.head_dim) * sizeof(float);
+
+        check(model.has_stacked_absorb_kv() && model.probed_block_size() == cfg.block_size,
+              "private-stream probe must enable absorb_kv_proj and record probed_block_size");
+        check(model.weights.resident_bytes() == unstacked_bytes,
+              "stacked projections must keep resident_bytes strictly unchanged (delta == 0)");
+        check(active_after <= active_before + expected_meta_bytes + 4096u,
+              "stacked projections and probe must not grow active GPU memory beyond k_norms/rope metadata (before=" +
+                  std::to_string(active_before) + ", after=" + std::to_string(active_after) +
+                  ", expected_meta=" + std::to_string(expected_meta_bytes) + ")");
+
+        const LinearProj* absorb_base = model.stacked_absorb_kv_proj();
+        check(absorb_base != nullptr, "stacked_absorb_kv_proj must be non-null");
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            check(model.has_stacked_layer_kv(l), "private-stream probe must enable layer_kv_proj");
+            check(model.has_stacked_gate_up(l), "private-stream probe must enable gate_up_proj");
+            const int row0 = 2 * l * kv_dim;
+            const auto& lw = model.weights.layers[static_cast<size_t>(l)];
+            check_proj_alias(lw.k_proj, *absorb_base, row0, "layer " + std::to_string(l) + " k_proj");
+            check_proj_alias(lw.v_proj, *absorb_base, row0 + kv_dim, "layer " + std::to_string(l) + " v_proj");
+            check_proj_alias(*model.stacked_layer_kv_proj(l), *absorb_base, row0,
+                             "layer " + std::to_string(l) + " layer_kv_proj");
+            const LinearProj* gu_base = model.stacked_gate_up_proj(l);
+            check(gu_base != nullptr, "stacked_gate_up_proj must be non-null");
+            check_proj_alias(lw.gate_proj, *gu_base, 0, "layer " + std::to_string(l) + " gate_proj");
+            check_proj_alias(lw.up_proj, *gu_base, I, "layer " + std::to_string(l) + " up_proj");
+        }
+
+        // absorb_rows parity & rows <= probed_block_size_ gate across M in {0..9, 16, 64, 256}.
+        for (int m : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64, 256}) {
+            Array h = (m == 0) ? mx::zeros({0, D}, mx::bfloat16) : make_bf16({m, D}, seed + 500u + static_cast<uint32_t>(m), 0.5f);
+            std::vector<int32_t> pv(static_cast<size_t>(m));
+            for (int i = 0; i < m; ++i) pv[static_cast<size_t>(i)] = 100 + i;
+            Array pos_arr = (m == 0) ? mx::zeros({0}, mx::int32) : Array(pv.data(), {m}, mx::int32);
+            Array r1(0.0f), r0(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+                const uint64_t ab0 = stacked_absorb_dispatch_count();
+                r1 = model.absorb_rows(h, pos_arr);
+                const uint64_t ab_delta = stacked_absorb_dispatch_count() - ab0;
+                const uint64_t want = (m >= 1 && m <= cfg.block_size) ? 1u : 0u;
+                check(ab_delta == want, "stacked absorb_rows dispatch count for M=" + std::to_string(m));
+            }
+            {
+                ScopedEnv off("VESPERFORGE_DFLASH2_STACKED_PROJ", "0");
+                const uint64_t ab0 = stacked_absorb_dispatch_count();
+                r0 = model.absorb_rows(h, pos_arr);
+                check(stacked_absorb_dispatch_count() == ab0, "env=0 absorb_rows must record 0 stacked dispatches");
+            }
+            check(memcmp_equal(r1, r0), "absorb_rows 0-ULP parity M=" + std::to_string(m));
+        }
+
+        // Full commit_context + propose_block_with_embeddings production entry parity.
+        Array tap_pre = make_bf16({8, cfg.tap_in_dim()}, seed + 701, 0.2f);
+        Array tap_step = make_bf16({4, cfg.tap_in_dim()}, seed + 702, 0.2f);
+        Array blk_emb = make_bf16({cfg.block_size, D}, seed + 703, 0.2f);
+        Array lm_w = make_bf16({cfg.vocab_size, D}, seed + 704, 0.2f);
+        mx::eval(tap_pre, tap_step, blk_emb, lm_w);
+
+        DFlash2State st_on = model.create_state();
+        DFlash2State st_off = model.create_state();
+        Array h_on(0.0f), h_off(0.0f);
+        DFlash2Proposal prop_on, prop_off;
+        {
+            ScopedEnv on("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+            const uint64_t ab0 = stacked_absorb_dispatch_count();
+            const uint64_t kv0 = stacked_kv_dispatch_count();
+            const uint64_t gu0 = stacked_gate_up_dispatch_count();
+            model.commit_context(st_on, tap_pre, 0);
+            model.commit_context(st_on, tap_step, st_on.next_pos);
+            prop_on = model.propose_block_with_embeddings(st_on, 7u, blk_emb, [&](const Array& h_prop) {
+                h_on = h_prop;
+                return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+            });
+            check(stacked_absorb_dispatch_count() == ab0 + 2u, "commit_context must dispatch stacked absorb twice");
+            check(stacked_kv_dispatch_count() == kv0 + static_cast<uint64_t>(cfg.num_hidden_layers),
+                  "propose_block must dispatch stacked kv L times");
+            check(stacked_gate_up_dispatch_count() == gu0 + static_cast<uint64_t>(cfg.num_hidden_layers),
+                  "propose_block must dispatch stacked gate_up L times");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_DFLASH2_STACKED_PROJ", "0");
+            const uint64_t ab0 = stacked_absorb_dispatch_count();
+            const uint64_t kv0 = stacked_kv_dispatch_count();
+            const uint64_t gu0 = stacked_gate_up_dispatch_count();
+            model.commit_context(st_off, tap_pre, 0);
+            model.commit_context(st_off, tap_step, st_off.next_pos);
+            prop_off = model.propose_block_with_embeddings(st_off, 7u, blk_emb, [&](const Array& h_prop) {
+                h_off = h_prop;
+                return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+            });
+            check(stacked_absorb_dispatch_count() == ab0 && stacked_kv_dispatch_count() == kv0 &&
+                      stacked_gate_up_dispatch_count() == gu0,
+                  "env=0 must record 0 stacked projection dispatches");
+        }
+        check(memcmp_equal(st_on.ring, st_off.ring), "commit_context stacked vs unstacked ring parity");
+        check(memcmp_equal(h_on, h_off), "propose_block stacked vs unstacked hidden parity");
+        check(prop_on.draft_tokens == prop_off.draft_tokens, "propose_block stacked vs unstacked token parity");
+
+        // Mutating config.block_size after construction must not bypass probed_block_size_.
+        {
+            ScopedEnv on("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+            const int orig_b = model.config.block_size;
+            model.config.block_size = orig_b + 1;
+            const uint64_t ab0 = stacked_absorb_dispatch_count();
+            const uint64_t kv0 = stacked_kv_dispatch_count();
+            const uint64_t gu0 = stacked_gate_up_dispatch_count();
+            Array h9 = make_bf16({orig_b + 1, D}, seed + 801, 0.3f);
+            std::vector<int32_t> p9(static_cast<size_t>(orig_b + 1));
+            for (int i = 0; i < orig_b + 1; ++i) p9[static_cast<size_t>(i)] = 200 + i;
+            Array r9 = model.absorb_rows(h9, Array(p9.data(), {orig_b + 1}, mx::int32));
+            mx::eval(r9);
+            Array blk_emb9 = make_bf16({orig_b + 1, D}, seed + 802, 0.2f);
+            auto prop9 = model.propose_block_with_embeddings(st_on, 7u, blk_emb9, [&](const Array& h_prop) {
+                return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+            });
+            model.config.block_size = orig_b;
+            check(prop9.draft_tokens.size() == static_cast<size_t>(orig_b),
+                  "mutated block_size fallback must emit B-1 tokens");
+            check(stacked_absorb_dispatch_count() == ab0 && stacked_kv_dispatch_count() == kv0 &&
+                      stacked_gate_up_dispatch_count() == gu0,
+                  "mutated config.block_size must not bypass probed_block_size_");
+        }
+
+        // CPU fallback: 0 stacked dispatches and bit-exact parity against an unstacked CPU reference model.
+        {
+            // Load reference weights on GPU so quantized weights match bit-for-bit, then construct
+            // the reference model on CPU so it stays unstacked.
+            DFlash2Weights w_ref = DFlash2Weights::load(cfg, make_model_tensors(cfg, seed), quant);
+            ScopedEnv on("VESPERFORGE_DFLASH2_STACKED_PROJ", "1");
+            const uint64_t ab0 = stacked_absorb_dispatch_count();
+            const uint64_t kv0 = stacked_kv_dispatch_count();
+            const uint64_t gu0 = stacked_gate_up_dispatch_count();
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            DFlash2Model cpu_ref(cfg, std::move(w_ref));
+            check(!cpu_ref.has_stacked_absorb_kv() && cpu_ref.probed_block_size() == 0,
+                  "cpu reference model must stay unstacked");
+            DFlash2State st_cpu = model.create_state();
+            DFlash2State st_ref = cpu_ref.create_state();
+            model.commit_context(st_cpu, tap_step, 0);
+            cpu_ref.commit_context(st_ref, tap_step, 0);
+            Array h_cpu(0.0f), h_ref(0.0f);
+            auto prop_cpu = model.propose_block_with_embeddings(st_cpu, 7u, blk_emb, [&](const Array& h_prop) {
+                h_cpu = h_prop;
+                return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+            });
+            auto prop_ref = cpu_ref.propose_block_with_embeddings(st_ref, 7u, blk_emb, [&](const Array& h_prop) {
+                h_ref = h_prop;
+                return mx::matmul(mx::astype(h_prop, mx::float32), mx::transpose(mx::astype(lm_w, mx::float32)));
+            });
+            check(memcmp_equal(st_cpu.ring, st_ref.ring), "cpu fallback ring parity vs unstacked cpu ref");
+            check(memcmp_equal(h_cpu, h_ref), "cpu fallback hidden parity vs unstacked cpu ref");
+            check(prop_cpu.draft_tokens == prop_ref.draft_tokens,
+                  "cpu fallback draft_tokens parity vs unstacked cpu ref");
+            check(stacked_absorb_dispatch_count() == ab0 && stacked_kv_dispatch_count() == kv0 &&
+                      stacked_gate_up_dispatch_count() == gu0,
+                  "cpu fallback must record 0 stacked projection dispatches");
+        }
+        }
+        mx::synchronize();
+        check(mx::get_active_memory() <= active_outer + 4096u,
+              "DFlash2Model destruction must release stacked projection GPU buffers");
+    }
+    std::cout << "[PASS] test_stacked_projections\n";
+}
+
 }  // namespace
 
 int main() {
@@ -906,6 +1483,7 @@ int main() {
         test_absorb_parity();
         test_ring_and_attend();
         test_fused_draft_ops();
+        test_stacked_projections();
         std::cout << "ALL DFLASH2 FAST KERNEL TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

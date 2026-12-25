@@ -15,8 +15,10 @@
 
 #include "metal_kernel.hpp"
 #include "sampling_readout.hpp"
+#include "stream_sync.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -558,6 +560,7 @@ inline const char* attend_source() {
     return R"metal(
     const int B = dims[0], HQ = dims[1], HKV = dims[2], CAP = dims[3], layer = dims[4];
     const int wc = dims[5], hist = dims[6], P = dims[7], window = dims[8], causal = dims[9], NS = dims[10];
+    const int v_row_stride = dims[11], v_col_offset = dims[12];
     const int s = int(threadgroup_position_in_grid.x);
     const int h = int(threadgroup_position_in_grid.y);
     const int r = int(threadgroup_position_in_grid.z);
@@ -606,7 +609,7 @@ inline const char* attend_source() {
             const int b = j - hist;
             kp = P + b;
             koff = (size_t(b) * size_t(HKV) + size_t(kvh)) * size_t(D);
-            voff = koff;
+            voff = size_t(b) * size_t(v_row_stride) + size_t(v_col_offset) + size_t(kvh) * size_t(D);
         }
         const bool ok = kp >= 0 && (!from_ring || kp < P) && (qp - kp) < window &&
                         (causal != 0 ? kp <= qp : kp <= P + B - 1);
@@ -793,6 +796,7 @@ inline const char* prep_qk_rope_source() {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
     const int Hq = dims[0], Hkv = dims[1];
+    const int q_row_stride = dims[2], k_row_stride = dims[3], k_col_offset = dims[4];
     const int tid = int(thread_position_in_threadgroup.x);
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -805,12 +809,15 @@ inline const char* prep_qk_rope_source() {
     const device T* inp = is_k ? k_in : q_in;
     const device T* nw = is_k ? kn : qn;
     device T* out = is_k ? k_out : q_out;
-    const size_t base = (size_t(row) * size_t(H) + size_t(head)) * size_t(D);
+    const size_t base_out = (size_t(row) * size_t(H) + size_t(head)) * size_t(D);
+    const size_t base_in = is_k
+        ? (size_t(row) * size_t(k_row_stride) + size_t(k_col_offset) + size_t(head) * size_t(D))
+        : (size_t(row) * size_t(q_row_stride) + size_t(head) * size_t(D));
     const int col = tid * 4;
     float ss = 0.0f;
     float4 xv = float4(0.0f);
     if (col < D) {
-        const packed_bfloat4 raw = *(const device packed_bfloat4*)(inp + base + size_t(col));
+        const packed_bfloat4 raw = *(const device packed_bfloat4*)(inp + base_in + size_t(col));
         xv = float4(raw);
         ss = metal::fma(xv.x, xv.x, ss);
         ss = metal::fma(xv.y, xv.y, ss);
@@ -846,8 +853,8 @@ inline const char* prep_qk_rope_source() {
         const float angle = metal::fma(-turns, 6.2831854820251465f, p_hi) + (p_lo - turns * -1.7484555314695377e-7f);
         const float c = metal::precise::cos(angle), sn = metal::precise::sin(angle);
         const float x0 = yb[idx], x1 = yb[idx + HALF];
-        out[base + size_t(idx)] = T(x0 * c - x1 * sn);
-        out[base + size_t(idx + HALF)] = T(x0 * sn + x1 * c);
+        out[base_out + size_t(idx)] = T(x0 * c - x1 * sn);
+        out[base_out + size_t(idx + HALF)] = T(x0 * sn + x1 * c);
     }
     )metal";
 }
@@ -881,6 +888,123 @@ inline const char* swiglu_f32_bf16_source() {
     }
     )metal";
 }
+
+// Fused FP32-compute SwiGLU directly on stacked [B, 2*I] BF16 gate|up activations (2D grid).
+inline const char* swiglu_f32_bf16_stacked_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint I = dims[0];
+    const uint B = dims[1];
+    const uint col = uint(thread_position_in_grid.x) * 4u;
+    const uint row = uint(thread_position_in_grid.y);
+    if (row >= B || col >= I) {
+        return;
+    }
+    const size_t g_base = size_t(row) * size_t(I) * 2u + size_t(col);
+    const size_t u_base = g_base + size_t(I);
+    const size_t o_base = size_t(row) * size_t(I) + size_t(col);
+    if (col + 4u <= I) {
+        const packed_bfloat4 g_in = *(const device packed_bfloat4*)(gu + g_base);
+        const packed_bfloat4 u_in = *(const device packed_bfloat4*)(gu + u_base);
+        packed_bfloat4 res;
+        for (uint i = 0; i < 4u; ++i) {
+            const float g = float(g_in[i]);
+            const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            const float s = (g < 0.0f) ? sy : (1.0f - sy);
+            res[i] = bfloat16_t((g * s) * float(u_in[i]));
+        }
+        *(device packed_bfloat4*)(out + o_base) = res;
+    } else {
+        for (uint i = 0; i < 4u && col + i < I; ++i) {
+            const float g = float(gu[g_base + size_t(i)]);
+            const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            const float s = (g < 0.0f) ? sy : (1.0f - sy);
+            out[o_base + size_t(i)] = bfloat16_t((g * s) * float(gu[u_base + size_t(i)]));
+        }
+    }
+    )metal";
+}
+
+inline bool compatible_for_stack(const LinearProj& a, const LinearProj& b) {
+    if (a.out_dim <= 0 || b.out_dim <= 0 || a.in_dim != b.in_dim ||
+        a.bits != b.bits || a.group_size != b.group_size ||
+        a.weight.dtype() != b.weight.dtype() ||
+        a.weight.ndim() != 2 || b.weight.ndim() != 2 ||
+        a.weight.shape(0) != a.out_dim || b.weight.shape(0) != b.out_dim ||
+        a.weight.shape(1) != b.weight.shape(1)) {
+        return false;
+    }
+    if (a.bits != 16) {
+        if (a.scales.dtype() != b.scales.dtype() || a.biases.dtype() != b.biases.dtype() ||
+            a.scales.ndim() != 2 || b.scales.ndim() != 2 ||
+            a.biases.ndim() != 2 || b.biases.ndim() != 2 ||
+            a.scales.shape(0) != a.out_dim || b.scales.shape(0) != b.out_dim ||
+            a.biases.shape(0) != a.out_dim || b.biases.shape(0) != b.out_dim ||
+            a.scales.shape(1) != b.scales.shape(1) || a.biases.shape(1) != b.biases.shape(1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline LinearProj stack_linear_projs(std::span<const LinearProj* const> projs) {
+    LinearProj out;
+    out.bits = projs[0]->bits;
+    out.group_size = projs[0]->group_size;
+    out.in_dim = projs[0]->in_dim;
+    std::vector<Array> ws, ss, bs;
+    ws.reserve(projs.size());
+    if (out.bits != 16) {
+        ss.reserve(projs.size());
+        bs.reserve(projs.size());
+    }
+    for (const auto* p : projs) {
+        out.out_dim += p->out_dim;
+        ws.push_back(p->weight);
+        if (out.bits != 16) {
+            ss.push_back(p->scales);
+            bs.push_back(p->biases);
+        }
+    }
+    out.weight = mx::concatenate(std::move(ws), 0);
+    if (out.bits != 16) {
+        out.scales = mx::concatenate(std::move(ss), 0);
+        out.biases = mx::concatenate(std::move(bs), 0);
+        mx::eval(out.weight, out.scales, out.biases);
+    } else {
+        out.scales = projs[0]->scales;
+        out.biases = projs[0]->biases;
+        mx::eval(out.weight);
+    }
+    return out;
+}
+
+inline LinearProj slice_linear_proj(const LinearProj& stacked, int row_begin, int row_end) {
+    LinearProj out;
+    out.bits = stacked.bits;
+    out.group_size = stacked.group_size;
+    out.in_dim = stacked.in_dim;
+    out.out_dim = row_end - row_begin;
+    out.weight = mx::slice(stacked.weight, {row_begin, 0}, {row_end, stacked.weight.shape(1)});
+    if (out.bits != 16) {
+        out.scales = mx::slice(stacked.scales, {row_begin, 0}, {row_end, stacked.scales.shape(1)});
+        out.biases = mx::slice(stacked.biases, {row_begin, 0}, {row_end, stacked.biases.shape(1)});
+        mx::eval(out.weight, out.scales, out.biases);
+    } else {
+        out.scales = stacked.scales;
+        out.biases = stacked.biases;
+        mx::eval(out.weight);
+    }
+    return out;
+}
+
+inline bool same_bits(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    const auto bits = a.itemsize() == 2 ? mx::uint16 : mx::uint32;
+    return mx::array_equal(mx::view(mx::contiguous(a), bits), mx::view(mx::contiguous(b), bits)).item<bool>();
+}
 } // namespace detail
 
 inline std::atomic<uint64_t>& prep_qk_rope_dispatch_counter() {
@@ -899,6 +1023,42 @@ inline std::atomic<uint64_t>& swiglu_dispatch_counter() {
 
 inline uint64_t swiglu_dispatch_count() {
     return swiglu_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& stacked_absorb_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t stacked_absorb_dispatch_count() {
+    return stacked_absorb_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& stacked_kv_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t stacked_kv_dispatch_count() {
+    return stacked_kv_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& stacked_gate_up_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t stacked_gate_up_dispatch_count() {
+    return stacked_gate_up_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_DFLASH2_STACKED_PROJ=0 to select the unstacked per-matrix projection path.
+inline bool stacked_proj_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_DFLASH2_STACKED_PROJ");
+    return !value || std::string_view(value) != "0";
 }
 
 // Set VESPERFORGE_DFLASH2_FUSED_DRAFT=0 to select the stock Q/K norm, RoPE, and SwiGLU path.
@@ -921,10 +1081,14 @@ inline std::pair<Array, Array> prep_qk_rope_stock(const Array& q_proj, const Arr
     return {std::move(q), std::move(k)};
 }
 
-inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_proj,
-                                            const Array& q_norm, const Array& k_norm,
-                                            const Array& blk_pos, const NeoXRoPE& rope,
-                                            int B, int H_q, int H_kv, int d_h, float eps) {
+inline std::pair<Array, Array> prep_qk_rope_impl(const Array& q_proj, const Array& k_proj,
+                                                 int q_row_stride, int k_row_stride, int k_col_offset,
+                                                 const Array& q_norm, const Array& k_norm,
+                                                 const Array& blk_pos, const NeoXRoPE& rope,
+                                                 int B, int H_q, int H_kv, int d_h, float eps) {
+    if (B == 0) {
+        return {mx::zeros({0, H_q, d_h}, q_proj.dtype()), mx::zeros({0, H_kv, d_h}, k_proj.dtype())};
+    }
     const int64_t q_cols = static_cast<int64_t>(H_q) * static_cast<int64_t>(d_h);
     const int64_t kv_cols = static_cast<int64_t>(H_kv) * static_cast<int64_t>(d_h);
     const int64_t total_heads = static_cast<int64_t>(H_q) + static_cast<int64_t>(H_kv);
@@ -936,8 +1100,9 @@ inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_
         total_heads <= std::numeric_limits<int>::max() &&
         q_proj.ndim() == 2 && k_proj.ndim() == 2 &&
         q_proj.shape(0) == B && k_proj.shape(0) == B &&
-        q_proj.shape(1) == static_cast<int>(q_cols) &&
-        k_proj.shape(1) == static_cast<int>(kv_cols) &&
+        q_proj.shape(1) == q_row_stride && q_row_stride >= static_cast<int>(q_cols) &&
+        k_proj.shape(1) == k_row_stride && k_col_offset >= 0 &&
+        static_cast<int64_t>(k_col_offset) + kv_cols <= k_row_stride &&
         q_norm.ndim() == 1 && q_norm.shape(0) == d_h &&
         k_norm.ndim() == 1 && k_norm.shape(0) == d_h &&
         blk_pos.ndim() == 1 && blk_pos.shape(0) == B && blk_pos.dtype() == mx::int32 &&
@@ -952,7 +1117,7 @@ inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_
             {"q_in", "k_in", "qn", "kn", "pos", "inv_hi", "inv_lo", "dims", "fs"},
             {"q_out", "k_out"}, detail::prep_qk_rope_source(), "", true);
         const int tg = (d_h > 128) ? 64 : 32;
-        const int32_t dims[8] = {H_q, H_kv, 0, 0, 0, 0, 0, 0};
+        const int32_t dims[8] = {H_q, H_kv, q_row_stride, k_row_stride, k_col_offset, 0, 0, 0};
         const float fs[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         prep_qk_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
         auto out = kernel({q_proj, k_proj, q_norm, k_norm, blk_pos, rope.inv_hi, rope.inv_lo,
@@ -962,7 +1127,29 @@ inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_
                           {{"T", mx::bfloat16}, {"D", d_h}}, std::nullopt, false, {});
         return {std::move(out[0]), std::move(out[1])};
     }
-    return prep_qk_rope_stock(q_proj, k_proj, q_norm, k_norm, blk_pos, rope, B, H_q, H_kv, d_h, eps);
+    Array q_in = (q_proj.ndim() == 2 && q_proj.shape(1) != static_cast<int>(q_cols))
+        ? mx::slice(q_proj, {0, 0}, {B, static_cast<int>(q_cols)})
+        : q_proj;
+    Array k_in = (k_proj.ndim() == 2 && (k_col_offset != 0 || k_proj.shape(1) != static_cast<int>(kv_cols)))
+        ? mx::slice(k_proj, {0, k_col_offset}, {B, k_col_offset + static_cast<int>(kv_cols)})
+        : k_proj;
+    return prep_qk_rope_stock(q_in, k_in, q_norm, k_norm, blk_pos, rope, B, H_q, H_kv, d_h, eps);
+}
+
+inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_proj,
+                                            const Array& q_norm, const Array& k_norm,
+                                            const Array& blk_pos, const NeoXRoPE& rope,
+                                            int B, int H_q, int H_kv, int d_h, float eps) {
+    return prep_qk_rope_impl(q_proj, k_proj, H_q * d_h, H_kv * d_h, 0,
+                             q_norm, k_norm, blk_pos, rope, B, H_q, H_kv, d_h, eps);
+}
+
+inline std::pair<Array, Array> prep_qk_rope_strided(const Array& q_proj, const Array& kv_proj,
+                                                    const Array& q_norm, const Array& k_norm,
+                                                    const Array& blk_pos, const NeoXRoPE& rope,
+                                                    int B, int H_q, int H_kv, int d_h, float eps) {
+    return prep_qk_rope_impl(q_proj, kv_proj, H_q * d_h, 2 * H_kv * d_h, 0,
+                             q_norm, k_norm, blk_pos, rope, B, H_q, H_kv, d_h, eps);
 }
 
 inline Array swiglu_f32_bf16_stock(const Array& gate, const Array& up) {
@@ -995,6 +1182,36 @@ inline Array swiglu_f32_bf16(const Array& gate, const Array& up) {
         }
     }
     return swiglu_f32_bf16_stock(gate, up);
+}
+
+inline Array swiglu_f32_bf16_stacked(const Array& gu) {
+    if (gu.ndim() != 2 || (gu.shape(1) % 2) != 0) {
+        throw std::invalid_argument("swiglu_f32_bf16_stacked: expected 2D [B, 2*I]");
+    }
+    const int B = gu.shape(0);
+    const int I = gu.shape(1) / 2;
+    if (B == 0 || I == 0) {
+        return mx::zeros({B, I}, mx::bfloat16);
+    }
+    const size_t total = static_cast<size_t>(B) * static_cast<size_t>(I);
+    if (fused_draft_enabled() && gu.dtype() == mx::bfloat16 && total >= 8) {
+        const size_t groups_x = (static_cast<size_t>(I) + 3u) / 4u;
+        const size_t tg_x = std::min<size_t>(groups_x, 256u);
+        const size_t gx = ((groups_x + tg_x - 1u) / tg_x) * tg_x;
+        if (gx <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_dflash2_swiglu_f32_bf16_stacked", {"gu", "dims"}, {"out"},
+                detail::swiglu_f32_bf16_stacked_source(), "", true);
+            const uint32_t dims[8] = {
+                static_cast<uint32_t>(I), static_cast<uint32_t>(B), 0u, 0u, 0u, 0u, 0u, 0u};
+            swiglu_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+            return kernel({gu, Array(dims, {8}, mx::uint32)},
+                          {{B, I}}, {mx::bfloat16},
+                          {static_cast<int>(gx), B, 1}, {static_cast<int>(tg_x), 1, 1},
+                          {}, std::nullopt, false, {})[0];
+        }
+    }
+    return swiglu_f32_bf16_stock(mx::slice(gu, {0, 0}, {B, I}), mx::slice(gu, {0, I}, {B, 2 * I}));
 }
 
 // GPU top-k over BF16, FP16 or FP32 logits without an FP32 copy of the vocabulary. The
@@ -1109,18 +1326,50 @@ inline Array attend_ring_reference(const Array& q, const Array& k_blk, const Arr
 // The same attention read in place on the GPU. `ring_pos` is `st.ring_positions` on the
 // device.
 inline Array attend_ring_swa(const Array& q, const Array& k_blk, const Array& v_blk, const DFlash2State& st,
-                             const Array& ring_pos, int layer, int P, int hist_len, const DFlash2Config& cfg) {
+                             const Array& ring_pos, int layer, int P, int hist_len, const DFlash2Config& cfg,
+                             int v_row_stride = 0, int v_col_offset = 0) {
+    if (q.ndim() != 3 || k_blk.ndim() != 3) {
+        throw std::invalid_argument("attend_ring_swa: q and k_blk must be 3D");
+    }
+    const int B = q.shape(0), H_q = q.shape(1), d_h = q.shape(2), H_kv = k_blk.shape(1);
+    if (B == 0) {
+        return mx::zeros({0, H_q * d_h}, q.dtype());
+    }
+    const int64_t kv_cols = static_cast<int64_t>(H_kv) * static_cast<int64_t>(d_h);
+    if (v_row_stride < 0 || v_col_offset < 0) {
+        throw std::invalid_argument("attend_ring_swa: negative v_row_stride or v_col_offset");
+    }
+    const int64_t eff_v_stride = (v_row_stride > 0) ? static_cast<int64_t>(v_row_stride) : kv_cols;
+    if (eff_v_stride > std::numeric_limits<int>::max() ||
+        static_cast<int64_t>(v_col_offset) + kv_cols > eff_v_stride) {
+        throw std::invalid_argument("attend_ring_swa: v_col_offset and kv width exceed v_row_stride");
+    }
+    if (v_blk.ndim() == 3) {
+        if (v_blk.shape(0) != B || v_blk.shape(1) != H_kv || v_blk.shape(2) != d_h ||
+            v_row_stride > 0 || v_col_offset != 0) {
+            throw std::invalid_argument("attend_ring_swa: 3D v_blk shape or stride mismatch");
+        }
+    } else if (v_blk.ndim() == 2) {
+        if (v_blk.shape(0) != B || static_cast<int64_t>(v_blk.shape(1)) != eff_v_stride) {
+            throw std::invalid_argument("attend_ring_swa: 2D v_blk shape does not match v_row_stride");
+        }
+    } else {
+        throw std::invalid_argument("attend_ring_swa: v_blk must be 2D or 3D");
+    }
+    if (static_cast<int64_t>(B) * eff_v_stride > static_cast<int64_t>(v_blk.size())) {
+        throw std::invalid_argument("attend_ring_swa: v_blk too small for B * v_row_stride");
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_dflash2_attend_ring_swa", {"q", "kb", "vb", "ring", "rpos", "dims", "fs"}, {"part_o", "part_ml"},
         detail::attend_source());
     static const auto merge = vf::metal_kernel(
         "vf_dflash2_attend_merge", {"part_o", "part_ml", "dims"}, {"out"}, detail::attend_merge_source());
-    const int B = q.shape(0), H_q = q.shape(1), d_h = q.shape(2), H_kv = k_blk.shape(1);
     const int splits = (hist_len + B + detail::attend_span - 1) / detail::attend_span;
-    const int32_t dims[11] = {B, H_q, H_kv, st.ring_capacity, layer, st.write_cursor, hist_len, P,
-                              cfg.sliding_window, cfg.is_causal ? 1 : 0, splits};
+    const int32_t dims[13] = {B, H_q, H_kv, st.ring_capacity, layer, st.write_cursor, hist_len, P,
+                              cfg.sliding_window, cfg.is_causal ? 1 : 0, splits,
+                              static_cast<int32_t>(eff_v_stride), v_col_offset};
     const float scale = 1.0f / std::sqrt(static_cast<float>(d_h));
-    auto parts = kernel({q, k_blk, v_blk, st.ring, ring_pos, Array(dims, {11}, mx::int32), Array(&scale, {1}, mx::float32)},
+    auto parts = kernel({q, k_blk, v_blk, st.ring, ring_pos, Array(dims, {13}, mx::int32), Array(&scale, {1}, mx::float32)},
                         {{B * H_q * splits * d_h}, {B * H_q * splits * 2}}, {mx::float32, mx::float32},
                         {32 * detail::attend_simdgroups * splits, H_q, B}, {32 * detail::attend_simdgroups, 1, 1},
                         {{"D", d_h}}, std::nullopt, false, {});
@@ -1139,6 +1388,12 @@ public:
 private:
     // Every layer's k_norm weight, [num_layers, head_dim], for the fused commit kernel.
     Array k_norms_;
+    // Stacked projections gated by a private-stream 0-ULP probe. Per-layer LinearProj
+    // members become zero-copy axis-0 views so resident memory does not grow.
+    int probed_block_size_ = 0;
+    std::optional<LinearProj> absorb_kv_proj_;
+    std::vector<LinearProj> layer_kv_projs_;
+    std::vector<std::optional<LinearProj>> layer_gate_up_projs_;
 
     static Array stack_k_norms(const DFlash2Weights& w) {
         std::vector<Array> norms;
@@ -1149,9 +1404,190 @@ private:
         return stacked;
     }
 
+    void init_stacked_projections() {
+        const size_t L = weights.layers.size();
+        probed_block_size_ = 0;
+        absorb_kv_proj_.reset();
+        layer_kv_projs_.clear();
+        layer_gate_up_projs_.assign(L, std::nullopt);
+        if (L == 0 || mx::default_device() != mx::Device::gpu) {
+            return;
+        }
+        const int D = config.hidden_size;
+        const int kv_dim = config.kv_dim();
+        const int I = config.intermediate_size;
+        const int B = config.block_size;
+        if (D <= 0 || kv_dim <= 0 || I <= 0 || B <= 0) {
+            return;
+        }
+        struct StreamDrainGuard {
+            mx::Stream s;
+            ~StreamDrainGuard() noexcept {
+                try {
+                    mx::synchronize(s);
+                } catch (...) {
+                }
+            }
+        };
+        try {
+            // Drain default stream so prior weight loads finish before the private stream reads them.
+            mx::synchronize();
+            static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+            const StreamDrainGuard drain{stream};
+            const mx::StreamContext scope(stream);
+
+            Array xb = mx::astype(
+                mx::random::normal({B, D}, mx::float32, 0.0f, 1.0f, mx::random::key(0x64663238u)),
+                mx::bfloat16);
+            mx::eval(xb);
+
+            // Build all stacked candidates and zero-copy views in locals before mutating members.
+            std::optional<LinearProj> next_absorb_kv;
+            std::vector<LinearProj> next_layer_kvs;
+            std::vector<LinearProj> next_k_views;
+            std::vector<LinearProj> next_v_views;
+            std::vector<std::optional<LinearProj>> next_gate_ups(L, std::nullopt);
+            std::vector<std::optional<LinearProj>> next_gate_views(L, std::nullopt);
+            std::vector<std::optional<LinearProj>> next_up_views(L, std::nullopt);
+
+            // 1. Stack all layers' {k_proj, v_proj} into absorb_kv_proj_ ([2*L*kv_dim, D]).
+            std::vector<const LinearProj*> kv_ptrs;
+            kv_ptrs.reserve(2 * L);
+            bool kv_ok = true;
+            for (size_t l = 0; l < L; ++l) {
+                const auto& lw = weights.layers[l];
+                if (lw.k_proj.out_dim != kv_dim || lw.v_proj.out_dim != kv_dim ||
+                    lw.k_proj.in_dim != D || lw.v_proj.in_dim != D) {
+                    kv_ok = false;
+                    break;
+                }
+                if (l > 0 && !detail::compatible_for_stack(weights.layers[0].k_proj, lw.k_proj)) {
+                    kv_ok = false;
+                    break;
+                }
+                if (!detail::compatible_for_stack(weights.layers[0].k_proj, lw.v_proj)) {
+                    kv_ok = false;
+                    break;
+                }
+                kv_ptrs.push_back(&lw.k_proj);
+                kv_ptrs.push_back(&lw.v_proj);
+            }
+            if (kv_ok && !kv_ptrs.empty()) {
+                LinearProj cand = detail::stack_linear_projs(kv_ptrs);
+                std::vector<LinearProj> cand_layer_kvs;
+                cand_layer_kvs.reserve(L);
+                for (size_t l = 0; l < L; ++l) {
+                    const int row0 = static_cast<int>(2 * l) * kv_dim;
+                    cand_layer_kvs.push_back(detail::slice_linear_proj(cand, row0, row0 + 2 * kv_dim));
+                }
+                bool bit_exact = true;
+                for (int m = 1; m <= B && bit_exact; ++m) {
+                    Array xm = (m == B) ? xb : mx::slice(xb, {0, 0}, {m, D});
+                    Array y_all = cand.project(xm);
+                    for (size_t l = 0; l < L && bit_exact; ++l) {
+                        const auto& lw = weights.layers[l];
+                        const int col_k = static_cast<int>(2 * l) * kv_dim;
+                        const int col_v = col_k + kv_dim;
+                        Array yk_ref = lw.k_proj.project(xm);
+                        Array yv_ref = lw.v_proj.project(xm);
+                        if (!detail::same_bits(mx::slice(y_all, {0, col_k}, {m, col_v}), yk_ref) ||
+                            !detail::same_bits(mx::slice(y_all, {0, col_v}, {m, col_v + kv_dim}), yv_ref)) {
+                            bit_exact = false;
+                            break;
+                        }
+                        if (m == B) {
+                            Array y_lkv = cand_layer_kvs[l].project(xm);
+                            if (!detail::same_bits(mx::slice(y_lkv, {0, 0}, {m, kv_dim}), yk_ref) ||
+                                !detail::same_bits(mx::slice(y_lkv, {0, kv_dim}, {m, 2 * kv_dim}), yv_ref)) {
+                                bit_exact = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (bit_exact) {
+                    next_k_views.reserve(L);
+                    next_v_views.reserve(L);
+                    for (size_t l = 0; l < L; ++l) {
+                        const int row0 = static_cast<int>(2 * l) * kv_dim;
+                        next_k_views.push_back(detail::slice_linear_proj(cand, row0, row0 + kv_dim));
+                        next_v_views.push_back(detail::slice_linear_proj(cand, row0 + kv_dim, row0 + 2 * kv_dim));
+                    }
+                    next_absorb_kv = std::move(cand);
+                    next_layer_kvs = std::move(cand_layer_kvs);
+                }
+            }
+
+            // 2. Stack each layer's {gate_proj, up_proj} into layer_gate_up_projs_[l] ([2*I, D]).
+            for (size_t l = 0; l < L; ++l) {
+                const auto& lw = weights.layers[l];
+                if (lw.gate_proj.out_dim != I || lw.up_proj.out_dim != I ||
+                    lw.gate_proj.in_dim != D || lw.up_proj.in_dim != D ||
+                    !detail::compatible_for_stack(lw.gate_proj, lw.up_proj)) {
+                    continue;
+                }
+                const std::array<const LinearProj*, 2> gu_ptrs{&lw.gate_proj, &lw.up_proj};
+                LinearProj cand = detail::stack_linear_projs(gu_ptrs);
+                Array y_gu = cand.project(xb);
+                Array yg_ref = lw.gate_proj.project(xb);
+                Array yu_ref = lw.up_proj.project(xb);
+                if (detail::same_bits(mx::slice(y_gu, {0, 0}, {B, I}), yg_ref) &&
+                    detail::same_bits(mx::slice(y_gu, {0, I}, {B, 2 * I}), yu_ref)) {
+                    next_gate_views[l] = detail::slice_linear_proj(cand, 0, I);
+                    next_up_views[l] = detail::slice_linear_proj(cand, I, 2 * I);
+                    next_gate_ups[l] = std::move(cand);
+                }
+            }
+
+            // Commit all validated stacked weights and zero-copy views atomically.
+            if (next_absorb_kv.has_value()) {
+                absorb_kv_proj_ = std::move(next_absorb_kv);
+                layer_kv_projs_ = std::move(next_layer_kvs);
+                for (size_t l = 0; l < L; ++l) {
+                    weights.layers[l].k_proj = std::move(next_k_views[l]);
+                    weights.layers[l].v_proj = std::move(next_v_views[l]);
+                }
+            }
+            for (size_t l = 0; l < L; ++l) {
+                if (next_gate_ups[l].has_value()) {
+                    layer_gate_up_projs_[l] = std::move(next_gate_ups[l]);
+                    weights.layers[l].gate_proj = std::move(*next_gate_views[l]);
+                    weights.layers[l].up_proj = std::move(*next_up_views[l]);
+                }
+            }
+            probed_block_size_ = B;
+        } catch (const std::exception&) {
+            probed_block_size_ = 0;
+            absorb_kv_proj_.reset();
+            layer_kv_projs_.clear();
+            layer_gate_up_projs_.assign(L, std::nullopt);
+        }
+    }
+
 public:
     DFlash2Model(const DFlash2Config& cfg, DFlash2Weights w)
-        : rope_(cfg.rope_theta, cfg.head_dim), config(cfg), weights(std::move(w)), k_norms_(stack_k_norms(weights)) {}
+        : rope_(cfg.rope_theta, cfg.head_dim), config(cfg), weights(std::move(w)), k_norms_(stack_k_norms(weights)) {
+        init_stacked_projections();
+    }
+
+    bool has_stacked_absorb_kv() const { return absorb_kv_proj_.has_value(); }
+    bool has_stacked_layer_kv(int layer) const {
+        return layer >= 0 && static_cast<size_t>(layer) < layer_kv_projs_.size();
+    }
+    bool has_stacked_gate_up(int layer) const {
+        return layer >= 0 && static_cast<size_t>(layer) < layer_gate_up_projs_.size() &&
+               layer_gate_up_projs_[static_cast<size_t>(layer)].has_value();
+    }
+    int probed_block_size() const { return probed_block_size_; }
+    const LinearProj* stacked_absorb_kv_proj() const {
+        return absorb_kv_proj_.has_value() ? &(*absorb_kv_proj_) : nullptr;
+    }
+    const LinearProj* stacked_layer_kv_proj(int layer) const {
+        return has_stacked_layer_kv(layer) ? &layer_kv_projs_[static_cast<size_t>(layer)] : nullptr;
+    }
+    const LinearProj* stacked_gate_up_proj(int layer) const {
+        return has_stacked_gate_up(layer) ? &(*layer_gate_up_projs_[static_cast<size_t>(layer)]) : nullptr;
+    }
 
     static DFlash2Model load(const DFlash2Config& cfg, std::unordered_map<std::string, Array> tensors,
                              DraftQuant quant = DraftQuant::Bf16) { return {cfg, DFlash2Weights::load(cfg, std::move(tensors), quant)}; }
@@ -1161,6 +1597,9 @@ public:
     // h_ctx [rows, hidden_size] at `positions` [rows]. Stock MLX graph.
     Array absorb_rows_reference(const Array& h_ctx, const Array& positions) const {
         const int rows = h_ctx.shape(0), H_kv = config.num_key_value_heads, d_h = config.head_dim;
+        if (rows == 0) {
+            return mx::zeros({config.num_hidden_layers, 2, H_kv, 0, d_h}, h_ctx.dtype());
+        }
         std::vector<Array> layers;
         layers.reserve(static_cast<size_t>(config.num_hidden_layers));
         for (const auto& lw : weights.layers) {
@@ -1179,13 +1618,22 @@ public:
             detail::absorb_source());
         const int rows = h_ctx.shape(0), L = config.num_hidden_layers, H_kv = config.num_key_value_heads,
                   d_h = config.head_dim;
-        std::vector<Array> proj;
-        proj.reserve(static_cast<size_t>(L) * 2u);
-        for (const auto& lw : weights.layers) {
-            proj.push_back(lw.k_proj.project(h_ctx));
-            proj.push_back(lw.v_proj.project(h_ctx));
+        if (rows == 0) {
+            return mx::zeros({L, 2, H_kv, 0, d_h}, h_ctx.dtype());
         }
-        Array kv = mx::concatenate(std::move(proj), 1);
+        Array kv(0.0f);
+        if (stacked_proj_enabled() && absorb_kv_proj_.has_value() && rows <= probed_block_size_) {
+            stacked_absorb_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+            kv = absorb_kv_proj_->project(h_ctx);
+        } else {
+            std::vector<Array> proj;
+            proj.reserve(static_cast<size_t>(L) * 2u);
+            for (const auto& lw : weights.layers) {
+                proj.push_back(lw.k_proj.project(h_ctx));
+                proj.push_back(lw.v_proj.project(h_ctx));
+            }
+            kv = mx::concatenate(std::move(proj), 1);
+        }
         const int32_t dims[3] = {rows, L, H_kv};
         const float eps = config.rms_norm_eps;
         return kernel({kv, k_norms_, positions, rope_.inv_hi, rope_.inv_lo, Array(dims, {3}, mx::int32),
@@ -1266,23 +1714,43 @@ public:
             : std::nullopt;
 
         const int H_q = config.num_attention_heads, H_kv = config.num_key_value_heads, d_h = config.head_dim;
+        const bool use_stacked = stacked_proj_enabled() && B == probed_block_size_;
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
             Array u_attn = mx::fast::rms_norm(x, lw.input_layernorm, config.rms_norm_eps);
             Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config);
-            auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t), lw.k_proj.project(u_t),
-                                           lw.q_norm, lw.k_norm, blk_pos, rope_, B, H_q, H_kv, d_h,
-                                           config.rms_norm_eps);
-            Array v_blk = mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h});
-            Array attn_flat = gpu ? attend_ring_swa(q, k_blk, v_blk, state, *ring_pos, l, P, hist_len, config)
-                                  : attend_ring_reference(q, k_blk, v_blk, state, l, P, hist_len, config);
+            Array attn_flat(0.0f);
+            if (use_stacked && static_cast<size_t>(l) < layer_kv_projs_.size()) {
+                stacked_kv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+                Array q_raw = lw.q_proj.project(u_t);
+                Array kv_raw = layer_kv_projs_[static_cast<size_t>(l)].project(u_t);
+                auto [q, k_blk] = prep_qk_rope_strided(q_raw, kv_raw, lw.q_norm, lw.k_norm, blk_pos, rope_,
+                                                       B, H_q, H_kv, d_h, config.rms_norm_eps);
+                attn_flat = attend_ring_swa(q, k_blk, kv_raw, state, *ring_pos, l, P, hist_len, config,
+                                            2 * H_kv * d_h, H_kv * d_h);
+            } else {
+                auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t), lw.k_proj.project(u_t),
+                                               lw.q_norm, lw.k_norm, blk_pos, rope_, B, H_q, H_kv, d_h,
+                                               config.rms_norm_eps);
+                Array v_blk = mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h});
+                attn_flat = gpu ? attend_ring_swa(q, k_blk, v_blk, state, *ring_pos, l, P, hist_len, config)
+                                : attend_ring_reference(q, k_blk, v_blk, state, l, P, hist_len, config);
+            }
             x = grouped_conv_apply(lw.o_proj.project(attn_flat), lw.attn_conv_base, d_attn, 1, config, x);
 
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
             Array d_mlp = grouped_conv_delta(u_mlp, lw.mlp_conv_kproj, config);
             Array m_in = grouped_conv_apply(u_mlp, lw.mlp_conv_base, d_mlp, 0, config);
-            Array mlp_in = swiglu_f32_bf16(lw.gate_proj.project(m_in), lw.up_proj.project(m_in));
+            Array mlp_in(0.0f);
+            if (use_stacked && static_cast<size_t>(l) < layer_gate_up_projs_.size() &&
+                layer_gate_up_projs_[static_cast<size_t>(l)].has_value()) {
+                stacked_gate_up_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+                Array gu = layer_gate_up_projs_[static_cast<size_t>(l)]->project(m_in);
+                mlp_in = swiglu_f32_bf16_stacked(gu);
+            } else {
+                mlp_in = swiglu_f32_bf16(lw.gate_proj.project(m_in), lw.up_proj.project(m_in));
+            }
             x = grouped_conv_apply(lw.down_proj.project(mlp_in), lw.mlp_conv_base, d_mlp, 1, config, x);
         }
 
