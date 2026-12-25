@@ -1773,33 +1773,149 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
 
             // Production dispatch entry: Trellis entry hits +1, null (non-Trellis) entry hits +0.
             if (mx::metal::is_nax_available()) {
+                const auto fused_no_norm = gpu::rms_norm_rotate_512<false>(tr, x, w_bf16, eps);
+                require(fused_no_norm.size() == 2u, "rms_norm_rotate_512<false> must return 2 arrays");
+                memcmp_eq(fused_no_norm[0], ref_rot[0], "rms_norm_rot512<false> xh rows=" + std::to_string(rows));
+                memcmp_eq(fused_no_norm[1], ref_rot[1], "rms_norm_rot512<false> xsum rows=" + std::to_string(rows));
+
                 const uint64_t hd0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-                auto dispatched = gpu::try_rms_norm_project_prefill_512(&tr, x, w_bf16, eps);
-                require(dispatched.has_value(), "try_rms_norm_project_prefill_512 must dispatch for trellis");
+                auto dispatched = gpu::try_rms_norm_project_512(&tr, nullptr, x, w_bf16, eps, true);
+                require(dispatched.has_value() && dispatched->normed.has_value() && !dispatched->sibling.has_value(),
+                        "try_rms_norm_project_512 must dispatch with normed when requested");
                 require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hd0 + 1u,
-                        "try_rms_norm_project_prefill_512 trellis must increment hits");
+                        "try_rms_norm_project_512 trellis must increment hits");
                 const Array ref_proj = gpu::dense_prefill_nax(tr, ref_rot, rows);
-                memcmp_eq(dispatched->first, ref_norm, "dispatched normed rows=" + std::to_string(rows));
-                memcmp_eq(dispatched->second, ref_proj, "dispatched proj rows=" + std::to_string(rows));
+                memcmp_eq(*dispatched->normed, ref_norm, "dispatched normed rows=" + std::to_string(rows));
+                memcmp_eq(dispatched->primary, ref_proj, "dispatched proj rows=" + std::to_string(rows));
+
+                auto no_norm = gpu::try_rms_norm_project_512(&tr, nullptr, x, w_bf16, eps, false);
+                require(no_norm.has_value() && !no_norm->normed.has_value() && !no_norm->sibling.has_value(),
+                        "try_rms_norm_project_512 must omit dead normed when not needed");
+                memcmp_eq(no_norm->primary, ref_proj, "dispatched no-norm proj rows=" + std::to_string(rows));
 
                 const uint64_t he0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-                auto non_trellis = gpu::try_rms_norm_project_prefill_512(nullptr, x, w_bf16, eps);
-                require(!non_trellis.has_value(), "try_rms_norm_project_prefill_512 must skip non-trellis");
+                auto non_trellis = gpu::try_rms_norm_project_512(nullptr, nullptr, x, w_bf16, eps, false);
+                require(!non_trellis.has_value(), "try_rms_norm_project_512 must skip non-trellis");
                 require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == he0,
-                        "try_rms_norm_project_prefill_512 non-trellis zero hits");
+                        "try_rms_norm_project_512 non-trellis zero hits");
             }
         }
 
-        // Gate check: rows <= 16 (including boundary rows=16) must not dispatch.
-        for (int small_rows : {7, 16}) {
-            const Array x_small = mx::astype(
-                mx::random::normal({small_rows, K}, mx::float32, mx::random::key(7300 + small_rows)), mx::bfloat16);
+        // Gate check: rows <= 16 (including rows=0, 1, 6, 16) must not dispatch.
+        for (int small_rows : {0, 1, 6, 16}) {
+            const Array x_small = small_rows == 0
+                ? mx::zeros({0, K}, mx::bfloat16)
+                : mx::astype(mx::random::normal({small_rows, K}, mx::float32, mx::random::key(7300 + small_rows)),
+                             mx::bfloat16);
             mx::eval(x_small);
             const uint64_t hs0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-            auto res = gpu::try_rms_norm_project_prefill_512(&tr, x_small, w_bf16, eps);
+            auto res = gpu::try_rms_norm_project_512(&tr, nullptr, x_small, w_bf16, eps, false);
             require(!res.has_value(), "rms_norm_rot512 must reject rows <= 16");
             require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hs0,
                     "rms_norm_rot512 rows <= 16 zero hits");
+        }
+
+        // Sibling reuse, 1D 4-byte offset()==4u slice, same/diff signs & codes, and row-isolated poison.
+        if (mx::metal::is_nax_available()) {
+            auto w_sib_same = make_weights(TrellisCode::T4, 256, K, ROT, rng);
+            auto w_sib_t3 = make_weights(TrellisCode::T3, 256, K, ROT, rng);
+            auto w_sib_diff = make_weights(TrellisCode::T4, 256, K, ROT, rng);
+            vf::TrellisLinearEntry sib_same = *w_sib_same.trellis_linear("proj");
+            sib_same.isign = tr.isign;
+            sib_same.signs_concat = mx::concatenate({mx::flatten(tr.isign), mx::flatten(sib_same.osign)}, 0);
+            vf::TrellisLinearEntry sib_t3 = *w_sib_t3.trellis_linear("proj");
+            sib_t3.isign = tr.isign;
+            sib_t3.signs_concat = mx::concatenate({mx::flatten(tr.isign), mx::flatten(sib_t3.osign)}, 0);
+            const auto& sib_diff = *w_sib_diff.trellis_linear("proj");
+            mx::eval({sib_same.signs_concat, sib_t3.signs_concat, sib_diff.signs_concat});
+            require(gpu::same_input_signs(tr, sib_same) && gpu::same_input_signs(tr, sib_t3),
+                    "sibling same_input_signs setup");
+            require(!gpu::same_input_signs(tr, sib_diff), "sibling diff_input_signs setup");
+
+            // 1D flat 4-byte slice (offset()==4u) + row-isolated poison (qNaN, +-Inf, 0x0001, -0.0) across rows={18, 24, 31, 32}.
+            for (const int rows : {18, 24, 31, 32}) {
+                std::vector<uint16_t> flat_bits(static_cast<size_t>(rows) * K + 2u, 0u);
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < K; ++c) {
+                        const float v = static_cast<float>(((r * 37 + c * 13) % 41) - 20) * 0.0625f;
+                        flat_bits[2u + static_cast<size_t>(r) * K + static_cast<size_t>(c)] =
+                            std::bit_cast<uint16_t>(Bf(v));
+                    }
+                }
+                // Poison rows 1, 2, 3, 4; keep row 0 and rows >= 5 finite & clean.
+                flat_bits[2u + 1u * K + 3u] = 0x7fc0u; // qNaN
+                flat_bits[2u + 2u * K + 5u] = 0x7f80u; // +Inf
+                flat_bits[2u + 3u * K + 7u] = 0xff80u; // -Inf
+                flat_bits[2u + 4u * K + 9u] = 0x0001u; // bf16 min subnormal
+                flat_bits[2u + 4u * K + 11u] = 0x8000u; // -0.0
+                const Array flat_buf(reinterpret_cast<const Bf*>(flat_bits.data()),
+                                     {static_cast<int>(flat_bits.size())}, mx::bfloat16);
+                const Array x_off4 = mx::reshape(
+                    mx::slice(flat_buf, {2}, {static_cast<int>(flat_bits.size())}), {rows, K});
+                mx::eval(x_off4);
+                require(x_off4.offset() == 4u &&
+                            (reinterpret_cast<uintptr_t>(x_off4.data<uint8_t>()) % 16u) == 4u,
+                        "1D flat 4B slice must have offset() == 4u and 4B-misaligned pointer");
+
+                const Array ref_norm = vf::dsv41::rms_norm(x_off4, w_bf16, eps);
+                const std::array<const vf::TrellisLinearEntry*, 2> pair_same{&tr, &sib_same};
+                const auto ref_same = gpu::project_siblings(pair_same, ref_norm);
+
+                const uint64_t g0 = gpu::nax_sibling_group_calls;
+                const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                auto got_same = gpu::try_rms_norm_project_512(&tr, &sib_same, x_off4, w_bf16, eps, false);
+                require(got_same.has_value() && !got_same->normed.has_value() && got_same->sibling.has_value(),
+                        "same-sign sibling must omit normed and produce both outputs");
+                require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0 + 1u,
+                        "same-sign sibling must fire 1 rms_norm_rot512");
+                if (rows <= gpu::nax_group_max_rows) {
+                    require(gpu::nax_sibling_group_calls == g0 + 1u,
+                            "rows=18..31 same-code sibling must stack into 1 NaxRowsGroupPrimitive");
+                } else {
+                    require(gpu::nax_sibling_group_calls == g0,
+                            "rows>=32 same-code sibling must use prefill path");
+                }
+                memcmp_eq(got_same->primary, ref_same[0], "fused q_norm same-sign primary rows=" + std::to_string(rows));
+                memcmp_eq(*got_same->sibling, ref_same[1], "fused q_norm same-sign sibling rows=" + std::to_string(rows));
+
+                // Verify poisoned rows 1..3 never contaminate healthy rows 0, 4 (subnormal/-0.0), and 5..rows-1.
+                const Array primary_c = mx::contiguous(got_same->primary);
+                const Array sibling_c = mx::contiguous(*got_same->sibling);
+                mx::eval(primary_c, sibling_c);
+                for (int r = 0; r < rows; ++r) {
+                    if (r >= 1 && r <= 3) continue;
+                    for (int c = 0; c < N; ++c) {
+                        require(std::isfinite(static_cast<float>(primary_c.data<Bf>()[static_cast<size_t>(r) * N + c])),
+                                "fused q_norm primary healthy row contaminated by poison");
+                    }
+                    for (int c = 0; c < 256; ++c) {
+                        require(std::isfinite(static_cast<float>(sibling_c.data<Bf>()[static_cast<size_t>(r) * 256 + c])),
+                                "fused q_norm sibling healthy row contaminated by poison");
+                    }
+                }
+
+                // Mixed-code (T4 + T3) same-sign sibling: shares single rotation without group launch.
+                if (rows == 24) {
+                    const std::array<const vf::TrellisLinearEntry*, 2> pair_t3{&tr, &sib_t3};
+                    const auto ref_t3 = gpu::project_siblings(pair_t3, ref_norm);
+                    const uint64_t gm0 = gpu::nax_sibling_group_calls;
+                    auto got_t3 = gpu::try_rms_norm_project_512(&tr, &sib_t3, x_off4, w_bf16, eps, false);
+                    require(got_t3.has_value() && !got_t3->normed.has_value() && got_t3->sibling.has_value(),
+                            "mixed-code same-sign sibling must share rotation and omit normed");
+                    require(gpu::nax_sibling_group_calls == gm0,
+                            "mixed-code sibling must not launch NaxRowsGroupPrimitive");
+                    memcmp_eq(got_t3->primary, ref_t3[0], "fused q_norm mixed-code primary rows=24");
+                    memcmp_eq(*got_t3->sibling, ref_t3[1], "fused q_norm mixed-code sibling rows=24");
+
+                    // Different-sign sibling: emits normed for downstream fallback, sibling is nullopt.
+                    auto got_diff = gpu::try_rms_norm_project_512(&tr, &sib_diff, x_off4, w_bf16, eps, false);
+                    require(got_diff.has_value() && got_diff->normed.has_value() && !got_diff->sibling.has_value(),
+                            "different-sign sibling must emit normed and leave sibling empty");
+                    memcmp_eq(*got_diff->normed, ref_norm, "fused q_norm diff-sign normed 0-ULP");
+                    memcmp_eq(got_diff->primary, gpu::dense_prefill_nax(tr, gpu::rotate(tr, ref_norm), rows),
+                              "fused q_norm diff-sign primary 0-ULP");
+                }
+            }
         }
     }
 
@@ -1812,7 +1928,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
     {
         ScopedEnv dis("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "0");
         const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-        auto res = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+        auto res = gpu::try_rms_norm_project_512(&tr, nullptr, x_contig, w_bf16, eps, false);
         require(!res.has_value(), "rms_norm_rot512 env=0 must return nullopt");
         require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
                 "rms_norm_rot512 env=0 zero hits");
@@ -1821,7 +1937,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
         ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
         if (mx::metal::is_nax_available()) {
             const uint64_t hp0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-            auto pos = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+            auto pos = gpu::try_rms_norm_project_512(&tr, nullptr, x_contig, w_bf16, eps, false);
             require(pos.has_value(), "rms_norm_rot512 contig must dispatch");
             require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hp0 + 1u,
                     "rms_norm_rot512 contig must increment hits");
@@ -1829,7 +1945,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
         const Array x_lazy_t = mx::transpose(x_base_t, {1, 0});
         require(x_lazy_t.status() == Array::unscheduled, "rms_norm_rot512 lazy_t unscheduled");
         const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-        auto neg = gpu::try_rms_norm_project_prefill_512(&tr, x_lazy_t, w_bf16, eps);
+        auto neg = gpu::try_rms_norm_project_512(&tr, nullptr, x_lazy_t, w_bf16, eps, false);
         require(!neg.has_value(), "rms_norm_rot512 lazy_t must return nullopt");
         require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
                 "rms_norm_rot512 lazy_t zero hits");
@@ -1841,7 +1957,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
         ScopedEnv en("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", "1");
         ScopedDefaultDevice cpu_dev(mx::Device::cpu);
         const uint64_t h0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
-        auto neg = gpu::try_rms_norm_project_prefill_512(&tr, x_contig, w_bf16, eps);
+        auto neg = gpu::try_rms_norm_project_512(&tr, nullptr, x_contig, w_bf16, eps, false);
         require(!neg.has_value(), "rms_norm_rot512 CPU device must return nullopt");
         require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == h0,
                 "rms_norm_rot512 CPU zero hits");
@@ -2693,7 +2809,7 @@ void test_prefill_int8_nax_guards() {
     };
 
     // 1. 1D offset==4u + mx::eval + counter +1 + ENV=0 bitwise parity (project_linear,
-    //    project_siblings, project_paired_swiglu, try_rms_norm_project_prefill_512).
+    //    project_siblings, project_paired_swiglu, try_rms_norm_project_512).
     {
         std::mt19937 rng(41001);
         constexpr int rows = 33, n = 256, k = 1536, rot = 512;
@@ -2764,43 +2880,55 @@ void test_prefill_int8_nax_guards() {
                        {ps_aligned->data<Bf>(), ps_aligned->size()},
                        "prefill_int8 offset==4u paired_swiglu");
 
-            // try_rms_norm_project_prefill_512: offset==4u, normed 0-ULP vs rms_norm, proj cos>=0.99995.
+            // try_rms_norm_project_512: offset==4u, normed 0-ULP vs rms_norm, sibling sharing + no-normed parity.
             const uint64_t cr0 = gpu::prefill_int8_calls;
-            auto r_off4 = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
-            auto r_aligned = gpu::try_rms_norm_project_prefill_512(&tr_a, x_aligned, norm_w, 1e-6f);
-            require(r_off4.has_value() && r_aligned.has_value(),
-                    "try_rms_norm_project_prefill_512 INT8 must dispatch on offset==4u");
-            require(gpu::prefill_int8_calls == cr0 + 2u,
-                    "try_rms_norm_project_prefill_512 INT8 must increment prefill_int8_calls by 1");
+            auto r_off4 = gpu::try_rms_norm_project_512(&tr_a, nullptr, x_off4, norm_w, 1e-6f, true);
+            auto r_aligned = gpu::try_rms_norm_project_512(&tr_a, nullptr, x_aligned, norm_w, 1e-6f, false);
+            auto r_sib = gpu::try_rms_norm_project_512(&tr_a, &tr_b, x_off4, norm_w, 1e-6f, false);
+            require(r_off4.has_value() && r_off4->normed.has_value() &&
+                    r_aligned.has_value() && !r_aligned->normed.has_value() &&
+                    r_sib.has_value() && !r_sib->normed.has_value() && r_sib->sibling.has_value(),
+                    "try_rms_norm_project_512 INT8 must dispatch on offset==4u with/without sibling");
+            require(gpu::prefill_int8_calls == cr0 + 4u,
+                    "try_rms_norm_project_512 INT8 must increment prefill_int8_calls by 1+1+2");
             const Array ref_norm = vf::dsv41::rms_norm(x_aligned, norm_w, 1e-6f);
-            mx::eval({r_off4->first, r_off4->second, r_aligned->first, r_aligned->second, ref_norm});
-            equal_bits({r_off4->first.data<Bf>(), r_off4->first.size()},
+            const Array ref_sib_b = gpu::dense_prefill_int8_nax(
+                tr_b, gpu::rotate_quant_g128(tr_b, ref_norm), x_aligned.shape(0));
+            mx::eval({*r_off4->normed, r_off4->primary, r_aligned->primary,
+                      r_sib->primary, *r_sib->sibling, ref_norm, ref_sib_b});
+            equal_bits({r_off4->normed->data<Bf>(), r_off4->normed->size()},
                        {ref_norm.data<Bf>(), ref_norm.size()},
                        "prefill_int8 rms_norm_rot512 normed 0-ULP");
-            equal_bits({r_off4->second.data<Bf>(), r_off4->second.size()},
-                       {r_aligned->second.data<Bf>(), r_aligned->second.size()},
+            equal_bits({r_off4->primary.data<Bf>(), r_off4->primary.size()},
+                       {r_aligned->primary.data<Bf>(), r_aligned->primary.size()},
                        "prefill_int8 rms_norm_rot512 offset==4u proj");
+            equal_bits({r_sib->primary.data<Bf>(), r_sib->primary.size()},
+                       {r_aligned->primary.data<Bf>(), r_aligned->primary.size()},
+                       "prefill_int8 rms_norm_rot512 sibling primary 0-ULP");
+            equal_bits({r_sib->sibling->data<Bf>(), r_sib->sibling->size()},
+                       {ref_sib_b.data<Bf>(), ref_sib_b.size()},
+                       "prefill_int8 rms_norm_rot512 sibling secondary 0-ULP");
         }
 
         // ENV=0 fallback: counter +0 and bitwise identical to PrefillInt8Scope(false).
         {
             gpu::PrefillInt8Scope s_off(false);
             const Array ref_fp16 = gpu::project_linear(tr_a, x_off4);
-            auto ref_rms = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
-            mx::eval({ref_fp16, ref_rms->second});
+            auto ref_rms = gpu::try_rms_norm_project_512(&tr_a, nullptr, x_off4, norm_w, 1e-6f, false);
+            mx::eval({ref_fp16, ref_rms->primary});
 
             ScopedEnv dis("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "0");
             gpu::PrefillInt8Scope s_on(true);
             const uint64_t c0 = gpu::prefill_int8_calls;
             const Array got_env0 = gpu::project_linear(tr_a, x_off4);
-            auto got_rms0 = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
+            auto got_rms0 = gpu::try_rms_norm_project_512(&tr_a, nullptr, x_off4, norm_w, 1e-6f, false);
             require(gpu::prefill_int8_calls == c0, "ENV=0 must record 0 prefill_int8_calls");
-            mx::eval({got_env0, got_rms0->second});
+            mx::eval({got_env0, got_rms0->primary});
             equal_bits({got_env0.data<Bf>(), got_env0.size()},
                        {ref_fp16.data<Bf>(), ref_fp16.size()},
                        "prefill_int8 ENV=0 project_linear parity");
-            equal_bits({got_rms0->second.data<Bf>(), got_rms0->second.size()},
-                       {ref_rms->second.data<Bf>(), ref_rms->second.size()},
+            equal_bits({got_rms0->primary.data<Bf>(), got_rms0->primary.size()},
+                       {ref_rms->primary.data<Bf>(), ref_rms->primary.size()},
                        "prefill_int8 ENV=0 rms_norm_rot512 parity");
         }
     }
@@ -2926,7 +3054,7 @@ void test_prefill_int8_nax_guards() {
         }
     }
 
-    // 4. T2..T4 (all 5 codes T2, T2p5, T3, T3p5, T4) + all ROT in {128..4096} + try_rms_norm_project_prefill_512
+    // 4. T2..T4 (all 5 codes T2, T2p5, T3, T3p5, T4) + all ROT in {128..4096} + try_rms_norm_project_512
     //    accuracy (cos>=0.99995, 0 nonfinite) + deepseek41 end-to-end Plan::K_DS41_PREFILL_INT8 + prewarm restore.
     {
         std::mt19937 rng(41004);

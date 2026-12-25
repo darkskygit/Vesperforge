@@ -3801,6 +3801,22 @@ inline bool rms_norm_rot512_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
+inline bool is_rms_norm_rot512_row_contiguous(const array& a) {
+    if (is_known_row_contiguous(a)) return true;
+    const array* cur = &a;
+    for (int depth = 0; depth < 16 && cur->status() == array::Status::unscheduled &&
+                        cur->has_primitive(); ++depth) {
+        const std::string_view op = cur->primitive().name();
+        if (op == "TrellisNaxRowsGroup") return true;
+        if ((op == "Reshape" || op == "AsType") && cur->inputs().size() == 1) {
+            cur = &cur->inputs()[0];
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
 inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const array& x,
                                           const array& norm_weight) {
     if (!rms_norm_rot512_enabled() || mx::default_device() != mx::Device::gpu) {
@@ -3820,18 +3836,11 @@ inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const ar
     if (static_cast<size_t>(x.shape(0)) > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return false;
     }
-    return is_known_row_contiguous(x) && is_known_row_contiguous(norm_weight);
+    return is_rms_norm_rot512_row_contiguous(x) && is_known_row_contiguous(norm_weight);
 }
 
-// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation for rows > 16.
-// Returns {xh, xsum, normed} where normed matches dsv41::rms_norm bit for bit.
-inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, const array& x,
-                                              const array& norm_weight, float eps) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_trellis_rms_norm_rot512",
-        {"x", "weight", "eps_buf", "signs"},
-        {"xh", "xsum", "normed"},
-        R"metal(
+inline std::string rms_norm_rotate_512_source(bool emit_normed) {
+    std::string src = R"metal(
         #pragma clang fp reassociate(off) contract(off)
         constexpr int K = 1536;
         constexpr int ROT = 512;
@@ -3866,9 +3875,14 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
         const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
                                      weight[tid * 4 + 2], weight[tid * 4 + 3]);
         const bfloat4 bf_norm = bfloat4(scales * (values * inv_rms));
+)metal";
+    if (emit_normed) {
+        src += R"metal(
         auto nout = (device bfloat4*)normed + row_vec_base;
         nout[tid] = bf_norm;
-
+)metal";
+    }
+    src += R"metal(
         const int blk = int(tid) / 128;
         const int ltid = int(tid) % 128;
         const int first = blk * ROT;
@@ -3915,7 +3929,21 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
         out[ltid + Q] = half((t1 + t3) / 64.0f);
         out[ltid + 2 * Q] = half((t0 - t2) / 64.0f);
         out[ltid + 3 * Q] = half((t1 - t3) / 64.0f);
-        )metal",
+)metal";
+    return src;
+}
+
+// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation for rows >= 1.
+// Returns {xh, xsum, normed} when EmitNormed is true, or {xh, xsum} when false.
+template <bool EmitNormed = true>
+inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, const array& x,
+                                              const array& norm_weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        EmitNormed ? "vf_trellis_rms_norm_rot512" : "vf_trellis_rms_norm_rot512_no_normed",
+        {"x", "weight", "eps_buf", "signs"},
+        EmitNormed ? std::vector<std::string>{"xh", "xsum", "normed"}
+                   : std::vector<std::string>{"xh", "xsum"},
+        rms_norm_rotate_512_source(EmitNormed),
         "",
         true);
 
@@ -3923,10 +3951,16 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
     const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const array eps_buf(eps_arr.data(), {8}, mx::float32);
     rms_norm_rot512_hits.fetch_add(1, std::memory_order_relaxed);
+    std::vector<mx::Shape> out_shapes{{rows, tr.k}, {rows, tr.k / 512}};
+    std::vector<mx::Dtype> out_dtypes{mx::float16, mx::float32};
+    if constexpr (EmitNormed) {
+        out_shapes.push_back({rows, tr.k});
+        out_dtypes.push_back(mx::bfloat16);
+    }
     return kernel(
         {x, norm_weight, eps_buf, tr.signs_concat},
-        {{rows, tr.k}, {rows, tr.k / 512}, {rows, tr.k}},
-        {mx::float16, mx::float32, mx::bfloat16},
+        out_shapes,
+        out_dtypes,
         {384, rows, 1},
         {384, 1, 1},
         {},
@@ -3935,15 +3969,8 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
         mx::Device::gpu);
 }
 
-// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation and G128 INT8 quantization.
-// Returns {xq, ascale, gsum, normed} where normed matches dsv41::rms_norm bit for bit.
-inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntry& tr, const array& x,
-                                                         const array& norm_weight, float eps) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_trellis_rms_norm_rot512_quant_g128",
-        {"x", "weight", "eps_buf", "signs"},
-        {"xq", "ascale", "gsum", "normed"},
-        R"metal(
+inline std::string rms_norm_rotate_512_quant_g128_source(bool emit_normed) {
+    std::string src = R"metal(
         #pragma clang fp reassociate(off) contract(off)
         constexpr int K = 1536;
         constexpr int ROT = 512;
@@ -3977,9 +4004,14 @@ inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntr
         const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
                                      weight[tid * 4 + 2], weight[tid * 4 + 3]);
         const bfloat4 bf_norm = bfloat4(scales * (values * inv_rms));
+)metal";
+    if (emit_normed) {
+        src += R"metal(
         auto nout = (device bfloat4*)normed + row_vec_base;
         nout[tid] = bf_norm;
-
+)metal";
+    }
+    src += R"metal(
         const int blk = int(tid) / 128;
         const int ltid = int(tid) % 128;
         const uint local_sg = uint(ltid >> 5);
@@ -4011,7 +4043,22 @@ inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntr
             xq + size_t(m) * size_t(K) + size_t(first) + size_t(local_sg) * 128u,
             ascale + size_t(m) * size_t(NG) + size_t(blk) * 4u + size_t(local_sg),
             gsum + size_t(m) * size_t(NG) + size_t(blk) * 4u + size_t(local_sg));
-        )metal",
+)metal";
+    return src;
+}
+
+// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation and G128 INT8 quantization.
+// Returns {xq, ascale, gsum, normed} when EmitNormed is true, or {xq, ascale, gsum} when false.
+template <bool EmitNormed = true>
+inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntry& tr, const array& x,
+                                                         const array& norm_weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        EmitNormed ? "vf_trellis_rms_norm_rot512_quant_g128"
+                   : "vf_trellis_rms_norm_rot512_quant_g128_no_normed",
+        {"x", "weight", "eps_buf", "signs"},
+        EmitNormed ? std::vector<std::string>{"xq", "ascale", "gsum", "normed"}
+                   : std::vector<std::string>{"xq", "ascale", "gsum"},
+        rms_norm_rotate_512_quant_g128_source(EmitNormed),
         dense_rotate_quant_g128_header,
         true);
 
@@ -4019,32 +4066,22 @@ inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntr
     const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const array eps_buf(eps_arr.data(), {8}, mx::float32);
     rms_norm_rot512_hits.fetch_add(1, std::memory_order_relaxed);
+    std::vector<mx::Shape> out_shapes{{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}};
+    std::vector<mx::Dtype> out_dtypes{mx::int8, mx::float32, mx::float32};
+    if constexpr (EmitNormed) {
+        out_shapes.push_back({rows, tr.k});
+        out_dtypes.push_back(mx::bfloat16);
+    }
     return kernel(
         {x, norm_weight, eps_buf, tr.signs_concat},
-        {{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}, {rows, tr.k}},
-        {mx::int8, mx::float32, mx::float32, mx::bfloat16},
+        out_shapes,
+        out_dtypes,
         {384, rows, 1},
         {384, 1, 1},
         {},
         std::nullopt,
         false,
         mx::Device::gpu);
-}
-
-inline std::optional<std::pair<array, array>> try_rms_norm_project_prefill_512(
-    const TrellisLinearEntry* tr, const array& x, const array& norm_weight, float eps) {
-    if (tr == nullptr || !mx::metal::is_nax_available() || !prefill_tile_aligned(*tr) ||
-        !rms_norm_rotate_512_supported(*tr, x, norm_weight)) {
-        return std::nullopt;
-    }
-    if (prefill_int8_should_run(*tr)) {
-        auto fused = rms_norm_rotate_512_quant_g128(*tr, x, norm_weight, eps);
-        array proj = dense_prefill_int8_nax(*tr, {fused[0], fused[1], fused[2]}, x.shape(0));
-        return std::pair<array, array>{std::move(fused[3]), std::move(proj)};
-    }
-    auto fused = rms_norm_rotate_512(*tr, x, norm_weight, eps);
-    array proj = dense_prefill_nax(*tr, {fused[0], fused[1]}, x.shape(0));
-    return std::pair<array, array>{std::move(fused[2]), std::move(proj)};
 }
 
 inline array project_linear(const TrellisLinearEntry& tr, const array& x) {
@@ -4714,6 +4751,83 @@ inline std::vector<array> project_siblings(
         results.push_back(std::move(*slot));
     }
     return results;
+}
+
+struct RmsNormProject512Result {
+    std::optional<array> normed;
+    array primary;
+    std::optional<array> sibling;
+};
+
+// Fuses K=1536 BF16 RMSNorm + ROT=512 FWHT rotation across primary (wq_b) and optional sibling
+// (indexer.wq_b) for rows > 16. Skips writing the intermediate normed tensor when no downstream
+// reader needs it.
+inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
+    const TrellisLinearEntry* primary, const TrellisLinearEntry* sibling,
+    const array& x, const array& norm_weight, float eps,
+    bool need_normed_fallback = false) {
+    if (primary == nullptr || !mx::metal::is_nax_available() || !prefill_tile_aligned(*primary) ||
+        !rms_norm_rotate_512_supported(*primary, x, norm_weight)) {
+        return std::nullopt;
+    }
+    const int rows = x.shape(0);
+    const bool sibling_shares_rot = sibling != nullptr &&
+                                    same_input_signs(*primary, *sibling) &&
+                                    prefill_tile_aligned(*sibling);
+    const bool emit_normed = need_normed_fallback || (sibling != nullptr && !sibling_shares_rot);
+
+    auto run_rot512 = [&]() {
+        return emit_normed ? rms_norm_rotate_512<true>(*primary, x, norm_weight, eps)
+                           : rms_norm_rotate_512<false>(*primary, x, norm_weight, eps);
+    };
+    auto run_rot512_int8 = [&]() {
+        return emit_normed ? rms_norm_rotate_512_quant_g128<true>(*primary, x, norm_weight, eps)
+                           : rms_norm_rotate_512_quant_g128<false>(*primary, x, norm_weight, eps);
+    };
+
+    if (rows <= nax_group_max_rows && sibling_shares_rot &&
+        nax_rows_supported(*primary) && nax_rows_supported(*sibling)) {
+        auto fused = run_rot512();
+        std::optional<array> normed;
+        if (emit_normed) normed.emplace(std::move(fused[2]));
+        const std::vector<array> rotated{std::move(fused[0]), std::move(fused[1])};
+        if (nax_sibling_stacking_enabled() && primary->code == sibling->code) {
+            const std::array<const TrellisLinearEntry*, 2> pair{primary, sibling};
+            if (auto grouped = nax_rows_group(pair, x, &rotated)) {
+                return RmsNormProject512Result{
+                    std::move(normed), std::move((*grouped)[0]), std::move((*grouped)[1])};
+            }
+        }
+        array proj0 = dense_prefill_nax(*primary, rotated, rows);
+        array proj1 = dense_prefill_nax(*sibling, rotated, rows);
+        return RmsNormProject512Result{std::move(normed), std::move(proj0), std::move(proj1)};
+    }
+
+    const bool use_int8 = sibling_shares_rot
+        ? (prefill_int8_should_run(*primary) && prefill_int8_should_run(*sibling))
+        : prefill_int8_should_run(*primary);
+    if (use_int8) {
+        auto fused = run_rot512_int8();
+        std::optional<array> normed;
+        if (emit_normed) normed.emplace(std::move(fused[3]));
+        const std::vector<array> quantized{std::move(fused[0]), std::move(fused[1]), std::move(fused[2])};
+        array proj0 = dense_prefill_int8_nax(*primary, quantized, rows);
+        std::optional<array> proj1;
+        if (sibling_shares_rot) {
+            proj1.emplace(dense_prefill_int8_nax(*sibling, quantized, rows));
+        }
+        return RmsNormProject512Result{std::move(normed), std::move(proj0), std::move(proj1)};
+    }
+    auto fused = run_rot512();
+    std::optional<array> normed;
+    if (emit_normed) normed.emplace(std::move(fused[2]));
+    const std::vector<array> rotated{std::move(fused[0]), std::move(fused[1])};
+    array proj0 = dense_prefill_nax(*primary, rotated, rows);
+    std::optional<array> proj1;
+    if (sibling_shares_rot) {
+        proj1.emplace(dense_prefill_nax(*sibling, rotated, rows));
+    }
+    return RmsNormProject512Result{std::move(normed), std::move(proj0), std::move(proj1)};
 }
 
 } // namespace trellis

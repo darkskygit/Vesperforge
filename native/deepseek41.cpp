@@ -816,18 +816,22 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }
     const Array& q_norm_w = model.weights.get(ap + ".q_norm.weight");
     const auto* wq_b_tr = model.weights.trellis_linear(ap + ".wq_b");
+    const auto* idx_wq_b_tr = (need_indexer_query && wq_b_tr != nullptr)
+                                  ? model.weights.trellis_linear(ap + ".indexer.wq_b")
+                                  : nullptr;
     Array qr_all(0.0f);
     std::optional<Array> q_flat;
     std::optional<Array> iq_proj_opt;
-    if (auto fused = trellis::try_rms_norm_project_prefill_512(
-            wq_b_tr, wq_a_out, q_norm_w, cfg.norm_eps)) {
-        qr_all = std::move(fused->first);
-        q_flat = std::move(fused->second);
+    if (auto fused = trellis::try_rms_norm_project_512(
+            wq_b_tr, idx_wq_b_tr, wq_a_out, q_norm_w, cfg.norm_eps,
+            need_indexer_query && idx_wq_b_tr == nullptr)) {
+        if (fused->normed) {
+            qr_all = std::move(*fused->normed);
+        }
+        q_flat = std::move(fused->primary);
+        iq_proj_opt = std::move(fused->sibling);
     } else {
         qr_all = rms_norm(wq_a_out, q_norm_w, cfg.norm_eps);
-        const auto* idx_wq_b_tr = (need_indexer_query && wq_b_tr != nullptr)
-                                      ? model.weights.trellis_linear(ap + ".indexer.wq_b")
-                                      : nullptr;
         if (wq_b_tr != nullptr && idx_wq_b_tr != nullptr) {
             const std::array<const TrellisLinearEntry*, 2> sibs{wq_b_tr, idx_wq_b_tr};
             auto outs = trellis::project_siblings(sibs, qr_all);
@@ -2747,6 +2751,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_nax_prefill_preunpack;
     uint64_t saved_trellis_prefill_int8;
     uint64_t saved_trellis_prefill_int8_preunpack;
+    uint64_t saved_trellis_rms_norm_rot512;
     uint64_t saved_moe_w2_union;
     uint64_t saved_moe_w2_compact;
     decltype(moe_gate_four_row_calls) saved_gate_four_row;
@@ -2770,6 +2775,7 @@ struct RestorePrewarmCalls {
           saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls),
           saved_trellis_prefill_int8(trellis::prefill_int8_calls),
           saved_trellis_prefill_int8_preunpack(trellis::prefill_int8_preunpack_calls),
+          saved_trellis_rms_norm_rot512(trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed)),
           saved_moe_w2_union(moe_fused::w2_union_calls),
           saved_moe_w2_compact(moe_fused::w2_compact_calls),
           saved_gate_four_row(moe_gate_four_row_calls),
@@ -2795,6 +2801,7 @@ struct RestorePrewarmCalls {
         trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
         trellis::prefill_int8_calls = saved_trellis_prefill_int8;
         trellis::prefill_int8_preunpack_calls = saved_trellis_prefill_int8_preunpack;
+        trellis::rms_norm_rot512_hits.store(saved_trellis_rms_norm_rot512, std::memory_order_relaxed);
         moe_gate_four_row_calls = saved_gate_four_row;
         moe_gate_single_pass_calls = saved_gate_single_pass;
     }
@@ -3632,6 +3639,28 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     const std::string ap = model.key("mtp." + std::to_string(s)) + ".attn";
                     warm_sibling_pair(weights.trellis_linear(ap + ".wq_a"),
                                       weights.trellis_linear(ap + ".wkv"));
+                }
+            }
+        }
+        if (has_nax && cfg.q_lora_rank == 1536) {
+            std::set<std::pair<mx::Dtype, bool>> warmed_q_norm_rot512;
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const std::string ap = model.layer_key(layer) + ".attn";
+                const auto* wq_b_tr = weights.trellis_linear(ap + ".wq_b");
+                if (!wq_b_tr) continue;
+                const bool is_idx = cfg.compress_ratio(layer) > 0 && cfg.is_index_source(layer);
+                const auto* idx_wq_b_tr = is_idx ? weights.trellis_linear(ap + ".indexer.wq_b") : nullptr;
+                const bool need_normed_fallback =
+                    is_idx && (idx_wq_b_tr == nullptr || !trellis::same_input_signs(*wq_b_tr, *idx_wq_b_tr));
+                const Array& q_norm_w = weights.get(ap + ".q_norm.weight");
+                if (warmed_q_norm_rot512.emplace(q_norm_w.dtype(), need_normed_fallback).second) {
+                    if (auto fused = trellis::try_rms_norm_project_512(
+                            wq_b_tr, idx_wq_b_tr, zeros_for(24, 1536), q_norm_w, cfg.norm_eps,
+                            is_idx && idx_wq_b_tr == nullptr)) {
+                        if (fused->normed) roots.push_back(std::move(*fused->normed));
+                        roots.push_back(std::move(fused->primary));
+                        if (fused->sibling) roots.push_back(std::move(*fused->sibling));
+                    }
                 }
             }
         }

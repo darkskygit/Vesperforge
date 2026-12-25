@@ -10999,10 +10999,10 @@ void test_trellis_trunk_sibling_stacking_zero_ulp() {
         }
     };
 
-    auto build_sibling_model = [](bool trellis_compressor, uint32_t seed) {
+    auto build_sibling_model = [](bool trellis_compressor, uint32_t seed, int q_lora_rank = 128) {
         auto cfg = Config::mini_4();
         cfg.hidden_size = 128;
-        cfg.q_lora_rank = 128;
+        cfg.q_lora_rank = q_lora_rank;
         cfg.num_heads = 8;
         cfg.head_dim = 128;
         cfg.rope_head_dim = 64;
@@ -11051,8 +11051,9 @@ void test_trellis_trunk_sibling_stacking_zero_ulp() {
             } else {
                 std::vector<uint32_t> isign(static_cast<size_t>(k / 32));
                 for (auto& s : isign) s = rng();
+                const int rot_in = (k == 1536) ? 512 : 128;
                 insert_tensor(model.weights, key + ".tq_isign",
-                              Array(isign.data(), mx::Shape{k / 128, 4}, mx::uint32));
+                              Array(isign.data(), mx::Shape{k / rot_in, rot_in / 32}, mx::uint32));
             }
             insert_tensor(model.weights, key + ".tq_osign",
                           Array(osign.data(), mx::Shape{n / 128, 4}, mx::uint32));
@@ -11119,8 +11120,10 @@ void test_trellis_trunk_sibling_stacking_zero_ulp() {
         const size_t active_before = mx::get_active_memory();
         const uint64_t saved_grp = vf::trellis::nax_sibling_group_calls;
         const uint64_t saved_rot = vf::trellis::nax_shared_rotate_calls;
+        const uint64_t saved_r512 = vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed);
         vf::trellis::nax_sibling_group_calls = 53u;
         vf::trellis::nax_shared_rotate_calls = 59u;
+        vf::trellis::rms_norm_rot512_hits.store(61u, std::memory_order_relaxed);
         const auto stats = prewarm_decode(full_model);
         require_true(stats.dispatches == first_stats.dispatches,
                      "sibling model prewarm_decode dispatch count must be deterministic");
@@ -11128,10 +11131,13 @@ void test_trellis_trunk_sibling_stacking_zero_ulp() {
                      "prewarm_decode must restore trellis::nax_sibling_group_calls");
         require_true(vf::trellis::nax_shared_rotate_calls == 59u,
                      "prewarm_decode must restore trellis::nax_shared_rotate_calls");
+        require_true(vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed) == 61u,
+                     "prewarm_decode must restore trellis::rms_norm_rot512_hits");
         require_true(mx::get_active_memory() <= active_before,
                      "sibling model prewarm_decode must not leak GPU memory");
         vf::trellis::nax_sibling_group_calls = saved_grp;
         vf::trellis::nax_shared_rotate_calls = saved_rot;
+        vf::trellis::rms_norm_rot512_hits.store(saved_r512, std::memory_order_relaxed);
     }
 
     // 2. End-to-end prefill across rows={1, 3, 6, 16, 64} (covers NaxRowsGroupPrimitive and all_prefill).
@@ -11522,6 +11528,72 @@ void test_trellis_trunk_sibling_stacking_zero_ulp() {
                 return out[0];
             };
             bit_eq(run_aff("0"), run_aff("1"), "oQ4e affine control parity");
+        }
+    }
+
+    // 7. End-to-end DS-V4.1 K=1536 ROT=512 fused q_norm + (wq_b, indexer.wq_b) sibling reuse
+    //    and dead qr_all elimination (L0 SWA + L1..L3 Indexer) across rows={24, 33}.
+    {
+        auto model_1536 = build_sibling_model(true, 9223u, 1536);
+        const auto& cfg_1536 = model_1536.config;
+        struct ScopedQNormRotEnv {
+            std::optional<std::string> prev;
+            explicit ScopedQNormRotEnv(const char* v) {
+                if (const char* cur = std::getenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512")) prev = cur;
+                setenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", v, 1);
+            }
+            ~ScopedQNormRotEnv() {
+                if (prev) setenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", prev->c_str(), 1);
+                else unsetenv("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512");
+            }
+        };
+        if (has_nax) {
+            size_t off_dispatches = 0;
+            {
+                ScopedQNormRotEnv qnorm_off("0");
+                off_dispatches = prewarm_decode(model_1536).dispatches;
+            }
+            ScopedQNormRotEnv qnorm_on("1");
+            const uint64_t saved_r512 = vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+            vf::trellis::rms_norm_rot512_hits.store(67u, std::memory_order_relaxed);
+            const auto on_stats = prewarm_decode(model_1536);
+            require_true(on_stats.dispatches > off_dispatches,
+                         "K=1536 prewarm_decode must dispatch try_rms_norm_project_512 when enabled");
+            require_true(vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed) == 67u,
+                         "K=1536 prewarm_decode must restore trellis::rms_norm_rot512_hits after real hit");
+            vf::trellis::rms_norm_rot512_hits.store(saved_r512, std::memory_order_relaxed);
+        }
+        for (const int rows : {24, 33}) {
+            std::vector<int32_t> toks(static_cast<size_t>(rows));
+            for (int i = 0; i < rows; ++i) toks[static_cast<size_t>(i)] = (i * 19 + 3) % cfg_1536.vocab_size;
+            auto run_1536 = [&](const char* qnorm_env, uint64_t& d_r512, uint64_t& d_grp) {
+                ScopedSibEnv sib_on("1");
+                ScopedQNormRotEnv qnorm(qnorm_env);
+                Session s(cfg_1536, 96);
+                std::vector<Session*> lanes{&s};
+                std::vector<Array> out;
+                const uint64_t h0 = vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed);
+                const uint64_t g0 = vf::trellis::nax_sibling_group_calls;
+                forward_prefill_cohort(model_1536, lanes, {{toks, {}, true, false, true}}, nullptr,
+                                       vf::precision::exact, false, out);
+                mx::eval(out[0]);
+                d_r512 = vf::trellis::rms_norm_rot512_hits.load(std::memory_order_relaxed) - h0;
+                d_grp = vf::trellis::nax_sibling_group_calls - g0;
+                return out[0];
+            };
+            uint64_t off_h = 0, off_g = 0, on_h = 0, on_g = 0;
+            const Array ref = run_1536("0", off_h, off_g);
+            const Array got = run_1536("1", on_h, on_g);
+            require_true(off_h == 0u, "VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512=0 must record 0 hits");
+            if (has_nax) {
+                // 4 layers (1 SWA + 3 Indexer) all hit fused rms_norm_rot512.
+                require_true(on_h == 4u, "expected 4 fused rms_norm_rot512 hits for rows=" + std::to_string(rows));
+                if (rows == 24) {
+                    // rows=24 stacks 4 x_attn + 3 (wq_b, indexer.wq_b) = 7 NaxRowsGroupPrimitive launches.
+                    require_true(on_g == 7u, "rows=24 fused q_norm must stack all 3 indexer sibling pairs");
+                }
+            }
+            bit_eq(ref, got, "DS-V4.1 K=1536 fused q_norm sibling reuse rows=" + std::to_string(rows));
         }
     }
 
