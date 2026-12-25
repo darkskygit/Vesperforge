@@ -237,7 +237,43 @@ inline Array ple_project(const Weights& weights, const std::string& layer_prefix
                          std::span<const uint32_t> tokens, uint32_t eos,
                          std::span<const Lane> lanes, const ple_detail::MappedSource& source,
                          bool exact) {
+    if (lanes.empty()) {
+        return x;
+    }
     const auto prefix = layer_prefix + ".ple.";
+    const int width = static_cast<int>(lanes.size());
+    if (width >= 2 && width <= ple_detail::max_batch_lanes && ple_detail::batch_single_pass_enabled()) {
+        std::array<PleCache*, ple_detail::max_batch_lanes> caches{};
+        for (int n = 0; n < width; ++n) {
+            caches[n] = lanes[n].ple;
+        }
+        const std::span<PleCache* const> cache_span(caches.data(), width);
+        std::array<std::array<uint32_t, 2>, ple_detail::max_batch_lanes> histories{};
+        Array embedded(0.0f);
+        if (auto batch = ple_detail::prepare_batch(weights, prefix, tokens, eos, cache_span, source)) {
+            embedded = std::move(batch->embedded);
+            histories = batch->token_histories;
+        } else {
+            embedded = concat_lanes(lanes, [&](int n, const Lane& lane) {
+                auto step = ple_detail::prepare(weights, prefix, tokens.subspan(n, 1), eos,
+                                                *lane.ple, source, true);
+                histories[n] = step.token_history;
+                return std::move(step.embedded);
+            });
+        }
+        const auto keys = weights.linear(embedded, prefix + "key_proj", exact);
+        const auto values = weights.linear(embedded, prefix + "value_proj", exact);
+        if (auto fused = ple_detail::apply_batch_single_pass(
+                weights, prefix, x, keys, values, cache_span,
+                std::span<const std::array<uint32_t, 2>>(histories.data(), width))) {
+            return std::move(*fused);
+        }
+        using attention_detail::projection_row;
+        return concat_lanes(lanes, [&](int n, const Lane& lane) {
+            return ple_detail::apply(weights, prefix, projection_row(x, n), projection_row(keys, n),
+                                     projection_row(values, n), *lane.ple, histories[n]);
+        });
+    }
     std::vector<ple_detail::Step> steps;
     steps.reserve(lanes.size());
     auto embedded = concat_lanes(lanes, [&](int n, const Lane& lane) {
