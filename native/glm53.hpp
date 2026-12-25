@@ -236,6 +236,11 @@ inline std::array<std::optional<bool>, 16>& select_decode_qualified_cache() {
     return qualified;
 }
 
+inline std::array<std::optional<bool>, 8>& select_decode_batch_qualified_cache() {
+    static thread_local std::array<std::optional<bool>, 8> qualified;
+    return qualified;
+}
+
 inline bool& prewarm_decode_done() {
     static thread_local bool done = false;
     return done;
@@ -244,6 +249,7 @@ inline bool& prewarm_decode_done() {
 inline void purge_tls_caches() {
     fp32_weight_cache().clear();
     select_decode_qualified_cache().fill(std::nullopt);
+    select_decode_batch_qualified_cache().fill(std::nullopt);
     prewarm_decode_done() = false;
 }
 
@@ -1945,8 +1951,432 @@ struct FastSelectCounts {
     uint64_t probes = 0;
     uint64_t disabled = 0;
     uint64_t calls = 0;
+    uint64_t batch_probes = 0;
+    uint64_t batch_disabled = 0;
+    uint64_t batch_calls = 0;
 };
 inline thread_local FastSelectCounts fast_select_counts;
+
+// Multi-lane head-tiled pool scoring over W in {2, 3, 4} independent pool banks in one dispatch
+// (8 Metal buffer slots <= 31). grid.z carries the batch lane; each threadgroup covers P pools
+// for all ROWS rows of that lane and skips past the lane's pool count without reading device memory.
+inline Array decode_pool_scores_heads_batch(const Array& q, const Array& weights,
+                                            std::span<const Array* const> banks,
+                                            const Array& bounds, int rows_per_lane, int max_pools,
+                                            int stage = -1, int pools_per_group = 0) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_scores_heads_batch",
+        {"query", "weights", "bank0", "bank1", "bank2", "bank3", "bounds"}, {"scores"}, R"metal(
+        #pragma clang fp contract(off)
+        constexpr int D = 128, PAD = D + 1;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+        constexpr uint threads = 4 * ROWS * 32;
+        const int batch_lane = int(threadgroup_position_in_grid.z);
+        const int pools = bounds[batch_lane * 4 + 2];
+        const int stride = bounds[batch_lane * 4 + 3];
+        const int first = int(threadgroup_position_in_grid.x) * P;
+        if (first >= pools) {
+            return;
+        }
+        const device B* bank = batch_lane == 0 ? bank0
+                             : batch_lane == 1 ? bank1
+                             : batch_lane == 2 ? bank2 : bank3;
+        const device T* q_lane = query + size_t(batch_lane * ROWS) * (32 * D);
+        const device T* w_lane = weights + size_t(batch_lane * ROWS) * 32;
+        device T* s_lane = scores + size_t(batch_lane * ROWS) * size_t(stride);
+        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
+        threadgroup B keys[STAGE ? P * PAD : 1];
+        threadgroup float dots[ROWS * 32][P];
+
+        if (STAGE) {
+            for (uint i = tid; i < uint(P * D); i += threads) {
+                const int pool = first + int(i / D);
+                keys[(i / D) * PAD + i % D] = pool < pools ? bank[size_t(pool) * D + i % D] : B(0);
+            }
+        }
+        const uint row = group / 4;
+        const uint heads = (group % 4) * 8;
+        simdgroup_matrix<float, 8, 8> queries[16];
+        for (int tile = 0; tile < 16; ++tile) {
+            const device T* input = q_lane + (row * 32 + heads + fragment_row) * D
+                + tile * 8 + fragment_col;
+            const float2 values = float2(float(input[0]), float(input[1]));
+            reinterpret_cast<thread float2&>(queries[tile].thread_elements()) = values;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int block = 0; block < P / 8; ++block) {
+            simdgroup_matrix<float, 8, 8> acc(0.0f);
+            for (int tile = 0; tile < 16; ++tile) {
+                float2 values(0.0f);
+                if (STAGE) {
+                    const threadgroup B* key = keys + (block * 8 + fragment_col) * PAD
+                        + tile * 8 + fragment_row;
+                    values = float2(float(key[0]), float(key[PAD]));
+                } else {
+                    for (int c = 0; c < 2; ++c) {
+                        const int pool = first + block * 8 + int(fragment_col) + c;
+                        if (pool < pools) {
+                            values[c] = float(bank[size_t(pool) * D + tile * 8 + fragment_row]);
+                        }
+                    }
+                }
+                simdgroup_matrix<float, 8, 8> k;
+                reinterpret_cast<thread float2&>(k.thread_elements()) = values;
+                simdgroup_multiply_accumulate(acc, queries[tile], k, acc);
+            }
+            const float2 values = reinterpret_cast<thread float2&>(acc.thread_elements());
+            dots[row * 32 + heads + fragment_row][block * 8 + fragment_col] = values[0];
+            dots[row * 32 + heads + fragment_row][block * 8 + fragment_col + 1] = values[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(ROWS * P)) {
+            const uint r = tid / P;
+            const uint col = tid % P;
+            if (first + int(col) < pools) {
+                float sum = 0.0f;
+                for (int head = 0; head < 32; ++head) {
+                    const float dot = dots[r * 32 + head][col];
+                    const float positive = isnan(dot) ? dot : max(dot, 0.0f);
+                    sum += positive * float(w_lane[r * 32 + head]);
+                }
+                s_lane[size_t(r) * size_t(stride) + first + col] = T(sum);
+            }
+        }
+        )metal", "#include <metal_simdgroup_matrix>\n");
+    const size_t width = banks.size();
+    const int total_rows = static_cast<int>(width) * rows_per_lane;
+    const bool staged = stage < 0 ? decode_head_tiles_stage : stage != 0;
+    const int limit = (staged ? 32 : 64) / (rows_per_lane <= 2 ? rows_per_lane : 4);
+    const int per_group = std::min(pools_per_group > 0 ? pools_per_group
+                                                       : decode_head_tiles_pools, limit);
+    const Array& b0 = *banks[0];
+    const Array& b1 = *banks[1];
+    const Array& b2 = width > 2 ? *banks[2] : b0;
+    const Array& b3 = width > 3 ? *banks[3] : b0;
+    return kernel({q, weights, b0, b1, b2, b3, bounds}, {{total_rows, max_pools}}, {q.dtype()},
+                  {((max_pools + per_group - 1) / per_group) * 128 * rows_per_lane, 1,
+                   static_cast<int>(width)},
+                  {128 * rows_per_lane, 1, 1},
+                  {{"T", q.dtype()}, {"B", b0.dtype()}, {"ROWS", rows_per_lane},
+                   {"P", per_group}, {"STAGE", staged}},
+                  std::nullopt, false, {})[0];
+}
+
+// Multi-lane top-512 radix pool index selection (3 Metal buffer slots <= 31).
+// grid.z carries global_row = lane * ROWS + row_in_lane; shorter lanes scan only their own
+// pools without touching padded score columns.
+inline Array decode_pool_indices_batch(const Array& scores, const Array& bounds,
+                                       int width, int rows_per_lane) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_decode_pool_indices_batch", {"scores", "bounds"}, {"ids"}, R"metal(
+        constexpr int threads = 1024;
+        const int tid = int(thread_position_in_threadgroup.x);
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int global_row = int(threadgroup_position_in_grid.z);
+        const int batch_lane = global_row / ROWS;
+        const int row_in_lane = global_row % ROWS;
+        const int past = bounds[batch_lane * 4 + 0];
+        const int context = bounds[batch_lane * 4 + 1];
+        const int bank_pools = bounds[batch_lane * 4 + 2];
+        const int score_stride = bounds[batch_lane * 4 + 3];
+        const int end = past + row_in_lane + 1;
+        const int pools = min(end / 4, bank_pools);
+        const device T* score = scores + size_t(global_row) * size_t(score_stride);
+        device int* out = ids + size_t(global_row) * 2051;
+        threadgroup atomic_uint histogram[256];
+        threadgroup uint cutoff, remaining;
+        threadgroup uint tie_offsets[32], hit_offsets[32];
+
+        const int width = (pools + threads - 1) / threads;
+        const int start = tid * width;
+        const int stop = min(start + width, pools);
+        const auto order_key = [](T value) {
+            const ushort bits = as_type<ushort>(value);
+            if ((bits & 0x7fffu) == 0u) return 0x8000u;
+            if (isnan(float(value))) return 0u;
+            return (bits & 0x8000u) ? ((~uint(bits)) & 0xffffu) : (uint(bits) | 0x8000u);
+        };
+
+        uint prefix = 0;
+        uint need = 512;
+        for (int shift = 8; shift >= 0; shift -= 8) {
+            if (tid < 256) {
+                atomic_store_explicit(&histogram[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = start; i < stop; ++i) {
+                const uint key = order_key(score[i]);
+                if (shift == 8 || (key >> 8) == (prefix >> 8)) {
+                    atomic_fetch_add_explicit(&histogram[(key >> shift) & 255u],
+                                              1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (group == 0) {
+                uint bins[8];
+                uint total = 0;
+                for (uint j = 0; j < 8; ++j) {
+                    bins[j] = atomic_load_explicit(&histogram[255 - lane * 8 - j],
+                                                   memory_order_relaxed);
+                    total += bins[j];
+                }
+                uint higher = simd_prefix_exclusive_sum(total);
+                if (higher < need && need <= higher + total) {
+                    for (uint j = 0; j < 8; ++j) {
+                        if (need <= higher + bins[j]) {
+                            cutoff = prefix | ((255u - lane * 8 - j) << shift);
+                            remaining = need - higher;
+                            break;
+                        }
+                        higher += bins[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix = cutoff;
+            need = remaining;
+        }
+
+        uint ties = 0, higher = 0;
+        for (int i = start; i < stop; ++i) {
+            const uint key = order_key(score[i]);
+            ties += uint(key == prefix);
+            higher += uint(key > prefix);
+        }
+        uint tie_rank = simd_prefix_exclusive_sum(ties);
+        if (lane == 31) tie_offsets[group] = tie_rank + ties;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const uint before = simd_prefix_exclusive_sum(tie_offsets[lane]);
+            tie_offsets[lane] = before;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tie_rank += tie_offsets[group];
+        const uint hits = higher + min(ties, need - min(need, tie_rank));
+        uint slot = simd_prefix_exclusive_sum(hits);
+        if (lane == 31) hit_offsets[group] = slot + hits;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const uint before = simd_prefix_exclusive_sum(hit_offsets[lane]);
+            hit_offsets[lane] = before;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        slot += hit_offsets[group];
+
+        for (int i = start; i < stop; ++i) {
+            const uint key = order_key(score[i]);
+            if (key > prefix || (key == prefix && tie_rank++ < need)) {
+                for (int j = 0; j < 4; ++j) out[slot * 4 + j] = i * 4 + j;
+                ++slot;
+            }
+        }
+        if (tid < 3) {
+            const int tail = (end / 4) * 4 + tid;
+            out[2048 + tid] = tail < end && tail < context ? tail : -1;
+        }
+        )metal");
+    const int total_rows = width * rows_per_lane;
+    return kernel({scores, bounds}, {{total_rows, pool_budget * pool_width + 3}},
+                  {mx::int32}, {1024, 1, total_rows}, {1024, 1, 1},
+                  {{"T", scores.dtype()}, {"ROWS", rows_per_lane}}, std::nullopt, false, {})[0];
+}
+
+inline Array fast_decode_select_batch(const Array& q, const Array& weights,
+                                      std::span<const Array* const> banks,
+                                      std::span<const int> pasts,
+                                      std::span<const int> contexts,
+                                      int rows_per_lane) {
+    const size_t width = banks.size();
+    int max_pools = 0;
+    for (size_t l = 0; l < width; ++l) {
+        max_pools = std::max(max_pools, banks[l]->shape(0));
+    }
+    std::array<int32_t, 16> bounds_host{};
+    for (size_t l = 0; l < width; ++l) {
+        bounds_host[l * 4 + 0] = pasts[l];
+        bounds_host[l * 4 + 1] = contexts[l];
+        bounds_host[l * 4 + 2] = banks[l]->shape(0);
+        bounds_host[l * 4 + 3] = max_pools;
+    }
+    const Array bounds(bounds_host.data(), {16}, mx::int32);
+    auto scores = decode_pool_scores_heads_batch(q, weights, banks, bounds, rows_per_lane, max_pools);
+    return decode_pool_indices_batch(scores, bounds, static_cast<int>(width), rows_per_lane);
+}
+
+inline bool probe_decode_pool_selection_batch(int rows_per_lane, mx::Dtype bank_dtype) {
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::default_device());
+        struct StreamDrainGuard {
+            mx::Stream s;
+            ~StreamDrainGuard() noexcept {
+                try {
+                    mx::synchronize(s);
+                } catch (...) {
+                }
+            }
+        } drain{stream};
+        const mx::StreamContext scope(stream);
+        constexpr int lanes = 4;
+        const std::array<int, lanes> pool_counts{pool_budget + 1, pool_budget + 3,
+                                                 pool_budget + 5, pool_budget + 8};
+        const std::array<int, lanes> pasts{pool_budget * pool_width,
+                                           (pool_budget + 2) * pool_width + 1,
+                                           (pool_budget + 4) * pool_width + 2,
+                                           (pool_budget + 7) * pool_width + 3};
+        const std::array<int, lanes> contexts{pasts[0] + rows_per_lane, pasts[1] + rows_per_lane,
+                                              pasts[2] + rows_per_lane, pasts[3] + rows_per_lane};
+        const int total_rows = lanes * rows_per_lane;
+        auto probe_q = mx::astype(
+            mx::random::normal({total_rows, index_heads, index_dim}, mx::float32, 0.f, 1.f,
+                               mx::random::key(0x676c7041u)),
+            mx::bfloat16);
+        auto probe_weights = mx::astype(
+            mx::random::normal({total_rows, index_heads}, mx::float32, 0.f, 1.f,
+                               mx::random::key(0x676c7042u)),
+            mx::bfloat16);
+        std::vector<Array> bank_storage;
+        bank_storage.reserve(lanes);
+        std::array<const Array*, lanes> banks{};
+        for (int l = 0; l < lanes; ++l) {
+            auto b = mx::random::normal({pool_counts[l], index_dim}, mx::float32, 0.f, 1.f,
+                                        mx::random::key(0x676c7043u + static_cast<uint64_t>(l)));
+            if (bank_dtype == mx::bfloat16) {
+                b = mx::astype(b, mx::bfloat16);
+            }
+            bank_storage.push_back(std::move(b));
+        }
+        for (int l = 0; l < lanes; ++l) {
+            banks[l] = &bank_storage[l];
+        }
+        auto candidate = fast_decode_select_batch(probe_q, probe_weights, banks, pasts, contexts,
+                                                  rows_per_lane);
+        std::vector<Array> ref_parts;
+        ref_parts.reserve(lanes);
+        for (int l = 0; l < lanes; ++l) {
+            const int r0 = l * rows_per_lane;
+            const int r1 = r0 + rows_per_lane;
+            ref_parts.push_back(select(
+                mx::slice(probe_q, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                row_slice(probe_weights, r0, r1), fp32(bank_storage[l]),
+                pasts[l], rows_per_lane, contexts[l]));
+        }
+        auto expected = mx::concatenate(std::move(ref_parts), 0);
+        if (!mx::array_equal(candidate, expected).item<bool>()) {
+            return false;
+        }
+        // Raw score bits must match row-tiled decode_pool_scores per lane.
+        const int max_pools = pool_counts.back();
+        std::array<int32_t, 16> bounds_host{};
+        for (int l = 0; l < lanes; ++l) {
+            bounds_host[l * 4 + 0] = pasts[l];
+            bounds_host[l * 4 + 1] = contexts[l];
+            bounds_host[l * 4 + 2] = pool_counts[l];
+            bounds_host[l * 4 + 3] = max_pools;
+        }
+        const Array bounds(bounds_host.data(), {16}, mx::int32);
+        auto batch_scores = decode_pool_scores_heads_batch(
+            probe_q, probe_weights, banks, bounds, rows_per_lane, max_pools);
+        for (int l = 0; l < lanes; ++l) {
+            const int r0 = l * rows_per_lane;
+            const int r1 = r0 + rows_per_lane;
+            auto got = mx::view(mx::slice(batch_scores, {r0, 0}, {r1, pool_counts[l]}), mx::uint16);
+            auto ref = mx::view(decode_pool_scores(
+                mx::slice(probe_q, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                row_slice(probe_weights, r0, r1), fp32(bank_storage[l])), mx::uint16);
+            if (!mx::array_equal(got, ref).item<bool>()) {
+                return false;
+            }
+        }
+        // Cutoff tie across all lanes must preserve lower-index tie order.
+        auto ties = mx::zeros({total_rows, max_pools}, probe_q.dtype());
+        auto tied_ids = decode_pool_indices_batch(ties, bounds, lanes, rows_per_lane);
+        std::vector<Array> tie_parts;
+        tie_parts.reserve(lanes);
+        for (int l = 0; l < lanes; ++l) {
+            auto tl = mx::zeros({rows_per_lane, pool_counts[l]}, probe_q.dtype());
+            auto chosen = columns(mx::argpartition(tl, pool_budget - 1, -1), 0, pool_budget);
+            auto end = mx::arange(pasts[l] + 1, pasts[l] + rows_per_lane + 1, mx::int32);
+            auto complete = mx::floor_divide(end, Array(pool_width));
+            tie_parts.push_back(expand_pool_indices(
+                chosen, chosen < mx::expand_dims(complete, 1),
+                end, complete, pool_counts[l], pool_budget, rows_per_lane, contexts[l]));
+        }
+        return mx::array_equal(tied_ids, mx::concatenate(std::move(tie_parts), 0)).item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// Batched multi-lane sparse pool selector for W in {2, 3, 4} full-sparse lanes.
+// VESPERFORGE_GLM_BATCH_SPARSE_SELECT=0 falls back to per-lane select_decode (A/B ablation).
+inline std::optional<Array> select_decode_batch(const Array& q, const Array& weights,
+                                                std::span<const Array* const> banks,
+                                                std::span<const int> pasts,
+                                                std::span<const int> contexts,
+                                                int rows_per_lane) {
+    const size_t width = banks.size();
+    if (!glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_FAST_SELECT", true) ||
+        !glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_BATCH_SPARSE_SELECT", true) ||
+        !decode_head_tiles() || mx::default_device() != mx::Device::gpu ||
+        width < 2 || width > 4 || pasts.size() != width || contexts.size() != width ||
+        rows_per_lane < 1 || rows_per_lane > 4 ||
+        q.ndim() != 3 || q.shape(0) != static_cast<int>(width) * rows_per_lane ||
+        q.shape(1) != index_heads || q.shape(2) != index_dim ||
+        q.dtype() != mx::bfloat16 || weights.ndim() != 2 ||
+        weights.shape(0) != q.shape(0) || weights.shape(1) != index_heads ||
+        weights.dtype() != q.dtype()) {
+        return std::nullopt;
+    }
+    if (!banks[0]) {
+        return std::nullopt;
+    }
+    const mx::Dtype bank_dtype = banks[0]->dtype();
+    if (bank_dtype != mx::float32 && bank_dtype != mx::bfloat16) {
+        return std::nullopt;
+    }
+    for (size_t l = 0; l < width; ++l) {
+        if (!banks[l] || banks[l]->dtype() != bank_dtype || banks[l]->ndim() != 2 ||
+            banks[l]->shape(1) != index_dim || banks[l]->shape(0) < pool_budget ||
+            (pasts[l] + 1) / pool_width < pool_budget ||
+            pasts[l] + rows_per_lane > contexts[l]) {
+            return std::nullopt;
+        }
+    }
+    auto& available =
+        select_decode_batch_qualified_cache()[(rows_per_lane - 1) * 2 + (bank_dtype == mx::bfloat16)];
+    if (!available) {
+        ++fast_select_counts.batch_probes;
+        available = probe_decode_pool_selection_batch(rows_per_lane, bank_dtype);
+        fast_select_counts.batch_disabled += !*available;
+    }
+    if (!*available) {
+        return std::nullopt;
+    }
+    ++fast_select_counts.batch_calls;
+    auto fast = fast_decode_select_batch(q, weights, banks, pasts, contexts, rows_per_lane);
+    if (!glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_VERIFY_FAST_SELECT", false)) {
+        return fast;
+    }
+    std::vector<Array> ref_parts;
+    ref_parts.reserve(width);
+    for (size_t l = 0; l < width; ++l) {
+        const int r0 = static_cast<int>(l) * rows_per_lane;
+        const int r1 = r0 + rows_per_lane;
+        ref_parts.push_back(select(
+            mx::slice(q, {r0, 0, 0}, {r1, index_heads, index_dim}),
+            row_slice(weights, r0, r1), fp32(*banks[l]), pasts[l], rows_per_lane, contexts[l]));
+    }
+    if (mx::array_equal(fast, mx::concatenate(std::move(ref_parts), 0)).item<bool>()) {
+        return fast;
+    }
+    available = false;
+    ++fast_select_counts.batch_disabled;
+    return std::nullopt;
+}
 
 // Probed once per row count against stock select() + multi-block tie parity before activation.
 inline Array select_decode(const Array& q, const Array& weights, const Array& bank,
@@ -2063,6 +2493,63 @@ inline Array attend_sparse(const Array& q, const Array& latent, const Array& ind
         output.push_back(std::move(out));
     }
     return mx::concatenate(output,0);
+}
+
+// Batched sparse decode attention across W in {2, 3, 4} all-sparse lanes, writing
+// contiguous [W * rows_per_lane, heads, rank] without per-lane loops or stack/concat.
+inline Array attend_sparse_batch(const Array& q,
+                                 std::span<const Array* const> latents,
+                                 const Array& index_q,
+                                 const Array& index_weights,
+                                 std::span<Rows* const> pool_caches,
+                                 std::span<const int> pasts,
+                                 int rows_per_lane,
+                                 bool defer_sync) {
+    const size_t width = latents.size();
+    std::vector<Array> banks_storage;
+    banks_storage.reserve(width);
+    std::array<const Array*, 4> banks{};
+    std::array<int, 4> contexts{};
+    const bool use_bf16_bank = decode_bf16_bank();
+    const bool persist = persist_decode_pool_scores();
+    for (size_t l = 0; l < width; ++l) {
+        banks_storage.push_back(use_bf16_bank && !pool_caches[l]->float32_backing()
+            ? pool_caches[l]->active()
+            : pool_caches[l]->float32_active(persist));
+        banks[l] = &banks_storage.back();
+        contexts[l] = latents[l]->shape(0);
+    }
+    auto batch_ids = select_decode_batch(
+        index_q, index_weights,
+        std::span<const Array* const>(banks.data(), width),
+        pasts,
+        std::span<const int>(contexts.data(), width),
+        rows_per_lane);
+    Array ids = [&] {
+        if (batch_ids) {
+            return std::move(*batch_ids);
+        }
+        std::vector<Array> parts;
+        parts.reserve(width);
+        for (size_t l = 0; l < width; ++l) {
+            const int r0 = static_cast<int>(l) * rows_per_lane;
+            const int r1 = r0 + rows_per_lane;
+            parts.push_back(select_decode(
+                mx::slice(index_q, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                row_slice(index_weights, r0, r1),
+                banks_storage[l], pasts[l], rows_per_lane, contexts[l]));
+        }
+        return mx::concatenate(std::move(parts), 0);
+    }();
+    auto out = glm_mla_decode_sdpa::run_batch(q, latents, ids, rows_per_lane);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+    if (defer_sync) {
+        glm_schedule::counts.sparse_deferred += width;
+    } else {
+        mx::eval(out);
+        glm_schedule::counts.sparse_sync += width;
+    }
+    return out;
 }
 
 static_assert(glm_sparse_nax::max_long_pools <= glm_prefill_select::max_radix_pools);
@@ -2422,6 +2909,7 @@ inline void prewarm_decode(const Weights& w) {
     struct Guard {
         const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         const uint64_t select_calls = fast_select_counts.calls;
+        const uint64_t select_batch_calls = fast_select_counts.batch_calls;
         const glm_mla_decode_sdpa::Counts sdpa = glm_mla_decode_sdpa::counts;
         const glm_proj::Counts proj = glm_proj::counts;
         const std::array<uint64_t, 33> rows = row_exact_qmv::calls;
@@ -2434,6 +2922,7 @@ inline void prewarm_decode(const Weights& w) {
 
         ~Guard() {
             fast_select_counts.calls = select_calls;
+            fast_select_counts.batch_calls = select_batch_calls;
             glm_mla_decode_sdpa::counts = sdpa;
             const auto probes = glm_proj::counts.probes;
             const auto failures = glm_proj::counts.probe_failures;

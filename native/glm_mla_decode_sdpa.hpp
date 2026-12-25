@@ -23,6 +23,8 @@
 // Switches:
 //   VESPERFORGE_GLM_MLA_DECODE_SDPA=0         stock take + SDPA (A/B ablation);
 //                                             1 forces it on, unset/auto: see enabled()
+//   VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA=0   per-lane decode SDPA instead of batched
+//                                             multi-lane kernel (A/B ablation)
 //   VESPERFORGE_GLM_VERIFY_MLA_DECODE_SDPA=1  check against an FP32 reference and
 //                                             record max |ours - stock| in counts
 
@@ -30,13 +32,16 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vf::glm_mla_decode_sdpa {
 namespace mx = mlx::core;
@@ -60,6 +65,9 @@ struct Counts {
     uint64_t stock_calls = 0;
     uint64_t verified = 0;
     float max_abs_diff = 0.0f;  // largest |ours - stock take + SDPA| seen while verifying
+    uint64_t batch_calls = 0;
+    uint64_t batch_rows = 0;
+    uint64_t batch_stock_calls = 0;
 };
 inline thread_local Counts counts;
 
@@ -88,6 +96,9 @@ inline bool enabled(int count) {
     }
     return count >= auto_min_rows;
 }
+inline bool batch_enabled(int count) {
+    return enabled(count) && env_switch("VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA", true);
+}
 inline bool verify() { return env_switch("VESPERFORGE_GLM_VERIFY_MLA_DECODE_SDPA", false); }
 
 inline bool supports(const Array& q, const Array& latent, const Array& ids) {
@@ -96,6 +107,27 @@ inline bool supports(const Array& q, const Array& latent, const Array& ids) {
         latent.dtype() == q.dtype() && latent.ndim() == 2 && latent.shape(0) >= 1 &&
         latent.shape(1) == width && ids.dtype() == mx::int32 && ids.ndim() == 2 &&
         ids.shape(0) == q.shape(0) && ids.shape(1) >= 1;
+}
+
+inline bool supports_batch(const Array& q, std::span<const Array* const> latents,
+                           const Array& ids, int rows_per_lane) {
+    const size_t lanes = latents.size();
+    if (mx::default_device() != mx::Device::gpu || lanes < 2 || lanes > 4 || rows_per_lane < 1 ||
+        q.dtype() != mx::bfloat16 || q.ndim() != 3 ||
+        q.shape(0) != static_cast<int>(lanes) * rows_per_lane ||
+        q.shape(1) != heads || q.shape(2) != width ||
+        ids.dtype() != mx::int32 || ids.ndim() != 2 ||
+        ids.shape(0) != q.shape(0) || ids.shape(1) < 1) {
+        return false;
+    }
+    for (size_t l = 0; l < lanes; ++l) {
+        const Array* latent = latents[l];
+        if (!latent || latent->dtype() != q.dtype() || latent->ndim() != 2 ||
+            latent->shape(0) < 1 || latent->shape(1) != width) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // The original path, kept bit-for-bit as the fallback and the verifier.
@@ -277,6 +309,187 @@ inline constexpr auto reduce_source = R"metal(
     }
 )metal";
 
+inline constexpr auto partials_batch_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
+    constexpr int D = 512;
+    constexpr int EPT = D / 32;
+    const int block = int(threadgroup_position_in_grid.x);
+    const int head = int(thread_position_in_grid.y);
+    const int global_row = int(threadgroup_position_in_grid.z);
+    const int col = int(thread_index_in_simdgroup) * EPT;
+    const int rows_per_lane = bounds[1];
+    const int keys = bounds[2];
+    const int batch_lane = global_row / rows_per_lane;
+    const int total = bounds[batch_lane * 4 + 0];
+    const device T* latent = batch_lane == 0 ? latent0
+                           : batch_lane == 1 ? latent1
+                           : batch_lane == 2 ? latent2 : latent3;
+    const auto* row_ids = ids + size_t(global_row) * size_t(keys);
+
+    float q[EPT];
+    const device T* qp = queries + (size_t(global_row) * 64 + size_t(head)) * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const PT4 qv = *(const device PT4*)(qp + g * 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[g * 4 + i] = 0.0625f * float(qv[i]);
+        }
+    }
+    float o[EPT] = {0};
+    float max_score = Limits<float>::finite_min;
+    float sum_exp = 0.f;
+
+    for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+        const int next_slot = slot + BLOCKS;
+        const int id0 = row_ids[slot];
+        const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+        const bool use0 = id0 >= 0 && id0 < total;
+        const bool use1 = id1 >= 0 && id1 < total;
+        if (!use0 && !use1) {
+            continue;
+        }
+        const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+        const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+        PT4 k0[4];
+        PT4 k1[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            k0[g] = *(const device PT4*)(p0 + g * 4);
+            k1[g] = *(const device PT4*)(p1 + g * 4);
+        }
+        float s0 = 0.f;
+        float s1 = 0.f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s0 += q[g * 4 + i] * float(k0[g][i]);
+                s1 += q[g * 4 + i] * float(k1[g][i]);
+            }
+        }
+        s0 = simd_sum(s0);
+        s1 = simd_sum(s1);
+        const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+        const float keep = fast::exp(max_score - next);
+        const float a0 = use0 ? fast::exp(s0 - next) : 0.f;
+        const float a1 = use1 ? fast::exp(s1 - next) : 0.f;
+        max_score = next;
+        sum_exp = sum_exp * keep + a0 + a1;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[g * 4 + i] = o[g * 4 + i] * keep + a0 * float(k0[g][i]) + a1 * float(k1[g][i]);
+            }
+        }
+    }
+
+    const size_t partial = (size_t(global_row) * 64 + size_t(head)) * BLOCKS + size_t(block);
+    if (thread_index_in_simdgroup == 0) {
+        sums[partial] = sum_exp;
+        maxs[partial] = max_score;
+    }
+    device float* op = partials + partial * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        *(device packed_float4*)(op + g * 4) =
+            packed_float4(o[g * 4 + 0], o[g * 4 + 1], o[g * 4 + 2], o[g * 4 + 3]);
+    }
+)metal";
+
+// 256-thread split-K reduction across 4 chunks of 128 columns per (row, head).
+// Each threadgroup uses 4.2 KiB of threadgroup memory and preserves the exact
+// 32-lane simd_max / simd_sum reduction order of reduce_source.
+inline constexpr auto reduce_batch_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
+    constexpr int D = 512;
+    constexpr int BN = 32;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const size_t q_offset = threadgroup_position_in_grid.y;
+    const uint chunk = threadgroup_position_in_grid.x;
+    const uint col_base = chunk * 128;
+
+    const device float* sp = sums + q_offset * BLOCKS;
+    const device float* mp = maxs + q_offset * BLOCKS;
+    float max_score = Limits<float>::finite_min;
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        max_score = max(max_score, mp[simd_lid + BN * b]);
+    }
+    max_score = simd_max(max_score);
+
+    float sum_exp = 0.f;
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        sum_exp += fast::exp(mp[simd_lid + BN * b] - max_score) * sp[simd_lid + BN * b];
+    }
+    sum_exp = simd_sum(sum_exp);
+
+    threadgroup float buf[32][33];
+    float vals[4][4];
+    const device float* pbase = partials + q_offset * BLOCKS * D + col_base + simd_lid * 4;
+    #pragma unroll
+    for (uint kb = 0; kb < 4; ++kb) {
+        const uint b = simd_gid * 4 + kb;
+        const float factor = fast::exp(mp[b] - max_score);
+        const packed_float4 pv = *(const device packed_float4*)(pbase + size_t(b) * D);
+        vals[kb][0] = 0.f;
+        vals[kb][1] = 0.f;
+        vals[kb][2] = 0.f;
+        vals[kb][3] = 0.f;
+        vals[kb][0] += factor * pv[0];
+        vals[kb][1] += factor * pv[1];
+        vals[kb][2] += factor * pv[2];
+        vals[kb][3] += factor * pv[3];
+    }
+
+    float res[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (uint kb = 0; kb < 4; ++kb) {
+            buf[simd_lid][simd_gid * 4 + kb] = vals[kb][i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kc = 0; kc < 4; ++kc) {
+            const uint c_idx = simd_gid * 4 + kc;
+            const float v = simd_sum(buf[c_idx][simd_lid]);
+            if (simd_lid == 0) {
+                res[kc][i] = sum_exp == 0.f ? v : v / sum_exp;
+            }
+        }
+        if (i < 3) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (simd_lid == 0) {
+        device T* dst = out + q_offset * D + col_base + simd_gid * 16;
+        #pragma unroll
+        for (uint kc = 0; kc < 4; ++kc) {
+            *(device PT4*)(dst + kc * 4) = PT4(
+                static_cast<T>(res[kc][0]), static_cast<T>(res[kc][1]),
+                static_cast<T>(res[kc][2]), static_cast<T>(res[kc][3]));
+        }
+    }
+)metal";
+
+inline const auto& reduce_kernel() {
+    static const auto second = vf::metal_kernel(
+        "vf_glm_mla_decode_sdpa_reduce", {"partials", "sums", "maxs"}, {"out"},
+        reduce_source, packed_traits_header);
+    return second;
+}
+
+inline const auto& reduce_batch_kernel() {
+    static const auto second = vf::metal_kernel(
+        "vf_glm_mla_decode_sdpa_reduce_batch", {"partials", "sums", "maxs"}, {"out"},
+        reduce_batch_source, packed_traits_header);
+    return second;
+}
+
 // q: [count, 64, 512] BF16; latent: [total, 512] BF16 (key and value);
 // ids: [count, L_sel] int32, negative or out-of-range entries are masked.
 // Returns [count, 64, 512] BF16.
@@ -288,9 +501,6 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
     static const auto first = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_partials", {"queries", "latent", "ids"},
         {"partials", "sums", "maxs"}, partials_source, packed_traits_header);
-    static const auto second = vf::metal_kernel(
-        "vf_glm_mla_decode_sdpa_reduce", {"partials", "sums", "maxs"}, {"out"},
-        reduce_source, packed_traits_header);
     constexpr int heads_per_group = 8;
     const int count = q.shape(0);
     const mx::Shape stats{count, heads, blocks};
@@ -301,11 +511,54 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
                          {32 * count, heads, blocks}, {32, heads_per_group, 1},
                          {{"T", q.dtype()}, {"BLOCKS", blocks}},
                          std::nullopt, false, {});
-    auto out = second(partial, {{count, heads, width}}, {q.dtype()},
-                      {1024 * count * heads, 1, 1}, {1024, 1, 1},
-                      {{"T", q.dtype()}, {"BLOCKS", blocks}}, std::nullopt, false, {})[0];
+    auto out = reduce_kernel()(partial, {{count, heads, width}}, {q.dtype()},
+                               {1024 * count * heads, 1, 1}, {1024, 1, 1},
+                               {{"T", q.dtype()}, {"BLOCKS", blocks}}, std::nullopt, false, {})[0];
     ++counts.calls;
     counts.rows += static_cast<uint64_t>(count);
+    return out;
+}
+
+// Multi-lane decode SDPA over W in {2, 3, 4} independent latent caches in one partials +
+// one reduce dispatch (10 Metal buffer slots <= 31). grid.z carries (lane, row_in_lane).
+inline Array attention_batch(const Array& q, std::span<const Array* const> latents,
+                             const Array& ids, int rows_per_lane) {
+    if (!supports_batch(q, latents, ids, rows_per_lane)) {
+        throw std::invalid_argument("GLM MLA batch decode SDPA needs 2 to 4 BF16 lanes on GPU");
+    }
+    static_assert(blocks == 32, "batch reduce merges 32 blocks across 8 simdgroups");
+    static const auto first = vf::metal_kernel(
+        "vf_glm_mla_decode_sdpa_partials_batch",
+        {"queries", "latent0", "latent1", "latent2", "latent3", "ids", "bounds"},
+        {"partials", "sums", "maxs"}, partials_batch_source, packed_traits_header);
+    constexpr int heads_per_group = 8;
+    const size_t lanes = latents.size();
+    const int total_rows = q.shape(0);
+    std::array<int32_t, 16> bounds_host{};
+    for (size_t l = 0; l < lanes; ++l) {
+        bounds_host[l * 4 + 0] = latents[l]->shape(0);
+        bounds_host[l * 4 + 1] = rows_per_lane;
+        bounds_host[l * 4 + 2] = ids.shape(1);
+        bounds_host[l * 4 + 3] = static_cast<int32_t>(lanes);
+    }
+    const Array bounds(bounds_host.data(), {16}, mx::int32);
+    const Array& l0 = *latents[0];
+    const Array& l1 = *latents[1];
+    const Array& l2 = lanes > 2 ? *latents[2] : l0;
+    const Array& l3 = lanes > 3 ? *latents[3] : l0;
+    const mx::Shape stats{total_rows, heads, blocks};
+    auto partial = first({q, l0, l1, l2, l3, ids, bounds},
+                         {{total_rows, heads, blocks, width}, stats, stats},
+                         {mx::float32, mx::float32, mx::float32},
+                         {32 * blocks, heads, total_rows}, {32, heads_per_group, 1},
+                         {{"T", q.dtype()}, {"BLOCKS", blocks}},
+                         std::nullopt, false, {});
+    auto out = reduce_batch_kernel()(partial, {{total_rows, heads, width}}, {q.dtype()},
+                                     {256 * 4, total_rows * heads, 1}, {256, 1, 1},
+                                     {{"T", q.dtype()}, {"BLOCKS", blocks}},
+                                     std::nullopt, false, {})[0];
+    ++counts.batch_calls;
+    counts.batch_rows += static_cast<uint64_t>(total_rows);
     return out;
 }
 
@@ -317,6 +570,21 @@ inline bool launches() {
         const bool launched = vf::launches("GLM MLA decode SDPA", [] {
             const auto ids = mx::reshape(mx::arange(8, mx::int32), {1, 8});
             mx::eval(attention(mx::zeros({1, heads, width}, mx::bfloat16), mx::zeros({8, width}, mx::bfloat16), ids));
+        });
+        counts = saved;
+        return launched;
+    }();
+    return ok;
+}
+
+inline bool launches_batch() {
+    static const bool ok = [] {
+        const auto saved = counts;
+        const bool launched = vf::launches("GLM MLA batch decode SDPA", [] {
+            const auto latent = mx::zeros({8, width}, mx::bfloat16);
+            const std::array<const Array*, 2> latents{&latent, &latent};
+            const auto ids = mx::broadcast_to(mx::reshape(mx::arange(8, mx::int32), {1, 8}), {2, 8});
+            mx::eval(attention_batch(mx::zeros({2, heads, width}, mx::bfloat16), latents, ids, 1));
         });
         counts = saved;
         return launched;
@@ -354,6 +622,69 @@ inline Array run(const Array& q, const Array& latent, const Array& ids) {
             throw std::runtime_error("GLM MLA decode SDPA exceeds the FP32 reference bound by " +
                                      std::to_string(over) + " (max_abs_diff vs stock " +
                                      std::to_string(versus_stock) + ")");
+        }
+    }
+    return out;
+}
+
+// Batched multi-lane decode entry used by glm53::attend_sparse_batch.
+inline Array run_batch(const Array& q, std::span<const Array* const> latents,
+                       const Array& ids, int rows_per_lane) {
+    const size_t lanes = latents.size();
+    if (lanes == 0 || rows_per_lane == 0) {
+        if (q.ndim() == 3 && q.shape(0) == 0 && q.shape(1) == heads && q.shape(2) == width &&
+            ids.ndim() == 2 && ids.shape(0) == 0) {
+            return mx::zeros({0, heads, width}, q.dtype());
+        }
+        throw std::invalid_argument("GLM MLA batch decode SDPA received mismatched empty input");
+    }
+    const int total_rows = q.ndim() == 3 ? q.shape(0) : 0;
+    if (!batch_enabled(total_rows) || !supports_batch(q, latents, ids, rows_per_lane) ||
+        !launches_batch()) {
+        ++counts.batch_stock_calls;
+        if (lanes == 1 && latents[0]) {
+            return run(q, *latents[0], ids);
+        }
+        std::vector<Array> parts;
+        parts.reserve(lanes);
+        for (size_t l = 0; l < lanes; ++l) {
+            const int r0 = static_cast<int>(l) * rows_per_lane;
+            const int r1 = r0 + rows_per_lane;
+            parts.push_back(run(mx::slice(q, {r0, 0, 0}, {r1, heads, width}),
+                                *latents[l],
+                                mx::slice(ids, {r0, 0}, {r1, ids.shape(1)})));
+        }
+        return mx::concatenate(std::move(parts), 0);
+    }
+    auto out = attention_batch(q, latents, ids, rows_per_lane);
+    if (verify()) {
+        for (size_t l = 0; l < lanes; ++l) {
+            const int r0 = static_cast<int>(l) * rows_per_lane;
+            const int r1 = r0 + rows_per_lane;
+            auto ql = mx::slice(q, {r0, 0, 0}, {r1, heads, width});
+            auto idsl = mx::slice(ids, {r0, 0}, {r1, ids.shape(1)});
+            auto outl = mx::slice(out, {r0, 0, 0}, {r1, heads, width});
+            auto kv = mx::astype(mx::take(*latents[l], mx::maximum(idsl, Array(0)), 0), mx::float32);
+            auto scores = mx::matmul(mx::astype(ql, mx::float32) * scale, mx::swapaxes(kv, 1, 2));
+            scores = mx::where(mx::reshape(idsl >= 0, {rows_per_lane, 1, idsl.shape(1)}), scores,
+                               Array(-std::numeric_limits<float>::infinity()));
+            const auto expected = mx::matmul(mx::softmax(scores, -1, true), kv);
+            const auto actual = mx::astype(outl, mx::float32);
+            const auto excess = mx::max(mx::abs(actual - expected) -
+                                        (verify_abs + verify_rel * mx::abs(expected)));
+            const auto stock_diff =
+                mx::max(mx::abs(actual - mx::astype(stock(ql, *latents[l], idsl), mx::float32)));
+            mx::eval(excess, stock_diff);
+            const float versus_stock = stock_diff.item<float>();
+            counts.max_abs_diff = std::max(counts.max_abs_diff, versus_stock);
+            ++counts.verified;
+            const float over = excess.item<float>();
+            if (!std::isfinite(over) || over > 0.0f) {
+                throw std::runtime_error(
+                    "GLM MLA batch decode SDPA exceeds the FP32 reference bound by " +
+                    std::to_string(over) + " (max_abs_diff vs stock " +
+                    std::to_string(versus_stock) + ")");
+            }
         }
     }
     return out;

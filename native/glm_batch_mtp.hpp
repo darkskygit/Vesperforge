@@ -299,54 +299,92 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
         idx_w_all = mla_index_weights(projection(3));
     }
 
-    std::vector<Array> attended_lanes;
-    attended_lanes.reserve(width);
-    for (int n = 0; n < width; ++n) {
-        auto& state = lanes[n].cache[layer];
-        const int past = state.latent.size();
-        const int r0 = 2 * n;
-        state.latent.append(row_slice(kv_all, r0, r0 + 2));
-        auto latent_all = state.latent.active();
-        append_pools(w, indexer, row_slice(pool_keys, r0, r0 + 1),
-                     row_slice(gate_all, r0, r0 + 1), state);
-        first[n][layer] = transaction::capture(state);
-        first[n][layer].latent.length = past + 1;
-        append_pools(w, indexer, row_slice(pool_keys, r0 + 1, r0 + 2),
-                     row_slice(gate_all, r0 + 1, r0 + 2), state);
-
-        const auto query_row = [&](int row) {
-            return mx::slice(queries_all, {r0 + row, 0, 0}, {r0 + row + 1, heads, rank});
-        };
-        const auto dense_row = [&](int row) {
-            const int end = past + row + 1;
-            auto emb = mx::expand_dims(query_row(row), 2);
-            auto kv = mx::reshape(row_slice(latent_all, 0, end), {1, 1, end, rank});
-            return mx::squeeze(mx::fast::scaled_dot_product_attention(
-                emb, kv, kv, 0.0625f, -1, ""), 2);
-        };
-
-        auto lane_attended = [&] {
-            if (past + 2 <= 2048) {
-                return mx::concatenate({dense_row(0), dense_row(1)}, 0);
-            }
-            auto index_q = mx::slice(*index_q_all, {r0, 0, 0}, {r0 + 2, index_heads, index_dim});
-            auto idx_w = row_slice(*idx_w_all, r0, r0 + 2);
-            if (past >= 2048) {
-                auto queries_lane = mx::slice(queries_all, {r0, 0, 0}, {r0 + 2, heads, rank});
-                return attend_sparse(queries_lane, latent_all, index_q, idx_w, state.pools, past,
-                                     schedule.defer_sparse(), 1, true);
-            }
-            auto out1 = attend_sparse(
-                query_row(1), latent_all,
-                mx::slice(index_q, {1, 0, 0}, {2, index_heads, index_dim}),
-                row_slice(idx_w, 1, 2), state.pools, past + 1,
-                schedule.defer_sparse(), 1, true);
-            return mx::concatenate({dense_row(0), out1}, 0);
-        }();
-        attended_lanes.push_back(std::move(lane_attended));
+    bool all_sparse = width >= 2 && width <= static_cast<int>(max_batch_lanes);
+    for (int n = 0; all_sparse && n < width; ++n) {
+        if (lanes[n].cache[layer].latent.size() < pool_budget * pool_width) {
+            all_sparse = false;
+        }
     }
 
-    auto attended_all = mx::concatenate(std::move(attended_lanes), 0);
+    Array attended_all = [&] {
+        if (all_sparse) {
+            std::vector<Array> latents_storage;
+            latents_storage.reserve(width);
+            std::array<const Array*, max_batch_lanes> latents{};
+            std::array<Rows*, max_batch_lanes> pool_caches{};
+            std::array<int, max_batch_lanes> pasts{};
+            for (int n = 0; n < width; ++n) {
+                auto& state = lanes[n].cache[layer];
+                const int past = state.latent.size();
+                const int r0 = 2 * n;
+                pasts[n] = past;
+                state.latent.append(row_slice(kv_all, r0, r0 + 2));
+                latents_storage.push_back(state.latent.active());
+                latents[n] = &latents_storage.back();
+                append_pools(w, indexer, row_slice(pool_keys, r0, r0 + 1),
+                             row_slice(gate_all, r0, r0 + 1), state);
+                first[n][layer] = transaction::capture(state);
+                first[n][layer].latent.length = past + 1;
+                append_pools(w, indexer, row_slice(pool_keys, r0 + 1, r0 + 2),
+                             row_slice(gate_all, r0 + 1, r0 + 2), state);
+                pool_caches[n] = &state.pools;
+            }
+            return attend_sparse_batch(
+                queries_all,
+                std::span<const Array* const>(latents.data(), width),
+                *index_q_all, *idx_w_all,
+                std::span<Rows* const>(pool_caches.data(), width),
+                std::span<const int>(pasts.data(), width),
+                2, schedule.defer_sparse());
+        }
+        std::vector<Array> attended_lanes;
+        attended_lanes.reserve(width);
+        for (int n = 0; n < width; ++n) {
+            auto& state = lanes[n].cache[layer];
+            const int past = state.latent.size();
+            const int r0 = 2 * n;
+            state.latent.append(row_slice(kv_all, r0, r0 + 2));
+            auto latent_all = state.latent.active();
+            append_pools(w, indexer, row_slice(pool_keys, r0, r0 + 1),
+                         row_slice(gate_all, r0, r0 + 1), state);
+            first[n][layer] = transaction::capture(state);
+            first[n][layer].latent.length = past + 1;
+            append_pools(w, indexer, row_slice(pool_keys, r0 + 1, r0 + 2),
+                         row_slice(gate_all, r0 + 1, r0 + 2), state);
+
+            const auto query_row = [&](int row) {
+                return mx::slice(queries_all, {r0 + row, 0, 0}, {r0 + row + 1, heads, rank});
+            };
+            const auto dense_row = [&](int row) {
+                const int end = past + row + 1;
+                auto emb = mx::expand_dims(query_row(row), 2);
+                auto kv = mx::reshape(row_slice(latent_all, 0, end), {1, 1, end, rank});
+                return mx::squeeze(mx::fast::scaled_dot_product_attention(
+                    emb, kv, kv, 0.0625f, -1, ""), 2);
+            };
+
+            auto lane_attended = [&] {
+                if (past + 2 <= 2048) {
+                    return mx::concatenate({dense_row(0), dense_row(1)}, 0);
+                }
+                auto index_q = mx::slice(*index_q_all, {r0, 0, 0}, {r0 + 2, index_heads, index_dim});
+                auto idx_w = row_slice(*idx_w_all, r0, r0 + 2);
+                if (past >= 2048) {
+                    auto queries_lane = mx::slice(queries_all, {r0, 0, 0}, {r0 + 2, heads, rank});
+                    return attend_sparse(queries_lane, latent_all, index_q, idx_w, state.pools, past,
+                                         schedule.defer_sparse(), 1, true);
+                }
+                auto out1 = attend_sparse(
+                    query_row(1), latent_all,
+                    mx::slice(index_q, {1, 0, 0}, {2, index_heads, index_dim}),
+                    row_slice(idx_w, 1, 2), state.pools, past + 1,
+                    schedule.defer_sparse(), 1, true);
+                return mx::concatenate({dense_row(0), out1}, 0);
+            }();
+            attended_lanes.push_back(std::move(lane_attended));
+        }
+        return mx::concatenate(std::move(attended_lanes), 0);
+    }();
     auto values = [&] {
         if (hoist) {
             auto projected = mx::matmul(mx::expand_dims(attended_all, 2),
@@ -788,29 +826,77 @@ inline void draft_batch(const Weights& w, Parameters& params,
         idx_w_all = mla_index_weights(projection(3));
     }
 
-    std::vector<Array> attended_rows;
-    attended_rows.reserve(count);
-    std::vector<glm_decode_moe::State*> moe_states;
-    moe_states.reserve(count);
-    for (size_t d = 0; d < count; ++d) {
-        const int r = static_cast<int>(d);
-        auto& st = *lanes[draft_indices[d]].state;
-        moe_states.push_back(&st.cache.decode_moe);
-        auto emb = mx::reshape(
-            mx::slice(embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}), {heads, 1, rank});
-        auto out = mla_attention(
-            w, false, attention, emb,
-            row_slice(kv_all, r, r + 1), row_slice(keys_all, r, r + 1),
-            row_slice(gate_all, r, r + 1), st.cache, schedule.defer_sparse(), 1, false, true,
-            [&] {
-                return std::pair{
-                    mx::slice(*index_q_all, {r, 0, 0}, {r + 1, index_heads, index_dim}),
-                    row_slice(*idx_w_all, r, r + 1)};
-            });
-        attended_rows.push_back(std::move(out));
+    bool all_sparse = count >= 2 && count <= max_batch_lanes;
+    for (size_t d = 0; all_sparse && d < count; ++d) {
+        if (lanes[draft_indices[d]].state->cache.latent.size() < pool_budget * pool_width) {
+            all_sparse = false;
+        }
     }
 
-    auto mla_values = [&] {
+    std::vector<glm_decode_moe::State*> moe_states;
+    moe_states.reserve(count);
+    Array mla_values = [&] {
+        if (all_sparse) {
+            std::vector<Array> latents_storage;
+            latents_storage.reserve(count);
+            std::array<const Array*, max_batch_lanes> latents{};
+            std::array<Rows*, max_batch_lanes> pool_caches{};
+            std::array<int, max_batch_lanes> pasts{};
+            for (size_t d = 0; d < count; ++d) {
+                const int r = static_cast<int>(d);
+                auto& st = *lanes[draft_indices[d]].state;
+                moe_states.push_back(&st.cache.decode_moe);
+                pasts[d] = st.cache.latent.size();
+                st.cache.latent.append(row_slice(kv_all, r, r + 1));
+                latents_storage.push_back(st.cache.latent.active());
+                latents[d] = &latents_storage.back();
+                append_pools(w, indexer, row_slice(keys_all, r, r + 1),
+                             row_slice(gate_all, r, r + 1), st.cache);
+                pool_caches[d] = &st.cache.pools;
+            }
+            auto attended_all = attend_sparse_batch(
+                mx::reshape(embedded_all, {d_rows, heads, rank}),
+                std::span<const Array* const>(latents.data(), count),
+                *index_q_all, *idx_w_all,
+                std::span<Rows* const>(pool_caches.data(), count),
+                std::span<const int>(pasts.data(), count),
+                1, schedule.defer_sparse());
+            if (hoist) {
+                auto projected = mx::matmul(
+                    mx::expand_dims(attended_all, 2),
+                    mx::swapaxes(*params.absorb_value, -1, -2));
+                return mx::reshape(projected, {d_rows, heads * q_dim});
+            }
+            std::vector<Array> parts;
+            parts.reserve(count);
+            for (int r = 0; r < d_rows; ++r) {
+                auto part = mx::reshape(
+                    mx::slice(attended_all, {r, 0, 0}, {r + 1, heads, rank}), {heads, 1, rank});
+                parts.push_back(mx::transpose(
+                    mla_head_projection(packed, params.absorb_key, params.absorb_value, part, true),
+                    {1, 0, 2}));
+            }
+            return mx::reshape(mx::concatenate(std::move(parts), 0), {d_rows, heads * q_dim});
+        }
+        std::vector<Array> attended_rows;
+        attended_rows.reserve(count);
+        for (size_t d = 0; d < count; ++d) {
+            const int r = static_cast<int>(d);
+            auto& st = *lanes[draft_indices[d]].state;
+            moe_states.push_back(&st.cache.decode_moe);
+            auto emb = mx::reshape(
+                mx::slice(embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}), {heads, 1, rank});
+            auto out = mla_attention(
+                w, false, attention, emb,
+                row_slice(kv_all, r, r + 1), row_slice(keys_all, r, r + 1),
+                row_slice(gate_all, r, r + 1), st.cache, schedule.defer_sparse(), 1, false, true,
+                [&] {
+                    return std::pair{
+                        mx::slice(*index_q_all, {r, 0, 0}, {r + 1, index_heads, index_dim}),
+                        row_slice(*idx_w_all, r, r + 1)};
+                });
+            attended_rows.push_back(std::move(out));
+        }
         if (hoist) {
             auto projected = mx::matmul(
                 mx::stack(std::move(attended_rows), 0),
@@ -864,17 +950,63 @@ inline void prewarm_batch_shapes(Weights& w) {
         const uint64_t fast_hot = fast_hot_weight_calls;
         const decltype(nax_verify_qmv::calls) nax = nax_verify_qmv::calls;
         const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
+        const FastSelectCounts select = fast_select_counts;
+        const glm_mla_decode_sdpa::Counts sdpa = glm_mla_decode_sdpa::counts;
         ~CounterGuard() {
             fuse_kernel_calls = fuse;
             fast_hot_weight_calls = fast_hot;
             nax_verify_qmv::calls = nax;
             clamped_swiglu_kernel_calls = swiglu_calls;
+            fast_select_counts = select;
+            glm_mla_decode_sdpa::counts = sdpa;
         }
     } counter_guard;
 
     // Compile single-row decode pipelines and held-buffer append copies at load instead of
     // lazily during the first single-lane decode step.
     prewarm_decode(w);
+    // Prewarm batched multi-lane sparse pool selector (rows_per_lane 1 and 2, BF16 and FP32
+    // banks) and batched sparse MLA decode SDPA so narrowing across W=4..2 builds no pipelines.
+    try {
+        constexpr int prewarm_pools = pool_budget + 1;
+        constexpr int prewarm_past = pool_budget * pool_width;
+        constexpr int prewarm_context = prewarm_pools * pool_width;
+        const std::array<int, 2> pasts{prewarm_past, prewarm_past};
+        const std::array<int, 2> contexts{prewarm_context, prewarm_context};
+        const auto bank32 = mx::random::normal(
+            {prewarm_pools, index_dim}, mx::float32, 0.f, 1.f, mx::random::key(0x6d7470b1u));
+        const auto bank16 = mx::astype(bank32, mx::bfloat16);
+        const auto latent = glm_proj::random_rows({prewarm_context, rank}, 0x6d7470b2u);
+        mx::eval(bank32, bank16, latent);
+        const std::array<const Array*, 2> banks16{&bank16, &bank16};
+        const std::array<const Array*, 2> banks32{&bank32, &bank32};
+        const std::array<const Array*, 2> latents{&latent, &latent};
+        std::vector<Array> batch_sparse_out;
+        for (int rpl : {1, 2}) {
+            const int total = 2 * rpl;
+            const auto iq = glm_proj::random_rows({total, index_heads, index_dim},
+                                                  0x6d7470b3u + static_cast<uint64_t>(rpl));
+            const auto iw = glm_proj::random_rows({total, index_heads},
+                                                  0x6d7470b6u + static_cast<uint64_t>(rpl));
+            mx::eval(iq, iw);
+            if (auto ids16 = select_decode_batch(iq, iw, banks16, pasts, contexts, rpl)) {
+                batch_sparse_out.push_back(*ids16);
+                if (rpl == 1) {
+                    const auto q = glm_proj::random_rows({total, heads, rank}, 0x6d7470b9u);
+                    batch_sparse_out.push_back(glm_mla_decode_sdpa::run_batch(q, latents, *ids16, 1));
+                }
+            }
+            if (auto ids32 = select_decode_batch(iq, iw, banks32, pasts, contexts, rpl)) {
+                batch_sparse_out.push_back(*ids32);
+            }
+        }
+        if (!batch_sparse_out.empty()) {
+            mx::eval(std::move(batch_sparse_out));
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM batch sparse MLA prewarm skipped: %s\n",
+                     error.what());
+    }
     if (w.has(prefix + "enorm.weight") && w.has(prefix + "hnorm.weight")) {
         try {
             const auto x1 = glm_proj::random_rows({1, hidden}, 0x6d74703eu);

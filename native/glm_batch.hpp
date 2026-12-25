@@ -339,6 +339,41 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
         });
         return linear(out, prefix + "o_proj");
     }
+    bool all_sparse = width >= 2 && width <= static_cast<int>(max_batch_lanes);
+    for (int r = 0; all_sparse && r < width; ++r) {
+        if (caches[r][layer].latent.size() < pool_budget * pool_width) {
+            all_sparse = false;
+        }
+    }
+    if (all_sparse) {
+        std::vector<Array> latents_storage;
+        latents_storage.reserve(width);
+        std::array<const Array*, max_batch_lanes> latents{};
+        std::array<Rows*, max_batch_lanes> pool_caches{};
+        std::array<int, max_batch_lanes> pasts{};
+        for (int r = 0; r < width; ++r) {
+            auto& cache = caches[r][layer];
+            pasts[r] = cache.latent.size();
+            cache.latent.append(lane(*kv_all, r));
+            latents_storage.push_back(cache.latent.active());
+            latents[r] = &latents_storage.back();
+            append_pools(w, indexer, lane(pool_keys, r), lane(*gate_all, r), cache);
+            pool_caches[r] = &cache.pools;
+        }
+        auto iq = mx::reshape(linear(q_resid, indexer + ".wq_b"), {width, index_heads, index_dim});
+        auto iw = mla_index_weights(linear(x, indexer + ".weights_proj"));
+        auto attended_all = attend_sparse_batch(
+            mx::reshape(*embedded_all, {width, heads, rank}),
+            std::span<const Array* const>(latents.data(), width),
+            iq, iw,
+            std::span<Rows* const>(pool_caches.data(), width),
+            std::span<const int>(pasts.data(), width),
+            1, decode.defer_sparse());
+        auto projected = mx::matmul(mx::expand_dims(attended_all, 2),
+                                    mx::swapaxes(*params.absorb_value[layer], -1, -2));
+        ++mla_hoisted_layers[width];
+        return linear(mx::reshape(projected, {width, heads * q_dim}), prefix + "o_proj");
+    }
     std::vector<Array> attended;
     for (int r = 0; r < width; ++r) {
         auto embedded = mx::reshape(mx::slice(*embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}),

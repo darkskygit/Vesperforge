@@ -524,21 +524,34 @@ void test_kda_lane_pairs() {
 }
 
 // One MLA layer verified for two to four lanes (four to eight rows) against the singleton
-// decode of each lane, on dense, boundary and sparse positions.
+// decode of each lane, on dense, boundary, heterogeneous long sparse and mixed short+long positions.
 void test_mla_lane_pairs() {
     constexpr int layer = 3;
-    constexpr int context = 2100;
     const auto prefix = glm::layer_name(layer) + ".self_attn.";
     Weights w;
     w.defaults = {64, 4};
     std::mt19937 rng(20261209u);
     add_mla_weights(w, rng, glm::layer_name(layer), 3100);
     glm::Parameters params;
-    for (const auto& positions : {std::vector{2050, 2051}, std::vector{128, 2047, 2053},
-                                  std::vector{2050, 2051, 2052, 2053},
-                                  std::vector{128, 2047, 2051, 2060}}) {
+    struct Case {
+        std::vector<int> positions;
+        bool expect_batch_sparse;
+    };
+    const std::vector<Case> cases{
+        {{2050, 2051}, true},
+        {{2049, 4096}, true},
+        {{2049, 4096, 16385}, true},
+        {{128, 2047, 2053}, false},
+        {{2050, 2051, 2052, 2053}, true},
+        {{2049, 4096, 16385, 32768}, true},
+        {{512, 4096, 8192, 2048}, false},
+        {{128, 2047, 2051, 2060}, false},
+    };
+    for (const auto& c : cases) {
+        const auto& positions = c.positions;
         const int width = static_cast<int>(positions.size());
-        const auto x = random_bf16({2 * width, glm::hidden}, 8000 + width, 1.f);
+        const int context = *std::max_element(positions.begin(), positions.end()) + 64;
+        const auto x = random_bf16({2 * width, glm::hidden}, 8000 + width + positions.back(), 1.f);
         std::vector<std::vector<glm::Cache>> batch(width), serial(width);
         std::vector<glm_mtp::BatchVerifyLane> lanes;
         for (int n = 0; n < width; ++n) {
@@ -553,11 +566,17 @@ void test_mla_lane_pairs() {
         glm_schedule::Decode schedule(schedule_flags, 8);
         std::vector<glm_mtp::TrunkMark> first(width);
         const auto shared = glm_proj::counts.multi[2 * width];
+        const auto sel_batch_before = glm::fast_select_counts.batch_calls;
+        const auto sdpa_batch_before = glm_mla_decode_sdpa::counts.batch_calls;
         const auto out = glm_mtp::detail::batch_mla_pairs(
             w, params, layer, prefix, x, lanes, first, schedule);
         // q_a | kv_a, wk | weights_proj, and q_b | wq_b.
         check(glm_proj::counts.multi[2 * width] == shared + 3,
               "batched MLA pairs must share their projections at " + std::to_string(2 * width) + " rows");
+        check(glm::fast_select_counts.batch_calls == sel_batch_before + (c.expect_batch_sparse ? 1u : 0u) &&
+                  glm_mla_decode_sdpa::counts.batch_calls ==
+                      sdpa_batch_before + (c.expect_batch_sparse ? 1u : 0u),
+              "batched MLA pairs sparse batch counter mismatch for width=" + std::to_string(width));
         std::vector<Array> roots{out};
         for (int n = 0; n < width; ++n) {
             glm::retain_cache(batch[n][layer], roots, nullptr);
@@ -578,7 +597,8 @@ void test_mla_lane_pairs() {
             compare_opt_bits(a.keys_tail, b.keys_tail, tag + " keys_tail");
             compare_opt_bits(a.gate_tail, b.gate_tail, tag + " gate_tail");
         }
-        std::printf("PASS mla_lane_pairs rows=%d (0 ULP)\n", 2 * width);
+        std::printf("PASS mla_lane_pairs rows=%d max_pos=%d batch_sparse=%d (0 ULP)\n",
+                    2 * width, positions.back(), int(c.expect_batch_sparse));
     }
 }
 

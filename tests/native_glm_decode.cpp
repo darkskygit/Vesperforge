@@ -40,6 +40,7 @@ using vf::Weights;
 
 int failures = 0;
 bool bench = false;
+bool bench_sparse_mla_only = false;
 
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -1269,16 +1270,576 @@ void mla() {
     }
 }
 
+// ---------------------------------------------------------------- A5 batched sparse MLA
+void mla_sparse_batch() {
+    using namespace glm;
+    namespace sdpa = vf::glm_mla_decode_sdpa;
+
+    // 1. Standard !packed weights: W in {2, 3, 4} x rows_per_lane=1 (batch_mla) x heterogeneous
+    //    long past {2049, 4096, 16385, 32768}, plus mixed short+long {512, 4096, 8192, 2048}.
+    {
+        Weights w;
+        w.defaults = {64, 4};
+        const auto prefix = layer_name(3) + ".self_attn.";
+        constexpr int q_rank = 1536;
+        insert(w, prefix + "q_a_proj", q_rank, hidden, 4, 2001);
+        insert(w, prefix + "q_b_proj", heads * q_dim, q_rank, 4, 2003);
+        insert(w, prefix + "kv_a_proj_with_mqa", rank, hidden, 4, 2005);
+        insert(w, prefix + "kv_b_proj", heads * 2 * q_dim, rank, 4, 2007);
+        insert(w, prefix + "o_proj", hidden, heads * q_dim, 4, 2009);
+        insert(w, prefix + "indexer.wk", index_dim, hidden, 8, 2011);
+        insert(w, prefix + "indexer.wq_b", index_heads * index_dim, q_rank, 4, 2013);
+        insert(w, prefix + "indexer.weights_proj", index_heads, hidden, 8, 2015);
+        w.tensors.emplace(prefix + "q_a_layernorm.weight", normal({q_rank}, 2020, 0.1f));
+        w.tensors.emplace(prefix + "kv_a_layernorm.weight", normal({rank}, 2021, 0.1f));
+        w.tensors.emplace(prefix + "indexer.k_norm.weight", normal({index_dim}, 2022, 0.1f));
+        w.tensors.emplace(prefix + "indexer.k_norm.bias", normal({index_dim}, 2023, 0.1f));
+        w.tensors.emplace(prefix + "indexer.index_kpool_compress_gate",
+                          normal({index_dim, hidden}, 2024, 0.02f));
+        w.tensors.emplace(prefix + "indexer.index_kpool_compress_ape",
+                          normal({pool_width, index_dim}, 2025, 0.1f));
+        for (const auto& [name, value] : w.tensors) {
+            mx::eval(value);
+        }
+
+        auto seed_mla = [](int pos, uint64_t seed) {
+            Cache c(pos + 16);
+            c.latent.append(normal({pos, rank}, seed, 0.2f));
+            const int pools = pos / pool_width;
+            if (pools > 0) {
+                c.pools.append(normal({pools, index_dim}, seed + 1, 0.2f));
+            }
+            if (const int tail = pos % pool_width) {
+                c.keys_tail = normal({tail, index_dim}, seed + 2, 0.2f);
+                c.gate_tail = normal({tail, index_dim}, seed + 3, 0.2f);
+            }
+            std::vector<Array> roots;
+            retain_cache(c, roots, nullptr);
+            mx::eval(std::move(roots));
+            return c;
+        };
+
+        const std::array<int, 4> het_pasts{2049, 4096, 16385, 32768};
+        for (int width : {2, 3, 4}) {
+            Parameters batch_params, lane_params;
+            std::vector<std::vector<Cache>> batch_caches(width), lane_caches(width);
+            for (int r = 0; r < width; ++r) {
+                for (int l = 0; l < 4; ++l) {
+                    batch_caches[r].emplace_back(het_pasts[r] + 16);
+                    lane_caches[r].emplace_back(het_pasts[r] + 16);
+                }
+                batch_caches[r][3] = seed_mla(het_pasts[r], 2100 + 32 * width + 8 * r);
+                lane_caches[r][3] = seed_mla(het_pasts[r], 2100 + 32 * width + 8 * r);
+            }
+            const auto x = normal({width, hidden}, 2200 + width, 0.5f);
+            mx::eval(x);
+            vf::glm_schedule::Decode decode(1 | 8 | 32 | 64, 8);
+            std::vector<std::span<Cache>> spans;
+            for (auto& lane : batch_caches) {
+                spans.emplace_back(lane);
+            }
+            const auto sel_before = fast_select_counts.batch_calls;
+            const auto sdpa_before = sdpa::counts.batch_calls;
+            const auto batched = batch_mla(w, batch_params, 3, x, {spans.data(), spans.size()}, decode);
+            std::vector<Array> rows;
+            for (int r = 0; r < width; ++r) {
+                rows.push_back(glm::mla(w, lane_params, 3, row_slice(x, r, r + 1), lane_caches[r][3],
+                                        true, 1, false, true));
+            }
+            const auto serial = mx::concatenate(rows, 0);
+            mx::eval(batched, serial);
+            check(fast_select_counts.batch_calls == sel_before + 1 &&
+                      sdpa::counts.batch_calls == sdpa_before + 1,
+                  "A5 batch_mla W=" + std::to_string(width) +
+                      " heterogeneous long past hit select+sdpa batch kernels (+1)");
+            check(memcmp_equal(batched, serial),
+                  "A5 batch_mla W=" + std::to_string(width) +
+                      " heterogeneous long past {2049,4096,16385,32768} 0-ULP");
+        }
+
+        // Mixed short+long {512, 4096, 8192, 2048} smooth fallback to per-lane at 0-ULP.
+        {
+            const std::array<int, 4> mixed_pasts{512, 4096, 8192, 2048};
+            Parameters batch_params, lane_params;
+            std::vector<std::vector<Cache>> batch_caches(4), lane_caches(4);
+            for (int r = 0; r < 4; ++r) {
+                for (int l = 0; l < 4; ++l) {
+                    batch_caches[r].emplace_back(mixed_pasts[r] + 16);
+                    lane_caches[r].emplace_back(mixed_pasts[r] + 16);
+                }
+                batch_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r);
+                lane_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r);
+            }
+            const auto x = normal({4, hidden}, 2350, 0.5f);
+            mx::eval(x);
+            vf::glm_schedule::Decode decode(1 | 8 | 32 | 64, 8);
+            std::vector<std::span<Cache>> spans;
+            for (auto& lane : batch_caches) {
+                spans.emplace_back(lane);
+            }
+            const auto sel_before = fast_select_counts.batch_calls;
+            const auto sdpa_before = sdpa::counts.batch_calls;
+            const auto batched = batch_mla(w, batch_params, 3, x, {spans.data(), spans.size()}, decode);
+            std::vector<Array> rows;
+            for (int r = 0; r < 4; ++r) {
+                rows.push_back(glm::mla(w, lane_params, 3, row_slice(x, r, r + 1), lane_caches[r][3],
+                                        true, 1, false, true));
+            }
+            const auto serial = mx::concatenate(rows, 0);
+            mx::eval(batched, serial);
+            check(fast_select_counts.batch_calls == sel_before &&
+                      sdpa::counts.batch_calls == sdpa_before,
+                  "A5 batch_mla mixed short+long {512,4096,8192,2048} stays on per-lane fallback");
+            check(memcmp_equal(batched, serial),
+                  "A5 batch_mla mixed short+long {512,4096,8192,2048} 0-ULP");
+        }
+    }
+
+    // 2. Direct select_decode_batch + sdpa::run_batch across W={2,3,4} x rows_per_lane={1,2}
+    //    x heterogeneous past={2049,4096,16385,32768} (BF16 and FP32 banks).
+    {
+        const std::array<int, 4> het_pasts{2049, 4096, 16385, 32768};
+        for (int width : {2, 3, 4}) {
+            for (int rpl : {1, 2}) {
+                for (bool fp32_bank : {false, true}) {
+                    const int total_rows = width * rpl;
+                    const auto iq = normal({total_rows, index_heads, index_dim},
+                                           2400 + 100 * width + 10 * rpl + fp32_bank, 0.5f);
+                    const auto iw = normal({total_rows, index_heads},
+                                           2450 + 100 * width + 10 * rpl + fp32_bank, 0.5f);
+                    const auto q = normal({total_rows, heads, rank},
+                                          2500 + 100 * width + 10 * rpl + fp32_bank, 0.5f);
+                    std::vector<Array> bank_vec, latent_vec;
+                    std::vector<const Array*> bank_ptrs, latent_ptrs;
+                    std::vector<int> pasts, contexts;
+                    for (int l = 0; l < width; ++l) {
+                        const int past = het_pasts[l];
+                        const int ctx = past + rpl;
+                        const int pools = ctx / pool_width;
+                        pasts.push_back(past);
+                        contexts.push_back(ctx);
+                        bank_vec.push_back(normal({pools, index_dim}, 2600 + 17 * l + width, 0.5f,
+                                                  fp32_bank ? mx::float32 : mx::bfloat16));
+                        latent_vec.push_back(normal({ctx, rank}, 2700 + 17 * l + width, 0.25f));
+                    }
+                    for (int l = 0; l < width; ++l) {
+                        mx::eval(bank_vec[l], latent_vec[l]);
+                        bank_ptrs.push_back(&bank_vec[l]);
+                        latent_ptrs.push_back(&latent_vec[l]);
+                    }
+                    mx::eval(iq, iw, q);
+                    const auto sel_before = fast_select_counts.batch_calls;
+                    const auto sdpa_before = sdpa::counts.batch_calls;
+                    auto batch_ids = select_decode_batch(iq, iw, bank_ptrs, pasts, contexts, rpl);
+                    check(batch_ids.has_value() && fast_select_counts.batch_calls == sel_before + 1,
+                          "A5 select_decode_batch W=" + std::to_string(width) + " rpl=" +
+                              std::to_string(rpl) + (fp32_bank ? " fp32" : " bf16") + " hit (+1)");
+                    auto batch_out = sdpa::run_batch(q, latent_ptrs, *batch_ids, rpl);
+                    check(sdpa::counts.batch_calls == sdpa_before + 1,
+                          "A5 sdpa::run_batch W=" + std::to_string(width) + " rpl=" +
+                              std::to_string(rpl) + (fp32_bank ? " fp32" : " bf16") + " hit (+1)");
+
+                    std::vector<Array> ref_ids_parts, ref_out_parts;
+                    for (int l = 0; l < width; ++l) {
+                        const int r0 = l * rpl;
+                        const int r1 = r0 + rpl;
+                        auto ids_l = select_decode(
+                            mx::slice(iq, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                            row_slice(iw, r0, r1), bank_vec[l], pasts[l], rpl, contexts[l]);
+                        ref_out_parts.push_back(sdpa::run(
+                            mx::slice(q, {r0, 0, 0}, {r1, heads, rank}), latent_vec[l], ids_l));
+                        ref_ids_parts.push_back(std::move(ids_l));
+                    }
+                    auto ref_ids = mx::concatenate(std::move(ref_ids_parts), 0);
+                    auto ref_out = mx::concatenate(std::move(ref_out_parts), 0);
+                    mx::eval(*batch_ids, batch_out, ref_ids, ref_out);
+                    check(memcmp_equal(*batch_ids, ref_ids) && memcmp_equal(batch_out, ref_out),
+                          "A5 direct batch W=" + std::to_string(width) + " rpl=" +
+                              std::to_string(rpl) + (fp32_bank ? " fp32" : " bf16") + " 0-ULP");
+                }
+            }
+        }
+    }
+
+    // 3. 1D flat slice offset()==4u && row_contiguous && uintptr_t%16u==4u + batch counter +1
+    //    + ENV=0 stock 0-ULP parity.
+    {
+        auto make_offset4_bf16 = [](const mx::Shape& shape, uint64_t seed) {
+            int total = 1;
+            for (int d : shape) total *= d;
+            auto flat = normal({total + 4}, seed, 0.4f, mx::bfloat16);
+            mx::eval(flat);
+            auto view = mx::reshape(mx::slice(flat, {2}, {2 + total}), shape);
+            mx::eval(view);
+            mx::synchronize();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(view.data<void>());
+            check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+                  "A5 1D slice offset()==4u && row_contiguous && uintptr_t%16==4");
+            return view;
+        };
+
+        constexpr int width = 4;
+        constexpr int rpl = 2;
+        const std::array<int, width> pasts{2049, 2100, 2200, 2300};
+        std::array<int, width> contexts{};
+        auto iq = make_offset4_bf16({width * rpl, index_heads, index_dim}, 2801);
+        auto iw = make_offset4_bf16({width * rpl, index_heads}, 2802);
+        auto q = make_offset4_bf16({width * rpl, heads, rank}, 2803);
+        std::vector<Array> bank_vec, latent_vec;
+        std::array<const Array*, width> bank_ptrs{}, latent_ptrs{};
+        for (int l = 0; l < width; ++l) {
+            contexts[l] = pasts[l] + rpl;
+            const int pools = contexts[l] / pool_width;
+            bank_vec.push_back(make_offset4_bf16({pools, index_dim}, 2810 + l));
+            latent_vec.push_back(make_offset4_bf16({contexts[l], rank}, 2820 + l));
+        }
+        for (int l = 0; l < width; ++l) {
+            bank_ptrs[l] = &bank_vec[l];
+            latent_ptrs[l] = &latent_vec[l];
+        }
+
+        const auto sel_before = fast_select_counts.batch_calls;
+        const auto sdpa_before = sdpa::counts.batch_calls;
+        auto batch_ids = select_decode_batch(iq, iw, bank_ptrs, pasts, contexts, rpl);
+        check(batch_ids.has_value() && fast_select_counts.batch_calls == sel_before + 1,
+              "A5 offset()==4u select_decode_batch hit (+1)");
+        auto batch_out = sdpa::run_batch(q, latent_ptrs, *batch_ids, rpl);
+        check(sdpa::counts.batch_calls == sdpa_before + 1,
+              "A5 offset()==4u sdpa::run_batch hit (+1)");
+        mx::eval(*batch_ids, batch_out);
+
+        // ENV=0 batch ablation vs per-lane fast path: strict 0-ULP and batch_calls +0.
+        struct EnvGuard {
+            ~EnvGuard() {
+                unsetenv("VESPERFORGE_GLM_BATCH_SPARSE_SELECT");
+                unsetenv("VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA");
+                unsetenv("VESPERFORGE_GLM_FAST_SELECT");
+                unsetenv("VESPERFORGE_GLM_MLA_DECODE_SDPA");
+            }
+        } env_guard;
+
+        setenv("VESPERFORGE_GLM_BATCH_SPARSE_SELECT", "0", 1);
+        setenv("VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA", "0", 1);
+        const auto sel_off = fast_select_counts.batch_calls;
+        const auto sdpa_off = sdpa::counts.batch_calls;
+        check(!select_decode_batch(iq, iw, bank_ptrs, pasts, contexts, rpl).has_value() &&
+                  fast_select_counts.batch_calls == sel_off,
+              "A5 VESPERFORGE_GLM_BATCH_SPARSE_SELECT=0 disables batch select");
+        auto per_lane_out = sdpa::run_batch(q, latent_ptrs, *batch_ids, rpl);
+        mx::eval(per_lane_out);
+        check(sdpa::counts.batch_calls == sdpa_off && memcmp_equal(batch_out, per_lane_out),
+              "A5 offset()==4u VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA=0 matches 0-ULP");
+
+        // Stock ENV=0 (VESPERFORGE_GLM_FAST_SELECT=0 and VESPERFORGE_GLM_MLA_DECODE_SDPA=0).
+        unsetenv("VESPERFORGE_GLM_BATCH_SPARSE_SELECT");
+        unsetenv("VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA");
+        setenv("VESPERFORGE_GLM_FAST_SELECT", "0", 1);
+        setenv("VESPERFORGE_GLM_MLA_DECODE_SDPA", "0", 1);
+        const auto sel_stock_cnt = fast_select_counts.batch_calls;
+        const auto sdpa_stock_cnt = sdpa::counts.batch_calls;
+        check(!select_decode_batch(iq, iw, bank_ptrs, pasts, contexts, rpl).has_value() &&
+                  fast_select_counts.batch_calls == sel_stock_cnt,
+              "A5 VESPERFORGE_GLM_FAST_SELECT=0 returns nullopt with batch_calls +0");
+        std::vector<Array> stock_ids_parts, stock_sdpa_parts;
+        for (int l = 0; l < width; ++l) {
+            const int r0 = l * rpl;
+            const int r1 = r0 + rpl;
+            auto s_ids = select(mx::slice(iq, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                                row_slice(iw, r0, r1), fp32(bank_vec[l]), pasts[l], rpl, contexts[l]);
+            stock_sdpa_parts.push_back(sdpa::stock(
+                mx::slice(q, {r0, 0, 0}, {r1, heads, rank}), latent_vec[l],
+                mx::slice(*batch_ids, {r0, 0}, {r1, batch_ids->shape(1)})));
+            stock_ids_parts.push_back(std::move(s_ids));
+        }
+        auto stock_ids = mx::concatenate(std::move(stock_ids_parts), 0);
+        auto env0_sdpa_out = sdpa::run_batch(q, latent_ptrs, *batch_ids, rpl);
+        auto stock_sdpa_ref = mx::concatenate(std::move(stock_sdpa_parts), 0);
+        mx::eval(stock_ids, env0_sdpa_out, stock_sdpa_ref);
+        check(memcmp_equal(*batch_ids, stock_ids),
+              "A5 offset()==4u select_decode_batch matches stock select 0-ULP");
+        check(sdpa::counts.batch_calls == sdpa_stock_cnt &&
+                  memcmp_equal(env0_sdpa_out, stock_sdpa_ref),
+              "A5 offset()==4u VESPERFORGE_GLM_MLA_DECODE_SDPA=0 matches stock SDPA 0-ULP");
+    }
+
+    // 4. qNaN / +-Inf row isolation, empty inputs, W=1 untouched, and CPU negative fallback.
+    {
+        constexpr int width = 4;
+        constexpr int rpl = 1;
+        const std::array<int, width> pasts{2052, 2060, 2068, 2076};
+        const std::array<int, width> contexts{2053, 2061, 2069, 2077};
+        auto iq_base = normal({width, index_heads, index_dim}, 2901, 0.5f);
+        auto iw_base = normal({width, index_heads}, 2902, 0.5f);
+        auto q_base = normal({width, heads, rank}, 2903, 0.5f);
+        // Inject qNaN in lane 1 and +Inf/-Inf in lane 2; keep lanes 0 and 3 healthy finite.
+        auto iq_poison = mx::slice_update(
+            iq_base, mx::full({1, index_heads, index_dim}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+            {1, 0, 0}, {2, index_heads, index_dim});
+        iq_poison = mx::slice_update(
+            iq_poison, mx::full({1, index_heads, index_dim}, std::numeric_limits<float>::infinity(), mx::bfloat16),
+            {2, 0, 0}, {3, index_heads, index_dim});
+        auto iw_poison = mx::slice_update(
+            iw_base, mx::full({1, index_heads}, -std::numeric_limits<float>::infinity(), mx::bfloat16),
+            {2, 0}, {3, index_heads});
+        auto q_poison = mx::slice_update(
+            q_base, mx::full({1, heads, rank}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+            {1, 0, 0}, {2, heads, rank});
+        q_poison = mx::slice_update(
+            q_poison, mx::full({1, heads, rank}, std::numeric_limits<float>::infinity(), mx::bfloat16),
+            {2, 0, 0}, {3, heads, rank});
+        std::vector<Array> bank_vec, latent_vec;
+        std::array<const Array*, width> bank_ptrs{}, latent_ptrs{};
+        for (int l = 0; l < width; ++l) {
+            bank_vec.push_back(normal({contexts[l] / pool_width, index_dim}, 2910 + l, 0.5f));
+            latent_vec.push_back(normal({contexts[l], rank}, 2920 + l, 0.25f));
+            mx::eval(bank_vec[l], latent_vec[l]);
+        }
+        for (int l = 0; l < width; ++l) {
+            bank_ptrs[l] = &bank_vec[l];
+            latent_ptrs[l] = &latent_vec[l];
+        }
+        mx::eval(iq_poison, iw_poison, q_poison);
+        auto b_ids = select_decode_batch(iq_poison, iw_poison, bank_ptrs, pasts, contexts, rpl);
+        check(b_ids.has_value(), "A5 qNaN/+-Inf select_decode_batch succeeded");
+        auto b_out = sdpa::run_batch(q_poison, latent_ptrs, *b_ids, rpl);
+        mx::eval(*b_ids, b_out);
+        bool isolated_ok = true;
+        for (int l = 0; l < width; ++l) {
+            auto r_ids = select_decode(
+                mx::slice(iq_poison, {l, 0, 0}, {l + 1, index_heads, index_dim}),
+                row_slice(iw_poison, l, l + 1), bank_vec[l], pasts[l], 1, contexts[l]);
+            auto r_out = sdpa::run(
+                mx::slice(q_poison, {l, 0, 0}, {l + 1, heads, rank}), latent_vec[l], r_ids);
+            mx::eval(r_ids, r_out);
+            auto b_ids_l = mx::slice(*b_ids, {l, 0}, {l + 1, b_ids->shape(1)});
+            auto b_out_l = mx::slice(b_out, {l, 0, 0}, {l + 1, heads, rank});
+            isolated_ok = isolated_ok && memcmp_equal(b_ids_l, r_ids);
+            if (l == 0 || l == 3) {
+                auto bf = mx::astype(b_out_l, mx::float32);
+                mx::eval(bf);
+                isolated_ok = isolated_ok && mx::all(mx::isfinite(bf)).item<bool>() &&
+                    memcmp_equal(b_out_l, r_out);
+            } else {
+                isolated_ok = isolated_ok && same_or_both_nan(b_out_l, r_out);
+            }
+        }
+        check(isolated_ok, "A5 qNaN/+-Inf row isolation healthy lanes finite and 0-ULP");
+
+        // Empty input negative cases & W=1 untouched.
+        const auto sel_neg = fast_select_counts.batch_calls;
+        const auto sdpa_neg = sdpa::counts.batch_calls;
+        auto empty_iq = mx::zeros({0, index_heads, index_dim}, mx::bfloat16);
+        auto empty_iw = mx::zeros({0, index_heads}, mx::bfloat16);
+        auto empty_q = mx::zeros({0, heads, rank}, mx::bfloat16);
+        auto empty_ids = mx::zeros({0, pool_budget * pool_width + 3}, mx::int32);
+        std::span<const Array* const> empty_ptrs;
+        std::span<const int> empty_ints;
+        check(!select_decode_batch(empty_iq, empty_iw, empty_ptrs, empty_ints, empty_ints, 0).has_value(),
+              "A5 empty select_decode_batch returns nullopt");
+        auto empty_out = sdpa::run_batch(empty_q, empty_ptrs, empty_ids, 0);
+        mx::eval(empty_out);
+        check(empty_out.shape() == mx::Shape{0, heads, rank}, "A5 empty sdpa::run_batch returns {0,64,512}");
+        const std::array<const Array*, 1> single_bank{&bank_vec[0]};
+        const std::array<const Array*, 1> single_lat{&latent_vec[0]};
+        const std::array<int, 1> single_past{pasts[0]};
+        const std::array<int, 1> single_ctx{contexts[0]};
+        auto iq1 = mx::slice(iq_base, {0, 0, 0}, {1, index_heads, index_dim});
+        auto iw1 = row_slice(iw_base, 0, 1);
+        auto q1 = mx::slice(q_base, {0, 0, 0}, {1, heads, rank});
+        check(!select_decode_batch(iq1, iw1, single_bank, single_past, single_ctx, 1).has_value(),
+              "A5 W=1 select_decode_batch returns nullopt (W=1 untouched)");
+        auto w1_out = sdpa::run_batch(q1, single_lat, mx::slice(*b_ids, {0, 0}, {1, b_ids->shape(1)}), 1);
+        mx::eval(w1_out);
+        check(fast_select_counts.batch_calls == sel_neg && sdpa::counts.batch_calls == sdpa_neg,
+              "A5 empty and W=1 negative cases record zero batch_calls");
+
+        // CPU device negative fallback.
+        {
+            struct DeviceGuard {
+                mx::Device saved = mx::default_device();
+                ~DeviceGuard() { mx::set_default_device(saved); }
+            } dg;
+            mx::set_default_device(mx::Device::cpu);
+            const auto sel_cpu = fast_select_counts.batch_calls;
+            const auto sdpa_cpu = sdpa::counts.batch_calls;
+            auto cpu_sel = select_decode_batch(
+                mx::slice(iq_base, {0, 0, 0}, {2, index_heads, index_dim}),
+                row_slice(iw_base, 0, 2),
+                std::span<const Array* const>(bank_ptrs.data(), 2),
+                std::span<const int>(pasts.data(), 2),
+                std::span<const int>(contexts.data(), 2), 1);
+            auto cpu_out = sdpa::run_batch(
+                mx::slice(q_base, {0, 0, 0}, {2, heads, rank}),
+                std::span<const Array* const>(latent_ptrs.data(), 2),
+                mx::slice(*b_ids, {0, 0}, {2, b_ids->shape(1)}), 1);
+            mx::eval(cpu_out);
+            auto cpu_f = mx::astype(cpu_out, mx::float32);
+            mx::eval(cpu_f);
+            check(!cpu_sel.has_value() && fast_select_counts.batch_calls == sel_cpu &&
+                      sdpa::counts.batch_calls == sdpa_cpu &&
+                      cpu_out.shape() == mx::Shape{2, heads, rank} &&
+                      mx::all(mx::isfinite(cpu_f)).item<bool>(),
+                  "A5 CPU device negative fallback returns nullopt/stock with zero batch_calls");
+        }
+    }
+}
+
+void bench_sparse_mla_batch() {
+    using namespace glm;
+    namespace sdpa = vf::glm_mla_decode_sdpa;
+    constexpr int width = 4;
+    constexpr int sparse_layers = 12;
+
+    struct Case {
+        const char* label;
+        std::array<int, width> pasts;
+        int rpl;
+    };
+    const std::array cases{
+        Case{"12L past=32768..65536 W=4 rpl=1", {32768, 40960, 49152, 65536}, 1},
+        Case{"12L past=32768..65536 W=4 rpl=2", {32768, 40960, 49152, 65536}, 2},
+        Case{"12L past=65536 W=4 rpl=1", {65536, 65536, 65536, 65536}, 1},
+    };
+
+    for (const auto& c : cases) {
+        mx::synchronize();
+        mx::clear_cache();
+        const int total_rows = width * c.rpl;
+        std::array<int, width> contexts{};
+        for (int l = 0; l < width; ++l) {
+            contexts[l] = c.pasts[l] + c.rpl;
+        }
+        std::vector<std::vector<Array>> bank_vecs(sparse_layers), latent_vecs(sparse_layers);
+        std::vector<std::array<const Array*, width>> bank_ptrs(sparse_layers), latent_ptrs(sparse_layers);
+        std::vector<Array> iqs, iws, qs;
+        for (int layer = 0; layer < sparse_layers; ++layer) {
+            for (int l = 0; l < width; ++l) {
+                bank_vecs[layer].push_back(
+                    normal({contexts[l] / pool_width, index_dim}, 9100 + 16 * layer + l, 0.3f));
+                latent_vecs[layer].push_back(
+                    normal({contexts[l], rank}, 9200 + 16 * layer + l, 0.2f));
+                mx::eval(bank_vecs[layer].back(), latent_vecs[layer].back());
+            }
+            for (int l = 0; l < width; ++l) {
+                bank_ptrs[layer][l] = &bank_vecs[layer][l];
+                latent_ptrs[layer][l] = &latent_vecs[layer][l];
+            }
+            iqs.push_back(normal({total_rows, index_heads, index_dim}, 9300 + layer, 0.3f));
+            iws.push_back(normal({total_rows, index_heads}, 9400 + layer, 0.3f));
+            qs.push_back(normal({total_rows, heads, rank}, 9500 + layer, 0.3f));
+            mx::eval(iqs.back(), iws.back(), qs.back());
+        }
+
+        auto run_per_lane = [&] {
+            std::vector<Array> outs;
+            outs.reserve(sparse_layers);
+            for (int layer = 0; layer < sparse_layers; ++layer) {
+                std::vector<Array> lane_outs;
+                lane_outs.reserve(width);
+                for (int l = 0; l < width; ++l) {
+                    const int r0 = l * c.rpl;
+                    const int r1 = r0 + c.rpl;
+                    auto ids = select_decode(
+                        mx::slice(iqs[layer], {r0, 0, 0}, {r1, index_heads, index_dim}),
+                        row_slice(iws[layer], r0, r1), bank_vecs[layer][l], c.pasts[l], c.rpl,
+                        contexts[l]);
+                    lane_outs.push_back(sdpa::run(
+                        mx::slice(qs[layer], {r0, 0, 0}, {r1, heads, rank}),
+                        latent_vecs[layer][l], ids));
+                }
+                outs.push_back(mx::concatenate(std::move(lane_outs), 0));
+            }
+            return outs;
+        };
+
+        auto run_batched = [&] {
+            std::vector<Array> outs;
+            outs.reserve(sparse_layers);
+            for (int layer = 0; layer < sparse_layers; ++layer) {
+                auto ids = select_decode_batch(iqs[layer], iws[layer], bank_ptrs[layer],
+                                               c.pasts, contexts, c.rpl);
+                if (!ids) {
+                    throw std::runtime_error("select_decode_batch unexpectedly returned nullopt in bench");
+                }
+                outs.push_back(sdpa::run_batch(qs[layer], latent_ptrs[layer], *ids, c.rpl));
+            }
+            return outs;
+        };
+
+        // Warmup + verify 0-ULP before timing.
+        {
+            auto ref = run_per_lane();
+            auto got = run_batched();
+            mx::eval(ref);
+            mx::eval(got);
+            for (int layer = 0; layer < sparse_layers; ++layer) {
+                if (!memcmp_equal(got[layer], ref[layer])) {
+                    throw std::runtime_error(std::string("ABBA bench 0-ULP mismatch: ") + c.label);
+                }
+            }
+            for (int w = 0; w < 3; ++w) {
+                mx::eval(run_per_lane());
+                mx::eval(run_batched());
+            }
+            mx::synchronize();
+        }
+
+        // Measure steady-state active VRAM before and after batched run.
+        mx::synchronize();
+        const size_t active_before = mx::get_active_memory();
+        {
+            auto tmp = run_batched();
+            mx::eval(tmp);
+            mx::synchronize();
+        }
+        const size_t active_after = mx::get_active_memory();
+
+        // 8-round ABBA interleaved timing (16 A + 16 B samples).
+        auto measure = [](const auto& fn) {
+            const auto t0 = std::chrono::steady_clock::now();
+            mx::eval(fn());
+            mx::synchronize();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        };
+        std::vector<double> ta, tb;
+        for (int round = 0; round < 8; ++round) {
+            ta.push_back(measure(run_per_lane));
+            tb.push_back(measure(run_batched));
+            tb.push_back(measure(run_batched));
+            ta.push_back(measure(run_per_lane));
+        }
+        std::sort(ta.begin(), ta.end());
+        std::sort(tb.begin(), tb.end());
+        const double med_a = 0.5 * (ta[ta.size() / 2 - 1] + ta[ta.size() / 2]);
+        const double med_b = 0.5 * (tb[tb.size() / 2 - 1] + tb[tb.size() / 2]);
+        const double speedup_pct = 100.0 * (med_a - med_b) / med_b;
+        const double time_delta_pct = 100.0 * (med_b - med_a) / med_a;
+        const int64_t vram_delta =
+            static_cast<int64_t>(active_after) - static_cast<int64_t>(active_before);
+        std::printf("ABBA %-34s per-lane %.3f ms  batched %.3f ms  time %+.1f%%  throughput %+.1f%%  dVRAM %+lld B\n",
+                    c.label, med_a, med_b, time_delta_pct, speedup_pct,
+                    static_cast<long long>(vram_delta));
+        std::fflush(stdout);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         bench = bench || std::string_view(argv[i]) == "--bench";
+        bench_sparse_mla_only =
+            bench_sparse_mla_only || std::string_view(argv[i]) == "--bench-sparse-mla";
     }
     try {
         mx::set_default_device(mx::Device::gpu);
         // GLM keeps FP32 matrix products (text.cpp glm_tf32_scope) under the exact plan.
         const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        if (bench_sparse_mla_only) {
+            bench_sparse_mla_batch();
+            return 0;
+        }
         hc_carried_diagnostic();
         hc(mx::float32);
         // The probe is per process; the BF16 fn chain reuses the FP32 probe's variants.
@@ -1297,6 +1858,10 @@ int main(int argc, char** argv) {
         moe();
         moe_quant_matrix();
         mla();
+        mla_sparse_batch();
+        if (bench) {
+            bench_sparse_mla_batch();
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL exception: %s\n", error.what());
         return 2;
