@@ -635,6 +635,12 @@ struct HcaPendingBlock {
           compress_ratio(c_ratio),
           head_dim(d) {}
 
+    HcaPendingBlock(Array kv, Array gate, int c_ratio, int d)
+        : kv_f32(std::move(kv)),
+          gate_f32(std::move(gate)),
+          compress_ratio(c_ratio),
+          head_dim(d) {}
+
     HcaPendingBlock(const HcaPendingBlock& other)
         : kv_f32(mx::copy(other.kv_f32)),
           gate_f32(mx::copy(other.gate_f32)),
@@ -708,7 +714,7 @@ struct Ernie55HcaState {
 
         if (new_global == cur_global) {
         } else if (new_length % compress_ratio == 0) {
-            pending = std::make_shared<HcaPendingBlock>(compress_ratio, head_dim);
+            pending.reset();
             prev_completed.reset();
         } else if (new_global == cur_global - 1 && prev_completed) {
             pending = prev_completed;
@@ -2687,20 +2693,44 @@ struct HcaSwaSource {
     HcaSwaSource() : src(Array(0.0f)) {}
 };
 
-inline HcaSwaSource hca_update_state_from_proj(const Ernie55AttnConfig& cfg,
-                                               const Ernie55HcaWeights& w,
-                                               Ernie55HcaState& state,
-                                               const Array& v_new,
-                                               const Array& g_proj,
-                                               const Array& swa_kv,
-                                               const Array& yarn_freqs,
-                                               int start_pos,
-                                               int seq) {
+inline std::atomic<uint64_t>& hca_compress_fused_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t hca_compress_fused_dispatch_count() {
+    return hca_compress_fused_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED=0 to select the stock HCA compressor graph.
+inline bool hca_compress_fused_enabled() {
+    if (!ernie55_fused_ops_enabled() || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
+inline HcaSwaSource hca_update_state_from_proj_stock(const Ernie55AttnConfig& cfg,
+                                                     const Ernie55HcaWeights& w,
+                                                     Ernie55HcaState& state,
+                                                     const Array& v_new,
+                                                     const Array& g_proj,
+                                                     const Array& swa_kv,
+                                                     const Array& yarn_freqs,
+                                                     int start_pos,
+                                                     int seq) {
     if (start_pos != state.total_tokens) {
         throw std::logic_error("HCA start_pos must match state.total_tokens");
     }
     if (start_pos + seq > cfg.max_position_embeddings) {
         throw std::length_error("HCA sequence exceeds max_position_embeddings");
+    }
+    if (seq == 0) {
+        HcaSwaSource out;
+        out.use_ring = true;
+        out.src = state.swa_ring.ring_array();
+        return out;
     }
 
     std::vector<int> ape_indices(static_cast<size_t>(seq));
@@ -2778,6 +2808,465 @@ inline HcaSwaSource hca_update_state_from_proj(const Ernie55AttnConfig& cfg,
     }
     state.total_tokens = start_pos + seq;
     return out;
+}
+
+inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
+    const Ernie55AttnConfig& cfg,
+    const Ernie55HcaWeights& w,
+    const std::vector<Ernie55HcaState*>& states,
+    const Array& v_all,
+    const Array& g_all,
+    const Array& swa_kv_all,
+    const Array& yarn_freqs,
+    std::span<const int> start_positions,
+    std::span<const int> row_counts) {
+    const int width = static_cast<int>(states.size());
+    std::vector<HcaSwaSource> swa_sources(static_cast<size_t>(width));
+    if (width == 0) {
+        return swa_sources;
+    }
+    for (int lane = 0; lane < width; ++lane) {
+        const int start_pos = start_positions[static_cast<size_t>(lane)];
+        const int seq = row_counts[static_cast<size_t>(lane)];
+        if (start_pos != states[static_cast<size_t>(lane)]->total_tokens) {
+            throw std::logic_error("HCA start_pos must match state.total_tokens");
+        }
+        if (start_pos + seq > cfg.max_position_embeddings) {
+            throw std::length_error("HCA sequence exceeds max_position_embeddings");
+        }
+    }
+
+    auto weight_dtype_ok = [](mx::Dtype dt) {
+        return dt == mx::float32 || dt == mx::bfloat16 || dt == mx::float16;
+    };
+    const int C = cfg.compress_ratio;
+    const int D = cfg.head_dim;
+    const bool eligible =
+        hca_compress_fused_enabled() &&
+        C == 128 &&
+        D == 512 &&
+        cfg.qk_nope_head_dim >= 0 &&
+        cfg.qk_rope_head_dim >= 0 &&
+        cfg.qk_nope_head_dim + cfg.qk_rope_head_dim == 512 &&
+        (cfg.qk_nope_head_dim % 2) == 0 &&
+        (cfg.qk_rope_head_dim % 2) == 0 &&
+        v_all.ndim() == 2 && g_all.ndim() == 2 &&
+        v_all.dtype() == mx::float32 && g_all.dtype() == mx::float32 &&
+        v_all.shape(1) == 512 && g_all.shape(1) == 512 &&
+        w.compressor_ape.ndim() == 2 &&
+        w.compressor_ape.shape(0) == C && w.compressor_ape.shape(1) == 512 &&
+        weight_dtype_ok(w.compressor_ape.dtype()) &&
+        w.compressor_norm.ndim() == 1 && w.compressor_norm.shape(0) == 512 &&
+        weight_dtype_ok(w.compressor_norm.dtype()) &&
+        yarn_freqs.ndim() == 1 && yarn_freqs.dtype() == mx::float32 &&
+        yarn_freqs.size() >= static_cast<size_t>(cfg.qk_rope_head_dim / 2);
+
+    const int total_rows = v_all.shape(0);
+    if (!eligible) {
+        int begin = 0;
+        for (int lane = 0; lane < width; ++lane) {
+            const int seq = row_counts[static_cast<size_t>(lane)];
+            const int end = begin + seq;
+            Array v_l = (begin == 0 && end == total_rows) ? v_all : mx::slice(v_all, {begin, 0}, {end, D});
+            Array g_l = (begin == 0 && end == total_rows) ? g_all : mx::slice(g_all, {begin, 0}, {end, D});
+            Array swa_l = (begin == 0 && end == total_rows) ? swa_kv_all : mx::slice(swa_kv_all, {begin, 0}, {end, D});
+            swa_sources[static_cast<size_t>(lane)] = hca_update_state_from_proj_stock(
+                cfg, w, *states[static_cast<size_t>(lane)], v_l, g_l, swa_l, yarn_freqs,
+                start_positions[static_cast<size_t>(lane)], seq);
+            begin = end;
+        }
+        return swa_sources;
+    }
+
+    struct LanePlan {
+        int row_begin = 0;
+        int seq = 0;
+        int start_pos = 0;
+        int blk_begin = 0;
+        int blk_end = 0;
+        int prev_out_idx = -1;
+        int tail_off = 0;
+        int tail_len = 0;
+        int tail_slot = 0;
+        bool had_completed = false;
+    };
+
+    std::vector<LanePlan> plans(static_cast<size_t>(width));
+    std::vector<int32_t> block_meta;  // 4 int32 per block: {base_row, split_r, pend_idx, prev_out_idx}
+    std::vector<int32_t> comp_positions;
+    std::vector<Array> pending_kvs;
+    std::vector<Array> pending_gates;
+    int num_prev = 0;
+
+    int row_cursor = 0;
+    for (int lane = 0; lane < width; ++lane) {
+        auto& lp = plans[static_cast<size_t>(lane)];
+        const int start_pos = start_positions[static_cast<size_t>(lane)];
+        const int seq = row_counts[static_cast<size_t>(lane)];
+        auto& state = *states[static_cast<size_t>(lane)];
+
+        lp.row_begin = row_cursor;
+        lp.seq = seq;
+        lp.start_pos = start_pos;
+        lp.blk_begin = static_cast<int>(comp_positions.size());
+
+        int src_off = 0;
+        int cur_pos = start_pos;
+        if (seq > 0) {
+            const int first_slot = cur_pos % C;
+            if (first_slot > 0 && first_slot + seq >= C) {
+                if (!state.pending) {
+                    state.pending = std::make_shared<HcaPendingBlock>(C, D);
+                }
+                const int pend_idx = static_cast<int>(pending_kvs.size());
+                pending_kvs.push_back(mx::contiguous(state.pending->kv_f32));
+                pending_gates.push_back(mx::contiguous(state.pending->gate_f32));
+                const int take0 = C - first_slot;
+                const int block_idx = ((cur_pos + take0) / C) - 1;
+                block_meta.push_back(row_cursor);
+                block_meta.push_back(first_slot);
+                block_meta.push_back(pend_idx);
+                block_meta.push_back(-1);
+                comp_positions.push_back(block_idx * C);
+                src_off += take0;
+                cur_pos += take0;
+            }
+            while (seq - src_off >= C && (cur_pos % C) == 0) {
+                const int block_idx = cur_pos / C;
+                block_meta.push_back(row_cursor + src_off);
+                block_meta.push_back(0);
+                block_meta.push_back(0);
+                block_meta.push_back(-1);
+                comp_positions.push_back(block_idx * C);
+                src_off += C;
+                cur_pos += C;
+            }
+            lp.blk_end = static_cast<int>(comp_positions.size());
+            lp.had_completed = (lp.blk_end > lp.blk_begin);
+            lp.tail_off = src_off;
+            lp.tail_len = seq - src_off;
+            lp.tail_slot = cur_pos % C;
+            if (lp.had_completed && lp.tail_len <= state.swa_slack) {
+                lp.prev_out_idx = num_prev++;
+                block_meta[static_cast<size_t>(lp.blk_end - 1) * 4u + 3u] = lp.prev_out_idx;
+            }
+        } else {
+            lp.blk_end = lp.blk_begin;
+        }
+        row_cursor += seq;
+    }
+
+    const int total_blocks = static_cast<int>(comp_positions.size());
+    std::optional<Array> compressed_all;
+    std::optional<Array> prev_kv_all;
+    std::optional<Array> prev_gate_all;
+
+    if (total_blocks > 0) {
+        Array v_c = mx::contiguous(v_all);
+        Array g_c = mx::contiguous(g_all);
+        Array ape_c = mx::contiguous(w.compressor_ape);
+        Array nw_c = mx::contiguous(w.compressor_norm);
+        Array inv_c = mx::contiguous(yarn_freqs);
+        Array dummy_p = mx::zeros({1, 1, 1}, mx::float32);
+        Array pkv_c = pending_kvs.empty()
+                          ? dummy_p
+                          : (pending_kvs.size() == 1
+                                 ? mx::reshape(pending_kvs[0], {1, C, D})
+                                 : mx::stack(pending_kvs, 0));
+        Array pgate_c = pending_gates.empty()
+                            ? dummy_p
+                            : (pending_gates.size() == 1
+                                   ? mx::reshape(pending_gates[0], {1, C, D})
+                                   : mx::stack(pending_gates, 0));
+        Array meta_arr = detail::make_int32_array(block_meta.data(), {total_blocks, 4});
+        Array pos_arr = detail::make_int32_array(comp_positions.data(), {total_blocks});
+        Array eps_arr = mx::reshape(Array(cfg.rms_norm_eps, mx::float32), {1});
+
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_hca_compress_pool_norm_rope",
+            {"v_all", "g_all", "ape", "norm_w", "inv_freqs", "pkv", "pgate", "meta", "positions", "eps_arr"},
+            {"out", "prev_kv", "prev_gate"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const uint tid = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint blk = threadgroup_position_in_grid.y;
+            const int base_row = meta[size_t(blk) * 4u + 0u];
+            const int split_r = meta[size_t(blk) * 4u + 1u];
+            const int pend_idx = meta[size_t(blk) * 4u + 2u];
+            const int prev_idx = meta[size_t(blk) * 4u + 3u];
+
+            threadgroup float s_pool[512];
+
+            // 8 simdgroups x 64 cols/sg = 512 cols; each iter handles 4 cols (packed_float4).
+            // Each lane handles rows r = lane + k*32 (k=0..3), matching MLX col_reduce
+            // strided-32 pairwise reduction order at 0 ULP.
+            for (uint it = 0u; it < 16u; ++it) {
+                const uint col = sg * 64u + it * 4u;
+                float4 g_reg[4];
+                float4 m = float4(-INFINITY);
+
+                for (uint k = 0u; k < 4u; ++k) {
+                    const int r = int(lane + k * 32u);
+                    float4 gv;
+                    if (r < split_r) {
+                        const size_t poff = (size_t(pend_idx) * 128u + size_t(r)) * 512u + size_t(col);
+                        gv = vf_hca_load_f4(pgate + poff);
+                    } else {
+                        const size_t src_row = size_t(base_row + (r - split_r));
+                        const size_t goff = src_row * 512u + size_t(col);
+                        const size_t aoff = size_t(r) * 512u + size_t(col);
+                        const float4 gr = vf_hca_load_f4(g_all + goff);
+                        const float4 av = float4(float(ape[aoff + 0u]), float(ape[aoff + 1u]),
+                                                 float(ape[aoff + 2u]), float(ape[aoff + 3u]));
+                        gv = gr + av;
+                    }
+                    g_reg[k] = gv;
+                    if (WRITE_PREV && prev_idx >= 0) {
+                        const size_t woff = (size_t(prev_idx) * 128u + size_t(r)) * 512u + size_t(col);
+                        *reinterpret_cast<device packed_float4*>(prev_gate + woff) = gv;
+                    }
+                    m.x = (gv.x > m.x || isnan(gv.x)) ? gv.x : m.x;
+                    m.y = (gv.y > m.y || isnan(gv.y)) ? gv.y : m.y;
+                    m.z = (gv.z > m.z || isnan(gv.z)) ? gv.z : m.z;
+                    m.w = (gv.w > m.w || isnan(gv.w)) ? gv.w : m.w;
+                }
+
+                for (ushort offset = 1u; offset < 32u; offset <<= 1u) {
+                    const float4 om(
+                        simd_shuffle_xor(m.x, offset),
+                        simd_shuffle_xor(m.y, offset),
+                        simd_shuffle_xor(m.z, offset),
+                        simd_shuffle_xor(m.w, offset));
+                    m.x = (om.x > m.x || isnan(om.x)) ? om.x : m.x;
+                    m.y = (om.y > m.y || isnan(om.y)) ? om.y : m.y;
+                    m.z = (om.z > m.z || isnan(om.z)) ? om.z : m.z;
+                    m.w = (om.w > m.w || isnan(om.w)) ? om.w : m.w;
+                }
+
+                float4 e_reg[4];
+                float4 sum_e = float4(0.0f);
+                for (uint k = 0u; k < 4u; ++k) {
+                    const float4 ev(
+                        metal::precise::exp(g_reg[k].x - m.x),
+                        metal::precise::exp(g_reg[k].y - m.y),
+                        metal::precise::exp(g_reg[k].z - m.z),
+                        metal::precise::exp(g_reg[k].w - m.w));
+                    e_reg[k] = ev;
+                    sum_e = sum_e + ev;
+                }
+                sum_e = float4(simd_sum(sum_e.x), simd_sum(sum_e.y),
+                               simd_sum(sum_e.z), simd_sum(sum_e.w));
+
+                float4 pool = float4(0.0f);
+                for (uint k = 0u; k < 4u; ++k) {
+                    const int r = int(lane + k * 32u);
+                    float4 vv;
+                    if (r < split_r) {
+                        const size_t poff = (size_t(pend_idx) * 128u + size_t(r)) * 512u + size_t(col);
+                        vv = vf_hca_load_f4(pkv + poff);
+                    } else {
+                        const size_t src_row = size_t(base_row + (r - split_r));
+                        const size_t voff = src_row * 512u + size_t(col);
+                        vv = vf_hca_load_f4(v_all + voff);
+                    }
+                    if (WRITE_PREV && prev_idx >= 0) {
+                        const size_t woff = (size_t(prev_idx) * 128u + size_t(r)) * 512u + size_t(col);
+                        *reinterpret_cast<device packed_float4*>(prev_kv + woff) = vv;
+                    }
+                    const float4 wv = e_reg[k] / sum_e;
+                    pool = pool + (wv * vv);
+                }
+                pool = float4(simd_sum(pool.x), simd_sum(pool.y),
+                              simd_sum(pool.z), simd_sum(pool.w));
+
+                if (lane == 0u) {
+                    s_pool[col + 0u] = pool.x;
+                    s_pool[col + 1u] = pool.y;
+                    s_pool[col + 2u] = pool.z;
+                    s_pool[col + 3u] = pool.w;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            threadgroup float s_inv_rms;
+            if (tid < 32u) {
+                float total = 0.0f;
+                for (uint b = 0u; b < 4u; ++b) {
+                    const uint off = tid * 4u + b * 128u;
+                    const float x0 = s_pool[off + 0u];
+                    const float x1 = s_pool[off + 1u];
+                    const float x2 = s_pool[off + 2u];
+                    const float x3 = s_pool[off + 3u];
+                    total += x0 * x0;
+                    total += x1 * x1;
+                    total += x2 * x2;
+                    total += x3 * x3;
+                }
+                total = simd_sum(total);
+                if (tid == 0u) {
+                    s_inv_rms = metal::precise::rsqrt(total * (1.0f / 512.0f) + eps_arr[0]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint e0 = tid * 2u;
+            const uint e1 = e0 + 1u;
+            const float inv = s_inv_rms;
+            const float y0 = (s_pool[e0] * inv) * float(norm_w[e0]);
+            const float y1 = (s_pool[e1] * inv) * float(norm_w[e1]);
+            const bfloat16_t b0 = static_cast<bfloat16_t>(y0);
+            const bfloat16_t b1 = static_cast<bfloat16_t>(y1);
+
+            const size_t out_base = size_t(blk) * 512u;
+            if (ROPE_DIM > 0 && e0 >= uint(ROPE_OFF) && e0 < uint(ROPE_OFF + ROPE_DIM)) {
+                const uint rp = (e0 - uint(ROPE_OFF)) / 2u;
+                const float angle = float(positions[blk]) * inv_freqs[rp];
+                const float c = cos(angle);
+                const float s = sin(angle);
+                const float re = float(b0);
+                const float im = float(b1);
+                out[out_base + e0] = static_cast<bfloat16_t>(metal::fma(re, c, -(im * s)));
+                out[out_base + e1] = static_cast<bfloat16_t>(metal::fma(re, s, im * c));
+            } else {
+                out[out_base + e0] = b0;
+                out[out_base + e1] = b1;
+            }
+            )metal",
+            R"metal(
+            inline float4 vf_hca_load_f4(const device float* p) {
+                return float4(*reinterpret_cast<const device packed_float4*>(p));
+            }
+            inline float4 vf_hca_load_f4(const constant float* p) {
+                return float4(p[0], p[1], p[2], p[3]);
+            }
+            )metal",
+            true);
+
+        const bool write_prev = (num_prev > 0);
+        const mx::Shape prev_shape = write_prev ? mx::Shape{num_prev, C, D} : mx::Shape{1, 1, 1};
+        auto outs = kernel(
+            {v_c, g_c, ape_c, nw_c, inv_c, pkv_c, pgate_c, meta_arr, pos_arr, eps_arr},
+            {{total_blocks, D}, prev_shape, prev_shape},
+            {mx::bfloat16, mx::float32, mx::float32},
+            {256, total_blocks, 1}, {256, 1, 1},
+            {{"T_APE", ape_c.dtype()}, {"T_NW", nw_c.dtype()},
+             {"ROPE_OFF", cfg.qk_nope_head_dim}, {"ROPE_DIM", cfg.qk_rope_head_dim},
+             {"WRITE_PREV", write_prev}},
+            std::nullopt, false, {});
+        compressed_all = std::move(outs[0]);
+        if (write_prev) {
+            prev_kv_all = std::move(outs[1]);
+            prev_gate_all = std::move(outs[2]);
+        }
+        hca_compress_fused_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::optional<Array> ape_f32_lazy;
+    auto get_ape_f32 = [&]() -> const Array& {
+        if (!ape_f32_lazy.has_value()) {
+            ape_f32_lazy = w.compressor_ape.dtype() == mx::float32
+                               ? w.compressor_ape
+                               : mx::astype(w.compressor_ape, mx::float32);
+        }
+        return *ape_f32_lazy;
+    };
+
+    for (int lane = 0; lane < width; ++lane) {
+        const auto& lp = plans[static_cast<size_t>(lane)];
+        auto& state = *states[static_cast<size_t>(lane)];
+        if (lp.seq == 0) {
+            swa_sources[static_cast<size_t>(lane)].use_ring = true;
+            swa_sources[static_cast<size_t>(lane)].src = state.swa_ring.ring_array();
+            continue;
+        }
+        if (lp.had_completed) {
+            Array lane_comp = (lp.blk_begin == 0 && lp.blk_end == total_blocks)
+                                  ? *compressed_all
+                                  : mx::slice(*compressed_all, {lp.blk_begin, 0}, {lp.blk_end, D});
+            state.global_pool.append(lane_comp);
+            if (lp.prev_out_idx >= 0) {
+                Array pkv = (num_prev == 1)
+                                ? mx::squeeze(*prev_kv_all, 0)
+                                : mx::squeeze(mx::slice(*prev_kv_all, {lp.prev_out_idx, 0, 0},
+                                                        {lp.prev_out_idx + 1, C, D}), 0);
+                Array pgate = (num_prev == 1)
+                                  ? mx::squeeze(*prev_gate_all, 0)
+                                  : mx::squeeze(mx::slice(*prev_gate_all, {lp.prev_out_idx, 0, 0},
+                                                          {lp.prev_out_idx + 1, C, D}), 0);
+                state.prev_completed = std::make_shared<HcaPendingBlock>(std::move(pkv), std::move(pgate), C, D);
+            } else {
+                state.prev_completed.reset();
+            }
+            if (lp.tail_len == 0) {
+                state.pending.reset();
+            } else {
+                state.pending = std::make_shared<HcaPendingBlock>(C, D);
+                const int r0 = lp.row_begin + lp.tail_off;
+                const int r1 = r0 + lp.tail_len;
+                Array vp = (r0 == 0 && r1 == total_rows) ? v_all : mx::slice(v_all, {r0, 0}, {r1, D});
+                Array gp_raw = (r0 == 0 && r1 == total_rows) ? g_all : mx::slice(g_all, {r0, 0}, {r1, D});
+                Array ape_sl = mx::slice(get_ape_f32(), {0, 0}, {lp.tail_len, D});
+                Array gp = mx::add(gp_raw, ape_sl);
+                state.pending->kv_f32 = mx::slice_update(state.pending->kv_f32, vp, {0, 0}, {lp.tail_len, D});
+                state.pending->gate_f32 = mx::slice_update(state.pending->gate_f32, gp, {0, 0}, {lp.tail_len, D});
+            }
+        } else if (lp.tail_len > 0) {
+            if (!state.pending) {
+                state.pending = std::make_shared<HcaPendingBlock>(C, D);
+            } else if (state.pending.use_count() > 1) {
+                state.pending = std::make_shared<HcaPendingBlock>(*state.pending);
+            }
+            const int r0 = lp.row_begin;
+            const int r1 = r0 + lp.tail_len;
+            Array vp = (r0 == 0 && r1 == total_rows) ? v_all : mx::slice(v_all, {r0, 0}, {r1, D});
+            Array gp_raw = (r0 == 0 && r1 == total_rows) ? g_all : mx::slice(g_all, {r0, 0}, {r1, D});
+            Array ape_sl = mx::slice(get_ape_f32(), {lp.tail_slot, 0}, {lp.tail_slot + lp.tail_len, D});
+            Array gp = mx::add(gp_raw, ape_sl);
+            state.pending->kv_f32 = mx::slice_update(
+                state.pending->kv_f32, vp, {lp.tail_slot, 0}, {lp.tail_slot + lp.tail_len, D});
+            state.pending->gate_f32 = mx::slice_update(
+                state.pending->gate_f32, gp, {lp.tail_slot, 0}, {lp.tail_slot + lp.tail_len, D});
+            if ((lp.tail_slot + lp.tail_len) > state.swa_slack) {
+                state.prev_completed.reset();
+            }
+        }
+
+        const int r0 = lp.row_begin;
+        const int r1 = r0 + lp.seq;
+        Array swa_l = (r0 == 0 && r1 == total_rows) ? swa_kv_all : mx::slice(swa_kv_all, {r0, 0}, {r1, D});
+        auto& out = swa_sources[static_cast<size_t>(lane)];
+        out.use_ring = (lp.seq <= state.swa_slack);
+        if (out.use_ring) {
+            state.swa_ring.write_rows(lp.start_pos, swa_l);
+            out.src = state.swa_ring.ring_array();
+        } else {
+            Array hist = state.swa_ring.read_recent_chronological(cfg.sliding_window - 1);
+            const int hist_len = hist.shape(0);
+            out.swa_base = lp.start_pos - hist_len;
+            out.src = (hist_len > 0) ? mx::concatenate({hist, swa_l}, 0) : swa_l;
+            state.swa_ring.write_rows(lp.start_pos, swa_l);
+        }
+        state.total_tokens = lp.start_pos + lp.seq;
+    }
+    return swa_sources;
+}
+
+inline HcaSwaSource hca_update_state_from_proj(const Ernie55AttnConfig& cfg,
+                                               const Ernie55HcaWeights& w,
+                                               Ernie55HcaState& state,
+                                               const Array& v_new,
+                                               const Array& g_proj,
+                                               const Array& swa_kv,
+                                               const Array& yarn_freqs,
+                                               int start_pos,
+                                               int seq) {
+    const std::vector<Ernie55HcaState*> states{&state};
+    const std::array<int, 1> starts{start_pos};
+    const std::array<int, 1> counts{seq};
+    return hca_update_states_from_proj_cohort(
+        cfg, w, states, v_new, g_proj, swa_kv, yarn_freqs, starts, counts)[0];
 }
 
 inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
@@ -3030,18 +3519,8 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         kv, w.kv_layernorm, yarn_freqs, positions,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
 
-    std::vector<HcaSwaSource> swa_sources(static_cast<size_t>(width));
-    int begin = 0;
-    for (int lane = 0; lane < width; ++lane) {
-        const int end = begin + row_counts[lane];
-        Array v_l = (begin == 0 && end == rows) ? v_all : mx::slice(v_all, {begin, 0}, {end, cfg.head_dim});
-        Array g_l = (begin == 0 && end == rows) ? g_all : mx::slice(g_all, {begin, 0}, {end, cfg.head_dim});
-        Array swa_l = (begin == 0 && end == rows) ? swa_kv_all : mx::slice(swa_kv_all, {begin, 0}, {end, cfg.head_dim});
-        swa_sources[static_cast<size_t>(lane)] = hca_update_state_from_proj(
-            cfg, w, *states[static_cast<size_t>(lane)], v_l, g_l, swa_l, yarn_freqs,
-            start_positions[static_cast<size_t>(lane)], row_counts[lane]);
-        begin = end;
-    }
+    std::vector<HcaSwaSource> swa_sources = hca_update_states_from_proj_cohort(
+        cfg, w, states, v_all, g_all, swa_kv_all, yarn_freqs, start_positions, row_counts);
 
     // Merge up to 4 lanes into one fixed-block Split-K global + SWA launch.
     std::vector<Array> merged_pages;
@@ -3091,7 +3570,7 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     } else {
         std::vector<Array> lane_outs;
         lane_outs.reserve(static_cast<size_t>(width));
-        begin = 0;
+        int begin = 0;
         for (int lane = 0; lane < width; ++lane) {
             const int end = begin + row_counts[lane];
             Array q_l = (begin == 0 && end == rows) ? q_rot

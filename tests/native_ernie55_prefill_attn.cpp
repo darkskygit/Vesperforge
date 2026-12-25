@@ -3,7 +3,10 @@
 #include "ernie55_prefill_attn.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <string>
 
 namespace {
 
@@ -154,6 +157,324 @@ void empty_attention_and_negative_infinity_sink() {
     parity(c);
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVar(const char* k, const char* v) : name(k) {
+        if (const char* cur = std::getenv(k)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+    }
+    ~ScopedEnvVar() {
+        if (had_old) {
+            setenv(name.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+bool bitwise_equal(const array& a, const array& b) {
+    array ac = mx::contiguous(a);
+    array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+    if (ac.nbytes() == 0) return true;
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+e::Ernie55HcaWeights make_hca_weights(const e::Ernie55AttnConfig& cfg, uint64_t seed) {
+    e::Ernie55HcaWeights w;
+    auto dense = [&](int out_d, int in_d, uint64_t s) {
+        return vf::bailing::LinearWeight::make_dense(
+            mx::random::normal({out_d, in_d}, mx::bfloat16, 0.0f, 0.05f, mx::random::key(s)));
+    };
+    w.linear_q_down_proj = dense(cfg.q_lora_rank, cfg.hidden_size, seed + 1);
+    w.q_layernorm = mx::random::normal({cfg.q_lora_rank}, mx::bfloat16, 1.0f, 0.1f, mx::random::key(seed + 2));
+    w.linear_q_up_proj = dense(cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank, seed + 3);
+    w.linear_kv_proj = dense(cfg.head_dim, cfg.hidden_size, seed + 4);
+    w.kv_layernorm = mx::random::normal({cfg.head_dim}, mx::bfloat16, 1.0f, 0.1f, mx::random::key(seed + 5));
+    w.attn_sink = mx::random::normal({cfg.num_attention_heads}, mx::float32, 0.0f, 0.2f, mx::random::key(seed + 6));
+    w.compressor_ape = mx::random::normal({cfg.compress_ratio, cfg.head_dim}, mx::bfloat16, 0.0f, 0.4f, mx::random::key(seed + 7));
+    w.compressor_linear_wgate = dense(cfg.head_dim, cfg.hidden_size, seed + 8);
+    w.compressor_linear_wkv = dense(cfg.head_dim, cfg.hidden_size, seed + 9);
+    w.compressor_norm = mx::random::normal({cfg.head_dim}, mx::bfloat16, 1.0f, 0.1f, mx::random::key(seed + 10));
+    w.vha_postmix_U = mx::random::normal({cfg.num_attention_heads, cfg.vha_rank}, mx::bfloat16, 0.0f, 0.2f, mx::random::key(seed + 11));
+    w.vha_postmix_V = mx::random::normal({cfg.num_attention_heads, cfg.vha_rank}, mx::bfloat16, 0.0f, 0.2f, mx::random::key(seed + 12));
+    w.linear_o_group_proj = dense(cfg.o_groups * cfg.o_lora_rank, cfg.hca_o_group_in_dim(), seed + 13);
+    w.gate_proj = dense(cfg.o_groups * cfg.o_lora_rank, cfg.q_lora_rank, seed + 14);
+    w.o_proj = dense(cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank, seed + 15);
+    return w;
+}
+
+void hca_compressor_fused_parity() {
+    e::Ernie55AttnConfig cfg;
+    e::Ernie55HcaWeights w;
+    w.compressor_ape = mx::random::normal({128, 512}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(901));
+    w.compressor_norm = mx::random::normal({512}, mx::bfloat16, 1.0f, 0.2f, mx::random::key(902));
+    const array yarn_freqs = e::detail::yarn_inv_freqs_gpu(
+        cfg.qk_rope_head_dim, cfg.compress_rope_theta,
+        cfg.original_max_position_embeddings, cfg.yarn_factor,
+        cfg.yarn_beta_fast, cfg.yarn_beta_slow);
+    mx::eval(w.compressor_ape, w.compressor_norm, yarn_freqs);
+
+    // 1. Multi-step cohort with unaligned row slices, cross-chunk boundaries, and truncate rollback.
+    {
+        std::vector<e::Ernie55HcaState> sf, ss;
+        for (int i = 0; i < 4; ++i) {
+            sf.emplace_back(cfg);
+            ss.emplace_back(cfg);
+        }
+        const std::vector<std::vector<int>> steps = {
+            {256, 128, 300, 15},
+            {73, 129, 200, 120},
+            {0, 128, 0, 1},
+        };
+        for (size_t si = 0; si < steps.size(); ++si) {
+            int tot = 0;
+            for (int c : steps[si]) tot += c;
+            // Offset slices by 3 rows to exercise non-4-row-aligned views.
+            array v_big = mx::random::normal({tot + 5, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(910 + si));
+            array g_big = mx::random::normal({tot + 5, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(920 + si));
+            array swa_big = mx::random::normal({tot + 5, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(930 + si));
+            array v = mx::slice(v_big, {3, 0}, {3 + tot, 512});
+            array g = mx::slice(g_big, {3, 0}, {3 + tot, 512});
+            array swa = mx::slice(swa_big, {3, 0}, {3 + tot, 512});
+            mx::eval(v, g, swa);
+
+            std::vector<e::Ernie55HcaState*> pf{&sf[0], &sf[1], &sf[2], &sf[3]};
+            std::vector<e::Ernie55HcaState*> ps{&ss[0], &ss[1], &ss[2], &ss[3]};
+            std::vector<int> starts_f, starts_s;
+            for (int i = 0; i < 4; ++i) {
+                starts_f.push_back(sf[i].total_tokens);
+                starts_s.push_back(ss[i].total_tokens);
+            }
+            {
+                ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+                const uint64_t before = e::hca_compress_fused_dispatch_count();
+                e::hca_update_states_from_proj_cohort(cfg, w, pf, v, g, swa, yarn_freqs, starts_f, steps[si]);
+                if (e::hca_compress_fused_dispatch_count() != before + 1u) {
+                    throw std::runtime_error("HCA compressor cohort must dispatch fused kernel exactly once");
+                }
+            }
+            {
+                ScopedEnvVar env_off("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "0");
+                const uint64_t before = e::hca_compress_fused_dispatch_count();
+                e::hca_update_states_from_proj_cohort(cfg, w, ps, v, g, swa, yarn_freqs, starts_s, steps[si]);
+                if (e::hca_compress_fused_dispatch_count() != before) {
+                    throw std::runtime_error("HCA compressor ENV=0 must not dispatch fused kernel");
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (sf[i].global_count() != ss[i].global_count()) {
+                    throw std::runtime_error("HCA compressor global_count mismatch");
+                }
+                if (sf[i].global_count() > 0 &&
+                    !bitwise_equal(sf[i].global_pool.read_prefix_eval(sf[i].global_count()),
+                                   ss[i].global_pool.read_prefix_eval(ss[i].global_count()))) {
+                    throw std::runtime_error("HCA compressor global_pool 0-ULP mismatch");
+                }
+                if ((sf[i].prev_completed != nullptr) != (ss[i].prev_completed != nullptr)) {
+                    throw std::runtime_error("HCA compressor prev_completed presence mismatch");
+                }
+                if (sf[i].prev_completed &&
+                    (!bitwise_equal(sf[i].prev_completed->kv_f32, ss[i].prev_completed->kv_f32) ||
+                     !bitwise_equal(sf[i].prev_completed->gate_f32, ss[i].prev_completed->gate_f32))) {
+                    throw std::runtime_error("HCA compressor prev_completed 0-ULP mismatch");
+                }
+            }
+        }
+        // Rollback lane 1 across its last completed block boundary and append again.
+        const int target = sf[1].total_tokens - 10;
+        sf[1].truncate(target);
+        ss[1].truncate(target);
+        array v_rb = mx::random::normal({140, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(940));
+        array g_rb = mx::random::normal({140, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(941));
+        array s_rb = mx::random::normal({140, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(942));
+        mx::eval(v_rb, g_rb, s_rb);
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            e::hca_update_state_from_proj(cfg, w, sf[1], v_rb, g_rb, s_rb, yarn_freqs, target, 140);
+        }
+        {
+            ScopedEnvVar env_off("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "0");
+            e::hca_update_state_from_proj(cfg, w, ss[1], v_rb, g_rb, s_rb, yarn_freqs, target, 140);
+        }
+        if (!bitwise_equal(sf[1].global_pool.read_prefix_eval(sf[1].global_count()),
+                           ss[1].global_pool.read_prefix_eval(ss[1].global_count()))) {
+            throw std::runtime_error("HCA compressor post-truncate 0-ULP mismatch");
+        }
+    }
+
+    // 2. Empty sequence (size == 0) and 1M position boundary (2D grid).
+    {
+        e::Ernie55HcaState st_empty(cfg);
+        array v0 = mx::zeros({0, 512}, mx::float32);
+        array g0 = mx::zeros({0, 512}, mx::float32);
+        array s0 = mx::zeros({0, 512}, mx::bfloat16);
+        const uint64_t before = e::hca_compress_fused_dispatch_count();
+        ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+        e::hca_update_state_from_proj(cfg, w, st_empty, v0, g0, s0, yarn_freqs, 0, 0);
+        if (e::hca_compress_fused_dispatch_count() != before || st_empty.total_tokens != 0) {
+            throw std::runtime_error("HCA compressor size==0 must be a no-op");
+        }
+
+        e::Ernie55HcaState st_1m_f(cfg), st_1m_s(cfg);
+        st_1m_f.total_tokens = 1000064;
+        st_1m_s.total_tokens = 1000064;
+        array v1 = mx::random::normal({256, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(950));
+        array g1 = mx::random::normal({256, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(951));
+        array s1 = mx::random::normal({256, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(952));
+        mx::eval(v1, g1, s1);
+        e::hca_update_state_from_proj(cfg, w, st_1m_f, v1, g1, s1, yarn_freqs, 1000064, 256);
+        {
+            ScopedEnvVar env_off("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "0");
+            e::hca_update_state_from_proj(cfg, w, st_1m_s, v1, g1, s1, yarn_freqs, 1000064, 256);
+        }
+        if (!bitwise_equal(st_1m_f.global_pool.read_prefix_eval(st_1m_f.global_pool.length()),
+                           st_1m_s.global_pool.read_prefix_eval(st_1m_s.global_pool.length()))) {
+            throw std::runtime_error("HCA compressor 1M position 0-ULP mismatch");
+        }
+    }
+
+    // 3. Isolated special values across separate 128-row blocks: normal, qNaN, +Inf, -Inf, subnormal, -0.0f.
+    {
+        const int blocks = 6;
+        const int rows = blocks * 128;
+        std::vector<float> vh(static_cast<size_t>(rows) * 512u, 0.25f);
+        std::vector<float> gh(static_cast<size_t>(rows) * 512u, 0.1f);
+        for (size_t i = 0; i < vh.size(); ++i) {
+            vh[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.7f;
+            gh[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.5f;
+        }
+        // Block 1: isolated qNaN in gate and kv on distinct columns.
+        gh[(1 * 128 + 5) * 512 + 7] = std::numeric_limits<float>::quiet_NaN();
+        vh[(1 * 128 + 9) * 512 + 460] = std::numeric_limits<float>::quiet_NaN();
+        // Block 2: +Inf.
+        gh[(2 * 128 + 3) * 512 + 12] = std::numeric_limits<float>::infinity();
+        // Block 3: -Inf.
+        gh[(3 * 128 + 4) * 512 + 13] = -std::numeric_limits<float>::infinity();
+        // Block 4: subnormal values.
+        for (int r = 0; r < 128; ++r) {
+            vh[(4 * 128 + r) * 512 + 14] = 1e-40f;
+            gh[(4 * 128 + r) * 512 + 14] = 1e-40f;
+        }
+        // Block 5: -0.0f values.
+        for (int r = 0; r < 128; ++r) {
+            vh[(5 * 128 + r) * 512 + 15] = -0.0f;
+            gh[(5 * 128 + r) * 512 + 15] = -0.0f;
+        }
+        array v_sp(vh.data(), {rows, 512}, mx::float32);
+        array g_sp(gh.data(), {rows, 512}, mx::float32);
+        array s_sp = mx::zeros({rows, 512}, mx::bfloat16);
+        e::Ernie55HcaState st_f(cfg), st_s(cfg);
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            e::hca_update_state_from_proj(cfg, w, st_f, v_sp, g_sp, s_sp, yarn_freqs, 0, rows);
+        }
+        {
+            ScopedEnvVar env_off("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "0");
+            e::hca_update_state_from_proj(cfg, w, st_s, v_sp, g_sp, s_sp, yarn_freqs, 0, rows);
+        }
+        if (!bitwise_equal(st_f.global_pool.read_prefix_eval(blocks),
+                           st_s.global_pool.read_prefix_eval(blocks))) {
+            throw std::runtime_error("HCA compressor isolated special values 0-ULP mismatch");
+        }
+    }
+
+    // 4. Real production call chain (hca_forward_cohort) + negative fallbacks (ratio!=128, bf16 v_all, CPU).
+    {
+        e::Ernie55AttnConfig small_cfg;
+        small_cfg.hidden_size = 64;
+        small_cfg.num_attention_heads = 64;
+        small_cfg.q_lora_rank = 64;
+        small_cfg.o_groups = 8;
+        small_cfg.o_lora_rank = 64;
+        auto hw = make_hca_weights(small_cfg, 960);
+        array x = mx::random::normal({256, small_cfg.hidden_size}, mx::bfloat16, 0.0f, 0.3f, mx::random::key(999));
+        mx::eval(x);
+        e::Ernie55HcaState st0_f(small_cfg), st1_f(small_cfg), st0_s(small_cfg), st1_s(small_cfg);
+        const std::array<int, 2> starts{0, 0};
+        const std::array<int, 2> counts{128, 128};
+        array out_f(0.0f), out_s(0.0f);
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            const uint64_t before = e::hca_compress_fused_dispatch_count();
+            out_f = e::hca_forward_cohort(small_cfg, hw, {&st0_f, &st1_f}, x, starts, counts, true);
+            if (e::hca_compress_fused_dispatch_count() != before + 1u) {
+                throw std::runtime_error("hca_forward_cohort must dispatch fused HCA compressor once");
+            }
+        }
+        {
+            ScopedEnvVar env_off("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "0");
+            const uint64_t before = e::hca_compress_fused_dispatch_count();
+            out_s = e::hca_forward_cohort(small_cfg, hw, {&st0_s, &st1_s}, x, starts, counts, true);
+            if (e::hca_compress_fused_dispatch_count() != before) {
+                throw std::runtime_error("hca_forward_cohort ENV=0 must not dispatch fused HCA compressor");
+            }
+        }
+        if (!bitwise_equal(out_f, out_s)) {
+            throw std::runtime_error("hca_forward_cohort end-to-end 0-ULP mismatch");
+        }
+
+        // Negative fallback 1: compress_ratio != 128.
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            e::Ernie55AttnConfig cfg64;
+            cfg64.compress_ratio = 64;
+            e::Ernie55HcaWeights w64;
+            w64.compressor_ape = mx::random::normal({64, 512}, mx::bfloat16, 0.0f, 0.5f, mx::random::key(970));
+            w64.compressor_norm = w.compressor_norm;
+            e::Ernie55HcaState st64(cfg64);
+            array v64 = mx::random::normal({64, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(971));
+            array g64 = mx::random::normal({64, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(972));
+            array s64 = mx::random::normal({64, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(973));
+            const uint64_t before = e::hca_compress_fused_dispatch_count();
+            e::hca_update_state_from_proj(cfg64, w64, st64, v64, g64, s64, yarn_freqs, 0, 64);
+            if (e::hca_compress_fused_dispatch_count() != before || st64.global_count() != 1) {
+                throw std::runtime_error("compress_ratio!=128 must fall back to stock path");
+            }
+        }
+        // Negative fallback 2: non-float32 v_all dtype.
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            e::Ernie55HcaState st_bf(cfg);
+            array v_bf = mx::random::normal({128, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(974));
+            array g_f = mx::random::normal({128, 512}, mx::float32, 0.0f, 1.0f, mx::random::key(975));
+            array s_bf = mx::random::normal({128, 512}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(976));
+            const uint64_t before = e::hca_compress_fused_dispatch_count();
+            e::hca_update_state_from_proj(cfg, w, st_bf, v_bf, g_f, s_bf, yarn_freqs, 0, 128);
+            if (e::hca_compress_fused_dispatch_count() != before || st_bf.global_count() != 1) {
+                throw std::runtime_error("non-float32 v_all must fall back to stock path");
+            }
+        }
+        // Negative fallback 3: CPU device.
+        {
+            ScopedEnvVar env_on("VESPERFORGE_ERNIE55_HCA_COMPRESS_FUSED", "1");
+            mx::set_default_device(mx::Device::cpu);
+            e::Ernie55HcaState st_cpu(cfg);
+            array vc = mx::zeros({128, 512}, mx::float32);
+            array gc = mx::zeros({128, 512}, mx::float32);
+            array sc = mx::zeros({128, 512}, mx::bfloat16);
+            const uint64_t before = e::hca_compress_fused_dispatch_count();
+            e::hca_update_state_from_proj(cfg, w, st_cpu, vc, gc, sc, yarn_freqs, 0, 128);
+            mx::set_default_device(mx::Device::gpu);
+            if (e::hca_compress_fused_dispatch_count() != before || st_cpu.global_count() != 1) {
+                throw std::runtime_error("CPU device must fall back to stock path");
+            }
+        }
+    }
+    std::printf("HCA compressor fused parity, special values, and negative fallbacks passed\n");
+}
+
 } // namespace
 
 int main() {
@@ -174,6 +495,7 @@ int main() {
             throw std::runtime_error("empty prefill must preserve the output shape and dtype");
         poisoned_tails();
         empty_attention_and_negative_infinity_sink();
+        hca_compressor_fused_parity();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
