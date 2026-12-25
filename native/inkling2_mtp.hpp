@@ -14,13 +14,29 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace vf::inkling2 {
+
+// Set VESPERFORGE_INKLING2_MTP_FUSE=0 to disable fused MTP context norm, dual KV projection
+// and cross-lane batching in A/B runs.
+inline bool mtp_fuse_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_MTP_FUSE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline thread_local uint64_t mtp_fuse4_rms_norm_calls = 0;
+inline thread_local uint64_t mtp_dual_kv_proj_calls = 0;
+inline thread_local uint64_t mtp_prefill_pruned_chunks = 0;
+inline thread_local uint64_t cross_pass_q_cache_hits = 0;
 
 struct MtpDraftResult {
     std::vector<int32_t> draft_tokens;  // length block_size - 1
@@ -67,6 +83,477 @@ inline Array mtp_context_attention(const Array& q, const Array& k, const Array& 
         mtp_apply_rope(q, offset, theta), mtp_apply_rope(k, offset, theta), v, ring, coeff, begin);
 }
 
+// Fused 4-tap FP32 weighted sum + RMSNorm v2 -> BF16 for one MTP layer.
+// Uses packed_bfloat4 loads/stores and a 2D grid for 1M-row safety.
+inline Array mtp_fuse4_rms_norm_metal(const Array& h0,
+                                      const Array& h1,
+                                      const Array& h2,
+                                      const Array& h3,
+                                      const float* alpha4,
+                                      const Array& weight,
+                                      float eps) {
+    const auto stock = [&]() -> Array {
+        Array mixed = mx::astype(h0, mx::float32) * Array(alpha4[0], mx::float32);
+        mixed = mixed + mx::astype(h1, mx::float32) * Array(alpha4[1], mx::float32);
+        mixed = mixed + mx::astype(h2, mx::float32) * Array(alpha4[2], mx::float32);
+        mixed = mixed + mx::astype(h3, mx::float32) * Array(alpha4[3], mx::float32);
+        return rms_norm_v2(mixed, weight, eps);
+    };
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        h0.ndim() != 2 || h1.ndim() != 2 || h2.ndim() != 2 || h3.ndim() != 2 ||
+        h0.shape() != h1.shape() || h0.shape() != h2.shape() || h0.shape() != h3.shape() ||
+        h0.dtype() != mx::bfloat16 || h1.dtype() != mx::bfloat16 ||
+        h2.dtype() != mx::bfloat16 || h3.dtype() != mx::bfloat16 ||
+        weight.ndim() != 1 || weight.dtype() != mx::bfloat16) {
+        return stock();
+    }
+    const int rows = h0.shape(0);
+    const int d = h0.shape(1);
+    if (rows == 0) {
+        return mx::zeros({0, d}, mx::bfloat16);
+    }
+    if (d < 8 || (d % 4) != 0 || d > 4096 || weight.shape(0) != d) {
+        return stock();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mtp_fuse4_rms_norm",
+        {"h0", "h1", "h2", "h3", "w", "alpha", "dims", "eps"},
+        {"out"},
+        R"metal(
+        const uint rows = uint(dims[0]);
+        const uint d = uint(dims[1]);
+        const uint grid_x = uint(dims[2]);
+        const uint row = threadgroup_position_in_grid.y * grid_x + threadgroup_position_in_grid.x;
+        if (row >= rows) return;
+
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_sums[32];
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 val = float4(0.0f);
+        float acc = 0.0f;
+        if (idx < d) {
+            const float4 v0 = float4(*(const device packed_bfloat4*)(h0 + r_base + idx));
+            const float4 v1 = float4(*(const device packed_bfloat4*)(h1 + r_base + idx));
+            const float4 v2 = float4(*(const device packed_bfloat4*)(h2 + r_base + idx));
+            const float4 v3 = float4(*(const device packed_bfloat4*)(h3 + r_base + idx));
+            val = mix4_no_fma(v0, v1, v2, v3, alpha[0], alpha[1], alpha[2], alpha[3]);
+            acc += val.x * val.x;
+            acc += val.y * val.y;
+            acc += val.z * val.z;
+            acc += val.w * val.w;
+        }
+        acc = simd_sum(acc);
+        if (lid == 0) local_sums[sid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            float s = (lid < n_sg) ? local_sums[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0) local_sums[0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = local_sums[0];
+
+        if (idx < d) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + idx));
+            const float4 o = val * inv * wv;
+            *(device packed_bfloat4*)(out + r_base + idx) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal",
+        R"metal(
+inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
+                          float a0, float a1, float a2, float a3) {
+#pragma clang fp contract(off)
+    float4 s = v0 * a0;
+    s = s + (v1 * a1);
+    s = s + (v2 * a2);
+    s = s + (v3 * a3);
+    return s;
+}
+)metal", true);
+
+    const auto contig = [](const Array& a) {
+        return a.flags().row_contiguous ? a : mx::contiguous(a);
+    };
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int grid_x = std::min(rows, 65535);
+    const int grid_y = (rows + grid_x - 1) / grid_x;
+    const int32_t dims_buf[] = {rows, d, grid_x};
+    ++mtp_fuse4_rms_norm_calls;
+    return kernel({contig(h0), contig(h1), contig(h2), contig(h3), contig(weight),
+                   Array(alpha4, {4}, mx::float32), Array(dims_buf, {3}, mx::int32),
+                   Array(&eps, {1}, mx::float32)},
+                  {{rows, d}}, {mx::bfloat16},
+                  {grid_x * tg_size, grid_y, 1}, {tg_size, 1, 1},
+                  {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
+}
+
+// Single-launch 3-layer fused 4-tap FP32 weighted sum + RMSNorm v2 -> BF16.
+// Reads h0..h3 from DRAM once for all 3 MTP layers using packed_bfloat4 and a 2D grid.
+inline std::array<Array, 3> mtp_fuse4_rms_norm_3l_metal(const Array& h0,
+                                                        const Array& h1,
+                                                        const Array& h2,
+                                                        const Array& h3,
+                                                        const float* alpha12,
+                                                        const Array& w0,
+                                                        const Array& w1,
+                                                        const Array& w2,
+                                                        float eps) {
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        h0.ndim() != 2 || h1.ndim() != 2 || h2.ndim() != 2 || h3.ndim() != 2 ||
+        h0.shape() != h1.shape() || h0.shape() != h2.shape() || h0.shape() != h3.shape() ||
+        h0.dtype() != mx::bfloat16 || h1.dtype() != mx::bfloat16 ||
+        h2.dtype() != mx::bfloat16 || h3.dtype() != mx::bfloat16 ||
+        w0.ndim() != 1 || w1.ndim() != 1 || w2.ndim() != 1 ||
+        w0.dtype() != mx::bfloat16 || w1.dtype() != mx::bfloat16 || w2.dtype() != mx::bfloat16) {
+        return {mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 0, w0, eps),
+                mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 4, w1, eps),
+                mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 8, w2, eps)};
+    }
+    const int rows = h0.shape(0);
+    const int d = h0.shape(1);
+    if (rows == 0) {
+        Array empty = mx::zeros({0, d}, mx::bfloat16);
+        return {empty, empty, empty};
+    }
+    if (d < 8 || (d % 4) != 0 || d > 4096 ||
+        w0.shape(0) != d || w1.shape(0) != d || w2.shape(0) != d) {
+        return {mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 0, w0, eps),
+                mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 4, w1, eps),
+                mtp_fuse4_rms_norm_metal(h0, h1, h2, h3, alpha12 + 8, w2, eps)};
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mtp_fuse4_rms_norm_3l",
+        {"h0", "h1", "h2", "h3", "w0", "w1", "w2", "alpha", "dims", "eps"},
+        {"o0", "o1", "o2"},
+        R"metal(
+        const uint rows = uint(dims[0]);
+        const uint d = uint(dims[1]);
+        const uint grid_x = uint(dims[2]);
+        const uint row = threadgroup_position_in_grid.y * grid_x + threadgroup_position_in_grid.x;
+        if (row >= rows) return;
+
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_sums[3][32];
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 v0 = float4(0.0f);
+        float4 v1 = float4(0.0f);
+        float4 v2 = float4(0.0f);
+        float4 v3 = float4(0.0f);
+        if (idx < d) {
+            v0 = float4(*(const device packed_bfloat4*)(h0 + r_base + idx));
+            v1 = float4(*(const device packed_bfloat4*)(h1 + r_base + idx));
+            v2 = float4(*(const device packed_bfloat4*)(h2 + r_base + idx));
+            v3 = float4(*(const device packed_bfloat4*)(h3 + r_base + idx));
+        }
+
+        float4 val[3];
+        #pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            float acc = 0.0f;
+            if (idx < d) {
+                val[l] = mix4_no_fma(v0, v1, v2, v3,
+                                     alpha[l * 4 + 0], alpha[l * 4 + 1],
+                                     alpha[l * 4 + 2], alpha[l * 4 + 3]);
+                acc += val[l].x * val[l].x;
+                acc += val[l].y * val[l].y;
+                acc += val[l].z * val[l].z;
+                acc += val[l].w * val[l].w;
+            }
+            acc = simd_sum(acc);
+            if (lid == 0) local_sums[l][sid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            #pragma unroll
+            for (int l = 0; l < 3; ++l) {
+                float s = (lid < n_sg) ? local_sums[l][lid] : 0.0f;
+                s = simd_sum(s);
+                if (lid == 0) local_sums[l][0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (idx < d) {
+            const device bfloat16_t* ws[3] = {w0, w1, w2};
+            device bfloat16_t* outs[3] = {o0, o1, o2};
+            #pragma unroll
+            for (int l = 0; l < 3; ++l) {
+                const float4 wv = float4(*(const device packed_bfloat4*)(ws[l] + idx));
+                const float4 o = val[l] * local_sums[l][0] * wv;
+                *(device packed_bfloat4*)(outs[l] + r_base + idx) =
+                    packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+            }
+        }
+        )metal",
+        R"metal(
+inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
+                          float a0, float a1, float a2, float a3) {
+#pragma clang fp contract(off)
+    float4 s = v0 * a0;
+    s = s + (v1 * a1);
+    s = s + (v2 * a2);
+    s = s + (v3 * a3);
+    return s;
+}
+)metal", true);
+
+    const auto contig = [](const Array& a) {
+        return a.flags().row_contiguous ? a : mx::contiguous(a);
+    };
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int grid_x = std::min(rows, 65535);
+    const int grid_y = (rows + grid_x - 1) / grid_x;
+    const int32_t dims_buf[] = {rows, d, grid_x};
+    ++mtp_fuse4_rms_norm_calls;
+    auto res = kernel({contig(h0), contig(h1), contig(h2), contig(h3),
+                       contig(w0), contig(w1), contig(w2),
+                       Array(alpha12, {12}, mx::float32), Array(dims_buf, {3}, mx::int32),
+                       Array(&eps, {1}, mx::float32)},
+                      {{rows, d}, {rows, d}, {rows, d}},
+                      {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                      {grid_x * tg_size, grid_y, 1}, {tg_size, 1, 1},
+                      {{"TG_SIZE", tg_size}}, std::nullopt, false, {});
+    return {std::move(res[0]), std::move(res[1]), std::move(res[2])};
+}
+
+// Zero-VRAM dual-weight row-exact BF16 projection for 9..16 rows (matches dense_linear_exact_wide_metal at 0 ULP).
+inline std::pair<Array, Array> dense_linear_exact_dual_wide_metal(const Array& xc,
+                                                                  const Array& w0c,
+                                                                  const Array& w1c,
+                                                                  mx::Dtype out_dtype) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_dense_linear_exact_dual_wide", {"x", "w0", "w1", "dims"}, {"y0", "y1"},
+        R"metal(
+        const int n_out = dims[0];
+        const int k_in = dims[1];
+        const int lid = int(thread_index_in_simdgroup);
+        const int sg_id = int(simdgroup_index_in_threadgroup);
+        const int total_out = 2 * n_out;
+        const int row_base = (int(threadgroup_position_in_grid.y) * SG + sg_id) * RPS;
+        if (row_base >= total_out) return;
+
+        float acc[RPS][W_LANES];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int m = 0; m < W_LANES; ++m) {
+                acc[r][m] = 0.0f;
+            }
+        }
+
+        for (int k = lid * 4; k < k_in; k += 128) {
+            float4 wq[RPS];
+            #pragma unroll
+            for (int r = 0; r < RPS; ++r) {
+                const int idx = row_base + r;
+                if (idx < total_out) {
+                    const bool second = idx >= n_out;
+                    const int row = second ? (idx - n_out) : idx;
+                    const device WT* w_ptr = second ? w1 : w0;
+                    wq[r] = read_quad_packed(w_ptr + size_t(row) * k_in + k);
+                } else {
+                    wq[r] = float4(0.0f);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < W_LANES; ++m) {
+                const float4 xv = read_quad_packed(x + size_t(m) * k_in + k);
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    acc[r][m] = accumulate_quad(acc[r][m], xv, wq[r]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            const int idx = row_base + r;
+            if (idx < total_out) {
+                const bool second = idx >= n_out;
+                const int row = second ? (idx - n_out) : idx;
+                device OUT_T* y_ptr = second ? y1 : y0;
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    const float total = simd_sum(acc[r][m]);
+                    if (lid == 0) {
+                        y_ptr[size_t(m) * n_out + row] = static_cast<OUT_T>(total);
+                    }
+                }
+            }
+        }
+        )metal",
+        kWideQuadHelperHeader, true);
+
+    const int m_rows = xc.shape(0);
+    const int k_in = xc.shape(1);
+    const int n_out = w0c.shape(0);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const int rows_per_tg = sg * rps;
+    const int num_tgs_y = (2 * n_out + rows_per_tg - 1) / rows_per_tg;
+    const int32_t dims_buf[] = {n_out, k_in};
+    Array dims(dims_buf, {2}, mx::int32);
+    ++mtp_dual_kv_proj_calls;
+    auto res = kernel({xc, w0c, w1c, dims}, {{m_rows, n_out}, {m_rows, n_out}},
+                      {out_dtype, out_dtype},
+                      {32, num_tgs_y * sg, 1}, {32, sg, 1},
+                      {{"T", xc.dtype()}, {"WT", w0c.dtype()}, {"OUT_T", out_dtype},
+                       {"SG", sg}, {"W_LANES", m_rows}, {"RPS", rps}},
+                      std::nullopt, false, {});
+    return {std::move(res[0]), std::move(res[1])};
+}
+
+// Zero-VRAM dual-weight row-exact projection: computes (x @ w0^T, x @ w1^T) in one launch.
+inline std::pair<Array, Array> dense_linear_exact_dual_metal(const Array& x,
+                                                             const Array& w0,
+                                                             const Array& w1,
+                                                             mx::Dtype out_dtype = mx::bfloat16) {
+    if (mx::default_device() != mx::Device::gpu) {
+        const auto cpu_proj = [&](const Array& w) -> Array {
+            if (out_dtype == mx::bfloat16 && x.dtype() == mx::bfloat16 && w.dtype() == mx::bfloat16) {
+                return mx::matmul(x, mx::transpose(w));
+            }
+            Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+            Array wf = w.dtype() == mx::float32 ? w : mx::astype(w, mx::float32);
+            Array y = mx::matmul(xf, mx::transpose(wf));
+            return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
+        };
+        return {cpu_proj(w0), cpu_proj(w1)};
+    }
+    if (!mtp_fuse_enabled() || w0.shape() != w1.shape() || w0.dtype() != w1.dtype()) {
+        return {dense_linear_exact_metal(x, w0, out_dtype),
+                dense_linear_exact_metal(x, w1, out_dtype)};
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_dense_linear_exact_dual", {"x", "w0", "w1", "dims"}, {"y0", "y1"},
+        R"metal(
+        const int n_out = dims[0];
+        const int k_in = dims[1];
+        const int count = dims[2];
+        const int lid = int(thread_index_in_simdgroup);
+        const int idx = int(threadgroup_position_in_grid.y) * SG +
+                        int(simdgroup_index_in_threadgroup);
+        if (idx >= 2 * n_out) return;
+        const bool second = idx >= n_out;
+        const int row = second ? (idx - n_out) : idx;
+        const device WT* w_row = (second ? w1 : w0) + size_t(row) * k_in;
+        device OUT_T* y_out = second ? y1 : y0;
+        )metal" + select_unrolled(1, 8, "dense_rows", ", VECTOR",
+                                  "x, w_row, y_out, n_out, k_in, row, lid"),
+        std::string(kQuadHelperHeader) + kDenseRowsHeader, true);
+
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array w0c = w0.flags().row_contiguous ? w0 : mx::contiguous(w0);
+    const Array w1c = w1.flags().row_contiguous ? w1 : mx::contiguous(w1);
+    const int m_rows = xc.shape(0);
+    const int k_in = xc.shape(1);
+    const int n_out = w0c.shape(0);
+    if (w0c.shape(1) != k_in) {
+        throw std::invalid_argument("Inkling2 dual dense linear K dimension mismatch");
+    }
+    if (m_rows == 0) {
+        Array empty = mx::zeros({0, n_out}, out_dtype);
+        return {empty, empty};
+    }
+    const bool vector = (xc.dtype() == mx::bfloat16 || xc.dtype() == mx::float32) &&
+                        (w0c.dtype() == mx::bfloat16 || w0c.dtype() == mx::float32) &&
+                        (k_in % 4) == 0;
+    if (m_rows > 8) {
+        if (vector) {
+            if (m_rows <= 16) {
+                return dense_linear_exact_dual_wide_metal(xc, w0c, w1c, out_dtype);
+            }
+            if (m_rows <= 32) {
+                const int first = (m_rows + 1) / 2;
+                auto p0 = dense_linear_exact_dual_metal(
+                    mx::slice(xc, {0, 0}, {first, k_in}), w0c, w1c, out_dtype);
+                auto p1 = dense_linear_exact_dual_metal(
+                    mx::slice(xc, {first, 0}, {m_rows, k_in}), w0c, w1c, out_dtype);
+                return {mx::concatenate({p0.first, p1.first}, 0),
+                        mx::concatenate({p0.second, p1.second}, 0)};
+            }
+        }
+        return {dense_linear_exact_metal(xc, w0c, out_dtype),
+                dense_linear_exact_metal(xc, w1c, out_dtype)};
+    }
+    constexpr int sg = 4;
+    const int32_t dims_buf[] = {n_out, k_in, m_rows};
+    Array dims(dims_buf, {3}, mx::int32);
+    ++mtp_dual_kv_proj_calls;
+    auto res = kernel({xc, w0c, w1c, dims}, {{m_rows, n_out}, {m_rows, n_out}},
+                      {out_dtype, out_dtype},
+                      {32, ((2 * n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                      {{"T", xc.dtype()}, {"WT", w0c.dtype()}, {"OUT_T", out_dtype},
+                       {"SG", sg}, {"VECTOR", vector}},
+                      std::nullopt, false, {});
+    return {std::move(res[0]), std::move(res[1])};
+}
+
+// Project ctx [t_len, D] into MTP context (k_h, v_h) for layer `l`.
+inline std::pair<Array, Array> project_mtp_context_kv_layer(const Inkling2Model& model,
+                                                            int l,
+                                                            const Array& ctx,
+                                                            bool exact_lanes) {
+    const auto& cfg = model.config;
+    const auto& ml = model.mtp->layers[static_cast<size_t>(l)];
+    const int t_len = ctx.shape(0);
+    Array k_flat(0.0f);
+    Array v_flat(0.0f);
+    if (mx::default_device() != mx::Device::gpu) {
+        std::tie(k_flat, v_flat) = dense_linear_exact_dual_metal(
+            ctx, ml.k_proj_ctx, ml.v_proj_ctx, mx::bfloat16);
+    } else if (mtp_fuse_enabled() && ((exact_lanes && t_len <= 32) || t_len <= 8)) {
+        std::tie(k_flat, v_flat) = dense_linear_exact_dual_metal(
+            ctx, ml.k_proj_ctx, ml.v_proj_ctx, mx::bfloat16);
+    } else {
+        k_flat = linear_project(ctx, ml.k_proj_ctx, exact_lanes, mx::bfloat16);
+        v_flat = linear_project(ctx, ml.v_proj_ctx, exact_lanes, mx::bfloat16);
+    }
+    Array k_h = rms_norm_v2(
+        mx::reshape(k_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim}),
+        ml.k_norm_ctx, cfg.rms_norm_eps);
+    Array v_h = mx::reshape(v_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim});
+    return {std::move(k_h), std::move(v_h)};
+}
+
+// Inject one MTP layer's captured target hidden states into that layer's context ring.
+inline void inject_mtp_context_kv_layer(const Inkling2Model& model,
+                                        Inkling2Session& session,
+                                        int l,
+                                        const std::vector<Array>& target_hiddens,
+                                        bool exact_lanes) {
+    if (!model.mtp || target_hiddens.size() != 4) {
+        return;
+    }
+    const auto& cfg = model.config;
+    const auto& mtp = *model.mtp;
+    const int t_len = target_hiddens[0].shape(0);
+    if (t_len <= 0) {
+        return;
+    }
+    const auto& ml = mtp.layers[static_cast<size_t>(l)];
+    Array ctx = mtp_fuse4_rms_norm_metal(
+        target_hiddens[0], target_hiddens[1], target_hiddens[2], target_hiddens[3],
+        mtp.fuse_alpha.data() + l * 4, ml.dflare_norm, cfg.rms_norm_eps);
+    auto [k_h, v_h] = project_mtp_context_kv_layer(model, l, ctx, exact_lanes);
+    session.mtp_kv(l).append(k_h, v_h);
+}
+
 // Inject captured target hidden states [target_layer_ids = 5, 23, 41, 48] into
 // the three MTP context rings. Keys stay unrotated until the draft reads them.
 inline void inject_mtp_context_kv(const Inkling2Model& model,
@@ -84,25 +571,82 @@ inline void inject_mtp_context_kv(const Inkling2Model& model,
         return;
     }
 
-    const float* alpha_ptr = mtp.fuse_alpha.data();
+    if (cfg.mtp_num_layers == 3 && mtp_fuse_enabled() && mx::default_device() == mx::Device::gpu) {
+        auto ctxs = mtp_fuse4_rms_norm_3l_metal(
+            target_hiddens[0], target_hiddens[1], target_hiddens[2], target_hiddens[3],
+            mtp.fuse_alpha.data(),
+            mtp.layers[0].dflare_norm, mtp.layers[1].dflare_norm, mtp.layers[2].dflare_norm,
+            cfg.rms_norm_eps);
+        for (int l = 0; l < 3; ++l) {
+            auto [k_h, v_h] = project_mtp_context_kv_layer(model, l, ctxs[static_cast<size_t>(l)], exact_lanes);
+            session.mtp_kv(l).append(k_h, v_h);
+        }
+        return;
+    }
 
     for (int l = 0; l < cfg.mtp_num_layers; ++l) {
-        const auto& ml = mtp.layers[static_cast<size_t>(l)];
-        Array mixed = mx::astype(target_hiddens[0], mx::float32) *
-                      Array(alpha_ptr[l * 4 + 0], mx::float32);
-        for (int s = 1; s < 4; ++s) {
-            mixed = mixed + mx::astype(target_hiddens[static_cast<size_t>(s)], mx::float32) *
-                            Array(alpha_ptr[l * 4 + s], mx::float32);
-        }
-        Array ctx = rms_norm_v2(mixed, ml.dflare_norm, cfg.rms_norm_eps);
-        Array k_flat = linear_project(ctx, ml.k_proj_ctx, exact_lanes, mx::bfloat16);
-        Array v_flat = linear_project(ctx, ml.v_proj_ctx, exact_lanes, mx::bfloat16);
+        inject_mtp_context_kv_layer(model, session, l, target_hiddens, exact_lanes);
+    }
+}
 
-        Array k_h = rms_norm_v2(
-            mx::reshape(k_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim}),
-            ml.k_norm_ctx, cfg.rms_norm_eps);
-        Array v_h = mx::reshape(v_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim});
-        session.mtp_kv(l).append(k_h, v_h);
+// Batched MTP context KV injection across W lanes sharing row-exact 3-layer norm and dual KV projection.
+// Each lane i owns rows [offsets[i], offsets[i + 1]) of the concatenated target_hiddens[0..3].
+inline void inject_mtp_context_kv_batch(const Inkling2Model& model,
+                                        std::span<Inkling2Session* const> sessions,
+                                        const std::vector<Array>& target_hiddens,
+                                        std::span<const int> offsets,
+                                        bool exact_lanes) {
+    if (!model.mtp || sessions.empty() || target_hiddens.size() != 4) {
+        return;
+    }
+    const auto& cfg = model.config;
+    const auto& mtp = *model.mtp;
+    const int total_rows = offsets.back();
+    if (total_rows <= 0) {
+        return;
+    }
+    if (sessions.size() == 1) {
+        inject_mtp_context_kv(model, *sessions[0], target_hiddens, sessions[0]->position(), exact_lanes);
+        return;
+    }
+
+    // Batch across lanes only when row-exact dual projection guarantees 0-ULP lane independence.
+    if (!mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        cfg.mtp_num_layers != 3 || !((exact_lanes && total_rows <= 32) || total_rows <= 8)) {
+        const int d = cfg.hidden_size;
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            const int r0 = offsets[i];
+            const int r1 = offsets[i + 1];
+            if (r1 <= r0) continue;
+            std::vector<Array> lane_h;
+            lane_h.reserve(4);
+            for (int t = 0; t < 4; ++t) {
+                lane_h.push_back(mx::slice(target_hiddens[static_cast<size_t>(t)], {r0, 0}, {r1, d}));
+            }
+            inject_mtp_context_kv(model, *sessions[i], lane_h, sessions[i]->position(), exact_lanes);
+        }
+        return;
+    }
+
+    auto ctxs = mtp_fuse4_rms_norm_3l_metal(
+        target_hiddens[0], target_hiddens[1], target_hiddens[2], target_hiddens[3],
+        mtp.fuse_alpha.data(),
+        mtp.layers[0].dflare_norm, mtp.layers[1].dflare_norm, mtp.layers[2].dflare_norm,
+        cfg.rms_norm_eps);
+
+    const int num_kv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim;
+    for (int l = 0; l < 3; ++l) {
+        auto [k_all, v_all] = project_mtp_context_kv_layer(
+            model, l, ctxs[static_cast<size_t>(l)], exact_lanes);
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            const int r0 = offsets[i];
+            const int r1 = offsets[i + 1];
+            if (r1 <= r0) continue;
+            Array k_i = mx::slice(k_all, {r0, 0, 0}, {r1, num_kv, hd});
+            Array v_i = mx::slice(v_all, {r0, 0, 0}, {r1, num_kv, hd});
+            sessions[i]->mtp_kv(l).append(k_i, v_i);
+        }
     }
 }
 

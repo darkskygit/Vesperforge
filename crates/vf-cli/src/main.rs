@@ -2092,8 +2092,8 @@ fn cached_prefill(
     }
     if restored == 0 {
         session.start_text_prefill(tokens.to_vec())?;
-        session.hold_snapshot_point();
     }
+    session.hold_snapshot_point();
     let mut chain = vesperforge::session_cache::BlockChain::default();
     loop {
         vesperforge::signal::check()?;

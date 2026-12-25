@@ -552,7 +552,21 @@ public:
             rem -= take;
         }
         length_ += count;
+        valid_rows_ = std::min(ring_capacity_, valid_rows_ + count);
     }
+
+    // Advance logical length for rows guaranteed to be overwritten before the ring is read.
+    void advance_overwritten(int count) {
+        if (count < 0) {
+            throw std::invalid_argument("SWA ring advance count cannot be negative");
+        }
+        if (count > 0) {
+            valid_rows_ = 0;
+        }
+        length_ += count;
+    }
+
+    int valid_rows() const { return valid_rows_; }
 
     const Array& raw_k() const { return k_.value(); }
     const Array& raw_v() const { return v_.value(); }
@@ -574,6 +588,9 @@ public:
             throw std::out_of_range("SWA ring read exceeds length");
         }
         const int start_pos = std::max(0, total_len - window_size_);
+        if (start_pos < length_ - valid_rows_) {
+            throw std::logic_error("SWA ring read hits pruned rows");
+        }
         const int count = total_len - start_pos;
         const int first_slot = start_pos % ring_capacity_;
         if (first_slot + count <= ring_capacity_) {
@@ -599,6 +616,7 @@ public:
         if (length_ > ring_capacity_ && rewound > slack_) {
             throw std::logic_error("SWA ring rollback exceeds slack capacity");
         }
+        valid_rows_ = std::min(new_length, std::max(0, valid_rows_ - rewound));
         length_ = new_length;
     }
 
@@ -606,6 +624,7 @@ public:
         k_.reset();
         v_.reset();
         length_ = 0;
+        valid_rows_ = 0;
     }
 
     void restore_raw(int new_length, std::optional<Array> k_in, std::optional<Array> v_in) {
@@ -615,6 +634,7 @@ public:
         if (k_in.has_value() != v_in.has_value()) {
             throw std::invalid_argument("SWA ring restore requires both K and V");
         }
+        valid_rows_ = k_in.has_value() ? std::min(new_length, ring_capacity_) : 0;
         k_ = std::move(k_in);
         v_ = std::move(v_in);
         length_ = new_length;
@@ -627,6 +647,7 @@ private:
     int slack_ = kDefaultSwaRingSlack;
     int ring_capacity_ = kDefaultSwaRingCapacity;
     int length_ = 0;
+    int valid_rows_ = 0;
     std::optional<Array> k_;
     std::optional<Array> v_;
 };
@@ -678,6 +699,13 @@ struct HybridKvSlot {
         } else {
             swa_ring.append(k, v);
         }
+    }
+
+    void advance_overwritten(int count) {
+        if (is_global) {
+            throw std::logic_error("global KV pool does not support advance_overwritten");
+        }
+        swa_ring.advance_overwritten(count);
     }
 
     void truncate(int new_length) {

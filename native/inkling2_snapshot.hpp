@@ -366,9 +366,22 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
     const bool has_mtp_state = cfg.has_mtp && identity.has_mtp != 0 && !session.dspark_disabled();
     if (has_mtp_state) {
         for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
-            if (session.mtp_kv(ml).length() != pos) {
+            const auto& ring = session.mtp_kv(ml).swa_ring;
+            if (ring.length() != pos) {
                 throw std::invalid_argument("inkling2 snapshot: MTP KV length does not match position");
             }
+            if (pos > 0 && !ring.allocated()) {
+                throw std::invalid_argument(
+                    "inkling2 snapshot: MTP KV ring unallocated at non-zero position");
+            }
+            if (ring.valid_rows() < std::min(pos, ring.ring_capacity())) {
+                throw std::invalid_argument(
+                    "inkling2 snapshot: MTP KV ring has pruned tail gap at non-zero position");
+            }
+        }
+        if (pos > 0 && !session.has_last_target_hiddens()) {
+            throw std::invalid_argument(
+                "inkling2 snapshot: missing last target hiddens at non-zero position");
         }
     }
 

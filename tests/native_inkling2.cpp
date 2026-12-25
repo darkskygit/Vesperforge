@@ -1733,9 +1733,11 @@ void test_dspark_long_context_cap_and_explicit_disable() {
         PrefillLane{&disabled, prefix, remaining},
     };
     (void)forward_prefill_cohort(model, prefill);
-    check(!active.dspark_disabled() && active.has_last_target_hiddens(), "short prompt allows DSpark");
-    check(!long_prompt.dspark_disabled() && long_prompt.has_last_target_hiddens(),
-          "long prompt keeps DSpark enabled for bounded long-context drafting");
+    check(!active.dspark_disabled() && !active.has_last_target_hiddens() && active.mtp_kv(0).length() == 2,
+          "intermediate pruned chunk skips last_target_hiddens while advancing DSpark KV length");
+    check(!long_prompt.dspark_disabled() && !long_prompt.has_last_target_hiddens() &&
+              long_prompt.mtp_kv(0).length() == 2,
+          "long prompt keeps DSpark enabled across pruned intermediate chunk");
     check(disabled.dspark_disabled() && !disabled.has_last_target_hiddens(),
           "explicit disable_dspark skips DSpark context");
     check(disabled.mtp_kv(0).length() == 0, "explicit disable_dspark adds no DSpark KV");
@@ -1743,6 +1745,9 @@ void test_dspark_long_context_cap_and_explicit_disable() {
     const auto active_logits = forward_prefill(model, active, last);
     const auto long_logits = forward_prefill(model, long_prompt, last);
     const auto disabled_logits = forward_prefill(model, disabled, last);
+    check(active.has_last_target_hiddens() && long_prompt.has_last_target_hiddens() &&
+              !disabled.has_last_target_hiddens(),
+          "final prefill chunk populates last_target_hiddens for DSpark-enabled lanes");
     check(bits_equal(active_logits, long_logits) && bits_equal(active_logits, disabled_logits),
           "DSpark eligibility must preserve target logits at 0 ULP");
     std::vector<Inkling2Session*> short_lane{&active};
@@ -5114,6 +5119,674 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     std::cout << "PASS: narrowing_batch_builds_no_pipeline " << (draft ? "draft" : "decode") << "\n";
 }
 
+// 34. MTP prefill tail-window pruning: L < ring_cap, cross-last-two-chunks boundary,
+//     full skip (rem >= cap), live COW savepoint + rollback + truncate, ragged W=3 cohort
+//     (exact_lanes=true/false), and VESPERFORGE_INKLING2_MTP_PRUNE=0 bit-for-bit parity.
+void test_mtp_prefill_tail_window_pruning_and_boundaries() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    // mini_synthetic: sliding_window_size=16, swa_ring_slack=16 => L0/L2 ring_cap=32, L1 ring_cap=16400.
+    const Inkling2Model model = build_synthetic_model(cfg, 3401);
+
+    auto assert_mtp_equal = [&](const Inkling2Session& a, const Inkling2Session& b, const char* tag) {
+        check(a.position() == b.position(), std::string(tag) + ": position mismatch");
+        check(a.has_last_target_hiddens() == b.has_last_target_hiddens(),
+              std::string(tag) + ": has_last_target_hiddens mismatch");
+        if (a.has_last_target_hiddens()) {
+            for (size_t t = 0; t < 4; ++t) {
+                check(bits_equal(a.last_target_hiddens()[t], b.last_target_hiddens()[t]),
+                      std::string(tag) + ": last_target_hiddens mismatch");
+            }
+        }
+        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+            check(a.mtp_kv(ml).length() == b.mtp_kv(ml).length(),
+                  std::string(tag) + ": mtp_kv length mismatch");
+            check(a.mtp_kv(ml).swa_ring.allocated() == b.mtp_kv(ml).swa_ring.allocated(),
+                  std::string(tag) + ": mtp_kv allocated mismatch");
+            if (a.mtp_kv(ml).swa_ring.allocated()) {
+                check(bits_equal(a.mtp_kv(ml).swa_ring.raw_k(), b.mtp_kv(ml).swa_ring.raw_k()),
+                      std::string(tag) + ": mtp_kv raw_k mismatch at layer " + std::to_string(ml));
+                check(bits_equal(a.mtp_kv(ml).swa_ring.raw_v(), b.mtp_kv(ml).swa_ring.raw_v()),
+                      std::string(tag) + ": mtp_kv raw_v mismatch at layer " + std::to_string(ml));
+            }
+        }
+    };
+
+    // 34a. L < ring_cap (L=20 < 32, split 12 + 8): zero skipped rows, unused slots stay zero.
+    {
+        std::vector<int32_t> prompt(20);
+        for (int i = 0; i < 20; ++i) prompt[static_cast<size_t>(i)] = (i * 11 + 3) % cfg.unpadded_vocab_size;
+        Inkling2Session sp(cfg), su(cfg);
+        Array lp(0.0f), lu(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t before = mtp_prefill_pruned_chunks;
+            (void)forward_prefill(model, sp, {prompt.data(), 12}, vf::precision::exact, false, 8);
+            lp = forward_prefill(model, sp, {prompt.data() + 12, 8}, vf::precision::exact, false, 0);
+            check(mtp_prefill_pruned_chunks == before, "L < ring_cap must not prune any MTP rows");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            (void)forward_prefill(model, su, {prompt.data(), 12}, vf::precision::exact, false, 8);
+            lu = forward_prefill(model, su, {prompt.data() + 12, 8}, vf::precision::exact, false, 0);
+        }
+        check(bits_equal(lp, lu), "L < ring_cap logits mismatch");
+        assert_mtp_equal(sp, su, "L < ring_cap");
+    }
+
+    // 34b. Cross-last-two-chunks boundary (L=70 > cap0=32, split 20 + 20 + 20 + 10):
+    //      Chunk 0 skips all 20 on L0/L2; chunk 1 skips 18 and keeps 2 on L0/L2 (straddles cap=32);
+    //      chunks 2..3 keep 20 + 10 = 30 => total 32 slots filled identically to unpruned.
+    {
+        std::vector<int32_t> prompt(70);
+        for (int i = 0; i < 70; ++i) prompt[static_cast<size_t>(i)] = (i * 17 + 5) % cfg.unpadded_vocab_size;
+        const std::array<int, 4> lens = {20, 20, 20, 10};
+        Inkling2Session sp(cfg), su(cfg);
+        Array lp(0.0f), lu(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t before = mtp_prefill_pruned_chunks;
+            int off = 0;
+            for (int len : lens) {
+                const int rem = 70 - (off + len);
+                lp = forward_prefill(model, sp, {prompt.data() + off, static_cast<size_t>(len)},
+                                     vf::precision::exact, false, rem);
+                off += len;
+            }
+            check(mtp_prefill_pruned_chunks == before + 2,
+                  "expected exactly 2 chunks with MTP row pruning on L=70 split 20+20+20+10");
+        }
+        {
+            ScopedEnv off_env("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            int off = 0;
+            for (int len : lens) {
+                const int rem = 70 - (off + len);
+                lu = forward_prefill(model, su, {prompt.data() + off, static_cast<size_t>(len)},
+                                     vf::precision::exact, false, rem);
+                off += len;
+            }
+        }
+        check(bits_equal(lp, lu), "cross-last-two-chunks logits mismatch");
+        assert_mtp_equal(sp, su, "cross-last-two-chunks");
+
+        // Subsequent MTP propose and truncate rollback must match at 0 ULP.
+        Array arg = mx::argmax(lp, -1);
+        mx::eval(arg);
+        const int32_t anchor = static_cast<int32_t>(arg.item<uint32_t>());
+        const MtpDraftResult dp = forward_mtp_propose(model, sp, anchor, vf::precision::exact);
+        const MtpDraftResult du = forward_mtp_propose(model, su, anchor, vf::precision::exact);
+        check(dp.draft_tokens == du.draft_tokens, "MTP propose draft tokens after pruned prefill mismatch");
+        check(bits_equal(dp.base_logits, du.base_logits), "MTP propose base_logits after pruned prefill mismatch");
+
+        // Truncate within slack after pruned prefill must match unpruned.
+        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+            sp.mtp_kv(ml).truncate(70 - 5);
+            su.mtp_kv(ml).truncate(70 - 5);
+            auto [kp, vp] = sp.mtp_kv(ml).swa_ring.read_window(65);
+            auto [ku, vu] = su.mtp_kv(ml).swa_ring.read_window(65);
+            check(bits_equal(kp, ku) && bits_equal(vp, vu),
+                  "MTP ring read_window after truncate must match at 0 ULP");
+        }
+    }
+
+    // 34c. Live COW savepoint + rollback across pruned multi-chunk prefill (including full-skip rem=20000).
+    {
+        std::vector<int32_t> prefix(10);
+        std::vector<int32_t> turn2(48);
+        for (int i = 0; i < 10; ++i) prefix[static_cast<size_t>(i)] = (i * 7 + 1) % cfg.unpadded_vocab_size;
+        for (int i = 0; i < 48; ++i) turn2[static_cast<size_t>(i)] = (i * 13 + 9) % cfg.unpadded_vocab_size;
+
+        Inkling2Session s(cfg);
+        (void)forward_prefill(model, s, prefix, vf::precision::exact, false, 0);
+        const Inkling2Session baseline = s;
+        const uint64_t sp_id = s.savepoint();
+        check(s.savepoint_depth() == 1, "expected live savepoint depth 1");
+
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t before = mtp_prefill_pruned_chunks;
+            (void)forward_prefill(model, s, {turn2.data(), 16}, vf::precision::exact, false, 20000);
+            check(mtp_prefill_pruned_chunks == before + 1, "full-skip chunk (rem=20000) must increment pruned count");
+            (void)forward_prefill(model, s, {turn2.data() + 16, 16}, vf::precision::exact, false, 16);
+            (void)forward_prefill(model, s, {turn2.data() + 32, 16}, vf::precision::exact, false, 0);
+        }
+        check(s.position() == 58, "position after turn2 must be 58");
+        s.rollback(sp_id);
+        s.commit(sp_id);
+        assert_mtp_equal(s, baseline, "live COW savepoint rollback");
+    }
+
+    // 34d. Ragged W=3 cohort with mixed remaining_after (exact_lanes=true and false).
+    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_tf32_prefill}) {
+        std::vector<int32_t> t0(16), t1(20), t2(12);
+        for (int i = 0; i < 16; ++i) t0[static_cast<size_t>(i)] = (i * 5 + 2) % cfg.unpadded_vocab_size;
+        for (int i = 0; i < 20; ++i) t1[static_cast<size_t>(i)] = (i * 9 + 4) % cfg.unpadded_vocab_size;
+        for (int i = 0; i < 12; ++i) t2[static_cast<size_t>(i)] = (i * 3 + 6) % cfg.unpadded_vocab_size;
+
+        Inkling2Session p0(cfg), p1(cfg), p2(cfg);
+        Inkling2Session u0(cfg), u1(cfg), u2(cfg);
+        const std::array<PrefillLane, 3> lp_lanes = {
+            PrefillLane{&p0, t0, 20000, false},  // full skip all 3 MTP layers
+            PrefillLane{&p1, t1, 24, false},     // L0/L2 skip 12, keep 8; L1 keep 20
+            PrefillLane{&p2, t2, 0, true},       // keep all 12 + last_target_hiddens
+        };
+        const std::array<PrefillLane, 3> lu_lanes = {
+            PrefillLane{&u0, t0, 20000, false},
+            PrefillLane{&u1, t1, 24, false},
+            PrefillLane{&u2, t2, 0, true},
+        };
+        Array out_p(0.0f), out_u(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t before = mtp_prefill_pruned_chunks;
+            out_p = forward_prefill_cohort(model, lp_lanes, plan, false);
+            check(mtp_prefill_pruned_chunks == before + 2,
+                  "ragged W=3 cohort must count 2 pruned lanes");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            out_u = forward_prefill_cohort(model, lu_lanes, plan, false);
+        }
+        check(bits_equal(out_p, out_u), "ragged W=3 cohort logits mismatch");
+        check(p0.mtp_kv(0).length() == 16 && p0.mtp_kv(1).length() == 16 && !p0.mtp_kv(0).swa_ring.allocated(),
+              "fully pruned lane must advance length without allocating ring");
+        check(bits_equal(p1.mtp_kv(1).swa_ring.raw_k(), u1.mtp_kv(1).swa_ring.raw_k()),
+              "ragged W=3 lane 1 L1 ring mismatch");
+        // Verify L0 and L2 surviving 8 tail rows [12..20) match unpruned reference at 0 ULP.
+        for (const int ml : {0, 2}) {
+            Array pk = mx::slice(p1.mtp_kv(ml).swa_ring.raw_k(), {12, 0, 0}, {20, cfg.num_key_value_heads, cfg.head_dim});
+            Array uk = mx::slice(u1.mtp_kv(ml).swa_ring.raw_k(), {12, 0, 0}, {20, cfg.num_key_value_heads, cfg.head_dim});
+            Array pv = mx::slice(p1.mtp_kv(ml).swa_ring.raw_v(), {12, 0, 0}, {20, cfg.num_key_value_heads, cfg.head_dim});
+            Array uv = mx::slice(u1.mtp_kv(ml).swa_ring.raw_v(), {12, 0, 0}, {20, cfg.num_key_value_heads, cfg.head_dim});
+            check(bits_equal(pk, uk) && bits_equal(pv, uv),
+                  "ragged W=3 lane 1 L0/L2 surviving tail rows mismatch at 0 ULP");
+        }
+        assert_mtp_equal(p2, u2, "ragged W=3 lane 2");
+    }
+
+    // 34e. Large chunk (s_len = 2048 > 32) partial tail clamp (>= 1088, 64-aligned) 0-ULP
+    //      under both exact and c_tf32_prefill plans.
+    for (const vf::precision::Plan plan : {vf::precision::exact, vf::precision::c_tf32_prefill}) {
+        std::vector<int32_t> chunk2048(2048);
+        for (int i = 0; i < 2048; ++i) {
+            chunk2048[static_cast<size_t>(i)] = (i * 11 + 5) % cfg.unpadded_vocab_size;
+        }
+        Inkling2Session s_pruned(cfg), s_unpruned(cfg);
+        Array l_pruned(0.0f), l_unpruned(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t before = mtp_prefill_pruned_chunks;
+            l_pruned = forward_prefill(model, s_pruned, chunk2048, plan, false, 0);
+            check(mtp_prefill_pruned_chunks == before + 1,
+                  "s_len=2048 L0/L2 partial tail clamp must count pruned chunk");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            l_unpruned = forward_prefill(model, s_unpruned, chunk2048, plan, false, 0);
+        }
+        check(bits_equal(l_pruned, l_unpruned), "s_len=2048 partial tail clamp logits mismatch");
+        assert_mtp_equal(s_pruned, s_unpruned, "s_len=2048 partial tail clamp");
+    }
+
+    // 34f & 34g. Shared prefix anchor boundaries (2048, 4096), snapshot round-trip +1 token
+    //            draft 0-ULP, defensive export_anchor throw on pruned mid-prefill, and
+    //            capture_final_mtp out_start > cap_start zero-padding branch.
+    {
+        const auto id = compute_identity(model);
+        std::vector<int32_t> tok4112(4112);
+        for (int i = 0; i < 4112; ++i) {
+            tok4112[static_cast<size_t>(i)] = (i * 13 + 7) % cfg.unpadded_vocab_size;
+        }
+        const int32_t extra_tok = 9 % cfg.unpadded_vocab_size;
+
+        // Baseline: unpruned prefill [0..2048) + [extra_tok].
+        Inkling2Session base_2049(cfg);
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            (void)forward_prefill(model, base_2049,
+                                  std::span<const int32_t>(tok4112.data(), 2048),
+                                  vf::precision::exact, false, 0);
+            (void)forward_prefill(model, base_2049, std::array<int32_t, 1>{extra_tok},
+                                  vf::precision::exact, false, 0);
+        }
+
+        // Pruned long prefill passing remaining_after > 0 across 2048 & 4096 boundaries.
+        Inkling2Session s_long(cfg);
+        std::vector<std::vector<uint8_t>> blocks_2048;
+        std::vector<uint8_t> anchor_2048;
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            // Chunk 0 [0..2048) with remaining_after = 6144: anchor cap at 2048 forces mtp_rem = 0.
+            (void)forward_prefill(model, s_long,
+                                  std::span<const int32_t>(tok4112.data(), 2048),
+                                  vf::precision::exact, false, 6144);
+            check(s_long.has_last_target_hiddens(),
+                  "2048 shared prefix boundary must populate last_target_hiddens");
+            for (int end = kSnapshotBlockTokens; end <= 2048; end += kSnapshotBlockTokens) {
+                blocks_2048.push_back(export_block(s_long, id, end));
+            }
+            anchor_2048 = export_anchor(s_long, id);
+
+            // Chunk 1 [2048..4096) with remaining_after = 4096: anchor cap at 4096 forces mtp_rem = 0.
+            (void)forward_prefill(model, s_long,
+                                  std::span<const int32_t>(tok4112.data() + 2048, 2048),
+                                  vf::precision::exact, false, 4096);
+            check(s_long.has_last_target_hiddens(),
+                  "4096 shared prefix boundary must populate last_target_hiddens");
+            (void)export_anchor(s_long, id);
+        }
+
+        // Restore 2048 anchor into a fresh session, append +1 token, and verify 0-ULP MTP propose.
+        Inkling2Session restored(cfg);
+        {
+            SnapshotImporter imp(restored, anchor_2048, id, 2048);
+            for (size_t bi = 0; bi < blocks_2048.size(); ++bi) {
+                imp.stage_block(static_cast<int>(bi), blocks_2048[bi]);
+            }
+            imp.finish();
+        }
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            (void)forward_prefill(model, restored, std::array<int32_t, 1>{extra_tok},
+                                  vf::precision::exact, false, 0);
+        }
+        assert_mtp_equal(restored, base_2049, "2048 anchor restore +1 token draft 0-ULP");
+
+        // Chunk 2 [4096..4112) past 4096 with remaining_after = 20000:
+        // (1) With MTP_PRUNE=1, rings are pruned mid-prefill -> export_anchor MUST throw
+        //     even though rings & last_target_hiddens were previously populated at 4096.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            const uint64_t sp4096 = s_long.savepoint();
+            (void)forward_prefill(model, s_long,
+                                  std::span<const int32_t>(tok4112.data() + 4096, 16),
+                                  vf::precision::exact, false, 20000);
+            bool threw = false;
+            try {
+                (void)export_anchor(s_long, id);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "export_anchor must reject stale 4096 MTP state after pruned chunk [4096..4112)");
+            s_long.rollback(sp4096);
+            s_long.commit(sp4096);
+        }
+        // (2) Pos = 6144 (> 4096) anchor export after pruned chunk -> restore +1 token draft 0-ULP.
+        {
+            std::vector<int32_t> tok6144(6144);
+            for (int i = 0; i < 6144; ++i) {
+                tok6144[static_cast<size_t>(i)] = (i < 4112)
+                    ? tok4112[static_cast<size_t>(i)]
+                    : ((i * 13 + 7) % cfg.unpadded_vocab_size);
+            }
+            // Baseline: unpruned prefill [0..6144) + [extra_tok].
+            Inkling2Session base_6145(cfg);
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+                (void)forward_prefill(model, base_6145,
+                                      std::span<const int32_t>(tok6144.data(), 2048),
+                                      vf::precision::exact, false, 0);
+                (void)forward_prefill(model, base_6145,
+                                      std::span<const int32_t>(tok6144.data() + 2048, 2048),
+                                      vf::precision::exact, false, 0);
+                (void)forward_prefill(model, base_6145,
+                                      std::span<const int32_t>(tok6144.data() + 4096, 2048),
+                                      vf::precision::exact, false, 0);
+                (void)forward_prefill(model, base_6145, std::array<int32_t, 1>{extra_tok},
+                                      vf::precision::exact, false, 0);
+            }
+            // Pruned prefill reaching anchor_at = 6144 (mtp_rem == 0 on [4096..6144)),
+            // export blocks + anchor, restore into fresh session, append +1 token -> 0-ULP.
+            Inkling2Session s6144(cfg);
+            std::vector<std::vector<uint8_t>> blocks_6144;
+            std::vector<uint8_t> anchor_6144;
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+                const uint64_t sp4096_2 = s_long.savepoint();
+                // Advance s_long from 4096 to 6144 with remaining_after = 0 (anchor_at = 6144).
+                (void)forward_prefill(model, s_long,
+                                      std::span<const int32_t>(tok6144.data() + 4096, 2048),
+                                      vf::precision::exact, false, 0);
+                for (int end = kSnapshotBlockTokens; end <= 6144; end += kSnapshotBlockTokens) {
+                    blocks_6144.push_back(export_block(s_long, id, end));
+                }
+                anchor_6144 = export_anchor(s_long, id);
+                s_long.rollback(sp4096_2);
+                s_long.commit(sp4096_2);
+            }
+            {
+                SnapshotImporter imp(s6144, anchor_6144, id, 6144);
+                for (size_t bi = 0; bi < blocks_6144.size(); ++bi) {
+                    imp.stage_block(static_cast<int>(bi), blocks_6144[bi]);
+                }
+                imp.finish();
+            }
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+                (void)forward_prefill(model, s6144, std::array<int32_t, 1>{extra_tok},
+                                      vf::precision::exact, false, 0);
+            }
+            assert_mtp_equal(s6144, base_6145, "6144 (>4096) anchor restore +1 token draft 0-ULP");
+        }
+        Inkling2Session s_mid(cfg);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            (void)forward_prefill(model, s_mid,
+                                  std::span<const int32_t>(tok4112.data(), 16),
+                                  vf::precision::exact, false, 20000);
+            bool rejected = false;
+            try {
+                (void)export_anchor(s_mid, id);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            check(rejected, "export_anchor must reject pruned mid-prefill session with unallocated MTP ring");
+        }
+        // (2) With MTP_PRUNE=0 and PRUNE_LAST_VISIT=1 at pos=4096, rem=20000 (> r_out=16400):
+        //     out_start (16) > cap_start (0) exercises capture_final_mtp zero-padding cleanly.
+        {
+            ScopedEnv off_mtp("VESPERFORGE_INKLING2_MTP_PRUNE", "0");
+            ScopedEnv on_lv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT", "1");
+            (void)forward_prefill(model, s_long,
+                                  std::span<const int32_t>(tok4112.data() + 4096, 16),
+                                  vf::precision::exact, false, 20000);
+            check(s_long.position() == 4112 && s_long.mtp_kv(1).length() == 4112,
+                  "out_start > cap_start zero-padding path must complete cleanly");
+        }
+    }
+
+    std::cout << "PASS: mtp_prefill_tail_window_pruning_and_boundaries\n";
+}
+
+// 35. MTP fused context norm, dual KV projection and cross-pass query cache edge cases:
+//     row-isolated qNaN / +/-Inf / subnormal / +/-0.0f special values, and real call-chain
+//     counters + ENV=0 memcmp parity for fuse4_rms_norm, dual_kv_proj and cross_pass_q cache.
+void test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+
+    std::mt19937 rng(3501);
+    const int d = 128;
+    const int kv = 64;
+    const float eps = 1e-6f;
+    const float alpha12[12] = {0.1f, 0.2f, 0.3f, 0.4f,
+                               0.4f, 0.1f, 0.2f, 0.3f,
+                               0.25f, 0.25f, 0.25f, 0.25f};
+    const Array w0 = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    const Array w1 = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    const Array w2 = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    const Array wk = rand_bf16({kv, d}, rng, 0.15f);
+    const Array wv = rand_bf16({kv, d}, rng, 0.15f);
+
+    // 35a. Empty (rows == 0) guard on fuse4_rms_norm, fuse4_rms_norm_3l and dual_kv_proj.
+    {
+        const Array empty_h = mx::zeros({0, d}, mx::bfloat16);
+        const uint64_t f0 = mtp_fuse4_rms_norm_calls;
+        const uint64_t d0 = mtp_dual_kv_proj_calls;
+        Array o1 = mtp_fuse4_rms_norm_metal(empty_h, empty_h, empty_h, empty_h, alpha12, w0, eps);
+        auto o3 = mtp_fuse4_rms_norm_3l_metal(empty_h, empty_h, empty_h, empty_h, alpha12, w0, w1, w2, eps);
+        auto [ek, ev] = dense_linear_exact_dual_metal(empty_h, wk, wv, mx::bfloat16);
+        check(o1.shape() == mx::Shape{0, d} && o3[0].shape() == mx::Shape{0, d} &&
+              ek.shape() == mx::Shape{0, kv} && ev.shape() == mx::Shape{0, kv},
+              "rows == 0 guard must return empty tensors of exact output shape");
+        check(mtp_fuse4_rms_norm_calls == f0 && mtp_dual_kv_proj_calls == d0,
+              "rows == 0 guard must not increment fused MTP kernel counters");
+    }
+
+    // 35b. Row-isolated special values (row 0 = qNaN, row 1 = +/-Inf, row 2 = subnormal, row 3 = +/-0.0f + finite).
+    {
+        std::vector<float> b0(4 * d, 0.0f), b1(4 * d, 0.0f), b2(4 * d, 0.0f), b3(4 * d, 0.0f);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        for (int i = 0; i < 4 * d; ++i) {
+            b0[static_cast<size_t>(i)] = dist(rng);
+            b1[static_cast<size_t>(i)] = dist(rng);
+            b2[static_cast<size_t>(i)] = dist(rng);
+            b3[static_cast<size_t>(i)] = dist(rng);
+        }
+        // Row 0: inject qNaN at col 3 (isolated from rows 1..3).
+        b0[3] = std::numeric_limits<float>::quiet_NaN();
+        // Row 1: inject +Inf and -Inf.
+        b0[d + 0] = std::numeric_limits<float>::infinity();
+        b1[d + 1] = -std::numeric_limits<float>::infinity();
+        // Row 2: subnormals (smallest positive BF16 subnormal ~ 9.18e-41).
+        for (int c = 0; c < d; ++c) {
+            b0[2 * d + c] = 1e-40f;
+            b1[2 * d + c] = -1e-40f;
+            b2[2 * d + c] = 1e-40f;
+            b3[2 * d + c] = 0.0f;
+        }
+        // Row 3: +0.0f and -0.0f mixed with finite values.
+        b0[3 * d + 0] = 0.0f;
+        b0[3 * d + 1] = -0.0f;
+        b1[3 * d + 0] = -0.0f;
+        b2[3 * d + 1] = 0.0f;
+
+        Array h0 = mx::astype(Array(b0.data(), {4, d}, mx::float32), mx::bfloat16);
+        Array h1 = mx::astype(Array(b1.data(), {4, d}, mx::float32), mx::bfloat16);
+        Array h2 = mx::astype(Array(b2.data(), {4, d}, mx::float32), mx::bfloat16);
+        Array h3 = mx::astype(Array(b3.data(), {4, d}, mx::float32), mx::bfloat16);
+
+        std::array<Array, 3> fused_3l{Array(0.0f), Array(0.0f), Array(0.0f)};
+        std::array<Array, 3> stock_3l{Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_FUSE", "1");
+            fused_3l = mtp_fuse4_rms_norm_3l_metal(h0, h1, h2, h3, alpha12, w0, w1, w2, eps);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_FUSE", "0");
+            stock_3l = mtp_fuse4_rms_norm_3l_metal(h0, h1, h2, h3, alpha12, w0, w1, w2, eps);
+        }
+        for (int l = 0; l < 3; ++l) {
+            // Row 0 must be NaN; rows 2 and 3 must be 100% finite and bit-identical to stock.
+            Array r0 = mx::slice(fused_3l[static_cast<size_t>(l)], {0, 0}, {1, d});
+            Array r23_f = mx::slice(fused_3l[static_cast<size_t>(l)], {2, 0}, {4, d});
+            Array r23_s = mx::slice(stock_3l[static_cast<size_t>(l)], {2, 0}, {4, d});
+            Array r0_nan = mx::all(mx::isnan(r0));
+            Array r23_fin = mx::all(mx::isfinite(r23_f));
+            mx::eval({r0_nan, r23_fin});
+            check(r0_nan.item<bool>(), "row 0 qNaN must stay NaN");
+            check(r23_fin.item<bool>(), "row 0 qNaN must not contaminate finite rows 2..3");
+            check(bits_equal(r23_f, r23_s), "subnormal and +/-0.0f rows must match stock at 0 ULP");
+        }
+        // Dual KV projection on row-isolated special inputs (rows 2..3 exact 0-ULP).
+        auto [dk, dv] = dense_linear_exact_dual_metal(h0, wk, wv, mx::bfloat16);
+        Array rk = dense_linear_exact_metal(h0, wk, mx::bfloat16);
+        Array rv = dense_linear_exact_metal(h0, wv, mx::bfloat16);
+        check(bits_equal(mx::slice(dk, {2, 0}, {4, kv}), mx::slice(rk, {2, 0}, {4, kv})) &&
+              bits_equal(mx::slice(dv, {2, 0}, {4, kv}), mx::slice(rv, {2, 0}, {4, kv})),
+              "dual KV projection must match single projection on special finite rows at 0 ULP");
+    }
+
+    // 35c. Negative fallbacks: non-default dtype (float32), strided (transposed), and CPU device.
+    {
+        Array h_f32 = rand_f32({4, d}, rng, 0.25f);
+        const uint64_t calls_before = mtp_fuse4_rms_norm_calls;
+        Array out_f32 = mtp_fuse4_rms_norm_metal(h_f32, h_f32, h_f32, h_f32, alpha12, w0, eps);
+        check(mtp_fuse4_rms_norm_calls == calls_before, "float32 input must fall back without GPU kernel");
+        check(out_f32.shape() == mx::Shape{4, d} && out_f32.dtype() == mx::bfloat16,
+              "float32 fallback must preserve shape and BF16 dtype");
+
+        // Strided (transposed) BF16 input must match contiguous at 0 ULP.
+        Array h_t = mx::transpose(rand_bf16({d, 4}, rng, 0.25f));
+        Array h_c = mx::contiguous(h_t);
+        Array out_t = mtp_fuse4_rms_norm_metal(h_t, h_t, h_t, h_t, alpha12, w0, eps);
+        Array out_c = mtp_fuse4_rms_norm_metal(h_c, h_c, h_c, h_c, alpha12, w0, eps);
+        check(bits_equal(out_t, out_c), "strided BF16 input must match contiguous at 0 ULP");
+        auto [dtk, dtv] = dense_linear_exact_dual_metal(h_t, wk, wv, mx::bfloat16);
+        auto [dck, dcv] = dense_linear_exact_dual_metal(h_c, wk, wv, mx::bfloat16);
+        check(bits_equal(dtk, dck) && bits_equal(dtv, dcv), "strided dual KV proj must match contiguous at 0 ULP");
+
+        // CPU device fallback must not launch GPU kernels and must stay finite.
+        mx::eval({h_c, w0, w1, w2, wk, wv});
+        {
+            struct ScopedDevice {
+                mx::Device prev = mx::default_device();
+                explicit ScopedDevice(mx::Device next) { mx::set_default_device(next); }
+                ~ScopedDevice() { mx::set_default_device(prev); }
+            };
+            const ScopedDevice cpu_guard(mx::Device::cpu);
+            const uint64_t f_before = mtp_fuse4_rms_norm_calls;
+            const uint64_t d_before = mtp_dual_kv_proj_calls;
+            Array c1 = mtp_fuse4_rms_norm_metal(h_c, h_c, h_c, h_c, alpha12, w0, eps);
+            auto c3 = mtp_fuse4_rms_norm_3l_metal(h_c, h_c, h_c, h_c, alpha12, w0, w1, w2, eps);
+            auto [ck, cv] = dense_linear_exact_dual_metal(h_c, wk, wv, mx::bfloat16);
+            Array ok = mx::all(mx::isfinite(c1)) && mx::all(mx::isfinite(c3[0])) &&
+                       mx::all(mx::isfinite(ck)) && mx::all(mx::isfinite(cv));
+            mx::eval(ok);
+            check(ok.item<bool>() && mtp_fuse4_rms_norm_calls == f_before &&
+                  mtp_dual_kv_proj_calls == d_before,
+                  "CPU default device must bypass Metal kernels and run mx::matmul cleanly");
+        }
+    }
+
+    // 35e. rows = {9, 12, 16, 17, 25, 32} dual_wide & recursive split + single-layer
+    //      mtp_fuse4_rms_norm vs FUSE=0 strict 0-ULP.
+    for (const int rows : {9, 12, 16, 17, 25, 32}) {
+        Array x = rand_bf16({rows, d}, rng, 0.25f);
+        Array h1 = rand_bf16({rows, d}, rng, 0.25f);
+        Array h2 = rand_bf16({rows, d}, rng, 0.25f);
+        Array h3 = rand_bf16({rows, d}, rng, 0.25f);
+        std::pair<Array, Array> dual_on{Array(0.0f), Array(0.0f)};
+        std::pair<Array, Array> dual_off{Array(0.0f), Array(0.0f)};
+        Array norm_on(0.0f), norm_off(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_FUSE", "1");
+            const uint64_t f0 = mtp_fuse4_rms_norm_calls;
+            const uint64_t d0 = mtp_dual_kv_proj_calls;
+            norm_on = mtp_fuse4_rms_norm_metal(x, h1, h2, h3, alpha12, w0, eps);
+            dual_on = dense_linear_exact_dual_metal(x, wk, wv, mx::bfloat16);
+            check(mtp_fuse4_rms_norm_calls == f0 + 1, "single-layer fuse4_rms_norm must launch kernel");
+            check(mtp_dual_kv_proj_calls > d0, "dual_wide / recursive split must launch dual kernel");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_FUSE", "0");
+            norm_off = mtp_fuse4_rms_norm_metal(x, h1, h2, h3, alpha12, w0, eps);
+            dual_off = dense_linear_exact_dual_metal(x, wk, wv, mx::bfloat16);
+        }
+        check(bits_equal(norm_on, norm_off),
+              "single-layer mtp_fuse4_rms_norm must match FUSE=0 at 0 ULP");
+        check(bits_equal(dual_on.first, dual_off.first) && bits_equal(dual_on.second, dual_off.second),
+              "dense_linear_exact_dual_metal (9..32 rows) must match FUSE=0 at 0 ULP");
+    }
+
+    // 35f. True non-8B-aligned row-contiguous BF16 slice views (byte offset == 2 and offset == 4).
+    for (const int rows : {4, 12}) {
+        for (const int elem_off : {1, 2}) {
+            Array flat = rand_bf16({rows * d + 4}, rng, 0.25f);
+            mx::eval(flat);
+            Array view = mx::reshape(mx::slice(flat, {elem_off}, {elem_off + rows * d}), {rows, d});
+            mx::eval(view);
+            check(view.flags().row_contiguous && view.offset() == static_cast<int64_t>(elem_off) * 2,
+                  "expected row-contiguous BF16 view with exact byte offset");
+            Array copy = mx::astype(mx::astype(view, mx::float32), mx::bfloat16);
+            mx::eval(copy);
+            check(copy.offset() == 0 && bits_equal(view, copy),
+                  "expected 0-offset bit-identical copy for alignment parity");
+            Array n_view = mtp_fuse4_rms_norm_metal(view, view, view, view, alpha12, w0, eps);
+            Array n_copy = mtp_fuse4_rms_norm_metal(copy, copy, copy, copy, alpha12, w0, eps);
+            check(bits_equal(n_view, n_copy), "non-8B-aligned slice view fuse4_rms_norm 0-ULP mismatch");
+            auto n3_view = mtp_fuse4_rms_norm_3l_metal(view, view, view, view, alpha12, w0, w1, w2, eps);
+            auto n3_copy = mtp_fuse4_rms_norm_3l_metal(copy, copy, copy, copy, alpha12, w0, w1, w2, eps);
+            for (int l = 0; l < 3; ++l) {
+                check(bits_equal(n3_view[static_cast<size_t>(l)], n3_copy[static_cast<size_t>(l)]),
+                      "non-8B-aligned slice view fuse4_rms_norm_3l 0-ULP mismatch");
+            }
+            auto [vk, vv] = dense_linear_exact_dual_metal(view, wk, wv, mx::bfloat16);
+            auto [ck, cv] = dense_linear_exact_dual_metal(copy, wk, wv, mx::bfloat16);
+            check(bits_equal(vk, ck) && bits_equal(vv, cv),
+                  "non-8B-aligned slice view dual KV proj 0-ULP mismatch");
+        }
+    }
+
+    // 35g. exact_lanes = false threshold == 8: rows=8 uses dual kernel, rows=9 falls back.
+    {
+        const Inkling2Config cfg_t = Inkling2Config::mini_synthetic();
+        const Inkling2Model model_t = build_synthetic_model(cfg_t, 3503);
+        const Array ctx8 = rand_bf16({8, cfg_t.hidden_size}, rng, 0.2f);
+        const Array ctx9 = rand_bf16({9, cfg_t.hidden_size}, rng, 0.2f);
+        ScopedEnv on("VESPERFORGE_INKLING2_MTP_FUSE", "1");
+        const uint64_t d0 = mtp_dual_kv_proj_calls;
+        (void)project_mtp_context_kv_layer(model_t, 0, ctx8, /*exact_lanes=*/false);
+        check(mtp_dual_kv_proj_calls == d0 + 1,
+              "exact_lanes=false with 8 rows must use dual KV kernel");
+        const uint64_t d1 = mtp_dual_kv_proj_calls;
+        (void)project_mtp_context_kv_layer(model_t, 0, ctx9, /*exact_lanes=*/false);
+        check(mtp_dual_kv_proj_calls == d1,
+              "exact_lanes=false with 9 rows must fall back to matmul");
+    }
+
+    // 35d. Real production call-chain (W=4 forward_mtp_verify_batch + forward_decode_batch):
+    //      exact counter increments, cross_pass_q cache hit, and FUSE=1 vs FUSE=0 0-ULP parity.
+    {
+        const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        const Inkling2Model model = build_synthetic_model(cfg, 3502);
+        std::vector<Inkling2Session> sa, sb;
+        for (int i = 0; i < 4; ++i) {
+            sa.emplace_back(cfg);
+            sb.emplace_back(cfg);
+            std::vector<int32_t> p = {i + 1, i + 5, i + 9, i + 13};
+            (void)forward_prefill(model, sa.back(), p, vf::precision::exact, false, 0);
+            (void)forward_prefill(model, sb.back(), p, vf::precision::exact, false, 0);
+        }
+
+        const std::vector<std::vector<int32_t>> verify_toks = {
+            {20, 21, 22},
+            {30, 31, 32, 33},
+            {40, 41},
+            {50, 51, 52, 53},
+        };
+        std::vector<PrefillLane> la, lb;
+        for (int i = 0; i < 4; ++i) {
+            la.push_back({&sa[static_cast<size_t>(i)], verify_toks[static_cast<size_t>(i)]});
+            lb.push_back({&sb[static_cast<size_t>(i)], verify_toks[static_cast<size_t>(i)]});
+        }
+
+        std::vector<MtpVerifyResult> va, vb;
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MTP_FUSE", "1");
+            const uint64_t f0 = mtp_fuse4_rms_norm_calls;
+            const uint64_t d0 = mtp_dual_kv_proj_calls;
+            const uint64_t q0 = cross_pass_q_cache_hits;
+            va = forward_mtp_verify_batch(model, la, vf::precision::exact);
+            check(mtp_fuse4_rms_norm_calls == f0 + 1,
+                  "W=4 verify_batch must fuse 3-layer MTP norm into 1 launch");
+            check(mtp_dual_kv_proj_calls == d0 + 3,
+                  "W=4 verify_batch must batch dual KV projection into 3 launches");
+            check(cross_pass_q_cache_hits > q0,
+                  "verify_batch must hit pre-sliced cross_pass_q cache");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MTP_FUSE", "0");
+            const uint64_t f0 = mtp_fuse4_rms_norm_calls;
+            const uint64_t d0 = mtp_dual_kv_proj_calls;
+            vb = forward_mtp_verify_batch(model, lb, vf::precision::exact);
+            check(mtp_fuse4_rms_norm_calls == f0 && mtp_dual_kv_proj_calls == d0,
+                  "VESPERFORGE_INKLING2_MTP_FUSE=0 must bypass fused MTP kernels");
+        }
+        for (int i = 0; i < 4; ++i) {
+            check(va[static_cast<size_t>(i)].emitted == vb[static_cast<size_t>(i)].emitted,
+                  "W=4 verify_batch emitted tokens FUSE=1 vs 0 mismatch");
+            for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                check(bits_equal(sa[static_cast<size_t>(i)].mtp_kv(ml).swa_ring.raw_k(),
+                                 sb[static_cast<size_t>(i)].mtp_kv(ml).swa_ring.raw_k()) &&
+                      bits_equal(sa[static_cast<size_t>(i)].mtp_kv(ml).swa_ring.raw_v(),
+                                 sb[static_cast<size_t>(i)].mtp_kv(ml).swa_ring.raw_v()),
+                      "W=4 verify_batch MTP rings FUSE=1 vs 0 mismatch at 0 ULP");
+            }
+        }
+    }
+
+    std::cout << "PASS: mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5156,6 +5829,8 @@ int main(int argc, char** argv) {
     test_mc_rms_scale_concat_bf16_zero_ulp();
     test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp();
     test_external_dflash2_and_copy_history_zero_ulp();
+    test_mtp_prefill_tail_window_pruning_and_boundaries();
+    test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }
