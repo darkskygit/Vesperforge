@@ -3563,7 +3563,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 const auto key = std::tuple{a->code, b->code, a->k, a->n, b->n, a->rot_in, b->rot_in, same_isign};
                 if (trellis_sibling_pair_shapes.insert(key).second) {
                     const std::array<const TrellisLinearEntry*, 2> sibs{a, b};
-                    for (const int rows : {1, 3, 6, 16}) {
+                    for (const int rows : {1, 3, 6, 16, 24}) {
                         auto outs = trellis::project_siblings(sibs, zeros_for(rows, a->k));
                         for (auto& out : outs) roots.push_back(std::move(out));
                     }
@@ -3588,7 +3588,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     sign_mask};
                 if (trellis_sibling_quad_shapes.insert(key).second) {
                     const std::array<const TrellisLinearEntry*, 4> sibs{a, b, c, d};
-                    for (const int rows : {1, 3, 6, 16}) {
+                    for (const int rows : {1, 3, 6, 16, 24}) {
                         auto outs = trellis::project_siblings(sibs, zeros_for(rows, a->k));
                         for (auto& out : outs) roots.push_back(std::move(out));
                     }

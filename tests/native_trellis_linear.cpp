@@ -2378,6 +2378,292 @@ void test_adaptive_nsplit_and_sibling_stacking() {
                  "row-isolation special values, poisoned pool, and CPU/empty/3D guards\n";
 }
 
+void test_sibling_group_rows_17_to_31() {
+    std::mt19937 rng(23209);
+    const int k = 1024;
+    const int rot = 512;
+    vf::Weights w;
+    add_trellis_weights(w, "a0", TrellisCode::T2p5, 256, k, rot, rng);
+    add_trellis_weights(w, "a1", TrellisCode::T2p5, 128, k, rot, rng);
+    add_trellis_weights(w, "a2", TrellisCode::T2p5, 256, k, rot, rng);
+    add_trellis_weights(w, "a3", TrellisCode::T2p5, 128, k, rot, rng);
+    add_trellis_weights(w, "b0", TrellisCode::T3, 256, k, rot, rng);
+    add_trellis_weights(w, "sw1", TrellisCode::T2p5, 256, k, rot, rng);
+    add_trellis_weights(w, "sw3", TrellisCode::T2p5, 256, k, rot, rng);
+    auto a0 = *w.trellis_linear("a0");
+    auto a1 = *w.trellis_linear("a1");
+    auto a2 = *w.trellis_linear("a2");
+    auto a3 = *w.trellis_linear("a3");
+    auto b0 = *w.trellis_linear("b0");
+    auto sw1 = *w.trellis_linear("sw1");
+    auto sw3 = *w.trellis_linear("sw3");
+    for (auto* tr : {&a1, &a2, &a3, &b0}) {
+        tr->isign = a0.isign;
+        tr->signs_concat = mx::concatenate({mx::reshape(a0.isign, {k / 32}),
+                                            mx::reshape(tr->osign, {tr->n / 32})}, 0);
+    }
+    sw3.isign = sw1.isign;
+    sw3.signs_concat = mx::concatenate({mx::reshape(sw1.isign, {k / 32}),
+                                        mx::reshape(sw3.osign, {sw3.n / 32})}, 0);
+    for (auto* tr : {&a0, &a1, &a2, &a3, &b0, &sw1, &sw3}) {
+        mx::eval({tr->words, tr->rscale, tr->signs_concat});
+    }
+
+    auto set_stack_env = [](const char* val) {
+        if (val) setenv("VESPERFORGE_TRELLIS_SIBLING_STACK", val, 1);
+        else unsetenv("VESPERFORGE_TRELLIS_SIBLING_STACK");
+    };
+
+    const std::array<const vf::TrellisLinearEntry*, 2> pair{&a0, &a1};
+    const std::array<const vf::TrellisLinearEntry*, 4> quad{&a0, &a1, &a2, &a3};
+    const std::array<const vf::TrellisLinearEntry*, 3> mixed{&a0, &a1, &b0};
+
+    // 1. Empty guard (rows == 0) + boundary sweep (16, 17, 18, 24, 31, 32) with exact counters and 0-ULP vs ENV=0.
+    {
+        const Array x0 = mx::zeros({0, k}, mx::bfloat16);
+        const uint64_t g0 = gpu::nax_sibling_group_calls;
+        const uint64_t p0 = gpu::nax_prefill_calls;
+        const auto outs0 = gpu::project_siblings(quad, x0);
+        require(outs0.size() == 4u && outs0[0].shape(0) == 0 && outs0[3].shape(1) == a3.n,
+                "rows==0 sibling guard shape mismatch");
+        require(gpu::nax_sibling_group_calls == g0 && gpu::nax_prefill_calls == p0,
+                "rows==0 must not launch NAX kernels");
+    }
+    for (int rows : {16, 17, 18, 24, 31, 32}) {
+        std::vector<Bf> bx(size_t(rows) * k);
+        for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        const Array x(bx.data(), {rows, k}, mx::bfloat16);
+        mx::eval(x);
+
+        set_stack_env("0");
+        const auto ref_pair = gpu::project_siblings(pair, x);
+        const auto ref_quad = gpu::project_siblings(quad, x);
+        const auto ref_mixed = gpu::project_siblings(mixed, x);
+        set_stack_env("1");
+
+        const uint64_t g0 = gpu::nax_sibling_group_calls;
+        const uint64_t p0 = gpu::nax_prefill_calls;
+        const auto got_pair = gpu::project_siblings(pair, x);
+        if (rows <= gpu::nax_group_max_rows) {
+            require(gpu::nax_sibling_group_calls == g0 + 1u && gpu::nax_prefill_calls == p0,
+                    "2-way siblings rows<=31 must stack in nax_rows_group");
+        } else {
+            require(gpu::nax_sibling_group_calls == g0 && gpu::nax_prefill_calls == p0 + 2u,
+                    "2-way siblings rows==32 must stay on dense_prefill_nax");
+        }
+
+        const uint64_t g1 = gpu::nax_sibling_group_calls;
+        const uint64_t p1 = gpu::nax_prefill_calls;
+        const auto got_quad = gpu::project_siblings(quad, x);
+        if (rows <= gpu::nax_group_max_rows) {
+            require(gpu::nax_sibling_group_calls == g1 + 1u && gpu::nax_prefill_calls == p1,
+                    "4-way siblings rows<=31 must stack in nax_rows_group");
+        } else {
+            require(gpu::nax_sibling_group_calls == g1 && gpu::nax_prefill_calls == p1 + 4u,
+                    "4-way siblings rows==32 must stay on dense_prefill_nax");
+        }
+
+        const uint64_t g2 = gpu::nax_sibling_group_calls;
+        const uint64_t p2 = gpu::nax_prefill_calls;
+        const auto got_mixed = gpu::project_siblings(mixed, x);
+        if (rows <= gpu::nax_tile_rows) {
+            require(gpu::nax_sibling_group_calls == g2 + 1u && gpu::nax_prefill_calls == p2,
+                    "mixed siblings rows<=16 must stack pair and run singleton on nax_rows");
+        } else if (rows <= gpu::nax_group_max_rows) {
+            require(gpu::nax_sibling_group_calls == g2 + 1u && gpu::nax_prefill_calls == p2 + 1u,
+                    "mixed siblings rows 17..31 must stack pair and route singleton to dense_prefill_nax");
+        } else {
+            require(gpu::nax_sibling_group_calls == g2 && gpu::nax_prefill_calls == p2 + 3u,
+                    "mixed siblings rows==32 must route all to dense_prefill_nax");
+        }
+
+        mx::eval(ref_pair); mx::eval(got_pair);
+        mx::eval(ref_quad); mx::eval(got_quad);
+        mx::eval(ref_mixed); mx::eval(got_mixed);
+        for (size_t i = 0; i < 2; ++i) {
+            equal_bits({got_pair[i].data<Bf>(), got_pair[i].size()},
+                       {ref_pair[i].data<Bf>(), ref_pair[i].size()},
+                       "sib_pair_17_31 M=" + std::to_string(rows) + " i=" + std::to_string(i));
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            equal_bits({got_quad[i].data<Bf>(), got_quad[i].size()},
+                       {ref_quad[i].data<Bf>(), ref_quad[i].size()},
+                       "sib_quad_17_31 M=" + std::to_string(rows) + " i=" + std::to_string(i));
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            equal_bits({got_mixed[i].data<Bf>(), got_mixed[i].size()},
+                       {ref_mixed[i].data<Bf>(), ref_mixed[i].size()},
+                       "sib_mixed_17_31 M=" + std::to_string(rows) + " i=" + std::to_string(i));
+        }
+
+        // Verify project_linear and project_paired_swiglu keep nax_tile_rows==16 boundary unchanged.
+        if (rows > gpu::nax_tile_rows) {
+            const uint64_t r0 = gpu::nax_rows_calls;
+            const uint64_t sw0 = gpu::nax_paired_swiglu_calls;
+            const uint64_t pf0 = gpu::nax_prefill_calls;
+            (void)gpu::project_linear(a0, x);
+            require(gpu::nax_rows_calls == r0 && gpu::nax_prefill_calls == pf0 + 1u,
+                    "project_linear rows>16 must stay on dense_prefill_nax");
+            const auto sw_opt = gpu::project_paired_swiglu(sw1, sw3, x, 7.0f);
+            require(!sw_opt.has_value() && gpu::nax_paired_swiglu_calls == sw0,
+                    "project_paired_swiglu rows>16 must stay disabled");
+        }
+    }
+
+    // 2. Non-16B (4B) offset mx::slice view at rows == 24.
+    {
+        const int rows = 24;
+        std::vector<Bf> flat((size_t(rows) * k) + 2u);
+        for (auto& v : flat) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        const Array backing(flat.data(), {static_cast<int>(flat.size())}, mx::bfloat16);
+        const Array sliced = mx::reshape(
+            mx::slice(backing, {2}, {2 + rows * k}), {rows, k});
+        mx::eval(sliced);
+        require(sliced.flags().row_contiguous && sliced.offset() == 4u,
+                "4B-offset slice must be evaluated row-contiguous view with offset()==4");
+        require(reinterpret_cast<std::uintptr_t>(sliced.data<Bf>()) % 16u == 4u,
+                "4B-offset slice data pointer must be 4B mod 16B");
+        set_stack_env("0");
+        const auto ref = gpu::project_siblings(quad, sliced);
+        set_stack_env("1");
+        const uint64_t g0 = gpu::nax_sibling_group_calls;
+        const auto got = gpu::project_siblings(quad, sliced);
+        require(gpu::nax_sibling_group_calls == g0 + 1u, "4B-offset slice rows=24 must stack");
+        mx::eval(ref); mx::eval(got);
+        for (size_t i = 0; i < 4; ++i) {
+            equal_bits({got[i].data<Bf>(), got[i].size()}, {ref[i].data<Bf>(), ref[i].size()},
+                       "sib_4b_offset_slice_24 i=" + std::to_string(i));
+        }
+    }
+
+    // 3. Row-isolated special values at rows == 24 (qNaN isolated from finite subnormal 0x0001 and -0.0).
+    {
+        const int rows = 24;
+        std::vector<Bf> bx(size_t(rows) * k);
+        for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        auto bf_bits = [](uint16_t bits) {
+            Bf b;
+            std::memcpy(&b, &bits, sizeof(bits));
+            return b;
+        };
+        // Row 0: finite subnormal 0x0001; Row 1: -0.0; Row 3: isolated qNaN (lower half);
+        // Row 16: finite subnormal 0x0001; Row 17: -0.0; Row 19: isolated qNaN (upper half);
+        // Row 22: +Inf; Row 23: normal finite.
+        for (int c = 0; c < k; ++c) {
+            bx[size_t(0) * k + c] = bf_bits(0x0001u);
+            bx[size_t(1) * k + c] = bf_bits(0x8000u);
+            bx[size_t(16) * k + c] = bf_bits(0x0001u);
+            bx[size_t(17) * k + c] = bf_bits(0x8000u);
+        }
+        bx[size_t(3) * k + 7] = bf_bits(0x7FC0u);
+        bx[size_t(19) * k + 13] = bf_bits(0x7FC0u);
+        bx[size_t(22) * k + 5] = bf_bits(0x7F80u);
+        const Array x(bx.data(), {rows, k}, mx::bfloat16);
+        mx::eval(x);
+        set_stack_env("0");
+        const auto ref = gpu::project_siblings(quad, x);
+        set_stack_env("1");
+        const uint64_t g0 = gpu::nax_sibling_group_calls;
+        const auto got = gpu::project_siblings(quad, x);
+        require(gpu::nax_sibling_group_calls == g0 + 1u,
+                "row-isolated special values rows=24 must stack");
+        mx::eval(ref); mx::eval(got);
+        for (size_t i = 0; i < 4; ++i) {
+            equal_bits({got[i].data<Bf>(), got[i].size()}, {ref[i].data<Bf>(), ref[i].size()},
+                       "sib_row_isolated_specials_24 i=" + std::to_string(i));
+            const Bf* p = got[i].data<Bf>();
+            const int n = got[i].shape(1);
+            for (int r : {0, 1, 16, 17, 23}) {
+                for (int c = 0; c < n; ++c) {
+                    require(std::isfinite(float(p[size_t(r) * n + c])),
+                            "finite row must not receive NaN bleed in rows=24 sibling group");
+                }
+            }
+        }
+    }
+
+    // 4. Non-default dtype (float32, float16) and CPU device negative fallback at rows == 24.
+    {
+        const int rows = 24;
+        std::vector<float> fx(size_t(rows) * k);
+        for (auto& v : fx) v = float(int(rng() % 2047) - 1023) / 1024.0f;
+        for (mx::Dtype dt : {mx::float32, mx::float16}) {
+            const Array x = mx::astype(Array(fx.data(), {rows, k}, mx::float32), dt);
+            mx::eval(x);
+            set_stack_env("0");
+            const auto ref = gpu::project_siblings(pair, x);
+            set_stack_env("1");
+            const uint64_t g0 = gpu::nax_sibling_group_calls;
+            const auto got = gpu::project_siblings(pair, x);
+            require(gpu::nax_sibling_group_calls == g0 + 1u, "non-default dtype rows=24 must stack");
+            mx::eval(ref); mx::eval(got);
+            for (size_t i = 0; i < 2; ++i) {
+                require(got[i].dtype() == dt && ref[i].dtype() == dt, "output dtype mismatch");
+                require(got[i].nbytes() == ref[i].nbytes() &&
+                            std::memcmp(got[i].data<void>(), ref[i].data<void>(), got[i].nbytes()) == 0,
+                        "non-default dtype rows=24 bitwise mismatch");
+            }
+        }
+
+        const Array x_bf = mx::astype(Array(fx.data(), {rows, k}, mx::float32), mx::bfloat16);
+        mx::eval(x_bf);
+        const mx::Device prev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t g0 = gpu::nax_sibling_group_calls;
+        const auto cpu_got = gpu::project_siblings(pair, x_bf);
+        const Array cpu_ref0 = gpu::project_linear(a0, x_bf);
+        const Array cpu_ref1 = gpu::project_linear(a1, x_bf);
+        mx::set_default_device(prev);
+        require(gpu::nax_sibling_group_calls == g0, "CPU device must not increment nax_sibling_group_calls");
+        mx::eval(cpu_got); mx::eval({cpu_ref0, cpu_ref1});
+        equal_bits({cpu_got[0].data<Bf>(), cpu_got[0].size()}, {cpu_ref0.data<Bf>(), cpu_ref0.size()},
+                   "sib_cpu_fallback_24_0");
+        equal_bits({cpu_got[1].data<Bf>(), cpu_got[1].size()}, {cpu_ref1.data<Bf>(), cpu_ref1.size()},
+                   "sib_cpu_fallback_24_1");
+    }
+
+    // 5. Guaranteed splits==1 + TILE_M==32 (g_count==2: k=1024, rot=1024, xg=512) at rows=24, 31.
+    {
+        const int k_s1 = 1024;
+        const int rot_s1 = 1024;
+        vf::Weights ws1;
+        add_trellis_weights(ws1, "s0", TrellisCode::T2p5, 256, k_s1, rot_s1, rng);
+        add_trellis_weights(ws1, "s1", TrellisCode::T2p5, 256, k_s1, rot_s1, rng);
+        auto s0 = *ws1.trellis_linear("s0");
+        auto s1 = *ws1.trellis_linear("s1");
+        s1.isign = s0.isign;
+        s1.signs_concat = mx::concatenate({mx::reshape(s0.isign, {k_s1 / 32}),
+                                           mx::reshape(s1.osign, {s1.n / 32})}, 0);
+        mx::eval({s0.words, s0.rscale, s0.signs_concat, s1.words, s1.rscale, s1.signs_concat});
+        const int cores = std::max(1, vf::device_gpu_cores());
+        require(gpu::nax_nsplit_for_target(s0.n + s1.n, k_s1, 512, rot_s1, cores + cores / 2) == 1,
+                "k=1024 rot=1024 xg=512 must force splits==1 with g_count==2");
+        const std::array<const vf::TrellisLinearEntry*, 2> s1_pair{&s0, &s1};
+        for (int rows : {24, 31}) {
+            std::vector<Bf> bx(size_t(rows) * k_s1);
+            for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x(bx.data(), {rows, k_s1}, mx::bfloat16);
+            mx::eval(x);
+            set_stack_env("0");
+            const auto ref = gpu::project_siblings(s1_pair, x);
+            set_stack_env("1");
+            const uint64_t g0 = gpu::nax_sibling_group_calls;
+            const auto got = gpu::project_siblings(s1_pair, x);
+            require(gpu::nax_sibling_group_calls == g0 + 1u,
+                    "splits==1 TILE_M==32 sibling pair must stack");
+            mx::eval(ref); mx::eval(got);
+            for (size_t i = 0; i < 2; ++i) {
+                equal_bits({got[i].data<Bf>(), got[i].size()}, {ref[i].data<Bf>(), ref[i].size()},
+                           "sib_s1_m32 M=" + std::to_string(rows) + " i=" + std::to_string(i));
+            }
+        }
+    }
+
+    set_stack_env(nullptr);
+    std::cout << "PASS: sibling group rows=17..31 (boundaries 0/16/17/18/24/31/32, 4B slice, "
+                 "row-isolated qNaN/subnormal/-0.0, f32/f16 dtypes, CPU fallback, splits==1 TILE_M==32)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -2390,6 +2676,7 @@ int main(int argc, char** argv) {
             require(nax, "NAX rows test needs a NAX GPU");
             test_nax_rows(codes);
             test_adaptive_nsplit_and_sibling_stacking();
+            test_sibling_group_rows_17_to_31();
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             return 0;
@@ -2402,6 +2689,7 @@ int main(int argc, char** argv) {
         if (nax) {
             test_nax_rows(codes);
             test_adaptive_nsplit_and_sibling_stacking();
+            test_sibling_group_rows_17_to_31();
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
