@@ -46,10 +46,12 @@ let imeComposing = false;
 let securityDialogOpen = false;
 const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
-const MAX_SCENE_IMAGES = 16;
+const MAX_SCENE_IMAGES = 128;
+const MAX_FULL_IMAGES = 4;
 const MAX_BITMAP_EDGE = 512;
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const sceneImages = new Map();
+let sceneImageTick = 0;
 // Local previews of pasted or dropped images, keyed by a random 64 hex handle, drawn until the
 // upload returns the content hash. Files stay until their upload succeeds so a failed one can
 // be sent again.
@@ -653,49 +655,59 @@ function dropSceneImage(hash, entry) {
   entry.controller?.abort();
   entry.bitmap?.close();
   entry.full?.close();
-  imagesDirty = true;
+  imagesDirty ||= Boolean(entry.bitmap || entry.full);
 }
 
-function clearSceneImages() {
-  for (const [hash, entry] of sceneImages) dropSceneImage(hash, entry);
+function clearSceneImages(state = null) {
+  const dropped = [...sceneImages].filter(([, entry]) => !state || entry.state === state);
+  for (const [hash, entry] of dropped) dropSceneImage(hash, entry);
+  imagesDirty ||= dropped.length > 0;
 }
 
-function syncSceneImages(...layers) {
+// Every image inside its clip loads, the overlay first. Clipped images only fill free slots, and
+// decoded images that left the screen stay until newer ones need their slots.
+function syncSceneImages(content, overlay) {
   if (!canLoadImages || addressLoad) return;
-  let visible;
-  let full;
-  const dpr = devicePixelRatio || 1;
-  scan: for (const commands of layers) {
-    for (const cmd of commands) {
-      if (cmd.op === "image" && typeof cmd.hash === "string" &&
-          cmd.hash.length === 64 && !/[^0-9a-f]/.test(cmd.hash) && !localPreviews.has(cmd.hash)) {
-        visible ??= new Set();
-        visible.add(cmd.hash);
-        if (Math.max(cmd.rect.w, cmd.rect.h) * dpr > MAX_BITMAP_EDGE) {
-          full ??= new Set();
-          full.add(cmd.hash);
-        }
-        if (visible.size === MAX_SCENE_IMAGES) break scan;
+  const [onScreen, offClip, full] = [new Set(), new Set(), new Set()];
+  const clipTo = (a, { x, y, w, h }) =>
+    [Math.max(a[0], x), Math.max(a[1], y), Math.min(a[2], x + w), Math.min(a[3], y + h)];
+  for (const commands of [overlay, content]) {
+    const clips = [[0, 0, stageViewport.width, stageViewport.height]];
+    let layerDepth = 0;
+    for (const { op, rect, hash } of commands) {
+      if (op === "push_layer") layerDepth++;
+      else if (op === "pop_layer") layerDepth--;
+      else if (op === "push_clip" && layerDepth === 0) clips.push(clipTo(clips.at(-1), rect));
+      else if (op === "pop_clip" && layerDepth === 0) clips.pop();
+      else if (op === "image" && /^[0-9a-f]{64}$/.test(hash) && !localPreviews.has(hash)) {
+        const [left, top, right, bottom] = clipTo(clips.at(-1), rect);
+        const visible = right > left && bottom > top;
+        (visible ? onScreen : offClip).add(hash);
+        const large = commands === overlay || Math.max(rect.w, rect.h) * (devicePixelRatio || 1) > MAX_BITMAP_EDGE;
+        if (visible && large && full.size < MAX_FULL_IMAGES) full.add(hash);
       }
     }
   }
+  sceneImageTick++;
+  for (const hash of onScreen) if (!sceneImages.has(hash)) sceneImages.set(hash, { state: "queued" });
   for (const [hash, entry] of sceneImages) {
-    if (!visible?.has(hash)) dropSceneImage(hash, entry);
-    else if (!full?.has(hash)) dropFullImage(entry);
+    entry.onScreen = onScreen.has(hash);
+    if (entry.onScreen) entry.used = sceneImageTick;
+    if (!full.has(hash)) dropFullImage(entry);
+    else if (entry.downscaled && !entry.full && !entry.controller) entry.fullWanted = true;
+    if (!entry.onScreen && !offClip.has(hash) && entry.state !== "ready") dropSceneImage(hash, entry);
   }
-  if (!visible) return;
-  for (const hash of visible) {
-    if (!sceneImages.has(hash)) sceneImages.set(hash, { state: "queued" });
-    const entry = sceneImages.get(hash);
-    if (full?.has(hash) && entry.downscaled && !entry.full && !entry.controller) {
-      entry.fullWanted = true;
-    }
-  }
+  const excess = Math.max(0, sceneImages.size - Math.max(MAX_SCENE_IMAGES, onScreen.size));
+  const idle = [...sceneImages].filter(([, entry]) => !entry.onScreen).sort(([, a], [, b]) => a.used - b.used);
+  for (const [hash, entry] of idle.slice(0, excess)) dropSceneImage(hash, entry);
+  const added = [...offClip].filter((hash) => !sceneImages.has(hash)).slice(0, Math.max(0, MAX_SCENE_IMAGES - sceneImages.size));
+  for (const hash of added) sceneImages.set(hash, { state: "queued", onScreen: false, used: sceneImageTick });
   if (sceneImages.size > 0) void loadSceneImages();
 }
 
 function dropFullImage(entry) {
   entry.fullWanted = false;
+  if (entry.state === "ready") entry.controller?.abort();
   if (entry.full) {
     entry.full.close();
     entry.full = null;
@@ -733,20 +745,19 @@ async function fetchSceneBlob(hash, signal) {
   return res.blob();
 }
 
-// Read one blob at a time so only one original is being decoded or resized.
+// Reads one blob at a time so only one original is being decoded or resized, on-screen images first.
 async function loadSceneImages() {
   if (loadingSceneImages) return;
   loadingSceneImages = true;
   try {
-    for (const [hash, entry] of sceneImages) {
-      const full = entry.state === "ready" && entry.fullWanted && !entry.full;
-      if (full || entry.state === "queued") await loadSceneImage(hash, entry, full);
+    const rank = (entry) => (entry.onScreen ? 0 : 2) + (entry.state === "queued" ? 0 : 1);
+    const waiting = ([, entry]) => entry.state === "queued" || (entry.fullWanted && !entry.full);
+    let next;
+    while ((next = [...sceneImages].filter(waiting).sort(([, a], [, b]) => rank(a) - rank(b))[0])) {
+      await loadSceneImage(...next, next[1].state === "ready");
     }
   } finally {
     loadingSceneImages = false;
-  }
-  if ([...sceneImages.values()].some((e) => e.state === "ready" && e.fullWanted && !e.full)) {
-    void loadSceneImages();
   }
 }
 
@@ -757,7 +768,7 @@ async function loadSceneImage(hash, entry, full) {
   const current = () => sceneImages.get(hash) === entry;
   try {
     const blob = await fetchSceneBlob(hash, controller.signal);
-    if (!blob && !full) entry.state = "failed";
+    if (!blob) Object.assign(entry, full ? { fullWanted: false } : { state: "failed" });
     if (!blob || !current()) return;
     const { bitmap, downscaled } = full ? { bitmap: await createImageBitmap(blob) } : await decodeBounded(blob);
     if (!current() || (full && !entry.fullWanted)) {
@@ -774,7 +785,7 @@ async function loadSceneImage(hash, entry, full) {
     else entry.state = "failed";
   } finally {
     entry.controller = null;
-    if (!full && current()) {
+    if ((!full || controller.signal.aborted) && current()) {
       imagesDirty = true;
       scheduleRender();
     }
@@ -2873,7 +2884,7 @@ function connectStream(target, url, after, onEvent, onOpen, lifetime) {
     const live = () => { reconnecting = false; if (client.set_connection_connected()) scheduleRender(); };
     try {
       const result = await openSseStream(url, { controller, cursor,
-        onOpen() { if (current() && !lifetime) live(); if (current()) onOpen?.(); },
+        onOpen() { if (current() && !lifetime) { clearSceneImages("failed"); scheduleRender(); live(); } if (current()) onOpen?.(); },
         onActivity() {
           retrySeconds = 1;
           if (current() && !lifetime) { reconnectSeconds = 1; live(); }

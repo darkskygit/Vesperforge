@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import { execFile as execFileCb, spawn } from "node:child_process";
+import { crc32, deflateSync } from "node:zlib";
 
 import { chromePort, closeChrome, findChrome, launchChrome, observeWasmEvents, waitForWasmObserver } from "./harness_web_e2e.mjs";
 
@@ -74,6 +75,22 @@ async function stop(info) {
     info.child.kill("SIGKILL");
     await info.finished;
   }
+}
+
+// A 2 by 2 PNG of one color.
+function solidPng(rgb) {
+  const u32 = value => { const out = Buffer.alloc(4); out.writeUInt32BE(value); return out; };
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    return Buffer.concat([u32(data.length), body, u32(crc32(body))]);
+  };
+  const row = [0, ...rgb, ...rgb];
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", Buffer.concat([u32(2), u32(2), Buffer.from([8, 2, 0, 0, 0])])),
+    chunk("IDAT", deflateSync(Buffer.from([...row, ...row]))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 async function until(description, probe, ms = 15_000) {
@@ -183,6 +200,52 @@ function observeFrames(observeWasmEvents) {
     let hash = 2166136261;
     for (let i = 0; i < data.length; i += 1) hash = Math.imul(hash ^ data[i], 16777619) >>> 0;
     return hash;
+  };
+  // The images the content canvas shows now. A clear drops the ones it covers before they redraw.
+  let drawnImages = [];
+  const { clearRect, drawImage } = CanvasRenderingContext2D.prototype;
+  CanvasRenderingContext2D.prototype.clearRect = function (x, y, w, h) {
+    if (this.canvas.id === "vf-layer-content") {
+      drawnImages = drawnImages.filter(image => image.y + image.h <= y || image.y >= y + h);
+    }
+    return clearRect.call(this, x, y, w, h);
+  };
+  CanvasRenderingContext2D.prototype.drawImage = function (source, ...at) {
+    if (this.canvas.id === "vf-layer-content") {
+      const [x, y, w, h] = at.slice(-4);
+      drawnImages.push({ x, y, w, h });
+    }
+    return drawImage.call(this, source, ...at);
+  };
+  // Compares the images inside their clips with the drawn ones. `cells` holds the center of the
+  // part of each one on the screen.
+  globalThis.vfSceneImageStats = () => {
+    const { commands, width, height } = observed.frame.scene;
+    const clips = [{ left: 0, top: 0, right: width, bottom: height }];
+    const cells = [];
+    let layers = 0;
+    let inScene = 0;
+    let drawn = 0;
+    for (const { op, rect, hash } of commands) {
+      if (op === "push_layer") layers += 1;
+      else if (op === "pop_layer") layers -= 1;
+      else if (op === "pop_clip" && !layers) clips.pop();
+      else if (op === "image" || (op === "push_clip" && !layers)) {
+        const clip = clips.at(-1);
+        const left = Math.max(clip.left, rect.x);
+        const top = Math.max(clip.top, rect.y);
+        const right = Math.min(clip.right, rect.x + rect.w);
+        const bottom = Math.min(clip.bottom, rect.y + rect.h);
+        if (op === "push_clip") { clips.push({ left, top, right, bottom }); continue; }
+        inScene += 1;
+        if (right - left < 2 || bottom - top < 2) continue;
+        cells.push({ hash, rect, x: (left + right) / 2, y: (top + bottom) / 2 });
+        if (drawnImages.some(({ x, y, w, h }) => Math.abs(x + w / 2 - rect.x - rect.w / 2) < 1 &&
+          Math.abs(y + h / 2 - rect.y - rect.h / 2) < 1)) drawn += 1;
+      }
+    }
+    return { in_scene: inScene, on_screen: cells.length, drawn_on_screen: drawn,
+      distinct_on_screen: new Set(cells.map(({ hash }) => hash)).size, cells };
   };
 }
 
@@ -3786,6 +3849,66 @@ children = [
       await evaluate("vfColdStudio.onlineQuery && vfObserved.snapshotLoads === 0") && !await hasText("Starting service"));
     await galleryCell(1);
     log("PASS the sessionless Gallery deep link recovers from starting service and shows its images");
+
+    // Every image has its own color, so a cell with a placeholder or another image fails.
+    const swatches = Array.from({ length: 96 }, (_, n) => [53, 97, 151].map(step => 30 + (n + 1) * step % 200));
+    const swatchHashes = await evaluate(`Promise.all(${JSON.stringify(swatches.map(rgb => solidPng(rgb).toString("base64")))}
+      .map(async png => {
+        const body = Uint8Array.from(atob(png), char => char.charCodeAt(0));
+        const reply = await fetch("/blob", { method: "POST", headers: { "content-type": "image/png" }, body });
+        return (await reply.json()).hash;
+      }))`);
+    assert.equal(new Set(swatchHashes).size, swatches.length, "each swatch is stored under its own hash");
+    const { identifier: swatchFixture } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const original = window.fetch;
+        window.fetch = async (input, options) => {
+          const response = await original(input, options);
+          const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+          if (path !== ${JSON.stringify(studio + "/ui-call")} || !response.ok || JSON.parse(options.body).args?.op !== "gallery") return response;
+          const reply = await response.json();
+          const page = typeof reply.content === "string" ? JSON.parse(reply.content) : reply.content;
+          const items = ${JSON.stringify(swatchHashes)}.map((hash, index) => {
+            const ordinal = 2000 - index;
+            const ref = "#" + ordinal;
+            return { ...page.items[0], id: ref, key: ref, ref, label: ref, ordinal, hash, width: 2, height: 2 };
+          });
+          return Response.json({ ...reply, content: { ...page, items, total: items.length, next_cursor: null, has_more: false } });
+        };
+      })()`,
+    });
+    await navigate("/?page=image-studio%2Fgallery");
+    await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: swatchFixture });
+    const allImagesDrawn = async (place, distinct, ready = () => true) => {
+      const { cells, samples, ...stats } = await until(`Gallery ${place}: every image on the screen is drawn`, async () => {
+        const seen = await evaluate(`(() => {
+          if (!vfObserved.frame || vfObserved.pendingHttp !== 0) return null;
+          const stats = vfSceneImageStats();
+          const context = document.getElementById("vf-layer-content").getContext("2d");
+          const samples = [stats.cells[0], stats.cells[16], stats.cells.at(-1)].filter(Boolean).map(({ hash, x, y }) => ({ hash,
+            rgb: [...context.getImageData(Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio), 1, 1).data.slice(0, 3)] }));
+          return { ...stats, samples };
+        })()`);
+        return seen && seen.on_screen > 16 && seen.drawn_on_screen === seen.on_screen && seen.distinct_on_screen >= distinct &&
+          seen.samples.every(({ hash, rgb }) => String(rgb) === String(swatches[swatchHashes.indexOf(hash)])) && ready(seen.cells) && seen;
+      });
+      await shot(`studio-gallery-many-${place}`);
+      log(`PASS Gallery ${place}: every image on the screen is drawn ${JSON.stringify(stats)}`);
+      return cells;
+    };
+    const [topCell] = await allImagesDrawn("top", 24);
+    // Scrolls until the date header covers part of the sixth row.
+    await until("the sixth row scrolls under the date header", async () => {
+      // An armed timer means the last wheel still moves the page.
+      const y = await evaluate(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(
+        vfObserved.frame.next_timer_ms != null ? null : (vfObserved.frame.scene.commands.find(({ op, hash }) =>
+          op === "image" && hash === ${JSON.stringify(swatchHashes[35])})?.rect.y ?? 900)))))`);
+      if (y === null) return false;
+      if (Math.abs(y - 4) < 30) return true;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: topCell.x, y: 500, deltaX: 0, deltaY: y - 4 });
+      return false;
+    });
+    await allImagesDrawn("deep", 20, ([{ rect }]) => rect.y < 44 && rect.y + rect.h > 76);
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

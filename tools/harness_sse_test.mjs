@@ -881,3 +881,190 @@ test("a command reply settles only its own operation at the address that sent it
     }
   }
 });
+
+const imageHash = (n) => n.toString(16).padStart(64, "0");
+const imageAt = (n, y = 100, edge = 100) => ({ op: "image", hash: imageHash(n), rect: { x: 0, y, w: edge, h: edge } });
+const range = (from, count) => Array.from({ length: count }, (_, i) => from + i);
+
+// Runs the image cache over a 1000 by 800 stage. Each `size` blob decodes to counted bitmaps, and
+// `hold` keeps the answer for one image open until its request aborts.
+function imageBrowser({ size = 320, hold = () => false, reply = () => null } = {}) {
+  const fetched = new Map();
+  const signals = new Map();
+  const bitmaps = [];
+  const drawn = new Set();
+  const bitmap = (hash, width) => {
+    const made = { hash, width, height: width, closed: 0, close() { this.closed += 1; } };
+    bitmaps.push(made);
+    return made;
+  };
+  const page = browser((url, { signal }) => {
+    const hash = url.match(/^\/blob\/([0-9a-f]{64})$/)?.[1];
+    if (!hash) return stream([], true);
+    const n = parseInt(hash, 16);
+    fetched.set(n, (fetched.get(n) ?? 0) + 1);
+    signals.set(n, signal);
+    if (hold(n)) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    return reply(n) ?? { ok: true, status: 200, headers: { get: () => "image/png" }, blob: async () => ({ hash }) };
+  });
+  const { context } = page;
+  const paint = {
+    save() {}, restore() {}, clip() {}, stroke() {}, beginPath() {}, roundRect() {}, globalAlpha: 1,
+    drawImage: ({ hash, closed }) => { assert.equal(closed, 0); drawn.add(parseInt(hash, 16)); },
+  };
+  Object.assign(context, {
+    paint, localPreviews: new Map(), stageViewport: { width: 1000, height: 800 }, devicePixelRatio: 2,
+    imagesDirty: false, loadingSceneImages: false, imagePlaceholder: {}, drawIcon() {},
+    reducedMotionQuery: { matches: true }, cachedAddress: null, flushDrafts() {},
+    createImageBitmap: async (source, options) => bitmap(source.hash, options?.resizeWidth ?? source.width ?? size),
+  });
+  vm.runInContext([
+    source("const MAX_SCENE_IMAGES", "// Local previews"),
+    source("function dropSceneImage(", "function drawIcon("),
+    source("function requireSignIn(", "async function readHttpText("),
+    source("function leavePage(", "function returnToPage("),
+    "canLoadImages = true; globalThis.images = sceneImages;",
+  ].join("\n"), context);
+  const sync = (content, overlay = []) => {
+    context.imagesDirty = false;
+    context.syncSceneImages(content, overlay);
+  };
+  return {
+    ...page, bitmaps, drawn, signals, sync,
+    entry: (n) => context.images.get(imageHash(n)),
+    fetches: (n) => fetched.get(n) ?? 0,
+    order: () => [...fetched.keys()],
+    // Repeats the frame until no image waits, as the renders after each load do.
+    async show(content, overlay = []) {
+      do {
+        sync(content, overlay);
+        await turn();
+      } while (context.loadingSceneImages || context.imagesDirty);
+      drawn.clear();
+      for (const cmd of [...content, ...overlay]) if (cmd.op === "image") context.drawSceneImage(paint, cmd);
+    },
+  };
+}
+
+test("images clipped off the screen never keep the ones on it from loading", async () => {
+  const page = imageBrowser();
+  const clip = { op: "push_clip", rect: { x: 0, y: 44, w: 1000, h: 700 } };
+  const commands = [
+    clip, ...range(1, 24).map((n) => imageAt(n, -60)), ...range(101, 40).map((n) => imageAt(n)), { op: "pop_clip" },
+  ];
+  await page.show(commands);
+  assert.deepEqual(range(101, 40).filter((n) => !page.drawn.has(n)), []);
+  assert.deepEqual(page.order().slice(0, 40), range(101, 40));
+  assert.equal(page.entry(1).onScreen, false);
+
+  // More images on the screen than the cache holds all load, and clipped ones find no free slot.
+  await page.show([clip, imageAt(500, -60), ...range(601, 140).map((n) => imageAt(n)), { op: "pop_clip" }]);
+  assert.deepEqual(range(601, 140).filter((n) => !page.drawn.has(n)), []);
+  assert.equal(page.fetches(500), 0);
+
+  // A moving layer keeps the clip around it, and its own clips do not end that clip early.
+  const moving = imageBrowser();
+  await moving.show([
+    clip, { op: "push_layer", offset_x: 300, offset_y: 0, scale: 1, alpha: 1 },
+    { op: "push_clip", rect: { x: 1200, y: 0, w: 10, h: 10 } }, imageAt(901), { op: "pop_clip" }, { op: "pop_layer" },
+    imageAt(902, -60), { op: "pop_clip" }, imageAt(903, 20, 10),
+  ]);
+  assert.deepEqual([901, 902, 903].map((n) => moving.entry(n)?.onScreen), [true, false, true]);
+});
+
+test("a fast scroll aborts images it left behind and keeps the newest decoded ones", async () => {
+  let held = false;
+  const page = imageBrowser({ hold: (n) => held && n >= 200 && n < 210 });
+  const screen = (from, count) => range(from, count).map((n) => imageAt(n));
+  const live = (n) => page.bitmaps.find(({ hash, closed }) => hash === imageHash(n) && !closed);
+  await page.show(screen(1, 20));
+  await page.show(screen(21, 20));
+  held = true;
+  page.sync(screen(200, 10));
+  await turn();
+  const signal = page.signals.get(200);
+  assert.deepEqual([signal.aborted, page.context.images.size], [false, 50]);
+  await page.show(screen(301, 100));
+  assert.deepEqual([signal.aborted, page.context.images.size], [true, 128]);
+  assert.deepEqual(range(200, 10).map(page.fetches), [1, ...Array(9).fill(0)]);
+  assert.deepEqual(range(301, 100).filter((n) => !page.drawn.has(n)), []);
+
+  // The first screen is the oldest, so 12 of its 20 images made room.
+  assert.deepEqual(range(1, 40).filter((n) => !live(n)), range(1, 12));
+  await page.show(screen(21, 20));
+  assert.deepEqual(range(21, 20).map(page.fetches), Array(20).fill(1));
+  await page.show(screen(1, 1));
+  assert.equal(page.fetches(1), 2);
+
+  // Dropping a request that drew nothing needs no repaint.
+  page.sync(screen(205, 1));
+  await turn();
+  page.sync(screen(1, 1));
+  assert.deepEqual([page.signals.get(205).aborted, page.context.imagesDirty], [true, false]);
+});
+
+test("at most four full size images stay decoded, the overlay first, until they shrink or leave", async () => {
+  let held = false;
+  const page = imageBrowser({ size: 2000, hold: () => held });
+  const large = range(1, 5).map((n) => imageAt(n, 100, 400));
+  await page.show(large, [imageAt(9)]);
+  assert.deepEqual([9, 1, 2, 3, 4, 5].map((n) => Boolean(page.entry(n).full)), [true, true, true, true, false, false]);
+  const full = [9, 1, 2, 3].map((n) => page.entry(n).full);
+  const small = range(1, 5).map((n) => page.entry(n).bitmap);
+  assert.deepEqual([full, small].map((list) => list.map(({ width }) => width)), [Array(4).fill(2000), Array(5).fill(512)]);
+
+  await page.show(range(1, 5).map((n) => imageAt(n)));
+  assert.deepEqual(full.map(({ closed }) => closed), [1, 1, 1, 1]);
+  assert.deepEqual(small.map(({ closed }) => closed), [0, 0, 0, 0, 0]);
+
+  await page.show([large[0]]);
+  const reopened = page.entry(1).full;
+  await page.show([]);
+  assert.deepEqual([reopened.closed, page.entry(1).full, page.entry(1).bitmap.closed], [1, null, 0]);
+
+  // Leaving while the original still loads frees the loader for the next screen.
+  held = true;
+  page.sync([large[1]]);
+  await turn();
+  assert.equal(page.entry(2).fullWanted, true);
+  held = false;
+  await page.show([imageAt(20)]);
+  assert.deepEqual([page.signals.get(2).aborted, page.drawn.has(20)], [true, true]);
+});
+
+test("clearing images and leaving the page close every bitmap and stop the open request", async () => {
+  for (const leave of ["clearSceneImages", "leavePage"]) {
+    let held = false;
+    const page = imageBrowser({ size: 2000, hold: () => held });
+    const large = imageAt(1, 100, 400);
+    await page.show([large, imageAt(2)]);
+    held = true;
+    page.sync([large, imageAt(2), imageAt(3)]);
+    await turn();
+    page.context.imagesDirty = false;
+    page.context[leave]();
+    assert.deepEqual([page.context.images.size, page.context.imagesDirty, page.signals.get(3).aborted], [0, true, true], leave);
+    assert.deepEqual(page.bitmaps.filter(({ closed }) => closed !== 1), [], leave);
+  }
+});
+
+test("an image refused with 401 asks for sign-in, and a reopened stream retries failed images", async () => {
+  const refused = imageBrowser({ reply: () => new Response("", { status: 401 }) });
+  refused.sync([imageAt(1), imageAt(2)]);
+  await turn();
+  assert.deepEqual([refused.context.client.connection, refused.context.canLoadImages, refused.context.images.size], ["auth", false, 0]);
+  assert.deepEqual([1, 2].map(refused.fetches), [1, 0]);
+
+  let online = false;
+  const page = imageBrowser({ reply: () => online ? null : new Response("", { status: 503 }) });
+  await page.show([imageAt(1)]);
+  await page.show([imageAt(1)]);
+  assert.deepEqual([page.entry(1).state, page.fetches(1)], ["failed", 1]);
+  online = true;
+  page.context.connectStream({ session: "example" }, "/events", 0, () => {});
+  await turn();
+  assert.equal(page.context.imagesDirty, true);
+  await page.show([imageAt(1)]);
+  assert.deepEqual([page.drawn.has(1), page.fetches(1)], [true, 2]);
+  page.context.closeEventStream();
+});
