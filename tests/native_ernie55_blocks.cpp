@@ -2239,6 +2239,408 @@ void test_mhc_decode_proj_and_rinv_sinkhorn() {
     std::cout << "PASS mHC decode proj_exact + 128T rinv_sinkhorn 0 ULP, 4B offset, isolation, and guards\n";
 }
 
+void test_moe_route_no_raw_and_fast_sort_mechanical_gates() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+    struct ScopedDevice {
+        mx::Device prev = mx::default_device();
+        explicit ScopedDevice(mx::Device next) { mx::set_default_device(next); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    std::mt19937 rng(3801u);
+
+    // 1. 1D 4B-offset slices (mx::eval + hard assertions on offset==4u and uintptr_t%16u==4u),
+    //    dispatch counters, ENV=0 bit parity, and full latent_moe_forward 0-ULP.
+    for (const int n_exp : {64, 256, 512}) {
+        const int m = 17;
+        const int top_k = 10;
+        const int n_routes = m * top_k;
+        std::vector<uint32_t> backing(static_cast<size_t>(n_routes + 4));
+        std::uniform_int_distribution<uint32_t> edist(0u, static_cast<uint32_t>(n_exp - 1));
+        for (size_t i = 0; i < backing.size(); ++i) {
+            backing[i] = edist(rng);
+        }
+        backing[1] = 5u;
+        backing[2] = 5u;
+        backing[3] = 5u;
+        backing[1 + static_cast<size_t>(n_routes - 1)] = 0u;
+
+        Array ids_full(backing.data(), {n_routes + 4}, mx::uint32);
+        mx::eval(ids_full);
+        Array ids_view = mx::slice(ids_full, {1}, {1 + n_routes});
+        mx::eval(ids_view);
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(ids_view.data<void>());
+        check(ids_view.flags().row_contiguous && ids_view.offset() == 4u && (ptr % 16u) == 4u,
+              "expected row-contiguous 1D uint32 view with offset==4u and uintptr_t%16u==4u");
+
+        Ernie55SortedRoutes fast{Array(0.0f), Array(0.0f), Array(0.0f)};
+        Ernie55SortedRoutes stock{Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+            const uint64_t c0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+            fast = ernie55_sort_routes_metal(ids_view, n_exp, top_k, false);
+            check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                  "fast route sort must increment call counter by 1 on 4B-offset view");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "0");
+            const uint64_t c0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+            stock = ernie55_sort_routes_metal(ids_view, n_exp, top_k, false);
+            check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "ENV=0 must bypass fast route sort kernel");
+        }
+        check(bits_equal(fast.sorted_e, stock.sorted_e) &&
+              bits_equal(fast.tok_idx, stock.tok_idx) &&
+              bits_equal(fast.inverse, stock.inverse),
+              "fast route sort must match stock at 0 ULP on 4B-offset view");
+
+        // Router 2-output kernel on 4B-offset logits0/logits1 views.
+        Ernie55Config rcfg;
+        rcfg.n_routed_experts = n_exp;
+        rcfg.num_experts_per_tok = top_k;
+        rcfg.routed_scaling_factor = 3.0f;
+        rcfg.routed_scaling_factor_learnable = true;
+        rcfg.norm_topk_prob = true;
+
+        LatentMoeWeights rw;
+        rw.e_score_correction_bias = make_f32({n_exp}, static_cast<uint32_t>(3810 + n_exp), 0.4f);
+        rw.routed_scaling_factor_param = mx::add(
+            mx::abs(make_f32({n_exp}, static_cast<uint32_t>(3820 + n_exp), 1.5f)),
+            Array(0.5f, mx::float32));
+
+        Array l0_backing = make_f32({m * n_exp + 4}, static_cast<uint32_t>(3830 + n_exp), 2.0f);
+        Array l1_backing = make_f32({m * n_exp + 4}, static_cast<uint32_t>(3840 + n_exp), 2.0f);
+        mx::eval(l0_backing, l1_backing);
+        Array l0_view = mx::reshape(mx::slice(l0_backing, {1}, {1 + m * n_exp}), {m, n_exp});
+        Array l1_view = mx::reshape(mx::slice(l1_backing, {1}, {1 + m * n_exp}), {m, n_exp});
+        mx::eval(l0_view, l1_view);
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(l0_view.data<void>());
+        const uintptr_t p1 = reinterpret_cast<uintptr_t>(l1_view.data<void>());
+        check(l0_view.flags().row_contiguous && l0_view.offset() == 4u && (p0 % 16u) == 4u,
+              "expected row-contiguous logits0 view with offset==4u and uintptr_t%16u==4u");
+        check(l1_view.flags().row_contiguous && l1_view.offset() == 4u && (p1 % 16u) == 4u,
+              "expected row-contiguous logits1 view with offset==4u and uintptr_t%16u==4u");
+
+        const uint64_t rc0 = ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed);
+        MoeRouteOutput r_no_raw = ernie55_moe_route_from_logits(l0_view, l1_view, rw, rcfg, false);
+        check(ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed) == rc0 + 1,
+              "emit_raw_scores=false must increment 2-output router counter by 1");
+        MoeRouteOutput r_with_raw = ernie55_moe_route_from_logits(l0_view, l1_view, rw, rcfg, true);
+        check(ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed) == rc0 + 1,
+              "emit_raw_scores=true must not increment 2-output router counter");
+        MoeRouteOutput r_stock = ernie55_moe_route_from_logits_stock(l0_view, l1_view, rw, rcfg);
+        check(r_no_raw.raw_scores.ndim() == 0, "emit_raw_scores=false must not allocate raw_scores");
+        check(bits_equal(r_no_raw.expert_ids, r_with_raw.expert_ids) &&
+              bits_equal(r_no_raw.weights, r_with_raw.weights),
+              "2-output router must match 3-output router at 0 ULP");
+        check(bits_equal(r_no_raw.expert_ids, r_stock.expert_ids) &&
+              bits_equal(r_no_raw.weights, r_stock.weights),
+              "2-output router must match stock router at 0 ULP");
+    }
+
+    // Full latent_moe_forward 0-ULP parity (ENV=1 vs ENV=0) across exact and prefill modes.
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 256;
+        cfg.moe_latent_size = 128;
+        cfg.moe_intermediate_size = 128;
+        cfg.n_routed_experts = 64;
+        cfg.num_experts_per_tok = 10;
+        cfg.routed_scaling_factor = 3.0f;
+        cfg.routed_scaling_factor_learnable = true;
+        cfg.norm_topk_prob = true;
+        cfg.latent_moe_use_norm = true;
+
+        LatentMoeWeights w;
+        w.gate = LinearWeight::make_dense(make_bf16({cfg.n_routed_experts, cfg.hidden_size}, 3901, 0.25f));
+        w.gate_1 = LinearWeight::make_dense(make_bf16({cfg.n_routed_experts, cfg.hidden_size}, 3902, 0.25f));
+        w.e_score_correction_bias = make_f32({cfg.n_routed_experts}, 3903, 0.4f);
+        w.routed_scaling_factor_param = mx::add(
+            mx::abs(make_f32({cfg.n_routed_experts}, 3904, 1.5f)), Array(0.5f, mx::float32));
+        w.fc1_latent_proj = LinearWeight::make_fp8_block(
+            make_fp8_bytes({cfg.moe_latent_size, cfg.hidden_size}, 3905),
+            make_fp8_scales({1, 2}, 3906));
+        w.fc2_latent_proj = LinearWeight::make_fp8_block(
+            make_fp8_bytes({cfg.hidden_size, cfg.moe_latent_size}, 3907),
+            make_fp8_scales({2, 1}, 3908));
+        w.latent_norm = make_bf16({cfg.moe_latent_size}, 3909, 1.0f);
+        w.w1_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, 3910);
+        w.w2_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_latent_size, cfg.moe_intermediate_size, 3911);
+        w.w3_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, 3912);
+        w.shared_w1 = LinearWeight::make_fp8_block(
+            make_fp8_bytes({cfg.moe_intermediate_size, cfg.hidden_size}, 3913),
+            make_fp8_scales({1, 2}, 3914));
+        w.shared_w2 = LinearWeight::make_fp8_block(
+            make_fp8_bytes({cfg.hidden_size, cfg.moe_intermediate_size}, 3915),
+            make_fp8_scales({2, 1}, 3916));
+        w.shared_w3 = LinearWeight::make_fp8_block(
+            make_fp8_bytes({cfg.moe_intermediate_size, cfg.hidden_size}, 3917),
+            make_fp8_scales({1, 2}, 3918));
+
+        for (int m : {4, 17, 64}) {
+            Array x = make_bf16({m, cfg.hidden_size}, static_cast<uint32_t>(3920 + m), 0.4f);
+            for (bool exact_lanes : {true, false}) {
+                Array y_fast(0.0f);
+                Array y_stock(0.0f);
+                {
+                    ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+                    const uint64_t r0 = ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed);
+                    const uint64_t s0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+                    y_fast = latent_moe_forward(x, w, cfg, exact_lanes);
+                    check(ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed) == r0 + 1,
+                          "latent_moe_forward must dispatch 2-output router when enabled");
+                    check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == s0 + 1,
+                          "latent_moe_forward must dispatch fast route sort when enabled");
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "0");
+                    const uint64_t r0 = ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed);
+                    const uint64_t s0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+                    y_stock = latent_moe_forward(x, w, cfg, exact_lanes);
+                    check(ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed) == r0,
+                          "ENV=0 must disable 2-output router in latent_moe_forward");
+                    check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == s0,
+                          "ENV=0 must disable fast route sort in latent_moe_forward");
+                }
+                check(bits_equal(y_fast, y_stock),
+                      "latent_moe_forward fast route+sort must match stock at 0 ULP");
+            }
+        }
+    }
+
+    // 2. Multi-tile (n_routes > 256), all-same-expert collision, exact upper bound (65535),
+    //    and oversized fallback (65536 and E=513).
+    {
+        struct MultiTileCase {
+            int m;
+            int top_k;
+            int n_exp;
+            bool all_same;
+        };
+        const MultiTileCase cases[] = {
+            {1, 10, 64, false},
+            {27, 10, 64, false},       // n_routes = 270 (> 256, non-multiple)
+            {64, 10, 256, true},       // n_routes = 640 all colliding on one expert
+            {1024, 10, 256, false},    // n_routes = 10240 (ERNIE-5.5 prefill chunk)
+            {4096, 10, 512, false},    // n_routes = 40960
+            {6553, 10, 512, false},    // n_routes = 65530 (max top_k=10 <= 65535)
+            {13107, 5, 256, false},    // n_routes = 65535 (exact upper bound)
+        };
+        for (const auto& tc : cases) {
+            const int n_routes = tc.m * tc.top_k;
+            std::vector<uint32_t> ids_buf(static_cast<size_t>(n_routes));
+            std::uniform_int_distribution<uint32_t> edist(0u, static_cast<uint32_t>(tc.n_exp - 1));
+            for (int i = 0; i < n_routes; ++i) {
+                if (tc.all_same) {
+                    ids_buf[static_cast<size_t>(i)] = 17u;
+                } else {
+                    ids_buf[static_cast<size_t>(i)] =
+                        (i % 2 == 0) ? static_cast<uint32_t>((i / 2) % 4) : edist(rng);
+                }
+            }
+            if (!tc.all_same && n_routes > 260) {
+                ids_buf[254] = 11u;
+                ids_buf[255] = 11u;
+                ids_buf[256] = 11u;
+                ids_buf[257] = 11u;
+            }
+            if (!tc.all_same && n_routes > 513) {
+                ids_buf[511] = static_cast<uint32_t>(tc.n_exp - 1);
+                ids_buf[512] = static_cast<uint32_t>(tc.n_exp - 1);
+            }
+
+            Array ids(ids_buf.data(), {n_routes}, mx::uint32);
+            mx::eval(ids);
+            Ernie55SortedRoutes fast{Array(0.0f), Array(0.0f), Array(0.0f)};
+            Ernie55SortedRoutes stock{Array(0.0f), Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+                const uint64_t c0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+                fast = ernie55_sort_routes_metal(ids, tc.n_exp, tc.top_k, true);
+                check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                      "multi-tile and 65535 upper-bound cases must dispatch fast sort");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "0");
+                stock = ernie55_sort_routes_metal(ids, tc.n_exp, tc.top_k, true);
+            }
+            check(bits_equal(fast.sorted_e, stock.sorted_e) &&
+                  bits_equal(fast.tok_idx, stock.tok_idx) &&
+                  bits_equal(fast.inverse, stock.inverse),
+                  "multi-tile and 65535 upper-bound fast sort must match stock at 0 ULP");
+        }
+
+        // Oversized n_routes=65536 (> 65535) and E=513 (> 512) must fall back to stock.
+        {
+            ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+            const uint64_t c0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+            std::vector<uint32_t> big_buf(65536u);
+            for (uint32_t i = 0; i < 65536u; ++i) big_buf[i] = i & 255u;
+            Array big_ids(big_buf.data(), {65536}, mx::uint32);
+            auto big_got = ernie55_sort_routes_metal(big_ids, 256, 8, false);
+            auto big_ref = ernie55_sort_routes_stock(big_ids, 8);
+            check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "n_routes=65536 (> 65535) must bypass fast sort kernel");
+            check(bits_equal(big_got.sorted_e, big_ref.sorted_e) &&
+                  bits_equal(big_got.tok_idx, big_ref.tok_idx) &&
+                  bits_equal(big_got.inverse, big_ref.inverse),
+                  "n_routes=65536 fallback must match stock at 0 ULP");
+
+            std::vector<uint32_t> e513_buf(100u);
+            for (uint32_t i = 0; i < 100u; ++i) e513_buf[i] = (i * 7u) % 513u;
+            Array e513_ids(e513_buf.data(), {100}, mx::uint32);
+            auto e513_got = ernie55_sort_routes_metal(e513_ids, 513, 10, false);
+            auto e513_ref = ernie55_sort_routes_stock(e513_ids, 10);
+            check(ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "E=513 (> 512) must bypass fast sort kernel");
+            check(bits_equal(e513_got.sorted_e, e513_ref.sorted_e) &&
+                  bits_equal(e513_got.tok_idx, e513_ref.tok_idx) &&
+                  bits_equal(e513_got.inverse, e513_ref.inverse),
+                  "E=513 fallback must match stock at 0 ULP");
+        }
+    }
+
+    // 3. m==0 empty guard, eid>=E out-of-bounds fallback, ENV=0, and CPU device fallback.
+    {
+        ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+        const uint64_t r0 = ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed);
+        const uint64_t s0 = ernie55_fast_route_sort_calls.load(std::memory_order_relaxed);
+
+        // m == 0 router & sort.
+        Ernie55Config cfg;
+        cfg.n_routed_experts = 256;
+        cfg.num_experts_per_tok = 10;
+        LatentMoeWeights w;
+        w.e_score_correction_bias = mx::zeros({256}, mx::float32);
+        w.routed_scaling_factor_param = mx::ones({256}, mx::float32);
+        MoeRouteOutput r_empty = ernie55_moe_route_from_logits(
+            mx::zeros({0, 256}, mx::float32), mx::zeros({0, 256}, mx::float32), w, cfg, false);
+        check(r_empty.expert_ids.shape() == mx::Shape{0, 10} &&
+              r_empty.weights.shape() == mx::Shape{0, 10} &&
+              r_empty.raw_scores.ndim() == 0,
+              "m==0 router must return empty shapes");
+
+        Ernie55SortedRoutes s_empty = ernie55_sort_routes_metal(mx::zeros({0}, mx::uint32), 256, 10, false);
+        check(s_empty.sorted_e.shape() == mx::Shape{0} &&
+              s_empty.tok_idx.shape() == mx::Shape{0} &&
+              s_empty.inverse.shape() == mx::Shape{0},
+              "m==0 sort must return empty shapes");
+
+        // eid >= E out-of-bounds safe fallback.
+        std::vector<uint32_t> oob_buf(40u, 3u);
+        oob_buf[17] = 256u;   // == E
+        oob_buf[39] = 9999u;  // > E
+        Array oob_ids(oob_buf.data(), {40}, mx::uint32);
+        Ernie55SortedRoutes oob_got = ernie55_sort_routes_metal(oob_ids, 256, 10, false);
+        Ernie55SortedRoutes oob_ref = ernie55_sort_routes_stock(oob_ids, 10);
+        check(bits_equal(oob_got.sorted_e, oob_ref.sorted_e) &&
+              bits_equal(oob_got.tok_idx, oob_ref.tok_idx) &&
+              bits_equal(oob_got.inverse, oob_ref.inverse),
+              "eid>=E out-of-bounds input must safely fall back to stock");
+
+        // CPU device fallback for both router and route sort.
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            Array l0_cpu = make_f32({4, 256}, 3951, 1.5f);
+            Array l1_cpu = make_f32({4, 256}, 3952, 1.5f);
+            MoeRouteOutput r_cpu = ernie55_moe_route_from_logits(l0_cpu, l1_cpu, w, cfg, false);
+            MoeRouteOutput r_cpu_ref = ernie55_moe_route_from_logits_stock(l0_cpu, l1_cpu, w, cfg);
+            check(r_cpu.raw_scores.ndim() == 0 &&
+                  bits_equal(r_cpu.expert_ids, r_cpu_ref.expert_ids) &&
+                  bits_equal(r_cpu.weights, r_cpu_ref.weights),
+                  "CPU router fallback must match stock at 0 ULP");
+
+            Array ids_cpu = mx::reshape(r_cpu.expert_ids, {40});
+            Ernie55SortedRoutes s_cpu = ernie55_sort_routes_metal(ids_cpu, 256, 10, false);
+            Ernie55SortedRoutes s_cpu_ref = ernie55_sort_routes_stock(ids_cpu, 10);
+            check(bits_equal(s_cpu.sorted_e, s_cpu_ref.sorted_e) &&
+                  bits_equal(s_cpu.tok_idx, s_cpu_ref.tok_idx) &&
+                  bits_equal(s_cpu.inverse, s_cpu_ref.inverse),
+                  "CPU route sort fallback must match stock at 0 ULP");
+        }
+
+        check(ernie55_moe_route_no_raw_scores_calls.load(std::memory_order_relaxed) == r0 &&
+              ernie55_fast_route_sort_calls.load(std::memory_order_relaxed) == s0,
+              "m==0, eid>=E, and CPU fallbacks must not increment fast kernel counters");
+    }
+
+    // 4. Row-isolated special values (qNaN, +/-Inf, -0.0f, subnormal) in router + sort.
+    {
+        const int m = 8;
+        const int n_exp = 256;
+        const int top_k = 10;
+        Ernie55Config cfg;
+        cfg.n_routed_experts = n_exp;
+        cfg.num_experts_per_tok = top_k;
+        cfg.routed_scaling_factor = 3.0f;
+        cfg.routed_scaling_factor_learnable = true;
+        cfg.norm_topk_prob = true;
+
+        LatentMoeWeights w;
+        w.e_score_correction_bias = make_f32({n_exp}, 3961, 0.3f);
+        w.routed_scaling_factor_param = mx::add(
+            mx::abs(make_f32({n_exp}, 3962, 1.0f)), Array(0.5f, mx::float32));
+
+        Array l0_clean = make_f32({m, n_exp}, 3963, 2.0f);
+        Array l1_clean = make_f32({m, n_exp}, 3964, 2.0f);
+        mx::eval(l0_clean, l1_clean);
+
+        std::vector<float> l0_vec(l0_clean.data<float>(), l0_clean.data<float>() + m * n_exp);
+        std::vector<float> l1_vec(l1_clean.data<float>(), l1_clean.data<float>() + m * n_exp);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const float subnorm = std::bit_cast<float>(0x00000001u);
+
+        // Poison row 1 (qNaN), row 3 (+/-Inf), row 5 (-0.0f & subnormal).
+        for (int e = 0; e < n_exp; ++e) {
+            l0_vec[static_cast<size_t>(1 * n_exp + e)] = qnan;
+            l0_vec[static_cast<size_t>(3 * n_exp + e)] = (e % 2 == 0) ? pos_inf : neg_inf;
+            l1_vec[static_cast<size_t>(3 * n_exp + e)] = (e % 3 == 0) ? neg_inf : pos_inf;
+            l0_vec[static_cast<size_t>(5 * n_exp + e)] = (e % 2 == 0) ? -0.0f : subnorm;
+            l1_vec[static_cast<size_t>(5 * n_exp + e)] = (e % 2 == 0) ? subnorm : -0.0f;
+        }
+        Array l0_poison(l0_vec.data(), {m, n_exp}, mx::float32);
+        Array l1_poison(l1_vec.data(), {m, n_exp}, mx::float32);
+
+        MoeRouteOutput r_clean = ernie55_moe_route_from_logits(l0_clean, l1_clean, w, cfg, false);
+        MoeRouteOutput r_poison_2out = ernie55_moe_route_from_logits(l0_poison, l1_poison, w, cfg, false);
+        MoeRouteOutput r_poison_3out = ernie55_moe_route_from_logits(l0_poison, l1_poison, w, cfg, true);
+        MoeRouteOutput r_poison_stock = ernie55_moe_route_from_logits_stock(l0_poison, l1_poison, w, cfg);
+
+        check(bits_equal(r_poison_2out.expert_ids, r_poison_3out.expert_ids) &&
+              bits_equal(r_poison_2out.weights, r_poison_3out.weights),
+              "2-output router must match 3-output router on poisoned rows");
+        check(bits_equal(r_poison_2out.expert_ids, r_poison_stock.expert_ids) &&
+              bits_equal(r_poison_2out.weights, r_poison_stock.weights),
+              "2-output router must match stock router on poisoned rows");
+
+        for (int r : {0, 2, 4, 6, 7}) {
+            check(bits_equal(slice_rows(r_poison_2out.expert_ids, r, r + 1),
+                             slice_rows(r_clean.expert_ids, r, r + 1)) &&
+                  bits_equal(slice_rows(r_poison_2out.weights, r, r + 1),
+                             slice_rows(r_clean.weights, r, r + 1)),
+                  "special-value poisoned rows must not contaminate clean rows");
+        }
+
+        // Verify fast route sort handles the resulting expert_ids (all valid < E) bit-identically.
+        Array e_poison = mx::reshape(r_poison_2out.expert_ids, {m * top_k});
+        ScopedEnv on("VESPERFORGE_ERNIE55_FAST_ROUTE_SORT", "1");
+        auto s_fast = ernie55_sort_routes_metal(e_poison, n_exp, top_k, false);
+        auto s_stock = ernie55_sort_routes_stock(e_poison, top_k);
+        check(bits_equal(s_fast.sorted_e, s_stock.sorted_e) &&
+              bits_equal(s_fast.tok_idx, s_stock.tok_idx) &&
+              bits_equal(s_fast.inverse, s_stock.inverse),
+              "fast route sort must match stock on special-value routed expert IDs");
+    }
+
+    std::cout << "PASS ERNIE 5.5 MoE 2-output router + single-TG stable counting sort mechanical gates\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2258,6 +2660,7 @@ int main() {
     test_grouped_o_proj_3d_wide_16_isolation_and_poison();
     test_latent_moe_wsum_fused_bf16_and_rms_norm();
     test_mhc_decode_proj_and_rinv_sinkhorn();
+    test_moe_route_no_raw_and_fast_sort_mechanical_gates();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;
