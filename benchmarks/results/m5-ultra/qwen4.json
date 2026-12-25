@@ -195,29 +195,29 @@
           },
           "1M": {
             "metrics": {
-              "prefill": 7381.943359877009,
-              "decode": 165.2157082760775,
-              "memory": 64.1556944847107,
-              "tg_active": 167.75917495699593,
-              "e2e": 135.906548208,
-              "ttft_min": 135.137856167,
-              "ttft_max": 135.137856167
+              "prefill": 7598.317207690707,
+              "decode": 237.3891677640454,
+              "memory": 63.66550588607788,
+              "tg_active": 243.16004716378225,
+              "e2e": 128.585707917,
+              "ttft_min": 128.050721417,
+              "ttft_max": 128.050721417
             },
             "status": "ok",
-            "engineVersion": "0.0.69",
+            "engineVersion": "0.0.71",
             "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.69",
-              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
-              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "releaseTag": "v0.0.71",
+              "tarballSha256": "475211de8a2527eec907a980ee54962acf590c57f2e2e0ce0c9e04419dd2bb8e",
+              "binarySha256": "ab0d43220ab8e0bbb2295486df62da3794def27d9788a699a484ca8e9888919f",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 140.39631775021553,
-              "measuredAt": "2026-12-24T05:35:53.592618Z",
-              "cellDigest": "890cb66ffb7d2bf25b63a7047860421965ef9d6ee725bcd222f1f41ebfc14388",
+              "wallSeconds": 133.1118547078222,
+              "measuredAt": "2026-12-25T15:10:22.192461Z",
+              "cellDigest": "6b68153aedbbcfc9cbdcb6a81441c1c2b117853b9f111671b34813ad24517e40",
               "inputTokens": [
-                997580
+                972970
               ],
               "outputTokens": [
                 128
@@ -450,32 +450,32 @@
           },
           "1M": {
             "metrics": {
-              "prefill": 7065.51956091177,
-              "decode": 326.07929921194153,
-              "memory": 130.6671392917633,
-              "tg_active": 330.14247833509364,
-              "e2e": 577.59848525,
-              "ttft_min": 576.040582,
-              "ttft_max": 576.040582
+              "prefill": 7382.91892121941,
+              "decode": 335.7051689918597,
+              "memory": 127.4246007502079,
+              "tg_active": 339.717251779879,
+              "e2e": 532.586923333,
+              "ttft_min": 531.07369075,
+              "ttft_max": 531.07369075
             },
             "status": "ok",
-            "engineVersion": "0.0.69",
+            "engineVersion": "0.0.71",
             "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.69",
-              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
-              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "releaseTag": "v0.0.71",
+              "tarballSha256": "475211de8a2527eec907a980ee54962acf590c57f2e2e0ce0c9e04419dd2bb8e",
+              "binarySha256": "ab0d43220ab8e0bbb2295486df62da3794def27d9788a699a484ca8e9888919f",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 582.3430963749997,
-              "measuredAt": "2026-12-24T07:10:50.417637Z",
-              "cellDigest": "031b475d04c7938e8ba67f1b2c81357110f62664a079641e13d040f0a24af19c",
+              "wallSeconds": 538.2035441659391,
+              "measuredAt": "2026-12-25T15:19:20.487307Z",
+              "cellDigest": "f364622b28b78fbaa1e2630b07f47173caa2217ef67d0b8a7892fe5d2dff3c20",
               "inputTokens": [
-                997580,
-                1020847,
-                1012128,
-                1039471
+                972970,
+                981584,
+                981422,
+                984898
               ],
               "outputTokens": [
                 128,
