@@ -2288,6 +2288,27 @@ fn decode_tick<'model>(
             for slot in fallback {
                 decode_dflash2_step(slots, slot, run)?;
             }
+        } else if matches!(
+            model.kind(),
+            precision::ModelKind::FlashNext | precision::ModelKind::Qwen4Moe35B
+        ) {
+            let (batch_ready, fallback) = partition_flash_dflash2_batch_slots(dflash, |slot| {
+                let lane = slots[slot].as_ref().expect("ready slot");
+                lane.core.constraint.is_none()
+                    && lane.session.dflash2_has_draft()
+                    && lane.generation.limit - lane.generation.ids.len() >= 2
+                    && lane.session.context_left() >= 2
+            });
+            for chunk in batch_ready.chunks(4) {
+                if chunk.len() >= 2 {
+                    decode_dflash2_flash_batch(model, slots, chunk, plan, run)?;
+                } else {
+                    decode_dflash2_step(slots, chunk[0], run)?;
+                }
+            }
+            for slot in fallback {
+                decode_dflash2_step(slots, slot, run)?;
+            }
         } else {
             for slot in dflash {
                 decode_dflash2_step(slots, slot, run)?;
@@ -2456,6 +2477,95 @@ fn decode_dflash2_qwen27_batch<'model>(
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
                 lane.dflash2_verify_plan = lane.dflash2_verify_plan | committed_plan;
+                run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for &slot in &batch_slots {
+                let lane = slots[slot].take().expect("ready slot");
+                let line_no = lane.line_no;
+                run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn partition_flash_dflash2_batch_slots(
+    dflash: Vec<usize>,
+    mut eligible: impl FnMut(usize) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut batch_ready = Vec::new();
+    let mut fallback = Vec::new();
+    for slot in dflash {
+        if eligible(slot) {
+            batch_ready.push(slot);
+        } else {
+            fallback.push(slot);
+        }
+    }
+    if batch_ready.len() < 2 {
+        fallback.extend(batch_ready);
+        return (Vec::new(), fallback);
+    }
+    (batch_ready, fallback)
+}
+
+fn decode_dflash2_flash_batch<'model>(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'model>>],
+    ready: &[usize],
+    plan: Plan,
+    run: &mut Run<'_, 'model, impl Observer>,
+) -> CliResult<()> {
+    let mut batch_slots = Vec::with_capacity(ready.len());
+    let mut inputs = Vec::with_capacity(ready.len());
+    for (slot, lane) in slots.iter_mut().enumerate() {
+        if !ready.contains(&slot) {
+            continue;
+        }
+        let lane = lane.as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        batch_slots.push(slot);
+        inputs.push((&mut lane.session, token, remaining, &lane.core.spec));
+    }
+    let width = inputs.len();
+    if width == 0 {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let result = model.dflash2_verify_flash_batch(&mut inputs);
+    drop(inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    match result {
+        Ok(steps) => {
+            let timed = batch_slots
+                .iter()
+                .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
+            for (&slot, step) in batch_slots.iter().zip(steps) {
+                let lane = slots[slot].as_mut().expect("ready slot");
+                lane.guard.decoded_lossy |= !plan.for_decode().is_exact();
+                if step.nonfinite {
+                    if !lane.plan.is_exact() && run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
+                        continue;
+                    }
+                    let lane = slots[slot].take().expect("ready slot");
+                    let line_no = lane.line_no;
+                    run.fail_lane(
+                        lane,
+                        "decode",
+                        format!("line {line_no}: non-finite dflash2 decode step"),
+                    )?;
+                    continue;
+                }
+                lane.record_decode(width, elapsed);
+                let warmup = lane.warmup;
+                lane.dflash2_verify_plan = lane.dflash2_verify_plan | plan;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
             }
         }
@@ -6232,4 +6342,29 @@ fn admitted_mode_for_deepseek41_preserves_requested_mode_beside_exact_lane() {
         ),
         PrecisionMode::Exact,
     );
+}
+
+#[test]
+fn flash_dflash2_batch_partition_keeps_single_lane_and_fallback_serial() {
+    // W=1 stays on the single-lane decode_dflash2_step path (0% change).
+    let (batch, fallback) = partition_flash_dflash2_batch_slots(vec![0], |_| true);
+    assert!(batch.is_empty());
+    assert_eq!(fallback, vec![0]);
+
+    // Mixed W=4: 2 eligible lanes batch together, 2 ineligible (constrained / cooling / budget<2) fall back.
+    let (batch, fallback) =
+        partition_flash_dflash2_batch_slots(vec![0, 1, 2, 3], |slot| slot == 0 || slot == 2);
+    assert_eq!(batch, vec![0, 2]);
+    assert_eq!(fallback, vec![1, 3]);
+
+    // Only 1 eligible out of 3: all 3 stay serial so single-lane never enters batch dispatch.
+    let (batch, fallback) =
+        partition_flash_dflash2_batch_slots(vec![0, 1, 2], |slot| slot == 1);
+    assert!(batch.is_empty());
+    assert_eq!(fallback, vec![0, 2, 1]);
+
+    // W=4 all eligible batch together.
+    let (batch, fallback) = partition_flash_dflash2_batch_slots(vec![0, 1, 2, 3], |_| true);
+    assert_eq!(batch, vec![0, 1, 2, 3]);
+    assert!(fallback.is_empty());
 }

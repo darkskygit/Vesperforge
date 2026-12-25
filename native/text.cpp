@@ -5200,6 +5200,659 @@ struct DFlash2BatchStep {
     bool nonfinite;
 };
 
+struct FlashTrunkBatchLaneResult {
+    std::array<uint32_t, flash_mtp::max_verify_rows> verified{};
+    int count = 0;
+    bool nonfinite = false;
+    std::vector<Array> captured_taps;
+};
+
+// Batched Flash-Next / Qwen4 trunk verification for `width` lanes of `rows_per_lane` rows
+// when `width * rows_per_lane <= flash_mtp::max_verify_rows` (2..8 total rows). Keeps every
+// exact-lane route (`row_exact_qmv`, `flash_hc_v2`, `delta_state_rows`, `flash_decode_moe`,
+// `post_layer_hc_mean4_metal`) at 0 ULP against `verify_flash_trunk_rows`.
+std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
+    std::span<Session* const> sessions,
+    std::span<const uint32_t> ids,
+    std::span<const int32_t> lane_positions,
+    int rows_per_lane,
+    const flash_dflash2::FlashDFlash2TapBuffer& taps,
+    std::span<const sampling::Params> samples) {
+    constexpr size_t max_lanes = 4;
+    const size_t width = sessions.size();
+    const int rows = static_cast<int>(width) * rows_per_lane;
+    if (width < 2 || width > max_lanes || rows_per_lane < 2 || rows_per_lane % 2 != 0 ||
+        rows > flash_mtp::max_verify_rows ||
+        ids.size() != static_cast<size_t>(rows) ||
+        lane_positions.size() != width ||
+        samples.size() != width) {
+        throw std::invalid_argument("invalid Flash trunk batch verification dimensions");
+    }
+    const auto& model = sessions.front()->model;
+    if (model.dense_27b || model.glm || model.inkling2 || model.deepseek ||
+        model.bailing || model.ernie55 || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Flash trunk verification requires Flash-Next or Qwen4 on GPU");
+    }
+    const auto& w = model.weights;
+    const bool use_fast_weights = !precision::detail::active ||
+        (precision::current().effective() & precision::w_mask) != 0;
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
+    auto x = embedding(w, ids, {}, embedding_name, streams);
+    if (x.dtype() != mx::bfloat16) {
+        throw std::runtime_error("Flash DFlash2 verification requires BF16 activations");
+    }
+    const int layers = static_cast<int>(model.layers.size());
+    for (int i = 0; i < layers; ++i) {
+        if (model.layers[i].has_ple) {
+            if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                for (size_t n = 0; n < width; ++n) {
+                    ple_detail::prefetch(w, model.layers[i].prefix,
+                                         ids.subspan(n * static_cast<size_t>(rows_per_lane),
+                                                     static_cast<size_t>(rows_per_lane)),
+                                         model.eos, sessions[n]->layers[i].ple, src);
+                }
+            }
+        }
+    }
+    std::array<int32_t, 3 * flash_mtp::max_verify_rows> position_rows{};
+    for (size_t n = 0; n < width; ++n) {
+        for (int r = 0; r < rows_per_lane; ++r) {
+            const int row_idx = static_cast<int>(n) * rows_per_lane + r;
+            std::fill_n(position_rows.begin() + 3 * row_idx, 3, lane_positions[n] + r);
+        }
+    }
+    const Array positions(position_rows.data(), {rows, 3}, mx::int32);
+    const auto* moe_setting = std::getenv("VESPERFORGE_FLASH_DECODE_MOE");
+    const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
+    const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
+    const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
+    const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
+    const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    const int eager_stride = eager ? flash_decode_eval::eager_stride_from_env(rows) : 0;
+    HcResidual hc_residual;
+    flash_decode_eval::Pending pending(layers, false);
+
+    std::vector<SessionMark> before_trunk;
+    before_trunk.reserve(width);
+    for (size_t n = 0; n < width; ++n) {
+        before_trunk.push_back(sessions[n]->capture_trunk());
+    }
+    const int marks = rows_per_lane - 1;
+    // Mark index: (layer * width + lane) * marks + row
+    std::vector<std::optional<transaction::AttentionMark>> after_row(
+        static_cast<size_t>(layers) * width * static_cast<size_t>(marks));
+    std::vector<std::optional<transaction::PleMark>> ple_after_row(
+        static_cast<size_t>(layers) * width * static_cast<size_t>(marks));
+    const auto mark_idx = [&](int layer, size_t lane, int r) -> size_t {
+        return (static_cast<size_t>(layer) * width + lane) * static_cast<size_t>(marks) +
+               static_cast<size_t>(r);
+    };
+
+    std::vector<Array> batch_taps(static_cast<size_t>(taps.num_taps), Array(0.0f));
+    using attention_detail::projection_row;
+
+    try {
+        for (int i = 0; i < layers; ++i) {
+            const auto& layer = model.layers[i];
+            const auto& prefix = layer.prefix;
+            if (layer.has_ple) {
+                flush_hc_residual(x, hc_residual);
+                const auto ple_prefix = prefix + ".ple.";
+                const auto embedding_prefix = ple_prefix + "ple_embedding";
+                const auto& ple_src = model.ple_source(static_cast<size_t>(i));
+                std::vector<std::array<std::array<uint32_t, 2>, flash_mtp::max_verify_rows>> histories(width);
+                std::vector<Array> embedded;
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = sessions[n]->layers[i];
+                    const auto lane_ids = ids.subspan(n * static_cast<size_t>(rows_per_lane),
+                                                      static_cast<size_t>(rows_per_lane));
+                    ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
+                    const auto history = state.ple.token_history;
+                    const bool pack = ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple);
+                    for (int r = 0; r < rows_per_lane; r += 2) {
+                        if (pack) {
+                            auto both = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(r, 2),
+                                                            model.eos, state.ple, ple_src, true);
+                            histories[n][r] = {state.ple.token_history[1], lane_ids[r]};
+                            histories[n][r + 1] = both.token_history;
+                            state.ple.token_history = both.token_history;
+                            embedded.push_back(std::move(both.embedded));
+                            ++ple_pair_gathers;
+                        } else {
+                            for (int j = r; j < r + 2; ++j) {
+                                auto step = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(j, 1),
+                                                                model.eos, state.ple, ple_src, true);
+                                histories[n][j] = step.token_history;
+                                state.ple.token_history = step.token_history;
+                                embedded.push_back(std::move(step.embedded));
+                            }
+                        }
+                    }
+                    state.ple.token_history = history;
+                }
+                const auto all = embedded.size() == 1 ? embedded.front() : mx::concatenate(std::move(embedded), 0);
+                const auto keys = w.linear(all, ple_prefix + "key_proj", true);
+                const auto values = w.linear(all, ple_prefix + "value_proj", true);
+                std::vector<Array> outs;
+                outs.reserve(static_cast<size_t>(rows));
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = sessions[n]->layers[i];
+                    for (int r = 0; r < rows_per_lane; ++r) {
+                        const int global_r = static_cast<int>(n) * rows_per_lane + r;
+                        outs.push_back(ple_detail::apply(
+                            w, ple_prefix, projection_row(x, global_r), projection_row(keys, global_r),
+                            projection_row(values, global_r), state.ple, histories[n][r]));
+                        if (r + 1 < rows_per_lane) {
+                            ple_after_row[mark_idx(i, n, r)] = transaction::capture(state.ple);
+                        }
+                    }
+                }
+                x = x + mx::concatenate(std::move(outs), 0);
+            }
+            const auto capture_tap = [&](dflash2::TapAdapter source, const Array& input) {
+                if (const auto slot = taps.slot_for(i, source)) {
+                    auto& tap = batch_taps[static_cast<size_t>(*slot)];
+                    tap = taps.feature(input);
+                    pending.keep(std::optional<Array>{tap});
+                }
+            };
+            const auto attn = [&](const Array& mixed) {
+                capture_tap(dflash2::TapAdapter::NextLayerHcAttnMixed, mixed);
+                if (layer.linear) {
+                    const auto name = prefix + ".linear_attn";
+                    const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
+                    const bool fused = gdn::decode_enabled();
+                    std::array<AttentionCache*, max_lanes> caches{};
+                    for (size_t n = 0; n < width; ++n) {
+                        caches[n] = &sessions[n]->layers[i].attention;
+                    }
+                    if (auto all = attention_detail::delta_state_rows(
+                            w, name, projected, {caches.data(), width}, rows_per_lane,
+                            attention_detail::DeltaVariant::FlashNext, fused,
+                            [&](int lane, int r, const AttentionCache& row) {
+                                after_row[mark_idx(i, static_cast<size_t>(lane), r)] = transaction::capture(row);
+                            })) {
+                        return w.linear(*all, name + ".out_proj", true);
+                    }
+                    std::vector<Array> outs;
+                    outs.reserve(static_cast<size_t>(rows));
+                    for (size_t n = 0; n < width; ++n) {
+                        auto& state = sessions[n]->layers[i];
+                        for (int r = 0; r < rows_per_lane; ++r) {
+                            const int global_r = static_cast<int>(n) * rows_per_lane + r;
+                            outs.push_back(attention_detail::delta_state(
+                                w, name, projected.lane(global_r), state.attention,
+                                attention_detail::DeltaVariant::FlashNext, fused));
+                            if (r + 1 < rows_per_lane) {
+                                after_row[mark_idx(i, n, r)] = transaction::capture(state.attention);
+                            }
+                        }
+                    }
+                    return w.linear(mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
+                }
+                const auto name = prefix + ".self_attn";
+                const auto inputs = attention_detail::full_inputs(w, name, mixed, true);
+                if (rows_per_lane == 2) {
+                    std::array<AttentionCache*, max_lanes> caches{};
+                    for (size_t n = 0; n < width; ++n) {
+                        caches[n] = &sessions[n]->layers[i].attention;
+                    }
+                    if (auto out = flash_mtp::full_attention_pair_lanes(
+                            w, name, inputs, positions, std::span<AttentionCache* const>(caches.data(), width),
+                            model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                            [&](int lane, const AttentionCache& cache) {
+                                after_row[mark_idx(i, static_cast<size_t>(lane), 0)] = transaction::capture(cache);
+                            })) {
+                        return w.linear(*out, name + ".o_proj", true);
+                    }
+                }
+                std::vector<Array> outs;
+                outs.reserve(width);
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = sessions[n]->layers[i];
+                    const int first = static_cast<int>(n) * rows_per_lane;
+                    auto lane_pos = mx::slice(positions, {first, 0}, {first + rows_per_lane, 3});
+                    outs.push_back(flash_mtp::full_attention_rows(
+                        w, name, inputs.segment(first, rows_per_lane), lane_pos,
+                        state.attention, model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                        [&](int r, const AttentionCache& cache) {
+                            after_row[mark_idx(i, n, r)] = transaction::capture(cache);
+                        }));
+                }
+                return w.linear(mx::concatenate(std::move(outs), 0), name + ".o_proj", true);
+            };
+            auto& expert_plan = sessions.front()->layers[i].decode_moe;
+            const auto mlp = [&](const Array& mixed) {
+                return moe(model, prefix + ".mlp", mixed, fuse_moe ? &expert_plan : nullptr, true);
+            };
+            x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
+            if (taps.slot_for(i, dflash2::TapAdapter::PostLayerHcMean4)) {
+                auto completed = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+                capture_tap(dflash2::TapAdapter::PostLayerHcMean4, completed);
+            }
+            for (size_t n = 0; n < width; ++n) {
+                keep_cache_roots(pending, sessions[n]->layers[i]);
+            }
+            if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
+                if (hc_residual) {
+                    vf::async_eval(x, hc_residual->first, hc_residual->second);
+                } else {
+                    vf::async_eval(x);
+                }
+            }
+        }
+
+        auto fused_readout = [&]() -> std::optional<flash_hc_v2::Result> {
+            if (!hc_v2) return std::nullopt;
+            if (!hc_residual) return flash_hc_v2::project(w, mixer_name, x, false);
+            const flash_hc_v2::ResidualWrite write{hc_residual->first, hc_residual->second};
+            auto output = flash_hc_v2::project(w, mixer_name, x, false, &write);
+            if (output) {
+                ++hc_cross_writes;
+            } else {
+                flush_hc_residual(x, hc_residual);
+            }
+            return output;
+        }();
+        auto mixed = fused_readout ? fused_readout->mixed
+            : hc_mix(w, mixer_name, hc_norm(x, w.get(std::string(mixer_name) + ".hc_norm.weight")), true);
+        auto scores = w.linear(mixed, head_name, true);
+        if (scores.shape() != mx::Shape{rows, vocabulary}) {
+            throw std::runtime_error("invalid Flash DFlash2 batch verification logits shape");
+        }
+        const bool any_sampled = std::any_of(samples.begin(), samples.end(),
+                                             [](const sampling::Params& p) { return p.temperature > 0.0f; });
+        auto readout = [&] {
+            if (!any_sampled) return mtp_readout(scores, false);
+            std::array<sampling::Params, flash_mtp::max_verify_rows> params{};
+            for (size_t n = 0; n < width; ++n) {
+                for (int r = 0; r < rows_per_lane; ++r) {
+                    const int row_idx = static_cast<int>(n) * rows_per_lane + r;
+                    params[static_cast<size_t>(row_idx)] = samples[n];
+                    params[static_cast<size_t>(row_idx)].flags &= ~sampling::flag_mask;
+                    params[static_cast<size_t>(row_idx)].abs_pos += static_cast<uint64_t>(r);
+                }
+            }
+            return sampling::sample_readout(scores, {params.data(), static_cast<size_t>(rows)}, {});
+        }();
+        pending.eval(readout);
+        hot.reset();
+        ++verify_device_readouts;
+
+        const auto* words = readout.data<uint32_t>();
+        const int stride = readout.shape(1);
+        std::vector<FlashTrunkBatchLaneResult> out(width);
+        for (size_t n = 0; n < width; ++n) {
+            auto& lane_out = out[n];
+            bool finite = true;
+            for (int r = 0; r < rows_per_lane; ++r) {
+                const int row_idx = static_cast<int>(n) * rows_per_lane + r;
+                const auto* res = words + stride * row_idx;
+                lane_out.verified[static_cast<size_t>(r)] = res[1];
+                finite &= (res[0] != 0u);
+            }
+            if (!finite) {
+                sessions[n]->restore_trunk(before_trunk[n]);
+                lane_out.nonfinite = true;
+                continue;
+            }
+            const auto lane_ids = ids.subspan(n * static_cast<size_t>(rows_per_lane),
+                                              static_cast<size_t>(rows_per_lane));
+            int count = 1;
+            while (count < rows_per_lane &&
+                   lane_out.verified[static_cast<size_t>(count - 1)] == lane_ids[static_cast<size_t>(count)] &&
+                   !sessions[n]->stops(lane_out.verified[static_cast<size_t>(count - 1)])) {
+                ++count;
+            }
+            lane_out.count = count;
+            if (count < rows_per_lane) {
+                for (int i = 0; i < layers; ++i) {
+                    if (const auto& mark = after_row[mark_idx(i, n, count - 1)]) {
+                        transaction::restore(sessions[n]->layers[i].attention, *mark);
+                    }
+                    if (const auto& mark = ple_after_row[mark_idx(i, n, count - 1)]) {
+                        transaction::restore(sessions[n]->layers[i].ple, *mark);
+                    }
+                }
+            }
+            lane_out.captured_taps.reserve(batch_taps.size());
+            const int first = static_cast<int>(n) * rows_per_lane;
+            for (const auto& t : batch_taps) {
+                lane_out.captured_taps.push_back(mx::slice(t, {first, 0}, {first + rows_per_lane, t.shape(1)}));
+            }
+        }
+        return out;
+    } catch (...) {
+        for (size_t n = 0; n < width; ++n) {
+            sessions[n]->restore_trunk(before_trunk[n]);
+        }
+        throw;
+    }
+}
+
+void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
+                                std::span<DFlash2BatchStep> steps) {
+    constexpr size_t max_lanes = 4;
+    const size_t width = lanes.size();
+    if (width == 0 || width > max_lanes || steps.size() != width || !lanes.front().session) {
+        throw std::invalid_argument("Flash DFlash2 batch requires 1 to 4 lanes");
+    }
+    const auto& model = lanes.front().session->model;
+    if (model.dense_27b || model.glm || model.inkling2 || model.deepseek ||
+        model.bailing || model.ernie55 || !model.dflash2_model ||
+        mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Flash DFlash2 verification requires Flash-Next or Qwen4 on GPU");
+    }
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (!lane.session || lane.position < 0) {
+            throw std::invalid_argument("invalid Flash DFlash2 lane session or position");
+        }
+        validate_dflash2_sampling(lane.sample, false);
+    }
+    if (width == 1) {
+        const auto& lane = lanes.front();
+        auto& sess = *lane.session;
+        auto& out = steps.front();
+        out = {};
+        std::vector<uint32_t> committed;
+        try {
+            verify_flash_dflash2_step(sess, lane.tok0, lane.position,
+                                      static_cast<int>(lane.remaining_budget), committed, lane.sample);
+        } catch (const NonFiniteMtpLogits&) {
+            if (sess.flash_dflash2) sess.flash_dflash2->invalidate();
+            if (sess.history_copy) sess.history_copy->restart(0);
+            out.nonfinite = true;
+            return;
+        }
+        const size_t count = std::min(committed.size(), static_cast<size_t>(flash_mtp::max_verify_rows));
+        std::copy_n(committed.begin(), count, out.tokens);
+        out.count = static_cast<uint32_t>(count);
+        out.stopped = count > 0 && sess.stops(committed[count - 1]);
+        out.next_armed = sess.flash_dflash2 &&
+            sess.flash_dflash2->has_pending_draft(lane.position + static_cast<int32_t>(count));
+        return;
+    }
+
+    const auto& dmodel = *model.dflash2_model;
+    const auto vocab = static_cast<uint32_t>(vocabulary);
+    std::array<int, max_lanes> lane_rows{};
+    std::array<bool, max_lanes> lane_from_copy{};
+    std::array<std::array<uint32_t, flash_mtp::max_verify_rows>, max_lanes> lane_ids{};
+    std::array<SessionMark, max_lanes> trunk_before{};
+    std::array<HistoryCopyStats, max_lanes> saved_copy_stats{};
+    std::array<bool, max_lanes> lane_history_updated{};
+    std::array<std::vector<uint32_t>, max_lanes> saved_pending_draft{};
+    std::array<int32_t, max_lanes> saved_pending_pos{};
+    std::array<bool, max_lanes> saved_pending_copy{};
+
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (&lane.session->model != &model ||
+            std::any_of(lanes.begin(), lanes.begin() + n,
+                        [&](const DFlash2BatchLane& earlier) { return earlier.session == lane.session; })) {
+            throw std::invalid_argument("invalid or repeated Flash DFlash2 lane");
+        }
+        auto& sess = *lane.session;
+        if (!sess.flash_dflash2 || !sess.flash_dflash2->valid ||
+            sess.flash_dflash2->model.get() != model.dflash2_model.get()) {
+            throw std::logic_error("Flash DFlash2 verification needs an active session");
+        }
+        auto& df = *sess.flash_dflash2;
+        df.tap_buffer.flush_to_state(dmodel, df.state);
+        if (df.pending_from_copy && (!sess.history_copy || !copy_draft_enabled())) {
+            df.clear_pending();
+        }
+        const bool from_copy = df.pending_from_copy;
+        lane_from_copy[n] = from_copy;
+        if ((!from_copy && !df.sentinel.should_use_draft()) || !df.has_pending_draft(lane.position) ||
+            lane.remaining_budget < 2 || lane.tok0 >= vocab) {
+            throw std::invalid_argument("Flash DFlash2 lane is not ready for verification");
+        }
+        int valid_drafts = 0;
+        while (valid_drafts < static_cast<int>(df.pending_draft.size()) &&
+               df.pending_draft[static_cast<size_t>(valid_drafts)] < vocab) {
+            ++valid_drafts;
+        }
+        const int max_block = from_copy ? flash_mtp::max_verify_rows : dmodel.config.block_size;
+        const int rows = flash_dflash2::clamp_even_verify_rows(
+            std::min(max_block, valid_drafts + 1), static_cast<int>(lane.remaining_budget));
+        if (rows < 2) {
+            throw std::invalid_argument("Flash DFlash2 batch verification needs at least 2 rows per lane");
+        }
+        lane_rows[n] = rows;
+        lane_ids[n][0] = lane.tok0;
+        for (int r = 1; r < rows; ++r) {
+            lane_ids[n][static_cast<size_t>(r)] = df.pending_draft[static_cast<size_t>(r - 1)];
+        }
+        trunk_before[n] = sess.capture_trunk();
+        if (sess.history_copy) {
+            saved_copy_stats[n] = sess.history_copy->stats;
+        }
+        saved_pending_draft[n] = df.pending_draft;
+        saved_pending_pos[n] = df.pending_position;
+        saved_pending_copy[n] = df.pending_from_copy;
+    }
+
+    const auto rollback_all = [&] {
+        for (size_t n = 0; n < width; ++n) {
+            auto& sess = *lanes[n].session;
+            sess.restore_trunk(trunk_before[n]);
+            if (sess.history_copy && lane_history_updated[n]) {
+                sess.history_copy->restart(lanes[n].position);
+                sess.history_copy->stats = saved_copy_stats[n];
+            }
+            if (sess.flash_dflash2) {
+                sess.flash_dflash2->tap_buffer.clear();
+                sess.flash_dflash2->pending_draft = saved_pending_draft[n];
+                sess.flash_dflash2->pending_position = saved_pending_pos[n];
+                sess.flash_dflash2->pending_from_copy = saved_pending_copy[n];
+            }
+        }
+    };
+
+    const bool uniform_rows = std::all_of(lane_rows.begin(), lane_rows.begin() + width,
+                                          [&](int r) { return r == lane_rows[0]; });
+    const bool batch_trunk = uniform_rows &&
+        static_cast<int>(width) * lane_rows[0] <= flash_mtp::max_verify_rows &&
+        !flash_mtp_check();
+
+    std::vector<FlashTrunkBatchLaneResult> trunk_results(width);
+    try {
+        if (batch_trunk) {
+            const int r_per_lane = lane_rows[0];
+            std::array<Session*, max_lanes> sess_ptrs{};
+            std::array<int32_t, max_lanes> lane_pos{};
+            std::array<sampling::Params, max_lanes> lane_samples{};
+            std::array<uint32_t, flash_mtp::max_verify_rows> flat_ids{};
+            for (size_t n = 0; n < width; ++n) {
+                sess_ptrs[n] = lanes[n].session;
+                lane_pos[n] = lanes[n].position;
+                lane_samples[n] = lanes[n].sample;
+                std::copy_n(lane_ids[n].begin(), r_per_lane,
+                            flat_ids.begin() + static_cast<ptrdiff_t>(n) * r_per_lane);
+            }
+            trunk_results = verify_flash_trunk_lanes(
+                {sess_ptrs.data(), width},
+                {flat_ids.data(), width * static_cast<size_t>(r_per_lane)},
+                {lane_pos.data(), width},
+                r_per_lane,
+                lanes.front().session->flash_dflash2->tap_buffer,
+                {lane_samples.data(), width});
+        } else {
+            for (size_t n = 0; n < width; ++n) {
+                auto& sess = *lanes[n].session;
+                auto& df = *sess.flash_dflash2;
+                try {
+                    auto tr = verify_flash_trunk_rows(
+                        sess, {lane_ids[n].data(), static_cast<size_t>(lane_rows[n])},
+                        lanes[n].position, {}, &df.tap_buffer, &trunk_results[n].captured_taps,
+                        nullptr, lanes[n].sample);
+                    trunk_results[n].verified = tr.verified;
+                    trunk_results[n].count = tr.count;
+                    trunk_results[n].nonfinite = false;
+                } catch (const NonFiniteMtpLogits&) {
+                    sess.restore_trunk(trunk_before[n]);
+                    trunk_results[n].nonfinite = true;
+                }
+            }
+        }
+    } catch (...) {
+        rollback_all();
+        throw;
+    }
+
+    std::array<flash_dflash2::FlashDFlash2Sentinel, max_lanes> predicted_sentinels{};
+    std::vector<flash_dflash2::FlashDFlash2BatchDriver::LaneInput> driver_inputs(width);
+    for (size_t n = 0; n < width; ++n) {
+        auto& sess = *lanes[n].session;
+        auto& df = *sess.flash_dflash2;
+        const auto& tr = trunk_results[n];
+        auto& in = driver_inputs[n];
+        if (tr.nonfinite) {
+            in.nonfinite = true;
+            continue;
+        }
+        const int count = tr.count;
+        auto predicted = df.sentinel;
+        if (lane_from_copy[n]) {
+            if (predicted.disabled) {
+                predicted.observe_plain_decode(count);
+            }
+        } else {
+            predicted.observe_step(count);
+        }
+        predicted_sentinels[n] = predicted;
+        const uint32_t next_anchor = tr.verified[static_cast<size_t>(count - 1)];
+        auto next_sample = lanes[n].sample;
+        next_sample.flags &= ~sampling::flag_mask;
+        next_sample.abs_pos += static_cast<uint64_t>(count);
+
+        in.state = &df.state;
+        in.captured_taps = tr.captured_taps;
+        in.verified_rows = lane_rows[n];
+        in.committed_count = count;
+        in.position = lanes[n].position;
+        in.next_anchor = next_anchor;
+        in.remaining_budget = static_cast<int>(lanes[n].remaining_budget);
+        in.stopped = sess.stops(next_anchor);
+        in.nonfinite = false;
+        in.allow_draft = predicted.should_use_draft();
+        in.next_sample = next_sample;
+        in.try_copy_next_fn = [&sess, &updated = lane_history_updated[n],
+                               from_copy = lane_from_copy[n],
+                               rows = lane_rows[n],
+                               ids = lane_ids[n],
+                               &dmodel](int committed, uint32_t anchor,
+                                        int32_t next_pos) -> std::optional<std::vector<uint32_t>> {
+            if (!sess.history_copy || !copy_draft_enabled()) {
+                return std::nullopt;
+            }
+            const int accepted = committed > 0 ? committed - 1 : 0;
+            if (from_copy) {
+                sess.history_copy->settle(rows - 1, 0, accepted);
+                sess.history_copy->stats.committed += static_cast<uint64_t>(committed);
+            } else {
+                sess.history_copy->settle(0, rows - 1, accepted);
+            }
+            sess.history_copy->append({ids.data(), static_cast<size_t>(committed)});
+            updated = true;
+
+            if (sess.stops(anchor) || next_pos < 0 || anchor >= static_cast<uint32_t>(vocabulary)) {
+                return std::nullopt;
+            }
+            const int context_cap = sess.context_len > 0
+                ? std::min(sess.context_len, dmodel.config.max_position_embeddings)
+                : dmodel.config.max_position_embeddings;
+            const int limit = std::min({HistoryCopyDraft::kMaxDrafts, context_cap - next_pos - 1});
+            if (limit <= 0) {
+                return std::nullopt;
+            }
+            std::array<int32_t, HistoryCopyDraft::kMaxDrafts> copied_tokens{};
+            const int copied = sess.history_copy->propose(
+                anchor, next_pos, limit, copied_tokens,
+                [&](uint32_t next) { return next >= static_cast<uint32_t>(vocabulary) || sess.stops(next); });
+            if (copied <= 0) {
+                return std::nullopt;
+            }
+            std::vector<uint32_t> proposal(static_cast<size_t>(copied));
+            for (int i = 0; i < copied; ++i) {
+                proposal[static_cast<size_t>(i)] = static_cast<uint32_t>(copied_tokens[static_cast<size_t>(i)]);
+            }
+            return proposal;
+        };
+    }
+
+    std::vector<flash_dflash2::FlashDFlash2BatchDriver::LaneOutcome> outcomes;
+    try {
+        std::vector<Array> deferred_eval;
+        flash_dflash2::FlashDFlash2BatchDriver driver(dmodel);
+        outcomes = driver.commit_and_propose(
+            driver_inputs,
+            [&](std::span<const uint32_t> blk_ids) {
+                return model.weights.embedding(
+                    Array(blk_ids.data(), {static_cast<int>(blk_ids.size())}, mx::uint32),
+                    embedding_name);
+            },
+            [&](const Array& h_prop) {
+                return model.weights.linear(h_prop, head_name, true);
+            },
+            deferred_eval,
+            /*exact_lanes=*/true);
+    } catch (...) {
+        rollback_all();
+        throw;
+    }
+
+    for (size_t n = 0; n < width; ++n) {
+        auto& sess = *lanes[n].session;
+        auto& df = *sess.flash_dflash2;
+        auto& out = steps[n];
+        out = {};
+        if (trunk_results[n].nonfinite) {
+            df.invalidate();
+            if (sess.history_copy) {
+                sess.history_copy->restart(0);
+            }
+            out.nonfinite = true;
+            continue;
+        }
+        const int count = trunk_results[n].count;
+        const uint64_t lane_accepted = count > 0 ? static_cast<uint64_t>(count - 1) : 0;
+        std::copy_n(trunk_results[n].verified.begin(), count, out.tokens);
+        out.count = static_cast<uint32_t>(count);
+        out.stopped = sess.stops(trunk_results[n].verified[static_cast<size_t>(count - 1)]);
+        if (sess.history_copy && !lane_history_updated[n]) {
+            if (lane_from_copy[n]) {
+                sess.history_copy->settle(lane_rows[n] - 1, 0, static_cast<int>(lane_accepted));
+                sess.history_copy->stats.committed += static_cast<uint64_t>(count);
+            } else {
+                sess.history_copy->settle(0, lane_rows[n] - 1, static_cast<int>(lane_accepted));
+            }
+            sess.history_copy->append({lane_ids[n].data(), static_cast<size_t>(count)});
+        }
+        if (!lane_from_copy[n]) {
+            ++df.stats.verify_steps;
+            df.stats.draft_tokens += static_cast<uint64_t>(lane_rows[n] - 1);
+            df.stats.accepted += lane_accepted;
+            df.stats.committed += static_cast<uint64_t>(count);
+        }
+        df.sentinel = predicted_sentinels[n];
+        if (!outcomes[n].next_draft.empty()) {
+            df.pending_draft = std::move(outcomes[n].next_draft);
+            df.pending_position = lanes[n].position + count;
+            df.pending_from_copy = outcomes[n].next_from_copy;
+            if (outcomes[n].proposed_by_dflash) {
+                ++df.stats.propose_calls;
+            }
+            out.next_armed = true;
+        } else {
+            df.clear_pending();
+            out.next_armed = false;
+        }
+    }
+}
+
 void verify_qwen27_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
                                   std::span<DFlash2BatchStep> steps,
                                   std::span<const GreedyGrammarOracle> grammars = {}) {
@@ -11543,6 +12196,23 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch(
     return vf_text_dflash2_verify_qwen27_batch_constrained(lanes, count, plan, nullptr, steps, error, capacity);
 }
 
+extern "C" int vf_text_dflash2_verify_flash_batch(
+    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || !steps || count == 0 || count > 4 || !lanes[0].session) {
+            throw std::invalid_argument("invalid Flash DFlash2 batch arguments");
+        }
+        const auto* model = &lanes[0].session->model;
+        if (plan != vf::precision::exact) {
+            throw std::invalid_argument("unsupported precision plan for Flash DFlash2 verification");
+        }
+        vf::precision::Scope scope(vf::call_context(model, plan,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::verify_flash_dflash2_lanes({lanes, count}, {steps, count});
+    });
+}
+
 extern "C" void vf_text_lazy_mask_stats(uint64_t* fast_hits, uint64_t* fallbacks) noexcept {
     if (fast_hits) {
         *fast_hits = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed);
@@ -11608,11 +12278,16 @@ extern "C" bool vf_text_session_dflash2_has_draft(const void* handle, int32_t po
         return false;
     }
     const auto& session = *static_cast<const vf::Session*>(handle);
+    const bool flash_ready = session.flash_dflash2 &&
+        session.flash_dflash2->has_pending_draft(position) &&
+        (session.flash_dflash2->pending_from_copy
+            ? (session.history_copy && vf::copy_draft_enabled())
+            : session.flash_dflash2->sentinel.should_use_draft());
     const bool qwen27_ready = session.qwen27_dflash2 &&
         session.qwen27_dflash2->has_pending_draft(position) &&
         (!session.qwen27_dflash2->pending_from_copy ||
          (!session.qwen27_dflash2->sentinel.bypass && session.history_copy && vf::copy_draft_enabled()));
-    return (session.flash_dflash2 && session.flash_dflash2->has_pending_draft(position)) ||
+    return flash_ready ||
            qwen27_ready ||
            (session.inkling2_dflash2 && session.inkling2_dflash2->has_pending_draft(position));
 }
