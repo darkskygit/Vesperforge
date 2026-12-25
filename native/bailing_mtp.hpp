@@ -327,6 +327,99 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
     mtp_kv.append(c_kv, k_pe_rot);
 }
 
+struct MtpPrefixKvLane {
+    PagedLatentKvPool* mtp_kv = nullptr;
+    Array trunk_hiddens{0.0f};
+    std::span<const int32_t> token_ids;
+    int start_pos = 0;
+};
+
+inline std::atomic<uint64_t>& bailing_mtp_prefix_kv_batch_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mtp_prefix_kv_batch_dispatch_count() {
+    return bailing_mtp_prefix_kv_batch_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_BAILING_MTP_PREFIX_KV_BATCH=0 to select per-lane NextN prefix KV updates.
+inline bool bailing_mtp_prefix_kv_batch_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MTP_PREFIX_KV_BATCH");
+    return !(env && std::string_view(env) == "0");
+}
+
+// Batched KV-only prefix catch-up across 2..4 active lanes: reads eh_proj and
+// kv_a_proj_with_mqa once across all active lanes, prepares latent KV with
+// multi-span RoPE, and appends each lane's slice into its own MTP KV pool.
+inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
+                                      const MtpLayerWeights& mtp,
+                                      std::span<const MtpPrefixKvLane> lanes,
+                                      const BailingV3Config& config,
+                                      bool exact_lanes = true) {
+    if (lanes.empty()) {
+        return;
+    }
+    int total_rows = 0;
+    for (const auto& lane : lanes) {
+        if (!lane.mtp_kv) {
+            throw std::invalid_argument("mtp_cache_prefix_kv_batch lane has null KV pool");
+        }
+        const int seq_len = static_cast<int>(lane.token_ids.size());
+        if (seq_len <= 0 || lane.trunk_hiddens.ndim() != 2 ||
+            lane.trunk_hiddens.shape(0) != seq_len ||
+            lane.trunk_hiddens.shape(1) != config.hidden_size) {
+            throw std::invalid_argument("mtp_cache_prefix_kv_batch lane shape mismatch");
+        }
+        total_rows += seq_len;
+    }
+
+    if (lanes.size() == 1 || lanes.size() > 4 || !bailing_mtp_prefix_kv_batch_enabled() ||
+        (exact_lanes && total_rows > 8)) {
+        for (const auto& lane : lanes) {
+            mtp_cache_prefix_kv_only(word_embeddings, mtp, *lane.mtp_kv, lane.trunk_hiddens,
+                                     lane.token_ids, lane.start_pos, config, exact_lanes);
+        }
+        return;
+    }
+
+    std::vector<int32_t> flat_tokens;
+    std::vector<Array> hidden_parts;
+    std::array<MlaRopeSpan, 4> spans{};
+    flat_tokens.reserve(static_cast<size_t>(total_rows));
+    hidden_parts.reserve(lanes.size());
+    int end_row = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (lanes[i].mtp_kv->length() > lanes[i].start_pos) {
+            lanes[i].mtp_kv->truncate(lanes[i].start_pos);
+        }
+        flat_tokens.insert(flat_tokens.end(), lanes[i].token_ids.begin(), lanes[i].token_ids.end());
+        hidden_parts.push_back(lanes[i].trunk_hiddens);
+        end_row += static_cast<int>(lanes[i].token_ids.size());
+        spans[i] = {end_row, lanes[i].start_pos};
+    }
+
+    bailing_mtp_prefix_kv_batch_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    Array all_hiddens = mx::concatenate(hidden_parts, 0);
+    Array x = mtp_embed_fuse_batch(word_embeddings, flat_tokens, all_hiddens, mtp, config, exact_lanes);
+    Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
+    Array kv_a = linear_project(u, mtp.mla.kv_a_proj_with_mqa, exact_lanes);
+    const std::span<const MlaRopeSpan> span_view(spans.data(), lanes.size());
+    auto [c_kv_all, k_pe_rot_all] =
+        mla_kv_prep_spans_fused(kv_a, mtp.mla.kv_a_layernorm, span_view, config);
+
+    const int r_kv = config.kv_lora_rank;
+    const int rope_dim = config.qk_rope_dim;
+    int begin = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const int end = spans[i].end_row;
+        Array c_kv = mx::slice(c_kv_all, {begin, 0}, {end, r_kv});
+        Array k_pe = mx::slice(k_pe_rot_all, {begin, 0}, {end, rope_dim});
+        lanes[i].mtp_kv->append(c_kv, k_pe);
+        begin = end;
+    }
+}
+
 // Run one NextN MTP draft step aligned to trunk cache_prefix at `position`.
 // Uses the MTP layer's own paged latent KV pool and the selected draft head.
 inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,

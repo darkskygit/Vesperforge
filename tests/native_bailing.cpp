@@ -3792,6 +3792,8 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     }
     const auto statistics = [] {
         return std::tuple{bailing_mla_kv_prep_dispatch_count(), bailing_fused_norm_dispatch_count(),
+                          bailing_mla_decode_batch_dispatch_count(),
+                          bailing_mtp_prefix_kv_batch_dispatch_count(),
                           fp8_linear_two_row_hits.load()};
     };
     const auto before = statistics();
@@ -4233,6 +4235,155 @@ void test_kda_head128_cohort_and_epilogue_production_entrypoints() {
     std::cout << "PASS test_kda_head128_cohort_and_epilogue_production_entrypoints\n";
 }
 
+void test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    struct ScopedEnv {
+        std::string key;
+        std::string prev;
+        bool had = false;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* old = std::getenv(k)) {
+                had = true;
+                prev = old;
+            }
+            setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(key.c_str(), prev.c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+
+    BailingV3Config cfg = BailingV3Config::mini_flash();
+    cfg.num_heads = 32;
+    cfg.kv_lora_rank = 512;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.v_head_dim = 128;
+    cfg.kv_page_rows = 256;
+    cfg.num_nextn_layers = 1;
+    cfg.validate();
+    BailingModel model = build_synth_model(cfg, 9527, false);
+
+    // 1. W=4 decode + MTP draft + MTP verify with mixed kept={1,2,2,1} across BF16 and q8_0 pools.
+    for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        const std::array<std::vector<int32_t>, 4> prompts = {{
+            {3, 7, 11},
+            {5, 13, 19, 23, 29},
+            {2, 4, 6, 8, 10, 12, 14},
+            {9, 18, 27, 36},
+        }};
+        std::vector<BailingSession> b_sess, s_sess, off_sess;
+        std::array<int32_t, 4> cur_tok{};
+        std::array<int32_t, 4> truth_next{};
+        for (int i = 0; i < 4; ++i) {
+            b_sess.emplace_back(cfg, mode);
+            s_sess.emplace_back(cfg, mode);
+            off_sess.emplace_back(cfg, mode);
+            b_sess.back().mtp_enabled = true;
+            s_sess.back().mtp_enabled = true;
+            off_sess.back().mtp_enabled = true;
+            Array lb = forward_prefill(model, b_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            Array ls = forward_prefill(model, s_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            Array lo = forward_prefill(model, off_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+            check(bits_equal(lb, ls) && bits_equal(lb, lo), "batched MLA prefill parity");
+            cur_tok[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(lb, -1).item<uint32_t>());
+        }
+
+        // Plain batched decode step: hits mla_decode_paged_2pass_batch (+L_mla) and mtp_prefix_kv_batch (+1).
+        std::vector<BailingSession*> b_ptrs{&b_sess[0], &b_sess[1], &b_sess[2], &b_sess[3]};
+        std::vector<BailingSession*> off_ptrs{&off_sess[0], &off_sess[1], &off_sess[2], &off_sess[3]};
+        const uint64_t mla_d0 = bailing_mla_decode_batch_dispatch_count();
+        const uint64_t mtp_d0 = bailing_mtp_prefix_kv_batch_dispatch_count();
+        Array dec_b = forward_decode_batch(model, b_ptrs, cur_tok, vf::precision::exact);
+        check(bailing_mla_decode_batch_dispatch_count() == mla_d0 + static_cast<uint64_t>(cfg.num_mla_slots() - 1),
+              "forward_decode_batch W=4 must dispatch mla_decode_paged_2pass_batch");
+        check(bailing_mtp_prefix_kv_batch_dispatch_count() == mtp_d0 + 1u,
+              "forward_decode_batch W=4 must dispatch mtp_prefix_kv_batch");
+
+        Array dec_off(0.0f);
+        {
+            ScopedEnv dis_mla("VESPERFORGE_BAILING_MLA_DECODE_BATCH", "0");
+            ScopedEnv dis_mtp("VESPERFORGE_BAILING_MTP_PREFIX_KV_BATCH", "0");
+            const uint64_t mla_off0 = bailing_mla_decode_batch_dispatch_count();
+            const uint64_t mtp_off0 = bailing_mtp_prefix_kv_batch_dispatch_count();
+            dec_off = forward_decode_batch(model, off_ptrs, cur_tok, vf::precision::exact);
+            check(bailing_mla_decode_batch_dispatch_count() == mla_off0, "ENV=0 mla decode batch 0 hits");
+            check(bailing_mtp_prefix_kv_batch_dispatch_count() == mtp_off0, "ENV=0 mtp prefix kv batch 0 hits");
+        }
+        std::vector<Array> dec_w1;
+        for (int i = 0; i < 4; ++i) {
+            std::vector<BailingSession*> one{&s_sess[static_cast<size_t>(i)]};
+            dec_w1.push_back(forward_decode_batch(model, one, {&cur_tok[static_cast<size_t>(i)], 1}, vf::precision::exact));
+            cur_tok[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(dec_w1.back(), -1).item<uint32_t>());
+        }
+        check(bits_equal(dec_b, mx::concatenate(dec_w1, 0)) && bits_equal(dec_b, dec_off),
+              "W=4 decode batch must match W=1 and ENV=0 at 0-ULP");
+
+        // MTP draft batch: hits mla_decode_paged_2pass_batch (+1) at 0-ULP vs single-lane draft.
+        std::array<MtpDraftLane, 4> dlanes = {{
+            {&b_sess[0], &b_sess[0].last_hidden(), cur_tok[0], b_sess[0].position() - 1},
+            {&b_sess[1], &b_sess[1].last_hidden(), cur_tok[1], b_sess[1].position() - 1},
+            {&b_sess[2], &b_sess[2].last_hidden(), cur_tok[2], b_sess[2].position() - 1},
+            {&b_sess[3], &b_sess[3].last_hidden(), cur_tok[3], b_sess[3].position() - 1},
+        }};
+        const uint64_t draft_m0 = bailing_mla_decode_batch_dispatch_count();
+        const auto d_got = forward_mtp_draft_batch(model, dlanes, vf::precision::exact);
+        check(bailing_mla_decode_batch_dispatch_count() == draft_m0 + 1u,
+              "forward_mtp_draft_batch W=4 must dispatch mla_decode_paged_2pass_batch");
+        for (int i = 0; i < 4; ++i) {
+            const auto d_ref = forward_mtp_draft(
+                model, s_sess[static_cast<size_t>(i)], s_sess[static_cast<size_t>(i)].last_hidden(),
+                cur_tok[static_cast<size_t>(i)], s_sess[static_cast<size_t>(i)].position() - 1, vf::precision::exact);
+            check(d_got[static_cast<size_t>(i)].draft_token == d_ref.draft_token,
+                  "forward_mtp_draft_batch must match single-lane draft");
+            BailingSession probe = s_sess[static_cast<size_t>(i)];
+            std::vector<BailingSession*> one{&probe};
+            Array ln = forward_decode_batch(model, one, {&cur_tok[static_cast<size_t>(i)], 1}, vf::precision::exact);
+            truth_next[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(ln, -1).item<uint32_t>());
+        }
+
+        // MTP verify batch with mixed kept = {1, 2, 2, 1}: lanes 1 and 2 accept -> mtp_prefix_kv_batch (+1).
+        const std::array<std::vector<int32_t>, 4> vtoks = {{
+            {cur_tok[0], (truth_next[0] + 1) % cfg.vocab_size},  // reject -> kept = 1
+            {cur_tok[1], truth_next[1]},                         // accept -> kept = 2
+            {cur_tok[2], truth_next[2]},                         // accept -> kept = 2
+            {cur_tok[3], (truth_next[3] + 1) % cfg.vocab_size},  // reject -> kept = 1
+        }};
+        const std::array<PrefillLane, 4> vlanes = {{
+            {&b_sess[0], vtoks[0]},
+            {&b_sess[1], vtoks[1]},
+            {&b_sess[2], vtoks[2]},
+            {&b_sess[3], vtoks[3]},
+        }};
+        const uint64_t mv0 = bailing_mtp_prefix_kv_batch_dispatch_count();
+        const auto v_got = forward_mtp_verify_batch(model, vlanes, vf::precision::exact);
+        check(bailing_mtp_prefix_kv_batch_dispatch_count() == mv0 + 1u,
+              "forward_mtp_verify_batch with kept={1,2,2,1} must dispatch mtp_prefix_kv_batch +1");
+        const std::array<int, 4> expected_kept{1, 2, 2, 1};
+        for (int i = 0; i < 4; ++i) {
+            const auto v_ref = forward_mtp_verify(
+                model, s_sess[static_cast<size_t>(i)], vtoks[static_cast<size_t>(i)], vf::precision::exact);
+            check(v_got[static_cast<size_t>(i)].kept_inputs == expected_kept[static_cast<size_t>(i)],
+                  "verify batch kept count mismatch");
+            check(v_got[static_cast<size_t>(i)].emitted == v_ref.emitted,
+                  "verify batch emitted tokens mismatch vs single-lane");
+            // Next-step draft after verify confirms MTP KV pool parity at 0-ULP.
+            const int32_t next_tok = v_got[static_cast<size_t>(i)].emitted.back();
+            const auto db = forward_mtp_draft(
+                model, b_sess[static_cast<size_t>(i)], b_sess[static_cast<size_t>(i)].last_hidden(),
+                next_tok, b_sess[static_cast<size_t>(i)].position() - 1, vf::precision::exact);
+            const auto ds = forward_mtp_draft(
+                model, s_sess[static_cast<size_t>(i)], s_sess[static_cast<size_t>(i)].last_hidden(),
+                next_tok, s_sess[static_cast<size_t>(i)].position() - 1, vf::precision::exact);
+            check(db.draft_token == ds.draft_token,
+                  "post-verify MTP draft must match single-lane after batched prefix KV update");
+        }
+    }
+
+    std::cout << "PASS test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4271,6 +4422,7 @@ int main(int argc, char** argv) {
     test_moe_weighted_sum_vec4_guards();
     test_mtp_dual_rmsnorm_concat_and_kv_prep();
     test_kda_head128_cohort_and_epilogue_production_entrypoints();
+    test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

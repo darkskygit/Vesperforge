@@ -148,37 +148,59 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
     Array q_pe_rot_all = apply_interleaved_yarn_rope_spans(
         mx::slice(q_h_all, {0, 0, nope_dim}, {width, num_heads, qk_dim}), span_view, config, false);
 
-    std::vector<Array> attn_lanes;
-    attn_lanes.reserve(static_cast<size_t>(width));
+    bool all_paged = width > 1;
+    std::array<const PagedLatentKvPool*, 4> kv_pools{nullptr, nullptr, nullptr, nullptr};
+    std::array<int, 4> kv_positions{0, 0, 0, 0};
     for (int lane = 0; lane < width; ++lane) {
         auto* sess = sessions[static_cast<size_t>(lane)];
         auto& kv_pool = sess->mla_kv(layer);
         const int kv_pos = sess->position();
-
-        Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
-        Array q_pe_rot = width == 1
-            ? q_pe_rot_all
-            : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
         Array c_kv = width == 1
             ? c_kv_all_lanes
             : mx::slice(c_kv_all_lanes, {lane, 0}, {lane + 1, r_kv});
         Array k_pe_rot = width == 1
             ? k_pe_rot_all_lanes
             : mx::slice(k_pe_rot_all_lanes, {lane, 0}, {lane + 1, rope_dim});
-        Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
-
         kv_pool.append(c_kv, k_pe_rot);
-
-        if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
-            attn_lanes.push_back(mla_attention_decode_fused(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, kv_pos, scale, exact_lanes));
-        } else {
-            attn_lanes.push_back(mla_attention_absorbed(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, kv_pos, scale));
+        kv_pools[static_cast<size_t>(lane)] = &kv_pool;
+        kv_positions[static_cast<size_t>(lane)] = kv_pos;
+        if (!mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+            all_paged = false;
         }
     }
 
-    Array attn_cat = width == 1 ? attn_lanes[0] : mx::concatenate(attn_lanes, 0);
+    Array attn_cat(0.0f);
+    if (all_paged) {
+        Array q_nope_all = mx::slice(q_h_all, {0, 0, 0}, {width, num_heads, nope_dim});
+        attn_cat = mla_attention_decode_batch_fused(
+            q_nope_all, q_pe_rot_all,
+            std::span<const PagedLatentKvPool* const>(kv_pools.data(), static_cast<size_t>(width)),
+            std::span<const int>(kv_positions.data(), static_cast<size_t>(width)),
+            g_gate_all, w_uk, w_uv_t, scale, exact_lanes);
+    } else {
+        std::vector<Array> attn_lanes;
+        attn_lanes.reserve(static_cast<size_t>(width));
+        for (int lane = 0; lane < width; ++lane) {
+            const auto& kv_pool = *kv_pools[static_cast<size_t>(lane)];
+            const int kv_pos = kv_positions[static_cast<size_t>(lane)];
+
+            Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
+            Array q_pe_rot = width == 1
+                ? q_pe_rot_all
+                : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
+            Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
+
+            if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+                attn_lanes.push_back(mla_attention_decode_fused(
+                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, kv_pos, scale, exact_lanes));
+            } else {
+                attn_lanes.push_back(mla_attention_absorbed(
+                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, kv_pos, scale));
+            }
+        }
+        attn_cat = width == 1 ? attn_lanes[0] : mx::concatenate(attn_lanes, 0);
+    }
+
     return linear_project(attn_cat, weights.dense, exact_lanes);
 }
 
@@ -424,39 +446,61 @@ inline Array mla_layer_draft_batch(const Array& x, const MlaLayerWeights& weight
     Array q_pe_rot_all = apply_interleaved_yarn_rope_spans(
         mx::slice(q_h_all, {0, 0, nope_dim}, {width, num_heads, qk_dim}), span_view, config, false);
 
-    std::vector<Array> attn_lanes;
-    attn_lanes.reserve(static_cast<size_t>(width));
+    bool all_paged = width > 1;
+    std::array<const PagedLatentKvPool*, 4> kv_pools{nullptr, nullptr, nullptr, nullptr};
+    std::array<int, 4> kv_positions{0, 0, 0, 0};
     for (int lane = 0; lane < width; ++lane) {
         auto& kv_pool = lanes[static_cast<size_t>(lane)].session->mla_kv(layer);
         const int pos = lanes[static_cast<size_t>(lane)].position;
         if (kv_pool.length() > pos) {
             kv_pool.truncate(pos);
         }
-
-        Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
-        Array q_pe_rot = width == 1
-            ? q_pe_rot_all
-            : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
         Array c_kv = width == 1
             ? c_kv_all
             : mx::slice(c_kv_all, {lane, 0}, {lane + 1, r_kv});
         Array k_pe_rot = width == 1
             ? k_pe_rot_all
             : mx::slice(k_pe_rot_all, {lane, 0}, {lane + 1, rope_dim});
-        Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
-
         kv_pool.append(c_kv, k_pe_rot);
-
-        if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
-            attn_lanes.push_back(mla_attention_decode_fused(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, pos, scale, true));
-        } else {
-            attn_lanes.push_back(mla_attention_absorbed(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, pos, scale));
+        kv_pools[static_cast<size_t>(lane)] = &kv_pool;
+        kv_positions[static_cast<size_t>(lane)] = pos;
+        if (!mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+            all_paged = false;
         }
     }
 
-    Array attn_cat = width == 1 ? attn_lanes[0] : mx::concatenate(attn_lanes, 0);
+    Array attn_cat(0.0f);
+    if (all_paged) {
+        Array q_nope_all = mx::slice(q_h_all, {0, 0, 0}, {width, num_heads, nope_dim});
+        attn_cat = mla_attention_decode_batch_fused(
+            q_nope_all, q_pe_rot_all,
+            std::span<const PagedLatentKvPool* const>(kv_pools.data(), static_cast<size_t>(width)),
+            std::span<const int>(kv_positions.data(), static_cast<size_t>(width)),
+            g_gate_all, w_uk, w_uv_t, scale, true);
+    } else {
+        std::vector<Array> attn_lanes;
+        attn_lanes.reserve(static_cast<size_t>(width));
+        for (int lane = 0; lane < width; ++lane) {
+            const auto& kv_pool = *kv_pools[static_cast<size_t>(lane)];
+            const int pos = kv_positions[static_cast<size_t>(lane)];
+
+            Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
+            Array q_pe_rot = width == 1
+                ? q_pe_rot_all
+                : mx::slice(q_pe_rot_all, {lane, 0, 0}, {lane + 1, num_heads, rope_dim});
+            Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
+
+            if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+                attn_lanes.push_back(mla_attention_decode_fused(
+                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, pos, scale, true));
+            } else {
+                attn_lanes.push_back(mla_attention_absorbed(
+                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, pos, scale));
+            }
+        }
+        attn_cat = width == 1 ? attn_lanes[0] : mx::concatenate(attn_lanes, 0);
+    }
+
     return linear_project(attn_cat, weights.dense, true);
 }
 
@@ -614,6 +658,18 @@ void fold_mtp_prefix(const BailingModel& model, BailingSession& session, const A
     session.mtp_stats[4] += rows - skip;
 }
 
+void forward_mtp_cache_prefix_kv_batch(const BailingModel& model,
+                                       std::span<const MtpPrefixKvLane> lanes,
+                                       vf::precision::Plan plan,
+                                       bool exact_lanes = true) {
+    vf::precision::check(plan);
+    if (lanes.empty()) return;
+    if (!model.mtp) {
+        throw std::invalid_argument("model has no NextN MTP layer");
+    }
+    mtp_cache_prefix_kv_batch(model.word_embeddings, *model.mtp, lanes, model.config, exact_lanes);
+}
+
 }  // namespace
 
 uint64_t BailingModel::weight_bytes() const {
@@ -660,6 +716,7 @@ void prewarm_decode(const BailingModel& model) {
     if (skip_env && std::string_view(skip_env) == "1") return;
     // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
     const PauseMlaKvPrepDispatchCounter pause_dispatches;
+    const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
     try {
         const auto& cfg = model.config;
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
@@ -667,6 +724,40 @@ void prewarm_decode(const BailingModel& model) {
         mx::eval(kv_a, norm);
         auto [c_kv, k_pe] = mla_kv_prep_fused(kv_a, norm, 0, cfg);
         mx::eval(c_kv, k_pe);
+
+        // Prewarm W = 1 single-lane and W = 2..4 batched paged MLA decode pipelines
+        // for both BF16 and Q8_0 pools so narrowing a batch to W = 1 builds no pipelines.
+        if (mla_decode_paged_supported(cfg.kv_lora_rank, cfg.qk_rope_dim, cfg.kv_page_rows)) {
+            const float scale = mla_softmax_scale(cfg);
+            const Array zero_c = mx::zeros({1, cfg.kv_lora_rank}, mx::bfloat16);
+            const Array zero_pe = mx::zeros({1, cfg.qk_rope_dim}, mx::bfloat16);
+            const Array q_nope_1 = mx::zeros({1, cfg.num_heads, cfg.qk_nope_dim}, mx::bfloat16);
+            const Array q_pe_1 = mx::zeros({1, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
+            const Array g_1 = mx::ones({1, cfg.num_heads}, mx::float32);
+            const Array w_uk = mx::zeros({cfg.num_heads, cfg.qk_nope_dim, cfg.kv_lora_rank}, mx::float32);
+            const Array w_uv_t = mx::zeros({cfg.num_heads, cfg.kv_lora_rank, cfg.v_head_dim}, mx::float32);
+            mx::eval(zero_c, zero_pe, q_nope_1, q_pe_1, g_1, w_uk, w_uv_t);
+            for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+                PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 4, 4, mode);
+                pool.append(zero_c, zero_pe);
+                std::vector<Array> roots;
+                pool.retain_append_roots(0, roots);
+                mx::eval(roots);
+                mx::eval(mla_attention_decode_fused(
+                    q_nope_1, q_pe_1, pool, g_1, w_uk, w_uv_t, 0, scale, true));
+                for (const int w : {2, 3, 4}) {
+                    Array q_abs = mx::zeros({cfg.num_heads, w, cfg.kv_lora_rank}, mx::float32);
+                    Array q_pe = mx::zeros({cfg.num_heads, w, cfg.qk_rope_dim}, mx::float32);
+                    std::array<const PagedLatentKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+                    std::array<int, 4> starts{0, 0, 0, 0};
+                    Array out = mla_decode_paged_2pass_batch(
+                        q_abs, q_pe,
+                        std::span<const PagedLatentKvPool* const>(pools.data(), static_cast<size_t>(w)),
+                        std::span<const int>(starts.data(), static_cast<size_t>(w)), scale);
+                    mx::eval(out);
+                }
+            }
+        }
 
         // An append copies the whole latent page when a snapshot or an unfinished step holds it.
         // MLX picks the copy pipeline by type and element count, so copy the full page and the
@@ -943,9 +1034,32 @@ Array forward_decode_batch(const BailingModel& model,
 
     Array h_norm = std::move(u);
     std::vector<Array> pending;
+    std::vector<MtpPrefixKvLane> mtp_lanes;
+    std::vector<BailingSession*> mtp_sessions;
+    std::vector<int> mtp_starts;
+    mtp_lanes.reserve(static_cast<size_t>(width));
+    mtp_sessions.reserve(static_cast<size_t>(width));
+    mtp_starts.reserve(static_cast<size_t>(width));
     for (int lane = 0; lane < width; ++lane) {
         auto* sess = sessions[static_cast<size_t>(lane)];
-        fold_mtp_prefix(model, *sess, h_norm, tokens.subspan(lane, 1), sess->position(), plan, pending);
+        const int pos = sess->position();
+        if (sess->mtp_enabled && pos > 0) {
+            const int start = pos - 1;
+            mtp_lanes.push_back({&sess->mla_kv(cfg.num_hidden_layers), sess->last_hidden(),
+                                 tokens.subspan(static_cast<size_t>(lane), 1), start});
+            mtp_sessions.push_back(sess);
+            mtp_starts.push_back(start);
+        }
+    }
+    if (!mtp_lanes.empty()) {
+        forward_mtp_cache_prefix_kv_batch(model, mtp_lanes, plan, true);
+        for (size_t i = 0; i < mtp_sessions.size(); ++i) {
+            mtp_sessions[i]->mla_kv(cfg.num_hidden_layers).retain_append_roots(mtp_starts[i], pending);
+            mtp_sessions[i]->mtp_stats[4] += 1;
+        }
+    }
+    for (int lane = 0; lane < width; ++lane) {
+        auto* sess = sessions[static_cast<size_t>(lane)];
         sess->set_last_hidden(mx::slice(h_norm, {lane, 0}, {lane + 1, cfg.hidden_size}));
         sess->collect_state_roots(pending);
         sess->set_positions(sess->position() + 1, sess->rope_pos() + 1);
@@ -1351,6 +1465,11 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     std::vector<Array> pending;
     const int d = cfg.hidden_size;
 
+    std::vector<MtpPrefixKvLane> mtp_lanes;
+    std::vector<size_t> mtp_lane_indices;
+    mtp_lanes.reserve(lanes.size());
+    mtp_lane_indices.reserve(lanes.size());
+
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto& sess = *lanes[i].session;
         const int s0 = ends[i];
@@ -1394,14 +1513,27 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
             }
         }
         if (sess.mtp_enabled && kept > 1) {
-            forward_mtp_cache_prefix_kv_only(
-                model, sess,
-                mx::slice(h_norm, {s0, 0}, {s0 + kept - 1, d}),
-                lanes[i].tokens.subspan(1, static_cast<size_t>(kept - 1)),
-                saved_pos[i], plan, true);
-            sess.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos[i], pending);
-            sess.mtp_stats[4] += static_cast<uint64_t>(kept - 1);
+            mtp_lanes.push_back({&sess.mla_kv(cfg.num_hidden_layers),
+                                 mx::slice(h_norm, {s0, 0}, {s0 + kept - 1, d}),
+                                 lanes[i].tokens.subspan(1, static_cast<size_t>(kept - 1)),
+                                 saved_pos[i]});
+            mtp_lane_indices.push_back(i);
         }
+    }
+
+    if (!mtp_lanes.empty()) {
+        forward_mtp_cache_prefix_kv_batch(model, mtp_lanes, plan, true);
+        for (size_t idx : mtp_lane_indices) {
+            auto& sess = *lanes[idx].session;
+            sess.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos[idx], pending);
+            sess.mtp_stats[4] += static_cast<uint64_t>(kept_counts[idx] - 1);
+        }
+    }
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& sess = *lanes[i].session;
+        const int s0 = ends[i];
+        const int kept = kept_counts[i];
         if (cfg.num_nextn_layers > 0) {
             auto& mtp_kv = sess.mla_kv(cfg.num_hidden_layers);
             if (mtp_kv.length() > saved_pos[i] + kept - 1) {

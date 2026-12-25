@@ -785,6 +785,335 @@ void test_mla_kv_prep_and_rope_spans_0ulp_and_guards() {
     std::puts("PASS mla multi-span kv_prep and q_pe yarn_rope 0-ULP, 4B-slice, row-isolated NaN/subnormal, and guards");
 }
 
+void test_mla_decode_batch_0ulp_and_guards(std::mt19937& rng) {
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old_val;
+        ScopedEnv(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(name)) {
+                had = true;
+                old_val = cur;
+            }
+            if (v) setenv(name, v, 1);
+            else unsetenv(name);
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, old_val.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    constexpr int heads = 32;
+    constexpr int nope = 128;
+    constexpr int W = 4;
+    const std::array<int, W> hetero_starts{0, 137, 4097, 16385};
+    const Array w_uk = random_array({heads, nope, latent}, rng, 0.08f);
+    const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.08f);
+    const Array g_gate = mx::sigmoid(random_array({W, heads}, rng, 0.5f));
+    mx::eval(w_uk, w_uv_t, g_gate);
+
+    // 1. BF16 and q8_0 pools, heterogeneous start_pos = {0, 137, 4097, 16385},
+    //    both 4096-row pages and 256-row pages (>22 pages super-batch path), W = 2..4 0-ULP vs W = 1.
+    for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        for (int cap : {page_rows, 256}) {
+            std::vector<PagedLatentKvPool> pools;
+            pools.reserve(W);
+            for (int w = 0; w < W; ++w) {
+                pools.push_back(make_pool(hetero_starts[w] + 1, cap, mode, rng));
+            }
+            const Array qn = mx::astype(random_array({W, heads, nope}, rng, 0.5f), mx::bfloat16);
+            const Array qp = mx::astype(random_array({W, heads, rope}, rng, 0.5f), mx::bfloat16);
+            mx::eval(qn, qp);
+
+            std::vector<Array> single_lanes;
+            for (int w = 0; w < W; ++w) {
+                single_lanes.push_back(mla_attention_decode_fused(
+                    mx::slice(qn, {w, 0, 0}, {w + 1, heads, nope}),
+                    mx::slice(qp, {w, 0, 0}, {w + 1, heads, rope}),
+                    pools[static_cast<size_t>(w)],
+                    mx::slice(g_gate, {w, 0}, {w + 1, heads}),
+                    w_uk, w_uv_t, hetero_starts[w], scale, true));
+            }
+            const Array expected_all = mx::concatenate(single_lanes, 0);
+            mx::eval(expected_all);
+
+            for (int width : {2, 3, 4}) {
+                std::vector<const PagedLatentKvPool*> ptrs;
+                for (int w = 0; w < width; ++w) ptrs.push_back(&pools[static_cast<size_t>(w)]);
+                const Array qn_w = mx::slice(qn, {0, 0, 0}, {width, heads, nope});
+                const Array qp_w = mx::slice(qp, {0, 0, 0}, {width, heads, rope});
+                const Array g_w = mx::slice(g_gate, {0, 0}, {width, heads});
+                const auto starts_w = std::span<const int>(hetero_starts.data(), static_cast<size_t>(width));
+                int max_pages_w = 0;
+                for (int w = 0; w < width; ++w) {
+                    max_pages_w = std::max(max_pages_w, hetero_starts[w] / cap + 1);
+                }
+
+                const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+                const Array actual = mla_attention_decode_batch_fused(
+                    qn_w, qp_w, ptrs, starts_w, g_w, w_uk, w_uv_t, scale, true);
+                mx::eval(actual);
+                const uint64_t expected_hits =
+                    max_pages_w <= mla_decode_detail::multi_lane_pages_per_lane ? 1u : 0u;
+                check(bailing_mla_decode_batch_dispatch_count() == c0 + expected_hits,
+                      "mla_attention_decode_batch_fused dispatch count mismatch for page gate");
+                check(bits_equal(actual, mx::slice(expected_all, {0, 0}, {width, heads * nope})),
+                      std::string("batched MLA decode 0-ULP mismatch mode=") + mode_name(mode) +
+                          " cap=" + std::to_string(cap) + " width=" + std::to_string(width));
+            }
+
+            // Direct super-batch + non-NAX (nax=false) parity on both bf16 and q8_0
+            // including >22 pages (cap=256 -> 65 pages).
+            std::array<const PagedLatentKvPool*, W> all_ptrs{&pools[0], &pools[1], &pools[2], &pools[3]};
+            const Array qa_direct = random_array({heads, W, latent}, rng, 0.5f);
+            const Array qp_direct = random_array({heads, W, rope}, rng, 0.5f);
+            mx::eval(qa_direct, qp_direct);
+            for (const bool use_nax : {false, mx::metal::is_nax_available()}) {
+                const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+                const Array batch_out = mla_decode_detail::run_batch(
+                    qa_direct, qp_direct, all_ptrs, hetero_starts, scale, use_nax);
+                mx::eval(batch_out);
+                check(bailing_mla_decode_batch_dispatch_count() == c0 + 1u,
+                      "direct run_batch must dispatch +1");
+                std::vector<Array> ref_lanes;
+                for (int w = 0; w < W; ++w) {
+                    ref_lanes.push_back(mla_decode_detail::run(
+                        mx::slice(qa_direct, {0, w, 0}, {heads, w + 1, latent}),
+                        mx::slice(qp_direct, {0, w, 0}, {heads, w + 1, rope}),
+                        pools[static_cast<size_t>(w)], hetero_starts[w], scale, use_nax));
+                }
+                check(bits_equal(batch_out, mx::concatenate(ref_lanes, 1)),
+                      std::string("run_batch 0-ULP mismatch nax=") + (use_nax ? "1" : "0") +
+                          " mode=" + mode_name(mode) + " cap=" + std::to_string(cap));
+            }
+        }
+    }
+
+    // 2. Heterogeneous KV pools (mixed BF16 and Q8_0) fall back to per-lane decode (+0 batch hits)
+    //    while keeping w_uk/w_uv_t hoisted and 0-ULP vs single-lane.
+    {
+        std::vector<PagedLatentKvPool> mixed;
+        mixed.push_back(make_pool(hetero_starts[0] + 1, 256, LatentKvMode::bf16, rng));
+        mixed.push_back(make_pool(hetero_starts[1] + 1, 256, LatentKvMode::q8_0, rng));
+        mixed.push_back(make_pool(hetero_starts[2] + 1, 256, LatentKvMode::bf16, rng));
+        mixed.push_back(make_pool(hetero_starts[3] + 1, 256, LatentKvMode::q8_0, rng));
+        std::array<const PagedLatentKvPool*, W> ptrs{&mixed[0], &mixed[1], &mixed[2], &mixed[3]};
+        const Array qn = mx::astype(random_array({W, heads, nope}, rng, 0.5f), mx::bfloat16);
+        const Array qp = mx::astype(random_array({W, heads, rope}, rng, 0.5f), mx::bfloat16);
+        mx::eval(qn, qp);
+
+        std::vector<Array> single_lanes;
+        for (int w = 0; w < W; ++w) {
+            single_lanes.push_back(mla_attention_decode_fused(
+                mx::slice(qn, {w, 0, 0}, {w + 1, heads, nope}),
+                mx::slice(qp, {w, 0, 0}, {w + 1, heads, rope}),
+                mixed[static_cast<size_t>(w)],
+                mx::slice(g_gate, {w, 0}, {w + 1, heads}),
+                w_uk, w_uv_t, hetero_starts[w], scale, true));
+        }
+        const Array expected = mx::concatenate(single_lanes, 0);
+        const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+        const Array actual = mla_attention_decode_batch_fused(
+            qn, qp, ptrs, hetero_starts, g_gate, w_uk, w_uv_t, scale, true);
+        mx::eval(expected, actual);
+        check(bailing_mla_decode_batch_dispatch_count() == c0,
+              "heterogeneous KV pools must fall back with +0 batch dispatches");
+        check(bits_equal(actual, expected), "heterogeneous KV pools must match single-lane at 0-ULP");
+    }
+
+    // 3. 1D flat slice (offset == 4u && uintptr_t % 16 == 4u) + batch counter +1 + ENV=0 0-ULP.
+    {
+        std::vector<PagedLatentKvPool> pools;
+        for (int w = 0; w < W; ++w) {
+            pools.push_back(make_pool(256 + w * 137, 256, LatentKvMode::bf16, rng));
+        }
+        std::array<const PagedLatentKvPool*, W> ptrs{&pools[0], &pools[1], &pools[2], &pools[3]};
+        const std::array<int, W> starts{255, 255 + 137, 255 + 274, 255 + 411};
+
+        // BF16 flat slice at index 2 -> 4-byte offset.
+        const int qn_total = W * heads * nope;
+        const int qp_total = W * heads * rope;
+        Array qn_flat = mx::astype(random_array({qn_total + 4}, rng, 0.5f), mx::bfloat16);
+        Array qp_flat = mx::astype(random_array({qp_total + 4}, rng, 0.5f), mx::bfloat16);
+        mx::eval(qn_flat, qp_flat);
+        Array qn_4b = mx::reshape(mx::slice(qn_flat, {2}, {2 + qn_total}), {W, heads, nope});
+        Array qp_4b = mx::reshape(mx::slice(qp_flat, {2}, {2 + qp_total}), {W, heads, rope});
+        mx::eval(qn_4b, qp_4b);
+        check(qn_4b.flags().row_contiguous && qn_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(qn_4b.data<uint8_t>()) % 16u) == 4u,
+              "qn_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+        check(qp_4b.flags().row_contiguous && qp_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(qp_4b.data<uint8_t>()) % 16u) == 4u,
+              "qp_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+
+        // FP32 flat slice at index 1 -> 4-byte offset directly into mla_decode_paged_2pass_batch.
+        const int qa_total = heads * W * latent;
+        const int qpe_total = heads * W * rope;
+        Array qa_flat = random_array({qa_total + 4}, rng, 0.5f);
+        Array qpe_flat = random_array({qpe_total + 4}, rng, 0.5f);
+        mx::eval(qa_flat, qpe_flat);
+        Array qa_4b = mx::reshape(mx::slice(qa_flat, {1}, {1 + qa_total}), {heads, W, latent});
+        Array qpe_4b = mx::reshape(mx::slice(qpe_flat, {1}, {1 + qpe_total}), {heads, W, rope});
+        mx::eval(qa_4b, qpe_4b);
+        check(qa_4b.flags().row_contiguous && qa_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(qa_4b.data<uint8_t>()) % 16u) == 4u,
+              "qa_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+        check(qpe_4b.flags().row_contiguous && qpe_4b.offset() == 4u &&
+                  (reinterpret_cast<uintptr_t>(qpe_4b.data<uint8_t>()) % 16u) == 4u,
+              "qpe_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
+
+        const uint64_t d0 = bailing_mla_decode_batch_dispatch_count();
+        const Array direct_got = mla_decode_paged_2pass_batch(qa_4b, qpe_4b, ptrs, starts, scale);
+        mx::eval(direct_got);
+        check(bailing_mla_decode_batch_dispatch_count() == d0 + 1u,
+              "4B-offset direct batch dispatch count must increment by +1");
+        std::vector<Array> direct_ref;
+        for (int w = 0; w < W; ++w) {
+            direct_ref.push_back(mla_decode_paged_2pass(
+                mx::slice(qa_4b, {0, w, 0}, {heads, w + 1, latent}),
+                mx::slice(qpe_4b, {0, w, 0}, {heads, w + 1, rope}),
+                pools[static_cast<size_t>(w)], starts[w], scale));
+        }
+        check(bits_equal(direct_got, mx::concatenate(direct_ref, 1)),
+              "4B-offset direct mla_decode_paged_2pass_batch 0-ULP mismatch");
+
+        // Exercise non-NAX packed_float4 path with 4B-aligned qa_4b/qpe_4b on both BF16 and Q8_0.
+        for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            std::vector<PagedLatentKvPool> m_pools;
+            for (int w = 0; w < W; ++w) {
+                m_pools.push_back(make_pool(256 + w * 137, 256, mode, rng));
+            }
+            std::array<const PagedLatentKvPool*, W> m_ptrs{&m_pools[0], &m_pools[1], &m_pools[2], &m_pools[3]};
+            const uint64_t n0 = bailing_mla_decode_batch_dispatch_count();
+            const Array non_nax_got = mla_decode_detail::run_batch(qa_4b, qpe_4b, m_ptrs, starts, scale, false);
+            mx::eval(non_nax_got);
+            check(bailing_mla_decode_batch_dispatch_count() == n0 + 1u,
+                  "4B-offset non-NAX run_batch must dispatch +1");
+            std::vector<Array> non_nax_ref;
+            for (int w = 0; w < W; ++w) {
+                non_nax_ref.push_back(mla_decode_detail::run(
+                    mx::slice(qa_4b, {0, w, 0}, {heads, w + 1, latent}),
+                    mx::slice(qpe_4b, {0, w, 0}, {heads, w + 1, rope}),
+                    m_pools[static_cast<size_t>(w)], starts[w], scale, false));
+            }
+            check(bits_equal(non_nax_got, mx::concatenate(non_nax_ref, 1)),
+                  std::string("4B-offset non-NAX packed_float4 0-ULP mismatch mode=") + mode_name(mode));
+        }
+
+        // Validation guards: mismatched start_positions size and null pool pointer.
+        {
+            bool mismatch_threw = false;
+            try {
+                const std::array<int, 3> bad_starts{0, 1, 2};
+                (void)mla_attention_decode_batch_fused(
+                    qn_4b, qp_4b, ptrs, bad_starts, g_gate, w_uk, w_uv_t, scale, true);
+            } catch (const std::invalid_argument&) {
+                mismatch_threw = true;
+            }
+            check(mismatch_threw, "mismatched start_positions size must throw");
+
+            bool null_threw = false;
+            try {
+                std::array<const PagedLatentKvPool*, W> bad_ptrs = ptrs;
+                bad_ptrs[2] = nullptr;
+                (void)mla_attention_decode_batch_fused(
+                    qn_4b, qp_4b, bad_ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            } catch (const std::invalid_argument&) {
+                null_threw = true;
+            }
+            check(null_threw, "null kv_pools element must throw");
+        }
+
+        const uint64_t b0 = bailing_mla_decode_batch_dispatch_count();
+        const Array fused_on = mla_attention_decode_batch_fused(
+            qn_4b, qp_4b, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+        mx::eval(fused_on);
+        check(bailing_mla_decode_batch_dispatch_count() == b0 + 1u,
+              "4B-offset fused batch dispatch count must increment by +1");
+        Array fused_off(0.0f);
+        {
+            ScopedEnv dis("VESPERFORGE_BAILING_MLA_DECODE_BATCH", "0");
+            const uint64_t b_off = bailing_mla_decode_batch_dispatch_count();
+            fused_off = mla_attention_decode_batch_fused(
+                qn_4b, qp_4b, ptrs, starts, g_gate, w_uk, w_uv_t, scale, true);
+            mx::eval(fused_off);
+            check(bailing_mla_decode_batch_dispatch_count() == b_off,
+                  "VESPERFORGE_BAILING_MLA_DECODE_BATCH=0 must have 0 batch dispatches");
+        }
+        check(bits_equal(fused_on, fused_off), "4B-offset ENV=0 stock 0-ULP mismatch");
+    }
+
+    // 4. qNaN and +/-Inf row isolation across lanes, plus empty input and CPU negative guards.
+    {
+        std::vector<PagedLatentKvPool> pools;
+        for (int w = 0; w < W; ++w) {
+            pools.push_back(make_pool(64 + w * 32, 256, LatentKvMode::bf16, rng));
+        }
+        std::array<const PagedLatentKvPool*, W> ptrs{&pools[0], &pools[1], &pools[2], &pools[3]};
+        const std::array<int, W> starts{63, 95, 127, 159};
+
+        std::vector<float> qa_host(static_cast<size_t>(heads * W * latent));
+        std::vector<float> qp_host(static_cast<size_t>(heads * W * rope));
+        for (size_t i = 0; i < qa_host.size(); ++i) {
+            qa_host[i] = static_cast<float>(static_cast<int>(i % 23) - 11) * 0.05f;
+        }
+        for (size_t i = 0; i < qp_host.size(); ++i) {
+            qp_host[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.05f;
+        }
+        // Poison lane 1 with qNaN and lane 2 with +Inf/-Inf; lanes 0 and 3 must stay finite and 0-ULP.
+        for (int h = 0; h < heads; ++h) {
+            qa_host[static_cast<size_t>((h * W + 1) * latent)] = std::numeric_limits<float>::quiet_NaN();
+            qa_host[static_cast<size_t>((h * W + 2) * latent)] = std::numeric_limits<float>::infinity();
+            qa_host[static_cast<size_t>((h * W + 2) * latent + 1)] = -std::numeric_limits<float>::infinity();
+        }
+        const Array qa = Array(qa_host.data(), {heads, W, latent}, mx::float32);
+        const Array qp = Array(qp_host.data(), {heads, W, rope}, mx::float32);
+        mx::eval(qa, qp);
+
+        const Array out = mla_decode_paged_2pass_batch(qa, qp, ptrs, starts, scale);
+        mx::eval(out);
+        for (int clean_lane : {0, 3}) {
+            const Array got_lane = mx::slice(out, {0, clean_lane, 0}, {heads, clean_lane + 1, latent});
+            const Array ref_lane = mla_decode_paged_2pass(
+                mx::slice(qa, {0, clean_lane, 0}, {heads, clean_lane + 1, latent}),
+                mx::slice(qp, {0, clean_lane, 0}, {heads, clean_lane + 1, rope}),
+                pools[static_cast<size_t>(clean_lane)], starts[clean_lane], scale);
+            mx::eval(got_lane, ref_lane);
+            check(mx::all(mx::isfinite(got_lane)).item<bool>(), "clean lane must stay finite under qNaN/Inf siblings");
+            check(bits_equal(got_lane, ref_lane), "clean lane must match single-lane at 0-ULP");
+        }
+
+        // Empty input guard: 0 dispatches and empty shape.
+        const uint64_t e0 = bailing_mla_decode_batch_dispatch_count();
+        const Array empty_out = mla_decode_paged_2pass_batch(
+            mx::zeros({heads, 0, latent}, mx::float32),
+            mx::zeros({heads, 0, rope}, mx::float32),
+            {}, {}, scale);
+        check(bailing_mla_decode_batch_dispatch_count() == e0, "empty batch input must have 0 dispatches");
+        check(empty_out.shape() == mx::Shape({heads, 0, latent}), "empty batch output shape");
+
+        // CPU negative guard: 0 dispatches and invalid_argument from paged GPU-only entry.
+        ScopedDev cpu(mx::Device::cpu);
+        const uint64_t c0 = bailing_mla_decode_batch_dispatch_count();
+        bool threw = false;
+        try {
+            (void)mla_decode_paged_2pass_batch(qa, qp, ptrs, starts, scale);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw && bailing_mla_decode_batch_dispatch_count() == c0,
+              "CPU device must reject paged MLA decode batch with 0 dispatches");
+    }
+
+    std::puts("PASS mla_decode_paged_2pass_batch 0-ULP, 4B-slice, qNaN/Inf isolation, and guards");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -806,6 +1135,7 @@ int main(int argc, char** argv) {
         test_mla_kv_prep_fused_0ulp_and_guards();
         test_mla_packed_qkv_0ulp_and_vram_parity();
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
+        test_mla_decode_batch_0ulp_and_guards(rng);
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
                              {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);

@@ -1065,6 +1065,82 @@ inline Array mla_attention_decode_fused(const Array& q_nope, const Array& q_pe,
     return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
 }
 
+// Multi-lane (W = 2..4) paged MLA decode hoisting w_uk and w_uv_t across lanes,
+// using z-grid mla_decode_paged_2pass_batch for homogeneous KV pools and falling
+// back to per-lane paged decode for heterogeneous pools while keeping projections hoisted.
+inline Array mla_attention_decode_batch_fused(const Array& q_nope, const Array& q_pe,
+                                              std::span<const PagedLatentKvPool* const> kv_pools,
+                                              std::span<const int> start_positions,
+                                              const Array& g_gate, const Array& w_uk,
+                                              const Array& w_uv_t, float scale,
+                                              bool exact_lanes = true) {
+    if (start_positions.size() != kv_pools.size()) {
+        throw std::invalid_argument("mla_attention_decode_batch_fused pool and position count mismatch");
+    }
+    const int width = static_cast<int>(kv_pools.size());
+    const int num_heads = q_nope.shape(1);
+    if (width == 0) {
+        return mx::zeros({0, num_heads * w_uv_t.shape(2)}, mx::bfloat16);
+    }
+    int max_pages = 0;
+    for (int lane = 0; lane < width; ++lane) {
+        if (!kv_pools[lane]) {
+            throw std::invalid_argument("mla_attention_decode_batch_fused lane has null KV pool");
+        }
+        const int pr = kv_pools[lane]->page_rows();
+        if (pr > 0 && start_positions[lane] >= 0) {
+            max_pages = std::max(max_pages, start_positions[lane] / pr + 1);
+        }
+    }
+    const bool exact_rows = exact_lanes && width > 1 && width <= 8;
+
+    Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
+    Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
+    Array q_abs = row_exact_matmul(qn_h, w_uk, exact_rows);
+
+    // Keep the multi-lane z-grid kernel to single-round page counts (<= 6 pages/lane)
+    // so long contexts avoid multi-round partial concatenation while keeping w_uk/w_uv_t hoisted.
+    bool homogeneous_paged = width >= 2 && width <= 4 &&
+                             max_pages <= mla_decode_detail::multi_lane_pages_per_lane &&
+                             bailing_mla_decode_batch_enabled() &&
+                             mla_decode_paged_supported(kv_pools[0]->kv_lora_rank(),
+                                                        kv_pools[0]->qk_rope_dim(),
+                                                        kv_pools[0]->page_rows());
+    if (homogeneous_paged) {
+        const auto mode0 = kv_pools[0]->mode();
+        const int pr0 = kv_pools[0]->page_rows();
+        for (int lane = 1; lane < width; ++lane) {
+            if (kv_pools[lane]->mode() != mode0 || kv_pools[lane]->page_rows() != pr0) {
+                homogeneous_paged = false;
+                break;
+            }
+        }
+    }
+
+    Array o_lat(0.0f);
+    if (homogeneous_paged) {
+        o_lat = mla_decode_paged_2pass_batch(q_abs, qp_h, kv_pools, start_positions, scale);
+    } else {
+        std::vector<Array> o_lanes;
+        o_lanes.reserve(static_cast<size_t>(width));
+        for (int lane = 0; lane < width; ++lane) {
+            Array qa_l = mx::slice(q_abs, {0, lane, 0}, {num_heads, lane + 1, q_abs.shape(2)});
+            Array qp_l = mx::slice(qp_h, {0, lane, 0}, {num_heads, lane + 1, qp_h.shape(2)});
+            o_lanes.push_back(mla_decode_paged_2pass(
+                qa_l, qp_l, *kv_pools[lane], start_positions[lane], scale));
+        }
+        o_lat = width == 1 ? std::move(o_lanes[0]) : mx::concatenate(o_lanes, 1);
+    }
+
+    Array g_h = mx::transpose(
+        g_gate.dtype() == mx::float32 ? g_gate : mx::astype(g_gate, mx::float32), {1, 0});
+    o_lat = o_lat * mx::expand_dims(g_h, -1);
+
+    Array y_h = row_exact_matmul(o_lat, w_uv_t, exact_rows);
+    Array y = mx::transpose(y_h, {1, 0, 2});
+    return mx::astype(mx::reshape(y, {width, num_heads * y.shape(2)}), mx::bfloat16);
+}
+
 // Expanded MLA attention (used for short prefill S <= 2048 and parity checks).
 inline Array mla_attention_expanded(const Array& q_nope, const Array& q_pe,
                                     const Array& c_kv_all, const Array& k_pe_all,

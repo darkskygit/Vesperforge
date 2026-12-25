@@ -3,6 +3,12 @@
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
 
+#include <atomic>
+#include <bit>
+#include <cstdlib>
+#include <span>
+#include <string_view>
+
 namespace vf::bailing {
 
 inline bool mla_decode_paged_supported(int r_kv, int rope_dim, int page_rows) {
@@ -10,10 +16,43 @@ inline bool mla_decode_paged_supported(int r_kv, int rope_dim, int page_rows) {
         mx::default_device() == mx::Device::gpu;
 }
 
+inline std::atomic<uint64_t>& bailing_mla_decode_batch_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_decode_batch_dispatch_count() {
+    return bailing_mla_decode_batch_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline bool& bailing_mla_decode_batch_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+struct PauseMlaDecodeBatchDispatchCounter {
+    bool saved = bailing_mla_decode_batch_dispatch_counter_paused();
+    PauseMlaDecodeBatchDispatchCounter() noexcept {
+        bailing_mla_decode_batch_dispatch_counter_paused() = true;
+    }
+    ~PauseMlaDecodeBatchDispatchCounter() noexcept {
+        bailing_mla_decode_batch_dispatch_counter_paused() = saved;
+    }
+};
+
+// Set VESPERFORGE_BAILING_MLA_DECODE_BATCH=0 to select per-lane paged MLA decode.
+inline bool bailing_mla_decode_batch_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MLA_DECODE_BATCH");
+    return !(env && std::string_view(env) == "0");
+}
+
 namespace mla_decode_detail {
 
 inline constexpr int batch_pages = 22;
 static_assert(batch_pages + 4 + 3 < 31);
+inline constexpr int multi_lane_max_lanes = 4;
+inline constexpr int multi_lane_pages_per_lane = 6;
+static_assert(multi_lane_max_lanes * multi_lane_pages_per_lane + 3 + 3 < 31);
 
 inline constexpr auto register_geometry = R"metal(
     const int block = int(threadgroup_position_in_grid.z);
@@ -58,9 +97,9 @@ inline constexpr auto partial_begin = R"metal(
     if (count > 0) {
         const size_t q = size_t(min(head, heads - 1)) * queries + query;
         float4 qc[4];
-        const auto qv = reinterpret_cast<const device float4*>(q_abs) + q * 128 + lane * lane_stride;
+        const auto qv = reinterpret_cast<const device packed_float4*>(q_abs) + q * 128 + lane * lane_stride;
         for (int j = 0; j < 4; ++j) {
-            qc[j] = qv[j * vector_stride];
+            qc[j] = float4(qv[j * vector_stride]);
         }
         const float qp0 = q_pe[q * 64 + lane * rope_stride];
         const float qp1 = q_pe[q * 64 + lane * rope_stride + rope_gap];
@@ -553,24 +592,35 @@ inline constexpr auto reduce_stage1_source = R"metal(
     const size_t queries = dims[0];
     const int blocks = dims[1];
     float m = -INFINITY;
+    int valid_count = 0;
+    int only_b = 0;
     for (int b = 0; b < blocks; ++b) {
         const size_t p = size_t(b) * queries + q;
         if (part_l[p] != 0.0f) {
             m = max(m, part_m[p]);
+            only_b = b;
+            ++valid_count;
         }
     }
 
     const auto parts = reinterpret_cast<const device float4*>(part_o);
     float l = 0.0f;
     float4 accum = 0.0f;
-    for (int b = 0; b < blocks; ++b) {
-        const size_t p = size_t(b) * queries + q;
-        if (part_l[p] == 0.0f) {
-            continue;
+    if (valid_count == 1) {
+        const size_t p = size_t(only_b) * queries + q;
+        m = part_m[p];
+        l = part_l[p];
+        accum = parts[p * 128 + col];
+    } else {
+        for (int b = 0; b < blocks; ++b) {
+            const size_t p = size_t(b) * queries + q;
+            if (part_l[p] == 0.0f) {
+                continue;
+            }
+            const float w = fast::exp(part_m[p] - m);
+            l = fma(w, part_l[p], l);
+            accum = fma(w, parts[p * 128 + col], accum);
         }
-        const float w = fast::exp(part_m[p] - m);
-        l = fma(w, part_l[p], l);
-        accum = fma(w, parts[p * 128 + col], accum);
     }
     if (col == 0) {
         out_m[q] = m;
@@ -723,6 +773,314 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
     return out[0];
 }
 
+inline constexpr auto batch_nax_geometry = R"metal(
+    const int block = int(threadgroup_position_in_grid.x);
+    const int head_base = int(threadgroup_position_in_grid.y) * 32;
+    const int query = int(threadgroup_position_in_grid.z);
+    const int heads = dims[0];
+    const int queries = dims[1];
+    const int block_rows = dims[2];
+    const int page_rows = dims[3];
+    const int batch_start = dims[4];
+    const int start = dims[5 + query];
+    const int total = dims[9 + query];
+    const float scale = as_type<float>(dims[13]);
+    const int local_start = block * block_rows;
+    const int page = local_start / page_rows;
+    const int row_start = local_start % page_rows;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint hg = sg >> 2;
+    const uint sg_col = sg & 3u;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const int head = head_base + int(hg) * 16;
+    const int col_base = int(sg_col) * 128;
+    const int count = min(block_rows, min(total, start + 1) - batch_start - local_start);
+    const size_t partial = (size_t(block) * heads + head) * queries + query;
+)metal";
+
+inline constexpr auto batch_shared_geometry = R"metal(
+    constexpr int tile_rows = 8;
+    const int head = int(threadgroup_position_in_grid.x) * 8 + int(simdgroup_index_in_threadgroup);
+    const int block = int(threadgroup_position_in_grid.y);
+    const int query = int(threadgroup_position_in_grid.z);
+    const int tid = int(thread_index_in_threadgroup);
+    threadgroup vec<bfloat16_t, 4> c_tile[tile_rows][128];
+    threadgroup vec<bfloat16_t, 4> pe_tile[tile_rows][16];
+)metal";
+
+inline constexpr auto batch_register_geometry = R"metal(
+    const int block = int(threadgroup_position_in_grid.x);
+    const int head = int(thread_position_in_grid.y);
+    const int query = int(threadgroup_position_in_grid.z);
+)metal";
+
+inline constexpr auto batch_partial_begin = R"metal(
+    const int lane = int(thread_index_in_simdgroup);
+    constexpr int lane_stride = Q8 ? 4 : 1;
+    constexpr int vector_stride = Q8 ? 1 : 32;
+    constexpr int rope_stride = Q8 ? 2 : 1;
+    constexpr int rope_gap = Q8 ? 1 : 32;
+    const int heads = dims[0];
+    const int queries = dims[1];
+    const int block_rows = dims[2];
+    const int page_rows = dims[3];
+    const int batch_start = dims[4];
+    const int start = dims[5 + query];
+    const int total = dims[9 + query];
+    const float scale = as_type<float>(dims[13]);
+    const int local_start = block * block_rows;
+    const int page = local_start / page_rows;
+    const int row_start = local_start % page_rows;
+    const int count = min(block_rows, min(total, start + 1) - batch_start - local_start);
+    const size_t partial = (size_t(block) * heads + head) * queries + query;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 accum[4] = {};
+
+    if (count > 0) {
+        const size_t q = size_t(min(head, heads - 1)) * queries + query;
+        float4 qc[4];
+        const auto qv = reinterpret_cast<const device packed_float4*>(q_abs) + q * 128 + lane * lane_stride;
+        for (int j = 0; j < 4; ++j) {
+            qc[j] = float4(qv[j * vector_stride]);
+        }
+        const float qp0 = q_pe[q * 64 + lane * rope_stride];
+        const float qp1 = q_pe[q * 64 + lane * rope_stride + rope_gap];
+)metal";
+
+inline mx::fast::CustomKernelFunction make_batch_partial_kernel(bool q8, bool nax) {
+    std::vector<std::string> inputs{"q_abs", "q_pe", "dims"};
+    std::string source = q8 ? "    constexpr bool Q8 = true;\n" : "    constexpr bool Q8 = false;\n";
+    source += nax ? batch_nax_geometry : q8 ? batch_shared_geometry : batch_register_geometry;
+    if (!nax) {
+        source += batch_partial_begin;
+    }
+    source += q8 ? "        const device uint8_t* kv;\n"
+                 : "        const device bfloat16_t* kv;\n";
+
+    source += "        const int kv_slot = query * " + std::to_string(multi_lane_pages_per_lane) + " + page;\n";
+    source += "        switch (kv_slot) {\n";
+    for (int l = 0; l < multi_lane_max_lanes; ++l) {
+        for (int p = 0; p < multi_lane_pages_per_lane; ++p) {
+            const int slot = l * multi_lane_pages_per_lane + p;
+            const auto name = "kv_" + std::to_string(l) + "_" + std::to_string(p);
+            inputs.push_back(name);
+            source += slot == 0 ? "        default: " : "        case " + std::to_string(slot) + ": ";
+            source += "kv = " + name + "; break;\n";
+        }
+    }
+    source += "        }\n";
+    if (nax) {
+        source += q8 ? nax_q8_loop : nax_bf16_loop;
+        return vf::metal_kernel(q8 ? "vf_bailing_mla_nax_q8_batch" : "vf_bailing_mla_nax_bf16_batch",
+                               inputs, {"part_o", "part_m", "part_l"}, source, nax_header);
+    }
+    if (q8) {
+        source += R"metal(
+        auto read_c = [&](int row, int col) {
+            const device uint8_t* rp = kv + size_t(row) * 672;
+            const char4 q = *reinterpret_cast<const device char4*>(rp + col);
+            const float s = float(reinterpret_cast<const device bfloat16_t*>(rp + 512)[col / 32]);
+            return vec<bfloat16_t, 4>(float4(q) * s);
+        };
+        auto read_pe4 = [&](int row, int col) {
+            const device uint8_t* rp = kv + size_t(row) * 672;
+            return *reinterpret_cast<const device vec<bfloat16_t, 4>*>(rp + 544 + col * 2);
+        };
+)metal";
+    } else {
+        source += R"metal(
+        auto read_c = [&](int row, int col) {
+            const auto packed = reinterpret_cast<const device vec<bfloat16_t, 4>*>(kv);
+            return float4(packed[size_t(row) * 144 + col / 4]);
+        };
+        auto read_pe = [&](int row, int col) { return float(kv[size_t(row) * 576 + 512 + col]); };
+)metal";
+    }
+    source += q8 ? shared_loop : register_loop;
+    source += partial_end;
+    return vf::metal_kernel(q8 ? "vf_bailing_mla_partial_q8_batch" : "vf_bailing_mla_partial_bf16_batch",
+                           inputs, {"part_o", "part_m", "part_l"}, source);
+}
+
+inline Array run_batch(const Array& q_abs, const Array& q_pe,
+                       std::span<const PagedLatentKvPool* const> kv_pools,
+                       std::span<const int> start_positions, float scale, bool nax) {
+    const int width = static_cast<int>(kv_pools.size());
+    if (width == 0) {
+        const int heads = q_abs.ndim() == 3 ? q_abs.shape(0) : 0;
+        return mx::zeros({heads, 0, 512}, mx::float32);
+    }
+    if (width < 2 || width > multi_lane_max_lanes ||
+        static_cast<int>(start_positions.size()) != width ||
+        q_abs.ndim() != 3 || q_pe.ndim() != 3 ||
+        q_abs.dtype() != mx::float32 || q_pe.dtype() != mx::float32 ||
+        q_abs.shape(0) <= 0 || q_abs.shape(0) != q_pe.shape(0) ||
+        q_abs.shape(1) != width || q_pe.shape(1) != width ||
+        q_abs.shape(2) != 512 || q_pe.shape(2) != 64) {
+        throw std::invalid_argument("invalid batched paged MLA decode input");
+    }
+
+    const int page_rows = kv_pools[0]->page_rows();
+    const LatentKvMode mode0 = kv_pools[0]->mode();
+    if (!mla_decode_paged_supported(kv_pools[0]->kv_lora_rank(), kv_pools[0]->qk_rope_dim(), page_rows)) {
+        throw std::invalid_argument("invalid batched paged MLA decode pool");
+    }
+
+    int max_total = 0;
+    std::array<int, multi_lane_max_lanes> starts{0, 0, 0, 0};
+    std::array<int, multi_lane_max_lanes> totals{0, 0, 0, 0};
+    std::array<int, multi_lane_max_lanes> lane_pages{0, 0, 0, 0};
+    for (int l = 0; l < width; ++l) {
+        if (!kv_pools[l] || kv_pools[l]->mode() != mode0 || kv_pools[l]->page_rows() != page_rows ||
+            kv_pools[l]->kv_lora_rank() != 512 || kv_pools[l]->qk_rope_dim() != 64 ||
+            start_positions[l] < 0 || start_positions[l] > kv_pools[l]->length() - 1) {
+            throw std::invalid_argument("invalid batched paged MLA decode lane");
+        }
+        starts[static_cast<size_t>(l)] = start_positions[l];
+        totals[static_cast<size_t>(l)] = start_positions[l] + 1;
+        lane_pages[static_cast<size_t>(l)] = (totals[static_cast<size_t>(l)] - 1) / page_rows + 1;
+        max_total = std::max(max_total, totals[static_cast<size_t>(l)]);
+    }
+
+    const int heads = q_abs.shape(0);
+    const int max_pages = (max_total - 1) / page_rows + 1;
+    const bool q8 = mode0 == LatentKvMode::q8_0;
+    const bool use_nax = nax && (heads % 32 == 0);
+    int block_rows = std::min(page_rows, 1024);
+    while (page_rows % block_rows != 0) {
+        --block_rows;
+    }
+
+    static const auto reduce = vf::metal_kernel(
+        "vf_bailing_mla_reduce", {"part_o", "part_m", "part_l", "dims"}, {"out"}, reduce_source);
+    static const auto reduce_stage1 = vf::metal_kernel(
+        "vf_bailing_mla_reduce_stage1", {"part_o", "part_m", "part_l", "dims"},
+        {"out_o", "out_m", "out_l"}, reduce_stage1_source);
+
+    const auto& partial = [&]() -> const mx::fast::CustomKernelFunction& {
+        if (use_nax) {
+            static const auto nax_bf16 = make_batch_partial_kernel(false, true);
+            static const auto nax_q8 = make_batch_partial_kernel(true, true);
+            return q8 ? nax_q8 : nax_bf16;
+        }
+        static const auto scalar_bf16 = make_batch_partial_kernel(false, false);
+        static const auto shared_q8 = make_batch_partial_kernel(true, false);
+        return q8 ? shared_q8 : scalar_bf16;
+    }();
+
+    if (!bailing_mla_decode_batch_dispatch_counter_paused()) {
+        bailing_mla_decode_batch_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const Array qa = mx::contiguous(q_abs);
+    const Array qp = mx::contiguous(q_pe);
+    const int32_t scale_bits = std::bit_cast<int32_t>(scale);
+    const bool multi_super = max_pages > batch_pages;
+
+    std::vector<Array> super_o, super_m, super_l;
+
+    // Group rounds into 22-page super-batches matching single-lane reduce_stage1 boundaries
+    // so every lane preserves 0-ULP parity across arbitrary heterogeneous lengths up to 1M.
+    for (int super_first = 0; super_first < max_pages; super_first += batch_pages) {
+        const int super_end = std::min(max_pages, super_first + batch_pages);
+        std::vector<Array> round_o, round_m, round_l;
+
+        for (int first = super_first; first < super_end;) {
+            const int real_pages = std::min(multi_lane_pages_per_lane, super_end - first);
+            const int batch_start = first * page_rows;
+            const int blocks = (std::min<int64_t>(max_total - batch_start,
+                                                  real_pages * int64_t(page_rows)) - 1) /
+                block_rows + 1;
+            const mx::Shape stats{blocks, heads, width};
+
+            const std::array<int32_t, 14> dims_arr{
+                heads, width, block_rows, page_rows, batch_start,
+                starts[0], starts[1], starts[2], starts[3],
+                totals[0], totals[1], totals[2], totals[3],
+                scale_bits,
+            };
+            std::vector<Array> inputs;
+            inputs.reserve(3 + multi_lane_max_lanes * multi_lane_pages_per_lane);
+            inputs.push_back(qa);
+            inputs.push_back(qp);
+            inputs.push_back(Array(dims_arr.data(), {14}, mx::int32));
+
+            // Lane 0 page 0 serves as a valid dummy binding for out-of-range lanes/pages.
+            const auto read_page = [&](int lane_idx, int page_idx) -> Array {
+                const int rows = kv_pools[lane_idx]->page_valid_rows(
+                    static_cast<size_t>(page_idx), totals[static_cast<size_t>(lane_idx)]);
+                return q8 ? kv_pools[lane_idx]->read_page_q8_packed(static_cast<size_t>(page_idx), rows)
+                          : kv_pools[lane_idx]->read_page_packed_bf16(static_cast<size_t>(page_idx), rows);
+            };
+            const Array fallback_page = read_page(0, 0);
+
+            for (int l = 0; l < multi_lane_max_lanes; ++l) {
+                if (l >= width) {
+                    for (int p = 0; p < multi_lane_pages_per_lane; ++p) {
+                        inputs.push_back(fallback_page);
+                    }
+                    continue;
+                }
+                const int lp = lane_pages[static_cast<size_t>(l)];
+                for (int p = 0; p < multi_lane_pages_per_lane; ++p) {
+                    const int page = first + p;
+                    if (p < real_pages && page < lp) {
+                        inputs.push_back(read_page(l, page));
+                    } else {
+                        inputs.push_back(fallback_page);
+                    }
+                }
+            }
+
+            const auto grid = use_nax ? std::tuple{256 * blocks, heads / 32, width} :
+                q8 ? std::tuple{256 * ((heads + 7) / 8), blocks, width} :
+                std::tuple{32 * blocks, heads, width};
+            const auto group = use_nax ? std::tuple{256, 1, 1} :
+                q8 ? std::tuple{256, 1, 1} : std::tuple{32, 4, 1};
+            auto parts = partial(inputs, {{blocks, heads, width, 512}, stats, stats},
+                                 {mx::float32, mx::float32, mx::float32},
+                                 grid, group,
+                                 {}, std::nullopt, false, {});
+            round_o.push_back(std::move(parts[0]));
+            round_m.push_back(std::move(parts[1]));
+            round_l.push_back(std::move(parts[2]));
+            first += real_pages;
+        }
+
+        const auto join = [](const std::vector<Array>& parts) {
+            return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
+        };
+        Array ro = join(round_o);
+        Array rm = join(round_m);
+        Array rl = join(round_l);
+        if (multi_super) {
+            auto batch_red = reduce_stage1(
+                {ro, rm, rl, Array({heads * width, ro.shape(0)})},
+                {{1, heads, width, 512}, {1, heads, width}, {1, heads, width}},
+                {mx::float32, mx::float32, mx::float32},
+                {128, heads * width, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+            super_o.push_back(std::move(batch_red[0]));
+            super_m.push_back(std::move(batch_red[1]));
+            super_l.push_back(std::move(batch_red[2]));
+        } else {
+            super_o.push_back(std::move(ro));
+            super_m.push_back(std::move(rm));
+            super_l.push_back(std::move(rl));
+        }
+    }
+
+    const auto join = [](const std::vector<Array>& parts) {
+        return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
+    };
+    auto o = join(super_o);
+    auto out = reduce({o, join(super_m), join(super_l), Array({heads * width, o.shape(0)})},
+                      {q_abs.shape()}, {mx::float32}, {128, heads * width, 1},
+                      {128, 1, 1}, {}, std::nullopt, false, {});
+    return out[0];
+}
+
 }  // namespace mla_decode_detail
 
 // Queries and output are head-major FP32. Each query attends through its own
@@ -731,6 +1089,14 @@ inline Array mla_decode_paged_2pass(const Array& q_abs, const Array& q_pe,
                                    const PagedLatentKvPool& kv_pool, int start_pos, float scale) {
     const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 32 == 0 && mx::metal::is_nax_available();
     return mla_decode_detail::run(q_abs, q_pe, kv_pool, start_pos, scale, nax);
+}
+
+// Multi-lane (W = 2..4) z-grid paged MLA decode over homogeneous KV pools.
+inline Array mla_decode_paged_2pass_batch(const Array& q_abs, const Array& q_pe,
+                                          std::span<const PagedLatentKvPool* const> kv_pools,
+                                          std::span<const int> start_positions, float scale) {
+    const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 32 == 0 && mx::metal::is_nax_available();
+    return mla_decode_detail::run_batch(q_abs, q_pe, kv_pools, start_positions, scale, nax);
 }
 
 }  // namespace vf::bailing
