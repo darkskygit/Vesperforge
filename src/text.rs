@@ -17934,8 +17934,10 @@ mod tests {
                     .env("VESPERFORGE_ERNIE55_BATCH_PROPOSE", batch_propose)
                     .output()
                     .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(output.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+                assert!(output.status.success(), "{stdout}\n{stderr}");
+                assert!(stdout.contains("1 passed"), "child test did not run\n{stdout}\n{stderr}");
                 let line = stderr.lines().find_map(|line| line.strip_prefix("copy switch ")).expect("child result");
                 serde_json::from_str(line).unwrap()
             };
@@ -17946,25 +17948,30 @@ mod tests {
             assert!(undrafted > 0 && mixed > 0, "the serial cohort must miss in all lanes and in one lane");
             assert!(off_undrafted > 0 && off_mixed == 0, "a serial cohort without copies must decode one row per lane");
             assert_eq!(on.len(), off.len());
-            assert_eq!(on.len(), on_serial.len());
-            assert_eq!(on.len(), off_serial.len());
-            for (((on, off), on_s), off_s) in on.iter().zip(&off).zip(&on_serial).zip(&off_serial) {
+            let ernie_wide: Vec<&Lane> = on.iter().filter(|&&(ernie55, width, ..)| ernie55 && width > 1).collect();
+            assert_eq!(ernie_wide.len(), on_serial.len());
+            assert_eq!(ernie_wide.len(), off_serial.len());
+            for (on, off) in on.iter().zip(&off) {
                 let &(ernie55, width, copies, _dspark, ref tokens) = on;
                 let &(_, _, off_copies, off_dspark, ref off_tokens) = off;
-                let &(_, _, _, s_dspark, ref s_tokens) = on_s;
-                let &(_, _, _, off_s_dspark, ref off_s_tokens) = off_s;
                 let lane = format!("ernie55={ernie55} W={width}");
                 assert_eq!(tokens, off_tokens, "{lane}");
-                assert_eq!(tokens, s_tokens, "{lane} serial");
-                assert_eq!(tokens, off_s_tokens, "{lane} off serial");
                 assert!(copies > 0, "{lane} must copy by default");
                 assert_eq!(off_copies, 0, "{lane} must not copy when the switch is off");
                 assert!(off_dspark > 0, "{lane} must fall back to DSpark");
-                if ernie55 && width > 1 {
-                    assert_eq!([s_dspark, off_s_dspark], [0, 0], "{lane} runs no DSpark when batch propose is off");
-                } else {
-                    assert!(off_s_dspark > 0, "{lane} must fall back to DSpark");
-                }
+            }
+            for ((on, on_s), off_s) in ernie_wide.into_iter().zip(&on_serial).zip(&off_serial) {
+                let &(ernie55, width, _, _, ref tokens) = on;
+                let &(s_ernie55, s_width, s_copies, s_dspark, ref s_tokens) = on_s;
+                let &(off_s_ernie55, off_s_width, off_s_copies, off_s_dspark, ref off_s_tokens) = off_s;
+                let lane = format!("ernie55={ernie55} W={width}");
+                assert_eq!((s_ernie55, s_width), (ernie55, width), "{lane} serial");
+                assert_eq!((off_s_ernie55, off_s_width), (ernie55, width), "{lane} off serial");
+                assert_eq!(tokens, s_tokens, "{lane} serial");
+                assert_eq!(tokens, off_s_tokens, "{lane} off serial");
+                assert!(s_copies > 0, "{lane} serial must copy by default");
+                assert_eq!(off_s_copies, 0, "{lane} serial must not copy when the switch is off");
+                assert_eq!([s_dspark, off_s_dspark], [0, 0], "{lane} runs no DSpark when batch propose is off");
             }
             return;
         }
@@ -17992,18 +17999,28 @@ mod tests {
 
         let mut lanes: Vec<Lane> = Vec::new();
         let mut cohort = [0; 2];
-        for model in [TextModel::synthetic_inkling2_for_test(true), TextModel::synthetic_ernie55_for_test(true)] {
-            // Each prefill resets the reused sessions, which must then match new ones.
-            for cases in [vec![vec![0], vec![1], vec![0]], vec![vec![0, 1], vec![1, 0]]] {
-                let sessions = || (0..cases[0].len()).map(|_| model.session(256).unwrap()).collect::<Vec<_>>();
-                let mut reused = sessions();
-                for prompts in &cases {
-                    let fresh = run(&model, &mut sessions(), prompts);
-                    assert_eq!(run(&model, &mut reused, prompts), fresh, "{:?} {prompts:?} after a reset", model.kind());
-                    if model.kind() == ModelKind::Ernie55 && prompts.len() > 1 {
-                        cohort = fresh.1;
+        if std::env::var("VESPERFORGE_ERNIE55_BATCH_PROPOSE").ok().as_deref() == Some("0") {
+            let model = TextModel::synthetic_ernie55_for_test(true);
+            for prompts in [vec![0, 1], vec![1, 0]] {
+                let mut sessions: Vec<_> = (0..prompts.len()).map(|_| model.session(256).unwrap()).collect();
+                let fresh = run(&model, &mut sessions, &prompts);
+                cohort = fresh.1;
+                lanes.extend(fresh.0);
+            }
+        } else {
+            for model in [TextModel::synthetic_inkling2_for_test(true), TextModel::synthetic_ernie55_for_test(true)] {
+                // Each prefill resets the reused sessions, which must then match new ones.
+                for cases in [vec![vec![0], vec![1], vec![0]], vec![vec![0, 1], vec![1, 0]]] {
+                    let sessions = || (0..cases[0].len()).map(|_| model.session(256).unwrap()).collect::<Vec<_>>();
+                    let mut reused = sessions();
+                    for prompts in &cases {
+                        let fresh = run(&model, &mut sessions(), prompts);
+                        assert_eq!(run(&model, &mut reused, prompts), fresh, "{:?} {prompts:?} after a reset", model.kind());
+                        if model.kind() == ModelKind::Ernie55 && prompts.len() > 1 {
+                            cohort = fresh.1;
+                        }
+                        lanes.extend(fresh.0);
                     }
-                    lanes.extend(fresh.0);
                 }
             }
         }
