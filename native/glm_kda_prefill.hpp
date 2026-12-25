@@ -115,8 +115,9 @@ struct Plan {
     bool probed = false;
     bool enabled = false;
     Scan scan = Scan::rows;
-    int value_rows = 0; // rows/staged: value rows per SIMD/threadgroup; percore: groups per lane
+    int value_rows = 0; // rows/staged: value rows per SIMD/threadgroup; percore: groups for 1 lane
     bool split_prework = false;
+    bool fused_norm_gate = false;
 };
 
 struct Counts {
@@ -125,6 +126,7 @@ struct Counts {
     uint64_t rows = 0;
     uint64_t merged_segments = 0;
     uint64_t fallback_lanes = 0;
+    uint64_t fused_gate_launches = 0;
 };
 inline thread_local Counts counts;
 
@@ -146,6 +148,9 @@ inline bool env_flag(const char* name, bool default_value) {
 inline bool fused_requested() { return env_flag("VESPERFORGE_GLM_KDA_FUSED", true); }
 inline bool cohort_requested() { return env_flag("VESPERFORGE_GLM_KDA_COHORT", true); }
 inline bool split_requested() { return env_flag("VESPERFORGE_GLM_KDA_SPLIT_QKV", true); }
+// VESPERFORGE_GLM_KDA_FUSED_GATE=0 disables the CB=128 fused norm_gate epilogue
+// and runs the separate norm_gate launch for A/B verification.
+inline bool fused_gate_requested() { return env_flag("VESPERFORGE_GLM_KDA_FUSED_GATE", true); }
 
 inline bool staged_requested() {
     const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_SCAN");
@@ -367,16 +372,16 @@ inline std::array<Array, 2> rows_recurrence(const Array& q, const Array& k, cons
         const uint key = thread_position_in_threadgroup.x * 4;
         const int offset = lanes[2 * li];
         const int steps = lanes[2 * li + 1];
-        const uint base = ((li * H + h) * DK + c0) * DK + key;
+        const size_t base = ((size_t(li) * H + h) * DK + c0) * DK + key;
         float state[R][4];
         for (uint r = 0; r < R; ++r)
             for (uint i = 0; i < 4; ++i) state[r][i] = initial[base + r * DK + i];
         for (int t = 0; t < steps; ++t) {
-            const uint head = uint(offset + t) * H + h;
-            const uint off = head * DK;
-            const float4 gate = *(const device float4*)(decay + off + key);
-            const vec<T, 4> k4 = *(const device vec<T, 4>*)(k + off + key);
-            const vec<T, 4> q4 = *(const device vec<T, 4>*)(q + off + key);
+            const size_t head = size_t(uint(offset + t)) * H + h;
+            const size_t off = head * DK;
+            const float4 gate = float4(*(const device packed_float4*)(decay + off + key));
+            const vec<T, 4> k4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(k + off + key));
+            const vec<T, 4> q4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(q + off + key));
             const float b = beta_s[head];
             float prediction[R];
             for (uint r = 0; r < R; ++r) {
@@ -434,7 +439,7 @@ inline std::array<Array, 2> percore_recurrence(
         const uint row = tile * CB + c;
         const int offset = lanes[2 * li];
         const int steps = lanes[2 * li + 1];
-        const uint base = ((li * H + h) * DK + row) * DK;
+        const size_t base = ((size_t(li) * H + h) * DK + row) * DK;
         const uint chunk = lane * 4;
         const float rate = metal::precise::exp(float(a_log[h]));
 
@@ -445,21 +450,24 @@ inline std::array<Array, 2> percore_recurrence(
         threadgroup float beta_s[TB];
 
         float state[4][4];
-        for (uint j = 0; j < 4; ++j)
-            for (uint i = 0; i < 4; ++i) state[j][i] = initial[base + (chunk + j) * 4 + i];
+        for (uint j = 0; j < 4; ++j) {
+            const float4 s4 = float4(*(const device packed_float4*)(initial + base + (chunk + j) * 4));
+            for (uint i = 0; i < 4; ++i) state[j][i] = s4[i];
+        }
 
         for (int start = 0; start < steps; start += TB) {
             const uint count = min(uint(steps - start), TB);
             for (uint j = tid; j < count * (DK / 4); j += NT) {
                 const uint t = j / (DK / 4);
                 const uint d = j % (DK / 4);
-                const uint token_head = uint(offset + start + t) * H + h;
-                const uint off = token_head * DK + d * 4;
-                q_s[t][d] = *(const device vec<T, 4>*)(q + off);
-                k_s[t][d] = *(const device vec<T, 4>*)(k + off);
+                const size_t token_head = size_t(uint(offset + start + t)) * H + h;
+                const size_t off = token_head * DK + d * 4;
+                q_s[t][d] = vec<T, 4>(*(const device packed_vec<T, 4>*)(q + off));
+                k_s[t][d] = vec<T, 4>(*(const device packed_vec<T, 4>*)(k + off));
+                const vec<T, 4> f4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(forget + off));
                 float4 decay;
                 for (uint i = 0; i < 4; ++i) {
-                    const float shifted = float(forget[off + i]) + float(dt_bias[h * DK + d * 4 + i]);
+                    const float shifted = float(f4[i]) + float(dt_bias[h * DK + d * 4 + i]);
                     decay[i] = metal::precise::exp(-5.0f * vf_kda_sigmoid<float>(shifted * rate));
                 }
                 decay_s[t][d] = decay;
@@ -467,14 +475,14 @@ inline std::array<Array, 2> percore_recurrence(
             }
             for (uint j = tid; j < count * CB; j += NT) {
                 const uint t = j / CB;
-                const uint c = j % CB;
-                const uint off = (uint(offset + start + t) * H + h) * DK + tile * CB;
-                v_s[t][c] = v[off + c];
+                const uint col = j % CB;
+                const size_t off = (size_t(uint(offset + start + t)) * H + h) * DK + tile * CB;
+                v_s[t][col] = v[off + col];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (uint t = 0; t < count; ++t) {
-                const uint off = (uint(offset + start + t) * H + h) * DK;
+                const size_t off = (size_t(uint(offset + start + t)) * H + h) * DK;
                 float prediction[4];
                 vec<T, 4> k4[4], q4[4];
                 for (uint j = 0; j < 4; ++j) {
@@ -503,8 +511,10 @@ inline std::array<Array, 2> percore_recurrence(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        for (uint j = 0; j < 4; ++j)
-            for (uint i = 0; i < 4; ++i) next[base + (chunk + j) * 4 + i] = state[j][i];
+        for (uint j = 0; j < 4; ++j) {
+            const float4 s4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            *(device packed_float4*)(next + base + (chunk + j) * 4) = packed_float4(s4);
+        }
         )metal", std::string(sigmoid_header) + R"metal(
         inline float vf_percore_sum(const thread float* partial) {
             float out = (partial[0] + partial[1]) + (partial[2] + partial[3]);
@@ -520,6 +530,145 @@ inline std::array<Array, 2> percore_recurrence(
                       {q.shape(), {lanes, heads, dim, dim}}, {q.dtype(), mx::float32},
                       {threads * groups, 1, lanes}, {threads, 1, 1},
                       {{"T", q.dtype()}, {"CB", value_rows}}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
+// Single-head CB = 128 percore scan with the norm_gate epilogue fused per
+// 12-token tile. Writes BF16 mixed directly without materializing y.
+inline std::array<Array, 2> percore_recurrence_fused_gate(
+    const Array& q, const Array& k, const Array& v, const Array& forget,
+    const Array& beta, const Array& gate, const Array& a_log, const Array& dt_bias,
+    const Array& norm, const Array& initial, const Array& table, int lanes) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm53_kda_percore_scan_fused_gate",
+        {"q", "k", "v", "forget", "beta", "gate", "a_log", "dt_bias", "norm", "initial", "lanes"},
+        {"mixed", "next"},
+        R"metal(
+        constexpr uint H = 64, DK = 128, TB = 12, CB = 128, NT = CB * 8;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = tid % 8;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint li = threadgroup_position_in_grid.z;
+        const uint c = tid / 8;
+        const int offset = lanes[2 * li];
+        const int steps = lanes[2 * li + 1];
+        const size_t base = ((size_t(li) * H + h) * DK + c) * DK;
+        const uint chunk = lane * 4;
+        const float rate = metal::precise::exp(float(a_log[h]));
+
+        // BF16 inputs, FP32 decay/beta and BF16 tile output y_s (~18.05 KiB <= 32 KiB).
+        threadgroup vec<T, 4> q_s[TB][DK / 4], k_s[TB][DK / 4];
+        threadgroup float4 decay_s[TB][DK / 4];
+        threadgroup T v_s[TB][CB];
+        threadgroup T y_s[TB][DK];
+        threadgroup float beta_s[TB];
+
+        float state[4][4];
+        for (uint j = 0; j < 4; ++j) {
+            const float4 s4 = float4(*(const device packed_float4*)(initial + base + (chunk + j) * 4));
+            for (uint i = 0; i < 4; ++i) state[j][i] = s4[i];
+        }
+
+        for (int start = 0; start < steps; start += TB) {
+            const uint count = min(uint(steps - start), TB);
+            for (uint j = tid; j < count * (DK / 4); j += NT) {
+                const uint t = j / (DK / 4);
+                const uint d = j % (DK / 4);
+                const size_t token_head = size_t(uint(offset + start + t)) * H + h;
+                const size_t off = token_head * DK + d * 4;
+                q_s[t][d] = vec<T, 4>(*(const device packed_vec<T, 4>*)(q + off));
+                k_s[t][d] = vec<T, 4>(*(const device packed_vec<T, 4>*)(k + off));
+                const vec<T, 4> f4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(forget + off));
+                float4 decay;
+                for (uint i = 0; i < 4; ++i) {
+                    const float shifted = float(f4[i]) + float(dt_bias[h * DK + d * 4 + i]);
+                    decay[i] = metal::precise::exp(-5.0f * vf_kda_sigmoid<float>(shifted * rate));
+                }
+                decay_s[t][d] = decay;
+                if (d == 0) beta_s[t] = float(vf_kda_sigmoid<T>(beta[token_head]));
+            }
+            for (uint j = tid; j < count * CB; j += NT) {
+                const uint t = j / CB;
+                const uint col = j % CB;
+                const size_t off = (size_t(uint(offset + start + t)) * H + h) * DK;
+                v_s[t][col] = v[off + col];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0; t < count; ++t) {
+                float prediction[4];
+                vec<T, 4> k4[4], q4[4];
+                for (uint j = 0; j < 4; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 g_decay = decay_s[t][pos];
+                    k4[j] = k_s[t][pos];
+                    q4[j] = q_s[t][pos];
+                    prediction[j] = 0.f;
+                    for (uint i = 0; i < 4; ++i) {
+                        state[j][i] *= g_decay[i];
+                        prediction[j] += state[j][i] * float(k4[j][i]);
+                    }
+                }
+                const float delta = (float(v_s[t][c]) - vf_percore_sum(prediction)) * beta_s[t];
+                float result[4];
+                for (uint j = 0; j < 4; ++j) {
+                    result[j] = 0.f;
+                    for (uint i = 0; i < 4; ++i) {
+                        state[j][i] += float(k4[j][i]) * delta;
+                        result[j] += state[j][i] * float(q4[j][i]);
+                    }
+                }
+                const float out = vf_percore_sum(result);
+                if (lane == 0) y_s[t][c] = static_cast<T>(out);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Next tile's first barrier completes this epilogue before y_s is overwritten (WAR safe).
+            if (sg < count) {
+                const size_t out_off =
+                    (size_t(uint(offset + start + sg)) * H + h) * DK + sg_lane * 4;
+                float yv[4];
+                float sum = 0.0f;
+                for (uint u = 0; u < 4; ++u) {
+                    yv[u] = float(y_s[sg][sg_lane * 4 + u]);
+                    sum += yv[u] * yv[u];
+                }
+                const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1e-5f);
+                const vec<T, 4> g4 = vec<T, 4>(*(const device packed_vec<T, 4>*)(gate + out_off));
+                vec<T, 4> out4;
+                for (uint u = 0; u < 4; ++u) {
+                    const uint col = sg_lane * 4 + u;
+                    const float normalized = yv[u] * inv;
+                    const float weighted = float(norm[col]) * normalized;
+                    const float gated = weighted * vf_kda_sigmoid<float>(float(g4[u]));
+                    out4[u] = static_cast<T>(gated);
+                }
+                *(device packed_vec<T, 4>*)(mixed + out_off) = packed_vec<T, 4>(out4);
+            }
+        }
+
+        for (uint j = 0; j < 4; ++j) {
+            const float4 s4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            *(device packed_float4*)(next + base + (chunk + j) * 4) = packed_float4(s4);
+        }
+        )metal",
+        std::string(sigmoid_header) + R"metal(
+        inline float vf_percore_sum(const thread float* partial) {
+            float out = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+            out += simd_shuffle_xor(out, ushort(1));
+            out += simd_shuffle_xor(out, ushort(2));
+            out += simd_shuffle_xor(out, ushort(4));
+            return out;
+        }
+        )metal");
+    const int flat = q.shape(0);
+    constexpr int threads = dim * 8;
+    auto out = kernel({q, k, v, forget, beta, gate, a_log, dt_bias, norm, initial, table},
+                      {{flat, width}, {lanes, heads, dim, dim}}, {gate.dtype(), mx::float32},
+                      {threads * heads, 1, lanes}, {threads, 1, 1}, {{"T", q.dtype()}},
+                      std::nullopt, false, {});
     return {out[0], out[1]};
 }
 
@@ -543,7 +692,7 @@ inline int gpu_core_count() {
     return count;
 }
 
-inline int percore_groups() {
+inline int percore_groups_for_cores(int lanes, int cores) {
     // Keep the head partition even and cap each group at 1024 threads.
     const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_PERCORE_NTG");
     if (setting) {
@@ -551,12 +700,16 @@ inline int percore_groups() {
             if (std::string_view(setting) == std::to_string(groups)) return groups;
         }
     }
-    const int cores = gpu_core_count();
-    const int min_groups = cores >= 60 ? 128 : 64;
+    const int active_lanes = std::max(1, lanes);
+    const int min_groups = (cores >= 60 && heads * active_lanes < 128) ? 128 : 64;
     for (int groups : {64, 128, 256}) {
-        if (groups >= min_groups && cores <= groups) return groups;
+        if (groups >= min_groups && cores <= groups * active_lanes) return groups;
     }
     return 512;
+}
+
+inline int percore_groups(int lanes = 1) {
+    return percore_groups_for_cores(lanes, gpu_core_count());
 }
 
 inline std::array<Array, 2> lane_recurrence(const Array& q, const Array& k, const Array& v,
@@ -725,6 +878,9 @@ Advanced advance_lanes(const Array& forget, const Array& beta, const Array& gate
                        std::span<const Lane> lanes, const Plan& plan, Prework prework) {
     const auto dtype = forget.dtype();
     const int count = static_cast<int>(lanes.size());
+    if (count == 0) {
+        return {mx::zeros({0, width}, dtype), {}, {}};
+    }
     int longest = 0;
     std::vector<Array> histories, states;
     histories.reserve(lanes.size());
@@ -738,21 +894,36 @@ Advanced advance_lanes(const Array& forget, const Array& beta, const Array& gate
     const auto table = lane_table(lanes);
     auto [q, k, v, tails] = prework(stacked(std::move(histories)), table, count, longest);
     auto initial = stacked(std::move(states));
-    auto [y, next] = [&] {
-        if (plan.scan == Scan::percore && longest >= min_rows &&
-            env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
-            return percore_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial, table,
-                                      count, plan.value_rows);
+    Array mixed = mx::zeros({0}, dtype);
+    Array next = mx::zeros({0}, mx::float32);
+    if (plan.scan == Scan::percore && longest >= min_rows &&
+        env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
+        const int groups = percore_groups(count);
+        if (groups == heads && plan.fused_norm_gate && fused_gate_requested()) {
+            auto [m, n] = percore_recurrence_fused_gate(
+                q, k, v, forget, beta, gate, a_log, dt_bias, norm_weight, initial, table, count);
+            mixed = std::move(m);
+            next = std::move(n);
+            ++counts.fused_gate_launches;
+        } else {
+            auto [y, n] = percore_recurrence(
+                q, k, v, forget, beta, a_log, dt_bias, initial, table, count, groups);
+            mixed = norm_gate(y, gate, norm_weight, table, count, longest);
+            next = std::move(n);
         }
-        if (plan.scan == Scan::staged) {
-            return lane_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial, table, count,
-                                   plan.value_rows);
-        }
-        auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
-        return rows_recurrence(q, k, v, decay, beta_s, initial, table, count,
-                               plan.scan == Scan::percore ? rows_requested() : plan.value_rows);
-    }();
-    auto mixed = norm_gate(y, gate, norm_weight, table, count, longest);
+    } else {
+        auto [y, n] = [&] {
+            if (plan.scan == Scan::staged) {
+                return lane_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial, table, count,
+                                       plan.value_rows);
+            }
+            auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
+            return rows_recurrence(q, k, v, decay, beta_s, initial, table, count,
+                                   plan.scan == Scan::percore ? rows_requested() : plan.value_rows);
+        }();
+        mixed = norm_gate(y, gate, norm_weight, table, count, longest);
+        next = std::move(n);
+    }
     ++counts.launches;
     counts.lanes += count;
     Advanced result{mixed, {}, {}};
@@ -865,8 +1036,10 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
         (staged_requested() ? 1u : 0u) |
         (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true) ? 2u : 0u) |
         (split_requested() ? 4u : 0u) |
+        (fused_gate_requested() ? 8u : 0u) |
         (static_cast<uint32_t>(rows_requested()) << 4) |
-        (static_cast<uint32_t>(percore_groups()) << 10);
+        (static_cast<uint32_t>(percore_groups(1)) << 10) |
+        (static_cast<uint32_t>(percore_groups(2)) << 20);
     const PlanKey cache_key{
         active_gen,
         static_cast<int>(weight.dtype().val()),
@@ -884,7 +1057,18 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
     if (plan.probed) {
         return plan;
     }
-    const auto probe_stream = vf::new_stream(mx::Device::gpu);
+    struct StreamDrainGuard {
+        mx::Stream stream;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(stream);
+            } catch (...) {
+            }
+        }
+    };
+    mx::synchronize();
+    static thread_local const auto probe_stream = vf::new_stream(mx::Device::gpu);
+    const StreamDrainGuard drain{probe_stream};
     mx::StreamContext context(probe_stream);
     std::string failed;
     try {
@@ -925,20 +1109,31 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
         std::vector<Plan> candidates;
         if (staged_requested()) {
             for (int value_rows : {32, 16, 8}) {
-                candidates.push_back({true, true, Scan::staged, value_rows});
+                candidates.push_back({true, true, Scan::staged, value_rows, false, false});
             }
         } else if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
-            candidates.push_back({true, true, Scan::percore, percore_groups()});
+            const int groups1 = percore_groups(1);
+            const int groups2 = percore_groups(2);
+            if (fused_gate_requested() && (groups1 == heads || groups2 == heads)) {
+                candidates.push_back({true, true, Scan::percore, groups1, false, true});
+            }
+            candidates.push_back({true, true, Scan::percore, groups1, false, false});
         }
         for (int value_rows : {rows_requested(), 4, 1}) {
-            candidates.push_back({true, true, Scan::rows, value_rows});
+            candidates.push_back({true, true, Scan::rows, value_rows, false, false});
         }
         for (const auto& candidate : candidates) {
-            const auto name = std::string(candidate.scan == Scan::percore ? " percore groups=" :
-                                          candidate.scan == Scan::staged ? " staged CB=" : " rows R=") +
+            const auto name = std::string(candidate.scan == Scan::percore
+                                              ? (candidate.fused_norm_gate
+                                                     ? " percore fused_gate groups="
+                                                     : " percore groups=")
+                                              : candidate.scan == Scan::staged ? " staged CB="
+                                                                               : " rows R=") +
                 std::to_string(candidate.value_rows);
             try {
                 if (candidate.scan == Scan::percore) {
+                    const int groups1 = percore_groups(1);
+                    const int groups2 = percore_groups(2);
                     const auto table = lane_table(lanes);
                     auto histories = mx::stack({history, mx::zeros_like(history)}, 0);
                     auto initial = mx::stack({recurrent, mx::zeros_like(recurrent)}, 0);
@@ -946,8 +1141,14 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
                     auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
                     auto [y_ref, state_ref] = rows_recurrence(q, k, v, decay, beta_s, initial, table, 2, 4);
                     auto [y, state] = percore_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial,
-                                                          table, 2, candidate.value_rows);
-                    if (!same_bits(y, y_ref) || !same_bits(state, state_ref)) {
+                                                          table, 2, groups2);
+                    bool scan_ok = same_bits(y, y_ref) && same_bits(state, state_ref);
+                    if (scan_ok && groups1 != groups2) {
+                        auto [y1, state1] = percore_recurrence(q, k, v, forget, beta, a_log, dt_bias,
+                                                                initial, table, 2, groups1);
+                        scan_ok = same_bits(y1, y_ref) && same_bits(state1, state_ref);
+                    }
+                    if (!scan_ok) {
                         failed += name + ": scan bits differ";
                         continue;
                     }
