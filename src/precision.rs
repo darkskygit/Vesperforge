@@ -155,8 +155,6 @@ impl Plan {
     pub const W_HOT_HI6: Self = Self(1 << 12);
     pub const W_HOT_HI4: Self = Self(1 << 13);
     pub const W_HOT_HI5: Self = Self(1 << 14);
-    // Fast class.
-    pub const FAST_MOSS_NEWTON_SKIP: Self = Self(1 << 24);
 
     pub const C_MASK: Self = Self(0x06f0_00ff);
     pub const K_MASK: Self = Self(0x0000_0f00);
@@ -194,7 +192,7 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 19] = [
+    pub const KNOWN: [(Self, &'static str); 18] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -213,7 +211,6 @@ impl Plan {
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
         (Self::W_HOT_HI4, "W_HOT_HI4"),
-        (Self::FAST_MOSS_NEWTON_SKIP, "FAST_MOSS_NEWTON_SKIP"),
     ];
 
     pub const fn bits(self) -> u32 {
@@ -915,7 +912,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 19);
+        assert_eq!(Plan::KNOWN.len(), 18);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -935,6 +932,7 @@ mod tests {
     fn validation_rejects_unknown_and_contradictory_bits() {
         assert!(Plan::EXACT.validate().is_ok());
         assert!((Plan::C_TF32_PREFILL | Plan::W_HOT_HI6).validate().is_ok());
+        assert!(Plan(1 << 24).validate().is_err());
         assert!(Plan(1 << 30).validate().is_err());
         assert!((Plan::W_HOT_HI6 | Plan::W_HOT_HI4).validate().is_err());
     }
@@ -1223,8 +1221,9 @@ mod tests {
     }
 
     #[test]
-    fn prefill_keeps_only_compute_and_fast_knobs() {
+    fn prefill_strips_decode_only_knobs() {
         let plan = Plan::C_TF32_PREFILL
+            | Plan::C_MOSS_D1C
             | Plan::C_QWEN_WIDE_M4
             | Plan::C_FLASH_WIDE_QMV
             | Plan::C_QWEN_DFLASH_QMM
@@ -1234,8 +1233,7 @@ mod tests {
             | Plan::C_DS41_VERIFY_NAX
             | Plan::C_DS41_SPARSE_DECODE_NAX
             | Plan::K_QWEN_KV_Q8
-            | Plan::W_HOT_HI6
-            | Plan::FAST_MOSS_NEWTON_SKIP;
+            | Plan::W_HOT_HI6;
         assert_eq!(
             Plan::DECODE_ONLY,
             Plan::K_MASK
@@ -1249,7 +1247,7 @@ mod tests {
                 | Plan::C_DS41_VERIFY_NAX
                 | Plan::C_DS41_SPARSE_DECODE_NAX
         );
-        assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
+        assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::C_MOSS_D1C);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::C_FLASH_WIDE_QMV.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
@@ -1259,7 +1257,7 @@ mod tests {
     fn decode_strips_every_prefill_only_knob_and_keeps_mtp() {
         use ModelKind::*;
         let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss];
-        let both_phases = Plan::C_MOSS_D1C | Plan::FAST_MOSS_NEWTON_SKIP;
+        let both_phases = Plan::C_MOSS_D1C;
         for (bit, name) in Plan::KNOWN {
             let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY, both_phases];
             assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");

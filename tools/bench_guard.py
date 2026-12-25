@@ -355,7 +355,6 @@ KNOWN_PLAN_BITS: dict[str, int] = {
     "C_VERIFY_NAX_QMV": 1 << 20,
     "C_VERIFY_NAX_SDPA": 1 << 21,
     "C_VERIFY_NAX_QMV_G32": 1 << 23,
-    "FAST_MOSS_NEWTON_SKIP": 1 << 24,
 }
 KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
 W_HOT_PLAN_MASK: int = (

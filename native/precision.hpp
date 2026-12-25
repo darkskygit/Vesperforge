@@ -45,8 +45,6 @@ inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 inline constexpr Plan w_hot_hi6 = 1u << 12;
 inline constexpr Plan w_hot_hi4 = 1u << 13;
 inline constexpr Plan w_hot_hi5 = 1u << 14;
-// Explicit fast knobs. Never enabled by auto.
-inline constexpr Plan fast_moss_newton_skip = 1u << 24;
 
 inline constexpr Plan c_mask = 0x06f0'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
@@ -61,8 +59,7 @@ inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     c_verify_nax_qmv_g32 | ds41_decode_nax |
     k_qwen_kv_q8 |
-    w_hot_hi6 | w_hot_hi5 | w_hot_hi4 |
-    fast_moss_newton_skip;
+    w_hot_hi6 | w_hot_hi5 | w_hot_hi4;
 
 inline void check(Plan plan) {
     if ((plan & ~known) != 0) {
