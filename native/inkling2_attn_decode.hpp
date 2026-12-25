@@ -1408,37 +1408,178 @@ inline Array merge_partials_fp32(const Array& m, const Array& l, const Array& ac
     return mx::sum(mx::expand_dims(scale, -1) * acc, 0) / mx::expand_dims(den, -1);
 }
 
-// Remote full splits go through NAX in groups of up to eight pages. The page that crosses
-// `start_pos - rel_extent` sends its leading full remote splits through NAX and keeps the rest,
-// with relative bias, causal clip and a partial tail, on the SIMT pass 1. Every split keeps its
-// absolute 256-row boundary and its position in the pass 2 merge order. Returns nothing when
-// no full remote split exists, so short contexts keep the SIMT path unchanged.
+// Online Pass 2 step: fold `num_splits` splits in strict ascending order into a running
+// FP32 (m, l, acc) state, optionally initializing from `sink` (`first`) and finalizing to
+// BF16 (`last`). One pipeline serves intermediate and final steps, matches single-shot
+// `decode_split_pass2_metal<true>` at 0 ULP, and avoids split concatenation.
+inline std::vector<Array> decode_split_pass2_step_metal(
+    const Array& m_in, const Array& l_in, const Array& acc_in,
+    const Array& m_part, const Array& l_part, const Array& acc_part,
+    const Array& sink, int num_splits, int t_len, int num_q_heads, int head_dim,
+    bool first, bool last) {
+    if (head_dim != 128) {
+        throw std::invalid_argument("Inkling2 online split merge requires head_dim 128");
+    }
+    if (num_splits < 0 || t_len <= 0 || num_q_heads <= 0) {
+        throw std::invalid_argument("invalid Inkling2 online split merge arguments");
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_decode_split_p2_step",
+        {"m_in", "l_in", "acc_in", "m_part", "l_part", "acc_part", "sink", "params"},
+        {"m_out", "l_out", "acc_out", "out_bf16"},
+        R"metal(
+        const int num_splits = params[0];
+        const int t_len = params[1];
+        const int num_q_heads = params[2];
+        const bool first = params[3] != 0;
+        const bool last = params[4] != 0;
+
+        const int lid = int(thread_index_in_simdgroup);
+        const int h_q = int(threadgroup_position_in_grid.y);
+        const int qi = int(threadgroup_position_in_grid.z);
+        if (qi >= t_len || h_q >= num_q_heads) return;
+
+        const size_t qh_idx = size_t(qi) * num_q_heads + h_q;
+        float m_run = first ? float(sink[qh_idx]) : m_in[qh_idx];
+        float l_run = first ? 1.0f : l_in[qh_idx];
+        float4 acc4 = float4(0.0f);
+        if (!first) {
+            const size_t base = qh_idx * HEAD_DIM + lid * 4;
+            acc4 = float4(acc_in[base + 0], acc_in[base + 1],
+                          acc_in[base + 2], acc_in[base + 3]);
+        }
+
+        const size_t split_stride = size_t(t_len) * num_q_heads;
+        int s = 0;
+        constexpr int group = 8;
+        for (; s + group <= num_splits; s += group) {
+            float group_m[group];
+            float group_l[group];
+            float4 group_acc[group];
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < group; ++j) {
+                const size_t idx = size_t(s + j) * split_stride + qh_idx;
+                group_m[j] = m_part[idx];
+                group_l[j] = l_part[idx];
+                const size_t base = idx * HEAD_DIM + lid * 4;
+                group_acc[j] = float4(acc_part[base + 0], acc_part[base + 1],
+                                      acc_part[base + 2], acc_part[base + 3]);
+            }
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < group; ++j) {
+                const float ls = group_l[j];
+                if (ls <= 0.0f) continue;
+                const float ms = group_m[j];
+                const float m_new = max(m_run, ms);
+                const float a0 = (l_run > 0.0f) ? exp(m_run - m_new) : 0.0f;
+                const float a1 = exp(ms - m_new);
+                l_run = l_run * a0 + ls * a1;
+                acc4 = acc4 * a0 + group_acc[j] * a1;
+                m_run = m_new;
+            }
+        }
+        for (; s < num_splits; ++s) {
+            const size_t idx = size_t(s) * split_stride + qh_idx;
+            const float ls = l_part[idx];
+            if (ls <= 0.0f) continue;
+            const float ms = m_part[idx];
+            const float m_new = max(m_run, ms);
+            const float a0 = (l_run > 0.0f) ? exp(m_run - m_new) : 0.0f;
+            const float a1 = exp(ms - m_new);
+            l_run = l_run * a0 + ls * a1;
+            const size_t base = idx * HEAD_DIM + lid * 4;
+            const float4 av = float4(acc_part[base + 0], acc_part[base + 1],
+                                     acc_part[base + 2], acc_part[base + 3]);
+            acc4 = acc4 * a0 + av * a1;
+            m_run = m_new;
+        }
+
+        if (last) {
+            const float inv_l = !(l_run <= 0.0f) ? (1.0f / l_run) : 0.0f;
+            device bfloat16_t* out_ptr = out_bf16 + qh_idx * HEAD_DIM;
+            store_bf16_quad(out_ptr + lid * 4, acc4 * inv_l);
+        } else {
+            if (lid == 0) {
+                m_out[qh_idx] = m_run;
+                l_out[qh_idx] = l_run;
+            }
+            device float* dst = acc_out + qh_idx * HEAD_DIM;
+            dst[lid * 4 + 0] = acc4.x;
+            dst[lid * 4 + 1] = acc4.y;
+            dst[lid * 4 + 2] = acc4.z;
+            dst[lid * 4 + 3] = acc4.w;
+        }
+        )metal",
+        kDecodeVecHeader, true);
+
+    const int32_t params_buf[] = {num_splits, t_len, num_q_heads, first ? 1 : 0, last ? 1 : 0};
+    Array params(params_buf, {5}, mx::int32);
+    const mx::Shape ml_sh = last ? mx::Shape{1} : mx::Shape{t_len, num_q_heads};
+    const mx::Shape acc_sh = last ? mx::Shape{1} : mx::Shape{t_len, num_q_heads, head_dim};
+    const mx::Shape out_sh = last ? mx::Shape{t_len, num_q_heads, head_dim} : mx::Shape{1};
+    return kernel(
+        {m_in, l_in, acc_in, m_part, l_part, acc_part, sink, params},
+        {ml_sh, ml_sh, acc_sh, out_sh},
+        {mx::float32, mx::float32, mx::float32, mx::bfloat16},
+        {32, num_q_heads, t_len}, {32, 1, 1},
+        {{"HEAD_DIM", head_dim}},
+        std::nullopt, false, {});
+}
+
+// Remote full splits go through NAX in groups of up to eight pages, folded online on each
+// flush into a running FP32 (m, l, acc) state without concatenating split buffers. Only
+// `t_len >= 4` enters NAX (narrower queries underfill the 16-row matmul tile and stay on the
+// SIMT path). The page that crosses `start_pos - rel_extent` sends its leading full remote
+// splits through NAX and keeps the rest, with relative bias, causal clip and a partial tail,
+// on the SIMT pass 1. Every split keeps its absolute 256-row boundary and its position in the
+// pass 2 merge order. Returns nothing when no full remote split exists or when `t_len < 4`, so
+// short contexts and narrow decode keep the SIMT path unchanged.
 inline std::optional<Array> nax_remote_global_decode(
     const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t, const PagedKvPool& pool,
     int start_pos, int end_pos, int active_pages, int rel_extent, int head_dim, int d_rel, int gqa_ratio) {
     const int t_len = q.shape(0);
     const int page_rows = pool.page_rows();
     const int remote_end = start_pos - rel_extent;
-    if (head_dim != 128 || t_len < 1 || t_len > 8 || page_rows % kDecodeSplitBlockK != 0 ||
+    if (head_dim != 128 || t_len < 4 || t_len > 8 || page_rows % kDecodeSplitBlockK != 0 ||
         remote_end < kDecodeSplitBlockK - 1 || active_pages <= 0 ||
         pool.page_valid_rows(0, end_pos) < kDecodeSplitBlockK) {
         return std::nullopt;
     }
+    const int num_q_heads = q.shape(1);
     const int splits_per_page = page_rows / kDecodeSplitBlockK;
-    std::vector<Array> m_parts;
-    std::vector<Array> l_parts;
-    std::vector<Array> acc_parts;
-    int total_splits = 0;
+    const Array dummy_f32 = mx::zeros({1}, mx::float32);
+    Array m_run = dummy_f32;
+    Array l_run = dummy_f32;
+    Array acc_run = dummy_f32;
+    bool has_state = false;
+    struct PendingSplits {
+        Array m;
+        Array l;
+        Array acc;
+        int splits = 0;
+    };
+    std::optional<PendingSplits> pending;
+    const auto fold_pending = [&](bool last) -> std::optional<Array> {
+        if (!pending) return std::nullopt;
+        auto step = decode_split_pass2_step_metal(
+            m_run, l_run, acc_run, pending->m, pending->l, pending->acc,
+            sink, pending->splits, t_len, num_q_heads, head_dim, !has_state, last);
+        pending.reset();
+        if (last) return std::move(step[3]);
+        m_run = std::move(step[0]);
+        l_run = std::move(step[1]);
+        acc_run = std::move(step[2]);
+        has_state = true;
+        return std::nullopt;
+    };
     const auto push = [&](std::vector<Array> p1, int splits) {
-        m_parts.push_back(std::move(p1[0]));
-        l_parts.push_back(std::move(p1[1]));
-        acc_parts.push_back(std::move(p1[2]));
-        total_splits += splits;
+        pending = PendingSplits{std::move(p1[0]), std::move(p1[1]), std::move(p1[2]), splits};
     };
     std::vector<Array> keys;
     std::vector<Array> values;
     const auto flush = [&] {
         if (keys.empty()) return;
+        fold_pending(false);
         const int splits = static_cast<int>(keys.size()) * splits_per_page;
         push(nax_remote_pass1(q, keys, values, page_rows, splits, head_dim, gqa_ratio), splits);
         keys.clear();
@@ -1460,12 +1601,14 @@ inline std::optional<Array> nax_remote_global_decode(
         const int remote_splits =
             std::clamp((remote_end + 1 - page_start) / kDecodeSplitBlockK, 0, rows / kDecodeSplitBlockK);
         if (remote_splits > 0) {
+            fold_pending(false);
             const Array page_k[] = {raw.k};
             const Array page_v[] = {raw.v};
             push(nax_remote_pass1(q, page_k, page_v, page_rows, remote_splits, head_dim, gqa_ratio), remote_splits);
         }
         const int tail_rows = rows - remote_splits * kDecodeSplitBlockK;
         if (tail_rows > 0) {
+            fold_pending(false);
             const int splits = (tail_rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
             push(decode_split_pass1_metal(
                      q, r, sink, rel_proj_t, raw.k, raw.v,
@@ -1476,11 +1619,7 @@ inline std::optional<Array> nax_remote_global_decode(
         }
     }
     flush();
-    const auto join = [](std::vector<Array>& parts) {
-        return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
-    };
-    return decode_split_pass2_metal<true>(join(m_parts), join(l_parts), join(acc_parts), sink, total_splits,
-                                          t_len, q.shape(1), head_dim, true);
+    return fold_pending(true);
 }
 
 }  // namespace attn_decode_detail
@@ -1488,15 +1627,19 @@ inline std::optional<Array> nax_remote_global_decode(
 // Thread-local NAX remote decode steps by total verify rows across lanes (1..32).
 inline thread_local std::array<uint64_t, 33> nax_sdpa_calls{};
 
-// One check per process that the NAX remote pass 1 stays finite and matches the SIMT pass 1 on
-// 512 synthetic rows for T = 1, 3 and 5: the FP32 attention of both within 5e-5 relative L2
+// One check per process that the NAX remote pass 1 and online pass 2 step stay finite and
+// match the SIMT pass 1 on 2560 synthetic rows (10 splits, covering the 8-split unroll and
+// 2-step online carry) for T = 4, 5 and 8: the FP32 attention of both within 5e-5 relative L2
 // (the BF16 + BF16 probabilities measure about 1e-6 on NAX GPUs), and the BF16 outputs within
-// 5e-3. A failure or exception keeps the candidate off for the rest of the
-// process.
+// 5e-3. A failure or exception keeps the candidate off for the rest of the process.
 inline bool nax_sdpa_self_test() {
     static const bool passed = [] {
+        struct LaunchGuard {
+            uint64_t saved = attn_decode_detail::nax_remote_launches;
+            ~LaunchGuard() { attn_decode_detail::nax_remote_launches = saved; }
+        } launch_guard;
         try {
-            constexpr int rows = 512;
+            constexpr int rows = 2560;
             constexpr int kv_heads = 8;
             constexpr int gqa = 3;
             constexpr int heads = kv_heads * gqa;
@@ -1506,7 +1649,8 @@ inline bool nax_sdpa_self_test() {
             const Array k = mx::random::normal({rows, kv_heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(1));
             const Array v = mx::random::normal({rows, kv_heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(2));
             const Array rel = mx::zeros({1, d_rel}, mx::bfloat16);
-            for (int t : {1, 3, 5}) {
+            const Array dummy_f32 = mx::zeros({1}, mx::float32);
+            for (int t : {4, 5, 8}) {
                 const Array q = mx::random::normal({t, heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(10 + t));
                 const Array r = mx::zeros({t, heads, d_rel}, mx::bfloat16);
                 const Array sink = mx::random::normal({t, heads}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(20 + t));
@@ -1516,8 +1660,27 @@ inline bool nax_sdpa_self_test() {
                 const auto simt = attn_decode_detail::decode_split_pass1_metal(
                     q, r, sink, rel, k, v, rows + 1024, 0, 0, rows, 0, 0, 1024, splits, dim, d_rel, gqa,
                     false, true, false, true, false);
-                const Array got = attn_decode_detail::decode_split_pass2_metal<true>(
-                    nax[0], nax[1], nax[2], sink, splits, t, heads, dim, true);
+                Array got = dummy_f32;
+                if (t == 8) {
+                    constexpr int first_splits = 8;
+                    constexpr int tail_splits = splits - first_splits;
+                    const auto step0 = attn_decode_detail::decode_split_pass2_step_metal(
+                        dummy_f32, dummy_f32, dummy_f32,
+                        mx::contiguous(mx::slice(nax[0], {0, 0, 0}, {first_splits, t, heads})),
+                        mx::contiguous(mx::slice(nax[1], {0, 0, 0}, {first_splits, t, heads})),
+                        mx::contiguous(mx::slice(nax[2], {0, 0, 0, 0}, {first_splits, t, heads, dim})),
+                        sink, first_splits, t, heads, dim, true, false);
+                    got = attn_decode_detail::decode_split_pass2_step_metal(
+                        step0[0], step0[1], step0[2],
+                        mx::contiguous(mx::slice(nax[0], {first_splits, 0, 0}, {splits, t, heads})),
+                        mx::contiguous(mx::slice(nax[1], {first_splits, 0, 0}, {splits, t, heads})),
+                        mx::contiguous(mx::slice(nax[2], {first_splits, 0, 0, 0}, {splits, t, heads, dim})),
+                        sink, tail_splits, t, heads, dim, false, true)[3];
+                } else {
+                    got = attn_decode_detail::decode_split_pass2_step_metal(
+                        dummy_f32, dummy_f32, dummy_f32, nax[0], nax[1], nax[2], sink, splits, t, heads, dim,
+                        true, true)[3];
+                }
                 const Array want = attn_decode_detail::decode_split_pass2_metal<true>(
                     simt[0], simt[1], simt[2], sink, splits, t, heads, dim, true);
                 const Array finite = mx::all(mx::isfinite(got));
@@ -1769,8 +1932,8 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     const bool matching_pages = std::all_of(pools.begin(), pools.end(), [&](const auto* pool) {
         return pool->page_rows() == page_rows && pool->num_kv_heads() == kv_heads;
     });
-    // The NAX candidate decodes each lane on its own remote pages.
-    if (!nax_sdpa && b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
+    // Narrow `t_len == 1` lanes stay on the batched SIMT path (NAX requires `t_len >= 4`).
+    if (b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
         (head_dim == 32 || head_dim == 128)) {
         std::vector<int> end;
         for (int lane = 0; lane < b; ++lane) {

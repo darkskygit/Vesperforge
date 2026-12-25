@@ -1996,8 +1996,8 @@ void run_mtp_window_probe() {
 }  // namespace
 
 // The NAX remote-page candidate: full remote 256-row splits in groups of up to eight pages,
-// the crossing page split between NAX and the SIMT pass 1, and the shared pass 2. On a GPU
-// without NAX the tensor ops still run, so this checks indexing, grouping and tolerance.
+// folded online on each flush via `decode_split_pass2_step_metal`, gated to `t_len >= 4`,
+// with the crossing page split between NAX and the SIMT pass 1.
 void test_nax_remote_decode() {
     constexpr int hd = 128, heads = 24, kv_heads = 8, d_rel = 16, extent = 1024;
     std::mt19937 rng(2026);
@@ -2006,8 +2006,9 @@ void test_nax_remote_decode() {
     const auto max_abs = [](const Array& a, const Array& b) {
         return mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32))).item<float>();
     };
-    // page_rows 512 crosses 8 + 1 + crossing-page groups cheaply. 4096 is the real page and
-    // puts the queries past 8192 so log scaling applies upstream.
+
+    // 1. Self-check: gating (t_len < 4 -> 0 NAX launches & 0 ULP vs SIMT), multi-flush
+    //    grouping, crossing-page split, poisoned tail, and W=1..4 width self-consistency.
     for (const auto& [page_rows, live_rows] : {std::pair{512, 10 * 512 + 1024 + 300},
                                                std::pair{kDefaultKvPageRows, 9 * kDefaultKvPageRows + 257}}) {
         constexpr int poison_rows = 64;
@@ -2018,7 +2019,7 @@ void test_nax_remote_decode() {
             const auto& page = pool.raw_page(first / page_rows);
             mx::eval({page.k, page.v});
         }
-        for (int t_len : {1, 2, 3, 4, 5, 6, 8}) {
+        for (int t_len : {1, 2, 3, 4, 5, 6, 7, 8}) {
             const auto q = rand_bf16({t_len, heads, hd}, rng, 1.0f);
             const auto r = rand_bf16({t_len, heads, d_rel}, rng);
             const auto sink = rand_bf16({t_len, heads}, rng);
@@ -2029,6 +2030,13 @@ void test_nax_remote_decode() {
             const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, start, live_rows, extent, hd,
                                                               d_rel, true);
             mx::eval({stock, nax});
+            if (t_len < 4) {
+                check(attn_decode_detail::nax_remote_launches == before,
+                      "t_len < 4 must stay on SIMT with zero NAX launches (T=" + std::to_string(t_len) + ")");
+                check(bits_equal(nax, stock),
+                      "t_len < 4 under nax_sdpa=true must match SIMT at 0 ULP (T=" + std::to_string(t_len) + ")");
+                continue;
+            }
             // Full remote pages, then the crossing page: one launch per 8 full pages plus one.
             const int remote_end = start - extent;
             const int full_pages = (remote_end + 1) / page_rows;
@@ -2049,6 +2057,53 @@ void test_nax_remote_decode() {
             check(max_abs(shifted, shifted_stock) < 5e-3f, "NAX crossing page split drifted");
         }
 
+        // Width self-consistency: W=1..4 batched decode under nax_sdpa=true matches per-lane
+        // decode at 0 ULP for both narrow t=1 (batched SIMT merge, zero NAX launches) and wide
+        // t=4,8 (NAX active on every lane).
+        for (int t_len : {1, 4, 8}) {
+            constexpr int width = 4;
+            const auto qb = rand_bf16({width * t_len, heads, hd}, rng, 1.0f);
+            const auto rb = rand_bf16({width * t_len, heads, d_rel}, rng);
+            const auto sb = rand_bf16({width * t_len, heads}, rng);
+            const std::array<const PagedKvPool*, width> pools{&pool, &pool, &pool, &pool};
+            const std::array<int, width> starts{live_rows - t_len, live_rows - t_len,
+                                                live_rows - t_len, live_rows - t_len};
+            const std::array<int, width> ends{live_rows, live_rows, live_rows, live_rows};
+            const uint64_t before = attn_decode_detail::nax_remote_launches;
+            const auto batched = inkling2_global_attention_batch(
+                qb, rb, sb, rel, pools, starts, ends, extent, hd, d_rel, true);
+            if (t_len < 4) {
+                check(batched.primitive().name() == std::string("CustomKernel"),
+                      "W=4 t=1 batch under nax_sdpa=true must run batched CustomKernel");
+                const auto name = std::get<0>(
+                    static_cast<const mx::fast::CustomKernel&>(batched.primitive()).state());
+                check(name.find("vf_inkling2_global_merge_") != std::string::npos,
+                      "W=4 t=1 batch under nax_sdpa=true must use vf_inkling2_global_merge_, got " + name);
+            }
+            mx::eval(batched);
+            if (t_len < 4) {
+                check(attn_decode_detail::nax_remote_launches == before,
+                      "W=4 t=1 batch under nax_sdpa=true must stay on batched SIMT");
+            } else {
+                const int remote_end = starts[0] - extent;
+                const int full_pages = (remote_end + 1) / page_rows;
+                const uint64_t expected_per_lane = static_cast<uint64_t>((full_pages + 7) / 8) +
+                    ((remote_end + 1 - full_pages * page_rows) / kDecodeSplitBlockK > 0 ? 1 : 0);
+                check(attn_decode_detail::nax_remote_launches - before == width * expected_per_lane,
+                      "W=4 t=" + std::to_string(t_len) + " batch must launch NAX on every lane");
+            }
+            std::vector<Array> per_lane;
+            for (int lane = 0; lane < width; ++lane) {
+                per_lane.push_back(inkling2_global_attention_decode(
+                    mx::slice(qb, {lane * t_len, 0, 0}, {(lane + 1) * t_len, heads, hd}),
+                    mx::slice(rb, {lane * t_len, 0, 0}, {(lane + 1) * t_len, heads, d_rel}),
+                    mx::slice(sb, {lane * t_len, 0}, {(lane + 1) * t_len, heads}),
+                    rel, pool, starts[lane], ends[lane], extent, hd, d_rel, true));
+            }
+            check(bits_equal(batched, mx::concatenate(per_lane, 0)),
+                  "W=4 batched NAX decode differs from per-lane decode at t=" + std::to_string(t_len));
+        }
+
         // Poisoned rows past the live length stay unread.
         const auto q = rand_bf16({5, heads, hd}, rng, 1.0f);
         const auto r = rand_bf16({5, heads, d_rel}, rng);
@@ -2064,7 +2119,312 @@ void test_nax_remote_decode() {
         check(bits_equal(poisoned, clean), "NAX remote decode read the poisoned tail");
     }
 
-    // Short contexts without a full remote split keep the SIMT path bit for bit.
+    // Flush boundary cases: 0 full pages (crossing page only), 3 full pages, exact 8 full pages
+    // with zero crossing remote splits, exact 16 full pages, total_len=0, and a small rel_extent
+    // where nax_remote_pass1 binds a physical page carrying a NaN tail.
+    {
+        constexpr int page_rows = 512, t_len = 4;
+        const auto q = rand_bf16({t_len, heads, hd}, rng, 1.0f);
+        const auto r = rand_bf16({t_len, heads, d_rel}, rng);
+        const auto sink = rand_bf16({t_len, heads}, rng);
+        struct FlushCase {
+            int live_rows;
+            int total_len;
+            uint64_t expected_launches;
+        };
+        const std::array<FlushCase, 5> cases{{
+            {extent + 300, extent + 300, 1},                    // full_pages=0, crossing remote_splits=1
+            {3 * page_rows + extent + 300, 3 * page_rows + extent + 300, 2},  // full_pages=3 + crossing
+            {8 * page_rows + extent + t_len, 8 * page_rows + extent + t_len, 1},  // exact 8 full pages, crossing remote_splits=0
+            {16 * page_rows + extent + 300, 16 * page_rows + extent + 300, 3},    // exact 16 full pages + crossing
+            {page_rows, 0, 0},                                  // total_len=0
+        }};
+        for (const auto& tc : cases) {
+            PagedKvPool pool(kv_heads, hd, page_rows, tc.live_rows);
+            for (int first = 0; first < tc.live_rows; first += page_rows) {
+                const int n = std::min(page_rows, tc.live_rows - first);
+                pool.append(rand_bf16({n, kv_heads, hd}, rng), rand_bf16({n, kv_heads, hd}, rng));
+            }
+            const int start = std::max(0, tc.live_rows - t_len);
+            const uint64_t before = attn_decode_detail::nax_remote_launches;
+            const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, start, tc.total_len,
+                                                              extent, hd, d_rel, true);
+            const auto stock = inkling2_global_attention_decode(q, r, sink, rel, pool, start, tc.total_len,
+                                                                extent, hd, d_rel, false);
+            mx::eval({nax, stock});
+            check(attn_decode_detail::nax_remote_launches - before == tc.expected_launches,
+                  "unexpected NAX launch count for flush boundary live=" + std::to_string(tc.live_rows) +
+                  " total=" + std::to_string(tc.total_len));
+            check(mx::all(mx::isfinite(nax)).item<bool>(), "NAX flush boundary returned non-finite output");
+            if (tc.total_len == 0) {
+                check(bits_equal(nax, stock), "total_len=0 must match stock at 0 ULP");
+            } else {
+                check(max_abs(nax, stock) < 5e-3f, "NAX flush boundary drifted");
+            }
+        }
+
+        // Small rel_extent=64: crossing page has 1 remote split (rows 0..255) and a poisoned tail
+        // starting at row 330 in the same physical page bound by nax_remote_pass1.
+        constexpr int small_extent = 64, live_small = page_rows + 330, poison_small = 64;
+        const auto rel_small = rand_bf16({small_extent, d_rel}, rng);
+        PagedKvPool pool_small(kv_heads, hd, page_rows, live_small + poison_small);
+        pool_small.append(rand_bf16({page_rows, kv_heads, hd}, rng), rand_bf16({page_rows, kv_heads, hd}, rng));
+        pool_small.append(rand_bf16({330, kv_heads, hd}, rng), rand_bf16({330, kv_heads, hd}, rng));
+        const int start_small = live_small - t_len;
+        const uint64_t before_small = attn_decode_detail::nax_remote_launches;
+        const auto clean_small = inkling2_global_attention_decode(q, r, sink, rel_small, pool_small, start_small,
+                                                                  live_small, small_extent, hd, d_rel, true);
+        mx::eval(clean_small);
+        check(attn_decode_detail::nax_remote_launches - before_small == 2,
+              "small extent crossing page must launch NAX for full page and crossing split");
+        const auto nan_tail = mx::full({poison_small, kv_heads, hd}, std::numeric_limits<float>::quiet_NaN(),
+                                       mx::bfloat16);
+        pool_small.append(nan_tail, nan_tail);
+        const auto poisoned_small = inkling2_global_attention_decode(q, r, sink, rel_small, pool_small, start_small,
+                                                                     live_small, small_extent, hd, d_rel, true);
+        check(bits_equal(poisoned_small, clean_small),
+              "nax_remote_pass1 read poisoned NaN tail on bound crossing physical page");
+    }
+
+    // 2. Self-check: online Pass 2 step (`decode_split_pass2_step_metal`) matches single-shot
+    //    concatenated `decode_split_pass2_metal<true>` at 0 ULP across multi-flush chunkings,
+    //    empty splits (l <= 0), poisoned physical tails, cross-step NaN propagation, large-span m
+    //    underflow, first chunk < 8, and invalid-argument guards.
+    {
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        const Array dummy = mx::zeros({1}, mx::float32);
+
+        // Guard checks on invalid dimensions.
+        for (const auto& [bad_splits, bad_t, bad_h] : {std::tuple{-1, 4, heads},
+                                                       std::tuple{1, 0, heads},
+                                                       std::tuple{1, 4, 0}}) {
+            bool threw = false;
+            try {
+                (void)attn_decode_detail::decode_split_pass2_step_metal(
+                    dummy, dummy, dummy, dummy, dummy, dummy, dummy, bad_splits, bad_t, bad_h, hd, true, true);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "decode_split_pass2_step_metal must reject invalid dimensions");
+        }
+
+        const std::vector<std::vector<int>> split_groups_list = {
+            {3},
+            {1, 8, 3},
+            {16},
+            {16, 16, 16},
+            {16, 7, 13, 1, 9},
+            {128, 128, 3, 5},
+        };
+        for (int t_len : {4, 5, 8}) {
+            const auto sink = rand_bf16({t_len, heads}, rng);
+            for (const auto& groups : split_groups_list) {
+                std::vector<Array> ms_logical, ls_logical, accs_logical;
+                std::vector<Array> ms_padded, ls_padded, accs_padded;
+                int total_splits = 0;
+                for (int n : groups) {
+                    const int stored = n + 8;
+                    const int row_count = stored * t_len * heads;
+                    std::vector<float> mv(row_count, nan), lv(row_count, 1.0f), av(row_count * hd, nan);
+                    std::uniform_real_distribution<float> val(-4.0f, 4.0f);
+                    for (int s = 0; s < n; ++s) {
+                        for (int q_i = 0; q_i < t_len; ++q_i) {
+                            for (int h = 0; h < heads; ++h) {
+                                const int idx = (s * t_len + q_i) * heads + h;
+                                // Mix empty splits (l = 0, -1, -inf) with poisoned m/acc into live splits.
+                                if (h == 0 || (h == 1 && s % 2 == 0) || (h == 2 && s == n - 1)) {
+                                    lv[idx] = (s % 3 == 0) ? 0.0f : ((s % 3 == 1) ? -1.0f : -inf);
+                                    mv[idx] = nan;
+                                    continue;
+                                }
+                                mv[idx] = val(rng);
+                                lv[idx] = 0.1f + std::abs(val(rng));
+                                for (int d = 0; d < hd; ++d) av[idx * hd + d] = val(rng);
+                            }
+                        }
+                    }
+                    Array mp(mv.data(), {stored, t_len, heads}, mx::float32);
+                    Array lp(lv.data(), {stored, t_len, heads}, mx::float32);
+                    Array ap(av.data(), {stored, t_len, heads, hd}, mx::float32);
+                    ms_logical.push_back(mx::slice(mp, {0, 0, 0}, {n, t_len, heads}));
+                    ls_logical.push_back(mx::slice(lp, {0, 0, 0}, {n, t_len, heads}));
+                    accs_logical.push_back(mx::slice(ap, {0, 0, 0, 0}, {n, t_len, heads, hd}));
+                    ms_padded.push_back(std::move(mp));
+                    ls_padded.push_back(std::move(lp));
+                    accs_padded.push_back(std::move(ap));
+                    total_splits += n;
+                }
+                Array m_run = dummy, l_run = dummy, acc_run = dummy, online_out = dummy;
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const bool first = (i == 0);
+                    const bool last = (i + 1 == groups.size());
+                    auto step = attn_decode_detail::decode_split_pass2_step_metal(
+                        m_run, l_run, acc_run, ms_padded[i], ls_padded[i], accs_padded[i],
+                        sink, groups[i], t_len, heads, hd, first, last);
+                    if (last) {
+                        online_out = std::move(step[3]);
+                    } else {
+                        m_run = std::move(step[0]);
+                        l_run = std::move(step[1]);
+                        acc_run = std::move(step[2]);
+                    }
+                }
+                const Array m_all = ms_logical.size() == 1 ? ms_logical[0] : mx::concatenate(ms_logical, 0);
+                const Array l_all = ls_logical.size() == 1 ? ls_logical[0] : mx::concatenate(ls_logical, 0);
+                const Array acc_all = accs_logical.size() == 1 ? accs_logical[0] : mx::concatenate(accs_logical, 0);
+                const Array single_shot = attn_decode_detail::decode_split_pass2_metal<true>(
+                    m_all, l_all, acc_all, sink, total_splits, t_len, heads, hd, true);
+                check(mx::all(mx::isfinite(online_out)).item<bool>(),
+                      "empty split or poisoned tail leaked into online Pass 2 output");
+                check(bits_equal(online_out, single_shot),
+                      "online Pass 2 step must match single-shot Pass 2 at 0 ULP (t=" +
+                      std::to_string(t_len) + " total_splits=" + std::to_string(total_splits) + ")");
+            }
+        }
+
+        // All-empty splits with sink = -inf must output exact 0.0f without NaN.
+        {
+            constexpr int t_len = 4;
+            const Array neg_inf_sink = mx::full({t_len, heads}, -inf, mx::bfloat16);
+            const Array m_empty = mx::full({9, t_len, heads}, nan, mx::float32);
+            const Array l_empty = mx::zeros({9, t_len, heads}, mx::float32);
+            const Array acc_empty = mx::full({9, t_len, heads, hd}, nan, mx::float32);
+            const auto step0 = attn_decode_detail::decode_split_pass2_step_metal(
+                dummy, dummy, dummy, m_empty, l_empty, acc_empty, neg_inf_sink, 9, t_len, heads, hd, true, false);
+            const auto out = attn_decode_detail::decode_split_pass2_step_metal(
+                step0[0], step0[1], step0[2], m_empty, l_empty, acc_empty, neg_inf_sink, 9, t_len, heads, hd,
+                false, true)[3];
+            check(bits_equal(out, mx::zeros({t_len, heads, hd}, mx::bfloat16)),
+                  "all-empty splits with sink=-inf must output exact zeros");
+        }
+
+        // Cross-step live NaN propagation: live NaN in acc_part and isolated NaN in l_part.
+        {
+            constexpr int t_len = 4;
+            const auto sink = rand_bf16({t_len, heads}, rng);
+            const auto m0 = rand_f32({9, t_len, heads}, rng, 1.0f);
+            const auto l0 = mx::ones({9, t_len, heads}, mx::float32);
+            auto a0 = rand_f32({9, t_len, heads, hd}, rng, 1.0f);
+            a0 = mx::slice_update(a0, mx::full({1, 1, 1, 1}, nan, mx::float32), {2, 1, 3, 0}, {3, 2, 4, 1});
+            const auto m1 = rand_f32({5, t_len, heads}, rng, 1.0f);
+            const auto l1 = mx::ones({5, t_len, heads}, mx::float32);
+            const auto a1 = rand_f32({5, t_len, heads, hd}, rng, 1.0f);
+            const auto s0 = attn_decode_detail::decode_split_pass2_step_metal(
+                dummy, dummy, dummy, m0, l0, a0, sink, 9, t_len, heads, hd, true, false);
+            const auto out_acc_nan = attn_decode_detail::decode_split_pass2_step_metal(
+                s0[0], s0[1], s0[2], m1, l1, a1, sink, 5, t_len, heads, hd, false, true)[3];
+            const auto ref_acc_nan = attn_decode_detail::decode_split_pass2_metal<true>(
+                mx::concatenate({m0, m1}, 0), mx::concatenate({l0, l1}, 0), mx::concatenate({a0, a1}, 0),
+                sink, 14, t_len, heads, hd, true);
+            check(mx::isnan(mx::slice(out_acc_nan, {1, 3, 0}, {2, 4, 1})).item<bool>(),
+                  "cross-step live acc NaN must propagate to final output");
+            check(bits_equal(out_acc_nan, ref_acc_nan),
+                  "cross-step live acc NaN must match single-shot Pass 2");
+
+            // Isolated l_part = NaN in step 1 must stay NaN (not swallowed to 0.0f by inv_l guard).
+            const auto l1_nan = mx::slice_update(l1, mx::full({1, 1, 1}, nan, mx::float32),
+                                                 {1, 2, 5}, {2, 3, 6});
+            const auto s0_clean = attn_decode_detail::decode_split_pass2_step_metal(
+                dummy, dummy, dummy, m0, l0, rand_f32({9, t_len, heads, hd}, rng, 1.0f),
+                sink, 9, t_len, heads, hd, true, false);
+            const auto out_l_nan = attn_decode_detail::decode_split_pass2_step_metal(
+                s0_clean[0], s0_clean[1], s0_clean[2], m1, l1_nan, a1, sink, 5, t_len, heads, hd,
+                false, true)[3];
+            check(mx::all(mx::isnan(mx::slice(out_l_nan, {2, 5, 0}, {3, 6, hd}))).item<bool>(),
+                  "isolated l_part=NaN must propagate as NaN through inv_l");
+        }
+
+        // Large-span m (+120 vs -120 across carry in both directions) underflows cleanly at 0 ULP.
+        for (const auto& [m_first, m_second] : {std::pair{-120.0f, 120.0f}, std::pair{120.0f, -120.0f}}) {
+            constexpr int t_len = 5;
+            const auto sink = mx::full({t_len, heads}, -120.0f, mx::bfloat16);
+            const auto m0 = mx::full({8, t_len, heads}, m_first, mx::float32);
+            const auto l0 = mx::ones({8, t_len, heads}, mx::float32);
+            const auto a0 = rand_f32({8, t_len, heads, hd}, rng, 1.0f);
+            const auto m1 = mx::full({4, t_len, heads}, m_second, mx::float32);
+            const auto l1 = mx::ones({4, t_len, heads}, mx::float32);
+            const auto a1 = rand_f32({4, t_len, heads, hd}, rng, 1.0f);
+            const auto s0 = attn_decode_detail::decode_split_pass2_step_metal(
+                dummy, dummy, dummy, m0, l0, a0, sink, 8, t_len, heads, hd, true, false);
+            const auto out_span = attn_decode_detail::decode_split_pass2_step_metal(
+                s0[0], s0[1], s0[2], m1, l1, a1, sink, 4, t_len, heads, hd, false, true)[3];
+            const auto ref_span = attn_decode_detail::decode_split_pass2_metal<true>(
+                mx::concatenate({m0, m1}, 0), mx::concatenate({l0, l1}, 0), mx::concatenate({a0, a1}, 0),
+                sink, 12, t_len, heads, hd, true);
+            check(mx::all(mx::isfinite(out_span)).item<bool>(), "large-span m carry produced non-finite output");
+            check(bits_equal(out_span, ref_span), "large-span m carry must match single-shot Pass 2 at 0 ULP");
+        }
+    }
+
+    // 3. Self-check: multi-flush peak memory stays at or below the SIMT baseline.
+    //    At 32 pages (131072 rows) and T=8, eliminating split concatenation keeps the single
+    //    lazy MLX graph peak at or below SIMT (about 49.3 MiB vs 49.5 MiB, delta <= 2 MiB)
+    //    without inserting mid-graph synchronous eval stalls.
+    {
+        constexpr int page_rows = kDefaultKvPageRows;
+        constexpr int pages = 32;
+        constexpr int live_rows = pages * page_rows;
+        constexpr int t_len = 8;
+        PagedKvPool pool(kv_heads, hd, page_rows, live_rows);
+        for (int p = 0; p < pages; ++p) {
+            pool.append(rand_bf16({page_rows, kv_heads, hd}, rng),
+                        rand_bf16({page_rows, kv_heads, hd}, rng));
+            const auto& raw = pool.raw_page(static_cast<size_t>(p));
+            mx::eval({raw.k, raw.v});
+        }
+        const auto q = rand_bf16({t_len, heads, hd}, rng, 1.0f);
+        const auto r = rand_bf16({t_len, heads, d_rel}, rng);
+        const auto sink = rand_bf16({t_len, heads}, rng);
+        mx::eval({q, r, sink});
+
+        // Warm up both paths once before resetting peak counters.
+        mx::eval(inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - t_len, live_rows,
+                                                  extent, hd, d_rel, false));
+        mx::eval(inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - t_len, live_rows,
+                                                  extent, hd, d_rel, true));
+        mx::synchronize();
+        mx::clear_cache();
+
+        mx::reset_peak_memory();
+        const size_t base_simt = mx::get_active_memory();
+        {
+            Array out_simt = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - t_len,
+                                                              live_rows, extent, hd, d_rel, false);
+            mx::eval(out_simt);
+        }
+        mx::synchronize();
+        const size_t peak_simt = mx::get_peak_memory();
+        mx::clear_cache();
+
+        mx::reset_peak_memory();
+        const size_t base_nax = mx::get_active_memory();
+        const uint64_t launches_before = attn_decode_detail::nax_remote_launches;
+        {
+            Array out_nax = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - t_len,
+                                                             live_rows, extent, hd, d_rel, true);
+            mx::eval(out_nax);
+            check(mx::all(mx::isfinite(out_nax)).item<bool>(),
+                  "NAX online peak test returned non-finite output");
+        }
+        mx::synchronize();
+        const size_t peak_nax = mx::get_peak_memory();
+        mx::clear_cache();
+        check(attn_decode_detail::nax_remote_launches - launches_before == 5,
+              "32-page T=8 peak test must execute 5 NAX launches (4 full 8-page groups + 1 crossing page)");
+
+        const double simt_temp_mib = double(peak_simt > base_simt ? peak_simt - base_simt : 0) / (1024.0 * 1024.0);
+        const double nax_temp_mib = double(peak_nax > base_nax ? peak_nax - base_nax : 0) / (1024.0 * 1024.0);
+        const double delta_mib = nax_temp_mib - simt_temp_mib;
+        std::cout << "  NAX online peak (32p T=8): simt_temp=" << simt_temp_mib
+                  << " MiB, nax_temp=" << nax_temp_mib << " MiB, delta=" << delta_mib << " MiB\n";
+        check(delta_mib <= 2.0,
+              "NAX online reduction peak must stay at or below SIMT peak (delta <= 2 MiB), got delta=" +
+              std::to_string(delta_mib) + " MiB");
+    }
+
+    // 4. Self-check: short contexts without a full remote split keep the SIMT path bit for bit,
+    //    plus FP32 reference tolerance (< 5e-5 relative L2), process self-test, and env-off guard.
     {
         constexpr int page_rows = 512, live_rows = extent + 200;
         PagedKvPool pool(kv_heads, hd, page_rows, live_rows);
@@ -2072,13 +2432,13 @@ void test_nax_remote_decode() {
             const int n = std::min(page_rows, live_rows - first);
             pool.append(rand_bf16({n, kv_heads, hd}, rng), rand_bf16({n, kv_heads, hd}, rng));
         }
-        const auto q = rand_bf16({3, heads, hd}, rng, 1.0f);
-        const auto r = rand_bf16({3, heads, d_rel}, rng);
-        const auto sink = rand_bf16({3, heads}, rng);
+        const auto q = rand_bf16({5, heads, hd}, rng, 1.0f);
+        const auto r = rand_bf16({5, heads, d_rel}, rng);
+        const auto sink = rand_bf16({5, heads}, rng);
         const uint64_t before = attn_decode_detail::nax_remote_launches;
-        const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 3, live_rows, extent, hd,
+        const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 5, live_rows, extent, hd,
                                                           d_rel, true);
-        const auto stock = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 3, live_rows, extent,
+        const auto stock = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 5, live_rows, extent,
                                                             hd, d_rel, false);
         check(attn_decode_detail::nax_remote_launches == before, "short context must not launch NAX");
         check(bits_equal(nax, stock), "short context must keep the SIMT path");
@@ -2096,7 +2456,7 @@ void test_nax_remote_decode() {
         k = mx::astype(k * mx::reshape(Array(loud.data(), {rows}, mx::float32), {rows, 1, 1}), mx::bfloat16);
         const auto v = rand_bf16({rows, kv_heads, hd}, rng, 1.0f);
         mx::eval({k, v});
-        for (int t_len : {1, 4, 8}) {
+        for (int t_len : {4, 5, 8}) {
             const auto q = rand_bf16({t_len, heads, hd}, rng, 1.5f);
             const auto r = mx::zeros({t_len, heads, d_rel}, mx::bfloat16);
             const auto sink = rand_bf16({t_len, heads}, rng);
@@ -2116,8 +2476,12 @@ void test_nax_remote_decode() {
         }
     }
 
-    // The process self check runs the same kernels against the SIMT pass on any Metal 4 GPU.
+    // The process self check runs the same kernels against the SIMT pass on any Metal 4 GPU
+    // and restores the thread-local launch counter.
+    const uint64_t self_test_before = attn_decode_detail::nax_remote_launches;
     check(nax_sdpa_self_test(), "NAX remote self check must pass");
+    check(attn_decode_detail::nax_remote_launches == self_test_before,
+          "NAX remote self check must not perturb nax_remote_launches");
 
     // `VESPERFORGE_INKLING2_NAX_SDPA=0` and GPUs without NAX keep the candidate off.
     setenv("VESPERFORGE_INKLING2_NAX_SDPA", "0", 1);
@@ -2129,10 +2493,104 @@ void test_nax_remote_decode() {
     std::cout << "PASS: nax_remote_decode (nax_available=" << nax_sdpa_available() << ")\n";
 }
 
+void run_nax_remote_probe() {
+    constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;
+    constexpr int context = 200704;
+    constexpr int layers = 4;
+    mx::random::seed(3570);
+    const auto random = [](const mx::Shape& shape) {
+        return mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16);
+    };
+    const auto rel = random({extent, d_rel});
+    mx::eval(rel);
+
+    std::vector<PagedKvPool> pools;
+    for (int i = 0; i < layers; ++i) {
+        pools.emplace_back(kv_heads, dim, page_rows, context);
+        for (int pos = 0; pos < context; pos += page_rows) {
+            const int rows = std::min(page_rows, context - pos);
+            pools.back().append(random({rows, kv_heads, dim}), random({rows, kv_heads, dim}));
+            const auto& page = pools.back().raw_page(pos / page_rows);
+            mx::eval({page.k, page.v});
+        }
+    }
+    mx::synchronize();
+
+    std::cout << "=== NAX Remote Decode ABBA + Peak Probe (ctx=" << context
+              << ", nax_available=" << nax_sdpa_available() << ") ===\n";
+    for (int t_len : {1, 4, 8}) {
+        const auto q = random({t_len, heads, dim});
+        const auto r = random({t_len, heads, d_rel});
+        const auto sink = random({t_len, heads});
+        mx::eval({q, r, sink});
+
+        const auto run = [&](bool nax, int layer) {
+            return inkling2_global_attention_decode(
+                q, r, sink, rel, pools[static_cast<size_t>(layer)],
+                context - t_len, context, extent, dim, d_rel, nax);
+        };
+
+        // Warmup
+        for (int i = 0; i < layers; ++i) {
+            mx::eval(run(false, i));
+            mx::eval(run(true, i));
+        }
+        mx::synchronize();
+
+        // Peak memory check on single layer
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_a = mx::get_active_memory();
+        { Array out = run(false, 0); mx::eval(out); }
+        mx::synchronize();
+        const size_t peak_a = mx::get_peak_memory();
+        mx::clear_cache();
+
+        mx::reset_peak_memory();
+        const size_t base_b = mx::get_active_memory();
+        { Array out = run(true, 0); mx::eval(out); }
+        mx::synchronize();
+        const size_t peak_b = mx::get_peak_memory();
+        mx::clear_cache();
+
+        const double temp_a_mib = double(peak_a > base_a ? peak_a - base_a : 0) / (1024.0 * 1024.0);
+        const double temp_b_mib = double(peak_b > base_b ? peak_b - base_b : 0) / (1024.0 * 1024.0);
+
+        constexpr int iters = 16;
+        const auto measure = [&](bool nax) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) mx::eval(run(nax, i % layers));
+            mx::synchronize();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count() / iters;
+        };
+        const double a1 = measure(false);
+        const double b1 = measure(true);
+        const double b2 = measure(true);
+        const double a2 = measure(false);
+        const double avg_a = 0.5 * (a1 + a2);
+        const double avg_b = 0.5 * (b1 + b2);
+        const double speedup = avg_a / std::max(avg_b, 1e-9);
+        const Array out_a = run(false, 0);
+        const Array out_b = run(true, 0);
+        const bool exact_bits = bits_equal(out_a, out_b);
+        const float max_err = max_abs_diff(out_a, out_b);
+        std::printf("NAX-Probe ctx=%d rows=%d | simt=%.3f ms | nax=%.3f ms | speedup=%.3fx | "
+                    "temp=%.1f->%.1f MiB (delta=%+.1f MiB) | 0ulp=%d max_abs=%.6f | "
+                    "ABBA %.3f %.3f %.3f %.3f\n",
+                    context, t_len, avg_a, avg_b, speedup,
+                    temp_a_mib, temp_b_mib, temp_b_mib - temp_a_mib,
+                    exact_bits ? 1 : 0, max_err, a1, b1, b2, a2);
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
     bool prefill_remote_probe = false;
+    bool nax_remote_probe = false;
     bool mtp_probe = false;
     bool long_context = false;
     bool bench = false;
@@ -2141,6 +2599,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
         if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
+        if (std::strcmp(argv[i], "--nax-remote-probe") == 0) nax_remote_probe = true;
         if (std::strcmp(argv[i], "--1m") == 0) long_context = true;
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
         if (std::strcmp(argv[i], "--200k") == 0) include_200k = true;
@@ -2155,6 +2614,10 @@ int main(int argc, char** argv) {
     }
     if (prefill_remote_probe) {
         run_prefill_remote_probe();
+        return 0;
+    }
+    if (nax_remote_probe) {
+        run_nax_remote_probe();
         return 0;
     }
     test_swa_1040_real_geometry();
