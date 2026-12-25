@@ -28,7 +28,8 @@ using WeightFormat = vf::bailing::WeightFormat;
 
 inline bool ernie55_fused_ops_enabled() {
     // VESPERFORGE_ERNIE55_FUSED_OPS=0 disables fused VHA, Q RMSNorm+RoPE,
-    // gate sigmoid multiply, tiled mHC prefill, and post-combine add2 kernels.
+    // gate sigmoid multiply, tiled mHC prefill, decode mHC projection and
+    // rinv+sinkhorn, and post-combine add2 kernels.
     const char* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_OPS");
     return value == nullptr || std::string_view(value) != "0";
 }
@@ -543,6 +544,10 @@ struct MhcWeights {
     Array alpha_post;                  // F32 [1]
     Array alpha_res;                   // F32 [1]
     Array bias;                        // F32 [(2 + hc_mult) * hc_mult]
+    std::optional<Array> alpha_pre_f32;
+    std::optional<Array> alpha_post_f32;
+    std::optional<Array> alpha_res_f32;
+    std::optional<Array> bias_f32;
 
     MhcWeights()
         : mapping_proj(Array(0.0f)),
@@ -552,15 +557,36 @@ struct MhcWeights {
           bias(Array(0.0f)) {}
 
     void pretranspose(std::vector<Array>& roots) {
-        if (mapping_proj_t) return;
-        mapping_proj_t = mx::contiguous(mx::transpose(mx::astype(mapping_proj, mx::float32)));
-        roots.push_back(*mapping_proj_t);
+        if (!mapping_proj_t) {
+            mapping_proj_t = mx::contiguous(mx::transpose(mx::astype(mapping_proj, mx::float32)));
+            roots.push_back(*mapping_proj_t);
+        }
+        if (!alpha_pre_f32) {
+            alpha_pre_f32 = mx::contiguous(mx::reshape(mx::astype(alpha_pre, mx::float32), {1}));
+            roots.push_back(*alpha_pre_f32);
+        }
+        if (!alpha_post_f32) {
+            alpha_post_f32 = mx::contiguous(mx::reshape(mx::astype(alpha_post, mx::float32), {1}));
+            roots.push_back(*alpha_post_f32);
+        }
+        if (!alpha_res_f32) {
+            alpha_res_f32 = mx::contiguous(mx::reshape(mx::astype(alpha_res, mx::float32), {1}));
+            roots.push_back(*alpha_res_f32);
+        }
+        if (!bias_f32) {
+            bias_f32 = mx::contiguous(
+                mx::reshape(mx::astype(bias, mx::float32), {static_cast<int>(bias.size())}));
+            roots.push_back(*bias_f32);
+        }
     }
 
     size_t nbytes() const {
         const size_t proj_bytes = mapping_proj_t ? mapping_proj_t->nbytes() : mapping_proj.nbytes();
-        return proj_bytes + alpha_pre.nbytes() + alpha_post.nbytes() +
-               alpha_res.nbytes() + bias.nbytes();
+        const size_t ap_bytes = alpha_pre_f32 ? alpha_pre_f32->nbytes() : alpha_pre.nbytes();
+        const size_t aq_bytes = alpha_post_f32 ? alpha_post_f32->nbytes() : alpha_post.nbytes();
+        const size_t ar_bytes = alpha_res_f32 ? alpha_res_f32->nbytes() : alpha_res.nbytes();
+        const size_t b_bytes = bias_f32 ? bias_f32->nbytes() : bias.nbytes();
+        return proj_bytes + ap_bytes + aq_bytes + ar_bytes + b_bytes;
     }
 };
 

@@ -115,6 +115,22 @@ inline constexpr char kMhcSinkhornBody[] = R"metal(
         }
         )metal";
 
+inline Array mhc_alpha_f32(const std::optional<Array>& cached, const Array& raw) {
+    if (cached && cached->dtype() == mx::float32 && cached->ndim() == 1 &&
+        cached->shape(0) == 1 && cached->flags().row_contiguous) {
+        return *cached;
+    }
+    return mx::contiguous(mx::reshape(mx::astype(raw, mx::float32), {1}));
+}
+
+inline Array mhc_bias_f32(const std::optional<Array>& cached, const Array& raw, int mix_hc) {
+    if (cached && cached->dtype() == mx::float32 && cached->ndim() == 1 &&
+        cached->shape(0) == mix_hc && cached->flags().row_contiguous) {
+        return *cached;
+    }
+    return mx::contiguous(mx::reshape(mx::astype(raw, mx::float32), {mix_hc}));
+}
+
 // GPU Metal kernel for ERNIE 5.5 mHC split + Sinkhorn-20.
 // Input proj is [N, (2 + HC) * HC] FP32 and r_inv is 1 / (sqrt(mean(v^2)) + hc_eps).
 inline MhcMixes mhc_split_sinkhorn(const Array& proj,
@@ -124,13 +140,20 @@ inline MhcMixes mhc_split_sinkhorn(const Array& proj,
                                    const Ernie55Config& cfg) {
     const int hc = cfg.hc_mult;
     const int mix_hc = cfg.mhc_proj_dim();
-    auto proj_c = mx::contiguous(proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32));
+    if (n == 0) {
+        return {mx::zeros({0, hc}, mx::float32),
+                mx::zeros({0, hc}, mx::float32),
+                mx::zeros({0, hc, hc}, mx::float32)};
+    }
+    auto proj_c = (proj.dtype() == mx::float32 && proj.flags().row_contiguous)
+        ? proj
+        : mx::contiguous(proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32));
     auto r_c = mx::contiguous(mx::reshape(
         r_inv.dtype() == mx::float32 ? r_inv : mx::astype(r_inv, mx::float32), {n}));
-    auto a_pre = mx::contiguous(mx::reshape(mx::astype(w.alpha_pre, mx::float32), {1}));
-    auto a_post = mx::contiguous(mx::reshape(mx::astype(w.alpha_post, mx::float32), {1}));
-    auto a_res = mx::contiguous(mx::reshape(mx::astype(w.alpha_res, mx::float32), {1}));
-    auto bias_c = mx::contiguous(mx::reshape(mx::astype(w.bias, mx::float32), {mix_hc}));
+    auto a_pre = mhc_alpha_f32(w.alpha_pre_f32, w.alpha_pre);
+    auto a_post = mhc_alpha_f32(w.alpha_post_f32, w.alpha_post);
+    auto a_res = mhc_alpha_f32(w.alpha_res_f32, w.alpha_res);
+    auto bias_c = mhc_bias_f32(w.bias_f32, w.bias, mix_hc);
 
     if (mx::default_device() != mx::Device::gpu) {
         const auto normalized = mx::multiply(proj_c, mx::reshape(r_c, {n, 1}));
@@ -382,10 +405,11 @@ inline MhcMixes mhc_compute_mixes_prefill(const Array& x, const MhcWeights& w,
         )metal") + kMhcSinkhornBody, kErnieQuadIoHeader);
     const int n = x.shape(0);
     auto res = kernel(
-        {x, *w.mapping_proj_t, mx::reshape(mx::astype(w.alpha_pre, mx::float32), {1}),
-         mx::reshape(mx::astype(w.alpha_post, mx::float32), {1}),
-         mx::reshape(mx::astype(w.alpha_res, mx::float32), {1}),
-         mx::reshape(mx::astype(w.bias, mx::float32), {24}), Array(cfg.hc_eps, mx::float32)},
+        {x, *w.mapping_proj_t,
+         mhc_alpha_f32(w.alpha_pre_f32, w.alpha_pre),
+         mhc_alpha_f32(w.alpha_post_f32, w.alpha_post),
+         mhc_alpha_f32(w.alpha_res_f32, w.alpha_res),
+         mhc_bias_f32(w.bias_f32, w.bias, 24), Array(cfg.hc_eps, mx::float32)},
         {{n, 4}, {n, 4}, {n, 4, 4}}, {mx::float32, mx::float32, mx::float32},
         {n * 256, 1, 1}, {256, 1, 1}, {{"HC", 4}, {"MIX_HC", 24}, {"ITERS", cfg.hc_sinkhorn_iters}},
         std::nullopt, false, {});
@@ -495,16 +519,221 @@ inline MhcMixes mhc_compute_mixes_prefill_bm8(const Array& x, const MhcWeights& 
     const int n_tgs = (n + kBm - 1) / kBm;
     auto res = kernel(
         {mx::contiguous(x), mx::contiguous(*w.mapping_proj_t),
-         mx::reshape(mx::astype(w.alpha_pre, mx::float32), {1}),
-         mx::reshape(mx::astype(w.alpha_post, mx::float32), {1}),
-         mx::reshape(mx::astype(w.alpha_res, mx::float32), {1}),
-         mx::reshape(mx::astype(w.bias, mx::float32), {24}), Array(cfg.hc_eps, mx::float32)},
+         mhc_alpha_f32(w.alpha_pre_f32, w.alpha_pre),
+         mhc_alpha_f32(w.alpha_post_f32, w.alpha_post),
+         mhc_alpha_f32(w.alpha_res_f32, w.alpha_res),
+         mhc_bias_f32(w.bias_f32, w.bias, 24), Array(cfg.hc_eps, mx::float32)},
         {{n, 4}, {n, 4}, {n, 4, 4}}, {mx::float32, mx::float32, mx::float32},
         {n_tgs * 256, 1, 1}, {256, 1, 1},
         {{"HC", 4}, {"MIX_HC", 24}, {"ITERS", cfg.hc_sinkhorn_iters}, {"BM", kBm}},
         std::nullopt, false, {});
     ++mhc_prefill_bm8_dispatches;
     return {res[0], res[1], res[2]};
+}
+
+inline thread_local uint64_t mhc_proj_exact_dispatches = 0;
+inline thread_local uint64_t mhc_rinv_sinkhorn_dispatches = 0;
+
+// Row-exact mHC projection [n, K] -> [n, mix_hc] (n <= 32) without host dims allocation.
+// For n <= 8, uses register-only KU=4 unrolling (SG=2, single weight pass); for n in [9, 32],
+// uses balanced row tiles (LANES=9/12, SG=2) to avoid register spill while preserving the
+// exact lid*4 stride-128 reduction order of dense_linear_exact_metal at 0 ULP.
+inline Array mhc_proj_exact_metal(const Array& x, const Array& w) {
+    static const auto small_kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_proj_exact_small", {"x", "w"}, {"y"},
+        R"metal(
+        const int n_out = w_shape[0];
+        const int k_in = x_shape[1];
+        const int m_rows = x_shape[0];
+        const int lid = int(thread_index_in_simdgroup);
+        const int row = int(threadgroup_position_in_grid.y) * SG +
+                        int(simdgroup_index_in_threadgroup);
+        if (row >= n_out) return;
+        const size_t k_in_sz = size_t(k_in);
+        const auto w_row = w + size_t(row) * k_in_sz;
+        float acc[ROWS];
+        #pragma unroll
+        for (int m = 0; m < ROWS; ++m) acc[m] = 0.0f;
+
+        size_t k = size_t(lid) * 4u;
+        for (; k + 384u < k_in_sz; k += 512u) {
+            const float4 wt0 = read_quad(w_row + k);
+            const float4 wt1 = read_quad(w_row + k + 128u);
+            const float4 wt2 = read_quad(w_row + k + 256u);
+            const float4 wt3 = read_quad(w_row + k + 384u);
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const int rm = FULL_ROWS ? m : min(m, m_rows - 1);
+                const auto xm = x + size_t(rm) * k_in_sz + k;
+                acc[m] = accumulate_quad(acc[m], read_quad(xm), wt0);
+                acc[m] = accumulate_quad(acc[m], read_quad(xm + 128u), wt1);
+                acc[m] = accumulate_quad(acc[m], read_quad(xm + 256u), wt2);
+                acc[m] = accumulate_quad(acc[m], read_quad(xm + 384u), wt3);
+            }
+        }
+        for (; k < k_in_sz; k += 128u) {
+            const float4 wt0 = read_quad(w_row + k);
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const int rm = FULL_ROWS ? m : min(m, m_rows - 1);
+                acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(rm) * k_in_sz + k), wt0);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < ROWS; ++m) {
+            if (FULL_ROWS || m < m_rows) {
+                const float total = simd_sum(acc[m]);
+                if (lid == 0) y[size_t(m) * size_t(n_out) + size_t(row)] = total;
+            }
+        }
+        )metal",
+        vf::bailing::dense_rows_header, true);
+
+    static const auto tiled_kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_proj_exact_tiled", {"x", "w"}, {"y"},
+        R"metal(
+        const int n_out = w_shape[0];
+        const int k_in = x_shape[1];
+        const int m_rows = x_shape[0];
+        const int lid = int(thread_index_in_simdgroup);
+        const int first = int(threadgroup_position_in_grid.x) * LANES;
+        const int row = int(threadgroup_position_in_grid.y) * SG +
+                        int(simdgroup_index_in_threadgroup);
+        if (row >= n_out) return;
+        const auto w_row = w + size_t(row) * size_t(k_in);
+        dense_rows<LANES, true, FULL_ROWS>(x, w_row, y, m_rows, n_out, k_in, first, row, lid);
+        )metal",
+        vf::bailing::dense_rows_header, true);
+
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    const int m_rows = xc.shape(0);
+    const int n_out = wc.shape(0);
+    if (m_rows == 0) {
+        return mx::zeros({0, n_out}, mx::float32);
+    }
+    constexpr int sg = 2;
+    const int64_t grid_y = ((static_cast<int64_t>(n_out) + sg - 1) / sg) * sg;
+    Array out = [&] {
+        if (m_rows <= 8) {
+            const int rows_bucket =
+                m_rows <= 1 ? 1 : m_rows <= 2 ? 2 : m_rows <= 4 ? 4 : m_rows <= 6 ? 6 : 8;
+            return small_kernel({xc, wc}, {{m_rows, n_out}}, {mx::float32},
+                                {32, static_cast<int>(grid_y), 1}, {32, sg, 1},
+                                {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", mx::float32},
+                                 {"SG", sg}, {"ROWS", rows_bucket},
+                                 {"FULL_ROWS", m_rows == rows_bucket}},
+                                std::nullopt, false, {})[0];
+        }
+        const int lanes = (m_rows <= 12) ? m_rows : (m_rows <= 18 ? 9 : 12);
+        const int64_t grid_x = 32LL * ((static_cast<int64_t>(m_rows) + lanes - 1) / lanes);
+        return tiled_kernel({xc, wc}, {{m_rows, n_out}}, {mx::float32},
+                            {static_cast<int>(grid_x), static_cast<int>(grid_y), 1}, {32, sg, 1},
+                            {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", mx::float32},
+                             {"SG", sg}, {"LANES", lanes},
+                             {"FULL_ROWS", m_rows % lanes == 0}},
+                            std::nullopt, false, {})[0];
+    }();
+    ++mhc_proj_exact_dispatches;
+    return out;
+}
+
+// Fuse BF16 width-16384 inverse norm reduction and Sinkhorn-20 into one 128-thread
+// Metal pass using a 2D grid {128, n, 1}. Preserves the exact 32-virtual-SG 4-block
+// reduction tree of mhc_bf16_rinv_16384_kernel at 0 ULP without 1024-thread TG occupancy loss.
+inline MhcMixes mhc_rinv_sinkhorn_16384_kernel(const Array& x,
+                                               const Array& proj,
+                                               const MhcWeights& w,
+                                               int n,
+                                               const Ernie55Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_rinv_sinkhorn_16384",
+        {"x", "proj", "alpha_pre", "alpha_post", "alpha_res", "bias", "eps_arr"},
+        {"pre_out", "post_out", "comb_out"},
+        std::string(R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const device bfloat16_t* x_row = x + row * 16384u;
+        threadgroup float shared_vals[32];
+        for (uint sg_v = sg; sg_v < 32u; sg_v += 4u) {
+            const size_t lid = size_t(sg_v) * 32u + size_t(lane);
+            const device bfloat16_t* xr = x_row + lid * 4u;
+            float total = 0.0f;
+            for (uint b = 0; b < 4u; ++b) {
+                const ushort4 wv = ushort4(
+                    *reinterpret_cast<device const packed_ushort4*>(xr + size_t(b) * 4096u));
+                const float4 vf = as_type<float4>(uint4(wv) << 16);
+                total += vf.x * vf.x;
+                total += vf.y * vf.y;
+                total += vf.z * vf.z;
+                total += vf.w * vf.w;
+            }
+            total = simd_sum(total);
+            if (lane == 0) {
+                shared_vals[sg_v] = total;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float sum = simd_sum(shared_vals[lane]);
+            if (lane == 0) {
+                const float eps = eps_arr;
+                const float mean_sq = sum * (1.0f / 16384.0f);
+                const float denom = metal::precise::sqrt(mean_sq) + eps;
+                const float r = 1.0f / denom;
+                const float ap = alpha_pre[0];
+                const float aq = alpha_post[0];
+                const float ar = alpha_res[0];
+                const device float* m = proj + row * MIX_HC;
+                device float* pre_t = pre_out + row * HC;
+                device float* post_t = post_out + row * HC;
+                device float* comb_t = comb_out + row * (HC * HC);
+        )metal") + kMhcSinkhornBody + R"metal(
+            }
+        }
+        )metal", "", true);
+
+    const int hc = cfg.hc_mult;
+    const int mix_hc = cfg.mhc_proj_dim();
+    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const Array proj_c = (proj.dtype() == mx::float32 && proj.flags().row_contiguous)
+        ? proj
+        : mx::contiguous(proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32));
+    const Array a_pre = mhc_alpha_f32(w.alpha_pre_f32, w.alpha_pre);
+    const Array a_post = mhc_alpha_f32(w.alpha_post_f32, w.alpha_post);
+    const Array a_res = mhc_alpha_f32(w.alpha_res_f32, w.alpha_res);
+    const Array bias_c = mhc_bias_f32(w.bias_f32, w.bias, mix_hc);
+    auto res = kernel(
+        {xc, proj_c, a_pre, a_post, a_res, bias_c, Array(cfg.hc_eps, mx::float32)},
+        {{n, hc}, {n, hc}, {n, hc, hc}},
+        {mx::float32, mx::float32, mx::float32},
+        {128, n, 1}, {128, 1, 1},
+        {{"HC", hc}, {"MIX_HC", mix_hc}, {"ITERS", cfg.hc_sinkhorn_iters}},
+        std::nullopt, false, {});
+    return {res[0], res[1], res[2]};
+}
+
+inline bool mhc_rinv_sinkhorn_16384_launches() {
+    static const bool launched = vf::launches("ERNIE 5.5 mHC rinv+sinkhorn", [] {
+        Ernie55Config probe_cfg;
+        probe_cfg.hidden_size = 4096;
+        probe_cfg.hc_mult = 4;
+        probe_cfg.hc_sinkhorn_iters = 20;
+        probe_cfg.hc_eps = 1e-6f;
+        MhcWeights pw;
+        pw.alpha_pre = mx::zeros({1}, mx::float32);
+        pw.alpha_post = mx::zeros({1}, mx::float32);
+        pw.alpha_res = mx::zeros({1}, mx::float32);
+        pw.bias = mx::zeros({24}, mx::float32);
+        auto res = mhc_rinv_sinkhorn_16384_kernel(
+            mx::zeros({1, 16384}, mx::bfloat16),
+            mx::zeros({1, 24}, mx::float32),
+            pw, 1, probe_cfg);
+        mx::eval(res.pre, res.post, res.comb);
+    });
+    return launched;
 }
 
 inline MhcMixes mhc_compute_mixes(const Array& x,
@@ -528,6 +757,12 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
         throw std::invalid_argument("mhc_compute_mixes: mapping_proj shape mismatch");
     }
 
+    if (n == 0) {
+        return {mx::zeros({0, cfg.hc_mult}, mx::float32),
+                mx::zeros({0, cfg.hc_mult}, mx::float32),
+                mx::zeros({0, cfg.hc_mult, cfg.hc_mult}, mx::float32)};
+    }
+
     const bool bf16_fused = use_fused && n > 0 && w.mapping_proj_t &&
         w.mapping_proj_t->dtype() == mx::float32 && cfg.hc_mult == 4 &&
         x.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu;
@@ -541,6 +776,19 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
 
     const bool decode_bf16 = bf16_fused && (exact_lanes || n <= 8);
     Array v = mx::reshape(decode_bf16 ? x : mx::astype(x, mx::float32), {n, k_dim});
+    if (decode_bf16 && ernie55_fused_ops_enabled()) {
+        const Array vc = v.flags().row_contiguous ? v : mx::contiguous(v);
+        Array proj = (n <= 32 && (k_dim % 4) == 0 && k_dim > 0)
+            ? mhc_proj_exact_metal(vc, *w.mapping_proj_t)
+            : mhc_project(vc, *w.mapping_proj_t, true, true);
+        if (k_dim == 16384 && mix_hc == 24 && mhc_rinv_sinkhorn_16384_launches()) {
+            MhcMixes out = mhc_rinv_sinkhorn_16384_kernel(vc, proj, w, n, cfg);
+            ++mhc_rinv_sinkhorn_dispatches;
+            return out;
+        }
+        Array r_inv = mhc_bf16_rinv(vc, cfg.hc_eps);
+        return mhc_split_sinkhorn(proj, r_inv, w, n, cfg);
+    }
     Array r_inv = decode_bf16
         ? mhc_bf16_rinv(v, cfg.hc_eps)
         : mx::reshape(mx::divide(Array(1.0f, mx::float32),

@@ -2020,6 +2020,225 @@ void test_latent_moe_wsum_fused_bf16_and_rms_norm() {
     std::cout << "PASS latent_moe_wsum_bf16 and latent_moe_wsum_rms_norm 0 ULP, guards, and edge cases\n";
 }
 
+void test_mhc_decode_proj_and_rinv_sinkhorn() {
+    check(mx::default_device() == mx::Device::gpu,
+          "mHC decode proj and rinv+sinkhorn tests require Metal GPU");
+
+    Ernie55Config cfg;
+    cfg.hidden_size = 4096;
+    cfg.hc_mult = 4;
+    cfg.hc_sinkhorn_iters = 20;
+    cfg.hc_eps = 1e-6f;
+    const int k_dim = cfg.mhc_flat_dim();
+    const int mix_hc = cfg.mhc_proj_dim();
+
+    MhcWeights w_pre;
+    w_pre.mapping_proj = make_f32({k_dim, mix_hc}, 9601u, 0.02f);
+    w_pre.alpha_pre = Array(0.31f, mx::float32);
+    w_pre.alpha_post = Array(0.27f, mx::float32);
+    w_pre.alpha_res = Array(0.43f, mx::float32);
+    w_pre.bias = make_f32({mix_hc}, 9602u, 0.17f);
+    std::vector<Array> roots;
+    w_pre.pretranspose(roots);
+    check(w_pre.mapping_proj_t.has_value() && w_pre.alpha_pre_f32.has_value() &&
+          w_pre.alpha_post_f32.has_value() && w_pre.alpha_res_f32.has_value() &&
+          w_pre.bias_f32.has_value(),
+          "MhcWeights::pretranspose must materialize FP32 alpha and bias tensors");
+    mx::eval(roots);
+
+    // Raw struct with mapping_proj_t set but without pre-materialized alpha/bias.
+    MhcWeights w_raw;
+    w_raw.mapping_proj = w_pre.mapping_proj;
+    w_raw.mapping_proj_t = w_pre.mapping_proj_t;
+    w_raw.alpha_pre = w_pre.alpha_pre;
+    w_raw.alpha_post = w_pre.alpha_post;
+    w_raw.alpha_res = w_pre.alpha_res;
+    w_raw.bias = w_pre.bias;
+
+    // 1. Row-count sweep across small (n<=8), tiled (9..32), and overflow (n=33) with exact counters.
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+        const uint64_t proj_start = mhc_proj_exact_dispatches;
+        const uint64_t rs_start = mhc_rinv_sinkhorn_dispatches;
+        uint64_t expected_proj = 0;
+        uint64_t expected_rs = 0;
+        for (int n : {1, 2, 4, 5, 6, 8, 12, 16, 17, 18, 24, 32, 33}) {
+            const Array x = mx::astype(
+                mx::random::normal({n, 4, 4096}, mx::float32, 0.0f, 1.25f,
+                                   mx::random::key(9610u + static_cast<uint32_t>(n))),
+                mx::bfloat16);
+            mx::eval(x);
+
+            MhcMixes ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                const uint64_t p0 = mhc_proj_exact_dispatches;
+                const uint64_t r0 = mhc_rinv_sinkhorn_dispatches;
+                MhcMixes out = mhc_compute_mixes(x, w_pre, cfg, true);
+                check(mhc_proj_exact_dispatches == p0 && mhc_rinv_sinkhorn_dispatches == r0,
+                      "VESPERFORGE_ERNIE55_FUSED_OPS=0 must bypass decode mHC fused kernels");
+                return out;
+            }();
+
+            MhcMixes got_pre = mhc_compute_mixes(x, w_pre, cfg, true);
+            expected_proj += (n <= 32 ? 1u : 0u);
+            expected_rs += 1u;
+            check(memcmp_equal(got_pre.pre, ref.pre) &&
+                  memcmp_equal(got_pre.post, ref.post) &&
+                  memcmp_equal(got_pre.comb, ref.comb),
+                  "decode mHC fused path (pretransposed) must match ENV=0 at 0 ULP");
+
+            if (n == 4 || n == 24) {
+                MhcMixes got_raw = mhc_compute_mixes(x, w_raw, cfg, true);
+                expected_proj += 1u;
+                expected_rs += 1u;
+                check(memcmp_equal(got_raw.pre, ref.pre) &&
+                      memcmp_equal(got_raw.post, ref.post) &&
+                      memcmp_equal(got_raw.comb, ref.comb),
+                      "decode mHC fused path (raw alpha/bias) must match ENV=0 at 0 ULP");
+            }
+        }
+        check(mhc_proj_exact_dispatches == proj_start + expected_proj &&
+              mhc_rinv_sinkhorn_dispatches == rs_start + expected_rs,
+              "decode mHC fused dispatch counters must match exact expected counts");
+    }
+
+    // 2. 4B non-16B-aligned mx::slice offset views at n=6 (small) and n=18 (tiled).
+    for (int n : {6, 18}) {
+        const int total = n * k_dim;
+        const Array padded = mx::astype(
+            mx::random::normal({total + 4}, mx::float32, 0.0f, 1.5f,
+                               mx::random::key(9700u + static_cast<uint32_t>(n))),
+            mx::bfloat16);
+        // 2 BF16 elements = 4-byte offset (row-contiguous, not 16-byte aligned).
+        const Array sliced = mx::reshape(mx::slice(padded, {2}, {2 + total}), {n, 4, 4096});
+        mx::eval(padded, sliced);
+        check(sliced.flags().row_contiguous && sliced.offset() == 4u,
+              "4B-offset mx::slice view must remain row-contiguous with offset == 4");
+
+        MhcMixes ref = [&] {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            return mhc_compute_mixes(sliced, w_pre, cfg, true);
+        }();
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+        const uint64_t p0 = mhc_proj_exact_dispatches;
+        const uint64_t r0 = mhc_rinv_sinkhorn_dispatches;
+        MhcMixes got = mhc_compute_mixes(sliced, w_pre, cfg, true);
+        check(mhc_proj_exact_dispatches == p0 + 1u &&
+              mhc_rinv_sinkhorn_dispatches == r0 + 1u,
+              "4B-offset mx::slice view must hit fused decode mHC kernels");
+        check(memcmp_equal(got.pre, ref.pre) &&
+              memcmp_equal(got.post, ref.post) &&
+              memcmp_equal(got.comb, ref.comb),
+              "4B-offset mx::slice view must match ENV=0 at 0 ULP");
+    }
+
+    // 3. Row-isolated special values: +0.0, -0.0, BF16 subnormal 0x0001, +-Inf, and isolated qNaN.
+    for (int n : {8, 18}) {
+        std::vector<uint16_t> raw(static_cast<size_t>(n) * static_cast<size_t>(k_dim));
+        for (int r = 0; r < n; ++r) {
+            for (int c = 0; c < k_dim; ++c) {
+                const float v = 0.125f * static_cast<float>(((r * 13 + c) % 9) - 4);
+                raw[static_cast<size_t>(r) * k_dim + c] =
+                    static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+            }
+        }
+        // Row 0: +0.0f; Row 1: -0.0f; Row 2: true BF16 subnormal 0x0001;
+        // Row 3: +Inf; Row 4: -Inf; Row 5: qNaN (isolated from finite special rows).
+        std::fill_n(raw.data() + 0u * k_dim, k_dim, uint16_t{0x0000u});
+        std::fill_n(raw.data() + 1u * k_dim, k_dim, uint16_t{0x8000u});
+        std::fill_n(raw.data() + 2u * k_dim, k_dim, uint16_t{0x0001u});
+        raw[3u * k_dim + 5u] = 0x7f80u;
+        raw[4u * k_dim + 7u] = 0xff80u;
+
+        std::vector<uint16_t> raw_poison = raw;
+        raw_poison[5u * k_dim + 11u] = 0x7fc0u;
+
+        const Array x_clean = mx::view(Array(raw.data(), {n, 4, 4096}, mx::uint16), mx::bfloat16);
+        const Array x_poison = mx::view(Array(raw_poison.data(), {n, 4, 4096}, mx::uint16), mx::bfloat16);
+        mx::eval(x_clean, x_poison);
+        check(x_poison.data<uint16_t>()[2u * k_dim] == 0x0001u,
+              "BF16 subnormal 0x0001 must remain non-zero");
+
+        MhcMixes ref_p = [&] {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            return mhc_compute_mixes(x_poison, w_pre, cfg, true);
+        }();
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+        MhcMixes got_c = mhc_compute_mixes(x_clean, w_pre, cfg, true);
+        MhcMixes got_p = mhc_compute_mixes(x_poison, w_pre, cfg, true);
+        check(memcmp_equal(got_p.pre, ref_p.pre) &&
+              memcmp_equal(got_p.post, ref_p.post) &&
+              memcmp_equal(got_p.comb, ref_p.comb),
+              "row-isolated extremes (+-0.0, 0x0001 subnormal, +-Inf, qNaN) must match ENV=0 at 0 ULP");
+        Array p5 = mx::contiguous(slice_rows(got_p.comb, 5, 6));
+        mx::eval(p5);
+        for (int idx = 0; idx < 16; ++idx) {
+            check(std::isnan(p5.data<float>()[idx]), "qNaN poison row must produce NaN comb");
+        }
+        for (int r = 0; r < n; ++r) {
+            if (r == 5) continue;
+            check(memcmp_equal(slice_rows(got_c.pre, r, r + 1), slice_rows(got_p.pre, r, r + 1)) &&
+                  memcmp_equal(slice_rows(got_c.post, r, r + 1), slice_rows(got_p.post, r, r + 1)) &&
+                  memcmp_equal(slice_rows(got_c.comb, r, r + 1), slice_rows(got_p.comb, r, r + 1)),
+                  "isolated qNaN row must not contaminate any other row");
+        }
+    }
+
+    // 4. Empty input (n=0), non-default dtype (FP32), and CPU device fallback guards.
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+        const uint64_t p0 = mhc_proj_exact_dispatches;
+        const uint64_t r0 = mhc_rinv_sinkhorn_dispatches;
+
+        const Array x_empty = mx::zeros({0, 4, 4096}, mx::bfloat16);
+        MhcMixes m_empty = mhc_compute_mixes(x_empty, w_pre, cfg, true);
+        mx::eval(m_empty.pre, m_empty.post, m_empty.comb);
+        check(m_empty.pre.shape() == mx::Shape{0, 4} &&
+              m_empty.post.shape() == mx::Shape{0, 4} &&
+              m_empty.comb.shape() == mx::Shape{0, 4, 4},
+              "n=0 empty input must return empty mHC shapes");
+
+        const Array x_f32 = make_f32({4, 4, 4096}, 9801u, 0.5f);
+        MhcMixes m_f32 = mhc_compute_mixes(x_f32, w_pre, cfg, true);
+        MhcMixes m_f32_off = [&] {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            return mhc_compute_mixes(x_f32, w_pre, cfg, true);
+        }();
+        check(memcmp_equal(m_f32.pre, m_f32_off.pre) &&
+              memcmp_equal(m_f32.post, m_f32_off.post) &&
+              memcmp_equal(m_f32.comb, m_f32_off.comb),
+              "FP32 input fallback must match ENV=0 at 0 ULP");
+
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array x_cpu = make_bf16({4, 4, 4096}, 9802u, 0.5f);
+            MhcMixes m_cpu = mhc_compute_mixes(x_cpu, w_pre, cfg, true);
+            MhcMixes m_cpu_off = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return mhc_compute_mixes(x_cpu, w_pre, cfg, true);
+            }();
+            mx::eval(m_cpu.pre, m_cpu.post, m_cpu.comb, m_cpu_off.pre, m_cpu_off.post, m_cpu_off.comb);
+            check(m_cpu.comb.shape() == mx::Shape{4, 4, 4},
+                  "CPU fallback must produce valid mHC shapes");
+            check(memcmp_equal(m_cpu.pre, m_cpu_off.pre) &&
+                  memcmp_equal(m_cpu.post, m_cpu_off.post) &&
+                  memcmp_equal(m_cpu.comb, m_cpu_off.comb),
+                  "CPU fallback must match ENV=0 at 0 ULP");
+            Array row_sums = mx::sum(m_cpu.comb, -1);
+            Array col_sums = mx::sum(m_cpu.comb, -2);
+            mx::eval(row_sums, col_sums);
+            check(max_abs_diff(row_sums, mx::ones({4, 4}, mx::float32)) < 1e-4f &&
+                  max_abs_diff(col_sums, mx::ones({4, 4}, mx::float32)) < 1e-4f,
+                  "CPU fallback comb must remain finite and doubly stochastic");
+        }
+
+        check(mhc_proj_exact_dispatches == p0 && mhc_rinv_sinkhorn_dispatches == r0,
+              "n=0, FP32 dtype, and CPU device must not dispatch fused decode mHC kernels");
+    }
+
+    std::cout << "PASS mHC decode proj_exact + 128T rinv_sinkhorn 0 ULP, 4B offset, isolation, and guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2038,6 +2257,7 @@ int main() {
     test_mhc_prefill_bm8_and_post_combine_add2();
     test_grouped_o_proj_3d_wide_16_isolation_and_poison();
     test_latent_moe_wsum_fused_bf16_and_rms_norm();
+    test_mhc_decode_proj_and_rinv_sinkhorn();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;
