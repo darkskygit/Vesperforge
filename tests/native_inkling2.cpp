@@ -5787,6 +5787,365 @@ void test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates() {
     std::cout << "PASS: mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates\n";
 }
 
+// 36. Single-pass stable counting sort for MoE route tables:
+//     (a) 1D non-16B-aligned slice (offset==4, uintptr_t%16==4) + counter +1 + ENV=0 bit parity & MoE 0-ULP;
+//     (b) empty (t_len==0), small (t_len<=16), oversized (n_routes>65536 / E>512) and eid>=num_experts fallbacks;
+//     (c) row-isolated qNaN / +/-Inf / 0x0001 subnormal / -0.0f special values in MoE prefill;
+//     (d) real looped-trunk prefill call chain and CPU fallback.
+void test_moe_fast_route_sort_mechanical_gates() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+    struct ScopedDevice {
+        mx::Device prev = mx::default_device();
+        explicit ScopedDevice(mx::Device next) { mx::set_default_device(next); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    std::mt19937 rng(3601);
+
+    // 36a. 1D flat slice with offset()==4 and uintptr_t%16==4, counter +1, ENV=0 bit parity, and MoE 0-ULP.
+    for (const int n_exp : {128, 256, 512}) {
+        const int t_len = 24;
+        const int top_k = 8;
+        const int n_routes = t_len * top_k;
+        std::vector<uint32_t> backing(static_cast<size_t>(n_routes + 4));
+        std::uniform_int_distribution<uint32_t> edist(0u, static_cast<uint32_t>(n_exp - 1));
+        for (size_t i = 0; i < backing.size(); ++i) {
+            backing[i] = edist(rng);
+        }
+        // Force duplicate expert IDs across adjacent indices to stress strict stability.
+        backing[1] = 7u;
+        backing[2] = 7u;
+        backing[3] = 7u;
+        backing[1 + static_cast<size_t>(n_routes - 1)] = 0u;
+
+        Array ids_full(backing.data(), {n_routes + 4}, mx::uint32);
+        mx::eval(ids_full);
+        Array ids_view = mx::slice(ids_full, {1}, {1 + n_routes});
+        mx::eval(ids_view);
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(ids_view.data<void>());
+        check(ids_view.flags().row_contiguous && ids_view.offset() == 4u && (ptr % 16u) == 4u,
+              "expected row-contiguous 1D uint32 view with offset==4u and uintptr_t%16u==4u");
+
+        SortedRoutes fast{Array(0.0f), Array(0.0f), Array(0.0f)};
+        SortedRoutes stock{Array(0.0f), Array(0.0f), Array(0.0f)};
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            fast = inkling2_sort_routes_metal(ids_view, n_exp, top_k);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                  "fast route sort must increment call counter by 1");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            stock = inkling2_sort_routes_metal(ids_view, n_exp, top_k);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "ENV=0 must bypass fast route sort kernel");
+        }
+        check(bits_equal(fast.sorted_rhs, stock.sorted_rhs) &&
+              bits_equal(fast.lhs_w13, stock.lhs_w13) &&
+              bits_equal(fast.inverse, stock.inverse),
+              "fast route sort outputs must be bit-identical to stock on 4B-offset view");
+    }
+
+    // Multi-tile non-multiple-of-256 (t_len=65, top_k=8 -> n_routes=520) with heavy duplicate
+    // expert IDs across tile seams, and full upper-bound (t_len=8192, top_k=8 -> n_routes=65536).
+    {
+        struct MultiTileCase {
+            int t_len;
+            int top_k;
+            int n_exp;
+            const char* label;
+        };
+        const MultiTileCase cases[] = {
+            {65, 8, 128, "multi-tile n_routes=520 (E=128)"},
+            {65, 8, 512, "multi-tile n_routes=520 (E=512)"},
+            {8192, 8, 256, "upper-bound n_routes=65536 (E=256)"},
+        };
+        for (const auto& tc : cases) {
+            const int n_routes = tc.t_len * tc.top_k;
+            std::vector<uint32_t> ids_buf(static_cast<size_t>(n_routes));
+            std::uniform_int_distribution<uint32_t> edist(0u, static_cast<uint32_t>(tc.n_exp - 1));
+            for (int i = 0; i < n_routes; ++i) {
+                // Concentrate half of the routes into 4 hot experts to stress cross-tile duplicate stability.
+                ids_buf[static_cast<size_t>(i)] =
+                    (i % 2 == 0) ? static_cast<uint32_t>((i / 2) % 4) : edist(rng);
+            }
+            // Pin identical expert IDs directly across 256-route tile boundaries.
+            ids_buf[254] = 11u;
+            ids_buf[255] = 11u;
+            ids_buf[256] = 11u;
+            ids_buf[257] = 11u;
+            if (n_routes > 513) {
+                ids_buf[511] = static_cast<uint32_t>(tc.n_exp - 1);
+                ids_buf[512] = static_cast<uint32_t>(tc.n_exp - 1);
+            }
+
+            Array ids(ids_buf.data(), {n_routes}, mx::uint32);
+            mx::eval(ids);
+            SortedRoutes fast{Array(0.0f), Array(0.0f), Array(0.0f)};
+            SortedRoutes stock{Array(0.0f), Array(0.0f), Array(0.0f)};
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+                const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+                fast = inkling2_sort_routes_metal(ids, tc.n_exp, tc.top_k);
+                check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                      std::string(tc.label) + " must increment fast route sort counter by 1");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
+                const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+                stock = inkling2_sort_routes_metal(ids, tc.n_exp, tc.top_k);
+                check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                      std::string(tc.label) + " ENV=0 must bypass fast route sort kernel");
+            }
+            check(bits_equal(fast.sorted_rhs, stock.sorted_rhs) &&
+                  bits_equal(fast.lhs_w13, stock.lhs_w13) &&
+                  bits_equal(fast.inverse, stock.inverse),
+                  std::string(tc.label) + " outputs must match stock at 0 ULP");
+        }
+    }
+
+    // Full MoE forward 0-ULP parity (NVFP4 and MXFP8) at t_len = 24 > 16.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 64;
+        cfg.n_routed_experts = 16;
+        cfg.num_experts_per_tok = 4;
+        Array h = rand_bf16({24, cfg.hidden_size}, rng, 0.25f);
+        for (const bool use_nvfp4 : {true, false}) {
+            Inkling2MoeWeights moe;
+            moe.gate_weight = rand_bf16({cfg.n_routed_experts, cfg.hidden_size}, rng, 0.2f);
+            moe.gate_bias = rand_f32({cfg.n_routed_experts}, rng, 0.1f);
+            if (use_nvfp4) {
+                moe.w13 = make_nvfp4_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, cfg.hidden_size, rng);
+                moe.w2 = make_nvfp4_bank(cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size, rng);
+            } else {
+                moe.w13 = make_mxfp8_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, cfg.hidden_size, rng);
+                moe.w2 = make_mxfp8_bank(cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size, rng);
+            }
+            Array out_fast(0.0f), out_stock(0.0f);
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+                const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+                out_fast = inkling2_moe_forward(h, moe, cfg, false);
+                check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                      "inkling2_moe_forward must dispatch fast route sort when t_len > 16");
+            }
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
+                const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+                out_stock = inkling2_moe_forward(h, moe, cfg, false);
+                check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                      "ENV=0 must disable fast route sort in inkling2_moe_forward");
+            }
+            check(bits_equal(out_fast, out_stock),
+                  "inkling2_moe_forward fast route sort must match stock at 0 ULP");
+        }
+    }
+
+    // 36b. Negative fallbacks: t_len == 0, t_len <= 16, n_routes > 65536, num_experts > 512, eid >= num_experts.
+    {
+        ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+
+        // Empty (t_len == 0).
+        {
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(mx::zeros({0}, mx::uint32), 128, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  sr.sorted_rhs.shape() == mx::Shape{0} && sr.lhs_w13.shape() == mx::Shape{0} &&
+                  sr.inverse.shape() == mx::Shape{0},
+                  "t_len==0 must return empty uint32 routes without launching kernel");
+
+            Inkling2Config cfg = Inkling2Config::mini_synthetic();
+            Inkling2MoeWeights moe;
+            Array empty_h = mx::zeros({0, cfg.hidden_size}, mx::bfloat16);
+            Array empty_out = inkling2_moe_forward(empty_h, moe, cfg, false);
+            check(empty_out.shape() == mx::Shape{0, cfg.hidden_size} && empty_out.dtype() == mx::bfloat16 &&
+                  inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "inkling2_moe_forward with t_len==0 must return empty BF16 output");
+        }
+
+        // Small t_len == 16 guard.
+        {
+            std::vector<uint32_t> small_v(16 * 8);
+            for (size_t i = 0; i < small_v.size(); ++i) small_v[i] = static_cast<uint32_t>(i % 32);
+            Array small_ids(small_v.data(), {16 * 8}, mx::uint32);
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(small_ids, 128, 8);
+            SortedRoutes ref = inkling2_sort_routes_stock(small_ids, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  bits_equal(sr.sorted_rhs, ref.sorted_rhs) &&
+                  bits_equal(sr.lhs_w13, ref.lhs_w13) &&
+                  bits_equal(sr.inverse, ref.inverse),
+                  "t_len<=16 must fall back to stock");
+        }
+
+        // Oversized n_routes > 65536 guard (8193 * 8 = 65544).
+        {
+            const int big_n = 8193 * 8;
+            std::vector<uint32_t> big_v(static_cast<size_t>(big_n));
+            for (int i = 0; i < big_n; ++i) big_v[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 37) % 128);
+            Array big_ids(big_v.data(), {big_n}, mx::uint32);
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(big_ids, 128, 8);
+            SortedRoutes ref = inkling2_sort_routes_stock(big_ids, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  bits_equal(sr.sorted_rhs, ref.sorted_rhs) &&
+                  bits_equal(sr.lhs_w13, ref.lhs_w13) &&
+                  bits_equal(sr.inverse, ref.inverse),
+                  "n_routes > 65536 must fall back to stock");
+        }
+
+        // Oversized num_experts > 512 guard.
+        {
+            std::vector<uint32_t> ex_v(20 * 8);
+            for (size_t i = 0; i < ex_v.size(); ++i) ex_v[i] = static_cast<uint32_t>(i % 513);
+            Array ex_ids(ex_v.data(), {20 * 8}, mx::uint32);
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(ex_ids, 513, 8);
+            SortedRoutes ref = inkling2_sort_routes_stock(ex_ids, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  bits_equal(sr.sorted_rhs, ref.sorted_rhs) &&
+                  bits_equal(sr.lhs_w13, ref.lhs_w13) &&
+                  bits_equal(sr.inverse, ref.inverse),
+                  "num_experts > 512 must fall back to stock");
+        }
+
+        // Out-of-bounds eid >= num_experts guard.
+        {
+            std::vector<uint32_t> oob_v(20 * 8);
+            for (size_t i = 0; i < oob_v.size(); ++i) oob_v[i] = static_cast<uint32_t>(i % 128);
+            oob_v[17] = 128u;
+            oob_v[99] = 999999u;
+            Array oob_ids(oob_v.data(), {20 * 8}, mx::uint32);
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(oob_ids, 128, 8);
+            SortedRoutes ref = inkling2_sort_routes_stock(oob_ids, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  bits_equal(sr.sorted_rhs, ref.sorted_rhs) &&
+                  bits_equal(sr.lhs_w13, ref.lhs_w13) &&
+                  bits_equal(sr.inverse, ref.inverse),
+                  "eid >= num_experts must safely fall back to stock");
+        }
+    }
+
+    // 36c. Row-isolated special values (qNaN, +/-Inf, 0x0001 subnormal, -0.0f) in MoE prefill (t_len = 24).
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 64;
+        cfg.n_routed_experts = 16;
+        cfg.num_experts_per_tok = 4;
+        const int t_len = 24;
+        const int d = cfg.hidden_size;
+
+        Inkling2MoeWeights moe;
+        moe.gate_weight = rand_bf16({cfg.n_routed_experts, d}, rng, 0.2f);
+        moe.gate_bias = rand_f32({cfg.n_routed_experts}, rng, 0.1f);
+        moe.w13 = make_nvfp4_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, rng);
+        moe.w2 = make_nvfp4_bank(cfg.n_routed_experts, d, cfg.intermediate_size, rng);
+
+        Array base_bf16 = rand_bf16({t_len, d}, rng, 0.25f);
+        mx::eval(base_bf16);
+        std::vector<uint16_t> bits(static_cast<size_t>(t_len * d));
+        std::memcpy(bits.data(), base_bf16.data<uint16_t>(), bits.size() * sizeof(uint16_t));
+
+        // Row 0: qNaN (0x7FC0).
+        bits[0 * d + 3] = 0x7FC0u;
+        // Row 1: +Inf (0x7F80) and -Inf (0xFF80).
+        bits[1 * d + 0] = 0x7F80u;
+        bits[1 * d + 1] = 0xFF80u;
+        // Row 2: smallest positive BF16 subnormal (0x0001) across all lanes.
+        for (int c = 0; c < d; ++c) {
+            bits[2 * d + c] = 0x0001u;
+        }
+        // Row 3: -0.0f (0x8000) and +0.0f (0x0000).
+        for (int c = 0; c < d; ++c) {
+            bits[3 * d + c] = (c % 2 == 0) ? 0x8000u : 0x0000u;
+        }
+
+        Array h_special = mx::view(Array(bits.data(), {t_len, d}, mx::uint16), mx::bfloat16);
+        mx::eval(h_special);
+
+        Array out_fast(0.0f), out_stock(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            out_fast = inkling2_moe_forward(h_special, moe, cfg, false);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
+                  "special-value MoE prefill must invoke fast route sort");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
+            out_stock = inkling2_moe_forward(h_special, moe, cfg, false);
+        }
+        Array finite_fast = mx::slice(out_fast, {2, 0}, {t_len, d});
+        Array finite_stock = mx::slice(out_stock, {2, 0}, {t_len, d});
+        Array all_fin = mx::all(mx::isfinite(finite_fast));
+        mx::eval(all_fin);
+        check(all_fin.item<bool>(), "row 0 qNaN and row 1 +/-Inf must not contaminate rows 2..23");
+        check(bits_equal(finite_fast, finite_stock),
+              "subnormal 0x0001, -0.0f and finite rows must match stock at 0 ULP");
+    }
+
+    // 36d. Real production call chain (looped trunk prefill, t_len = 24) and CPU negative fallback.
+    {
+        const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        const Inkling2Model model = build_synthetic_model(cfg, 3604);
+        std::vector<int32_t> prompt(24);
+        for (int i = 0; i < 24; ++i) {
+            prompt[static_cast<size_t>(i)] = (i * 7 + 3) % cfg.unpadded_vocab_size;
+        }
+
+        Inkling2Session sess_fast(cfg);
+        Inkling2Session sess_stock(cfg);
+        Array logits_fast(0.0f), logits_stock(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            logits_fast = forward_prefill(model, sess_fast, prompt, vf::precision::exact, true);
+            const uint64_t delta = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) - c0;
+            check(delta == static_cast<uint64_t>(cfg.num_visits()),
+                  "production prefill (t_len=24) must dispatch fast route sort once per visit");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            logits_stock = forward_prefill(model, sess_stock, prompt, vf::precision::exact, true);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0,
+                  "ENV=0 must bypass fast route sort across production prefill");
+        }
+        check(bits_equal(logits_fast, logits_stock),
+              "production looped-trunk prefill logits must match stock at 0 ULP");
+
+        // CPU device fallback must bypass GPU kernel and match stock bit-identically.
+        std::vector<uint32_t> cpu_v(24 * 8);
+        for (size_t i = 0; i < cpu_v.size(); ++i) cpu_v[i] = static_cast<uint32_t>((i * 13) % 64);
+        Array cpu_ids(cpu_v.data(), {24 * 8}, mx::uint32);
+        mx::eval(cpu_ids);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+            const ScopedDevice cpu_guard(mx::Device::cpu);
+            const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            SortedRoutes sr = inkling2_sort_routes_metal(cpu_ids, 64, 8);
+            SortedRoutes ref = inkling2_sort_routes_stock(cpu_ids, 8);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 &&
+                  bits_equal(sr.sorted_rhs, ref.sorted_rhs) &&
+                  bits_equal(sr.lhs_w13, ref.lhs_w13) &&
+                  bits_equal(sr.inverse, ref.inverse),
+                  "CPU default device must bypass Metal sort kernel and match stock");
+        }
+    }
+
+    std::cout << "PASS: moe_fast_route_sort_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5831,6 +6190,7 @@ int main(int argc, char** argv) {
     test_external_dflash2_and_copy_history_zero_ulp();
     test_mtp_prefill_tail_window_pruning_and_boundaries();
     test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates();
+    test_moe_fast_route_sort_mechanical_gates();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

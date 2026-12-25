@@ -185,13 +185,14 @@ inline Array inkling2_gather_qmm_bank(const Array& x, const ExpertBank& bank,
 
 inline thread_local uint64_t reduce_expert_routes_vec_calls = 0;
 
-// Invert the expert permutation in linear time, then gather and reduce in route order.
-inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& order,
-                                           const Array& weights, const Array& experts,
-                                           const std::optional<Array>& alpha) {
-    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
-    if (rows == 0 || d == 0 || top_k == 0) {
-        return mx::zeros({rows, d}, mx::bfloat16);
+// Invert an expert sort permutation: inverse[order[i]] = i.
+inline Array inkling2_invert_expert_order(const Array& order) {
+    const int count = order.shape(0);
+    if (count == 0) {
+        return mx::zeros({0}, mx::uint32);
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        return mx::astype(mx::argsort(order), mx::uint32);
     }
     static const auto invert = vf::metal_kernel(
         "vf_inkling2_invert_expert_order", {"order", "count"}, {"inverse"},
@@ -199,6 +200,19 @@ inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& ord
         const uint i = thread_position_in_grid.x;
         if (i < count[0]) inverse[order[i]] = i;
         )metal", "", true);
+    Array n(&count, {1}, mx::int32);
+    return invert({order, n}, {{count}}, {mx::uint32}, {count, 1, 1}, {std::min(count, 256), 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+// Gather and reduce expert-sorted outputs back into token order using a precomputed inverse map.
+inline Array inkling2_reduce_sorted_routes_with_inverse(const Array& sorted, const Array& inverse,
+                                                        const Array& weights, const Array& experts,
+                                                        const std::optional<Array>& alpha) {
+    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
+    if (rows == 0 || d == 0 || top_k == 0) {
+        return mx::zeros({rows, d}, mx::bfloat16);
+    }
     static const auto reduce = vf::metal_kernel(
         "vf_inkling2_reduce_expert_routes", {"sorted", "inverse", "weights", "experts", "alpha", "dims"},
         {"out"}, R"metal(
@@ -255,10 +269,6 @@ inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& ord
         }
         )metal",
         true);
-    const int count = rows * top_k;
-    Array n(&count, {1}, mx::int32);
-    auto inverse = invert({order, n}, {{count}}, {mx::uint32}, {count, 1, 1}, {std::min(count, 256), 1, 1},
-                          {}, std::nullopt, false, {})[0];
     const int32_t dims_data[] = {d, top_k, rows};
     Array dims(dims_data, {3}, mx::int32);
     const bool vec = (d >= 8 && sorted.size() >= 8);
@@ -267,6 +277,198 @@ inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& ord
     return reduce({sorted, inverse, weights, experts, alpha ? *alpha : weights, dims},
                   {{rows, d}}, {mx::bfloat16}, {grid_x, rows, 1}, {std::min(grid_x, 128), 1, 1},
                   {{"USE_ALPHA", alpha.has_value()}, {"VECTOR", vec}}, std::nullopt, false, {})[0];
+}
+
+// Invert the expert permutation in linear time, then gather and reduce in route order.
+inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& order,
+                                           const Array& weights, const Array& experts,
+                                           const std::optional<Array>& alpha) {
+    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
+    if (rows == 0 || d == 0 || top_k == 0) {
+        return mx::zeros({rows, d}, mx::bfloat16);
+    }
+    Array inverse = inkling2_invert_expert_order(order);
+    return inkling2_reduce_sorted_routes_with_inverse(sorted, inverse, weights, experts, alpha);
+}
+
+struct SortedRoutes {
+    Array sorted_rhs;  // [n_routes] uint32
+    Array lhs_w13;     // [n_routes] uint32
+    Array inverse;     // [n_routes] uint32
+};
+
+// VESPERFORGE_INKLING2_FAST_ROUTE_SORT=0 forces the stock argsort + take + floor_divide + invert chain.
+inline bool inkling2_fast_route_sort_enabled() noexcept {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FAST_ROUTE_SORT");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+inline std::atomic<uint64_t> inkling2_fast_route_sort_calls{0};
+
+inline SortedRoutes inkling2_sort_routes_stock(const Array& ids_flat, int top_k) {
+    const int n_routes = ids_flat.shape(0);
+    if (n_routes == 0) {
+        Array empty = mx::zeros({0}, mx::uint32);
+        return {empty, empty, empty};
+    }
+    Array order = mx::argsort(ids_flat);
+    Array sorted_rhs = mx::take(ids_flat, order, 0);
+    Array lhs_w13 = mx::floor_divide(order, Array(static_cast<uint32_t>(top_k), mx::uint32));
+    Array inverse = inkling2_invert_expert_order(order);
+    return {std::move(sorted_rhs), std::move(lhs_w13), std::move(inverse)};
+}
+
+// Single-pass deterministic stable counting sort for MoE route tables.
+// Produces {sorted_rhs, lhs_w13, inverse} bit-identical to argsort + take + floor_divide + invert
+// for num_experts <= 512 and n_routes <= 65536 (TG SRAM <= 8.2 KiB <= 10 KiB).
+// Falls back to stock when disabled, on CPU, on empty/small (t_len <= 16) or oversized inputs,
+// or when an untrusted input contains eid >= num_experts.
+inline SortedRoutes inkling2_sort_routes_metal(const Array& ids_flat, int num_experts, int top_k,
+                                               bool trusted_bounds = false) {
+    if (ids_flat.ndim() != 1 || ids_flat.dtype() != mx::uint32 || top_k <= 0) {
+        return inkling2_sort_routes_stock(ids_flat, std::max(top_k, 1));
+    }
+    const int n_routes = ids_flat.shape(0);
+    if (n_routes == 0) {
+        Array empty = mx::zeros({0}, mx::uint32);
+        return {empty, empty, empty};
+    }
+    if (!inkling2_fast_route_sort_enabled() || mx::default_device() != mx::Device::gpu ||
+        num_experts <= 0 || num_experts > 512 || n_routes > 65536 ||
+        (n_routes % top_k) != 0 || (n_routes / top_k) <= 16) {
+        return inkling2_sort_routes_stock(ids_flat, top_k);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_moe_sort_routes", {"ids_flat", "params"},
+        {"sorted_rhs", "lhs_w13", "inverse", "bad_flag"},
+        R"metal(
+        const uint n_routes = params[0];
+        const uint num_experts = params[1];
+        const uint top_k = params[2];
+
+        const uint lid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        threadgroup atomic_uint counts[512];
+        threadgroup uint offsets[512];
+        threadgroup uchar sg_counts[8][512];
+        threadgroup uint simd_totals[8];
+        threadgroup atomic_uint bad_tg;
+
+        if (lid == 0u) {
+            atomic_store_explicit(&bad_tg, 0u, memory_order_relaxed);
+        }
+        for (uint ex = lid; ex < num_experts; ex += 256u) {
+            atomic_store_explicit(&counts[ex], 0u, memory_order_relaxed);
+            for (uint s = 0u; s < 8u; ++s) {
+                sg_counts[s][ex] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = lid; i < n_routes; i += 256u) {
+            const uint e = ids_flat[i];
+            if (e < num_experts) {
+                atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+            } else {
+                atomic_store_explicit(&bad_tg, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint is_bad = atomic_load_explicit(&bad_tg, memory_order_relaxed);
+        if (lid == 0u) {
+            bad_flag[0] = is_bad;
+        }
+        if (is_bad != 0u) {
+            return;
+        }
+
+        const uint e0 = lid * 2u;
+        const uint e1 = e0 + 1u;
+        const uint c0 = (e0 < num_experts) ? atomic_load_explicit(&counts[e0], memory_order_relaxed) : 0u;
+        const uint c1 = (e1 < num_experts) ? atomic_load_explicit(&counts[e1], memory_order_relaxed) : 0u;
+        const uint pair_sum = c0 + c1;
+        uint prefix = simd_prefix_exclusive_sum(pair_sum);
+        if (lane == 31u) {
+            simd_totals[sg] = prefix + pair_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < sg; ++s) {
+            prefix += simd_totals[s];
+        }
+        if (e0 < num_experts) offsets[e0] = prefix;
+        if (e1 < num_experts) offsets[e1] = prefix + c0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint base = 0u; base < n_routes; base += 256u) {
+            const uint i = base + lid;
+            const bool valid = (i < n_routes);
+            const uint e = valid ? ids_flat[i] : 0xFFFFFFFFu;
+
+            uint intra_rank = 0u;
+            uint intra_total = 0u;
+            for (uint l = 0u; l < 32u; ++l) {
+                const uint other = simd_shuffle(e, ushort(l));
+                const uint eq = uint(other == e);
+                intra_total += eq;
+                intra_rank += (l < lane) ? eq : 0u;
+            }
+            if (valid && intra_rank == 0u) {
+                sg_counts[sg][e] = uchar(intra_total);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {
+                uint prior_sgs = 0u;
+                for (uint s = 0u; s < sg; ++s) {
+                    prior_sgs += uint(sg_counts[s][e]);
+                }
+                const uint pos = offsets[e] + prior_sgs + intra_rank;
+                sorted_rhs[pos] = e;
+                lhs_w13[pos] = (top_k == 8u) ? (i >> 3u) : (i / top_k);
+                inverse[i] = pos;
+            }
+
+            if (base + 256u < n_routes) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint ex = lid; ex < num_experts; ex += 256u) {
+                    uint tile_sum = 0u;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        tile_sum += uint(sg_counts[s][ex]);
+                        sg_counts[s][ex] = 0u;
+                    }
+                    offsets[ex] += tile_sum;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        )metal",
+        "", true);
+
+    const uint32_t params_buf[] = {
+        static_cast<uint32_t>(n_routes),
+        static_cast<uint32_t>(num_experts),
+        static_cast<uint32_t>(top_k),
+    };
+    Array params(params_buf, {3}, mx::uint32);
+    auto outs = kernel(
+        {ids_flat, params},
+        {{n_routes}, {n_routes}, {n_routes}, {1}},
+        {mx::uint32, mx::uint32, mx::uint32, mx::uint32},
+        {256, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+    if (!trusted_bounds) {
+        Array bad_out = outs[3];
+        mx::eval(bad_out);
+        if (bad_out.item<uint32_t>() != 0u) {
+            return inkling2_sort_routes_stock(ids_flat, top_k);
+        }
+    }
+    inkling2_fast_route_sort_calls.fetch_add(1, std::memory_order_relaxed);
+    return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
 }
 
 inline bool inkling2_moe_wsum_decode_enabled() noexcept {
@@ -363,6 +565,9 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
     const int t_len = h_mlp_norm.shape(0);
     const int d_model = cfg.hidden_size;
     const int top_k = cfg.num_experts_per_tok;
+    if (t_len == 0) {
+        return mx::zeros({0, d_model}, mx::bfloat16);
+    }
 
     RouterOutput route = inkling2_route_metal(
         h_mlp_norm, moe.gate_weight, moe.gate_bias, top_k, cfg.route_scale, exact_lanes);
@@ -377,27 +582,27 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
     if (use_sorted) {
         const int n_routes = t_len * top_k;
         Array ids_flat = mx::reshape(route.expert_ids, {n_routes});
-        Array order = mx::argsort(ids_flat);
-        Array sorted_rhs = mx::take(ids_flat, order, 0);
-        Array lhs_w13 = mx::floor_divide(order, Array(static_cast<uint32_t>(top_k), mx::uint32));
+        SortedRoutes sr = inkling2_sort_routes_metal(
+            ids_flat, cfg.n_routed_experts, top_k, /*trusted_bounds=*/true);
 
         // Pre-gather activations into expert-sorted order so MLX dispatches the segmented
         // NAX gather_qmm_rhs kernel (passing lhs_indices falls back to single-row qmv).
-        Array x_sorted = mx::reshape(mx::take(h_mlp_norm, lhs_w13, 0), {n_routes, 1, d_model});
+        Array x_sorted = mx::reshape(mx::take(h_mlp_norm, sr.lhs_w13, 0), {n_routes, 1, d_model});
         Array gate_up_sorted = inkling2_gather_qmm_bank(
-            x_sorted, moe.w13, std::nullopt, sorted_rhs, true);
+            x_sorted, moe.w13, std::nullopt, sr.sorted_rhs, true);
 
-        Array sorted_rhs_2d = mx::reshape(sorted_rhs, {n_routes, 1});
+        Array sorted_rhs_2d = mx::reshape(sr.sorted_rhs, {n_routes, 1});
         Array act_sorted = inkling2_interleaved_swiglu_metal(
             gate_up_sorted, sorted_rhs_2d, moe.w13.alpha, w13_has_alpha,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
 
         // Keep w2 in expert order until the fused weighted reduction.
         Array y2_sorted = inkling2_gather_qmm_bank(
-            act_sorted, moe.w2, std::nullopt, sorted_rhs, true);
+            act_sorted, moe.w2, std::nullopt, sr.sorted_rhs, true);
         const std::optional<Array> alpha = moe.w2.format == ExpertQuantFormat::nvfp4
             ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
-        return inkling2_reduce_sorted_routes(y2_sorted, order, route.weights, route.expert_ids, alpha);
+        return inkling2_reduce_sorted_routes_with_inverse(
+            y2_sorted, sr.inverse, route.weights, route.expert_ids, alpha);
     } else {
         // w13: [T, 1, 1, D] x [E, 2I, D] -> [T, K, 1, 2I] -> [T, K, 2I].
         Array x_in = mx::reshape(h_mlp_norm, {t_len, 1, 1, d_model});
