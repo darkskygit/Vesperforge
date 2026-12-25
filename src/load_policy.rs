@@ -1696,32 +1696,99 @@ pub fn plan_bailing_wired_with_vision(
         .ok_or_else(unavailable)
 }
 
-pub(crate) fn configure_bailing_wired_bytes(
-    manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
-) -> Result<(u64, MemoryLease), TextError> {
-    let unavailable = || TextError::wired_admission("Bailing checkpoint exceeds available unified memory".into());
-    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
-    let resident = manifest.resident_bytes();
-    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
-    if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
-        return Err(unavailable());
+fn admit_bailing_wired_bytes(
+    floor: u64,
+    load_peak: u64,
+    requested: Option<u64>,
+    initial_limits: Option<[u64; 4]>,
+    host_total: Option<u64>,
+    attempts: usize,
+    resample: impl FnMut() -> Option<[u64; 4]>,
+) -> Result<u64, TextError> {
+    let limits = initial_limits.ok_or_else(|| {
+        TextError::wired_admission(
+            "Bailing checkpoint exceeds available unified memory (live Metal and VM wired limits are unavailable)"
+                .into(),
+        )
+    })?;
+    if let Some(cap) = requested.filter(|&cap| cap < floor) {
+        return Err(TextError::wired_admission(format!(
+            "Bailing checkpoint exceeds available unified memory (wired floor {:.2} GiB exceeds requested cap {:.2} GiB)",
+            floor as f64 / GIB as f64,
+            cap as f64 / GIB as f64,
+        )));
     }
-    let load_peak = manifest.load_peak_bytes();
+    if !bailing_wired_fits_host(floor, limits) {
+        return Err(TextError::wired_admission(format!(
+            "Bailing checkpoint exceeds available unified memory (wired floor {:.2} GiB reaches or exceeds static cap {:.2} GiB)",
+            floor as f64 / GIB as f64,
+            static_wired_cap(limits) as f64 / GIB as f64,
+        )));
+    }
     let host_reserve = scaled_host_reserve(limits[0]);
     let needed = floor.max(load_peak).saturating_add(host_reserve);
-    if crate::text::host_memory_bytes().is_some_and(|total| needed > total) {
-        return Err(unavailable());
+    if let Some(total) = host_total.filter(|&total| needed > total) {
+        return Err(TextError::wired_admission(format!(
+            "Bailing checkpoint exceeds available unified memory (required {:.2} GiB including reserve exceeds host memory {:.2} GiB)",
+            needed as f64 / GIB as f64,
+            total as f64 / GIB as f64,
+        )));
     }
     let admitted = |limits: [u64; 4]| {
         bailing_wired_bytes(floor, limits, requested)
             .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
     };
     let limits = crate::governor::wait_for_wired_memory(
-        limits, 120, needed, |limits| admitted(limits).is_some(),
+        limits,
+        attempts,
+        needed,
+        |limits| admitted(limits).is_some(),
+        resample,
+    )?;
+    admitted(limits).ok_or_else(|| {
+        let detail = if !bailing_wired_fits_host(floor, limits) {
+            format!(
+                "wired floor {:.2} GiB reaches or exceeds static cap {:.2} GiB",
+                floor as f64 / GIB as f64,
+                static_wired_cap(limits) as f64 / GIB as f64,
+            )
+        } else if limits[1] < needed {
+            format!(
+                "reclaimable {:.2} GiB below required {:.2} GiB, memory pressure {}",
+                limits[1] as f64 / GIB as f64,
+                needed as f64 / GIB as f64,
+                limits[2],
+            )
+        } else {
+            format!(
+                "memory pressure {} blocks wired admission with {:.2} GiB reclaimable and {:.2} GiB required",
+                limits[2],
+                limits[1] as f64 / GIB as f64,
+                needed as f64 / GIB as f64,
+            )
+        };
+        TextError::wired_admission(format!(
+            "Bailing checkpoint exceeds available unified memory ({detail})"
+        ))
+    })
+}
+
+pub(crate) fn configure_bailing_wired_bytes(
+    manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
+) -> Result<(u64, MemoryLease), TextError> {
+    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
+    let resident = manifest.resident_bytes();
+    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
+    let load_peak = manifest.load_peak_bytes();
+    let bytes = admit_bailing_wired_bytes(
+        floor,
+        load_peak,
+        requested,
+        crate::bench_memory::wired_limits(),
+        crate::text::host_memory_bytes(),
+        120,
         crate::governor::resample_wired_memory,
     )?;
-    let bytes = admitted(limits).ok_or_else(unavailable)?;
     Ok((bytes, wired_lease(bytes, "Bailing")?))
 }
 
@@ -2175,6 +2242,99 @@ mod tests {
         assert_eq!(bailing_wired_bytes(floor, limits, Some(48 * gib)), Some(40 * gib));
         assert_eq!(bailing_wired_bytes(floor, limits, Some(24 * gib)), Some(24 * gib));
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
+    }
+
+    #[test]
+    fn bailing_wired_admission_distinguishes_rejection_causes() {
+        let gib = 1 << 30;
+        for (floor, load_peak, requested, limits, host, expected) in [
+            (
+                8 * gib,
+                8 * gib,
+                None,
+                None,
+                Some(64 * gib),
+                "live Metal and VM wired limits are unavailable",
+            ),
+            (
+                16 * gib,
+                16 * gib,
+                Some(12 * gib),
+                Some([64 * gib, 48 * gib, 1, 0]),
+                Some(64 * gib),
+                "exceeds requested cap",
+            ),
+            (
+                64 * gib,
+                64 * gib,
+                None,
+                Some([64 * gib, 64 * gib, 1, 0]),
+                Some(96 * gib),
+                "reaches or exceeds static cap",
+            ),
+            (
+                40 * gib,
+                60 * gib,
+                None,
+                Some([64 * gib, 48 * gib, 1, 0]),
+                Some(64 * gib),
+                "including reserve exceeds host memory",
+            ),
+            (
+                16 * gib,
+                16 * gib,
+                None,
+                Some([64 * gib, 20 * gib, 1, 0]),
+                Some(64 * gib),
+                "reclaimable 20.00 GiB below required 24.00 GiB",
+            ),
+            (
+                16 * gib,
+                16 * gib,
+                None,
+                Some([64 * gib, 48 * gib, 2, 0]),
+                Some(64 * gib),
+                "memory pressure 2 blocks wired admission",
+            ),
+        ] {
+            let err = admit_bailing_wired_bytes(floor, load_peak, requested, limits, host, 1, || limits)
+                .expect_err("expected Bailing wired admission rejection");
+            assert!(err.is_wired_admission(), "{err}");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in `{message}`",
+            );
+            if expected.starts_with("memory pressure") {
+                assert!(!message.contains("below required"), "unexpected `{message}`");
+            }
+        }
+        let tightened = admit_bailing_wired_bytes(
+            16 * gib,
+            16 * gib,
+            None,
+            Some([64 * gib, 20 * gib, 1, 0]),
+            Some(64 * gib),
+            1,
+            || Some([64 * gib, 48 * gib, 1, 16 * gib]),
+        )
+        .expect_err("expected rejection after static cap tightened during wait");
+        assert!(tightened.is_wired_admission(), "{tightened}");
+        assert!(
+            tightened.to_string().contains("reaches or exceeds static cap 16.00 GiB"),
+            "unexpected `{tightened}`",
+        );
+        let admitted = admit_bailing_wired_bytes(
+            16 * gib,
+            16 * gib,
+            Some(48 * gib),
+            Some([64 * gib, 48 * gib, 1, 0]),
+            Some(64 * gib),
+            1,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(admitted, 40 * gib);
     }
 
     const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };

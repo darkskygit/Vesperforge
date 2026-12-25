@@ -4521,6 +4521,27 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
 #[path = "../../../tests/support/bailing.rs"]
 mod bailing_fixture;
 
+#[cfg(test)]
+static WIRED_ARBITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn load_bailing_session_fixture(
+    tag: &str,
+) -> (
+    std::sync::MutexGuard<'static, ()>,
+    bailing_fixture::BailingFixture,
+    TextModel,
+    Chat,
+) {
+    let guard = WIRED_ARBITER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let fixture = bailing_fixture::session_fixture(tag, false, false);
+    let model = TextModel::load(fixture.root()).unwrap();
+    let chat = Chat::load(fixture.root()).unwrap();
+    (guard, fixture, model, chat)
+}
+
 fn literal_stop_reason(ignore_eos: bool, hit_literal_stop: bool) -> Option<&'static str> {
     (!ignore_eos && hit_literal_stop).then_some("stop")
 }
@@ -4573,9 +4594,7 @@ mod tests {
 
     #[test]
     fn sampled_decode_tick_matches_serial_and_isolates_errors() {
-        let fixture = bailing_fixture::session_fixture("batch-sampled-decode", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-sampled-decode");
         let grammar = |allowed| {
             let mut bytes = vec![None; model.vocab_size()];
             if allowed {
@@ -4767,9 +4786,7 @@ mod tests {
 
     #[test]
     fn committed_block_stops_immediately_at_sentinel_rewind() {
-        let fixture = bailing_fixture::session_fixture("batch-rewind", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-rewind");
         let mut output = Vec::new();
         let mut run = Run {
             observer: &mut (),
@@ -4817,9 +4834,7 @@ mod tests {
 
     #[test]
     fn sampled_decode_rewinds_only_for_nonfinite_text_logits() {
-        let fixture = bailing_fixture::session_fixture("batch-sampled-nonfinite", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-sampled-nonfinite");
         for (message, rewind) in [
             ("non-finite text logits", true),
             ("sampling found no finite allowed token", false),
@@ -4883,9 +4898,7 @@ mod tests {
     }
 
     fn check_nax_mtp_nonfinite(case: MtpNonfiniteRun) {
-        let fixture = bailing_fixture::session_fixture("batch-mtp-nonfinite", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-mtp-nonfinite");
         let mut output = Vec::new();
         let mut run = Run {
             observer: &mut (),
@@ -4973,9 +4986,7 @@ mod tests {
 
     #[test]
     fn sentinel_active_recommends_without_spending_budget_for_prefill_only_loss() {
-        let fixture = bailing_fixture::session_fixture("batch-sentinel-prefill", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-sentinel-prefill");
         let mut output = Vec::new();
         let mut run = Run {
             observer: &mut (),
@@ -5030,9 +5041,7 @@ mod tests {
 
     #[test]
     fn sentinel_contract_rewind_and_think_parser_lifecycle() {
-        let fixture = bailing_fixture::session_fixture("batch-sentinel-contract", false, false);
-        let model = TextModel::load(fixture.root()).unwrap();
-        let chat = Chat::load(fixture.root()).unwrap();
+        let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-sentinel-contract");
         let eos = chat.eos_token_ids[0];
 
         // 1. Non-Bailing (Qwen38) dialect non-streaming EOS contract holds and `finish`
@@ -5452,8 +5461,7 @@ mod tests {
 
     #[test]
     fn idle_runs_and_admissions_free_retired_sessions_before_the_prefill_cache_grows() {
-        static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = CACHE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WIRED_ARBITER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct Session;
         static LIMIT_AT_DROP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fn limit() -> u64 {
@@ -5897,9 +5905,7 @@ fn dsv41_verify_nax_stays_active_for_greedy_decode_at_any_width() {
 #[cfg(test)]
 #[test]
 fn dsv41_verify_nax_hidden_reasoning_saves_frontier_without_reporting_an_unused_plan() {
-    let fixture = bailing_fixture::session_fixture("batch-dsv41-w2-frontier", false, false);
-    let model = TextModel::load(fixture.root()).unwrap();
-    let chat = Chat::load(fixture.root()).unwrap();
+    let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-dsv41-w2-frontier");
     let mut output = Vec::new();
     let mut run = Run {
         observer: &mut (),
@@ -5981,9 +5987,7 @@ fn dsv41_copy_nonfinite_rewinds_after_shrinking_without_nax_hits() {
 
 #[cfg(test)]
 fn check_dsv41_copy_nonfinite_rewind(plan: Plan, hits: Dsv41NaxHits) {
-    let fixture = bailing_fixture::session_fixture("batch-dsv41-copy-nonfinite", false, false);
-    let model = TextModel::load(fixture.root()).unwrap();
-    let chat = Chat::load(fixture.root()).unwrap();
+    let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-dsv41-copy-nonfinite");
     let mut output = Vec::new();
     let mut run = Run {
         observer: &mut (),
@@ -6027,9 +6031,7 @@ fn check_dsv41_copy_nonfinite_rewind(plan: Plan, hits: Dsv41NaxHits) {
 #[cfg(test)]
 #[test]
 fn dsv41_verify_nax_saves_frontier_at_narrow_and_wide_widths() {
-    let fixture = bailing_fixture::session_fixture("batch-dsv41-r4-frontier", false, false);
-    let model = TextModel::load(fixture.root()).unwrap();
-    let chat = Chat::load(fixture.root()).unwrap();
+    let (_guard, fixture, model, chat) = load_bailing_session_fixture("batch-dsv41-r4-frontier");
 
     let observe_margins = true;
     for width in [1, 4, 8, 16] {
