@@ -112,7 +112,7 @@ impl VfWebApp {
             return (handled || !prefer_text, intents);
         }
         if key == "Escape" && self.workspace_editor.is_some() {
-            let surface = if self.launchpad_team.is_some() {
+            let surface = if self.is_team_launchpad() {
                 SurfaceId::ALL.iter().copied().find(|surface| {
                     surface.spec().layer == crate::surfaces::LayerKind::ComposerPopover
                         && surface.is_open(self)

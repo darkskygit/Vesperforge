@@ -300,7 +300,7 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> Option<ClientIntent> {
-        if self.launchpad_team.is_some() {
+        if self.is_team_launchpad() {
             // A project command fills the brief from its template before the brief goes out.
             if let Some(action) = self.project_slash_action(session_uid, branch_id) {
                 return self.expand_project_slash(&action, session_uid, branch_id);
@@ -707,7 +707,7 @@ impl VfWebApp {
     }
 
     pub(super) fn submit_composer(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
-        if self.launchpad_team.is_some() {
+        if self.is_team_launchpad() {
             return self.submit_launchpad_team(session_uid, branch_id);
         }
         let offline = self.is_offline();

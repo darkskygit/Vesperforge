@@ -1612,7 +1612,7 @@ pub fn render_workbench_frame(
     let prompt_tm = TypeRole::Prompt.metrics();
     let placeholder = if let Some(team) = &app.team {
         team.composer_placeholder()
-    } else if app.launchpad_team.is_some() {
+    } else if app.is_team_launchpad() {
         "Brief the team".to_owned()
     } else {
         let p = composer_placeholder(&app.state, &branch_id);

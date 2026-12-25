@@ -21,7 +21,7 @@ pub(crate) fn build_deck_vm(
     is_team: bool,
     is_launchpad: bool,
 ) -> DeckViewModel {
-    let team_launchpad = is_launchpad && app.launchpad_team.is_some();
+    let team_launchpad = is_launchpad && app.is_team_launchpad();
     let preset = app.team_preset();
     let running = if let Some(team) = &app.team {
         !team.active_local_stop_targets().is_empty()
@@ -492,7 +492,7 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
             Some(("team:toggle_external_inbox", if enabled { "off" } else { "on" }))));
         return Some(DeckMenu { kind: DeckMenuKind::Recipient, items, session_rules: Vec::new() });
     }
-    if is_launchpad && app.workspace_menu_open && !is_team && app.launchpad_team.is_none() {
+    if is_launchpad && app.workspace_menu_open && !is_team && !app.is_team_launchpad() {
         let wt = app.launchpad_worktree;
         return Some(DeckMenu {
             kind: DeckMenuKind::Workspace,

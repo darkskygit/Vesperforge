@@ -186,6 +186,87 @@ fn a_team_brief_carries_its_files_and_a_refused_brief_gives_them_back() {
     assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
 }
 
+fn commit_node(app: &mut VfWebApp, seq: u64, id: i64, parent: Option<i64>, kind: &str) {
+    let event = json!({"type": "node_committed", "session_uid": "launchpad", "branch_id": "main", "node": {
+        "id": id, "session_uid": "launchpad", "parent_id": parent, "kind": kind, "body": "hello", "created_ms": id
+    }});
+    let event = serde_json::from_value(event).unwrap_or_else(|err| panic!("event: {err}"));
+    app.ingest_server_event(vf_harness_proto::events::ServerEventEnvelope { seq, event });
+}
+
+fn placeholder(app: &mut VfWebApp) -> String {
+    app.render_frame(1440.0, 900.0, 1.0).composer_placeholder
+}
+
+#[test]
+fn a_first_message_from_the_event_stream_ends_team_mode_and_the_next_send_stays_in_the_session() {
+    for submit in [VfWebApp::submit_composer, VfWebApp::submit_or_expand_slash] {
+        let mut app = launchpad_app();
+        commit_node(&mut app, 1, 1, None, "config");
+        assert!(app.is_empty_launchpad(), "a config node is no message");
+        assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+        assert_eq!(placeholder(&mut app), "Brief the team");
+
+        commit_node(&mut app, 2, 2, Some(1), "user");
+        assert_eq!(app.launchpad_team, None);
+        assert_eq!(app.team_preset(), None);
+        assert_ne!(placeholder(&mut app), "Brief the team");
+        app.composer.set_draft_text("launchpad", "main", "Follow up".to_owned());
+        let intent = submit(&mut app, "launchpad", "main");
+        assert!(matches!(&intent, Some(ClientIntent::Submit { session_uid, head_node_id: Some(2), text, .. })
+            if session_uid == "launchpad" && text == "Follow up"), "follow up: {intent:?}");
+        assert!(app.team_create.is_none());
+    }
+}
+
+#[test]
+fn a_host_that_withdraws_full_access_lowers_the_picked_preset_on_the_next_event() {
+    let mut app = launchpad_app();
+    let allow = |app: &mut VfWebApp, full| {
+        app.state.permissions.as_mut().unwrap_or_else(|| panic!("permissions")).allow_full_access = full;
+    };
+    allow(&mut app, true);
+    hit(&mut app, "launchpad:team_preset", "full");
+    commit_node(&mut app, 1, 1, None, "config");
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::Full), "an allowed pick holds");
+    allow(&mut app, false);
+    commit_node(&mut app, 2, 2, Some(1), "config");
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+}
+
+#[test]
+fn a_conversation_with_a_message_ignores_a_late_or_leftover_team_preset() {
+    let mut app = launchpad_app();
+    commit_node(&mut app, 1, 1, None, "user");
+    hit(&mut app, "launchpad:team_preset", "workspace_write");
+    assert_eq!(app.launchpad_team, None, "a late menu click picks no preset");
+
+    app.launchpad_team = Some(team::TeamPresetOption::WorkspaceWrite);
+    assert_eq!(app.team_preset(), None);
+    assert_ne!(placeholder(&mut app), "Brief the team");
+    app.composer.set_draft_text("launchpad", "main", "Follow up".to_owned());
+    assert!(app.submit_launchpad_team("launchpad", "main").is_none());
+    assert!(matches!(app.submit_composer("launchpad", "main"), Some(ClientIntent::Submit { .. })));
+}
+
+#[test]
+fn a_refused_brief_restores_the_picked_preset_only_while_the_conversation_is_empty() {
+    for (kind, restored) in [("config", Some(team::TeamPresetOption::Full)), ("user", None)] {
+        let mut app = launchpad_app();
+        app.state.permissions.as_mut().unwrap_or_else(|| panic!("permissions")).allow_full_access = true;
+        hit(&mut app, "launchpad:team_preset", "full");
+        app.composer.set_draft_text("launchpad", "main", "Ship it".to_owned());
+        let intent = app.submit_composer("launchpad", "main");
+        let Some(ClientIntent::CreateTeam { op_id, .. }) = intent else { panic!("brief: {intent:?}") };
+        commit_node(&mut app, 1, 1, None, kind);
+        app.fail_team_create(&op_id, "No team");
+        assert_eq!(app.launchpad_team, restored, "after a {kind} node");
+        assert_eq!(app.composer.draft_for("launchpad", "main").text, "Ship it", "the refused brief comes back");
+        commit_node(&mut app, 2, 2, Some(1), "config");
+        assert_eq!(app.launchpad_team, restored, "the next event keeps it");
+    }
+}
+
 #[test]
 fn a_team_post_carries_its_files_shows_them_at_once_and_a_refused_post_gives_them_back() {
     let mut app = active_team(image_models(), json!([member("lead", true, "model-a"), member("w1", false, "model-a")]));

@@ -110,7 +110,7 @@ impl VfWebApp {
         self.team
             .as_ref()
             .map(|team| team::TeamPresetOption::from_proto(team.snapshot.preset))
-            .or(self.launchpad_team)
+            .or_else(|| self.launchpad_team.filter(|_| self.is_empty_launchpad()))
     }
 
     /// A conversation can start a team when it has a session and does not work in an isolated
@@ -199,7 +199,7 @@ impl VfWebApp {
         session: &str,
         branch: &str,
     ) -> Option<ClientIntent> {
-        let preset = self.launchpad_team?;
+        let preset = self.launchpad_team.filter(|_| self.is_empty_launchpad())?;
         if self.composer.is_composing
             || self.is_offline()
             || self.state.model_catalog_unavailable()
@@ -274,7 +274,11 @@ impl VfWebApp {
             return;
         };
         self.team = None;
-        self.launchpad_team = Some(pending.preset);
+        // A message that arrived meanwhile keeps the conversation with a single agent.
+        self.settle_launchpad_team();
+        if self.is_team_launchpad() && (pending.preset != team::TeamPresetOption::Full || self.team_full_allowed()) {
+            self.launchpad_team = Some(pending.preset);
+        }
         self.composer
             .set_draft_text(&pending.session, "main", pending.launchpad_draft);
         for file in pending.attachments {

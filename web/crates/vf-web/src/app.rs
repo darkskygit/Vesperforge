@@ -2967,6 +2967,7 @@ impl VfWebApp {
         } if self.is_active_branch(session_uid, branch_id));
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
+        self.settle_launchpad_team();
         if let Some(node_id) = committed_reasoning_id {
             self.fold.migrate_streaming_thought(node_id);
         }

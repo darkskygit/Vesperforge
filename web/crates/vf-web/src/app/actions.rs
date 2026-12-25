@@ -515,6 +515,8 @@ impl VfWebApp {
         if action == "launchpad:team_preset" {
             if let Some(preset) = team::TeamPresetOption::from_str_opt(payload)
                 && (preset != team::TeamPresetOption::Full || self.team_full_allowed())
+                && self.is_empty_launchpad()
+                && self.team_available()
             {
                 self.launchpad_team = Some(preset);
                 self.permission_menu_open = false;

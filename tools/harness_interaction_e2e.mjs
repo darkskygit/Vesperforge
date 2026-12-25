@@ -3020,6 +3020,36 @@ async function main() {
     await until("solo reference visible", () => hasText("SOLO_ONLY_REFERENCE"));
     await waitIdle(solo, "solo reference turn done");
     await runGrowGate("stream", false, "autogrow-stream");
+    // A first message from another client reaches the open team Launchpad over the event stream.
+    const shared = await api("/v1/sessions", { cwd: workspace });
+    await open(shared, { team: true });
+    await until("the shared session starts as a team", () => evaluate(teamPlaceholder));
+    const sharedLoads = await evaluate("vfObserved.snapshotLoads");
+    await api("/v1/commands", {
+      type: "prompt", addr: shared, op: "shared-first-message", expected_head: null,
+      content: [{ type: "text", text: "SHARED_FIRST_MESSAGE" }],
+    });
+    await waitIdle(shared, "shared first turn done");
+    await until("the streamed message ends team mode", async () =>
+      await hasText("SHARED_FIRST_MESSAGE") && !(await evaluate(teamPlaceholder)));
+    check(await evaluate("vfObserved.snapshotLoads") === sharedLoads, "team mode ends without a snapshot reload");
+    await click("composer:perm_menu");
+    await until("the permission menu lists single agent modes", () => hit("composer:permission_current"));
+    check(!(await hit("launchpad:team_preset")) && !(await hit("launchpad:mode")), "the permission menu has no team presets");
+    await key("Escape", "Escape", 27);
+    await installTrace();
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await cdp.send("Input.insertText", { text: "SHARED_FOLLOW_UP" });
+    await until("shared follow-up drafted", () => evaluate('vfObserved.frame?.composer_text === "SHARED_FOLLOW_UP"'));
+    await key("Enter", "Enter", 13);
+    const sharedNodes = await until("the follow-up joins the same session", async () => {
+      const { nodes } = await api(`/v1/sessions/${shared.session}/branches/${shared.branch}`);
+      return nodes.some(n => n.kind === "user" && n.body.includes("SHARED_FOLLOW_UP")) && nodes;
+    });
+    check(sharedNodes.some(n => n.kind === "user" && n.body.includes("SHARED_FIRST_MESSAGE")) &&
+      await evaluate('!new URLSearchParams(location.search).has("team") && !vfTrace.some(([, out]) => out.includes("create_team"))'),
+      "the follow-up creates no team");
+    await waitIdle(shared, "shared follow-up turn done");
     const teamLaunchpad = await api("/v1/sessions", { cwd: workspace });
     await open(teamLaunchpad, { team: true });
     await until("a new session starts as a team", () => evaluate(teamPlaceholder));
