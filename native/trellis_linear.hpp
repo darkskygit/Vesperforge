@@ -2400,6 +2400,12 @@ kernel void trellis_nax_paired_swiglu(
 };
 
 inline bool nax_rows_supported(const TrellisLinearEntry& tr);
+inline bool prefill_int8_should_run(const TrellisLinearEntry& tr);
+inline std::vector<array> rotate_quant_g128(const TrellisLinearEntry& tr, const array& x);
+inline array dense_prefill_int8_nax(const TrellisLinearEntry& tr,
+                                    const std::vector<array>& quantized, int rows,
+                                    bool force_long = false);
+inline array swiglu_clamped_bf16_pair(const array& gate, const array& up, float limit);
 
 inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
                                                   const TrellisLinearEntry& tr3,
@@ -2410,9 +2416,22 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         return std::nullopt;
     }
     const int rows = x.shape(0);
-    if (rows <= 0 || rows > nax_tile_rows || x.shape(1) != tr1.k ||
-        tr1.code != tr3.code || tr1.n != tr3.n || tr1.k != tr3.k || tr1.rot_in != tr3.rot_in ||
-        !nax_rows_supported(tr1)) {
+    if (rows <= 0 || x.shape(1) != tr1.k ||
+        tr1.n != tr3.n || tr1.k != tr3.k || tr1.rot_in != tr3.rot_in) {
+        return std::nullopt;
+    }
+    if (rows > nax_tile_rows) {
+        if (prefill_int8_should_run(tr1) && prefill_int8_should_run(tr3) &&
+            same_input_signs(tr1, tr3)) {
+            const auto quantized = rotate_quant_g128(tr1, x);
+            ++nax_shared_rotate_calls;
+            const auto gate = dense_prefill_int8_nax(tr1, quantized, rows);
+            const auto up = dense_prefill_int8_nax(tr3, quantized, rows);
+            return swiglu_clamped_bf16_pair(gate, up, swiglu_limit);
+        }
+        return std::nullopt;
+    }
+    if (tr1.code != tr3.code || !nax_rows_supported(tr1)) {
         return std::nullopt;
     }
     const bool same_isign = same_input_signs(tr1, tr3);
@@ -2679,8 +2698,47 @@ inline constexpr auto exact_prefill_source = R"metal(
 inline thread_local uint64_t exact_prefill_calls = 0;
 inline thread_local uint64_t nax_prefill_calls = 0;
 inline thread_local uint64_t nax_prefill_preunpack_calls = 0;
+inline thread_local uint64_t prefill_int8_calls = 0;
+inline thread_local uint64_t prefill_int8_preunpack_calls = 0;
+inline thread_local bool prefill_int8_active = false;
 inline constexpr int nax_prefill_preunpack_min_rows = 1024;
 inline constexpr size_t nax_prefill_preunpack_max_bytes = 84u * 1024u * 1024u;
+
+// Set VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8=0 to fall back to the FP16xU8 NAX prefill kernel.
+inline bool prefill_int8_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+struct PrefillInt8Scope {
+    bool previous;
+    explicit PrefillInt8Scope(bool enabled) noexcept : previous(prefill_int8_active) {
+        prefill_int8_active = enabled;
+    }
+    PrefillInt8Scope(const PrefillInt8Scope&) = delete;
+    PrefillInt8Scope& operator=(const PrefillInt8Scope&) = delete;
+    ~PrefillInt8Scope() noexcept {
+        prefill_int8_active = previous;
+    }
+};
+
+inline bool valid_rot_int8(int rot) {
+    return rot == 128 || rot == 256 || rot == 512 || rot == 1024 || rot == 2048 || rot == 4096;
+}
+
+inline bool prefill_int8_supported(const TrellisLinearEntry& tr) {
+    return mx::default_device() == mx::Device::gpu &&
+           mx::metal::is_nax_available() &&
+           prefill_tile_aligned(tr) &&
+           tr.k % 128 == 0 &&
+           valid_rot_int8(tr.rot_in) &&
+           tr.k % tr.rot_in == 0 &&
+           !tr.grouped_words;
+}
+
+inline bool prefill_int8_should_run(const TrellisLinearEntry& tr) {
+    return prefill_int8_active && prefill_int8_enabled() && prefill_int8_supported(tr);
+}
 
 inline array dense_prefill_exact(const TrellisLinearEntry& tr, const array& x) {
     static const std::string header =
@@ -3072,6 +3130,646 @@ inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<a
         std::nullopt, false, mx::Device::gpu)[0];
 }
 
+inline constexpr auto dense_rotate_quant_g128_header = R"metal(
+inline void trellis_dense_fwht128_reg(thread float* u, uint lane) {
+    #pragma clang fp reassociate(off) contract(off)
+    #pragma unroll
+    for (int h = 1; h < 4; h <<= 1) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if ((r & h) == 0) {
+                const float a = u[r], b = u[r + h];
+                u[r] = a + b;
+                u[r + h] = a - b;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint dl = 1u; dl < 32u; dl <<= 1) {
+        const bool up = (lane & dl) != 0u;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float peer = simd_shuffle_xor(u[r], dl);
+            u[r] = up ? (peer - u[r]) : (u[r] + peer);
+        }
+    }
+}
+
+inline void trellis_dense_quant_g128_simd(float4 y4, uint lane,
+                                          device int8_t* out_q,
+                                          device float* out_s,
+                                          device float* out_sum) {
+    #pragma clang fp reassociate(off) contract(off)
+    const bool lbad = !isfinite(y4.x) || !isfinite(y4.y) || !isfinite(y4.z) || !isfinite(y4.w);
+    const float lmax = fmax(fmax(fabs(y4.x), fabs(y4.y)), fmax(fabs(y4.z), fabs(y4.w)));
+    const float lsum = (y4.x + y4.y) + (y4.z + y4.w);
+    const float absmax = simd_max(lmax);
+    const float sum128 = simd_sum(lsum);
+    const bool any_bad = simd_any(lbad) || !isfinite(absmax) || !isfinite(sum128);
+    if (any_bad) {
+        *(device uint*)(out_q + lane * 4u) = 0u;
+        if (lane == 0u) {
+            const float bad_val = isfinite(sum128) ? NAN : sum128;
+            *out_s = bad_val;
+            *out_sum = bad_val;
+        }
+        return;
+    }
+    const bool nonzero = (absmax > 1e-30f);
+    const float scale = nonzero ? (absmax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_scale = nonzero ? (127.0f / absmax) : 0.0f;
+    const int8_t q0 = int8_t(clamp(rint(y4.x * inv_scale), -127.0f, 127.0f));
+    const int8_t q1 = int8_t(clamp(rint(y4.y * inv_scale), -127.0f, 127.0f));
+    const int8_t q2 = int8_t(clamp(rint(y4.z * inv_scale), -127.0f, 127.0f));
+    const int8_t q3 = int8_t(clamp(rint(y4.w * inv_scale), -127.0f, 127.0f));
+    const uint packed = uint(uchar(q0)) | (uint(uchar(q1)) << 8) |
+                        (uint(uchar(q2)) << 16) | (uint(uchar(q3)) << 24);
+    *(device uint*)(out_q + lane * 4u) = packed;
+    const int lqsum = int(q0) + int(q1) + int(q2) + int(q3);
+    const float qsum128 = float(simd_sum(lqsum)) * scale;
+    if (lane == 0u) {
+        *out_s = scale;
+        *out_sum = qsum128;
+    }
+}
+)metal";
+
+inline constexpr auto dense_rotate_quant_g128_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int NG = K / 128;
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    if constexpr (ROT == 128) {
+        const size_t tg_idx = size_t(threadgroup_position_in_grid.y) * size_t(threadgroups_per_grid.x) +
+                              size_t(threadgroup_position_in_grid.x);
+        const size_t blk = tg_idx * 8u + size_t(sg);
+        constexpr size_t nb = size_t(K / 128);
+        if (blk >= size_t(rows) * nb) return;
+        const size_t m = blk / nb;
+        const size_t b = blk % nb;
+        const size_t first = b * 128u;
+        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t base = size_t(lane) * 4u;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31u);
+        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        trellis_dense_fwht128_reg(u, lane);
+        trellis_dense_quant_g128_simd(
+            float4(u[0], u[1], u[2], u[3]), lane,
+            xq + m * size_t(K) + first,
+            ascale + m * size_t(NG) + b,
+            gsum + m * size_t(NG) + b);
+    } else if constexpr (ROT == 256) {
+        const size_t tg_idx = size_t(threadgroup_position_in_grid.y) * size_t(threadgroups_per_grid.x) +
+                              size_t(threadgroup_position_in_grid.x);
+        const size_t pair_id = sg >> 1;
+        const size_t half_id = sg & 1u;
+        const size_t blk = tg_idx * 4u + pair_id;
+        constexpr size_t nb = size_t(K / 256);
+        const bool valid = blk < size_t(rows) * nb;
+        const size_t m = valid ? (blk / nb) : 0u;
+        const size_t b = valid ? (blk % nb) : 0u;
+        const size_t first = b * 256u;
+        alignas(16) threadgroup float tmp[1024];
+        if (valid) {
+            const device bfloat* in = x + m * size_t(K) + first + half_id * 128u;
+            const size_t base = size_t(lane) * 4u;
+            const uint s_word = signs[(first + half_id * 128u + base) >> 5];
+            const uint bit0 = uint((first + half_id * 128u + base) & 31u);
+            const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+            float u[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+            }
+            trellis_dense_fwht128_reg(u, lane);
+            *(threadgroup float4*)(tmp + pair_id * 256u + half_id * 128u + base) =
+                float4(u[0], u[1], u[2], u[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!valid) return;
+        const float4 o0 = *(const threadgroup float4*)(tmp + pair_id * 256u + lane * 4u);
+        const float4 o1 = *(const threadgroup float4*)(tmp + pair_id * 256u + 128u + lane * 4u);
+        const float4 y4 = half_id ? (o0 - o1) : (o0 + o1);
+        trellis_dense_quant_g128_simd(
+            y4, lane,
+            xq + m * size_t(K) + first + half_id * 128u,
+            ascale + m * size_t(NG) + b * 2u + half_id,
+            gsum + m * size_t(NG) + b * 2u + half_id);
+    } else if constexpr (ROT == 512) {
+        const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
+                         size_t(threadgroup_position_in_grid.y);
+        if (m >= size_t(rows)) return;
+        const size_t b = size_t(threadgroup_position_in_grid.x);
+        const size_t first = b * 512u;
+        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t base = size_t(tid) * 4u;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31u);
+        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        trellis_dense_fwht128_reg(u, lane);
+        alignas(16) threadgroup float tmp[512];
+        *(threadgroup float4*)(tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 o0 = *(const threadgroup float4*)(tmp + 0u * 128u + lane * 4u);
+        const float4 o1 = *(const threadgroup float4*)(tmp + 1u * 128u + lane * 4u);
+        const float4 o2 = *(const threadgroup float4*)(tmp + 2u * 128u + lane * 4u);
+        const float4 o3 = *(const threadgroup float4*)(tmp + 3u * 128u + lane * 4u);
+        const float4 t0 = (sg & 1u) ? (o0 - o1) : (o0 + o1);
+        const float4 t1 = (sg & 1u) ? (o2 - o3) : (o2 + o3);
+        const float4 y4 = (sg & 2u) ? (t0 - t1) : (t0 + t1);
+        trellis_dense_quant_g128_simd(
+            y4, lane,
+            xq + m * size_t(K) + first + size_t(sg) * 128u,
+            ascale + m * size_t(NG) + b * 4u + size_t(sg),
+            gsum + m * size_t(NG) + b * 4u + size_t(sg));
+    } else if constexpr (ROT == 1024) {
+        const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
+                         size_t(threadgroup_position_in_grid.y);
+        if (m >= size_t(rows)) return;
+        const size_t b = size_t(threadgroup_position_in_grid.x);
+        const size_t first = b * 1024u;
+        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t base = size_t(tid) * 4u;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31u);
+        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        trellis_dense_fwht128_reg(u, lane);
+        alignas(16) threadgroup float tmp[1024];
+        *(threadgroup float4*)(tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 o0 = *(const threadgroup float4*)(tmp + 0u * 128u + lane * 4u);
+        const float4 o1 = *(const threadgroup float4*)(tmp + 1u * 128u + lane * 4u);
+        const float4 o2 = *(const threadgroup float4*)(tmp + 2u * 128u + lane * 4u);
+        const float4 o3 = *(const threadgroup float4*)(tmp + 3u * 128u + lane * 4u);
+        const float4 o4 = *(const threadgroup float4*)(tmp + 4u * 128u + lane * 4u);
+        const float4 o5 = *(const threadgroup float4*)(tmp + 5u * 128u + lane * 4u);
+        const float4 o6 = *(const threadgroup float4*)(tmp + 6u * 128u + lane * 4u);
+        const float4 o7 = *(const threadgroup float4*)(tmp + 7u * 128u + lane * 4u);
+        const float4 a0 = (sg & 1u) ? (o0 - o1) : (o0 + o1);
+        const float4 a1 = (sg & 1u) ? (o2 - o3) : (o2 + o3);
+        const float4 a2 = (sg & 1u) ? (o4 - o5) : (o4 + o5);
+        const float4 a3 = (sg & 1u) ? (o6 - o7) : (o6 + o7);
+        const float4 b0 = (sg & 2u) ? (a0 - a1) : (a0 + a1);
+        const float4 b1 = (sg & 2u) ? (a2 - a3) : (a2 + a3);
+        const float4 y4 = (sg & 4u) ? (b0 - b1) : (b0 + b1);
+        trellis_dense_quant_g128_simd(
+            y4, lane,
+            xq + m * size_t(K) + first + size_t(sg) * 128u,
+            ascale + m * size_t(NG) + b * 8u + size_t(sg),
+            gsum + m * size_t(NG) + b * 8u + size_t(sg));
+    } else {
+        const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
+                         size_t(threadgroup_position_in_grid.y);
+        if (m >= size_t(rows)) return;
+        const size_t b = size_t(threadgroup_position_in_grid.x);
+        const size_t first = b * size_t(ROT);
+        const device bfloat* in = x + m * size_t(K) + first;
+        alignas(16) threadgroup float tmp[ROT];
+        for (int i = tid; i < ROT; i += 256) {
+            tmp[i] = with_sign(float(in[i]), signs, int(first) + i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int h = 1; h < ROT; h <<= 1) {
+            for (int p = tid; p < ROT / 2; p += 256) {
+                const int i = (p / h) * (2 * h) + (p % h);
+                const float a = tmp[i], b2 = tmp[i + h];
+                tmp[i] = a + b2;
+                tmp[i + h] = a - b2;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        constexpr int G_PER_ROT = ROT / 128;
+        for (int g_loc = int(sg); g_loc < G_PER_ROT; g_loc += 8) {
+            const float4 y4 = *(const threadgroup float4*)(tmp + g_loc * 128 + int(lane) * 4);
+            trellis_dense_quant_g128_simd(
+                y4, lane,
+                xq + m * size_t(K) + first + size_t(g_loc) * 128u,
+                ascale + m * size_t(NG) + b * size_t(G_PER_ROT) + size_t(g_loc),
+                gsum + m * size_t(NG) + b * size_t(G_PER_ROT) + size_t(g_loc));
+        }
+    }
+)metal";
+
+inline std::vector<array> rotate_quant_g128(const TrellisLinearEntry& tr, const array& x) {
+    const int rows = x.shape(0);
+    if (rows == 0) {
+        return {mx::zeros({0, tr.k}, mx::int8),
+                mx::zeros({0, tr.k / 128}, mx::float32),
+                mx::zeros({0, tr.k / 128}, mx::float32)};
+    }
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_rotate_quant_g128",
+        {"x", "signs", "rows"},
+        {"xq", "ascale", "gsum"},
+        dense_rotate_quant_g128_source,
+        std::string(signs_header) + dense_rotate_quant_g128_header);
+    std::tuple<int, int, int> grid;
+    std::tuple<int, int, int> tgroup;
+    if (tr.rot_in == 128 || tr.rot_in == 256) {
+        const size_t per_tg = tr.rot_in == 128 ? 8u : 4u;
+        const size_t total_blocks = size_t(rows) * size_t(tr.k / tr.rot_in);
+        const size_t total_tgs = (total_blocks + per_tg - 1u) / per_tg;
+        constexpr size_t max_x_tgs = 32768u;
+        const int gx_tgs = total_tgs > max_x_tgs ? int(max_x_tgs) : int(total_tgs);
+        const int gy_tgs = total_tgs > max_x_tgs ? int((total_tgs + max_x_tgs - 1u) / max_x_tgs) : 1;
+        grid = {256 * gx_tgs, gy_tgs, 1};
+        tgroup = {256, 1, 1};
+    } else {
+        const int tg = tr.rot_in == 512 ? 128 : 256;
+        constexpr int max_y = 32768;
+        const int gy = std::min(rows, max_y);
+        const int gz = (rows + gy - 1) / gy;
+        grid = {tg * (tr.k / tr.rot_in), gy, gz};
+        tgroup = {tg, 1, 1};
+    }
+    return kernel(
+        {x, tr.signs_concat, array(rows)},
+        {{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}},
+        {mx::int8, mx::float32, mx::float32},
+        grid, tgroup,
+        {{"K", tr.k}, {"ROT", tr.rot_in}},
+        std::nullopt, false, mx::Device::gpu);
+}
+
+inline constexpr auto nax_prefill_int8_header = R"metal(
+template <int K, int W, int STEP, int FINE, int PAD_K, bool GROUPED = false>
+inline void trellis_prefill_load_b_tile_i8_k128(const device uint* w, int col, int k, int tid,
+                                                threadgroup int8_t* b) {
+    const int kc_tile = tid & 7;
+    const int group = (tid >> 3) & 3;
+    const int nr_tile = tid >> 5;
+    const device uint4* wrow = (const device uint4*)w + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, k / 16 + kc_tile, group);
+    const int n_local_base = nr_tile * 16 + group * 4;
+    const int k_local_base = kc_tile * 16;
+    #pragma unroll
+    for (int rl = 0; rl < 4; ++rl) {
+        threadgroup uint* dst = (threadgroup uint*)(b + (n_local_base + rl) * PAD_K + k_local_base);
+        #pragma unroll
+        for (int kq = 0; kq < 4; ++kq) {
+            dst[kq] = as_type<uint>(decode_quad<STEP, FINE>(words, rl * 4 + kq)) ^ 0x80808080u;
+        }
+    }
+}
+)metal";
+
+inline constexpr auto nax_preunpack_i8_source = R"metal(
+    const int tid = int(thread_position_in_threadgroup.x);
+    const int n_tile = int(threadgroup_position_in_grid.x);
+    const int k_tile = int(threadgroup_position_in_grid.y);
+    const int kc_tile = tid & 3;
+    const int group = (tid >> 2) & 3;
+    const int nr_tile = tid >> 4;
+    const device uint4* wrow = (const device uint4*)w + size_t(n_tile * 8 + nr_tile) * (K / 16) * (W / 4);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k_tile * 4 + kc_tile, group);
+    const int n_local_base = nr_tile * 16 + group * 4;
+    const int k_local_base = kc_tile * 16;
+    device int8_t* tile_dst = u + (size_t(n_tile) * size_t(K / 64) + size_t(k_tile)) * 8192u;
+    #pragma unroll
+    for (int rl = 0; rl < 4; ++rl) {
+        const uchar4 q0 = decode_quad<STEP, FINE>(words, rl * 4 + 0);
+        const uchar4 q1 = decode_quad<STEP, FINE>(words, rl * 4 + 1);
+        const uchar4 q2 = decode_quad<STEP, FINE>(words, rl * 4 + 2);
+        const uchar4 q3 = decode_quad<STEP, FINE>(words, rl * 4 + 3);
+        *(device uint4*)(tile_dst + (n_local_base + rl) * 64 + k_local_base) =
+            uint4(as_type<uint>(q0) ^ 0x80808080u,
+                  as_type<uint>(q1) ^ 0x80808080u,
+                  as_type<uint>(q2) ^ 0x80808080u,
+                  as_type<uint>(q3) ^ 0x80808080u);
+    }
+)metal";
+
+inline constexpr auto nax_prefill_int8_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BN = 128;
+    constexpr int BK_A = 64;
+    constexpr int BK_B = 128;
+    constexpr int PAD_K_A = BK_A + 16;
+    constexpr int PAD_K_B = BK_B + 16;
+    constexpr int NG = K / 128;
+    constexpr int SM = BM / 2;
+    constexpr int SN = 32;
+    constexpr float centre_off = as_type<float>(uint(CENTRE_OFF_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = sg >> 2;
+    const int sg_n = sg & 3;
+    const int2 tile = trellis_prefill_tile<SWIZZLE, BM, BN, N>(threadgroup_position_in_grid, rows);
+    const int col = tile.x * BN;
+    const int row = tile.y * BM;
+
+    union alignas(16) PrefillInt8Smem {
+        struct {
+            int8_t a[BM * PAD_K_A];
+            int8_t b[BN * PAD_K_B];
+            float row_scale[BM];
+            float row_gsum[BM];
+        } ab;
+        float c[32 * BN];
+    };
+    static_assert(sizeof(PrefillInt8Smem) <= 24576);
+    threadgroup PrefillInt8Smem smem;
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputA = metal::tensor<threadgroup int8_t, Extents, metal::tensor_inline>;
+    using InputB = metal::tensor<threadgroup int8_t, Extents, metal::tensor_inline>;
+    using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+    InputA ta(smem.ab.a, Extents(PAD_K_A, BM), Strides{1, PAD_K_A});
+    InputB tb(smem.ab.b, Extents(PAD_K_B, BN), Strides{1, PAD_K_B});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        SM, SN, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    using SliceA = decltype(ta.template slice<64, SM>(0, 0));
+    using SliceB = decltype(tb.template slice<64, SN>(0, 0));
+    auto total = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, int32_t>();
+    #pragma unroll
+    for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
+
+    const int k_vec = tid & 3;
+    const int mr_a = tid >> 2;
+
+    for (int g = 0; g < NG; ++g) {
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+        if (tid < BM) {
+            const int m_global = row + tid;
+            const size_t gidx = size_t(m_global) * size_t(NG) + size_t(g);
+            smem.ab.row_scale[tid] = (m_global < rows) ? ascale[gidx] : 0.0f;
+            smem.ab.row_gsum[tid] = (m_global < rows) ? gsum[gidx] : 0.0f;
+        }
+        const int k = g * BK_B;
+        trellis_prefill_load_b_tile_i8_k128<K, W, STEP, FINE, PAD_K_B>(
+            (const device uint*)w, col, k, tid, smem.ab.b);
+
+        #pragma unroll
+        for (int sub = 0; sub < BK_B; sub += BK_A) {
+            if (mr_a < BM) {
+                const int m_global = row + mr_a;
+                const uint4 val = (m_global < rows)
+                    ? *(const device uint4*)(xq + size_t(m_global) * size_t(K) + size_t(k + sub + k_vec * 16))
+                    : uint4(0u);
+                *(threadgroup uint4*)(smem.ab.a + mr_a * PAD_K_A + k_vec * 16) = val;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto a0 = ta.template slice<64, SM>(0, sg_m * SM);
+            auto b0 = tb.template slice<64, SN>(sub, sg_n * SN);
+            op.run(a0, b0, acc);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            const int m_loc = sg_m * SM + int(acc.get_multidimensional_index(i)[1]);
+            total[i] = total[i] + (float(acc[i]) * smem.ab.row_scale[m_loc] +
+                                   centre_off * smem.ab.row_gsum[m_loc]);
+        }
+        if (g + 1 < NG) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const auto osign = signs + K / 32;
+    const int rb = 4 * int(lane);
+    if constexpr (BM == 64) {
+        Output out(smem.c, Extents(BN, SM), Strides{1, BN});
+        #pragma unroll
+        for (int phase = 0; phase < 2; ++phase) {
+            if (sg_m == phase) {
+                total.store(out.template slice<SN, SM>(sg_n * SN, 0));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int mr = sg + 8 * r;
+                const int m_global = row + phase * SM + mr;
+                if (m_global < rows) {
+                    float zz[4];
+                    trellis_exact_fwht128_row(smem.c + mr * BN, rs, rs_scale, osign, col, lane, zz);
+                    trellis_store_bf16_quad(y + size_t(m_global) * N + col + rb, zz);
+                }
+            }
+            if (phase == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        Output out(smem.c, Extents(BN, BM), Strides{1, BN});
+        total.store(out.template slice<SN, SM>(sg_n * SN, sg_m * SM));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int mr = sg + 8 * r;
+            const int m_global = row + mr;
+            if (m_global < rows) {
+                float zz[4];
+                trellis_exact_fwht128_row(smem.c + mr * BN, rs, rs_scale, osign, col, lane, zz);
+                trellis_store_bf16_quad(y + size_t(m_global) * N + col + rb, zz);
+            }
+        }
+    }
+)metal";
+
+inline constexpr auto nax_prefill_int8_preunpacked_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BM = 32;
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int SN = 32;
+    constexpr int NG = K / 128;
+    constexpr float centre_off = as_type<float>(uint(CENTRE_OFF_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int2 tile = trellis_prefill_tile<SWIZZLE, BM, BN, N>(threadgroup_position_in_grid, rows);
+    const int col = tile.x * BN;
+    const int row = min(tile.y * BM, rows - BM);
+    const int own = tile.y * BM - row;
+
+    threadgroup float c[BM * BN];
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputA = metal::tensor<device int8_t, Extents, metal::tensor_inline>;
+    using InputB = metal::tensor<device int8_t, Extents, metal::tensor_inline>;
+    using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+    InputA ta((device int8_t*)xq + size_t(row) * size_t(K), Extents(K, BM), Strides{1, K});
+    InputB tb((device int8_t*)w + size_t(tile.x) * size_t(K / BK) * size_t(BN * BK),
+              Extents(BK, (K / BK) * BN), Strides{1, BK});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, SN, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    using SliceA = decltype(ta.template slice<64, BM>(0, 0));
+    using SliceB = decltype(tb.template slice<64, SN>(0, 0));
+    auto total = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, int32_t>();
+    #pragma unroll
+    for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
+
+    for (int g = 0; g < NG; ++g) {
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+        const int b_row0 = (g * 2) * BN + sg * SN;
+        const int b_row1 = (g * 2 + 1) * BN + sg * SN;
+        auto a0 = ta.template slice<64, BM>(g * 128, 0);
+        auto b0 = tb.template slice<64, SN>(0, b_row0);
+        op.run(a0, b0, acc);
+        auto a1 = ta.template slice<64, BM>(g * 128 + 64, 0);
+        auto b1 = tb.template slice<64, SN>(0, b_row1);
+        op.run(a1, b1, acc);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            const int m_loc = int(acc.get_multidimensional_index(i)[1]);
+            const size_t gidx = size_t(row + m_loc) * size_t(NG) + size_t(g);
+            total[i] = total[i] + (float(acc[i]) * ascale[gidx] + centre_off * gsum[gidx]);
+        }
+    }
+
+    Output out(c, Extents(BN, BM), Strides{1, BN});
+    total.store(out.template slice<SN, BM>(sg * SN, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const auto osign = signs + K / 32;
+    const int rb = 4 * int(lane);
+    #pragma unroll
+    for (int r = 0; r < BM / 4; ++r) {
+        const int mr = sg + 4 * r;
+        if (mr >= own) {
+            float zz[4];
+            trellis_exact_fwht128_row(c + mr * BN, rs, rs_scale, osign, col, lane, zz);
+            trellis_store_bf16_quad(y + size_t(row + mr) * N + col + rb, zz);
+        }
+    }
+)metal";
+
+inline const std::string& nax_prefill_int8_kernel_header() {
+    static const std::string header = nax_prefill_kernel_header() + nax_prefill_int8_header;
+    return header;
+}
+
+inline array preunpack_b_tiles_i8(const TrellisLinearEntry& tr) {
+    static const std::string header = std::string(signs_header) + codes_header + nax_rows_header;
+    static const auto kernel = vf::metal_kernel(
+        "trellis_preunpack_b_tiles_i8", {"w"}, {"u"}, nax_preunpack_i8_source, header);
+    const auto spec = parameters(tr.code);
+    const int n_tiles = tr.n / 128;
+    const int k_tiles = tr.k / 64;
+    return kernel(
+        {tr.words},
+        {{n_tiles, k_tiles, 128, 64}}, {mx::int8},
+        {128 * n_tiles, k_tiles, 1}, {128, 1, 1},
+        {{"K", tr.k}, {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
+inline array dense_prefill_int8_preunpacked(const TrellisLinearEntry& tr,
+                                            const std::vector<array>& quantized, int rows) {
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_prefill_int8_preunpacked",
+        {"w", "xq", "ascale", "gsum", "rs", "signs", "rows"}, {"y"},
+        nax_prefill_int8_preunpacked_source, nax_prefill_kernel_header());
+    constexpr int bm = 32;
+    constexpr int bn = 128;
+    constexpr int threads = 128;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int n_tiles = tr.n / bn;
+    const auto spec = parameters(tr.code);
+    const float centre_off = 128.0f - spec.centre;
+    const float rs_scale = rscale_normalizer(tr.rot_in);
+    const int swizzle = tr.k <= 2048 && n_tiles >= 16 ? 16 : 1;
+    const int gx = swizzle == 1 ? threads * m_tiles : threads * n_tiles;
+    const int gy = swizzle == 1 ? n_tiles : m_tiles;
+    ++prefill_int8_preunpack_calls;
+    return kernel(
+        {preunpack_b_tiles_i8(tr), quantized[0], quantized[1], quantized[2],
+         tr.rscale, tr.signs_concat, array(rows)},
+        {{rows, tr.n}}, {mx::bfloat16}, {gx, gy, 1}, {threads, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"SWIZZLE", swizzle},
+         {"CENTRE_OFF_BITS", std::bit_cast<int>(centre_off)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
+inline array dense_prefill_int8_nax(const TrellisLinearEntry& tr,
+                                    const std::vector<array>& quantized, int rows,
+                                    bool force_long) {
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_prefill_int8_nax",
+        {"w", "xq", "ascale", "gsum", "rs", "signs", "rows"}, {"y"},
+        nax_prefill_int8_source, nax_prefill_int8_kernel_header());
+    const bool long_route = force_long || rows >= nax_prefill_preunpack_min_rows;
+    ++prefill_int8_calls;
+    if (long_route && rows >= 32 && dense_prefill_uses_preunpack(tr, nax_prefill_preunpack_min_rows)) {
+        return dense_prefill_int8_preunpacked(tr, quantized, rows);
+    }
+    const int bm = rows <= 32 ? 32 : 64;
+    constexpr int bn = 128;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int n_tiles = tr.n / bn;
+    const auto spec = parameters(tr.code);
+    const float centre_off = 128.0f - spec.centre;
+    const float rs_scale = rscale_normalizer(tr.rot_in);
+    const int swizzle = long_route ? 1 : 0;
+    const int gx = swizzle == 1 ? nax_threads * m_tiles : nax_threads * n_tiles;
+    const int gy = swizzle == 1 ? n_tiles : m_tiles;
+    return kernel(
+        {tr.words, quantized[0], quantized[1], quantized[2],
+         tr.rscale, tr.signs_concat, array(rows)},
+        {{rows, tr.n}}, {mx::bfloat16}, {gx, gy, 1}, {nax_threads, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"BM", bm},
+         {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
+         {"SWIZZLE", swizzle},
+         {"CENTRE_OFF_BITS", std::bit_cast<int>(centre_off)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
+inline array swiglu_clamped_bf16_pair(const array& gate, const array& up, float limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_trellis_swiglu_bf16_pair",
+        {"gate", "up", "total", "limit_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint idx = thread_position_in_grid.x;
+        if (idx >= total) return;
+        const float lim = limit_buf[0];
+        out[idx] = trellis_swiglu_bf16_elem(float(gate[idx]), float(up[idx]), lim);
+        )metal",
+        std::string(nax_rows_header) + nax_swiglu_header);
+    const uint32_t total = static_cast<uint32_t>(gate.size());
+    const uint32_t gx = ((total + 255u) / 256u) * 256u;
+    const std::array<float, 4> lim_arr{limit, 0.0f, 0.0f, 0.0f};
+    const array lim_buf(lim_arr.data(), {4}, mx::float32);
+    return kernel(
+        {gate, up, array(total, mx::uint32), lim_buf},
+        {gate.shape()}, {mx::bfloat16},
+        {gx, 1, 1}, {256, 1, 1},
+        {}, std::nullopt, false, mx::Device::gpu)[0];
+}
+
 inline bool nax_rows_supported(const TrellisLinearEntry& tr) {
     if (tr.n <= 0 || tr.k <= 0 || tr.rot_in < 128 || tr.rot_in > 8192 ||
         tr.n % 128 != 0 || tr.k % 128 != 0) {
@@ -3237,11 +3935,112 @@ inline std::vector<array> rms_norm_rotate_512(const TrellisLinearEntry& tr, cons
         mx::Device::gpu);
 }
 
+// Fuses BF16 RMSNorm (K=1536) with Trellis ROT=512 FWHT rotation and G128 INT8 quantization.
+// Returns {xq, ascale, gsum, normed} where normed matches dsv41::rms_norm bit for bit.
+inline std::vector<array> rms_norm_rotate_512_quant_g128(const TrellisLinearEntry& tr, const array& x,
+                                                         const array& norm_weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_trellis_rms_norm_rot512_quant_g128",
+        {"x", "weight", "eps_buf", "signs"},
+        {"xq", "ascale", "gsum", "normed"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr int K = 1536;
+        constexpr int ROT = 512;
+        constexpr int NG = K / 128;
+        constexpr int VECTORS = K / 4;
+        constexpr int THREADS = 384;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const size_t row_vec_base = size_t(m) * VECTORS;
+        const auto input = (const device packed_bfloat4*)x + row_vec_base;
+
+        const float4 values = float4(input[tid]);
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        sum = simd_sum(sum);
+
+        threadgroup float partials[32];
+        threadgroup float shared_inv_rms;
+        if (lane == 0) partials[group] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const float row_sum = simd_sum(lane < THREADS / 32 ? partials[lane] : 0.0f);
+            if (lane == 0) {
+                shared_inv_rms = metal::precise::rsqrt(row_sum * (1.0f / float(K)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = shared_inv_rms;
+        const float4 scales = float4(weight[tid * 4], weight[tid * 4 + 1],
+                                     weight[tid * 4 + 2], weight[tid * 4 + 3]);
+        const bfloat4 bf_norm = bfloat4(scales * (values * inv_rms));
+        auto nout = (device bfloat4*)normed + row_vec_base;
+        nout[tid] = bf_norm;
+
+        const int blk = int(tid) / 128;
+        const int ltid = int(tid) % 128;
+        const uint local_sg = uint(ltid >> 5);
+        const int first = blk * ROT;
+        const int base = ltid * 4;
+        const uint s_word = signs[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float val = float(bf_norm[c]);
+            u[c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+        }
+        trellis_dense_fwht128_reg(u, lane);
+        alignas(16) threadgroup float rot_tmp[K];
+        threadgroup float* blk_tmp = rot_tmp + first;
+        *(threadgroup float4*)(blk_tmp + base) = float4(u[0], u[1], u[2], u[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 o0 = *(const threadgroup float4*)(blk_tmp + 0u * 128u + lane * 4u);
+        const float4 o1 = *(const threadgroup float4*)(blk_tmp + 1u * 128u + lane * 4u);
+        const float4 o2 = *(const threadgroup float4*)(blk_tmp + 2u * 128u + lane * 4u);
+        const float4 o3 = *(const threadgroup float4*)(blk_tmp + 3u * 128u + lane * 4u);
+        const float4 t0 = (local_sg & 1u) ? (o0 - o1) : (o0 + o1);
+        const float4 t1 = (local_sg & 1u) ? (o2 - o3) : (o2 + o3);
+        const float4 y4 = (local_sg & 2u) ? (t0 - t1) : (t0 + t1);
+        trellis_dense_quant_g128_simd(
+            y4, lane,
+            xq + size_t(m) * size_t(K) + size_t(first) + size_t(local_sg) * 128u,
+            ascale + size_t(m) * size_t(NG) + size_t(blk) * 4u + size_t(local_sg),
+            gsum + size_t(m) * size_t(NG) + size_t(blk) * 4u + size_t(local_sg));
+        )metal",
+        dense_rotate_quant_g128_header,
+        true);
+
+    const int rows = x.shape(0);
+    const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const array eps_buf(eps_arr.data(), {8}, mx::float32);
+    rms_norm_rot512_hits.fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {x, norm_weight, eps_buf, tr.signs_concat},
+        {{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}, {rows, tr.k}},
+        {mx::int8, mx::float32, mx::float32, mx::bfloat16},
+        {384, rows, 1},
+        {384, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::Device::gpu);
+}
+
 inline std::optional<std::pair<array, array>> try_rms_norm_project_prefill_512(
     const TrellisLinearEntry* tr, const array& x, const array& norm_weight, float eps) {
     if (tr == nullptr || !mx::metal::is_nax_available() || !prefill_tile_aligned(*tr) ||
         !rms_norm_rotate_512_supported(*tr, x, norm_weight)) {
         return std::nullopt;
+    }
+    if (prefill_int8_should_run(*tr)) {
+        auto fused = rms_norm_rotate_512_quant_g128(*tr, x, norm_weight, eps);
+        array proj = dense_prefill_int8_nax(*tr, {fused[0], fused[1], fused[2]}, x.shape(0));
+        return std::pair<array, array>{std::move(fused[3]), std::move(proj)};
     }
     auto fused = rms_norm_rotate_512(*tr, x, norm_weight, eps);
     array proj = dense_prefill_nax(*tr, {fused[0], fused[1]}, x.shape(0));
@@ -3266,6 +4065,9 @@ inline array project_linear(const TrellisLinearEntry& tr, const array& x) {
         if (mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
             if (rows <= nax_tile_rows && nax_rows_supported(tr)) {
                 return nax_rows(tr, flat);
+            }
+            if (rows > nax_tile_rows && prefill_int8_should_run(tr)) {
+                return dense_prefill_int8_nax(tr, rotate_quant_g128(tr, flat), rows);
             }
             if (tile_aligned && (rows > nax_tile_rows || dense_prefill_nax_fallback(tr, rows))) {
                 return dense_prefill_nax(tr, rotate(tr, flat), rows);
@@ -3817,6 +4619,20 @@ inline std::vector<array> project_siblings(
             continue;
         }
         if (all_prefill) {
+            const bool all_int8 = prefill_int8_active && prefill_int8_enabled() && std::all_of(
+                sign_group.begin(), sign_group.end(),
+                [&](size_t idx) { return prefill_int8_supported(*entries[idx]); });
+            if (all_int8) {
+                const auto quantized = rotate_quant_g128(*entries[i], flat);
+                ++nax_shared_rotate_calls;
+                for (size_t idx : sign_group) {
+                    auto out = dense_prefill_int8_nax(*entries[idx], quantized, rows);
+                    auto s = base_shape;
+                    s.back() = entries[idx]->n;
+                    slots[idx] = mx::reshape(mx::astype(out, x.dtype(), mx::Device::gpu), std::move(s), mx::Device::gpu);
+                }
+                continue;
+            }
             const auto rotated = rotate(*entries[i], flat);
             ++nax_shared_rotate_calls;
             for (size_t idx : sign_group) {

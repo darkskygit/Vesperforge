@@ -699,6 +699,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         layer_ms = layer < split ? &profile->totals.encoder_ms : &profile->totals.decoder_ms;
     }
     ProfileTimer layer_timer(layer_ms);
+    const trellis::PrefillInt8Scope trellis_linear_prefill_int8_scope(prefill_int8);
+    const trellis_moe::PrefillInt8Scope trellis_moe_prefill_int8_scope(prefill_int8);
 
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
@@ -1137,7 +1139,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                   original_rows);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     const AttnPostInput attn_post{attn_out, attn_mix.post, attn_mix.comb};
-    const trellis_moe::PrefillInt8Scope prefill_int8_scope(prefill_int8);
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
                             model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post,
@@ -2744,6 +2745,8 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
     uint64_t saved_trellis_nax_prefill_preunpack;
+    uint64_t saved_trellis_prefill_int8;
+    uint64_t saved_trellis_prefill_int8_preunpack;
     uint64_t saved_moe_w2_union;
     uint64_t saved_moe_w2_compact;
     decltype(moe_gate_four_row_calls) saved_gate_four_row;
@@ -2765,6 +2768,8 @@ struct RestorePrewarmCalls {
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls),
           saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls),
+          saved_trellis_prefill_int8(trellis::prefill_int8_calls),
+          saved_trellis_prefill_int8_preunpack(trellis::prefill_int8_preunpack_calls),
           saved_moe_w2_union(moe_fused::w2_union_calls),
           saved_moe_w2_compact(moe_fused::w2_compact_calls),
           saved_gate_four_row(moe_gate_four_row_calls),
@@ -2788,6 +2793,8 @@ struct RestorePrewarmCalls {
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
         trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
+        trellis::prefill_int8_calls = saved_trellis_prefill_int8;
+        trellis::prefill_int8_preunpack_calls = saved_trellis_prefill_int8_preunpack;
         moe_gate_four_row_calls = saved_gate_four_row;
         moe_gate_single_pass_calls = saved_gate_single_pass;
     }

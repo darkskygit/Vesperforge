@@ -2664,6 +2664,385 @@ void test_sibling_group_rows_17_to_31() {
                  "row-isolated qNaN/subnormal/-0.0, f32/f16 dtypes, CPU fallback, splits==1 TILE_M==32)\n";
 }
 
+void test_prefill_int8_nax_guards() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP: prefill_int8_nax_guards (NAX unavailable)\n";
+        return;
+    }
+
+    auto accuracy_stats = [](const Array& got_in, const Array& ref_in) {
+        const Array got = mx::contiguous(mx::astype(got_in, mx::float32));
+        const Array ref = mx::contiguous(mx::astype(ref_in, mx::float32));
+        mx::eval({got, ref});
+        const float* pg = got.data<float>();
+        const float* pr = ref.data<float>();
+        const size_t n = got.size();
+        double dot = 0.0, ng = 0.0, nr = 0.0;
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(pg[i]) || !std::isfinite(pr[i])) {
+                ++nonfinite;
+                continue;
+            }
+            dot += double(pg[i]) * double(pr[i]);
+            ng += double(pg[i]) * double(pg[i]);
+            nr += double(pr[i]) * double(pr[i]);
+        }
+        const double cos = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 1.0;
+        return std::pair<double, size_t>{cos, nonfinite};
+    };
+
+    // 1. 1D offset==4u + mx::eval + counter +1 + ENV=0 bitwise parity (project_linear,
+    //    project_siblings, project_paired_swiglu, try_rms_norm_project_prefill_512).
+    {
+        std::mt19937 rng(41001);
+        constexpr int rows = 33, n = 256, k = 1536, rot = 512;
+        vf::Weights w;
+        add_trellis_weights(w, "a", TrellisCode::T3, n, k, rot, rng);
+        add_trellis_weights(w, "b", TrellisCode::T3, n, k, rot, rng);
+        auto tr_a = *w.trellis_linear("a");
+        auto tr_b = *w.trellis_linear("b");
+        tr_b.isign = tr_a.isign;
+        tr_b.signs_concat = mx::concatenate({mx::reshape(tr_a.isign, {k / 32}),
+                                             mx::reshape(tr_b.osign, {n / 32})}, 0);
+        std::vector<Bf> nw(k);
+        for (auto& v : nw) v = Bf(float(512 + int(rng() % 512)) / 512.0f);
+        const Array norm_w(nw.data(), {k}, mx::bfloat16);
+        mx::eval({tr_a.words, tr_a.rscale, tr_a.signs_concat,
+                  tr_b.words, tr_b.rscale, tr_b.signs_concat, norm_w});
+
+        const int total = rows * k;
+        std::vector<Bf> flat_host(size_t(total) + 4u);
+        for (auto& v : flat_host) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        const Array flat(flat_host.data(), {total + 4}, mx::bfloat16);
+        const Array x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + total}), {rows, k});
+        const Array x_aligned = mx::contiguous(x_off4);
+        mx::eval({x_off4, x_aligned});
+        require(x_off4.flags().row_contiguous && x_off4.offset() == 4u,
+                "prefill_int8 offset==4u view must be row_contiguous with byte offset 4");
+
+        // project_linear: offset==4u matches aligned bit-for-bit and increments prefill_int8_calls by 1.
+        {
+            ScopedEnv en("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+            gpu::PrefillInt8Scope scope(true);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array out_off4 = gpu::project_linear(tr_a, x_off4);
+            require(gpu::prefill_int8_calls == c0 + 1u,
+                    "offset==4u project_linear must increment prefill_int8_calls by 1");
+            const Array out_aligned = gpu::project_linear(tr_a, x_aligned);
+            require(gpu::prefill_int8_calls == c0 + 2u,
+                    "aligned project_linear must increment prefill_int8_calls by 1");
+            mx::eval({out_off4, out_aligned});
+            equal_bits({out_off4.data<Bf>(), out_off4.size()},
+                       {out_aligned.data<Bf>(), out_aligned.size()},
+                       "prefill_int8 offset==4u vs aligned project_linear");
+
+            // Siblings (shared rotate_quant_g128) and paired SwiGLU.
+            const std::array<const vf::TrellisLinearEntry*, 2> sibs{&tr_a, &tr_b};
+            const uint64_t cs0 = gpu::prefill_int8_calls;
+            const auto sib_off4 = gpu::project_siblings(sibs, x_off4);
+            const auto sib_aligned = gpu::project_siblings(sibs, x_aligned);
+            require(gpu::prefill_int8_calls == cs0 + 4u,
+                    "project_siblings INT8 must increment prefill_int8_calls by 2 per call");
+            mx::eval(sib_off4); mx::eval(sib_aligned);
+            equal_bits({sib_off4[0].data<Bf>(), sib_off4[0].size()},
+                       {sib_aligned[0].data<Bf>(), sib_aligned[0].size()},
+                       "prefill_int8 offset==4u siblings[0]");
+            equal_bits({sib_off4[1].data<Bf>(), sib_off4[1].size()},
+                       {sib_aligned[1].data<Bf>(), sib_aligned[1].size()},
+                       "prefill_int8 offset==4u siblings[1]");
+
+            const uint64_t cp0 = gpu::prefill_int8_calls;
+            const auto ps_off4 = gpu::project_paired_swiglu(tr_a, tr_b, x_off4, 7.0f);
+            const auto ps_aligned = gpu::project_paired_swiglu(tr_a, tr_b, x_aligned, 7.0f);
+            require(ps_off4.has_value() && ps_aligned.has_value(),
+                    "project_paired_swiglu INT8 must dispatch for rows > 16");
+            require(gpu::prefill_int8_calls == cp0 + 4u,
+                    "project_paired_swiglu INT8 must increment prefill_int8_calls by 2 per call");
+            mx::eval({*ps_off4, *ps_aligned});
+            equal_bits({ps_off4->data<Bf>(), ps_off4->size()},
+                       {ps_aligned->data<Bf>(), ps_aligned->size()},
+                       "prefill_int8 offset==4u paired_swiglu");
+
+            // try_rms_norm_project_prefill_512: offset==4u, normed 0-ULP vs rms_norm, proj cos>=0.99995.
+            const uint64_t cr0 = gpu::prefill_int8_calls;
+            auto r_off4 = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
+            auto r_aligned = gpu::try_rms_norm_project_prefill_512(&tr_a, x_aligned, norm_w, 1e-6f);
+            require(r_off4.has_value() && r_aligned.has_value(),
+                    "try_rms_norm_project_prefill_512 INT8 must dispatch on offset==4u");
+            require(gpu::prefill_int8_calls == cr0 + 2u,
+                    "try_rms_norm_project_prefill_512 INT8 must increment prefill_int8_calls by 1");
+            const Array ref_norm = vf::dsv41::rms_norm(x_aligned, norm_w, 1e-6f);
+            mx::eval({r_off4->first, r_off4->second, r_aligned->first, r_aligned->second, ref_norm});
+            equal_bits({r_off4->first.data<Bf>(), r_off4->first.size()},
+                       {ref_norm.data<Bf>(), ref_norm.size()},
+                       "prefill_int8 rms_norm_rot512 normed 0-ULP");
+            equal_bits({r_off4->second.data<Bf>(), r_off4->second.size()},
+                       {r_aligned->second.data<Bf>(), r_aligned->second.size()},
+                       "prefill_int8 rms_norm_rot512 offset==4u proj");
+        }
+
+        // ENV=0 fallback: counter +0 and bitwise identical to PrefillInt8Scope(false).
+        {
+            gpu::PrefillInt8Scope s_off(false);
+            const Array ref_fp16 = gpu::project_linear(tr_a, x_off4);
+            auto ref_rms = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
+            mx::eval({ref_fp16, ref_rms->second});
+
+            ScopedEnv dis("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "0");
+            gpu::PrefillInt8Scope s_on(true);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array got_env0 = gpu::project_linear(tr_a, x_off4);
+            auto got_rms0 = gpu::try_rms_norm_project_prefill_512(&tr_a, x_off4, norm_w, 1e-6f);
+            require(gpu::prefill_int8_calls == c0, "ENV=0 must record 0 prefill_int8_calls");
+            mx::eval({got_env0, got_rms0->second});
+            equal_bits({got_env0.data<Bf>(), got_env0.size()},
+                       {ref_fp16.data<Bf>(), ref_fp16.size()},
+                       "prefill_int8 ENV=0 project_linear parity");
+            equal_bits({got_rms0->second.data<Bf>(), got_rms0->second.size()},
+                       {ref_rms->second.data<Bf>(), ref_rms->second.size()},
+                       "prefill_int8 ENV=0 rms_norm_rot512 parity");
+        }
+    }
+
+    // 2. 2D/size==0, rows<=16, exact scope, CPU fallback, and unsupported rot==8192 guards (+0 hits).
+    {
+        std::mt19937 rng(41002);
+        auto w = make_weights(TrellisCode::T2p5, 256, 512, 128, rng);
+        const auto& tr = *w.trellis_linear("proj");
+        mx::eval({tr.words, tr.rscale, tr.signs_concat});
+        ScopedEnv en("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+        {
+            gpu::PrefillInt8Scope scope(true);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array empty_x = mx::zeros({0, 512}, mx::bfloat16);
+            const Array empty_y = gpu::project_linear(tr, empty_x);
+            require(empty_y.shape() == mx::Shape{0, 256} && empty_y.size() == 0,
+                    "M==0 must return empty [0, N]");
+            for (int small_m : {1, 16}) {
+                const Array xs = mx::zeros({small_m, 512}, mx::bfloat16);
+                const Array ys = gpu::project_linear(tr, xs);
+                mx::eval(ys);
+            }
+            require(gpu::prefill_int8_calls == c0, "M==0 and rows<=16 must record 0 prefill_int8_calls");
+        }
+        {
+            gpu::PrefillInt8Scope scope(false);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array x32 = mx::zeros({32, 512}, mx::bfloat16);
+            const Array y32 = gpu::project_linear(tr, x32);
+            mx::eval(y32);
+            require(gpu::prefill_int8_calls == c0, "PrefillInt8Scope(false) must record 0 prefill_int8_calls");
+        }
+        {
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            gpu::PrefillInt8Scope scope(true);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array x32 = mx::zeros({32, 512}, mx::bfloat16);
+            const Array y32 = gpu::project_linear(tr, x32);
+            mx::eval(y32);
+            require(gpu::prefill_int8_calls == c0, "CPU device must record 0 prefill_int8_calls");
+        }
+        {
+            auto w8k = make_weights(TrellisCode::T2p5, 128, 8192, 8192, rng);
+            const auto& tr8k = *w8k.trellis_linear("proj");
+            mx::eval({tr8k.words, tr8k.rscale, tr8k.signs_concat});
+            gpu::PrefillInt8Scope scope(true);
+            const uint64_t c0 = gpu::prefill_int8_calls;
+            const Array x32 = mx::zeros({32, 8192}, mx::bfloat16);
+            const Array y32 = gpu::project_linear(tr8k, x32);
+            mx::eval(y32);
+            require(gpu::prefill_int8_calls == c0, "rot==8192 must fall back with 0 prefill_int8_calls");
+        }
+    }
+
+    // 3. Row-isolated qNaN / +-Inf / subnormal / -0.0 across BM=32, BM=64, and preunpacked (M=1027).
+    {
+        std::mt19937 rng(41003);
+        auto w = make_weights(TrellisCode::T3, 256, 512, 256, rng);
+        const auto& tr = *w.trellis_linear("proj");
+        mx::eval({tr.words, tr.rscale, tr.signs_concat});
+        ScopedEnv en("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+        gpu::PrefillInt8Scope scope(true);
+
+        for (int m : {31, 65, 1027}) {
+            std::vector<Bf> xs(size_t(m) * 512u);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x_clean(xs.data(), {m, 512}, mx::bfloat16);
+            // Poison allocator pool with NaN buffers before running clean input.
+            {
+                const Array nan_f(std::numeric_limits<float>::quiet_NaN());
+                const Array p1 = mx::contiguous(mx::full({m, 512}, int8_t{-1}, mx::int8));
+                const Array p2 = mx::contiguous(mx::full({m, 4}, nan_f, mx::float32));
+                const Array p3 = mx::contiguous(mx::full({m, 256}, nan_f, mx::bfloat16));
+                mx::eval({p1, p2, p3});
+                mx::synchronize();
+            }
+            const Array out_clean = mx::contiguous(gpu::project_linear(tr, x_clean));
+            mx::eval(out_clean);
+            const Bf* cp = out_clean.data<Bf>();
+            for (size_t i = 0; i < out_clean.size(); ++i) {
+                require(std::isfinite(float(cp[i])), "clean INT8 prefill output must be finite");
+            }
+
+            const int r_nan = 3;
+            const int r_pinf = 17;
+            const int r_ninf = m - 2;
+            const int r_sub = 1;
+            const int r_nzero = m - 1;
+            std::vector<Bf> xe = xs;
+            xe[size_t(r_nan) * 512u + 7] = Bf(std::numeric_limits<float>::quiet_NaN());
+            xe[size_t(r_pinf) * 512u + 131] = Bf(std::numeric_limits<float>::infinity());
+            xe[size_t(r_ninf) * 512u + 259] = Bf(-std::numeric_limits<float>::infinity());
+            const Bf sub_bf16 = std::bit_cast<Bf>(uint16_t{0x0001u});
+            const Bf nzero_bf16 = std::bit_cast<Bf>(uint16_t{0x8000u});
+            for (int c = 0; c < 512; ++c) {
+                xe[size_t(r_sub) * 512u + c] = sub_bf16;
+                xe[size_t(r_nzero) * 512u + c] = nzero_bf16;
+            }
+            const Array x_edge(xe.data(), {m, 512}, mx::bfloat16);
+            const Array out_edge = mx::contiguous(gpu::project_linear(tr, x_edge));
+            mx::eval(out_edge);
+            const Bf* ep = out_edge.data<Bf>();
+            for (int r = 0; r < m; ++r) {
+                const Bf* cr = cp + size_t(r) * 256u;
+                const Bf* er = ep + size_t(r) * 256u;
+                if (r == r_nan || r == r_pinf || r == r_ninf) {
+                    bool saw_nonfinite = false;
+                    for (int c = 0; c < 256; ++c) {
+                        if (!std::isfinite(float(er[c]))) { saw_nonfinite = true; break; }
+                    }
+                    require(saw_nonfinite, "poisoned row must propagate nonfinite M=" + std::to_string(m));
+                } else if (r == r_sub || r == r_nzero) {
+                    for (int c = 0; c < 256; ++c) {
+                        require(std::isfinite(float(er[c])),
+                                "subnormal/-0.0 row must stay finite M=" + std::to_string(m));
+                    }
+                } else {
+                    equal_bits({er, 256u}, {cr, 256u},
+                               "row isolation neighbor M=" + std::to_string(m) + " r=" + std::to_string(r));
+                }
+            }
+        }
+    }
+
+    // 4. T2..T4 (all 5 codes T2, T2p5, T3, T3p5, T4) + all ROT in {128..4096} + try_rms_norm_project_prefill_512
+    //    accuracy (cos>=0.99995, 0 nonfinite) + deepseek41 end-to-end Plan::K_DS41_PREFILL_INT8 + prewarm restore.
+    {
+        std::mt19937 rng(41004);
+        ScopedEnv en("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+        constexpr TrellisCode test_codes[] = {
+            TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3, TrellisCode::T3p5, TrellisCode::T4};
+        for (const auto code : test_codes) {
+            auto w = make_weights(code, 256, 512, 256, rng);
+            const auto& tr = *w.trellis_linear("proj");
+            mx::eval({tr.words, tr.rscale, tr.signs_concat});
+            for (int m : {65, 1025}) {
+                std::vector<Bf> bx(size_t(m) * 512u);
+                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x(bx.data(), {m, 512}, mx::bfloat16);
+                mx::eval(x);
+                Array ref(0.0f), got(0.0f);
+                {
+                    gpu::PrefillInt8Scope s(false);
+                    ref = gpu::project_linear(tr, x);
+                }
+                {
+                    gpu::PrefillInt8Scope s(true);
+                    const uint64_t c0 = gpu::prefill_int8_calls;
+                    got = gpu::project_linear(tr, x);
+                    require(gpu::prefill_int8_calls == c0 + 1u, "code sweep must hit prefill_int8");
+                }
+                const auto [cos, bad] = accuracy_stats(got, ref);
+                require(bad == 0 && cos >= 0.99995,
+                        "code=" + std::to_string(static_cast<int>(code)) + " M=" + std::to_string(m) +
+                        " cos=" + std::to_string(cos) + " bad=" + std::to_string(bad));
+            }
+        }
+
+        for (const int rot : {128, 256, 512, 1024, 2048, 4096}) {
+            const int k = std::max(rot, 512);
+            auto w = make_weights(TrellisCode::T3, 256, k, rot, rng);
+            const auto& tr = *w.trellis_linear("proj");
+            mx::eval({tr.words, tr.rscale, tr.signs_concat});
+            std::vector<Bf> bx(size_t(33) * size_t(k));
+            for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            const Array x(bx.data(), {33, k}, mx::bfloat16);
+            mx::eval(x);
+            Array ref(0.0f), got(0.0f);
+            { gpu::PrefillInt8Scope s(false); ref = gpu::project_linear(tr, x); }
+            { gpu::PrefillInt8Scope s(true); got = gpu::project_linear(tr, x); }
+            const auto [cos, bad] = accuracy_stats(got, ref);
+            require(bad == 0 && cos >= 0.99995,
+                    "rot=" + std::to_string(rot) + " cos=" + std::to_string(cos) + " bad=" + std::to_string(bad));
+        }
+
+        // End-to-end DeepSeek-V4.1 mini model with dense Trellis attention + shared_experts weights.
+        namespace ds = vf::dsv41;
+        auto cfg = ds::Config::mini_4();
+        cfg.hidden_size = cfg.moe_inter_dim = cfg.q_lora_rank = cfg.head_dim = 128;
+        auto model = vf::test::build_mini_model(cfg);
+        const auto replace_dense = [&](const std::string& key, int n_out, int k_in) {
+            model.weights.tensors.erase(key + ".weight");
+            add_trellis_weights(model.weights, key, TrellisCode::T3, n_out, k_in, 128, rng);
+        };
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string lp = model.layer_key(l);
+            replace_dense(lp + ".attn.wq_a", cfg.q_lora_rank, cfg.hidden_size);
+            replace_dense(lp + ".attn.wq_b", cfg.num_heads * cfg.head_dim, cfg.q_lora_rank);
+            replace_dense(lp + ".ffn.shared_experts.w1", cfg.moe_inter_dim, cfg.hidden_size);
+            replace_dense(lp + ".ffn.shared_experts.w3", cfg.moe_inter_dim, cfg.hidden_size);
+            replace_dense(lp + ".ffn.shared_experts.w2", cfg.hidden_size, cfg.moe_inter_dim);
+        }
+
+        const uint64_t pre_before = gpu::prefill_int8_calls;
+        require(ds::prewarm_decode(model).dispatches > 0, "prewarm must succeed on dense trellis model");
+        require(gpu::prefill_int8_calls == pre_before, "prewarm must preserve trellis::prefill_int8_calls");
+
+        auto run_prefill = [&](ds::Session& session, const ds::PrefillSegment& seg, bool cone,
+                               vf::precision::Plan plan) {
+            std::vector<ds::Session*> lanes{&session};
+            std::vector<Array> logits;
+            ds::forward_prefill_cohort(model, lanes, {seg}, nullptr, plan, cone, logits);
+            return logits.at(0);
+        };
+        std::vector<int32_t> tokens(17);
+        std::iota(tokens.begin(), tokens.end(), 1);
+        const ds::PrefillSegment seg{.tokens = tokens, .is_image = {}, .full_logits = true};
+
+        ds::Session s_exact(cfg, 32), s_c(cfg, 32), s_i8(cfg, 32), s_cone(cfg, 32);
+        const uint64_t ce0 = gpu::prefill_int8_calls;
+        const Array l_exact = mx::contiguous(run_prefill(s_exact, seg, false, vf::precision::exact));
+        mx::eval(l_exact);
+        require(gpu::prefill_int8_calls == ce0, "Plan::EXACT must record 0 trellis::prefill_int8_calls");
+
+        const uint64_t cc0 = gpu::prefill_int8_calls;
+        const Array l_c = mx::contiguous(run_prefill(s_c, seg, false, vf::precision::c_ds41_prefill));
+        mx::eval(l_c);
+        require(gpu::prefill_int8_calls == cc0, "Plan::C_DS41_PREFILL must record 0 trellis::prefill_int8_calls");
+
+        const uint64_t ci0 = gpu::prefill_int8_calls;
+        const Array l_i8 = mx::contiguous(run_prefill(s_i8, seg, false, vf::precision::k_ds41_prefill_int8));
+        mx::eval(l_i8);
+        require(gpu::prefill_int8_calls > ci0, "Plan::K_DS41_PREFILL_INT8 must dispatch dense INT8 prefill");
+        require(mx::all(mx::isfinite(l_i8)).item<bool>(), "Plan::K_DS41_PREFILL_INT8 logits must be finite");
+
+        const ds::PrefillSegment cone_prefix{.tokens = tokens, .is_image = {}, .flush_cone = false, .emit_logits = false};
+        const ds::PrefillSegment cone_tail{.tokens = {18, 19, 20, 21, 22}, .is_image = {}};
+        const uint64_t ccone0 = gpu::prefill_int8_calls;
+        run_prefill(s_cone, cone_prefix, true, vf::precision::k_ds41_prefill_int8);
+        const uint64_t ccone_mid = gpu::prefill_int8_calls;
+        require(ccone_mid > ccone0, "DS_CONE encoder must dispatch dense INT8 prefill");
+        const Array l_cone = mx::contiguous(run_prefill(s_cone, cone_tail, true, vf::precision::k_ds41_prefill_int8));
+        mx::eval(l_cone);
+        require(gpu::prefill_int8_calls > ccone_mid, "DS_CONE decoder replay must dispatch dense INT8 prefill");
+        require(mx::all(mx::isfinite(l_cone)).item<bool>(), "DS_CONE dense INT8 logits must be finite");
+    }
+
+    std::cout << "PASS: prefill_int8_nax_guards (offset==4u, ENV=0, M==0/rows<=16/CPU/exact/rot8192, "
+                 "row-isolated NaN/Inf/subnormal/-0.0, T2..T4, ROT 128..4096, rms_norm_rot512, DS-V4.1 e2e)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -2684,6 +3063,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nax-prefill-only") {
             require(nax, "NAX prefill test needs a NAX GPU");
             test_nax_prefill(codes);
+            test_prefill_int8_nax_guards();
             return 0;
         }
         if (nax) {
@@ -2693,6 +3073,7 @@ int main(int argc, char** argv) {
             test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
+            test_prefill_int8_nax_guards();
         }
         test_trellis_decode_readout();
         std::array<int, 35> exact_widths = {};
