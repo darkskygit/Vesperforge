@@ -1063,7 +1063,10 @@ struct Collector {
     content: Vec<CoreContent>,
     /// Byte offset in `turn.reasoning` where the reasoning not yet closed by a signature starts.
     open: usize,
-    signed: bool,
+    /// Index in `content` of each tool call, taken at its first event, and whether its `ToolCall` arrived.
+    calls: HashMap<String, (usize, bool)>,
+    /// Index in `content` of the call the previous event completed.
+    after_call: Option<usize>,
     message_start_at: Option<Instant>,
     first_output_at: Option<Instant>,
     pre_prefill_start: bool,
@@ -1076,7 +1079,8 @@ impl Collector {
             usage: CoreUsage::default(),
             content: Vec::new(),
             open: 0,
-            signed: false,
+            calls: HashMap::new(),
+            after_call: None,
             message_start_at: None,
             first_output_at: None,
             pre_prefill_start,
@@ -1105,12 +1109,40 @@ impl Collector {
         }
     }
 
+    /// Inserts `block` at `index` and moves every call slot behind it.
+    fn insert_content(&mut self, index: usize, block: CoreContent) {
+        self.content.insert(index, block);
+        for (slot, _) in self.calls.values_mut() {
+            if *slot >= index {
+                *slot += 1;
+            }
+        }
+    }
+
+    /// The slot of `call_id`, taken now at the end of the content if this is its first event.
+    fn place_call(&mut self, call_id: &str, name: &str) -> usize {
+        if let Some((slot, _)) = self.calls.get(call_id) {
+            return *slot;
+        }
+        self.flush_reasoning();
+        let slot = self.content.len();
+        self.content.push(CoreContent::ToolCall {
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: Value::Null,
+            thought: None,
+        });
+        self.calls.insert(call_id.to_owned(), (slot, false));
+        slot
+    }
+
     fn apply(
         &mut self,
         events: Vec<StreamEvent>,
         sink: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<(), ModelError> {
         for event in events {
+            let after_call = self.after_call.take();
             match event {
                 StreamEvent::MessageStart { id, .. } => {
                     if self.message_start_at.is_none() {
@@ -1146,21 +1178,43 @@ impl Collector {
                     origin,
                 } => {
                     // A Gemini part signature belongs to the part before it and closes no reasoning.
-                    let text = if origin == Some(ReasoningOrigin::GeminiPartSignature) {
-                        String::new()
-                    } else {
-                        let text = self.open_reasoning();
-                        self.open = self.turn.reasoning.len();
-                        text
-                    };
+                    if origin == Some(ReasoningOrigin::GeminiPartSignature) {
+                        let block = CoreContent::Reasoning {
+                            text: String::new(),
+                            signature,
+                            id,
+                            redacted,
+                            origin,
+                        };
+                        match after_call {
+                            Some(slot) => self.insert_content(slot + 1, block),
+                            None => self.content.push(block),
+                        }
+                        continue;
+                    }
+                    // A later event with the same id completes a block that arrived without its state.
+                    if id.is_some()
+                        && let Some(CoreContent::Reasoning {
+                            signature: existing, ..
+                        }) = self.content.iter_mut().find(|block| {
+                            matches!(block, CoreContent::Reasoning { id: block_id, origin: block_origin, .. }
+                                if *block_id == id && *block_origin == origin)
+                        })
+                    {
+                        if signature.is_some() {
+                            *existing = signature;
+                        }
+                        continue;
+                    }
+                    let text = self.open_reasoning();
+                    self.open = self.turn.reasoning.len();
                     self.content.push(CoreContent::Reasoning {
                         text,
-                        signature: Some(signature),
+                        signature,
                         id,
                         redacted,
                         origin,
                     });
-                    self.signed = true;
                 }
                 StreamEvent::ToolCall {
                     call_id,
@@ -1171,13 +1225,16 @@ impl Collector {
                     if self.first_output_at.is_none() {
                         self.first_output_at = Some(Instant::now());
                     }
-                    self.flush_reasoning();
-                    self.content.push(CoreContent::ToolCall {
+                    // The call keeps the place of its first event.
+                    let slot = self.place_call(&call_id, &name);
+                    self.content[slot] = CoreContent::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                         thought: thought.clone(),
-                    });
+                    };
+                    self.calls.insert(call_id.clone(), (slot, true));
+                    self.after_call = Some(slot);
                     self.turn.tool_calls.push(ToolCallReq {
                         call_id,
                         name,
@@ -1210,7 +1267,12 @@ impl Collector {
                             | "permission_denied",
                         ) => "auth",
                         Some("unexpected_eof") => "unexpected_eof",
-                        Some("output_parse_error" | "grammar_violation") => "output_parse_error",
+                        Some(
+                            "output_parse_error"
+                            | "grammar_violation"
+                            | "duplicate_tool_call"
+                            | "invalid_tool_arguments",
+                        ) => "output_parse_error",
                         Some(c) if is_context_overflow_code(Some(c)) => "context_overflow",
                         _ => "model",
                     };
@@ -1219,8 +1281,9 @@ impl Collector {
                         message: sanitize_error_text(&message),
                     });
                 }
-                StreamEvent::ToolCallDelta { .. } => {
+                StreamEvent::ToolCallDelta { call_id, name, .. } => {
                     self.first_output_at.get_or_insert_with(Instant::now);
+                    self.place_call(&call_id, name.as_deref().unwrap_or_default());
                 }
                 StreamEvent::ToolResult { .. } | StreamEvent::Citation { .. } => {}
             }
@@ -1234,7 +1297,36 @@ impl Collector {
 
     fn finish_at(mut self, finished_at: Instant) -> ModelTurn {
         self.flush_reasoning();
-        if self.signed {
+        // A call that never completed takes no place in the replayed turn.
+        let mut unfinished: Vec<usize> = self
+            .calls
+            .values()
+            .filter(|(_, done)| !done)
+            .map(|(slot, _)| *slot)
+            .collect();
+        unfinished.sort_unstable_by(|a, b| b.cmp(a));
+        for slot in unfinished {
+            self.content.remove(slot);
+        }
+        // An item ID without state resolves only while the provider keeps the response, so an
+        // unsigned block goes back as plain text or not at all.
+        self.content.retain_mut(|block| match block {
+            CoreContent::Reasoning {
+                text,
+                signature: None,
+                id,
+                redacted,
+                origin,
+            } => {
+                *id = None;
+                *origin = None;
+                !text.is_empty() || *redacted
+            }
+            _ => true,
+        });
+        if self.content.iter().any(|block| {
+            matches!(block, CoreContent::Reasoning { signature: Some(_), .. })
+        }) {
             self.turn.opaque = serde_json::to_vec(&self.content).ok();
         }
         let input = uncached_prompt_tokens(&self.usage);
@@ -1893,10 +1985,311 @@ mod tests {
 
     fn signature(sig: &str, origin: Option<ReasoningOrigin>) -> StreamEvent {
         StreamEvent::ReasoningSignature {
-            signature: sig.to_owned(),
+            signature: Some(sig.to_owned()),
             id: None,
             redacted: false,
             origin,
+        }
+    }
+
+    /// Streams `events` from a Responses endpoint, then returns the turn and the assistant items
+    /// the next request sends back.
+    async fn responses_replay(
+        model: &str,
+        ephemeral_store: bool,
+        events: &[Value],
+    ) -> (ModelTurn, Vec<Value>) {
+        use axum::{Json, Router, routing::post};
+
+        let stream: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+            sent.send(body).unwrap();
+            let stream = stream.clone();
+            async move { ([("content-type", "text/event-stream")], stream) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let adapter = AdapterModel::new(
+            ChatProtocol::OpenaiResponses,
+            format!("http://{addr}/v1"),
+            vec![model.to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .unwrap();
+        let mut request = ModelRequest {
+            selection: None,
+            messages: vec![Message::User {
+                text: "check".to_owned(),
+                steered: false,
+                images: Vec::new(),
+            }],
+            tools: Vec::new(),
+            cache_key: None,
+            disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
+            ephemeral_store,
+        };
+        let turn = adapter.complete(request.clone(), &|_| {}).await.unwrap();
+        request.messages.push(Message::Assistant {
+            reasoning: turn.reasoning.clone(),
+            opaque: turn.opaque.clone(),
+            text: turn.text.clone(),
+            tool_calls: turn.tool_calls.clone(),
+        });
+        adapter.complete(request, &|_| {}).await.unwrap();
+        server.abort();
+        seen.try_recv().unwrap();
+        let replay = seen.try_recv().unwrap();
+        (turn, replay["input"].as_array().unwrap()[1..].to_vec())
+    }
+
+    fn summary_delta(id: &str, text: &str) -> Value {
+        json!({"type": "response.reasoning_summary_text.delta", "item_id": id, "summary_index": 0,
+            "delta": text})
+    }
+
+    fn item_done(index: usize, item: &Value) -> Value {
+        json!({"type": "response.output_item.done", "output_index": index, "item": item})
+    }
+
+    fn answer_delta() -> Value {
+        json!({"type": "response.output_text.delta", "delta": "ok"})
+    }
+
+    fn completed(output: &[Value]) -> Value {
+        json!({"type": "response.completed",
+            "response": {"id": "resp_1", "status": "completed", "output": output}})
+    }
+
+    fn reasoning_item(id: &str, text: &str, state: Option<&str>) -> Value {
+        let mut item = json!({"type": "reasoning", "id": id,
+            "summary": [{"type": "summary_text", "text": text}]});
+        if let Some(state) = state {
+            item["encrypted_content"] = json!(state);
+        }
+        item
+    }
+
+    #[tokio::test]
+    async fn late_reasoning_state_completes_its_item_before_the_function_call() {
+        let call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "read", "arguments": "{}"});
+        let sealed = reasoning_item("rs_1", "plan", Some("enc_1"));
+        let events = [
+            summary_delta("rs_1", "plan"),
+            item_done(0, &reasoning_item("rs_1", "plan", None)),
+            item_done(1, &call),
+            completed(&[sealed.clone(), call]),
+        ];
+        for ephemeral_store in [false, true] {
+            let (turn, replay) = responses_replay("gpt-5.2", ephemeral_store, &events).await;
+            assert_eq!(turn.tool_calls.len(), 1, "{ephemeral_store}");
+            assert_eq!(
+                replay,
+                [
+                    sealed.clone(),
+                    json!({"type": "function_call", "call_id": "call_1", "name": "read",
+                        "arguments": "{}"}),
+                ],
+                "{ephemeral_store}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn id_only_reasoning_is_never_replayed_by_id() {
+        for text in ["", "plan"] {
+            let mut events = vec![
+                item_done(0, &json!({"type": "reasoning", "id": "rs_1", "summary": []})),
+                answer_delta(),
+                completed(&[]),
+            ];
+            if !text.is_empty() {
+                events.insert(0, summary_delta("rs_1", text));
+            }
+            for ephemeral_store in [false, true] {
+                let (turn, replay) = responses_replay("gpt-5.2", ephemeral_store, &events).await;
+                assert_eq!(turn.reasoning, text, "{ephemeral_store}");
+                assert_eq!(turn.opaque, None, "{text:?} {ephemeral_store}");
+                assert_eq!(replay, [json!({"role": "assistant", "content": "ok"})]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn open_models_get_id_only_reasoning_back_as_plain_text() {
+        let events = [
+            json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "plan"}),
+            item_done(0, &json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                "content": [{"type": "reasoning_text", "text": "plan"}]})),
+            answer_delta(),
+            completed(&[]),
+        ];
+        for ephemeral_store in [false, true] {
+            let (turn, replay) = responses_replay("qwen3.8-27b", ephemeral_store, &events).await;
+            assert_eq!(turn.opaque, None, "{ephemeral_store}");
+            assert_eq!(
+                replay,
+                [
+                    json!({"type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": "plan"}]}),
+                    json!({"role": "assistant", "content": "ok"}),
+                ],
+                "{ephemeral_store}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_only_reasoning_block_stays_apart_from_the_signed_block_after_it() {
+        let sealed = reasoning_item("rs_2", "b", Some("enc_2"));
+        let events = [
+            summary_delta("rs_1", "a"),
+            item_done(0, &reasoning_item("rs_1", "a", None)),
+            summary_delta("rs_2", "b"),
+            item_done(1, &sealed),
+            answer_delta(),
+            completed(&[]),
+        ];
+        let answer = json!({"role": "assistant", "content": "ok"});
+        let plain = json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": "a"}]});
+        for (model, expected) in [
+            ("gpt-5.2", vec![sealed.clone(), answer.clone()]),
+            ("qwen3.8-27b", vec![plain, sealed.clone(), answer]),
+        ] {
+            for ephemeral_store in [false, true] {
+                let (turn, replay) = responses_replay(model, ephemeral_store, &events).await;
+                let blocks: Vec<CoreContent> =
+                    serde_json::from_slice(turn.opaque.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    blocks[..2],
+                    [
+                        CoreContent::Reasoning {
+                            text: "a".to_owned(),
+                            signature: None,
+                            id: None,
+                            redacted: false,
+                            origin: None,
+                        },
+                        CoreContent::Reasoning {
+                            text: "b".to_owned(),
+                            signature: Some("enc_2".to_owned()),
+                            id: Some("rs_2".to_owned()),
+                            redacted: false,
+                            origin: Some(ReasoningOrigin::OpenaiResponses),
+                        },
+                    ]
+                );
+                assert_eq!(replay, expected, "{model} {ephemeral_store}");
+            }
+        }
+    }
+
+    #[test]
+    fn collector_places_calls_at_their_first_event_with_their_signatures() {
+        let delta = |id: &str, name: &str| StreamEvent::ToolCallDelta {
+            call_id: id.to_owned(),
+            name: Some(name.to_owned()),
+            arguments_delta: String::new(),
+        };
+        let done = |id: &str, name: &str| StreamEvent::ToolCall {
+            call_id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: json!({}),
+            thought: None,
+        };
+        let call = |id: &str, name: &str| CoreContent::ToolCall {
+            call_id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: json!({}),
+            thought: None,
+        };
+        let part_signature = |sig: &str| CoreContent::Reasoning {
+            text: String::new(),
+            signature: Some(sig.to_owned()),
+            id: None,
+            redacted: false,
+            origin: Some(ReasoningOrigin::GeminiPartSignature),
+        };
+        let mut collector = Collector::new(ModelTurn::default(), true);
+        collector
+            .apply(
+                vec![
+                    StreamEvent::ReasoningDelta {
+                        text: "think".to_owned(),
+                    },
+                    delta("a", "read"),
+                    StreamEvent::TextDelta {
+                        text: "between".to_owned(),
+                    },
+                    delta("b", "write"),
+                    delta("c", "list"),
+                    done("a", "read"),
+                    signature("sig_a", Some(ReasoningOrigin::GeminiPartSignature)),
+                    done("b", "write"),
+                    signature("sig_b", Some(ReasoningOrigin::GeminiPartSignature)),
+                    StreamEvent::TextDelta {
+                        text: "after".to_owned(),
+                    },
+                    signature("sig_text", Some(ReasoningOrigin::GeminiPartSignature)),
+                ],
+                &|_| {},
+            )
+            .unwrap();
+        let turn = collector.finish();
+        let blocks: Vec<CoreContent> =
+            serde_json::from_slice(turn.opaque.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            blocks,
+            vec![
+                CoreContent::Reasoning {
+                    text: "think".to_owned(),
+                    signature: None,
+                    id: None,
+                    redacted: false,
+                    origin: None,
+                },
+                call("a", "read"),
+                part_signature("sig_a"),
+                CoreContent::Text {
+                    text: "between".to_owned(),
+                },
+                call("b", "write"),
+                part_signature("sig_b"),
+                CoreContent::Text {
+                    text: "after".to_owned(),
+                },
+                part_signature("sig_text"),
+            ],
+            "the unfinished call `c` takes no place"
+        );
+        assert_eq!(
+            turn.tool_calls
+                .iter()
+                .map(|call| call.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn collector_maps_rejected_tool_batches_to_output_parse_errors() {
+        for code in ["duplicate_tool_call", "invalid_tool_arguments"] {
+            let mut collector = Collector::new(ModelTurn::default(), true);
+            let error = collector
+                .apply(
+                    vec![StreamEvent::Error {
+                        message: "bad batch".to_owned(),
+                        code: Some(code.to_owned()),
+                    }],
+                    &|_| {},
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, "output_parse_error", "{code}");
         }
     }
 
