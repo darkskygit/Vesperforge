@@ -4365,6 +4365,328 @@ void test_fused_kv_latent_hca_and_indexer_k_prep() {
     std::cout << "[PASS] test_fused_kv_latent_hca_and_indexer_k_prep\n";
 }
 
+void test_fused_indexer_q_and_strided_rope_0ulp() {
+    std::mt19937 rng(701u);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(64, 10000.0f);
+    mx::eval(plain_freqs);
+
+    auto make_neg_zero = [](const mx::Shape& shape) {
+        size_t n = 1;
+        for (int d : shape) n *= static_cast<size_t>(d);
+        std::vector<uint16_t> raw(n, 0x8000u);
+        return mx::view(Array(raw.data(), shape, mx::uint16), mx::bfloat16);
+    };
+    auto make_finite_special_bf16 = [](const mx::Shape& shape) {
+        size_t n = 1;
+        for (int d : shape) n *= static_cast<size_t>(d);
+        std::vector<uint16_t> raw(n);
+        const uint16_t patterns[8] = {
+            0x0000u,  // +0.0
+            0x8000u,  // -0.0
+            0x0001u,  // smallest positive subnormal
+            0x8001u,  // smallest negative subnormal
+            0x3f80u,  // 1.0
+            0xbf80u,  // -1.0
+            0x447au,  // 1000.0
+            0xc47au,  // -1000.0
+        };
+        for (size_t i = 0; i < n; ++i) {
+            raw[i] = patterns[i & 7u];
+        }
+        return mx::view(Array(raw.data(), shape, mx::uint16), mx::bfloat16);
+    };
+    auto make_nan_isolated_bf16 = [&](const mx::Shape& shape) {
+        // Place quiet NaN only in row 0 so finite rows remain uncontaminated.
+        size_t n = 1;
+        for (int d : shape) n *= static_cast<size_t>(d);
+        const size_t row_elems = n / static_cast<size_t>(shape[0]);
+        std::vector<uint16_t> raw(n);
+        const uint16_t patterns[4] = {0x0000u, 0x8000u, 0x3f80u, 0xbf80u};
+        for (size_t i = 0; i < n; ++i) {
+            raw[i] = (i < row_elems && (i % 17u == 0u)) ? 0x7fc0u : patterns[i & 3u];
+        }
+        return mx::view(Array(raw.data(), shape, mx::uint16), mx::bfloat16);
+    };
+
+    // 1. 64-head Indexer Q NeoX partial RoPE + FWHT-128 fused kernel.
+    for (int seq : {1, 7, 64, 1024}) {
+        const int heads = (seq == 1024) ? 64 : 16;
+        Array iq = rand_bf16({seq, heads, 128}, rng, 1.5f);
+        mx::eval(iq);
+        std::vector<int> pos(static_cast<size_t>(seq));
+        for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 204000 + i;
+
+        Array got(0.0f);
+        {
+            ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD", "1");
+            const uint64_t c0 = indexer_q_rope_hadamard_dispatch_count();
+            got = indexer_q_rope_hadamard(iq, plain_freqs, pos, 64);
+            mx::eval(got);
+            check(indexer_q_rope_hadamard_dispatch_count() == c0 + 1,
+                  "indexer_q_rope_hadamard must dispatch fused kernel");
+        }
+        Array ref(0.0f);
+        {
+            ScopedEnv dis("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD", "0");
+            const uint64_t c0 = indexer_q_rope_hadamard_dispatch_count();
+            ref = indexer_q_rope_hadamard(iq, plain_freqs, pos, 64);
+            mx::eval(ref);
+            check(indexer_q_rope_hadamard_dispatch_count() == c0,
+                  "indexer_q_rope_hadamard disabled must record zero dispatches");
+        }
+        check(bits_equal(got, ref), "indexer_q_rope_hadamard 0-ULP mismatch");
+    }
+    {
+        constexpr int seq = 8;
+        constexpr int heads = 8;
+        std::vector<int> pos(seq);
+        for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 204800 + i * 17;
+        Array iq_nz = make_neg_zero({seq, heads, 128});
+        Array iq_fin = make_finite_special_bf16({seq, heads, 128});
+        Array iq_nan = make_nan_isolated_bf16({seq, heads, 128});
+        Array base = rand_bf16({heads, seq, 128}, rng, 1.0f);
+        mx::eval({iq_nz, iq_fin, iq_nan, base});
+
+        ScopedEnv en("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD", "1");
+        const uint64_t c0 = indexer_q_rope_hadamard_dispatch_count();
+        Array got_nz = indexer_q_rope_hadamard(iq_nz, plain_freqs, pos, 64);
+        Array ref_nz = indexer_q_rope_hadamard_stock(iq_nz, plain_freqs, pos, 64);
+        check(indexer_q_rope_hadamard_dispatch_count() == c0 + 1 && bits_equal(got_nz, ref_nz),
+              "indexer_q_rope_hadamard negative zero must dispatch and match at 0-ULP");
+
+        const uint64_t c1 = indexer_q_rope_hadamard_dispatch_count();
+        Array got_fin = indexer_q_rope_hadamard(iq_fin, plain_freqs, pos, 64);
+        Array ref_fin = indexer_q_rope_hadamard_stock(iq_fin, plain_freqs, pos, 64);
+        check(indexer_q_rope_hadamard_dispatch_count() == c1 + 1 && bits_equal(got_fin, ref_fin),
+              "indexer_q_rope_hadamard finite special values must dispatch and match at 0-ULP");
+
+        const uint64_t c1b = indexer_q_rope_hadamard_dispatch_count();
+        Array got_nan = indexer_q_rope_hadamard(iq_nan, plain_freqs, pos, 64);
+        Array ref_nan = indexer_q_rope_hadamard_stock(iq_nan, plain_freqs, pos, 64);
+        check(indexer_q_rope_hadamard_dispatch_count() == c1b + 1 && bits_equal(got_nan, ref_nan),
+              "indexer_q_rope_hadamard isolated NaN row must dispatch and match at 0-ULP");
+
+        Array lazy_t = mx::transpose(base, {1, 0, 2});
+        const uint64_t c2 = indexer_q_rope_hadamard_dispatch_count();
+        Array got_lt = indexer_q_rope_hadamard(lazy_t, plain_freqs, pos, 64);
+        Array ref_lt = indexer_q_rope_hadamard_stock(lazy_t, plain_freqs, pos, 64);
+        check(indexer_q_rope_hadamard_dispatch_count() == c2 + 1 && bits_equal(got_lt, ref_lt),
+              "indexer_q_rope_hadamard lazy transpose must dispatch and match at 0-ULP");
+
+        const uint64_t c3 = indexer_q_rope_hadamard_dispatch_count();
+        Array fb_f32 = indexer_q_rope_hadamard(
+            mx::astype(iq_nz, mx::float32), plain_freqs, pos, 64);
+        mx::eval(fb_f32);
+        check(indexer_q_rope_hadamard_dispatch_count() == c3,
+              "indexer_q_rope_hadamard float32 input must fall back with 0 hits");
+        {
+            struct ScopedDev {
+                mx::Device prev{mx::default_device()};
+                explicit ScopedDev(mx::Device d) { mx::set_default_device(d); }
+                ~ScopedDev() { mx::set_default_device(prev); }
+            };
+            Array fb_cpu(0.0f);
+            {
+                ScopedDev cpu_dev(mx::Device::cpu);
+                fb_cpu = indexer_q_rope_hadamard(iq_nz, plain_freqs, pos, 64);
+                check(fb_cpu.shape() == mx::Shape({seq, heads, 128}) && fb_cpu.dtype() == mx::bfloat16,
+                      "indexer_q_rope_hadamard CPU fallback must preserve shape and BF16 dtype");
+                check(indexer_q_rope_hadamard_dispatch_count() == c3,
+                      "indexer_q_rope_hadamard CPU device must fall back with 0 hits");
+            }
+            mx::eval(fb_cpu);
+            check(bits_equal(fb_cpu, ref_nz),
+                  "indexer_q_rope_hadamard CPU fallback must match stock at 0-ULP");
+        }
+    }
+
+    // 2. Strided partial RoPE direct read (q_rope slice from [rows, 64, 256] without contiguous copy).
+    for (int seq : {1, 7, 64, 1024}) {
+        const int heads = (seq == 1024) ? 64 : 16;
+        Array q_all = rand_bf16({seq, heads, 256}, rng, 1.5f);
+        mx::eval(q_all);
+        Array q_rope_slice = mx::slice(q_all, {0, 0, 192}, {seq, heads, 256});
+        std::vector<int> pos(static_cast<size_t>(seq));
+        for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 204000 + i;
+
+        for (bool interleaved : {true, false}) {
+            for (bool inverse : {false, true}) {
+                Array got(0.0f);
+                {
+                    ScopedEnv en("VESPERFORGE_ERNIE55_STRIDED_ROPE", "1");
+                    const uint64_t c0 = partial_rope_strided_dispatch_count();
+                    got = apply_partial_rope_positions(
+                        q_rope_slice, plain_freqs, pos, 0, 64, interleaved, inverse);
+                    mx::eval(got);
+                    check(partial_rope_strided_dispatch_count() == c0 + 1,
+                          "apply_partial_rope_positions must dispatch strided kernel");
+                }
+                Array ref(0.0f);
+                {
+                    ScopedEnv dis("VESPERFORGE_ERNIE55_STRIDED_ROPE", "0");
+                    const uint64_t c0 = partial_rope_strided_dispatch_count();
+                    ref = apply_partial_rope_positions(
+                        q_rope_slice, plain_freqs, pos, 0, 64, interleaved, inverse);
+                    mx::eval(ref);
+                    check(partial_rope_strided_dispatch_count() == c0,
+                          "apply_partial_rope_positions disabled must record zero strided dispatches");
+                }
+                check(bits_equal(got, ref), "strided partial RoPE 0-ULP mismatch");
+            }
+        }
+    }
+    {
+        // Pass-through prefix + finite special + isolated NaN + 2D slice + transpose(s_d!=1)
+        // + non-unit step + broadcast + fp32 + negative-stride fallback + <8 elem fallback + empty/rope_dim=0.
+        constexpr int seq = 8;
+        std::vector<int> pos(seq);
+        for (int i = 0; i < seq; ++i) pos[static_cast<size_t>(i)] = 199990 + i;
+
+        auto compare_strided_vs_stock = [&](const Array& inp, int offset, int rdim,
+                                            bool interleaved, bool inverse,
+                                            bool expect_strided, const char* msg) {
+            Array got(0.0f), ref(0.0f);
+            {
+                ScopedEnv en("VESPERFORGE_ERNIE55_STRIDED_ROPE", "1");
+                const uint64_t c0 = partial_rope_strided_dispatch_count();
+                got = apply_partial_rope_positions(
+                    inp, plain_freqs, pos, offset, rdim, interleaved, inverse);
+                mx::eval(got);
+                check(partial_rope_strided_dispatch_count() == c0 + (expect_strided ? 1u : 0u),
+                      std::string(msg) + " dispatch count mismatch");
+            }
+            {
+                ScopedEnv dis("VESPERFORGE_ERNIE55_STRIDED_ROPE", "0");
+                ref = apply_partial_rope_positions(
+                    inp, plain_freqs, pos, offset, rdim, interleaved, inverse);
+                mx::eval(ref);
+            }
+            check(bits_equal(got, ref), std::string(msg) + " 0-ULP mismatch");
+        };
+
+        Array fin_full = make_finite_special_bf16({seq, 4, 160});
+        Array nan_full = make_nan_isolated_bf16({seq, 4, 160});
+        Array base2d = rand_bf16({seq, 256}, rng, 1.0f);
+        Array tr_base = rand_bf16({4, 64, seq}, rng, 1.0f);
+        Array step_base = rand_bf16({seq, 4, 128}, rng, 1.0f);
+        Array fp32_base = mx::astype(rand_bf16({seq, 4, 128}, rng, 1.0f), mx::float32);
+        mx::eval({fin_full, nan_full, base2d, tr_base, step_base, fp32_base});
+
+        compare_strided_vs_stock(
+            mx::slice(fin_full, {0, 0, 32}, {seq, 4, 160}), 64, 64, true, false, true,
+            "strided partial RoPE pass-through finite special");
+        compare_strided_vs_stock(
+            mx::slice(nan_full, {0, 0, 32}, {seq, 4, 160}), 64, 64, true, false, true,
+            "strided partial RoPE pass-through isolated NaN");
+        compare_strided_vs_stock(
+            mx::slice(base2d, {0, 128}, {seq, 256}), 32, 64, false, false, true,
+            "strided partial RoPE 2D slice");
+        compare_strided_vs_stock(
+            mx::transpose(tr_base, {2, 0, 1}), 0, 64, true, false, true,
+            "strided partial RoPE transpose s_d!=1");
+        compare_strided_vs_stock(
+            mx::slice(step_base, {0, 0, 0}, {seq, 4, 128}, {1, 1, 2}), 0, 64, false, false, true,
+            "strided partial RoPE non-unit step");
+        compare_strided_vs_stock(
+            mx::broadcast_to(rand_bf16({1, 4, 64}, rng, 1.0f), {seq, 4, 64}), 0, 64, true, false, true,
+            "strided partial RoPE broadcast");
+        compare_strided_vs_stock(
+            mx::slice(fp32_base, {0, 0, 64}, {seq, 4, 128}), 0, 64, true, false, true,
+            "strided partial RoPE fp32");
+        compare_strided_vs_stock(
+            mx::slice(step_base, {0, 0, 127}, {seq, 4, 63}, {1, 1, -1}), 0, 64, true, false, false,
+            "strided partial RoPE negative stride fallback");
+
+        // < 8 elements non-contiguous slice must fall back to contiguous.
+        Array tiny_base = rand_bf16({1, 1, 8}, rng, 1.0f);
+        mx::eval(tiny_base);
+        Array tiny_slice = mx::slice(tiny_base, {0, 0, 4}, {1, 1, 8});
+        std::vector<int> pos1{42};
+        Array got_tiny(0.0f), ref_tiny(0.0f);
+        {
+            ScopedEnv en("VESPERFORGE_ERNIE55_STRIDED_ROPE", "1");
+            const uint64_t c0 = partial_rope_strided_dispatch_count();
+            got_tiny = apply_partial_rope_positions(tiny_slice, plain_freqs, pos1, 0, 4, true, false);
+            mx::eval(got_tiny);
+            check(partial_rope_strided_dispatch_count() == c0,
+                  "strided partial RoPE <8 elements must fall back with 0 hits");
+        }
+        {
+            ScopedEnv dis("VESPERFORGE_ERNIE55_STRIDED_ROPE", "0");
+            ref_tiny = apply_partial_rope_positions(tiny_slice, plain_freqs, pos1, 0, 4, true, false);
+            mx::eval(ref_tiny);
+        }
+        check(bits_equal(got_tiny, ref_tiny), "strided partial RoPE <8 elements 0-ULP mismatch");
+
+        // Empty (zero-head) and rope_dim == 0 guards.
+        Array zero_heads = mx::zeros({seq, 0, 64}, mx::bfloat16);
+        Array out_zh = apply_partial_rope_positions(zero_heads, plain_freqs, pos, 0, 64, true, false);
+        check(out_zh.shape() == zero_heads.shape() && out_zh.size() == 0,
+              "apply_partial_rope_positions must guard zero-size input");
+        Array rdim0 = apply_partial_rope_positions(
+            mx::slice(fin_full, {0, 0, 32}, {seq, 4, 160}), plain_freqs, pos, 0, 0, true, false);
+        check(bits_equal(rdim0, mx::slice(fin_full, {0, 0, 32}, {seq, 4, 160})),
+              "apply_partial_rope_positions rope_dim==0 must return input at 0-ULP");
+    }
+
+    // 3. Real call-chain mla_dsa_forward_cohort (64-head sparse branch): fused+strided vs pure stock.
+    {
+        auto cfg_sp = Ernie55AttnConfig::mini_synthetic(128, 8, 8);
+        cfg_sp.mla_num_attention_heads = 64;
+        cfg_sp.mla_kv_lora_rank = 512;
+        cfg_sp.mla_qk_nope_head_dim = 192;
+        cfg_sp.mla_qk_rope_head_dim = 64;
+        cfg_sp.mla_v_head_dim = 256;
+        cfg_sp.index_n_heads = 64;
+        cfg_sp.index_head_dim = 128;
+        cfg_sp.index_rope_dim = 64;
+        cfg_sp.mla_page_rows = 8;
+        cfg_sp.validate();
+
+        auto w_sp = make_mla_weights(cfg_sp, false, 702);
+        Array x_prefill = rand_bf16({20, cfg_sp.hidden_size}, rng, 0.35f);
+        Array x_cohort = rand_bf16({12, cfg_sp.hidden_size}, rng, 0.35f);
+        mx::eval({x_prefill, x_cohort});
+
+        Ernie55MlaDsaState st_f0(cfg_sp), st_f1(cfg_sp), st_s0(cfg_sp), st_s1(cfg_sp);
+        (void)mla_dsa_forward(cfg_sp, w_sp, st_f1, x_prefill, 0, true);
+        (void)mla_dsa_forward(cfg_sp, w_sp, st_s1, x_prefill, 0, true);
+
+        const int starts[2] = {0, 20};
+        const int counts[2] = {8, 4};
+        Array out_fused(0.0f), out_stock(0.0f);
+        {
+            ScopedEnv e1("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD", "1");
+            ScopedEnv e2("VESPERFORGE_ERNIE55_STRIDED_ROPE", "1");
+            const uint64_t iq0 = indexer_q_rope_hadamard_dispatch_count();
+            const uint64_t sr0 = partial_rope_strided_dispatch_count();
+            out_fused = mla_dsa_forward_cohort(
+                cfg_sp, w_sp, {&st_f0, &st_f1}, x_cohort, starts, counts, true);
+            mx::eval(out_fused);
+            check(indexer_q_rope_hadamard_dispatch_count() > iq0,
+                  "mla_dsa_forward_cohort 64-head sparse must dispatch fused iq kernel");
+            check(partial_rope_strided_dispatch_count() > sr0,
+                  "mla_dsa_forward_cohort 64-head sparse must dispatch strided q_rope kernel");
+        }
+        {
+            ScopedEnv e1("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD", "0");
+            ScopedEnv e2("VESPERFORGE_ERNIE55_STRIDED_ROPE", "0");
+            const uint64_t iq0 = indexer_q_rope_hadamard_dispatch_count();
+            const uint64_t sr0 = partial_rope_strided_dispatch_count();
+            out_stock = mla_dsa_forward_cohort(
+                cfg_sp, w_sp, {&st_s0, &st_s1}, x_cohort, starts, counts, true);
+            mx::eval(out_stock);
+            check(indexer_q_rope_hadamard_dispatch_count() == iq0,
+                  "mla_dsa_forward_cohort pure stock must record zero fused iq dispatches");
+            check(partial_rope_strided_dispatch_count() == sr0,
+                  "mla_dsa_forward_cohort pure stock must record zero strided rope dispatches");
+        }
+        check(bits_equal(out_fused, out_stock),
+              "mla_dsa_forward_cohort 64-head sparse fused+strided must match pure stock at 0-ULP");
+    }
+    std::cout << "[PASS] test_fused_indexer_q_and_strided_rope_0ulp\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -4387,6 +4709,7 @@ int main() {
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
     test_radix_chunk_loop_0ulp_and_guards();
     test_fused_kv_latent_hca_and_indexer_k_prep();
+    test_fused_indexer_q_and_strided_rope_0ulp();
 
     mx::synchronize();
 

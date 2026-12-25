@@ -15,6 +15,7 @@
 #include "ernie55_prefill_attn.hpp"
 #include "bailing_quant.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 #include <span>
 #include <mlx/mlx.h>
@@ -956,6 +957,174 @@ inline Array plain_inv_freqs_gpu(int rope_dim, float base) {
 
 }  // namespace detail
 
+inline std::atomic<uint64_t>& partial_rope_strided_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t partial_rope_strided_dispatch_count() {
+    return partial_rope_strided_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_STRIDED_ROPE=0 to select the contiguous-copy partial RoPE path.
+inline bool partial_rope_strided_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_ERNIE55_STRIDED_ROPE");
+    return !value || std::string_view(value) != "0";
+}
+
+inline std::vector<int64_t> partial_rope_make_row_contig_strides(const mx::Shape& shape) {
+    std::vector<int64_t> out(shape.size(), 1);
+    int64_t running = 1;
+    for (size_t i = shape.size(); i-- > 0;) {
+        out[i] = running;
+        running *= static_cast<int64_t>(shape[i]);
+    }
+    return out;
+}
+
+inline bool partial_rope_is_row_contiguous(const mx::Shape& shape,
+                                           const std::vector<int64_t>& strides) {
+    if (shape.size() != strides.size()) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (size_t i = shape.size(); i-- > 0;) {
+        if (shape[i] == 1) {
+            continue;
+        }
+        if (strides[i] != expected) {
+            return false;
+        }
+        expected *= static_cast<int64_t>(shape[i]);
+    }
+    return true;
+}
+
+inline bool partial_rope_synthesize_strides(const Array& a,
+                                            std::vector<int64_t>& out_strides,
+                                            int depth) {
+    if (depth > 4) {
+        return false;
+    }
+    if (a.is_available()) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (int64_t s : strides) {
+            if (s < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Slice") {
+        if (a.inputs().size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
+            return false;
+        }
+        for (int st : step) {
+            if (st <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_strides;
+        if (!partial_rope_synthesize_strides(a.inputs()[0], base_strides, depth + 1) ||
+            base_strides.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_strides[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Transpose" && a.inputs().size() == 1) {
+        const auto* tr = static_cast<const mx::Transpose*>(&a.primitive());
+        const auto& axes = tr->state();
+        if (axes.size() != static_cast<size_t>(a.ndim())) {
+            return false;
+        }
+        std::vector<int64_t> base_strides;
+        if (!partial_rope_synthesize_strides(a.inputs()[0], base_strides, depth + 1) ||
+            base_strides.size() != axes.size()) {
+            return false;
+        }
+        out_strides.resize(axes.size());
+        for (size_t i = 0; i < axes.size(); ++i) {
+            if (axes[i] < 0 || static_cast<size_t>(axes[i]) >= base_strides.size()) {
+                return false;
+            }
+            out_strides[i] = base_strides[static_cast<size_t>(axes[i])];
+        }
+        return true;
+    }
+    if (op == "Broadcast" && a.inputs().size() == 1) {
+        const Array& base = a.inputs()[0];
+        std::vector<int64_t> base_strides;
+        if (!partial_rope_synthesize_strides(base, base_strides, depth + 1)) {
+            return false;
+        }
+        const size_t out_nd = static_cast<size_t>(a.ndim());
+        const size_t in_nd = base_strides.size();
+        if (in_nd > out_nd || out_nd == 0) {
+            return false;
+        }
+        out_strides.assign(out_nd, 0);
+        const size_t pad = out_nd - in_nd;
+        for (size_t i = 0; i < in_nd; ++i) {
+            const int in_dim = base.shape(static_cast<int>(i));
+            const int out_dim = a.shape(static_cast<int>(pad + i));
+            if (in_dim == 1 && out_dim > 1) {
+                out_strides[pad + i] = 0;
+            } else if (in_dim == out_dim) {
+                out_strides[pad + i] = base_strides[i];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (vf::is_known_row_contiguous(a, depth)) {
+        out_strides = partial_rope_make_row_contig_strides(a.shape());
+        return true;
+    }
+    return false;
+}
+
+inline bool partial_rope_strided_eligible(const Array& x) {
+    if ((x.ndim() != 2 && x.ndim() != 3) || x.size() < 8) {
+        return false;
+    }
+    std::vector<int64_t> strides;
+    if (!partial_rope_synthesize_strides(x, strides, 0)) {
+        return false;
+    }
+    if (strides.size() != static_cast<size_t>(x.ndim())) {
+        return false;
+    }
+    for (int64_t s : strides) {
+        if (s < 0) {
+            return false;
+        }
+    }
+    return !partial_rope_is_row_contiguous(x.shape(), strides);
+}
+
 // Partial RoPE (interleaved or NeoX split-half, forward or inverse) at explicit positions.
 inline Array apply_partial_rope_positions(const Array& x,
                                           const Array& inv_freqs,
@@ -964,7 +1133,7 @@ inline Array apply_partial_rope_positions(const Array& x,
                                           int rope_dim,
                                           bool interleaved,
                                           bool inverse = false) {
-    if (x.shape(0) == 0) {
+    if (x.shape(0) == 0 || x.size() == 0) {
         return x;
     }
     const int ndim = x.ndim();
@@ -984,63 +1153,119 @@ inline Array apply_partial_rope_positions(const Array& x,
     if (inv_freqs.size() < static_cast<size_t>(rope_dim / 2)) {
         throw std::invalid_argument("inv_freqs too short in apply_partial_rope_positions");
     }
-    Array cont = mx::contiguous(x);
-    const int total_pairs = n * heads * (dim / 2);
+    if (rope_dim == 0) {
+        return x;
+    }
+    const int half_dim = dim / 2;
+    const int grid_x = ((half_dim + 127) / 128) * 128;
     const Array pos_arr = detail::make_int32_array(positions.data(), {n});
     const int flags = (inverse ? 1 : 0) | (interleaved ? 2 : 0);
-    const std::array<int32_t, 4> pvals{total_pairs, rope_offset, rope_dim, flags};
+    const std::array<int32_t, 4> pvals{n, rope_offset, rope_dim, flags};
     const Array params = detail::make_int32_array(pvals.data(), {4});
+    const Array inv_c = mx::contiguous(inv_freqs);
+
+    if (partial_rope_strided_enabled() && partial_rope_strided_eligible(x)) {
+        static const auto strided_kernel = vf::metal_kernel(
+            "vf_ernie55_partial_rope_strided",
+            {"x", "inv_freqs", "positions", "params"},
+            {"out"},
+            R"metal(
+            #pragma clang fp contract(off)
+            const uint pair_in_head = thread_position_in_grid.x;
+            const uint h = threadgroup_position_in_grid.y;
+            const uint t = threadgroup_position_in_grid.z;
+            const uint half_dim = uint(DIM) / 2u;
+            if (pair_in_head >= half_dim || h >= uint(HEADS) || t >= uint(params[0])) return;
+            const int rope_offset = params[1];
+            const int rope_dim = params[2];
+            const bool inverse = (params[3] & 1) != 0;
+            const bool interleaved = (params[3] & 2) != 0;
+
+            const size_t dst_head_base = (size_t(t) * size_t(HEADS) + size_t(h)) * size_t(DIM);
+            const int64_t s_t = int64_t(x_strides[0]);
+            const int64_t s_h = (NDIM == 3) ? int64_t(x_strides[1]) : 0;
+            const int64_t s_d = (NDIM == 3) ? int64_t(x_strides[2]) : int64_t(x_strides[1]);
+            const int64_t src_head_base = int64_t(t) * s_t + int64_t(h) * s_h;
+
+            const uint start_pair = uint(rope_offset) / 2u;
+            const uint end_pair = uint(rope_offset + rope_dim) / 2u;
+            if (pair_in_head < start_pair || pair_in_head >= end_pair) {
+                const uint c0 = pair_in_head * 2u;
+                out[dst_head_base + size_t(c0)] = x[src_head_base + int64_t(c0) * s_d];
+                out[dst_head_base + size_t(c0 + 1u)] = x[src_head_base + int64_t(c0 + 1u) * s_d];
+                return;
+            }
+
+            const uint rp = pair_in_head - start_pair;
+            const uint c0 = interleaved ? (uint(rope_offset) + rp * 2u)
+                                        : (uint(rope_offset) + rp);
+            const uint c1 = interleaved ? (c0 + 1u)
+                                        : (c0 + uint(rope_dim) / 2u);
+            const float angle = float(positions[t]) * inv_freqs[rp];
+            const float c = cos(angle);
+            const float s = inverse ? -sin(angle) : sin(angle);
+            const float re = float(x[src_head_base + int64_t(c0) * s_d]);
+            const float im = float(x[src_head_base + int64_t(c1) * s_d]);
+            out[dst_head_base + size_t(c0)] = static_cast<T>(metal::fma(re, c, -(im * s)));
+            out[dst_head_base + size_t(c1)] = static_cast<T>(metal::fma(re, s, im * c));
+            )metal", "", false);
+
+        partial_rope_strided_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return strided_kernel({x, inv_c, pos_arr, params},
+                              {x.shape()}, {x.dtype()},
+                              {grid_x, heads, n}, {128, 1, 1},
+                              {{"T", x.dtype()}, {"DIM", dim}, {"HEADS", heads}, {"NDIM", ndim}},
+                              std::nullopt, false, {})[0];
+    }
+
+    Array cont = mx::contiguous(x);
 
     static const auto kernel = vf::metal_kernel(
         "vf_ernie55_partial_rope",
         {"x", "inv_freqs", "positions", "params"},
         {"out"},
         R"metal(
-        const uint pid = thread_position_in_grid.x;
-        const uint total_pairs = uint(params[0]);
-        if (pid >= total_pairs) return;
+        #pragma clang fp contract(off)
+        const uint pair_in_head = thread_position_in_grid.x;
+        const uint h = threadgroup_position_in_grid.y;
+        const uint t = threadgroup_position_in_grid.z;
+        const uint half_dim = uint(DIM) / 2u;
+        if (pair_in_head >= half_dim || h >= uint(HEADS) || t >= uint(params[0])) return;
         const int rope_offset = params[1];
         const int rope_dim = params[2];
         const bool inverse = (params[3] & 1) != 0;
         const bool interleaved = (params[3] & 2) != 0;
 
-        const uint half_dim = uint(DIM) / 2u;
-        const uint pair_in_head = pid % half_dim;
-        const uint tmp = pid / half_dim;
-        const uint h = tmp % uint(HEADS);
-        const uint t = tmp / uint(HEADS);
-        const uint head_base = (t * uint(HEADS) + h) * uint(DIM);
+        const size_t head_base = (size_t(t) * size_t(HEADS) + size_t(h)) * size_t(DIM);
 
         const uint start_pair = uint(rope_offset) / 2u;
         const uint end_pair = uint(rope_offset + rope_dim) / 2u;
         if (pair_in_head < start_pair || pair_in_head >= end_pair) {
-            const uint elem = head_base + pair_in_head * 2u;
+            const size_t elem = head_base + size_t(pair_in_head) * 2u;
             out[elem] = x[elem];
             out[elem + 1u] = x[elem + 1u];
             return;
         }
 
         const uint rp = pair_in_head - start_pair;
-        const uint e0 = interleaved ? (head_base + uint(rope_offset) + rp * 2u)
-                                    : (head_base + uint(rope_offset) + rp);
-        const uint e1 = interleaved ? (e0 + 1u)
-                                    : (e0 + uint(rope_dim) / 2u);
+        const size_t e0 = interleaved ? (head_base + size_t(rope_offset) + size_t(rp) * 2u)
+                                      : (head_base + size_t(rope_offset) + size_t(rp));
+        const size_t e1 = interleaved ? (e0 + 1u)
+                                      : (e0 + size_t(rope_dim) / 2u);
         const float angle = float(positions[t]) * inv_freqs[rp];
         const float c = cos(angle);
         const float s = inverse ? -sin(angle) : sin(angle);
         const float re = float(x[e0]);
         const float im = float(x[e1]);
-        out[e0] = static_cast<T>(re * c - im * s);
-        out[e1] = static_cast<T>(re * s + im * c);
+        out[e0] = static_cast<T>(metal::fma(re, c, -(im * s)));
+        out[e1] = static_cast<T>(metal::fma(re, s, im * c));
         )metal");
 
-    Array flat = mx::reshape(cont, {n * heads * dim});
-    Array out = kernel({flat, inv_freqs, pos_arr, params},
-                       {{n * heads * dim}}, {cont.dtype()},
-                       {((total_pairs + 127) / 128) * 128, 1, 1}, {128, 1, 1},
-                       {{"T", cont.dtype()}, {"DIM", dim}, {"HEADS", heads}},
-                       std::nullopt, false, {})[0];
-    return mx::reshape(std::move(out), cont.shape());
+    return kernel({cont, inv_c, pos_arr, params},
+                  {cont.shape()}, {cont.dtype()},
+                  {grid_x, heads, n}, {128, 1, 1},
+                  {{"T", cont.dtype()}, {"DIM", dim}, {"HEADS", heads}},
+                  std::nullopt, false, {})[0];
 }
 
 inline thread_local uint64_t hca_q_rms_rope_dispatches = 0;
@@ -1660,6 +1885,116 @@ inline Array indexer_k_ln_rope_hadamard(const Array& ik_raw,
         return indexer_k_ln_rope_hadamard_bf16_launch(ik_raw, ln_w, ln_b, inv_freqs, positions, eps);
     }
     return indexer_k_ln_rope_hadamard_stock(ik_raw, ln_w, ln_b, inv_freqs, positions, rope_dim, eps);
+}
+
+inline std::atomic<uint64_t>& indexer_q_rope_hadamard_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t indexer_q_rope_hadamard_dispatch_count() {
+    return indexer_q_rope_hadamard_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD=0 to select the stock indexer Q RoPE and Hadamard path.
+inline bool indexer_q_rope_hadamard_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_IQ_ROPE_HAD");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array indexer_q_rope_hadamard_stock(const Array& iq_raw,
+                                           const Array& inv_freqs,
+                                           const std::vector<int>& positions,
+                                           int rope_dim) {
+    return apply_orthogonal_hadamard(
+        apply_partial_rope_positions(iq_raw, inv_freqs, positions, 0, rope_dim, false, false));
+}
+
+inline Array indexer_q_rope_hadamard_bf16_launch(const Array& iq_raw,
+                                                 const Array& inv_freqs,
+                                                 const std::vector<int>& positions) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_indexer_q_rope_hadamard_128_bf16",
+        {"x", "inv_freqs", "positions", "params"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
+        constexpr uint B = 128u, SG = 4u, LOG_SG = 2u;
+        const float norm = rsqrt(float(B));
+        const uint lane = thread_index_in_simdgroup;
+        const uint simd = simdgroup_index_in_threadgroup;
+        const uint tid = simd * 32u + lane;
+        const uint head = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        const uint seq = uint(params[0]);
+        const uint heads = uint(params[1]);
+        if (row >= seq || head >= heads) return;
+        const size_t base = (size_t(row) * size_t(heads) + size_t(head)) * B;
+
+        float v;
+        if (simd < 2u) {
+            const float angle = float(positions[row]) * inv_freqs[lane];
+            const float c = cos(angle);
+            const float s = sin(angle);
+            const float re = float(x[base + lane]);
+            const float im = float(x[base + lane + 32u]);
+            const bfloat16_t r_bf = (simd == 0u) ? bfloat16_t(metal::fma(re, c, -(im * s)))
+                                                 : bfloat16_t(metal::fma(re, s, im * c));
+            v = float(r_bf);
+        } else {
+            v = float(x[base + tid]);
+        }
+
+        for (uint d = 1u; d < 32u; d <<= 1u) {
+            const float mate = simd_shuffle_xor(v, ushort(d));
+            v = (lane & d) == 0u ? (v + mate) : (mate - v);
+        }
+        threadgroup float lanes[B];
+        lanes[(lane << LOG_SG) | simd] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float u = lanes[tid];
+        for (uint d = 1u; d < SG; d <<= 1u) {
+            const float mate = simd_shuffle_xor(u, ushort(d));
+            u = (lane & d) == 0u ? (u + mate) : (mate - u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lanes[((tid & (SG - 1u)) << 5) | (tid >> LOG_SG)] = u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        out[base + tid] = static_cast<bfloat16_t>(lanes[tid] * norm);
+        )metal", "", true);
+
+    const int seq = iq_raw.shape(0);
+    const int heads = iq_raw.shape(1);
+    const int32_t params[2] = {seq, heads};
+    Array x_c = mx::contiguous(iq_raw);
+    Array freq_c = mx::contiguous(inv_freqs);
+    Array pos_arr = detail::make_int32_array(positions.data(), {seq});
+    return kernel({x_c, freq_c, pos_arr, detail::make_int32_array(params, {2})},
+                  {{seq, heads, 128}}, {mx::bfloat16},
+                  {128, heads, seq}, {128, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array indexer_q_rope_hadamard(const Array& iq_raw,
+                                     const Array& inv_freqs,
+                                     const std::vector<int>& positions,
+                                     int rope_dim) {
+    const int seq = iq_raw.ndim() == 3 ? iq_raw.shape(0) : 0;
+    const int heads = iq_raw.ndim() == 3 ? iq_raw.shape(1) : 0;
+    const bool shape_ok = seq >= 1 && heads >= 1 &&
+        rope_dim == 64 &&
+        iq_raw.ndim() == 3 && iq_raw.shape(2) == 128 && iq_raw.dtype() == mx::bfloat16 &&
+        inv_freqs.ndim() == 1 && inv_freqs.shape(0) == 32 && inv_freqs.dtype() == mx::float32 &&
+        static_cast<int>(positions.size()) == seq;
+    if (shape_ok && indexer_q_rope_hadamard_enabled()) {
+        indexer_q_rope_hadamard_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return indexer_q_rope_hadamard_bf16_launch(iq_raw, inv_freqs, positions);
+    }
+    return indexer_q_rope_hadamard_stock(iq_raw, inv_freqs, positions, rope_dim);
 }
 
 // Value-Head Attention (VHA) mixing across heads: O_mix = (I + V U^T) O.
@@ -3679,66 +4014,6 @@ inline Array mla_absorb_matmul(const Array& inp, const Array& proj, bool exact_l
                       mx::bfloat16);
 }
 
-// Execute MLA-DSA core attention (appending latent + index K to state, selecting sparse or
-// dense prefix, running absorbed MLA with softmax_offset, unembedding via W_V, and applying VHA).
-// Returns [T, mla_num_attention_heads, mla_v_head_dim] BF16.
-inline Array mla_dsa_core_attention(const Ernie55AttnConfig& cfg,
-                                    const Ernie55MlaDsaWeights& w,
-                                    Ernie55MlaDsaState& state,
-                                    const Array& x,
-                                    const Array& qr,
-                                    const Array& q_nope,
-                                    const Array& q_rope_rot,
-                                    int start_pos,
-                                    bool exact_lanes = true) {
-    const int seq = x.shape(0);
-    if (seq == 0) {
-        return mx::zeros({0, cfg.mla_num_attention_heads, cfg.mla_v_head_dim}, mx::bfloat16);
-    }
-
-    Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.mla_qk_rope_head_dim, cfg.mla_rope_theta);
-    const Array idx_freqs = detail::plain_inv_freqs_gpu(cfg.index_rope_dim, cfg.mla_rope_theta);
-
-    std::vector<int> positions(static_cast<size_t>(seq));
-    for (int i = 0; i < seq; ++i) {
-        positions[static_cast<size_t>(i)] = start_pos + i;
-    }
-    Array kv_a = ernie55_project_kv(x_bf16, w.packed_qkv, w.kv_a_proj_with_mqa,
-                                    cfg.mla_q_lora_rank, exact_lanes);
-    Array latent_rows = mla_kv_latent_prep(
-        kv_a, w.kv_a_layernorm, plain_freqs, positions,
-        cfg.mla_kv_lora_rank, cfg.mla_qk_rope_head_dim, cfg.rms_norm_eps);
-
-    Array ik_raw = ernie55_linear(x_bf16, w.indexer_wk, exact_lanes, mx::bfloat16);
-    Array ik_had = indexer_k_ln_rope_hadamard(
-        ik_raw, w.indexer_k_norm_weight, w.indexer_k_norm_bias, idx_freqs, positions,
-        cfg.index_rope_dim, cfg.index_layer_norm_eps);
-
-    auto [w_uk, w_uv_t] = w.decompose_kv_b(cfg);
-    Array q_abs = mla_absorb_matmul(q_nope, w_uk, exact_lanes);
-
-    std::optional<Array> iq_had;
-    std::optional<Array> u;
-    if (start_pos + seq > cfg.mla_max_selected()) {
-        Array iq_raw = mx::reshape(
-            ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16),
-            {seq, cfg.index_n_heads, cfg.index_head_dim});
-        iq_had = apply_orthogonal_hadamard(apply_partial_rope_range(
-            iq_raw, idx_freqs, start_pos, 1, 0, cfg.index_rope_dim, false, false));
-        const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
-        u = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
-            Array(iw_scale, mx::float32);
-    }
-
-    Array o_lat = mla_dsa_latent_attn_from_proj(
-        cfg, w, state, latent_rows, ik_had, q_abs, q_rope_rot,
-        iq_had ? &*iq_had : nullptr, u ? &*u : nullptr, start_pos, exact_lanes);
-
-    Array o_exp = mla_absorb_matmul(o_lat, w_uv_t, exact_lanes);
-    return apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
-}
-
 inline Array mla_dsa_output_from_mixed(const Ernie55AttnConfig& cfg,
                                        const Ernie55MlaDsaWeights& w,
                                        const Array& o_mixed,
@@ -3824,8 +4099,7 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
         Array iq_raw_all = mx::reshape(
             ernie55_linear(qr, w.indexer_wq_b, exact_lanes, mx::bfloat16),
             {rows, cfg.index_n_heads, cfg.index_head_dim});
-        iq_had_all = apply_orthogonal_hadamard(apply_partial_rope_positions(
-            iq_raw_all, idx_freqs, positions, 0, cfg.index_rope_dim, false, false));
+        iq_had_all = indexer_q_rope_hadamard(iq_raw_all, idx_freqs, positions, cfg.index_rope_dim);
         const float iw_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim * cfg.index_n_heads));
         u_all = ernie55_linear(x_bf16, w.indexer_weights_proj, exact_lanes, mx::float32) *
                 Array(iw_scale, mx::float32);
