@@ -454,6 +454,149 @@ bool verify_b4_m3_and_b8_m4_register_tiled() {
     return true;
 }
 
+bool verify_b4_m2_register_tiled() {
+    constexpr int n = 1536;
+    constexpr int k = 1024;
+    constexpr int rows = 2;
+    for (int group : {32, 64, 128}) {
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 809 + group), group, 4);
+        auto x = values(rows, k, mx::bfloat16, 811 + group);
+        mx::eval(pack);
+        mx::eval(x);
+        const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+        const uint64_t calls_before = row_exact_qmv::calls[rows];
+        auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], group, 4);
+        if (!result ||
+            row_exact_qmv::register_tile_calls != reg_before + 1 ||
+            row_exact_qmv::calls[rows] != calls_before + 1 ||
+            !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], group, 4))) {
+            return false;
+        }
+    }
+
+    auto pack = mx::quantize(values(n, k, mx::bfloat16, 821), 32, 4);
+    mx::eval(pack);
+
+    // 4-byte buffer offset (2 bf16 elements) on a row-contiguous input.
+    {
+        auto flat = mx::reshape(values(1, rows * k + 2, mx::bfloat16, 823), {rows * k + 2});
+        mx::eval(flat);
+        auto x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + rows * k}), {rows, k});
+        mx::eval(x_off4);
+        if (!x_off4.flags().row_contiguous || x_off4.offset() != 4) {
+            return false;
+        }
+        auto ref_off4 = single_row_ref(x_off4, pack[0], pack[1], pack[2], 32, 4);
+        const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+        const uint64_t calls_before = row_exact_qmv::calls[rows];
+        auto res_off4 = row_exact_qmv::project(x_off4, pack[0], pack[1], pack[2], 32, 4);
+        if (!res_off4 ||
+            row_exact_qmv::register_tile_calls != reg_before + 1 ||
+            row_exact_qmv::calls[rows] != calls_before + 1 ||
+            !memcmp_equal(*res_off4, ref_off4)) {
+            return false;
+        }
+    }
+
+    // Row-isolated finite extremes, negative zero, subnormal (row 0) and qNaN (row 1).
+    {
+        auto base = values(rows, k, mx::bfloat16, 827);
+        auto base_u16 = mx::contiguous(mx::view(base, mx::uint16));
+        mx::eval(base_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + base_u16.size());
+        raw[0] = 0x7000u;
+        raw[1] = 0x8000u;
+        raw[2] = 0x0001u;
+        raw[k] = 0x7fc0u;
+        Array x_ext = mx::view(Array(raw.data(), {rows, k}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        auto ref_ext = single_row_ref(x_ext, pack[0], pack[1], pack[2], 32, 4);
+        const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+        auto res_ext = row_exact_qmv::project(x_ext, pack[0], pack[1], pack[2], 32, 4);
+        if (!res_ext ||
+            row_exact_qmv::register_tile_calls != reg_before + 1 ||
+            !memcmp_equal(*res_ext, ref_ext) ||
+            !mx::all(mx::isfinite(mx::slice(*res_ext, {0, 0}, {1, n}))).item<bool>() ||
+            !mx::all(mx::isfinite(mx::slice(ref_ext, {0, 0}, {1, n}))).item<bool>()) {
+            return false;
+        }
+    }
+
+    // Strided lazy slice input against an independent contiguous reference copy.
+    {
+        auto wide = values(rows, k * 2, mx::bfloat16, 829);
+        mx::eval(wide);
+        auto x_strided = mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2});
+        if (x_strided.is_available()) {
+            return false;
+        }
+        auto ref_contig = mx::contiguous(mx::copy(mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2})));
+        mx::eval(ref_contig);
+        auto expected_strided = single_row_ref(ref_contig, pack[0], pack[1], pack[2], 32, 4);
+        const uint64_t reg_strided = row_exact_qmv::register_tile_calls;
+        auto res_strided = row_exact_qmv::project(x_strided, pack[0], pack[1], pack[2], 32, 4);
+        if (!res_strided || row_exact_qmv::register_tile_calls != reg_strided + 1) {
+            return false;
+        }
+        mx::eval(*res_strided, x_strided);
+        if (x_strided.flags().row_contiguous || x_strided.strides()[1] != 2 ||
+            !memcmp_equal(*res_strided, expected_strided)) {
+            return false;
+        }
+    }
+
+    // Negative guards: small N, FP16, 6/8-bit, and CPU must not increment register_tile_calls.
+    {
+        auto small_pack = mx::quantize(values(512, k, mx::bfloat16, 839), 32, 4);
+        auto x_bf = values(rows, k, mx::bfloat16, 853);
+        auto fp16_pack = mx::quantize(values(n, k, mx::float16, 857), 32, 4);
+        auto x_fp16 = values(rows, k, mx::float16, 859);
+        auto b6_pack = mx::quantize(values(n, k, mx::bfloat16, 863), 64, 6);
+        auto b8_pack = mx::quantize(values(n, k, mx::bfloat16, 877), 64, 8);
+        mx::eval(small_pack);
+        mx::eval(fp16_pack);
+        mx::eval(b6_pack);
+        mx::eval(b8_pack);
+        mx::eval(x_bf, x_fp16);
+        const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+        auto r_small = row_exact_qmv::project(x_bf, small_pack[0], small_pack[1], small_pack[2], 32, 4);
+        auto r_fp16 = row_exact_qmv::project(x_fp16, fp16_pack[0], fp16_pack[1], fp16_pack[2], 32, 4);
+        auto r_b6 = row_exact_qmv::project(x_bf, b6_pack[0], b6_pack[1], b6_pack[2], 64, 6);
+        auto r_b8 = row_exact_qmv::project(x_bf, b8_pack[0], b8_pack[1], b8_pack[2], 64, 8);
+        if (!r_small || !r_fp16 || !r_b6 || !r_b8 ||
+            row_exact_qmv::register_tile_calls != reg_before ||
+            !memcmp_equal(*r_small, single_row_ref(x_bf, small_pack[0], small_pack[1], small_pack[2], 32, 4)) ||
+            !memcmp_equal(*r_fp16, single_row_ref(x_fp16, fp16_pack[0], fp16_pack[1], fp16_pack[2], 32, 4)) ||
+            !memcmp_equal(*r_b6, single_row_ref(x_bf, b6_pack[0], b6_pack[1], b6_pack[2], 64, 6)) ||
+            !memcmp_equal(*r_b8, single_row_ref(x_bf, b8_pack[0], b8_pack[1], b8_pack[2], 64, 8))) {
+            return false;
+        }
+        Weights weights;
+        weights.tensors.insert_or_assign("proj.weight", pack[0]);
+        weights.tensors.insert_or_assign("proj.scales", pack[1]);
+        weights.tensors.insert_or_assign("proj.biases", pack[2]);
+        weights.overrides.insert_or_assign("proj", Quant{32, 4});
+        struct RestoreGpu {
+            ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+        } restore_gpu;
+        mx::set_default_device(mx::Device::cpu);
+        precision::Context ctx;
+        ctx.default_row_exact_qmv = true;
+        const precision::Scope scope(ctx);
+        const uint64_t cpu_reg = row_exact_qmv::register_tile_calls;
+        const uint64_t cpu_calls = row_exact_qmv::calls[rows];
+        auto out_cpu = weights.linear(x_bf, "proj", true);
+        auto expected_cpu = single_row_ref(x_bf, pack[0], pack[1], pack[2], 32, 4);
+        if (row_exact_qmv::register_tile_calls != cpu_reg ||
+            row_exact_qmv::calls[rows] != cpu_calls ||
+            !memcmp_equal(out_cpu, expected_cpu)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool unsupported() {
     auto x = values(4, 128, mx::bfloat16, 11);
     auto pack = mx::quantize(values(16, 128, mx::bfloat16, 73), 32, 4);
@@ -542,6 +685,10 @@ int main() {
         }
         if (!verify_b4_m3_and_b8_m4_register_tiled()) {
             std::printf("{\"status\":\"fail\",\"stage\":\"b4_m3_b8_m4_register_tiled\"}\n");
+            return 1;
+        }
+        if (!verify_b4_m2_register_tiled()) {
+            std::printf("{\"status\":\"fail\",\"stage\":\"b4_m2_register_tiled\"}\n");
             return 1;
         }
         const bool fallback = unsupported();

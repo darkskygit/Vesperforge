@@ -331,13 +331,13 @@ array launch(const array& x, const array& w, const array& scales, const array& b
     int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     bool use_register_tile = false;
     if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
-        use_register_tile = ((Bits == 4 && rows == 3) || rows == 4 || rows == 6 || rows == 8 ||
-                             rows == 12 || rows == 16) &&
+        use_register_tile = ((Bits == 4 && (rows == 2 || rows == 3)) || rows == 4 || rows == 6 ||
+                             rows == 8 || rows == 12 || rows == 16) &&
             x.dtype() == mx::bfloat16 && rps == 4 && n >= 1536;
         if (use_register_tile) {
             // Tile output columns and input rows while keeping the full K reduction in one SIMD group.
-            // Three rows at widths three, six, and twelve keep the grid full without padding.
-            rows_per_tile = (rows == 3 || rows == 6 || rows == 12) ? 3 : 4;
+            // Two rows at width two and three rows at widths three, six, and twelve keep the grid full without padding.
+            rows_per_tile = rows == 2 ? 2 : (rows == 3 || rows == 6 || rows == 12) ? 3 : 4;
             if constexpr (Bits == 4) {
                 auto out = launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
                 ++register_tile_calls;
