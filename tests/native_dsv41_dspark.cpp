@@ -2311,6 +2311,316 @@ void test_dspark_anchored_copy16_zero_ulp() {
                     stock_expected_drafts, stock_expected_drafts, stock_expected_drafts + 1, 4);
 }
 
+void test_dspark_multilane_shortlist_and_tap_vec4_checks() {
+    std::printf("[15/15] Multi-lane W=2..4 Markov shortlist + vec4/size_t tap folding checks...\n");
+
+    struct EnvGuard {
+        const char* name;
+        std::string saved;
+        bool had = false;
+        explicit EnvGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had = true;
+                saved = v;
+            }
+        }
+        ~EnvGuard() {
+            if (had) setenv(name, saved.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    // 1) 1D flat 4-byte offset slices (mx::eval + offset() == 4u) for Markov shortlist & tap folding.
+    {
+        constexpr int vocab = 4097;
+        constexpr int rank = 256;
+        constexpr int lanes = 4;
+        constexpr int steps = 3;
+
+        auto make_f32_off4 = [&](const mx::Shape& shape, uint32_t seed, float scale) {
+            size_t n = 1;
+            for (auto d : shape) n *= static_cast<size_t>(d);
+            auto flat = synth_array({static_cast<int>(n + 1)}, mx::float32, seed, scale);
+            mx::eval(flat);
+            auto sliced = mx::reshape(mx::slice(flat, {1}, {static_cast<int>(n + 1)}), shape);
+            mx::eval(sliced);
+            require(sliced.offset() == 4u, "expected 4-byte offset on FP32 slice");
+            return sliced;
+        };
+        auto make_bf16_off4 = [&](const mx::Shape& shape, uint32_t seed, float scale) {
+            size_t n = 1;
+            for (auto d : shape) n *= static_cast<size_t>(d);
+            auto flat = synth_array({static_cast<int>(n + 2)}, mx::bfloat16, seed, scale);
+            mx::eval(flat);
+            auto sliced = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), shape);
+            mx::eval(sliced);
+            require(sliced.offset() == 4u, "expected 4-byte offset on BF16 slice");
+            return sliced;
+        };
+
+        auto base_off4 = make_f32_off4({lanes * steps, vocab}, 8801u, 1.2f);
+        auto emb_off4 = make_bf16_off4({vocab, rank}, 8802u, 0.1f);
+        auto head_off4 = make_bf16_off4({vocab, rank}, 8803u, 0.1f);
+
+        // Also build a separated base_logits with offset() == 4u to certify all 4 lanes.
+        std::vector<float> sep_flat(static_cast<size_t>(lanes * steps * vocab + 1), -2.0f);
+        for (int r = 0; r < lanes * steps; ++r) {
+            sep_flat[1 + static_cast<size_t>(r) * vocab + static_cast<size_t>((r * 313 + 7) % vocab)] = 32.0f;
+        }
+        Array sep_raw(sep_flat.data(), {lanes * steps * vocab + 1}, mx::float32);
+        mx::eval(sep_raw);
+        auto sep_off4 = mx::reshape(mx::slice(sep_raw, {1}, {lanes * steps * vocab + 1}), {lanes * steps, vocab});
+        mx::eval(sep_off4);
+        require(sep_off4.offset() == 4u, "expected 4-byte offset on separated FP32 base_logits");
+
+        Weights w_off4;
+        w_off4.tensors.emplace("markov_head.weight", head_off4);
+
+        for (const Array* base_ptr : {&sep_off4, &base_off4}) {
+            const Array& base = *base_ptr;
+            auto sl = dspark_markov_shortlist(base, head_off4);
+            require(sl.has_value(), "shortlist must succeed on offset()==4u inputs");
+            std::vector<int32_t> init_toks{11, 513, 2048, vocab - 1};
+            Array prev_sl(init_toks.data(), {lanes}, mx::int32);
+            Array prev_full = prev_sl;
+            for (int step = 0; step < steps; ++step) {
+                std::vector<int32_t> ridxs{step, steps + step, 2 * steps + step, 3 * steps + step};
+                Array ridx_arr(ridxs.data(), {lanes}, mx::int32);
+                const uint64_t sl_before = dspark_markov_shortlist_calls;
+                auto res_sl = dspark_markov_step_fused(base, emb_off4, head_off4, prev_sl, ridx_arr, &*sl);
+                require(dspark_markov_shortlist_calls == sl_before + 1,
+                        "W=4 shortlist step must increment dspark_markov_shortlist_calls by +1");
+                const uint64_t sl_mid = dspark_markov_shortlist_calls;
+                auto res_full = dspark_markov_step_fused(base, emb_off4, head_off4, prev_full, ridx_arr, nullptr);
+                require(dspark_markov_shortlist_calls == sl_mid,
+                        "full-scan step without shortlist must not increment shortlist counter");
+                auto lat_ref = mx::take(emb_off4, prev_full, 0);
+                auto bias_ref = mx::astype(decode_linear(w_off4, lat_ref, "markov_head", true), mx::float32);
+                auto ro_ref = vf::verify_readout(mx::add(mx::take(base, ridx_arr, 0), bias_ref));
+                mx::eval({res_sl.readout, res_sl.next_tok, res_full.readout, res_full.next_tok, ro_ref});
+                require(std::memcmp(res_sl.readout.data<uint32_t>(), res_full.readout.data<uint32_t>(),
+                                    static_cast<size_t>(lanes) * 2u * sizeof(uint32_t)) == 0 &&
+                        std::memcmp(res_sl.readout.data<uint32_t>(), ro_ref.data<uint32_t>(),
+                                    static_cast<size_t>(lanes) * 2u * sizeof(uint32_t)) == 0 &&
+                        std::memcmp(res_sl.next_tok.data<int32_t>(), res_full.next_tok.data<int32_t>(),
+                                    static_cast<size_t>(lanes) * sizeof(int32_t)) == 0,
+                        "W=4 offset()==4u shortlist readout 0-ULP mismatch");
+                prev_sl = std::move(res_sl.next_tok);
+                prev_full = std::move(res_full.next_tok);
+            }
+        }
+
+        // Tap folding offset()==4u for both vec4 (dim % 4 == 0) and scalar size_t fallback (dim % 4 != 0).
+        for (int dim : {64, 66}) {
+            constexpr int rows = 5;
+            std::vector<Array> taps_off4, expected;
+            for (int i = 0; i < 3; ++i) {
+                taps_off4.push_back(make_bf16_off4({rows, 4, dim}, 8900u + static_cast<uint32_t>(i), 1.4f));
+                expected.push_back(fold_tap_mean_bf16(taps_off4.back()));
+            }
+            const uint64_t before = dspark_tap_concat_calls;
+            auto got = fold_tap_mean_concat3_bf16_gpu(taps_off4);
+            require(dspark_tap_concat_calls == before + 1, "tap concat counter must increment +1 on offset()==4u");
+            assert_exact_bf16(got, mx::concatenate(expected, -1), "tap_fold_off4_dim_" + std::to_string(dim));
+        }
+
+        // Non-contiguous tap view must fall back to stock fold_tap_mean_bf16 at 0-ULP.
+        {
+            std::vector<Array> non_contig, expected;
+            for (int i = 0; i < 3; ++i) {
+                auto raw = synth_array({4, 3, 64}, mx::bfloat16, 8950u + static_cast<uint32_t>(i), 1.1f);
+                auto t = mx::transpose(raw, {1, 0, 2});
+                non_contig.push_back(t);
+                expected.push_back(fold_tap_mean_bf16(t));
+            }
+            const uint64_t before = dspark_tap_concat_calls;
+            auto got = fold_tap_mean_concat3_bf16_gpu(non_contig);
+            require(dspark_tap_concat_calls == before, "non-contiguous tap must not hit fused tap kernel");
+            assert_exact_bf16(got, mx::concatenate(expected, -1), "tap_fold_non_contig_fallback");
+        }
+    }
+
+    // 2) Per-lane qNaN / +Inf / -Inf / -0.0f isolation & cross-interval / omitted-winner ties (W=4).
+    {
+        constexpr int vocab = 4097;
+        constexpr int rank = 256;
+        constexpr int lanes = 4;
+        std::vector<float> emb_vals(static_cast<size_t>(vocab) * rank, 0.0f);
+        for (int l = 0; l < lanes; ++l) {
+            emb_vals[static_cast<size_t>(l) * rank + 0] = 1.0f;
+        }
+        std::vector<float> head_vals(static_cast<size_t>(vocab) * rank, 0.0f);
+        // Omitted token 5 gets +6.0 bias so on lane 1 it ties/beats shortlist leader 10 (lowest ID = 5).
+        head_vals[static_cast<size_t>(5) * rank + 0] = 6.0f;
+        auto emb = mx::astype(Array(emb_vals.data(), {vocab, rank}, mx::float32), mx::bfloat16);
+        auto head = mx::astype(Array(head_vals.data(), {vocab, rank}, mx::float32), mx::bfloat16);
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+
+        for (float nonfinite_val : {qnan, pinf, ninf}) {
+            std::vector<float> logits(static_cast<size_t>(lanes) * vocab, -10.0f);
+            // Lane 0: certified cross-interval tie with -0.0f vs +0.0f (tokens 0 and 16 -> lowest ID 0, status 1).
+            logits[0 * vocab + 0] = -0.0f;
+            logits[0 * vocab + 16] = 0.0f;
+            // Lane 1: omitted lower ID 5 (-6.0 + 6.0 = 0.0) ties shortlist leader 10 (0.0 + 0.0 = 0.0) -> status 2, wins 5.
+            logits[1 * vocab + 10] = 0.0f;
+            logits[1 * vocab + 5] = -6.0f;
+            // Lane 2: non-finite injection on tail token -> status 0, ok=0, next_tok=0 (must not poison lanes 0,1,3).
+            logits[2 * vocab + 0] = 8.0f;
+            logits[2 * vocab + vocab - 1] = nonfinite_val;
+            // Lane 3: clean certified winner at token 3000 -> status 1, ok=1, next_tok=3000.
+            logits[3 * vocab + 3000] = 20.0f;
+
+            Array base(logits.data(), {lanes, vocab}, mx::float32);
+            std::vector<int32_t> prev_vec{0, 1, 2, 3};
+            std::vector<int32_t> row_vec{0, 1, 2, 3};
+            Array prev(prev_vec.data(), {lanes}, mx::int32);
+            Array ridxs(row_vec.data(), {lanes}, mx::int32);
+
+            auto sl = dspark_markov_shortlist(base, head).value();
+            auto cand = dspark_markov_shortlist_winner(base, emb, head, prev, ridxs, sl);
+            auto got = dspark_markov_step_fused(base, emb, head, prev, ridxs, &sl);
+            auto ref = dspark_markov_step_fused(base, emb, head, prev, ridxs, nullptr);
+            mx::eval({cand, got.readout, got.next_tok, ref.readout, ref.next_tok});
+
+            const uint32_t* cp = cand.data<uint32_t>();
+            require(cp[0 * 4] == 1u && cp[1 * 4] == 2u && cp[2 * 4] == 0u && cp[3 * 4] == 1u,
+                    "W=4 mixed status (certified/prune/nonfinite/certified) mismatch");
+
+            const uint32_t* gp = got.readout.data<uint32_t>();
+            const uint32_t* rp = ref.readout.data<uint32_t>();
+            require(std::memcmp(gp, rp, static_cast<size_t>(lanes) * 2u * sizeof(uint32_t)) == 0 &&
+                    std::memcmp(got.next_tok.data<int32_t>(), ref.next_tok.data<int32_t>(),
+                                static_cast<size_t>(lanes) * sizeof(int32_t)) == 0,
+                    "W=4 mixed isolation & tie 0-ULP mismatch");
+            require(gp[0] == 1u && gp[1] == 0u, "lane 0 certified cross-interval tie must pick lowest ID 0");
+            require(gp[2] == 1u && gp[3] == 5u, "lane 1 omitted lower-ID tie must pick ID 5");
+            require(gp[4] == 0u && got.next_tok.data<int32_t>()[2] == 0,
+                    "lane 2 nonfinite must clear ok and emit next_tok=0");
+            require(gp[6] == 1u && gp[7] == 3000u, "lane 3 certified winner must be unaffected by lane 2 nonfinite");
+        }
+    }
+
+    // 3) Negative guards: lanes=0, CPU device, vocab < 512, ENV=0 fallbacks.
+    {
+        auto empty_prev = mx::zeros({0}, mx::int32);
+        auto empty_rows = mx::zeros({0}, mx::int32);
+        auto dummy_base = mx::zeros({1, 1024}, mx::float32);
+        auto dummy_w = mx::zeros({1024, 256}, mx::bfloat16);
+        auto sl_ok = dspark_markov_shortlist(dummy_base, dummy_w).value();
+        auto empty_cand = dspark_markov_shortlist_winner(dummy_base, dummy_w, dummy_w, empty_prev, empty_rows, sl_ok);
+        auto empty_step = dspark_markov_step_fused(dummy_base, dummy_w, dummy_w, empty_prev, empty_rows, &sl_ok);
+        require(empty_cand.shape() == mx::Shape({0, 4}) &&
+                empty_step.readout.shape() == mx::Shape({0, 2}) &&
+                empty_step.next_tok.shape() == mx::Shape({0}),
+                "lanes=0 guard must return empty tensors cleanly");
+
+        Weights guard_w;
+        guard_w.tensors.emplace("e.weight", dummy_w);
+        guard_w.tensors.emplace("h.weight", dummy_w);
+        require(!supports_dspark_markov_fused(guard_w, "e", "h", 1024, 0), "lanes=0 must be rejected");
+        require(!supports_dspark_markov_fused(guard_w, "e", "h", 511, 2), "vocab < 512 must be rejected");
+        require(!dspark_markov_shortlist(mx::zeros({1, 255}, mx::float32), mx::zeros({255, 256}, mx::bfloat16)),
+                "shortlist must reject vocab < 256");
+
+        // CPU device guard
+        {
+            mx::set_default_device(mx::Device::cpu);
+            const bool sup_cpu = supports_dspark_markov_fused(guard_w, "e", "h", 1024, 2);
+            const auto sl_cpu = dspark_markov_shortlist(dummy_base, dummy_w);
+            std::vector<Array> cpu_taps{
+                mx::zeros({2, 4, 16}, mx::bfloat16),
+                mx::zeros({2, 4, 16}, mx::bfloat16),
+                mx::zeros({2, 4, 16}, mx::bfloat16),
+            };
+            const uint64_t tap_before = dspark_tap_concat_calls;
+            auto cpu_folded = fold_tap_mean_concat3_bf16_gpu(cpu_taps);
+            const uint64_t tap_after = dspark_tap_concat_calls;
+            mx::set_default_device(mx::Device::gpu);
+            require(!sup_cpu && !sl_cpu.has_value() && tap_after == tap_before &&
+                    cpu_folded.shape() == mx::Shape({2, 48}),
+                    "CPU device guard must disable GPU shortlist/fused/tap kernels");
+        }
+
+        // ENV=0 guards (VESPERFORGE_DSV41_MARKOV_FUSED=0 and VESPERFORGE_DSV41_MARKOV_TOP256=0)
+        {
+            EnvGuard g_fused("VESPERFORGE_DSV41_MARKOV_FUSED");
+            EnvGuard g_top("VESPERFORGE_DSV41_MARKOV_TOP256");
+            setenv("VESPERFORGE_DSV41_MARKOV_FUSED", "0", 1);
+            require(!supports_dspark_markov_fused(guard_w, "e", "h", 1024, 2),
+                    "VESPERFORGE_DSV41_MARKOV_FUSED=0 must disable fused markov");
+            setenv("VESPERFORGE_DSV41_MARKOV_FUSED", "1", 1);
+            setenv("VESPERFORGE_DSV41_MARKOV_TOP256", "0", 1);
+            require(!dspark_markov_shortlist(dummy_base, dummy_w).has_value(),
+                    "VESPERFORGE_DSV41_MARKOV_TOP256=0 must disable shortlist");
+        }
+    }
+
+    // 4) End-to-end W=4 propose_dspark_block_batch: shortlist counter +steps and ENV=0 0-ULP parity.
+    {
+        Config cfg = make_dspark_mini_config({1, 2, 3});
+        cfg.vocab_size = 1024;
+        cfg.dspark_markov_rank = 256;
+        cfg.validate();
+        Model model = build_mini_dspark_model(cfg, 1901u);
+
+        std::vector<Session> sessions;
+        for (int i = 0; i < 4; ++i) {
+            sessions.emplace_back(cfg);
+            std::vector<int32_t> prompt(6 + i);
+            for (size_t j = 0; j < prompt.size(); ++j) {
+                prompt[j] = static_cast<int32_t>((i * 29 + static_cast<int>(j) * 13 + 7) % cfg.vocab_size);
+            }
+            std::vector<Session*> sv{&sessions.back()};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+        }
+
+        std::vector<DsparkProposeLane> lanes{
+            {&sessions[0], 17u, 4},
+            {&sessions[1], 31u, 3},
+            {&sessions[2], 47u, 4},
+            {&sessions[3], 61u, 2},
+        };
+        EnvGuard g_fused("VESPERFORGE_DSV41_MARKOV_FUSED");
+        EnvGuard g_top("VESPERFORGE_DSV41_MARKOV_TOP256");
+        unsetenv("VESPERFORGE_DSV41_MARKOV_FUSED");
+        unsetenv("VESPERFORGE_DSV41_MARKOV_TOP256");
+
+        const uint64_t sl_before = dspark_markov_shortlist_calls;
+        auto got_sl = forward_dspark_propose_batch(model, lanes, 0.15f, true, false, true);
+        require(dspark_markov_shortlist_calls == sl_before + 4,
+                "W=4 propose_dspark_block_batch must hit shortlist on all max_block=4 steps");
+
+        setenv("VESPERFORGE_DSV41_MARKOV_TOP256", "0", 1);
+        const uint64_t sl_off_before = dspark_markov_shortlist_calls;
+        auto got_no_sl = forward_dspark_propose_batch(model, lanes, 0.15f, true, false, true);
+        require(dspark_markov_shortlist_calls == sl_off_before,
+                "VESPERFORGE_DSV41_MARKOV_TOP256=0 must bypass shortlist in propose_dspark_block_batch");
+
+        setenv("VESPERFORGE_DSV41_MARKOV_FUSED", "0", 1);
+        auto got_stock = forward_dspark_propose_batch(model, lanes, 0.15f, true, false, true);
+
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            require(got_sl[i].draft_tokens == got_no_sl[i].draft_tokens &&
+                    got_sl[i].draft_tokens == got_stock[i].draft_tokens,
+                    "W=4 propose_dspark_block_batch ENV=0 draft_tokens 0-ULP mismatch");
+            require(got_sl[i].confidence_logits.size() == got_stock[i].confidence_logits.size(),
+                    "W=4 propose_dspark_block_batch confidence_logits size mismatch");
+            for (size_t j = 0; j < got_stock[i].confidence_logits.size(); ++j) {
+                require(std::bit_cast<uint32_t>(got_sl[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(got_no_sl[i].confidence_logits[j]) &&
+                        std::bit_cast<uint32_t>(got_sl[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(got_stock[i].confidence_logits[j]),
+                        "W=4 propose_dspark_block_batch ENV=0 confidence_logits 0-ULP mismatch");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2336,6 +2646,7 @@ int main() {
         test_dspark_markov_shortlist_autoregressive_zero_ulp();
         test_dspark_mxfp4_moe_zero_ulp_parity();
         test_dspark_anchored_copy16_zero_ulp();
+        test_dspark_multilane_shortlist_and_tap_vec4_checks();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {

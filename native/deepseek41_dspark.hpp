@@ -69,6 +69,7 @@ inline bool dspark_markov_fused_enabled() {
 }
 
 inline thread_local uint64_t dspark_markov_fused_calls = 0;
+inline thread_local uint64_t dspark_markov_shortlist_calls = 0;
 
 inline bool supports_dspark_markov_fused(const Weights& weights,
                                          const std::string& embed_key,
@@ -88,7 +89,7 @@ inline bool supports_dspark_markov_fused(const Weights& weights,
     const auto& head_w = weights.get(head_key + ".weight");
     if (emb_w.ndim() != 2 || head_w.ndim() != 2 ||
         emb_w.dtype() != mx::bfloat16 || head_w.dtype() != mx::bfloat16 ||
-        !emb_w.flags().row_contiguous || !head_w.flags().row_contiguous) {
+        !vf::is_known_row_contiguous(emb_w) || !vf::is_known_row_contiguous(head_w)) {
         return false;
     }
     const int rank = emb_w.shape(1);
@@ -106,9 +107,10 @@ inline float dspark_markov_max_row_norm(const Array& head_w) {
         float norm = 0.0f;
     };
     static thread_local Cache cache;
-    const int vocab = head_w.shape(0);
-    const auto& buffer = head_w.data_shared_ptr();
-    if (buffer && cache.buffer.lock() == buffer && cache.offset == head_w.offset() &&
+    auto head_c = vf::is_known_row_contiguous(head_w) ? head_w : mx::contiguous(head_w);
+    const int vocab = head_c.shape(0);
+    const auto& buffer = head_c.data_shared_ptr();
+    if (buffer && cache.buffer.lock() == buffer && cache.offset == head_c.offset() &&
         cache.vocab == vocab) {
         return cache.norm;
     }
@@ -122,9 +124,10 @@ inline float dspark_markov_max_row_norm(const Array& head_w) {
         const uint end = min(uint(V), (group + 1) * span);
         float hi = 0.0f;
         for (uint row = group * span + sg; row < end; row += 8) {
-            const device bfloat4* w = reinterpret_cast<const device bfloat4*>(weights + size_t(row) * 256);
+            const device packed_bfloat4* w =
+                reinterpret_cast<const device packed_bfloat4*>(weights + size_t(row) * 256u);
             const float4 a = float4(w[lane]);
-            const float4 b = float4(w[lane + 32]);
+            const float4 b = float4(w[lane + 32u]);
             const float partial = dot(a, a) + dot(b, b);
             const float norm2 = simd_sum(partial);
             const bool finite = (as_type<uint>(norm2) & 0x7f800000u) != 0x7f800000u;
@@ -138,12 +141,12 @@ inline float dspark_markov_max_row_norm(const Array& head_w) {
             if (lane == 0) out[group] = hi;
         }
         )metal");
-    auto parts = kernel({head_w}, {{groups}}, {mx::float32}, {groups * 256, 1, 1}, {256, 1, 1},
+    auto parts = kernel({head_c}, {{groups}}, {mx::float32}, {groups * 256, 1, 1}, {256, 1, 1},
                         {{"V", vocab}}, std::nullopt, false, {})[0];
     const float squared = mx::max(parts).item<float>();
     // Cover the contribution of any squared values flushed below FLT_MIN.
     const float norm = std::sqrt(squared) + 4.0e-18f;
-    cache = {head_w.data_shared_ptr(), head_w.offset(), vocab, norm};
+    cache = {head_c.data_shared_ptr(), head_c.offset(), vocab, norm};
     return norm;
 }
 
@@ -157,15 +160,17 @@ struct DsparkMarkovShortlist {
 inline std::optional<DsparkMarkovShortlist> dspark_markov_shortlist(const Array& base, const Array& head) {
     const char* control = std::getenv("VESPERFORGE_DSV41_MARKOV_TOP256");
     if (mx::default_device() != mx::Device::gpu || base.ndim() != 2 || head.ndim() != 2 ||
-        base.dtype() != mx::float32 || head.dtype() != mx::bfloat16 || head.shape(1) != 256 ||
-        head.shape(0) != base.shape(1) || base.shape(1) < 256 ||
+        base.shape(0) <= 0 || base.dtype() != mx::float32 || head.dtype() != mx::bfloat16 ||
+        head.shape(1) != 256 || head.shape(0) != base.shape(1) || base.shape(1) < 256 ||
         (control && std::strcmp(control, "0") == 0)) {
         return std::nullopt;
     }
-    const float norm = dspark_markov_max_row_norm(head);
+    auto base_c = vf::is_known_row_contiguous(base) ? base : mx::contiguous(base);
+    auto head_c = vf::is_known_row_contiguous(head) ? head : mx::contiguous(head);
+    const float norm = dspark_markov_max_row_norm(head_c);
     if (!std::isfinite(norm)) return std::nullopt;
-    const int vocab = base.shape(1);
-    const int rows = base.shape(0);
+    const int vocab = base_c.shape(1);
+    const int rows = base_c.shape(0);
     // Each SIMD group keeps one candidate from a disjoint interval. Removing
     // only its winner leaves the largest omitted score, including ties.
     static const auto select = vf::metal_kernel(
@@ -218,7 +223,7 @@ inline std::optional<DsparkMarkovShortlist> dspark_markov_shortlist(const Array&
             limits[row * 2 + 1] = as_type<float>(abs_bits);
         }
         )metal");
-    auto selected = select({base}, {{rows, 256}, {rows, 512}}, {mx::uint32, mx::uint32},
+    auto selected = select({base_c}, {{rows, 256}, {rows, 512}}, {mx::uint32, mx::uint32},
                            {256 * 32, rows, 1}, {128, 1, 1}, {{"V", vocab}},
                            std::nullopt, false, {});
     auto limits = reduce({selected[1]}, {{rows, 2}}, {mx::float32},
@@ -232,35 +237,46 @@ inline std::optional<DsparkMarkovShortlist> dspark_markov_shortlist(const Array&
 inline Array dspark_markov_shortlist_winner(const Array& base, const Array& embed, const Array& head,
                                            const Array& prev, const Array& row_idx,
                                            const DsparkMarkovShortlist& shortlist) {
+    const int lanes = prev.shape(0);
+    if (lanes <= 0) {
+        return mx::zeros({0, 4}, mx::uint32);
+    }
+    auto base_c = vf::is_known_row_contiguous(base) ? base : mx::contiguous(base);
+    auto embed_c = vf::is_known_row_contiguous(embed) ? embed : mx::contiguous(embed);
+    auto head_c = vf::is_known_row_contiguous(head) ? head : mx::contiguous(head);
+    auto prev_c = vf::is_known_row_contiguous(prev) ? prev : mx::contiguous(prev);
+    auto rows_c = vf::is_known_row_contiguous(row_idx) ? row_idx : mx::contiguous(row_idx);
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_markov_candidate", {"base", "embed", "head", "prev", "row_idx", "ids", "limits", "head_norm"},
         {"winner"}, R"metal(
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
-        const uint row = uint(row_idx[0]);
-        const int tok = prev[0];
-        const device bfloat4* x = reinterpret_cast<const device bfloat4*>(
-            embed + size_t(tok >= 0 && tok < V ? tok : 0) * 256);
+        const uint w_lane = threadgroup_position_in_grid.y;
+        const uint row = uint(row_idx[w_lane]);
+        const int tok = prev[w_lane];
+        const device packed_bfloat4* x = reinterpret_cast<const device packed_bfloat4*>(
+            embed + size_t(tok >= 0 && tok < V ? tok : 0) * 256u);
         const float4 a = float4(x[lane]);
-        const float4 b = float4(x[lane + 32]);
+        const float4 b = float4(x[lane + 32u]);
         const float norm2 = simd_sum(dot(a, a) + dot(b, b));
         const float bias_bound = (sqrt(norm2) + 4.0e-18f) * head_norm * 1.0078125f;
         const auto finite = [](float y) { return (as_type<uint>(y) & 0x7f800000u) != 0x7f800000u; };
-        bool ok = finite(norm2) && bias_bound < 3.38953139e38f && finite(limits[row * 2 + 1] + bias_bound);
+        bool ok = finite(norm2) && bias_bound < 3.38953139e38f && finite(limits[row * 2u + 1u] + bias_bound);
         float best = -INFINITY;
         uint index = 0xffffffffu;
-        for (uint j = sg; j < 256; j += 8) {
-            const uint id = ids[row * 256 + j];
-            const device bfloat4* w = reinterpret_cast<const device bfloat4*>(head + size_t(id) * 256);
-            const bfloat4 u = w[lane];
-            const bfloat4 v = w[lane + 32];
+        for (uint j = sg; j < 256u; j += 8u) {
+            const uint id = ids[row * 256u + j];
+            const device packed_bfloat4* w =
+                reinterpret_cast<const device packed_bfloat4*>(head + size_t(id) * 256u);
+            const bfloat4 u = bfloat4(w[lane]);
+            const bfloat4 v = bfloat4(w[lane + 32u]);
             float acc = 0.0f;
             acc += u.x * a.x; acc += u.y * a.y; acc += u.z * a.z; acc += u.w * a.w;
             acc += v.x * b.x; acc += v.y * b.y; acc += v.z * b.z; acc += v.w * b.w;
             acc += simd_shuffle_down(acc, 16); acc += simd_shuffle_down(acc, 8);
             acc += simd_shuffle_down(acc, 4); acc += simd_shuffle_down(acc, 2); acc += simd_shuffle_down(acc, 1);
-            if (lane == 0) {
-                const float score = base[size_t(row) * V + id] + float(bfloat(acc));
+            if (lane == 0u) {
+                const float score = base[size_t(row) * size_t(V) + size_t(id)] + float(bfloat(acc));
                 ok &= finite(score);
                 if (score > best || (score == best && id < index)) {
                     best = score;
@@ -271,28 +287,29 @@ inline Array dspark_markov_shortlist_winner(const Array& base, const Array& embe
         threadgroup float scores[8];
         threadgroup uint indices[8];
         threadgroup uint valid[8];
-        if (lane == 0) {
+        if (lane == 0u) {
             scores[sg] = best;
             indices[sg] = index;
             valid[sg] = uint(ok);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0 && lane == 0) {
-            for (uint i = 1; i < 8; ++i) {
-                ok &= valid[i] != 0;
+        if (sg == 0u && lane == 0u) {
+            for (uint i = 1u; i < 8u; ++i) {
+                ok &= valid[i] != 0u;
                 if (scores[i] > best || (scores[i] == best && indices[i] < index)) {
                     best = scores[i];
                     index = indices[i];
                 }
             }
-            winner[0] = !ok ? 0u : best > limits[row * 2] + bias_bound ? 1u : 2u;
-            winner[1] = index;
-            winner[2] = as_type<uint>(best);
-            winner[3] = as_type<uint>(bias_bound);
+            const uint dst = w_lane * 4u;
+            winner[dst + 0u] = !ok ? 0u : best > limits[row * 2u] + bias_bound ? 1u : 2u;
+            winner[dst + 1u] = index;
+            winner[dst + 2u] = as_type<uint>(best);
+            winner[dst + 3u] = as_type<uint>(bias_bound);
         }
         )metal");
-    return kernel({base, embed, head, prev, row_idx, shortlist.tokens, shortlist.limits, shortlist.head_norm},
-                  {{4}}, {mx::uint32}, {256, 1, 1}, {256, 1, 1}, {{"V", head.shape(0)}},
+    return kernel({base_c, embed_c, head_c, prev_c, rows_c, shortlist.tokens, shortlist.limits, shortlist.head_norm},
+                  {{lanes, 4}}, {mx::uint32}, {256, lanes, 1}, {256, 1, 1}, {{"V", head_c.shape(0)}},
                   std::nullopt, false, {})[0];
 }
 
@@ -312,6 +329,9 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
     const int vocab = head_w.shape(0);
     const int rank = head_w.shape(1);
     const int lanes = prev_tok.shape(0);
+    if (lanes <= 0) {
+        return {mx::zeros({0, 2}, mx::uint32), mx::zeros({0}, mx::int32)};
+    }
     const bool fast_w1_r256 = (lanes == 1 && rank == 256);
     constexpr int chunks = 256;
     const int sg = fast_w1_r256 ? 4 : 8;
@@ -326,13 +346,21 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lid = thread_index_in_simdgroup;
-        if (SHORTLIST && candidate[0] == 1u) {
-            if (tid == 0u) {
-                p_max[chunk] = 0.0f;
-                p_idx[chunk] = chunk == 0u ? candidate[1] : 0xffffffffu;
-                p_ok[chunk] = 1u;
+        if (SHORTLIST) {
+            bool all_cert = true;
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                all_cert &= (candidate[4 * l] == 1u);
             }
-            return;
+            if (all_cert) {
+                if (tid < uint(W_LANES)) {
+                    const uint dst = tid * uint(CHUNKS) + chunk;
+                    p_max[dst] = as_type<float>(candidate[4u * tid + 2u]);
+                    p_idx[dst] = (chunk == 0u) ? candidate[4u * tid + 1u] : 0xffffffffu;
+                    p_ok[dst] = 1u;
+                }
+                return;
+            }
         }
         const int k4 = R / 4;
         const uint span = (uint(V) + uint(CHUNKS) - 1u) / uint(CHUNKS);
@@ -342,7 +370,8 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
         if (W_LANES == 1 && R == 256) {
             const int raw_tok = prev_tok[0];
             const uint tok = (raw_tok >= 0 && raw_tok < V) ? uint(raw_tok) : 0u;
-            const device bfloat4* emb_row = (const device bfloat4*)(embed_w + size_t(tok) * size_t(R));
+            const device packed_bfloat4* emb_row =
+                reinterpret_cast<const device packed_bfloat4*>(embed_w + size_t(tok) * size_t(R));
             const float4 x0 = float4(emb_row[lid]);
             const float4 x1 = float4(emb_row[lid + 32u]);
 
@@ -357,15 +386,16 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
             // cutoff alone cannot certify the winner.
             const bool prune = SHORTLIST && candidate[0] == 2u;
             for (; !prune && row + 3u < end; row += step_rows) {
-                const device bfloat4* w0 = (const device bfloat4*)(head_w + size_t(row) * size_t(R));
-                const device bfloat4* w1 = w0 + 64;
-                const device bfloat4* w2 = w0 + 128;
-                const device bfloat4* w3 = w0 + 192;
+                const device packed_bfloat4* w0 =
+                    reinterpret_cast<const device packed_bfloat4*>(head_w + size_t(row) * size_t(R));
+                const device packed_bfloat4* w1 = w0 + 64;
+                const device packed_bfloat4* w2 = w0 + 128;
+                const device packed_bfloat4* w3 = w0 + 192;
 
-                const bfloat4 a0 = w0[lid]; const bfloat4 b0 = w0[lid + 32u];
-                const bfloat4 a1 = w1[lid]; const bfloat4 b1 = w1[lid + 32u];
-                const bfloat4 a2 = w2[lid]; const bfloat4 b2 = w2[lid + 32u];
-                const bfloat4 a3 = w3[lid]; const bfloat4 b3 = w3[lid + 32u];
+                const bfloat4 a0 = bfloat4(w0[lid]); const bfloat4 b0 = bfloat4(w0[lid + 32u]);
+                const bfloat4 a1 = bfloat4(w1[lid]); const bfloat4 b1 = bfloat4(w1[lid + 32u]);
+                const bfloat4 a2 = bfloat4(w2[lid]); const bfloat4 b2 = bfloat4(w2[lid + 32u]);
+                const bfloat4 a3 = bfloat4(w3[lid]); const bfloat4 b3 = bfloat4(w3[lid + 32u]);
 
                 float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
                 acc0 += a0.x * x0.x; acc0 += a0.y * x0.y; acc0 += a0.z * x0.z; acc0 += a0.w * x0.w;
@@ -414,9 +444,10 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
                     if (prune && base_row[r] + as_type<float>(candidate[3]) < as_type<float>(candidate[2])) {
                         continue;
                     }
-                    const device bfloat4* w0 = (const device bfloat4*)(head_w + size_t(r) * size_t(R));
-                    const bfloat4 a0 = w0[lid];
-                    const bfloat4 b0 = w0[lid + 32u];
+                    const device packed_bfloat4* w0 =
+                        reinterpret_cast<const device packed_bfloat4*>(head_w + size_t(r) * size_t(R));
+                    const bfloat4 a0 = bfloat4(w0[lid]);
+                    const bfloat4 b0 = bfloat4(w0[lid + 32u]);
                     float acc0 = 0.0f;
                     acc0 += a0.x * x0.x; acc0 += a0.y * x0.y; acc0 += a0.z * x0.z; acc0 += a0.w * x0.w;
                     acc0 += b0.x * x1.x; acc0 += b0.y * x1.y; acc0 += b0.z * x1.z; acc0 += b0.w * x1.w;
@@ -461,13 +492,127 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
             return;
         }
 
+        if (W_LANES <= 4 && R == 256) {
+            float4 x0[W_LANES];
+            float4 x1[W_LANES];
+            bool lane_cert[W_LANES];
+            bool lane_prune[W_LANES];
+            float lane_best[W_LANES];
+            float lane_bound[W_LANES];
+            size_t base_off[W_LANES];
+            float sg_max[W_LANES];
+            uint sg_best[W_LANES];
+            uint sg_ok[W_LANES];
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                lane_cert[l] = SHORTLIST && (candidate[4 * l] == 1u);
+                lane_prune[l] = SHORTLIST && (candidate[4 * l] == 2u);
+                lane_best[l] = SHORTLIST ? as_type<float>(candidate[4 * l + 2]) : -INFINITY;
+                lane_bound[l] = SHORTLIST ? as_type<float>(candidate[4 * l + 3]) : 0.0f;
+                base_off[l] = size_t(row_idxs[l]) * size_t(V);
+                sg_max[l] = 0.0f;
+                sg_best[l] = 0xffffffffu;
+                sg_ok[l] = 1u;
+                if (!lane_cert[l]) {
+                    const int raw_tok = prev_tok[l];
+                    const uint tok = (raw_tok >= 0 && raw_tok < V) ? uint(raw_tok) : 0u;
+                    const device packed_bfloat4* emb_row =
+                        reinterpret_cast<const device packed_bfloat4*>(embed_w + size_t(tok) * 256u);
+                    x0[l] = float4(emb_row[lid]);
+                    x1[l] = float4(emb_row[lid + 32u]);
+                } else {
+                    x0[l] = float4(0.0f);
+                    x1[l] = float4(0.0f);
+                }
+            }
+
+            for (uint row = begin + sg; row < end; row += uint(SG)) {
+                uint active_mask = 0u;
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    if (!lane_cert[l]) {
+                        if (!lane_prune[l] ||
+                            !(base_logits[base_off[l] + size_t(row)] + lane_bound[l] < lane_best[l])) {
+                            active_mask |= (1u << l);
+                        }
+                    }
+                }
+                if (active_mask == 0u) {
+                    continue;
+                }
+                const device packed_bfloat4* w_row =
+                    reinterpret_cast<const device packed_bfloat4*>(head_w + size_t(row) * 256u);
+                const bfloat4 a0 = bfloat4(w_row[lid]);
+                const bfloat4 b0 = bfloat4(w_row[lid + 32u]);
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    if ((active_mask & (1u << l)) == 0u) {
+                        continue;
+                    }
+                    float acc = 0.0f;
+                    acc += a0.x * x0[l].x; acc += a0.y * x0[l].y; acc += a0.z * x0[l].z; acc += a0.w * x0[l].w;
+                    acc += b0.x * x1[l].x; acc += b0.y * x1[l].y; acc += b0.z * x1[l].z; acc += b0.w * x1[l].w;
+                    acc += simd_shuffle_down(acc, 16); acc += simd_shuffle_down(acc, 8);
+                    acc += simd_shuffle_down(acc, 4);  acc += simd_shuffle_down(acc, 2); acc += simd_shuffle_down(acc, 1);
+                    if (lid == 0u) {
+                        const float v = base_logits[base_off[l] + size_t(row)] + float(bfloat(acc));
+                        const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                        sg_ok[l] &= uint(finite);
+                        if (finite && (sg_best[l] == 0xffffffffu || v > sg_max[l])) {
+                            sg_max[l] = v;
+                            sg_best[l] = row;
+                        }
+                    }
+                }
+            }
+
+            threadgroup float sm_r[W_LANES][SG];
+            threadgroup uint sb_r[W_LANES][SG];
+            threadgroup uint so_r[W_LANES][SG];
+            if (lid == 0u) {
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    sm_r[l][sg] = sg_max[l];
+                    sb_r[l][sg] = sg_best[l];
+                    so_r[l][sg] = sg_ok[l];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < uint(W_LANES)) {
+                const uint l = tid;
+                const uint dst = l * uint(CHUNKS) + chunk;
+                if (SHORTLIST && candidate[4u * l] == 1u) {
+                    p_max[dst] = as_type<float>(candidate[4u * l + 2u]);
+                    p_idx[dst] = (chunk == 0u) ? candidate[4u * l + 1u] : 0xffffffffu;
+                    p_ok[dst] = 1u;
+                } else {
+                    float am = sm_r[l][0];
+                    uint ab = sb_r[l][0];
+                    uint aok = so_r[l][0];
+                    for (uint i = 1u; i < uint(SG); ++i) {
+                        aok &= so_r[l][i];
+                        if (sb_r[l][i] != 0xffffffffu &&
+                            (ab == 0xffffffffu || sm_r[l][i] > am || (sm_r[l][i] == am && sb_r[l][i] < ab))) {
+                            am = sm_r[l][i];
+                            ab = sb_r[l][i];
+                        }
+                    }
+                    p_max[dst] = am;
+                    p_idx[dst] = ab;
+                    p_ok[dst] = aok;
+                }
+            }
+            return;
+        }
+
         threadgroup bfloat4 x_tg[W_LANES][R / 4];
         for (int l = 0; l < W_LANES; ++l) {
             const int raw_tok = prev_tok[l];
             const uint tok = (raw_tok >= 0 && raw_tok < V) ? uint(raw_tok) : 0u;
-            const device bfloat4* emb_row = (const device bfloat4*)(embed_w + size_t(tok) * size_t(R));
+            const device packed_bfloat4* emb_row =
+                reinterpret_cast<const device packed_bfloat4*>(embed_w + size_t(tok) * size_t(R));
             for (int k = int(tid); k < k4; k += SG * 32) {
-                x_tg[l][k] = emb_row[k];
+                x_tg[l][k] = bfloat4(emb_row[k]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -489,14 +634,15 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
         }
 
         for (uint row = begin + sg; row < end; row += uint(SG)) {
-            const device bfloat4* w_row = (const device bfloat4*)(head_w + size_t(row) * size_t(R));
+            const device packed_bfloat4* w_row =
+                reinterpret_cast<const device packed_bfloat4*>(head_w + size_t(row) * size_t(R));
             float acc[W_LANES];
             #pragma unroll
             for (int l = 0; l < W_LANES; ++l) {
                 acc[l] = 0.0f;
             }
             for (int k = int(lid); k < k4; k += 32) {
-                const bfloat4 wv = w_row[k];
+                const bfloat4 wv = bfloat4(w_row[k]);
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
                     const float4 xv = float4(x_tg[l][k]);
@@ -595,17 +741,22 @@ inline MarkovStepResult dspark_markov_step_fused(const Array& base_logits,
         }
         )metal");
 
-    auto base_c = base_logits.flags().row_contiguous ? base_logits : mx::contiguous(base_logits);
-    auto prev_c = prev_tok.flags().row_contiguous ? prev_tok : mx::contiguous(prev_tok);
-    auto rows_c = row_idxs.flags().row_contiguous ? row_idxs : mx::contiguous(row_idxs);
+    auto base_c = vf::is_known_row_contiguous(base_logits) ? base_logits : mx::contiguous(base_logits);
+    auto embed_c = vf::is_known_row_contiguous(embed_w) ? embed_w : mx::contiguous(embed_w);
+    auto head_c = vf::is_known_row_contiguous(head_w) ? head_w : mx::contiguous(head_w);
+    auto prev_c = vf::is_known_row_contiguous(prev_tok) ? prev_tok : mx::contiguous(prev_tok);
+    auto rows_c = vf::is_known_row_contiguous(row_idxs) ? row_idxs : mx::contiguous(row_idxs);
 
-    const bool use_shortlist = shortlist != nullptr && fast_w1_r256 && vocab >= 256;
+    const bool use_shortlist = shortlist != nullptr && rank == 256 && lanes >= 1 && lanes <= 4 && vocab >= 256;
+    if (use_shortlist) {
+        ++dspark_markov_shortlist_calls;
+    }
     const auto candidate = use_shortlist
-        ? dspark_markov_shortlist_winner(base_c, embed_w, head_w, prev_c, rows_c, *shortlist)
-        : Array({0u, 0u, 0u, 0u}, mx::uint32);
+        ? dspark_markov_shortlist_winner(base_c, embed_c, head_c, prev_c, rows_c, *shortlist)
+        : mx::zeros({lanes, 4}, mx::uint32);
     ++dspark_markov_fused_calls;
     auto parts = part_kernel(
-        {base_c, embed_w, head_w, prev_c, rows_c, candidate},
+        {base_c, embed_c, head_c, prev_c, rows_c, candidate},
         {{lanes, chunks}, {lanes, chunks}, {lanes, chunks}},
         {mx::float32, mx::uint32, mx::uint32},
         {chunks * threads, 1, 1},
@@ -655,29 +806,59 @@ inline thread_local uint64_t verify_bf16_readout_calls = 0;
 inline Array fold_tap_mean_concat3_bf16_gpu(const std::vector<Array>& taps) {
     const int rows = taps.at(0).shape(0);
     const int dim = taps[0].shape(2);
-    if (taps.size() != 3 || mx::default_device() != mx::Device::gpu ||
+    if (taps.size() != 3 || mx::default_device() != mx::Device::gpu || rows <= 0 || dim <= 0 ||
         !std::all_of(taps.begin(), taps.end(), [&](const Array& t) {
-            return t.dtype() == mx::bfloat16 && t.shape() == mx::Shape{rows, 4, dim};
+            return t.dtype() == mx::bfloat16 && t.shape() == mx::Shape{rows, 4, dim} &&
+                   vf::is_known_row_contiguous(t);
         })) {
         std::vector<Array> folded;
         for (const auto& t : taps) folded.push_back(fold_tap_mean_bf16(t));
         return folded.size() == 1 ? folded[0] : mx::concatenate(folded, -1);
     }
+    ++dspark_tap_concat_calls;
+    if ((dim % 4) == 0) {
+        static const auto vec4_kernel = vf::metal_kernel(
+            "vf_dsv41_fold_tap_mean_concat3_bf16_vec4", {"a", "b", "c"}, {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const size_t col4 = size_t(thread_position_in_grid.x) * 4u;
+            const size_t row = size_t(thread_position_in_grid.y);
+            const size_t tap = size_t(thread_position_in_grid.z);
+            const device bfloat* h = tap == 0u ? a : (tap == 1u ? b : c);
+            const size_t dim = size_t(DIM);
+            const size_t i = row * 4u * dim + col4;
+            const float4 v0 = float4(*(const device packed_bfloat4*)(h + i));
+            const float4 v1 = float4(*(const device packed_bfloat4*)(h + i + dim));
+            const float4 v2 = float4(*(const device packed_bfloat4*)(h + i + 2u * dim));
+            const float4 v3 = float4(*(const device packed_bfloat4*)(h + i + 3u * dim));
+            float4 sum = v0 + v1;
+            sum = sum + v2;
+            sum = sum + v3;
+            const float4 mean = sum * 0.25f;
+            const size_t dst = (row * 3u + tap) * dim + col4;
+            *(device packed_bfloat4*)(out + dst) = packed_bfloat4(
+                bfloat(mean.x), bfloat(mean.y), bfloat(mean.z), bfloat(mean.w));
+            )metal", "", true);
+        const int dim4 = dim / 4;
+        return vec4_kernel(taps, {{rows, 3 * dim}}, {mx::bfloat16},
+                           {dim4, rows, 3}, {std::min(dim4, 256), 1, 1},
+                           {{"DIM", dim}}, std::nullopt, false, {})[0];
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_fold_tap_mean_concat3_bf16", {"a", "b", "c"}, {"out"},
         R"metal(
-        #pragma clang fp reassociate(off)
-        const int col = thread_position_in_grid.x;
-        const int row = thread_position_in_grid.y;
-        const int tap = thread_position_in_grid.z;
-        const device bfloat* h = tap == 0 ? a : (tap == 1 ? b : c);
-        const int i = row * 4 * DIM + col;
-        float sum = float(h[i]) + float(h[i + DIM]);
-        sum += float(h[i + 2 * DIM]);
-        sum += float(h[i + 3 * DIM]);
-        out[(row * 3 + tap) * DIM + col] = bfloat(sum * 0.25f);
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t col = size_t(thread_position_in_grid.x);
+        const size_t row = size_t(thread_position_in_grid.y);
+        const size_t tap = size_t(thread_position_in_grid.z);
+        const device bfloat* h = tap == 0u ? a : (tap == 1u ? b : c);
+        const size_t dim = size_t(DIM);
+        const size_t i = row * 4u * dim + col;
+        float sum = float(h[i]) + float(h[i + dim]);
+        sum += float(h[i + 2u * dim]);
+        sum += float(h[i + 3u * dim]);
+        out[(row * 3u + tap) * dim + col] = bfloat(sum * 0.25f);
         )metal", "", true);
-    ++dspark_tap_concat_calls;
     return kernel(taps, {{rows, 3 * dim}}, {mx::bfloat16},
                   {dim, rows, 3}, {std::min(dim, 256), 1, 1},
                   {{"DIM", dim}}, std::nullopt, false, {})[0];
@@ -1275,6 +1456,9 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
 
         const bool use_fused_markov = exact_lanes && supports_dspark_markov_fused(
             weights, markov_embed_key, markov_head_key, cfg.vocab_size, p_count);
+        const auto shortlist = use_fused_markov && max_block >= 2 && p_count <= 4
+            ? dspark_markov_shortlist(base_logits, weights.get(markov_head_key + ".weight"))
+            : std::nullopt;
         std::vector<Array> fused_prev_toks;
         if (use_fused_markov && eval_confidence) {
             fused_prev_toks.reserve(static_cast<size_t>(max_block));
@@ -1295,7 +1479,8 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
                     weights.get(markov_embed_key + ".weight"),
                     weights.get(markov_head_key + ".weight"),
                     prev_tok_gpu,
-                    Array(row_idxs.data(), {p_count}, mx::int32));
+                    Array(row_idxs.data(), {p_count}, mx::int32),
+                    shortlist ? &*shortlist : nullptr);
                 step_readouts.push_back(std::move(res.readout));
                 if (step + 1 < max_block) {
                     prev_tok_gpu = std::move(res.next_tok);
