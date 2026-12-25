@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -22,7 +22,8 @@ use vf_harness::kernel::lock::ProcLock;
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
 };
-use vf_harness::kernel::{Ack, Cursor, HostInjection, KernelConfig, SessionKernel, db};
+use vf_harness::kernel::plugin_store::PluginStore;
+use vf_harness::kernel::{Ack, Cursor, HostInjection, KernelConfig, KernelError, SessionKernel, db};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::rollback::*;
@@ -845,6 +846,55 @@ async fn turn(fixture: &Fixture, op: &str, text: &str) -> (Option<i64>, String, 
     .await
     .unwrap();
     (snapshot.head, reasoning, answer)
+}
+
+#[test]
+fn concurrent_first_opens_of_one_data_directory_all_succeed() {
+    fn failures<T: Send>(
+        rounds: usize,
+        openers: usize,
+        open: impl Fn(&Path) -> Result<T, KernelError> + Sync,
+    ) -> Vec<String> {
+        (0..rounds)
+            .flat_map(|_| {
+                let data = tempfile::tempdir().unwrap();
+                let barrier = Barrier::new(openers);
+                let opened: Vec<_> = std::thread::scope(|scope| {
+                    let threads: Vec<_> = (0..openers)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                open(data.path())
+                            })
+                        })
+                        .collect();
+                    threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+                });
+                opened.into_iter().filter_map(|result| result.err().map(|err| err.to_string()))
+            })
+            .collect()
+    }
+    let failed = [
+        ("harness.sqlite", failures(64, 4, |dir| db::open(&dir.join("harness.sqlite")))),
+        ("plugin_store.sqlite", failures(64, 4, |dir| PluginStore::open(&dir.join("plugin_store.sqlite")))),
+        ("kernel", failures(16, 2, start_kernel)),
+    ];
+    assert!(
+        failed.iter().all(|(_, errors)| errors.is_empty()),
+        "{:?}",
+        failed.map(|(name, errors)| (name, errors.len(), errors.first().cloned()))
+    );
+}
+
+#[test]
+fn a_file_that_is_not_a_database_fails_to_open() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("broken.sqlite");
+    fs::write(&path, "not a database\n".repeat(64)).unwrap();
+    for err in [db::open(&path).err(), PluginStore::open(&path).err()] {
+        let err = err.unwrap().to_string();
+        assert!(err.contains("not a database"), "{err}");
+    }
 }
 
 #[test]

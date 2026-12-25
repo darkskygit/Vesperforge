@@ -621,7 +621,7 @@ CREATE TRIGGER IF NOT EXISTS plugin_task_blob_kept BEFORE UPDATE ON plugin_task_
 BEGIN SELECT RAISE(ABORT, 'a finished image is immutable'); END;
 "#;
 
-fn database_path(path: &Path) -> Result<PathBuf, KernelError> {
+pub(super) fn database_path(path: &Path) -> Result<PathBuf, KernelError> {
     let name = path.file_name().ok_or_else(|| KernelError::Invalid("missing database file name".into()))?;
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Resolve directory aliases such as /var on macOS while preserving the leaf for NOFOLLOW.
@@ -632,21 +632,23 @@ fn database_path(path: &Path) -> Result<PathBuf, KernelError> {
 /// must carry: WAL, a 5 s busy timeout and foreign keys.
 pub fn open(path: &Path) -> Result<Connection, KernelError> {
     let path = database_path(path)?;
-    let file = std::fs::OpenOptions::new()
+    // This handle closes before SQLite opens the file. Closing it later would drop the POSIX locks
+    // of the new connection.
+    std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let conn = Connection::open_with_flags(
-        path,
+        &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(Duration::from_millis(5000))?;
-    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    let mode = enable_wal(&conn, &path)?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(KernelError::Invalid(format!(
             "database refused WAL mode ({mode})"
@@ -655,6 +657,22 @@ pub fn open(path: &Path) -> Result<Connection, KernelError> {
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
+}
+
+/// Switches the database at the canonical `path` to WAL and returns the resulting journal mode.
+///
+/// The first switch upgrades a read lock to a write lock. When two connections do that at once,
+/// SQLite fails one with `SQLITE_BUSY` without calling the busy handler, since waiting would
+/// deadlock. An OS lock on the parent directory lets one opener switch at a time. The next one
+/// finds WAL already on, which needs no write lock.
+fn enable_wal(conn: &Connection, path: &Path) -> Result<String, KernelError> {
+    let dir = std::fs::File::open(path.parent().expect("canonical database path has a parent"))?;
+    dir.lock()?;
+    let mode = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
+    // A child that another thread forks keeps a copy of the handle until it execs, so closing the
+    // handle alone could leave the lock held.
+    let _ = dir.unlock();
+    Ok(mode?)
 }
 
 pub(super) struct ReadPool {
@@ -724,7 +742,7 @@ impl ReadPool {
     }
 }
 
-fn open_reader(path: &Path) -> Result<Connection, KernelError> {
+pub(super) fn open_reader(path: &Path) -> Result<Connection, KernelError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX

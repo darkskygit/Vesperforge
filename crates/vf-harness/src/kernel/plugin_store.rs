@@ -114,11 +114,8 @@ impl PluginStore {
     }
 
     fn open_internal(path: &Path, legacy_root: Option<&Path>) -> Result<Self, KernelError> {
-        OpenOptions::new().create(true).truncate(false).write(true)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-        let mut writer = Connection::open(path)?;
-        writer.busy_timeout(std::time::Duration::from_secs(5))?;
-        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        let path = &db::database_path(path)?;
+        let mut writer = db::open(path)?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
@@ -140,7 +137,7 @@ impl PluginStore {
             tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
-        let reader = || Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map(Mutex::new);
+        let reader = || db::open_reader(path).map(Mutex::new);
         Ok(Self { writer: Mutex::new(writer), readers: [reader()?, reader()?], next: Default::default() })
     }
 
@@ -575,6 +572,10 @@ mod tests {
         drop(old);
         let store = PluginStore::open(&path).unwrap();
         assert_eq!(store.reader().pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 2);
+        for reader in &store.readers {
+            let pragma = |name| lock(reader).pragma_query_value(None, name, |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!((pragma("busy_timeout"), pragma("query_only")), (5000, 1));
+        }
         for (key, revive) in [("a", None), ("b", Some(0)), ("c", Some(2))] {
             assert_eq!(store.doc_put("studio", "recipes", key, None, json!(42)).unwrap().rev, 1);
             assert_eq!(store.doc_delete("studio", "recipes", key, Some(1)).unwrap(), PluginDocument {
