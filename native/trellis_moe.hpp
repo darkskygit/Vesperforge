@@ -413,9 +413,12 @@ inline constexpr auto decode_union_finish_source = R"metal(
 // Threadgroups per expert that keep a decode_union launch from ending in a long single-wave tail.
 inline constexpr int union_target_tiles = 128;
 
-// Widest batch that splits K or folds shared experts, with or without the compact route table.
-// Wider batches keep the separate path with one part and the fused epilogue.
+// Widest batch that splits K in decode_union, with or without the compact route table.
+// Wider batches keep one part and the fused epilogue.
 inline constexpr int union_split_max_rows = 16;
+
+// Widest batch that folds shared T6 experts with routed union projections.
+inline constexpr int folded_max_rows = decode_rows;
 
 inline bool decode_union_compact(int rows, int total_routes, int experts) {
     return rows > 1 &&
@@ -1691,6 +1694,9 @@ inline void fold_t6_partial_body(
     const device uint4* wrow = (const device uint4*)(pass ? w_b : w_a) + tile * ((K_DIM / 16) * 12);
     const device half* xh = pass ? xh_b : xh_a;
     const device float* xs = pass ? xs_b : xs_a;
+    const bool has_hi = rows > 16;
+    const int rows_lo = min(16, rows);
+    const int rows_hi = has_hi ? (rows - 16) : 0;
     threadgroup uchar* b_sg = (threadgroup uchar*)(stage + 128 * int(sg_u));
     auto words = trellis_load_nax_row_group<K_DIM, 48, 8, 4>(wrow, k0 / 16 + dt, dg, lane);
     using Extents = metal::dextents<int32_t, 2>;
@@ -1698,15 +1704,22 @@ inline void fold_t6_partial_body(
     using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
     using InputA = metal::tensor<device half, Extents, metal::tensor_inline>;
     InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
-    InputA ta((device half*)xh, Extents(K_DIM, rows), Strides{1, K_DIM});
-    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
+    InputA ta0((device half*)xh, Extents(K_DIM, rows_lo), Strides{1, K_DIM});
+    InputA ta1((device half*)(xh + (has_hi ? size_t(16) * K_DIM : size_t(0))),
+               Extents(K_DIM, has_hi ? rows_hi : 1), Strides{1, K_DIM});
+    using SliceA = decltype(ta0.template slice<128, metal::dynamic_extent>(0, 0));
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 16, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    auto c0 = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    auto c1 = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
     #pragma unroll
-    for (uint16_t i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+    for (uint16_t i = 0; i < c0.get_capacity(); ++i) c0[i] = 0.0f;
+    if (has_hi) {
+        #pragma unroll
+        for (uint16_t i = 0; i < c1.get_capacity(); ++i) c1[i] = 0.0f;
+    }
     for (int s = 0; s < XG_DIM / 128; ++s) {
         const int kb = s * 128;
         #pragma unroll
@@ -1721,17 +1734,33 @@ inline void fold_t6_partial_body(
             words = trellis_load_nax_row_group<K_DIM, 48, 8, 4>(wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        auto a = ta.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
-        op.run(a, tb, c);
+        auto a0 = ta0.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
+        op.run(a0, tb, c0);
+        if (has_hi) {
+            auto a1 = ta1.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
+            op.run(a1, tb, c1);
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     #pragma unroll
-    for (uint16_t i = 0; i < c.get_capacity(); ++i) {
-        auto ij = c.get_multidimensional_index(i);
+    for (uint16_t i = 0; i < c0.get_capacity(); ++i) {
+        auto ij = c0.get_multidimensional_index(i);
         const int m = int(ij[1]);
-        if (m < rows) {
-            const float v = (c[i] * 64.0f) - (centre * xs[m * S + seg]);
+        if (m < rows_lo) {
+            const float v = (c0[i] * 64.0f) - (centre * xs[m * S + seg]);
             partial[((pass * S + seg) * rows + m) * N_DIM + tile * 16 + int(ij[0])] = v;
+        }
+    }
+    if (has_hi) {
+        #pragma unroll
+        for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
+            auto ij = c1.get_multidimensional_index(i);
+            const int m = int(ij[1]);
+            if (m < rows_hi) {
+                const int row = 16 + m;
+                const float v = (c1[i] * 64.0f) - (centre * xs[row * S + seg]);
+                partial[((pass * S + seg) * rows + row) * N_DIM + tile * 16 + int(ij[0])] = v;
+            }
         }
     }
 }
@@ -3327,7 +3356,8 @@ inline bool can_fold_shared_t6(const TrellisExpertBank& bank,
     if (!fold_moe_enabled() ||
         mx::default_device() != mx::Device::gpu ||
         !mx::metal::is_nax_available() ||
-        rows < 1 || rows > union_split_max_rows ||
+        rows < 1 || rows > folded_max_rows ||
+        (rows > union_split_max_rows && !decode_union_compact(rows, rows * topk, bank.num_experts)) ||
         topk < 1 || topk > 16 ||
         bank.num_experts < 1 ||
         bank.hidden <= 0 || bank.inter <= 0 ||

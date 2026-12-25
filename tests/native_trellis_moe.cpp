@@ -1368,8 +1368,8 @@ void check_folded_t6_shared() {
 
     namespace ds = vf::dsv41;
     const bool has_nax = mx::metal::is_nax_available();
-    constexpr int fold_max = gpu::union_split_max_rows;
-    static_assert(fold_max == 16);
+    constexpr int fold_max = gpu::folded_max_rows;
+    static_assert(fold_max == 32);
     std::mt19937 rng(4801);
 
     auto run_geometry = [&](int hidden, int inter_routed, int inter_shared,
@@ -1423,7 +1423,10 @@ void check_folded_t6_shared() {
 
             for (const int m : row_cases) {
                 if (expected_gu_parts > 0 && m <= fold_max) {
-                    const gpu::FoldedSplitPlan high_plan{expected_gu_parts, expected_dn_parts, false};
+                    const gpu::FoldedSplitPlan high_plan =
+                        (m <= gpu::union_split_max_rows)
+                            ? gpu::FoldedSplitPlan{expected_gu_parts, expected_dn_parts, false}
+                            : gpu::FoldedSplitPlan{1, 1, false};
                     const gpu::FoldedSplitPlan low_plan =
                         (m <= 8) ? high_plan : gpu::FoldedSplitPlan{1, 1, true};
                     const gpu::FoldedSplitPlan dev_plan =
@@ -1567,13 +1570,13 @@ void check_folded_t6_shared() {
     for (const bool shared_gu : {true, false}) {
         for (const bool same_sh13 : {true, false}) {
             run_geometry(512, 256, 256, 256, 128, 512, 128, 16, 4, shared_gu, same_sh13,
-                         {1, 2, 5, 8, 9, 12, 13, 16, 17}, shared_gu && same_sh13);
+                         {1, 2, 5, 8, 9, 12, 13, 16, 17, 18, 24, 32, 33}, shared_gu && same_sh13);
         }
     }
 
-    // Cover topk above 6 for the general Wave 5 multi-expert reduction loop.
+    // Cover topk above 6 for the general Wave 5 multi-expert reduction loop and 32-row folding.
     run_geometry(512, 256, 256, 256, 128, 512, 128, 16, 8, true, true,
-                 {1, 4, 12}, false);
+                 {1, 4, 12, 18, 24, 32, 33}, false);
 
     // Cover ROT_SH2=512 and distinct w1 and w3 input signs across single-segment and split-segment sh2 reductions.
     run_geometry(1024, 512, 512, 1024, 256, 1024, 512, 32, 6, false, false,
@@ -1597,9 +1600,9 @@ void check_folded_t6_shared() {
                  {1, 4, 8, 9, 12, 16, 17}, true, 5, 3, false);
 
     // DeepSeek-V4.1 40-layer geometry with 4-by-3 concurrent splits, 9-segment ROT_DN=256 reduction,
-    // 384-expert compact route table, the 16-row cap on both core tiers, and NaN-poisoned scratch reuse.
+    // 384-expert compact route table, the 32-row cap on both core tiers, and NaN-poisoned scratch reuse.
     run_geometry(5120, 2304, 2304, 1024, 256, 1024, 256, 384, 6, true, true,
-                 {1, 6, 8, 9, 12, 13, 14, 15, 16, 17}, true, 4, 3, true);
+                 {1, 6, 8, 9, 12, 13, 14, 15, 16, 17, 18, 20, 24, 31, 32, 33}, true, 4, 3, true);
 
     // Non-T6 shared experts must stay on the separate path without incrementing folded_calls.
     {
@@ -1629,7 +1632,199 @@ void check_folded_t6_shared() {
         require(gpu::folded_calls == before, "non-T6 shared experts must not use folded_calls");
     }
 
-    std::cout << "PASS folded T3 routed and T6 shared MoE 0-ULP (R=1..17, fold=0|1, topk=4|6|8, hc_post, 5120x2304 4x3/1x1, ROT_SH2=512, NaN pool)\n";
+    std::cout << "PASS folded T3 routed and T6 shared MoE 0-ULP (R=1..33, fold=0|1, topk=4|6|8, hc_post, 5120x2304 4x3/1x1, ROT_SH2=512, NaN pool)\n";
+}
+
+void check_folded_t6_wide_guards() {
+    namespace ds = vf::dsv41;
+    const bool has_nax = mx::metal::is_nax_available();
+    std::mt19937 rng(4809);
+    constexpr int hidden = 512;
+    constexpr int inter_routed = 256;
+    constexpr int inter_shared = 256;
+    constexpr int k_experts = 16;
+    constexpr int k_topk = 4;
+
+    vf::Weights weights;
+    add_projection(weights, "ffn.experts.gate_up_proj", TrellisCode::T3,
+                   2 * inter_routed, hidden, 256, k_experts, true, rng);
+    add_projection(weights, "ffn.experts.down_proj", TrellisCode::T3,
+                   hidden, inter_routed, 128, k_experts, false, rng);
+    add_projection(weights, "ffn.shared_experts.w1", TrellisCode::T6,
+                   inter_shared, hidden, 512, 0, true, rng);
+    add_projection(weights, "ffn.shared_experts.w3", TrellisCode::T6,
+                   inter_shared, hidden, 512, 0, true, rng);
+    weights.tensors.insert_or_assign("ffn.shared_experts.w3.tq_isign",
+                                     weights.get("ffn.shared_experts.w1.tq_isign"));
+    add_projection(weights, "ffn.shared_experts.w2", TrellisCode::T6,
+                   hidden, inter_shared, 128, 0, true, rng);
+    weights.finalize_trellis();
+
+    ds::Config cfg = ds::Config::mini_4();
+    cfg.hidden_size = hidden;
+    cfg.moe_inter_dim = inter_routed;
+    cfg.moe_experts = k_experts;
+    cfg.moe_topk = k_topk;
+    cfg.shared_experts = 1;
+    cfg.swiglu_limit = limit;
+
+    const auto& bank = *weights.trellis_experts("ffn.experts");
+    const auto& sh1 = *weights.trellis_linear("ffn.shared_experts.w1");
+    const auto& sh3 = *weights.trellis_linear("ffn.shared_experts.w3");
+    const auto& sh2 = *weights.trellis_linear("ffn.shared_experts.w2");
+
+    // 1. Empty rows=0 guard.
+    {
+        const uint64_t before = gpu::folded_calls;
+        require(!gpu::can_fold_shared_t6(bank, sh1, sh3, sh2, 0, k_topk),
+                "can_fold_shared_t6 must reject rows=0");
+        const auto res = gpu::try_forward_folded_t6(
+            bank, sh1, sh3, sh2,
+            mx::zeros({0, hidden}, mx::bfloat16),
+            mx::zeros({0, k_topk}, mx::uint32),
+            mx::zeros({0, k_topk}, mx::float32), limit);
+        require(!res.has_value() && gpu::folded_calls == before,
+                "try_forward_folded_t6 must reject rows=0 without incrementing folded_calls");
+    }
+
+    // 2. experts > 4096 guard for wide batches (>16 rows) where compact route table is unavailable.
+    {
+        TrellisExpertBank wide_experts = bank;
+        wide_experts.num_experts = vf::dsv41::moe_fused::kCompactMaxExperts + 1;
+        require(gpu::can_fold_shared_t6(wide_experts, sh1, sh3, sh2, 16, k_topk) == has_nax,
+                "can_fold_shared_t6(experts>4096, rows=16) mismatch");
+        require(!gpu::can_fold_shared_t6(wide_experts, sh1, sh3, sh2, 17, k_topk),
+                "can_fold_shared_t6 must reject experts>4096 at rows=17");
+        require(!gpu::can_fold_shared_t6(wide_experts, sh1, sh3, sh2, 24, k_topk),
+                "can_fold_shared_t6 must reject experts>4096 at rows=24");
+    }
+
+    // 3. Non-default dtype (float32), strided BF16 input, and CPU device fallback at m=24.
+    {
+        constexpr int m = 24;
+        std::vector<Bf> xs(size_t(2 * m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<uint32_t> ids(size_t(m) * k_topk);
+        std::vector<float> ws(size_t(m) * k_topk);
+        for (int r = 0; r < m; ++r) {
+            for (int s = 0; s < k_topk; ++s) {
+                const int slot = r * k_topk + s;
+                ids[slot] = uint32_t((r * 7 + s * 3) % k_experts);
+                ws[slot] = 0.25f;
+            }
+        }
+        const Array x_full(xs.data(), {2 * m, hidden}, mx::bfloat16);
+        const Array x_strided = mx::slice(x_full, {1, 0}, {2 * m, hidden}, {2, 1});
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+        const ds::GateSelection sel{ix, rw};
+
+        // float32 x rejected by try_forward_folded_t6
+        {
+            const uint64_t before = gpu::folded_calls;
+            const auto res = gpu::try_forward_folded_t6(
+                bank, sh1, sh3, sh2, mx::astype(x_strided, mx::float32), ix, rw, limit);
+            require(!res.has_value() && gpu::folded_calls == before,
+                    "try_forward_folded_t6 must reject float32 input");
+        }
+
+        // strided BF16 input through production moe_forward_routed matches fold=0 at 0-ULP
+        {
+            setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
+            const auto ref_out = mx::contiguous(ds::moe_forward_routed(x_strided, sel, weights, "ffn", cfg, true, m));
+            mx::eval(ref_out);
+            unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+            const uint64_t before = gpu::folded_calls;
+            const auto got_out = mx::contiguous(ds::moe_forward_routed(x_strided, sel, weights, "ffn", cfg, true, m));
+            mx::eval(got_out);
+            require(gpu::folded_calls - before == (has_nax ? 1u : 0u),
+                    "strided m=24 moe_forward_routed folded_calls mismatch");
+            equal_bits(got_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), "folded strided m=24");
+        }
+
+        // CPU device fallback
+        {
+            const mx::Device prev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            const uint64_t before = gpu::folded_calls;
+            const bool can_cpu = gpu::can_fold_shared_t6(bank, sh1, sh3, sh2, m, k_topk);
+            const auto cpu_res = gpu::try_forward_folded_t6(bank, sh1, sh3, sh2, x_strided, ix, rw, limit);
+            mx::set_default_device(prev);
+            require(!can_cpu && !cpu_res.has_value() && gpu::folded_calls == before,
+                    "CPU default device must not use folded T6 path");
+        }
+    }
+
+    // 4. Row-isolated special values (qNaN, +-Inf, subnormal, +-0.0f) across both 16-row tiles (m=24).
+    {
+        constexpr int m = 24;
+        std::vector<Bf> xs(size_t(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 511) - 255) / 1024.0f);
+        auto fill_row = [&](int r, Bf val) {
+            for (int c = 0; c < hidden; ++c) xs[size_t(r) * hidden + c] = val;
+        };
+        const Bf qnan = Bf(std::numeric_limits<float>::quiet_NaN());
+        const Bf pinf = Bf(std::numeric_limits<float>::infinity());
+        const Bf ninf = Bf(-std::numeric_limits<float>::infinity());
+        const Bf subn = std::bit_cast<Bf>(uint16_t(0x0001u));
+        const Bf pzero = Bf(0.0f);
+        const Bf nzero = Bf(-0.0f);
+        // Tile 0 (rows 0..15) and Tile 1 (rows 16..23) isolated special rows.
+        fill_row(2, qnan);
+        fill_row(18, qnan);
+        fill_row(4, pinf);
+        fill_row(20, ninf);
+        fill_row(5, subn);
+        fill_row(21, subn);
+        fill_row(6, pzero);
+        fill_row(22, nzero);
+
+        std::vector<uint32_t> ids(size_t(m) * k_topk);
+        std::vector<float> ws(size_t(m) * k_topk);
+        for (int r = 0; r < m; ++r) {
+            for (int s = 0; s < k_topk; ++s) {
+                const int slot = r * k_topk + s;
+                ids[slot] = uint32_t((r * 5 + s * 3) % k_experts);
+                ws[slot] = 0.25f;
+            }
+        }
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+        const ds::GateSelection sel{ix, rw};
+
+        setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
+        const auto ref_out = mx::contiguous(ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m));
+        mx::eval(ref_out);
+        unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+        const uint64_t before = gpu::folded_calls;
+        const auto got_out = mx::contiguous(ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m));
+        mx::eval(got_out);
+        require(gpu::folded_calls - before == (has_nax ? 1u : 0u),
+                "special-value m=24 moe_forward_routed folded_calls mismatch");
+
+        const Bf* rp = ref_out.data<Bf>();
+        const Bf* gp = got_out.data<Bf>();
+        for (int r = 0; r < m; ++r) {
+            const bool is_special_nonfinite = (r == 2 || r == 18 || r == 4 || r == 20);
+            for (int c = 0; c < hidden; ++c) {
+                const size_t idx = size_t(r) * hidden + c;
+                const float rf = float(rp[idx]);
+                const float gf = float(gp[idx]);
+                if (is_special_nonfinite) {
+                    require(std::isnan(rf) == std::isnan(gf) && std::isinf(rf) == std::isinf(gf),
+                            "special non-finite row parity mismatch at r=" + std::to_string(r));
+                } else {
+                    require(std::isfinite(gf),
+                            "finite row poisoned by non-finite neighbor at r=" + std::to_string(r));
+                    require(std::bit_cast<uint16_t>(rp[idx]) == std::bit_cast<uint16_t>(gp[idx]),
+                            "finite row 0-ULP mismatch at r=" + std::to_string(r) + " c=" + std::to_string(c));
+                }
+            }
+        }
+    }
+
+    std::cout << "PASS folded T6 wide guards (R=0,17..33, NaN/Inf/subnormal/+-0 row-isolated, experts>4096, fp32/strided/CPU)\n";
 }
 
 struct ScopedEnvVar {
@@ -2097,6 +2292,7 @@ int main(int argc, char** argv) {
         check_prefill_nax_buckets();
         check_prefill_model();
         check_folded_t6_shared();
+        check_folded_t6_wide_guards();
         check_moe_rotate_2048_guards();
         check_moe_rotate_8192_guards();
         if (run_bench) {

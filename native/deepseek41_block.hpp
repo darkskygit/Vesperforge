@@ -1618,7 +1618,7 @@ inline Array moe_forward_routed(const Array& x,
     if (te) {
         if (tap) throw std::invalid_argument("Hessian taps do not support trellis expert banks");
         if (cfg.shared_experts > 0 &&
-            n >= 1 && n <= trellis_moe::union_split_max_rows &&
+            n >= 1 && n <= trellis_moe::folded_max_rows &&
             trellis_moe::fold_moe_enabled() &&
             mx::default_device() == mx::Device::gpu &&
             mx::metal::is_nax_available()) {

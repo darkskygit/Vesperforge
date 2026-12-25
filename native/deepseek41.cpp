@@ -3490,10 +3490,10 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
 
         // Compile each Trellis geometry once. Trunk layers that qualify for
-        // TrellisFoldedMoEPrimitive warm the modular folded pipeline (runtime route_mode
-        // covers 1 to 16 rows above 32 GPU cores in one dispatch, and 1 plus 9 rows cover
-        // concurrent and unified waves up to 16 rows on smaller GPUs) and skip the narrow
-        // decode_union and shared-expert row buckets that folded decode replaces.
+        // TrellisFoldedMoEPrimitive warm the modular folded pipeline (1 and 17 rows
+        // above 32 GPU cores, or 1 and 9 rows on smaller GPUs, covering 1 to 32 rows)
+        // and skip the narrow decode_union and shared-expert row buckets that folded
+        // decode replaces.
         const bool has_nax = mx::metal::is_nax_available();
         const bool use_folded_hc = cfg.hc_mult == dsv41_prefill_seg::hc_post_streams;
         std::vector<uint8_t> folded_layers(static_cast<size_t>(std::max(0, cfg.num_layers)), 0);
@@ -3721,6 +3721,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 warm_rows(1);
                 if (trellis_moe::folded_split_plan(*bank, 9) != trellis_moe::folded_split_plan(*bank, 1)) {
                     warm_rows(9);
+                }
+                if (trellis_moe::folded_split_plan(*bank, 17) != trellis_moe::folded_split_plan(*bank, 9)) {
+                    warm_rows(17);
                 }
             }
         }

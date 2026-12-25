@@ -10732,10 +10732,10 @@ void test_trellis_folded_t6_shared_model_zero_ulp() {
     model.weights.finalize_trellis();
 
     const bool has_nax = mx::metal::is_nax_available();
-    const int max_fold_rows = vf::trellis_moe::union_split_max_rows;
-    // GPUs above 32 cores use one split plan for every folded width, so each of the two
-    // folded shapes needs one dispatch instead of two.
-    const size_t expected_saved = has_nax ? (vf::device_gpu_cores() > 32 ? 20u : 18u) : 0u;
+    const int max_fold_rows = vf::trellis_moe::folded_max_rows;
+    // Every GPU core count warms two split plans per folded shape (1 and 9 rows on
+    // <=32 cores, 1 and 17 rows on >32 cores).
+    const size_t expected_saved = has_nax ? 18u : 0u;
     setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
     const auto stats_off = prewarm_decode(model);
     unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
@@ -10770,7 +10770,7 @@ void test_trellis_folded_t6_shared_model_zero_ulp() {
         return out[0];
     };
 
-    for (const int m : {8, 12, 16, 17}) {
+    for (const int m : {8, 12, 16, 17, 32, 33}) {
         const Array ref_logits = run_prefill_mode("0", m, 0u);
         const uint64_t want = (has_nax && m <= max_fold_rows)
             ? static_cast<uint64_t>(cfg.num_layers) : 0u;
@@ -10854,7 +10854,7 @@ void test_trellis_folded_t6_shared_model_zero_ulp() {
                      "folded verify logits diverged from stock");
     }
 
-    std::puts("[trellis folded e2e] prewarm, M={8,12,16,17} prefill, W={1,4,9,12,13,16,17} decode, R={1,6,12,13,16} verify 0-ULP passed");
+    std::puts("[trellis folded e2e] prewarm, M={8,12,16,17,32,33} prefill, W={1,4,9,12,13,16,17} decode, R={1,6,12,13,16} verify 0-ULP passed");
 }
 
 void test_trellis_trunk_sibling_stacking_zero_ulp() {
