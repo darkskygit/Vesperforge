@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -286,6 +288,13 @@ inline bool ernie55_batch_propose_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+// VESPERFORGE_ERNIE55_MARKOV_TOP256=0 disables the 256-group MultiMax shortlist
+// and fused Markov step kernels for stock comparison.
+inline bool ernie55_markov_top256_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_MARKOV_TOP256");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
 namespace dspark_detail {
 
 inline std::atomic<uint64_t> fold_mean_hits{0};
@@ -294,6 +303,8 @@ inline std::atomic<uint64_t> prefill_tail_skipped_rows{0};
 inline std::atomic<uint64_t> cohort_commit_hits{0};
 inline std::atomic<uint64_t> markov_w1_t_hits{0};
 inline std::atomic<uint64_t> batch_propose_hits{0};
+inline std::atomic<uint64_t> markov_shortlist_hits{0};
+inline std::atomic<uint64_t> markov_step_hits{0};
 
 }  // namespace dspark_detail
 
@@ -319,6 +330,14 @@ inline uint64_t dspark_markov_w1_t_hit_count() noexcept {
 
 inline uint64_t dspark_batch_propose_hit_count() noexcept {
     return dspark_detail::batch_propose_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_markov_shortlist_hit_count() noexcept {
+    return dspark_detail::markov_shortlist_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_markov_step_hit_count() noexcept {
+    return dspark_detail::markov_step_hits.load(std::memory_order_relaxed);
 }
 
 // Fold 4-stream target hidden state [T, hc_mult, D] into [T, D] BF16 using
@@ -563,6 +582,769 @@ inline Array dspark_add_multimax_readout(const Array& row_base,
         std::nullopt,
         false,
         {})[0];
+}
+
+// Shared Metal helpers for exact dense_rows-order BF16 dot products and
+// piecewise-quadratic MultiMax evaluation and closed-form interval upper bounds.
+inline const std::string& dspark_markov_metal_header() {
+    static const std::string header = R"metal(
+inline bool mm_is_finite(float x) {
+    return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+inline float4 mm_read_bf16_quad(const device bfloat16_t* p) {
+    const ushort4 words = ushort4(*reinterpret_cast<const device packed_ushort4*>(p));
+    return as_type<float4>(uint4(words) << 16);
+}
+
+inline float mm_accumulate_quad(float acc, float4 x, float4 w) {
+    acc += x.x * w.x;
+    acc += x.y * w.y;
+    acc += x.z * w.z;
+    acc += x.w * w.w;
+    return acc;
+}
+
+inline float mm_add2_exact(float a, float b) {
+#pragma clang fp reassociate(off) contract(off)
+    return a + b;
+}
+
+inline float mm_eval_exact(float l,
+                           float r0, float r1, float r2, float r3,
+                           float t0, float t1, float t2, float t3) {
+#pragma clang fp reassociate(off) contract(off)
+    const float d0 = max(r0 - l, 0.0f);
+    const float d1 = max(l - r1, 0.0f);
+    const float d2 = max(r2 - l, 0.0f);
+    const float d3 = max(l - r3, 0.0f);
+    float v = l + t0 * d0;
+    v = v + t1 * d1;
+    v = v + t2 * (d2 * d2);
+    v = v + t3 * (d3 * d3);
+    return v;
+}
+
+inline float mm_interval_upper_bound(float a_lo, float b_hi,
+                                     float r0, float r1, float r2, float r3,
+                                     float t0, float t1, float t2, float t3) {
+#pragma clang fp reassociate(off) contract(off)
+    if (!mm_is_finite(a_lo) || !mm_is_finite(b_hi) || !(a_lo <= b_hi)) {
+        return INFINITY;
+    }
+    float b0 = r0, b1 = r1, b2 = r2, b3 = r3;
+    if (b0 > b1) { float tmp = b0; b0 = b1; b1 = tmp; }
+    if (b2 > b3) { float tmp = b2; b2 = b3; b3 = tmp; }
+    if (b0 > b2) { float tmp = b0; b0 = b2; b2 = tmp; }
+    if (b1 > b3) { float tmp = b1; b1 = b3; b3 = tmp; }
+    if (b1 > b2) { float tmp = b1; b1 = b2; b2 = tmp; }
+
+    float ub = max(mm_eval_exact(a_lo, r0, r1, r2, r3, t0, t1, t2, t3),
+                   mm_eval_exact(b_hi, r0, r1, r2, r3, t0, t1, t2, t3));
+    if (b0 > a_lo && b0 < b_hi) ub = max(ub, mm_eval_exact(b0, r0, r1, r2, r3, t0, t1, t2, t3));
+    if (b1 > a_lo && b1 < b_hi) ub = max(ub, mm_eval_exact(b1, r0, r1, r2, r3, t0, t1, t2, t3));
+    if (b2 > a_lo && b2 < b_hi) ub = max(ub, mm_eval_exact(b2, r0, r1, r2, r3, t0, t1, t2, t3));
+    if (b3 > a_lo && b3 < b_hi) ub = max(ub, mm_eval_exact(b3, r0, r1, r2, r3, t0, t1, t2, t3));
+
+    const float lo_arr[5] = {a_lo, b0, b1, b2, b3};
+    const float hi_arr[5] = {b0, b1, b2, b3, b_hi};
+    #pragma unroll
+    for (int m = 0; m < 5; ++m) {
+        const float seg_lo = max(a_lo, lo_arr[m]);
+        const float seg_hi = min(b_hi, hi_arr[m]);
+        if (seg_lo < seg_hi) {
+            const bool c0 = (m == 0) ? true : (m == 4 ? false : (hi_arr[m] <= r0));
+            const bool c1 = (m == 0) ? false : (m == 4 ? true : (lo_arr[m] >= r1));
+            const bool c2 = (m == 0) ? true : (m == 4 ? false : (hi_arr[m] <= r2));
+            const bool c3 = (m == 0) ? false : (m == 4 ? true : (lo_arr[m] >= r3));
+            const float alpha = (c2 ? t2 : 0.0f) + (c3 ? t3 : 0.0f);
+            if (alpha < 0.0f) {
+                const float beta = 1.0f - (c0 ? t0 : 0.0f) + (c1 ? t1 : 0.0f)
+                                   - (c2 ? (2.0f * t2 * r2) : 0.0f)
+                                   - (c3 ? (2.0f * t3 * r3) : 0.0f);
+                const float l_star = -beta / (2.0f * alpha);
+                if (mm_is_finite(l_star) && l_star > seg_lo && l_star < seg_hi) {
+                    ub = max(ub, mm_eval_exact(l_star, r0, r1, r2, r3, t0, t1, t2, t3));
+                }
+            }
+        }
+    }
+
+    const float d0_max = max(r0 - a_lo, 0.0f);
+    const float d1_max = max(b_hi - r1, 0.0f);
+    const float d2_max = max(r2 - a_lo, 0.0f);
+    const float d3_max = max(b_hi - r3, 0.0f);
+    const float mag = max(fabs(a_lo), fabs(b_hi))
+                    + fabs(t0) * d0_max
+                    + fabs(t1) * d1_max
+                    + fabs(t2) * (d2_max * d2_max)
+                    + fabs(t3) * (d3_max * d3_max);
+    if (!mm_is_finite(ub) || !mm_is_finite(mag)) {
+        return INFINITY;
+    }
+    const float slack = mag * 1.0e-5f + 1.0e-6f;
+    const float out_ub = ub + slack;
+    return mm_is_finite(out_ub) ? out_ub : INFINITY;
+}
+)metal";
+    return header;
+}
+
+// Cache per-group maximum L2 row norms [256] of markov_w2 [vocab, rank] BF16.
+// Weak pointer ownership keeps the 1 KiB table tied to immutable weights without
+// holding the weight allocation alive.
+inline Array ernie55_markov_group_row_norms(const Array& markov_w2) {
+    struct CacheEntry {
+        std::weak_ptr<void> owner;
+        int64_t offset = 0;
+        int vocab = 0;
+        int rank = 0;
+        std::optional<Array> norms;
+    };
+    static std::mutex mu;
+    static CacheEntry cache;
+
+    const Array w2_c = is_known_row_contiguous(markov_w2) ? markov_w2 : mx::contiguous(markov_w2);
+    const int vocab = w2_c.shape(0);
+    const int rank = w2_c.shape(1);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (cache.norms.has_value()) {
+            if (auto owner = cache.owner.lock();
+                owner && owner.get() == w2_c.data_shared_ptr().get() &&
+                cache.offset == w2_c.offset() &&
+                cache.vocab == vocab && cache.rank == rank) {
+                return *cache.norms;
+            }
+        }
+    }
+
+    constexpr int groups = 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_markov_group_norms",
+        {"weights", "dims"},
+        {"out"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint rank = uint(dims[1]);
+        const uint group = threadgroup_position_in_grid.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint begin = uint(size_t(group) * size_t(vocab) / 256u);
+        const uint end = uint(size_t(group + 1u) * size_t(vocab) / 256u);
+        float hi = 0.0f;
+        for (uint row = begin + sg; row < end; row += 8u) {
+            const device bfloat16_t* w_row = weights + size_t(row) * size_t(rank);
+            float partial = 0.0f;
+            for (uint k = lane * 4u; k < rank; k += 128u) {
+                const float4 q = mm_read_bf16_quad(w_row + size_t(k));
+                partial += dot(q, q);
+            }
+            const float norm2 = simd_sum(partial);
+            const bool fin = mm_is_finite(norm2);
+            hi = max(hi, fin ? norm2 : INFINITY);
+        }
+        threadgroup float maxima[8];
+        if (lane == 0u) maxima[sg] = hi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            hi = simd_max(lane < 8u ? maxima[lane] : 0.0f);
+            if (lane == 0u) {
+                out[group] = mm_is_finite(hi) ? (sqrt(hi) + 4.0e-18f) : INFINITY;
+            }
+        }
+        )metal",
+        dspark_markov_metal_header(),
+        false);
+
+    const int32_t dims_buf[] = {vocab, rank};
+    Array norms = kernel(
+        {w2_c, Array(dims_buf, {2}, mx::int32)},
+        {{groups}},
+        {mx::float32},
+        {groups * 256, 1, 1},
+        {256, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {})[0];
+    mx::eval(norms);
+    if (auto ptr = w2_c.data_shared_ptr()) {
+        std::lock_guard<std::mutex> lock(mu);
+        cache = {ptr, w2_c.offset(), vocab, rank, norms};
+    }
+    return norms;
+}
+
+struct Ernie55MarkovShortlist {
+    Array cand_ids;       // [rows, 256] uint32
+    Array g_stats;        // [rows, 256, 2] float32 {g_2nd_max_base, g_min_base}
+    Array g_finite;       // [rows, 256] uint32
+    Array group_w2_norm;  // [256] float32
+    Array base_logits;    // [rows, base_stride] float32 (zero-copy row-contiguous view)
+    Array ranges;         // [4] F32/BF16 row-contiguous
+    Array ts;             // [4] F32/BF16 row-contiguous
+    int vocab = 0;
+    int rank = 0;
+    int base_stride = 0;
+};
+
+// Build 256-group MultiMax shortlist over base_logits once before the serial Markov loop.
+inline std::optional<Ernie55MarkovShortlist> ernie55_markov_shortlist_init(
+    const Array& base_logits,
+    const Array& markov_w2,
+    const MultiMaxWeights& multimax) {
+    const bool ranges_ok =
+        multimax.ranges.dtype() == mx::float32 || multimax.ranges.dtype() == mx::bfloat16;
+    const bool ts_ok =
+        multimax.ts.dtype() == mx::float32 || multimax.ts.dtype() == mx::bfloat16;
+    if (!ernie55_dspark_fused_enabled() ||
+        !ernie55_markov_top256_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        base_logits.ndim() != 2 || markov_w2.ndim() != 2 ||
+        base_logits.dtype() != mx::float32 || markov_w2.dtype() != mx::bfloat16 ||
+        multimax.ranges.size() != 4 || multimax.ts.size() != 4 ||
+        !ranges_ok || !ts_ok) {
+        return std::nullopt;
+    }
+    const int rows = base_logits.shape(0);
+    const int vocab = markov_w2.shape(0);
+    const int rank = markov_w2.shape(1);
+    if (rows <= 0 || vocab < 256 || rank < 4 || (rank % 4) != 0 ||
+        base_logits.shape(1) < vocab) {
+        return std::nullopt;
+    }
+
+    Array base_c = is_known_row_contiguous(base_logits) ? base_logits : mx::contiguous(base_logits);
+    Array ranges_c = is_known_row_contiguous(multimax.ranges)
+        ? multimax.ranges
+        : mx::contiguous(multimax.ranges);
+    Array ts_c = is_known_row_contiguous(multimax.ts)
+        ? multimax.ts
+        : mx::contiguous(multimax.ts);
+    Array group_norms = ernie55_markov_group_row_norms(markov_w2);
+
+    static const auto init_kernel = vf::metal_kernel(
+        "vf_ernie55_markov_shortlist_init",
+        {"base", "ranges", "ts", "dims"},
+        {"cand_ids", "g_stats", "g_finite"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint base_stride = uint(dims[1]);
+        const uint row = threadgroup_position_in_grid.y;
+        const uint g = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint begin = uint(size_t(g) * size_t(vocab) / 256u);
+        const uint end = uint(size_t(g + 1u) * size_t(vocab) / 256u);
+        const device float* logits = base + size_t(row) * size_t(base_stride);
+        const float r0 = float(ranges[0]);
+        const float r1 = float(ranges[1]);
+        const float r2 = float(ranges[2]);
+        const float r3 = float(ranges[3]);
+        const float t0 = float(ts[0]);
+        const float t1 = float(ts[1]);
+        const float t2 = float(ts[2]);
+        const float t3 = float(ts[3]);
+
+        float best_fv = -INFINITY;
+        uint best_id = 0xffffffffu;
+        float b_max1 = -INFINITY;
+        uint b_max1_id = 0xffffffffu;
+        float b_max2 = -INFINITY;
+        float b_min1 = INFINITY;
+        uint b_min1_id = 0xffffffffu;
+        float b_min2 = INFINITY;
+        uint fin = 1u;
+
+        for (uint id = begin + lane; id < end; id += 32u) {
+            const float b = logits[id];
+            const bool b_fin = mm_is_finite(b);
+            fin &= uint(b_fin);
+            const float fv = mm_eval_exact(b, r0, r1, r2, r3, t0, t1, t2, t3);
+            if (mm_is_finite(fv) &&
+                (best_id == 0xffffffffu || fv > best_fv || (fv == best_fv && id < best_id))) {
+                best_fv = fv;
+                best_id = id;
+            }
+            if (b_fin) {
+                if (b_max1_id == 0xffffffffu || b > b_max1) {
+                    b_max2 = b_max1;
+                    b_max1 = b;
+                    b_max1_id = id;
+                } else if (b > b_max2) {
+                    b_max2 = b;
+                }
+                if (b_min1_id == 0xffffffffu || b < b_min1) {
+                    b_min2 = b_min1;
+                    b_min1 = b;
+                    b_min1_id = id;
+                } else if (b < b_min2) {
+                    b_min2 = b;
+                }
+            }
+        }
+
+        float r_fv = best_fv;
+        uint r_id = best_id;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float o_fv = simd_shuffle_down(r_fv, off);
+            const uint o_id = simd_shuffle_down(r_id, off);
+            if (o_id != 0xffffffffu &&
+                (r_id == 0xffffffffu || o_fv > r_fv || (o_fv == r_fv && o_id < r_id))) {
+                r_fv = o_fv;
+                r_id = o_id;
+            }
+        }
+        uint cand = simd_broadcast(r_id, 0u);
+        if (cand == 0xffffffffu) {
+            cand = begin;
+        }
+        const float om_max = (b_max1_id == cand) ? b_max2 : b_max1;
+        const float om_min = (b_min1_id == cand) ? b_min2 : b_min1;
+        const float g_2nd = simd_max(om_max);
+        const float g_min = simd_min(om_min);
+        const uint g_fin = simd_min(fin);
+
+        if (lane == 0u) {
+            const size_t idx = size_t(row) * 256ul + size_t(g);
+            cand_ids[idx] = cand;
+            g_stats[idx * 2ul + 0ul] = g_2nd;
+            g_stats[idx * 2ul + 1ul] = g_min;
+            g_finite[idx] = g_fin;
+        }
+        )metal",
+        dspark_markov_metal_header(),
+        false);
+
+    const int base_stride = base_c.shape(1);
+    const int32_t dims_buf[] = {vocab, base_stride};
+    dspark_detail::markov_shortlist_hits.fetch_add(1, std::memory_order_relaxed);
+    auto out = init_kernel(
+        {base_c, ranges_c, ts_c, Array(dims_buf, {2}, mx::int32)},
+        {{rows, 256}, {rows, 256, 2}, {rows, 256}},
+        {mx::uint32, mx::float32, mx::uint32},
+        {256 * 32, rows, 1},
+        {128, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+    return Ernie55MarkovShortlist{
+        std::move(out[0]),
+        std::move(out[1]),
+        std::move(out[2]),
+        std::move(group_norms),
+        std::move(base_c),
+        std::move(ranges_c),
+        std::move(ts_c),
+        vocab,
+        rank,
+        base_stride};
+}
+
+struct Ernie55MarkovStepResult {
+    Array readout;   // [lanes, 2] uint32 {ok, best_id}
+    Array next_tok;  // [lanes] int32
+};
+
+// Run one Markov step with 256-group MultiMax interval-upper-bound certification
+// and dense_rows-order fused fallback over only unpruned groups.
+inline Ernie55MarkovStepResult ernie55_markov_step_fused(
+    const Ernie55MarkovShortlist& shortlist,
+    const Array& embed_table,
+    const Array& markov_w2,
+    const Array& embed_idx,
+    const Array& row_idx) {
+    const int lanes = embed_idx.shape(0);
+    if (lanes <= 0 || lanes > 4) {
+        throw std::invalid_argument("ernie55_markov_step_fused: lanes must be in [1, 4]");
+    }
+    Array embed_c = is_known_row_contiguous(embed_table) ? embed_table : mx::contiguous(embed_table);
+    Array w2_c = is_known_row_contiguous(markov_w2) ? markov_w2 : mx::contiguous(markov_w2);
+    Array eidx_c = is_known_row_contiguous(embed_idx) ? embed_idx : mx::contiguous(embed_idx);
+    Array ridx_c = is_known_row_contiguous(row_idx) ? row_idx : mx::contiguous(row_idx);
+
+    static const auto cand_kernel = vf::metal_kernel(
+        "vf_ernie55_markov_candidate",
+        {"base", "embed", "w2", "embed_idx", "row_idx",
+         "cand_ids", "g_stats", "g_finite", "group_w2_norm",
+         "ranges", "ts", "dims"},
+        {"cand_winner", "unpruned_mask"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint rank = uint(dims[1]);
+        const uint base_stride = uint(dims[2]);
+        const int embed_rows = dims[3];
+        const uint w = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+
+        const uint row = uint(row_idx[w]);
+        const int raw_tok = embed_idx[w];
+        const bool tok_valid = (raw_tok >= 0 && raw_tok < embed_rows);
+        const uint safe_tok = tok_valid ? uint(raw_tok) : 0u;
+        const device bfloat16_t* e_row = embed + size_t(safe_tok) * size_t(rank);
+        const device float* base_row = base + size_t(row) * size_t(base_stride);
+
+        const float r0 = float(ranges[0]);
+        const float r1 = float(ranges[1]);
+        const float r2 = float(ranges[2]);
+        const float r3 = float(ranges[3]);
+        const float t0 = float(ts[0]);
+        const float t1 = float(ts[1]);
+        const float t2 = float(ts[2]);
+        const float t3 = float(ts[3]);
+        const bool mm_fin = mm_is_finite(r0) && mm_is_finite(r1) && mm_is_finite(r2) && mm_is_finite(r3) &&
+                            mm_is_finite(t0) && mm_is_finite(t1) && mm_is_finite(t2) && mm_is_finite(t3);
+
+        float e_norm2_part = 0.0f;
+        for (uint k = lid * 4u; k < rank; k += 128u) {
+            const float4 q = mm_read_bf16_quad(e_row + size_t(k));
+            e_norm2_part += dot(q, q);
+        }
+        const float e_norm2 = simd_sum(e_norm2_part);
+        const bool e_fin = mm_is_finite(e_norm2);
+
+        float best_val = -INFINITY;
+        uint best_id = 0xffffffffu;
+        uint cand_ok = uint(tok_valid && e_fin && mm_fin);
+
+        for (uint g = sg; g < 256u; g += 8u) {
+            const uint id = cand_ids[size_t(row) * 256ul + size_t(g)];
+            const device bfloat16_t* w_row = w2 + size_t(id) * size_t(rank);
+            float acc = 0.0f;
+            for (uint k = lid * 4u; k < rank; k += 128u) {
+                acc = mm_accumulate_quad(
+                    acc, mm_read_bf16_quad(e_row + size_t(k)), mm_read_bf16_quad(w_row + size_t(k)));
+            }
+            const float bias = simd_sum(acc);
+            if (lid == 0u) {
+                const float raw = mm_add2_exact(base_row[size_t(id)], bias);
+                const float val = mm_eval_exact(raw, r0, r1, r2, r3, t0, t1, t2, t3);
+                const bool v_fin = mm_is_finite(val);
+                cand_ok &= uint(v_fin);
+                if (v_fin &&
+                    (best_id == 0xffffffffu || val > best_val || (val == best_val && id < best_id))) {
+                    best_val = val;
+                    best_id = id;
+                }
+            }
+        }
+
+        threadgroup float tg_val[8];
+        threadgroup uint tg_id[8];
+        threadgroup uint tg_ok[8];
+        if (lid == 0u) {
+            tg_val[sg] = best_val;
+            tg_id[sg] = best_id;
+            tg_ok[sg] = cand_ok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float sh_best_val;
+        threadgroup uint sh_best_id;
+        threadgroup uint sh_cand_ok;
+        if (tid == 0u) {
+            float bv = tg_val[0];
+            uint bi = tg_id[0];
+            uint bo = tg_ok[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                bo &= tg_ok[s];
+                if (tg_id[s] != 0xffffffffu &&
+                    (bi == 0xffffffffu || tg_val[s] > bv || (tg_val[s] == bv && tg_id[s] < bi))) {
+                    bv = tg_val[s];
+                    bi = tg_id[s];
+                }
+            }
+            sh_best_val = bv;
+            sh_best_id = bi;
+            sh_cand_ok = bo;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float g_best_val = sh_best_val;
+        const uint g_best_id = sh_best_id;
+        const uint g_cand_ok = sh_cand_ok;
+
+        const uint g = tid;
+        const size_t g_idx = size_t(row) * 256ul + size_t(g);
+        const uint gf = g_finite[g_idx];
+        const float g_2nd = g_stats[g_idx * 2ul + 0ul];
+        const float g_min = g_stats[g_idx * 2ul + 1ul];
+        const float w_norm = group_w2_norm[g];
+
+        bool pruned = false;
+        if (gf != 0u && g_cand_ok != 0u && g_best_id != 0xffffffffu &&
+            tok_valid && e_fin && mm_fin && mm_is_finite(w_norm)) {
+            if (g_2nd < g_min) {
+                pruned = true;
+            } else {
+                const float delta_g = (sqrt(e_norm2) + 4.0e-18f) * w_norm * 1.0078125f;
+                if (mm_is_finite(delta_g)) {
+                    float a_lo = g_min - delta_g;
+                    float b_hi = g_2nd + delta_g;
+                    const float ab_pad = max(fabs(a_lo), fabs(b_hi)) * 1.0e-6f + 1.0e-7f;
+                    a_lo -= ab_pad;
+                    b_hi += ab_pad;
+                    const float ub_g = mm_interval_upper_bound(
+                        a_lo, b_hi, r0, r1, r2, r3, t0, t1, t2, t3);
+                    pruned = mm_is_finite(ub_g) && (g_best_val > ub_g);
+                }
+            }
+        }
+        const uint unpruned = pruned ? 0u : 1u;
+        unpruned_mask[size_t(w) * 256ul + size_t(g)] = unpruned;
+
+        const uint sg_unp = simd_sum(unpruned);
+        threadgroup uint tg_unp[8];
+        if (lid == 0u) tg_unp[sg] = sg_unp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint total_unp = 0u;
+            for (uint s = 0u; s < 8u; ++s) total_unp += tg_unp[s];
+            const size_t dst = size_t(w) * 4ul;
+            cand_winner[dst + 0u] = (g_cand_ok == 0u) ? 0u : (total_unp == 0u ? 1u : 2u);
+            cand_winner[dst + 1u] = (g_best_id == 0xffffffffu) ? 0u : g_best_id;
+            cand_winner[dst + 2u] = as_type<uint>(g_best_val);
+            cand_winner[dst + 3u] = total_unp;
+        }
+        )metal",
+        dspark_markov_metal_header(),
+        false);
+
+    static const auto part_kernel = vf::metal_kernel(
+        "vf_ernie55_markov_step_part",
+        {"base", "embed", "w2", "embed_idx", "row_idx",
+         "unpruned_mask", "ranges", "ts", "dims"},
+        {"p_max", "p_idx", "p_ok"},
+        R"metal(
+        const uint vocab = uint(dims[0]);
+        const uint rank = uint(dims[1]);
+        const uint base_stride = uint(dims[2]);
+        const int embed_rows = dims[3];
+        const uint chunk = threadgroup_position_in_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+
+        bool any_unpruned = false;
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            any_unpruned |= (unpruned_mask[size_t(l) * 256ul + size_t(chunk)] != 0u);
+        }
+        if (!any_unpruned) {
+            if (tid < uint(W_LANES)) {
+                const size_t dst = size_t(tid) * 256ul + size_t(chunk);
+                p_max[dst] = -INFINITY;
+                p_idx[dst] = 0xffffffffu;
+                p_ok[dst] = 1u;
+            }
+            return;
+        }
+
+        const uint begin = uint(size_t(chunk) * size_t(vocab) / 256u);
+        const uint end = uint(size_t(chunk + 1u) * size_t(vocab) / 256u);
+        const float r0 = float(ranges[0]);
+        const float r1 = float(ranges[1]);
+        const float r2 = float(ranges[2]);
+        const float r3 = float(ranges[3]);
+        const float t0 = float(ts[0]);
+        const float t1 = float(ts[1]);
+        const float t2 = float(ts[2]);
+        const float t3 = float(ts[3]);
+
+        const device bfloat16_t* e_ptrs[W_LANES];
+        const device float* b_ptrs[W_LANES];
+        float best_val[W_LANES];
+        uint best_id[W_LANES];
+        uint ok[W_LANES];
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            const int raw_tok = embed_idx[l];
+            const uint safe_tok = (raw_tok >= 0 && raw_tok < embed_rows) ? uint(raw_tok) : 0u;
+            e_ptrs[l] = embed + size_t(safe_tok) * size_t(rank);
+            b_ptrs[l] = base + size_t(uint(row_idx[l])) * size_t(base_stride);
+            best_val[l] = -INFINITY;
+            best_id[l] = 0xffffffffu;
+            ok[l] = 1u;
+        }
+
+        for (uint v = begin + sg; v < end; v += 8u) {
+            const device bfloat16_t* w_row = w2 + size_t(v) * size_t(rank);
+            float acc[W_LANES];
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) acc[l] = 0.0f;
+            for (uint k = lid * 4u; k < rank; k += 128u) {
+                const float4 wq = mm_read_bf16_quad(w_row + size_t(k));
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    acc[l] = mm_accumulate_quad(acc[l], mm_read_bf16_quad(e_ptrs[l] + size_t(k)), wq);
+                }
+            }
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                const float bias = simd_sum(acc[l]);
+                if (lid == 0u) {
+                    const float raw = mm_add2_exact(b_ptrs[l][size_t(v)], bias);
+                    const float val = mm_eval_exact(raw, r0, r1, r2, r3, t0, t1, t2, t3);
+                    const bool fin = mm_is_finite(val);
+                    ok[l] &= uint(fin);
+                    if (fin &&
+                        (best_id[l] == 0xffffffffu || val > best_val[l] ||
+                         (val == best_val[l] && v < best_id[l]))) {
+                        best_val[l] = val;
+                        best_id[l] = v;
+                    }
+                }
+            }
+        }
+
+        threadgroup float sm[8][W_LANES];
+        threadgroup uint sb[8][W_LANES];
+        threadgroup uint so[8][W_LANES];
+        if (lid == 0u) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                sm[sg][l] = best_val[l];
+                sb[sg][l] = best_id[l];
+                so[sg][l] = ok[l];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < uint(W_LANES)) {
+            const uint l = tid;
+            float bm = sm[0][l];
+            uint bi = sb[0][l];
+            uint bo = so[0][l];
+            for (uint s = 1u; s < 8u; ++s) {
+                bo &= so[s][l];
+                if (sb[s][l] != 0xffffffffu &&
+                    (bi == 0xffffffffu || sm[s][l] > bm || (sm[s][l] == bm && sb[s][l] < bi))) {
+                    bm = sm[s][l];
+                    bi = sb[s][l];
+                }
+            }
+            const size_t dst = size_t(l) * 256ul + size_t(chunk);
+            p_max[dst] = bm;
+            p_idx[dst] = bi;
+            p_ok[dst] = bo;
+        }
+        )metal",
+        dspark_markov_metal_header(),
+        false);
+
+    static const auto fin_kernel = vf::metal_kernel(
+        "vf_ernie55_markov_step_fin",
+        {"p_max", "p_idx", "p_ok", "cand_winner"},
+        {"readout", "next_tok"},
+        R"metal(
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const size_t base = size_t(lane) * 256ul;
+
+        float m = p_max[base + size_t(tid)];
+        uint bi = p_idx[base + size_t(tid)];
+        uint bo = p_ok[base + size_t(tid)];
+
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float om = simd_shuffle_down(m, off);
+            const uint ob = simd_shuffle_down(bi, off);
+            if (ob != 0xffffffffu && (bi == 0xffffffffu || om > m || (om == m && ob < bi))) {
+                m = om;
+                bi = ob;
+            }
+            bo &= simd_shuffle_down(bo, off);
+        }
+
+        threadgroup float sm[8];
+        threadgroup uint sb[8];
+        threadgroup uint so[8];
+        if (lid == 0u) {
+            sm[sg] = m;
+            sb[sg] = bi;
+            so[sg] = bo;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float bm = sm[0];
+            uint best = sb[0];
+            uint ok = so[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                ok &= so[s];
+                if (sb[s] != 0xffffffffu &&
+                    (best == 0xffffffffu || sm[s] > bm || (sm[s] == bm && sb[s] < best))) {
+                    bm = sm[s];
+                    best = sb[s];
+                }
+            }
+            const size_t c_off = size_t(lane) * 4ul;
+            const uint c_status = cand_winner[c_off + 0u];
+            if (c_status != 0u) {
+                const uint c_id = cand_winner[c_off + 1u];
+                const float c_val = as_type<float>(cand_winner[c_off + 2u]);
+                if (best == 0xffffffffu || c_val > bm || (c_val == bm && c_id < best)) {
+                    bm = c_val;
+                    best = c_id;
+                }
+            } else {
+                ok = 0u;
+            }
+            const uint out_id = (best == 0xffffffffu) ? 0u : best;
+            readout[size_t(lane) * 2ul + 0ul] = ok;
+            readout[size_t(lane) * 2ul + 1ul] = out_id;
+            next_tok[size_t(lane)] = (ok != 0u) ? int(out_id) : 0;
+        }
+        )metal",
+        "",
+        false);
+
+    const int32_t dims_buf[] = {
+        shortlist.vocab, shortlist.rank, shortlist.base_stride, embed_c.shape(0)};
+    Array dims_arr(dims_buf, {4}, mx::int32);
+    dspark_detail::markov_step_hits.fetch_add(1, std::memory_order_relaxed);
+
+    auto cand_out = cand_kernel(
+        {shortlist.base_logits, embed_c, w2_c, eidx_c, ridx_c,
+         shortlist.cand_ids, shortlist.g_stats, shortlist.g_finite, shortlist.group_w2_norm,
+         shortlist.ranges, shortlist.ts, dims_arr},
+        {{lanes, 4}, {lanes, 256}},
+        {mx::uint32, mx::uint32},
+        {256, lanes, 1},
+        {256, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+
+    auto parts = part_kernel(
+        {shortlist.base_logits, embed_c, w2_c, eidx_c, ridx_c,
+         cand_out[1], shortlist.ranges, shortlist.ts, dims_arr},
+        {{lanes, 256}, {lanes, 256}, {lanes, 256}},
+        {mx::float32, mx::uint32, mx::uint32},
+        {256 * 256, 1, 1},
+        {256, 1, 1},
+        {{"W_LANES", lanes}},
+        std::nullopt,
+        false,
+        {});
+
+    auto fin = fin_kernel(
+        {parts[0], parts[1], parts[2], cand_out[0]},
+        {{lanes, 2}, {lanes}},
+        {mx::uint32, mx::int32},
+        {256, lanes, 1},
+        {256, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+
+    return Ernie55MarkovStepResult{std::move(fin[0]), std::move(fin[1])};
 }
 
 // Concatenate target layer outputs in dspark_target_layer_ids order into [T, K * D] BF16.
@@ -1101,7 +1883,56 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         std::vector<Array> step_readouts;
         step_readouts.reserve(static_cast<size_t>(gamma));
 
+        const std::optional<Ernie55MarkovShortlist> shortlist =
+            (!keep_logits && apply_mm && w.markov_w2.format == WeightFormat::dense)
+                ? ernie55_markov_shortlist_init(base_logits, w.markov_w2.weight, *multimax)
+                : std::nullopt;
+        const bool direct_w1_t =
+            shortlist.has_value() && has_markov_w1_t && w.markov_w1_t->dtype() == mx::bfloat16;
+
         for (int j = 0; j < gamma; ++j) {
+            if (shortlist.has_value()) {
+                if (direct_w1_t) {
+                    dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                    if (eval_conf) {
+                        step_latents.push_back(mx::take(*w.markov_w1_t, prev_tok_gpu, 0));
+                    }
+                    const int32_t r_idx = j;
+                    auto step_res = ernie55_markov_step_fused(
+                        *shortlist, *w.markov_w1_t, w.markov_w2.weight,
+                        prev_tok_gpu, detail::make_int32_array(&r_idx, {1}));
+                    step_readouts.push_back(std::move(step_res.readout));
+                    if (j + 1 < gamma) {
+                        prev_tok_gpu = std::move(step_res.next_tok);
+                    }
+                } else {
+                    Array e_j(0.0f);
+                    if (has_markov_w1_t) {
+                        dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                        e_j = mx::take(*w.markov_w1_t, prev_tok_gpu, 0);
+                    } else {
+                        Array e_col = mx::take(w.markov_w1, prev_tok_gpu, 1);
+                        e_j = mx::transpose(e_col, {1, 0});
+                    }
+                    if (e_j.dtype() != mx::bfloat16) {
+                        e_j = mx::astype(e_j, mx::bfloat16);
+                    }
+                    if (eval_conf) {
+                        step_latents.push_back(e_j);
+                    }
+                    const int32_t zero_idx = 0;
+                    const int32_t r_idx = j;
+                    auto step_res = ernie55_markov_step_fused(
+                        *shortlist, e_j, w.markov_w2.weight,
+                        detail::make_int32_array(&zero_idx, {1}),
+                        detail::make_int32_array(&r_idx, {1}));
+                    step_readouts.push_back(std::move(step_res.readout));
+                    if (j + 1 < gamma) {
+                        prev_tok_gpu = std::move(step_res.next_tok);
+                    }
+                }
+                continue;
+            }
             Array e_j(0.0f);
             if (has_markov_w1_t) {
                 dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1472,6 +2303,13 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     }
 
     // 4. Batched greedy Markov recursion across draft positions j = 0 .. max_gamma - 1.
+    const std::optional<Ernie55MarkovShortlist> shortlist =
+        (!any_keep_logits && apply_mm && w.markov_w2.format == WeightFormat::dense)
+            ? ernie55_markov_shortlist_init(base_logits, w.markov_w2.weight, *multimax)
+            : std::nullopt;
+    const bool direct_w1_t =
+        shortlist.has_value() && has_markov_w1_t && w.markov_w1_t->dtype() == mx::bfloat16;
+
     std::vector<size_t> active_j(num_lanes);
     std::vector<int32_t> init_prev(num_lanes);
     for (size_t i = 0; i < num_lanes; ++i) {
@@ -1485,6 +2323,72 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
     for (int j = 0; j < max_gamma; ++j) {
         step_active_lanes.push_back(active_j);
         const int m_j = static_cast<int>(active_j.size());
+
+        if (shortlist.has_value() && m_j <= 4) {
+            std::vector<int32_t> row_idx(static_cast<size_t>(m_j));
+            for (int k = 0; k < m_j; ++k) {
+                row_idx[static_cast<size_t>(k)] = row_offs[active_j[static_cast<size_t>(k)]] + j;
+            }
+            Array row_idx_arr = detail::make_int32_array(row_idx.data(), {m_j});
+            Ernie55MarkovStepResult step_res{Array(0u), Array(0)};
+            if (direct_w1_t) {
+                dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                if (any_eval_conf) {
+                    step_latents.push_back(mx::take(*w.markov_w1_t, prev_tok_gpu, 0));
+                    for (const size_t lane_idx : active_j) {
+                        conf_row_order.push_back(row_offs[lane_idx] + j);
+                    }
+                }
+                step_res = ernie55_markov_step_fused(
+                    *shortlist, *w.markov_w1_t, w.markov_w2.weight, prev_tok_gpu, row_idx_arr);
+            } else {
+                Array e_j(0.0f);
+                if (has_markov_w1_t) {
+                    dspark_detail::markov_w1_t_hits.fetch_add(1, std::memory_order_relaxed);
+                    e_j = mx::take(*w.markov_w1_t, prev_tok_gpu, 0);
+                } else {
+                    Array e_col = mx::take(w.markov_w1, prev_tok_gpu, 1);
+                    e_j = mx::transpose(e_col, {1, 0});
+                }
+                if (e_j.dtype() != mx::bfloat16) {
+                    e_j = mx::astype(e_j, mx::bfloat16);
+                }
+                if (any_eval_conf) {
+                    step_latents.push_back(e_j);
+                    for (const size_t lane_idx : active_j) {
+                        conf_row_order.push_back(row_offs[lane_idx] + j);
+                    }
+                }
+                std::array<int32_t, 4> seq_idx = {0, 1, 2, 3};
+                step_res = ernie55_markov_step_fused(
+                    *shortlist, e_j, w.markov_w2.weight,
+                    detail::make_int32_array(seq_idx.data(), {m_j}), row_idx_arr);
+            }
+            step_readouts.push_back(std::move(step_res.readout));
+
+            if (j + 1 < max_gamma) {
+                std::vector<size_t> next_active;
+                std::vector<int32_t> keep_pos;
+                next_active.reserve(active_j.size());
+                keep_pos.reserve(active_j.size());
+                for (size_t k = 0; k < active_j.size(); ++k) {
+                    if (j + 1 < gammas[active_j[k]]) {
+                        next_active.push_back(active_j[k]);
+                        keep_pos.push_back(static_cast<int32_t>(k));
+                    }
+                }
+                if (next_active.size() == active_j.size()) {
+                    prev_tok_gpu = std::move(step_res.next_tok);
+                } else {
+                    const int m_next = static_cast<int>(next_active.size());
+                    prev_tok_gpu = mx::take(
+                        step_res.next_tok,
+                        detail::make_int32_array(keep_pos.data(), {m_next}), 0);
+                }
+                active_j = std::move(next_active);
+            }
+            continue;
+        }
 
         Array e_j(0.0f);
         if (has_markov_w1_t) {

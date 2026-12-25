@@ -3325,6 +3325,314 @@ void test_batch_propose_accepted_0_to_gamma_rollback_0ulp() {
     std::cout << "[PASS] test_batch_propose_accepted_0_to_gamma_rollback_0ulp\n";
 }
 
+// ---------------------------------------------------------------------------
+// Test 17: Markov Top-256 Piecewise-Quadratic MultiMax Shortlist & Guards
+// ---------------------------------------------------------------------------
+
+void test_markov_top256_shortlist_multimax_0ulp_and_guards() {
+    auto run_stock_step = [](const Array& base_logits,
+                             const Array& embed_table,
+                             const LinearWeight& markov_w2,
+                             const MultiMaxWeights& multimax,
+                             const Array& embed_idx,
+                             const Array& row_idx) {
+        Array e = mx::take(embed_table, embed_idx, 0);
+        if (e.dtype() != mx::bfloat16) {
+            e = mx::astype(e, mx::bfloat16);
+        }
+        Array bias = ernie55_linear(e, markov_w2, true, mx::float32);
+        Array row_base = mx::take(base_logits, row_idx, 0);
+        Array ro = dspark_add_multimax_readout(row_base, bias, multimax);
+        mx::eval(ro);
+        return ro;
+    };
+
+    const float r_real[4] = {15.625f, 15.9375f, 8.75f, 0.3671875f};
+    const float t_real[4] = {-0.1337890625f, 0.279296875f, -0.09765625f, -0.0301513671875f};
+    MultiMaxWeights mm_real;
+    mm_real.ranges = mx::astype(Array(r_real, {4}, mx::float32), mx::bfloat16);
+    mm_real.ts = mx::astype(Array(t_real, {4}, mx::float32), mx::bfloat16);
+
+    // 1. Mechanical Check 1: 1D flat offset() == 4u views on base_logits, markov_w1_t,
+    //    markov_w2, and multimax (ranges/ts), plus cache isolation across offsets.
+    {
+        constexpr int lanes = 4;
+        constexpr int vocab = 1027;
+        constexpr int rank = 256;
+
+        Array flat_base = make_f32({lanes * vocab + 4}, 9101u, 6.0f);
+        Array base_off = mx::reshape(mx::slice(flat_base, {1}, {1 + lanes * vocab}), {lanes, vocab});
+
+        Array flat_w1 = make_bf16({vocab * rank + 8}, 9102u, 0.15f);
+        Array w1_off = mx::reshape(mx::slice(flat_w1, {2}, {2 + vocab * rank}), {vocab, rank});
+
+        Array flat_w2 = make_bf16({vocab * rank + 8}, 9103u, 0.15f);
+        Array w2_off0 = mx::reshape(mx::slice(flat_w2, {0}, {vocab * rank}), {vocab, rank});
+        Array w2_off4 = mx::reshape(mx::slice(flat_w2, {2}, {2 + vocab * rank}), {vocab, rank});
+
+        Array flat_r = mx::concatenate({mx::zeros({2}, mx::bfloat16), mm_real.ranges, mx::zeros({2}, mx::bfloat16)}, 0);
+        Array flat_t = mx::concatenate({mx::zeros({2}, mx::bfloat16), mm_real.ts, mx::zeros({2}, mx::bfloat16)}, 0);
+        MultiMaxWeights mm_off;
+        mm_off.ranges = mx::slice(flat_r, {2}, {6});
+        mm_off.ts = mx::slice(flat_t, {2}, {6});
+
+        mx::eval(base_off, w1_off, w2_off0, w2_off4, mm_off.ranges, mm_off.ts);
+        check(base_off.flags().row_contiguous && base_off.offset() == 4u,
+              "markov_top256: base_off must be row_contiguous with offset()==4u");
+        check(w1_off.flags().row_contiguous && w1_off.offset() == 4u,
+              "markov_top256: w1_off must be row_contiguous with offset()==4u");
+        check(w2_off4.flags().row_contiguous && w2_off4.offset() == 4u,
+              "markov_top256: w2_off4 must be row_contiguous with offset()==4u");
+        check(mm_off.ranges.flags().row_contiguous && mm_off.ranges.offset() == 4u &&
+                  mm_off.ts.flags().row_contiguous && mm_off.ts.offset() == 4u,
+              "markov_top256: multimax views must be row_contiguous with offset()==4u");
+
+        // Prime group norm cache on offset()==0u, then verify offset()==4u computes distinct norms.
+        Array norms0 = ernie55_markov_group_row_norms(w2_off0);
+        Array norms4 = ernie55_markov_group_row_norms(w2_off4);
+        check(!bytes_equal_dspark(norms0, norms4),
+              "markov_top256: group norm cache must distinguish offset()==0u vs offset()==4u");
+
+        const int32_t e_idx_buf[4] = {13, 257, 619, 1026};
+        const int32_t r_idx_buf[4] = {0, 1, 2, 3};
+        Array e_idx = detail::make_int32_array(e_idx_buf, {4});
+        Array r_idx = detail::make_int32_array(r_idx_buf, {4});
+
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+        const uint64_t sh0 = dspark_markov_shortlist_hit_count();
+        const uint64_t st0 = dspark_markov_step_hit_count();
+        auto sl = ernie55_markov_shortlist_init(base_off, w2_off4, mm_off);
+        check(sl.has_value() && dspark_markov_shortlist_hit_count() == sh0 + 1u,
+              "markov_top256: expected shortlist hit on offset()==4u views");
+        auto got = ernie55_markov_step_fused(*sl, w1_off, w2_off4, e_idx, r_idx);
+        mx::eval(got.readout, got.next_tok);
+        check(dspark_markov_step_hit_count() == st0 + 1u,
+              "markov_top256: expected markov step hit on offset()==4u views");
+
+        Array ref = run_stock_step(base_off, w1_off, LinearWeight::make_dense(w2_off4), mm_off, e_idx, r_idx);
+        check(bytes_equal_dspark(got.readout, ref),
+              "markov_top256: offset()==4u views must match stock at 0-ULP");
+    }
+
+    // 2. Mechanical Check 2: Extreme high logits crossing t3 < 0 concave peak (l* ~= 21.58).
+    //    Includes both direct inversion (base=30 suppressed below base=21.5) and bias-induced
+    //    overtake where an omitted logit at base=24.0 is pulled down by negative bias toward
+    //    21.58 to beat the shortlist candidate.
+    {
+        constexpr int lanes = 4;
+        constexpr int vocab = 1024;
+        constexpr int rank = 256;
+        std::vector<float> base_buf(static_cast<size_t>(lanes) * vocab, -2.0f);
+        std::vector<float> w1_buf(static_cast<size_t>(vocab) * rank, 0.0f);
+        std::vector<float> w2_buf(static_cast<size_t>(vocab) * rank, 0.0f);
+
+        // Lane 0: base=30.0 (pushed down by t3<0) vs base=21.5 (near concave peak) in same group.
+        base_buf[0 * vocab + 10] = 30.0f;
+        base_buf[0 * vocab + 11] = 21.5f;
+        base_buf[0 * vocab + 500] = 28.0f;
+
+        // Lane 1: omitted token at base=24.5 gets negative bias -2.9 -> raw=21.6 beats candidate at 20.0.
+        base_buf[1 * vocab + 40] = 20.0f;   // group 10 candidate (f(20.0) > f(24.5))
+        base_buf[1 * vocab + 41] = 24.5f;   // omitted in group 10, pulled toward 21.58 by bias
+        for (int k = 0; k < rank; ++k) {
+            w1_buf[1 * rank + k] = 0.25f;
+            w2_buf[41 * rank + k] = -0.045f;  // dot ~= 256 * 0.25 * -0.045 = -2.88 -> raw ~= 21.62
+        }
+
+        // Lane 2: extreme high logits [20..35] spread across many groups.
+        for (int v = 0; v < vocab; ++v) {
+            base_buf[2 * vocab + v] = 20.0f + 15.0f * static_cast<float>(v % 31) / 30.0f;
+        }
+        // Lane 3: all-equal vocabulary logits -> lowest-ID tie-break (id == 0).
+        for (int v = 0; v < vocab; ++v) {
+            base_buf[3 * vocab + v] = 21.5f;
+        }
+
+        Array base_arr(base_buf.data(), {lanes, vocab}, mx::float32);
+        Array w1_arr = mx::astype(Array(w1_buf.data(), {vocab, rank}, mx::float32), mx::bfloat16);
+        Array w2_arr = mx::astype(Array(w2_buf.data(), {vocab, rank}, mx::float32), mx::bfloat16);
+        const int32_t e_idx_buf[4] = {0, 1, 2, 3};
+        const int32_t r_idx_buf[4] = {0, 1, 2, 3};
+        Array e_idx = detail::make_int32_array(e_idx_buf, {4});
+        Array r_idx = detail::make_int32_array(r_idx_buf, {4});
+
+        ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+        auto sl = ernie55_markov_shortlist_init(base_arr, w2_arr, mm_real);
+        check(sl.has_value(), "markov_top256: concave t3<0 shortlist init failed");
+        auto got = ernie55_markov_step_fused(*sl, w1_arr, w2_arr, e_idx, r_idx);
+        mx::eval(got.readout);
+        Array ref = run_stock_step(base_arr, w1_arr, LinearWeight::make_dense(w2_arr), mm_real, e_idx, r_idx);
+        check(bytes_equal_dspark(got.readout, ref),
+              "markov_top256: concave t3<0 overtake & tie-break must match stock at 0-ULP");
+
+        const uint32_t* gp = got.readout.data<uint32_t>();
+        check(gp[0] == 1u && gp[1] == 11u, "markov_top256: lane 0 concave peak winner must be 11");
+        check(gp[2] == 1u && gp[3] == 41u, "markov_top256: lane 1 bias-pulled concave winner must be 41");
+        check(gp[6] == 1u && gp[7] == 0u, "markov_top256: lane 3 all-equal tie-break must pick 0");
+    }
+
+    // 3. Mechanical Check 3: Cross-lane qNaN / +-Inf / subnormal / -0.0f isolation,
+    //    plus rank=16 and vocab=256 (1 element/group) boundary coverage.
+    for (int rank : {16, 256}) {
+        for (int vocab : {256, 1027}) {
+            constexpr int lanes = 4;
+            std::mt19937 rng(9200u + static_cast<uint32_t>(rank + vocab));
+            std::uniform_real_distribution<float> bdist(-6.0f, 12.0f);
+            std::vector<float> base_buf(static_cast<size_t>(lanes) * static_cast<size_t>(vocab));
+            for (float& v : base_buf) v = bdist(rng);
+            // Inject subnormal and -0.0f in clean lanes, qNaN and +-Inf in lane 1.
+            uint32_t sub_bits = 0x00000001u;
+            float sub_f32 = 0.0f;
+            std::memcpy(&sub_f32, &sub_bits, sizeof(float));
+            base_buf[0 * vocab + 3] = sub_f32;
+            base_buf[2 * vocab + 7] = -0.0f;
+            base_buf[1 * vocab + (vocab - 1)] = std::numeric_limits<float>::quiet_NaN();
+            base_buf[1 * vocab + 5] = std::numeric_limits<float>::infinity();
+            base_buf[1 * vocab + 9] = -std::numeric_limits<float>::infinity();
+
+            Array base_arr(base_buf.data(), {lanes, vocab}, mx::float32);
+            Array w1_arr = make_bf16({vocab, rank}, 9210u + static_cast<uint32_t>(rank), 0.12f);
+            Array w2_arr = make_bf16({vocab, rank}, 9220u + static_cast<uint32_t>(vocab), 0.12f);
+            const int32_t e_idx_buf[4] = {0, 1, 2, 3};
+            const int32_t r_idx_buf[4] = {0, 1, 2, 3};
+            Array e_idx = detail::make_int32_array(e_idx_buf, {4});
+            Array r_idx = detail::make_int32_array(r_idx_buf, {4});
+
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+            auto sl = ernie55_markov_shortlist_init(base_arr, w2_arr, mm_real);
+            check(sl.has_value(), "markov_top256: rank/vocab boundary shortlist init failed");
+            auto got = ernie55_markov_step_fused(*sl, w1_arr, w2_arr, e_idx, r_idx);
+            mx::eval(got.readout);
+            Array ref = run_stock_step(base_arr, w1_arr, LinearWeight::make_dense(w2_arr), mm_real, e_idx, r_idx);
+            check(bytes_equal_dspark(got.readout, ref),
+                  "markov_top256: cross-lane qNaN/Inf/subnormal isolation must match stock at 0-ULP");
+
+            const uint32_t* gp = got.readout.data<uint32_t>();
+            check(gp[0] == 1u && gp[2] == 0u && gp[4] == 1u && gp[6] == 1u,
+                  "markov_top256: only poisoned lane 1 may fail finiteness");
+        }
+    }
+
+    // 4. Mechanical Check 4: Production propose_dspark_block (W=1) and
+    //    propose_dspark_block_batch (W=2..4, eval_confidence=true/false) + CPU / !apply_mm / keep_logits guards.
+    {
+        auto f = make_fixture(9300u, true);
+        // Use vocab >= 256 so production propose_dspark_block/_batch activate the 256-group shortlist.
+        f.cfg.vocab_size = 512;
+        f.cfg.validate();
+        f.embed_tokens = make_bf16({f.cfg.vocab_size, f.cfg.hidden_size}, 9301u, 0.4f);
+        f.lm_head = make_dense_linear(f.cfg.vocab_size, f.cfg.hidden_size, 9302u, 0.25f);
+        f.dspark.markov_w1 = make_bf16({f.cfg.dspark_markov_rank, f.cfg.vocab_size}, 9303u, 0.2f);
+        f.dspark.markov_w1_t.reset();
+        f.dspark.markov_w2 = make_dense_linear(f.cfg.vocab_size, f.cfg.dspark_markov_rank, 9304u, 0.2f);
+        f.dspark.finish_weights();
+        const auto& cfg = f.cfg;
+        const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+        std::vector<Ernie55DsparkState> states;
+        for (int i = 0; i < 4; ++i) {
+            states.emplace_back(cfg);
+            commit_context(cfg, f.dspark, states.back(),
+                           make_bf16({10 + i * 2, cap_dim}, 9310u + static_cast<uint32_t>(i), 0.25f),
+                           0, true);
+        }
+
+        for (bool eval_conf : {false, true}) {
+            DsparkProposeOptions opts;
+            opts.gamma = 3;
+            opts.exact_lanes = true;
+            opts.eval_confidence = eval_conf;
+
+            DsparkProposal w1_fast, w1_ref;
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+                const uint64_t sh0 = dspark_markov_shortlist_hit_count();
+                const uint64_t st0 = dspark_markov_step_hit_count();
+                w1_fast = propose_dspark_block(
+                    cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 17u, opts);
+                check(dspark_markov_shortlist_hit_count() == sh0 + 1u &&
+                          dspark_markov_step_hit_count() == st0 + 3u,
+                      "markov_top256: W=1 propose_dspark_block must hit shortlist + 3 steps");
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_MARKOV_TOP256", "0");
+                w1_ref = propose_dspark_block(
+                    cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 17u, opts);
+            }
+            check(w1_fast.draft_tokens == w1_ref.draft_tokens &&
+                      w1_fast.confidence_logits == w1_ref.confidence_logits,
+                  "markov_top256: W=1 propose_dspark_block must match ENV=0 at 0-ULP");
+
+            std::array<DsparkProposeLane, 4> lanes = {
+                DsparkProposeLane{&states[0], 17u, opts},
+                DsparkProposeLane{&states[1], 31u, opts},
+                DsparkProposeLane{&states[2], 63u, opts},
+                DsparkProposeLane{&states[3], 127u, opts},
+            };
+            std::vector<DsparkProposal> w4_fast, w4_ref;
+            {
+                ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+                const uint64_t sh0 = dspark_markov_shortlist_hit_count();
+                const uint64_t st0 = dspark_markov_step_hit_count();
+                w4_fast = propose_dspark_block_batch(
+                    cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, lanes);
+                check(dspark_markov_shortlist_hit_count() == sh0 + 1u &&
+                          dspark_markov_step_hit_count() == st0 + 3u,
+                      "markov_top256: W=4 propose_dspark_block_batch must hit shortlist + 3 steps");
+            }
+            {
+                ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_MARKOV_TOP256", "0");
+                w4_ref = propose_dspark_block_batch(
+                    cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, lanes);
+            }
+            for (size_t i = 0; i < 4; ++i) {
+                check(w4_fast[i].draft_tokens == w4_ref[i].draft_tokens &&
+                          w4_fast[i].confidence_logits == w4_ref[i].confidence_logits,
+                      "markov_top256: W=4 propose_dspark_block_batch must match ENV=0 at 0-ULP");
+            }
+        }
+
+        // Guard: !apply_mm (multimax == nullptr) and keep_logits must not hit shortlist.
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_MARKOV_TOP256", "1");
+            const uint64_t sh0 = dspark_markov_shortlist_hit_count();
+            DsparkProposeOptions opts;
+            opts.gamma = 2;
+            opts.exact_lanes = true;
+            opts.eval_confidence = false;
+            auto p_nomm = propose_dspark_block(
+                cfg, f.dspark, f.embed_tokens, f.lm_head, nullptr, states[0], 17u, opts);
+            check(dspark_markov_shortlist_hit_count() == sh0 && p_nomm.draft_tokens.size() == 2,
+                  "markov_top256: multimax==nullptr must bypass shortlist");
+
+            opts.return_step_logits = true;
+            auto p_keep = propose_dspark_block(
+                cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, states[0], 17u, opts);
+            check(dspark_markov_shortlist_hit_count() == sh0 && p_keep.step_logits.has_value(),
+                  "markov_top256: return_step_logits must bypass shortlist");
+        }
+
+        // Guard: CPU device must bypass shortlist cleanly.
+        {
+            const auto prev_dev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            try {
+                const uint64_t sh0 = dspark_markov_shortlist_hit_count();
+                auto sl_cpu = ernie55_markov_shortlist_init(
+                    make_f32({2, 256}, 9350u, 2.0f), f.dspark.markov_w2.weight, f.multimax);
+                check(!sl_cpu.has_value() && dspark_markov_shortlist_hit_count() == sh0,
+                      "markov_top256: CPU device must return nullopt without incrementing hit count");
+                mx::set_default_device(prev_dev);
+            } catch (...) {
+                mx::set_default_device(prev_dev);
+                throw;
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_markov_top256_shortlist_multimax_0ulp_and_guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3345,6 +3653,7 @@ int main() {
         test_batch_propose_mixed_batch_and_stop_0ulp();
         test_batch_propose_nan_inf_isolation_and_guards();
         test_batch_propose_accepted_0_to_gamma_rollback_0ulp();
+        test_markov_top256_shortlist_multimax_0ulp_and_guards();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {
