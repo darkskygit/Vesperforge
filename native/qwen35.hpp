@@ -559,6 +559,7 @@ inline Array full_attention(const Weights& weights, const std::string& name, con
 inline thread_local uint64_t swiglu_kernel_calls = 0;
 inline thread_local uint64_t gdn_norm_gate_kernel_calls = 0;
 inline thread_local uint64_t full_gate_kernel_calls = 0;
+inline thread_local uint64_t full_gate_lanes_kernel_calls = 0;
 
 inline bool env_flag(const char* name, bool default_value) {
     const auto* setting = std::getenv(name);
@@ -672,6 +673,213 @@ inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows
         return full_gate_kernel(sdpa_head_major, qg_rows);
     }
     return full_gate_stock(sdpa_head_major, qg_rows);
+}
+
+inline Array full_gate_lanes_kernel(std::span<const Array> att_lanes, const Array& qg_rows,
+                                    bool head_major, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qwen35_full_attn_gate_lanes_bf16",
+        {"att0", "att1", "att2", "att3", "qg", "lane_meta"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        constexpr uint QH = 24u, HD = 256u, VW = QH * HD;
+        const uint d4 = thread_position_in_grid.x;
+        const uint h = thread_position_in_grid.y;
+        const uint r = thread_position_in_grid.z;
+        const uint d = d4 * 4u;
+        const uint total_rows = uint(lane_meta[13]);
+        if (d >= HD || h >= QH || r >= total_rows) return;
+
+        const uint e0 = uint(lane_meta[0]);
+        const uint e1 = uint(lane_meta[1]);
+        const uint e2 = uint(lane_meta[2]);
+        uint w = 0u;
+        uint local_r = r;
+        if (r >= e2) {
+            w = 3u;
+            local_r = r - e2;
+        } else if (r >= e1) {
+            w = 2u;
+            local_r = r - e1;
+        } else if (r >= e0) {
+            w = 1u;
+            local_r = r - e0;
+        }
+
+        const size_t att_off = size_t(h) * size_t(uint(lane_meta[4u + w]))
+                             + size_t(local_r) * size_t(uint(lane_meta[8u + w]))
+                             + size_t(d);
+        const device bfloat16_t* att_ptr =
+            (w == 0u) ? att0 : ((w == 1u) ? att1 : ((w == 2u) ? att2 : att3));
+        const packed_bfloat4 a = *(const device packed_bfloat4*)(att_ptr + att_off);
+        const size_t qg_off = size_t(r) * size_t(uint(lane_meta[12]))
+                            + size_t(h) * (2u * HD) + HD + size_t(d);
+        const packed_bfloat4 g = *(const device packed_bfloat4*)(qg + qg_off);
+
+        packed_bfloat4 res;
+        for (uint i = 0u; i < 4u; ++i) {
+            const bfloat16_t gi = g[i];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
+            const bfloat16_t s = static_cast<bfloat16_t>((gi < bfloat16_t(0)) ? sy : 1 - sy);
+            res[i] = static_cast<bfloat16_t>(a[i] * s);
+        }
+        const size_t out_off = size_t(r) * VW + size_t(h) * HD + size_t(d);
+        *(device packed_bfloat4*)(out + out_off) = res;
+        )metal");
+
+    const size_t width = att_lanes.size();
+    std::array<int32_t, 16> meta{};
+    int32_t cum_rows = 0;
+    std::vector<Array> att_c;
+    att_c.reserve(qwen27_pair_sdpa::max_lanes);
+    for (size_t w = 0; w < qwen27_pair_sdpa::max_lanes; ++w) {
+        const size_t idx = std::min(w, width - 1);
+        const Array& src = att_lanes[idx];
+        const int32_t lane_rows = head_major ? src.shape(1) : src.shape(0);
+        if (w < width) {
+            cum_rows += lane_rows;
+            att_c.push_back(mx::contiguous(src, false, stream));
+        } else {
+            att_c.push_back(att_c[0]);
+        }
+        meta[w] = cum_rows;
+        meta[4 + w] = head_major ? (lane_rows * head_dim) : head_dim;
+        meta[8 + w] = head_major ? head_dim : (query_heads * head_dim);
+    }
+    meta[12] = 2 * query_width;
+    meta[13] = cum_rows;
+    meta[14] = static_cast<int32_t>(width);
+    meta[15] = 0;
+
+    auto qg_c = mx::contiguous(qg_rows, false, stream);
+    Array lane_meta(meta.data(), {16}, mx::int32);
+    return kernel({att_c[0], att_c[1], att_c[2], att_c[3], qg_c, lane_meta},
+                  {{cum_rows, query_width}}, {mx::bfloat16},
+                  {head_dim / 4, query_heads, cum_rows}, {head_dim / 4, 1, 1},
+                  {}, std::nullopt, false, stream)[0];
+}
+
+// Set VESPERFORGE_QWEN35_BATCH_FULL_GATE=0 to select per-lane full_gate_output and concatenate.
+inline bool full_gate_lanes_available() {
+    if (!env_flag("VESPERFORGE_QWEN35_BATCH_FULL_GATE", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr std::array<int, 4> lane_rows{1, 3, 2, 4};
+        constexpr int total_rows = 10;
+        auto keys = mx::random::split(mx::random::key(0x7177676cu), 5);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        std::vector<Array> att_hm;
+        std::vector<Array> att_rm;
+        att_hm.reserve(4);
+        att_rm.reserve(4);
+        for (int w = 0; w < 4; ++w) {
+            auto hm = mx::astype(
+                mx::random::normal({query_heads, lane_rows[w], head_dim}, mx::float32,
+                                   0.f, 1.5f, k(w), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto rm = mx::contiguous(mx::transpose(hm, {1, 0, 2}, probe_stream), false, probe_stream);
+            att_hm.push_back(std::move(hm));
+            att_rm.push_back(std::move(rm));
+        }
+        auto qg = mx::astype(
+            mx::random::normal({total_rows, 2 * query_width}, mx::float32,
+                               0.f, 3.0f, k(4), probe_stream),
+            mx::bfloat16, probe_stream);
+        std::vector<Array> to_eval = {qg};
+        for (int w = 0; w < 4; ++w) {
+            to_eval.push_back(att_hm[w]);
+            to_eval.push_back(att_rm[w]);
+        }
+        mx::eval(to_eval);
+
+        std::vector<Array> ref_parts;
+        ref_parts.reserve(4);
+        int off = 0;
+        for (int w = 0; w < 4; ++w) {
+            auto qg_w = mx::slice(qg, {off, 0}, {off + lane_rows[w], 2 * query_width}, probe_stream);
+            ref_parts.push_back(full_gate_stock(att_hm[w], qg_w, probe_stream));
+            off += lane_rows[w];
+        }
+        auto expected = mx::concatenate(std::move(ref_parts), 0, probe_stream);
+        auto actual_hm = full_gate_lanes_kernel(att_hm, qg, true, probe_stream);
+        auto actual_rm = full_gate_lanes_kernel(att_rm, qg, false, probe_stream);
+        const bool ok_hm = mx::array_equal(mx::view(actual_hm, mx::uint16, probe_stream),
+                                           mx::view(expected, mx::uint16, probe_stream),
+                                           probe_stream)
+                               .item<bool>();
+        const bool ok_rm = mx::array_equal(mx::view(actual_rm, mx::uint16, probe_stream),
+                                           mx::view(expected, mx::uint16, probe_stream),
+                                           probe_stream)
+                               .item<bool>();
+        passed = ok_hm && ok_rm;
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline void prewarm_full_gate_lanes() {
+    (void)full_gate_lanes_available();
+}
+
+inline Array full_gate_output_lanes(std::span<const Array> att_lanes, const Array& qg_rows,
+                                    bool head_major = true) {
+    const size_t width = att_lanes.size();
+    bool valid = width >= 2 && width <= qwen27_pair_sdpa::max_lanes &&
+        qg_rows.dtype() == mx::bfloat16 && qg_rows.ndim() == 2 &&
+        qg_rows.shape(1) == 2 * query_width && full_gate_lanes_available();
+    int total_rows = 0;
+    if (valid) {
+        for (size_t w = 0; w < width; ++w) {
+            const auto& att = att_lanes[w];
+            if (att.dtype() != mx::bfloat16 || att.ndim() != 3 || att.shape(2) != head_dim) {
+                valid = false;
+                break;
+            }
+            const int heads = head_major ? att.shape(0) : att.shape(1);
+            const int lane_rows = head_major ? att.shape(1) : att.shape(0);
+            if (heads != query_heads || lane_rows <= 0) {
+                valid = false;
+                break;
+            }
+            total_rows += lane_rows;
+        }
+        if (total_rows != qg_rows.shape(0)) {
+            valid = false;
+        }
+    }
+    if (valid) {
+        ++full_gate_lanes_kernel_calls;
+        return full_gate_lanes_kernel(att_lanes, qg_rows, head_major);
+    }
+    std::vector<Array> states;
+    states.reserve(width);
+    int off = 0;
+    for (size_t w = 0; w < width; ++w) {
+        const auto& att = att_lanes[w];
+        const int lane_rows = head_major ? att.shape(1) : att.shape(0);
+        auto qg_w = mx::slice(qg_rows, {off, 0}, {off + lane_rows, qg_rows.shape(1)});
+        auto att_hm = head_major ? att : mx::transpose(att, {1, 0, 2});
+        states.push_back(full_gate_output(att_hm, qg_w));
+        off += lane_rows;
+    }
+    return states.size() == 1 ? std::move(states[0]) : mx::concatenate(std::move(states), 0);
 }
 
 inline Array swiglu_stock(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
@@ -1027,11 +1235,14 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
     const auto name = prefix + ".self_attn";
     const auto projected = full_inputs(weights, name, input, exact_lanes);
     const int width = static_cast<int>(lanes.size());
-    if (width >= 1 && width <= qwen27_pair_sdpa::max_lanes &&
+    const bool use_nax_sdpa = width >= 1 && width <= qwen27_pair_sdpa::max_lanes &&
         precision::current().phase == precision::Phase::decode &&
         precision::current().has(precision::c_verify_nax_sdpa) &&
         qwen27_pair_sdpa::nax_available() &&
-        projected.qg.dtype() == mx::bfloat16) {
+        projected.qg.dtype() == mx::bfloat16;
+    const bool gate_lanes_ok = width >= 2 && width <= qwen27_pair_sdpa::max_lanes &&
+        projected.qg.dtype() == mx::bfloat16 && full_gate_lanes_available();
+    if (use_nax_sdpa || gate_lanes_ok) {
         std::array<int32_t, qwen27_pair_sdpa::max_lanes * 3> pos_buf{};
         for (int i = 0; i < width; ++i) {
             pos_buf[3 * i] = lanes[i].position;
@@ -1041,8 +1252,6 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
         const Array positions(pos_buf.data(), {width, 3}, mx::int32);
         auto [q, k_hm] = full_qk_norm_rope(
             weights, name, projected.qg, projected.k, positions, rotary, false);
-        auto v = mx::reshape(projected.v, {width, kv_heads, head_dim});
-        auto v_hm = mx::transpose(v, {1, 0, 2});
 
         std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
         std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{};
@@ -1052,31 +1261,46 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
             pasts[n] = cache.length;
             append_kv(cache.keys, mx::slice(k_hm, {0, n, 0}, {kv_heads, n + 1, head_dim}),
                       pasts[n], cache.max_capacity);
-            append_kv(cache.values, mx::slice(v_hm, {0, n, 0}, {kv_heads, n + 1, head_dim}),
+            auto v_lane = mx::reshape(
+                mx::slice(projected.v, {n, 0}, {n + 1, kv_heads * head_dim}),
+                {1, kv_heads, head_dim});
+            append_kv(cache.values, mx::transpose(v_lane, {1, 0, 2}),
                       pasts[n], cache.max_capacity);
             cache.length = pasts[n] + 1;
             ks[n] = &*cache.keys;
             vs[n] = &*cache.values;
         }
-        if (auto fused = qwen27_pair_sdpa::attend_gated_nax_batch(
-                q, projected.qg, {ks.data(), lanes.size()}, {vs.data(), lanes.size()},
-                {pasts.data(), lanes.size()}, 1)) {
-            ++shared_attention_layers[1];
-            return weights.linear(*fused, name + ".o_proj", exact_lanes);
+        if (use_nax_sdpa) {
+            if (auto fused = qwen27_pair_sdpa::attend_gated_nax_batch(
+                    q, projected.qg, {ks.data(), lanes.size()}, {vs.data(), lanes.size()},
+                    {pasts.data(), lanes.size()}, 1)) {
+                ++shared_attention_layers[1];
+                return weights.linear(*fused, name + ".o_proj", exact_lanes);
+            }
         }
+        std::vector<Array> attended_lanes;
+        attended_lanes.reserve(width);
         for (int n = 0; n < width; ++n) {
             auto& cache = *lanes[n].cache;
             const int end = pasts[n] + 1;
             auto q_lane = mx::slice(q, {n, 0, 0}, {n + 1, query_heads, head_dim});
-            auto qg_lane = mx::slice(projected.qg, {n, 0}, {n + 1, 2 * query_width});
             auto k_lane = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, end, head_dim});
             auto v_lane = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, end, head_dim});
             auto attended = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(q_lane, {1, 0, 2}), 0), mx::expand_dims(k_lane, 0),
                 mx::expand_dims(v_lane, 0), 1.0f / 16.0f, -1, "");
-            states.push_back(full_gate_output(mx::squeeze(attended, 0), qg_lane));
+            attended_lanes.push_back(mx::squeeze(attended, 0));
         }
         ++shared_attention_layers[1];
+        if (gate_lanes_ok) {
+            return weights.linear(
+                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/true),
+                name + ".o_proj", exact_lanes);
+        }
+        for (int n = 0; n < width; ++n) {
+            auto qg_lane = mx::slice(projected.qg, {n, 0}, {n + 1, 2 * query_width});
+            states.push_back(full_gate_output(attended_lanes[n], qg_lane));
+        }
         return weights.linear(mx::concatenate(std::move(states), 0), name + ".o_proj", exact_lanes);
     }
     for (int i = 0; i < width; ++i) {
@@ -1112,6 +1336,79 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
         }
     } else {
         const auto projected = full_inputs(weights, name, input);
+        bool can_batch_full = lanes.size() >= 2 && lanes.size() <= qwen27_pair_sdpa::max_lanes &&
+            projected.qg.dtype() == mx::bfloat16 && full_gate_lanes_available();
+        int total_rows = 0;
+        if (can_batch_full) {
+            for (const auto& lane : lanes) {
+                if (lane.positions.ndim() != 2 || lane.positions.shape(1) != 3 ||
+                    lane.positions.shape(0) <= 0) {
+                    can_batch_full = false;
+                    break;
+                }
+                total_rows += lane.positions.shape(0);
+            }
+            if (total_rows != projected.qg.shape(0)) {
+                can_batch_full = false;
+            }
+        }
+        if (can_batch_full) {
+            std::vector<Array> pos_parts;
+            pos_parts.reserve(lanes.size());
+            for (const auto& lane : lanes) {
+                pos_parts.push_back(lane.positions);
+            }
+            auto all_positions = mx::concatenate(std::move(pos_parts), 0);
+            auto [q_all, k_hm_all] = full_qk_norm_rope(
+                weights, name, projected.qg, projected.k, all_positions, rotary, false);
+            std::vector<Array> attended_lanes;
+            attended_lanes.reserve(lanes.size());
+            for (const auto& lane : lanes) {
+                const int rows = lane.positions.shape(0);
+                auto& cache = *lane.cache;
+                const int past = cache.length;
+                auto q_lane = mx::slice(q_all, {offset, 0, 0},
+                                        {offset + rows, query_heads, head_dim});
+                auto k_slice = mx::slice(k_hm_all, {0, offset, 0},
+                                         {kv_heads, offset + rows, head_dim});
+                auto k = append_kv(cache.keys, k_slice, past, cache.max_capacity);
+                if (rows > 8 && cache.values) {
+                    constexpr int tile_rows = 32;
+                    const int end = k.shape(1);
+                    const int padding = (tile_rows - end % tile_rows) % tile_rows;
+                    if (padding > 0 && cache.values->shape(1) - end >= padding &&
+                        cache.keys->shape(1) - end >= padding &&
+                        qwen27_pair_sdpa::nax_available() &&
+                        (mx::result_type(q_lane, k, *cache.values) != mx::float32 ||
+                         mx::env::enable_tf32())) {
+                        const auto zeros = mx::zeros({kv_heads, padding, head_dim},
+                                                     cache.values->dtype());
+                        cache.values = mx::slice_update(*cache.values, zeros, {0, end, 0},
+                                                        {kv_heads, end + padding, head_dim});
+                    }
+                }
+                auto v_slice = mx::slice(projected.v, {offset, 0},
+                                         {offset + rows, kv_heads * head_dim});
+                auto v_lane = mx::reshape(v_slice, {rows, kv_heads, head_dim});
+                auto v = append_kv(cache.values, mx::transpose(v_lane, {1, 0, 2}),
+                                   past, cache.max_capacity);
+                cache.length += rows;
+
+                const bool short_fused_available =
+                    rows <= 32 / (query_heads / kv_heads) || k.shape(1) >= 128;
+                const bool force_fused = rows > 1 && mx::default_device() == mx::Device::gpu &&
+                    (rows > 8 || short_fused_available);
+                auto attended = mx::fast::scaled_dot_product_attention(
+                    mx::expand_dims(mx::transpose(q_lane, {1, 0, 2}), 0),
+                    mx::expand_dims(k, 0), mx::expand_dims(v, 0),
+                    1.0f / 16.0f, -1, rows == 1 ? "" : "causal", {}, {}, force_fused);
+                attended_lanes.push_back(mx::squeeze(attended, 0));
+                offset += rows;
+            }
+            return weights.linear(
+                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/true),
+                name + ".o_proj");
+        }
         for (const auto& lane : lanes) {
             const int rows = lane.positions.shape(0);
             states.push_back(full_state(weights, name, projected.segment(offset, rows),

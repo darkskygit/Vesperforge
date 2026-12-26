@@ -464,13 +464,15 @@ void test_all_five_entry_points() {
         assert_bit_exact(*got_c1.keys, *ref_c1.keys, "full_state_rows_batch lane1 keys");
     }
 
-    // (e) batch_attention (full attention, 2 decode lanes of 1 row each, exact per-lane vs NAX batched)
+    // (e) batch_attention (full attention, 2 decode lanes of 1 row each, exact batched vs NAX batched)
     for (bool use_nax_sdpa : {false, true}) {
         vf::precision::Context ctx;
         ctx.phase = vf::precision::Phase::decode;
         ctx.plan = use_nax_sdpa ? vf::precision::c_verify_nax_sdpa : vf::precision::exact;
         vf::precision::Scope scope(ctx);
-        const bool expect_batched = use_nax_sdpa && vf::qwen27_pair_sdpa::nax_available();
+        const bool expect_batched =
+            (use_nax_sdpa && vf::qwen27_pair_sdpa::nax_available()) ||
+            q35::full_gate_lanes_available();
         const uint64_t expected_calls = expect_batched ? 1u : 2u;
         auto x = mx::astype(
             mx::random::normal({2, 64}, mx::float32, 0.0f, 1.0f, mx::random::key(440u)),
@@ -495,13 +497,28 @@ void test_all_five_entry_points() {
                                             got_lanes, rotary, /*exact_lanes=*/true);
             mx::eval(out, *got_c0.keys, *got_c1.keys);
             check_true(q35::qk_norm_rope_kernel_calls == expected_calls,
-                       expect_batched ? "batch_attention NAX batched branch must report exact 1 call"
+                       expect_batched ? "batch_attention batched branch must report exact 1 call"
                                       : "batch_attention per-lane branch must report exact 2 calls");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "batch_attention out");
         assert_bit_exact(*got_c0.keys, *ref_c0.keys, "batch_attention lane0 keys");
         assert_bit_exact(*got_c1.keys, *ref_c1.keys, "batch_attention lane1 keys");
+        if (!use_nax_sdpa) {
+            q35::Cache fb_c0, fb_c1;
+            std::array<q35::AttentionLane, 2> fb_lanes = {{{&fb_c0, 64}, {&fb_c1, 71}}};
+            EnvGuard gate_off("VESPERFORGE_QWEN35_BATCH_FULL_GATE", "0");
+            EnvGuard on("VESPERFORGE_QWEN35_FUSED_QK_ROPE", nullptr);
+            q35::qk_norm_rope_kernel_calls = 0;
+            auto fb_out = q35::batch_attention(weights, kLayerPrefix, /*linear=*/false, x,
+                                               fb_lanes, rotary, /*exact_lanes=*/true);
+            mx::eval(fb_out, *fb_c0.keys, *fb_c1.keys);
+            check_true(q35::qk_norm_rope_kernel_calls == 2u,
+                       "batch_attention exact ENV=0 fallback must report exact 2 calls");
+            assert_bit_exact(fb_out, ref_out, "batch_attention exact ENV=0 fallback out");
+            assert_bit_exact(*fb_c0.keys, *ref_c0.keys, "batch_attention exact ENV=0 lane0 keys");
+            assert_bit_exact(*fb_c1.keys, *ref_c1.keys, "batch_attention exact ENV=0 lane1 keys");
+        }
         std::printf("    batch_attention(%s): branch=%s calls=%llu\n",
                     use_nax_sdpa ? "c_verify_nax_sdpa" : "exact",
                     expect_batched ? "batched-1" : "per-lane-2",

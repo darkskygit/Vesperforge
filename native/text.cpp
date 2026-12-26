@@ -7967,7 +7967,8 @@ void prewarm_qwen27_decode(const Model& model) {
     const RestoreWarmupCounters restore(
         row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
         attention_detail::multi_qmv::counts, fast_hot_weight_calls, dense_stock_m4_projection_calls,
-        verify_device_readouts, qwen35::qk_norm_rope_kernel_calls);
+        verify_device_readouts, qwen35::qk_norm_rope_kernel_calls,
+        qwen35::full_gate_lanes_kernel_calls);
     try {
         precision::Context context;
         context.phase = precision::Phase::decode;
@@ -8077,6 +8078,7 @@ void prewarm_qwen27_decode(const Model& model) {
                 mx::zeros({2, 3}, mx::int32), model.rotary, false);
             roots.push_back(q);
             roots.push_back(k);
+            qwen35::prewarm_full_gate_lanes();
         }
         // An append updates the KV buffer in place, or copies it first while a finished step still
         // holds it. MLX copies buffers below 64 rows, which only a short context limit allocates,
