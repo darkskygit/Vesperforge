@@ -700,6 +700,19 @@ inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
     return mx::astype(routed_out + s_f32, mx::bfloat16);
 }
 
+inline std::atomic<uint64_t> bailing_fp8_swiglu_dispatches{0};
+
+inline Array project_fp8_swiglu(const Array& x, const LinearWeight& packed,
+                                 const std::array<const LinearWeight*, 2>& parts,
+                                 float limit, bool exact_lanes) {
+    if (bailing_fused_ops_enabled() && fp8_block_swiglu_supported(x, packed)) {
+        bailing_fp8_swiglu_dispatches.fetch_add(1, std::memory_order_relaxed);
+        return fp8_block_swiglu_metal(x, packed, limit);
+    }
+    auto [gate, up] = project_fp8_parts(x, packed, parts, exact_lanes);
+    return clip_swiglu(gate, up, limit);
+}
+
 inline bool shared_down_native_bf16(const Array& s_act, const LinearWeight& w, bool exact_lanes) {
     if (mx::default_device() != mx::Device::gpu) {
         return false;
@@ -728,9 +741,8 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
     Array r_down = moe_expert_project(x, w, route.expert_ids, routed_limit, exact_lanes);
 
     // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
-    auto [s_gate, s_up] = project_fp8_parts(
-        x, w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up}, exact_lanes);
-    Array s_act = clip_swiglu(s_gate, s_up, shared_limit);
+    Array s_act = project_fp8_swiglu(
+        x, w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up}, shared_limit, exact_lanes);
     const mx::Dtype shared_down_dtype =
         (fast_epilogue && bailing_fused_ops_enabled() &&
          shared_down_native_bf16(s_act, w.shared_down, exact_lanes))

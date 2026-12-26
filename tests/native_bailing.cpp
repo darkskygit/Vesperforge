@@ -3071,6 +3071,98 @@ struct ScopedEnv {
     }
 };
 
+void test_fp8_shared_swiglu() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    fused.set("1");
+    std::mt19937 rng(147);
+    constexpr int d = 2560;
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto dispatched = [] { return bailing_fp8_swiglu_dispatches.load(std::memory_order_relaxed); };
+    const auto same_bits = [](const Array& a, const Array& b) {
+        mx::eval(a, b);
+        return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+               std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+    const auto make_packed = [](int width, int input) {
+        const int blocks = (input + kFp8BlockSize - 1) / kFp8BlockSize;
+        std::vector<uint8_t> bytes(static_cast<size_t>(2 * width) * input);
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>(0x30u + (i * 17u + i / 127u) % 16u);
+        }
+        return LinearWeight::make_fp8_block(
+            Array(bytes.data(), {2 * width, input}),
+            mx::full({2 * width / kFp8BlockSize, blocks}, 0.125f));
+    };
+    const LinearWeight empty;
+    const std::array<const LinearWeight*, 2> parts{&empty, &empty};
+    const auto baseline = [&](const Array& x, const LinearWeight& packed, float limit) {
+        auto [gate, up] = project_fp8_parts(x, packed, parts, true);
+        return clip_swiglu(gate, up, limit);
+    };
+    for (const int width : {768, 1280, 2048}) {
+        const auto packed = make_packed(width, d);
+        for (const int rows : {1, 2, 4, 8}) {
+            const Array input = rand_bf16({rows, d}, rng, 1.0f);
+            const Array storage = mx::concatenate(
+                {mx::zeros({2}, mx::bfloat16), mx::reshape(input, {rows * d})});
+            mx::eval(storage);
+            const Array x = mx::reshape(mx::slice(storage, {2}, {2 + rows * d}), {rows, d});
+            mx::eval(x);
+            check(x.flags().row_contiguous && x.offset() == 4 &&
+                      (reinterpret_cast<uintptr_t>(x.data<void>()) % 16) == 4,
+                  "FP8 SwiGLU input must be a row-contiguous 4-byte offset view");
+            for (const float limit : {0.0f, 5.0f, 7.0f, 10.0f}) {
+                const auto before = dispatched();
+                const Array actual = project_fp8_swiglu(x, packed, parts, limit, true);
+                check(dispatched() == before + 1, "packed SwiGLU must dispatch");
+                check(same_bits(actual, baseline(x, packed, limit)), "packed SwiGLU must be bit-exact");
+            }
+        }
+    }
+
+    const auto packed = make_packed(1280, d);
+    const Array clean = rand_bf16({4, d}, rng, 1.0f);
+    const float special[] = {std::numeric_limits<float>::quiet_NaN(), inf, -inf};
+    const Array poisoned = mx::slice_update(clean, mx::astype(Array(special, {3, 1}), mx::bfloat16),
+                                            {0, 0}, {3, 1});
+    for (const float limit : {0.0f, 10.0f}) {
+        const Array actual = project_fp8_swiglu(poisoned, packed, parts, limit, true);
+        check(same_bits(actual, baseline(poisoned, packed, limit)),
+              "packed SwiGLU must preserve NaN and signed infinity behavior");
+        check(same_bits(mx::slice(actual, {3, 0}, {4, 1280}),
+                        project_fp8_swiglu(mx::slice(clean, {3, 0}, {4, d}), packed, parts, limit, true)),
+              "packed SwiGLU must isolate the clean row");
+    }
+
+    const auto before = dispatched();
+    const auto too_wide = make_packed(2176, d);
+    check(same_bits(project_fp8_swiglu(clean, too_wide, parts, 10.0f, true),
+                    baseline(clean, too_wide, 10.0f)) && dispatched() == before,
+          "packed SwiGLU must fall back above width 2048");
+    fused.set("0");
+    check(same_bits(project_fp8_swiglu(clean, packed, parts, 10.0f, true),
+                    baseline(clean, packed, 10.0f)) && dispatched() == before,
+          "packed SwiGLU must fall back with fused ops disabled");
+    fused.set("1");
+    mx::set_default_device(mx::Device::cpu);
+    check(same_bits(project_fp8_swiglu(clean, packed, parts, 10.0f, true),
+                    baseline(clean, packed, 10.0f)) && dispatched() == before,
+          "packed SwiGLU must fall back on CPU");
+    mx::set_default_device(mx::Device::gpu);
+
+    BailingModel model(BailingV3Config::mini_air());
+    model.layers.back().moe.emplace();
+    model.layers.back().moe->shared_gate_up = make_packed(1280, model.config.hidden_size);
+    const Array warm_input = mx::zeros({1, model.config.hidden_size}, mx::bfloat16);
+    check(fp8_block_swiglu_supported(warm_input, model.layers.back().moe->shared_gate_up),
+          "prewarm fixture must exercise the packed SwiGLU kernel");
+    prewarm_decode(model);
+    mx::synchronize();
+    check(dispatched() == before, "prewarm must preserve the packed SwiGLU dispatch count");
+    std::cout << "PASS test_fp8_shared_swiglu\n";
+}
+
 void test_yarn_rope_strided_zero_copy_parity() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cout << "SKIP test_yarn_rope_strided_zero_copy_parity (non-GPU default device)\n";
@@ -5370,6 +5462,7 @@ int main(int argc, char** argv) {
     test_moe_weighted_sum_fused_parity();
     test_kda_fused_prework_recurrence_parity();
     test_bailing_fused_ops_parity();
+    test_fp8_shared_swiglu();
     test_yarn_rope_strided_zero_copy_parity();
     test_moe_weighted_sum_vec4_guards();
     test_mtp_dual_rmsnorm_concat_and_kv_prep();

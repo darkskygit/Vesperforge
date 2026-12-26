@@ -950,6 +950,24 @@ void prewarm_decode(const BailingModel& model) {
     const PauseKvPackDispatchCounter pause_kv_pack;
     try {
         const auto& cfg = model.config;
+        if (bailing_fused_ops_enabled()) {
+            const Array x = mx::zeros({1, cfg.hidden_size}, mx::bfloat16);
+            const auto prewarm_shared = [&](const MoeLayerWeights& w) {
+                if (!fp8_block_swiglu_supported(x, w.shared_gate_up)) return false;
+                // All decode row counts share a pipeline. Compile it without recording a request dispatch.
+                mx::eval(fp8_block_swiglu_metal(x, w.shared_gate_up, 0.0f));
+                return true;
+            };
+            bool warmed = false;
+            for (const auto& layer : model.layers) {
+                if (layer.moe && prewarm_shared(*layer.moe)) {
+                    warmed = true;
+                    break;
+                }
+            }
+            if (!warmed && model.mtp) prewarm_shared(model.mtp->moe);
+        }
+
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
         Array norm = mx::zeros({cfg.kv_lora_rank}, mx::bfloat16);
         mx::eval(kv_a, norm);

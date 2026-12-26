@@ -284,7 +284,7 @@ inline const std::string fp8_projection_header = std::string(fp8_decode_source) 
 // Each SIMD lane owns four adjacent K elements and reuses their weights
 // across input rows without changing any one row's reduction.
 inline const std::string fp8_rows_header = fp8_projection_header + R"metal(
-        template <int ROWS, int SG, int RPS, bool VECTOR, bool FULL_BLOCKS, bool FULL_ROWS, typename T,
+        template <int ROWS, int SG, int RPS, bool VECTOR, bool FULL_BLOCKS, bool FULL_ROWS, typename T, bool PAIRED = false,
                   typename X, typename W, typename S, typename Write>
         inline void fp8_rows(X x, W w, S scales, threadgroup ushort4* tile, int m_rows, int n_out,
                              int k_in, int kb, int first, int group, int lid, int sg, Write write) {
@@ -299,9 +299,9 @@ inline const std::string fp8_rows_header = fp8_projection_header + R"metal(
         const int safe_row0 = min(row_base, n_out - 1);
         const size_t s_base = size_t(safe_row0 / 128) * size_t(kb);
 
-        float acc[RPS][ROWS];
+        float acc[PAIRED ? 2 : RPS][ROWS];
         #pragma unroll
-        for (int r = 0; r < RPS; ++r) {
+        for (int r = 0; r < (PAIRED ? 2 : RPS); ++r) {
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 acc[r][m] = 0.0f;
@@ -329,7 +329,20 @@ inline const std::string fp8_rows_header = fp8_projection_header + R"metal(
                 }
                 if (any_valid && (FULL_BLOCKS || k < end)) {
                     const float s256 = scale * 256.0f;
-                    if constexpr (RPS == 1) {
+                    if constexpr (PAIRED) {
+                        const int up_row = safe_row0 + n_out;
+                        const float up_s256 = scales[size_t(up_row / 128) * kb + b] * 256.0f;
+                        const float4 gate = fp8_quad(w + size_t(safe_row0) * k_in_sz + k);
+                        const float4 up = fp8_quad(w + size_t(up_row) * k_in_sz + k);
+                        #pragma unroll
+                        for (int m = 0; m < ROWS; ++m) {
+                            const float4 input = staged
+                                ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
+                                : read_quad(x + size_t(m) * k_in_sz + k);
+                            acc[0][m] += accumulate_quad(0.0f, input, gate) * s256;
+                            acc[1][m] += accumulate_quad(0.0f, input, up) * up_s256;
+                        }
+                    } else if constexpr (RPS == 1) {
                         const float4 weight = fp8_quad(w + size_t(safe_row0) * k_in_sz + k);
                         #pragma unroll
                         for (int m = 0; m < ROWS; ++m) {
@@ -397,15 +410,24 @@ inline const std::string fp8_rows_header = fp8_projection_header + R"metal(
             }
         }
         if (!any_valid) return;
-        #pragma unroll
-        for (int r = 0; r < RPS; ++r) {
-            const int row = row_base + r;
-            if (row < n_out) {
-                #pragma unroll
-                for (int m = 0; m < ROWS; ++m) {
-                    if (m < count) {
-                        const float total = simd_sum(acc[r][m]);
-                        if (lid == 0) write(row, first + m, total);
+        if constexpr (PAIRED) {
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const float gate = simd_sum(acc[0][m]);
+                const float up = simd_sum(acc[1][m]);
+                if (lid == 0) write(row_base, m, gate, up);
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < RPS; ++r) {
+                const int row = row_base + r;
+                if (row < n_out) {
+                    #pragma unroll
+                    for (int m = 0; m < ROWS; ++m) {
+                        if (m < count) {
+                            const float total = simd_sum(acc[r][m]);
+                            if (lid == 0) write(row, first + m, total);
+                        }
                     }
                 }
             }
@@ -523,6 +545,18 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8, const Arr
                                     mx::Dtype out_dtype = mx::bfloat16, int parts = 1) {
     return fp8_block_project_metal(x, w_u8, scale_inv, out_dtype, parts, 0)[0];
 }
+
+inline constexpr char bailing_clip_swiglu_source[] = R"metal(
+        inline bfloat16_t vf_bailing_clip_swiglu(float gate, float up, float limit) {
+            #pragma clang fp contract(off)
+            float act = gate * vf_bailing_sigmoid_f32(gate);
+            if (limit > 0.0f) {
+                act = metal::isnan(act) ? act : (act > limit ? limit : act);
+                up = metal::isnan(up) ? up : (up < -limit ? -limit : (up > limit ? limit : up));
+            }
+            return bfloat16_t(act * up);
+        }
+)metal";
 
 inline std::array<Array, 2> fp8_block_split2_metal(const Array& x, const Array& w_u8,
                                                   const Array& scale_inv, int first_width) {
@@ -1477,6 +1511,48 @@ std::array<Array, N> project_fp8_parts(const Array& x, const LinearWeight& packe
         return std::array{mx::squeeze(mx::slice(out, {static_cast<int>(I), 0, 0},
                                                   {static_cast<int>(I) + 1, x.shape(0), width}), 0)...};
     }(std::make_index_sequence<N>{});
+}
+
+inline bool fp8_block_swiglu_supported(const Array& x, const LinearWeight& packed) {
+    return mx::default_device() == mx::Device::gpu &&
+           packed.format == WeightFormat::fp8_block_128 && packed.out_dim > 0 &&
+           packed.out_dim / 2 <= 2048 && packed.out_dim % (2 * kFp8BlockSize) == 0 &&
+           x.ndim() == 2 &&
+           x.shape(0) >= 1 && x.shape(0) <= 8 && x.shape(1) == packed.in_dim &&
+           packed.in_dim >= 8 && packed.in_dim % 4 == 0 && x.dtype() == mx::bfloat16 &&
+           packed.scales.size() >= 8;
+}
+
+inline Array fp8_block_swiglu_metal(const Array& x, const LinearWeight& packed, float limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_fp8_block_swiglu", {"x", "w", "scales", "dims", "params"}, {"y"},
+        R"metal(
+        const int m_rows = dims[0];
+        const int count = m_rows;
+        const int width = dims[1];
+        const int k_in = dims[2];
+        const int kb = dims[3];
+        const int lid = int(thread_index_in_simdgroup);
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int group = int(threadgroup_position_in_grid.y);
+        threadgroup ushort4 tile[2 * 8 * 32];
+        const auto write = [&](int row, int m, float gate, float up) {
+            y[size_t(m) * width + row] = vf_bailing_clip_swiglu(
+                float(bfloat16_t(gate)), float(bfloat16_t(up)), params[0]);
+        };
+        )metal" + select_unrolled(1, 8, "fp8_rows",
+                                  ", 8, 1, true, FULL_BLOCKS, true, bfloat16_t, true",
+                                  "x, w, scales, tile, m_rows, width, k_in, kb, 0, group, lid, sg, write"),
+        fp8_rows_header + bailing_sigmoid_source + bailing_clip_swiglu_source);
+    const int rows = x.shape(0);
+    const int width = packed.out_dim / 2;
+    const int groups = rows >= 4 ? 8 : 4;
+    const int32_t dims[8] = {rows, width, packed.in_dim, packed.scales.shape(1)};
+    const float params[8] = {limit};
+    return kernel({x, packed.weight, packed.scales, Array(dims, {8}), Array(params, {8})},
+                  {{rows, width}}, {mx::bfloat16}, {32, width, 1}, {32, groups, 1},
+                  {{"FULL_BLOCKS", packed.in_dim % 128 == 0}},
+                  std::nullopt, false, mx::Device::gpu)[0];
 }
 
 // Contiguous 3D expert weight bank [num_experts, out_dim, in_dim].
