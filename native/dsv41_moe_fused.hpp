@@ -1592,13 +1592,17 @@ inline bool moe_lut_enabled() {
 // Production shapes measured against the unsorted gather_qmm path.
 inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool rotated) {
     const bool wide = rows == 129 || rows == 160 || rows == 192 || rows == 224 || rows == kMaxPrefillRows;
+    const bool compact_tail = rows >= 129 && rows <= kMaxPrefillRows;
     if (w13.group_size != w2.group_size) {
         return false;
     }
     if (w13.mode == QuantMode::mxfp4) {
-        return wide && !rotated && w2.bits == 4;
+        return compact_tail && !rotated && w2.bits == 4;
     }
     if (w13.group_size == 64) {
+        if (compact_tail && !rotated && w13.bits == w2.bits && (w2.bits == 2 || w2.bits == 3)) {
+            return true;
+        }
         return wide && ((w13.bits == w2.bits &&
             (w13.bits == 2 || w13.bits == 3 || w13.bits == 4 ||
              (!rotated && (w13.bits == 5 || w13.bits == 6 || w13.bits == 8)))) ||
@@ -1608,11 +1612,11 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
         return false;
     }
     if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
-        return wide;
+        return compact_tail;
     }
     const bool shared_rows = rows == 4 || rows == 16 || rows == 32 || rows == 64 || rows == 128;
     if (w13.group_size == 32 && w13.bits == 3 && w2.bits == 4) {
-        return shared_rows || wide;
+        return shared_rows || wide || (compact_tail && rows <= 192);
     }
     if (w13.bits != w2.bits) {
         return false;

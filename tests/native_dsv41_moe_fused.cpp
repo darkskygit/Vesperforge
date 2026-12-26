@@ -1728,6 +1728,143 @@ void run_generalized_affine_zero_ulp_suite() {
     std::printf("PASS [generalized_affine_zero_ulp]: 4/5/6/8-bit x g32/g64/g128 W=1,4,8,20 + extreme isolation + qNaN pool + lazy slice 0-ULP\n");
 }
 
+void run_measured_extension_suite() {
+    namespace ds = vf::dsv41;
+    namespace fused = ds::moe_fused;
+    using vf::QuantMode;
+    struct Bank {
+        QuantMode mode;
+        int group, gate, down, last;
+    };
+    constexpr Bank banks[] = {
+        {QuantMode::mxfp4, 32, 4, 4, 255},
+        {QuantMode::affine, 64, 2, 2, 255},
+        {QuantMode::affine, 64, 3, 3, 255},
+        {QuantMode::affine, 32, 4, 6, 255},
+        {QuantMode::affine, 32, 3, 4, 192},
+    };
+
+    // Compare dispatch with the prior admission table across every supported bank and width.
+    constexpr auto base_admitted = [](int rows, fused::W13Layout w13, int down, bool rotated) {
+        const bool wide = rows == 129 || rows == 160 || rows == 192 || rows == 224 || rows == 255;
+        if (w13.mode == QuantMode::mxfp4) return wide && !rotated && w13.group_size == 32 &&
+                                                 w13.bits == 4 && down == 4;
+        if (w13.group_size == 64) {
+            return wide && ((w13.bits == 2 && down == 3) || (w13.bits == down &&
+                (down == 2 || down == 3 || down == 4 || (!rotated && (down == 5 || down == 6 || down == 8)))));
+        }
+        if (rotated) return false;
+        const bool shared = rows == 4 || rows == 16 || rows == 32 || rows == 64 || rows == 128;
+        if (w13.group_size == 32 && w13.bits == 4 && down == 6) return wide;
+        if (w13.group_size == 32 && w13.bits == 3 && down == 4) return shared || wide;
+        if (w13.bits != down) return false;
+        const bool tail = w13.group_size == 32 ? wide : rows == 255;
+        if (down == 2) return shared || tail || rows == 2 || rows == 8;
+        return down == 3 && (shared || tail || rows == 8 ||
+                             (w13.group_size == 32 && (rows == 1 || rows == 2)));
+    };
+    for (const auto mode : {QuantMode::affine, QuantMode::mxfp4}) {
+        for (const int group : {32, 64, 128}) for (const int gate : {2, 3, 4, 5, 6, 8}) {
+            if (mode == QuantMode::mxfp4 && (group != 32 || gate != 4)) continue;
+            for (const int down : {2, 3, 4, 5, 6, 8}) for (const bool rotated : {false, true}) {
+                const fused::W13Layout w13{mode, gate, group};
+                for (int rows = 0; rows <= 256; ++rows) {
+                    const bool added = std::ranges::any_of(banks, [&](const Bank& bank) {
+                        return !rotated && mode == bank.mode && group == bank.group && gate == bank.gate &&
+                            down == bank.down && rows >= 129 && rows <= bank.last;
+                    });
+                    require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
+                                 (added || base_admitted(rows, w13, down, rotated)),
+                                 "measured MoE width admission changed outside the qualified bands");
+                }
+            }
+        }
+    }
+
+    constexpr int experts = 384, hidden = 5120, inter = 2304, topk = 6;
+    constexpr float limit = 10.0f;
+    const std::string ep = "layer.ffn.experts";
+    for (const auto& bank_shape : banks) {
+        const bool mxfp4 = bank_shape.mode == QuantMode::mxfp4;
+        const int group = bank_shape.group;
+        vf::Weights weights;
+        for (const auto& [suffix, out, in, bits, seed] : std::array{
+                 std::tuple{".w1", inter, hidden, bank_shape.gate, 480u},
+                 std::tuple{".w3", inter, hidden, bank_shape.gate, 490u},
+                 std::tuple{".w2", hidden, inter, bank_shape.down, 500u}}) {
+            const auto key = ep + suffix;
+            const mx::Shape wshape{experts, out, in * bits / 32};
+            const int words = experts * out * (in * bits / 32);
+            auto padded = mx::random::bits({words + 1}, 4, mx::random::key(seed));
+            mx::eval(padded);
+            auto packed = mx::reshape(mx::slice(padded, {1}, {words + 1}), wshape);
+            const mx::Shape sshape{experts, out, in / group};
+            auto scales = mxfp4 ? make_e8m0_scales(sshape, seed + 1, 120, 125)
+                                : make_sb_bf16(sshape, seed + 1);
+            mx::eval(packed, scales);
+            require_true(packed.offset() == 4 && packed.flags().row_contiguous,
+                         "expected a row-contiguous expert bank at a 4-byte offset");
+            weights.tensors.emplace(key + ".weight", std::move(packed));
+            weights.tensors.emplace(key + ".scales", std::move(scales));
+            if (!mxfp4) {
+                auto biases = make_sb_bf16(sshape, seed + 2);
+                mx::eval(biases);
+                weights.tensors.emplace(key + ".biases", std::move(biases));
+            }
+            weights.overrides.emplace(key, vf::Quant{group, bits});
+            weights.modes.emplace(key, bank_shape.mode);
+            mx::synchronize();
+            mx::clear_cache();
+        }
+        for (const auto& [first, last] : std::array{
+                 std::pair{129, 160}, std::pair{161, 192}, std::pair{193, 224}, std::pair{225, 255}}) {
+            if (last > bank_shape.last) break;
+            const int middle = (first + last) / 2;
+            for (const int rows : {first, middle, last}) {
+                const auto tag = "measured_extension_g" + std::to_string(group) + "_b" +
+                    std::to_string(bank_shape.gate) + "_" + std::to_string(bank_shape.down) + "_R" +
+                    std::to_string(rows);
+                const auto x = make_distinct_lanes_bf16(rows, hidden, 550 + rows);
+                const auto [ids, sw] = ds::sort_moe_routes(make_unsorted_routes(
+                    rows, topk, experts, OverlapKind::partial_random, 560 + rows));
+                const auto project = [&](const array& input) {
+                    const auto before = fused::w2_compact_calls;
+                    auto got = fused::project_routed(input, ids, sw, weights, ep, limit);
+                    require_true(got.has_value() && (mxfp4 || fused::w2_compact_calls == before + 1),
+                                 tag + " must use compact expert projections");
+                    return *got;
+                };
+                const auto expanded = mx::expand_dims(mx::expand_dims(x, 1), 2);
+                const auto gate = weights.expert(expanded, ids, ep + ".w1");
+                const auto up = weights.expert(expanded, ids, ep + ".w3");
+                auto act = mx::astype(mx::multiply(ds::swiglu_clamped(gate, up, limit),
+                                                  mx::expand_dims(mx::expand_dims(sw, -1), -1)), mx::bfloat16);
+                const auto ref = mx::squeeze(weights.expert(act, ids, ep + ".w2"), 2);
+                const auto got = project(x);
+                require_memcmp_bf16(ref, got, tag);
+                if (rows == middle) {
+                    mx::eval(x);
+                    std::vector<mx::bfloat16_t> values(x.data<mx::bfloat16_t>(),
+                                                      x.data<mx::bfloat16_t>() + x.size());
+                    values[hidden] = mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN());
+                    values[2 * hidden] = mx::bfloat16_t(std::numeric_limits<float>::infinity());
+                    values[3 * hidden] = mx::bfloat16_t(-std::numeric_limits<float>::infinity());
+                    const auto poisoned = project(array(values.data(), {rows, hidden}, mx::bfloat16));
+                    for (const auto& [lo, hi] : {std::pair{0, 1}, std::pair{4, rows}}) {
+                        require_memcmp_bf16(mx::slice(got, {lo, 0, 0}, {hi, topk, hidden}),
+                                            mx::slice(poisoned, {lo, 0, 0}, {hi, topk, hidden}),
+                                            tag + "_nonfinite_isolation");
+                    }
+                }
+            }
+        }
+        weights.tensors.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::printf("PASS [measured_extension]: admission, GPU 0-ULP, 4-byte offsets and nonfinite isolation\n");
+}
+
 void run_cold_dram_mxfp4_bench() {
     constexpr int num_experts = 128;
     constexpr int hidden = 5120;
@@ -1979,6 +2116,7 @@ int main(int argc, char** argv) {
         run_mxfp4_zero_ulp_suite();
         run_generalized_affine_zero_ulp_suite();
         test_seg_nax_compact_bm32_parity();
+        run_measured_extension_suite();
         // Keep production matrix dimensions for each expert while bounding local memory.
         const int experts = full_experts ? 384 : 16 * 6;
         run_production_type_suite("prod_type22_lim7", 2, 2, 7.0f, experts);
