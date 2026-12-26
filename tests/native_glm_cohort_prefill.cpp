@@ -456,6 +456,286 @@ void test_mla() {
     check(differences == 0, "C4 merged MLA changed the output or the caches");
 }
 
+// ---------------------------------------------------------------- C4b MLA transpose+join & k_norm
+
+void test_mla_join() {
+    using namespace glm53;
+    auto make_offset4 = [](const Array& src, const mx::Shape& shape) {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({2}, mx::bfloat16), flat}, 0);
+        mx::eval(cat);
+        Array sliced = mx::reshape(mx::slice(cat, {2}, {2 + static_cast<int>(src.size())}), shape);
+        mx::eval(sliced);
+        check(sliced.flags().row_contiguous, "mla_join offset4 view must stay row_contiguous");
+        check(sliced.offset() == 4u, "mla_join offset4 view must have offset() == 4u");
+        check(reinterpret_cast<uintptr_t>(sliced.data<uint8_t>()) % 16u == 4u,
+              "mla_join offset4 view must satisfy uintptr_t % 16u == 4u");
+        return sliced;
+    };
+    auto stock_join = [](const std::vector<Array>& lanes) {
+        std::vector<Array> parts;
+        parts.reserve(lanes.size());
+        for (const auto& lane : lanes) {
+            parts.push_back(mx::reshape(mx::transpose(lane, {1, 0, 2}),
+                                        {lane.shape(1), lane.shape(0) * lane.shape(2)}));
+        }
+        return cohort::join(std::move(parts));
+    };
+
+    // 1. Parity across W=1..6, ragged rows, FULL_VEC8=true (d=192) and FULL_VEC8=false (d=12).
+    for (int d : {12, q_dim}) {
+        const int h = (d == q_dim) ? heads : 8;
+        for (int n_lanes : {1, 2, 3, 4, 5, 6}) {
+            std::vector<Array> lanes;
+            lanes.reserve(static_cast<size_t>(n_lanes));
+            for (int l = 0; l < n_lanes; ++l) {
+                lanes.push_back(random_array({h, 3 + l * 2, d}, 700 + d + l));
+            }
+            mx::eval(lanes);
+            auto ref = stock_join(lanes);
+            const uint64_t calls_before = cohort::mla_counts.transpose_join_calls;
+            auto got = cohort::mla_transpose_join_lanes(lanes);
+            mx::eval(ref, got);
+            const uint64_t expected_delta =
+                (n_lanes < 2) ? 0u : (n_lanes <= 4 ? 1u : (n_lanes == 5 ? 1u : 2u));
+            check(cohort::mla_counts.transpose_join_calls - calls_before == expected_delta,
+                  "mla_join dispatch count mismatch");
+            check(count_differences(got, ref) == 0, "mla_join parity mismatch");
+        }
+    }
+
+    // 2. True 4B 1D flat slice alignment check (offset() == 4u && ptr % 16 == 4u).
+    for (int d : {12, q_dim}) {
+        const int h = (d == q_dim) ? 8 : 4;
+        std::vector<Array> aligned_lanes, offset4_lanes;
+        for (int l = 0; l < 4; ++l) {
+            auto a = random_array({h, 4 + l, d}, 800 + d + l);
+            mx::eval(a);
+            aligned_lanes.push_back(a);
+            offset4_lanes.push_back(make_offset4(a, {h, 4 + l, d}));
+        }
+        auto ref = stock_join(aligned_lanes);
+        const uint64_t c0 = cohort::mla_counts.transpose_join_calls;
+        auto got = cohort::mla_transpose_join_lanes(offset4_lanes);
+        mx::eval(ref, got);
+        check(cohort::mla_counts.transpose_join_calls == c0 + 1,
+              "mla_join offset4 must take Metal kernel");
+        check(count_differences(got, ref) == 0, "mla_join offset4 0-ULP mismatch");
+    }
+
+    // 3. Cross-lane non-finite isolation: poison lane 1 with qNaN, +/-Inf, -0.0, subnormals.
+    {
+        constexpr int h = 4, d = 16;
+        std::vector<Array> lanes;
+        for (int l = 0; l < 4; ++l) {
+            lanes.push_back(random_array({h, 3, d}, 900 + l));
+        }
+        std::vector<uint16_t> poison_bits(static_cast<size_t>(h * 3 * d));
+        const uint16_t specials[6] = {
+            0x7fc0u, // qNaN
+            0x7f80u, // +Inf
+            0xff80u, // -Inf
+            0x8000u, // -0.0
+            0x0001u, // min positive subnormal
+            0x8001u, // min negative subnormal
+        };
+        for (size_t i = 0; i < poison_bits.size(); ++i) {
+            poison_bits[i] = specials[i % 6];
+        }
+        lanes[1] = mx::view(Array(poison_bits.data(), {h, 3, d}, mx::uint16), mx::bfloat16);
+        mx::eval(lanes);
+        auto ref = stock_join(lanes);
+        auto got = cohort::mla_transpose_join_lanes(lanes);
+        mx::eval(ref, got);
+        check(count_differences(got, ref) == 0, "mla_join non-finite bit preservation failed");
+        // Verify clean lanes (0, 2, 3) have zero NaN/Inf contamination.
+        for (int clean_row_start : {0, 6, 9}) {
+            auto slice_got = cohort::leading_rows(got, clean_row_start, clean_row_start + 3);
+            auto slice_ref = cohort::leading_rows(ref, clean_row_start, clean_row_start + 3);
+            mx::eval(slice_got, slice_ref);
+            check(count_differences(slice_got, slice_ref) == 0,
+                  "mla_join clean lane contaminated by lane 1 qNaN");
+        }
+    }
+
+    // 4. Dynamic ENV=0 escape valve, CPU ScopedDevice fallback, and negative shape guards.
+    {
+        std::vector<Array> lanes;
+        for (int l = 0; l < 4; ++l) {
+            lanes.push_back(random_array({4, 3, 16}, 950 + l));
+        }
+        mx::eval(lanes);
+        auto ref = stock_join(lanes);
+        mx::eval(ref);
+        {
+            setenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN", "0", 1);
+            const uint64_t c0 = cohort::mla_counts.transpose_join_calls;
+            auto got = cohort::mla_transpose_join_lanes(lanes);
+            mx::eval(got);
+            unsetenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN");
+            check(cohort::mla_counts.transpose_join_calls == c0,
+                  "VESPERFORGE_GLM_PREFILL_MLA_JOIN=0 must bypass kernel");
+            check(count_differences(got, ref) == 0, "mla_join ENV=0 0-ULP mismatch");
+        }
+        {
+            mx::Device prev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            const uint64_t c0 = cohort::mla_counts.transpose_join_calls;
+            auto got = cohort::mla_transpose_join_lanes(lanes);
+            mx::eval(got);
+            mx::set_default_device(prev);
+            check(cohort::mla_counts.transpose_join_calls == c0,
+                  "CPU device must bypass mla_transpose_join_lanes kernel");
+            check(count_differences(got, ref) == 0, "mla_join CPU 0-ULP mismatch");
+        }
+        auto expect_throw = [](auto fn, const char* msg) {
+            bool threw = false;
+            try {
+                (void)fn();
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, msg);
+        };
+        expect_throw([&] { return cohort::mla_transpose_join_lanes({}); },
+                     "empty lanes must throw");
+        std::vector<Array> bad_rank{mx::zeros({4, 16}, mx::bfloat16), mx::zeros({4, 16}, mx::bfloat16)};
+        expect_throw([&] { return cohort::mla_transpose_join_lanes(bad_rank); },
+                     "2D lane must throw");
+        std::vector<Array> bad_heads{mx::zeros({4, 2, 16}, mx::bfloat16),
+                                     mx::zeros({8, 2, 16}, mx::bfloat16)};
+        expect_throw([&] { return cohort::mla_transpose_join_lanes(bad_heads); },
+                     "mismatched heads must throw");
+    }
+
+    // 5. Real production cohort::mla W=1 (merged 4 segments) and W=4 (4 distinct sessions)
+    //    0-ULP parity against VESPERFORGE_GLM_PREFILL_MLA_JOIN=0 and single-segment reference
+    //    (verifies both fused transpose+join and hoisted k_norm).
+    if (mx::metal::is_nax_available()) {
+        constexpr int width = 512, seg = 64, warm = 2048 + seg, S = 4;
+        auto w = mla_weights(width);
+        Parameters params;
+        params.indexed_prefill = true;
+        params.long_indexed_prefill = true;
+        auto x = random_array({warm + S * seg, width}, 960, mx::bfloat16, 1.f);
+        mx::eval(x);
+
+        // Build warmed base cache past 2048 rows.
+        std::vector<Cache> base(layers);
+        for (int b = 0; b < warm; b += 1024) {
+            const int len = std::min(1024, warm - b);
+            std::vector<GlmSegmentView> v{{std::span<Cache>(base), len, false}};
+            std::vector<cohort::Span> sp{{0, len}};
+            auto out = cohort::mla(w, params, 3, row_slice(x, b, b + len), v, sp);
+            std::vector<Array> roots{out};
+            retain_cache(base[3], roots, nullptr);
+            mx::eval(roots);
+        }
+
+        // W=1: 4 adjacent segments on one session (merged_mla_supported path).
+        {
+            auto s_on = base, s_off = base;
+            std::vector<GlmSegmentView> v_on, v_off;
+            std::vector<cohort::Span> sp;
+            for (int i = 0; i < S; ++i) {
+                v_on.push_back({std::span<Cache>(s_on), seg, false});
+                v_off.push_back({std::span<Cache>(s_off), seg, false});
+                sp.push_back({i * seg, seg});
+            }
+            auto chunk = row_slice(x, warm, warm + S * seg);
+            setenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN", "0", 1);
+            auto out_off = cohort::mla(w, params, 3, chunk, v_off, sp);
+            setenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN", "1", 1);
+            const uint64_t c0 = cohort::mla_counts.transpose_join_calls;
+            auto out_on = cohort::mla(w, params, 3, chunk, v_on, sp);
+            unsetenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN");
+            mx::eval(out_off, out_on);
+            check(cohort::mla_counts.transpose_join_calls == c0 + 1,
+                  "W=1 cohort::mla did not dispatch mla_transpose_join_lanes");
+            check(count_differences(out_on, out_off) == 0, "W=1 cohort::mla output 0-ULP mismatch");
+            check(count_differences(s_on[3].pools.active(), s_off[3].pools.active()) == 0,
+                  "W=1 cohort::mla pools 0-ULP mismatch");
+        }
+
+        // W=4: 4 distinct sessions (advance_mla non-merged path + hoisted k_norm).
+        {
+            std::vector<std::vector<Cache>> sess_on(S, base), sess_off(S, base);
+            std::vector<GlmSegmentView> v_on, v_off;
+            std::vector<cohort::Span> sp;
+            for (int i = 0; i < S; ++i) {
+                v_on.push_back({std::span<Cache>(sess_on[i]), seg, false});
+                v_off.push_back({std::span<Cache>(sess_off[i]), seg, false});
+                sp.push_back({i * seg, seg});
+            }
+            auto chunk = row_slice(x, warm, warm + S * seg);
+            setenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN", "0", 1);
+            auto out_off = cohort::mla(w, params, 3, chunk, v_off, sp);
+            setenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN", "1", 1);
+            const uint64_t c0 = cohort::mla_counts.transpose_join_calls;
+            auto out_on = cohort::mla(w, params, 3, chunk, v_on, sp);
+            unsetenv("VESPERFORGE_GLM_PREFILL_MLA_JOIN");
+            mx::eval(out_off, out_on);
+            check(cohort::mla_counts.transpose_join_calls == c0 + 1,
+                  "W=4 cohort::mla did not dispatch mla_transpose_join_lanes");
+            check(count_differences(out_on, out_off) == 0, "W=4 cohort::mla output 0-ULP mismatch");
+            for (int i = 0; i < S; ++i) {
+                check(count_differences(sess_on[i][3].pools.active(), sess_off[i][3].pools.active()) == 0,
+                      "W=4 cohort::mla pools 0-ULP mismatch");
+            }
+        }
+
+        // Hoisted k_norm + append_pools_normed vs per-segment append_pools on identical pool_keys.
+        {
+            const auto idx_name = layer_name(3) + ".self_attn.indexer";
+            auto raw_keys = random_array({S * seg, index_dim}, 965, mx::bfloat16, 1.f);
+            auto raw_gate = random_array({S * seg, index_dim}, 966, mx::bfloat16, 1.f);
+            mx::eval(raw_keys, raw_gate);
+            auto hoisted_keys = mx::fast::layer_norm(
+                raw_keys, w.get(idx_name + ".k_norm.weight"), w.get(idx_name + ".k_norm.bias"), 1e-6f);
+            Cache c_hoisted = base[3];
+            Cache c_per_seg = base[3];
+            for (int i = 0; i < S; ++i) {
+                append_pools_normed(w, idx_name, row_slice(hoisted_keys, i * seg, (i + 1) * seg),
+                                    row_slice(raw_gate, i * seg, (i + 1) * seg), c_hoisted);
+                append_pools(w, idx_name, row_slice(raw_keys, i * seg, (i + 1) * seg),
+                             row_slice(raw_gate, i * seg, (i + 1) * seg), c_per_seg);
+            }
+            auto pa = c_hoisted.pools.active();
+            auto pb = c_per_seg.pools.active();
+            mx::eval(pa, pb);
+            check(count_differences(pa, pb) == 0, "hoisted k_norm append_pools_normed 0-ULP mismatch");
+            check(c_hoisted.keys_tail.has_value() == c_per_seg.keys_tail.has_value(),
+                  "hoisted k_norm keys_tail presence mismatch");
+        }
+    }
+
+    // 6. prewarm counter restoration (numel >= 8 device prewarm leaves counter delta == 0).
+    {
+        Weights pw;
+        const auto p0 = layer_name(0);
+        pw.tensors.emplace(p0 + ".input_layernorm.weight", mx::ones({hidden}, mx::bfloat16));
+        pw.tensors.emplace(p0 + ".hc_attn_fn",
+                           random_array({glm_hc_prefill::mixes, glm_hc_prefill::width}, 970,
+                                        mx::float32, 0.03f));
+        pw.tensors.emplace(p0 + ".hc_attn_scale", mx::ones({3}, mx::float32));
+        pw.tensors.emplace(p0 + ".hc_attn_base",
+                           random_array({glm_hc_prefill::mixes}, 971, mx::float32, 0.03f));
+        mx::eval(pw.get(p0 + ".input_layernorm.weight"), pw.get(p0 + ".hc_attn_fn"),
+                 pw.get(p0 + ".hc_attn_scale"), pw.get(p0 + ".hc_attn_base"));
+        Parameters pparams;
+        glm_decode_moe::State pstate;
+        const bool saved_prewarmed = prewarmed;
+        prewarmed = false;
+        cohort::mla_counts.transpose_join_calls = 42;
+        prewarm(pw, pparams, pstate);
+        check(cohort::mla_counts.transpose_join_calls == 42,
+              "glm53::prewarm leaked mla_counts.transpose_join_calls");
+        prewarmed = saved_prewarmed;
+    }
+    std::cout << "C4b mla_join parity, offset4, qNaN isolation, ENV=0/CPU, W=1/W=4, prewarm OK"
+              << std::endl;
+}
+
 // ---------------------------------------------------------------- C5 dense probe
 
 // The 128-row segmented schedule on a dense projection (one expert, every row
@@ -623,8 +903,8 @@ int main(int argc, char** argv) {
               << " nax=" << mx::metal::is_nax_available() << std::endl;
     std::vector<std::pair<std::string, void (*)()>> tests{
         {"moe", &test_moe}, {"hc", &test_hc}, {"router", &test_router},
-        {"mla", &test_mla}, {"dense", &test_dense}, {"select", &test_select},
-        {"phases", &test_phases}};
+        {"mla", &test_mla}, {"mla_join", &test_mla_join}, {"dense", &test_dense},
+        {"select", &test_select}, {"phases", &test_phases}};
     std::set<std::string> selected(argv + 1, argv + argc);
     try {
         for (const auto& [name, test] : tests) {

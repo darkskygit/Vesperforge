@@ -326,11 +326,151 @@ inline constexpr int merged_mla_min_past = 2048;
 struct MlaCounts {
     uint64_t merged_runs = 0;
     uint64_t merged_segments = 0;
+    uint64_t transpose_join_calls = 0;
 };
 inline thread_local MlaCounts mla_counts;
 
 inline bool merged_mla_requested() {
     return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_MLA_MERGE", true);
+}
+
+// Dynamic stock control for the fused multi-lane MLA transpose + join kernel.
+inline bool mla_join_requested() {
+    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_MLA_JOIN", true);
+}
+
+// Fuses per-segment [H, rows_s, D] -> [rows_s, H * D] transpose and row concatenation
+// across 2..4 lanes in one 6-slot Metal pass (pure 16-bit bit copy, 0 ULP).
+inline Array mla_transpose_join_lanes_4(std::span<const Array> lanes) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_mla_transpose_join_lanes_bf16",
+        {"p0", "p1", "p2", "p3", "lane_meta"},
+        {"out"},
+        R"metal(
+        const uint total_rows = uint(lane_meta[4]);
+        const uint h_count = uint(lane_meta[6]);
+        const uint d_size = uint(lane_meta[7]);
+        const uint vec8 = (d_size + 7u) >> 3u;
+        const uint v = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint h = thread_position_in_grid.z;
+        if (v >= vec8 || row >= total_rows || h >= h_count) {
+            return;
+        }
+        const uint end0 = uint(lane_meta[0]);
+        const uint end1 = uint(lane_meta[1]);
+        const uint end2 = uint(lane_meta[2]);
+        const uint end3 = uint(lane_meta[3]);
+        const device bfloat* src;
+        uint local_r;
+        uint lane_rows;
+        if (row < end0) {
+            src = p0;
+            local_r = row;
+            lane_rows = end0;
+        } else if (row < end1) {
+            src = p1;
+            local_r = row - end0;
+            lane_rows = end1 - end0;
+        } else if (row < end2) {
+            src = p2;
+            local_r = row - end1;
+            lane_rows = end2 - end1;
+        } else {
+            src = p3;
+            local_r = row - end2;
+            lane_rows = end3 - end2;
+        }
+        const size_t col = size_t(v) * 8ul;
+        const size_t src_idx =
+            (size_t(h) * size_t(lane_rows) + size_t(local_r)) * size_t(d_size) + col;
+        const size_t dst_idx =
+            (size_t(row) * size_t(h_count) + size_t(h)) * size_t(d_size) + col;
+        if (FULL_VEC8 && ((((ulong)(src) | (ulong)(out)) & 15ul) == 0ul)) {
+            *(device uint4*)(out + dst_idx) = *(const device uint4*)(src + src_idx);
+        } else {
+            const device packed_ushort4* sp = (const device packed_ushort4*)(src + src_idx);
+            device packed_ushort4* dp = (device packed_ushort4*)(out + dst_idx);
+            dp[0] = sp[0];
+            if (FULL_VEC8 || col + 4ul < size_t(d_size)) {
+                dp[1] = sp[1];
+            }
+        }
+        )metal",
+        "",
+        true);
+
+    const int n_lanes = static_cast<int>(lanes.size());
+    const int h_count = lanes[0].shape(0);
+    const int d_size = lanes[0].shape(2);
+    const int end0 = lanes[0].shape(1);
+    const int end1 = end0 + lanes[1].shape(1);
+    const int end2 = n_lanes > 2 ? end1 + lanes[2].shape(1) : end1;
+    const int end3 = n_lanes > 3 ? end2 + lanes[3].shape(1) : end2;
+    const int total_rows = end3;
+    const int32_t meta[8] = {end0, end1, end2, end3, total_rows, n_lanes, h_count, d_size};
+    Array lane_meta(meta, {8}, mx::int32);
+    const Array& p0 = lanes[0];
+    const Array& p1 = lanes[1];
+    const Array& p2 = n_lanes > 2 ? lanes[2] : p0;
+    const Array& p3 = n_lanes > 3 ? lanes[3] : p0;
+    const int vec8 = (d_size + 7) / 8;
+    const int tg_x = std::min(24, vec8);
+    const int tg_y = std::max(1, std::min(8, std::min(total_rows, 768 / tg_x)));
+    const int tg_z = std::max(1, std::min(4, std::min(h_count, 768 / (tg_x * tg_y))));
+    ++mla_counts.transpose_join_calls;
+    return kernel(
+        {p0, p1, p2, p3, lane_meta},
+        {{total_rows, h_count * d_size}},
+        {mx::bfloat16},
+        {vec8, total_rows, h_count},
+        {tg_x, tg_y, tg_z},
+        {{"FULL_VEC8", (d_size % 8) == 0}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+inline Array mla_transpose_join_lanes(std::span<const Array> lanes) {
+    if (lanes.empty()) {
+        throw std::invalid_argument("GLM MLA transpose join requires at least one lane");
+    }
+    const int h_count = lanes[0].ndim() == 3 ? lanes[0].shape(0) : 0;
+    const int d_size = lanes[0].ndim() == 3 ? lanes[0].shape(2) : 0;
+    const auto dtype = lanes[0].dtype();
+    for (const auto& lane : lanes) {
+        if (lane.ndim() != 3 || lane.shape(0) != h_count || lane.shape(1) <= 0 ||
+            lane.shape(2) != d_size || h_count <= 0 || d_size <= 0 || lane.dtype() != dtype) {
+            throw std::invalid_argument(
+                "GLM MLA transpose join requires matching 3D [heads, rows, dim] lanes");
+        }
+    }
+    const auto stock_lane = [&](const Array& lane) {
+        return mx::reshape(mx::transpose(lane, {1, 0, 2}), {lane.shape(1), h_count * d_size});
+    };
+    if (lanes.size() < 2 || !mla_join_requested() || dtype != mx::bfloat16 ||
+        mx::default_device() != mx::Device::gpu || (d_size % 4 != 0)) {
+        std::vector<Array> flat;
+        flat.reserve(lanes.size());
+        for (const auto& lane : lanes) {
+            flat.push_back(stock_lane(lane));
+        }
+        return join(std::move(flat));
+    }
+    if (lanes.size() <= 4) {
+        return mla_transpose_join_lanes_4(lanes);
+    }
+    std::vector<Array> chunks;
+    chunks.reserve((lanes.size() + 3) / 4);
+    for (std::size_t i = 0; i < lanes.size(); i += 4) {
+        const std::size_t count = std::min<std::size_t>(4, lanes.size() - i);
+        if (count == 1) {
+            chunks.push_back(stock_lane(lanes[i]));
+        } else {
+            chunks.push_back(mla_transpose_join_lanes_4(lanes.subspan(i, count)));
+        }
+    }
+    return join(std::move(chunks));
 }
 
 // The row counts of a run whose segments all take the indexed NAX route. A segment of up
@@ -407,6 +547,14 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
         phases::charge(phases::mla_proj, q, latent_rows, pool_keys, pool_gate, *index_q,
                        *index_weights);
     }
+    const bool hoist_k_norm = segments.size() >= 2;
+    if (hoist_k_norm) {
+        pool_keys = mx::fast::layer_norm(
+            pool_keys, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
+    }
+    const bool fuse_transpose_join =
+        segments.size() >= 2 && mla_join_requested() && x.dtype() == mx::bfloat16 &&
+        mx::default_device() == mx::Device::gpu && (q_dim % 4 == 0);
     std::vector<Array> parts;
     parts.reserve(segments.size());
     for (std::size_t s = 0; s < segments.size();) {
@@ -425,8 +573,13 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
                 const int end = begin + run[r].rows;
                 past[r] = cache.latent.size();
                 cache.latent.append(row_slice(latent_rows, begin, end));
-                append_pools(w, name, row_slice(pool_keys, begin, end),
-                             row_slice(pool_gate, begin, end), cache);
+                if (hoist_k_norm) {
+                    append_pools_normed(w, name, row_slice(pool_keys, begin, end),
+                                        row_slice(pool_gate, begin, end), cache);
+                } else {
+                    append_pools(w, name, row_slice(pool_keys, begin, end),
+                                 row_slice(pool_gate, begin, end), cache);
+                }
                 pools[r] = cache.pools.size();
             }
             const auto latent = cache.latent.active();
@@ -464,9 +617,14 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
                                               bank_view, past[r], compact);
                 auto projected = mla_head_projection(packed, params.absorb_key[layer],
                                                      params.absorb_value[layer], output, true);
-                auto part = mx::reshape(mx::transpose(projected, {1, 0, 2}), {rows, heads * q_dim});
-                phases::charge(phases::mla_absorb_v, part);
-                parts.push_back(std::move(part));
+                if (fuse_transpose_join) {
+                    phases::charge(phases::mla_absorb_v, projected);
+                    parts.push_back(std::move(projected));
+                } else {
+                    auto part = mx::reshape(mx::transpose(projected, {1, 0, 2}), {rows, heads * q_dim});
+                    phases::charge(phases::mla_absorb_v, part);
+                    parts.push_back(std::move(part));
+                }
             }
             ++mla_counts.merged_runs;
             mla_counts.merged_segments += run.size();
@@ -475,16 +633,19 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
         }
         for (; s < last; ++s) {
             const int begin = spans[s].offset;
-            const int rows = spans[s].rows;
-            const int end = begin + rows;
+            const int end = begin + spans[s].rows;
             parts.push_back(advance_mla(
                 w, params, layer, p, head_query(begin, end), row_slice(latent_rows, begin, end),
                 row_slice(pool_keys, begin, end), row_slice(pool_gate, begin, end),
                 segments[s].states[layer], false, params.sparse_prefill_tiles,
-                params.indexed_prefill, false, [&] { return indices(begin, end); }));
+                params.indexed_prefill, false, [&] { return indices(begin, end); },
+                hoist_k_norm, !fuse_transpose_join));
         }
     }
-    auto joined = join(std::move(parts));
+    auto joined = fuse_transpose_join ? mla_transpose_join_lanes(parts) : join(std::move(parts));
+    if (fuse_transpose_join) {
+        phases::charge(phases::mla_absorb_v, joined);
+    }
     if (phases::enabled()) {
         std::vector<Array> roots{joined};
         for (const auto& segment : segments) {
@@ -706,6 +867,20 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
         auto normal = [&](mx::Shape shape, int seed, float scale, mx::Dtype dtype) {
             return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, key(seed)), dtype);
         };
+        // MLA multi-lane transpose + join kernel (all inputs and lane_meta have numel >= 8).
+        if (cohort::mla_join_requested()) {
+            struct MlaCountRestore {
+                cohort::MlaCounts saved;
+                ~MlaCountRestore() { cohort::mla_counts = saved; }
+            } restore{cohort::mla_counts};
+            const std::array<Array, 4> lanes{
+                normal({heads, 2, q_dim}, 9, 1.f, mx::bfloat16),
+                normal({heads, 2, q_dim}, 10, 1.f, mx::bfloat16),
+                normal({heads, 2, q_dim}, 11, 1.f, mx::bfloat16),
+                normal({heads, 2, q_dim}, 12, 1.f, mx::bfloat16),
+            };
+            mx::eval(cohort::mla_transpose_join_lanes(lanes));
+        }
         const auto dtype = w.get(layer_name(0) + ".input_layernorm.weight").dtype();
         // HC chain.
         for (int rows : {4096, 2048}) {

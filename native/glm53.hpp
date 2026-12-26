@@ -1547,12 +1547,11 @@ inline Array compress_pools_4(const Array& keys, const Array& gate, const Array&
     return mx::sum(prob * packed, 1);
 }
 
-inline void append_pools(const Weights& w, const std::string& name, const Array& raw,
-                         Array gate, Cache& cache) {
-    auto keys = mx::fast::layer_norm(raw, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
+inline void append_pools_normed(const Weights& w, const std::string& name, Array keys,
+                                Array gate, Cache& cache) {
     if (cache.keys_tail) {
-        keys = mx::concatenate({*cache.keys_tail, keys},0);
-        gate = mx::concatenate({*cache.gate_tail, gate},0);
+        keys = mx::concatenate({*cache.keys_tail, keys}, 0);
+        gate = mx::concatenate({*cache.gate_tail, gate}, 0);
     }
     const int n = keys.shape(0);
     const int complete = n / pool_width * pool_width;
@@ -1562,12 +1561,18 @@ inline void append_pools(const Weights& w, const std::string& name, const Array&
         cache.pools.append(compress_pools_4(k_comp, g_comp, w.get(name + ".index_kpool_compress_ape")));
     }
     if (n > complete) {
-        cache.keys_tail = row_slice(keys,complete,n);
-        cache.gate_tail = row_slice(gate,complete,n);
+        cache.keys_tail = row_slice(keys, complete, n);
+        cache.gate_tail = row_slice(gate, complete, n);
     } else {
         cache.keys_tail.reset();
         cache.gate_tail.reset();
     }
+}
+
+inline void append_pools(const Weights& w, const std::string& name, const Array& raw,
+                         Array gate, Cache& cache) {
+    auto keys = mx::fast::layer_norm(raw, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
+    append_pools_normed(w, name, std::move(keys), std::move(gate), cache);
 }
 
 struct PoolFirstSnapshot {
@@ -3221,12 +3226,16 @@ template<class Indices>
 Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::string& p,
                     const Array& embedded, const Array& latent_rows, const Array& pool_keys,
                     const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                    bool indexed, bool decode, Indices&& indices) {
+                    bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false) {
     const int rows = latent_rows.shape(0);
     const int past = cache.latent.size();
     cache.latent.append(latent_rows);
     auto latent = cache.latent.active();
-    append_pools(w,p+"indexer",pool_keys,pool_gate,cache);
+    if (pool_keys_normed) {
+        append_pools_normed(w, p + "indexer", pool_keys, pool_gate, cache);
+    } else {
+        append_pools(w, p + "indexer", pool_keys, pool_gate, cache);
+    }
     if (glm_prefill_phases::enabled()) {
         std::vector<Array> roots{latent, cache.pools.active()};
         if (cache.keys_tail) roots.push_back(*cache.keys_tail);
@@ -3266,7 +3275,8 @@ Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weigh
                   std::optional<Array>& value_weight, bool long_indexed_prefill,
                   const std::string& p, const Array& q, const Array& latent_rows, const Array& pool_keys,
                   const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                  bool indexed, bool decode, Indices&& indices) {
+                  bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false,
+                  bool transpose_out = true) {
     const auto packed = packed_kv_b(w, p);
     if (!packed) {
         prepare_mla_weights(w, key_weight, value_weight, p);
@@ -3279,8 +3289,12 @@ Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weigh
     glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_q, embedded);
     auto output = mla_attention(w, long_indexed_prefill, p, embedded, latent_rows, pool_keys,
                                 pool_gate, cache, defer_sync, prefill_tiles, indexed, decode,
-                                std::forward<Indices>(indices));
+                                std::forward<Indices>(indices), pool_keys_normed);
     auto projected = mla_head_projection(packed, key_weight, value_weight, output, true);
+    if (!transpose_out) {
+        glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_v, projected);
+        return projected;
+    }
     auto out = mx::reshape(mx::transpose(projected,{1,0,2}),{rows,heads*q_dim});
     glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_v, out);
     return out;
@@ -3290,10 +3304,12 @@ template<class Indices>
 Array advance_mla(const Weights& w, Parameters& params, int layer, const std::string& p,
                   const Array& q, const Array& latent_rows, const Array& pool_keys,
                   const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
-                  bool indexed, bool decode, Indices&& indices) {
+                  bool indexed, bool decode, Indices&& indices, bool pool_keys_normed = false,
+                  bool transpose_out = true) {
     return advance_mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
         params.long_indexed_prefill, p, q, latent_rows, pool_keys, pool_gate, cache,
-        defer_sync, prefill_tiles, indexed, decode, std::forward<Indices>(indices));
+        defer_sync, prefill_tiles, indexed, decode, std::forward<Indices>(indices),
+        pool_keys_normed, transpose_out);
 }
 
 // The outputs of `names` (one input, same K and quantization) from one
