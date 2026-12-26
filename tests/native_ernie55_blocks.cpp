@@ -571,6 +571,14 @@ void test_latent_moe_mxfp4() {
     if (original_sort) setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", original_sort->c_str(), 1);
     else unsetenv("VESPERFORGE_ERNIE55_SORT_ROUTES");
 
+    for (int m : {16, 64}) {
+        const auto x = make_bf16({m, cfg.hidden_size}, static_cast<uint32_t>(430 + m), 0.5f);
+        const auto [routed, shared] = latent_moe_forward_split(x, packed, cfg, false);
+        const auto [routed_ref, shared_ref] = latent_moe_forward_split(x, w, cfg, false);
+        check(bits_equal(routed, routed_ref) && bits_equal(shared, shared_ref),
+              "packed latent MoE prefill matches separate projections at 0 ULP");
+    }
+
     // Pre-dequantize the small synthetic MXFP4 banks once for reference comparison.
     Array w1_deq = mx::dequantize(
         w.w1_bank.packed, w.w1_bank.scales, std::nullopt, 32, 4, "mxfp4", std::nullopt, mx::float32);

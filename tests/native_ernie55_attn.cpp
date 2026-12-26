@@ -4688,6 +4688,83 @@ void test_fused_indexer_q_and_strided_rope_0ulp() {
     std::cout << "[PASS] test_fused_indexer_q_and_strided_rope_0ulp\n";
 }
 
+void test_packed_fp8_prefill_projections() {
+    if (!mx::metal::is_nax_available()) return;
+
+    constexpr auto control = "VESPERFORGE_ERNIE55_FP8_PACKED_PREFILL";
+    ScopedEnv packed_attn("VESPERFORGE_ERNIE55_PACKED_ATTN_PROJ", "1");
+    std::mt19937 rng(243);
+    const auto verify = [&](int rows, const LinearWeight& weight, bool check_fallbacks, const auto& project) {
+        const int cols = weight.in_dim;
+        const Array clean = rand_bf16({rows, cols}, rng);
+        std::vector<uint16_t> special(2 * cols, 0x7fc0u);
+        for (int i = 0; i < cols; ++i) special[cols + i] = i % 2 == 0 ? 0x7f80u : 0xff80u;
+        const auto poisoned = mx::concatenate({
+            mx::view(Array(special.data(), {2, cols}, mx::uint16), mx::bfloat16),
+            mx::slice(clean, {2, 0}, {rows, cols})}, 0);
+
+        auto enabled = [&](const Array& x, bool exact, const char* value) {
+            ScopedEnv mode(control, value);
+            auto result = project(x, exact);
+            for (auto& part : result) mx::eval(part);
+            return result;
+        };
+        const auto fused = enabled(clean, false, nullptr);
+        const auto split = enabled(clean, false, "0");
+        const auto toxic = enabled(poisoned, false, "1");
+        for (size_t i = 0; i < fused.size(); ++i) {
+            const int width = fused[i].shape(1);
+            check(fused[i].strides(0) == weight.out_dim && split[i].strides(0) != weight.out_dim,
+                  "packed FP8 prefill returns slices of the packed output");
+            check(bits_equal(fused[i], split[i]), "packed FP8 prefill preserves split matmul bits");
+            const Array nan_row = mx::slice(toxic[i], {0, 0}, {1, width});
+            const Array inf_row = mx::slice(toxic[i], {1, 0}, {2, width});
+            check(mx::all(mx::isnan(nan_row)).item<bool>() && !mx::all(mx::isfinite(inf_row)).item<bool>(),
+                  "packed FP8 prefill propagates non-finite inputs in their own rows");
+            check(bits_equal(mx::slice(fused[i], {2, 0}, {rows, width}),
+                             mx::slice(toxic[i], {2, 0}, {rows, width})),
+                  "packed FP8 prefill isolates qNaN and infinite inputs across rows");
+        }
+
+        if (check_fallbacks) {
+            const auto exact = enabled(clean, true, "1");
+            const auto exact_ref = enabled(clean, true, "0");
+            for (size_t i = 0; i < exact.size(); ++i) {
+                check(bits_equal(exact[i], exact_ref[i]), "exact FP8 projection ignores prefill control");
+            }
+            ScopedDevice cpu(mx::Device::cpu);
+            const auto cpu_on = enabled(clean, false, "1");
+            const auto cpu_off = enabled(clean, false, "0");
+            for (size_t i = 0; i < cpu_on.size(); ++i) {
+                check(bits_equal(cpu_on[i], cpu_off[i]), "CPU FP8 projection ignores prefill control");
+            }
+        }
+    };
+
+    const auto cfg = Ernie55AttnConfig::production();
+    Ernie55HcaWeights hca;
+    hca.packed_qkv = rand_fp8_lw(1536, 4096, rng);
+    for (int rows : {16, 64, 2048, 4096}) {
+        verify(rows, hca.packed_qkv, rows == 16, [&](const Array& x, bool exact) {
+            return ernie55_project_hca_qkv(x, hca, cfg, exact);
+        });
+    }
+    Ernie55MlaDsaWeights mla;
+    mla.packed_qkv = rand_fp8_lw(1728, 4096, rng);
+    for (int rows : {16, 64, 4096}) {
+        verify(rows, mla.packed_qkv, rows == 16, [&](const Array& x, bool exact) {
+            return ernie55_project_mla_qkv_ik(x, mla, cfg, exact);
+        });
+    }
+    mla.packed_q_b_idx = rand_fp8_lw(24576, 1024, rng);
+    for (int rows : {512, 2048}) {
+        verify(rows, mla.packed_q_b_idx, rows == 512, [&](const Array& x, bool exact) {
+            auto [q, iq] = ernie55_project_mla_qb_idx(x, mla, 16384, true, exact);
+            return std::array{std::move(q), std::move(*iq)};
+        });
+    }
+}
+
 void test_packed_dense_hca_compressor() {
     if (!mx::metal::is_nax_available() || !mx::config::get("MLX_ENABLE_TF32", 1)) return;
 
@@ -6269,6 +6346,7 @@ int main() {
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
     test_packed_hca_compressor_and_mla_indexer_0ulp();
+    test_packed_fp8_prefill_projections();
     test_packed_dense_hca_compressor();
     test_mla_absorb_rows_0ulp_and_guards();
     test_vha_and_mla_absorb_lanes_0ulp_and_guards();

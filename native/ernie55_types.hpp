@@ -43,6 +43,26 @@ inline Array ernie55_linear(const Array& x, const LinearWeight& w, bool exact_la
     return vf::bailing::linear_project(x, w, exact_lanes, out_dtype);
 }
 
+// VESPERFORGE_ERNIE55_FP8_PACKED_PREFILL=0 uses separate prefill matmuls.
+inline bool ernie55_use_fp8_packed_prefill(const Array& x, const LinearWeight& packed, bool exact_lanes) {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_FP8_PACKED_PREFILL");
+    return !exact_lanes && x.shape(0) >= 16 && packed.out_dim != 0 &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
+        packed.weight.size() * sizeof(uint16_t) <= vf::bailing::fp8_prefill_budget &&
+        (value == nullptr || std::string_view(value) != "0");
+}
+
+template <size_t N>
+inline std::array<Array, N> ernie55_project_fp8_packed_prefill(
+    const Array& x, const LinearWeight& packed, const std::array<int, N>& ends,
+    mx::Dtype dtype = mx::bfloat16) {
+    auto weight = vf::bailing::dequantize_fp8_block_128_bf16_metal(packed.weight, packed.scales);
+    auto y = mx::astype(mx::matmul(mx::astype(x, mx::bfloat16), mx::transpose(weight)), dtype);
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+        return std::array{mx::slice(y, {0, I == 0 ? 0 : ends[I - 1]}, {x.shape(0), ends[I]})...};
+    }(std::make_index_sequence<N>{});
+}
+
 inline std::array<Array, 2> ernie55_project_qkv(const Array& x, const LinearWeight& packed,
                                                const LinearWeight& query, const LinearWeight& kv,
                                                int first_width, bool exact_lanes) {
