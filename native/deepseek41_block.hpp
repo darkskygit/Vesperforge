@@ -586,6 +586,13 @@ struct AttnPostInput {
     Array comb;
 };
 
+struct FfnPostInput {
+    Array ffn_out;
+    Array residual;
+    Array post;
+    Array comb;
+};
+
 // Cross-sublayer boundary fusion: hc_post + hc_pre_norm + exact RMS in registers, followed by tiled projection.
 inline HcPostMixAndPreNorm hc_post_mixes_and_pre_norm(const Array& attn_out,
                                                       const Array& residual,
@@ -1613,6 +1620,10 @@ inline Array moe_forward_routed(const Array& x,
     const auto rotate_down = [&](const Array& weighted) {
         return down_rotation ? oqh::fwht(weighted, *down_rotation) : weighted;
     };
+    const int num_experts =
+        !te && weights.has(ep + ".w1.weight") && weights.get(ep + ".w1.weight").ndim() == 3
+            ? weights.get(ep + ".w1.weight").shape(0)
+            : 0;
     Array down(0.0f);
     std::optional<Array> down_inverse;
     if (te) {
@@ -1642,14 +1653,12 @@ inline Array moe_forward_routed(const Array& x,
         }
         down = trellis_moe::forward_routed(*te, x, sel.indices, sel.weights, cfg.swiglu_limit);
         profile_eval(ProfilePhase::moe_w2, down);
-    } else if (!exact_lanes && eff_min_lane >= 64) {
-        // Group routes by expert for the sorted prefill projections. Small lanes
-        // keep the unsorted path so a cohort cannot change their reduction.
+    } else if (!exact_lanes &&
+               (tap ? eff_min_lane >= 64
+                    : dsv41_prefill_seg::stock_uses_sorted_qmm(n * topk, num_experts))) {
+        // Group routes by expert for the sorted prefill projections when route density
+        // reaches MLX's sorted QMM threshold (routes / experts >= 4).
         const auto [sorted_idx, sorted_w] = sort_moe_routes(sel);
-        const int num_experts =
-            weights.has(ep + ".w1.weight") && weights.get(ep + ".w1.weight").ndim() == 3
-                ? weights.get(ep + ".w1.weight").shape(0)
-                : 0;
         const bool seg_req = dsv41_prefill_seg::requested();
         Array ids(0.0f);
         Array row_map(0.0f);
@@ -1743,7 +1752,7 @@ inline Array moe_forward_routed(const Array& x,
     } else {
         bool routed_seg_nax = false;
         if (use_verify_nax && one_input && x_w1.dtype() == mx::bfloat16 && sel.weights.dtype() == mx::float32) {
-            if (auto banks = dsv41_prefill_seg::banks(weights, ep, dim, cfg.swiglu_limit)) {
+            if (auto banks = dsv41_prefill_seg::banks(weights, ep, dim, cfg.swiglu_limit, false)) {
                 if (auto down_b = dsv41_prefill_seg::down_bank(weights, ep, dim,
                                                                banks->shape.experts, banks->shape.inner)) {
                     const int experts = banks->shape.experts;
@@ -1845,7 +1854,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 bool all_non_bos = false,
                                                 const AttnPostInput* attn_post = nullptr,
                                                 std::span<const int> original_lengths = {},
-                                                int original_rows = 0) {
+                                                int original_rows = 0,
+                                                FfnPostInput* deferred_ffn_post = nullptr) {
     auto [h_mid, ffn_mix, x_ffn] = [&]() -> HcPostMixAndPreNorm {
         if (attn_post != nullptr) {
             return hc_post_mixes_and_pre_norm(
@@ -1878,6 +1888,20 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         tap->x_ffn = x_ffn;
         tap->indices = combined.indices;
         tap->route_weights = combined.weights;
+    }
+    const bool defer_post =
+        deferred_ffn_post != nullptr && !(tap && tap->pass_a_only) && !exact_lanes &&
+        h_mid.ndim() == 3 && h_mid.shape(0) > detail::hc_decode_rows &&
+        cfg.hc_mult == 4 && cfg.hidden_size == 5120 &&
+        mx::default_device() == mx::Device::gpu && detail::hc_chain_requested();
+    if (defer_post) {
+        auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
+                                          min_lane_len, tap, verify_nax, nullptr, original_rows);
+        profile_materialize(ffn_out);
+        ++detail::hc_chain_calls;
+        *deferred_ffn_post = {std::move(ffn_out), std::move(h_mid),
+                              std::move(ffn_mix.post), std::move(ffn_mix.comb)};
+        return {Array(0.0f), ffn_mix.pre};
     }
     const HcPostInput post{h_mid, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,

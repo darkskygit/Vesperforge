@@ -1016,10 +1016,20 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          std::span<const int> original_lengths = {},
                                          bool sparse_decode_nax = false,
                                          bool capture_raw_tap = false,
-                                         bool prefill_int8 = false) {
+                                         bool prefill_int8 = false,
+                                         const FfnPostInput* ffn_post_in = nullptr,
+                                         FfnPostInput* deferred_ffn_post_out = nullptr) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
+    bool fused_entry_post = ffn_post_in != nullptr;
+    auto materialize_entry_h = [&] {
+        if (fused_entry_post) {
+            h = hc_post(ffn_post_in->ffn_out, ffn_post_in->residual,
+                        ffn_post_in->post, ffn_post_in->comb);
+            fused_entry_post = false;
+        }
+    };
     auto* profile = active_profile;
     double* layer_ms = nullptr;
     if (profile && profile->prefill()) {
@@ -1030,7 +1040,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const trellis::PrefillInt8Scope trellis_linear_prefill_int8_scope(prefill_int8);
     const trellis_moe::PrefillInt8Scope trellis_moe_prefill_int8_scope(prefill_int8);
 
-    const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
+    const int entry_rows = fused_entry_post ? ffn_post_in->residual.shape(0) : h.shape(0);
+    const bool wide_nax = verify_nax && entry_rows >= kVerifyNaxMinRows;
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
         const auto eng_in = [&] {
@@ -1038,6 +1049,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             return engram_inputs->resolve(layer, eng_idx, caller_by_lane, lane_lengths);
         }();
         if (eng_in) {
+            materialize_entry_h();
             profile_materialize(h);
             h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax);
             profile_eval(ProfilePhase::engram_merge, h);
@@ -1048,14 +1060,28 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }
 
     if (tap_out != nullptr) {
+        materialize_entry_h();
         *tap_out = capture_raw_tap ? h : fold_tap_mean_bf16(h);
     }
 
-    auto [attn_mix, x_attn] = hc_mixes_and_pre_norm(
-        h, model.weights.get(lp + ".hc_attn_fn"),
-        model.weights.get(lp + ".hc_attn_scale"),
-        model.weights.get(lp + ".hc_attn_base"),
-        pre_mix_in, model.weights.get(lp + ".attn_norm.weight"), cfg, exact_lanes);
+    auto [attn_mix, x_attn] = [&]() -> HcMixAndPreNorm {
+        if (fused_entry_post) {
+            auto chained = hc_post_mixes_and_pre_norm(
+                ffn_post_in->ffn_out, ffn_post_in->residual,
+                ffn_post_in->post, ffn_post_in->comb,
+                model.weights.get(lp + ".hc_attn_fn"),
+                model.weights.get(lp + ".hc_attn_scale"),
+                model.weights.get(lp + ".hc_attn_base"),
+                pre_mix_in, model.weights.get(lp + ".attn_norm.weight"), cfg, exact_lanes);
+            h = std::move(chained.h_mid);
+            return {std::move(chained.mix), std::move(chained.x_norm)};
+        }
+        return hc_mixes_and_pre_norm(
+            h, model.weights.get(lp + ".hc_attn_fn"),
+            model.weights.get(lp + ".hc_attn_scale"),
+            model.weights.get(lp + ".hc_attn_base"),
+            pre_mix_in, model.weights.get(lp + ".attn_norm.weight"), cfg, exact_lanes);
+    }();
 
     profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";
@@ -1489,7 +1515,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
                             model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post,
-                            original_lengths, original_rows);
+                            original_lengths, original_rows, deferred_ffn_post_out);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -1810,9 +1836,15 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         };
         std::vector<std::vector<Array>> lane_taps(need_dspark_taps ? width : 0);
         const rope::LayerInvFreqs rope_freqs(cfg);
+        std::optional<FfnPostInput> pending_ffn_post;
         for (int l = mid; l < layer_end; ++l) {
             const auto& next_starts = replay_starts[l - mid];
             if (next_starts != starts) {
+                if (pending_ffn_post) {
+                    h = hc_post(pending_ffn_post->ffn_out, pending_ffn_post->residual,
+                                pending_ffn_post->post, pending_ffn_post->comb);
+                    pending_ffn_post.reset();
+                }
                 std::vector<int> span_starts(width, 0);
                 int offset = 0;
                 for (size_t i = 0; i < width; ++i) {
@@ -1847,6 +1879,11 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             }
             Array tap(0.0f);
             Array* tap_ptr = need_dspark_taps && cfg.dspark_tap_index(l) >= 0 ? &tap : nullptr;
+            const bool can_defer_next =
+                l + 1 < layer_end && replay_starts[l + 1 - mid] == starts &&
+                !(need_dspark_taps && cfg.dspark_tap_index(l + 1) >= 0);
+            std::optional<FfnPostInput> next_ffn_post;
+            FfnPostInput deferred_slot{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions, starts, lengths,
                                                        masks, shared, nullptr, false, l == mid,
@@ -1854,7 +1891,13 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill,
                                                        nullptr, false, nullptr,
                                                        chunk_all_non_bos, original_lengths,
-                                                       false, false, cohort.prefill_int8);
+                                                       false, false, cohort.prefill_int8,
+                                                       pending_ffn_post ? &*pending_ffn_post : nullptr,
+                                                       can_defer_next ? &deferred_slot : nullptr);
+            pending_ffn_post.reset();
+            if (can_defer_next && deferred_slot.residual.ndim() == 3) {
+                next_ffn_post.emplace(std::move(deferred_slot));
+            }
             if (tap_ptr) {
                 int offset = 0;
                 for (size_t i = 0; i < width; ++i) {
@@ -1870,8 +1913,17 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             }
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
+            pending_ffn_post = std::move(next_ffn_post);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < layer_end) {
-                std::vector<Array> roots{h, pre_mix};
+                std::vector<Array> roots{pre_mix};
+                if (pending_ffn_post) {
+                    roots.push_back(pending_ffn_post->ffn_out);
+                    roots.push_back(pending_ffn_post->residual);
+                    roots.push_back(pending_ffn_post->post);
+                    roots.push_back(pending_ffn_post->comb);
+                } else {
+                    roots.push_back(h);
+                }
                 append_rings(roots);
                 vf::async_eval(std::move(roots));
             }
@@ -2029,18 +2081,36 @@ Array forward_prefill_multimodal(const Model& model,
         const bool shard_prefill = !stock_indexer_control();
 
         const rope::LayerInvFreqs rope_freqs(cfg);
+        std::optional<FfnPostInput> pending_ffn_post;
         for (int l = 0; l < cfg.num_layers; ++l) {
+            const bool can_defer_next =
+                l + 1 < cfg.num_layers && !(cfg.has_engram(l + 1) && engram_inputs != nullptr);
+            FfnPostInput deferred_slot{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
             auto [h_next, pre_next] = run_layer_cohort(
                 model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)), h, pre_mix, sessions,
                 start_positions, lane_lengths, route_masks.lane_masks, shared_attns,
                 engram_inputs, false, false, 0, false,
                 caller_by_lane, false, nullptr, false, shard_prefill, nullptr, false, nullptr,
-                route_masks.all_non_bos);
+                route_masks.all_non_bos, {}, false, false, false,
+                pending_ffn_post ? &*pending_ffn_post : nullptr,
+                can_defer_next ? &deferred_slot : nullptr);
+            pending_ffn_post.reset();
+            if (can_defer_next && deferred_slot.residual.ndim() == 3) {
+                pending_ffn_post.emplace(std::move(deferred_slot));
+            }
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (l + 1 < cfg.num_layers &&
                 (async_eval_before_engram(cfg, engram_inputs, l + 1) || ((l + 1) % 8) == 0)) {
-                std::vector<Array> step_roots{h, pre_mix};
+                std::vector<Array> step_roots{pre_mix};
+                if (pending_ffn_post) {
+                    step_roots.push_back(pending_ffn_post->ffn_out);
+                    step_roots.push_back(pending_ffn_post->residual);
+                    step_roots.push_back(pending_ffn_post->post);
+                    step_roots.push_back(pending_ffn_post->comb);
+                } else {
+                    step_roots.push_back(h);
+                }
                 append_state_roots(session, step_roots);
                 vf::async_eval(std::move(step_roots));
             }
@@ -2272,9 +2342,15 @@ bool forward_prefill_cohort(const Model& model,
             pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
             trunk.shared_attns.resize(sessions.size());
         }
+        std::optional<FfnPostInput> pending_ffn_post;
         for (int l = trunk.next_layer; l < layers; ++l) {
             const int tap_idx = trunk.taps.empty() ? -1 : cfg.dspark_tap_index(l);
             Array* tap_ptr = tap_idx >= 0 ? &trunk.taps[static_cast<size_t>(tap_idx)] : nullptr;
+            const bool next_has_tap = !trunk.taps.empty() && cfg.dspark_tap_index(l + 1) >= 0;
+            const bool can_defer_next =
+                l + 1 < layers && !next_has_tap &&
+                !(cfg.has_engram(l + 1) && engram_inputs != nullptr);
+            FfnPostInput deferred_slot{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
@@ -2282,14 +2358,33 @@ bool forward_prefill_cohort(const Model& model,
                                                        engram_inputs, false, false, 0, false,
                                                        caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
                                                        nullptr, false, nullptr,
-                                                       route_masks.all_non_bos, {}, false, false, prefill_int8);
+                                                       route_masks.all_non_bos, {}, false, false, prefill_int8,
+                                                       pending_ffn_post ? &*pending_ffn_post : nullptr,
+                                                       can_defer_next ? &deferred_slot : nullptr);
+            pending_ffn_post.reset();
+            if (can_defer_next && deferred_slot.residual.ndim() == 3) {
+                pending_ffn_post.emplace(std::move(deferred_slot));
+            }
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (l + 1 == layers) break;
             // Submit each layer, so that `yield` runs close to the layer the GPU has reached.
             // This also starts the earlier layers before an Engram provider blocks.
             const bool yield = pause && pause->yield && pause->yield(l + 1);
-            std::vector<Array> step_roots{h, pre_mix};
+            if (yield && pending_ffn_post) {
+                h = hc_post(pending_ffn_post->ffn_out, pending_ffn_post->residual,
+                            pending_ffn_post->post, pending_ffn_post->comb);
+                pending_ffn_post.reset();
+            }
+            std::vector<Array> step_roots{pre_mix};
+            if (pending_ffn_post) {
+                step_roots.push_back(pending_ffn_post->ffn_out);
+                step_roots.push_back(pending_ffn_post->residual);
+                step_roots.push_back(pending_ffn_post->post);
+                step_roots.push_back(pending_ffn_post->comb);
+            } else {
+                step_roots.push_back(h);
+            }
             for (const Session* session : sessions) append_state_roots(*session, step_roots);
             if (yield) {
                 // Detach everything the pause holds, so that it keeps no graph inputs alive.
@@ -3238,6 +3333,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_swa_stitch;
     uint64_t saved_cone_gather;
     uint64_t saved_cone_compact;
+    uint64_t saved_hc_chain;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
@@ -3268,7 +3364,8 @@ struct RestorePrewarmCalls {
           saved_woa_input_lanes(woa_input_lanes_calls),
           saved_swa_stitch(swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed)),
           saved_cone_gather(cone_gather_midpoint_lanes_calls),
-          saved_cone_compact(cone_compact_spans_calls) {}
+          saved_cone_compact(cone_compact_spans_calls),
+          saved_hc_chain(detail::hc_chain_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
@@ -3300,6 +3397,7 @@ struct RestorePrewarmCalls {
         swa_rope_pack_fp8_stitch_hits.store(saved_swa_stitch, std::memory_order_relaxed);
         cone_gather_midpoint_lanes_calls = saved_cone_gather;
         cone_compact_spans_calls = saved_cone_compact;
+        detail::hc_chain_calls = saved_hc_chain;
     }
 };
 

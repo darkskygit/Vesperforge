@@ -389,6 +389,77 @@ void test_cross_width_zero_ulp() {
     std::puts("cross_width_zero_ulp: passed");
 }
 
+void test_cross_layer_chain_and_isolation() {
+    const auto cfg = ds::Config::production_40();
+    const int hc = cfg.hc_mult;
+    const int dim = cfg.hidden_size;
+    const int k_dim = hc * dim;
+    const int mix_hc = (2 + hc) * hc;
+    constexpr int n = 19;
+    constexpr int topk = 6;
+
+    const auto hc_fn = rand_f32({mix_hc, k_dim}, 1101, 0.05f);
+    const auto hc_scale = rand_f32({3}, 1102, 0.25f);
+    const auto hc_base = rand_f32({mix_hc}, 1103, 0.25f);
+    const auto nw = rand_bf16({dim}, 1104, 1.0f);
+    const auto h = rand_bf16({n, hc, dim}, 1105, 0.5f);
+    const auto down_idx = rand_bf16({n * topk, 1, dim}, 1106, 0.2f);
+    const auto inv = mx::arange(n * topk - 1, -1, -1, mx::uint32);
+    const auto shared = rand_bf16({n, dim}, 1107, 0.2f);
+    const auto ffn_post = rand_f32({n, hc}, 1108, 0.4f);
+    const auto ffn_comb = rand_f32({n, hc, hc}, 1109, 0.3f);
+    const auto pre_in = rand_f32({n, hc}, 1110, 0.5f);
+    mx::eval(inv);
+
+    // 1. Cross-layer FFN->Attn chaining parity (0-ULP against immediate indexed_sum_hc_post + entry).
+    auto h_immediate = *vf::dsv41_prefill_seg::indexed_sum_hc_post(
+        down_idx, inv, shared, h, ffn_post, ffn_comb);
+    auto ref_entry = ds::hc_mixes_and_pre_norm(h_immediate, hc_fn, hc_scale, hc_base, pre_in, nw, cfg, false);
+
+    auto ffn_out = vf::dsv41_prefill_seg::indexed_sum(down_idx, inv, shared);
+    auto chained = ds::hc_post_mixes_and_pre_norm(
+        ffn_out, h, ffn_post, ffn_comb, hc_fn, hc_scale, hc_base, pre_in, nw, cfg, false);
+    require_bits_equal(chained.h_mid, h_immediate, "cross-layer chain h_mid");
+    require_bits_equal(chained.x_norm, ref_entry.x_norm, "cross-layer chain x_norm");
+    require_bits_equal(chained.mix.pre, ref_entry.mix.pre, "cross-layer chain pre");
+    require_bits_equal(chained.mix.post, ref_entry.mix.post, "cross-layer chain post");
+    require_bits_equal(chained.mix.comb, ref_entry.mix.comb, "cross-layer chain comb");
+
+    // 2. VESPERFORGE_DSV41_HC_CHAIN toggle.
+    setenv("VESPERFORGE_DSV41_HC_CHAIN", "0", 1);
+    require_true(!ds::detail::hc_chain_requested(), "VESPERFORGE_DSV41_HC_CHAIN=0 must disable chaining");
+    setenv("VESPERFORGE_DSV41_HC_CHAIN", "1", 1);
+    require_true(ds::detail::hc_chain_requested(), "VESPERFORGE_DSV41_HC_CHAIN=1 must enable chaining");
+    unsetenv("VESPERFORGE_DSV41_HC_CHAIN");
+    require_true(ds::detail::hc_chain_requested(), "unset VESPERFORGE_DSV41_HC_CHAIN must default to enabled");
+
+    // 3. qNaN / +/-Inf row isolation: poisoned rows must not leak into clean rows.
+    std::vector<float> bad_vals(static_cast<size_t>(n) * dim, 0.0f);
+    auto ffn_f32 = mx::contiguous(mx::astype(ffn_out, mx::float32));
+    mx::eval(ffn_f32);
+    std::memcpy(bad_vals.data(), ffn_f32.data<float>(), bad_vals.size() * sizeof(float));
+    bad_vals[0] = std::numeric_limits<float>::quiet_NaN();
+    bad_vals[static_cast<size_t>(16) * dim] = std::numeric_limits<float>::infinity();
+    bad_vals[static_cast<size_t>(16) * dim + 1] = -std::numeric_limits<float>::infinity();
+    auto bad_ffn = mx::astype(array(bad_vals.data(), {n, dim}, mx::float32), mx::bfloat16);
+    mx::eval(bad_ffn);
+    auto bad_chained = ds::hc_post_mixes_and_pre_norm(
+        bad_ffn, h, ffn_post, ffn_comb, hc_fn, hc_scale, hc_base, pre_in, nw, cfg, false);
+    for (int clean_row : {1, 7, 15, 17, 18}) {
+        require_bits_equal(mx::slice(bad_chained.h_mid, {clean_row, 0, 0}, {clean_row + 1, hc, dim}),
+                           mx::slice(chained.h_mid, {clean_row, 0, 0}, {clean_row + 1, hc, dim}),
+                           "nan/inf isolation h_mid");
+        require_bits_equal(mx::slice(bad_chained.x_norm, {clean_row, 0}, {clean_row + 1, dim}),
+                           mx::slice(chained.x_norm, {clean_row, 0}, {clean_row + 1, dim}),
+                           "nan/inf isolation x_norm");
+        require_bits_equal(mx::slice(bad_chained.mix.pre, {clean_row, 0}, {clean_row + 1, hc}),
+                           mx::slice(chained.mix.pre, {clean_row, 0}, {clean_row + 1, hc}),
+                           "nan/inf isolation pre");
+    }
+
+    std::puts("cross_layer_chain_and_isolation: passed");
+}
+
 }  // namespace
 
 int main() {
@@ -401,6 +472,7 @@ int main() {
     test_near_zero_rows_and_edge_cases();
     test_col_contiguous_hc_fn_adversarial();
     test_cross_width_zero_ulp();
+    test_cross_layer_chain_and_isolation();
     std::puts("native_dsv41_mhc_fused: ALL PASSED");
     return 0;
 }

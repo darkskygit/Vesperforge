@@ -891,6 +891,63 @@ void check_k64_cancellation_parity() {
     std::puts("K=64 cancellation (routed + unit-weight) and +4B sliced packed_uint2/4 parity: 0 ULP");
 }
 
+void check_wide_bits_and_tail_lane() {
+    namespace gp = vf::glm_prefill_moe;
+    require(!seg::stock_uses_sorted_qmm(64, 0), "stock_uses_sorted_qmm must reject zero experts");
+
+    constexpr int experts = 16;
+    constexpr int w_hidden = 512;
+    constexpr int w_inner = 256;
+    dsv::Config cfg;
+    cfg.swiglu_limit = 7.0f;
+
+    for (const int bits : {4, 8}) {
+        auto weights = make_weights(experts, w_hidden, w_inner, bits, bits);
+        require(!seg::banks(weights, experts_prefix, w_hidden, 7.0f, false).has_value(),
+                "verify banks() unexpectedly accepted wide bits");
+        const auto b = seg::banks(weights, experts_prefix, w_hidden, 7.0f, true);
+        require(b.has_value() && b->shape.bits == bits, "prefill banks() rejected wide bits");
+
+        setenv(env, "1", 1);
+        seg::prewarm(weights, experts_prefix, w_hidden, 7.0f);
+        for (const auto plan : {seg::plan_for(), seg::plan_for_prefill(), seg::plan_for_wide()}) {
+            require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false),
+                    "prewarm did not qualify wide-bit gate_up plan");
+            require(seg::down_verdicts().find(
+                        seg::down_key(plan, {w_hidden, w_inner, experts, bits})).value_or(false),
+                    "prewarm did not qualify wide-bit down plan");
+        }
+
+        // Heterogeneous tail-lane cohort (min_lane_len=1 < 64, total routes/E = 64*6/16 = 24 >= 4).
+        const int rows = 64;
+        const auto x = tokens(rows, w_hidden);
+        const auto sel = routing(rows, experts, true, topk);
+        const auto before_down = seg::down_calls;
+        const auto before_sort = gp::usage.route_sort_calls;
+        setenv(env, "1", 1);
+        const auto tail_fused = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        require(seg::down_calls == before_down + 1 && gp::usage.route_sort_calls == before_sort + 1,
+                "heterogeneous tail-lane cohort did not enter sorted NAX MoE");
+        setenv(env, "0", 1);
+        const auto tail_stock = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        require(same(tail_fused, tail_stock), "wide-bit tail-lane NAX MoE differs from stock");
+
+        // Hessian tap still requires eff_min_lane >= 64.
+        dsv::HessianTap tap;
+        bool threw = false;
+        try {
+            (void)dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1, &tap);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "Hessian tap with min_lane_len=1 did not reject");
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    unsetenv(env);
+    std::puts("wide-bit oQ4e/oQ8e banks and heterogeneous tail-lane sorted NAX MoE: 0 ULP");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -922,6 +979,7 @@ int main(int argc, char** argv) {
             check_tail_and_fallback();
             check_verify_nax_routed();
             check_production_widths();
+            check_wide_bits_and_tail_lane();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();
         }

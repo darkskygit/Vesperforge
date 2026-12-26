@@ -8,6 +8,8 @@
 #include <mlx/mlx.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace vf::dsv41 {
@@ -1242,6 +1244,14 @@ inline std::vector<Array> hc_post_pre_mixes_prefill_gpu(const Array& x_bf,
                   {1024u, num_rt, 1u}, {1024u, 1u, 1u},
                   {{"ITERS", sinkhorn_iters}, {"BF16_W", bf16_w}},
                   std::nullopt, false, {});
+}
+
+inline thread_local uint64_t hc_chain_calls = 0;
+
+// Set VESPERFORGE_DSV41_HC_CHAIN=0 to disable cross-layer FFN-to-attention mHC prefill chaining.
+inline bool hc_chain_requested() {
+    const auto* setting = std::getenv("VESPERFORGE_DSV41_HC_CHAIN");
+    return !setting || std::string_view(setting) != "0";
 }
 
 }  // namespace detail

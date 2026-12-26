@@ -92,7 +92,7 @@ inline thread_local uint64_t down_calls = 0;
 // Mirror GatherQMM::eval_gpu for one input row per sorted route. Below
 // this threshold MLX selects gather_qmv, with a different reduction.
 inline bool stock_uses_sorted_qmm(int routes, int experts) {
-    return routes >= 16 && routes / experts >= 4;
+    return experts > 0 && routes >= 16 && routes / experts >= 4;
 }
 
 inline constexpr Plan plan_for() {
@@ -142,10 +142,13 @@ struct Banks {
     Shape shape;
 };
 
-inline std::optional<Banks> banks(const Weights& weights, const std::string& prefix, int hidden, float limit) {
+inline std::optional<Banks> banks(const Weights& weights, const std::string& prefix, int hidden, float limit,
+                                  bool allow_wide_bits = true) {
     const auto gate = prefix + ".w1";
     const auto up = prefix + ".w3";
-    const auto valid_bits = [](int bits) { return bits == 2 || bits == 3; };
+    const auto valid_bits = [allow_wide_bits](int bits) {
+        return bits == 2 || bits == 3 || (allow_wide_bits && (bits == 4 || bits == 8));
+    };
     for (const auto* name : {&gate, &up}) {
         const auto quant = weights.quant(*name);
         if (!weights.affine(*name) || quant.group_size != group || !valid_bits(quant.bits) ||
