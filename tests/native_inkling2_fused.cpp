@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -1162,6 +1163,7 @@ void test_bar_norm_and_mc_triple_zero_ulp() {
         {
             ScopedEnv env_bar("VESPERFORGE_INKLING2_FUSED_BAR_NORM", "0");
             ScopedEnv env_mc("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE", "0");
+            ScopedEnv env_bar_mc("VESPERFORGE_INKLING2_FUSED_BAR_MC", "0");
             const uint64_t bar0 = block_attn_res_rms_norm_calls;
             const uint64_t mc0 = mc_rms_scale_concat_triple_calls;
             ref_prefill = forward_prefill(model, sess_ref, prompt, vf::precision::exact, true);
@@ -1172,6 +1174,7 @@ void test_bar_norm_and_mc_triple_zero_ulp() {
                   "env=0 must keep both fused counters unchanged on production forward path");
         }
 
+        const ScopedEnv separate("VESPERFORGE_INKLING2_FUSED_BAR_MC", "0");
         Inkling2Session sess_fused(cfg), sess_fused_pruned(cfg);
         const uint64_t bar1 = block_attn_res_rms_norm_calls;
         const uint64_t mc1 = mc_rms_scale_concat_triple_calls;
@@ -1944,45 +1947,48 @@ struct GlobalPrepInputs {
     }
 };
 
-void test_global_visit_zero_ulp() {
-    const auto offset4 = [](const Array& src) {
-        const int pad = static_cast<int>(4 / src.dtype().size()), size = static_cast<int>(src.size());
-        Array flat = mx::concatenate({mx::zeros({pad}, src.dtype()), mx::reshape(src, {size})}, 0);
-        Array view = mx::reshape(mx::slice(flat, {pad}, {pad + size}), src.shape());
-        mx::eval({flat, view});
-        const auto address = reinterpret_cast<uintptr_t>(view.data<uint8_t>());
-        check(address - reinterpret_cast<uintptr_t>(flat.data<uint8_t>()) == 4u && address % 16u == 4u,
-              "test view must start four bytes into its buffer");
-        return view;
-    };
-    const auto all_equal = [](const std::vector<Array>& a, const std::vector<Array>& b, const char* message) {
-        check(a.size() == b.size(), message);
-        for (size_t i = 0; i < a.size(); ++i) {
-            const Array x = mx::contiguous(a[i]), y = mx::contiguous(b[i]);
-            mx::eval({x, y});
-            check(x.dtype() == y.dtype() && x.shape() == y.shape() &&
-                      std::memcmp(x.data<uint8_t>(), y.data<uint8_t>(), x.nbytes()) == 0, message);
-        }
-    };
-    const auto finite = [](const Array& a) {
-        Array ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
-        mx::eval(ok);
-        return ok.item<bool>();
-    };
-    // Fill rows 0 to 3 with NaN, infinities, signed zeros and subnormals. Later rows stay normal.
-    const auto poison = [](const Array& src) {
-        const int rows = src.shape(0), width = src.shape(1);
-        const Array nan(std::numeric_limits<float>::quiet_NaN()), inf(std::numeric_limits<float>::infinity());
-        Array sign = mx::reshape(mx::where(mx::arange(width, mx::int32) % Array(2) == Array(0), Array(-1.0f),
-                                           Array(1.0f)), {1, width});
-        const Array fill = mx::concatenate({
-            mx::broadcast_to(nan, {1, width}), sign * inf, sign * Array(0.0f), sign * Array(1e-40f),
-            mx::astype(mx::slice(src, {4, 0}, {rows, width}), mx::float32)}, 0);
-        Array out = mx::astype(fill, src.dtype());
-        mx::eval(out);
-        return out;
-    };
+Array offset4(const Array& src) {
+    const int pad = static_cast<int>(4 / src.dtype().size()), size = static_cast<int>(src.size());
+    Array flat = mx::concatenate({mx::zeros({pad}, src.dtype()), mx::reshape(src, {size})}, 0);
+    Array view = mx::reshape(mx::slice(flat, {pad}, {pad + size}), src.shape());
+    mx::eval({flat, view});
+    const auto address = reinterpret_cast<uintptr_t>(view.data<uint8_t>());
+    check(address - reinterpret_cast<uintptr_t>(flat.data<uint8_t>()) == 4u && address % 16u == 4u,
+          "test view must start four bytes into its buffer");
+    return view;
+}
 
+void all_equal(const std::vector<Array>& a, const std::vector<Array>& b, const char* message) {
+    check(a.size() == b.size(), message);
+    for (size_t i = 0; i < a.size(); ++i) {
+        const Array x = mx::contiguous(a[i]), y = mx::contiguous(b[i]);
+        mx::eval({x, y});
+        check(x.dtype() == y.dtype() && x.shape() == y.shape() &&
+                  std::memcmp(x.data<uint8_t>(), y.data<uint8_t>(), x.nbytes()) == 0, message);
+    }
+}
+
+bool finite(const Array& a) {
+    Array ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+    mx::eval(ok);
+    return ok.item<bool>();
+}
+
+// Fill rows 0 to 3 with NaN, infinities, signed zeros and subnormals. Later rows stay normal.
+Array poison(const Array& src) {
+    const int rows = src.shape(0), width = src.shape(1);
+    const Array nan(std::numeric_limits<float>::quiet_NaN()), inf(std::numeric_limits<float>::infinity());
+    Array sign = mx::reshape(mx::where(mx::arange(width, mx::int32) % Array(2) == Array(0), Array(-1.0f),
+                                       Array(1.0f)), {1, width});
+    const Array fill = mx::concatenate({
+        mx::broadcast_to(nan, {1, width}), sign * inf, sign * Array(0.0f), sign * Array(1e-40f),
+        mx::astype(mx::slice(src, {4, 0}, {rows, width}), mx::float32)}, 0);
+    Array out = mx::astype(fill, src.dtype());
+    mx::eval(out);
+    return out;
+}
+
+void test_global_visit_zero_ulp() {
     for (int d : {128, 2304, 4096}) {
         const Array q3 = sample({3, d}, 5000 + d, mx::float32);
         std::vector<Array> norms;
@@ -2184,6 +2190,204 @@ void test_global_visit_zero_ulp() {
     std::cout << "PASS: global visit mix, packed projection and K/V preparation 0-ULP\n";
 }
 
+// Mixed states followed by the controller inputs, from one launch or from the separate kernels.
+std::vector<Array> message_mix(std::span<const Array> blocks, const Array& query,
+                               std::span<const Array> messages, bool joined) {
+    constexpr float eps = 1e-6f;
+    if (joined) {
+        auto out = block_attn_res_mc_rms_scale_concat_bf16_metal(blocks, query, messages, eps);
+        out.mixed.insert(out.mixed.end(), out.inputs.begin(), out.inputs.end());
+        return out.mixed;
+    }
+    auto out = block_attn_res_multi_metal(blocks, query, eps);
+    if (query.ndim() == 1 && messages.size() == 3) {
+        const Array x = out[0];
+        for (auto& u : mc_rms_scale_concat_triple_bf16_metal(x, messages[0], messages[1], messages[2], eps)) {
+            out.push_back(std::move(u));
+        }
+        return out;
+    }
+    const std::vector<Array> mixed = out;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        out.push_back(mc_rms_scale_concat_bf16_metal(mixed[i], messages[i], eps));
+    }
+    return out;
+}
+
+void test_message_visit_zero_ulp() {
+    struct Visit {
+        bool own_queries;
+        size_t messages;
+    };
+    const std::array<Visit, 3> visits{{{false, 1}, {false, 3}, {true, 3}}};
+    for (int d : {128, 1152, 2304, 4096}) {
+        const Array q3 = sample({3, d}, 6000 + d, mx::float32), q1 = sample({d}, 6001 + d, mx::float32);
+        for (int rows : {1, 4, 9}) {
+            std::vector<Array> states, messages;
+            for (int i = 0; i < 6; ++i) states.push_back(sample({rows, d}, 6010 + rows + i, mx::float32));
+            for (int i = 0; i < 3; ++i) messages.push_back(sample({rows, d}, 6030 + rows + i, mx::float32));
+            std::vector<Array> shifted, shifted_messages;
+            for (const auto& a : states) shifted.push_back(offset4(a));
+            for (const auto& a : messages) shifted_messages.push_back(offset4(a));
+            for (const auto& visit : visits) {
+                const Array& q = visit.own_queries ? q3 : q1;
+                const auto msgs = std::span<const Array>(messages).first(visit.messages);
+                for (size_t m = 1; m <= 6; ++m) {
+                    const auto blocks = std::span<const Array>(states).first(m);
+                    const uint64_t before = block_attn_res_mc_calls;
+                    const auto ref = message_mix(blocks, q, msgs, false);
+                    check(block_attn_res_mc_calls == before, "separate kernels must not launch the joined one");
+                    all_equal(message_mix(blocks, q, msgs, true), ref, "joined message mix 0-ULP mismatch");
+                    check(block_attn_res_mc_calls == before + 1, "joined message mix must launch once");
+                }
+                all_equal(message_mix(shifted, offset4(q),
+                                      std::span<const Array>(shifted_messages).first(visit.messages), true),
+                          message_mix(states, q, msgs, false), "joined message mix 4-byte offset 0-ULP mismatch");
+            }
+        }
+        // Special values in the states, in every message, or in one message must stay in their rows and outputs.
+        std::vector<Array> clean, special, clean_messages, special_messages;
+        for (int i = 0; i < 4; ++i) {
+            clean.push_back(sample({8, d}, 6050 + i, mx::float32));
+            special.push_back(poison(clean.back()));
+        }
+        for (int i = 0; i < 3; ++i) {
+            clean_messages.push_back(sample({8, d}, 6060 + i, mx::float32));
+            special_messages.push_back(poison(clean_messages.back()));
+        }
+        std::vector<Array> one_special{clean_messages[0], special_messages[1], clean_messages[2]};
+        for (const auto& visit : visits) {
+            const Array& q = visit.own_queries ? q3 : q1;
+            for (const auto* blocks : {&clean, &special}) {
+                for (const auto* source : {&clean_messages, &special_messages, &one_special}) {
+                    const auto msgs = std::span<const Array>(*source).first(visit.messages);
+                    const auto got = message_mix(*blocks, q, msgs, true);
+                    all_equal(got, message_mix(*blocks, q, msgs, false), "joined message mix special-value mismatch");
+                    for (const auto& part : got) {
+                        check(finite(mx::slice(part, {4, 0}, {8, part.shape(1)})),
+                              "special values reached another row of the joined message mix");
+                    }
+                    if (blocks == &clean && source == &one_special && visit.messages == 3) {
+                        const size_t first = visit.own_queries ? 3 : 1;
+                        check(finite(got[first]) && !finite(got[first + 1]) && finite(got[first + 2]),
+                              "special values reached another message of the joined mix");
+                    }
+                }
+            }
+        }
+    }
+
+    // Guards must refuse the launch and leave the visit to the separate kernels.
+    {
+        const mx::Shape shape{2, 128};
+        check(block_attn_res_mc_supported(1, shape) && block_attn_res_mc_supported(6, shape),
+              "one to six states must join");
+        check(!block_attn_res_mc_supported(0, shape) && !block_attn_res_mc_supported(7, shape) &&
+                  !block_attn_res_mc_supported(2, {0, 128}) && !block_attn_res_mc_supported(2, {2, 256}) &&
+                  !block_attn_res_mc_supported(2, {2, 1156}) && !block_attn_res_mc_supported(2, {2, 4224}),
+              "unsupported state counts, rows and widths must not join");
+        for (const char* key : {"VESPERFORGE_INKLING2_FUSED_BAR_MC", "VESPERFORGE_INKLING2_FUSED_MIXING"}) {
+            ScopedEnv env(key, "0");
+            check(!block_attn_res_mc_supported(2, shape), "environment controls must refuse the joined launch");
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            check(!block_attn_res_mc_supported(2, shape), "the CPU must refuse the joined launch");
+        }
+        const Array state = sample(shape, 6100, mx::float32), other = sample({3, 128}, 6101, mx::float32);
+        const Array q = sample({128}, 6102, mx::float32), q3 = sample({3, 128}, 6103, mx::float32);
+        const auto throws = [](const std::vector<Array>& blocks, const Array& query, const std::vector<Array>& msgs) {
+            try {
+                (void)message_mix(blocks, query, msgs, true);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        const uint64_t before = block_attn_res_mc_calls;
+        check(throws({}, q, {state}) && throws({state, other}, q, {state}) && throws({state}, q, {other}) &&
+                  throws({state}, q, {state, state}) && throws({state}, q3, {state}) &&
+                  throws({state}, other, {state}),
+              "invalid counts and shapes must throw");
+        check(block_attn_res_mc_calls == before, "a refused launch must not count");
+    }
+
+    // Production prefill, decode and prewarm.
+    {
+        auto cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = false;
+        const Inkling2Model model = build_fused_synthetic_model(cfg, 6200);
+        const uint64_t start = block_attn_res_mc_calls;
+        prewarm_decode(model);
+        check(block_attn_res_mc_calls == start, "prewarm_decode must restore the message mix counter");
+        const uint64_t visits_per_pass = 2u * static_cast<uint64_t>((cfg.num_passes - 1) * cfg.core_len());
+        const auto run = [&](const char* key) {
+            std::optional<ScopedEnv> env;
+            if (key) env.emplace(key, "0");
+            Inkling2Session a(cfg), b(cfg);
+            std::vector<int32_t> prompt(40);
+            for (int i = 0; i < 40; ++i) prompt[static_cast<size_t>(i)] = (i * 29 + 3) % 120;
+            const std::span<const int32_t> tokens(prompt);
+            std::vector<Array> out;
+            const auto step = [&](const auto& call) {
+                const uint64_t before = block_attn_res_mc_calls;
+                out.push_back(call());
+                check(block_attn_res_mc_calls == before + (key ? 0 : visits_per_pass),
+                      "every message visit must launch one attention mix and one MLP mix");
+            };
+            step([&] { return forward_prefill(model, a, tokens, vf::precision::exact, true); });
+            step([&] { return forward_prefill(model, b, tokens.first(5), vf::precision::exact, false); });
+            std::vector<Inkling2Session*> batch{&a, &b};
+            for (int i = 0; i < 2; ++i) {
+                step([&] {
+                    return forward_decode_batch(model, batch, std::vector<int32_t>{13 + i, 27 + i},
+                                                vf::precision::exact);
+                });
+            }
+            mx::eval(out);
+            for (const auto& logits : out) check(finite(logits), "message visit logits must be finite");
+            return out;
+        };
+        const auto got = run(nullptr);
+        all_equal(got, run("VESPERFORGE_INKLING2_FUSED_BAR_MC"), "production message visits 0-ULP mismatch");
+        all_equal(got, run("VESPERFORGE_INKLING2_FUSED_MIXING"), "production stock mixing 0-ULP mismatch");
+    }
+    std::cout << "PASS: message visit residual mix and controller inputs 0-ULP\n";
+}
+
+void benchmark_message_visit() {
+    constexpr int d = 2304;
+    for (int rows : {4096, 4, 1}) {
+        const int sites = rows == 4096 ? 4 : 24;
+        std::vector<Array> blocks, messages;
+        for (int i = 0; i < 4; ++i) blocks.push_back(sample({rows, d}, 6300 + i, mx::float32));
+        for (int i = 0; i < 3; ++i) messages.push_back(sample({rows, d}, 6310 + i, mx::float32));
+        const Array q3 = sample({3, d}, 6320, mx::float32), q1 = sample({d}, 6321, mx::float32);
+        mx::eval(blocks);
+        mx::eval(messages);
+        mx::eval({q3, q1});
+        const auto report = [&](const char* visit, const Array& query, size_t count) {
+            const auto msgs = std::span<const Array>(messages).first(count);
+            const auto mix = [&](bool joined) {
+                std::vector<Array> out;
+                for (int site = 0; site < sites; ++site) {
+                    for (auto& part : message_mix(blocks, query, msgs, joined)) out.push_back(std::move(part));
+                }
+                return out;
+            };
+            const auto old = [&] { return mix(false); };
+            const auto joined = [&] { return mix(true); };
+            const std::string name = std::string("message_mix_") + visit + "_r" + std::to_string(rows);
+            abba(name.c_str(), old, joined);
+            std::cout << name << " old_peak_MiB=" << transient_peak(old) / 1048576.0
+                      << " new_peak_MiB=" << transient_peak(joined) / 1048576.0 << "\n";
+        };
+        report("mlp", q1, 1);
+        report("swa", q1, 3);
+        report("global", q3, 3);
+    }
+}
+
 void benchmark_global_visit() {
     // Six block states at d=4096 bound the kernel. Two to five states at d=2304 are the
     // global visits without messages in one Inkling-2-Mini pass.
@@ -2378,11 +2582,13 @@ int main(int argc, char** argv) {
         test_sconv_qkv_r_prep_zero_ulp();
         test_gate_attn_lanes_and_sconv_f32_zero_ulp();
         test_global_visit_zero_ulp();
+        test_message_visit_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);
         std::cout << "PASS: Inkling 2 packed storage, residual, QKVR, SConv, and MoE parity\n";
         if (bench) {
+            benchmark_message_visit();
             benchmark_global_visit();
             benchmark();
         }

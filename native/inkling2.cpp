@@ -226,6 +226,35 @@ Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
         u_bf16, x_kernel, m_kernel, w, norm_weight, eps, exact_lanes);
 }
 
+// Mix the residual states, one controller per message and its norm. One query serves every message
+// or each message has its own. Returns no value when the visit needs the separate kernels.
+std::optional<std::vector<Array>> joined_message_mix(const std::vector<Array>& blocks,
+                                                     const Array& partial,
+                                                     const Array& query,
+                                                     std::vector<Array> messages,
+                                                     bool m_contiguous,
+                                                     std::span<const MessageControllerWeights* const> controllers,
+                                                     std::span<const Array> norms,
+                                                     float eps,
+                                                     bool exact_lanes) {
+    if (blocks.empty() || !block_attn_res_mc_supported(blocks.size() + 1, partial.shape())) return std::nullopt;
+    std::vector<Array> states = blocks;
+    states.push_back(partial);
+    for (auto& m : messages) {
+        if (m.dtype() != mx::float32) m = mx::astype(m, mx::float32);
+        if (!m_contiguous && m.shape(0) != 1) m = mx::contiguous(m);
+    }
+    const auto joined = block_attn_res_mc_rms_scale_concat_bf16_metal(states, query, messages, eps);
+    std::vector<Array> out;
+    out.reserve(messages.size());
+    for (size_t i = 0; i < messages.size(); ++i) {
+        out.push_back(message_controller_finish_rms_norm(
+            joined.inputs[i], joined.mixed[joined.mixed.size() == 1 ? 0 : i], messages[i],
+            *controllers[i], norms[i], eps, exact_lanes));
+    }
+    return out;
+}
+
 inline bool use_fused_mc_rms_scale_concat(const Array& x, const Array& m,
                                           const Array& norm_weight) {
     return fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
@@ -447,7 +476,23 @@ inline void run_logical_visit(const Inkling2Model& model,
     Array h_q(0.0f);
     Array h_k(0.0f);
     Array h_v(0.0f);
-    if (is_global && !messages && !blocks.empty()) {
+    std::optional<std::vector<Array>> joined;
+    if (messages && !blocks.empty()) {
+        const std::array<const MessageControllerWeights*, 3> controllers{
+            &lw.controllers->attn, &lw.controllers->k, &lw.controllers->v};
+        const auto norms = is_global
+            ? std::array<Array, 3>{*lw.q_input_norm, *lw.k_input_norm, *lw.v_input_norm}
+            : std::array<Array, 3>{*lw.attn_norm, *lw.attn_norm, *lw.attn_norm};
+        joined = joined_message_mix(
+            blocks, partial, model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+            {messages->m_q, messages->m_k, messages->m_v}, messages->contiguous,
+            controllers, norms, cfg.rms_norm_eps, exact_lanes);
+    }
+    if (joined) {
+        h_q = std::move((*joined)[0]);
+        h_k = std::move((*joined)[1]);
+        h_v = std::move((*joined)[2]);
+    } else if (is_global && !messages && !blocks.empty()) {
         const std::array<Array, 3> norms{*lw.q_input_norm, *lw.k_input_norm, *lw.v_input_norm};
         auto parts = block_attn_res_split_rms_norm_bf16(
             blocks, partial, model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
@@ -793,6 +838,19 @@ inline void run_logical_visit(const Inkling2Model& model,
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
     Array h_mlp(0.0f);
     Array attn_residual(0.0f);
+    const auto mix_mlp_message = [&](const std::vector<Array>& states) {
+        const Array& query = model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)];
+        const std::array<const MessageControllerWeights*, 1> controllers{&lw.controllers->mlp};
+        if (auto mixed = joined_message_mix(
+                states, attn_residual, query, {messages->m_mlp}, messages->contiguous,
+                controllers, std::span<const Array>(&lw.mlp_norm, 1), cfg.rms_norm_eps, exact_lanes)) {
+            return std::move(mixed->front());
+        }
+        return message_controller_mix_rms_norm(
+            block_attn_res(states, attn_residual, query, cfg.rms_norm_eps),
+            messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
+            cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous);
+    };
     if (block_boundary) {
         attn_residual = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
             return static_sconv_batch_f32(attn_proj, states, lane_ends, lw.attn_sconv);
@@ -800,12 +858,7 @@ inline void run_logical_visit(const Inkling2Model& model,
         std::vector<Array> tmp_blocks = blocks;
         tmp_blocks.push_back(partial);
         if (messages.has_value()) {
-            Array m_in = block_attn_res(tmp_blocks, attn_residual,
-                                        model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
-                                        cfg.rms_norm_eps);
-            h_mlp = message_controller_mix_rms_norm(
-                m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
-                cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous);
+            h_mlp = mix_mlp_message(tmp_blocks);
         } else {
             h_mlp = block_attn_res_rms_norm_bf16(
                 tmp_blocks, attn_residual,
@@ -818,12 +871,7 @@ inline void run_logical_visit(const Inkling2Model& model,
                 attn_proj, states, lane_ends, lw.attn_sconv, partial);
         });
         if (messages.has_value()) {
-            Array m_in = block_attn_res(blocks, attn_residual,
-                                        model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
-                                        cfg.rms_norm_eps);
-            h_mlp = message_controller_mix_rms_norm(
-                m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
-                cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous);
+            h_mlp = mix_mlp_message(blocks);
         } else {
             h_mlp = block_attn_res_rms_norm_bf16(
                 blocks, attn_residual,
@@ -1870,6 +1918,7 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t sconv_vec = sconv_vec_calls;
         uint64_t sconv_f32 = sconv_f32_calls;
         uint64_t multi_norm = block_attn_res_multi_rms_norm_calls;
+        uint64_t message_mix = block_attn_res_mc_calls;
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1889,6 +1938,7 @@ void prewarm_decode(const Inkling2Model& model) {
             sconv_vec_calls = sconv_vec;
             sconv_f32_calls = sconv_f32;
             block_attn_res_multi_rms_norm_calls = multi_norm;
+            block_attn_res_mc_calls = message_mix;
         }
     } const restore;
     try {
@@ -2059,6 +2109,24 @@ void prewarm_decode(const Inkling2Model& model) {
                 const std::vector<Array> states(static_cast<size_t>(m), state);
                 roots.push_back(block_attn_res_multi_rms_norm_bf16_metal(
                     states, queries, norms, cfg.rms_norm_eps)[0]);
+            }
+
+            // Later core passes mix three attention messages and one MLP message in every layer.
+            std::set<std::array<int, 3>> joins;
+            for (int l = cfg.core_start; cfg.num_passes > 1 && l < cfg.core_end; ++l) {
+                if (l > 0) {
+                    joins.insert({(l - 1) / cfg.n_layers_per_attn_res_block + 2,
+                                  cfg.is_global_physical_layer(l) ? 3 : 1, 3});
+                }
+                joins.insert({l / cfg.n_layers_per_attn_res_block + 2, 1, 1});
+            }
+            const std::array<Array, 3> messages{state, state, state};
+            for (const auto [m, nq, nm] : joins) {
+                if (!block_attn_res_mc_supported(static_cast<size_t>(m), state.shape())) continue;
+                const std::vector<Array> states(static_cast<size_t>(m), state);
+                roots.push_back(block_attn_res_mc_rms_scale_concat_bf16_metal(
+                    states, mx::zeros({nq, d}, mx::float32),
+                    std::span<const Array>(messages).first(static_cast<size_t>(nm)), cfg.rms_norm_eps).inputs[0]);
             }
         }
 

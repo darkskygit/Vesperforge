@@ -26,9 +26,17 @@ inline bool fused_bar_norm_enabled() {
 }
 
 // Set VESPERFORGE_INKLING2_FUSED_MC_TRIPLE=0 to select three separate
-// mc_rms_scale_concat_bf16_metal launches in A/B runs.
+// mc_rms_scale_concat_bf16_metal launches in A/B runs. Visits reach either choice only
+// when VESPERFORGE_INKLING2_FUSED_BAR_MC=0.
 inline bool fused_mc_triple_enabled() {
     const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_MC_TRIPLE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_INKLING2_FUSED_BAR_MC=0 to select separate BlockAttnRes and
+// message RMS, scale and concat launches in A/B runs.
+inline bool fused_bar_mc_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_BAR_MC");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -63,6 +71,7 @@ inline bool sconv_f32_enabled() {
 inline thread_local uint64_t block_attn_res_fused_calls = 0;
 inline thread_local uint64_t block_attn_res_rms_norm_calls = 0;
 inline thread_local uint64_t block_attn_res_multi_rms_norm_calls = 0;
+inline thread_local uint64_t block_attn_res_mc_calls = 0;
 inline thread_local uint64_t packed_dynamic_projection_calls = 0;
 inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
 inline thread_local uint64_t mc_rms_scale_concat_triple_calls = 0;
@@ -2593,6 +2602,198 @@ inline std::array<Array, 3> mc_rms_scale_concat_triple_bf16_metal(
         {tg_size, rows, 1}, {tg_size, 1, 1},
         {{"TG_SIZE", tg_size}}, std::nullopt, false, {});
     return {std::move(res[0]), std::move(res[1]), std::move(res[2])};
+}
+
+// FP32 residual mixes and the BF16 [rows, 2d] controller input of each message.
+struct BlockAttnResMessages {
+    std::vector<Array> mixed;
+    std::vector<Array> inputs;
+};
+
+inline bool block_attn_res_mc_supported(size_t states, const mx::Shape& shape) {
+    return fused_mixing_enabled() && fused_bar_mc_enabled() && mx::default_device() == mx::Device::gpu &&
+           states >= 1 && states <= 6 && shape.size() == 2 && shape[0] > 0 && (shape[1] % 128) == 0 &&
+           mc_rms_scale_concat_supported_width(shape[1]);
+}
+
+// Fuse BlockAttnRes with the RMS, scale and concat step of one or three messages.
+// One query serves every message, or each of three messages has its own query.
+// Matches block_attn_res_multi_metal plus mc_rms_scale_concat_bf16_metal at 0 ULP
+// without reading the mixed states back.
+inline BlockAttnResMessages block_attn_res_mc_rms_scale_concat_bf16_metal(
+    std::span<const Array> blocks, const Array& query, std::span<const Array> messages, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_block_attn_res_mc_rms_scale_concat_bf16",
+        {"b0", "b1", "b2", "b3", "b4", "b5", "q", "m0", "m1", "m2", "dims", "params"},
+        {"x0", "x1", "x2", "u0", "u1", "u2"}, R"metal(
+        const uint d = dims[0];
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = TG_SIZE / 32u;
+        const size_t r_base = size_t(row) * size_t(d);
+
+        const device float* states[6] = {b0, b1, b2, b3, b4, b5};
+        const device float* msgs[3] = {m0, m1, m2};
+        device float* xs[3] = {x0, x1, x2};
+        device bfloat16_t* us[3] = {u0, u1, u2};
+        threadgroup float sbuf[6][128];
+        threadgroup float shared_inv[6];
+        threadgroup float shared_score[NQ][6];
+        threadgroup float local_sums[NQ + NM][32];
+
+        const float inv_sqrt_d = rsqrt(float(d));
+
+        for (int i = int(sid); i < M; i += int(n_sg)) {
+            threadgroup float* my_buf = sbuf[sid];
+            const device float* src = states[i] + r_base;
+            float sq = 0.0f;
+            float dotp[NQ];
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) dotp[qi] = 0.0f;
+            for (uint base = 0u; base < d; base += 128u) {
+                const float4 v4 = float4(*(const device packed_float4*)(src + base + lid * 4u));
+                my_buf[lid * 4u + 0u] = v4.x;
+                my_buf[lid * 4u + 1u] = v4.y;
+                my_buf[lid * 4u + 2u] = v4.z;
+                my_buf[lid * 4u + 3u] = v4.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint k = base + s * 32u + lid;
+                    const float a = my_buf[s * 32u + lid];
+                    sq += a * a;
+                    if constexpr (M > 1) {
+                        #pragma unroll
+                        for (int qi = 0; qi < NQ; ++qi) dotp[qi] += a * q[uint(qi) * d + k];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float inv_i = rsqrt(simd_sum(sq) / float(d) + params[0]);
+            if (lid == 0u) shared_inv[i] = inv_i;
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float sc_i = 1.0f;
+                if constexpr (M > 1) sc_i = simd_sum(dotp[qi]) * inv_i * inv_sqrt_d;
+                if (lid == 0u) shared_score[qi][i] = sc_i;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if constexpr (M > 1) {
+            if (sid == 0u && lid < uint(NQ)) {
+                threadgroup float* score = shared_score[lid];
+                float peak = -INFINITY;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) peak = max(peak, score[i]);
+                float norm = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    score[i] = exp(score[i] - peak);
+                    norm += score[i];
+                }
+                #pragma unroll
+                for (int i = 0; i < M; ++i) score[i] /= norm;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Slots 0 to NQ - 1 hold the mixed states. The messages follow.
+        const size_t at = r_base + size_t(tid) * 4u;
+        float4 val[NQ + NM];
+        #pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) val[qi] = float4(0.0f);
+        #pragma unroll
+        for (int i = 0; i < M; ++i) {
+            const float4 sv = float4(*(const device packed_float4*)(states[i] + at)) * shared_inv[i];
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) val[qi] += shared_score[qi][i] * sv;
+        }
+        #pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) *(device packed_float4*)(xs[qi] + at) = packed_float4(val[qi]);
+        #pragma unroll
+        for (int mi = 0; mi < NM; ++mi) val[NQ + mi] = float4(*(const device packed_float4*)(msgs[mi] + at));
+
+        #pragma unroll
+        for (int j = 0; j < NQ + NM; ++j) {
+            float acc;
+            {
+                #pragma clang fp contract(off)
+                const float4 sq = val[j] * val[j];
+                acc = (((0.0f + sq.x) + sq.y) + sq.z) + sq.w;
+            }
+            acc = simd_sum(acc);
+            if (lid == 0u) local_sums[j][sid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0u) {
+            #pragma unroll
+            for (int j = 0; j < NQ + NM; ++j) {
+                const float s = simd_sum((lid < n_sg) ? local_sums[j][lid] : 0.0f);
+                if (lid == 0u) {
+                    #pragma clang fp contract(off)
+                    const float mean = s * params[1];
+                    local_sums[j][0] = metal::precise::rsqrt(mean + params[0]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        packed_bfloat4 scaled[NQ + NM];
+        #pragma unroll
+        for (int j = 0; j < NQ + NM; ++j) {
+            const float4 o = val[j] * local_sums[j][0];
+            scaled[j] = packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        #pragma unroll
+        for (int mi = 0; mi < NM; ++mi) {
+            device bfloat16_t* dst = us[mi] + r_base + at;
+            *(device packed_bfloat4*)dst = scaled[NQ == 1 ? 0 : mi];
+            *(device packed_bfloat4*)(dst + d) = scaled[NQ + mi];
+        }
+        )metal", "", true);
+    const int m = static_cast<int>(blocks.size());
+    const int nm = static_cast<int>(messages.size());
+    if (blocks.empty() || (nm != 1 && nm != 3)) {
+        throw std::invalid_argument("invalid Inkling 2 residual block or message count");
+    }
+    const mx::Shape shape = blocks.front().shape();
+    if (!block_attn_res_mc_supported(blocks.size(), shape)) {
+        throw std::invalid_argument("unsupported Inkling 2 residual and message launch");
+    }
+    const int nq = query.ndim() == 1 ? 1 : query.shape(0);
+    if ((nq != 1 && nq != nm) ||
+        query.shape() != (query.ndim() == 1 ? mx::Shape{shape[1]} : mx::Shape{nq, shape[1]})) {
+        throw std::invalid_argument("Inkling 2 messages need one shared residual query or one each");
+    }
+    const auto same_shape = [&](const Array& a) { return a.shape() == shape; };
+    if (!std::all_of(blocks.begin(), blocks.end(), same_shape) ||
+        !std::all_of(messages.begin(), messages.end(), same_shape)) {
+        throw std::invalid_argument("mismatched Inkling 2 residual block or message shape");
+    }
+    const int rows = shape[0], d = shape[1];
+    const auto as_f32 = [](const Array& a) { return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32); };
+    std::vector<Array> args;
+    args.reserve(12);
+    for (int i = 0; i < 6; ++i) args.push_back(i < m ? as_f32(blocks[i]) : args[0]);
+    args.push_back(as_f32(query));
+    for (int i = 0; i < 3; ++i) args.push_back(as_f32(messages[i < nm ? i : 0]));
+    // MLX binds arrays below eight elements as constants. Eight entries keep every slot in device space.
+    const int32_t dims_data[8] = {d};
+    const float params_data[8] = {eps, static_cast<float>(1.0 / static_cast<double>(d))};
+    args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
+    args.emplace_back(params_data, mx::Shape{8}, mx::float32);
+    const mx::Shape wide{rows, d * 2}, unused{1};
+    const int tg_size = d / 4;
+    ++block_attn_res_mc_calls;
+    auto out = kernel(args, {shape, nq == 3 ? shape : unused, nq == 3 ? shape : unused,
+                             wide, nm == 3 ? wide : unused, nm == 3 ? wide : unused},
+                      {mx::float32, mx::float32, mx::float32, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                      {tg_size, rows, 1}, {tg_size, 1, 1},
+                      {{"M", m}, {"NQ", nq}, {"NM", nm}, {"TG_SIZE", tg_size}}, std::nullopt, false, {});
+    return {{out.begin(), out.begin() + nq}, {out.begin() + 3, out.begin() + 3 + nm}};
 }
 
 // Fused post-projection gating for MessageController (0-ULP identical to

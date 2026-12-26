@@ -3078,24 +3078,26 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
     check(mx::default_device() == mx::Device::gpu, "fused mixing/norm/sconv test requires Metal");
 
     struct ScopedFusedMixingEnv {
+        const char* key;
         bool had_prev = false;
         std::string prev;
-        explicit ScopedFusedMixingEnv(const char* val) {
-            if (const char* cur = std::getenv("VESPERFORGE_INKLING2_FUSED_MIXING")) {
+        explicit ScopedFusedMixingEnv(const char* val, const char* name = "VESPERFORGE_INKLING2_FUSED_MIXING")
+            : key(name) {
+            if (const char* cur = std::getenv(key)) {
                 had_prev = true;
                 prev = cur;
             }
             if (val != nullptr) {
-                ::setenv("VESPERFORGE_INKLING2_FUSED_MIXING", val, 1);
+                ::setenv(key, val, 1);
             } else {
-                ::unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+                ::unsetenv(key);
             }
         }
         ~ScopedFusedMixingEnv() {
             if (had_prev) {
-                ::setenv("VESPERFORGE_INKLING2_FUSED_MIXING", prev.c_str(), 1);
+                ::setenv(key, prev.c_str(), 1);
             } else {
-                ::unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+                ::unsetenv(key);
             }
         }
     };
@@ -3539,6 +3541,7 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
         Array fused_pf(0.0f), fused_dec(0.0f);
         {
             ScopedFusedMixingEnv on(nullptr);
+            ScopedFusedMixingEnv separate("0", "VESPERFORGE_INKLING2_FUSED_BAR_MC");
             const uint64_t c_bar = block_attn_res_fused_calls;
             const uint64_t c_mc = mc_gate_mix_rms_norm_calls;
             const uint64_t c_rc = mc_rms_scale_concat_bf16_calls;
