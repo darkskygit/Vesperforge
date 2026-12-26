@@ -2260,6 +2260,272 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
     return out;
 }
 
+// Set VESPERFORGE_ERNIE55_VHA_LANES=0 to fall back to concatenate + apply_vha_coalesced_opt_rope.
+inline bool vha_lanes_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_VHA_LANES");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline thread_local uint64_t vha_lanes_dispatches = 0;
+
+inline bool& vha_lanes_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+struct PauseVhaLanesDispatchCounter {
+    bool saved = vha_lanes_dispatch_counter_paused();
+    PauseVhaLanesDispatchCounter() noexcept {
+        vha_lanes_dispatch_counter_paused() = true;
+    }
+    ~PauseVhaLanesDispatchCounter() noexcept {
+        vha_lanes_dispatch_counter_paused() = saved;
+    }
+};
+
+// Multi-lane (W in 2..4) direct-bound VHA postmix with optional fused interleaved partial RoPE.
+// Reads lane outputs directly without allocating or copying a concatenated buffer at 0 ULP.
+inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_outs,
+                                                const Array& u,
+                                                const Array& v,
+                                                const Array* inv_freqs = nullptr,
+                                                const std::vector<int>* positions = nullptr,
+                                                int rope_offset = 0,
+                                                int rope_dim = 0,
+                                                bool interleaved = true,
+                                                bool inverse = true) {
+    if (inv_freqs != nullptr && positions != nullptr && rope_dim < 0) {
+        throw std::invalid_argument("invalid RoPE slice bounds");
+    }
+    if (lane_outs.empty()) {
+        return mx::zeros({0, u.ndim() == 2 ? u.shape(0) : 0, 0}, mx::bfloat16);
+    }
+    auto fallback = [&]() -> Array {
+        Array cat = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
+        return apply_vha_coalesced_opt_rope(
+            cat, u, v, inv_freqs, positions, rope_offset, rope_dim, interleaved, inverse);
+    };
+    const int width = static_cast<int>(lane_outs.size());
+    const bool fuse_rope = (inv_freqs != nullptr && positions != nullptr && rope_dim > 0);
+    if (width < 2 || width > 4 ||
+        !vha_lanes_enabled() ||
+        !ernie55_fused_ops_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        u.ndim() != 2 || v.ndim() != 2) {
+        return fallback();
+    }
+    const int h = 64;
+    const int r = u.shape(1);
+    if (r <= 0 || r > 32 || u.shape(0) != h || v.shape(0) != h || v.shape(1) != r) {
+        return fallback();
+    }
+    int d = -1;
+    int seq = 0;
+    int32_t lane_ends[4] = {0, 0, 0, 0};
+    for (int i = 0; i < width; ++i) {
+        const Array& o = lane_outs[static_cast<size_t>(i)];
+        if (o.ndim() != 3 || o.dtype() != mx::bfloat16 ||
+            o.shape(0) <= 0 || o.shape(1) != h ||
+            o.shape(2) < 16 || (o.shape(2) % 16) != 0) {
+            return fallback();
+        }
+        if (d < 0) {
+            d = o.shape(2);
+        } else if (o.shape(2) != d) {
+            return fallback();
+        }
+        if (seq > INT32_MAX - o.shape(0)) {
+            return fallback();
+        }
+        seq += o.shape(0);
+        lane_ends[i] = static_cast<int32_t>(seq);
+    }
+    for (int i = width; i < 4; ++i) {
+        lane_ends[i] = static_cast<int32_t>(seq);
+    }
+    if (seq <= 0 || d < 16 || (d / 16) > INT32_MAX / 64) {
+        return fallback();
+    }
+    if (fuse_rope) {
+        if (!interleaved ||
+            static_cast<int>(positions->size()) != seq ||
+            inv_freqs->ndim() != 1 ||
+            inv_freqs->dtype() != mx::float32 ||
+            (rope_offset % 16) != 0 ||
+            (rope_dim % 16) != 0 ||
+            rope_offset < 0 ||
+            rope_dim > d ||
+            rope_offset > d - rope_dim ||
+            inv_freqs->shape(0) != rope_dim / 2) {
+            return fallback();
+        }
+    }
+
+    auto make_lane_input = [](const Array& a) -> Array {
+        return a.flags().row_contiguous ? a : mx::contiguous(a);
+    };
+    Array o0 = make_lane_input(lane_outs[0]);
+    Array o1 = make_lane_input(lane_outs[1]);
+    Array o2 = width >= 3 ? make_lane_input(lane_outs[2]) : o0;
+    Array o3 = width >= 4 ? make_lane_input(lane_outs[3]) : o0;
+    Array uc = mx::contiguous(u.dtype() == mx::float32 ? u : mx::astype(u, mx::float32));
+    Array vc = mx::contiguous(v.dtype() == mx::float32 ? v : mx::astype(v, mx::float32));
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_vha_coalesced_rope_lanes",
+        {"o0", "o1", "o2", "o3", "u", "v", "inv_freqs", "positions", "params"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d_base = threadgroup_position_in_grid.x * 16u;
+        const size_t t = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const size_t e0 = size_t(params[3]);
+        const size_t e1 = size_t(params[4]);
+        const size_t e2 = size_t(params[5]);
+        const device bfloat* o_src;
+        size_t local_t;
+        if (t < e0) {
+            o_src = o0;
+            local_t = t;
+        } else if (t < e1) {
+            o_src = o1;
+            local_t = t - e0;
+        } else if (t < e2) {
+            o_src = o2;
+            local_t = t - e1;
+        } else {
+            o_src = o3;
+            local_t = t - e2;
+        }
+
+        const size_t src_t_base = local_t * 64u * size_t(D_DIM);
+        const size_t dst_t_base = t * 64u * size_t(D_DIM);
+        threadgroup ushort tile[64][18];
+        threadgroup float sg_acc[2][2][2][R_DIM];
+
+        const uint load_row_base = tid >> 2;
+        const uint load_vec = tid & 3u;
+        for (uint rb = 0u; rb < 64u; rb += 16u) {
+            const uint hr = rb + load_row_base;
+            const device packed_ushort4* src = reinterpret_cast<const device packed_ushort4*>(
+                o_src + src_t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u);
+            const ushort4 w = ushort4(*src);
+            tile[hr][load_vec * 4u + 0u] = w.x;
+            tile[hr][load_vec * 4u + 1u] = w.y;
+            tile[hr][load_vec * 4u + 2u] = w.z;
+            tile[hr][load_vec * 4u + 3u] = w.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u_reg[R_DIM];
+        float v_reg[R_DIM];
+        for (int ri = 0; ri < R_DIM; ++ri) {
+            u_reg[ri] = u[size_t(tid) * size_t(R_DIM) + size_t(ri)];
+            v_reg[ri] = v[size_t(tid) * size_t(R_DIM) + size_t(ri)];
+        }
+
+        const int rope_off = params[0];
+        const int rope_dim = params[1];
+        const bool inv_flag = params[2] != 0;
+        const bool in_rope = FUSE_ROPE && (int(d_base) >= rope_off) && (int(d_base) < rope_off + rope_dim);
+        const float pos_f = in_rope ? float(positions[t]) : 0.0f;
+
+        for (uint p = 0u; p < 8u; ++p) {
+            const uint buf = p & 1u;
+            const uint c0 = p * 2u;
+            const uint c1 = c0 + 1u;
+            const float o0v = as_type<float>(uint(tile[tid][c0]) << 16);
+            const float o1v = as_type<float>(uint(tile[tid][c1]) << 16);
+
+            for (int ri = 0; ri < R_DIM; ++ri) {
+                const float ur = u_reg[ri];
+                const float p0 = simd_sum(ur * o0v);
+                const float p1 = simd_sum(ur * o1v);
+                if (lane == 0u) {
+                    sg_acc[buf][sg][0][ri] = p0;
+                    sg_acc[buf][sg][1][ri] = p1;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float m0 = o0v;
+            float m1 = o1v;
+            for (int ri = 0; ri < R_DIM; ++ri) {
+                const float vr = v_reg[ri];
+                float dot0 = 0.0f;
+                dot0 += sg_acc[buf][0][0][ri];
+                dot0 += sg_acc[buf][1][0][ri];
+                m0 = metal::fma(vr, dot0, m0);
+
+                float dot1 = 0.0f;
+                dot1 += sg_acc[buf][0][1][ri];
+                dot1 += sg_acc[buf][1][1][ri];
+                m1 = metal::fma(vr, dot1, m1);
+            }
+            const bfloat16_t b0 = static_cast<bfloat16_t>(m0);
+            const bfloat16_t b1 = static_cast<bfloat16_t>(m1);
+            if (in_rope) {
+                const uint rp = (d_base + c0 - uint(rope_off)) / 2u;
+                const float angle = pos_f * inv_freqs[rp];
+                const float c = cos(angle);
+                const float s = inv_flag ? -sin(angle) : sin(angle);
+                const float re = float(b0);
+                const float im = float(b1);
+                tile[tid][c0] = as_type<ushort>(static_cast<bfloat16_t>(metal::fma(re, c, -(im * s))));
+                tile[tid][c1] = as_type<ushort>(static_cast<bfloat16_t>(metal::fma(re, s, im * c)));
+            } else {
+                tile[tid][c0] = as_type<ushort>(b0);
+                tile[tid][c1] = as_type<ushort>(b1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint rb = 0u; rb < 64u; rb += 16u) {
+            const uint hr = rb + load_row_base;
+            const ushort4 w(tile[hr][load_vec * 4u + 0u],
+                            tile[hr][load_vec * 4u + 1u],
+                            tile[hr][load_vec * 4u + 2u],
+                            tile[hr][load_vec * 4u + 3u]);
+            *reinterpret_cast<device packed_ushort4*>(
+                out + dst_t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u) = w;
+        }
+        )metal", "", true);
+
+    Array dummy_f = mx::zeros({8}, mx::float32);
+    Array dummy_i = mx::zeros({8}, mx::int32);
+    Array pos_arr = dummy_i;
+    if (fuse_rope) {
+        if (seq >= 8) {
+            pos_arr = detail::make_int32_array(positions->data(), {seq});
+        } else {
+            int32_t padded[8] = {};
+            for (int i = 0; i < seq; ++i) {
+                padded[i] = static_cast<int32_t>((*positions)[static_cast<size_t>(i)]);
+            }
+            pos_arr = detail::make_int32_array(padded, {8});
+        }
+    }
+    const int32_t pvals[8] = {
+        rope_offset, rope_dim, inverse ? 1 : 0,
+        lane_ends[0], lane_ends[1], lane_ends[2], lane_ends[3], width
+    };
+    Array out = kernel(
+        {o0, o1, o2, o3, uc, vc, fuse_rope ? mx::contiguous(*inv_freqs) : dummy_f, pos_arr,
+         detail::make_int32_array(pvals, {8})},
+        {{seq, h, d}}, {mx::bfloat16},
+        {(d / 16) * 64, seq, 1}, {64, 1, 1},
+        {{"D_DIM", d}, {"R_DIM", r}, {"FUSE_ROPE", fuse_rope}},
+        std::nullopt, false, {})[0];
+    if (!vha_lanes_dispatch_counter_paused()) {
+        ++vha_lanes_dispatches;
+    }
+    return out;
+}
+
 inline thread_local uint64_t gate_sigmoid_mul_dispatches = 0;
 
 // Fuse wo_a * bf16(sigmoid(gate_logits)) into one Metal pass at 0 ULP.
@@ -3668,7 +3934,7 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     }
     lane_page_off[static_cast<size_t>(width)] = static_cast<int32_t>(merged_pages.size());
 
-    Array attn_all(0.0f);
+    Array o_mixed(0.0f);
     if (can_merge) {
         std::vector<int32_t> pos_i32(positions.begin(), positions.end()), lq, sm;
         std::vector<Array> sa;
@@ -3682,9 +3948,12 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         Array pos_a = detail::make_int32_array(pos_i32.data(), {rows}), lq_a = detail::make_int32_array(lq.data(), {rows});
         Array sm_a = detail::make_int32_array(sm.data(), {width * 2});
         Array sink_f32 = w.attn_sink.dtype() == mx::float32 ? w.attn_sink : mx::astype(w.attn_sink, mx::float32);
-        attn_all = hca_run_chunked_splitk_swa(cfg, q_rot, sink_f32, pos_a, lq_a, sm_a, sa,
+        Array attn_all = hca_run_chunked_splitk_swa(cfg, q_rot, sink_f32, pos_a, lq_a, sm_a, sa,
             merged_pages, detail::make_int32_array(lane_page_off.data(), {width + 1}),
             page_rows0, ring_size0, max_global_all);
+        o_mixed = apply_vha_coalesced_opt_rope(
+            attn_all, w.vha_postmix_U, w.vha_postmix_V,
+            &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
     } else {
         std::vector<Array> lane_outs;
         lane_outs.reserve(static_cast<size_t>(width));
@@ -3699,11 +3968,10 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
                 exact_lanes));
             begin = end;
         }
-        attn_all = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
+        o_mixed = apply_vha_coalesced_opt_rope_lanes(
+            lane_outs, w.vha_postmix_U, w.vha_postmix_V,
+            &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
     }
-    Array o_mixed = apply_vha_coalesced_opt_rope(
-        attn_all, w.vha_postmix_U, w.vha_postmix_V,
-        &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
     return hca_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 
@@ -4606,12 +4874,24 @@ inline bool mla_absorb_rows_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
+// Set VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS_LANES=0 to fall back to concatenate + mla_absorb_uv_rows.
+inline bool mla_absorb_rows_lanes_enabled() {
+    if (!mla_absorb_rows_enabled()) return false;
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS_LANES");
+    return !(env && std::string_view(env) == "0");
+}
+
 inline std::atomic<uint64_t>& mla_absorb_rows_uk_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
 }
 
 inline std::atomic<uint64_t>& mla_absorb_rows_uv_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t>& mla_absorb_rows_uv_lanes_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
 }
@@ -4624,8 +4904,13 @@ inline uint64_t mla_absorb_rows_uv_dispatch_count() {
     return mla_absorb_rows_uv_dispatch_counter().load(std::memory_order_relaxed);
 }
 
+inline uint64_t mla_absorb_rows_uv_lanes_dispatch_count() {
+    return mla_absorb_rows_uv_lanes_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 inline uint64_t mla_absorb_rows_dispatch_count() {
-    return mla_absorb_rows_uk_dispatch_count() + mla_absorb_rows_uv_dispatch_count();
+    return mla_absorb_rows_uk_dispatch_count() + mla_absorb_rows_uv_dispatch_count() +
+        mla_absorb_rows_uv_lanes_dispatch_count();
 }
 
 inline bool& mla_absorb_rows_dispatch_counter_paused() {
@@ -4785,6 +5070,189 @@ inline bool qualified(bool is_uv, int rows) {
     return ok;
 }
 
+inline Array launch_uv_lanes(const std::vector<Array>& xs, const Array& w) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mla_absorb_uv_rows_lanes",
+        {"x0", "x1", "x2", "x3", "w", "lane_meta"},
+        {"out"},
+        R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint r_base = threadgroup_position_in_grid.z * uint(RT);
+        const uint r_total = uint(lane_meta[12]);
+        const uint H = uint(lane_meta[13]);
+        const uint e0 = uint(lane_meta[0]);
+        const uint e1 = uint(lane_meta[1]);
+        const uint e2 = uint(lane_meta[2]);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_lane = lane & 3u;
+        const uint k_lane = lane >> 2u;
+        const uint n4 = threadgroup_position_in_grid.x * 8u + sg * 4u + n_lane;
+        const device packed_float4* wp =
+            (const device packed_float4*)(w + size_t(h) * size_t(K_DIM) * size_t(N_DIM)) + n4;
+
+        const device bfloat* xr[RT];
+        float4 acc[RT];
+        for (uint r = 0; r < uint(RT); ++r) {
+            acc[r] = float4(0.0f);
+            const uint row = r_base + r;
+            if (!HAS_TAIL || row < r_total) {
+                if (row < e0) {
+                    xr[r] = x0 + size_t(row) * size_t(lane_meta[4]) + size_t(h) * size_t(lane_meta[8]);
+                } else if (row < e1) {
+                    xr[r] = x1 + size_t(row - e0) * size_t(lane_meta[5]) + size_t(h) * size_t(lane_meta[9]);
+                } else if (row < e2) {
+                    xr[r] = x2 + size_t(row - e1) * size_t(lane_meta[6]) + size_t(h) * size_t(lane_meta[10]);
+                } else {
+                    xr[r] = x3 + size_t(row - e2) * size_t(lane_meta[7]) + size_t(h) * size_t(lane_meta[11]);
+                }
+            } else {
+                xr[r] = x0;
+            }
+        }
+        for (uint step = 0; step < uint(K_STEPS); ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            const device packed_float4* wk = wp + kb * uint(N4);
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const float4 wv = float4(wk[dk * uint(N4)]);
+                const uint k = kb + dk;
+                for (uint r = 0; r < uint(RT); ++r) {
+                    const uint row = r_base + r;
+                    if (!HAS_TAIL || row < r_total) {
+                        const float xv = float(xr[r][size_t(k)]);
+                        acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                    }
+                }
+            }
+        }
+        for (uint r = 0; r < uint(RT); ++r) {
+            const uint row = r_base + r;
+            if (!HAS_TAIL || row < r_total) {
+                float4 v = acc[r];
+                v += simd_shuffle_down(v, 16);
+                v += simd_shuffle_down(v, 8);
+                v += simd_shuffle_down(v, 4);
+                if (k_lane == 0u) {
+                    const size_t obase = (size_t(row) * size_t(H) + size_t(h)) * size_t(N_DIM) +
+                        size_t(n4) * 4ul;
+                    *(device bfloat4*)(out + obase) = bfloat4(v);
+                }
+            }
+        }
+        )metal",
+        "", false);
+
+    const int width = static_cast<int>(xs.size());
+    const int heads = xs[0].shape(1);
+    int total_rows = 0;
+    int32_t meta[16] = {};
+    std::array<Array, 4> xcs = {Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+    for (int i = 0; i < width; ++i) {
+        total_rows += xs[static_cast<size_t>(i)].shape(0);
+        meta[i] = static_cast<int32_t>(total_rows);
+        std::vector<int64_t> x_st;
+        const bool direct_x = partial_rope_synthesize_strides(xs[static_cast<size_t>(i)], x_st, 0) &&
+            x_st.size() == 3 &&
+            x_st[0] >= 0 && x_st[0] <= INT32_MAX &&
+            x_st[1] >= 0 && x_st[1] <= INT32_MAX &&
+            x_st[2] == 1;
+        xcs[static_cast<size_t>(i)] = direct_x ? xs[static_cast<size_t>(i)] : mx::contiguous(xs[static_cast<size_t>(i)]);
+        meta[4 + i] = direct_x ? static_cast<int32_t>(x_st[0]) : static_cast<int32_t>(heads * 512);
+        meta[8 + i] = direct_x ? static_cast<int32_t>(x_st[1]) : 512;
+    }
+    for (int i = width; i < 4; ++i) {
+        meta[i] = static_cast<int32_t>(total_rows);
+        xcs[static_cast<size_t>(i)] = xcs[0];
+        meta[4 + i] = meta[4];
+        meta[8 + i] = meta[8];
+    }
+    meta[12] = static_cast<int32_t>(total_rows);
+    meta[13] = static_cast<int32_t>(heads);
+    meta[14] = static_cast<int32_t>(width);
+    meta[15] = 0;
+
+    const int rt = total_rows <= kMaxTileRows ? total_rows : kMaxTileRows;
+    const int r_blocks = (total_rows + rt - 1) / rt;
+    const bool has_tail = (total_rows % rt) != 0;
+    const int grid_x = ((256 / 4) / 8) * 64;
+    const Array wc = (w.is_available() && w.flags().row_contiguous) ? w : mx::contiguous(w);
+    return kernel(
+        {xcs[0], xcs[1], xcs[2], xcs[3], wc, detail::make_int32_array(meta, {16})},
+        {{total_rows, heads, 256}}, {mx::bfloat16},
+        {grid_x, heads, r_blocks}, {64, 1, 1},
+        {{"RT", rt},
+         {"HAS_TAIL", has_tail},
+         {"K_DIM", 512},
+         {"N_DIM", 256},
+         {"K_STEPS", 512 / 32},
+         {"N4", 256 / 4}},
+        std::nullopt, false, {})[0];
+}
+
+inline bool qualified_uv_lanes(int total_rows) {
+    if (total_rows < kMinRows || total_rows > kMaxRows) {
+        return false;
+    }
+    const int rt = total_rows <= kMaxTileRows ? total_rows : kMaxTileRows;
+    const bool has_tail = (total_rows % rt) != 0;
+    const size_t slot_idx = has_tail ? 7u : static_cast<size_t>(rt - kMinRows);
+    static thread_local std::array<std::optional<bool>, 8> cache{};
+    auto& slot = cache[slot_idx];
+    if (slot.has_value()) {
+        return *slot;
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        const PauseMlaAbsorbRowsDispatchCounter pause_probe;
+        constexpr int probe_heads = 8;
+        const int probe_rows = has_tail ? 11 : rt;
+        const int r0 = probe_rows / 2;
+        const int r1 = probe_rows - r0;
+        const uint32_t seed = 0x653535b1u + static_cast<uint32_t>(slot_idx);
+        Array x0 = mx::astype(
+            mx::random::normal({r0, probe_heads, 512}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(seed)),
+            mx::bfloat16);
+        Array x1 = mx::astype(
+            mx::random::normal({r1, probe_heads, 512}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(seed + 17u)),
+            mx::bfloat16);
+        Array w = mx::random::normal({probe_heads, 512, 256}, mx::float32, 0.0f, 0.125f,
+                                     mx::random::key(seed + 100u));
+        Array x_cat = mx::concatenate({x0, x1}, 0);
+        Array x_h = mx::transpose(mx::astype(x_cat, mx::float32), {1, 0, 2});
+        Array ref = mx::astype(
+            mx::transpose(mx::squeeze(mx::matmul(mx::expand_dims(x_h, -2),
+                                                 mx::expand_dims(w, -3)),
+                                      -2),
+                          {1, 0, 2}),
+            mx::bfloat16);
+        Array got = launch_uv_lanes({x0, x1}, w);
+        Array ref_c = mx::contiguous(ref);
+        Array got_c = mx::contiguous(got);
+        mx::eval(ref_c, got_c);
+        mx::synchronize(stream);
+        ok = ref_c.shape() == got_c.shape() && ref_c.nbytes() == got_c.nbytes() &&
+            std::memcmp(ref_c.data<uint8_t>(), got_c.data<uint8_t>(), ref_c.nbytes()) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    slot = ok;
+    return ok;
+}
+
 }  // namespace mla_absorb_detail
 
 // Multi-row (R in 2..32) single-read FP32 MLA key absorption with direct BF16 I/O:
@@ -4827,6 +5295,41 @@ inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
     Array out = mla_absorb_detail::launch(x, w, 512, 256);
     if (!mla_absorb_rows_dispatch_counter_paused()) {
         mla_absorb_rows_uv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return out;
+}
+
+// Multi-lane (W in 2..4, total R in 2..32) single-read FP32 MLA value unembedding:
+// reads lane_lats directly without concatenate at 0-ULP parity.
+inline std::optional<Array> mla_absorb_uv_rows_lanes(const std::vector<Array>& lane_lats,
+                                                     const Array& w) {
+    const int width = static_cast<int>(lane_lats.size());
+    if (width < 2 || width > 4 ||
+        !mla_absorb_rows_lanes_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        w.dtype() != mx::float32 || w.ndim() != 3 ||
+        w.shape(0) < 1 || w.shape(1) != 512 || w.shape(2) != 256) {
+        return std::nullopt;
+    }
+    const int heads = w.shape(0);
+    int total_rows = 0;
+    for (int i = 0; i < width; ++i) {
+        const Array& x = lane_lats[static_cast<size_t>(i)];
+        if (x.dtype() != mx::bfloat16 || x.ndim() != 3 ||
+            x.shape(0) < 1 || x.shape(1) != heads || x.shape(2) != 512) {
+            return std::nullopt;
+        }
+        total_rows += x.shape(0);
+    }
+    if (total_rows < mla_absorb_detail::kMinRows || total_rows > mla_absorb_detail::kMaxRows) {
+        return std::nullopt;
+    }
+    if (!mla_absorb_detail::qualified_uv_lanes(total_rows)) {
+        return std::nullopt;
+    }
+    Array out = mla_absorb_detail::launch_uv_lanes(lane_lats, w);
+    if (!mla_absorb_rows_dispatch_counter_paused()) {
+        mla_absorb_rows_uv_lanes_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
     }
     return out;
 }
@@ -4960,8 +5463,18 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
             start_positions[static_cast<size_t>(lane)], exact_lanes));
         begin = end;
     }
-    Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
-    Array o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+    Array o_exp(0.0f);
+    if (exact_lanes && lane_lats.size() >= 2 && lane_lats.size() <= 4) {
+        if (auto fast = mla_absorb_uv_rows_lanes(lane_lats, w_uv_t)) {
+            o_exp = std::move(*fast);
+        } else {
+            Array o_lat_all = mx::concatenate(lane_lats, 0);
+            o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+        }
+    } else {
+        Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
+        o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+    }
     Array o_mixed = apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
     return mla_dsa_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }

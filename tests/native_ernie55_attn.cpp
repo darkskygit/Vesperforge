@@ -5451,6 +5451,452 @@ void test_mla_absorb_rows_0ulp_and_guards() {
     std::cout << "[PASS] test_mla_absorb_rows_0ulp_and_guards\n";
 }
 
+void test_vha_and_mla_absorb_lanes_0ulp_and_guards() {
+    std::mt19937 rng(20261226);
+
+    // 1. VHA lanes: true 4B 1D flat slice (offset()==4u && uintptr_t%16u==4u),
+    //    W in {2,3,4}, heterogeneous rows, FUSE_ROPE in {false,true}, and ENV=0/CPU guards.
+    {
+        constexpr int h = 64;
+        const Array yarn_freqs = detail::yarn_inv_freqs_gpu(64, 160000.0f, 65536, 16.0f, 32, 1);
+        mx::eval(yarn_freqs);
+
+        auto make_4b_slice_3d = [&](int r, int heads, int dim) -> Array {
+            const size_t n = static_cast<size_t>(r) * static_cast<size_t>(heads) * static_cast<size_t>(dim);
+            Array flat = rand_bf16({static_cast<int>(n + 4)}, rng);
+            mx::eval(flat);
+            Array sl = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), {r, heads, dim});
+            mx::eval(sl);
+            check(sl.flags().row_contiguous && sl.offset() == 4u &&
+                      (reinterpret_cast<uintptr_t>(sl.data<uint8_t>()) % 16u) == 4u,
+                  "vha_lanes 4B slice must be row_contiguous with offset()==4u and uintptr_t%16u==4u");
+            return sl;
+        };
+
+        const std::vector<std::vector<int>> row_sets = {
+            {1, 2},          // seq=3 < 8 (verifies padded pos_arr device binding with fuse_rope=true)
+            {1, 1, 2},       // seq=4 < 8
+            {1, 17},
+            {1, 17, 64},
+            {1, 17, 64, 256},
+        };
+        for (const auto& rc : row_sets) {
+            for (const int d : {256, 512}) {
+                const int rank = (d == 512) ? 16 : 8;
+                Array u = rand_f32({h, rank}, rng, 0.125f);
+                Array v = rand_f32({h, rank}, rng, 0.125f);
+                mx::eval({u, v});
+                std::vector<Array> lanes;
+                int total_r = 0;
+                for (int r : rc) {
+                    lanes.push_back(make_4b_slice_3d(r, h, d));
+                    total_r += r;
+                }
+                std::vector<int> pos(static_cast<size_t>(total_r));
+                for (int i = 0; i < total_r; ++i) pos[static_cast<size_t>(i)] = 300 + i * 3;
+
+                for (const bool fuse_rope : {false, true}) {
+                    const uint64_t b0 = vha_lanes_dispatches;
+                    Array got = fuse_rope
+                        ? apply_vha_coalesced_opt_rope_lanes(
+                              lanes, u, v, &yarn_freqs, &pos, d - 64, 64, true, true)
+                        : apply_vha_coalesced_opt_rope_lanes(lanes, u, v);
+                    mx::eval(got);
+                    check(vha_lanes_dispatches == b0 + 1u,
+                          "vha_lanes must dispatch for W=" + std::to_string(rc.size()));
+
+                    Array ref(0.0f);
+                    {
+                        ScopedEnv off("VESPERFORGE_ERNIE55_VHA_LANES", "0");
+                        const uint64_t off0 = vha_lanes_dispatches;
+                        ref = fuse_rope
+                            ? apply_vha_coalesced_opt_rope_lanes(
+                                  lanes, u, v, &yarn_freqs, &pos, d - 64, 64, true, true)
+                            : apply_vha_coalesced_opt_rope_lanes(lanes, u, v);
+                        mx::eval(ref);
+                        check(vha_lanes_dispatches == off0,
+                              "VESPERFORGE_ERNIE55_VHA_LANES=0 must record +0 dispatches");
+                    }
+                    check(bits_equal(got, ref),
+                          "vha_lanes 4B-slice 0-ULP mismatch W=" + std::to_string(rc.size()) +
+                              " D=" + std::to_string(d) +
+                              " rope=" + std::to_string(fuse_rope ? 1 : 0));
+                }
+            }
+        }
+
+        // Empty / W=1 / W=5 / CPU negative guards.
+        {
+            Array u = rand_f32({h, 16}, rng, 0.125f);
+            Array v = rand_f32({h, 16}, rng, 0.125f);
+            Array o1 = rand_bf16({4, h, 512}, rng);
+            mx::eval({u, v, o1});
+            const uint64_t b0 = vha_lanes_dispatches;
+            mx::eval(apply_vha_coalesced_opt_rope_lanes({}, u, v));
+            mx::eval(apply_vha_coalesced_opt_rope_lanes({o1}, u, v));
+            mx::eval(apply_vha_coalesced_opt_rope_lanes({o1, o1, o1, o1, o1}, u, v));
+            check(vha_lanes_dispatches == b0, "W in {0,1,5} must not dispatch vha_lanes");
+            {
+                ScopedDevice cpu_guard(mx::Device::cpu);
+                Array got_cpu = apply_vha_coalesced_opt_rope_lanes({o1, o1}, u, v);
+                mx::eval(got_cpu);
+                check(vha_lanes_dispatches == b0, "CPU device must record +0 vha_lanes dispatches");
+            }
+            {
+                const PauseVhaLanesDispatchCounter pause;
+                const std::vector<int> pos8(8, 7);
+                Array pw = apply_vha_coalesced_opt_rope_lanes(
+                    {o1, o1}, u, v, &yarn_freqs, &pos8, 448, 64, true, true);
+                mx::eval(pw);
+                check(vha_lanes_dispatches == b0,
+                      "PauseVhaLanesDispatchCounter must preserve vha_lanes_dispatches");
+            }
+            {
+                Array post = apply_vha_coalesced_opt_rope_lanes({o1, o1}, u, v);
+                mx::eval(post);
+                check(vha_lanes_dispatches == b0 + 1u,
+                      "vha_lanes_dispatches must resume incrementing after PauseVhaLanesDispatchCounter");
+            }
+        }
+
+        // Cross-lane qNaN / +/-Inf / -0.0f / subnormal physical isolation.
+        {
+            Array u = rand_f32({h, 16}, rng, 0.125f);
+            Array v = rand_f32({h, 16}, rng, 0.125f);
+            mx::eval({u, v});
+            std::vector<Array> lanes;
+            for (int l = 0; l < 4; ++l) {
+                if (l == 1) {
+                    std::vector<float> bad(static_cast<size_t>(4 * h * 512), 0.0f);
+                    for (int hh = 0; hh < h; ++hh) {
+                        bad[static_cast<size_t>((0 * h + hh) * 512 + 0)] = std::numeric_limits<float>::quiet_NaN();
+                        bad[static_cast<size_t>((1 * h + hh) * 512 + 0)] = std::numeric_limits<float>::infinity();
+                        bad[static_cast<size_t>((2 * h + hh) * 512 + 0)] = -std::numeric_limits<float>::infinity();
+                        bad[static_cast<size_t>((3 * h + hh) * 512 + 0)] = -0.0f;
+                        bad[static_cast<size_t>((3 * h + hh) * 512 + 1)] = 1e-40f;
+                    }
+                    lanes.push_back(mx::astype(Array(bad.data(), {4, h, 512}, mx::float32), mx::bfloat16));
+                } else {
+                    lanes.push_back(rand_bf16({4, h, 512}, rng));
+                }
+                mx::eval(lanes.back());
+            }
+            std::vector<int> pos(16);
+            for (int i = 0; i < 16; ++i) pos[static_cast<size_t>(i)] = 500 + i;
+            Array got = apply_vha_coalesced_opt_rope_lanes(
+                lanes, u, v, &yarn_freqs, &pos, 448, 64, true, true);
+            mx::eval(got);
+            for (const int clean_l : {0, 2, 3}) {
+                Array got_l = mx::slice(got, {clean_l * 4, 0, 0}, {(clean_l + 1) * 4, h, 512});
+                std::vector<int> pos_l(pos.begin() + clean_l * 4, pos.begin() + (clean_l + 1) * 4);
+                Array ref_l = apply_vha_coalesced_opt_rope(
+                    lanes[static_cast<size_t>(clean_l)], u, v, &yarn_freqs, &pos_l, 448, 64, true, true);
+                mx::eval({got_l, ref_l});
+                check(mx::all(mx::isfinite(got_l)).item<bool>(),
+                      "vha_lanes clean lane must stay finite under Lane 1 qNaN/Inf");
+                check(bits_equal(got_l, ref_l),
+                      "vha_lanes clean lane must match singleton at 0-ULP");
+            }
+        }
+
+        // Peak memory hard assertion: 4x256 ([1024, 64, 512], R=16) must save >= 56 MiB.
+        {
+            std::vector<Array> lanes;
+            for (int i = 0; i < 4; ++i) {
+                lanes.push_back(rand_bf16({256, h, 512}, rng));
+                mx::eval(lanes.back());
+            }
+            Array u = rand_f32({h, 16}, rng, 0.125f);
+            Array v = rand_f32({h, 16}, rng, 0.125f);
+            std::vector<int> pos(1024);
+            for (int i = 0; i < 1024; ++i) pos[static_cast<size_t>(i)] = 1000 + i;
+            mx::eval({u, v});
+            mx::synchronize();
+
+            // Warmup PSO compilation before peak measurement.
+            {
+                Array w1 = apply_vha_coalesced_opt_rope_lanes(
+                    lanes, u, v, &yarn_freqs, &pos, 448, 64, true, true);
+                mx::eval(w1);
+                ScopedEnv off("VESPERFORGE_ERNIE55_VHA_LANES", "0");
+                Array w0 = apply_vha_coalesced_opt_rope_lanes(
+                    lanes, u, v, &yarn_freqs, &pos, 448, 64, true, true);
+                mx::eval(w0);
+            }
+            mx::synchronize();
+            mx::clear_cache();
+
+            const size_t active_before = mx::get_active_memory();
+            mx::reset_peak_memory();
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_VHA_LANES", "0");
+                Array out_off = apply_vha_coalesced_opt_rope_lanes(
+                    lanes, u, v, &yarn_freqs, &pos, 448, 64, true, true);
+                mx::eval(out_off);
+                mx::synchronize();
+            }
+            const size_t peak_off = mx::get_peak_memory();
+
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                Array out_on = apply_vha_coalesced_opt_rope_lanes(
+                    lanes, u, v, &yarn_freqs, &pos, 448, 64, true, true);
+                mx::eval(out_on);
+                mx::synchronize();
+            }
+            const size_t peak_on = mx::get_peak_memory();
+            const size_t active_after = mx::get_active_memory();
+            check(peak_on + (56u << 20) <= peak_off,
+                  "vha_lanes 4x256 must save >= 56 MiB peak: on=" + std::to_string(peak_on) +
+                      " off=" + std::to_string(peak_off));
+            check(active_after == active_before,
+                  "vha_lanes leaked active memory: delta=" +
+                      std::to_string(static_cast<int64_t>(active_after) -
+                                     static_cast<int64_t>(active_before)));
+        }
+    }
+
+    // 2. MLA absorb UV lanes: true 4B 1D slice, lazy/strided inputs, W in {2,3,4},
+    //    HAS_TAIL in {false,true}, Lane 1 qNaN/Inf/-0.0/subnormal isolation,
+    //    PauseMlaAbsorbRowsDispatchCounter, ENV=0, CPU guard, and dActive == 0 B.
+    {
+        constexpr int heads = 8;
+        constexpr int latent = 512;
+        constexpr int vdim = 256;
+        Array w_uv_t = rand_f32({heads, latent, vdim}, rng, 0.125f);
+        mx::eval(w_uv_t);
+
+        auto make_4b_slice_mla = [&](int r) -> Array {
+            const size_t n = static_cast<size_t>(r) * static_cast<size_t>(heads) * static_cast<size_t>(latent);
+            Array flat = rand_bf16({static_cast<int>(n + 4)}, rng);
+            mx::eval(flat);
+            Array sl = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), {r, heads, latent});
+            mx::eval(sl);
+            check(sl.flags().row_contiguous && sl.offset() == 4u &&
+                      (reinterpret_cast<uintptr_t>(sl.data<uint8_t>()) % 16u) == 4u,
+                  "mla_absorb_uv_rows_lanes 4B slice must have offset()==4u and uintptr_t%16u==4u");
+            return sl;
+        };
+
+        const std::vector<std::vector<int>> mla_row_sets = {
+            {1, 3},          // W=2, R=4 (HAS_TAIL=false)
+            {2, 2, 2, 2},    // W=4, R=8 (HAS_TAIL=false)
+            {1, 2, 3, 5},    // W=4, R=11 (HAS_TAIL=true)
+            {1, 4, 7},       // W=3, R=12 (HAS_TAIL=true)
+            {4, 4, 4, 4},    // W=4, R=16 (HAS_TAIL=false)
+            {3, 6, 8, 10},   // W=4, R=27 (HAS_TAIL=true)
+            {8, 8, 8, 8},    // W=4, R=32 (HAS_TAIL=false)
+        };
+        for (const auto& rc : mla_row_sets) {
+            std::vector<Array> lanes;
+            for (int r : rc) lanes.push_back(make_4b_slice_mla(r));
+
+            const uint64_t uv_l0 = mla_absorb_rows_uv_lanes_dispatch_count();
+            auto got = mla_absorb_uv_rows_lanes(lanes, w_uv_t);
+            check(got.has_value(), "mla_absorb_uv_rows_lanes must dispatch");
+            check(mla_absorb_rows_uv_lanes_dispatch_count() == uv_l0 + 1u,
+                  "mla_absorb_uv_rows_lanes dispatch counter must increment by 1");
+            mx::eval(*got);
+
+            Array ref(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS_LANES", "0");
+                const uint64_t off0 = mla_absorb_rows_uv_lanes_dispatch_count();
+                check(!mla_absorb_uv_rows_lanes(lanes, w_uv_t).has_value(),
+                      "ENV=0 must decline mla_absorb_uv_rows_lanes");
+                check(mla_absorb_rows_uv_lanes_dispatch_count() == off0,
+                      "ENV=0 must record +0 mla_absorb_uv_rows_lanes dispatches");
+                ref = mla_absorb_matmul(mx::concatenate(lanes, 0), w_uv_t, true);
+                mx::eval(ref);
+            }
+            check(bits_equal(*got, ref), "mla_absorb_uv_rows_lanes 4B-slice 0-ULP mismatch");
+        }
+
+        // Lazy non-contiguous slice + transposed lane inputs.
+        {
+            Array big = rand_bf16({6, heads + 2, latent}, rng);
+            Array t_src = rand_bf16({heads, 3, latent}, rng);
+            mx::eval({big, t_src});
+            Array sl0 = mx::slice(big, {1, 1, 0}, {3, heads + 1, latent});  // lazy non-contiguous slice
+            Array tr1 = mx::transpose(t_src, {1, 0, 2});                    // transposed stride
+            auto got = mla_absorb_uv_rows_lanes({sl0, tr1}, w_uv_t);
+            check(got.has_value(), "lazy slice/transpose must dispatch mla_absorb_uv_rows_lanes");
+            Array ref = mla_absorb_matmul(mx::concatenate({sl0, tr1}, 0), w_uv_t, true);
+            mx::eval({*got, ref});
+            check(bits_equal(*got, ref), "lazy slice/transpose mla_absorb_uv_rows_lanes 0-ULP mismatch");
+        }
+
+        // PauseMlaAbsorbRowsDispatchCounter, decline guards (W=1/5, R>32), ENV=0, CPU.
+        {
+            Array l1 = rand_bf16({2, heads, latent}, rng);
+            Array l9 = rand_bf16({9, heads, latent}, rng);
+            mx::eval({l1, l9});
+            const uint64_t p0 = mla_absorb_rows_dispatch_count();
+            {
+                const PauseMlaAbsorbRowsDispatchCounter pause;
+                auto g = mla_absorb_uv_rows_lanes({l1, l1}, w_uv_t);
+                check(g.has_value(), "paused mla_absorb_uv_rows_lanes must still run");
+                mx::eval(*g);
+            }
+            check(mla_absorb_rows_dispatch_count() == p0,
+                  "PauseMlaAbsorbRowsDispatchCounter must preserve lanes dispatch count");
+
+            check(!mla_absorb_uv_rows_lanes({l1}, w_uv_t).has_value() &&
+                      !mla_absorb_uv_rows_lanes({l1, l1, l1, l1, l1}, w_uv_t).has_value() &&
+                      !mla_absorb_uv_rows_lanes({l9, l9, l9, l9}, w_uv_t).has_value(),
+                  "W in {1,5} and total_rows=36 must decline mla_absorb_uv_rows_lanes");
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS", "0");
+                check(!mla_absorb_uv_rows_lanes({l1, l1}, w_uv_t).has_value(),
+                      "VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS=0 must decline lanes");
+            }
+            {
+                ScopedDevice cpu_guard(mx::Device::cpu);
+                check(!mla_absorb_uv_rows_lanes({l1, l1}, w_uv_t).has_value(),
+                      "CPU device must decline mla_absorb_uv_rows_lanes");
+            }
+            check(mla_absorb_rows_dispatch_count() == p0,
+                  "negative guards must record +0 mla_absorb_rows dispatches");
+        }
+
+        // Cross-lane qNaN / +/-Inf / -0.0f / subnormal isolation + dActive == 0 B.
+        {
+            std::vector<Array> lanes;
+            for (int l = 0; l < 4; ++l) {
+                if (l == 1) {
+                    std::vector<float> bad(static_cast<size_t>(3 * heads * latent), 0.0f);
+                    for (int hh = 0; hh < heads; ++hh) {
+                        bad[static_cast<size_t>((0 * heads + hh) * latent + 0)] = std::numeric_limits<float>::quiet_NaN();
+                        bad[static_cast<size_t>((1 * heads + hh) * latent + 0)] = std::numeric_limits<float>::infinity();
+                        bad[static_cast<size_t>((1 * heads + hh) * latent + 1)] = -std::numeric_limits<float>::infinity();
+                        bad[static_cast<size_t>((2 * heads + hh) * latent + 0)] = -0.0f;
+                        bad[static_cast<size_t>((2 * heads + hh) * latent + 1)] = 1e-40f;
+                    }
+                    lanes.push_back(mx::astype(Array(bad.data(), {3, heads, latent}, mx::float32), mx::bfloat16));
+                } else {
+                    lanes.push_back(rand_bf16({3, heads, latent}, rng));
+                }
+                mx::eval(lanes.back());
+            }
+            mx::synchronize();
+            const size_t active_before = mx::get_active_memory();
+            {
+                auto got = mla_absorb_uv_rows_lanes(lanes, w_uv_t);
+                check(got.has_value(), "qNaN/Inf mla_absorb_uv_rows_lanes must dispatch");
+                mx::eval(*got);
+                for (const int clean_l : {0, 2, 3}) {
+                    Array got_l = mx::slice(*got, {clean_l * 3, 0, 0}, {(clean_l + 1) * 3, heads, vdim});
+                    Array ref_l = mla_absorb_matmul(lanes[static_cast<size_t>(clean_l)], w_uv_t, true);
+                    mx::eval({got_l, ref_l});
+                    check(mx::all(mx::isfinite(got_l)).item<bool>(),
+                          "mla_absorb_uv_rows_lanes clean lane must stay finite under Lane 1 qNaN/Inf");
+                    check(bits_equal(got_l, ref_l),
+                          "mla_absorb_uv_rows_lanes clean lane must match singleton at 0-ULP");
+                }
+                mx::synchronize();
+            }
+            const size_t active_after = mx::get_active_memory();
+            check(active_after == active_before,
+                  "mla_absorb_uv_rows_lanes leaked active memory: delta=" +
+                      std::to_string(static_cast<int64_t>(active_after) -
+                                     static_cast<int64_t>(active_before)));
+        }
+    }
+
+    // 3. Production cohort entry points: hca_forward_cohort (!can_merge via prefer_nax_prefill)
+    //    and mla_dsa_forward_cohort (exact_lanes=true).
+    {
+        // HCA cohort with H=64, D=512, exact_lanes=false, rc >= 16 -> triggers vha_lanes.
+        Ernie55AttnConfig hcfg = Ernie55AttnConfig::mini_synthetic();
+        hcfg.num_attention_heads = 64;
+        hcfg.head_dim = 512;
+        hcfg.qk_nope_head_dim = 448;
+        hcfg.qk_rope_head_dim = 64;
+        hcfg.v_head_dim = 512;
+        hcfg.o_groups = 8;
+        hcfg.o_lora_rank = 64;
+        hcfg.q_lora_rank = 64;
+        hcfg.hidden_size = 128;
+        hcfg.vha_rank = 8;
+        auto wh = make_hca_weights(hcfg, false, 9401);
+
+        const std::vector<int> sp = {0, 0, 0, 0};
+        const std::vector<int> rc = {16, 20, 18, 22};
+        Array x = rand_bf16({76, hcfg.hidden_size}, rng);
+        mx::eval(x);
+
+        std::vector<Ernie55HcaState> st_on(4, Ernie55HcaState(hcfg));
+        std::vector<Ernie55HcaState> st_off(4, Ernie55HcaState(hcfg));
+        std::vector<Ernie55HcaState*> p_on = {&st_on[0], &st_on[1], &st_on[2], &st_on[3]};
+        std::vector<Ernie55HcaState*> p_off = {&st_off[0], &st_off[1], &st_off[2], &st_off[3]};
+
+        const uint64_t vh0 = vha_lanes_dispatches;
+        Array out_on = hca_forward_cohort(hcfg, wh, p_on, x, sp, rc, false);
+        mx::eval(out_on);
+        if (mx::metal::is_nax_available()) {
+            check(vha_lanes_dispatches == vh0 + 1u,
+                  "production hca_forward_cohort (prefer_nax_prefill) must dispatch vha_lanes");
+        }
+        Array out_off(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_VHA_LANES", "0");
+            const uint64_t vh_off0 = vha_lanes_dispatches;
+            out_off = hca_forward_cohort(hcfg, wh, p_off, x, sp, rc, false);
+            mx::eval(out_off);
+            check(vha_lanes_dispatches == vh_off0,
+                  "VESPERFORGE_ERNIE55_VHA_LANES=0 in hca_forward_cohort must record +0");
+        }
+        check(bits_equal(out_on, out_off),
+              "production hca_forward_cohort vha_lanes must match ENV=0 at 0-ULP");
+    }
+
+    {
+        // MLA-DSA cohort with exact_lanes=true, W=4, total_rows=11 -> triggers mla_absorb_uv_rows_lanes.
+        Ernie55AttnConfig mcfg = Ernie55AttnConfig::mini_synthetic();
+        mcfg.mla_num_attention_heads = 8;
+        mcfg.mla_q_lora_rank = 64;
+        mcfg.mla_kv_lora_rank = 512;
+        mcfg.mla_qk_nope_head_dim = 192;
+        mcfg.mla_qk_rope_head_dim = 64;
+        mcfg.mla_v_head_dim = 256;
+        mcfg.hidden_size = 128;
+        mcfg.vha_rank = 4;
+        auto wm = make_mla_weights(mcfg, false, 9402);
+
+        const std::vector<int> sp = {0, 0, 0, 0};
+        const std::vector<int> rc = {2, 3, 2, 4};
+        Array x = rand_bf16({11, mcfg.hidden_size}, rng);
+        mx::eval(x);
+
+        std::vector<Ernie55MlaDsaState> st_on(4, Ernie55MlaDsaState(mcfg));
+        std::vector<Ernie55MlaDsaState> st_off(4, Ernie55MlaDsaState(mcfg));
+        std::vector<Ernie55MlaDsaState*> p_on = {&st_on[0], &st_on[1], &st_on[2], &st_on[3]};
+        std::vector<Ernie55MlaDsaState*> p_off = {&st_off[0], &st_off[1], &st_off[2], &st_off[3]};
+
+        const uint64_t ml0 = mla_absorb_rows_uv_lanes_dispatch_count();
+        Array out_on = mla_dsa_forward_cohort(mcfg, wm, p_on, x, sp, rc, true);
+        mx::eval(out_on);
+        check(mla_absorb_rows_uv_lanes_dispatch_count() == ml0 + 1u,
+              "production mla_dsa_forward_cohort must dispatch mla_absorb_uv_rows_lanes");
+
+        Array out_off(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS_LANES", "0");
+            const uint64_t ml_off0 = mla_absorb_rows_uv_lanes_dispatch_count();
+            out_off = mla_dsa_forward_cohort(mcfg, wm, p_off, x, sp, rc, true);
+            mx::eval(out_off);
+            check(mla_absorb_rows_uv_lanes_dispatch_count() == ml_off0,
+                  "ENV=0 in mla_dsa_forward_cohort must record +0 lanes dispatches");
+        }
+        check(bits_equal(out_on, out_off),
+              "production mla_dsa_forward_cohort mla_absorb_uv_rows_lanes must match ENV=0 at 0-ULP");
+    }
+
+    std::cout << "[PASS] test_vha_and_mla_absorb_lanes_0ulp_and_guards\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -5476,6 +5922,7 @@ int main() {
     test_fused_indexer_q_and_strided_rope_0ulp();
     test_packed_hca_compressor_and_mla_indexer_0ulp();
     test_mla_absorb_rows_0ulp_and_guards();
+    test_vha_and_mla_absorb_lanes_0ulp_and_guards();
 
     mx::synchronize();
 

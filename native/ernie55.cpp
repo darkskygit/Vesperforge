@@ -158,6 +158,8 @@ void Ernie55Model::finish_weights() {
 
     std::optional<Array> prewarm_mla_uk;
     std::optional<Array> prewarm_mla_uv;
+    const Ernie55HcaWeights* prewarm_hca_vha = nullptr;
+    const Ernie55AttnConfig* prewarm_hca_cfg = nullptr;
     bool prewarm_fp8_o_dequant = false;
     for (size_t l = 0; l < layers.size(); ++l) {
         const auto prefix = "model.layers." + std::to_string(l) + ".";
@@ -194,6 +196,18 @@ void Ernie55Model::finish_weights() {
             w->linear_o_group_proj.scales = mx::contiguous(w->linear_o_group_proj.scales);
             if (w->linear_o_group_proj.format == WeightFormat::fp8_block_128) {
                 prewarm_fp8_o_dequant = true;
+            }
+            if (!prewarm_hca_vha) {
+                const auto& hcfg = attention_configs[l];
+                if (hcfg.num_attention_heads == 64 &&
+                    hcfg.head_dim >= 16 && (hcfg.head_dim % 16) == 0 &&
+                    hcfg.vha_rank > 0 && hcfg.vha_rank <= 32 &&
+                    hcfg.qk_nope_head_dim >= 0 && (hcfg.qk_nope_head_dim % 16) == 0 &&
+                    hcfg.qk_rope_head_dim >= 16 && (hcfg.qk_rope_head_dim % 16) == 0 &&
+                    hcfg.qk_nope_head_dim + hcfg.qk_rope_head_dim <= hcfg.head_dim) {
+                    prewarm_hca_vha = w;
+                    prewarm_hca_cfg = &hcfg;
+                }
             }
             const auto& groups = w->o_group_weights(attention_configs[l]);
             std::vector<Array> group_views{w->linear_o_group_proj.weight, w->linear_o_group_proj.scales};
@@ -335,7 +349,28 @@ void Ernie55Model::finish_weights() {
             if (auto ov = mla_absorb_uv_rows(ol_r, *prewarm_mla_uv)) {
                 mx::eval(*ov);
             }
+            const int r0 = r / 2;
+            const int r1 = r - r0;
+            Array ol_0 = mx::zeros({r0, heads, 512}, mx::bfloat16);
+            Array ol_1 = mx::zeros({r1, heads, 512}, mx::bfloat16);
+            mx::eval(ol_0, ol_1);
+            if (auto ovl = mla_absorb_uv_rows_lanes({ol_0, ol_1}, *prewarm_mla_uv)) {
+                mx::eval(*ovl);
+            }
         }
+    }
+    if (prewarm_hca_vha && prewarm_hca_cfg && mx::default_device() == mx::Device::gpu) {
+        const PauseVhaLanesDispatchCounter pause_vha_lanes;
+        Array o0 = mx::zeros({4, prewarm_hca_cfg->num_attention_heads, prewarm_hca_cfg->head_dim}, mx::bfloat16);
+        Array o1 = mx::zeros({4, prewarm_hca_cfg->num_attention_heads, prewarm_hca_cfg->head_dim}, mx::bfloat16);
+        Array freqs = mx::ones({prewarm_hca_cfg->qk_rope_head_dim / 2}, mx::float32);
+        const std::vector<int> pos(8, 0);
+        mx::eval(o0, o1, freqs);
+        Array pw_vha = apply_vha_coalesced_opt_rope_lanes(
+            {o0, o1}, prewarm_hca_vha->vha_postmix_U, prewarm_hca_vha->vha_postmix_V,
+            &freqs, &pos, prewarm_hca_cfg->qk_nope_head_dim, prewarm_hca_cfg->qk_rope_head_dim,
+            true, true);
+        mx::eval(pw_vha);
     }
 }
 
