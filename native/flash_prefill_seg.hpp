@@ -200,8 +200,7 @@ struct TilesForPair {
     Plan gate, down;
 };
 
-// Each new entry covers the measured row count. The original group-64 table
-// below still selects by density for the widths and rows it already covers.
+// Keep the power-of-two mixed plans and select the shared 64-row tile between them.
 inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int experts, const Pair& pair) {
     if (rows < 128 || rows > 8192 || !gp::dense_enough(routes, experts) || gp::gpu_cores() != 20) {
         return std::nullopt;
@@ -217,18 +216,38 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
     const int bits = pair.gu_bits;
     const int down_bits = pair.down_bits;
     const bool measured_rows = std::has_single_bit(static_cast<unsigned>(rows));
-    if (pair.group == 32 && pair.down_group == 32 && qwen && measured_rows && rows <= 1024) {
-        if (((bits == 4 || bits == 5 || bits == 6) && bits == down_bits) ||
-            (bits == 4 && down_bits == 6) || (bits == 8 && down_bits == 8 && rows >= 512)) {
+    if (pair.group == 32 && pair.down_group == 32) {
+        if (bits == 4 && down_bits == 6 && rows <= (qwen ? 1024 : 1536)) {
             return ss;
         }
+        if (bits == down_bits) {
+            if (qwen && rows <= 1024) {
+                if ((bits == 4 || bits == 6) && (measured_rows || rows >= 768)) {
+                    return ss;
+                }
+                if (bits == 5 && (measured_rows || rows <= 768)) {
+                    return ss;
+                }
+                if (bits == 8 && rows >= 512 && (measured_rows || rows >= 768)) {
+                    return ss;
+                }
+            }
+            if (flash && ((bits == 4 && rows <= 1792) ||
+                          ((bits == 5 || bits == 6 || (bits == 8 && rows >= 768)) && rows <= 1536))) {
+                return ss;
+            }
+        }
+        return std::nullopt;
     }
     if (pair.group != 64 || pair.down_group != 64) {
         return std::nullopt;
     }
     if (bits != down_bits) {
-        if ((bits != 2 && bits != 3) || down_bits != 4 || !measured_rows) {
+        if ((bits != 2 && bits != 3) || down_bits != 4) {
             return std::nullopt;
+        }
+        if (!measured_rows) {
+            return ss;
         }
         // The two tile heights can differ for mixed precision. Equal heights share
         // a single route scan, including all of the original density table entries.
@@ -245,7 +264,8 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         const auto column = std::countr_zero(static_cast<unsigned>(rows)) - 7;
         return (qwen ? mixed_qwen : mixed_flash)[bits - 2][column];
     }
-    if (measured_rows && rows <= 1024 && (bits == 5 || bits == 6)) {
+    const bool wide_short = qwen ? rows <= 1024 && (measured_rows || rows >= 384) : rows <= 1536;
+    if ((bits == 5 || bits == 6) && (wide_short || (flash && bits == 5 && rows == 2048))) {
         return ss;
     }
     if (rows == 8192 && (bits == 2 || bits == 3)) {

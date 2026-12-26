@@ -306,6 +306,47 @@ void prefill_seg_quantizations(const Geo& g) {
     mx::clear_cache();
 }
 
+void prefill_seg_mixed_tiles(const Geo& g) {
+    namespace seg = vf::flash_prefill_seg;
+    namespace gp = vf::glm_prefill_moe;
+    if (!seg::requested() || gp::gpu_cores() != 20) {
+        return;
+    }
+    constexpr auto ss = seg::TilesForPair{gp::sb64, gp::sb64};
+    constexpr auto dd = seg::TilesForPair{gp::db32, gp::db32};
+    constexpr auto sd = seg::TilesForPair{gp::sb64, gp::db32};
+    using Anchors = std::array<std::optional<seg::TilesForPair>, 7>;
+    constexpr auto none = std::nullopt;
+    constexpr std::array qwen{
+        Anchors{ss, dd, dd, sd, ss, ss, ss},
+        Anchors{ss, ss, ss, ss, ss, ss, ss},
+    };
+    constexpr std::array flash{
+        Anchors{none, sd, sd, sd, ss, ss, ss},
+        Anchors{none, ss, ss, ss, ss, dd, ss},
+    };
+    for (int bits : {2, 3}) {
+        const seg::Pair pair{{}, {}, g.hidden, g.inner, 64, 64, bits, 4};
+        const auto selected = [&](int rows) {
+            return seg::measured_tiles(rows, rows * g.top_k, g.experts, pair);
+        };
+        for (int index = 0; index < 7; ++index) {
+            const int rows = 128 << index;
+            const auto want = (g.a3b ? qwen : flash)[bits - 2][index];
+            const auto got = selected(rows);
+            CHECK(bool(got) == bool(want) && (!want || (got->gate == want->gate && got->down == want->down)),
+                  "seg E %d Q%d+4 moved the %d-row anchor", g.experts, bits, rows);
+        }
+        for (int rows : {g.a3b ? 192 : 205, 384, 768, 1536, 3072, 6144, 8191}) {
+            const auto got = selected(rows);
+            CHECK(got && got->gate == ss.gate && got->down == ss.down,
+                  "seg E %d Q%d+4 lost the %d-row band", g.experts, bits, rows);
+        }
+        CHECK(!selected(g.a3b ? 127 : 204) && !selected(8193),
+              "seg E %d Q%d+4 left the measured row range", g.experts, bits);
+    }
+}
+
 void prefill_seg_extended(const Geo& g) {
     namespace seg = vf::flash_prefill_seg;
     namespace gp = vf::glm_prefill_moe;
@@ -317,9 +358,7 @@ void prefill_seg_extended(const Geo& g) {
     };
     std::vector<Quantization> cases{{64, 2, 2}, {64, 3, 3}, {64, 4, 4}, {64, 5, 5},
                                     {64, 6, 6}, {64, 8, 8}, {64, 2, 4}, {64, 3, 4}};
-    if (g.a3b) {
-        cases.insert(cases.end(), {{32, 4, 4}, {32, 5, 5}, {32, 6, 6}, {32, 8, 8}, {32, 4, 6}});
-    }
+    cases.insert(cases.end(), {{32, 4, 4}, {32, 5, 5}, {32, 6, 6}, {32, 8, 8}, {32, 4, 6}});
     constexpr auto prefix = "bank";
     for (const auto [group, gate_bits, down_bits] : cases) {
         Weights w;
@@ -338,13 +377,26 @@ void prefill_seg_extended(const Geo& g) {
         const vf::oqh::Mask rotation{
             Array(signs.data(), {g.inner / 32}, mx::uint32), 128, g.inner, signs};
         const auto calls = seg::usage.calls;
+        const auto before_prewarm = seg::usage.probes;
         seg::prewarm(w, prefix, g.hidden, g.top_k);
         const auto probes = seg::usage.probes;
         seg::prewarm(w, prefix, g.hidden, g.top_k);
         CHECK(seg::usage.probes == probes && seg::usage.calls == calls,
               "seg E %d g%d %d+%d repeated probe or counted prewarm", g.experts, group, gate_bits, down_bits);
 
-        for (int rows : {128, 256, 512, 1024, 2048, 4096, 8192}) {
+        if (mixed_low) {
+            const auto distinct = gate_bits == 2 ? (g.a3b ? 3u : 2u) : (g.a3b ? 1u : 2u);
+            CHECK(probes - before_prewarm == distinct,
+                  "seg E %d Q%d+4 changed the number of distinct prewarm probes", g.experts, gate_bits);
+        }
+
+        for (int rows : {128, 256, 512, 768, 1024, 1536, 2048, 4096, 6144, 8192}) {
+            if (group == 32 && !g.a3b && rows != 768 && rows != 1536 && rows != 2048) {
+                continue;
+            }
+            if (rows == 6144 && !mixed_low) {
+                continue;
+            }
             if (group == 64 && !mixed_low && gate_bits != 5 && gate_bits != 6 && rows != 8192) {
                 continue;
             }
@@ -355,7 +407,12 @@ void prefill_seg_extended(const Geo& g) {
             const auto selected = seg::passed(routes, g.experts, bank->pair, rows);
             const bool hero = group == 32 && gate_bits == 4 && down_bits == 6;
             const bool low_long = group == 64 && rows == 8192 && gate_bits == down_bits && gate_bits < 4;
-            if (low_long || (hero && rows == 512)) {
+            const bool expanded = (rows == 768 && (mixed_low || group == 32 || gate_bits == 5 ||
+                                                    gate_bits == 6)) ||
+                                  (rows == 1536 && (mixed_low || !g.a3b)) ||
+                                  (rows == 6144 && mixed_low) ||
+                                  (rows == 2048 && !g.a3b && group == 64 && gate_bits == 5);
+            if (low_long || expanded || (hero && rows == 512)) {
                 CHECK(selected && selected->gate == gp::sb64 && selected->down == gp::sb64,
                       "seg E %d g%d %d+%d rows %d lost the measured plan",
                       g.experts, group, gate_bits, down_bits, rows);
@@ -1213,6 +1270,8 @@ int main(int argc, char** argv) {
             prefill_moe_rows(geometry("80b"));
             prefill_seg_quantizations(geometry("a3b"));
             prefill_seg_quantizations(geometry("80b"));
+            prefill_seg_mixed_tiles(geometry("a3b"));
+            prefill_seg_mixed_tiles(geometry("80b"));
             prefill_seg_extended(geometry("a3b"));
             prefill_seg_extended(geometry("80b"));
             k4_gdn(g);
