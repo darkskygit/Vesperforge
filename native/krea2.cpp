@@ -3,6 +3,7 @@
 
 #include "krea2.hpp"
 #include "h3_image.hpp"
+#include "image_io.hpp"
 #include "image_vae_qwen16.hpp"
 #include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
@@ -12,9 +13,6 @@
 #include <mlx/compile.h>
 #include <mlx/primitives.h>
 
-#include <CoreFoundation/CoreFoundation.h>
-#include <CoreGraphics/CoreGraphics.h>
-#include <ImageIO/ImageIO.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -3020,46 +3018,6 @@ Array dit_forward_with_mod(const Weights& w,
 
 namespace {
 
-template <class T>
-using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
-
-void write_png_rgb8_bytes(const std::string& path, const uint8_t* src, int w, int h) {
-    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::vector<uint8_t> rgba(pixels * 4, 255);
-    for (size_t i = 0; i < pixels; ++i) {
-        std::memcpy(rgba.data() + 4 * i, src + 3 * i, 3);
-    }
-
-    CFObject<CFDataRef> bytes(CFDataCreate(nullptr, rgba.data(), rgba.size()), CFRelease);
-    if (!bytes) {
-        throw std::runtime_error("Failed to allocate PNG image bytes");
-    }
-    CFObject<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(bytes.get()), CFRelease);
-    CFObject<CGColorSpaceRef> colors(CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CFRelease);
-    if (!provider || !colors) {
-        throw std::runtime_error("Failed to initialize PNG color space");
-    }
-    CFObject<CGImageRef> cg(
-        CGImageCreate(w, h, 8, 32, static_cast<size_t>(w) * 4, colors.get(),
-                      static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast), provider.get(), nullptr,
-                      false, kCGRenderingIntentDefault),
-        CFRelease);
-    CFObject<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
-        nullptr, reinterpret_cast<const UInt8*>(path.c_str()), path.size(), false), CFRelease);
-    if (!cg || !url) {
-        throw std::runtime_error("Failed to create PNG image destination");
-    }
-    CFObject<CGImageDestinationRef> dest(
-        CGImageDestinationCreateWithURL(url.get(), CFSTR("public.png"), 1, nullptr), CFRelease);
-    if (!dest) {
-        throw std::runtime_error("Failed to open PNG output file");
-    }
-    CGImageDestinationAddImage(dest.get(), cg.get(), nullptr);
-    if (!CGImageDestinationFinalize(dest.get())) {
-        throw std::runtime_error("Failed to finalize PNG output");
-    }
-}
-
 Array load_initial_noise(const char* noise_path, uint64_t seed, int c, int lat_h, int lat_w) {
     const mx::Shape expected{1, c, lat_h, lat_w};
     if (!noise_path || noise_path[0] == '\0') {
@@ -4745,11 +4703,13 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 mx::clear_cache();
 
                 if (!run->output.empty()) {
-                    write_png_rgb8_bytes(
+                    vf::write_png_rgb8(
                         run->output,
-                        run->rgb8_host.data(),
-                        static_cast<int>(run->width),
-                        static_cast<int>(run->height));
+                        vf::Rgb8ImageView{
+                            .data = run->rgb8_host.data(),
+                            .width = static_cast<int>(run->width),
+                            .height = static_cast<int>(run->height),
+                        });
                 }
                 run->receipt.decode_seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_dec_start).count();

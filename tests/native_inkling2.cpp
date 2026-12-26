@@ -824,7 +824,7 @@ void test_batch_w4_mtp_and_c_abi() {
         check(bits_equal(lm, lr), "Post-MTP-verify next decode logits must match reference at 0 ULP");
     }
 
-    // 7c. C ABI smoke test: visual skip, unembed crop, savepoint/rollback/commit.
+    // 7c. Loader and session smoke test: visual skip, unembed crop, savepoint/rollback/commit.
     {
         NativeConfig nc{};
         nc.vocab_size = cfg.vocab_size;
@@ -861,32 +861,31 @@ void test_batch_w4_mtp_and_c_abi() {
         nc.mlp_gate_softcap = cfg.mlp_gate_softcap;
         nc.mlp_up_softcap = cfg.mlp_up_softcap;
 
-        VfInkling2Model* cm = vf_inkling2_model_create(&nc);
-        check(cm != nullptr, "vf_inkling2_model_create failed");
+        Inkling2Model cm(nc.config());
 
-        // Visual tensor must be skipped cleanly with rc = 0.
+        // Visual tensor must be skipped cleanly.
         std::vector<uint16_t> vis_buf(16, 0);
         const int32_t vis_dims[] = {4, 4};
         TensorView vis_tv{vis_buf.data(), vis_buf.size() * 2, vis_dims, 2, 0};
-        check(vf_inkling2_load_tensor(cm, "model.visual.patch_embed.weight", &vis_tv) == 0,
+        check(!load_tensor(cm, "model.visual.patch_embed.weight", vis_tv),
               "model.visual.* must be skipped cleanly");
 
         // Padded unembed [vocab_size, D] must crop to [unpadded_vocab_size, D].
         std::vector<uint16_t> unemb_buf(static_cast<size_t>(cfg.vocab_size * cfg.hidden_size), 0);
         const int32_t unemb_dims[] = {cfg.vocab_size, cfg.hidden_size};
         TensorView unemb_tv{unemb_buf.data(), unemb_buf.size() * 2, unemb_dims, 2, 0};
-        check(vf_inkling2_load_tensor(cm, "model.llm.unembed.weight", &unemb_tv) == 0,
+        check(load_tensor(cm, "model.llm.unembed.weight", unemb_tv),
               "unembed.weight load failed");
+        check(cm.unembed.shape() == mx::Shape{cfg.unpadded_vocab_size, cfg.hidden_size},
+              "unembed.weight must crop to [unpadded_vocab_size, hidden_size]");
 
-        VfInkling2Session* cs = vf_inkling2_session_create(cm);
-        check(cs != nullptr, "vf_inkling2_session_create failed");
-        const uint64_t sp = vf_inkling2_session_savepoint(cs);
-        check(sp != 0, "vf_inkling2_session_savepoint failed");
-        check(vf_inkling2_session_rollback(cs, sp) == 0, "vf_inkling2_session_rollback failed");
-        check(vf_inkling2_session_commit(cs, sp) == 0, "vf_inkling2_session_commit failed");
-
-        vf_inkling2_session_destroy(cs);
-        vf_inkling2_model_destroy(cm);
+        Inkling2Session cs(cm.config);
+        const uint64_t sp = cs.savepoint();
+        check(sp != 0 && cs.savepoint_depth() == 1, "savepoint failed");
+        cs.rollback(sp);
+        check(cs.savepoint_depth() == 1, "rollback must retain active savepoint");
+        cs.commit(sp);
+        check(cs.savepoint_depth() == 0, "commit must release active savepoint");
     }
 
     std::cout << "PASS: batch_w4_mtp_and_c_abi\n";

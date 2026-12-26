@@ -130,21 +130,6 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
 
 extern "C" {
 
-struct VfInkling2Model;
-struct VfInkling2Session;
-
-VfInkling2Model* vf_inkling2_model_create(const vf::inkling2::NativeConfig* cfg);
-void vf_inkling2_model_destroy(VfInkling2Model* model);
-
-int vf_inkling2_load_tensor(VfInkling2Model* model, const char* name,
-                            const vf::inkling2::TensorView* tensor);
-
-VfInkling2Session* vf_inkling2_session_create(const VfInkling2Model* model);
-void vf_inkling2_session_destroy(VfInkling2Session* session);
-uint64_t vf_inkling2_session_savepoint(VfInkling2Session* session);
-int vf_inkling2_session_rollback(VfInkling2Session* session, uint64_t id);
-int vf_inkling2_session_commit(VfInkling2Session* session, uint64_t id);
-
 void vf_inkling2_set_prefill_remaining(const int32_t* remaining, size_t count);
 
 }  // extern "C"

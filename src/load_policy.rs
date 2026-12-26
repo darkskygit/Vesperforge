@@ -1471,21 +1471,18 @@ pub fn plan_inkling2_wired_with_draft(
     cap: Option<u64>,
     cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
-    let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
-    let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
-    let wired = cap.map_or(wired, |cap| cap.min(wired));
-    let budget = inkling2_budget(
+    plan_inkling2_wired_with_extras(
         manifest,
         0,
         external_draft_bytes,
         0,
+        limits,
         streams,
         mtp,
         requested,
-        wired,
+        cap,
         cache_limit_bytes,
-    )?;
-    Ok((wired, budget))
+    )
 }
 
 /// Plan the Inkling 2 wired budget including optional resident vision tower bytes.

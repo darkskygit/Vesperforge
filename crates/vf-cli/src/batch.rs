@@ -31,8 +31,8 @@ use vesperforge::{
     sampling::StopRules,
     stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
     text::{
-        DFlash2Stats, HistoryCopyStats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession,
-        dsv41_verify_nax_hits,
+        DFlash2Stats, DFlash2Step, HistoryCopyStats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel,
+        TextSession, dsv41_verify_nax_hits,
     },
     text_engine::{self, Capture, Retired},
 };
@@ -2301,7 +2301,9 @@ fn decode_tick<'model>(
             });
             for chunk in batch_ready.chunks(4) {
                 if chunk.len() >= 2 {
-                    decode_dflash2_flash_batch(model, slots, chunk, plan, run)?;
+                    decode_dflash2_batch(slots, chunk, plan, run, |inputs| {
+                        model.dflash2_verify_flash_batch(inputs)
+                    })?;
                 } else {
                     decode_dflash2_step(slots, chunk[0], run)?;
                 }
@@ -2318,7 +2320,9 @@ fn decode_tick<'model>(
             });
             for chunk in batch_ready.chunks(4) {
                 if chunk.len() >= 2 {
-                    decode_dflash2_inkling2_batch(model, slots, chunk, plan, run)?;
+                    decode_dflash2_batch(slots, chunk, plan, run, |inputs| {
+                        model.dflash2_verify_inkling2_batch(inputs)
+                    })?;
                 } else {
                     decode_dflash2_step(slots, chunk[0], run)?;
                 }
@@ -2529,12 +2533,14 @@ fn partition_flash_dflash2_batch_slots(
     (batch_ready, fallback)
 }
 
-fn decode_dflash2_flash_batch<'model>(
-    model: &TextModel,
+fn decode_dflash2_batch<'model>(
     slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
     plan: Plan,
     run: &mut Run<'_, 'model, impl Observer>,
+    verify: impl FnOnce(
+        &mut [(&mut TextSession<'model>, u32, usize, &SamplingSpec)],
+    ) -> Result<Vec<DFlash2Step>, TextError>,
 ) -> CliResult<()> {
     let mut batch_slots = Vec::with_capacity(ready.len());
     let mut inputs = Vec::with_capacity(ready.len());
@@ -2553,76 +2559,7 @@ fn decode_dflash2_flash_batch<'model>(
         return Ok(());
     }
     let start = Instant::now();
-    let result = model.dflash2_verify_flash_batch(&mut inputs);
-    drop(inputs);
-    let finished = Instant::now();
-    let elapsed = (finished - start).as_secs_f64();
-    let ready_at = finished - run.started;
-    match result {
-        Ok(steps) => {
-            let timed = batch_slots
-                .iter()
-                .any(|&slot| !slots[slot].as_ref().expect("ready slot").warmup);
-            run.stats.record_decode(width, elapsed, timed);
-            for (&slot, step) in batch_slots.iter().zip(steps) {
-                let lane = slots[slot].as_mut().expect("ready slot");
-                lane.guard.decoded_lossy |= !plan.for_decode().is_exact();
-                if step.nonfinite {
-                    if !lane.plan.is_exact() && run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
-                        continue;
-                    }
-                    let lane = slots[slot].take().expect("ready slot");
-                    let line_no = lane.line_no;
-                    run.fail_lane(
-                        lane,
-                        "decode",
-                        format!("line {line_no}: non-finite dflash2 decode step"),
-                    )?;
-                    continue;
-                }
-                lane.record_decode(width, elapsed);
-                let warmup = lane.warmup;
-                lane.dflash2_verify_plan = lane.dflash2_verify_plan | plan;
-                run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
-            }
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            for &slot in &batch_slots {
-                let lane = slots[slot].take().expect("ready slot");
-                let line_no = lane.line_no;
-                run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_dflash2_inkling2_batch<'model>(
-    model: &TextModel,
-    slots: &mut [Option<Lane<'model>>],
-    ready: &[usize],
-    plan: Plan,
-    run: &mut Run<'_, 'model, impl Observer>,
-) -> CliResult<()> {
-    let mut batch_slots = Vec::with_capacity(ready.len());
-    let mut inputs = Vec::with_capacity(ready.len());
-    for (slot, lane) in slots.iter_mut().enumerate() {
-        if !ready.contains(&slot) {
-            continue;
-        }
-        let lane = lane.as_mut().expect("ready slot");
-        let token = *lane.generation.ids.last().expect("decode input token");
-        let remaining = lane.generation.limit - lane.generation.ids.len();
-        batch_slots.push(slot);
-        inputs.push((&mut lane.session, token, remaining, &lane.core.spec));
-    }
-    let width = inputs.len();
-    if width == 0 {
-        return Ok(());
-    }
-    let start = Instant::now();
-    let result = model.dflash2_verify_inkling2_batch(&mut inputs);
+    let result = verify(&mut inputs);
     drop(inputs);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
