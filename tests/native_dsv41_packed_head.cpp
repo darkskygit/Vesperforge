@@ -1,0 +1,236 @@
+// Packed BF16 vocabulary head parity and full-size A/B probe.
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//   -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//   tests/native_dsv41_packed_head.cpp -L "$MLX_ROOT/lib" \
+//   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o native_dsv41_packed_head
+
+#include "deepseek41_linear.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace head = vf::dsv41::packed_head;
+namespace stock = vf::dsv41::bf16_gemv;
+namespace mx = mlx::core;
+using mx::array;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void same_bits(const array& a, const array& b, const char* message) {
+    const auto ac = mx::contiguous(a);
+    const auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    require(ac.shape() == bc.shape() && ac.dtype() == bc.dtype() &&
+            std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0, message);
+}
+
+array fixture(int rows, int k, bool weights) {
+    array a(mx::allocator::malloc(size_t(rows) * k * 2), {rows, k}, mx::bfloat16);
+    auto* bits = a.data<uint16_t>();
+    uint32_t state = 12345;
+    for (size_t i = 0; i < a.size(); ++i) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const uint16_t exp = uint16_t((weights ? 108 : 119) + (state >> 24) % 9);
+        bits[i] = uint16_t((state & 0x807f) | (exp << 7));
+    }
+    if (weights) {
+        for (size_t i = 0; i < a.size(); i += 5500) {
+            bits[i] = uint16_t((i / 5500) % 2 == 0 ? 0x8000 : 0x0000);
+        }
+        bits[k + 5] = 0x0001;
+        bits[k + 6] = 0x807f;
+        bits[k + 7] = 0x1000;
+    }
+    return a;
+}
+
+array stock_project(const array& x, const array& weight) {
+    if (auto out = stock::project(x, weight)) return *out;
+    return mx::matmul(x, mx::transpose(weight));
+}
+
+constexpr std::array widths{1, 5, 8, 12, 16};
+
+void parity() {
+    constexpr int n = 4096;
+    constexpr int k = 5120;
+    const auto weight = fixture(n, k, true);
+    const auto inputs = fixture(17, k, false);
+    unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
+    require(!head::pack(weight), "default must retain stock");
+    setenv("VESPERFORGE_DSV41_PACKED_HEAD", "0", 1);
+    require(!head::pack(weight), "ENV=0 must retain stock");
+    setenv("VESPERFORGE_DSV41_PACKED_HEAD", "1", 1);
+    require(!head::pack(mx::zeros({n, k}, mx::bfloat16)), "all-zero weights must fall back");
+
+    vf::Weights weights;
+    weights.tensors.emplace("head.weight", mx::zeros({32, k / 8}, mx::uint32));
+    weights.tensors.emplace("head.scales", mx::ones({32, k / 64}, mx::bfloat16));
+    weights.tensors.emplace("head.biases", mx::zeros({32, k / 64}, mx::bfloat16));
+    weights.prepare_packed_head("head");
+    require(!weights.packed_head && weights.has("head.weight"), "affine head must stay stock");
+
+    weights.packed_head = head::pack(weight);
+    require(weights.packed_head.has_value(), "ENV=1 must pack eligible weights");
+    weights.packed_head_key = "head";
+    auto& packed = *weights.packed_head;
+    require(packed.base > 0, "fixture needs a nonzero filler");
+    for (const auto& slot : {packed.blocks, packed.rare_at, packed.rare_col,
+                             packed.rare_bits, packed.params}) {
+        require(slot.size() >= 8, "packed head kernel slots must use device buffers");
+    }
+    const auto& calls = vf::dsv41::verify_nax_dense_calls;
+    const auto before = calls;
+    const auto row = mx::slice(inputs, {0, 0}, {1, k});
+    {
+        const auto exact = vf::dsv41::decode_linear(weights, row, "head", true);
+        mx::eval(exact);
+        require(exact.dtype() == mx::bfloat16 && calls == before, "Exact must keep the NAX counter");
+        const bool nax_available = mx::metal::is_nax_available();
+        const auto verified = vf::dsv41::decode_linear(weights, row, "head", true, true);
+        mx::eval(verified);
+        require(verified.dtype() == (nax_available ? mx::float32 : mx::bfloat16) &&
+                calls == before + nax_available, "count only dispatched NAX head projections");
+    }
+    mx::synchronize();
+    const size_t resident = mx::get_active_memory();
+    const auto after_dispatch = calls;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        head::prewarm(packed);
+        mx::synchronize();
+        require(mx::get_active_memory() == resident, "prewarm leaked live array memory");
+        require(calls == after_dispatch, "prewarm changed the NAX dispatch counter");
+    }
+
+    const array p({0, n, k, packed.base, 0, 0, 0, 0, 0}, mx::uint32);
+    packed.params = mx::slice(p, {1}, {9});
+    mx::eval(packed.params);
+    require(packed.params.offset() == 4u && packed.params.size() == 8, "expected a genuine 4-byte slice");
+    same_bits(weight, head::unpack(packed), "host unpack changed BF16 bits");
+    same_bits(weight, head::unpack_gpu(packed), "GPU unpack changed BF16 bits");
+
+    for (const int rows : {1, 5, 8, 12, 16, 17}) {
+        const auto x = mx::slice(inputs, {0, 0}, {rows, k});
+        same_bits(stock_project(x, weight), head::project(packed, x, true),
+                  "Exact SIMT changed BF16 GEMV bits");
+    }
+    const auto flat = fixture(1, k + 2, false);
+    const auto sliced = mx::slice(mx::reshape(flat, {k + 2}), {2}, {k + 2});
+    mx::eval(sliced);
+    require(sliced.ndim() == 1 && sliced.offset() == 4u &&
+            reinterpret_cast<uintptr_t>(sliced.data<uint16_t>()) % 16 == 4u,
+            "expected a genuine 4-byte BF16 input slice");
+    const auto x_offset = mx::reshape(sliced, {1, k});
+    const auto x_aligned = array(sliced.data<uint16_t>(), {1, k}, mx::uint16);
+    const auto aligned_bf16 = mx::view(x_aligned, mx::bfloat16);
+    same_bits(stock_project(aligned_bf16, weight), head::simt(packed, x_offset),
+              "SIMT changed Exact bits for a 4-byte input slice");
+
+    const auto x = mx::slice(inputs, {0, 0}, {1, k});
+    mx::set_default_device(mx::Device::cpu);
+    require(!head::pack(weight), "CPU load must retain stock");
+    same_bits(head::project(packed, x, false), stock_project(x, weight),
+              "CPU fallback changed stock bits");
+    mx::set_default_device(mx::Device::gpu);
+    if (mx::metal::is_nax_available()) {
+        same_bits(head::nax(packed, aligned_bf16), head::nax(packed, x_offset),
+                  "NAX changed bits for a 4-byte input slice");
+        const auto wide = head::nax(packed, inputs);
+        require(wide.dtype() == mx::float32, "NAX must return FP32");
+        const auto reference = mx::matmul(mx::astype(inputs, mx::float32),
+                                           mx::transpose(mx::astype(weight, mx::float32)));
+        require(mx::allclose(wide, reference, 0.0001, 0.000001).item<bool>(),
+                "NAX fragment lanes must match FP32 reference");
+        for (int rows = 1; rows <= 16; ++rows) {
+            const auto narrow = mx::slice(inputs, {0, 0}, {rows, k});
+            same_bits(mx::slice(wide, {0, 0}, {rows, n}), head::nax(packed, narrow),
+                      "NAX output depends on batch width");
+        }
+        for (const int row : {0, 4, 7, 11, 15, 16}) {
+            const auto single = mx::slice(inputs, {row, 0}, {row + 1, k});
+            same_bits(mx::slice(wide, {row, 0}, {row + 1, n}), head::nax(packed, single),
+                      "NAX output depends on row position");
+        }
+    }
+    std::puts("PackedHead parity passed");
+}
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2.0;
+}
+
+void bench() {
+    setenv("VESPERFORGE_DSV41_PACKED_HEAD", "1", 1);
+    require(mx::metal::is_nax_available(), "benchmark requires NAX");
+    constexpr int n = 129280;
+    constexpr int k = 5120;
+    const auto weight = fixture(n, k, true);
+    const auto packed = head::pack(weight).value();
+    const auto slots = [&] {
+        return std::array{packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits, packed.params};
+    };
+    for (const auto& slot : slots()) require(slot.size() >= 8, "kernel slot too small");
+    auto before = mx::get_active_memory();
+    {
+        auto stock_only = fixture(n, k, true);
+        mx::eval(stock_only);
+        require(mx::get_active_memory() - before == stock_only.nbytes(), "stock residency mismatch");
+    }
+    mx::synchronize();
+    std::printf("synthetic full-size head stock=%zu B packed=%zu B saved=%zu B\n",
+                weight.nbytes(), packed.nbytes(), weight.nbytes() - packed.nbytes());
+    auto compare = [&](int rows, const char* name, const auto& candidate) {
+        const auto x = fixture(rows, k, false);
+        mx::eval(stock_project(x, weight), candidate(x));
+        std::array<std::vector<double>, 2> samples;
+        for (int cycle = 0; cycle < 8; ++cycle) {
+            for (const int lane : {0, 1, 1, 0}) {
+                const auto start = std::chrono::steady_clock::now();
+                mx::eval(lane == 0 ? stock_project(x, weight) : candidate(x));
+                const auto end = std::chrono::steady_clock::now();
+                samples[lane].push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            }
+        }
+        const double a = median(samples[0]);
+        const double b = median(samples[1]);
+        std::printf("%s NB=%d stock=%.3f ms packed=%.3f ms speedup=%.3fx change=%+.2f%%\n",
+                    name, rows, a, b, a / b, (b / a - 1) * 100);
+    };
+    for (const int rows : widths) {
+        compare(rows, "NAX", [&](const array& x) { return head::nax(packed, x); });
+    }
+    for (const int rows : widths) {
+        const auto x = fixture(rows, k, false);
+        same_bits(stock_project(x, weight), head::simt(packed, x),
+                  "full-size Exact SIMT changed BF16 GEMV bits");
+        compare(rows, "SIMT", [&](const array& x) { return head::simt(packed, x); });
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    mx::set_default_device(mx::Device::gpu);
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "--bench") bench();
+        else parity();
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

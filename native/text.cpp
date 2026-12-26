@@ -9756,6 +9756,11 @@ bool vf_text_visit_weight_layout(
         const auto& model = *static_cast<const vf::Model*>(handle);
         if (model.inkling2 || model.ernie55 || model.bailing) return false;
         const auto& weights = model.deepseek ? model.deepseek->weights : model.weights;
+        if (const auto& head = weights.packed_head) {
+            const auto name = weights.packed_head_key + ".weight";
+            const std::array<int32_t, 2> shape{head->n, head->k};
+            visit(state, name.c_str(), "PACKED_BF16", shape.data(), shape.size(), head->nbytes(), 0, 0);
+        }
         for (const auto& [name, tensor] : weights.tensors) {
             const auto dtype = tensor.dtype();
             const char* encoding = dtype == vf::mx::bfloat16 ? "BF16"
@@ -9788,7 +9793,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);
         if (model.deepseek) {
-            const auto& deepseek = *model.deepseek;
+            auto& deepseek = *model.deepseek;
             const auto& cfg = deepseek.config;
             const auto& weights = deepseek.weights;
             const auto check_router = [&](const std::string& base) {
@@ -9807,7 +9812,13 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 }
             };
             vf::check_projection(weights, deepseek.key("embed"), cfg.hidden_size, cfg.vocab_size);
-            vf::check_projection(weights, deepseek.key("head"), cfg.hidden_size, cfg.vocab_size);
+            if (const auto& head = weights.packed_head) {
+                if (head->k != cfg.hidden_size || head->n != cfg.vocab_size) {
+                    throw std::runtime_error("invalid packed DeepSeek head shape");
+                }
+            } else {
+                vf::check_projection(weights, deepseek.key("head"), cfg.hidden_size, cfg.vocab_size);
+            }
             vf::check_shape(weights, deepseek.key("norm.weight"), {cfg.hidden_size});
             size_t trellis_banks = 0;
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
@@ -9895,6 +9906,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                     vf::dsv41_prefill_seg::prewarm(weights, experts, cfg.hidden_size, cfg.swiglu_limit);
                 }
             }
+            deepseek.weights.prepare_packed_head(deepseek.key("head"));
             (void)vf::dsv41::prewarm_decode(deepseek);
             std::optional<vf::dsv41::EngramTableFormat> engram_table;
             if (model.deepseek_read) {

@@ -5,6 +5,7 @@
 
 #include "stream_sync.hpp"
 #include "deepseek41_quant.hpp"
+#include "dsv41_packed_head.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "nax_verify_qmv.hpp"
@@ -456,6 +457,24 @@ struct Weights {
     bool has_fast_hot_weights = false;
     uint64_t resident_ple_epoch = 0;
 
+    std::optional<dsv41::packed_head::PackedHead> packed_head;
+    std::string packed_head_key;
+
+    void prepare_packed_head(const std::string& key) {
+        if (packed_head || !has_trellis_weights() || has(key + ".scales") ||
+            has_trellis_projection(key) || has_fast(key) || is_iq4_nl(key)) {
+            return;
+        }
+        const auto weight = tensors.find(key + ".weight");
+        if (weight == tensors.end()) return;
+        if (auto packed = dsv41::packed_head::pack(weight->second)) {
+            packed_head_key = key;
+            packed_head = std::move(packed);
+            mx::synchronize();
+            tensors.erase(weight);
+        }
+    }
+
     const Array& get(const std::string& name) const {
         auto it = tensors.find(name);
         if (it == tensors.end()) {
@@ -796,6 +815,9 @@ private:
 
 public:
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
+        if (packed_head && prefix == packed_head_key) {
+            return dsv41::packed_head::project(*packed_head, x, exact_lanes);
+        }
         if (const auto* tr = trellis_linear(prefix)) {
             return trellis::project_linear(*tr, x);
         }

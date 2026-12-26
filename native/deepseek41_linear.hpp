@@ -78,6 +78,17 @@ inline bool prefer_row_exact_affine(std::string_view key, int rows, int k, int n
 
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
                            bool exact_lanes, bool verify_nax = false, int original_rows = 0) {
+    if (weights.packed_head && key == weights.packed_head_key) {
+        return project_replay_rows(x, 0, original_rows, [&](const Array& rows) {
+            const auto& head = *weights.packed_head;
+            if (verify_nax && packed_head::supports_gpu(head, rows) && mx::metal::is_nax_available()) {
+                auto logits = packed_head::nax(head, rows);
+                ++verify_nax_dense_calls;
+                return logits;
+            }
+            return packed_head::project(head, rows, exact_lanes);
+        });
+    }
     if (const auto* tr = weights.trellis_linear(key)) {
         return trellis::project_linear(*tr, x);
     }

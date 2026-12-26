@@ -1,0 +1,368 @@
+#pragma once
+
+#include "metal_kernel.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <vector>
+
+namespace vf::dsv41::packed_head {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+// Set VESPERFORGE_DSV41_PACKED_HEAD=1 before loading to pack the BF16 head.
+inline bool enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_PACKED_HEAD");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+struct PackedHead {
+    Array blocks;
+    Array rare_at;
+    Array rare_col;
+    Array rare_bits;
+    Array params;
+    int n;
+    int k;
+    uint16_t base;
+
+    size_t nbytes() const {
+        return blocks.nbytes() + rare_at.nbytes() + rare_col.nbytes() +
+            rare_bits.nbytes() + params.nbytes();
+    }
+};
+
+inline size_t block_for(int row, int col, int k) {
+    return (size_t(row / 32) * (k / 128) + col / 128) * 6144;
+}
+
+inline std::optional<PackedHead> pack(const Array& weight) {
+    if (!enabled() || mx::default_device() != mx::Device::gpu ||
+        weight.ndim() != 2 || weight.dtype() != mx::bfloat16 ||
+        !weight.flags().row_contiguous || weight.shape(0) < 32 ||
+        weight.shape(0) % 32 != 0 || weight.shape(1) < 128 ||
+        weight.shape(1) % 128 != 0 || weight.shape(1) > UINT16_MAX ||
+        weight.size() > UINT32_MAX) {
+        return std::nullopt;
+    }
+    mx::eval(weight);
+    const int n = weight.shape(0);
+    const int k = weight.shape(1);
+    const auto* bits = weight.data<uint16_t>();
+    int max_exp = 0;
+    for (size_t i = 0; i < weight.size(); ++i) {
+        const int exp = (bits[i] >> 7) & 255;
+        if (exp == 255) return std::nullopt;
+        max_exp = std::max(max_exp, exp);
+    }
+    if (max_exp == 0) return std::nullopt;
+    const auto base = static_cast<uint16_t>(std::max(max_exp - 15, 0) << 7);
+    Array blocks(mx::allocator::malloc(weight.size() * 3 / 2),
+                 {n / 32, k / 128, 6144}, mx::uint8);
+    auto* packed = blocks.data<uint8_t>();
+    std::vector<uint32_t> at;
+    std::vector<uint16_t> columns;
+    std::vector<uint16_t> rare;
+    at.reserve(size_t(n) + 1);
+    const size_t rare_limit = weight.size() / 1000;
+    for (int chunk = 0; chunk < n; chunk += 8192) {
+        for (int row = chunk; row < std::min(chunk + 8192, n); ++row) {
+            at.push_back(static_cast<uint32_t>(rare.size()));
+            const auto* source = bits + size_t(row) * k;
+            for (int first = 0; first < k; first += 128) {
+                auto* block = packed + block_for(row, first, k);
+                auto* high = block + (row % 32) * 128;
+                auto* low = block + 4096 + (row % 32) * 64;
+                for (int col = 0; col < 128; col += 2) {
+                    uint8_t pair = 0;
+                    for (int j = 0; j < 2; ++j) {
+                        const uint16_t original = source[first + col + j];
+                        const int magnitude = (original & 0x7fff) - base;
+                        int code = magnitude | ((original & 0x8000) >> 4);
+                        if (magnitude < 0 || code == 0) {
+                            if (rare.size() == rare_limit) return std::nullopt;
+                            columns.push_back(static_cast<uint16_t>(first + col + j));
+                            rare.push_back(original);
+                            code = 0;
+                        }
+                        high[col + j] = static_cast<uint8_t>(code >> 4);
+                        pair |= static_cast<uint8_t>((code & 15) << (j * 4));
+                    }
+                    low[col / 2] = pair;
+                }
+            }
+        }
+    }
+    at.push_back(static_cast<uint32_t>(rare.size()));
+    columns.resize(std::max<size_t>(columns.size(), 8));
+    rare.resize(std::max<size_t>(rare.size(), 8));
+    auto make = [](const auto& values, mx::Dtype dtype) {
+        return Array(values.data(), {static_cast<int>(values.size())}, dtype);
+    };
+    const std::array<uint32_t, 8> params{uint32_t(n), uint32_t(k), base};
+    PackedHead result{blocks, make(at, mx::uint32), make(columns, mx::uint16),
+                      make(rare, mx::uint16), make(params, mx::uint32), n, k, base};
+    mx::eval(result.blocks, result.rare_at, result.rare_col, result.rare_bits, result.params);
+    return result;
+}
+
+inline Array unpack(const PackedHead& packed) {
+    Array result(mx::allocator::malloc(size_t(packed.n) * packed.k * 2),
+                 {packed.n, packed.k}, mx::bfloat16);
+    const auto* blocks = packed.blocks.data<uint8_t>();
+    const auto* at = packed.rare_at.data<uint32_t>();
+    const auto* cols = packed.rare_col.data<uint16_t>();
+    const auto* rare = packed.rare_bits.data<uint16_t>();
+    auto* dst = result.data<uint16_t>();
+    for (int row = 0; row < packed.n; ++row) {
+        auto* out = dst + size_t(row) * packed.k;
+        for (int col = 0; col < packed.k; col += 128) {
+            const auto* block = blocks + block_for(row, col, packed.k);
+            const auto* high = block + (row % 32) * 128;
+            const auto* low = block + 4096 + (row % 32) * 64;
+            for (int j = 0; j < 128; ++j) {
+                const uint16_t code = (uint16_t(high[j]) << 4) | ((low[j / 2] >> (4 * (j % 2))) & 15);
+                out[col + j] = ((code & 0x800) << 4) | (packed.base + (code & 0x7ff));
+            }
+        }
+        for (uint32_t j = at[row]; j < at[row + 1]; ++j) out[cols[j]] = rare[j];
+    }
+    return result;
+}
+
+inline constexpr auto decode_header = R"metal(
+inline ushort4 packed_head_codes(const device uchar* tile, uint row, uint col) {
+    const uchar4 high = *(const device uchar4*)(tile + row * 128 + col);
+    const ushort low = *(const device ushort*)(tile + 4096 + row * 64 + col / 2);
+    return (ushort4(high) << 4) |
+        ushort4(low & 15u, (low >> 4) & 15u, (low >> 8) & 15u, low >> 12);
+}
+
+inline ushort4 packed_head_bits(ushort4 code, ushort base) {
+    return ((code & 0x800u) << 4) | (base + (code & 0x7ffu));
+}
+
+inline bfloat4 packed_head_exact(const device uchar* tile, uint row, uint col,
+                                 ushort base, uint begin, uint end,
+                                 const device ushort* cols, const device ushort* rare) {
+    const ushort4 code = packed_head_codes(tile, row % 32, col % 128);
+    ushort4 bits = packed_head_bits(code, base);
+    if (begin < end && any(code == 0)) {
+        for (uint p = begin; p < end; ++p) {
+            const uint slot = uint(cols[p]) - col;
+            const ushort value = rare[p];
+            bits.x = slot == 0 && code.x == 0 ? value : bits.x;
+            bits.y = slot == 1 && code.y == 0 ? value : bits.y;
+            bits.z = slot == 2 && code.z == 0 ? value : bits.z;
+            bits.w = slot == 3 && code.w == 0 ? value : bits.w;
+        }
+    }
+    return as_type<bfloat4>(bits);
+}
+)metal";
+
+inline Array unpack_gpu(const PackedHead& packed) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_unpack_head", {"blocks", "at", "cols", "rare", "params"}, {"out"},
+        R"metal(
+        const uint k = params[1];
+        const uint row = thread_position_in_grid.y;
+        const uint col = 4 * thread_position_in_grid.x;
+        const size_t tile = (size_t(row / 32) * (k / 128) + col / 128) * 6144;
+        const bfloat4 value = packed_head_exact(blocks + tile, row, col, ushort(params[2]),
+                                                at[row], at[row + 1], cols, rare);
+        *(device packed_bfloat4*)(out + size_t(row) * k + col) = packed_bfloat4(value);
+        )metal", decode_header, true);
+    return kernel({packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits, packed.params},
+                  {{packed.n, packed.k}}, {mx::bfloat16},
+                  {uint32_t(packed.k / 4), uint32_t(packed.n), 1u}, {32u, 1u, 1u},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array simt(const PackedHead& packed, const Array& x) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_packed_head_simt", {"x", "blocks", "at", "cols", "rare", "params"}, {"out"},
+        R"metal(
+        const uint n = params[0];
+        const uint k = params[1];
+        const ushort base = ushort(params[2]);
+        const uint row = threadgroup_position_in_grid.x * (SG * RPS) +
+                         simdgroup_index_in_threadgroup * RPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint first = threadgroup_position_in_grid.z * W_LANES;
+        const uint active = min(uint(W_LANES), uint(x_shape[0]) - first);
+        const bool full = active == W_LANES;
+        const uint k4 = k / 4;
+        const device packed_bfloat4* x_tile = (const device packed_bfloat4*)x + size_t(first) * k4;
+        uint p_beg[RPS], p_end[RPS];
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            p_beg[r] = at[row + r];
+            p_end[r] = at[row + r + 1];
+        }
+        float acc[RPS][W_LANES] = {};
+        const device uchar* tile = blocks + size_t(row / 32) * (k / 128) * 6144;
+        for (uint col = 4 * lane; col < k; col += 128, tile += 6144) {
+            bfloat4 wv[RPS];
+            #pragma unroll
+            for (uint r = 0; r < RPS; ++r) {
+                wv[r] = packed_head_exact(tile, row + r, col, base, p_beg[r], p_end[r], cols, rare);
+            }
+            #pragma unroll
+            for (uint m = 0; m < W_LANES; ++m) {
+                const float4 xv = full || m < active ? float4(x_tile[size_t(m) * k4 + col / 4])
+                                                     : float4(0);
+                #pragma unroll
+                for (uint r = 0; r < RPS; ++r) {
+                    acc[r][m] += wv[r].x * xv.x;
+                    acc[r][m] += wv[r].y * xv.y;
+                    acc[r][m] += wv[r].z * xv.z;
+                    acc[r][m] += wv[r].w * xv.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (uint m = 0; m < W_LANES; ++m) {
+                #pragma unroll
+                for (ushort delta = 16; delta >= 1; delta >>= 1) {
+                    acc[r][m] += simd_shuffle_down(acc[r][m], delta);
+                }
+                if (lane == 0 && m < active) out[size_t(first + m) * n + row + r] = bfloat(acc[r][m]);
+            }
+        }
+        )metal", decode_header, true);
+    const int rows = x.shape(0);
+    const int lanes = std::min(rows, 16);
+    const int sg = lanes >= 7 || lanes == 1 ? 4 : 2;
+    const int rps = lanes <= 6 ? 2 : 1;
+    return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
+                   packed.params}, {{rows, packed.n}}, {mx::bfloat16},
+                  {uint32_t(packed.n / (sg * rps) * sg * 32), 1u,
+                   uint32_t((rows + lanes - 1) / lanes)}, {uint32_t(sg * 32), 1u, 1u},
+                  {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}}, std::nullopt, false, {})[0];
+}
+
+inline Array nax(const PackedHead& packed, const Array& x) {
+    static const std::string header = std::string(R"metal(
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+)metal") + decode_header;
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_packed_head_nax", {"x", "blocks", "at", "cols", "rare", "params"}, {"out"},
+        R"metal(
+        const uint n = params[0];
+        const uint k = params[1];
+        const ushort base = ushort(params[2]);
+        const uint rows = uint(x_shape[0]);
+        const uint group = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
+        const uint first_n = 32 * group;
+        if (first_n >= n) return;
+        const uint lane = thread_index_in_simdgroup;
+        const uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
+        const uint q = ((lane >> 2) & 2u) | (lane & 1u);
+        const uint m0 = threadgroup_position_in_grid.z * 16 + fm;
+        const uint m1 = m0 + 8;
+        const device packed_bfloat4* input = (const device packed_bfloat4*)x;
+        const bool valid0 = m0 < rows;
+        const bool valid1 = m1 < rows;
+        const device packed_bfloat4* x0_ptr = input + size_t(valid0 ? m0 : 0) * (k / 4);
+        const device packed_bfloat4* x1_ptr = input + size_t(valid1 ? m1 : 0) * (k / 4);
+        namespace to = mpp::tensor_ops;
+        constexpr auto desc = to::matmul2d_descriptor(
+            16, 32, 16, false, true, true,
+            to::matmul2d_descriptor::mode::multiply_accumulate);
+        to::matmul2d<desc, metal::execution_simdgroup> mma;
+        auto a = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto b = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        using Left = metal::remove_addrspace_t<decltype(a)>;
+        using Right = metal::remove_addrspace_t<decltype(b)>;
+        auto acc = mma.get_destination_cooperative_tensor<Left, Right, float>();
+        #pragma unroll
+        for (uint i = 0; i < 16; ++i) acc[i] = 0;
+        if constexpr (HALF_M) {
+            #pragma unroll
+            for (uint i = 4; i < 8; ++i) a[i] = bfloat(0);
+        }
+        const device uchar* tile = blocks + size_t(group) * (k / 128) * 6144;
+        for (uint kb = 0; kb < k; kb += 128, tile += 6144) {
+            #pragma unroll(2)
+            for (uint step = 0; step < 8; ++step) {
+                const uint local = 16 * step + 4 * q;
+                const uint col4 = (kb + local) / 4;
+                const bfloat4 x0 = valid0 ? bfloat4(x0_ptr[col4]) : bfloat4(0);
+                a[0] = x0.x; a[1] = x0.z; a[2] = x0.y; a[3] = x0.w;
+                if constexpr (!HALF_M) {
+                    const bfloat4 x1 = valid1 ? bfloat4(x1_ptr[col4]) : bfloat4(0);
+                    a[4] = x1.x; a[5] = x1.z; a[6] = x1.y; a[7] = x1.w;
+                }
+                #pragma unroll
+                for (uint r = 0; r < 4; ++r) {
+                    const ushort4 code = packed_head_codes(tile, fm + 8 * r, local);
+                    const bfloat4 v = as_type<bfloat4>(select(packed_head_bits(code, base),
+                                                              ushort4(0), code == 0));
+                    b[4 * r] = v.x; b[4 * r + 1] = v.z;
+                    b[4 * r + 2] = v.y; b[4 * r + 3] = v.w;
+                }
+                mma.run(a, b, acc);
+            }
+        }
+        #pragma unroll
+        for (uint h = 0; h < (HALF_M ? 1 : 2); ++h) {
+            const uint m = m0 + 8 * h;
+            if (m >= rows) continue;
+            const device bfloat* xr = x + size_t(m) * k;
+            #pragma unroll
+            for (uint f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint row = first_n + 16 * f + 4 * q + j;
+                    float value = acc[8 * f + 4 * h + j];
+                    for (uint p = at[row]; p < at[row + 1]; ++p) {
+                        value = fma(float(xr[cols[p]]), float(as_type<bfloat>(rare[p])), value);
+                    }
+                    out[size_t(m) * n + row] = value;
+                }
+            }
+        }
+        )metal", header, true);
+    const int rows = x.shape(0);
+    return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
+                   packed.params}, {{rows, packed.n}}, {mx::float32},
+                  {uint32_t((packed.n + 63) / 64 * 64), 1u, uint32_t((rows + 15) / 16)},
+                  {64u, 1u, 1u}, {{"HALF_M", rows <= 8}}, std::nullopt, false, {})[0];
+}
+
+inline void prewarm(const PackedHead& packed) {
+    const auto x = mx::zeros({1, packed.k}, mx::bfloat16);
+    mx::eval(simt(packed, x));
+    if (mx::metal::is_nax_available()) {
+        mx::eval(nax(packed, x), nax(packed, mx::zeros({9, packed.k}, mx::bfloat16)));
+    }
+}
+
+inline bool supports_gpu(const PackedHead& packed, const Array& x) {
+    return mx::default_device() == mx::Device::gpu && x.ndim() == 2 &&
+        x.dtype() == mx::bfloat16 && x.shape(0) > 0 && x.shape(1) == packed.k;
+}
+
+inline Array project(const PackedHead& packed, const Array& x, bool exact_lanes) {
+    if (supports_gpu(packed, x) && (exact_lanes || x.shape(0) == 1)) {
+        return simt(packed, x);
+    }
+    const auto weight = mx::transpose(
+        mx::default_device() == mx::Device::gpu ? unpack_gpu(packed) : unpack(packed));
+    return exact_lanes
+        ? mx::squeeze(mx::matmul(mx::expand_dims(x, 1), mx::expand_dims(weight, 0)), 1)
+        : mx::matmul(x, weight);
+}
+
+}  // namespace vf::dsv41::packed_head

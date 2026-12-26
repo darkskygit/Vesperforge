@@ -377,7 +377,7 @@ void Model::enable_bos_sink_guard_for_test(std::span<const BosSinkExpertEntry> e
 uint64_t Model::weight_bytes() const {
     std::unordered_set<uintptr_t> seen_ids;
     std::unordered_set<const void*> seen_buffers;
-    uint64_t total = 0;
+    uint64_t total = weights.packed_head ? weights.packed_head->nbytes() : 0;
     for (const auto& [name, arr] : weights.tensors) {
         (void)name;
         if (!seen_ids.insert(arr.id()).second) {
@@ -881,8 +881,7 @@ void finish_prefill_profile(std::optional<ProfileScope>& scope, std::span<Sessio
 
 // Readout at Layer (num_layers - 1) exit:
 // Uses the last layer's learned FFN pre_mix (NEVER hardcoded [1, 0, 0, 0]) -> final_norm -> head.
-// Calls weights.linear directly on BF16/quantized head.weight (zero 2.46 GiB FP32 weight copy)
-// and retains native logits when only the greedy verifier consumes them.
+// Retain native logits when only the greedy verifier consumes them.
 Array final_readout(const Model& model,
                     const Array& h,
                     const Array& final_pre_mix,
@@ -893,7 +892,9 @@ Array final_readout(const Model& model,
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
-    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax);
+    const bool packed = bool(model.weights.packed_head);
+    auto logits = decode_linear(model.weights, normed, model.key("head"),
+                                exact_lanes && (packed || !wide_nax), packed && verify_nax);
     const bool keep_bf16 = allow_bf16 && logits.dtype() == mx::bfloat16;
     if (keep_bf16) ++verify_bf16_readout_calls;
     auto result = keep_bf16 || logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
@@ -3423,6 +3424,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
     };
     try {
         const auto& weights = model.weights;
+        if (const auto& head = weights.packed_head) packed_head::prewarm(*head);
         const std::string embed_key = model.key("embed");
 
         auto zeros_for = [&](int rows, int cols) -> const Array& {
