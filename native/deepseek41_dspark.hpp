@@ -783,12 +783,69 @@ inline std::string dspark_key(const std::string& prefix, const std::string& suff
     return prefix.empty() ? suffix : (prefix + "." + suffix);
 }
 
+// Set VESPERFORGE_DSV41_FOLD_TAP_FUSED=0 to fall back to the stock FP32 tap-folding graph.
+inline bool dspark_fold_tap_fused_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline thread_local uint64_t dspark_fold_tap_fused_calls = 0;
+
 // Fold 4-stream mHC residual [N, hc_mult, hidden_size] to [N, hidden_size] BF16
 // using FP32 left-associative arithmetic mean: 0.25f * (((h0 + h1) + h2) + h3).
 inline Array fold_tap_mean_bf16(const Array& h) {
     const int n = h.shape(0);
     const int hc = h.shape(1);
     const int dim = h.shape(2);
+    if (dspark_fold_tap_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_available() &&
+        h.ndim() == 3 && h.dtype() == mx::bfloat16 &&
+        n > 0 && hc == 4 && dim > 0 &&
+        vf::is_known_row_contiguous(h)) {
+        ++dspark_fold_tap_fused_calls;
+        if ((dim % 4) == 0) {
+            static const auto vec4_kernel = vf::metal_kernel(
+                "vf_dsv41_fold_tap_mean_bf16_vec4", {"h"}, {"out"},
+                R"metal(
+                #pragma clang fp reassociate(off) contract(off)
+                const size_t col4 = size_t(thread_position_in_grid.x) * 4u;
+                const size_t row = size_t(thread_position_in_grid.y);
+                const size_t dim = size_t(DIM);
+                const size_t i = row * 4u * dim + col4;
+                const float4 v0 = float4(*(const device packed_bfloat4*)(h + i));
+                const float4 v1 = float4(*(const device packed_bfloat4*)(h + i + dim));
+                const float4 v2 = float4(*(const device packed_bfloat4*)(h + i + 2u * dim));
+                const float4 v3 = float4(*(const device packed_bfloat4*)(h + i + 3u * dim));
+                float4 sum = v0 + v1;
+                sum = sum + v2;
+                sum = sum + v3;
+                const float4 mean = sum * 0.25f;
+                *(device packed_bfloat4*)(out + row * dim + col4) = packed_bfloat4(
+                    bfloat(mean.x), bfloat(mean.y), bfloat(mean.z), bfloat(mean.w));
+                )metal", "", true);
+            const int dim4 = dim / 4;
+            return vec4_kernel({h}, {{n, dim}}, {mx::bfloat16},
+                               {dim4, n, 1}, {std::min(dim4, 256), 1, 1},
+                               {{"DIM", dim}}, std::nullopt, false, {})[0];
+        }
+        static const auto scalar_kernel = vf::metal_kernel(
+            "vf_dsv41_fold_tap_mean_bf16", {"h"}, {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const size_t col = size_t(thread_position_in_grid.x);
+            const size_t row = size_t(thread_position_in_grid.y);
+            const size_t dim = size_t(DIM);
+            const size_t i = row * 4u * dim + col;
+            float sum = float(h[i]) + float(h[i + dim]);
+            sum += float(h[i + 2u * dim]);
+            sum += float(h[i + 3u * dim]);
+            out[row * dim + col] = bfloat(sum * 0.25f);
+            )metal", "", true);
+        return scalar_kernel({h}, {{n, dim}}, {mx::bfloat16},
+                             {dim, n, 1}, {std::min(dim, 256), 1, 1},
+                             {{"DIM", dim}}, std::nullopt, false, {})[0];
+    }
     auto hf = h.dtype() == mx::float32 ? h : mx::astype(h, mx::float32);
     Array acc = mx::squeeze(mx::slice(hf, {0, 0, 0}, {n, 1, dim}), 1);
     for (int s = 1; s < hc; ++s) {
@@ -1149,9 +1206,269 @@ inline Array dspark_q_o_rope_spans_gpu(const Array& x,
                   std::nullopt, false, {})[0];
 }
 
+// Set VESPERFORGE_DSV41_COHORT_TAP_PRESLICE=0 to disable ring-window pre-slicing
+// before main_proj and per-stage wkv in inject_dspark_context_kv_cohort.
+inline bool dspark_cohort_tap_preslice_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_COHORT_TAP_PRESLICE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline thread_local uint64_t dspark_cohort_tap_preslice_calls = 0;
+
+// Gather kept rows from three [total_rows, dim] BF16 taps directly into [kept_rows, 3 * dim]
+// without allocating full-length concatenated or per-tap intermediate buffers.
+inline Array dspark_gather_concat3_bf16_gpu(const std::vector<Array>& taps,
+                                            const std::vector<int32_t>& src_rows) {
+    const int kept_rows = static_cast<int>(src_rows.size());
+    const int dim = taps[0].shape(1);
+    if (taps.size() == 3 && kept_rows >= 8 && dim > 0 &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+        std::all_of(taps.begin(), taps.end(), [&](const Array& t) {
+            return t.ndim() == 2 && t.dtype() == mx::bfloat16 &&
+                   t.shape(0) == taps[0].shape(0) && t.shape(1) == dim &&
+                   vf::is_known_row_contiguous(t);
+        })) {
+        Array idx_arr(src_rows.data(), {kept_rows}, mx::int32);
+        if ((dim % 4) == 0) {
+            static const auto vec4_kernel = vf::metal_kernel(
+                "vf_dsv41_gather_concat3_bf16_vec4", {"a", "b", "c", "src_rows"}, {"out"},
+                R"metal(
+                const size_t col4 = size_t(thread_position_in_grid.x) * 4u;
+                const size_t out_row = size_t(thread_position_in_grid.y);
+                const size_t tap = size_t(thread_position_in_grid.z);
+                const device bfloat* src = tap == 0u ? a : (tap == 1u ? b : c);
+                const size_t dim = size_t(DIM);
+                const size_t src_row = size_t(src_rows[out_row]);
+                const packed_bfloat4 v = *reinterpret_cast<const device packed_bfloat4*>(
+                    src + src_row * dim + col4);
+                *reinterpret_cast<device packed_bfloat4*>(
+                    out + (out_row * 3u + tap) * dim + col4) = v;
+                )metal", "", true);
+            const int dim4 = dim / 4;
+            return vec4_kernel({taps[0], taps[1], taps[2], idx_arr},
+                               {{kept_rows, 3 * dim}}, {mx::bfloat16},
+                               {dim4, kept_rows, 3}, {std::min(dim4, 256), 1, 1},
+                               {{"DIM", dim}}, std::nullopt, false, {})[0];
+        }
+        static const auto scalar_kernel = vf::metal_kernel(
+            "vf_dsv41_gather_concat3_bf16", {"a", "b", "c", "src_rows"}, {"out"},
+            R"metal(
+            const size_t col = size_t(thread_position_in_grid.x);
+            const size_t out_row = size_t(thread_position_in_grid.y);
+            const size_t tap = size_t(thread_position_in_grid.z);
+            const device bfloat* src = tap == 0u ? a : (tap == 1u ? b : c);
+            const size_t dim = size_t(DIM);
+            const size_t src_row = size_t(src_rows[out_row]);
+            out[(out_row * 3u + tap) * dim + col] = src[src_row * dim + col];
+            )metal", "", true);
+        return scalar_kernel({taps[0], taps[1], taps[2], idx_arr},
+                             {{kept_rows, 3 * dim}}, {mx::bfloat16},
+                             {dim, kept_rows, 3}, {std::min(dim, 256), 1, 1},
+                             {{"DIM", dim}}, std::nullopt, false, {})[0];
+    }
+    Array idx_arr(src_rows.data(), {kept_rows}, mx::int32);
+    std::vector<Array> sliced;
+    sliced.reserve(taps.size());
+    for (const auto& t : taps) {
+        sliced.push_back(mx::take(t, idx_arr, 0));
+    }
+    return sliced.size() == 1 ? std::move(sliced[0]) : mx::concatenate(std::move(sliced), -1);
+}
+
+// Verify on a private GPU stream that pre-slicing [total_rows -> kept_rows] preserves 0-ULP
+// outputs across main_proj and every stage wkv for the active weight format, precision phase,
+// and row-width regime.
+inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
+                                                const std::string& prefix,
+                                                const Config& cfg,
+                                                int total_rows,
+                                                int kept_rows,
+                                                int tap_in,
+                                                bool exact_lanes,
+                                                bool aligned64) {
+    if (!dspark_cohort_tap_preslice_enabled() ||
+        kept_rows <= 0 || kept_rows >= total_rows ||
+        mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+        return false;
+    }
+    const std::string p0 = dspark_key(prefix, "mtp.0");
+    const std::string mp_key = p0 + ".main_proj";
+    bool any_trellis = weights.trellis_linear(mp_key) != nullptr;
+    bool any_fast = weights.has_fast(mp_key);
+    auto weight_id = [&](const std::string& key) -> uintptr_t {
+        if (const auto* tr = weights.trellis_linear(key)) {
+            return tr->words.id();
+        }
+        return weights.get(key + ".weight").id();
+    };
+    uintptr_t wkv_sig = 0;
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string wkv_key = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn.wkv");
+        if (weights.trellis_linear(wkv_key) != nullptr) any_trellis = true;
+        if (weights.has_fast(wkv_key)) any_fast = true;
+        wkv_sig ^= (weight_id(wkv_key) + 0x9e3779b97f4a7c15ULL + (wkv_sig << 6) + (wkv_sig >> 2));
+    }
+    const auto& prec = precision::current();
+    const precision::Plan nax_verify_bits =
+        prec.plan & (precision::c_verify_nax_qmv | precision::c_verify_nax_qmv_g32);
+    const precision::Plan plan_bits =
+        nax_verify_bits | (prec.plan & precision::k_ds41_prefill_int8);
+    const bool crosses_nax_verify_qmv =
+        prec.phase == precision::Phase::decode && nax_verify_bits != 0 &&
+        kept_rows <= 8 && total_rows > 8;
+    if (exact_lanes && !any_trellis && !crosses_nax_verify_qmv && (kept_rows > 4 || !any_fast)) {
+        return true;
+    }
+    // Map row counts into discrete dispatch regimes covering nax_verify_qmv (<=8),
+    // trellis nax_rows (<=16), small prefill (17..32), prefill without preunpack (33..1023),
+    // ==1024 boundary, and >1024 preunpack prefill.
+    auto row_regime = [](int rows) -> int {
+        if (rows <= 8) return 0;
+        if (rows <= 16) return 1;
+        if (rows <= 32) return 2;
+        if (rows <= 1023) return 3;
+        if (rows == 1024) return 4;
+        return 5;
+    };
+    auto regime_kept_rep = [](int reg) -> int {
+        switch (reg) {
+            case 0: return 4;
+            case 1: return 12;
+            case 2: return 24;
+            case 3: return 64;
+            case 4: return 1024;
+            default: return 1088;
+        }
+    };
+    auto regime_total_rep = [](int reg) -> int {
+        switch (reg) {
+            case 0: return 8;
+            case 1: return 16;
+            case 2: return 32;
+            case 3: return 128;
+            case 4: return 1024;
+            default: return 1152;
+        }
+    };
+    const int total_reg = row_regime(total_rows);
+    const int kept_reg = row_regime(kept_rows);
+    struct ProbeKey {
+        int total_reg = 0;
+        int kept_reg = 0;
+        int stages = 0;
+        bool exact_lanes = false;
+        bool aligned64 = false;
+        precision::Phase phase = precision::Phase::prefill;
+        precision::Plan plan_bits = 0;
+        uintptr_t mp_id = 0;
+        uintptr_t wkv_sig = 0;
+        bool operator==(const ProbeKey& o) const = default;
+    };
+    static thread_local std::vector<std::pair<ProbeKey, bool>> cache;
+    const ProbeKey key{total_reg, kept_reg, cfg.dspark_num_stages, exact_lanes, aligned64,
+                       prec.phase, plan_bits, weight_id(mp_key), wkv_sig};
+    for (const auto& entry : cache) {
+        if (entry.first == key) {
+            return entry.second;
+        }
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    struct RestoreProbeCounters {
+        uint64_t trellis_nax_rows = trellis::nax_rows_calls;
+        uint64_t trellis_nax_prefill = trellis::nax_prefill_calls;
+        uint64_t trellis_prefill_int8 = trellis::prefill_int8_calls;
+        std::array<uint64_t, 33> row_exact_calls = row_exact_qmv::calls;
+        uint64_t row_exact_paired_four = row_exact_qmv::paired_four_calls;
+        uint64_t row_exact_register_tile = row_exact_qmv::register_tile_calls;
+        uint64_t row_exact_large_vocab = row_exact_qmv::large_vocab_calls;
+        uint64_t dense_stock_m4 = dense_stock_m4_projection_calls;
+        uint64_t fast_hot_weight = fast_hot_weight_calls;
+        uint64_t narrow_row = narrow_row_qmv::calls;
+        uint64_t bf16_calls = bf16_gemv::calls;
+        uint64_t bf16_wide_head = bf16_gemv::wide_head_calls;
+        uint64_t bf16_woa8 = bf16_gemv::woa8_calls;
+        uint64_t affine_calls = affine_gemv::calls;
+        uint64_t mxfp8_calls = mxfp8_gemv::calls;
+        uint64_t verify_nax_dense = verify_nax_dense_calls;
+        ~RestoreProbeCounters() noexcept {
+            trellis::nax_rows_calls = trellis_nax_rows;
+            trellis::nax_prefill_calls = trellis_nax_prefill;
+            trellis::prefill_int8_calls = trellis_prefill_int8;
+            row_exact_qmv::calls = row_exact_calls;
+            row_exact_qmv::paired_four_calls = row_exact_paired_four;
+            row_exact_qmv::register_tile_calls = row_exact_register_tile;
+            row_exact_qmv::large_vocab_calls = row_exact_large_vocab;
+            dense_stock_m4_projection_calls = dense_stock_m4;
+            fast_hot_weight_calls = fast_hot_weight;
+            narrow_row_qmv::calls = narrow_row;
+            bf16_gemv::calls = bf16_calls;
+            bf16_gemv::wide_head_calls = bf16_wide_head;
+            bf16_gemv::woa8_calls = bf16_woa8;
+            affine_gemv::calls = affine_calls;
+            mxfp8_gemv::calls = mxfp8_calls;
+            verify_nax_dense_calls = verify_nax_dense;
+        }
+    };
+    const int probe_kept = regime_kept_rep(kept_reg);
+    int probe_total = regime_total_rep(total_reg);
+    if (probe_total <= probe_kept) {
+        probe_total = probe_kept + (aligned64 ? 64 : 1);
+    }
+    int shift = 1;
+    if (aligned64) {
+        shift = ((probe_total - probe_kept) / 64) * 64;
+        if (shift <= 0) {
+            shift = 64;
+            probe_total = probe_kept + 64;
+        }
+    }
+    bool ok = false;
+    {
+        const RestoreProbeCounters restore_counters{};
+        try {
+            static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+            const StreamDrainGuard drain{stream};
+            const mx::StreamContext scope(stream);
+            auto check_proj = [&](const std::string& proj_key, int in_dim, int out_dim, uint32_t seed) -> bool {
+                auto x_full = mx::astype(
+                    mx::random::normal({probe_total, in_dim}, mx::float32, 0.0f, 0.4f, mx::random::key(seed)),
+                    mx::bfloat16);
+                auto x_kept = mx::slice(x_full, {shift, 0}, {shift + probe_kept, in_dim});
+                auto y_full = decode_linear(weights, x_full, proj_key, exact_lanes);
+                auto y_ref = mx::contiguous(mx::astype(
+                    mx::slice(y_full, {shift, 0}, {shift + probe_kept, out_dim}), mx::bfloat16));
+                auto y_kept = mx::contiguous(mx::astype(
+                    decode_linear(weights, x_kept, proj_key, exact_lanes), mx::bfloat16));
+                mx::eval({y_ref, y_kept});
+                return y_ref.shape() == y_kept.shape() &&
+                       std::memcmp(y_ref.data<mx::bfloat16_t>(), y_kept.data<mx::bfloat16_t>(),
+                                   y_ref.nbytes()) == 0;
+            };
+            ok = check_proj(mp_key, tap_in, cfg.hidden_size, 0x64733932u);
+            for (int s = 0; ok && s < cfg.dspark_num_stages; ++s) {
+                const std::string wkv_key = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn.wkv");
+                ok = check_proj(wkv_key, cfg.hidden_size, cfg.head_dim,
+                                0x64733940u + static_cast<uint32_t>(s));
+            }
+        } catch (...) {
+            ok = false;
+        }
+    }
+    cache.push_back({key, ok});
+    return ok;
+}
+
 // Batched multi-lane context KV injection across W >= 1 sessions with arbitrary
 // per-lane row counts: runs main_proj + main_norm and each stage's wkv + kv_norm
-// once over [sum(lane_lengths), dim], then applies per-lane RoPE and FP8 round-trip.
+// once over kept ring-window rows, then applies per-lane RoPE and FP8 round-trip.
 inline void inject_dspark_context_kv_cohort(const Weights& weights,
                                             const std::string& prefix,
                                             const Config& cfg,
@@ -1179,30 +1496,13 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
         throw std::invalid_argument("DSpark cohort injection metadata size mismatch");
     }
     int total_rows = 0;
-    for (int len : lane_lengths) {
-        if (len > 0) total_rows += len;
-    }
-    if (total_rows <= 0) {
-        return;
-    }
-    Array captured = (taps.size() == 1) ? taps[0] : mx::concatenate(taps, -1);
-
-    const std::string p0 = dspark_key(prefix, "mtp.0");
-    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes);
-    auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
-
-    const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
-    const bool use_spans = dspark_batch_attn_enabled() &&
-                           mx::default_device() == mx::Device::gpu &&
-                           mx::metal::is_available();
-    std::vector<int32_t> row_info_vals;
-    std::vector<int> keep_offsets;
-    std::vector<int> keep_counts;
-    std::vector<int> keep_pos_bases;
-    if (use_spans) {
-        keep_offsets.resize(static_cast<size_t>(w), 0);
-        keep_counts.resize(static_cast<size_t>(w), 0);
-        keep_pos_bases.resize(static_cast<size_t>(w), 0);
+    int kept_total = 0;
+    bool aligned64 = true;
+    std::vector<int> keep_offsets(static_cast<size_t>(w), 0);
+    std::vector<int> keep_counts(static_cast<size_t>(w), 0);
+    std::vector<int> keep_pos_bases(static_cast<size_t>(w), 0);
+    std::vector<int32_t> keep_src_rows;
+    {
         int offset = 0;
         int out_off = 0;
         for (int i = 0; i < w; ++i) {
@@ -1213,19 +1513,77 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
             const int keep = std::min(len, cfg.dspark_ring_size);
             const int src_base = offset + (len - keep);
             const int pos_base = start_positions[static_cast<size_t>(i)] + (len - keep);
+            if ((src_base % 64) != (out_off % 64)) {
+                aligned64 = false;
+            }
             keep_offsets[static_cast<size_t>(i)] = out_off;
             keep_counts[static_cast<size_t>(i)] = keep;
             keep_pos_bases[static_cast<size_t>(i)] = pos_base;
-            for (int r = 0; r < keep; ++r) {
-                row_info_vals.push_back(src_base + r);
-                row_info_vals.push_back(pos_base + r);
-            }
+            total_rows += len;
+            kept_total += keep;
             out_off += keep;
             offset += len;
         }
     }
-    const int kept_total = static_cast<int>(row_info_vals.size() / 2);
-    Array row_info_arr = use_spans && kept_total > 0
+    if (total_rows <= 0 || kept_total <= 0) {
+        return;
+    }
+
+    const int tap_in = static_cast<int>(taps.size()) * cfg.hidden_size;
+    const bool presliced = kept_total < total_rows &&
+                           dspark_cohort_tap_preslice_exact_ok(
+                               weights, prefix, cfg, total_rows, kept_total, tap_in,
+                               exact_lanes, aligned64);
+    Array captured(0.0f);
+    if (presliced) {
+        ++dspark_cohort_tap_preslice_calls;
+        keep_src_rows.reserve(static_cast<size_t>(kept_total));
+        int offset = 0;
+        for (int i = 0; i < w; ++i) {
+            const int len = lane_lengths[static_cast<size_t>(i)];
+            if (len <= 0) {
+                continue;
+            }
+            const int keep = keep_counts[static_cast<size_t>(i)];
+            const int src_base = offset + (len - keep);
+            for (int r = 0; r < keep; ++r) {
+                keep_src_rows.push_back(src_base + r);
+            }
+            offset += len;
+        }
+        captured = dspark_gather_concat3_bf16_gpu(taps, keep_src_rows);
+    } else {
+        captured = (taps.size() == 1) ? taps[0] : mx::concatenate(taps, -1);
+    }
+
+    const std::string p0 = dspark_key(prefix, "mtp.0");
+    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes);
+    auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
+
+    const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
+    const bool use_spans = dspark_batch_attn_enabled() &&
+                           mx::default_device() == mx::Device::gpu &&
+                           mx::metal::is_available();
+    std::vector<int32_t> row_info_vals;
+    if (use_spans) {
+        row_info_vals.reserve(static_cast<size_t>(kept_total) * 2u);
+        int offset = 0;
+        for (int i = 0; i < w; ++i) {
+            const int len = lane_lengths[static_cast<size_t>(i)];
+            if (len <= 0) {
+                continue;
+            }
+            const int keep = keep_counts[static_cast<size_t>(i)];
+            const int src_base = presliced ? keep_offsets[static_cast<size_t>(i)] : (offset + (len - keep));
+            const int pos_base = keep_pos_bases[static_cast<size_t>(i)];
+            for (int r = 0; r < keep; ++r) {
+                row_info_vals.push_back(src_base + r);
+                row_info_vals.push_back(pos_base + r);
+            }
+            offset += len;
+        }
+    }
+    Array row_info_arr = use_spans
         ? Array(row_info_vals.data(), {kept_total, 2}, mx::int32)
         : mx::zeros({0, 2}, mx::int32);
 
@@ -1233,7 +1591,7 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
         auto kv_all = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
-        if (use_spans && kept_total > 0) {
+        if (use_spans) {
             auto kv_quant = dspark_kv_rope_act_quant_spans_gpu(
                 kv_all, inv_freqs, row_info_arr, cfg.rope_head_dim, cfg.swa_main_group_size);
             for (int i = 0; i < w; ++i) {
@@ -1254,9 +1612,9 @@ inline void inject_dspark_context_kv_cohort(const Weights& weights,
             if (len <= 0) {
                 continue;
             }
-            const int keep = std::min(len, cfg.dspark_ring_size);
-            const int src_base = offset + (len - keep);
-            const int pos_base = start_positions[static_cast<size_t>(i)] + (len - keep);
+            const int keep = keep_counts[static_cast<size_t>(i)];
+            const int src_base = presliced ? keep_offsets[static_cast<size_t>(i)] : (offset + (len - keep));
+            const int pos_base = keep_pos_bases[static_cast<size_t>(i)];
             auto kv_i = mx::slice(kv_all, {src_base, 0}, {src_base + keep, cfg.head_dim});
             kv_i = rope::apply_partial_traditional_gpu(
                 kv_i, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);

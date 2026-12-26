@@ -3065,6 +3065,430 @@ void test_dspark_batched_spans_and_attn_checks() {
     }
 }
 
+void test_dspark_fold_tap_and_cohort_preslice_checks() {
+    std::printf("[23/23] Single-pass fold_tap_mean_bf16 and cohort tap ring-window pre-slicing...\n");
+
+    auto make_bf16_off4 = [](const mx::Shape& shape, uint32_t seed, float scale) {
+        size_t n = 1;
+        for (auto d : shape) n *= static_cast<size_t>(d);
+        auto flat = synth_array({static_cast<int>(n + 2)}, mx::bfloat16, seed, scale);
+        mx::eval(flat);
+        auto sliced = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), shape);
+        mx::eval(sliced);
+        require(sliced.offset() == 4u, "expected 4-byte offset on 1D BF16 slice");
+        const auto addr = reinterpret_cast<uintptr_t>(sliced.data<mx::bfloat16_t>());
+        require((addr % 16u) == 4u, "expected byte_addr % 16 == 4 on 1D BF16 slice");
+        return sliced;
+    };
+
+    struct EnvGuard {
+        const char* name;
+        ~EnvGuard() noexcept { unsetenv(name); }
+    };
+    struct DeviceRestoreGuard {
+        mx::Device prev;
+        ~DeviceRestoreGuard() noexcept { mx::set_default_device(prev); }
+    };
+
+    // 1) 4-byte 1D flat slice (offset()==4u && byte_addr%16==4) on fold_tap_mean_bf16
+    //    for both vec4 (dim%4==0) and scalar fallback (dim%4!=0), plus ENV=0 parity.
+    for (int dim : {64, 66}) {
+        auto h_off4 = make_bf16_off4({5, 4, dim}, 9801u + static_cast<uint32_t>(dim), 1.4f);
+        const uint64_t before = dspark_fold_tap_fused_calls;
+        auto got = fold_tap_mean_bf16(h_off4);
+        require(dspark_fold_tap_fused_calls == before + 1u,
+                "fold_tap_mean_bf16 must hit fused kernel on offset()==4u input");
+
+        {
+            EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+            setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", "0", 1);
+            const uint64_t off_before = dspark_fold_tap_fused_calls;
+            auto ref = fold_tap_mean_bf16(h_off4);
+            require(dspark_fold_tap_fused_calls == off_before,
+                    "VESPERFORGE_DSV41_FOLD_TAP_FUSED=0 must bypass fused kernel");
+            assert_exact_bf16(got, ref, "fold_tap_off4_dim_" + std::to_string(dim));
+        }
+    }
+
+    // 2) Grid boundaries (rows in {0, 1, 17, 512, 4096}) + non-contiguous view fallback.
+    for (int rows : {0, 1, 17, 512}) {
+        auto h = rows == 0
+            ? mx::zeros({0, 4, 64}, mx::bfloat16)
+            : synth_array({rows, 4, 64}, mx::bfloat16, 9820u + static_cast<uint32_t>(rows), 1.2f);
+        const uint64_t before = dspark_fold_tap_fused_calls;
+        auto got = fold_tap_mean_bf16(h);
+        if (rows == 0) {
+            require(dspark_fold_tap_fused_calls == before, "rows==0 must not launch fused tap fold");
+            require(got.shape() == mx::Shape{0, 64} && got.dtype() == mx::bfloat16,
+                    "rows==0 tap fold shape/dtype mismatch");
+        } else {
+            require(dspark_fold_tap_fused_calls == before + 1u,
+                    "rows>0 tap fold must hit fused kernel");
+            EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+            setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", "0", 1);
+            auto ref = fold_tap_mean_bf16(h);
+            assert_exact_bf16(got, ref, "fold_tap_rows_" + std::to_string(rows));
+        }
+    }
+    {
+        auto raw = synth_array({4, 3, 64}, mx::bfloat16, 9840u, 1.1f);
+        auto non_contig = mx::transpose(raw, {1, 0, 2});
+        const uint64_t before = dspark_fold_tap_fused_calls;
+        auto got = fold_tap_mean_bf16(non_contig);
+        require(dspark_fold_tap_fused_calls == before,
+                "non-contiguous input must fall back to stock fold_tap_mean_bf16");
+        EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+        setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", "0", 1);
+        assert_exact_bf16(got, fold_tap_mean_bf16(non_contig), "fold_tap_non_contig");
+    }
+
+    // 3) Row isolation with qNaN / +Inf / -Inf / -0.0f / subnormal in row 1 of fold_tap_mean_bf16.
+    {
+        auto clean = synth_array({4, 4, 64}, mx::bfloat16, 9850u, 1.0f);
+        auto poisoned_src = mx::contiguous(clean);
+        mx::eval(poisoned_src);
+        std::vector<uint16_t> bits(poisoned_src.size());
+        std::memcpy(bits.data(), poisoned_src.data<mx::bfloat16_t>(), bits.size() * sizeof(uint16_t));
+        const uint16_t specials[5] = {0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u};
+        const size_t row_elems = 4u * 64u;
+        for (size_t i = 0; i < row_elems; ++i) {
+            bits[row_elems + i] = specials[i % 5u];
+        }
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        Array poisoned(std::move(buf), {4, 4, 64}, mx::bfloat16);
+
+        auto out_clean = fold_tap_mean_bf16(clean);
+        auto out_bad = fold_tap_mean_bf16(poisoned);
+        for (int r : {0, 2, 3}) {
+            assert_exact_bf16(mx::slice(out_bad, {r, 0}, {r + 1, 64}),
+                              mx::slice(out_clean, {r, 0}, {r + 1, 64}),
+                              "fold_tap_row_isolation_" + std::to_string(r));
+        }
+        EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+        setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", "0", 1);
+        assert_exact_bf16(out_bad, fold_tap_mean_bf16(poisoned), "fold_tap_poison_vs_stock");
+    }
+
+    // 4) Peak memory assertion on [4096, 4, 5120] BF16: peak_on + 250 MiB <= peak_off.
+    {
+        auto h = synth_array({4096, 4, 5120}, mx::bfloat16, 9860u, 0.8f);
+        mx::eval(h);
+        mx::synchronize();
+        auto measure = [&](bool on, size_t& peak_out) {
+            EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+            setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", on ? "1" : "0", 1);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            auto y = fold_tap_mean_bf16(h);
+            mx::eval(y);
+            mx::synchronize();
+            peak_out = mx::get_peak_memory();
+            return y;
+        };
+        size_t tmp = 0, peak_off = 0, peak_on = 0;
+        (void)measure(false, tmp);
+        (void)measure(true, tmp);
+        auto y_off = measure(false, peak_off);
+        auto y_on = measure(true, peak_on);
+        assert_exact_bf16(y_on, y_off, "fold_tap_4096x5120_exact");
+        constexpr size_t kMinSavings = 250u * 1024u * 1024u;
+        require(peak_on + kMinSavings <= peak_off,
+                "fold_tap_mean_bf16 [4096,4,5120] must save at least 250 MiB peak memory");
+    }
+
+    // 5) inject_dspark_context_kv_cohort ring-window pre-slicing:
+    //    Trellis (oQ?h) + Affine (oQ?e) + BF16, offset()==4u taps, heterogeneous ring lengths,
+    //    prefix qNaN/Inf isolation, ENV=0 bypass, and CPU fallback (+0 counters).
+    auto add_trellis_proj = [](Weights& weights, const std::string& key, int out_dim, int in_dim,
+                               TrellisCode code, uint32_t seed) {
+        const int twidth = static_cast<int>(code);
+        auto words = mx::random::randint(0, 1 << 30, {out_dim, (in_dim * twidth) / 256},
+                                         mx::uint32, mx::random::key(seed));
+        auto rscale = mx::random::uniform(0.01f, 0.03f, {out_dim}, mx::float32, mx::random::key(seed + 1));
+        auto isign = mx::random::randint(0, 1 << 30, {in_dim / 128, 4}, mx::uint32, mx::random::key(seed + 2));
+        auto osign = mx::random::randint(0, 1 << 30, {out_dim / 128, 4}, mx::uint32, mx::random::key(seed + 3));
+        mx::eval({words, rscale, isign, osign});
+        weights.tensors.insert_or_assign(key + ".tq_words", std::move(words));
+        weights.tensors.insert_or_assign(key + ".tq_rscale", std::move(rscale));
+        weights.tensors.insert_or_assign(key + ".tq_isign", std::move(isign));
+        weights.tensors.insert_or_assign(key + ".tq_osign", std::move(osign));
+        const std::array<const char*, 1> keys{key.c_str()};
+        const std::array<uint32_t, 1> widths{static_cast<uint32_t>(twidth)};
+        weights.register_trellis_codes(keys, widths);
+    };
+    auto add_affine_proj = [](Weights& weights, const std::string& key, int out_dim, int in_dim,
+                              int bits, int group_size, uint32_t seed) {
+        const int pack = 32 / bits;
+        auto w = mx::random::randint(0, 1 << 30, {out_dim, in_dim / pack}, mx::uint32, mx::random::key(seed));
+        auto s = mx::astype(mx::random::uniform(0.005f, 0.02f, {out_dim, in_dim / group_size},
+                                                mx::float32, mx::random::key(seed + 1)), mx::bfloat16);
+        auto b = mx::astype(mx::random::uniform(-0.02f, 0.02f, {out_dim, in_dim / group_size},
+                                                mx::float32, mx::random::key(seed + 2)), mx::bfloat16);
+        mx::eval({w, s, b});
+        weights.tensors.insert_or_assign(key + ".weight", std::move(w));
+        weights.tensors.insert_or_assign(key + ".scales", std::move(s));
+        weights.tensors.insert_or_assign(key + ".biases", std::move(b));
+        weights.overrides.insert_or_assign(key, Quant{group_size, bits});
+    };
+
+    Config cfg = Config::mini_4();
+    cfg.hidden_size = 256;
+    cfg.num_heads = 8;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.swa_main_group_size = 32;
+    cfg.dspark_num_stages = 3;
+    cfg.dspark_block_size = 5;
+    cfg.dspark_target_layer_ids = {1, 2, 3};
+    cfg.dspark_ring_size = 64;
+    cfg.dspark_noise_token_id = 0;
+    cfg.dspark_markov_rank = 16;
+    cfg.dspark_n_routed_experts = 6;
+    cfg.dspark_num_experts_per_tok = 2;
+
+    const std::string pfx = "language_model";
+    const int tap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+
+    auto build_dspark_only_weights = [&](int mode, uint32_t seed) {
+        Weights w;
+        const std::string p0 = pfx + ".mtp.0";
+        if (mode == 0) {
+            add_trellis_proj(w, p0 + ".main_proj", cfg.hidden_size, tap_in, TrellisCode::T3, seed + 1u);
+        } else if (mode == 1) {
+            add_affine_proj(w, p0 + ".main_proj", cfg.hidden_size, tap_in, 4, 64, seed + 1u);
+        } else {
+            insert_tensor(w, p0 + ".main_proj.weight",
+                          synth_array({cfg.hidden_size, tap_in}, mx::bfloat16, seed + 1u, 0.08f));
+        }
+        insert_tensor(w, p0 + ".main_norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const std::string ap = pfx + ".mtp." + std::to_string(s) + ".attn";
+            if (mode == 0) {
+                add_trellis_proj(w, ap + ".wkv", cfg.head_dim, cfg.hidden_size, TrellisCode::T3,
+                                 seed + 20u + static_cast<uint32_t>(s) * 10u);
+            } else if (mode == 1) {
+                add_affine_proj(w, ap + ".wkv", cfg.head_dim, cfg.hidden_size, 4, 64,
+                                seed + 20u + static_cast<uint32_t>(s) * 10u);
+            } else {
+                insert_tensor(w, ap + ".wkv.weight",
+                              synth_array({cfg.head_dim, cfg.hidden_size}, mx::bfloat16,
+                                          seed + 20u + static_cast<uint32_t>(s) * 10u, 0.08f));
+            }
+            insert_tensor(w, ap + ".kv_norm.weight", mx::ones({cfg.head_dim}, mx::float32));
+        }
+        if (mode == 0) {
+            w.finalize_trellis();
+        }
+        return w;
+    };
+
+    const std::vector<std::vector<int>> len_cases{
+        {16, 128, 65, 256},
+        {128, 128, 128, 128},
+    };
+    const std::vector<int> starts{0, 12, 50, 60};
+
+    for (int mode = 0; mode < 3; ++mode) {
+        Weights w = build_dspark_only_weights(mode, 9900u + static_cast<uint32_t>(mode) * 100u);
+        for (const auto& lens : len_cases) {
+            int total_rows = 0;
+            for (int l : lens) total_rows += l;
+            std::vector<Array> taps_off4;
+            for (int t = 0; t < 3; ++t) {
+                taps_off4.push_back(make_bf16_off4(
+                    {total_rows, cfg.hidden_size},
+                    9950u + static_cast<uint32_t>(mode * 10 + t), 0.3f));
+            }
+            for (bool exact_lanes : {false, true}) {
+                std::vector<Session> sa, sb;
+                std::vector<Session*> pa, pb;
+                for (int i = 0; i < 4; ++i) {
+                    sa.emplace_back(cfg);
+                    sb.emplace_back(cfg);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    pa.push_back(&sa[static_cast<size_t>(i)]);
+                    pb.push_back(&sb[static_cast<size_t>(i)]);
+                }
+                const uint64_t pre_before = dspark_cohort_tap_preslice_calls;
+                inject_dspark_context_kv_cohort(w, pfx, cfg, pa, taps_off4, starts, lens, exact_lanes);
+                if (exact_lanes && mode != 0) {
+                    require(dspark_cohort_tap_preslice_calls == pre_before + 1u,
+                            "exact_lanes non-trellis cohort inject must hit preslice path");
+                }
+                {
+                    EnvGuard g{"VESPERFORGE_DSV41_COHORT_TAP_PRESLICE"};
+                    setenv("VESPERFORGE_DSV41_COHORT_TAP_PRESLICE", "0", 1);
+                    const uint64_t off_before = dspark_cohort_tap_preslice_calls;
+                    inject_dspark_context_kv_cohort(w, pfx, cfg, pb, taps_off4, starts, lens, exact_lanes);
+                    require(dspark_cohort_tap_preslice_calls == off_before,
+                            "VESPERFORGE_DSV41_COHORT_TAP_PRESLICE=0 must bypass preslice path");
+                }
+                for (int i = 0; i < 4; ++i) {
+                    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                        assert_exact_bf16(
+                            sa[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                            sb[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                            "preslice_mode" + std::to_string(mode) + "_ex" +
+                                std::to_string(exact_lanes ? 1 : 0) + "_l" + std::to_string(i) +
+                                "_s" + std::to_string(s));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6) Dropped-prefix qNaN / ±Inf + kept -0.0f / subnormal isolation across lanes.
+    {
+        Weights w = build_dspark_only_weights(1, 10200u);  // Affine oQ4e
+        const std::vector<int> lens{16, 128, 65, 192};
+        int total_rows = 0;
+        for (int l : lens) total_rows += l;
+        std::vector<Array> clean_taps, poison_taps;
+        const uint16_t prefix_specials[3] = {0x7fc0u, 0x7f80u, 0xff80u};
+        const uint16_t kept_specials[2] = {0x8000u, 0x0001u};
+        const int lane1_off = lens[0];
+        const int lane1_drop = lens[1] - cfg.dspark_ring_size;
+        for (int t = 0; t < 3; ++t) {
+            auto ct = synth_array({total_rows, cfg.hidden_size}, mx::bfloat16,
+                                  10250u + static_cast<uint32_t>(t), 0.3f);
+            mx::eval(ct);
+            std::vector<uint16_t> bits(ct.size());
+            std::memcpy(bits.data(), ct.data<mx::bfloat16_t>(), bits.size() * sizeof(uint16_t));
+            // Inject qNaN/±Inf into Lane 1's dropped prefix [lane1_off, lane1_off + lane1_drop).
+            for (int r = 0; r < lane1_drop; ++r) {
+                const size_t row_base = static_cast<size_t>(lane1_off + r) * static_cast<size_t>(cfg.hidden_size);
+                for (int c = 0; c < cfg.hidden_size; ++c) {
+                    bits[row_base + static_cast<size_t>(c)] = prefix_specials[(r + c) % 3];
+                }
+            }
+            // Inject -0.0f / subnormal into first 2 kept rows of Lane 1 in both clean and poison taps.
+            std::vector<uint16_t> clean_bits(ct.size());
+            std::memcpy(clean_bits.data(), ct.data<mx::bfloat16_t>(), clean_bits.size() * sizeof(uint16_t));
+            for (int r = 0; r < 2; ++r) {
+                const size_t row_base =
+                    static_cast<size_t>(lane1_off + lane1_drop + r) * static_cast<size_t>(cfg.hidden_size);
+                for (int c = 0; c < cfg.hidden_size; ++c) {
+                    const uint16_t v = kept_specials[(r + c) % 2];
+                    bits[row_base + static_cast<size_t>(c)] = v;
+                    clean_bits[row_base + static_cast<size_t>(c)] = v;
+                }
+            }
+            auto cbuf = mx::allocator::malloc(clean_bits.size() * sizeof(uint16_t));
+            std::memcpy(cbuf.buffer().raw_ptr(), clean_bits.data(), clean_bits.size() * sizeof(uint16_t));
+            clean_taps.emplace_back(std::move(cbuf), mx::Shape{total_rows, cfg.hidden_size}, mx::bfloat16);
+            auto pbuf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+            std::memcpy(pbuf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+            poison_taps.emplace_back(std::move(pbuf), mx::Shape{total_rows, cfg.hidden_size}, mx::bfloat16);
+        }
+
+        std::vector<Session> s_clean, s_poison;
+        std::vector<Session*> p_clean, p_poison;
+        for (int i = 0; i < 4; ++i) {
+            s_clean.emplace_back(cfg);
+            s_poison.emplace_back(cfg);
+        }
+        for (int i = 0; i < 4; ++i) {
+            p_clean.push_back(&s_clean[static_cast<size_t>(i)]);
+            p_poison.push_back(&s_poison[static_cast<size_t>(i)]);
+        }
+        inject_dspark_context_kv_cohort(w, pfx, cfg, p_clean, clean_taps, starts, lens, true);
+        inject_dspark_context_kv_cohort(w, pfx, cfg, p_poison, poison_taps, starts, lens, true);
+        for (int i = 0; i < 4; ++i) {
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                assert_exact_bf16(
+                    s_poison[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                    s_clean[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                    "prefix_poison_isolation_lane" + std::to_string(i) + "_s" + std::to_string(s));
+            }
+        }
+    }
+
+    // 7) CPU device fallback: both fold_tap_mean_bf16 and inject_dspark_context_kv_cohort must
+    //    leave fused/preslice dispatch counters untouched (+0) and match at 0-ULP.
+    {
+        Weights w_bf16 = build_dspark_only_weights(2, 10300u);
+        mx::eval(w_bf16.get(pfx + ".mtp.0.main_proj.weight"));
+        const DeviceRestoreGuard restore{mx::default_device()};
+        mx::set_default_device(mx::Device::cpu);
+
+        auto h_cpu = synth_array({6, 4, 64}, mx::bfloat16, 10310u, 1.1f);
+        const uint64_t ft_before = dspark_fold_tap_fused_calls;
+        auto y_cpu = fold_tap_mean_bf16(h_cpu);
+        require(dspark_fold_tap_fused_calls == ft_before,
+                "CPU fallback must not increment dspark_fold_tap_fused_calls");
+        {
+            EnvGuard g{"VESPERFORGE_DSV41_FOLD_TAP_FUSED"};
+            setenv("VESPERFORGE_DSV41_FOLD_TAP_FUSED", "0", 1);
+            assert_exact_bf16(y_cpu, fold_tap_mean_bf16(h_cpu), "cpu_fold_tap_exact");
+        }
+
+        const std::vector<int> lens{12, 80};
+        const std::vector<int> st2{0, 10};
+        std::vector<Array> taps_cpu{
+            synth_array({92, cfg.hidden_size}, mx::bfloat16, 10320u, 0.25f),
+            synth_array({92, cfg.hidden_size}, mx::bfloat16, 10321u, 0.25f),
+            synth_array({92, cfg.hidden_size}, mx::bfloat16, 10322u, 0.25f),
+        };
+        std::vector<Session> sa, sb;
+        sa.emplace_back(cfg);
+        sa.emplace_back(cfg);
+        sb.emplace_back(cfg);
+        sb.emplace_back(cfg);
+        std::vector<Session*> pa{&sa[0], &sa[1]}, pb{&sb[0], &sb[1]};
+        const uint64_t ps_before = dspark_cohort_tap_preslice_calls;
+        inject_dspark_context_kv_cohort(w_bf16, pfx, cfg, pa, taps_cpu, st2, lens, true);
+        require(dspark_cohort_tap_preslice_calls == ps_before,
+                "CPU fallback must not increment dspark_cohort_tap_preslice_calls");
+        {
+            EnvGuard g{"VESPERFORGE_DSV41_COHORT_TAP_PRESLICE"};
+            setenv("VESPERFORGE_DSV41_COHORT_TAP_PRESLICE", "0", 1);
+            inject_dspark_context_kv_cohort(w_bf16, pfx, cfg, pb, taps_cpu, st2, lens, true);
+        }
+        for (int i = 0; i < 2; ++i) {
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                assert_exact_bf16(
+                    sa[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                    sb[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                    "cpu_preslice_lane" + std::to_string(i) + "_s" + std::to_string(s));
+            }
+        }
+    }
+
+    // 8) Probe counter restoration (Trellis + Affine) and nax_verify_qmv decode-phase guard.
+    {
+        Weights w_tr = build_dspark_only_weights(0, 10400u);
+        const uint64_t tr_prefill0 = trellis::nax_prefill_calls;
+        const uint64_t tr_int80 = trellis::prefill_int8_calls;
+        const uint64_t tr_rows0 = trellis::nax_rows_calls;
+        const auto rq0 = row_exact_qmv::calls;
+        const uint64_t dm40 = dense_stock_m4_projection_calls;
+        (void)dspark_cohort_tap_preslice_exact_ok(w_tr, pfx, cfg, 256, 128, tap_in, false, true);
+        require(trellis::nax_prefill_calls == tr_prefill0 &&
+                trellis::prefill_int8_calls == tr_int80 &&
+                trellis::nax_rows_calls == tr_rows0 &&
+                row_exact_qmv::calls == rq0 &&
+                dense_stock_m4_projection_calls == dm40,
+                "preslice probe must restore all Trellis and QMV dispatch counters");
+
+        Weights w_aff = build_dspark_only_weights(1, 10500u);
+        const precision::Scope decode_nax(
+            precision::Context{.plan = precision::c_verify_nax_qmv, .phase = precision::Phase::decode});
+        const auto rq1 = row_exact_qmv::calls;
+        const uint64_t dm41 = dense_stock_m4_projection_calls;
+        const uint64_t aff1 = affine_gemv::calls;
+        // Crossing kept_rows <= 8 && total_rows > 8 under decode nax_verify_qmv must not skip the probe
+        // and must leave all dispatch counters restored.
+        (void)dspark_cohort_tap_preslice_exact_ok(w_aff, pfx, cfg, 16, 4, tap_in, true, false);
+        require(row_exact_qmv::calls == rq1 &&
+                dense_stock_m4_projection_calls == dm41 &&
+                affine_gemv::calls == aff1,
+                "decode nax_verify_qmv preslice probe must restore all affine/QMV counters");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3092,6 +3516,7 @@ int main() {
         test_dspark_anchored_copy16_zero_ulp();
         test_dspark_multilane_shortlist_and_tap_vec4_checks();
         test_dspark_batched_spans_and_attn_checks();
+        test_dspark_fold_tap_and_cohort_preslice_checks();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
