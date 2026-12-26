@@ -926,6 +926,12 @@ void test_h3_vae_tile_batch_0ulp_hits_and_peak() {
     H3VaeConfig short_rows = make_cfg(2, 128, 2, 2);
     short_rows.tile_px = 2 * short_rows.patch_pixels;
     short_rows.overlap_px = 0;
+    auto batch_four = make_cfg(2, 1024, 16);
+    batch_four.num_registers = 20;
+    auto batch_two = make_cfg(2, 1024, 16);
+    batch_two.num_registers = 205;
+    auto ffn_split_mismatch = make_cfg(2, 128, 2);
+    ffn_split_mismatch.num_registers = 67;
     struct BatchCase {
         const char* name;
         H3VaeConfig cfg;
@@ -936,18 +942,21 @@ void test_h3_vae_tile_batch_0ulp_hits_and_peak() {
         int conv_channels = 24;
     };
     const BatchCase cases[] = {
-        // 25 tiles: six batches of four and one single tile.
-        {"h3_vae_tile_batch 1024x1024 25 tiles", make_cfg(4, 1024, 16), 64, 64, nullptr, 6},
+        // 25 tiles: five full batches.
+        {"h3_vae_tile_batch 1024x1024 25 tiles", make_cfg(4, 1024, 16), 64, 64, nullptr, 5},
+        {"h3_vae_tile_batch falls back to four tiles", batch_four, 16, 76, nullptr, 2},
+        {"h3_vae_tile_batch falls back to three tiles for non-square conv",
+         make_cfg(2, 128, 2, 2), 4, 64, nullptr, 2, 400},
+        {"h3_vae_tile_batch falls back to two tiles", batch_two, 16, 76, nullptr, 3},
         {"h3_vae_tile_batch 512x512 9 tiles", make_cfg(2, 1024, 16), 32, 32, nullptr, 2},
         {"h3_vae_tile_batch 256x384 partial batch", make_cfg(2, 1024, 16), 16, 24, nullptr, 1},
         {"h3_vae_tile_batch 128x1024 short tiles", make_cfg(2, 1024, 16), 8, 64, nullptr, 1},
         {"h3_vae_tile_batch per-layer eval", make_cfg(2, 1024, 16), 32, 32, "0", 2},
-        // 7 tiles: one batch of four and one of three.
+        // 7 tiles: one batch of five and one of two.
         {"h3_vae_tile_batch 7 tiles pipelined", make_cfg(5, 1024, 16), 16, 88, nullptr, 2},
         {"h3_vae_tile_batch 7 tiles per-layer eval", make_cfg(5, 1024, 16), 16, 88, "0", 2},
         // Each case below breaks one batching condition and must decode one tile per pass.
-        {"h3_vae_tile_batch FFN K split mismatch", make_cfg(2, 128, 2), 4, 64, nullptr, 0},
-        {"h3_vae_tile_batch non-square conv K split mismatch", make_cfg(2, 128, 2, 2), 4, 64, nullptr, 0, 400},
+        {"h3_vae_tile_batch FFN K split mismatch", ffn_split_mismatch, 4, 64, nullptr, 0},
         {"h3_vae_tile_batch one 512-dim head", make_cfg(2, 512, 1, 2), 16, 40, nullptr, 0},
         {"h3_vae_tile_batch 32-dim heads", make_cfg(2, 64, 2, 2), 16, 40, nullptr, 0},
         {"h3_vae_tile_batch one latent cell per tile", one_cell, 1, 8, nullptr, 0},

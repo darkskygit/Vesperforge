@@ -23,7 +23,7 @@ uint64_t vae_pipe_stage_step_count() noexcept;
 namespace {
 
 constexpr int kVaePipeChunkLayers = 4;
-constexpr int kVaeTileBatch = 4;
+constexpr int kVaeTileBatch = 5;
 std::atomic<uint64_t> g_h3_vae_qk_norm_rope_hits{0};
 std::atomic<uint64_t> g_h3_vae_packed_swiglu_hits{0};
 std::atomic<uint64_t> g_h3_vae_fused_residual_hits{0};
@@ -71,8 +71,8 @@ bool h3_vae_tile_batch_enabled() {
 // The NAX matmul splits K into partial sums only when K is large relative to the row and
 // column counts, so more rows can change the rounding. In MLX 0.32.5 the partition size
 // depends only on K up to 4096. A single row or column uses a different kernel.
-bool same_matmul_k_order(int64_t tile_rows, int64_t cols, int64_t k) {
-    const int64_t batch_rows = tile_rows * kVaeTileBatch;
+bool same_matmul_k_order(int64_t tile_rows, int64_t cols, int64_t k, int batch) {
+    const int64_t batch_rows = tile_rows * batch;
     if (tile_rows <= 1 || cols <= 1 || k <= 0 || k > 4096 ||
         std::max(batch_rows, cols) > std::numeric_limits<int>::max()) {
         return false;
@@ -85,7 +85,8 @@ bool same_matmul_k_order(int64_t tile_rows, int64_t cols, int64_t k) {
 }
 
 // Number of equally sized tiles per ViT pass. Batching must keep every operator at 0 ULP.
-int h3_vae_tile_batch(const Weights& w, const H3VaeConfig& cfg, int latent_channels, int n_spatial) {
+int h3_vae_tile_batch(const Weights& w, const H3VaeConfig& cfg, int latent_channels, int n_spatial,
+                      int max_batch) {
     // Fused attention covers 64-dim heads and more than 8 rows. Other shapes use kernels
     // that can change with the batch size.
     const int64_t n_total = static_cast<int64_t>(n_spatial) + cfg.num_registers + 1;
@@ -97,20 +98,25 @@ int h3_vae_tile_batch(const Weights& w, const H3VaeConfig& cfg, int latent_chann
     const int64_t ffn_inner = d * cfg.ffn_mult;
     const int64_t out_dim = 3 * static_cast<int64_t>(cfg.patch_pixels) * cfg.patch_pixels;
     int64_t proj_in_channels = latent_channels;
-    if (w.has("post_quant_conv.weight")) {
+    int64_t conv_in_channels = 0;
+    const bool has_conv = w.has("post_quant_conv.weight");
+    if (has_conv) {
         const auto& conv = w.get("post_quant_conv.weight");
         proj_in_channels = conv.shape(0);
-        if (!same_matmul_k_order(n_spatial, proj_in_channels, conv.shape(1))) {
-            return 1;
+        conv_in_channels = conv.shape(1);
+    }
+    for (int batch = max_batch; batch > 1; --batch) {
+        if ((!has_conv || same_matmul_k_order(n_spatial, proj_in_channels, conv_in_channels, batch)) &&
+            same_matmul_k_order(n_spatial, d, proj_in_channels, batch) &&
+            same_matmul_k_order(n_total, attn, d, batch) &&
+            same_matmul_k_order(n_total, d, attn, batch) &&
+            same_matmul_k_order(n_total, 2 * ffn_inner, d, batch) &&
+            same_matmul_k_order(n_total, d, ffn_inner, batch) &&
+            same_matmul_k_order(n_spatial, out_dim, d, batch)) {
+            return batch;
         }
     }
-    const bool exact = same_matmul_k_order(n_spatial, d, proj_in_channels) &&
-        same_matmul_k_order(n_total, attn, d) &&
-        same_matmul_k_order(n_total, d, attn) &&
-        same_matmul_k_order(n_total, 2 * ffn_inner, d) &&
-        same_matmul_k_order(n_total, d, ffn_inner) &&
-        same_matmul_k_order(n_spatial, out_dim, d);
-    return exact ? kVaeTileBatch : 1;
+    return 1;
 }
 
 thread_local uint64_t g_vae_pipe_stage_steps = 0;
@@ -270,12 +276,7 @@ Array stitch_tiles(const std::vector<std::vector<Array>>& tiles,
     return mx::concatenate(result_rows, 0);
 }
 
-// Decodes [T, C, h_lat, w_lat] tiles to raw pre-denorm [T, h_px, w_px, 3] FP32. Attention
-// stays inside each tile. All other operators work on rows, so the tiles share each pass.
-Array decode_tiles_impl(const Weights& w,
-                        const Array& tile_latents,
-                        const H3VaeConfig& cfg,
-                        std::vector<Array>* prev_roots) {
+Array embed_tiles(const Weights& w, const Array& tile_latents, const H3VaeConfig& cfg) {
     const int tiles = tile_latents.shape(0);
     const int c = tile_latents.shape(1);
     const int h_lat = tile_latents.shape(2);
@@ -301,82 +302,75 @@ Array decode_tiles_impl(const Weights& w,
     const auto cls_token = mx::zeros({1, 1, cfg.hidden_size}, mx::float32);
     const int suffix_tokens = cfg.num_registers + 1;
     const int n_total = n_spatial + suffix_tokens;
-    const int n_rows = tiles * n_total;
     const auto suffix = mx::broadcast_to(
         mx::concatenate({reg_tokens, cls_token}, 1), {tiles, suffix_tokens, cfg.hidden_size});
-    auto x = mx::reshape(mx::concatenate({spatial_tokens, suffix}, 1), {n_rows, cfg.hidden_size});
+    return mx::reshape(mx::concatenate({spatial_tokens, suffix}, 1), {tiles * n_total, cfg.hidden_size});
+}
 
-    const auto [rope_cos, rope_sin] = build_h3_vae_2d_rope(
-        h_lat, w_lat, suffix_tokens, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+Array attend_tiles(const Array& q_proj, const Array& k_proj, const Array& v_proj,
+                   const Array& rope_cos, const Array& rope_sin, const H3VaeConfig& cfg,
+                   int tiles, int n_total, float attn_scale) {
+    const int n_rows = tiles * n_total;
+    const auto q = mx::reshape(q_proj, {n_rows, cfg.num_heads, cfg.head_dim});
+    const auto k = mx::reshape(k_proj, {n_rows, cfg.num_heads, cfg.head_dim});
+    const auto v = mx::reshape(v_proj, {tiles, n_total, cfg.num_heads, cfg.head_dim});
+
+    // Weightless RMSNorm on Q and K (qk_norm_affine=false), partial 2D RoPE, and SDPA pack.
+    const auto q_packed = h3_vae_qk_norm_partial_rope_pack(q, rope_cos, rope_sin, cfg.norm_eps, tiles);
+    const auto k_packed = h3_vae_qk_norm_partial_rope_pack(k, rope_cos, rope_sin, cfg.norm_eps, tiles);
+    const auto v_packed = mx::transpose(v, {0, 2, 1, 3});
+    const auto sdpa_out = mx::fast::scaled_dot_product_attention(
+        q_packed, k_packed, v_packed, attn_scale, -1, "");
+    return mx::reshape(
+        mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_rows, cfg.num_heads * cfg.head_dim});
+}
+
+Array finish_layer(const Weights& w, const Array& x, const Array& attended,
+                   const std::string& blk, const H3VaeConfig& cfg) {
     const int ffn_inner = cfg.hidden_size * cfg.ffn_mult;
-
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        x = [&]() {
-            const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
-
-            // Pre-attention affine RMSNorm.
-            const auto h1 = mx::fast::rms_norm(
-                x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
-
-            auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_rows, cfg.num_heads, cfg.head_dim});
-            auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_rows, cfg.num_heads, cfg.head_dim});
-            const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {tiles, n_total, cfg.num_heads, cfg.head_dim});
-
-            // Weightless RMSNorm on Q and K (qk_norm_affine=false), partial 2D RoPE, and SDPA pack.
-            const auto q_packed = h3_vae_qk_norm_partial_rope_pack(q, rope_cos, rope_sin, cfg.norm_eps, tiles);
-            const auto k_packed = h3_vae_qk_norm_partial_rope_pack(k, rope_cos, rope_sin, cfg.norm_eps, tiles);
-            const auto v_packed = mx::transpose(v, {0, 2, 1, 3});
-            const auto sdpa_out = mx::fast::scaled_dot_product_attention(
-                q_packed, k_packed, v_packed, attn_scale, -1, "");
-            const auto attended = mx::reshape(
-                mx::transpose(sdpa_out, {0, 2, 1, 3}), {n_rows, cfg.num_heads * cfg.head_dim});
-            const std::string out_proj = blk + ".attn.to_out.0";
-            const std::string scale1_key = blk + ".scale1";
-            Array x1(0.0f);
-            if (w.has(scale1_key) && w.has(out_proj + ".bias")) {
-                const auto mm = linear_f32_no_bias(w, attended, out_proj);
-                const auto& b = w.get(out_proj + ".bias");
-                const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
-                const auto& s1 = w.get(scale1_key);
-                const auto s1_32 = s1.dtype() == mx::float32 ? s1 : mx::astype(s1, mx::float32);
-                x1 = h3_vae_bias_scale_residual(x, mm, b32, s1_32);
-            } else {
-                auto attn_out = linear_f32(w, attended, out_proj);
-                if (w.has(scale1_key)) {
-                    attn_out = attn_out * mx::astype(w.get(scale1_key), mx::float32);
-                }
-                x1 = x + attn_out;
-            }
-
-            // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
-            const auto h2 = mx::fast::rms_norm(
-                x1, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
-            const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
-            const std::string ff_proj = blk + ".ff.net.2";
-            const std::string scale2_key = blk + ".scale2";
-            if (w.has(scale2_key) && w.has(ff_proj + ".bias")) {
-                const auto mm = linear_f32_no_bias(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
-                const auto& b = w.get(ff_proj + ".bias");
-                const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
-                const auto& s2 = w.get(scale2_key);
-                const auto s2_32 = s2.dtype() == mx::float32 ? s2 : mx::astype(s2, mx::float32);
-                return h3_vae_bias_scale_residual(x1, mm, b32, s2_32);
-            }
-            auto ff_out = linear_f32(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
-            if (w.has(scale2_key)) {
-                ff_out = ff_out * mx::astype(w.get(scale2_key), mx::float32);
-            }
-            return x1 + ff_out;
-        }();
-        if (prev_roots) {
-            if (((i + 1) % kVaePipeChunkLayers) == 0 || i + 1 == cfg.num_layers) {
-                pipe_stage_step(*prev_roots, {x});
-            }
-        } else {
-            mx::eval(x);
+    const std::string out_proj = blk + ".attn.to_out.0";
+    const std::string scale1_key = blk + ".scale1";
+    Array x1(0.0f);
+    if (w.has(scale1_key) && w.has(out_proj + ".bias")) {
+        const auto mm = linear_f32_no_bias(w, attended, out_proj);
+        const auto& b = w.get(out_proj + ".bias");
+        const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
+        const auto& s1 = w.get(scale1_key);
+        const auto s1_32 = s1.dtype() == mx::float32 ? s1 : mx::astype(s1, mx::float32);
+        x1 = h3_vae_bias_scale_residual(x, mm, b32, s1_32);
+    } else {
+        auto attn_out = linear_f32(w, attended, out_proj);
+        if (w.has(scale1_key)) {
+            attn_out = attn_out * mx::astype(w.get(scale1_key), mx::float32);
         }
+        x1 = x + attn_out;
     }
+
+    // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
+    const auto h2 = mx::fast::rms_norm(
+        x1, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
+    const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
+    const std::string ff_proj = blk + ".ff.net.2";
+    const std::string scale2_key = blk + ".scale2";
+    if (w.has(scale2_key) && w.has(ff_proj + ".bias")) {
+        const auto mm = linear_f32_no_bias(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
+        const auto& b = w.get(ff_proj + ".bias");
+        const auto b32 = b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32);
+        const auto& s2 = w.get(scale2_key);
+        const auto s2_32 = s2.dtype() == mx::float32 ? s2 : mx::astype(s2, mx::float32);
+        return h3_vae_bias_scale_residual(x1, mm, b32, s2_32);
+    }
+    auto ff_out = linear_f32(w, h3_vae_packed_swiglu(uv, ffn_inner), ff_proj);
+    if (w.has(scale2_key)) {
+        ff_out = ff_out * mx::astype(w.get(scale2_key), mx::float32);
+    }
+    return x1 + ff_out;
+}
+
+Array project_tiles(const Weights& w, Array x, const H3VaeConfig& cfg,
+                    int tiles, int h_lat, int w_lat) {
+    const int n_spatial = h_lat * w_lat;
+    const int n_total = n_spatial + cfg.num_registers + 1;
 
     // Required final LayerNorm (decoder.norm_out) -> decoder.proj_out -> drop suffix tokens.
     const auto nw = mx::astype(w.get("decoder.norm_out.weight"), mx::float32);
@@ -397,6 +391,102 @@ Array decode_tiles_impl(const Weights& w,
     auto img = mx::reshape(patches, {tiles, h_lat, w_lat, 3, p, p});
     img = mx::transpose(img, {0, 1, 4, 2, 5, 3});
     return mx::reshape(img, {tiles, h_lat * p, w_lat * p, 3});
+}
+
+
+Array decode_tiles_impl(const Weights& w, const Array& tile_latents, const H3VaeConfig& cfg,
+                        std::vector<Array>* prev_roots) {
+    const int tiles = tile_latents.shape(0);
+    const int h_lat = tile_latents.shape(2);
+    const int w_lat = tile_latents.shape(3);
+    const int suffix = cfg.num_registers + 1;
+    const int n_total = h_lat * w_lat + suffix;
+    auto x = embed_tiles(w, tile_latents, cfg);
+    const auto [cos, sin] = build_h3_vae_2d_rope(
+        h_lat, w_lat, suffix, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        {
+            const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
+            const auto h1 = mx::fast::rms_norm(x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
+            const auto q = linear_f32(w, h1, blk + ".attn.to_q");
+            const auto k = linear_f32(w, h1, blk + ".attn.to_k");
+            const auto v = linear_f32(w, h1, blk + ".attn.to_v");
+            x = finish_layer(w, x, attend_tiles(q, k, v, cos, sin, cfg, tiles, n_total, scale), blk, cfg);
+        }
+        if (prev_roots) {
+            if (((i + 1) % kVaePipeChunkLayers) == 0 || i + 1 == cfg.num_layers) {
+                pipe_stage_step(*prev_roots, {x});
+            }
+        } else {
+            mx::eval(x);
+        }
+    }
+    return project_tiles(w, x, cfg, tiles, h_lat, w_lat);
+}
+
+void promote_weights(const Weights& src, Weights& dst, const std::string& key) {
+    if (src.has(key)) {
+        dst.tensors.emplace(key, mx::astype(src.get(key), mx::float32));
+    }
+}
+
+// Visit all groups while each attention projection weight is live. FFN intermediates
+// are evaluated one group at a time, with at most one earlier group in flight.
+void decode_tile_groups(const Weights& w, std::vector<Array>& groups, const H3VaeConfig& cfg,
+                        int h_lat, int w_lat) {
+    const int suffix = cfg.num_registers + 1;
+    const int n_total = h_lat * w_lat + suffix;
+    const auto [cos, sin] = build_h3_vae_2d_rope(
+        h_lat, w_lat, suffix, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    std::vector<int> tiles;
+    for (auto& group : groups) {
+        tiles.push_back(group.shape(0));
+        group = embed_tiles(w, group, cfg);
+    }
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
+        const auto norm = mx::astype(w.get(blk + ".norm1.weight"), mx::float32);
+        std::vector<Array> h1;
+        for (const auto& x : groups) {
+            h1.push_back(mx::fast::rms_norm(x, norm, cfg.norm_eps));
+        }
+        const auto project = [&](const std::string& key) {
+            Weights fp32;
+            promote_weights(w, fp32, key + ".weight");
+            promote_weights(w, fp32, key + ".bias");
+            std::vector<Array> outputs;
+            for (const auto& x : h1) {
+                outputs.push_back(linear_f32(fp32, x, key));
+            }
+            mx::eval(outputs);
+            return outputs;
+        };
+        auto q = project(blk + ".attn.to_q");
+        auto k = project(blk + ".attn.to_k");
+        auto v = project(blk + ".attn.to_v");
+        h1.clear();
+        Weights fp32;
+        for (const char* key : {".attn.to_out.0", ".ff.net.0.proj", ".ff.net.2"}) {
+            promote_weights(w, fp32, blk + key + ".weight");
+            promote_weights(w, fp32, blk + key + ".bias");
+        }
+        for (const char* key : {".scale1", ".scale2", ".norm2.weight"}) {
+            promote_weights(w, fp32, blk + key);
+        }
+        std::vector<Array> prev;
+        for (size_t g = 0; g < groups.size(); ++g) {
+            auto attended = attend_tiles(q[g], k[g], v[g], cos, sin, cfg, tiles[g], n_total, scale);
+            groups[g] = finish_layer(fp32, groups[g], attended, blk, cfg);
+            pipe_stage_step(prev, {groups[g]});
+        }
+        // Drain the final group before dropping this layer's promoted weights.
+        mx::eval(prev);
+    }
+    for (size_t g = 0; g < groups.size(); ++g) {
+        groups[g] = project_tiles(w, groups[g], cfg, tiles[g], h_lat, w_lat);
+    }
 }
 
 } // namespace
@@ -750,28 +840,47 @@ Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cf
         }
     }
 
-    const auto batch = static_cast<size_t>(h3_vae_tile_batch(w, cfg, c, tile_h * tile_w));
     const bool pipe_stage = h3_vae_pipe_stage_enabled();
-    std::vector<Array> prev_roots;
-    std::vector<std::vector<Array>> rows(y_plan.starts.size());
-    for (size_t first = 0; first < tile_latents.size(); first += batch) {
-        const size_t last = std::min(first + batch, tile_latents.size());
-        const auto group = last - first == 1
+    // Keep the per-layer synchronous control at its original temporary memory budget.
+    const int max_batch = pipe_stage ? kVaeTileBatch : 4;
+    const auto batch = static_cast<size_t>(h3_vae_tile_batch(w, cfg, c, tile_h * tile_w, max_batch));
+    const auto group_latents = [&](size_t first, size_t last) {
+        return last - first == 1
             ? tile_latents[first]
             : mx::concatenate(std::vector<Array>(tile_latents.begin() + static_cast<std::ptrdiff_t>(first),
                                                  tile_latents.begin() + static_cast<std::ptrdiff_t>(last)), 0);
-        const auto decoded = decode_tiles_impl(w, group, cfg, pipe_stage ? &prev_roots : nullptr);
-        if (!pipe_stage) {
-            mx::eval(decoded);
-        }
+    };
+    std::vector<std::vector<Array>> rows(y_plan.starts.size());
+    const auto append_tiles = [&](const Array& decoded, size_t first, size_t last) {
         for (size_t i = first; i < last; ++i) {
             const int t = static_cast<int>(i - first);
             rows[i / x_plan.starts.size()].push_back(mx::squeeze(
                 mx::slice(decoded, {t, 0, 0, 0}, {t + 1, tile_h * p, tile_w * p, 3}), 0));
         }
-    }
-    if (!prev_roots.empty()) {
-        mx::eval(prev_roots);
+    };
+    if (batch > 1 && tile_latents.size() > batch && pipe_stage) {
+        std::vector<Array> groups;
+        for (size_t first = 0; first < tile_latents.size(); first += batch) {
+            groups.push_back(group_latents(first, std::min(first + batch, tile_latents.size())));
+        }
+        decode_tile_groups(w, groups, cfg, tile_h, tile_w);
+        for (size_t first = 0; first < tile_latents.size(); first += batch) {
+            append_tiles(groups[first / batch], first, std::min(first + batch, tile_latents.size()));
+        }
+    } else {
+        std::vector<Array> prev_roots;
+        for (size_t first = 0; first < tile_latents.size(); first += batch) {
+            const size_t last = std::min(first + batch, tile_latents.size());
+            const auto decoded = decode_tiles_impl(w, group_latents(first, last), cfg,
+                                                   pipe_stage ? &prev_roots : nullptr);
+            if (!pipe_stage) {
+                mx::eval(decoded);
+            }
+            append_tiles(decoded, first, last);
+        }
+        if (!prev_roots.empty()) {
+            mx::eval(prev_roots);
+        }
     }
 
     const auto stitched = stitch_tiles(rows, y_plan.overlaps, x_plan.overlaps);
