@@ -538,9 +538,11 @@ struct MeasuredGgufTile {
     int gate_bits;
     int down_bits;
     TilesForPair tiles;
+    int last_row = rows;
 };
 
-// These entries cover only measured BF16 GGUF banks on a 20-core GPU.
+// These entries cover measured BF16 GGUF banks on a 20-core GPU.
+// Row ranges include both endpoints.
 inline constexpr std::array measured_gguf_tile_table{
     MeasuredGgufTile{256, 256, 32, 3, 4, {sb64, sb64}},
     MeasuredGgufTile{512, 256, 32, 3, 4, {sb64, sb64}},
@@ -560,6 +562,13 @@ inline constexpr std::array measured_gguf_tile_table{
     MeasuredGgufTile{2048, 288, 32, 3, 6, {sb64, sb64}},
     MeasuredGgufTile{512, 288, 32, 4, 6, {sb64, sb64}},
     MeasuredGgufTile{1024, 288, 32, 4, 6, {sb64, sb64}},
+
+    MeasuredGgufTile{257, 256, 32, 3, 4, {sb64, sb64}, 511},
+    MeasuredGgufTile{513, 256, 32, 3, 4, {sb64, sb64}, 1023},
+    MeasuredGgufTile{257, 256, 32, 3, 6, {sb64, db32}, 511},
+    MeasuredGgufTile{513, 256, 32, 3, 6, {sb64, sb64}, 1023},
+    MeasuredGgufTile{1025, 256, 32, 3, 6, {sb64, db32}, 2047},
+    MeasuredGgufTile{513, 256, 32, 4, 6, {sb64, sb64}, 1023},
 };
 
 inline constexpr std::optional<TilesForPair> measured_gguf_tiles(
@@ -568,7 +577,8 @@ inline constexpr std::optional<TilesForPair> measured_gguf_tiles(
         return std::nullopt;
     }
     for (const auto& cell : measured_gguf_tile_table) {
-        if (cell.rows == rows && cell.experts == experts && cell.group == gate.group_size &&
+        if (rows >= cell.rows && rows <= cell.last_row &&
+            cell.experts == experts && cell.group == gate.group_size &&
             cell.gate_bits == gate.bits && cell.down_bits == down.bits) {
             return cell.tiles;
         }

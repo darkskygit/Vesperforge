@@ -439,7 +439,61 @@ int run_dense_tile_routing() {
 
 int run_gguf_tile_routing() {
     using namespace vf::glm_prefill_moe;
-    static_assert(!measured_gguf_tiles(768, 256, {32, 4}, {32, 6}));
+    constexpr auto uses_plans = [](int rows, int experts, int group, int gate_bits, int down_bits,
+                                   Plan gate, Plan down) {
+        const auto tile = measured_gguf_tiles(rows, experts, {group, gate_bits}, {group, down_bits});
+        return tile && tile->gate == gate && tile->down == down;
+    };
+    // Keep the measured power-of-two plans when adding continuous ranges.
+    static_assert(uses_plans(256, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(512, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(2048, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(256, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(512, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(2048, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(4096, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(256, 256, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(512, 256, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(256, 288, 32, 3, 6, db32, db32));
+    static_assert(uses_plans(512, 288, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(2048, 288, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(512, 288, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 32, 4, 6, sb64, sb64));
+
+    static_assert(uses_plans(257, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(384, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(511, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(513, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 3, 4, sb64, sb64));
+    static_assert(uses_plans(257, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(384, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(511, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(513, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1025, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(1536, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(2047, 256, 32, 3, 6, sb64, db32));
+    static_assert(uses_plans(513, 256, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 4, 6, sb64, sb64));
+
+    for (const int bits : {2, 3, 4, 8}) {
+        if (measured_gguf_tiles(768, 256, {64, bits}, {64, bits}) ||
+            measured_gguf_tiles(768, 288, {64, bits}, {64, bits})) {
+            std::cerr << "GGUF tile selected for equal-width group-64 bank\n";
+            return 1;
+        }
+    }
+    static_assert(!measured_gguf_tiles(384, 256, {32, 4}, {32, 6}));
+    static_assert(!measured_gguf_tiles(1536, 256, {32, 3}, {32, 4}));
+    static_assert(!measured_gguf_tiles(3072, 256, {32, 3}, {32, 6}));
+    static_assert(!measured_gguf_tiles(384, 288, {32, 3}, {32, 6}));
     static_assert(!measured_gguf_tiles(256, 128, {32, 4}, {32, 6}));
     static_assert(!measured_gguf_tiles(8192, 288, {64, 3}, {64, 3}));
     static_assert(!measured_gguf_tiles(8192, 288, {32, 4}, {32, 6}));
@@ -453,9 +507,9 @@ int run_gguf_tile_routing() {
         std::vector<int> rows;
     };
     const Case cases[]{
-        {256, 32, 3, 4, {256, 512, 1024, 2048}},
-        {256, 32, 3, 6, {256, 512, 1024, 2048, 4096}},
-        {256, 32, 4, 6, {256, 512, 1024}},
+        {256, 32, 3, 4, {256, 384, 512, 768, 1024, 2048}},
+        {256, 32, 3, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096}},
+        {256, 32, 4, 6, {256, 512, 768, 1024}},
         {288, 32, 3, 6, {256, 512, 1024, 2048}},
         {288, 32, 4, 6, {512, 1024}},
     };
@@ -469,8 +523,17 @@ int run_gguf_tile_routing() {
         add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, gguf_intermediate, group, down_bits);
         for (const int count : rows) {
             const auto tile = measured_gguf_tiles(count, experts, gate, down);
-            if (!tile || !seg_available(tile->gate, group, gate_bits) ||
-                !seg_available(tile->down, group, down_bits)) {
+            const auto before_prewarm = usage;
+            const auto prewarm = [&] {
+                return tile && seg_available(tile->gate, group, gate_bits) &&
+                       ((tile->gate == tile->down && gate_bits == down_bits) ||
+                        seg_available(tile->down, group, down_bits));
+            };
+            if (!prewarm() || !prewarm() || usage.seg_probe_passed != 1 ||
+                usage.seg_calls != before_prewarm.seg_calls ||
+                usage.gate_up_calls != before_prewarm.gate_up_calls ||
+                usage.routed_rows != before_prewarm.routed_rows ||
+                usage.seg_fallbacks != before_prewarm.seg_fallbacks) {
                 std::cerr << "GGUF tile prewarm failed for " << experts << ' ' << group << ' '
                           << gate_bits << '+' << down_bits << " at " << count << " rows\n";
                 return 1;
