@@ -217,10 +217,16 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
     const int down_bits = pair.down_bits;
     const bool measured_rows = std::has_single_bit(static_cast<unsigned>(rows));
     if (pair.group == 32 && pair.down_group == 32) {
+        if ((bits == 2 && down_bits == 4) || (bits == 3 && (down_bits == 4 || down_bits == 6))) {
+            return ss;
+        }
         if (bits == 4 && down_bits == 6 && rows <= (qwen ? 1024 : 1536)) {
             return ss;
         }
         if (bits == down_bits) {
+            if ((bits == 2 && (qwen || rows >= 768)) || (bits == 3 && (flash || rows <= 3072))) {
+                return ss;
+            }
             if (qwen && rows <= 1024) {
                 if ((bits == 4 || bits == 6) && (measured_rows || rows >= 768)) {
                     return ss;
@@ -243,6 +249,9 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         return std::nullopt;
     }
     if (bits != down_bits) {
+        if (down_bits == 6 && (bits == 3 || (bits == 4 && rows <= (qwen ? 1408 : 2048)))) {
+            return ss;
+        }
         if ((bits != 2 && bits != 3) || down_bits != 4) {
             return std::nullopt;
         }
@@ -268,7 +277,7 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
     if ((bits == 5 || bits == 6) && (wide_short || (flash && bits == 5 && rows == 2048))) {
         return ss;
     }
-    if (rows == 8192 && (bits == 2 || bits == 3)) {
+    if (rows > 4096 && (bits == 2 || bits == 3)) {
         return ss;
     }
     if (rows > 4096 || (bits != 2 && bits != 3 && bits != 4 && bits != 8)) {

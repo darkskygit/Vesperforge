@@ -284,7 +284,7 @@ void prefill_seg_quantizations(const Geo& g) {
                 auto mixed = bank->pair;
                 mixed.down_bits = 4;
                 CHECK(!seg::passed(127 * g.top_k, g.experts, mixed, 127) &&
-                      !seg::passed(4097 * g.top_k, g.experts, bank->pair, 4097),
+                      !seg::passed(8193 * g.top_k, g.experts, bank->pair, 8193),
                       "seg E %d Q%d took an unmeasured pair", g.experts, bits);
             }
             const auto* value = std::getenv("VESPERFORGE_FLASH_PREFILL_SEG");
@@ -474,6 +474,91 @@ void prefill_seg_extended(const Geo& g) {
             }
         }
         CHECK(seg::usage.probes == probes, "seg request probed after prewarm");
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
+void prefill_seg_remaining(const Geo& g) {
+    namespace seg = vf::flash_prefill_seg;
+    namespace gp = vf::glm_prefill_moe;
+    if (!seg::requested() || gp::gpu_cores() != 20) {
+        return;
+    }
+    struct BankRange {
+        int group, gate, down, first, last;
+    };
+    const int first = g.a3b ? 128 : 205;
+    const std::array cases{
+        BankRange{32, 2, 2, g.a3b ? first : 768, 8192},
+        BankRange{32, 2, 4, first, 8192},
+        BankRange{32, 3, 3, first, g.a3b ? 3072 : 8192},
+        BankRange{32, 3, 4, first, 8192},
+        BankRange{32, 3, 6, first, 8192},
+        BankRange{64, 2, 2, 4097, 8192},
+        BankRange{64, 3, 3, 4097, 8192},
+        BankRange{64, 3, 6, first, 8192},
+        BankRange{64, 4, 6, first, g.a3b ? 1408 : 2048},
+    };
+    for (const auto [group, gate, down, lo, hi] : cases) {
+        const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
+        const auto select = [&](int rows) {
+            return seg::measured_tiles(rows, rows * g.top_k, g.experts, pair);
+        };
+        const auto shared = [](const auto& plan) {
+            return plan && plan->gate == gp::sb64 && plan->down == gp::sb64;
+        };
+        bool continuous = true;
+        for (int rows = lo; rows <= hi; ++rows) {
+            continuous &= shared(select(rows));
+        }
+        CHECK(continuous && !select(hi + 1), "seg E %d g%d %d+%d changed row range", g.experts, group, gate, down);
+        const bool long_low = lo == 4097;
+        if (long_low) {
+            const auto old = select(4096);
+            const auto tile = (g.a3b == (gate == 2)) ? gp::sb64 : gp::db32;
+            CHECK(old && old->gate == tile && old->down == tile,
+                  "seg E %d Q%d changed the 4096-row anchor", g.experts, gate);
+        } else {
+            CHECK(!select(lo - 1), "seg E %d g%d %d+%d took rows below its range", g.experts, group, gate, down);
+        }
+
+        Weights w;
+        affine(w, "bank.gate_proj", {g.experts, g.inner, g.hidden}, group, gate, 7501);
+        affine(w, "bank.up_proj", {g.experts, g.inner, g.hidden}, group, gate, 7502);
+        affine(w, "bank.down_proj", {g.experts, g.hidden, g.inner}, group, down, 7503);
+        const auto bank = seg::banks(w, "bank", g.hidden);
+        CHECK(bank, "seg E %d g%d %d+%d rejected its bank", g.experts, group, gate, down);
+        if (!bank) {
+            continue;
+        }
+        const auto calls = seg::usage.calls;
+        const auto before = seg::usage.probes;
+        seg::prewarm(w, "bank", g.hidden, g.top_k);
+        const auto probes = seg::usage.probes;
+        if (gate < 4) {
+            CHECK(probes - before == (long_low ? 0u : 1u),
+                  "seg E %d g%d %d+%d changed the number of distinct probes",
+                  g.experts, group, gate, down);
+        }
+        seg::prewarm(w, "bank", g.hidden, g.top_k);
+        CHECK(seg::usage.calls == calls && seg::usage.probes == probes,
+              "seg E %d g%d %d+%d repeated prewarm work", g.experts, group, gate, down);
+
+        const std::array rows_to_check{lo, (lo + hi) / 2, long_low ? hi - 1 : hi};
+        for (int rows : rows_to_check) {
+            const auto x = normal({rows, g.hidden}, 7600 + rows, 1.0f);
+            const auto [ids, row_map] = seg_fixture_routes(g, rows);
+            const auto active = seg::reference_gate_up(x, bank->gate, bank->up, ids, row_map, {}, group, gate);
+            const auto& d = bank->down;
+            const auto stock = mx::gather_qmm(active, d.weight, d.scales, d.biases, std::nullopt,
+                                              ids, true, group, down, "affine", std::nullopt, true);
+            const auto prior_calls = seg::usage.calls;
+            const auto result = seg::routed(w, "bank", x, ids, row_map);
+            CHECK(result && seg::usage.calls == prior_calls + 1 && mismatches(*result, stock) == 0,
+                  "seg E %d g%d %d+%d rows %d differs from stock", g.experts, group, gate, down, rows);
+        }
+        CHECK(seg::usage.probes == probes, "seg probed on the request path");
         mx::synchronize();
         mx::clear_cache();
     }
@@ -1274,6 +1359,8 @@ int main(int argc, char** argv) {
             prefill_seg_mixed_tiles(geometry("80b"));
             prefill_seg_extended(geometry("a3b"));
             prefill_seg_extended(geometry("80b"));
+            prefill_seg_remaining(geometry("a3b"));
+            prefill_seg_remaining(geometry("80b"));
             k4_gdn(g);
             k5_qsa(g);
             k6_ple(g);
