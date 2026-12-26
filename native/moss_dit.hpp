@@ -146,6 +146,12 @@ std::pair<Array, Array> qk_norm_rope_fused(
     mx::StreamOrDevice stream = {},
     bool round_norm = true);
 
+// Write contiguous [1, H, N, D] outputs on the vectorized SDPA route.
+std::pair<Array, Array> qk_norm_rope_fused(
+    const Array& qkv, const Array& q_norm_weight, const Array& k_norm_weight,
+    const Array& cosine, const Array& sine, const DitConfig& cfg,
+    mx::StreamOrDevice stream, bool round_norm, bool out_bhld);
+
 uint64_t moss_dit_situ_vec4_dispatch_count();
 uint64_t moss_text_situ_count();
 uint64_t moss_qk_norm_rope_vec4_dispatch_count();

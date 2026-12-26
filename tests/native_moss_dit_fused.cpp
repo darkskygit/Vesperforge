@@ -33,7 +33,13 @@ using namespace vf::moss;
 
 namespace {
 
-bool fail_w8a8(const char* label) {
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+bool fail(const char* label) {
     std::fprintf(stderr, "FAIL %s\n", label);
     return false;
 }
@@ -440,7 +446,7 @@ bool test_convrot_w8a8_parity() {
         auto weights = make_synthetic_convrot_dit_weights(2, stock.hidden, stock.head_dim,
             stock.ffn, text_in, latent_ch);
         if (image_proj::prepare_convrot_weights(weights) != 15) {
-            return fail_w8a8("stock-width ConvRot fixture preparation");
+            return fail("stock-width ConvRot fixture preparation");
         }
         DenoiseOptions step_options = opts;
         step_options.async_blocks = true;
@@ -460,10 +466,10 @@ bool test_convrot_w8a8_parity() {
         const auto stock_dispatches = moss_dit_situ_vec4_dispatch_count();
         const auto fused_output = forward("1");
         if (stock_dispatches != before + 2 || moss_dit_situ_vec4_dispatch_count() != stock_dispatches) {
-            return fail_w8a8("stock-width ConvRot did not exercise the fused SiTU route");
+            return fail("stock-width ConvRot did not exercise the fused SiTU route");
         }
         if (!mx::all(mx::isfinite(stock_output)).item<bool>()) {
-            return fail_w8a8("stock-width ConvRot produced nonfinite output");
+            return fail("stock-width ConvRot produced nonfinite output");
         }
         if (!assert_bitwise_equal("convrot_stock_width_w8a8_env", fused_output, stock_output)) {
             return false;
@@ -547,7 +553,7 @@ bool test_convrot_w8a8_parity() {
         } catch (const std::runtime_error& error) {
             rejected_lora = std::string_view(error.what()).find("LoRA fusion on quantized MOSS weight") != std::string_view::npos;
         }
-        if (!rejected_lora) return fail_w8a8("convrot MOSS rejects LoRA fusion");
+        if (!rejected_lora) return fail("convrot MOSS rejects LoRA fusion");
         MossModel staged_model(std::nullopt, "", opts, false);
         for (const auto& [name, tensor] : raw.tensors) {
             auto contig = mx::contiguous(tensor);
@@ -856,12 +862,6 @@ bool test_convrot_w8a8_parity() {
 }
 
 bool test_fused_situ_and_qk_rope_vec4_guards() {
-    struct ScopedDev {
-        mx::Device prev;
-        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
-        ~ScopedDev() { mx::set_default_device(prev); }
-    };
-
     // Part 1: dit_situ fused vec4 0-ULP + env + lazy transpose + CPU guards.
     {
         constexpr int stock_ffn = 8192;
@@ -889,6 +889,10 @@ bool test_fused_situ_and_qk_rope_vec4_guards() {
                 if (moss_dit_situ_vec4_dispatch_count() != h0 + 1u) {
                     std::fprintf(stderr, "FAIL %s: expected +1 hit\n", label);
                     return false;
+                }
+                if (got.inputs().size() != 2 || got.primitive().stream().device != mx::Device::gpu
+                    || got.inputs()[0].size() < 8 || got.inputs()[1].size() < 8) {
+                    return fail("SiTU device input slots");
                 }
                 if (!assert_bitwise_equal(label, got, packed_situ_reference(in, stock_ffn))) {
                     return false;
@@ -924,7 +928,7 @@ bool test_fused_situ_and_qk_rope_vec4_guards() {
         }
         {
             ScopedEnv en("VESPERFORGE_MOSS_FUSED_SITU", "1");
-            ScopedDev cpu(mx::Device::cpu);
+            ScopedDevice cpu(mx::Device::cpu);
             const uint64_t h0 = moss_dit_situ_vec4_dispatch_count();
             const Array got_cpu = dit_situ(odd_bf16, cfg, opts, nullptr);
             const Array ref_cpu = packed_situ_reference(odd_bf16, stock_ffn);
@@ -1086,7 +1090,7 @@ bool test_fused_situ_and_qk_rope_vec4_guards() {
         }
         {
             ScopedEnv en("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
-            ScopedDev cpu(mx::Device::cpu);
+            ScopedDevice cpu(mx::Device::cpu);
             const uint64_t h0 = moss_qk_norm_rope_vec4_dispatch_count();
             auto [qg, kg] = qk_norm_rope_fused(qkv, qw, kw, cos_v, sin_v, cfg, {}, true);
             auto [qr, kr] = stock_qk(qkv, true);
@@ -1271,7 +1275,7 @@ bool test_packed_situ_w8a8() {
         const auto got = dit_situ_w8a8(packed, cfg, options, mode);
         if (!got || got->x_q.inputs().size() != 2 || got->x_q.inputs()[1].size() < 8 ||
             got->x_q.primitive().stream().device != mx::Device::gpu) {
-            return fail_w8a8("packed SiTU W8A8 dispatch or parameter buffer");
+            return fail("packed SiTU W8A8 dispatch or parameter buffer");
         }
         const auto ref = image_proj::rotate_quantize_h256(dit_situ(packed, cfg, options, nullptr));
         return assert_bitwise_equal("packed_situ_w8a8_q", got->x_q, ref.x_q)
@@ -1289,22 +1293,22 @@ bool test_packed_situ_w8a8() {
     const auto packed = mx::view(mx::reshape(slice, {8, cols}), mx::bfloat16);
     mx::eval(packed);
     if (packed.offset() != 4u || packed.offset() % 16 != 4 || !check(packed)) {
-        return fail_w8a8("packed SiTU W8A8 BF16 patterns or 4-byte slice");
+        return fail("packed SiTU W8A8 BF16 patterns or 4-byte slice");
     }
     {
         ScopedEnv disabled("VESPERFORGE_MOSS_FUSED_W8A8", "0");
-        if (dit_situ_w8a8(packed, cfg, options, mode)) return fail_w8a8("W8A8 disable switch");
+        if (dit_situ_w8a8(packed, cfg, options, mode)) return fail("W8A8 disable switch");
     }
     if (dit_situ_w8a8(packed, cfg, options, ProjectionMode::fp16_nax)) {
-        return fail_w8a8("W8A8 excludes FP16 NAX");
+        return fail("W8A8 excludes FP16 NAX");
     }
     options.bf16_trunk = true;
-    if (dit_situ_w8a8(packed, cfg, options, mode)) return fail_w8a8("W8A8 excludes BF16 trunk");
+    if (dit_situ_w8a8(packed, cfg, options, mode)) return fail("W8A8 excludes BF16 trunk");
     options.bf16_trunk = false;
     mx::set_default_device(mx::Device::cpu);
     const bool fell_back = !dit_situ_w8a8(packed, cfg, options, mode);
     mx::set_default_device(mx::Device::gpu);
-    return fell_back || fail_w8a8("W8A8 excludes CPU");
+    return fell_back || fail("W8A8 excludes CPU");
 }
 
 bool test_norm_residual_w8a8() {
@@ -1326,7 +1330,7 @@ bool test_norm_residual_w8a8() {
     const auto [w_ref, w_view] = slice4({width}, width, 846);
     for (const auto& view : {x_view, p_view, g_view, sh_view, sc_view, w_view}) {
         if (view.offset() != 4u || view.offset() % 16 != 4u) {
-            return fail_w8a8("NormResidual expected a 4-byte slice");
+            return fail("NormResidual expected a 4-byte slice");
         }
     }
     for (const int fma : {0, 1}) {
@@ -1350,7 +1354,7 @@ bool test_norm_residual_w8a8() {
     }
     try {
         (void)norm_residual::apply_w8a8(x_ref, g_ref, empty, w_ref, sh_ref, sc_ref, 0, mx::float32);
-        return fail_w8a8("NormResidual accepted a mismatched projection shape");
+        return fail("NormResidual accepted a mismatched projection shape");
     } catch (const std::invalid_argument&) {
     }
 
@@ -1375,8 +1379,82 @@ bool test_norm_residual_w8a8() {
         const auto* scales = quant.x_scale.data<float>();
         if (!std::isfinite(scales[0]) || !std::isnan(scales[1]) ||
             !std::isnan(scales[2]) || !std::isnan(scales[3])) {
-            return fail_w8a8("NormResidual row isolation");
+            return fail("NormResidual row isolation");
         }
+    }
+    return true;
+}
+
+bool test_mixed_qk_rope_packed() {
+    ScopedEnv enabled("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+    constexpr int N = 4, H = 2, D = 128;
+    DitConfig cfg{};
+    cfg.heads = H;
+    cfg.head_dim = D;
+    cfg.hidden = H * D;
+
+    const auto offset_view = [](const Array& flat, int first, const mx::Shape& shape) {
+        return mx::reshape(mx::slice(flat, {first}, {flat.shape(0)}), shape);
+    };
+    constexpr int qkv_size = N * 3 * H * D;
+    std::vector<uint16_t> bits(qkv_size + 2);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        bits[i] = uint16_t(0x3e80 + i % 128);
+    }
+    bits[2] = 0x7fc1;
+    bits[2 + 3 * H * D] = 0x7f80;
+    bits[2 + 2 * 3 * H * D] = 0xff80;
+    const auto qkv = mx::view(
+        offset_view(Array(bits.data(), {qkv_size + 2}, mx::uint16), 2, {N, 3 * H * D}), mx::bfloat16);
+    const auto qw = offset_view(mx::random::normal({D + 1}, mx::float32, mx::random::key(742)), 1, {D});
+    const auto kw = offset_view(mx::random::normal({D + 1}, mx::float32, mx::random::key(743)), 1, {D});
+    const auto a = mx::random::normal({N * D / 2 + 1}, mx::float32, mx::random::key(744));
+    const auto c = offset_view(mx::cos(a), 1, {N, 1, D / 2});
+    const auto s = offset_view(mx::sin(a), 1, {N, 1, D / 2});
+    mx::eval(qkv, qw, kw, c, s);
+    for (const auto& slot : {qkv, qw, kw, c, s}) {
+        if (slot.offset() != 4u || slot.offset() % 16 != 4u) return fail("mixed Q/K expected a 4-byte slice");
+    }
+
+    const auto dispatch = [&](mx::StreamOrDevice stream = {}) {
+        return qk_norm_rope_fused(qkv, qw, kw, c, s, cfg, stream, false, true);
+    };
+    const auto initial_hits = moss_qk_norm_rope_vec4_dispatch_count();
+    auto [q, k] = dispatch();
+    if (moss_qk_norm_rope_vec4_dispatch_count() != initial_hits + 1u) return fail("mixed Q/K dispatch");
+    for (const auto& out : {q, k}) {
+        if (out.inputs().size() != 6 || out.primitive().stream().device != mx::Device::gpu) {
+            return fail("mixed Q/K GPU input slots");
+        }
+        for (const auto& slot : out.inputs()) {
+            if (slot.size() < 8) return fail("mixed Q/K device buffer size");
+        }
+    }
+    {
+        ScopedEnv disabled("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "0");
+        const auto [q_ref, k_ref] = dispatch();
+        if (moss_qk_norm_rope_vec4_dispatch_count() != initial_hits + 1u
+            || !assert_bitwise_equal("mixed packed Q", q, q_ref)
+            || !assert_bitwise_equal("mixed packed K", k, k_ref)) return false;
+    }
+    if (q.shape() != mx::Shape{1, H, N, D} || !q.flags().row_contiguous || !k.flags().row_contiguous) {
+        return fail("mixed Q/K contiguous BHLD");
+    }
+    const auto q_finite = mx::all(mx::isfinite(q), 3);
+    const auto k_finite = mx::all(mx::isfinite(k));
+    mx::eval(q_finite, k_finite);
+    const auto* rows = q_finite.data<bool>();
+    if (rows[0] || rows[1] || rows[2] || !rows[3] || !rows[4] || !rows[5] || !rows[6] || !rows[7]
+        || !k_finite.item<bool>()) return fail("mixed Q/K special-value isolation");
+
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        const auto [q_cpu, k_cpu] = dispatch(mx::Device::cpu);
+        const auto [q_blhd, k_blhd] = qk_norm_rope_fused(qkv, qw, kw, c, s, cfg, mx::Device::cpu, false);
+        const auto pack = [](const Array& x) { return mx::transpose(mx::expand_dims(x, 0), {0, 2, 1, 3}); };
+        if (moss_qk_norm_rope_vec4_dispatch_count() != initial_hits + 1u
+            || !assert_bitwise_equal("mixed CPU packed Q", q_cpu, pack(q_blhd))
+            || !assert_bitwise_equal("mixed CPU packed K", k_cpu, pack(k_blhd))) return false;
     }
     return true;
 }
@@ -1390,6 +1468,7 @@ int main() {
     ok = ok && test_fused_situ_and_qk_rope_vec4_guards();
     ok = ok && test_text_situ();
     ok = ok && test_qk_norm_rope_parity();
+    ok = ok && test_mixed_qk_rope_packed();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();
     ok = ok && test_packed_situ_w8a8();

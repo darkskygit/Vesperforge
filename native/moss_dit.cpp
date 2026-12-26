@@ -22,6 +22,10 @@
 namespace vf::moss {
 namespace {
 
+Array pack_attention_heads(const Array& a, mx::StreamOrDevice stream = {}) {
+    return mx::transpose(mx::expand_dims(a, 0, stream), {0, 2, 1, 3}, stream);
+}
+
 constexpr int stock_hidden = 3072;
 constexpr int stock_heads = 24;
 constexpr int stock_dim = 128;
@@ -225,7 +229,9 @@ sum += vv.w * vv.w;
 sum = simd_sum(sum);
 const float inv = metal::precise::rsqrt(sum / 128.0f + 1e-6f);
 
-const float4 wv = float4(*(const device packed_vec<T, 4>*)((is_k ? k_w : q_w) + base));
+const float4 wv = is_k
+    ? float4(*(const device packed_vec<KW_T, 4>*)(k_w + base))
+    : float4(*(const device packed_vec<QW_T, 4>*)(q_w + base));
 const float v_arr[4] = {vv.x, vv.y, vv.z, vv.w};
 const float w_arr[4] = {wv.x, wv.y, wv.z, wv.w};
 float normed[4];
@@ -261,7 +267,9 @@ for (uint i = 0u; i < 4u; ++i) {
     res[i] = T(lid < 16u ? vf_rope_sub(self_f, c_arr[i], mate_f, s_arr[i])
                          : vf_rope_add(self_f, c_arr[i], mate_f, s_arr[i]));
 }
-const size_t out_off = (size_t(row) * size_t(H) + size_t(head)) * 128u + size_t(base);
+const size_t out_row = OUT_BHLD ? size_t(head) * size_t(params[0]) + size_t(row)
+                                : size_t(row) * size_t(H) + size_t(head);
+const size_t out_off = out_row * 128u + size_t(base);
 *(device packed_vec<T, 4>*)((is_k ? k_out : q_out) + out_off) =
     packed_vec<T, 4>(res[0], res[1], res[2], res[3]);
 )metal";
@@ -300,9 +308,15 @@ Array self_attention(const Weights& w, const Array& qkv, const std::string& name
     const auto& q_w = w.get(name + ".q_norm.weight");
     const auto& k_w = w.get(name + ".k_norm.weight");
     Array q_rot(0.0f), k_rot(0.0f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     if (fused_qk_rope_enabled() && mx::default_device() == mx::Device::gpu
         && qk_norm_rope_supported(qkv, q_w, k_w, cfg, !bf16_fused)) {
-        auto [qf, kf] = qk_norm_rope_fused(qkv, q_w, k_w, cos, sin, cfg, {}, !bf16_fused);
+        auto [qf, kf] = qk_norm_rope_fused(qkv, q_w, k_w, cos, sin, cfg, {}, !bf16_fused, !fp16_sdpa);
+        if (!fp16_sdpa) {
+            const auto y = mx::fast::scaled_dot_product_attention(
+                qf, kf, pack_attention_heads(v), scale, -1, "");
+            return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {n, h});
+        }
         q_rot = std::move(qf);
         k_rot = std::move(kf);
     } else {
@@ -321,7 +335,6 @@ Array self_attention(const Weights& w, const Array& qkv, const std::string& name
             k_rot = rotate(rms(w, k, name + ".k_norm"), cos, sin, cfg);
         }
     }
-    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     if (fp16_sdpa) {
         return fp16_nax::sdpa_prescaled_f16(q_rot, k_rot, v, scale, sdpa_ok_flags);
     }
@@ -501,13 +514,13 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
     if (packed_situ_kernel_enabled(packed, cfg, options)) {
         static const auto k_situ = vf::metal_kernel(
             "vf_moss_dit_situ_vec4",
-            {"packed"},
+            {"packed", "params"},
             {"out"},
             R"metal(
             const uint col4 = thread_position_in_grid.x;
             const uint row = thread_position_in_grid.y;
             const uint vecs = uint(FFN / 4);
-            if (col4 >= vecs || row >= uint(packed_shape[0])) return;
+            if (col4 >= vecs || row >= uint(params[0])) return;
             const size_t row_base = size_t(row) * size_t(2 * FFN);
             const size_t col = size_t(col4) * 4u;
             const float4 xv = float4(*(const device packed_vec<T, 4>*)(packed + row_base + col));
@@ -524,8 +537,9 @@ Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& 
             true);
         const int n = packed.shape(0);
         moss_dit_situ_vec4_counter().fetch_add(1, std::memory_order_relaxed);
+        const Array params({n, 0, 0, 0, 0, 0, 0, 0}, mx::int32);
         return k_situ(
-            {packed},
+            {packed, params},
             {{n, cfg.ffn}},
             {dtype},
             {cfg.ffn / 4, n, 1},
@@ -1152,7 +1166,8 @@ std::pair<Array, Array> qk_norm_rope_fused(
     const Array& sine,
     const DitConfig& cfg,
     mx::StreamOrDevice stream,
-    bool round_norm) {
+    bool round_norm,
+    bool out_bhld) {
     if (!qk_norm_rope_supported(qkv, q_norm_weight, k_norm_weight, cfg, round_norm)) {
         throw std::invalid_argument(
             "qk_norm_rope_fused requires head_dim == 128 and FP32 or BF16 inputs");
@@ -1175,7 +1190,8 @@ std::pair<Array, Array> qk_norm_rope_fused(
         throw std::invalid_argument("qk_norm_rope_fused expects [N, 1, head_dim/2] cos and sin");
     }
     if (n == 0) {
-        const mx::Shape out_shape{0, cfg.heads, cfg.head_dim};
+        const mx::Shape out_shape = out_bhld ? mx::Shape{1, cfg.heads, 0, cfg.head_dim}
+                                             : mx::Shape{0, cfg.heads, cfg.head_dim};
         return {mx::zeros(out_shape, qkv.dtype(), stream), mx::zeros(out_shape, qkv.dtype(), stream)};
     }
     const int q_round_t = round_norm && qkv.dtype() == mx::bfloat16 && q_norm_weight.dtype() == mx::bfloat16;
@@ -1196,12 +1212,12 @@ std::pair<Array, Array> qk_norm_rope_fused(
                 qkv.dtype(),
                 stream);
         };
-        return {run_branch(q, q_norm_weight, q_round_t != 0),
-                run_branch(k, k_norm_weight, k_round_t != 0)};
+        auto q_out = run_branch(q, q_norm_weight, q_round_t != 0);
+        auto k_out = run_branch(k, k_norm_weight, k_round_t != 0);
+        if (out_bhld) return {pack_attention_heads(q_out, stream), pack_attention_heads(k_out, stream)};
+        return {std::move(q_out), std::move(k_out)};
     }
     if (moss_qk_rope_vec4_enabled()
-        && qkv.dtype() == q_norm_weight.dtype()
-        && qkv.dtype() == k_norm_weight.dtype()
         && cosine.dtype() == mx::float32
         && sine.dtype() == mx::float32
         && qkv.size() >= 8 && q_norm_weight.size() >= 8 && k_norm_weight.size() >= 8
@@ -1214,20 +1230,25 @@ std::pair<Array, Array> qk_norm_rope_fused(
         && is_known_row_contiguous(sine)) {
         static const auto k_d128_vec4 = vf::metal_kernel(
             "vf_moss_qk_norm_rope_d128_vec4",
-            {"qkv", "q_w", "k_w", "cosine", "sine"},
+            {"qkv", "q_w", "k_w", "cosine", "sine", "params"},
             {"q_out", "k_out"},
             qk_norm_rope_d128_vec4_source,
             qk_norm_rope_header,
             true);
         moss_qk_norm_rope_vec4_counter().fetch_add(1, std::memory_order_relaxed);
+        const mx::Shape packed_shape = out_bhld ? mx::Shape{1, cfg.heads, n, cfg.head_dim} : out_shape;
+        const Array params({n, 0, 0, 0, 0, 0, 0, 0}, mx::int32);
         auto outs = k_d128_vec4(
-            {qkv, q_norm_weight, k_norm_weight, cosine, sine},
-            {out_shape, out_shape},
+            {qkv, q_norm_weight, k_norm_weight, cosine, sine, params},
+            {packed_shape, packed_shape},
             {qkv.dtype(), qkv.dtype()},
             {32, 2 * cfg.heads, n},
             {32, 1, 1},
             {{"T", qkv.dtype()},
              {"H", cfg.heads},
+             {"QW_T", q_norm_weight.dtype()},
+             {"KW_T", k_norm_weight.dtype()},
+             {"OUT_BHLD", int(out_bhld)},
              {"Q_ROUND_T", q_round_t},
              {"K_ROUND_T", k_round_t}},
             std::nullopt,
@@ -1255,7 +1276,17 @@ std::pair<Array, Array> qk_norm_rope_fused(
         std::nullopt,
         false,
         stream);
+    if (out_bhld) {
+        return {pack_attention_heads(outs[0], stream), pack_attention_heads(outs[1], stream)};
+    }
     return {std::move(outs[0]), std::move(outs[1])};
+}
+
+std::pair<Array, Array> qk_norm_rope_fused(
+    const Array& qkv, const Array& q_norm_weight, const Array& k_norm_weight,
+    const Array& cosine, const Array& sine, const DitConfig& cfg,
+    mx::StreamOrDevice stream, bool round_norm) {
+    return qk_norm_rope_fused(qkv, q_norm_weight, k_norm_weight, cosine, sine, cfg, stream, round_norm, false);
 }
 
 bool advance_dit_blocks(
