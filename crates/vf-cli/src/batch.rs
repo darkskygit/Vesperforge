@@ -4006,19 +4006,8 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         vesperforge::text::host_memory_bytes().unwrap_or(0),
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
-        let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
+        let (_, target_spec) = TextModel::probe_dflash2_target(&path)?;
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
-        if matches!(
-            target_kind,
-            precision::ModelKind::FlashNext
-                | precision::ModelKind::Qwen4Moe35B
-                | precision::ModelKind::Inkling2
-        ) && options.streams > 1
-        {
-            return Err(
-                "--draft-model on Flash-Next, Qwen4 MoE, or Inkling-2 currently requires --streams 1".into(),
-            );
-        }
         vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
         let quant = options
             .draft_quant
@@ -5786,6 +5775,105 @@ mod tests {
         }
         assert_eq!(plan.exercised_dflash2(false), Plan::C_VERIFY_NAX_SDPA);
         assert_eq!(plan.exercised_dflash2(true), plan);
+    }
+
+    #[test]
+    fn flash_qwen4_and_inkling2_allow_multi_stream_external_draft() {
+        if precision::candidate_plan_override() != Ok(None) {
+            return;
+        }
+        let cases = [
+            (
+                precision::ModelKind::FlashNext,
+                load_policy::Checkpoint { flash_next: true, ..load_policy::Checkpoint::default() },
+                false,
+            ),
+            (
+                precision::ModelKind::Qwen4Moe35B,
+                load_policy::Checkpoint { qwen4_moe: true, ..load_policy::Checkpoint::default() },
+                true,
+            ),
+            (
+                precision::ModelKind::Inkling2,
+                load_policy::Checkpoint { inkling2: true, ..load_policy::Checkpoint::default() },
+                false,
+            ),
+        ];
+        let env_force_flash_mtp = EnvKnobs {
+            flash_mtp: Some(std::ffi::OsString::from("1")),
+            ..EnvKnobs::default()
+        };
+        for (kind, checkpoint, qwen4_certified_wide) in cases {
+            assert!(Plan::EXACT.allows_dflash2(kind));
+            assert!(Plan::EXACT.allows_single_dflash2(kind));
+            for streams in 1..=4 {
+                for mode in [PrecisionMode::Auto, PrecisionMode::Exact] {
+                    // `--draft-model` always sets `no_mtp: true`, so native MTP never loads.
+                    let policy = load_policy::resolve_for_host(
+                        &LoadPolicyInput {
+                            entry: Entry::Batch { streams },
+                            precision: mode,
+                            mtp: false,
+                            no_mtp: true,
+                            glm_sparse_nax: false,
+                            comparison: false,
+                        },
+                        &checkpoint,
+                        &env_force_flash_mtp,
+                        256 << 30,
+                    );
+                    assert!(!policy.flash_mtp, "{kind:?} streams={streams} mode={mode:?}");
+                    assert_eq!(
+                        policy.load,
+                        load_policy::ModelLoad::Plain,
+                        "{kind:?} streams={streams} mode={mode:?}",
+                    );
+
+                    // With native MTP unloaded, external DFlash2 stays active across 1..=4 streams.
+                    assert_eq!(
+                        lane_plan(
+                            kind,
+                            mode,
+                            (8_192, 128),
+                            streams,
+                            false,
+                            true,
+                            false,
+                            false,
+                            || true,
+                            || true,
+                            || true,
+                        )
+                        .unwrap(),
+                        (Plan::EXACT, true),
+                        "{kind:?} streams={streams} mode={mode:?}",
+                    );
+
+                    // Certified multi-lane decode displaces external draft only when native MTP is loaded.
+                    let expected_if_mtp = if qwen4_certified_wide && streams >= 2 && mode == PrecisionMode::Auto {
+                        (Plan::C_VERIFY_NAX_QMV, false)
+                    } else {
+                        (Plan::EXACT, true)
+                    };
+                    assert_eq!(
+                        external_draft_plan(
+                            mode,
+                            kind,
+                            8_192,
+                            streams,
+                            true,
+                            true,
+                            || true,
+                            || true,
+                            Plan::EXACT,
+                        )
+                        .unwrap(),
+                        expected_if_mtp,
+                        "mtp-loaded {kind:?} streams={streams} mode={mode:?}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
