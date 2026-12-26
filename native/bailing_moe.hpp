@@ -359,6 +359,15 @@ inline bool bailing_affine_sorted_moe_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+struct AffineRowBand {
+    int first, last;
+};
+
+struct AffineBandBank {
+    int hidden, group, gate_bits, down_bits;
+    std::initializer_list<AffineRowBand> bands;
+};
+
 // Group-64 row bands measured on a 20-core GPU at 0 ULP with lower peak memory.
 inline bool affine_seg_moe_qualified(int d, int i, int rows, int bits) {
     const bool air = d == 2560 && i == 768;
@@ -395,6 +404,39 @@ inline bool affine_seg_moe_qualified(int d, int i, int rows, int gate_bits, int 
         (gate_bits == 3 && down_bits == 4);
 }
 
+// Each band has measured endpoints and a midpoint at 0 ULP.
+inline constexpr AffineBandBank affine_seg_measured_bands[] = {
+    {2560, 32, 2, 4, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {2560, 32, 3, 4, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}}},
+    {2560, 32, 3, 6, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {2560, 32, 4, 4, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {2560, 32, 4, 6, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {2560, 32, 5, 5, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {2560, 32, 6, 6, {{512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 2, 4, {{512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 3, 4, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 3, 6, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 4, 4, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 4, 6, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 5, 5, {{256, 512}, {512, 1024}, {1024, 2048}, {2048, 4096}, {4096, 8192}}},
+    {4096, 32, 6, 6, {{512, 1024}, {1024, 2048}}},
+};
+
+inline bool affine_seg_moe_qualified(int d, int i, int rows, int group,
+                                     int gate_bits, int down_bits) {
+    if (group == 64) return affine_seg_moe_qualified(d, i, rows, gate_bits, down_bits);
+    if (!((d == 2560 && i == 768) || (d == 4096 && i == 1280))) return false;
+    for (const auto& bank : affine_seg_measured_bands) {
+        if (bank.hidden == d && bank.group == group &&
+            bank.gate_bits == gate_bits && bank.down_bits == down_bits) {
+            return std::ranges::any_of(bank.bands, [rows](const AffineRowBand& band) {
+                return rows >= band.first && rows <= band.last;
+            });
+        }
+    }
+    return false;
+}
+
 inline std::optional<Array> affine_seg_moe(
     const Array& x, const ExpertBank3D& gate, const ExpertBank3D& up,
     const ExpertBank3D& down, const Array& ids, float limit, std::optional<Array>& inverse) {
@@ -411,9 +453,10 @@ inline std::optional<Array> affine_seg_moe(
     const gp::Packed u{up.weight, up.scales, up.biases};
     const gp::Packed w{down.weight, down.scales, down.biases};
     if (e != 512 || ids.ndim() != 2 || ids.shape(1) != 8 || ids.shape(0) != x.shape(0) ||
-        gs != 64 || up.group_size != gs || down.group_size != gs ||
+        up.group_size != gs || down.group_size != gs ||
         up.bits != bits ||
-        !affine_seg_moe_qualified(d, i, x.shape(0), bits, down.bits) || gp::gpu_cores() != 20 ||
+        !affine_seg_moe_qualified(d, i, x.shape(0), gs, bits, down.bits) ||
+        gp::gpu_cores() != 20 ||
         !gp::matches(g, e, i, d, x.dtype(), gs, bits) ||
         !gp::matches(u, e, i, d, x.dtype(), gs, bits) ||
         !gp::matches(w, e, d, i, x.dtype(), gs, down.bits)) {

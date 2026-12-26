@@ -5647,6 +5647,29 @@ void test_affine_decode_moe_qualification() {
     std::cout << "PASS test_affine_decode_moe_qualification\n";
 }
 
+ExpertBank3D measured_affine_bank(int out, int in, int bits, int group, unsigned seed) {
+    constexpr int experts = 512;
+    auto w = mx::random::bits({experts, out, in * bits / 32}, mx::random::key(seed));
+    const float levels = (1 << bits) - 1;
+    const float scale = 13.0f / (std::sqrt(float(in)) * levels);
+    auto s = mx::random::uniform(0.5f * scale, 1.5f * scale, {experts, out, in / group},
+                                 mx::bfloat16, mx::random::key(seed + 1));
+    auto b = mx::astype(s * (-0.5f * levels), mx::bfloat16);
+    mx::eval(w, s, b);
+    return ExpertBank3D::make_affine(w, s, b, bits, group);
+}
+
+Array measured_affine_ids(int rows) {
+    constexpr int experts = 512, topk = 8;
+    std::vector<uint32_t> routes(rows * topk);
+    for (int row = 0; row < rows; ++row) {
+        for (int pick = 0; pick < topk; ++pick) {
+            routes[row * topk + pick] = (7 * row + 13 * pick + row / 17) % experts;
+        }
+    }
+    return Array(routes.data(), {rows, topk}, mx::uint32);
+}
+
 void test_affine_decode_measured_banks() {
     if (mx::default_device() != mx::Device::gpu || glm_prefill_moe::gpu_cores() != 20) return;
     check(!affine_decode_bank_qualified(2560, 768, 3, 32, 4, 4, 6) &&
@@ -5660,27 +5683,19 @@ void test_affine_decode_measured_banks() {
     ScopedEnv decode("VESPERFORGE_BAILING_AFFINE_DECODE_MOE");
     ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
     fused.set("1");
-    constexpr int experts = 512, topk = 8;
-    const auto bank = [](int out, int in, int bits, int group, unsigned seed) {
-        auto w = mx::random::bits({experts, out, in * bits / 32}, mx::random::key(seed));
-        const float levels = (1 << bits) - 1;
-        const float scale = 13.0f / (std::sqrt(float(in)) * levels);
-        auto s = mx::random::uniform(0.5f * scale, 1.5f * scale, {experts, out, in / group},
-                                     mx::bfloat16, mx::random::key(seed + 1));
-        auto b = mx::astype(s * (-0.5f * levels), mx::bfloat16);
-        mx::eval(w, s, b);
-        return ExpertBank3D::make_affine(w, s, b, bits, group);
-    };
+    constexpr int topk = 8;
     const auto dispatches = [] {
         return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
     };
 
+    size_t anchors = 0;
     for (const auto& [d, group, bits, down_bits, widths] : affine_decode_measured_banks) {
+        anchors += widths.size();
         const int i = d == 2560 ? 768 : 1280;
         MoeLayerWeights w;
-        w.gate_bank = bank(i, d, bits, group, 17);
-        w.up_bank = bank(i, d, bits, group, 21);
-        w.down_bank = bank(d, i, down_bits, group, 25);
+        w.gate_bank = measured_affine_bank(i, d, bits, group, 17);
+        w.up_bank = measured_affine_bank(i, d, bits, group, 21);
+        w.down_bank = measured_affine_bank(d, i, down_bits, group, 25);
         mx::synchronize();
         for (const int rows : widths) {
             const auto shape = " D=" + std::to_string(d) + " M=" + std::to_string(rows) +
@@ -5689,13 +5704,7 @@ void test_affine_decode_measured_banks() {
             const auto padded = mx::random::uniform(-1.0f, 1.0f, {2 + rows * d},
                                                     mx::bfloat16, mx::random::key(172));
             const auto x = mx::reshape(mx::slice(padded, {2}, {2 + rows * d}), {rows, d});
-            std::vector<uint32_t> routes(rows * topk);
-            for (int row = 0; row < rows; ++row) {
-                for (int pick = 0; pick < topk; ++pick) {
-                    routes[row * topk + pick] = (7 * row + 13 * pick + row / 17) % experts;
-                }
-            }
-            const Array ids(routes.data(), {rows, topk}, mx::uint32);
+            const Array ids = measured_affine_ids(rows);
             mx::eval(x, ids);
             check(x.offset() == 4 && x.flags().row_contiguous,
                   "affine decode requires a four-byte-offset input" + shape);
@@ -5724,7 +5733,7 @@ void test_affine_decode_measured_banks() {
 
             if (rows == *widths.begin()) {
                 auto mismatch = w;
-                mismatch.down_bank = bank(d, i, down_bits, group == 64 ? 32 : 64, 25);
+                mismatch.down_bank = measured_affine_bank(d, i, down_bits, group == 64 ? 32 : 64, 25);
                 const auto mismatch_before = dispatches();
                 const auto fallback = moe_expert_project(x, mismatch, ids, 4.0f);
                 decode.set("0");
@@ -5736,7 +5745,83 @@ void test_affine_decode_measured_banks() {
         mx::synchronize();
         mx::clear_cache();
     }
+    check(anchors == 267, "affine decode must preserve every measured anchor");
     std::cout << "PASS test_affine_decode_measured_banks\n";
+}
+
+void test_grouped_affine_seg_moe() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
+        glm_prefill_moe::gpu_cores() != 20) return;
+    ScopedEnv seg("VESPERFORGE_BAILING_AFFINE_SEG_MOE");
+    ScopedEnv sorted("VESPERFORGE_BAILING_AFFINE_SORTED_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    sorted.set("1");
+    fused.set("1");
+    check(!affine_seg_moe_qualified(2560, 768, 8192, 32, 3, 4),
+          "grouped segmentation must preserve sorted gather at the failed high-row anchor");
+    constexpr int topk = 8;
+    for (const auto& [d, group, bits, down_bits, bands] : affine_seg_measured_bands) {
+        const int i = d == 2560 ? 768 : 1280;
+        MoeLayerWeights w;
+        w.gate_bank = measured_affine_bank(i, d, bits, group, 17);
+        w.up_bank = measured_affine_bank(i, d, bits, group, 21);
+        w.down_bank = measured_affine_bank(d, i, down_bits, group, 25);
+        std::set<int> tested;
+        for (const auto& [lo, hi] : bands) tested.insert({lo, (lo + hi) / 2, hi});
+        check(!affine_seg_moe_qualified(d, i, 255, group, bits, down_bits) &&
+              !affine_seg_moe_qualified(d, i, 8193, group, bits, down_bits),
+              "grouped segmentation must reject rows outside the measured envelope");
+        for (const int rows : tested) {
+            const auto shape = " D=" + std::to_string(d) + " M=" + std::to_string(rows) +
+                " group=" + std::to_string(group) + " bits=" + std::to_string(bits) +
+                "/" + std::to_string(down_bits);
+            const auto padded = mx::random::uniform(-1.0f, 1.0f, {2 + rows * d},
+                                                    mx::bfloat16, mx::random::key(172));
+            const auto x = mx::reshape(mx::slice(padded, {2}, {2 + rows * d}), {rows, d});
+            const Array ids = measured_affine_ids(rows);
+            const auto weights = mx::softmax(mx::random::uniform(-1.0f, 1.0f, {rows, topk},
+                                                                 mx::float32, mx::random::key(173)));
+            const auto shared = mx::zeros({rows, d}, mx::float32);
+            mx::eval(x, ids, weights, shared);
+            check(x.offset() == 4 && x.flags().row_contiguous,
+                  "grouped segmentation requires a four-byte-offset input" + shape);
+            const auto reduce = [&](const Array& input, const MoeLayerWeights& banks, bool segmented) {
+                const auto before = glm_prefill_moe::usage.route_sort_calls;
+                std::optional<Array> inverse;
+                const auto y = moe_expert_project(input, banks, ids, 4.0f, false, &inverse);
+                check(inverse && glm_prefill_moe::usage.route_sort_calls == before + segmented,
+                      "grouped segmentation must select the expected route sort" + shape);
+                return moe_weighted_sum_add(y, weights, shared, &*inverse);
+            };
+            seg.set("0");
+            const auto reference = reduce(x, w, false);
+            seg.set("1");
+            const auto actual = reduce(x, w, true);
+            check(bits_equal(actual, reference), "grouped segmentation must match sorted gather at 0 ULP" + shape);
+            if (rows == *tested.begin()) {
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                const float inf = std::numeric_limits<float>::infinity();
+                const auto poisoned = mx::concatenate(
+                    {mx::full({1, d}, nan, mx::bfloat16), mx::full({1, d}, inf, mx::bfloat16),
+                     mx::full({1, d}, -inf, mx::bfloat16), mx::slice(x, {3, 0}, {rows, d})}, 0);
+                const auto bad = reduce(poisoned, w, true);
+                check(mx::all(mx::isnan(mx::slice(bad, {0, 0}, {3, d}))).item<bool>() &&
+                      bits_equal(mx::slice(bad, {3, 0}, {rows, d}),
+                                 mx::slice(actual, {3, 0}, {rows, d})),
+                      "grouped segmentation must isolate non-finite input rows" + shape);
+
+                auto mismatched = w;
+                mismatched.down_bank = measured_affine_bank(d, i, down_bits, 64, 25);
+                const auto fallback = reduce(x, mismatched, false);
+                seg.set("0");
+                check(bits_equal(fallback, reduce(x, mismatched, false)),
+                      "mixed group sizes must fall back to sorted gather" + shape);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::cout << "PASS test_grouped_affine_seg_moe\n";
 }
 
 void test_affine_seg_moe_qualification() {
@@ -6564,6 +6649,7 @@ int main(int argc, char** argv) {
     test_affine_decode_measured_banks();
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
+    test_grouped_affine_seg_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
