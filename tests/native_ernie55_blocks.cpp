@@ -554,7 +554,9 @@ void test_latent_moe_mxfp4_decode() {
         check(bits_equal(fused, stock), "SiTU MXFP4 decode must match stock routes at 0 ULP");
     };
 
-    for (int rows : {1, 2, 4, 8, 16, 32, 64, 128}) {
+    // Cover the original widths and the endpoints and midpoints between them.
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32,
+                     33, 48, 63, 64, 65, 96, 127, 128}) {
         auto storage = make_bf16({rows * width + 2}, static_cast<uint32_t>(820 + rows), 0.5f);
         auto z = mx::reshape(mx::slice(storage, {2}, {rows * width + 2}), {rows, width});
         auto ids = make_ids(rows);
@@ -569,6 +571,15 @@ void test_latent_moe_mxfp4_decode() {
             if (expected) {
                 run(z, ids, exact);
             }
+        }
+    }
+
+    for (int rows : {0, 129}) {
+        auto outside_z = mx::zeros({rows, width}, mx::bfloat16);
+        auto outside_ids = mx::zeros({rows, 10}, mx::uint32);
+        for (bool exact : {false, true}) {
+            check(!latent_moe_mxfp4_decode_supported(outside_z, outside_ids, w, exact),
+                  "SiTU MXFP4 decode must reject rows outside the kernel range");
         }
     }
 

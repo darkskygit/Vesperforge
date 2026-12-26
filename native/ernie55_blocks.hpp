@@ -3038,8 +3038,7 @@ inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
 
     // Only widths with paired wins in both orders enter this path.
     const int rows = z.shape(0);
-    if (rows != 2 && rows != 4 && rows != 16 && rows != 32 && rows != 64 && rows != 128 &&
-        rows != (exact_lanes ? 8 : 1)) {
+    if (rows < 1 || rows > 128 || rows == (exact_lanes ? 1 : 8)) {
         return false;
     }
     const auto supported = [](const Mxfp4ExpertBank3D& bank) {
