@@ -2278,6 +2278,18 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
             mtp_lane_indices.push_back(i);
             sess.set_last_target_hiddens(std::move(last_h));
         }
+
+        if (!tr.external_taps.empty() && sess.has_external_taps()) {
+            std::vector<Array> lane_ext;
+            lane_ext.reserve(tr.external_taps.size());
+            for (const auto& target : tr.external_taps) {
+                if (target.ndim() != 2) {
+                    throw std::logic_error("missing captured external tap hidden state");
+                }
+                lane_ext.push_back(lane_prefix(target));
+            }
+            sess.set_last_external_taps(std::move(lane_ext));
+        }
     }
 
     if (!mtp_sessions.empty()) {

@@ -2919,10 +2919,6 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
                 [&](const auto& lane) { return lane.session == &*state->inkling2; })) {
                 throw std::invalid_argument("invalid Inkling 2 prefill lane");
             }
-            if (segments.size() > 1 && state->inkling2_dflash2) {
-                state->inkling2_dflash2->invalidate();
-                state->inkling2->clear_external_taps();
-            }
             const std::span<const uint32_t> ids{segment.tokens, segment.rows};
             inkling2_validate(*state, ids, segment.positions, 3);
             start_positions.push_back(state->inkling2->position());
@@ -2933,7 +2929,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         const auto logits = inkling2::forward_prefill_cohort(*model.inkling2, lanes, plan);
         for (size_t i = 0; i < segments.size(); ++i) {
             auto* state = static_cast<Session*>(segments[i].session);
-            if (segments.size() == 1 && state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
+            if (state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
                 int valid_tail = 0;
                 auto ext_taps = state->inkling2->take_external_taps(&valid_tail);
                 state->inkling2_dflash2->commit_taps(
@@ -3226,10 +3222,6 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
             std::find(sessions.begin(), sessions.end(), &*state->inkling2) != sessions.end()) {
             throw std::invalid_argument("invalid Inkling 2 decode lane");
         }
-        if (lanes.size() > 1 && state->inkling2_dflash2) {
-            state->inkling2_dflash2->invalidate();
-            state->inkling2->clear_external_taps();
-        }
         inkling2_validate(*state, {&lane.token, 1}, &lane.position, 1);
         start_positions[i] = state->inkling2->position();
         sessions.push_back(&*state->inkling2);
@@ -3238,7 +3230,7 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto* state = lanes[i].session;
-        if (lanes.size() == 1 && state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
+        if (state->inkling2_dflash2 && state->inkling2_dflash2->valid) {
             int valid_tail = 0;
             auto ext_taps = state->inkling2->take_external_taps(&valid_tail);
             state->inkling2_dflash2->commit_taps(
@@ -5850,6 +5842,431 @@ void verify_flash_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
             df.clear_pending();
             out.next_armed = false;
         }
+    }
+}
+
+void verify_inkling2_dflash2_lanes(std::span<const DFlash2BatchLane> lanes,
+                                   std::span<DFlash2BatchStep> steps) {
+    constexpr size_t max_lanes = 4;
+    const size_t width = lanes.size();
+    if (width == 0 || width > max_lanes || steps.size() != width || !lanes.front().session) {
+        throw std::invalid_argument("Inkling2 DFlash2 batch requires 1 to 4 lanes");
+    }
+    const auto& model = lanes.front().session->model;
+    if (!model.inkling2 || !model.dflash2_model || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Inkling2 DFlash2 batch verification requires Inkling-2 on GPU");
+    }
+    const auto& ink_model = *model.inkling2;
+    const auto& dmodel = *model.dflash2_model;
+    const auto& dcfg = dmodel.config;
+    const auto valid_vocab = static_cast<uint32_t>(dcfg.effective_valid_vocab_size());
+
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (!lane.session || &lane.session->model != &model ||
+            std::any_of(lanes.begin(), lanes.begin() + n,
+                        [&](const DFlash2BatchLane& earlier) { return earlier.session == lane.session; })) {
+            throw std::invalid_argument("invalid or repeated Inkling2 DFlash2 lane");
+        }
+        if (lane.position < 0 || lane.remaining_budget < 2 || lane.tok0 >= valid_vocab) {
+            throw std::invalid_argument("invalid Inkling2 DFlash2 lane position, budget, or token");
+        }
+        validate_dflash2_sampling(lane.sample, false);
+        if (lane.sample.temperature > 0.0f) {
+            throw std::invalid_argument("Inkling-2 DFlash2 supports greedy exact decoding only");
+        }
+        auto& sess = *lane.session;
+        if (!sess.inkling2 || !sess.inkling2_dflash2 || !sess.inkling2_dflash2->valid ||
+            sess.inkling2_dflash2->model.get() != model.dflash2_model.get()) {
+            throw std::logic_error("Inkling2 DFlash2 verification needs an active session");
+        }
+        if (sess.inkling2->position() != lane.position) {
+            throw std::invalid_argument("Inkling2 DFlash2 position mismatch");
+        }
+    }
+
+    auto run_serial = [&] {
+        for (size_t n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            auto& sess = *lane.session;
+            auto& out = steps[n];
+            out = {};
+            std::vector<uint32_t> committed;
+            bool next_armed = false;
+            try {
+                sess.inkling2_dflash2->verify_step(
+                    ink_model, *sess.inkling2, sess.history_copy,
+                    lane.tok0, lane.position, static_cast<int>(lane.remaining_budget),
+                    sess.context_len, sess.stop_ids, committed, &next_armed);
+            } catch (const std::runtime_error& err) {
+                if (std::string_view(err.what()).find("non-finite") != std::string_view::npos) {
+                    if (sess.inkling2_dflash2) sess.inkling2_dflash2->invalidate();
+                    if (sess.inkling2) sess.inkling2->clear_external_taps();
+                    if (sess.history_copy) sess.history_copy->restart(0);
+                    out.nonfinite = true;
+                    continue;
+                }
+                throw;
+            }
+            const size_t count = std::min(committed.size(), static_cast<size_t>(flash_mtp::max_verify_rows));
+            std::copy_n(committed.begin(), count, out.tokens);
+            out.count = static_cast<uint32_t>(count);
+            out.stopped = count > 0 && sess.stops(committed[count - 1]);
+            out.next_armed = next_armed;
+        }
+    };
+
+    if (width == 1 || !inkling2_dflash2_batch_enabled()) {
+        run_serial();
+        return;
+    }
+
+    struct DraftCursor {
+        int write_cursor;
+        int valid_count;
+        int next_pos;
+        std::vector<int> ring_positions;
+    };
+
+    std::array<inkling2::StepMark, max_lanes> trunk_before{};
+    std::array<DraftCursor, max_lanes> saved_cursors{};
+    std::array<dflash2::DFlash2Proposal, max_lanes> saved_pending_draft{};
+    std::array<int32_t, max_lanes> saved_pending_pos{};
+    std::array<Inkling2DFlash2Session::Stats, max_lanes> saved_stats{};
+    std::array<flash_dflash2::FlashDFlash2Sentinel, max_lanes> saved_sentinel{};
+    std::array<bool, max_lanes> saved_valid{};
+    std::array<HistoryCopyStats, max_lanes> saved_copy_stats{};
+
+    for (size_t n = 0; n < width; ++n) {
+        auto& sess = *lanes[n].session;
+        auto& df = *sess.inkling2_dflash2;
+        trunk_before[n] = sess.inkling2->capture_step_mark();
+        saved_cursors[n] = DraftCursor{
+            df.state.write_cursor, df.state.valid_count, df.state.next_pos, df.state.ring_positions};
+        saved_pending_draft[n] = df.pending_draft;
+        saved_pending_pos[n] = df.pending_position;
+        saved_stats[n] = df.stats;
+        saved_sentinel[n] = df.sentinel;
+        saved_valid[n] = df.valid;
+        if (sess.history_copy) {
+            saved_copy_stats[n] = sess.history_copy->stats;
+        }
+    }
+
+    const auto rollback_all = [&] {
+        for (size_t n = 0; n < width; ++n) {
+            auto& sess = *lanes[n].session;
+            sess.inkling2->restore_step_mark(trunk_before[n]);
+            if (sess.inkling2_dflash2) {
+                auto& df = *sess.inkling2_dflash2;
+                df.state.write_cursor = saved_cursors[n].write_cursor;
+                df.state.valid_count = saved_cursors[n].valid_count;
+                df.state.next_pos = saved_cursors[n].next_pos;
+                df.state.ring_positions = saved_cursors[n].ring_positions;
+                df.pending_draft = saved_pending_draft[n];
+                df.pending_position = saved_pending_pos[n];
+                df.stats = saved_stats[n];
+                df.sentinel = saved_sentinel[n];
+                df.valid = saved_valid[n];
+            }
+            if (sess.history_copy) {
+                sess.history_copy->restart(lanes[n].position);
+                sess.history_copy->stats = saved_copy_stats[n];
+            }
+        }
+    };
+
+    const int cohort_draft_cap = std::max(0, (16 / static_cast<int>(width)) - 1);
+    std::array<std::array<int32_t, dsv41::MAX_COPY_BATCH_EMIT>, max_lanes> lane_tokens{};
+    std::array<int, max_lanes> lane_rows{};
+    std::array<bool, max_lanes> lane_from_copy{};
+    std::array<bool, max_lanes> lane_sentinel_allowed{};
+    std::array<bool, max_lanes> lane_keep_draft_active{};
+    std::array<int, max_lanes> lane_eff_row_limit{};
+    std::vector<size_t> pre_propose_indices;
+    std::vector<Inkling2DFlash2BatchDriver::PreProposeItem> pre_propose_items;
+    pre_propose_indices.reserve(width);
+    pre_propose_items.reserve(width);
+
+    const auto embed_fn = [&](std::span<const int32_t> blk_ids) {
+        return inkling2::embed_tokens_norm(ink_model, blk_ids);
+    };
+    const auto lm_head_fn = [&](const Array& h_prop) {
+        return inkling2::compute_raw_logits(h_prop, ink_model, true);
+    };
+
+    try {
+        for (size_t n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            auto& sess = *lane.session;
+            auto& df = *sess.inkling2_dflash2;
+            lane_tokens[n][0] = static_cast<int32_t>(lane.tok0);
+            lane_rows[n] = 1;
+            lane_from_copy[n] = false;
+            lane_sentinel_allowed[n] = true;
+            lane_keep_draft_active[n] = true;
+
+            if (lane.position + 1 > dcfg.max_position_embeddings) {
+                lane_keep_draft_active[n] = false;
+                continue;
+            }
+            const int capacity_rows = sess.context_len > 0
+                ? sess.context_len
+                : ink_model.config.max_position_embeddings;
+            const int row_limit = std::min({
+                static_cast<int>(lane.remaining_budget) - 1,
+                capacity_rows - lane.position - 1,
+                ink_model.config.swa_ring_slack - 1,
+                dsv41::MAX_COPY_BATCH_EMIT - 1,
+            });
+            const auto is_stop = [&](uint32_t tok) { return sess.stops(tok); };
+            int copied = 0;
+            if (sess.history_copy && copy_draft_enabled() && row_limit > 0 && cohort_draft_cap > 0) {
+                const int copy_cap = std::min({
+                    row_limit,
+                    inkling2::inkling2_copy_cap(lane.position, static_cast<int>(width)),
+                    cohort_draft_cap,
+                });
+                if (copy_cap > 0) {
+                    copied = sess.history_copy->propose(
+                        lane.tok0, lane.position, copy_cap,
+                        std::span{lane_tokens[n]}.subspan(1), is_stop);
+                }
+            }
+            if (copied > 0) {
+                lane_from_copy[n] = true;
+                lane_rows[n] = 1 + copied;
+                continue;
+            }
+
+            const bool sentinel_allowed = df.sentinel.should_use_draft();
+            lane_sentinel_allowed[n] = sentinel_allowed;
+            const int draft_pos_limit = std::max(0, dcfg.max_position_embeddings - lane.position - 1);
+            const int effective_row_limit = std::min({
+                row_limit,
+                draft_pos_limit,
+                inkling2::inkling2_dspark_pos_cap(lane.position, static_cast<int>(width)),
+                cohort_draft_cap,
+            });
+            lane_eff_row_limit[n] = effective_row_limit;
+            if (sentinel_allowed && !df.has_pending_draft(lane.position) &&
+                effective_row_limit > 0 && !is_stop(lane.tok0) &&
+                lane.position + dcfg.block_size <= dcfg.max_position_embeddings) {
+                pre_propose_indices.push_back(n);
+                pre_propose_items.push_back({&df.state, lane.tok0, lane.position});
+            }
+        }
+
+        Inkling2DFlash2BatchDriver driver(dmodel);
+        if (!pre_propose_items.empty()) {
+            auto pre_proposals = driver.propose_batch(
+                pre_propose_items, embed_fn, lm_head_fn, /*exact_lanes=*/true);
+            for (size_t k = 0; k < pre_propose_indices.size(); ++k) {
+                const size_t n = pre_propose_indices[k];
+                auto& df = *lanes[n].session->inkling2_dflash2;
+                df.pending_draft = std::move(pre_proposals[k]);
+                df.pending_position = lanes[n].position;
+                ++df.stats.propose_calls;
+            }
+        }
+
+        for (size_t n = 0; n < width; ++n) {
+            if (lane_from_copy[n] || !lane_keep_draft_active[n]) {
+                continue;
+            }
+            const auto& lane = lanes[n];
+            auto& df = *lane.session->inkling2_dflash2;
+            const bool sentinel_allowed = lane_sentinel_allowed[n];
+            int valid_drafts = 0;
+            if (sentinel_allowed && df.pending_position == lane.position) {
+                while (valid_drafts < static_cast<int>(df.pending_draft.draft_tokens.size()) &&
+                       df.pending_draft.draft_tokens[static_cast<size_t>(valid_drafts)] < valid_vocab) {
+                    ++valid_drafts;
+                }
+            }
+            const int rows = (sentinel_allowed && df.pending_position == lane.position &&
+                              valid_drafts > 0 && lane_eff_row_limit[n] > 0)
+                ? std::min({dcfg.block_size, valid_drafts + 1, lane_eff_row_limit[n] + 1})
+                : 1;
+            if (rows < 2) {
+                lane_rows[n] = 1;
+                lane_keep_draft_active[n] = lane.position + dcfg.block_size <= dcfg.max_position_embeddings;
+            } else {
+                lane_rows[n] = rows;
+                for (int r = 1; r < rows; ++r) {
+                    lane_tokens[n][static_cast<size_t>(r)] =
+                        static_cast<int32_t>(df.pending_draft.draft_tokens[static_cast<size_t>(r - 1)]);
+                }
+            }
+        }
+
+        // Phase 2: Single batched 48-visit Inkling-2 trunk verification across all W lanes.
+        std::vector<inkling2::PrefillLane> verify_lanes;
+        std::vector<std::span<const uint32_t>> per_lane_stops;
+        verify_lanes.reserve(width);
+        per_lane_stops.reserve(width);
+        for (size_t n = 0; n < width; ++n) {
+            auto& sess = *lanes[n].session;
+            verify_lanes.push_back({&*sess.inkling2,
+                                    {lane_tokens[n].data(), static_cast<size_t>(lane_rows[n])}});
+            per_lane_stops.push_back(sess.stop_ids);
+        }
+
+        std::vector<inkling2::MtpVerifyResult> verify_results(width);
+        std::array<bool, max_lanes> lane_nonfinite{};
+        try {
+            verify_results = inkling2::forward_mtp_verify_batch(
+                ink_model, verify_lanes, precision::exact, {}, per_lane_stops);
+        } catch (const std::runtime_error& err) {
+            if (std::string_view(err.what()).find("non-finite") == std::string_view::npos) {
+                throw;
+            }
+            // Isolate non-finite lanes without contaminating healthy lanes.
+            for (size_t n = 0; n < width; ++n) {
+                try {
+                    auto single = inkling2::forward_mtp_verify_batch(
+                        ink_model, std::span<const inkling2::PrefillLane>(&verify_lanes[n], 1),
+                        precision::exact, per_lane_stops[n]);
+                    verify_results[n] = std::move(single[0]);
+                } catch (const std::runtime_error& lane_err) {
+                    if (std::string_view(lane_err.what()).find("non-finite") == std::string_view::npos) {
+                        throw;
+                    }
+                    lane_nonfinite[n] = true;
+                }
+            }
+        }
+
+        // Phase 3: Batched DFlash2 context commit + next-step proposal.
+        std::array<std::vector<Array>, max_lanes> ext_taps{};
+        std::array<int, max_lanes> ext_valid_tail{};
+        std::array<flash_dflash2::FlashDFlash2Sentinel, max_lanes> predicted_sentinels{};
+        std::vector<Inkling2DFlash2BatchDriver::LaneInput> driver_inputs(width);
+
+        for (size_t n = 0; n < width; ++n) {
+            auto& sess = *lanes[n].session;
+            auto& df = *sess.inkling2_dflash2;
+            auto& in = driver_inputs[n];
+            if (lane_nonfinite[n]) {
+                in.nonfinite = true;
+                continue;
+            }
+            const auto& vr = verify_results[n];
+            const int kept = vr.kept_inputs;
+            const uint32_t next_anchor = static_cast<uint32_t>(vr.emitted.back());
+            auto predicted = df.sentinel;
+            if (lane_from_copy[n]) {
+                // HistoryCopy steps do not alter DFlash2 sentinel stats.
+            } else if (lane_rows[n] >= 2) {
+                predicted.observe_step(kept);
+            } else if (!lane_sentinel_allowed[n] && predicted.disabled) {
+                predicted.observe_plain_decode(1);
+            }
+            predicted_sentinels[n] = predicted;
+
+            if (lane_keep_draft_active[n]) {
+                ext_taps[n] = sess.inkling2->take_external_taps(&ext_valid_tail[n]);
+            }
+
+            in.state = &df.state;
+            in.captured_taps = ext_taps[n];
+            in.committed_count = kept;
+            in.valid_tail_start = ext_valid_tail[n];
+            in.position = lanes[n].position;
+            in.next_anchor = next_anchor;
+            in.remaining_budget = static_cast<int>(lanes[n].remaining_budget);
+            in.stopped = sess.stops(next_anchor);
+            in.nonfinite = false;
+            in.commit_taps = lane_keep_draft_active[n];
+            in.allow_draft = !sess.history_copy.has_value() && lane_keep_draft_active[n] &&
+                             predicted.should_use_draft();
+        }
+
+        std::vector<Array> deferred_eval;
+        auto outcomes = driver.commit_and_propose(
+            driver_inputs, embed_fn, lm_head_fn, deferred_eval, /*exact_lanes=*/true);
+
+        // Phase 4: Finalize per-lane state, stats, history_copy, and output steps.
+        for (size_t n = 0; n < width; ++n) {
+            auto& sess = *lanes[n].session;
+            auto& df = *sess.inkling2_dflash2;
+            auto& out = steps[n];
+            out = {};
+            if (lane_nonfinite[n]) {
+                df.invalidate();
+                sess.inkling2->clear_external_taps();
+                if (sess.history_copy) {
+                    sess.history_copy->restart(0);
+                }
+                out.nonfinite = true;
+                continue;
+            }
+            const auto& vr = verify_results[n];
+            const int kept = vr.kept_inputs;
+            const size_t count = std::min(vr.emitted.size(), static_cast<size_t>(flash_mtp::max_verify_rows));
+            for (size_t k = 0; k < count; ++k) {
+                out.tokens[k] = static_cast<uint32_t>(vr.emitted[k]);
+            }
+            out.count = static_cast<uint32_t>(count);
+            out.stopped = count > 0 && sess.stops(out.tokens[count - 1]);
+
+            if (outcomes[n].invalidated) {
+                df.invalidate();
+                sess.inkling2->clear_external_taps();
+            }
+
+            if (lane_from_copy[n]) {
+                if (sess.history_copy) {
+                    const int copied = lane_rows[n] - 1;
+                    sess.history_copy->settle(copied, copied, vr.accepted_drafts);
+                    std::array<uint32_t, dsv41::MAX_COPY_BATCH_EMIT> kept_inputs{};
+                    for (int i = 0; i < kept; ++i) {
+                        kept_inputs[static_cast<size_t>(i)] =
+                            static_cast<uint32_t>(lane_tokens[n][static_cast<size_t>(i)]);
+                    }
+                    sess.history_copy->append({kept_inputs.data(), static_cast<size_t>(kept)});
+                    sess.history_copy->stats.committed += static_cast<uint64_t>(kept);
+                }
+            } else if (lane_rows[n] >= 2) {
+                const int drafted = lane_rows[n] - 1;
+                ++df.stats.verify_steps;
+                df.stats.draft_tokens += static_cast<uint64_t>(drafted);
+                df.stats.accepted += static_cast<uint64_t>(vr.accepted_drafts);
+                df.stats.committed += static_cast<uint64_t>(kept);
+                if (sess.history_copy) {
+                    sess.history_copy->settle(0, drafted, vr.accepted_drafts);
+                    std::array<uint32_t, dsv41::MAX_COPY_BATCH_EMIT> kept_inputs{};
+                    for (int i = 0; i < kept; ++i) {
+                        kept_inputs[static_cast<size_t>(i)] =
+                            static_cast<uint32_t>(lane_tokens[n][static_cast<size_t>(i)]);
+                    }
+                    sess.history_copy->append({kept_inputs.data(), static_cast<size_t>(kept)});
+                }
+            } else {
+                if (!lane_sentinel_allowed[n]) {
+                    ++df.stats.sentinel_disabled_steps;
+                }
+                ++df.stats.committed;
+                if (sess.history_copy) {
+                    sess.history_copy->append({&lanes[n].tok0, 1});
+                }
+            }
+            df.sentinel = predicted_sentinels[n];
+            if (!outcomes[n].next_draft.empty() && df.valid) {
+                df.pending_draft.draft_tokens = std::move(outcomes[n].next_draft);
+                df.pending_position = lanes[n].position + kept;
+                if (outcomes[n].proposed_by_dflash) {
+                    ++df.stats.propose_calls;
+                }
+                out.next_armed = true;
+            } else {
+                df.clear_pending();
+                out.next_armed = false;
+            }
+        }
+    } catch (...) {
+        rollback_all();
+        throw;
     }
 }
 
@@ -12210,6 +12627,23 @@ extern "C" int vf_text_dflash2_verify_flash_batch(
         vf::precision::Scope scope(vf::call_context(model, plan,
                                                     vf::precision::Phase::decode, nullptr, 0));
         vf::verify_flash_dflash2_lanes({lanes, count}, {steps, count});
+    });
+}
+
+extern "C" int vf_text_dflash2_verify_inkling2_batch(
+    const vf::DFlash2BatchLane* lanes, size_t count, uint32_t plan, vf::DFlash2BatchStep* steps,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || !steps || count == 0 || count > 4 || !lanes[0].session) {
+            throw std::invalid_argument("invalid Inkling2 DFlash2 batch arguments");
+        }
+        const auto* model = &lanes[0].session->model;
+        if (plan != vf::precision::exact) {
+            throw std::invalid_argument("unsupported precision plan for Inkling2 DFlash2 verification");
+        }
+        vf::precision::Scope scope(vf::call_context(model, plan,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::verify_inkling2_dflash2_lanes({lanes, count}, {steps, count});
     });
 }
 

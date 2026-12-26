@@ -14,13 +14,21 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace vf {
+
+// Set VESPERFORGE_INKLING2_DFLASH2_BATCH=0 to select the per-lane Inkling-2 DFlash2 verify path.
+inline bool inkling2_dflash2_batch_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_INKLING2_DFLASH2_BATCH");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
 
 struct Inkling2DFlash2Session {
     using Stats = flash_dflash2::FlashDFlash2Session::Stats;
@@ -410,6 +418,331 @@ struct Inkling2DFlash2Session {
             }
         }
     }
+};
+
+// Cross-lane batch driver for Inkling-2 external DFlash2 commit and proposal.
+// Reuses DFlash2Model::commit_context_batch and propose_blocks_with_embeddings_batch
+// with full cursor-level transactional rollback on any exception.
+class Inkling2DFlash2BatchDriver {
+public:
+    struct PreProposeItem {
+        dflash2::DFlash2State* state = nullptr;
+        uint32_t anchor_token = 0;
+        int32_t position = 0;
+    };
+
+    struct LaneInput {
+        dflash2::DFlash2State* state = nullptr;
+        std::span<const dflash2::Array> captured_taps{};
+        int committed_count = 0;
+        int valid_tail_start = 0;
+        int32_t position = 0;
+        uint32_t next_anchor = 0;
+        int remaining_budget = 0;
+        bool stopped = false;
+        bool nonfinite = false;
+        bool commit_taps = true;
+        bool allow_draft = false;
+    };
+
+    struct LaneOutcome {
+        std::vector<uint32_t> next_draft;
+        bool proposed_by_dflash = false;
+        bool invalidated = false;
+    };
+
+    struct BatchStats {
+        uint64_t commit_batch_calls = 0;
+        uint64_t propose_batch_calls = 0;
+        uint64_t lm_head_calls = 0;
+    };
+
+    explicit Inkling2DFlash2BatchDriver(const dflash2::DFlash2Model& draft) : draft_(draft) {}
+
+    template <class EmbedFn, class LmHeadFn>
+    std::vector<dflash2::DFlash2Proposal> propose_batch(
+        std::span<const PreProposeItem> items,
+        EmbedFn&& embed_fn,
+        LmHeadFn&& lm_head_fn,
+        bool exact_lanes = true,
+        BatchStats* stats = nullptr) const {
+        using namespace dflash2;
+        const size_t width = items.size();
+        std::vector<DFlash2Proposal> out(width);
+        if (width == 0) {
+            return out;
+        }
+        const auto& cfg = draft_.config;
+        const int D = cfg.hidden_size;
+        const int B = cfg.block_size;
+        const auto valid_vocab = static_cast<uint32_t>(cfg.effective_valid_vocab_size());
+        for (size_t i = 0; i < width; ++i) {
+            if (!items[i].state) {
+                throw std::invalid_argument("Inkling2DFlash2BatchDriver: null DFlash2State");
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (items[j].state == items[i].state) {
+                    throw std::invalid_argument("Inkling2DFlash2BatchDriver: duplicate DFlash2State");
+                }
+            }
+            if (items[i].position < 0 || items[i].position + B > cfg.max_position_embeddings ||
+                items[i].anchor_token >= valid_vocab) {
+                throw std::invalid_argument("Inkling2DFlash2BatchDriver: invalid pre-propose item");
+            }
+        }
+        auto wrapped_lm_head = [&](const Array& h_prop) {
+            if (stats) ++stats->lm_head_calls;
+            return lm_head_fn(h_prop);
+        };
+        std::vector<Array> deferred_eval;
+        if (width >= 2 && batch_propose_enabled()) {
+            std::vector<int32_t> all_blk_ids(width * static_cast<size_t>(B), cfg.mask_token_id);
+            for (size_t w = 0; w < width; ++w) {
+                all_blk_ids[w * static_cast<size_t>(B)] = static_cast<int32_t>(items[w].anchor_token);
+            }
+            Array all_blk_embeds = embed_fn(std::span<const int32_t>(all_blk_ids));
+            std::vector<DFlash2Model::ProposeItem> propose_items;
+            propose_items.reserve(width);
+            for (size_t w = 0; w < width; ++w) {
+                Array emb_w = mx::slice(all_blk_embeds,
+                                        {static_cast<int>(w) * B, 0},
+                                        {static_cast<int>(w + 1) * B, D});
+                propose_items.push_back(DFlash2Model::ProposeItem{
+                    items[w].state, items[w].anchor_token, std::move(emb_w), {}, items[w].position});
+            }
+            if (stats) ++stats->propose_batch_calls;
+            out = draft_.propose_blocks_with_embeddings_batch(
+                propose_items, wrapped_lm_head, deferred_eval, exact_lanes);
+        } else {
+            for (size_t w = 0; w < width; ++w) {
+                std::vector<int32_t> blk_ids(static_cast<size_t>(B), cfg.mask_token_id);
+                blk_ids[0] = static_cast<int32_t>(items[w].anchor_token);
+                Array blk_embeds = embed_fn(std::span<const int32_t>(blk_ids));
+                out[w] = draft_.propose_block_with_embeddings(
+                    *items[w].state, items[w].anchor_token, blk_embeds, wrapped_lm_head,
+                    {}, items[w].position, deferred_eval);
+            }
+        }
+        if (!deferred_eval.empty()) {
+            mx::eval(std::move(deferred_eval));
+        }
+        return out;
+    }
+
+    template <class EmbedFn, class LmHeadFn>
+    std::vector<LaneOutcome> commit_and_propose(
+        std::span<const LaneInput> lanes,
+        EmbedFn&& embed_fn,
+        LmHeadFn&& lm_head_fn,
+        std::vector<dflash2::Array>& deferred_eval,
+        bool exact_lanes = true,
+        BatchStats* stats = nullptr) const {
+        using namespace dflash2;
+        const size_t width = lanes.size();
+        std::vector<LaneOutcome> outcomes(width);
+        if (width == 0) {
+            return outcomes;
+        }
+        const auto& cfg = draft_.config;
+        const int D = cfg.hidden_size;
+        const int B = cfg.block_size;
+        const auto valid_vocab = static_cast<uint32_t>(cfg.effective_valid_vocab_size());
+        const size_t expected_taps = cfg.target_layer_ids.size();
+
+        struct DraftCursor {
+            int write_cursor;
+            int valid_count;
+            int next_pos;
+            std::vector<int> ring_positions;
+        };
+        std::vector<std::optional<DFlash2State>> drafts(width);
+        std::vector<std::optional<DraftCursor>> cursors(width);
+        std::vector<size_t> finite_lanes;
+        finite_lanes.reserve(width);
+
+        for (size_t n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            if (lane.nonfinite) {
+                continue;
+            }
+            if (!lane.state) {
+                throw std::invalid_argument("Inkling2DFlash2BatchDriver: null DFlash2State");
+            }
+            for (size_t prev : finite_lanes) {
+                if (lanes[prev].state == lane.state) {
+                    throw std::invalid_argument("Inkling2DFlash2BatchDriver: duplicate DFlash2State");
+                }
+            }
+            if (lane.committed_count < 1) {
+                throw std::invalid_argument("Inkling2DFlash2BatchDriver: invalid committed_count");
+            }
+            if (lane.commit_taps && !lane.captured_taps.empty() &&
+                lane.captured_taps.size() != expected_taps) {
+                throw std::invalid_argument("Inkling2DFlash2BatchDriver: captured tap slot count mismatch");
+            }
+            finite_lanes.push_back(n);
+        }
+
+        for (size_t n : finite_lanes) {
+            auto& st = *lanes[n].state;
+            cursors[n] = DraftCursor{st.write_cursor, st.valid_count, st.next_pos, st.ring_positions};
+            drafts[n].emplace(std::move(st));
+        }
+
+        try {
+            // 1. Build per-lane committed tap slices and batch commit_context.
+            std::vector<DFlash2Model::CommitItem> commit_items;
+            commit_items.reserve(finite_lanes.size());
+            for (size_t n : finite_lanes) {
+                const auto& lane = lanes[n];
+                const int count = lane.committed_count;
+                if (!lane.commit_taps) {
+                    outcomes[n].invalidated = true;
+                    continue;
+                }
+                if (lane.position < 0 || lane.position + count > cfg.max_position_embeddings) {
+                    outcomes[n].invalidated = true;
+                    continue;
+                }
+                if (lane.captured_taps.empty()) {
+                    continue;
+                }
+                int take_begin = std::max(0, count - cfg.sliding_window);
+                take_begin = std::max(take_begin, std::clamp(lane.valid_tail_start, 0, count));
+                if (take_begin >= count) {
+                    continue;
+                }
+                std::vector<Array> per_slot;
+                per_slot.reserve(expected_taps);
+                for (const auto& arr : lane.captured_taps) {
+                    if (arr.ndim() != 2 || arr.shape(0) < count || arr.shape(1) != D) {
+                        throw std::runtime_error(
+                            "Inkling2DFlash2BatchDriver: captured tap tensor shape mismatch");
+                    }
+                    Array slice = (take_begin > 0 || arr.shape(0) != count)
+                        ? mx::slice(arr, {take_begin, 0}, {count, D})
+                        : arr;
+                    if (slice.dtype() != mx::bfloat16) {
+                        slice = mx::astype(std::move(slice), mx::bfloat16);
+                    }
+                    if (!slice.flags().row_contiguous) {
+                        slice = mx::contiguous(std::move(slice));
+                    }
+                    per_slot.push_back(std::move(slice));
+                }
+                Array tap_concat = (per_slot.size() == 1)
+                    ? std::move(per_slot[0])
+                    : mx::concatenate(std::move(per_slot), -1);
+                const int kept_taps = count - take_begin;
+                std::vector<int> tap_positions(static_cast<size_t>(kept_taps));
+                for (int r = 0; r < kept_taps; ++r) {
+                    tap_positions[static_cast<size_t>(r)] = lane.position + take_begin + r;
+                }
+                commit_items.push_back(DFlash2Model::CommitItem{
+                    &*drafts[n], std::move(tap_concat), std::move(tap_positions)});
+            }
+
+            if (commit_items.size() >= 2 && batch_propose_enabled()) {
+                if (stats) ++stats->commit_batch_calls;
+                draft_.commit_context_batch(commit_items, &deferred_eval, exact_lanes);
+            } else {
+                for (const auto& item : commit_items) {
+                    draft_.commit_context(*item.state, item.tap_concat, item.positions, &deferred_eval);
+                }
+            }
+            commit_items.clear();
+
+            // 2. Collect lanes eligible for next-step DFlash2 proposal.
+            std::vector<size_t> propose_lanes;
+            propose_lanes.reserve(finite_lanes.size());
+            for (size_t n : finite_lanes) {
+                const auto& lane = lanes[n];
+                if (outcomes[n].invalidated || !lane.allow_draft || lane.stopped) {
+                    continue;
+                }
+                const int count = lane.committed_count;
+                const int next_rem = lane.remaining_budget - count;
+                if (next_rem <= 0 || lane.next_anchor >= valid_vocab) {
+                    continue;
+                }
+                if (lane.position + count + B <= cfg.max_position_embeddings) {
+                    propose_lanes.push_back(n);
+                }
+            }
+
+            // 3. Propose next draft blocks (batched when >= 2 lanes propose).
+            auto wrapped_lm_head = [&](const Array& h_prop) {
+                if (stats) ++stats->lm_head_calls;
+                return lm_head_fn(h_prop);
+            };
+            if (propose_lanes.size() >= 2 && batch_propose_enabled()) {
+                const int W_p = static_cast<int>(propose_lanes.size());
+                std::vector<int32_t> all_blk_ids(static_cast<size_t>(W_p) * static_cast<size_t>(B),
+                                                 cfg.mask_token_id);
+                for (int w = 0; w < W_p; ++w) {
+                    all_blk_ids[static_cast<size_t>(w) * static_cast<size_t>(B)] =
+                        static_cast<int32_t>(lanes[propose_lanes[static_cast<size_t>(w)]].next_anchor);
+                }
+                Array all_blk_embeds = embed_fn(std::span<const int32_t>(all_blk_ids));
+                std::vector<DFlash2Model::ProposeItem> propose_items;
+                propose_items.reserve(static_cast<size_t>(W_p));
+                for (int w = 0; w < W_p; ++w) {
+                    const size_t n = propose_lanes[static_cast<size_t>(w)];
+                    const auto& lane = lanes[n];
+                    Array emb_w = mx::slice(all_blk_embeds, {w * B, 0}, {(w + 1) * B, D});
+                    propose_items.push_back(DFlash2Model::ProposeItem{
+                        &*drafts[n], lane.next_anchor, std::move(emb_w),
+                        {}, lane.position + lane.committed_count});
+                }
+                if (stats) ++stats->propose_batch_calls;
+                auto proposals = draft_.propose_blocks_with_embeddings_batch(
+                    propose_items, wrapped_lm_head, deferred_eval, exact_lanes);
+                deferred_eval.clear();
+                for (int w = 0; w < W_p; ++w) {
+                    const size_t n = propose_lanes[static_cast<size_t>(w)];
+                    outcomes[n].next_draft = std::move(proposals[static_cast<size_t>(w)].draft_tokens);
+                    outcomes[n].proposed_by_dflash = true;
+                }
+            } else {
+                for (size_t n : propose_lanes) {
+                    const auto& lane = lanes[n];
+                    std::vector<int32_t> blk_ids(static_cast<size_t>(B), cfg.mask_token_id);
+                    blk_ids[0] = static_cast<int32_t>(lane.next_anchor);
+                    Array blk_embeds = embed_fn(std::span<const int32_t>(blk_ids));
+                    auto proposal = draft_.propose_block_with_embeddings(
+                        *drafts[n], lane.next_anchor, blk_embeds, wrapped_lm_head,
+                        {}, lane.position + lane.committed_count, deferred_eval);
+                    deferred_eval.clear();
+                    outcomes[n].next_draft = std::move(proposal.draft_tokens);
+                    outcomes[n].proposed_by_dflash = true;
+                }
+            }
+
+            if (!deferred_eval.empty()) {
+                mx::eval(std::move(deferred_eval));
+                deferred_eval.clear();
+            }
+        } catch (...) {
+            for (size_t n : finite_lanes) {
+                if (!cursors[n] || !drafts[n]) continue;
+                auto& state = *lanes[n].state;
+                state = std::move(*drafts[n]);
+                state.write_cursor = cursors[n]->write_cursor;
+                state.valid_count = cursors[n]->valid_count;
+                state.next_pos = cursors[n]->next_pos;
+                state.ring_positions = std::move(cursors[n]->ring_positions);
+            }
+            throw;
+        }
+
+        for (size_t n : finite_lanes) {
+            *lanes[n].state = std::move(*drafts[n]);
+        }
+        return outcomes;
+    }
+
+private:
+    const dflash2::DFlash2Model& draft_;
 };
 
 }  // namespace vf
