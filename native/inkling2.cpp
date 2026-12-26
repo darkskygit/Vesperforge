@@ -568,12 +568,6 @@ inline void run_logical_visit(const Inkling2Model& model,
         }
         return result.output;
     };
-    const auto static_conv = [&](const ProjectionSlice& x, Array SconvLayerState::*field,
-                                 const StaticSconvWeights& weights) {
-        return convolution(field, [&](const auto& states) {
-            return static_sconv_batch(x, states, lane_ends, weights);
-        });
-    };
     std::vector<Array> k_states;
     std::vector<Array> v_states;
     k_states.reserve(lanes.size());
@@ -653,7 +647,7 @@ inline void run_logical_visit(const Inkling2Model& model,
         Array attn_batch = inkling2_swa_attention_batch(
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
             rings, start_positions, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
-        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+        attention_all = gate_attn_metal(mx::reshape(attn_batch, {ends.back(), num_q * hd}), g_all);
     } else if (can_swa_verify_batch) {
         std::vector<const SwaRingKvCache*> rings;
         std::vector<int> start_positions;
@@ -675,7 +669,7 @@ inline void run_logical_visit(const Inkling2Model& model,
         Array attn_batch = inkling2_swa_attention_verify_batch(
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
             rings, start_positions, ends, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
-        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+        attention_all = gate_attn_metal(mx::reshape(attn_batch, {ends.back(), num_q * hd}), g_all);
     } else if (is_global && all_single_token) {
         std::vector<const PagedKvPool*> pools;
         std::vector<int> start_positions;
@@ -700,7 +694,7 @@ inline void run_logical_visit(const Inkling2Model& model,
         Array attn_batch = inkling2_global_attention_batch(
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
             pools, start_positions, total_lens, cfg.rel_extent, hd, cfg.d_rel, nax_sdpa);
-        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+        attention_all = gate_attn_metal(mx::reshape(attn_batch, {ends.back(), num_q * hd}), g_all);
     } else {
         std::vector<Array> attention;
         attention.reserve(lanes.size());
@@ -759,19 +753,22 @@ inline void run_logical_visit(const Inkling2Model& model,
 
             attention.push_back(mx::reshape(attn_h, {lane_len, num_q * hd}));
         }
-        attention_all = single_lane ? attention[0] : mx::concatenate(attention, 0);
+        attention_all = single_lane
+            ? gate_attn_metal(attention[0], g_all)
+            : gate_attn_lanes_metal(attention, g_all);
     }
-    Array attn_proj = project(gate_attn_metal(attention_all, g_all), aw.wo_ud);
+    Array attn_proj = project(attention_all, aw.wo_ud);
 
     // 4. MLP input via BlockAttnRes + optional MessageController + mlp_norm.
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
     Array h_mlp(0.0f);
     Array attn_residual(0.0f);
     if (block_boundary) {
-        Array attn_out = static_conv(attn_proj, &SconvLayerState::attn_conv, lw.attn_sconv);
+        attn_residual = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
+            return static_sconv_batch_f32(attn_proj, states, lane_ends, lw.attn_sconv);
+        });
         std::vector<Array> tmp_blocks = blocks;
         tmp_blocks.push_back(partial);
-        attn_residual = mx::astype(attn_out, mx::float32);
         if (messages.has_value()) {
             Array m_in = block_attn_res(tmp_blocks, attn_residual,
                                         model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
@@ -1002,17 +999,25 @@ inline PrunedFinalResult run_pruned_last_visit(
             cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
         attn_parts.push_back(mx::reshape(attn_h, {n_attn, num_q * hd}));
     }
-    Array attention_tail = attn_parts.size() == 1 ? attn_parts[0] : mx::concatenate(attn_parts, 0);
-    Array attn_proj_tail = project(gate_attn_metal(attention_tail, g_tail), aw.wo_ud);
+    Array gated_tail = attn_parts.size() == 1
+        ? gate_attn_metal(attn_parts[0], g_tail)
+        : gate_attn_lanes_metal(attn_parts, g_tail);
+    Array attn_proj_tail = project(gated_tail, aw.wo_ud);
 
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
     const Array attn_ends_arr(attn_ends.data(), {static_cast<int>(attn_ends.size())}, mx::int32);
-    Array attn_out_tail = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
-        return static_sconv_batch(attn_proj_tail, states, attn_ends_arr, lw.attn_sconv);
-    });
-    Array tmp_partial_attn = block_boundary
-        ? mx::astype(attn_out_tail, mx::float32)
-        : (gather_rows(partial, attn_starts) + mx::astype(attn_out_tail, mx::float32));
+    Array tmp_partial_attn(0.0f);
+    if (block_boundary) {
+        tmp_partial_attn = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
+            return static_sconv_batch_f32(attn_proj_tail, states, attn_ends_arr, lw.attn_sconv);
+        });
+    } else {
+        Array partial_tail = gather_rows(partial, attn_starts);
+        tmp_partial_attn = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
+            return static_sconv_batch_add_residual(
+                attn_proj_tail, states, attn_ends_arr, lw.attn_sconv, partial_tail);
+        });
+    }
 
     if (mlp_ends.back() == 0) {
         for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
@@ -1724,6 +1729,10 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t sconv_prep = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
         uint64_t qkv_prep = qkv_r_prep_1p_calls.load(std::memory_order_relaxed);
         uint64_t swa_verify_batch = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+        uint64_t gate_vec = gate_attn_vec_calls;
+        uint64_t gate_lanes = gate_attn_lanes_calls;
+        uint64_t sconv_vec = sconv_vec_calls;
+        uint64_t sconv_f32 = sconv_f32_calls;
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1735,6 +1744,10 @@ void prewarm_decode(const Inkling2Model& model) {
             sconv_qkv_r_prep_calls.store(sconv_prep, std::memory_order_relaxed);
             qkv_r_prep_1p_calls.store(qkv_prep, std::memory_order_relaxed);
             swa_verify_batch_dispatch_counter().store(swa_verify_batch, std::memory_order_relaxed);
+            gate_attn_vec_calls = gate_vec;
+            gate_attn_lanes_calls = gate_lanes;
+            sconv_vec_calls = sconv_vec;
+            sconv_f32_calls = sconv_f32;
         }
     } const restore;
     try {
@@ -1862,6 +1875,26 @@ void prewarm_decode(const Inkling2Model& model) {
                     with_tau ? std::optional<Array>(ptau8) : std::nullopt, cfg);
                 roots.push_back(std::move(pd8.q));
             }
+            // Prewarm 7-slot gate_attn_lanes_metal and OUT_F32 static_sconv_batch_f32
+            // (scalar decode and vectorized prefill PSOs) with numel >= 8 device buffers.
+            const Array ga0 = mx::zeros({2, 8}, mx::bfloat16);
+            const Array ga1 = mx::zeros({2, 8}, mx::bfloat16);
+            const Array gg4 = mx::zeros({4, 8}, mx::bfloat16);
+            const std::array<Array, 2> ga_lanes{ga0, ga1};
+            roots.push_back(gate_attn_lanes_metal(ga_lanes, ProjectionSlice(gg4)));
+
+            StaticSconvWeights sw8;
+            sw8.weight = mx::zeros({8, 1, 4}, mx::bfloat16);
+            const Array st8 = mx::zeros({3, 8}, mx::bfloat16);
+            const std::array<Array, 2> st8_pair{st8, st8};
+            const Array sx2 = mx::zeros({2, 8}, mx::bfloat16);
+            auto sf2 = static_sconv_batch_f32(ProjectionSlice(sx2), st8_pair, e2, sw8);
+            roots.push_back(std::move(sf2.output));
+            const Array sx64 = mx::zeros({64, 8}, mx::bfloat16);
+            const int32_t e64_data[] = {0, 32, 64};
+            const Array e64(e64_data, {3}, mx::int32);
+            auto sf64 = static_sconv_batch_f32(ProjectionSlice(sx64), st8_pair, e64, sw8);
+            roots.push_back(std::move(sf64.output));
         }
 
         // One lane, several lanes, and one or more splits and pages each take their own attention

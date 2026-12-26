@@ -1557,6 +1557,330 @@ void test_sconv_qkv_r_prep_zero_ulp() {
     std::cout << "PASS: sconv_qkv_r_prep 0-ULP (offset==4u, row-isolated qNaN, guards, production)\n";
 }
 
+void test_gate_attn_lanes_and_sconv_f32_zero_ulp() {
+    auto memcmp_equal = [](const Array& a, const Array& b) {
+        if (a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+        Array ac = a.flags().row_contiguous ? a : mx::contiguous(a);
+        Array bc = b.flags().row_contiguous ? b : mx::contiguous(b);
+        mx::eval({ac, bc});
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+    auto all_finite = [](const Array& a) {
+        auto ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+        mx::eval(ok);
+        return ok.item<bool>();
+    };
+    auto make_offset4 = [](const Array& src, const mx::Shape& shape) {
+        const int pad = (src.dtype().size() == 2) ? 2 : 1;
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        Array cat = mx::concatenate({mx::zeros({pad}, src.dtype()), flat}, 0);
+        mx::eval(cat);
+        Array sliced = mx::reshape(mx::slice(cat, {pad}, {pad + static_cast<int>(src.size())}), shape);
+        mx::eval(sliced);
+        check(sliced.flags().row_contiguous, "offset4 view must stay row_contiguous");
+        check(sliced.offset() == 4u, "offset4 view must have arr.offset() == 4u");
+        check(reinterpret_cast<uintptr_t>(sliced.data<uint8_t>()) % 16u == 4u,
+              "offset4 view must satisfy uintptr_t % 16u == 4u");
+        return sliced;
+    };
+
+    // 1. gate_attn_lanes_metal parity across W=1..5, ragged rows, empty lane, and packed gate offset.
+    {
+        constexpr int cols = 64;
+        constexpr int gate_stride = 96;
+        constexpr int gate_offset = 16;
+        const std::vector<std::vector<int>> lane_configs = {
+            {7},
+            {5, 9},
+            {3, 0, 11},
+            {4, 7, 13, 6},
+            {0, 5, 0, 8},
+            {2, 3, 4, 5, 6},
+        };
+        uint64_t seed = 3100;
+        for (const auto& lens : lane_configs) {
+            std::vector<Array> lanes;
+            int total = 0;
+            for (int r : lens) {
+                lanes.push_back(r > 0 ? sample({r, cols}, seed++) : mx::zeros({0, cols}, mx::bfloat16));
+                total += r;
+            }
+            Array gate_buf = sample({total, gate_stride}, seed++);
+            ProjectionSlice gate(gate_buf, gate_offset, cols);
+            Array ref = gate_attn_metal(
+                lanes.size() == 1 ? lanes[0] : mx::concatenate(lanes, 0), gate);
+            const uint64_t before = gate_attn_lanes_calls;
+            Array got = gate_attn_lanes_metal(lanes, gate);
+            mx::eval({ref, got});
+            const bool expect_fused = (lens.size() >= 2 && lens.size() <= 4);
+            check((gate_attn_lanes_calls - before) == (expect_fused ? 1u : 0u),
+                  "gate_attn_lanes_metal dispatch counter mismatch");
+            check(memcmp_equal(got, ref), "gate_attn_lanes_metal 0-ULP mismatch");
+        }
+
+        // Dynamic ENV=0 escape hatch and CPU ScopedDevice fallback.
+        std::vector<Array> lanes4;
+        for (int i = 0; i < 4; ++i) lanes4.push_back(sample({4 + i, cols}, 3200 + i));
+        Array gate4_buf = sample({22, gate_stride}, 3210);
+        ProjectionSlice gate4(gate4_buf, gate_offset, cols);
+        Array ref_gpu = gate_attn_metal(mx::concatenate(lanes4, 0), gate4);
+        {
+            ScopedEnv env_off("VESPERFORGE_INKLING2_GATE_LANES", "0");
+            const uint64_t b0 = gate_attn_lanes_calls;
+            Array fb = gate_attn_lanes_metal(lanes4, gate4);
+            mx::eval(fb);
+            check(gate_attn_lanes_calls == b0, "VESPERFORGE_INKLING2_GATE_LANES=0 must bypass fused kernel");
+            check(memcmp_equal(fb, ref_gpu), "VESPERFORGE_INKLING2_GATE_LANES=0 0-ULP mismatch");
+        }
+        {
+            ScopedEnv env_mix("VESPERFORGE_INKLING2_FUSED_MIXING", "0");
+            const uint64_t b0 = gate_attn_lanes_calls;
+            Array fb = gate_attn_lanes_metal(lanes4, gate4);
+            mx::eval(fb);
+            check(gate_attn_lanes_calls == b0, "VESPERFORGE_INKLING2_FUSED_MIXING=0 must bypass gate_attn_lanes");
+            check(memcmp_equal(fb, ref_gpu), "VESPERFORGE_INKLING2_FUSED_MIXING=0 gate_attn_lanes mismatch");
+        }
+        {
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const uint64_t b0 = gate_attn_lanes_calls;
+            Array cpu_out = gate_attn_lanes_metal(lanes4, gate4);
+            mx::eval(cpu_out);
+            check(gate_attn_lanes_calls == b0, "CPU device must bypass gate_attn_lanes_metal");
+            check(memcmp_equal(cpu_out, ref_gpu), "CPU gate_attn_lanes_metal 0-ULP mismatch");
+        }
+
+        // True 4B 1D flat slice alignment check (offset() == 4u && ptr % 16 == 4u).
+        {
+            std::vector<Array> lanes_u;
+            for (int i = 0; i < 4; ++i) {
+                lanes_u.push_back(make_offset4(lanes4[static_cast<size_t>(i)], {4 + i, cols}));
+            }
+            Array gate_u_buf = make_offset4(gate4_buf, {22, gate_stride});
+            ProjectionSlice gate_u(gate_u_buf, gate_offset, cols);
+            const uint64_t b0 = gate_attn_lanes_calls;
+            Array got_u = gate_attn_lanes_metal(lanes_u, gate_u);
+            mx::eval(got_u);
+            check(gate_attn_lanes_calls == b0 + 1, "gate_attn_lanes_metal offset==4u must dispatch fused");
+            check(memcmp_equal(got_u, ref_gpu), "gate_attn_lanes_metal offset==4u 0-ULP mismatch");
+        }
+
+        // Lane 1 qNaN / +-Inf / -0.0f / subnormal isolation.
+        {
+            std::vector<float> bad(static_cast<size_t>(5 * cols), 0.0f);
+            const float specials[5] = {
+                std::numeric_limits<float>::quiet_NaN(),
+                std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -0.0f,
+                1e-38f,
+            };
+            for (size_t i = 0; i < bad.size(); ++i) bad[i] = specials[i % 5];
+            Array poison_lane = mx::astype(Array(bad.data(), {5, cols}, mx::float32), mx::bfloat16);
+            std::vector<Array> poisoned = lanes4;
+            poisoned[1] = poison_lane;
+            Array got_p = gate_attn_lanes_metal(poisoned, gate4);
+            mx::eval(got_p);
+            // Clean lanes: lane 0 [0, 4), lane 2 [9, 15), lane 3 [15, 22).
+            Array l0 = mx::slice(got_p, {0, 0}, {4, cols});
+            Array l23 = mx::slice(got_p, {9, 0}, {22, cols});
+            Array r0 = mx::slice(ref_gpu, {0, 0}, {4, cols});
+            Array r23 = mx::slice(ref_gpu, {9, 0}, {22, cols});
+            check(all_finite(l0) && all_finite(l23), "Lane 1 qNaN/Inf leaked into clean lanes of gate_attn_lanes");
+            check(memcmp_equal(l0, r0) && memcmp_equal(l23, r23),
+                  "Clean lanes diverged when Lane 1 was poisoned in gate_attn_lanes");
+        }
+
+        // Negative guards: empty lanes, bad shape, empty 0-row lanes.
+        bool threw_empty = false;
+        try {
+            std::vector<Array> none;
+            (void)gate_attn_lanes_metal(none, gate4);
+        } catch (const std::invalid_argument&) {
+            threw_empty = true;
+        }
+        check(threw_empty, "gate_attn_lanes_metal must throw on empty lanes");
+
+        bool threw_mismatch = false;
+        try {
+            std::vector<Array> bad_cols{sample({2, cols}, 3220), sample({2, cols + 4}, 3221)};
+            (void)gate_attn_lanes_metal(bad_cols, ProjectionSlice(sample({4, cols}, 3222)));
+        } catch (const std::invalid_argument&) {
+            threw_mismatch = true;
+        }
+        check(threw_mismatch, "gate_attn_lanes_metal must throw on mismatched lane cols");
+
+        std::vector<Array> zero_lanes{mx::zeros({0, cols}, mx::bfloat16), mx::zeros({0, cols}, mx::bfloat16)};
+        Array zero_out = gate_attn_lanes_metal(zero_lanes, ProjectionSlice(mx::zeros({0, cols}, mx::bfloat16)));
+        mx::eval(zero_out);
+        check(zero_out.shape(0) == 0 && zero_out.shape(1) == cols && zero_out.dtype() == mx::bfloat16,
+              "gate_attn_lanes_metal 0-row output shape/dtype mismatch");
+    }
+
+    // 2. static_sconv_batch_f32 parity across scalar (rows < 64) and vectorized (rows >= 64),
+    //    4B 1D slice, Lane 1 qNaN isolation, ENV=0, CPU fallback, and negative guards.
+    {
+        constexpr int cols = 64;
+        constexpr int x_stride = 96;
+        constexpr int x_offset = 12;
+        StaticSconvWeights sw;
+        sw.weight = sample({cols, 1, 4}, 3300);
+
+        for (int base_rows : {12, 72}) {
+            const int l0 = base_rows / 4;
+            const int l1 = base_rows / 4 + 1;
+            const int l2 = base_rows / 4 - 1;
+            const std::array<int32_t, 5> ends_vec{0, l0, l0 + l1, l0 + l1 + l2, base_rows};
+            Array ends(ends_vec.data(), {5}, mx::int32);
+            Array x_buf = sample({base_rows, x_stride}, 3310 + base_rows);
+            ProjectionSlice x_slice(x_buf, x_offset, cols);
+            std::vector<Array> states;
+            for (int i = 0; i < 4; ++i) states.push_back(sample({3, cols}, 3320 + base_rows + i));
+
+            SconvBatch ref_bf16 = static_sconv_batch(x_slice, states, ends, sw);
+            Array ref_f32 = mx::astype(ref_bf16.output, mx::float32);
+            const uint64_t b0 = sconv_f32_calls;
+            SconvBatch got = static_sconv_batch_f32(x_slice, states, ends, sw);
+            mx::eval({ref_f32, ref_bf16.history, got.output, got.history});
+            check(sconv_f32_calls == b0 + 1, "static_sconv_batch_f32 must increment sconv_f32_calls");
+            check(got.output.dtype() == mx::float32 && got.history.dtype() == mx::bfloat16,
+                  "static_sconv_batch_f32 output dtypes mismatch");
+            check(memcmp_equal(got.output, ref_f32) && memcmp_equal(got.history, ref_bf16.history),
+                  "static_sconv_batch_f32 0-ULP mismatch");
+
+            // ENV=0 escape hatch.
+            {
+                ScopedEnv env_off("VESPERFORGE_INKLING2_SCONV_F32", "0");
+                const uint64_t c0 = sconv_f32_calls;
+                SconvBatch fb = static_sconv_batch_f32(x_slice, states, ends, sw);
+                mx::eval({fb.output, fb.history});
+                check(sconv_f32_calls == c0, "VESPERFORGE_INKLING2_SCONV_F32=0 must bypass sconv_f32");
+                check(memcmp_equal(fb.output, ref_f32) && memcmp_equal(fb.history, ref_bf16.history),
+                      "VESPERFORGE_INKLING2_SCONV_F32=0 0-ULP mismatch");
+            }
+            // CPU ScopedDevice fallback.
+            {
+                ScopedDevice cpu_dev(mx::Device::cpu);
+                const uint64_t c0 = sconv_f32_calls;
+                SconvBatch cpu_r = static_sconv_batch_f32(x_slice, states, ends, sw);
+                mx::eval({cpu_r.output, cpu_r.history});
+                check(sconv_f32_calls == c0, "CPU device must bypass static_sconv_batch_f32 Metal kernel");
+                check(memcmp_equal(cpu_r.output, ref_f32) && memcmp_equal(cpu_r.history, ref_bf16.history),
+                      "CPU static_sconv_batch_f32 0-ULP mismatch");
+            }
+            // True 4B 1D flat slice alignment check.
+            {
+                Array x_u = make_offset4(x_buf, {base_rows, x_stride});
+                std::vector<Array> st_u;
+                for (const auto& s : states) st_u.push_back(make_offset4(s, {3, cols}));
+                StaticSconvWeights sw_u;
+                sw_u.weight = make_offset4(sw.weight, {cols, 1, 4});
+                SconvBatch got_u = static_sconv_batch_f32(ProjectionSlice(x_u, x_offset, cols), st_u, ends, sw_u);
+                mx::eval({got_u.output, got_u.history});
+                check(memcmp_equal(got_u.output, ref_f32) && memcmp_equal(got_u.history, ref_bf16.history),
+                      "static_sconv_batch_f32 offset==4u 0-ULP mismatch");
+            }
+            // Lane 1 qNaN / +-Inf / -0.0f / subnormal isolation.
+            {
+                std::vector<float> bad_s(static_cast<size_t>(3 * cols), 0.0f);
+                const float specials[5] = {
+                    std::numeric_limits<float>::quiet_NaN(),
+                    std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity(),
+                    -0.0f,
+                    1e-38f,
+                };
+                for (size_t i = 0; i < bad_s.size(); ++i) bad_s[i] = specials[i % 5];
+                std::vector<Array> st_p = states;
+                st_p[1] = mx::astype(Array(bad_s.data(), {3, cols}, mx::float32), mx::bfloat16);
+                SconvBatch got_p = static_sconv_batch_f32(x_slice, st_p, ends, sw);
+                mx::eval({got_p.output, got_p.history});
+                Array o0 = mx::slice(got_p.output, {0, 0}, {l0, cols});
+                Array o23 = mx::slice(got_p.output, {l0 + l1, 0}, {base_rows, cols});
+                Array r0 = mx::slice(ref_f32, {0, 0}, {l0, cols});
+                Array r23 = mx::slice(ref_f32, {l0 + l1, 0}, {base_rows, cols});
+                check(all_finite(o0) && all_finite(o23),
+                      "Lane 1 qNaN/Inf leaked into clean lanes of static_sconv_batch_f32");
+                check(memcmp_equal(o0, r0) && memcmp_equal(o23, r23),
+                      "Clean lanes diverged when Lane 1 was poisoned in static_sconv_batch_f32");
+                check(memcmp_equal(got_p.state(0), ref_bf16.state(0)) &&
+                          memcmp_equal(got_p.state(2), ref_bf16.state(2)) &&
+                          memcmp_equal(got_p.state(3), ref_bf16.state(3)),
+                      "Clean lane history diverged when Lane 1 was poisoned in static_sconv_batch_f32");
+            }
+        }
+
+        // Negative guard: invalid lanes count.
+        bool threw_lanes = false;
+        try {
+            std::vector<Array> five(5, sample({3, cols}, 3399));
+            const int32_t e5[] = {0, 1, 2, 3, 4, 5};
+            (void)static_sconv_batch_f32(
+                ProjectionSlice(sample({5, cols}, 3398)), five, Array(e5, {6}, mx::int32), sw);
+        } catch (const std::invalid_argument&) {
+            threw_lanes = true;
+        }
+        check(threw_lanes, "static_sconv_batch_f32 must throw when lanes > 4");
+    }
+
+    // 3. Production forward_prefill_cohort (run_logical_visit + run_pruned_last_visit)
+    //    0-ULP parity and prewarm_decode counter restoration.
+    {
+        auto cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = false;
+        Inkling2Model model = build_fused_synthetic_model(cfg, 3400);
+
+        // prewarm_decode must restore all gate_attn / sconv counters with zero delta.
+        {
+            const uint64_t gl0 = gate_attn_lanes_calls;
+            const uint64_t gv0 = gate_attn_vec_calls;
+            const uint64_t sv0 = sconv_vec_calls;
+            const uint64_t sf0 = sconv_f32_calls;
+            prewarm_decode(model);
+            check(gate_attn_lanes_calls == gl0 && gate_attn_vec_calls == gv0 &&
+                      sconv_vec_calls == sv0 && sconv_f32_calls == sf0,
+                  "prewarm_decode must restore gate_attn_lanes / gate_attn_vec / sconv_vec / sconv_f32 counters");
+        }
+
+        const std::vector<int32_t> p0 = {4, 15, 29, 7, 61, 11, 38, 2, 19, 44};
+        const std::vector<int32_t> p1 = {9, 22, 5, 31, 14, 27};
+        const std::vector<int32_t> p2 = {1, 8, 17, 25, 33, 41, 49, 57};
+
+        auto run_cohort = [&](bool full_logits) {
+            Inkling2Session s0(cfg), s1(cfg), s2(cfg);
+            const std::array<PrefillLane, 3> lanes{{
+                {&s0, p0, 0, true},
+                {&s1, p1, 0, true},
+                {&s2, p2, 0, true},
+            }};
+            Array logits = forward_prefill_cohort(model, lanes, vf::precision::exact, full_logits);
+            mx::eval(logits);
+            return logits;
+        };
+
+        for (bool full_logits : {false, true}) {
+            Array ref(0.0f);
+            {
+                ScopedEnv off_gate("VESPERFORGE_INKLING2_GATE_LANES", "0");
+                ScopedEnv off_sconv("VESPERFORGE_INKLING2_SCONV_F32", "0");
+                const uint64_t gl0 = gate_attn_lanes_calls;
+                const uint64_t sf0 = sconv_f32_calls;
+                ref = run_cohort(full_logits);
+                check(gate_attn_lanes_calls == gl0 && sconv_f32_calls == sf0,
+                      "ENV=0 must keep gate_attn_lanes_calls and sconv_f32_calls unchanged in cohort prefill");
+            }
+            const uint64_t gl1 = gate_attn_lanes_calls;
+            const uint64_t sf1 = sconv_f32_calls;
+            Array got = run_cohort(full_logits);
+            check(gate_attn_lanes_calls > gl1 && sconv_f32_calls > sf1,
+                  "production forward_prefill_cohort must dispatch gate_attn_lanes_metal and static_sconv_batch_f32");
+            check(memcmp_equal(got, ref),
+                  "production forward_prefill_cohort diverged with gate_attn_lanes / static_sconv_batch_f32");
+        }
+    }
+
+    std::cout << "PASS: gate_attn_lanes + static_sconv_batch_f32 0-ULP (offset==4u, Lane1 qNaN, prewarm, cohort)\n";
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -1642,6 +1966,36 @@ void benchmark() {
         abba(bar_name.c_str(), [&] { return run_bar_norm_48v(false); }, [&] { return run_bar_norm_48v(true); });
         abba(mc_name.c_str(), [&] { return run_mc_triple_12v(false); }, [&] { return run_mc_triple_12v(true); });
     }
+
+    // ABBA microprobes for 7-slot gate_attn_lanes_metal and OUT_F32 static_sconv_batch_f32.
+    for (int cols : {3072, 4096, 6144}) {
+        std::vector<Array> lanes;
+        for (int i = 0; i < 4; ++i) lanes.push_back(sample({1024, cols}, 3500 + cols + i));
+        Array gate = sample({4096, cols}, 3600 + cols);
+        mx::eval(lanes);
+        mx::eval(gate);
+        const std::string name = "gate_attn_lanes_4x1024_c" + std::to_string(cols);
+        abba(
+            name.c_str(),
+            [&] { return gate_attn_metal(mx::concatenate(lanes, 0), ProjectionSlice(gate)); },
+            [&] { return gate_attn_lanes_metal(lanes, ProjectionSlice(gate)); });
+    }
+    for (int cols : {2304, 4096}) {
+        Array x = sample({4096, cols}, 3700 + cols);
+        std::vector<Array> states;
+        for (int i = 0; i < 4; ++i) states.push_back(sample({3, cols}, 3800 + cols + i));
+        const int32_t ends_data[] = {0, 1024, 2048, 3072, 4096};
+        Array ends(ends_data, {5}, mx::int32);
+        StaticSconvWeights sw;
+        sw.weight = sample({cols, 1, 4}, 3900 + cols);
+        mx::eval(states);
+        mx::eval({x, ends, sw.weight});
+        const std::string name = "static_sconv_f32_4x1024_c" + std::to_string(cols);
+        abba(
+            name.c_str(),
+            [&] { return mx::astype(static_sconv_batch(ProjectionSlice(x), states, ends, sw).output, mx::float32); },
+            [&] { return static_sconv_batch_f32(ProjectionSlice(x), states, ends, sw).output; });
+    }
 }
 }
 
@@ -1656,6 +2010,7 @@ int main(int argc, char** argv) {
         test_prep_1p_reduce_vec_and_softcap_zero_ulp();
         test_bar_norm_and_mc_triple_zero_ulp();
         test_sconv_qkv_r_prep_zero_ulp();
+        test_gate_attn_lanes_and_sconv_f32_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);

@@ -39,13 +39,29 @@ inline bool fused_sconv_prep_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_GATE_LANES=0 to select concatenate plus
+// gate_attn_metal in A/B runs.
+inline bool gate_attn_lanes_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_GATE_LANES");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_INKLING2_SCONV_F32=0 to select static_sconv_batch plus
+// astype(float32) in A/B runs.
+inline bool sconv_f32_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_SCONV_F32");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 inline thread_local uint64_t block_attn_res_fused_calls = 0;
 inline thread_local uint64_t block_attn_res_rms_norm_calls = 0;
 inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
 inline thread_local uint64_t mc_rms_scale_concat_triple_calls = 0;
 inline thread_local uint64_t rms_norm_v2_fused_calls = 0;
 inline thread_local uint64_t sconv_vec_calls = 0;
+inline thread_local uint64_t sconv_f32_calls = 0;
 inline thread_local uint64_t gate_attn_vec_calls = 0;
+inline thread_local uint64_t gate_attn_lanes_calls = 0;
 inline std::atomic<uint64_t> qkv_r_prep_1p_calls{0};
 inline std::atomic<uint64_t> kv_prep_1p_calls{0};
 inline std::atomic<uint64_t> qr_sink_prep_1p_calls{0};
@@ -792,7 +808,8 @@ struct SconvBatch {
 
 inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<const Array> states,
                                         const Array& ends, const Array& weight,
-                                        const std::optional<Array>& dynamic, int head_dim, int heads) {
+                                        const std::optional<Array>& dynamic, int head_dim, int heads,
+                                        bool out_f32 = false) {
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_sconv_batch_vec",
         {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
@@ -880,9 +897,16 @@ inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<cons
                 acc += wt[3] * r3;
             }
             const float4 conv_f = (r3 + acc) * inv;
-            ((device bfloat4*)(out + size_t(y) * cols))[c4] =
-                bfloat4(bfloat16_t(conv_f.x), bfloat16_t(conv_f.y),
-                        bfloat16_t(conv_f.z), bfloat16_t(conv_f.w));
+            if constexpr (OUT_F32) {
+                const float4 conv_q = float4(
+                    float(bfloat16_t(conv_f.x)), float(bfloat16_t(conv_f.y)),
+                    float(bfloat16_t(conv_f.z)), float(bfloat16_t(conv_f.w)));
+                *(device packed_float4*)(out + size_t(y) * cols + c) = packed_float4(conv_q);
+            } else {
+                ((device bfloat4*)(out + size_t(y) * cols))[c4] =
+                    bfloat4(bfloat16_t(conv_f.x), bfloat16_t(conv_f.y),
+                            bfloat16_t(conv_f.z), bfloat16_t(conv_f.w));
+            }
             r0 = r1;
             r1 = r2;
             r2 = r3;
@@ -896,25 +920,27 @@ inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<cons
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
     args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
-    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset};
-    args.emplace_back(dims_data, mx::Shape{7}, mx::int32);
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset, 0};
+    args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
     ++sconv_vec_calls;
-    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::bfloat16, mx::bfloat16},
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}},
+                      {out_f32 ? mx::float32 : mx::bfloat16, mx::bfloat16},
                       {grid_x, num_row_tiles + lanes * 3, 1}, {tg_x, 1, 1},
-                      {{"DYNAMIC", dynamic.has_value()}, {"TILE_Y", tile_y}},
+                      {{"DYNAMIC", dynamic.has_value()}, {"TILE_Y", tile_y}, {"OUT_F32", out_f32}},
                       std::nullopt, false, {});
     return {out[0], out[1]};
 }
 
 inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> states,
                               const Array& ends, const Array& weight,
-                              const std::optional<Array>& dynamic, int head_dim, int heads) {
+                              const std::optional<Array>& dynamic, int head_dim, int heads,
+                              bool out_f32 = false) {
     const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
     if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
     if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
         rows >= 64 && cols > 0 && (cols % 4) == 0 &&
         (!dynamic.has_value() || (head_dim > 0 && (head_dim % 4) == 0))) {
-        return sconv_batch_vec_metal(x, states, ends, weight, dynamic, head_dim, heads);
+        return sconv_batch_vec_metal(x, states, ends, weight, dynamic, head_dim, heads, out_f32);
     }
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_sconv_batch", {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
@@ -949,22 +975,113 @@ inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> s
             acc += w * a;
         }
         const float inv = DYNAMIC ? 1.0f / 3.0f : 0.44721359549995793928f;
-        out[size_t(y) * cols + c] = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
+        const bfloat16_t conv = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
+        if constexpr (OUT_F32) {
+            ((device float*)out)[size_t(y) * cols + c] = float(conv);
+        } else {
+            ((device bfloat16_t*)out)[size_t(y) * cols + c] = conv;
+        }
         )metal", "", true);
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
     args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
-    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset};
-    args.emplace_back(dims_data, mx::Shape{7}, mx::int32);
-    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::bfloat16, mx::bfloat16},
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset, 0};
+    args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}},
+                      {out_f32 ? mx::float32 : mx::bfloat16, mx::bfloat16},
                       {cols, rows + lanes * 3, 1}, {std::min(cols, 128), 1, 1},
-                      {{"DYNAMIC", dynamic.has_value()}}, std::nullopt, false, {});
+                      {{"DYNAMIC", dynamic.has_value()}, {"OUT_F32", out_f32}},
+                      std::nullopt, false, {});
     return {out[0], out[1]};
+}
+
+inline SconvBatch static_sconv_batch_cpu(const ProjectionSlice& x, std::span<const Array> states,
+                                         const Array& ends, const StaticSconvWeights& weight,
+                                         bool out_f32) {
+    const int cols = x.width, lanes = static_cast<int>(states.size());
+    Array ends_c = ends.flags().row_contiguous ? ends : mx::contiguous(ends);
+    mx::eval(ends_c);
+    const int32_t* ends_p = ends_c.data<int32_t>();
+    const Array x_view = x.view();
+    const Array w_f = mx::astype(mx::reshape(weight.weight, {cols, 4}), mx::float32);
+    const Array w0 = mx::reshape(mx::slice(w_f, {0, 0}, {cols, 1}), {1, cols});
+    const Array w1 = mx::reshape(mx::slice(w_f, {0, 1}, {cols, 2}), {1, cols});
+    const Array w2 = mx::reshape(mx::slice(w_f, {0, 2}, {cols, 3}), {1, cols});
+    const Array w3 = mx::reshape(mx::slice(w_f, {0, 3}, {cols, 4}), {1, cols});
+    const Array inv(0.44721359549995793928f, mx::float32);
+    std::vector<Array> out_parts;
+    std::vector<Array> hist_parts;
+    out_parts.reserve(static_cast<size_t>(lanes));
+    hist_parts.reserve(static_cast<size_t>(lanes));
+    for (int lane = 0; lane < lanes; ++lane) {
+        const int s0 = ends_p[lane];
+        const int s1 = ends_p[lane + 1];
+        const int len = s1 - s0;
+        const Array st = states[static_cast<size_t>(lane)];
+        if (len <= 0) {
+            hist_parts.push_back(st);
+            continue;
+        }
+        const Array xl = mx::slice(x_view, {s0, 0}, {s1, cols});
+        const Array seq = mx::concatenate({st, xl}, 0);
+        const Array r0 = mx::astype(mx::slice(seq, {0, 0}, {len, cols}), mx::float32);
+        const Array r1 = mx::astype(mx::slice(seq, {1, 0}, {len + 1, cols}), mx::float32);
+        const Array r2 = mx::astype(mx::slice(seq, {2, 0}, {len + 2, cols}), mx::float32);
+        const Array r3 = mx::astype(mx::slice(seq, {3, 0}, {len + 3, cols}), mx::float32);
+        Array acc = mx::zeros({len, cols}, mx::float32);
+        acc = acc + w0 * r0;
+        acc = acc + w1 * r1;
+        acc = acc + w2 * r2;
+        acc = acc + w3 * r3;
+        Array conv_bf16 = mx::astype((r3 + acc) * inv, mx::bfloat16);
+        out_parts.push_back(out_f32 ? mx::astype(conv_bf16, mx::float32) : conv_bf16);
+        hist_parts.push_back(mx::slice(seq, {len, 0}, {len + 3, cols}));
+    }
+    Array out = out_parts.empty()
+        ? mx::zeros({0, cols}, out_f32 ? mx::float32 : mx::bfloat16)
+        : (out_parts.size() == 1 ? out_parts[0] : mx::concatenate(out_parts, 0));
+    Array hist = hist_parts.size() == 1 ? hist_parts[0] : mx::concatenate(hist_parts, 0);
+    return {out, hist};
 }
 
 inline SconvBatch static_sconv_batch(const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
                                      const StaticSconvWeights& weight) {
-    return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1);
+    if (mx::default_device() != mx::Device::gpu) {
+        const int lanes = static_cast<int>(states.size());
+        if (lanes < 1 || lanes > 4) {
+            throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+        }
+        return static_sconv_batch_cpu(x, states, ends, weight, false);
+    }
+    return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1, false);
+}
+
+// Static SConv with BF16 rounding and direct FP32 output (0-ULP identical to
+// mx::astype(static_sconv_batch(...).output, mx::float32)).
+inline SconvBatch static_sconv_batch_f32(const ProjectionSlice& x, std::span<const Array> states,
+                                         const Array& ends, const StaticSconvWeights& weight) {
+    const int lanes = static_cast<int>(states.size());
+    if (lanes < 1 || lanes > 4) {
+        throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    }
+    if (x.source.ndim() != 2 || x.width <= 0 || x.offset < 0 || x.offset + x.width > x.stride()) {
+        throw std::invalid_argument("Inkling 2 static SConv input slice is invalid");
+    }
+    if (x.source.shape(0) == 0) {
+        Array hist = states.size() == 1
+            ? states[0]
+            : mx::concatenate(std::vector<Array>(states.begin(), states.end()), 0);
+        return {mx::zeros({0, x.width}, mx::float32), hist};
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        return static_sconv_batch_cpu(x, states, ends, weight, true);
+    }
+    if (!sconv_f32_enabled() || !fused_mixing_enabled()) {
+        SconvBatch bf16 = static_sconv_batch(x, states, ends, weight);
+        return {mx::astype(bf16.output, mx::float32), bf16.history};
+    }
+    ++sconv_f32_calls;
+    return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1, true);
 }
 
 struct SconvQkvRPrepResult {
@@ -2435,6 +2552,108 @@ inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate
         return gate_attn_vec_metal(attention, gate);
     }
     return gate_attn_stock_metal(attention, gate);
+}
+
+// 7-slot fused gate attention over 2..4 contiguous lane tensors without concatenating them.
+inline Array gate_attn_lanes_metal(std::span<const Array> attention_lanes, const ProjectionSlice& gate) {
+    if (attention_lanes.empty()) {
+        throw std::invalid_argument("Inkling 2 gate attention lanes requires at least one lane");
+    }
+    if (attention_lanes[0].ndim() != 2) {
+        throw std::invalid_argument("Inkling 2 gate attention lanes requires 2D lane tensors");
+    }
+    const int cols = attention_lanes[0].shape(1);
+    int total_rows = 0;
+    bool all_bf16 = (gate.source.dtype() == mx::bfloat16);
+    int first_non_empty = -1;
+    std::array<int32_t, 4> ends{0, 0, 0, 0};
+    for (size_t i = 0; i < attention_lanes.size(); ++i) {
+        const Array& lane = attention_lanes[i];
+        if (lane.ndim() != 2 || lane.shape(1) != cols || lane.shape(0) < 0) {
+            throw std::invalid_argument("Inkling 2 gate attention lanes shape mismatch");
+        }
+        if (lane.dtype() != mx::bfloat16) all_bf16 = false;
+        if (first_non_empty < 0 && lane.shape(0) > 0) first_non_empty = static_cast<int>(i);
+        total_rows += lane.shape(0);
+        if (i < 4) ends[i] = total_rows;
+    }
+    if (gate.source.ndim() != 2 || gate.source.shape(0) != total_rows ||
+        gate.width != cols || gate.offset < 0 || gate.offset + gate.width > gate.stride()) {
+        throw std::invalid_argument("Inkling 2 gate attention lanes gate slice mismatch");
+    }
+    if (total_rows == 0) {
+        return mx::zeros({0, cols}, mx::bfloat16);
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        Array attention_all = attention_lanes.size() == 1
+            ? attention_lanes[0]
+            : mx::concatenate(std::vector<Array>(attention_lanes.begin(), attention_lanes.end()), 0);
+        const Array g = mx::astype(gate.view(), mx::float32);
+        const Array a = mx::astype(attention_all, mx::float32);
+        const Array s = Array(1.0f, mx::float32) / (Array(1.0f, mx::float32) + mx::exp(-g));
+        return mx::astype(a * s, mx::bfloat16);
+    }
+    if (attention_lanes.size() == 1) {
+        return gate_attn_metal(attention_lanes[0], gate);
+    }
+    if (!gate_attn_lanes_enabled() || !fused_mixing_enabled() ||
+        attention_lanes.size() > 4 || cols < 8 || (cols % 4) != 0 ||
+        static_cast<int64_t>(total_rows) * cols < 8 || !all_bf16) {
+        Array attention_all = mx::concatenate(
+            std::vector<Array>(attention_lanes.begin(), attention_lanes.end()), 0);
+        return gate_attn_metal(attention_all, gate);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_gate_attention_lanes_vec",
+        {"a0", "a1", "a2", "a3", "gate", "lane_meta"}, {"out"}, R"metal(
+        #pragma clang fp contract(off)
+        const uint col4 = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint cols = uint(lane_meta[4]);
+        const uint d4 = cols >> 2u;
+        const uint lanes = uint(lane_meta[7]);
+        const uint total_rows = uint(lane_meta[lanes - 1u]);
+        if (col4 < d4 && row < total_rows) {
+            uint lane = 0u;
+            uint lane_start = 0u;
+            while (lane + 1u < lanes && row >= uint(lane_meta[lane])) {
+                lane_start = uint(lane_meta[lane]);
+                ++lane;
+            }
+            const uint local_row = row - lane_start;
+            const uint col = col4 * 4u;
+            const device bfloat16_t* src =
+                (lane == 0u) ? a0 : ((lane == 1u) ? a1 : ((lane == 2u) ? a2 : a3));
+            const size_t ai = size_t(local_row) * size_t(cols) + col;
+            const size_t gi = size_t(row) * size_t(lane_meta[5]) + size_t(lane_meta[6]) + col;
+            const float4 a = float4(*(const device packed_bfloat4*)(src + ai));
+            const float4 g = float4(*(const device packed_bfloat4*)(gate + gi));
+            const float4 s = 1.0f / (1.0f + exp(-g));
+            const float4 o = a * s;
+            ((device bfloat4*)(out + size_t(row) * size_t(cols)))[col4] =
+                bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal", "", true);
+    const int lanes = static_cast<int>(attention_lanes.size());
+    const Array& fallback_lane = attention_lanes[static_cast<size_t>(first_non_empty)];
+    std::vector<Array> args;
+    args.reserve(6);
+    for (int i = 0; i < 4; ++i) {
+        if (i < lanes && attention_lanes[static_cast<size_t>(i)].shape(0) > 0) {
+            args.push_back(attention_lanes[static_cast<size_t>(i)]);
+        } else {
+            args.push_back(fallback_lane);
+        }
+    }
+    args.push_back(gate.source);
+    const int32_t meta_data[] = {
+        ends[0], ends[1], ends[2], ends[3], cols, gate.stride(), gate.offset, lanes};
+    args.emplace_back(meta_data, mx::Shape{8}, mx::int32);
+    const int grid_x = cols / 4;
+    ++gate_attn_lanes_calls;
+    return kernel(args, {{total_rows, cols}}, {mx::bfloat16},
+                  {grid_x, total_rows, 1}, {std::min(grid_x, 256), 1, 1},
+                  {}, std::nullopt, false, {})[0];
 }
 
 // Set VESPERFORGE_INKLING2_SOFTCAP_FUSED=0 to select the stock 3-op softcap path.
