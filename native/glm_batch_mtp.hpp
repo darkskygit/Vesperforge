@@ -294,35 +294,43 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
         idx_w_all = mla_index_weights(projection(3));
     }
 
-    bool all_sparse = width >= 2 && width <= static_cast<int>(max_batch_lanes);
-    for (int n = 0; all_sparse && n < width; ++n) {
-        if (lanes[n].cache[layer].latent.size() < pool_budget * pool_width) {
-            all_sparse = false;
+    std::vector<Array> latents_storage;
+    latents_storage.reserve(width);
+    std::vector<Cache*> pool_targets(width);
+    std::vector<PoolFirstSnapshot> first_snaps(width);
+    std::vector<int> pasts(width);
+    std::vector<int> sparse_lanes;
+    sparse_lanes.reserve(width);
+    for (int n = 0; n < width; ++n) {
+        auto& state = lanes[n].cache[layer];
+        const int past = state.latent.size();
+        const int r0 = 2 * n;
+        pasts[n] = past;
+        state.latent.append(row_slice(kv_all, r0, r0 + 2));
+        latents_storage.push_back(state.latent.active());
+        pool_targets[n] = &state;
+        if (past >= pool_budget * pool_width) {
+            sparse_lanes.push_back(n);
         }
+    }
+    const int sparse_count = static_cast<int>(sparse_lanes.size());
+    append_pools_lanes(w, indexer, pool_keys, gate_all, pool_targets, 2, first_snaps);
+    for (int n = 0; n < width; ++n) {
+        auto& state = lanes[n].cache[layer];
+        first[n][layer] = transaction::capture(state);
+        first[n][layer].latent.length = pasts[n] + 1;
+        first[n][layer].pools = {first_snaps[n].pools_length, first_snaps[n].pools_present};
+        first[n][layer].keys_tail = std::move(first_snaps[n].keys_tail);
+        first[n][layer].gate_tail = std::move(first_snaps[n].gate_tail);
     }
 
     Array attended_all = [&] {
-        if (all_sparse) {
-            std::vector<Array> latents_storage;
-            latents_storage.reserve(width);
+        if (sparse_count == width && width >= 2 && width <= static_cast<int>(max_batch_lanes)) {
             std::array<const Array*, max_batch_lanes> latents{};
             std::array<Rows*, max_batch_lanes> pool_caches{};
-            std::array<int, max_batch_lanes> pasts{};
             for (int n = 0; n < width; ++n) {
-                auto& state = lanes[n].cache[layer];
-                const int past = state.latent.size();
-                const int r0 = 2 * n;
-                pasts[n] = past;
-                state.latent.append(row_slice(kv_all, r0, r0 + 2));
-                latents_storage.push_back(state.latent.active());
-                latents[n] = &latents_storage.back();
-                append_pools(w, indexer, row_slice(pool_keys, r0, r0 + 1),
-                             row_slice(gate_all, r0, r0 + 1), state);
-                first[n][layer] = transaction::capture(state);
-                first[n][layer].latent.length = past + 1;
-                append_pools(w, indexer, row_slice(pool_keys, r0 + 1, r0 + 2),
-                             row_slice(gate_all, r0 + 1, r0 + 2), state);
-                pool_caches[n] = &state.pools;
+                latents[n] = &latents_storage[n];
+                pool_caches[n] = &lanes[n].cache[layer].pools;
             }
             return attend_sparse_batch(
                 queries_all,
@@ -332,20 +340,69 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
                 std::span<const int>(pasts.data(), width),
                 2, schedule.defer_sparse());
         }
+        std::optional<Array> sparse_out;
+        std::vector<int> sparse_slot(width, -1);
+        if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
+            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
+            std::array<const Array*, max_batch_lanes> s_latents{};
+            std::array<Rows*, max_batch_lanes> s_pools{};
+            std::array<int, max_batch_lanes> s_pasts{};
+            for (int si = 0; si < sparse_count; ++si) {
+                const int n = sparse_lanes[si];
+                sparse_slot[n] = si;
+                s_latents[si] = &latents_storage[n];
+                s_pools[si] = &lanes[n].cache[layer].pools;
+                s_pasts[si] = pasts[n];
+            }
+            if (contiguous) {
+                const int r0 = 2 * sparse_lanes.front();
+                const int r1 = r0 + 2 * sparse_count;
+                sparse_out = attend_sparse_batch(
+                    mx::slice(queries_all, {r0, 0, 0}, {r1, heads, rank}),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::slice(*index_q_all, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                    row_slice(*idx_w_all, r0, r1),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    2, schedule.defer_sparse());
+            } else {
+                std::vector<Array> sq_parts, siq_parts, siw_parts;
+                sq_parts.reserve(sparse_count);
+                siq_parts.reserve(sparse_count);
+                siw_parts.reserve(sparse_count);
+                for (int si = 0; si < sparse_count; ++si) {
+                    const int n = sparse_lanes[si];
+                    const int r0 = 2 * n;
+                    sq_parts.push_back(mx::slice(queries_all, {r0, 0, 0}, {r0 + 2, heads, rank}));
+                    siq_parts.push_back(
+                        mx::slice(*index_q_all, {r0, 0, 0}, {r0 + 2, index_heads, index_dim}));
+                    siw_parts.push_back(row_slice(*idx_w_all, r0, r0 + 2));
+                }
+                sparse_out = attend_sparse_batch(
+                    mx::concatenate(std::move(sq_parts), 0),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::concatenate(std::move(siq_parts), 0),
+                    mx::concatenate(std::move(siw_parts), 0),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    2, schedule.defer_sparse());
+            }
+            ++mla_mixed_sparse_batch_calls;
+        }
         std::vector<Array> attended_lanes;
         attended_lanes.reserve(width);
         for (int n = 0; n < width; ++n) {
+            if (sparse_slot[n] >= 0) {
+                const int sr0 = 2 * sparse_slot[n];
+                attended_lanes.push_back(
+                    mx::slice(*sparse_out, {sr0, 0, 0}, {sr0 + 2, heads, rank}));
+                continue;
+            }
             auto& state = lanes[n].cache[layer];
-            const int past = state.latent.size();
+            const int past = pasts[n];
             const int r0 = 2 * n;
-            state.latent.append(row_slice(kv_all, r0, r0 + 2));
-            auto latent_all = state.latent.active();
-            append_pools(w, indexer, row_slice(pool_keys, r0, r0 + 1),
-                         row_slice(gate_all, r0, r0 + 1), state);
-            first[n][layer] = transaction::capture(state);
-            first[n][layer].latent.length = past + 1;
-            append_pools(w, indexer, row_slice(pool_keys, r0 + 1, r0 + 2),
-                         row_slice(gate_all, r0 + 1, r0 + 2), state);
+            const auto& latent_all = latents_storage[n];
 
             const auto query_row = [&](int row) {
                 return mx::slice(queries_all, {r0 + row, 0, 0}, {r0 + row + 1, heads, rank});
@@ -689,14 +746,16 @@ inline void prime_batch(const Weights& w, std::span<const BatchVerifyLane> lanes
         w, indexer + ".wk", local, glm53::ProjectionFamily::mla);
     const auto gate_all = glm53::lane_matmul(
         local, mx::transpose(w.get(indexer + ".index_kpool_compress_gate")));
+    std::vector<glm53::Cache*> fold_caches;
+    fold_caches.reserve(accepted_indices.size());
     for (size_t k = 0; k < accepted_indices.size(); ++k) {
         const int row = static_cast<int>(k);
         auto& st = *lanes[accepted_indices[k]].state;
         st.cache.latent.append(glm53::row_slice(latent_all, row, row + 1));
-        glm53::append_pools(w, indexer, glm53::row_slice(keys_all, row, row + 1),
-                            glm53::row_slice(gate_all, row, row + 1), st.cache);
+        fold_caches.push_back(&st.cache);
         ++st.stats.folded_rows;
     }
+    glm53::append_pools_lanes(w, indexer, keys_all, gate_all, fold_caches, 1);
 }
 
 template<class Embed>
@@ -835,100 +894,142 @@ inline void draft_batch(const Weights& w, Parameters& params,
         idx_w_all = mla_index_weights(projection(3));
     }
 
-    bool all_sparse = count >= 2 && count <= max_batch_lanes;
-    for (size_t d = 0; all_sparse && d < count; ++d) {
-        if (lanes[draft_indices[d]].state->cache.latent.size() < pool_budget * pool_width) {
-            all_sparse = false;
-        }
-    }
-
     std::vector<glm_decode_moe::State*> moe_states;
     moe_states.reserve(count);
-    Array mla_values = [&] {
-        if (all_sparse) {
-            std::vector<Array> latents_storage;
-            latents_storage.reserve(count);
+    std::vector<Array> latents_storage;
+    latents_storage.reserve(count);
+    std::vector<Cache*> pool_targets(count);
+    std::vector<int> pasts(count);
+    std::vector<int> sparse_lanes;
+    sparse_lanes.reserve(count);
+    for (size_t d = 0; d < count; ++d) {
+        const int r = static_cast<int>(d);
+        auto& st = *lanes[draft_indices[d]].state;
+        moe_states.push_back(&st.cache.decode_moe);
+        pasts[d] = st.cache.latent.size();
+        st.cache.latent.append(row_slice(kv_all, r, r + 1));
+        latents_storage.push_back(st.cache.latent.active());
+        pool_targets[d] = &st.cache;
+        if (pasts[d] >= pool_budget * pool_width) {
+            sparse_lanes.push_back(r);
+        }
+    }
+    const int sparse_count = static_cast<int>(sparse_lanes.size());
+    append_pools_lanes(w, indexer, keys_all, gate_all, pool_targets, 1);
+
+    const Array q_all = mx::reshape(embedded_all, {d_rows, heads, rank});
+    Array attended_all = [&] {
+        if (sparse_count == d_rows && count >= 2 && count <= max_batch_lanes) {
             std::array<const Array*, max_batch_lanes> latents{};
             std::array<Rows*, max_batch_lanes> pool_caches{};
-            std::array<int, max_batch_lanes> pasts{};
             for (size_t d = 0; d < count; ++d) {
-                const int r = static_cast<int>(d);
-                auto& st = *lanes[draft_indices[d]].state;
-                moe_states.push_back(&st.cache.decode_moe);
-                pasts[d] = st.cache.latent.size();
-                st.cache.latent.append(row_slice(kv_all, r, r + 1));
-                latents_storage.push_back(st.cache.latent.active());
-                latents[d] = &latents_storage.back();
-                append_pools(w, indexer, row_slice(keys_all, r, r + 1),
-                             row_slice(gate_all, r, r + 1), st.cache);
-                pool_caches[d] = &st.cache.pools;
+                latents[d] = &latents_storage[d];
+                pool_caches[d] = &lanes[draft_indices[d]].state->cache.pools;
             }
-            auto attended_all = attend_sparse_batch(
-                mx::reshape(embedded_all, {d_rows, heads, rank}),
+            return attend_sparse_batch(
+                q_all,
                 std::span<const Array* const>(latents.data(), count),
                 *index_q_all, *idx_w_all,
                 std::span<Rows* const>(pool_caches.data(), count),
                 std::span<const int>(pasts.data(), count),
                 1, schedule.defer_sparse());
-            if (hoist) {
-                if (absorb_rows) {
-                    if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value, true)) {
-                        return std::move(*fast);
-                    }
+        }
+        std::optional<Array> sparse_out;
+        std::vector<int> sparse_slot(count, -1);
+        if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
+            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
+            std::array<const Array*, max_batch_lanes> s_latents{};
+            std::array<Rows*, max_batch_lanes> s_pools{};
+            std::array<int, max_batch_lanes> s_pasts{};
+            for (int si = 0; si < sparse_count; ++si) {
+                const int d = sparse_lanes[si];
+                sparse_slot[d] = si;
+                s_latents[si] = &latents_storage[d];
+                s_pools[si] = &lanes[draft_indices[d]].state->cache.pools;
+                s_pasts[si] = pasts[d];
+            }
+            if (contiguous) {
+                const int d0 = sparse_lanes.front();
+                const int d1 = d0 + sparse_count;
+                sparse_out = attend_sparse_batch(
+                    mx::slice(q_all, {d0, 0, 0}, {d1, heads, rank}),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::slice(*index_q_all, {d0, 0, 0}, {d1, index_heads, index_dim}),
+                    row_slice(*idx_w_all, d0, d1),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    1, schedule.defer_sparse());
+            } else {
+                std::vector<Array> sq_parts, siq_parts, siw_parts;
+                sq_parts.reserve(sparse_count);
+                siq_parts.reserve(sparse_count);
+                siw_parts.reserve(sparse_count);
+                for (int si = 0; si < sparse_count; ++si) {
+                    const int d = sparse_lanes[si];
+                    sq_parts.push_back(mx::slice(q_all, {d, 0, 0}, {d + 1, heads, rank}));
+                    siq_parts.push_back(
+                        mx::slice(*index_q_all, {d, 0, 0}, {d + 1, index_heads, index_dim}));
+                    siw_parts.push_back(row_slice(*idx_w_all, d, d + 1));
                 }
-                auto projected = mx::matmul(
-                    mx::expand_dims(attended_all, 2),
-                    mx::swapaxes(*params.absorb_value, -1, -2));
-                return mx::reshape(projected, {d_rows, heads * q_dim});
+                sparse_out = attend_sparse_batch(
+                    mx::concatenate(std::move(sq_parts), 0),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::concatenate(std::move(siq_parts), 0),
+                    mx::concatenate(std::move(siw_parts), 0),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    1, schedule.defer_sparse());
             }
-            std::vector<Array> parts;
-            parts.reserve(count);
-            for (int r = 0; r < d_rows; ++r) {
-                auto part = mx::reshape(
-                    mx::slice(attended_all, {r, 0, 0}, {r + 1, heads, rank}), {heads, 1, rank});
-                parts.push_back(mx::transpose(
-                    mla_head_projection(packed, params.absorb_key, params.absorb_value, part, true),
-                    {1, 0, 2}));
-            }
-            return mx::reshape(mx::concatenate(std::move(parts), 0), {d_rows, heads * q_dim});
+            ++mla_mixed_sparse_batch_calls;
         }
         std::vector<Array> attended_rows;
         attended_rows.reserve(count);
         for (size_t d = 0; d < count; ++d) {
             const int r = static_cast<int>(d);
+            if (sparse_slot[r] >= 0) {
+                const int si = sparse_slot[r];
+                attended_rows.push_back(
+                    mx::slice(*sparse_out, {si, 0, 0}, {si + 1, heads, rank}));
+                continue;
+            }
+            const int past = pasts[d];
+            if (past + 1 <= 2048) {
+                auto emb = mx::slice(embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank});
+                auto kv = mx::reshape(latents_storage[d], {1, 1, past + 1, rank});
+                attended_rows.push_back(mx::squeeze(mx::fast::scaled_dot_product_attention(
+                    emb, kv, kv, 0.0625f, -1, ""), 2));
+                continue;
+            }
             auto& st = *lanes[draft_indices[d]].state;
-            moe_states.push_back(&st.cache.decode_moe);
-            auto emb = mx::reshape(
-                mx::slice(embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}), {heads, 1, rank});
-            auto out = mla_attention(
-                w, false, attention, emb,
-                row_slice(kv_all, r, r + 1), row_slice(keys_all, r, r + 1),
-                row_slice(gate_all, r, r + 1), st.cache, schedule.defer_sparse(), 1, false, true,
-                [&] {
-                    return std::pair{
-                        mx::slice(*index_q_all, {r, 0, 0}, {r + 1, index_heads, index_dim}),
-                        row_slice(*idx_w_all, r, r + 1)};
-                });
-            attended_rows.push_back(std::move(out));
+            auto q_lane = mx::slice(q_all, {r, 0, 0}, {r + 1, heads, rank});
+            attended_rows.push_back(attend_sparse(
+                q_lane, latents_storage[d],
+                mx::slice(*index_q_all, {r, 0, 0}, {r + 1, index_heads, index_dim}),
+                row_slice(*idx_w_all, r, r + 1), st.cache.pools, past,
+                schedule.defer_sparse(), 1, true));
         }
+        return mx::concatenate(std::move(attended_rows), 0);
+    }();
+    Array mla_values = [&] {
         if (hoist) {
-            auto stacked = mx::stack(std::move(attended_rows), 0);
             if (absorb_rows) {
-                if (auto fast = mla_absorb_bf16_rows(stacked, *params.absorb_value, true)) {
+                if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value, true)) {
                     return std::move(*fast);
                 }
             }
             auto projected = mx::matmul(
-                stacked,
+                mx::expand_dims(attended_all, 2),
                 mx::swapaxes(*params.absorb_value, -1, -2));
             return mx::reshape(projected, {d_rows, heads * q_dim});
         }
         std::vector<Array> parts;
         parts.reserve(count);
         for (int r = 0; r < d_rows; ++r) {
+            auto part = mx::reshape(
+                mx::slice(attended_all, {r, 0, 0}, {r + 1, heads, rank}), {heads, 1, rank});
             parts.push_back(mx::transpose(
-                mla_head_projection(packed, params.absorb_key, params.absorb_value,
-                                    attended_rows[r], true),
+                mla_head_projection(packed, params.absorb_key, params.absorb_value, part, true),
                 {1, 0, 2}));
         }
         return mx::reshape(mx::concatenate(std::move(parts), 0), {d_rows, heads * q_dim});
@@ -973,6 +1074,7 @@ inline void prewarm_batch_shapes(Weights& w) {
         const FastSelectCounts select = fast_select_counts;
         const glm_mla_decode_sdpa::Counts sdpa = glm_mla_decode_sdpa::counts;
         const AbsorbBf16RowsCounts absorb = absorb_bf16_rows_counts;
+        const uint64_t pool_batch_before = append_pools_batch_hits.load(std::memory_order_relaxed);
         ~CounterGuard() {
             fuse_kernel_calls = fuse;
             fast_hot_weight_calls = fast_hot;
@@ -981,6 +1083,11 @@ inline void prewarm_batch_shapes(Weights& w) {
             fast_select_counts = select;
             glm_mla_decode_sdpa::counts = sdpa;
             absorb_bf16_rows_counts = absorb;
+            const uint64_t pool_batch_now = append_pools_batch_hits.load(std::memory_order_relaxed);
+            if (pool_batch_now > pool_batch_before) {
+                append_pools_batch_hits.fetch_sub(
+                    pool_batch_now - pool_batch_before, std::memory_order_relaxed);
+            }
         }
     } counter_guard;
 
@@ -1008,6 +1115,47 @@ inline void prewarm_batch_shapes(Weights& w) {
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: GLM absorb_bf16_rows prewarm skipped: %s\n",
+                     error.what());
+    }
+    // Prewarm cross-lane pool tail merge and compression pipelines for rpl in {1, 2}.
+    try {
+        Weights pool_w;
+        const std::string prewarm_idx = "prewarm_idx";
+        pool_w.tensors.emplace(prewarm_idx + ".k_norm.weight", mx::ones({index_dim}, mx::bfloat16));
+        pool_w.tensors.emplace(prewarm_idx + ".k_norm.bias", mx::zeros({index_dim}, mx::bfloat16));
+        pool_w.tensors.emplace(prewarm_idx + ".index_kpool_compress_ape",
+                               glm_proj::random_rows({pool_width, index_dim}, 0x6d7470e0u));
+        std::vector<Array> pool_prewarm_out;
+        for (int rpl : {1, 2}) {
+            std::array<Cache, 2> tmp_caches{Cache(32), Cache(32)};
+            tmp_caches[0].keys_tail = glm_proj::random_rows({2, index_dim}, 0x6d7470e1u + rpl);
+            tmp_caches[0].gate_tail = glm_proj::random_rows({2, index_dim}, 0x6d7470e3u + rpl);
+            tmp_caches[1].keys_tail = glm_proj::random_rows({3, index_dim}, 0x6d7470e5u + rpl);
+            tmp_caches[1].gate_tail = glm_proj::random_rows({3, index_dim}, 0x6d7470e7u + rpl);
+            std::array<Cache*, 2> ptrs{&tmp_caches[0], &tmp_caches[1]};
+            const auto rk = glm_proj::random_rows({2 * rpl, index_dim}, 0x6d7470e9u + rpl);
+            const auto rg = glm_proj::random_rows({2 * rpl, index_dim}, 0x6d7470ebu + rpl);
+            std::array<PoolFirstSnapshot, 2> snaps{};
+            append_pools_lanes(
+                pool_w, prewarm_idx, rk, rg, ptrs, rpl,
+                rpl == 2 ? std::span<PoolFirstSnapshot>(snaps) : std::span<PoolFirstSnapshot>{});
+            for (auto& c : tmp_caches) {
+                if (c.pools.size() > 0) {
+                    pool_prewarm_out.push_back(c.pools.active());
+                }
+                if (c.keys_tail) {
+                    pool_prewarm_out.push_back(*c.keys_tail);
+                }
+                if (c.gate_tail) {
+                    pool_prewarm_out.push_back(*c.gate_tail);
+                }
+            }
+        }
+        if (!pool_prewarm_out.empty()) {
+            mx::eval(std::move(pool_prewarm_out));
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM append_pools_lanes prewarm skipped: %s\n",
                      error.what());
     }
     // Prewarm batched multi-lane sparse pool selector (rows_per_lane 1 and 2, BF16 and FP32

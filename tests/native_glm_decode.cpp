@@ -1376,9 +1376,11 @@ void mla_sparse_batch() {
                       " heterogeneous long past {2049,4096,16385,32768} 0-ULP");
         }
 
-        // Mixed short+long {512, 4096, 8192, 2048} smooth fallback to per-lane at 0-ULP.
-        {
-            const std::array<int, 4> mixed_pasts{512, 4096, 8192, 2048};
+        // Mixed short+long: contiguous {512, 4096, 8192, 2048} and non-contiguous {4096, 512, 8192, 1024}.
+        for (const std::array<int, 4>& mixed_pasts : {
+                 std::array<int, 4>{512, 4096, 8192, 2048},
+                 std::array<int, 4>{4096, 512, 8192, 1024},
+             }) {
             Parameters batch_params, lane_params;
             std::vector<std::vector<Cache>> batch_caches(4), lane_caches(4);
             for (int r = 0; r < 4; ++r) {
@@ -1386,10 +1388,10 @@ void mla_sparse_batch() {
                     batch_caches[r].emplace_back(mixed_pasts[r] + 16);
                     lane_caches[r].emplace_back(mixed_pasts[r] + 16);
                 }
-                batch_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r);
-                lane_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r);
+                batch_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r + mixed_pasts[0]);
+                lane_caches[r][3] = seed_mla(mixed_pasts[r], 2300 + 8 * r + mixed_pasts[0]);
             }
-            const auto x = normal({4, hidden}, 2350, 0.5f);
+            const auto x = normal({4, hidden}, 2350 + mixed_pasts[0], 0.5f);
             mx::eval(x);
             vf::glm_schedule::Decode decode(1 | 8 | 32 | 64, 8);
             std::vector<std::span<Cache>> spans;
@@ -1398,6 +1400,8 @@ void mla_sparse_batch() {
             }
             const auto sel_before = fast_select_counts.batch_calls;
             const auto sdpa_before = sdpa::counts.batch_calls;
+            const auto mixed_before = mla_mixed_sparse_batch_calls;
+            const auto pool_before = append_pools_batch_hits.load();
             const auto batched = batch_mla(w, batch_params, 3, x, {spans.data(), spans.size()}, decode);
             std::vector<Array> rows;
             for (int r = 0; r < 4; ++r) {
@@ -1406,11 +1410,18 @@ void mla_sparse_batch() {
             }
             const auto serial = mx::concatenate(rows, 0);
             mx::eval(batched, serial);
-            check(fast_select_counts.batch_calls == sel_before &&
-                      sdpa::counts.batch_calls == sdpa_before,
-                  "A5 batch_mla mixed short+long {512,4096,8192,2048} stays on per-lane fallback");
+            check(fast_select_counts.batch_calls == sel_before + 1 &&
+                      sdpa::counts.batch_calls == sdpa_before + 1 &&
+                      mla_mixed_sparse_batch_calls == mixed_before + 1 &&
+                      append_pools_batch_hits.load() == pool_before + 1,
+                  "A5 batch_mla mixed short+long batches sparse subset + append_pools_lanes (+1)");
             check(memcmp_equal(batched, serial),
-                  "A5 batch_mla mixed short+long {512,4096,8192,2048} 0-ULP");
+                  "A5 batch_mla mixed short+long 0-ULP");
+            for (int r = 0; r < 4; ++r) {
+                check(memcmp_equal(batch_caches[r][3].pools.active(),
+                                   lane_caches[r][3].pools.active()),
+                      "A5 batch_mla mixed short+long pools 0-ULP lane=" + std::to_string(r));
+            }
         }
     }
 

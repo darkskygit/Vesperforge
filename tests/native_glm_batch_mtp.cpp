@@ -544,8 +544,8 @@ void test_mla_lane_pairs() {
         {{128, 2047, 2053}, false},
         {{2050, 2051, 2052, 2053}, true},
         {{2049, 4096, 16385, 32768}, true},
-        {{512, 4096, 8192, 2048}, false},
-        {{128, 2047, 2051, 2060}, false},
+        {{512, 4096, 8192, 2048}, true},
+        {{128, 2047, 2051, 2060}, true},
     };
     for (const auto& c : cases) {
         const auto& positions = c.positions;
@@ -2513,6 +2513,576 @@ void test_router_and_hc_tiled_mechanical() {
     std::printf("PASS router_and_hc_tiled_mechanical (4B-aligned, W=3, qNaN isolation, qNaN pool)\n");
 }
 
+void test_append_pools_and_mixed_mla_mechanical() {
+    auto make_4b_aligned_bf16 = [](mx::Shape shape, uint64_t seed) {
+        int total = 1;
+        for (int d : shape) {
+            total *= d;
+        }
+        auto base = random_bf16({total + 4}, seed, 0.5f);
+        mx::eval(base);
+        auto sliced = mx::slice(base, {2}, {2 + total});
+        auto reshaped = mx::reshape(sliced, shape);
+        mx::eval(reshaped);
+        check(reshaped.offset() == 4u && (reshaped.offset() % 16u) == 4u,
+              "expected 4B-aligned BF16 slice (offset==4u && offset%16==4)");
+        return reshaped;
+    };
+
+    constexpr int layer = 3;
+    const auto prefix = glm::layer_name(layer) + ".self_attn.";
+    const auto indexer = prefix + "indexer";
+    Weights w;
+    w.defaults = {64, 4};
+    std::mt19937 rng(20261227u);
+    add_mla_weights(w, rng, glm::layer_name(layer), 5100);
+    // Replace ape with a 4B-aligned BF16 slice to test unaligned 16B pointer handling.
+    w.tensors.insert_or_assign(
+        indexer + ".index_kpool_compress_ape",
+        make_4b_aligned_bf16({glm::pool_width, glm::index_dim}, 0x706f6f01u));
+
+    // (a) 4B-aligned 1D slices across past%4 in {0,1,2,3}, W in {2,3,4}, rpl in {1,2},
+    //     plus multi-step advancement and PoolFirstSnapshot rollback parity.
+    for (int width : {2, 3, 4}) {
+        for (int rpl : {1, 2}) {
+            std::vector<glm::Cache> opt_c, ref_c;
+            for (int n = 0; n < width; ++n) {
+                const int pos = 16 + n;  // covers phases 0, 1, 2, 3
+                glm::Cache ca(64), cb(64);
+                ca.pools.append(make_4b_aligned_bf16({pos / glm::pool_width, glm::index_dim},
+                                                     0x706f6f10u + n));
+                cb.pools.append(ca.pools.active());
+                if (const int t = pos % glm::pool_width) {
+                    ca.keys_tail = make_4b_aligned_bf16({t, glm::index_dim}, 0x706f6f20u + n);
+                    ca.gate_tail = make_4b_aligned_bf16({t, glm::index_dim}, 0x706f6f30u + n);
+                    cb.keys_tail = ca.keys_tail;
+                    cb.gate_tail = ca.gate_tail;
+                }
+                opt_c.push_back(std::move(ca));
+                ref_c.push_back(std::move(cb));
+            }
+            for (int step = 0; step < 4; ++step) {
+                const auto rk = make_4b_aligned_bf16(
+                    {width * rpl, glm::index_dim}, 0x706f6f40u + width * 16 + rpl * 4 + step);
+                const auto rg = make_4b_aligned_bf16(
+                    {width * rpl, glm::index_dim}, 0x706f6f80u + width * 16 + rpl * 4 + step);
+                std::vector<glm::Cache*> ptrs;
+                for (int n = 0; n < width; ++n) {
+                    ptrs.push_back(&opt_c[n]);
+                }
+                std::vector<glm::PoolFirstSnapshot> opt_snaps(rpl == 2 ? width : 0);
+                std::vector<glm::PoolFirstSnapshot> ref_snaps(rpl == 2 ? width : 0);
+                const uint64_t hits_before = glm::append_pools_batch_hits.load();
+                glm::append_pools_lanes(w, indexer, rk, rg, ptrs, rpl, opt_snaps);
+                check(glm::append_pools_batch_hits.load() == hits_before + 1,
+                      "4B-aligned append_pools_lanes must hit batch kernel");
+                for (int n = 0; n < width; ++n) {
+                    const int r0 = n * rpl;
+                    glm::append_pools(w, indexer, glm::row_slice(rk, r0, r0 + 1),
+                                      glm::row_slice(rg, r0, r0 + 1), ref_c[n]);
+                    if (rpl == 2) {
+                        ref_snaps[n] = {ref_c[n].pools.size(), ref_c[n].pools.storage().has_value(),
+                                        ref_c[n].keys_tail, ref_c[n].gate_tail};
+                        glm::append_pools(w, indexer, glm::row_slice(rk, r0 + 1, r0 + 2),
+                                          glm::row_slice(rg, r0 + 1, r0 + 2), ref_c[n]);
+                    }
+                }
+                for (int n = 0; n < width; ++n) {
+                    const auto tag = "4B pool W=" + std::to_string(width) +
+                                     " rpl=" + std::to_string(rpl) +
+                                     " step=" + std::to_string(step) +
+                                     " lane=" + std::to_string(n);
+                    compare_bits(opt_c[n].pools.active(), ref_c[n].pools.active(), tag + " pools");
+                    compare_opt_bits(opt_c[n].keys_tail, ref_c[n].keys_tail, tag + " keys_tail");
+                    compare_opt_bits(opt_c[n].gate_tail, ref_c[n].gate_tail, tag + " gate_tail");
+                    if (rpl == 2) {
+                        check(opt_snaps[n].pools_length == ref_snaps[n].pools_length,
+                              tag + " first pools_length mismatch");
+                        compare_opt_bits(opt_snaps[n].keys_tail, ref_snaps[n].keys_tail,
+                                         tag + " first keys_tail");
+                        compare_opt_bits(opt_snaps[n].gate_tail, ref_snaps[n].gate_tail,
+                                         tag + " first gate_tail");
+                    }
+                }
+            }
+        }
+    }
+
+    // (b) Draft rejection rollback across all 4 phases past%4 in {0,1,2,3} in batch_mla_pairs,
+    //     plus continuing one step after rollback at 0-ULP.
+    {
+        glm::Parameters params;
+        const std::vector<int> positions{2052, 2053, 2054, 2055};
+        constexpr int width = 4;
+        const int context = 2120;
+        const auto x0 = random_bf16({2 * width, glm::hidden}, 0x706f7001u, 0.5f);
+        const auto x1 = random_bf16({2 * width, glm::hidden}, 0x706f7002u, 0.5f);
+        std::vector<std::vector<glm::Cache>> batch(width), serial(width);
+        std::vector<glm_mtp::BatchVerifyLane> lanes;
+        for (int n = 0; n < width; ++n) {
+            for (int i = 0; i <= layer; ++i) {
+                batch[n].emplace_back(context);
+                serial[n].emplace_back(context);
+            }
+            batch[n][layer] = seed_layer_cache(layer, positions[n], context, 0x706f7010u + n);
+            serial[n][layer] = seed_layer_cache(layer, positions[n], context, 0x706f7010u + n);
+            lanes.push_back({batch[n], nullptr, 0, 0, positions[n], context, {}});
+        }
+        glm_schedule::Decode schedule(schedule_flags, 8);
+        std::vector<glm_mtp::TrunkMark> first(width);
+        auto out0 = glm_mtp::detail::batch_mla_pairs(
+            w, params, layer, prefix, x0, lanes, first, schedule);
+        mx::eval(out0);
+        // Roll back all 4 lanes to first[n][layer] (simulating draft rejection on every phase).
+        for (int n = 0; n < width; ++n) {
+            transaction::restore(batch[n][layer], first[n][layer]);
+            // Advance serial by 1 row only (matching rejected draft).
+            auto ref_out = glm::mla(w, params, layer, glm::row_slice(x0, 2 * n, 2 * n + 1),
+                                    serial[n][layer], schedule.defer_sparse(), 1, false, true);
+            mx::eval(ref_out);
+            const auto tag = "rollback phase=" + std::to_string(positions[n] % 4);
+            compare_bits(batch[n][layer].latent.active(), serial[n][layer].latent.active(),
+                         tag + " latent");
+            compare_bits(batch[n][layer].pools.active(), serial[n][layer].pools.active(),
+                         tag + " pools");
+            compare_opt_bits(batch[n][layer].keys_tail, serial[n][layer].keys_tail,
+                             tag + " keys_tail");
+            compare_opt_bits(batch[n][layer].gate_tail, serial[n][layer].gate_tail,
+                             tag + " gate_tail");
+        }
+        // Advance one more batched pair step after rollback and verify 0-ULP continuity.
+        auto out1 = glm_mtp::detail::batch_mla_pairs(
+            w, params, layer, prefix, x1, lanes, first, schedule);
+        mx::eval(out1);
+        for (int n = 0; n < width; ++n) {
+            for (int r = 2 * n; r < 2 * n + 2; ++r) {
+                auto ref_r = glm::mla(w, params, layer, glm::row_slice(x1, r, r + 1),
+                                      serial[n][layer], schedule.defer_sparse(), 1, false, true);
+                compare_bits(glm::row_slice(out1, r, r + 1), ref_r,
+                             "post-rollback out lane=" + std::to_string(n) +
+                                 " r=" + std::to_string(r));
+            }
+            compare_bits(batch[n][layer].pools.active(), serial[n][layer].pools.active(),
+                         "post-rollback pools lane=" + std::to_string(n));
+            compare_opt_bits(batch[n][layer].keys_tail, serial[n][layer].keys_tail,
+                             "post-rollback keys_tail lane=" + std::to_string(n));
+            compare_opt_bits(batch[n][layer].gate_tail, serial[n][layer].gate_tail,
+                             "post-rollback gate_tail lane=" + std::to_string(n));
+        }
+    }
+
+    // (c) Mixed-length non-contiguous sparse subset routing ({4096, 512, 8192, 1024} and
+    //     {4096, 2047, 8192, 16384}) + VESPERFORGE_GLM_SPARSE_SUBSET_BATCH=0 fallback.
+    {
+        glm::Parameters params;
+        for (const std::vector<int>& positions : {
+                 std::vector<int>{4096, 512, 8192, 1024},
+                 std::vector<int>{4096, 2047, 8192, 16384},
+             }) {
+            const int width = static_cast<int>(positions.size());
+            const int context = *std::max_element(positions.begin(), positions.end()) + 64;
+            const auto x = random_bf16({2 * width, glm::hidden}, 0x706f7100u + positions[1], 0.5f);
+            for (bool enable_subset : {true, false}) {
+                setenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH", enable_subset ? "1" : "0", 1);
+                std::vector<std::vector<glm::Cache>> batch(width), serial(width);
+                std::vector<glm_mtp::BatchVerifyLane> lanes;
+                for (int n = 0; n < width; ++n) {
+                    for (int i = 0; i <= layer; ++i) {
+                        batch[n].emplace_back(context);
+                        serial[n].emplace_back(context);
+                    }
+                    batch[n][layer] = seed_layer_cache(layer, positions[n], context, 0x706f7120u + n);
+                    serial[n][layer] = seed_layer_cache(layer, positions[n], context, 0x706f7120u + n);
+                    lanes.push_back({batch[n], nullptr, 0, 0, positions[n], context, {}});
+                }
+                glm_schedule::Decode schedule(schedule_flags, 8);
+                std::vector<glm_mtp::TrunkMark> first(width);
+                const uint64_t mixed_before = glm::mla_mixed_sparse_batch_calls;
+                const uint64_t sel_before = glm::fast_select_counts.batch_calls;
+                auto out = glm_mtp::detail::batch_mla_pairs(
+                    w, params, layer, prefix, x, lanes, first, schedule);
+                check(glm::mla_mixed_sparse_batch_calls == mixed_before + (enable_subset ? 1u : 0u),
+                      "mixed-length sparse subset counter mismatch");
+                check(glm::fast_select_counts.batch_calls == sel_before + (enable_subset ? 1u : 0u),
+                      "mixed-length select_decode_batch counter mismatch");
+                mx::eval(out);
+                for (int n = 0; n < width; ++n) {
+                    for (int r = 2 * n; r < 2 * n + 2; ++r) {
+                        auto ref_r = glm::mla(w, params, layer, glm::row_slice(x, r, r + 1),
+                                              serial[n][layer], schedule.defer_sparse(), 1, false, true);
+                        compare_bits(glm::row_slice(out, r, r + 1), ref_r,
+                                     "mixed-length out lane=" + std::to_string(n));
+                    }
+                }
+            }
+            unsetenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH");
+        }
+    }
+
+    // (d) Cross-lane qNaN / +/-Inf isolation + physical qNaN allocator pool reuse.
+    {
+        constexpr int width = 4;
+        auto rk = random_bf16({width * 2, glm::index_dim}, 0x706f7201u, 0.5f);
+        auto rg = random_bf16({width * 2, glm::index_dim}, 0x706f7202u, 0.5f);
+        rk = mx::slice_update(
+            rk, mx::view(mx::full({2, glm::index_dim}, uint16_t(0x7fc0u), mx::uint16), mx::bfloat16),
+            {0, 0}, {2, glm::index_dim});
+        rg = mx::slice_update(
+            rg, mx::view(mx::full({2, glm::index_dim}, uint16_t(0x7f80u), mx::uint16), mx::bfloat16),
+            {2, 0}, {4, glm::index_dim});
+        mx::eval(rk, rg);
+
+        std::vector<glm::Cache> opt_c, ref_c;
+        for (int n = 0; n < width; ++n) {
+            const int pos = 18 + n;  // phases 2, 3, 0, 1
+            opt_c.push_back(seed_layer_cache(layer, pos, 64, 0x706f7210u + n));
+            ref_c.push_back(seed_layer_cache(layer, pos, 64, 0x706f7210u + n));
+        }
+        std::array<glm::Cache*, width> ptrs{&opt_c[0], &opt_c[1], &opt_c[2], &opt_c[3]};
+        std::array<glm::PoolFirstSnapshot, width> snaps{};
+        glm::append_pools_lanes(w, indexer, rk, rg, ptrs, 2, snaps);
+        for (int n = 0; n < width; ++n) {
+            glm::append_pools(w, indexer, glm::row_slice(rk, 2 * n, 2 * n + 1),
+                              glm::row_slice(rg, 2 * n, 2 * n + 1), ref_c[n]);
+            glm::append_pools(w, indexer, glm::row_slice(rk, 2 * n + 1, 2 * n + 2),
+                              glm::row_slice(rg, 2 * n + 1, 2 * n + 2), ref_c[n]);
+        }
+        for (int n : {2, 3}) {
+            auto p = opt_c[n].pools.active();
+            mx::eval(p);
+            check(mx::all(mx::isfinite(p)).item<bool>(),
+                  "finite neighbor lane pools contaminated by qNaN/Inf");
+            compare_bits(p, ref_c[n].pools.active(), "qNaN-isolated pools lane=" + std::to_string(n));
+            if (opt_c[n].keys_tail) {
+                check(mx::all(mx::isfinite(*opt_c[n].keys_tail)).item<bool>(),
+                      "finite neighbor lane keys_tail contaminated");
+                compare_opt_bits(opt_c[n].keys_tail, ref_c[n].keys_tail,
+                                 "qNaN-isolated keys_tail lane=" + std::to_string(n));
+            }
+        }
+
+        // Physical qNaN allocator pool reuse without clear_cache after release.
+        mx::synchronize();
+        mx::clear_cache();
+        {
+            std::vector<Array> poison;
+            for (int i = 0; i < 8; ++i) {
+                auto p1 = mx::view(mx::full({12, glm::index_dim}, uint16_t(0x7fc0u), mx::uint16),
+                                   mx::bfloat16);
+                auto p2 = mx::view(mx::full({4, glm::index_dim}, uint16_t(0x7fc0u), mx::uint16),
+                                   mx::bfloat16);
+                mx::eval(p1, p2);
+                poison.push_back(std::move(p1));
+                poison.push_back(std::move(p2));
+            }
+            mx::synchronize();
+        }
+        auto rk_clean = random_bf16({width * 2, glm::index_dim}, 0x706f7230u, 0.5f);
+        auto rg_clean = random_bf16({width * 2, glm::index_dim}, 0x706f7231u, 0.5f);
+        std::vector<glm::Cache> p_opt, p_ref;
+        for (int n = 0; n < width; ++n) {
+            p_opt.push_back(seed_layer_cache(layer, 16 + n, 64, 0x706f7240u + n));
+            p_ref.push_back(seed_layer_cache(layer, 16 + n, 64, 0x706f7240u + n));
+        }
+        std::array<glm::Cache*, width> p_ptrs{&p_opt[0], &p_opt[1], &p_opt[2], &p_opt[3]};
+        glm::append_pools_lanes(w, indexer, rk_clean, rg_clean, p_ptrs, 2);
+        for (int n = 0; n < width; ++n) {
+            glm::append_pools(w, indexer, glm::row_slice(rk_clean, 2 * n, 2 * n + 1),
+                              glm::row_slice(rg_clean, 2 * n, 2 * n + 1), p_ref[n]);
+            glm::append_pools(w, indexer, glm::row_slice(rk_clean, 2 * n + 1, 2 * n + 2),
+                              glm::row_slice(rg_clean, 2 * n + 1, 2 * n + 2), p_ref[n]);
+            compare_bits(p_opt[n].pools.active(), p_ref[n].pools.active(),
+                         "qNaN pool reuse pools lane=" + std::to_string(n));
+            compare_opt_bits(p_opt[n].keys_tail, p_ref[n].keys_tail,
+                             "qNaN pool reuse keys_tail lane=" + std::to_string(n));
+            compare_opt_bits(p_opt[n].gate_tail, p_ref[n].gate_tail,
+                             "qNaN pool reuse gate_tail lane=" + std::to_string(n));
+        }
+    }
+
+    // (e) ENV=0, CPU fallback, and prewarm device + counter preservation.
+    {
+        constexpr int width = 2;
+        const auto rk = random_bf16({width * 2, glm::index_dim}, 0x706f7301u, 0.5f);
+        const auto rg = random_bf16({width * 2, glm::index_dim}, 0x706f7302u, 0.5f);
+        auto make_pair = [&] {
+            std::vector<glm::Cache> cs;
+            cs.push_back(seed_layer_cache(layer, 18, 64, 0x706f7310u));
+            cs.push_back(seed_layer_cache(layer, 19, 64, 0x706f7311u));
+            return cs;
+        };
+        auto gpu_c = make_pair();
+        std::array<glm::Cache*, width> gpu_ptrs{&gpu_c[0], &gpu_c[1]};
+        glm::append_pools_lanes(w, indexer, rk, rg, gpu_ptrs, 2);
+
+        for (const char* env_name :
+             {"VESPERFORGE_GLM_BATCH_APPEND_POOLS", "VESPERFORGE_GLM_POOL_COMPRESS_FUSED"}) {
+            setenv(env_name, "0", 1);
+            auto env_c = make_pair();
+            std::array<glm::Cache*, width> env_ptrs{&env_c[0], &env_c[1]};
+            const uint64_t before = glm::append_pools_batch_hits.load();
+            glm::append_pools_lanes(w, indexer, rk, rg, env_ptrs, 2);
+            check(glm::append_pools_batch_hits.load() == before,
+                  std::string(env_name) + "=0 must bypass append_pools_lanes kernel");
+            for (int n = 0; n < width; ++n) {
+                compare_bits(env_c[n].pools.active(), gpu_c[n].pools.active(),
+                             std::string(env_name) + "=0 pools");
+                compare_opt_bits(env_c[n].keys_tail, gpu_c[n].keys_tail,
+                                 std::string(env_name) + "=0 keys_tail");
+            }
+            unsetenv(env_name);
+        }
+
+        // CPU fallback + prewarm device preservation.
+        {
+            struct DeviceGuard {
+                mx::Device saved = mx::default_device();
+                ~DeviceGuard() { mx::set_default_device(saved); }
+            } guard;
+            mx::set_default_device(mx::Device::cpu);
+            const uint64_t before = glm::append_pools_batch_hits.load();
+            glm_mtp::detail::prewarm_batch_shapes(w);
+            check(mx::default_device() == mx::Device::cpu,
+                  "prewarm_batch_shapes must preserve CPU default_device");
+            auto cpu_c = make_pair();
+            auto cpu_ref = make_pair();
+            std::array<glm::Cache*, width> cpu_ptrs{&cpu_c[0], &cpu_c[1]};
+            glm::append_pools_lanes(w, indexer, rk, rg, cpu_ptrs, 2);
+            check(glm::append_pools_batch_hits.load() == before,
+                  "CPU device must bypass append_pools_lanes kernel");
+            for (int n = 0; n < width; ++n) {
+                glm::append_pools(w, indexer, glm::row_slice(rk, 2 * n, 2 * n + 1),
+                                  glm::row_slice(rg, 2 * n, 2 * n + 1), cpu_ref[n]);
+                glm::append_pools(w, indexer, glm::row_slice(rk, 2 * n + 1, 2 * n + 2),
+                                  glm::row_slice(rg, 2 * n + 1, 2 * n + 2), cpu_ref[n]);
+                compare_bits(cpu_c[n].pools.active(), cpu_ref[n].pools.active(), "CPU fallback pools");
+                compare_opt_bits(cpu_c[n].keys_tail, cpu_ref[n].keys_tail, "CPU fallback keys_tail");
+                compare_opt_bits(cpu_c[n].gate_tail, cpu_ref[n].gate_tail, "CPU fallback gate_tail");
+            }
+        }
+
+        // GPU prewarm restores append_pools_batch_hits and preserves GPU device.
+        const uint64_t hits_before = glm::append_pools_batch_hits.load();
+        glm_mtp::detail::prewarm_batch_shapes(w);
+        check(mx::default_device() == mx::Device::gpu,
+              "prewarm_batch_shapes must preserve GPU default_device");
+        check(glm::append_pools_batch_hits.load() == hits_before,
+              "prewarm_batch_shapes must restore append_pools_batch_hits");
+    }
+
+    mx::clear_cache();
+    std::printf("PASS append_pools_and_mixed_mla_mechanical (4-phase, rollback, mixed, 4B, qNaN, prewarm, ENV=0/CPU)\n");
+}
+
+void bench_pool_and_mixed_mla() {
+    constexpr int layer = 3;
+    const auto prefix = glm::layer_name(layer) + ".self_attn.";
+    const auto indexer = prefix + "indexer";
+    Weights w;
+    w.defaults = {64, 4};
+    std::mt19937 rng(20261226u);
+    add_mla_weights(w, rng, glm::layer_name(layer), 4100);
+    glm::Parameters params;
+    mx::eval(w.get(indexer + ".k_norm.weight"), w.get(indexer + ".k_norm.bias"),
+             w.get(indexer + ".index_kpool_compress_ape"));
+
+    auto run_abba = [](const char* label, const auto& run_a, const auto& run_b) {
+        for (int i = 0; i < 3; ++i) {
+            run_a();
+            run_b();
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        run_a();
+        mx::synchronize();
+        const size_t peak_a = mx::get_peak_memory();
+
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        run_b();
+        mx::synchronize();
+        const size_t peak_b = mx::get_peak_memory();
+        const int64_t dpeak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        auto measure = [](const auto& fn) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            mx::synchronize();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        };
+        std::vector<double> ta, tb;
+        for (int round = 0; round < 8; ++round) {
+            ta.push_back(measure(run_a));
+            tb.push_back(measure(run_b));
+            tb.push_back(measure(run_b));
+            ta.push_back(measure(run_a));
+        }
+        std::sort(ta.begin(), ta.end());
+        std::sort(tb.begin(), tb.end());
+        const double med_a = 0.5 * (ta[ta.size() / 2 - 1] + ta[ta.size() / 2]);
+        const double med_b = 0.5 * (tb[tb.size() / 2 - 1] + tb[tb.size() / 2]);
+        const double speedup = med_a / med_b;
+        const double pct = 100.0 * (med_a - med_b) / med_a;
+        std::printf("ABBA %-42s base %.3f ms  opt %.3f ms  speedup %.2fx (%+.1f%%)  "
+                    "peakA %.2f MiB  peakB %.2f MiB  dPeak %+lld B\n",
+                    label, med_a, med_b, speedup, pct,
+                    peak_a / (1024.0 * 1024.0), peak_b / (1024.0 * 1024.0),
+                    static_cast<long long>(dpeak));
+        std::fflush(stdout);
+    };
+
+    // 1) W=4 13L+NextN pool maintenance: 13 distinct layers (rpl=2) + 1 NextN (rpl=1),
+    //    real in-place donation via truncate() across all 4 phases past%4 in {0..3}.
+    {
+        constexpr int W = 4;
+        constexpr int NL = 14;
+        const auto rk2 = random_bf16({W * 2, glm::index_dim}, 9101, 0.5f);
+        const auto rg2 = random_bf16({W * 2, glm::index_dim}, 9102, 0.5f);
+        const auto rk1 = random_bf16({W, glm::index_dim}, 9103, 0.5f);
+        const auto rg1 = random_bf16({W, glm::index_dim}, 9104, 0.5f);
+        mx::eval(rk2, rg2, rk1, rg1);
+        std::vector<std::vector<glm::Cache>> caches_a(NL), caches_b(NL);
+        std::vector<std::array<transaction::GlmMark, W>> marks_a(NL), marks_b(NL);
+        for (int l = 0; l < NL; ++l) {
+            caches_a[l].reserve(W);
+            caches_b[l].reserve(W);
+            for (int n = 0; n < W; ++n) {
+                caches_a[l].push_back(seed_layer_cache(layer, 8192 + ((l + n) & 3), 8320, 9200 + l * 8 + n));
+                caches_b[l].push_back(seed_layer_cache(layer, 8192 + ((l + n) & 3), 8320, 9200 + l * 8 + n));
+                marks_a[l][n] = transaction::capture(caches_a[l][n]);
+                marks_b[l][n] = transaction::capture(caches_b[l][n]);
+            }
+        }
+
+        auto run_pools = [&](bool enable_batch, std::vector<std::vector<glm::Cache>>& caches,
+                             const std::vector<std::array<transaction::GlmMark, W>>& marks) {
+            setenv("VESPERFORGE_GLM_BATCH_APPEND_POOLS", enable_batch ? "1" : "0", 1);
+            for (int l = 0; l < NL; ++l) {
+                for (int n = 0; n < W; ++n) {
+                    transaction::restore(caches[l][n], marks[l][n]);
+                }
+            }
+            std::array<glm::PoolFirstSnapshot, W> snaps{};
+            for (int l = 0; l < 13; ++l) {
+                std::array<glm::Cache*, W> ptrs{&caches[l][0], &caches[l][1], &caches[l][2], &caches[l][3]};
+                glm::append_pools_lanes(w, indexer, rk2, rg2, ptrs, 2, snaps);
+            }
+            {
+                std::array<glm::Cache*, W> ptrs{&caches[13][0], &caches[13][1], &caches[13][2], &caches[13][3]};
+                glm::append_pools_lanes(w, indexer, rk1, rg1, ptrs, 1);
+            }
+            std::vector<Array> roots;
+            roots.reserve(NL * W * 3);
+            for (int l = 0; l < NL; ++l) {
+                for (int n = 0; n < W; ++n) {
+                    glm::retain_cache(caches[l][n], roots, nullptr);
+                }
+            }
+            mx::eval(std::move(roots));
+        };
+        const uint64_t hits_a0 = glm::append_pools_batch_hits.load();
+        run_pools(false, caches_a, marks_a);
+        const uint64_t hits_a1 = glm::append_pools_batch_hits.load();
+        run_pools(true, caches_b, marks_b);
+        const uint64_t hits_b1 = glm::append_pools_batch_hits.load();
+        std::printf("INFO pool_batch_hits base=%llu opt=%llu\n",
+                    static_cast<unsigned long long>(hits_a1 - hits_a0),
+                    static_cast<unsigned long long>(hits_b1 - hits_a1));
+        for (int l = 0; l < NL; ++l) {
+            for (int n = 0; n < W; ++n) {
+                compare_bits(caches_b[l][n].pools.active(), caches_a[l][n].pools.active(),
+                             "ABBA pool_maint pools l=" + std::to_string(l) + " lane=" + std::to_string(n));
+                compare_opt_bits(caches_b[l][n].keys_tail, caches_a[l][n].keys_tail,
+                                 "ABBA pool_maint keys_tail l=" + std::to_string(l) + " lane=" + std::to_string(n));
+                compare_opt_bits(caches_b[l][n].gate_tail, caches_a[l][n].gate_tail,
+                                 "ABBA pool_maint gate_tail l=" + std::to_string(l) + " lane=" + std::to_string(n));
+            }
+        }
+        run_abba("W4 13L+NextN append_pools_lanes",
+                 [&] { run_pools(false, caches_a, marks_a); },
+                 [&] { run_pools(true, caches_b, marks_b); });
+    }
+
+    // 2) W=4 13L batch_mla_pairs: 13 distinct MLA layer caches (all-sparse and mixed-length),
+    //    real in-place donation via transaction::restore() between iterations.
+    auto bench_mla_pairs_case = [&](const char* label, const std::vector<int>& positions) {
+        constexpr int NL = 13;
+        const int W = static_cast<int>(positions.size());
+        const int context = *std::max_element(positions.begin(), positions.end()) + 128;
+        const auto x = random_bf16({2 * W, glm::hidden}, 9300 + positions.back(), 0.5f);
+        mx::eval(x);
+        // 13 distinct caches per lane (indices 0..12), passed with layer = l.
+        std::vector<std::vector<glm::Cache>> caches_a(W), caches_b(W);
+        std::vector<std::array<transaction::GlmMark, NL>> marks_a(W), marks_b(W);
+        for (int n = 0; n < W; ++n) {
+            caches_a[n].reserve(NL);
+            caches_b[n].reserve(NL);
+            for (int l = 0; l < NL; ++l) {
+                const int pos = positions[n];
+                caches_a[n].push_back(seed_layer_cache(layer, pos, context, 9400 + l * 8 + n));
+                caches_b[n].push_back(seed_layer_cache(layer, pos, context, 9400 + l * 8 + n));
+                marks_a[n][l] = transaction::capture(caches_a[n][l]);
+                marks_b[n][l] = transaction::capture(caches_b[n][l]);
+            }
+        }
+        glm::Parameters local_params;
+        glm::prepare_mla_weights(w, local_params.absorb_key[0], local_params.absorb_value[0], prefix);
+        for (int l = 1; l < NL; ++l) {
+            local_params.absorb_key[l] = local_params.absorb_key[0];
+            local_params.absorb_value[l] = local_params.absorb_value[0];
+        }
+        auto run_case = [&](bool enable_opt, std::vector<std::vector<glm::Cache>>& caches,
+                            const std::vector<std::array<transaction::GlmMark, NL>>& marks) {
+            setenv("VESPERFORGE_GLM_BATCH_APPEND_POOLS", enable_opt ? "1" : "0", 1);
+            setenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH", enable_opt ? "1" : "0", 1);
+            for (int n = 0; n < W; ++n) {
+                for (int l = 0; l < NL; ++l) {
+                    transaction::restore(caches[n][l], marks[n][l]);
+                }
+            }
+            std::vector<glm_mtp::BatchVerifyLane> lanes;
+            for (int n = 0; n < W; ++n) {
+                lanes.push_back({caches[n], nullptr, 0, 0, positions[n], context, {}});
+            }
+            glm_schedule::Decode schedule(schedule_flags, 8);
+            std::vector<glm_mtp::TrunkMark> first(W);
+            Array out = x;
+            for (int l = 0; l < NL; ++l) {
+                out = glm_mtp::detail::batch_mla_pairs(
+                    w, local_params, l, prefix, x, lanes, first, schedule);
+            }
+            std::vector<Array> roots{out};
+            roots.reserve(1 + NL * W * 4);
+            for (int n = 0; n < W; ++n) {
+                for (int l = 0; l < NL; ++l) {
+                    glm::retain_cache(caches[n][l], roots, nullptr);
+                }
+            }
+            mx::eval(std::move(roots));
+            return out;
+        };
+        const uint64_t ph0 = glm::append_pools_batch_hits.load();
+        auto ref_out = run_case(false, caches_a, marks_a);
+        const uint64_t ph1 = glm::append_pools_batch_hits.load();
+        auto opt_out = run_case(true, caches_b, marks_b);
+        const uint64_t ph2 = glm::append_pools_batch_hits.load();
+        std::printf("INFO %s pool_batch_hits base=%llu opt=%llu\n",
+                    label,
+                    static_cast<unsigned long long>(ph1 - ph0),
+                    static_cast<unsigned long long>(ph2 - ph1));
+        compare_bits(opt_out, ref_out, std::string(label) + " 0-ULP");
+        run_abba(label,
+                 [&] { (void)run_case(false, caches_a, marks_a); },
+                 [&] { (void)run_case(true, caches_b, marks_b); });
+    };
+    bench_mla_pairs_case("W4 13L batch_mla_pairs all-sparse", {8192, 8193, 8194, 8195});
+    bench_mla_pairs_case("W4 13L batch_mla_pairs mixed-length", {512, 8192, 16384, 32768});
+    unsetenv("VESPERFORGE_GLM_BATCH_APPEND_POOLS");
+    unsetenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2523,6 +3093,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        if (argc == 2 && std::string_view(argv[1]) == "bench-pool-mla") {
+            bench_pool_and_mixed_mla();
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "narrow-tail") {
             test_narrowing_batch_builds_no_pipeline();
             std::printf("ALL PASSED\n");
@@ -2547,6 +3122,7 @@ int main(int argc, char** argv) {
         test_rotated_shared_moe();
         test_mla_absorb_bf16_rows();
         test_router_and_hc_tiled_mechanical();
+        test_append_pools_and_mixed_mla_mechanical();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;

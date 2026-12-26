@@ -129,6 +129,7 @@ struct MlaHoistStatus {
 };
 
 inline thread_local std::array<uint64_t, max_batch_lanes + 1> mla_hoisted_layers{};
+inline thread_local uint64_t mla_mixed_sparse_batch_calls = 0;
 
 struct MlaHoistKey {
     uint64_t generation = 0;
@@ -363,68 +364,135 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
         });
         return linear(out, prefix + "o_proj");
     }
-    bool all_sparse = width >= 2 && width <= static_cast<int>(max_batch_lanes);
-    for (int r = 0; all_sparse && r < width; ++r) {
-        if (caches[r][layer].latent.size() < pool_budget * pool_width) {
-            all_sparse = false;
-        }
-    }
-    if (all_sparse) {
-        std::vector<Array> latents_storage;
-        latents_storage.reserve(width);
-        std::array<const Array*, max_batch_lanes> latents{};
-        std::array<Rows*, max_batch_lanes> pool_caches{};
-        std::array<int, max_batch_lanes> pasts{};
-        for (int r = 0; r < width; ++r) {
-            auto& cache = caches[r][layer];
-            pasts[r] = cache.latent.size();
-            cache.latent.append(lane(*kv_all, r));
-            latents_storage.push_back(cache.latent.active());
-            latents[r] = &latents_storage.back();
-            append_pools(w, indexer, lane(pool_keys, r), lane(*gate_all, r), cache);
-            pool_caches[r] = &cache.pools;
-        }
-        auto iq = mx::reshape(linear(q_resid, indexer + ".wq_b"), {width, index_heads, index_dim});
-        auto iw = mla_index_weights(linear(x, indexer + ".weights_proj"));
-        auto attended_all = attend_sparse_batch(
-            mx::reshape(*embedded_all, {width, heads, rank}),
-            std::span<const Array* const>(latents.data(), width),
-            iq, iw,
-            std::span<Rows* const>(pool_caches.data(), width),
-            std::span<const int>(pasts.data(), width),
-            1, decode.defer_sparse());
-        auto projected = [&] {
-            if (absorb_rows) {
-                if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value[layer], true)) {
-                    return std::move(*fast);
-                }
-            }
-            return mx::reshape(
-                mx::matmul(mx::expand_dims(attended_all, 2),
-                           mx::swapaxes(*params.absorb_value[layer], -1, -2)),
-                {width, heads * q_dim});
-        }();
-        ++mla_hoisted_layers[width];
-        return linear(projected, prefix + "o_proj");
-    }
-    std::vector<Array> attended;
+    std::vector<Array> latents_storage;
+    latents_storage.reserve(width);
+    std::vector<Cache*> pool_targets(width);
+    std::vector<int> pasts(width);
+    std::vector<int> sparse_lanes;
+    sparse_lanes.reserve(width);
     for (int r = 0; r < width; ++r) {
-        auto embedded = mx::reshape(mx::slice(*embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}),
-                                    {heads, 1, rank});
-        attended.push_back(mla_attention(w, params.long_indexed_prefill, prefix, embedded,
-                                         lane(*kv_all, r), lane(pool_keys, r), lane(*gate_all, r),
-                                         caches[r][layer], decode.defer_sparse(), 1, false, true,
-                                         indices(r)));
+        auto& cache = caches[r][layer];
+        pasts[r] = cache.latent.size();
+        cache.latent.append(lane(*kv_all, r));
+        latents_storage.push_back(cache.latent.active());
+        pool_targets[r] = &cache;
+        if (pasts[r] >= pool_budget * pool_width) {
+            sparse_lanes.push_back(r);
+        }
     }
-    auto stacked = mx::stack(attended, 0);
+    const int sparse_count = static_cast<int>(sparse_lanes.size());
+    append_pools_lanes(w, indexer, pool_keys, *gate_all, pool_targets, 1);
+
+    Array attended_all = [&] {
+        if (sparse_count == width && width >= 2 && width <= static_cast<int>(max_batch_lanes)) {
+            std::array<const Array*, max_batch_lanes> latents{};
+            std::array<Rows*, max_batch_lanes> pool_caches{};
+            for (int r = 0; r < width; ++r) {
+                latents[r] = &latents_storage[r];
+                pool_caches[r] = &caches[r][layer].pools;
+            }
+            auto iq = mx::reshape(linear(q_resid, indexer + ".wq_b"),
+                                  {width, index_heads, index_dim});
+            auto iw = mla_index_weights(linear(x, indexer + ".weights_proj"));
+            return attend_sparse_batch(
+                mx::reshape(*embedded_all, {width, heads, rank}),
+                std::span<const Array* const>(latents.data(), width),
+                iq, iw,
+                std::span<Rows* const>(pool_caches.data(), width),
+                std::span<const int>(pasts.data(), width),
+                1, decode.defer_sparse());
+        }
+        std::optional<Array> sparse_out;
+        std::vector<int> sparse_slot(width, -1);
+        if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
+            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            if (!index_q) {
+                index_q = linear(q_resid, indexer + ".wq_b");
+                index_weights = linear(x, indexer + ".weights_proj");
+            }
+            auto iq_all = mx::reshape(*index_q, {width, index_heads, index_dim});
+            auto iw_all = mla_index_weights(*index_weights);
+            auto q_all = mx::reshape(*embedded_all, {width, heads, rank});
+            const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
+            std::array<const Array*, max_batch_lanes> s_latents{};
+            std::array<Rows*, max_batch_lanes> s_pools{};
+            std::array<int, max_batch_lanes> s_pasts{};
+            for (int si = 0; si < sparse_count; ++si) {
+                const int r = sparse_lanes[si];
+                sparse_slot[r] = si;
+                s_latents[si] = &latents_storage[r];
+                s_pools[si] = &caches[r][layer].pools;
+                s_pasts[si] = pasts[r];
+            }
+            if (contiguous) {
+                const int r0 = sparse_lanes.front();
+                const int r1 = r0 + sparse_count;
+                sparse_out = attend_sparse_batch(
+                    mx::slice(q_all, {r0, 0, 0}, {r1, heads, rank}),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::slice(iq_all, {r0, 0, 0}, {r1, index_heads, index_dim}),
+                    row_slice(iw_all, r0, r1),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    1, decode.defer_sparse());
+            } else {
+                std::vector<Array> sq_parts, siq_parts, siw_parts;
+                sq_parts.reserve(sparse_count);
+                siq_parts.reserve(sparse_count);
+                siw_parts.reserve(sparse_count);
+                for (int si = 0; si < sparse_count; ++si) {
+                    const int r = sparse_lanes[si];
+                    sq_parts.push_back(mx::slice(q_all, {r, 0, 0}, {r + 1, heads, rank}));
+                    siq_parts.push_back(
+                        mx::slice(iq_all, {r, 0, 0}, {r + 1, index_heads, index_dim}));
+                    siw_parts.push_back(row_slice(iw_all, r, r + 1));
+                }
+                sparse_out = attend_sparse_batch(
+                    mx::concatenate(std::move(sq_parts), 0),
+                    std::span<const Array* const>(s_latents.data(), sparse_count),
+                    mx::concatenate(std::move(siq_parts), 0),
+                    mx::concatenate(std::move(siw_parts), 0),
+                    std::span<Rows* const>(s_pools.data(), sparse_count),
+                    std::span<const int>(s_pasts.data(), sparse_count),
+                    1, decode.defer_sparse());
+            }
+            ++mla_mixed_sparse_batch_calls;
+        }
+        std::vector<Array> attended;
+        attended.reserve(width);
+        for (int r = 0; r < width; ++r) {
+            if (sparse_slot[r] >= 0) {
+                const int si = sparse_slot[r];
+                attended.push_back(mx::slice(*sparse_out, {si, 0, 0}, {si + 1, heads, rank}));
+                continue;
+            }
+            const int past = pasts[r];
+            if (past + 1 <= 2048) {
+                auto emb = mx::slice(*embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank});
+                auto kv = mx::reshape(latents_storage[r], {1, 1, past + 1, rank});
+                attended.push_back(mx::squeeze(mx::fast::scaled_dot_product_attention(
+                    emb, kv, kv, 0.0625f, -1, ""), 2));
+                continue;
+            }
+            auto [iq_lane, iw_lane] = indices(r)();
+            auto q_lane = mx::reshape(
+                mx::slice(*embedded_all, {r, 0, 0, 0}, {r + 1, heads, 1, rank}),
+                {1, heads, rank});
+            attended.push_back(attend_sparse(
+                q_lane, latents_storage[r], iq_lane, iw_lane, caches[r][layer].pools, past,
+                decode.defer_sparse(), 1, true));
+        }
+        return mx::concatenate(std::move(attended), 0);
+    }();
     auto projected = [&] {
         if (absorb_rows) {
-            if (auto fast = mla_absorb_bf16_rows(stacked, *params.absorb_value[layer], true)) {
+            if (auto fast = mla_absorb_bf16_rows(attended_all, *params.absorb_value[layer], true)) {
                 return std::move(*fast);
             }
         }
         return mx::reshape(
-            mx::matmul(stacked, mx::swapaxes(*params.absorb_value[layer], -1, -2)),
+            mx::matmul(mx::expand_dims(attended_all, 2),
+                       mx::swapaxes(*params.absorb_value[layer], -1, -2)),
             {width, heads * q_dim});
     }();
     ++mla_hoisted_layers[width];

@@ -1448,10 +1448,26 @@ inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x
 }
 
 inline std::atomic<uint64_t> pool_compress_fused_hits{0};
+inline std::atomic<uint64_t> append_pools_batch_hits{0};
 
 // Set VESPERFORGE_GLM_POOL_COMPRESS_FUSED=0 to disable the fused 4-row pool compression kernel.
 inline bool pool_compress_fused_enabled() {
     const char* flag = std::getenv("VESPERFORGE_GLM_POOL_COMPRESS_FUSED");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Set VESPERFORGE_GLM_BATCH_APPEND_POOLS=0 to disable batched k_norm and cross-lane pool tail merging.
+inline bool append_pools_batch_enabled() {
+    if (!pool_compress_fused_enabled()) {
+        return false;
+    }
+    const char* flag = std::getenv("VESPERFORGE_GLM_BATCH_APPEND_POOLS");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Set VESPERFORGE_GLM_SPARSE_SUBSET_BATCH=0 to disable mixed-length sparse subset batching.
+inline bool sparse_subset_batch_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH");
     return !(flag && flag[0] == '0' && flag[1] == '\0');
 }
 
@@ -1551,6 +1567,328 @@ inline void append_pools(const Weights& w, const std::string& name, const Array&
     } else {
         cache.keys_tail.reset();
         cache.gate_tail.reset();
+    }
+}
+
+struct PoolFirstSnapshot {
+    int pools_length = 0;
+    bool pools_present = false;
+    std::optional<Array> keys_tail;
+    std::optional<Array> gate_tail;
+};
+
+// Cross-lane batched k_norm + pool tail merge and 4-row compression for W in [2, 4] lanes
+// with rpl in {1, 2}. When rpl == 2 and first_snaps is non-empty, records each lane's
+// rollback snapshot after its first row without splitting into two dispatches per lane.
+inline void append_pools_lanes(const Weights& w, const std::string& name, const Array& raw_keys,
+                               const Array& gate_all, std::span<Cache* const> caches, int rpl,
+                               std::span<PoolFirstSnapshot> first_snaps = {}) {
+    const int width = static_cast<int>(caches.size());
+    if (width == 0) {
+        return;
+    }
+    const auto fallback = [&] {
+        for (int l = 0; l < width; ++l) {
+            const int r0 = l * rpl;
+            append_pools(w, name, row_slice(raw_keys, r0, r0 + 1),
+                         row_slice(gate_all, r0, r0 + 1), *caches[l]);
+            if (rpl == 2) {
+                if (!first_snaps.empty()) {
+                    first_snaps[l] = {
+                        caches[l]->pools.size(),
+                        caches[l]->pools.storage().has_value(),
+                        caches[l]->keys_tail,
+                        caches[l]->gate_tail,
+                    };
+                }
+                append_pools(w, name, row_slice(raw_keys, r0 + 1, r0 + 2),
+                             row_slice(gate_all, r0 + 1, r0 + 2), *caches[l]);
+            }
+        }
+    };
+
+    if (!append_pools_batch_enabled() || mx::default_device() != mx::Device::gpu ||
+        width < 2 || width > 4 || (rpl != 1 && rpl != 2) ||
+        (!first_snaps.empty() && (rpl != 2 || static_cast<int>(first_snaps.size()) != width))) {
+        fallback();
+        return;
+    }
+    const auto& k_norm_w = w.get(name + ".k_norm.weight");
+    const auto& k_norm_b = w.get(name + ".k_norm.bias");
+    const auto& ape = w.get(name + ".index_kpool_compress_ape");
+    bool ok = raw_keys.ndim() == 2 && gate_all.ndim() == 2 && ape.ndim() == 2 &&
+              raw_keys.shape(0) == width * rpl && raw_keys.shape(1) == index_dim &&
+              gate_all.shape() == raw_keys.shape() &&
+              ape.shape() == mx::Shape{pool_width, index_dim} &&
+              raw_keys.dtype() == mx::bfloat16 && gate_all.dtype() == mx::bfloat16 &&
+              ape.dtype() == mx::bfloat16 &&
+              is_known_row_contiguous(raw_keys) && is_known_row_contiguous(gate_all) &&
+              is_known_row_contiguous(ape);
+    std::array<int32_t, 12> meta_host{};
+    meta_host.fill(-1);
+    for (int l = 0; l < 4; ++l) {
+        meta_host[static_cast<size_t>(l)] = 0;
+    }
+    int total_tail_rows = 0;
+    int total_pools = 0;
+    const bool need_first = !first_snaps.empty();
+    for (int l = 0; ok && l < width; ++l) {
+        const auto& cache = *caches[l];
+        if (cache.keys_tail.has_value() != cache.gate_tail.has_value()) {
+            ok = false;
+            break;
+        }
+        int t = 0;
+        if (cache.keys_tail) {
+            const auto& kt = *cache.keys_tail;
+            const auto& gt = *cache.gate_tail;
+            t = kt.ndim() == 2 ? kt.shape(0) : -1;
+            if (kt.ndim() != 2 || gt.ndim() != 2 || t < 1 || t >= pool_width ||
+                kt.shape(1) != index_dim || gt.shape() != kt.shape() ||
+                kt.dtype() != mx::bfloat16 || gt.dtype() != mx::bfloat16 ||
+                !is_known_row_contiguous(kt) || !is_known_row_contiguous(gt)) {
+                ok = false;
+                break;
+            }
+        }
+        meta_host[static_cast<size_t>(l)] = t;
+        int tail_rows = 0;
+        if (rpl == 1) {
+            tail_rows = (t < 3) ? (t + 1) : 0;
+        } else {
+            if (t == 0) {
+                tail_rows = 2;
+            } else if (t == 1) {
+                tail_rows = 3;
+            } else if (t == 2) {
+                tail_rows = need_first ? 3 : 0;
+            } else {
+                tail_rows = 1;
+            }
+        }
+        if (tail_rows > 0) {
+            meta_host[static_cast<size_t>(4 + l)] = total_tail_rows;
+            total_tail_rows += tail_rows;
+        }
+        if (t + rpl >= pool_width) {
+            meta_host[static_cast<size_t>(8 + l)] = total_pools;
+            total_pools += 1;
+        }
+    }
+    if (!ok) {
+        fallback();
+        return;
+    }
+
+    auto normed = mx::fast::layer_norm(raw_keys, k_norm_w, k_norm_b, 1e-6f);
+    if (normed.dtype() != mx::bfloat16 || !is_known_row_contiguous(normed)) {
+        fallback();
+        return;
+    }
+
+    const int pools_out_rows = std::max(1, total_pools);
+    const int tails_out_rows = std::max(1, total_tail_rows);
+    const Array meta(meta_host.data(), {12}, mx::int32);
+    const Array& kt0 = (meta_host[0] > 0) ? *caches[0]->keys_tail : normed;
+    const Array& kt1 = (width > 1 && meta_host[1] > 0) ? *caches[1]->keys_tail : normed;
+    const Array& kt2 = (width > 2 && meta_host[2] > 0) ? *caches[2]->keys_tail : normed;
+    const Array& kt3 = (width > 3 && meta_host[3] > 0) ? *caches[3]->keys_tail : normed;
+    const Array& gt0 = (meta_host[0] > 0) ? *caches[0]->gate_tail : gate_all;
+    const Array& gt1 = (width > 1 && meta_host[1] > 0) ? *caches[1]->gate_tail : gate_all;
+    const Array& gt2 = (width > 2 && meta_host[2] > 0) ? *caches[2]->gate_tail : gate_all;
+    const Array& gt3 = (width > 3 && meta_host[3] > 0) ? *caches[3]->gate_tail : gate_all;
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm53_append_pools_lanes",
+        {"keys", "gate", "ape", "kt0", "kt1", "kt2", "kt3", "gt0", "gt1", "gt2", "gt3", "meta"},
+        {"pools_out", "tails_k_out", "tails_g_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint w_idx = thread_position_in_grid.y;
+        const uint lane = thread_position_in_grid.x;
+        if (lane >= 32u) return;
+
+        const device packed_bfloat4* kt =
+            w_idx == 0u ? (const device packed_bfloat4*)kt0 :
+            w_idx == 1u ? (const device packed_bfloat4*)kt1 :
+            w_idx == 2u ? (const device packed_bfloat4*)kt2 :
+                          (const device packed_bfloat4*)kt3;
+        const device packed_bfloat4* gt =
+            w_idx == 0u ? (const device packed_bfloat4*)gt0 :
+            w_idx == 1u ? (const device packed_bfloat4*)gt1 :
+            w_idx == 2u ? (const device packed_bfloat4*)gt2 :
+                          (const device packed_bfloat4*)gt3;
+        const device packed_bfloat4* k_in =
+            (const device packed_bfloat4*)keys + size_t(w_idx) * (size_t(RPL) * 32ul);
+        const device packed_bfloat4* g_in =
+            (const device packed_bfloat4*)gate + size_t(w_idx) * (size_t(RPL) * 32ul);
+        const device packed_bfloat4* a4 = (const device packed_bfloat4*)ape;
+        device packed_bfloat4* p_base = (device packed_bfloat4*)pools_out;
+        device packed_bfloat4* tk_base = (device packed_bfloat4*)tails_k_out;
+        device packed_bfloat4* tg_base = (device packed_bfloat4*)tails_g_out;
+
+        const int t = meta[w_idx];
+        const int tail_off = meta[4u + w_idx];
+        const int pool_off = meta[8u + w_idx];
+        const bfloat4 zero4 = bfloat4(bfloat(0.0f));
+        if (w_idx == 0u) {
+            if (meta[8u] < 0 && meta[9u] < 0 && meta[10u] < 0 && meta[11u] < 0) {
+                p_base[lane] = packed_bfloat4(zero4);
+            }
+            if (meta[4u] < 0 && meta[5u] < 0 && meta[6u] < 0 && meta[7u] < 0) {
+                tk_base[lane] = packed_bfloat4(zero4);
+                tg_base[lane] = packed_bfloat4(zero4);
+            }
+        }
+
+        bfloat4 kb[5];
+        bfloat4 gb[5];
+        for (int r = 0; r < t; ++r) {
+            kb[r] = bfloat4(kt[size_t(r) * 32ul + size_t(lane)]);
+            gb[r] = bfloat4(gt[size_t(r) * 32ul + size_t(lane)]);
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPL; ++r) {
+            kb[t + r] = bfloat4(k_in[size_t(r) * 32ul + size_t(lane)]);
+            gb[t + r] = bfloat4(g_in[size_t(r) * 32ul + size_t(lane)]);
+        }
+
+        if (pool_off >= 0) {
+            float4 lf[4];
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const bfloat4 gv = gb[r];
+                const bfloat4 av = bfloat4(a4[r * 32u + lane]);
+                lf[r] = float4(bfloat4(gv.x + av.x, gv.y + av.y, gv.z + av.z, gv.w + av.w));
+            }
+            const float4 mxv = max(max(lf[0], lf[1]), max(lf[2], lf[3]));
+            const float4 e0 = metal::precise::exp(lf[0] - mxv);
+            const float4 e1 = metal::precise::exp(lf[1] - mxv);
+            const float4 e2 = metal::precise::exp(lf[2] - mxv);
+            const float4 e3 = metal::precise::exp(lf[3] - mxv);
+            const float4 sum_e = e0 + e1 + e2 + e3;
+            const bfloat4 p0 = bfloat4(e0 / sum_e);
+            const bfloat4 p1 = bfloat4(e1 / sum_e);
+            const bfloat4 p2 = bfloat4(e2 / sum_e);
+            const bfloat4 p3 = bfloat4(e3 / sum_e);
+            const bfloat4 m0 = p0 * kb[0];
+            const bfloat4 m1 = p1 * kb[1];
+            const bfloat4 m2 = p2 * kb[2];
+            const bfloat4 m3 = p3 * kb[3];
+            bfloat4 acc = bfloat4(bfloat(0.0f));
+            acc = acc + m0;
+            acc = acc + m1;
+            acc = acc + m2;
+            acc = acc + m3;
+            p_base[size_t(pool_off) * 32ul + size_t(lane)] = packed_bfloat4(acc);
+        }
+
+        if (tail_off >= 0) {
+            device packed_bfloat4* tk_out = tk_base + size_t(tail_off) * 32ul;
+            device packed_bfloat4* tg_out = tg_base + size_t(tail_off) * 32ul;
+            if (RPL == 1) {
+                for (int r = 0; r <= t; ++r) {
+                    tk_out[size_t(r) * 32ul + size_t(lane)] = packed_bfloat4(kb[r]);
+                    tg_out[size_t(r) * 32ul + size_t(lane)] = packed_bfloat4(gb[r]);
+                }
+            } else {
+                if (t == 0) {
+                    tk_out[lane] = packed_bfloat4(kb[0]);
+                    tg_out[lane] = packed_bfloat4(gb[0]);
+                    tk_out[32u + lane] = packed_bfloat4(kb[1]);
+                    tg_out[32u + lane] = packed_bfloat4(gb[1]);
+                } else if (t == 1 || t == 2) {
+                    tk_out[lane] = packed_bfloat4(kb[0]);
+                    tg_out[lane] = packed_bfloat4(gb[0]);
+                    tk_out[32u + lane] = packed_bfloat4(kb[1]);
+                    tg_out[32u + lane] = packed_bfloat4(gb[1]);
+                    tk_out[64u + lane] = packed_bfloat4(kb[2]);
+                    tg_out[64u + lane] = packed_bfloat4(gb[2]);
+                } else {
+                    tk_out[lane] = packed_bfloat4(kb[4]);
+                    tg_out[lane] = packed_bfloat4(gb[4]);
+                }
+            }
+        }
+        )metal",
+        "",
+        true);
+
+    auto outs = kernel(
+        {normed, gate_all, ape, kt0, kt1, kt2, kt3, gt0, gt1, gt2, gt3, meta},
+        {{pools_out_rows, index_dim}, {tails_out_rows, index_dim}, {tails_out_rows, index_dim}},
+        {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {32, width, 1},
+        {32, width, 1},
+        {{"RPL", rpl}},
+        std::nullopt,
+        false,
+        {});
+    append_pools_batch_hits.fetch_add(1, std::memory_order_relaxed);
+    const auto& pools_out = outs[0];
+    const auto& tails_k_out = outs[1];
+    const auto& tails_g_out = outs[2];
+
+    for (int l = 0; l < width; ++l) {
+        auto& cache = *caches[l];
+        const int t = meta_host[static_cast<size_t>(l)];
+        const int base = meta_host[static_cast<size_t>(4 + l)];
+        const int pool_off = meta_host[static_cast<size_t>(8 + l)];
+        const int pools_before = cache.pools.size();
+        const bool pools_present_before = cache.pools.storage().has_value();
+        if (rpl == 1) {
+            if (pool_off >= 0) {
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                cache.keys_tail.reset();
+                cache.gate_tail.reset();
+            } else {
+                cache.keys_tail = row_slice(tails_k_out, base, base + t + 1);
+                cache.gate_tail = row_slice(tails_g_out, base, base + t + 1);
+            }
+        } else {
+            if (t == 0) {
+                if (need_first) {
+                    first_snaps[l] = {
+                        pools_before, pools_present_before,
+                        row_slice(tails_k_out, base, base + 1),
+                        row_slice(tails_g_out, base, base + 1),
+                    };
+                }
+                cache.keys_tail = row_slice(tails_k_out, base, base + 2);
+                cache.gate_tail = row_slice(tails_g_out, base, base + 2);
+            } else if (t == 1) {
+                if (need_first) {
+                    first_snaps[l] = {
+                        pools_before, pools_present_before,
+                        row_slice(tails_k_out, base, base + 2),
+                        row_slice(tails_g_out, base, base + 2),
+                    };
+                }
+                cache.keys_tail = row_slice(tails_k_out, base, base + 3);
+                cache.gate_tail = row_slice(tails_g_out, base, base + 3);
+            } else if (t == 2) {
+                if (need_first) {
+                    first_snaps[l] = {
+                        pools_before, pools_present_before,
+                        row_slice(tails_k_out, base, base + 3),
+                        row_slice(tails_g_out, base, base + 3),
+                    };
+                }
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                cache.keys_tail.reset();
+                cache.gate_tail.reset();
+            } else {
+                cache.pools.append(row_slice(pools_out, pool_off, pool_off + 1));
+                if (need_first) {
+                    first_snaps[l] = {
+                        pools_before + 1, cache.pools.storage().has_value(),
+                        std::nullopt, std::nullopt,
+                    };
+                }
+                cache.keys_tail = row_slice(tails_k_out, base, base + 1);
+                cache.gate_tail = row_slice(tails_g_out, base, base + 1);
+            }
+        }
     }
 }
 
