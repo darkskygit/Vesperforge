@@ -6831,6 +6831,124 @@ void test_nvfp4_decode_union_mechanical_gates() {
     std::cout << "PASS: nvfp4_decode_union_mechanical_gates\n";
 }
 
+void test_mxfp8_decode_union_mechanical_gates() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    constexpr const char* env = "VESPERFORGE_INKLING2_MXFP8_DECODE_UNION";
+    const char* previous = std::getenv(env);
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    ::unsetenv(env);
+    const auto gpu = mx::default_device();
+    pipeline_counter::install();
+
+    std::mt19937 rng(189);
+    auto tile_bank = [&](int in) {
+        auto bank = make_mxfp8_bank(2, 2304, in, rng);
+        bank.weight_u32 = mx::contiguous(mx::tile(bank.weight_u32, {64, 1, 1}));
+        bank.scales_u8 = mx::contiguous(mx::tile(bank.scales_u8, {64, 1, 1}));
+        bank.num_experts = 128;
+        mx::eval({bank.weight_u32, bank.scales_u8});
+        return bank;
+    };
+    Inkling2MoeWeights moe;
+    moe.w13 = tile_bank(2304);
+    moe.w2 = tile_bank(1152);
+    moe.gate_weight = rand_bf16({128, 2304}, rng, 0.1f);
+    moe.gate_bias = rand_f32({128}, rng, 0.1f);
+    const auto bytes = moe.nbytes();
+
+    Inkling2Config cfg{};
+    cfg.n_routed_experts = 128;
+    cfg.hidden_size = 2304;
+    cfg.num_experts_per_tok = 8;
+    cfg.route_scale = 8.0f;
+    cfg.mlp_gate_softcap = 7.0f;
+    cfg.mlp_up_softcap = 9.0f;
+
+    for (int rows : {0, 1, 3, 5, 9, 15, 17}) {
+        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "unqualified MXFP8 width must use stock");
+    }
+    mx::set_default_device(mx::Device::cpu);
+    check(!inkling2_mxfp8_decode_union_eligible(moe, 2, 8), "MXFP8 union must use stock on CPU");
+    mx::set_default_device(gpu);
+
+    auto project = [&](const Array& x, const Array& ids) {
+        const int rows = x.shape(0);
+        auto table = dsv41::moe_fused::expert_union_compact(mx::reshape(ids, {-1}), 128);
+        auto fused_act = inkling2_mxfp8_union_projection(x, moe.w13, table, rows, true, 7, 9);
+        auto fused_y2 = inkling2_mxfp8_union_projection(fused_act, moe.w2, table, rows, false);
+        for (const auto& out : {fused_act, fused_y2}) {
+            check(out.inputs().size() == 6, "MXFP8 projection must bind six inputs");
+            for (const auto& input : out.inputs()) {
+                check(input.size() >= 8, "MXFP8 projection input must bind a device buffer");
+            }
+        }
+
+        auto gate_up = mx::squeeze(inkling2_gather_qmm_bank(mx::reshape(x, {rows, 1, 1, 2304}),
+            moe.w13, std::nullopt, ids, false), 2);
+        auto stock_act = inkling2_interleaved_swiglu_metal(gate_up, ids, moe.w13.alpha, false, 7, 9);
+        auto stock_y2 = mx::squeeze(inkling2_gather_qmm_bank(mx::expand_dims(stock_act, 2),
+            moe.w2, std::nullopt, ids, false), 2);
+        return std::array<Array, 4>{fused_act, stock_act, fused_y2, stock_y2};
+    };
+
+    for (const int rows : {2, 4, 8, 16}) {
+        auto backing = rand_bf16({rows * 2304 + 2}, rng);
+        auto x = mx::reshape(mx::slice(backing, {2}, {rows * 2304 + 2}), {rows, 2304});
+        mx::eval(x);
+        check(x.offset() == 4, "MXFP8 projection fixture must have a true 4B offset");
+        check(inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "qualified MXFP8 width must dispatch");
+        auto route = inkling2_route_metal(x, moe.gate_weight, moe.gate_bias, 8, cfg.route_scale, true);
+        const auto [fused_act, stock_act, fused_y2, stock_y2] = project(x, route.expert_ids);
+        check(bits_equal(fused_act, stock_act), "MXFP8 union changed the W13 activation bits");
+        check(bits_equal(fused_y2, stock_y2), "MXFP8 union changed the W2 projection bits");
+
+        auto fused = inkling2_moe_forward(x, moe, cfg, true);
+        ::setenv(env, "0", 1);
+        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "MXFP8 union ENV=0 must use stock");
+        auto stock = inkling2_moe_forward(x, moe, cfg, true);
+        ::unsetenv(env);
+        check(bits_equal(fused, stock), "MXFP8 union changed final bits at width " + std::to_string(rows));
+        pipeline_counter::take();
+        mx::eval(inkling2_moe_forward(x, moe, cfg, true));
+        mx::synchronize();
+        check(pipeline_counter::take().empty(), "repeated MXFP8 decode rebuilt Metal pipelines");
+    }
+
+    // Both rows hit the same experts, so each projection processes them in one pair.
+    const uint32_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    const Array expert_ids(ids, {2, 8}, mx::uint32);
+    std::vector<float> data(2 * 2304, 0.25f);
+    const auto clean = project(mx::astype(Array(data.data(), {2, 2304}, mx::float32), mx::bfloat16),
+                               expert_ids);
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float value : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
+        for (const int poison_row : {0, 1}) {
+            const auto index = (poison_row + 1) * 2304 - 1;
+            data[index] = value;
+            const auto x = mx::astype(Array(data.data(), {2, 2304}, mx::float32), mx::bfloat16);
+            data[index] = 0.25f;
+            const auto results = project(x, expert_ids);
+            for (const int i : {0, 2}) {
+                const auto& fused = results[i];
+                const auto& stock = results[i + 1];
+                check(bits_equal(mx::isnan(fused), mx::isnan(stock)), "MXFP8 changed the NaN mask");
+                check(bits_equal(mx::where(mx::isnan(fused), mx::zeros_like(fused), fused),
+                                 mx::where(mx::isnan(stock), mx::zeros_like(stock), stock)),
+                      "MXFP8 changed an unmasked boundary value");
+                const int row = 1 - poison_row;
+                const int width = fused.shape(2);
+                check(bits_equal(mx::slice(fused, {row, 0, 0}, {row + 1, 8, width}),
+                                 mx::slice(clean[i], {row, 0, 0}, {row + 1, 8, width})),
+                      "MXFP8 union propagated a nonfinite value to a neighboring row");
+            }
+        }
+    }
+    check(moe.nbytes() == bytes, "MXFP8 union increased resident weight bytes");
+    if (saved) ::setenv(env, saved->c_str(), 1);
+    else ::unsetenv(env);
+    std::cout << "PASS: mxfp8_decode_union_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6840,6 +6958,7 @@ int main(int argc, char** argv) {
         test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
         return 0;
     }
+    test_mxfp8_decode_union_mechanical_gates();
     test_nvfp4_decode_union_mechanical_gates();
     test_nvfp4_mxfp8_gather_qmm_parity();
     test_interleaved_swiglu_parity();
