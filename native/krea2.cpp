@@ -48,6 +48,7 @@
 
 namespace vf::krea2 {
 
+Array zero_center_rms_norm(const Array& x, const Array& weight, float eps);
 Array swiglu_fused(const Array& gate_raw, const Array& up);
 Array adaln_mod_cast_fused(const Array& norm_f32,
                            const Array& gain_f32,
@@ -1000,11 +1001,21 @@ bool krea2_step_mod_6d_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Set VESPERFORGE_KREA2_H256_NR8=0 to disable register-only Conference-4 H_256
+// SwiGLU, RMS+AdaLN and ZeroCenter-RMS quantization kernels for A/B runs.
+bool krea2_h256_nr8_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_H256_NR8");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 thread_local uint64_t g_dit_pipe_stage_steps = 0;
 thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
 std::atomic<uint64_t> g_gated_res_rms_adaln_cast_fused_hits{0};
 std::atomic<uint64_t> g_krea2_step_mod_6d_dispatches{0};
 std::atomic<uint64_t> g_krea2_resident_mod_norm_cache_hits{0};
+std::atomic<uint64_t> g_krea2_swiglu_h256_nr8_dispatches{0};
+std::atomic<uint64_t> g_krea2_rms_adaln_h256_nr8_dispatches{0};
+std::atomic<uint64_t> g_krea2_zero_center_rms_h256_nr8_dispatches{0};
 thread_local std::optional<bool> g_rms_adaln_wide_qualified_override;
 
 struct ResidentLayerModNorm {
@@ -1640,6 +1651,585 @@ Array linear_typed(const Array& x, const Weights& w, const std::string& prefix,
     return linear_typed_shared(x, nullptr, w, prefix, loras);
 }
 
+inline constexpr auto krea2_h256_nr8_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+template <typename T> struct vf_krea2_packed4;
+template <> struct vf_krea2_packed4<bfloat> { using type = packed_bfloat4; };
+template <> struct vf_krea2_packed4<half> { using type = packed_half4; };
+template <> struct vf_krea2_packed4<float> { using type = packed_float4; };
+
+inline void vf_krea2_h4_reg(thread float& a0, thread float& a1, thread float& a2, thread float& a3) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float s01 = a0 + a1;
+    const float s23 = a2 + a3;
+    const float sum4 = s01 + s23;
+    const float r0 = sum4 - 2.0f * a3;
+    const float r1 = sum4 - 2.0f * a2;
+    const float r2 = sum4 - 2.0f * a1;
+    const float r3 = sum4 - 2.0f * a0;
+    a0 = r0;
+    a1 = r1;
+    a2 = r2;
+    a3 = r3;
+}
+
+inline void vf_krea2_h256_sg_nr8(thread float h[8], thread bool& local_nonfinite, thread float& local_amax) {
+    #pragma clang fp reassociate(off) contract(off)
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        if (!isfinite(h[i])) {
+            local_nonfinite = true;
+        }
+    }
+    // Pass 0 (stride 1): within each 4-element register group.
+    vf_krea2_h4_reg(h[0], h[1], h[2], h[3]);
+    vf_krea2_h4_reg(h[4], h[5], h[6], h[7]);
+
+    // Pass 1 (stride 4): pair h[k], h[k+4] with lane^1.
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) {
+        const float s01 = h[k] + h[k + 4];
+        const float sum4 = s01 + simd_shuffle_xor(s01, ushort(1u));
+        const float mate_lo = simd_shuffle_xor(h[k], ushort(1u));
+        const float mate_hi = simd_shuffle_xor(h[k + 4], ushort(1u));
+        h[k] = sum4 - 2.0f * mate_hi;
+        h[k + 4] = sum4 - 2.0f * mate_lo;
+    }
+
+    // Pass 2 (stride 16 = lane xor 2, 4, 6) and Pass 3 (stride 64 = lane xor 8, 16, 24).
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        float v = h[i];
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(2u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(4u));
+            const float opp = simd_shuffle_xor(v, ushort(6u));
+            v = sum4 - 2.0f * opp;
+        }
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(8u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(16u));
+            const float opp = simd_shuffle_xor(v, ushort(24u));
+            v = (sum4 - 2.0f * opp) * 0.0625f;
+        }
+        h[i] = v;
+        if (!isfinite(v)) {
+            local_nonfinite = true;
+        } else {
+            local_amax = fmax(local_amax, fabs(v));
+        }
+    }
+}
+)metal";
+
+inline constexpr auto krea2_swiglu_h256_nr8_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    using P4 = typename vf_krea2_packed4<IN_T>::type;
+    const int groups = params[0];
+    const size_t width = size_t(groups) * 256ul;
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * width;
+
+    float saved[ITERS][8];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * 32;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            {
+                const P4 g0 = *reinterpret_cast<const device P4*>(gate + off0);
+                const P4 u0 = *reinterpret_cast<const device P4*>(up + off0);
+                const IN_T gv[4] = {g0.x, g0.y, g0.z, g0.w};
+                const IN_T uv[4] = {u0.x, u0.y, u0.z, u0.w};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const IN_T gi = gv[i];
+                    const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
+                    const IN_T sig = (gi < IN_T(0)) ? sy : (IN_T(1) - sy);
+                    const IN_T silu_g = gi * sig;
+                    saved[it][i] = float(OUT_T(silu_g * uv[i]));
+                }
+            }
+            {
+                const P4 g1 = *reinterpret_cast<const device P4*>(gate + off0 + 4ul);
+                const P4 u1 = *reinterpret_cast<const device P4*>(up + off0 + 4ul);
+                const IN_T gv[4] = {g1.x, g1.y, g1.z, g1.w};
+                const IN_T uv[4] = {u1.x, u1.y, u1.z, u1.w};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const IN_T gi = gv[i];
+                    const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
+                    const IN_T sig = (gi < IN_T(0)) ? sy : (IN_T(1) - sy);
+                    const IN_T silu_g = gi * sig;
+                    saved[it][4 + i] = float(OUT_T(silu_g * uv[i]));
+                }
+            }
+            vf_krea2_h256_sg_nr8(saved[it], local_nonfinite, local_amax);
+        }
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    threadgroup float tg_max[32];
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = simd_max(tg_max[lane]);
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * 32;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            int8_t qv[8];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                const float qf = row_nonfinite
+                    ? 0.0f
+                    : clamp(rint(saved[it][i] * inv_scale), -127.0f, 127.0f);
+                qv[i] = int8_t(int(qf));
+            }
+            *reinterpret_cast<device packed_char4*>(out_q + off0) =
+                packed_char4(qv[0], qv[1], qv[2], qv[3]);
+            *reinterpret_cast<device packed_char4*>(out_q + off0 + 4ul) =
+                packed_char4(qv[4], qv[5], qv[6], qv[7]);
+        }
+    }
+    if (sg == 0u && lane == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+inline constexpr auto krea2_rms_adaln_h256_nr8_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    using P4 = typename vf_krea2_packed4<IN_T>::type;
+    const int groups = params[0];
+    const float eps = as_type<float>(params[3]);
+    const size_t width = size_t(groups) * 256ul;
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * width;
+
+    threadgroup float sums[32];
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < (32u / uint(SG_COUNT)); ++s) {
+        const uint orig_sg = sg + s * uint(SG_COUNT);
+        const uint orig_tid = orig_sg * 32u + lane;
+        float squares = 0.0f;
+        for (size_t base = size_t(orig_tid) * 4ul; base < width; base += 4096ul) {
+            const P4 xv = *reinterpret_cast<const device P4*>(x + row_base + base);
+            const float f0 = float(xv.x);
+            const float f1 = float(xv.y);
+            const float f2 = float(xv.z);
+            const float f3 = float(xv.w);
+            squares = metal::fma(f0, f0, squares);
+            squares = metal::fma(f1, f1, squares);
+            squares = metal::fma(f2, f2, squares);
+            squares = metal::fma(f3, f3, squares);
+        }
+        const float sg_squares = simd_sum(squares);
+        if (lane == 0u) {
+            sums[orig_sg] = sg_squares;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = simd_sum(sums[lane]);
+    const float inverse_rms = metal::precise::rsqrt(sum / float(width) + eps);
+
+    float saved[ITERS][8];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            {
+                const P4 x0 = *reinterpret_cast<const device P4*>(x + off0);
+                const packed_float4 w0 = *reinterpret_cast<const device packed_float4*>(weight + col);
+                const packed_float4 g0 = *reinterpret_cast<const device packed_float4*>(gain + col);
+                const packed_float4 s0 = *reinterpret_cast<const device packed_float4*>(shift + col);
+                saved[it][0] = float(OUT_T(g0.x * ((float(x0.x) * inverse_rms) * w0.x) + s0.x));
+                saved[it][1] = float(OUT_T(g0.y * ((float(x0.y) * inverse_rms) * w0.y) + s0.y));
+                saved[it][2] = float(OUT_T(g0.z * ((float(x0.z) * inverse_rms) * w0.z) + s0.z));
+                saved[it][3] = float(OUT_T(g0.w * ((float(x0.w) * inverse_rms) * w0.w) + s0.w));
+            }
+            {
+                const P4 x1 = *reinterpret_cast<const device P4*>(x + off0 + 4ul);
+                const packed_float4 w1 = *reinterpret_cast<const device packed_float4*>(weight + col + 4ul);
+                const packed_float4 g1 = *reinterpret_cast<const device packed_float4*>(gain + col + 4ul);
+                const packed_float4 s1 = *reinterpret_cast<const device packed_float4*>(shift + col + 4ul);
+                saved[it][4] = float(OUT_T(g1.x * ((float(x1.x) * inverse_rms) * w1.x) + s1.x));
+                saved[it][5] = float(OUT_T(g1.y * ((float(x1.y) * inverse_rms) * w1.y) + s1.y));
+                saved[it][6] = float(OUT_T(g1.z * ((float(x1.z) * inverse_rms) * w1.z) + s1.z));
+                saved[it][7] = float(OUT_T(g1.w * ((float(x1.w) * inverse_rms) * w1.w) + s1.w));
+            }
+            vf_krea2_h256_sg_nr8(saved[it], local_nonfinite, local_amax);
+        }
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    threadgroup float tg_max[SG_COUNT];
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = simd_max(lane < uint(SG_COUNT) ? tg_max[lane] : 0.0f);
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            int8_t qv[8];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                const float qf = row_nonfinite
+                    ? 0.0f
+                    : clamp(rint(saved[it][i] * inv_scale), -127.0f, 127.0f);
+                qv[i] = int8_t(int(qf));
+            }
+            *reinterpret_cast<device packed_char4*>(out_q + off0) =
+                packed_char4(qv[0], qv[1], qv[2], qv[3]);
+            *reinterpret_cast<device packed_char4*>(out_q + off0 + 4ul) =
+                packed_char4(qv[4], qv[5], qv[6], qv[7]);
+        }
+    }
+    if (sg == 0u && lane == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+inline constexpr auto krea2_zero_center_rms_h256_nr8_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    using P4 = typename vf_krea2_packed4<IN_T>::type;
+    using WP4 = typename vf_krea2_packed4<WT>::type;
+    const int groups = params[0];
+    const float eps = as_type<float>(params[3]);
+    const size_t width = size_t(groups) * 256ul;
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * width;
+
+    threadgroup float sums[32];
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < (32u / uint(SG_COUNT)); ++s) {
+        const uint orig_sg = sg + s * uint(SG_COUNT);
+        const uint orig_tid = orig_sg * 32u + lane;
+        float squares = 0.0f;
+        for (size_t base = size_t(orig_tid) * 4ul; base < width; base += 4096ul) {
+            const P4 xv = *reinterpret_cast<const device P4*>(x + row_base + base);
+            const float f0 = float(xv.x);
+            const float f1 = float(xv.y);
+            const float f2 = float(xv.z);
+            const float f3 = float(xv.w);
+            squares = metal::fma(f0, f0, squares);
+            squares = metal::fma(f1, f1, squares);
+            squares = metal::fma(f2, f2, squares);
+            squares = metal::fma(f3, f3, squares);
+        }
+        const float sg_squares = simd_sum(squares);
+        if (lane == 0u) {
+            sums[orig_sg] = sg_squares;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = simd_sum(sums[lane]);
+    const float inverse_rms = metal::precise::rsqrt(sum / float(width) + eps);
+
+    float saved[ITERS][8];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            {
+                const P4 x0 = *reinterpret_cast<const device P4*>(x + off0);
+                const WP4 w0 = *reinterpret_cast<const device WP4*>(scale_w + col);
+                saved[it][0] = float(OUT_T((float(x0.x) * inverse_rms) * (1.0f + float(w0.x))));
+                saved[it][1] = float(OUT_T((float(x0.y) * inverse_rms) * (1.0f + float(w0.y))));
+                saved[it][2] = float(OUT_T((float(x0.z) * inverse_rms) * (1.0f + float(w0.z))));
+                saved[it][3] = float(OUT_T((float(x0.w) * inverse_rms) * (1.0f + float(w0.w))));
+            }
+            {
+                const P4 x1 = *reinterpret_cast<const device P4*>(x + off0 + 4ul);
+                const WP4 w1 = *reinterpret_cast<const device WP4*>(scale_w + col + 4ul);
+                saved[it][4] = float(OUT_T((float(x1.x) * inverse_rms) * (1.0f + float(w1.x))));
+                saved[it][5] = float(OUT_T((float(x1.y) * inverse_rms) * (1.0f + float(w1.y))));
+                saved[it][6] = float(OUT_T((float(x1.z) * inverse_rms) * (1.0f + float(w1.z))));
+                saved[it][7] = float(OUT_T((float(x1.w) * inverse_rms) * (1.0f + float(w1.w))));
+            }
+            vf_krea2_h256_sg_nr8(saved[it], local_nonfinite, local_amax);
+        }
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    threadgroup float tg_max[SG_COUNT];
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = simd_max(lane < uint(SG_COUNT) ? tg_max[lane] : 0.0f);
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t col = size_t(g) * 256ul + size_t(lane) * 8ul;
+            const size_t off0 = row_base + col;
+            int8_t qv[8];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                const float qf = row_nonfinite
+                    ? 0.0f
+                    : clamp(rint(saved[it][i] * inv_scale), -127.0f, 127.0f);
+                qv[i] = int8_t(int(qf));
+            }
+            *reinterpret_cast<device packed_char4*>(out_q + off0) =
+                packed_char4(qv[0], qv[1], qv[2], qv[3]);
+            *reinterpret_cast<device packed_char4*>(out_q + off0 + 4ul) =
+                packed_char4(qv[4], qv[5], qv[6], qv[7]);
+        }
+    }
+    if (sg == 0u && lane == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+bool krea2_h256_nr8_dtype_supported(mx::Dtype dt) noexcept {
+    return dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32;
+}
+
+} // namespace
+
+uint64_t krea2_swiglu_h256_nr8_dispatch_count() noexcept {
+    return g_krea2_swiglu_h256_nr8_dispatches.load(std::memory_order_relaxed);
+}
+
+uint64_t krea2_rms_adaln_h256_nr8_dispatch_count() noexcept {
+    return g_krea2_rms_adaln_h256_nr8_dispatches.load(std::memory_order_relaxed);
+}
+
+uint64_t krea2_zero_center_rms_h256_nr8_dispatch_count() noexcept {
+    return g_krea2_zero_center_rms_h256_nr8_dispatches.load(std::memory_order_relaxed);
+}
+
+vf::image_proj::RotatedQuantActivation krea2_swiglu_rotate_quantize_h256(
+    const Array& gate, const Array& up, mx::Dtype out_dtype) {
+    if (gate.ndim() < 1 || gate.shape() != up.shape()) {
+        return vf::image_proj::swiglu_rotate_quantize_h256(gate, up, out_dtype);
+    }
+    const int k = gate.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        return vf::image_proj::swiglu_rotate_quantize_h256(gate, up, out_dtype);
+    }
+    const int groups = k / 256;
+    const size_t rows_sz = gate.size() / static_cast<size_t>(k);
+    if (mx::default_device() != mx::Device::gpu || !krea2_h256_nr8_enabled() ||
+        rows_sz == 0 || rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        groups > 64 || gate.dtype() != up.dtype() ||
+        !krea2_h256_nr8_dtype_supported(gate.dtype()) ||
+        !krea2_h256_nr8_dtype_supported(out_dtype)) {
+        return vf::image_proj::swiglu_rotate_quantize_h256(gate, up, out_dtype);
+    }
+    const int rows = static_cast<int>(rows_sz);
+    const int iters = (groups + 31) / 32;
+    const Array gate_2d = gate.ndim() == 2 ? gate : mx::reshape(gate, {rows, k});
+    const Array up_2d = up.ndim() == 2 ? up : mx::reshape(up, {rows, k});
+    const int32_t params_data[8] = {groups, rows, k, 0, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_swiglu_rot_quant_h256_nr8",
+        {"gate", "up", "params"},
+        {"out_q", "out_scale"},
+        krea2_swiglu_h256_nr8_source,
+        krea2_h256_nr8_header,
+        true);
+    auto outs = kernel(
+        {gate_2d, up_2d, params},
+        {{rows, k}, {rows}},
+        {mx::int8, mx::float32},
+        {1024, rows, 1},
+        {1024, 1, 1},
+        {{"ITERS", iters}, {"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
+        std::nullopt,
+        false,
+        {});
+    g_krea2_swiglu_h256_nr8_dispatches.fetch_add(1, std::memory_order_relaxed);
+
+    mx::Shape sshape = gate.shape();
+    sshape.back() = 1;
+    vf::image_proj::RotatedQuantActivation out;
+    out.x_q = gate.ndim() == 2 ? std::move(outs[0]) : mx::reshape(outs[0], gate.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
+vf::image_proj::RotatedQuantActivation krea2_rms_adaln_rotate_quantize_h256(
+    const Array& x,
+    const Array& weight,
+    const Array& gain,
+    const Array& shift,
+    float eps,
+    const Array& modulated) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_h256_nr8_enabled() ||
+        x.ndim() != 2 || x.shape() != modulated.shape() || x.size() == 0 ||
+        x.shape(1) <= 0 || (x.shape(1) % 256) != 0 || x.shape(1) > 8192 ||
+        !krea2_h256_nr8_dtype_supported(x.dtype()) ||
+        !krea2_h256_nr8_dtype_supported(modulated.dtype()) ||
+        weight.ndim() != 1 || weight.shape(0) != x.shape(1) || weight.dtype() != mx::float32 ||
+        gain.size() != static_cast<size_t>(x.shape(1)) || shift.shape() != gain.shape() ||
+        gain.dtype() != mx::float32 || shift.dtype() != mx::float32 ||
+        !rms_adaln_cast_wide_qualified(x.shape(1))) {
+        return vf::image_proj::rms_modulate_rotate_quantize_h256(
+            x, weight, gain, shift, eps, modulated);
+    }
+    const int rows = x.shape(0);
+    const int width = x.shape(1);
+    const int groups = width / 256;
+    const int sg_count = (groups <= 24) ? 8 : 16;
+    const int threads = sg_count * 32;
+    const int iters = (groups + sg_count - 1) / sg_count;
+    int32_t eps_bits = 0;
+    std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+    const int32_t params_data[8] = {groups, rows, width, eps_bits, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+    const Array gain_1d = gain.ndim() == 1 ? gain : mx::reshape(gain, {width});
+    const Array shift_1d = shift.ndim() == 1 ? shift : mx::reshape(shift, {width});
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_rms_adaln_rot_quant_h256_nr8",
+        {"x", "params", "weight", "gain", "shift"},
+        {"out_q", "out_scale"},
+        krea2_rms_adaln_h256_nr8_source,
+        krea2_h256_nr8_header,
+        true);
+    auto outs = kernel(
+        {x, params, weight, gain_1d, shift_1d},
+        {{rows, width}, {rows, 1}},
+        {mx::int8, mx::float32},
+        {threads, rows, 1},
+        {threads, 1, 1},
+        {{"SG_COUNT", sg_count}, {"ITERS", iters}, {"IN_T", x.dtype()}, {"OUT_T", modulated.dtype()}},
+        std::nullopt,
+        false,
+        {});
+    g_krea2_rms_adaln_h256_nr8_dispatches.fetch_add(1, std::memory_order_relaxed);
+
+    vf::image_proj::RotatedQuantActivation result;
+    result.x_q = std::move(outs[0]);
+    result.x_scale = std::move(outs[1]);
+    result.x_orig = modulated;
+    return result;
+}
+
+bool krea2_zero_center_rms_h256_supported(const Array& x, const Array& scale_w) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_h256_nr8_enabled() ||
+        x.ndim() < 1 || x.size() == 0) {
+        return false;
+    }
+    const int d = x.shape(-1);
+    if (d <= 0 || (d % 256) != 0 || d > 8192) {
+        return false;
+    }
+    const size_t rows_sz = x.size() / static_cast<size_t>(d);
+    if (rows_sz == 0 || rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    return krea2_h256_nr8_dtype_supported(x.dtype()) &&
+           scale_w.ndim() == 1 && scale_w.shape(0) == d &&
+           krea2_h256_nr8_dtype_supported(scale_w.dtype()) &&
+           rms_adaln_cast_wide_qualified(d);
+}
+
+vf::image_proj::RotatedQuantActivation krea2_zero_center_rms_rotate_quantize_h256(
+    const Array& x,
+    const Array& scale_w,
+    float eps,
+    const Array& x_orig) {
+    if (!krea2_zero_center_rms_h256_supported(x, scale_w) || x.shape() != x_orig.shape() ||
+        x.dtype() != x_orig.dtype()) {
+        const Array h = zero_center_rms_norm(x, scale_w, eps);
+        auto q = vf::image_proj::rotate_quantize_h256(h);
+        q.x_orig = h;
+        return q;
+    }
+    const int d = x.shape(-1);
+    const int groups = d / 256;
+    const int rows = static_cast<int>(x.size() / static_cast<size_t>(d));
+    const int sg_count = (groups <= 24) ? 8 : 16;
+    const int threads = sg_count * 32;
+    const int iters = (groups + sg_count - 1) / sg_count;
+    int32_t eps_bits = 0;
+    std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+    const int32_t params_data[8] = {groups, rows, d, eps_bits, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+    const Array x_2d = x.ndim() == 2 ? x : mx::reshape(x, {rows, d});
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_zero_center_rms_rot_quant_h256_nr8",
+        {"x", "scale_w", "params"},
+        {"out_q", "out_scale"},
+        krea2_zero_center_rms_h256_nr8_source,
+        krea2_h256_nr8_header,
+        true);
+    auto outs = kernel(
+        {x_2d, scale_w, params},
+        {{rows, d}, {rows}},
+        {mx::int8, mx::float32},
+        {threads, rows, 1},
+        {threads, 1, 1},
+        {{"SG_COUNT", sg_count}, {"ITERS", iters}, {"IN_T", x.dtype()}, {"WT", scale_w.dtype()}, {"OUT_T", x.dtype()}},
+        std::nullopt,
+        false,
+        {});
+    g_krea2_zero_center_rms_h256_nr8_dispatches.fetch_add(1, std::memory_order_relaxed);
+
+    mx::Shape sshape = x.shape();
+    sshape.back() = 1;
+    vf::image_proj::RotatedQuantActivation result;
+    result.x_q = x.ndim() == 2 ? std::move(outs[0]) : mx::reshape(outs[0], x.shape());
+    result.x_scale = mx::reshape(outs[1], sshape);
+    result.x_orig = x_orig;
+    return result;
+}
+
+namespace {
+
 Array run_fusion_block(const Weights& w,
                        Array x,
                        const std::string& blk,
@@ -1657,17 +2247,35 @@ Array run_fusion_block(const Weights& w,
 
     // 1. Bidirectional GQA attention with sigmoid output gate (no RoPE, no mask)
     {
-        const auto h = zero_center_rms_norm(x, w.get(blk + ".prenorm.scale"), norm_eps);
         const std::string qk = blk + ".attn.wq";
         const std::string kk = blk + ".attn.wk";
         const std::string vk = blk + ".attn.wv";
         const std::string gk = blk + ".attn.gate";
+        const bool q_i8 = vf::image_proj::is_int8_convrot_layer(w, qk);
+        const bool k_i8 = vf::image_proj::is_int8_convrot_layer(w, kk);
+        const bool v_i8 = vf::image_proj::is_int8_convrot_layer(w, vk);
+        const bool g_i8 = vf::image_proj::is_int8_convrot_layer(w, gk);
+        const bool any_i8 = q_i8 || k_i8 || v_i8 || g_i8;
+        const bool all_i8 = q_i8 && k_i8 && v_i8 && g_i8;
+        const bool any_lora = !find_loras(loras, qk).empty() ||
+            !find_loras(loras, kk).empty() ||
+            !find_loras(loras, vk).empty() ||
+            !find_loras(loras, gk).empty();
+        const auto& prenorm_scale = w.get(blk + ".prenorm.scale");
+        const bool can_fused = any_i8 && krea2_zero_center_rms_h256_supported(x, prenorm_scale);
+        const bool skip_h = all_i8 && !any_lora && can_fused;
+        Array h = x;
+        if (!skip_h) {
+            h = zero_center_rms_norm(x, prenorm_scale, norm_eps);
+        }
         std::optional<vf::image_proj::RotatedQuantActivation> qh;
-        if (vf::image_proj::is_int8_convrot_layer(w, qk) ||
-            vf::image_proj::is_int8_convrot_layer(w, kk) ||
-            vf::image_proj::is_int8_convrot_layer(w, vk) ||
-            vf::image_proj::is_int8_convrot_layer(w, gk)) {
-            qh.emplace(vf::image_proj::rotate_quantize_h256(h));
+        if (any_i8) {
+            if (can_fused) {
+                qh.emplace(krea2_zero_center_rms_rotate_quantize_h256(
+                    x, prenorm_scale, norm_eps, h));
+            } else {
+                qh.emplace(vf::image_proj::rotate_quantize_h256(h));
+            }
         }
         const auto* shared = qh ? &*qh : nullptr;
         auto q = mx::reshape(linear_typed_shared(h, shared, w, qk, loras),
@@ -1698,13 +2306,29 @@ Array run_fusion_block(const Weights& w,
 
     // 2. SwiGLU FFN
     {
-        const auto u = zero_center_rms_norm(x, w.get(blk + ".postnorm.scale"), norm_eps);
         const std::string fg = blk + ".mlp.gate";
         const std::string fu = blk + ".mlp.up";
+        const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(w, fg);
+        const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(w, fu);
+        const bool any_i8 = fg_i8 || fu_i8;
+        const bool all_i8 = fg_i8 && fu_i8;
+        const bool any_lora = !find_loras(loras, fg).empty() ||
+            !find_loras(loras, fu).empty();
+        const auto& postnorm_scale = w.get(blk + ".postnorm.scale");
+        const bool can_fused = any_i8 && krea2_zero_center_rms_h256_supported(x, postnorm_scale);
+        const bool skip_u = all_i8 && !any_lora && can_fused;
+        Array u = x;
+        if (!skip_u) {
+            u = zero_center_rms_norm(x, postnorm_scale, norm_eps);
+        }
         std::optional<vf::image_proj::RotatedQuantActivation> qh;
-        if (vf::image_proj::is_int8_convrot_layer(w, fg) ||
-            vf::image_proj::is_int8_convrot_layer(w, fu)) {
-            qh.emplace(vf::image_proj::rotate_quantize_h256(u));
+        if (any_i8) {
+            if (can_fused) {
+                qh.emplace(krea2_zero_center_rms_rotate_quantize_h256(
+                    x, postnorm_scale, norm_eps, u));
+            } else {
+                qh.emplace(vf::image_proj::rotate_quantize_h256(u));
+            }
         }
         const auto* shared = qh ? &*qh : nullptr;
         const auto gate_raw = linear_typed_shared(u, shared, w, fg, loras);
@@ -1712,7 +2336,7 @@ Array run_fusion_block(const Weights& w,
         const std::string fdk = blk + ".mlp.down";
         if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
             vf::image_proj::is_int8_convrot_layer(w, fdk)) {
-            const auto qff = vf::image_proj::swiglu_rotate_quantize_h256(
+            const auto qff = krea2_swiglu_rotate_quantize_h256(
                 gate_raw, up, gate_raw.dtype());
             x = x + vf::image_proj::linear_w8a8(qff, w, fdk, gate_raw.dtype());
         } else {
@@ -2111,7 +2735,7 @@ Array dit_forward_with_mod(const Weights& w,
                         const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
                         h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
                     }
-                    qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
                         x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
                 } else {
                     h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
@@ -2213,7 +2837,7 @@ Array dit_forward_with_mod(const Weights& w,
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
-                qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
                     x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
             }
             const auto* shared = qh ? &*qh : nullptr;
@@ -2286,7 +2910,7 @@ Array dit_forward_with_mod(const Weights& w,
                         const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
                         h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
                     }
-                    qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
                         x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
                 } else if (prefetched_h2) {
                     h2 = std::move(*prefetched_h2);
@@ -2298,7 +2922,7 @@ Array dit_forward_with_mod(const Weights& w,
                 const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
                 const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
                 if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
-                    qff_stage.emplace(vf::image_proj::swiglu_rotate_quantize_h256(
+                    qff_stage.emplace(krea2_swiglu_rotate_quantize_h256(
                         gate_raw, up, trunk_dtype));
                 } else {
                     ff_act = swiglu_fused(gate_raw, up);
@@ -2342,7 +2966,7 @@ Array dit_forward_with_mod(const Weights& w,
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
-                qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                qh.emplace(krea2_rms_adaln_rotate_quantize_h256(
                     x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
             }
             const auto* shared = qh ? &*qh : nullptr;
@@ -2351,7 +2975,7 @@ Array dit_forward_with_mod(const Weights& w,
             Array ff_out(0.0f);
             if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
                 vf::image_proj::is_int8_convrot_layer(bw, fdk)) {
-                const auto qff = vf::image_proj::swiglu_rotate_quantize_h256(
+                const auto qff = krea2_swiglu_rotate_quantize_h256(
                     gate_raw, up, trunk_dtype);
                 ff_out = vf::image_proj::linear_w8a8(qff, bw, fdk, trunk_dtype);
             } else {
@@ -2966,8 +3590,9 @@ std::atomic<uint64_t>& krea2_attn_sig_gate_counter() {
     return count;
 }
 
-// MLX GPU SDPA writes [1, L, H, D] physically and returns a transposed [1, H, L, D] view,
-// so reshape(transpose(sdpa, {0, 2, 1, 3}), {L, H * D}) is a zero-copy row-contiguous view.
+// MLX GPU SDPA writes physical [1, L, H, D] (BLHD) when L == 1 or L > 8.
+// In sdpa_vector mode (L in [2, 8]) it can write BHLD, so only bypass
+// contiguous for unscheduled SDPA when L == 1 or L > 8 and Transpose perm is {0, 2, 1, 3}.
 bool krea2_attn_flat_row_contiguous(const Array& a) {
     if (is_known_row_contiguous(a)) {
         return true;
@@ -2978,20 +3603,26 @@ bool krea2_attn_flat_row_contiguous(const Array& a) {
         const Array& t = a.inputs()[0];
         if (t.status() == Array::unscheduled && t.has_primitive() &&
             std::string_view(t.primitive().name()) == "Transpose" &&
-            t.ndim() == 4 && t.shape(0) == 1 && t.inputs().size() == 1) {
+            t.ndim() == 4 && t.shape(0) == 1 && t.inputs().size() == 1 &&
+            static_cast<const mx::Transpose&>(t.primitive()).state() ==
+                std::vector<int>{0, 2, 1, 3}) {
             const Array& src = t.inputs()[0];
             if (src.ndim() == 4 && src.shape(0) == 1 &&
                 t.shape(1) == src.shape(2) && t.shape(2) == src.shape(1) &&
                 t.shape(3) == src.shape(3) &&
                 a.shape(0) == t.shape(1) && a.shape(1) == t.shape(2) * t.shape(3)) {
+                const int rows = src.shape(2);
                 if (src.status() != Array::unscheduled) {
                     const auto& st = src.strides();
                     return st.size() == 4 && st[3] == 1 &&
                            st[1] == static_cast<int64_t>(src.shape(3)) &&
-                           st[2] == static_cast<int64_t>(src.shape(1)) * static_cast<int64_t>(src.shape(3));
+                           (rows == 1 ||
+                            st[2] == static_cast<int64_t>(src.shape(1)) *
+                                         static_cast<int64_t>(src.shape(3)));
                 }
                 if (src.has_primitive() &&
-                    std::string_view(src.primitive().name()) == "ScaledDotProductAttention") {
+                    std::string_view(src.primitive().name()) == "ScaledDotProductAttention" &&
+                    (rows == 1 || rows > 8)) {
                     return true;
                 }
             }

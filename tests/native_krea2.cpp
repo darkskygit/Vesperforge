@@ -70,6 +70,24 @@ Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32);
 uint64_t krea2_step_mod_6d_dispatch_count() noexcept;
 uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept;
 void clear_krea2_resident_mod_norm_cache() noexcept;
+Array zero_center_rms_norm(const Array& x, const Array& weight, float eps);
+vf::image_proj::RotatedQuantActivation krea2_swiglu_rotate_quantize_h256(
+    const Array& gate, const Array& up, mx::Dtype out_dtype);
+vf::image_proj::RotatedQuantActivation krea2_rms_adaln_rotate_quantize_h256(
+    const Array& x,
+    const Array& weight,
+    const Array& gain,
+    const Array& shift,
+    float eps,
+    const Array& modulated);
+vf::image_proj::RotatedQuantActivation krea2_zero_center_rms_rotate_quantize_h256(
+    const Array& x,
+    const Array& scale_w,
+    float eps,
+    const Array& x_orig);
+uint64_t krea2_swiglu_h256_nr8_dispatch_count() noexcept;
+uint64_t krea2_rms_adaln_h256_nr8_dispatch_count() noexcept;
+uint64_t krea2_zero_center_rms_h256_nr8_dispatch_count() noexcept;
 
 } // namespace vf::krea2
 
@@ -4636,6 +4654,430 @@ void test_krea2_sig_gate_rot_quant_and_step_mod_6d_0ulp_and_guards() {
     }
 }
 
+void test_krea2_h256_nr8_and_sdpa_guards_0ulp() {
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    auto quant_bit_equal = [](const vf::image_proj::RotatedQuantActivation& a,
+                              const vf::image_proj::RotatedQuantActivation& b) -> bool {
+        if (a.x_q.shape() != b.x_q.shape() || a.x_scale.shape() != b.x_scale.shape() ||
+            a.x_q.dtype() != b.x_q.dtype() || a.x_scale.dtype() != b.x_scale.dtype()) {
+            return false;
+        }
+        const auto aq = mx::contiguous(a.x_q);
+        const auto bq = mx::contiguous(b.x_q);
+        const auto as = mx::contiguous(a.x_scale);
+        const auto bs = mx::contiguous(b.x_scale);
+        mx::eval(aq, bq, as, bs);
+        mx::synchronize();
+        if (std::memcmp(aq.data<int8_t>(), bq.data<int8_t>(), aq.size()) != 0) {
+            return false;
+        }
+        const float* asp = as.data<float>();
+        const float* bsp = bs.data<float>();
+        for (size_t i = 0; i < as.size(); ++i) {
+            uint32_t ua = 0;
+            uint32_t ub = 0;
+            std::memcpy(&ua, asp + i, sizeof(ua));
+            std::memcpy(&ub, bsp + i, sizeof(ub));
+            const bool both_nan = std::isnan(asp[i]) && std::isnan(bsp[i]);
+            if (!both_nan && ua != ub) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto memcmp_eq = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+    };
+
+    // 1. Exhaustive 65,536 BF16 bit patterns + all-zero 1e-12 floor 0-ULP across all 3 nr8 kernels.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+        std::vector<uint16_t> bits(65536);
+        for (uint32_t i = 0; i < 65536u; ++i) {
+            bits[i] = static_cast<uint16_t>(i);
+        }
+        const Array all_bf(reinterpret_cast<const mx::bfloat16_t*>(bits.data()), {256, 256}, mx::bfloat16);
+        const Array ones_bf = mx::ones({256, 256}, mx::bfloat16);
+        const Array zeros_bf = mx::zeros({2, 256}, mx::bfloat16);
+        const Array w_f32 = mx::ones({256}, mx::float32);
+        const Array g_f32 = mx::ones({256}, mx::float32);
+        const Array s_f32 = mx::zeros({256}, mx::float32);
+        const Array sw_bf = mx::zeros({256}, mx::bfloat16);
+        mx::eval(all_bf, ones_bf, zeros_bf, w_f32, g_f32, s_f32, sw_bf);
+
+        const uint64_t sw0 = krea2_swiglu_h256_nr8_dispatch_count();
+        const auto sw_ref = vf::image_proj::swiglu_rotate_quantize_h256(all_bf, ones_bf, mx::bfloat16);
+        const auto sw_got = krea2_swiglu_rotate_quantize_h256(all_bf, ones_bf, mx::bfloat16);
+        check(krea2_swiglu_h256_nr8_dispatch_count() == sw0 + 1u && quant_bit_equal(sw_got, sw_ref),
+              "krea2_swiglu_h256_nr8_all65536_0ulp");
+
+        const auto sw_z_ref = vf::image_proj::swiglu_rotate_quantize_h256(zeros_bf, zeros_bf, mx::bfloat16);
+        const auto sw_z_got = krea2_swiglu_rotate_quantize_h256(zeros_bf, zeros_bf, mx::bfloat16);
+        check(quant_bit_equal(sw_z_got, sw_z_ref), "krea2_swiglu_h256_nr8_zero_floor_1e12_0ulp");
+
+        const uint64_t ad0 = krea2_rms_adaln_h256_nr8_dispatch_count();
+        const auto ad_ref = vf::image_proj::rms_modulate_rotate_quantize_h256(
+            all_bf, w_f32, g_f32, s_f32, 1e-5f, all_bf);
+        const auto ad_got = krea2_rms_adaln_rotate_quantize_h256(
+            all_bf, w_f32, g_f32, s_f32, 1e-5f, all_bf);
+        check(krea2_rms_adaln_h256_nr8_dispatch_count() == ad0 + 1u && quant_bit_equal(ad_got, ad_ref),
+              "krea2_rms_adaln_h256_nr8_all65536_0ulp");
+
+        const uint64_t zc0 = krea2_zero_center_rms_h256_nr8_dispatch_count();
+        const auto zc_h = zero_center_rms_norm(all_bf, sw_bf, 1e-5f);
+        const auto zc_ref = vf::image_proj::rotate_quantize_h256(zc_h);
+        const auto zc_got = krea2_zero_center_rms_rotate_quantize_h256(all_bf, sw_bf, 1e-5f, all_bf);
+        check(krea2_zero_center_rms_h256_nr8_dispatch_count() == zc0 + 1u && quant_bit_equal(zc_got, zc_ref),
+              "krea2_zero_center_rms_h256_nr8_all65536_0ulp");
+    }
+
+    // 2. Wide FFN K in {9728, 12288, 15360} (groups > 32) + DiT D=6144 + TextFusion D=2560 (3D).
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+        uint32_t seed = 12100;
+        for (int K : {9728, 12288, 15360}) {
+            const Array gate = synth_typed({4, K}, seed, mx::bfloat16, 0.4f);
+            const Array up = synth_typed({4, K}, seed, mx::bfloat16, 0.4f);
+            mx::eval(gate, up);
+            const uint64_t c0 = krea2_swiglu_h256_nr8_dispatch_count();
+            const auto ref = vf::image_proj::swiglu_rotate_quantize_h256(gate, up, mx::bfloat16);
+            const auto got = krea2_swiglu_rotate_quantize_h256(gate, up, mx::bfloat16);
+            check(krea2_swiglu_h256_nr8_dispatch_count() == c0 + 1u && quant_bit_equal(got, ref),
+                  ("krea2_swiglu_h256_nr8_wide_K" + std::to_string(K) + "_0ulp").c_str());
+        }
+        {
+            const int D = 6144;
+            const Array x = synth_typed({6, D}, seed, mx::bfloat16, 0.4f);
+            const Array w = synth_f32({D}, seed, 0.2f) + Array(1.0f, mx::float32);
+            const Array g = synth_f32({D}, seed, 0.2f) + Array(1.0f, mx::float32);
+            const Array s = synth_f32({D}, seed, 0.2f);
+            mx::eval(x, w, g, s);
+            const uint64_t c0 = krea2_rms_adaln_h256_nr8_dispatch_count();
+            const auto ref = vf::image_proj::rms_modulate_rotate_quantize_h256(x, w, g, s, 1e-5f, x);
+            const auto got = krea2_rms_adaln_rotate_quantize_h256(x, w, g, s, 1e-5f, x);
+            check(krea2_rms_adaln_h256_nr8_dispatch_count() == c0 + 1u && quant_bit_equal(got, ref),
+                  "krea2_rms_adaln_h256_nr8_D6144_0ulp");
+        }
+        {
+            const int D = 2560;
+            const Array x = synth_typed({1, 6, D}, seed, mx::bfloat16, 0.4f);
+            const Array sw = synth_typed({D}, seed, mx::bfloat16, 0.2f);
+            mx::eval(x, sw);
+            const uint64_t c0 = krea2_zero_center_rms_h256_nr8_dispatch_count();
+            const auto ref_h = zero_center_rms_norm(x, sw, 1e-5f);
+            const auto ref = vf::image_proj::rotate_quantize_h256(ref_h);
+            const auto got = krea2_zero_center_rms_rotate_quantize_h256(x, sw, 1e-5f, x);
+            check(krea2_zero_center_rms_h256_nr8_dispatch_count() == c0 + 1u && quant_bit_equal(got, ref),
+                  "krea2_zero_center_rms_h256_nr8_3d_D2560_0ulp");
+        }
+    }
+
+    // 3. True 1D 4-byte slice (offset == 4u && offset % 16 == 4) across all 3 nr8 kernels.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+        uint32_t seed = 12200;
+        const int rows = 3;
+        const int K = 9728;
+        const int D = 512;
+        const Array raw_g = synth_typed({rows * K + 4}, seed, mx::bfloat16, 0.35f);
+        const Array raw_u = synth_typed({rows * K + 4}, seed, mx::bfloat16, 0.35f);
+        const Array raw_x = synth_typed({rows * D + 4}, seed, mx::bfloat16, 0.35f);
+        const Array raw_w = synth_f32({D + 2}, seed, 0.2f) + Array(1.0f, mx::float32);
+        const Array raw_gn = synth_f32({D + 2}, seed, 0.2f) + Array(1.0f, mx::float32);
+        const Array raw_sh = synth_f32({D + 2}, seed, 0.2f);
+        const Array raw_sw = synth_typed({D + 4}, seed, mx::bfloat16, 0.2f);
+        mx::eval(raw_g, raw_u, raw_x, raw_w, raw_gn, raw_sh, raw_sw);
+
+        // Element offset 2 in BF16 = 4 bytes; element offset 1 in FP32 = 4 bytes.
+        const Array g_slice = mx::reshape(mx::slice(raw_g, {2}, {2 + rows * K}), {rows, K});
+        const Array u_slice = mx::reshape(mx::slice(raw_u, {2}, {2 + rows * K}), {rows, K});
+        const Array x_slice = mx::reshape(mx::slice(raw_x, {2}, {2 + rows * D}), {rows, D});
+        const Array w_slice = mx::slice(raw_w, {1}, {1 + D});
+        const Array gn_slice = mx::slice(raw_gn, {1}, {1 + D});
+        const Array sh_slice = mx::slice(raw_sh, {1}, {1 + D});
+        const Array sw_slice = mx::slice(raw_sw, {2}, {2 + D});
+        mx::eval(g_slice, u_slice, x_slice, w_slice, gn_slice, sh_slice, sw_slice);
+
+        check(g_slice.offset() == 4u && (g_slice.offset() % 16u) == 4u && g_slice.flags().row_contiguous &&
+                  w_slice.offset() == 4u && (w_slice.offset() % 16u) == 4u && w_slice.flags().row_contiguous,
+              "krea2_h256_nr8_1d_4b_slice_offset_verified");
+
+        const auto sw_ref = vf::image_proj::swiglu_rotate_quantize_h256(g_slice, u_slice, mx::bfloat16);
+        const auto sw_got = krea2_swiglu_rotate_quantize_h256(g_slice, u_slice, mx::bfloat16);
+        check(quant_bit_equal(sw_got, sw_ref), "krea2_swiglu_h256_nr8_4b_slice_0ulp");
+
+        const auto ad_ref = vf::image_proj::rms_modulate_rotate_quantize_h256(
+            x_slice, w_slice, gn_slice, sh_slice, 1e-5f, x_slice);
+        const auto ad_got = krea2_rms_adaln_rotate_quantize_h256(
+            x_slice, w_slice, gn_slice, sh_slice, 1e-5f, x_slice);
+        check(quant_bit_equal(ad_got, ad_ref), "krea2_rms_adaln_h256_nr8_4b_slice_0ulp");
+
+        const auto zc_h = zero_center_rms_norm(x_slice, sw_slice, 1e-5f);
+        const auto zc_ref = vf::image_proj::rotate_quantize_h256(zc_h);
+        const auto zc_got = krea2_zero_center_rms_rotate_quantize_h256(x_slice, sw_slice, 1e-5f, x_slice);
+        check(quant_bit_equal(zc_got, zc_ref), "krea2_zero_center_rms_h256_nr8_4b_slice_0ulp");
+    }
+
+    // 4. Row isolation: qNaN / +Inf / -Inf in rows 1..3 must not pollute clean rows 0 and 4.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+        const int rows = 5;
+        const int D = 512;
+        std::vector<float> host(static_cast<size_t>(rows * D));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < D; ++c) {
+                host[static_cast<size_t>(r * D + c)] =
+                    static_cast<float>(((r * 17 + c * 7) % 29) - 14) * 0.125f;
+            }
+        }
+        host[1 * D + 13] = std::numeric_limits<float>::quiet_NaN();
+        host[2 * D + 271] = std::numeric_limits<float>::infinity();
+        host[3 * D + 509] = -std::numeric_limits<float>::infinity();
+        const Array x_nf = mx::astype(Array(host.data(), {rows, D}, mx::float32), mx::bfloat16);
+        const Array ones = mx::ones({rows, D}, mx::bfloat16);
+        const Array w = mx::ones({D}, mx::float32);
+        const Array g = mx::ones({D}, mx::float32);
+        const Array s = mx::zeros({D}, mx::float32);
+        const Array sw = mx::zeros({D}, mx::bfloat16);
+        mx::eval(x_nf, ones, w, g, s, sw);
+
+        auto check_nonfinite_rows = [&](const vf::image_proj::RotatedQuantActivation& got,
+                                        const vf::image_proj::RotatedQuantActivation& ref,
+                                        const char* name) {
+            bool ok = quant_bit_equal(got, ref);
+            const auto sc = mx::contiguous(got.x_scale);
+            const auto q = mx::contiguous(got.x_q);
+            mx::eval(sc, q);
+            const float* sp = sc.data<float>();
+            const int8_t* qp = q.data<int8_t>();
+            ok = ok && std::isfinite(sp[0]) && std::isnan(sp[1]) && std::isnan(sp[2]) &&
+                 std::isnan(sp[3]) && std::isfinite(sp[4]);
+            for (int r : {1, 2, 3}) {
+                for (int c = 0; c < D; ++c) {
+                    if (qp[r * D + c] != 0) ok = false;
+                }
+            }
+            check(ok, name);
+        };
+
+        check_nonfinite_rows(
+            krea2_swiglu_rotate_quantize_h256(x_nf, ones, mx::bfloat16),
+            vf::image_proj::swiglu_rotate_quantize_h256(x_nf, ones, mx::bfloat16),
+            "krea2_swiglu_h256_nr8_row_isolation_qnan_inf");
+        check_nonfinite_rows(
+            krea2_rms_adaln_rotate_quantize_h256(x_nf, w, g, s, 1e-5f, x_nf),
+            vf::image_proj::rms_modulate_rotate_quantize_h256(x_nf, w, g, s, 1e-5f, x_nf),
+            "krea2_rms_adaln_h256_nr8_row_isolation_qnan_inf");
+        const auto zc_h = zero_center_rms_norm(x_nf, sw, 1e-5f);
+        check_nonfinite_rows(
+            krea2_zero_center_rms_rotate_quantize_h256(x_nf, sw, 1e-5f, x_nf),
+            vf::image_proj::rotate_quantize_h256(zc_h),
+            "krea2_zero_center_rms_h256_nr8_row_isolation_qnan_inf");
+    }
+
+    // 5. sdpa_vector guard: L == 1 || L > 8 hits; L in [2, 8] and non-{0,2,1,3} Transpose fail closed.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ATTN_GATE", "1");
+        const int dh = 128;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+        for (int seq : {1, 2, 4, 8, 9, 17}) {
+            const int hq = 8;
+            const Array q = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12300 + seq)), mx::bfloat16);
+            const Array k = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12400 + seq)), mx::bfloat16);
+            const Array v = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12500 + seq)), mx::bfloat16);
+            const Array g = mx::astype(mx::random::normal({seq, hq * dh}, mx::float32, mx::random::key(12600 + seq)), mx::bfloat16);
+            mx::eval(q, k, v, g);
+            mx::synchronize();
+            const Array sdpa_lazy = mx::fast::scaled_dot_product_attention(q, k, v, scale);
+            const Array flat_lazy = mx::reshape(mx::transpose(sdpa_lazy, {0, 2, 1, 3}), {seq, hq * dh});
+            const uint64_t h0 = krea2_attn_sig_gate_dispatch_count();
+            const Array got = attn_sig_gate_fused(flat_lazy, g);
+            const Array ref = flat_lazy * mx::sigmoid(g);
+            const uint64_t expected_hit = (seq == 1 || seq > 8) ? 1u : 0u;
+            check(krea2_attn_sig_gate_dispatch_count() == h0 + expected_hit && memcmp_eq(got, ref),
+                  ("krea2_sdpa_vector_guard_L" + std::to_string(seq)).c_str());
+        }
+        // Square H == L == 16 with wrong Transpose perm {0, 1, 2, 3} must fail closed.
+        {
+            const int hq = 16;
+            const int seq = 16;
+            const Array q = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12701)), mx::bfloat16);
+            const Array k = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12702)), mx::bfloat16);
+            const Array v = mx::astype(mx::random::normal({1, hq, seq, dh}, mx::float32, mx::random::key(12703)), mx::bfloat16);
+            const Array g = mx::astype(mx::random::normal({seq, hq * dh}, mx::float32, mx::random::key(12704)), mx::bfloat16);
+            mx::eval(q, k, v, g);
+            mx::synchronize();
+            const Array sdpa_lazy = mx::fast::scaled_dot_product_attention(q, k, v, scale);
+            const Array bad_perm = mx::reshape(mx::transpose(sdpa_lazy, {0, 1, 2, 3}), {seq, hq * dh});
+            const uint64_t h0 = krea2_attn_sig_gate_dispatch_count();
+            const Array got = attn_sig_gate_fused(bad_perm, g);
+            const Array ref = bad_perm * mx::sigmoid(g);
+            check(krea2_attn_sig_gate_dispatch_count() == h0 && memcmp_eq(got, ref),
+                  "krea2_transpose_state_guard_wrong_perm");
+        }
+    }
+
+    // 6. ENV=0, CPU, and LoRA fail-closed + E2E W8A8 DiT/TextFusion parity.
+    {
+        uint32_t seed = 12800;
+        const int D = 512;
+        const Array x = synth_typed({4, D}, seed, mx::bfloat16, 0.3f);
+        const Array u = synth_typed({4, D}, seed, mx::bfloat16, 0.3f);
+        const Array w = mx::ones({D}, mx::float32);
+        const Array g = mx::ones({D}, mx::float32);
+        const Array s = mx::zeros({D}, mx::float32);
+        const Array sw = synth_typed({D}, seed, mx::bfloat16, 0.1f);
+        mx::eval(x, u, w, g, s, sw);
+
+        // ENV=0 fail-closed
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_H256_NR8", "0");
+            const uint64_t sw0 = krea2_swiglu_h256_nr8_dispatch_count();
+            const uint64_t ad0 = krea2_rms_adaln_h256_nr8_dispatch_count();
+            const uint64_t zc0 = krea2_zero_center_rms_h256_nr8_dispatch_count();
+            const auto q_sw = krea2_swiglu_rotate_quantize_h256(x, u, mx::bfloat16);
+            const auto q_ad = krea2_rms_adaln_rotate_quantize_h256(x, w, g, s, 1e-5f, x);
+            const auto q_zc = krea2_zero_center_rms_rotate_quantize_h256(x, sw, 1e-5f, x);
+            mx::eval(q_sw.x_q, q_ad.x_q, q_zc.x_q);
+            check(krea2_swiglu_h256_nr8_dispatch_count() == sw0 &&
+                      krea2_rms_adaln_h256_nr8_dispatch_count() == ad0 &&
+                      krea2_zero_center_rms_h256_nr8_dispatch_count() == zc0,
+                  "krea2_h256_nr8_env0_zero_hits");
+        }
+
+        // CPU fail-closed
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t sw0 = krea2_swiglu_h256_nr8_dispatch_count();
+            const uint64_t ad0 = krea2_rms_adaln_h256_nr8_dispatch_count();
+            const uint64_t zc0 = krea2_zero_center_rms_h256_nr8_dispatch_count();
+            const auto q_sw = krea2_swiglu_rotate_quantize_h256(x, u, mx::bfloat16);
+            const auto q_ad = krea2_rms_adaln_rotate_quantize_h256(x, w, g, s, 1e-5f, x);
+            const auto q_zc = krea2_zero_center_rms_rotate_quantize_h256(x, sw, 1e-5f, x);
+            mx::eval(q_sw.x_q, q_ad.x_q, q_zc.x_q);
+            check(krea2_swiglu_h256_nr8_dispatch_count() == sw0 &&
+                      krea2_rms_adaln_h256_nr8_dispatch_count() == ad0 &&
+                      krea2_zero_center_rms_h256_nr8_dispatch_count() == zc0,
+                  "krea2_h256_nr8_cpu_zero_hits");
+        }
+
+        // E2E TextFusion W8A8 (with & without LoRA) 0-ULP vs ENV=0
+        {
+            DitConfig cfg = make_synth_dit_cfg();
+            cfg.hidden_size = 512;
+            cfg.num_heads = 4;
+            cfg.num_kv_heads = 2;
+            cfg.head_dim = 128;
+            cfg.ffn_size = 1024;
+            cfg.text_hidden_size = 512;
+            cfg.text_fusion_num_heads = 4;
+            cfg.text_fusion_num_kv_heads = 4;
+            cfg.text_fusion_head_dim = 128;
+            cfg.text_fusion_ffn_size = 1024;
+
+            auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, true, 12900);
+            const int td = cfg.text_hidden_size;
+            const int tf_qd = cfg.text_fusion_num_heads * cfg.text_fusion_head_dim;
+            const int tf_kd = cfg.text_fusion_num_kv_heads * cfg.text_fusion_head_dim;
+            const int tf_ff = cfg.text_fusion_ffn_size;
+            for (const char* group : {"txtfusion.layerwise_blocks", "txtfusion.refiner_blocks"}) {
+                const int count = std::string(group) == "txtfusion.layerwise_blocks"
+                    ? cfg.num_layerwise_blocks
+                    : cfg.num_refiner_blocks;
+                for (int li = 0; li < count; ++li) {
+                    const std::string blk = std::string(group) + "." + std::to_string(li);
+                    for (const auto& [sub, n_out, k_in] : std::vector<std::tuple<const char*, int, int>>{
+                             {".attn.wq", tf_qd, td},
+                             {".attn.wk", tf_kd, td},
+                             {".attn.wv", tf_kd, td},
+                             {".attn.gate", tf_qd, td},
+                             {".attn.wo", td, tf_qd},
+                             {".mlp.gate", tf_ff, td},
+                             {".mlp.up", tf_ff, td},
+                             {".mlp.down", td, tf_ff},
+                         }) {
+                        const std::string p = blk + sub;
+                        raw.erase(p + ".weight");
+                        add_int8_convrot(raw, p, n_out, k_in, seed);
+                    }
+                }
+            }
+            Weights w_i8;
+            normalize_krea2_tensors(raw, w_i8, &cfg);
+            const Array taps = synth_typed({4, cfg.num_taps, td}, seed, mx::bfloat16, 0.2f);
+            mx::eval(taps);
+
+            Array tf_nr8(0.0f);
+            Array tf_ref(0.0f);
+            uint64_t zc_hits = 0;
+            uint64_t sw_hits = 0;
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+                const uint64_t z0 = krea2_zero_center_rms_h256_nr8_dispatch_count();
+                const uint64_t s0 = krea2_swiglu_h256_nr8_dispatch_count();
+                tf_nr8 = run_text_fusion_and_txt_in(w_i8, taps, cfg);
+                mx::eval(tf_nr8);
+                zc_hits = krea2_zero_center_rms_h256_nr8_dispatch_count() - z0;
+                sw_hits = krea2_swiglu_h256_nr8_dispatch_count() - s0;
+            }
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_H256_NR8", "0");
+                tf_ref = run_text_fusion_and_txt_in(w_i8, taps, cfg);
+                mx::eval(tf_ref);
+            }
+            const uint64_t total_tf_blocks =
+                static_cast<uint64_t>(cfg.num_layerwise_blocks + cfg.num_refiner_blocks);
+            check(zc_hits == total_tf_blocks * 2u && sw_hits == total_tf_blocks &&
+                      bit_equal_f32(tf_nr8, tf_ref),
+                  "krea2_text_fusion_e2e_h256_nr8_0ulp");
+
+            // LoRA bypass on TextFusion wq and mlp.down must preserve 0-ULP parity with ENV=0.
+            LoraBypassMap lora_map;
+            vf::image_proj::LoraBypass lb_wq;
+            lb_wq.down = synth_f32({4, td}, seed, 0.1f);
+            lb_wq.up = synth_f32({tf_qd, 4}, seed, 0.1f);
+            lb_wq.coeff = 0.5f;
+            lora_map["txtfusion.layerwise_blocks.0.attn.wq"].push_back(lb_wq);
+
+            vf::image_proj::LoraBypass lb_down;
+            lb_down.down = synth_f32({4, tf_ff}, seed, 0.1f);
+            lb_down.up = synth_f32({td, 4}, seed, 0.1f);
+            lb_down.coeff = 0.5f;
+            lora_map["txtfusion.layerwise_blocks.0.mlp.down"].push_back(lb_down);
+
+            Array tf_lora_nr8(0.0f);
+            Array tf_lora_ref(0.0f);
+            uint64_t sw_lora_hits = 0;
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_H256_NR8", "1");
+                const uint64_t s0 = krea2_swiglu_h256_nr8_dispatch_count();
+                tf_lora_nr8 = run_text_fusion_and_txt_in(w_i8, taps, cfg, &lora_map);
+                mx::eval(tf_lora_nr8);
+                sw_lora_hits = krea2_swiglu_h256_nr8_dispatch_count() - s0;
+            }
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_H256_NR8", "0");
+                tf_lora_ref = run_text_fusion_and_txt_in(w_i8, taps, cfg, &lora_map);
+                mx::eval(tf_lora_ref);
+            }
+            check(sw_lora_hits == total_tf_blocks - 1u && bit_equal_f32(tf_lora_nr8, tf_lora_ref),
+                  "krea2_text_fusion_lora_fail_closed_0ulp");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4657,6 +5099,7 @@ int main() {
     test_krea2_gated_residual_rms_adaln_0ulp_and_guards();
     test_krea2_attn_sig_gate_0ulp_and_guards();
     test_krea2_sig_gate_rot_quant_and_step_mod_6d_0ulp_and_guards();
+    test_krea2_h256_nr8_and_sdpa_guards_0ulp();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
