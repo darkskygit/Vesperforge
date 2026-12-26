@@ -1,4 +1,6 @@
-#include "flash_decode_moe.hpp"
+#include "text.cpp"
+#include "flash_fixture.hpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -9,6 +11,10 @@ namespace mx = mlx::core;
 namespace moe = vf::flash_decode_moe;
 using vf::Array;
 using vf::Weights;
+
+const Array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("vision embedding is unavailable in this test");
+}
 
 void check_alias() {
     auto packed = mx::reshape(mx::arange(192), {3, 8, 8});
@@ -232,7 +238,7 @@ int check_shared_quantization_and_geometry(int hidden, int inner, int group) {
                                                  mx::random::key(19)), mx::bfloat16);
     int failures = 0;
     int cases = 0;
-    for (int bits : {4, 5, 6, 8}) {
+    for (int bits : {2, 3, 4, 5, 6, 8}) {
         const auto sg = make_projection(rng, hidden, inner, bits, group, 0);
         const auto su = make_projection(rng, hidden, inner, bits, group, 0);
         const auto sd = make_projection(rng, inner, hidden, bits, group, 0);
@@ -267,20 +273,140 @@ int check_shared_quantization_and_geometry(int hidden, int inner, int group) {
     }
     assert(!moe::supported_top_k(0, experts) && !moe::supported_top_k(16, experts) &&
            !moe::supported_top_k(2, 1) && !moe::supported_qmv(4, 64, 63));
-    std::cout << "shared 4/5/6/8-bit geometry " << hidden << 'x' << inner << " cases: " << cases
+    std::cout << "shared affine geometry " << hidden << 'x' << inner << " cases: " << cases
               << ", failed: " << failures << '\n';
     return failures != 0;
+}
+
+int check_low_bit_decode() {
+    namespace fixture = vf::flash_test;
+    const auto geo = fixture::geometry("80b");
+    constexpr int experts = 16;
+    constexpr int group = 64;
+    constexpr uint8_t layers[]{1};
+    void* handle = nullptr;
+    fixture::ok(vf_text_model_new(layers, 1, fixture::eos_token, geo.top_k, true, group, 4,
+                                 0, false, false, &handle, fixture::error_buffer,
+                                 sizeof(fixture::error_buffer)), "model");
+    const std::unique_ptr<void, decltype(&vf_text_model_free)> owner(handle, vf_text_model_free);
+    vf_text_flash_batch_defaults(handle);
+    auto& model = *static_cast<vf::Model*>(handle);
+    auto& w = model.weights;
+    const auto prefix = model.layers.front().prefix;
+    const auto mlp = prefix + ".mlp";
+    fixture::affine(w, vf::embedding_name, {32, geo.hidden}, group, 8, 11);
+    fixture::affine(w, vf::head_name, {32, geo.hidden}, group, 8, 12);
+    fixture::hyper_connection(w, vf::mixer_name, geo, false, 20);
+    fixture::hyper_connection(w, prefix + ".attn_hyper_connection", geo, true, 21);
+    fixture::hyper_connection(w, prefix + ".mlp_hyper_connection", geo, true, 22);
+    fixture::gdn_layer(w, prefix, geo, 23);
+    fixture::dense(w, mlp + ".gate.weight", fixture::normal({experts, geo.hidden}, 24, 0.03f));
+
+    const auto decode = [&](const Array& input) {
+        moe::State state;
+        return vf::moe(model, mlp, input,
+                       moe::flag("VESPERFORGE_FLASH_DECODE_MOE", true) ? &state : nullptr,
+                       input.shape(0) > 1);
+    };
+    const auto finite = fixture::normal({2, geo.hidden}, 801, 0.4f);
+    const auto raw = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(finite)}, 0);
+    mx::eval(raw);
+    const auto sliced = mx::reshape(mx::slice(raw, {2}, {2 + 2 * geo.hidden}), {2, geo.hidden});
+    mx::eval(sliced);
+    CHECK(reinterpret_cast<uintptr_t>(sliced.data<void>()) % 16 == 4, "input must be a 4-byte-offset view");
+    std::vector<float> special(geo.hidden, 0.0f);
+    special[0] = std::numeric_limits<float>::quiet_NaN();
+    special[1] = std::numeric_limits<float>::infinity();
+    special[2] = -std::numeric_limits<float>::infinity();
+    special[3] = -0.0f;
+    const auto poisoned = mx::concatenate({
+        mx::astype(Array(special.data(), {1, geo.hidden}), mx::bfloat16),
+        mx::slice(sliced, {1, 0}, {2, geo.hidden})}, 0);
+    const auto second = [&](const Array& value) {
+        return mx::slice(value, {1, 0}, {2, geo.hidden});
+    };
+
+    const char* flag = "VESPERFORGE_FLASH_DECODE_MOE";
+    const char* previous = std::getenv(flag);
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    std::set<int> warmed_gate_bits, warmed_down_bits;
+    for (const auto& [gate_bits, down_bits] : {std::pair{2, 2}, {3, 3}, {2, 4}, {3, 4}, {3, 6}}) {
+        const auto expert = mlp + ".switch_mlp";
+        const auto shared = mlp + ".shared_expert";
+        fixture::affine(w, expert + ".gate_proj", {experts, geo.inner, geo.hidden}, group, gate_bits, 31);
+        fixture::affine(w, expert + ".up_proj", {experts, geo.inner, geo.hidden}, group, gate_bits, 32);
+        fixture::affine(w, expert + ".down_proj", {experts, geo.hidden, geo.inner}, group, down_bits, 33);
+        fixture::affine(w, shared + ".gate_proj", {geo.inner, geo.hidden}, group, gate_bits, 34);
+        fixture::affine(w, shared + ".up_proj", {geo.inner, geo.hidden}, group, gate_bits, 35);
+        fixture::affine(w, shared + ".down_proj", {geo.hidden, geo.inner}, group, down_bits, 36);
+        fixture::affine(w, mlp + ".shared_expert_gate", {1, geo.hidden}, group, gate_bits, 37);
+        setenv(flag, "1", 1);
+        pipeline_counter::take();
+        auto roots = vf::flash_decode_warmup(model, 2, 1);
+        mx::eval(roots);
+        mx::synchronize();
+        const auto pipelines = pipeline_counter::take();
+        const auto saw = [&](std::string_view name) {
+            return std::any_of(pipelines.begin(), pipelines.end(),
+                               [&](const std::string& kernel) { return kernel.find(name) != std::string::npos; });
+        };
+        if (warmed_gate_bits.insert(gate_bits).second) {
+            CHECK(saw("vf_flash_decode_expert_gate_up"),
+                  "warmup must build the %d-bit gate/up kernel", gate_bits);
+        }
+        if (warmed_down_bits.insert(down_bits).second) {
+            CHECK(saw("vf_flash_decode_expert_down_reduce"),
+                  "warmup must build the %d-bit down kernel", down_bits);
+        }
+
+        const auto before = moe::counts.layers;
+        const auto fused = decode(sliced);
+        mx::eval(fused);
+        mx::synchronize();
+        CHECK(moe::counts.layers == before + 1, "GPU must use fused %d+%d", gate_bits, down_bits);
+        for (const auto& kernel : pipeline_counter::take()) {
+            CHECK(kernel.find("vf_flash_decode_expert_") == std::string::npos,
+                  "request rebuilt a warmed decode kernel");
+        }
+        const auto poisoned_output = decode(poisoned);
+        CHECK(mx::any(mx::isnan(mx::slice(poisoned_output, {0, 0}, {1, geo.hidden}))).item<bool>(),
+              "poisoned row must still contain a NaN for %d+%d", gate_bits, down_bits);
+        CHECK(comparison(second(poisoned_output), second(fused)) == 0,
+              "NaN row must leave the adjacent finite row unchanged for %d+%d", gate_bits, down_bits);
+
+        setenv(flag, "0", 1);
+        const auto stock_count = moe::counts.layers;
+        CHECK(comparison(fused, decode(sliced)) == 0, "4-byte-offset %d+%d GPU output must match stock",
+              gate_bits, down_bits);
+        CHECK(moe::counts.layers == stock_count, "environment opt-out must avoid fusion");
+
+        mx::set_default_device(mx::Device::cpu);
+        setenv(flag, "1", 1);
+        const auto cpu = decode(sliced);
+        setenv(flag, "0", 1);
+        CHECK(comparison(cpu, decode(sliced)) == 0, "CPU must keep the stock %d+%d path",
+              gate_bits, down_bits);
+        CHECK(moe::counts.layers == stock_count, "CPU must avoid fusion");
+        mx::set_default_device(mx::Device::gpu);
+    }
+    if (saved) setenv(flag, saved->c_str(), 1);
+    else unsetenv(flag);
+    std::cout << "low-bit decode, warmup, offset slice, NaN isolation, and fallback failures: "
+              << fixture::failures << '\n';
+    return fixture::failures != 0;
 }
 
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
+        pipeline_counter::install();
         mx::set_default_device(mx::Device::gpu);
         const int q8 = gpu_checks();
         const int variable = check_shared_quantization_and_geometry(384, 192, 64);
         const int minimum = check_shared_quantization_and_geometry(32, 32, 32);
-        return check_dense_shared_selector() || q8 || variable || minimum;
+        const int low_bit = check_low_bit_decode();
+        return check_dense_shared_selector() || q8 || variable || minimum || low_bit;
     }
     return 0;
 }

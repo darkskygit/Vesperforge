@@ -840,7 +840,7 @@ void moe_quant_matrix() {
         for (int b : {2, 3, 4, 5, 6, 8}) {
             check(vf::glm_prefill_moe::valid_bits(b), "A3b valid_bits accepts " + std::to_string(b));
         }
-        for (int b : {4, 5, 6, 8}) {
+        for (int b : {2, 3, 4, 5, 6, 8}) {
             for (int g : {32, 64, 128}) {
                 check(vf::glm_prefill_moe::valid_group(g), "A3b valid_group accepts " + std::to_string(g));
                 check(vf::flash_decode_moe::supported_qmv(b, g, moe::width) &&
@@ -852,7 +852,7 @@ void moe_quant_matrix() {
             check(!vf::glm_prefill_moe::valid_bits(bad_b),
                   "A3b valid_bits rejects " + std::to_string(bad_b));
         }
-        for (int bad_b : {2, 3, 7, 16}) {
+        for (int bad_b : {1, 7, 16}) {
             check(!vf::flash_decode_moe::supported_qmv(bad_b, 64, moe::width),
                   "A3b supported_qmv rejects bits=" + std::to_string(bad_b));
         }
@@ -1215,8 +1215,11 @@ void moe_quant_matrix() {
 
                 set_proj(layer + ".switch_mlp.gate_proj", {moe::experts, moe::intermediate}, moe::width, 3, 64);
                 set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, 3, 64);
-                check(!moe::make_plan(w, layer).has_value(),
-                      "A3b make_plan rejects unsupported 3-bit with valid shapes");
+                {
+                    const auto mixed = moe::make_plan(w, layer);
+                    check(mixed && mixed->routed_bits == 3 && mixed->down_bits == c.db,
+                          "A3b make_plan accepts 3-bit gate/up with 4-bit down");
+                }
                 set_proj(layer + ".switch_mlp.gate_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
                 set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
 

@@ -145,7 +145,7 @@ inline constexpr bool supported_group(int group) {
 }
 
 inline constexpr bool supported_bits(int bits) {
-    return bits == 4 || bits == 5 || bits == 6 || bits == 8;
+    return (bits >= 2 && bits <= 6) || bits == 8;
 }
 
 inline constexpr bool supported_qmv(int bits, int group, int k) {
@@ -153,8 +153,8 @@ inline constexpr bool supported_qmv(int bits, int group, int k) {
         (int64_t(k) * bits) % 32 != 0) {
         return false;
     }
-    const int pack = bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
-    const int words = (k % (32 * pack * 2) == 0 && group % (pack * 2) == 0) ? 2 : 1;
+    const int pack = (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : 32 / bits);
+    const int words = (bits > 2 && k % (32 * pack * 2) == 0 && group % (pack * 2) == 0) ? 2 : 1;
     const int values = pack * words;
     return k % values == 0 && group % values == 0;
 }
@@ -274,7 +274,7 @@ inline void flash_qmv(W wa, S sa, Bias ba, W wb, S sb, Bias bb,
     using Words = metal::conditional_t<metal::is_same_v<W, const constant uint32_t*>,
                                        const constant uint16_t*, const device uint16_t*>;
     constexpr int pack = (Bits == 3 || Bits == 5) ? 8 : (Bits == 6 ? 4 : 32 / Bits);
-    constexpr int words = (K % (32 * pack * 2) == 0 && Group % (pack * 2) == 0) ? 2 : 1;
+    constexpr int words = (Bits > 2 && K % (32 * pack * 2) == 0 && Group % (pack * 2) == 0) ? 2 : 1;
     constexpr int values = pack * words;
     constexpr int block = 32 * values;
     constexpr int packed_bytes = K * Bits / 8;
@@ -291,7 +291,30 @@ inline void flash_qmv(W wa, S sa, Bias ba, W wb, S sb, Bias bb,
         }
         float activations[values];
         float sum = 0;
-        if constexpr (Bits == 4) {
+        if constexpr (Bits == 2) {
+            for (int i = 0; i < values; i += 4) {
+                const device T* a = x + offset + i;
+                sum += float(a[0]) + float(a[1]) + float(a[2]) + float(a[3]);
+                activations[i] = float(a[0]);
+                activations[i + 1] = float(a[1]) / 4.0f;
+                activations[i + 2] = float(a[2]) / 16.0f;
+                activations[i + 3] = float(a[3]) / 64.0f;
+            }
+        } else if constexpr (Bits == 3) {
+            for (int i = 0; i < values; i += 8) {
+                const device T* a = x + offset + i;
+                sum += float(a[0]) + float(a[1]) + float(a[2]) + float(a[3]) +
+                       float(a[4]) + float(a[5]) + float(a[6]) + float(a[7]);
+                activations[i] = float(a[0]);
+                activations[i + 1] = float(a[1]) / 8.0f;
+                activations[i + 2] = float(a[2]) / 64.0f;
+                activations[i + 3] = float(a[3]) / 2.0f;
+                activations[i + 4] = float(a[4]) / 16.0f;
+                activations[i + 5] = float(a[5]) / 128.0f;
+                activations[i + 6] = float(a[6]) / 4.0f;
+                activations[i + 7] = float(a[7]) / 32.0f;
+            }
+        } else if constexpr (Bits == 4) {
             for (int i = 0; i < values; i += 4) {
                 const device T* a = x + offset + i;
                 sum += float(a[0]) + float(a[1]) + float(a[2]) + float(a[3]);
@@ -337,7 +360,29 @@ inline void flash_qmv(W wa, S sa, Bias ba, W wb, S sb, Bias bb,
             const auto scales = r < A ? sa : sb;
             const auto biases = r < A ? ba : bb;
             float dot = 0;
-            if constexpr (Bits == 4) {
+            if constexpr (Bits == 2) {
+                for (int i = 0; i < values / 4; ++i) {
+                    const thread float* xt = activations + 4 * i;
+                    const auto p = wb_ptr[i];
+                    dot += (xt[0] * (p & 0x03) + xt[1] * (p & 0x0c) +
+                            xt[2] * (p & 0x30) + xt[3] * (p & 0xc0));
+                }
+            } else if constexpr (Bits == 3) {
+                for (int i = 0; i < values / 8; ++i) {
+                    const thread float* xt = activations + 8 * i;
+                    const auto p = wb_ptr + 3 * i;
+                    dot += (p[0] & 0x07) * xt[0];
+                    dot += (p[0] & 0x38) * xt[1];
+                    dot += (p[0] & 0xc0) * xt[2];
+                    dot += (p[1] & 0x01) * (xt[2] * 256.0f);
+                    dot += (p[1] & 0x0e) * xt[3];
+                    dot += (p[1] & 0x70) * xt[4];
+                    dot += (p[1] & 0x80) * xt[5];
+                    dot += (p[2] & 0x03) * (xt[5] * 256.0f);
+                    dot += (p[2] & 0x1c) * xt[6];
+                    dot += (p[2] & 0xe0) * xt[7];
+                }
+            } else if constexpr (Bits == 4) {
                 const auto p = reinterpret_cast<Words>(wb_ptr);
                 for (int i = 0; i < values / 4; ++i) {
                     dot += (activations[4 * i] * (p[i] & 0x000f) +
