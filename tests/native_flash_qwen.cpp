@@ -911,6 +911,603 @@ static void test_attn_multi_qmv() {
     }
 }
 
+static bool exact_bf16_equal(const array& a, const array& b) {
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+    return std::memcmp(ac.data<uint16_t>(), bc.data<uint16_t>(), ac.nbytes()) == 0;
+}
+
+static bool exact_bf16_equal_allow_nan(const array& a, const array& b) {
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+    const auto* ap = ac.data<uint16_t>();
+    const auto* bp = bc.data<uint16_t>();
+    const size_t n = ac.size();
+    for (size_t i = 0; i < n; ++i) {
+        const bool a_nan = ((ap[i] & 0x7F80u) == 0x7F80u) && ((ap[i] & 0x007Fu) != 0u);
+        const bool b_nan = ((bp[i] & 0x7F80u) == 0x7F80u) && ((bp[i] & 0x007Fu) != 0u);
+        if (a_nan && b_nan) continue;
+        if (ap[i] != bp[i]) return false;
+    }
+    return true;
+}
+
+struct ScopedEnvVar {
+    std::string key;
+    std::optional<std::string> prev;
+    ScopedEnvVar(const char* k, const char* v) : key(k) {
+        if (const char* old = std::getenv(k)) prev = old;
+        setenv(k, v, 1);
+    }
+    ~ScopedEnvVar() {
+        if (prev) setenv(key.c_str(), prev->c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+    explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+        mx::set_default_device(next);
+    }
+    ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+};
+
+static void test_flash_cohort_zero_concat() {
+    using namespace vf::attention_detail;
+    std::printf("== Flash/Qwen cohort zero-concat\n");
+    const int fail_start = failures;
+
+    // 1. W=2, 3, 4 heterogeneous lengths for GDN run_lanes(silu=false) & QSA out_gate_lanes
+    const std::vector<std::vector<int>> len_cases = {
+        {13, 7},
+        {19, 1, 11},
+        {1024, 513, 1, 257},
+    };
+    for (const auto& lens : len_cases) {
+        const int total_rows = std::accumulate(lens.begin(), lens.end(), 0);
+        // GDN out_norm lanes (Hv=48, 32; norm BF16 and F32)
+        for (int hv : {48, 32}) {
+            for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+                std::vector<array> y_lanes;
+                for (size_t i = 0; i < lens.size(); ++i) {
+                    y_lanes.push_back(mx::astype(
+                        mx::random::normal({1, lens[i], hv, 128}, mx::float32, 0.f, 1.f,
+                                           mx::random::key(7001u + i + hv)),
+                        mx::bfloat16));
+                }
+                auto z_all = mx::astype(
+                    mx::random::normal({total_rows, hv * 128}, mx::float32, 0.f, 4.f,
+                                       mx::random::key(7101u + hv)),
+                    mx::bfloat16);
+                auto norm_w = mx::astype(
+                    mx::random::normal({128}, mx::float32, 0.f, 1.f,
+                                       mx::random::key(7201u + hv)),
+                    w_dtype);
+                const uint64_t before = vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+                auto got = vf::gdn_out_norm::run_lanes(y_lanes, z_all, norm_w, eps, false);
+                CHECK(vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == before + 1,
+                      "gdn_out_norm::run_lanes did not dispatch fused kernel");
+                std::vector<array> ref_parts;
+                int off = 0;
+                for (size_t i = 0; i < lens.size(); ++i) {
+                    auto z_seg = mx::reshape(
+                        mx::slice(z_all, {off, 0}, {off + lens[i], hv * 128}),
+                        {1, lens[i], hv, 128});
+                    ref_parts.push_back(mx::reshape(
+                        vf::gdn_out_norm::run(y_lanes[i], z_seg, norm_w, eps, false),
+                        {lens[i], hv * 128}));
+                    off += lens[i];
+                }
+                auto ref = mx::concatenate(std::move(ref_parts), 0);
+                CHECK(exact_bf16_equal(got, ref),
+                      "gdn_out_norm::run_lanes(silu=false) 0-ULP mismatch W=%zu Hv=%d",
+                      lens.size(), hv);
+            }
+        }
+        // QSA out_gate_lanes (Hq=16, 24; BLHD row-contiguous)
+        for (int hq : {16, 24}) {
+            std::vector<array> out_lanes;
+            for (size_t i = 0; i < lens.size(); ++i) {
+                out_lanes.push_back(mx::astype(
+                    mx::random::normal({lens[i], hq, full_head_dim}, mx::float32, 0.f, 1.f,
+                                       mx::random::key(7301u + i * 31u + hq)),
+                    mx::bfloat16));
+            }
+            auto q_proj_all = mx::astype(
+                mx::random::normal({total_rows, hq * 2 * full_head_dim}, mx::float32, 0.f, 4.f,
+                                   mx::random::key(7401u + hq)),
+                mx::bfloat16);
+            const uint64_t before = qsa_out_gate_lanes_calls.load(std::memory_order_relaxed);
+            auto got = qsa_out_gate_lanes(out_lanes, q_proj_all, hq);
+            CHECK(qsa_out_gate_lanes_calls.load(std::memory_order_relaxed) == before + 1,
+                  "qsa_out_gate_lanes did not dispatch fused kernel");
+            std::vector<array> ref_parts;
+            int off = 0;
+            for (size_t i = 0; i < lens.size(); ++i) {
+                auto q_seg = mx::reshape(
+                    mx::slice(q_proj_all, {off, 0}, {off + lens[i], hq * 2 * full_head_dim}),
+                    {lens[i], hq, 2 * full_head_dim});
+                auto gate_i = mx::slice(q_seg, {0, 0, full_head_dim},
+                                        {lens[i], hq, 2 * full_head_dim});
+                ref_parts.push_back(qsa_out_gate_stock(out_lanes[i], gate_i, lens[i], hq));
+                off += lens[i];
+            }
+            auto ref = mx::concatenate(std::move(ref_parts), 0);
+            CHECK(exact_bf16_equal(got, ref),
+                  "qsa_out_gate_lanes 0-ULP mismatch W=%zu Hq=%d",
+                  lens.size(), hq);
+        }
+    }
+
+    // 2. End-to-end GDN delta_state_scan + run_lanes and QSA hoisted Q RoPE + full_attention_core + qsa_out_gate_lanes
+    {
+        const std::vector<int> lens{17, 1, 9, 5};
+        const int total_rows = 32;
+        constexpr int hidden = 64;
+        constexpr int q_heads = 16;
+        constexpr int hv = 32;
+        constexpr int conv_ch = 2 * gdn_key_heads * gdn_head_dim + hv * gdn_head_dim;
+        vf::Weights w;
+        auto add_bf16 = [&](const std::string& name, const mx::Shape& shape, uint64_t seed, float sd = 0.2f) {
+            w.tensors.emplace(name, mx::astype(
+                mx::random::normal(shape, mx::float32, 0.f, sd, mx::random::key(seed)),
+                mx::bfloat16));
+        };
+        // GDN weights
+        add_bf16("gdn.in_proj_qkv.weight", {conv_ch, hidden}, 8001u, 0.1f);
+        add_bf16("gdn.in_proj_z.weight", {hv * gdn_head_dim, hidden}, 8002u, 0.1f);
+        add_bf16("gdn.in_proj_a.weight", {hv, hidden}, 8003u, 0.1f);
+        add_bf16("gdn.in_proj_b.weight", {hv, hidden}, 8004u, 0.1f);
+        add_bf16("gdn.conv1d.weight", {conv_ch, conv_width, 1}, 8005u, 0.2f);
+        add_bf16("gdn.A_log", {hv}, 8006u, 0.2f);
+        add_bf16("gdn.dt_bias", {hv}, 8007u, 0.2f);
+        add_bf16("gdn.norm.weight", {gdn_head_dim}, 8008u, 0.5f);
+        // QSA weights
+        add_bf16("qsa.q_proj.weight", {2 * q_heads * full_head_dim, hidden}, 8011u, 0.1f);
+        add_bf16("qsa.k_proj.weight", {kv_heads * full_head_dim, hidden}, 8012u, 0.1f);
+        add_bf16("qsa.v_proj.weight", {kv_heads * full_head_dim, hidden}, 8013u, 0.1f);
+        add_bf16("qsa.indexer.index_qk_proj.weight", {(index_heads + 1) * index_head_dim, hidden}, 8014u, 0.1f);
+        add_bf16("qsa.q_norm.weight", {full_head_dim}, 8015u, 0.2f);
+        add_bf16("qsa.k_norm.weight", {full_head_dim}, 8016u, 0.2f);
+        add_bf16("qsa.indexer.q_layernorm.weight", {index_head_dim}, 8017u, 0.2f);
+        add_bf16("qsa.indexer.k_layernorm.weight", {index_head_dim}, 8018u, 0.2f);
+        auto x = mx::astype(
+            mx::random::normal({total_rows, hidden}, mx::float32, 0.f, 0.5f, mx::random::key(8020u)),
+            mx::bfloat16);
+
+        // GDN end-to-end (cold then warm, so rows==1 hits both cold and warm recurrent cache)
+        std::vector<vf::AttentionCache> caches_fused(lens.size()), caches_ref(lens.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto proj = delta_inputs(w, "gdn", x);
+            const auto& norm_w = w.get("gdn.norm.weight");
+            const auto& dt_bias = w.get("gdn.dt_bias");
+            const auto& rate_log = w.get("gdn.A_log");
+            auto db_all = gdn_decay_beta_fused(proj.a, proj.b, dt_bias, rate_log);
+            std::vector<array> y_lanes, ref_states;
+            int off = 0;
+            for (size_t i = 0; i < lens.size(); ++i) {
+                const std::pair<array, array> lane_db{
+                    mx::slice(db_all[0], {0, off, 0}, {1, off + lens[i], hv}),
+                    mx::slice(db_all[1], {0, off, 0}, {1, off + lens[i], hv})};
+                auto scan = delta_state_scan(w, "gdn", proj.segment(off, lens[i]),
+                                             caches_fused[i], DeltaVariant::FlashNext, &lane_db);
+                y_lanes.push_back(std::move(scan.y));
+                ref_states.push_back(delta_state(w, "gdn", proj.segment(off, lens[i]),
+                                                 caches_ref[i], DeltaVariant::FlashNext, true));
+                off += lens[i];
+            }
+            auto got = vf::gdn_out_norm::run_lanes(y_lanes, proj.z, norm_w, eps, false);
+            auto ref = mx::concatenate(std::move(ref_states), 0);
+            CHECK(exact_bf16_equal(got, ref),
+                  "GDN cohort delta_state_scan + run_lanes 0-ULP mismatch pass=%d", pass);
+        }
+
+        // QSA end-to-end with hoisted Q norm+RoPE + full_attention_core + qsa_out_gate_lanes
+        for (bool yarn : {false, true}) {
+            const RotaryEmbedding rotary(yarn);
+            std::vector<vf::AttentionCache> q_caches_fused(lens.size()), q_caches_ref(lens.size());
+            const auto proj = full_inputs(w, "qsa", x);
+            std::vector<array> pos_lanes;
+            for (size_t i = 0; i < lens.size(); ++i) {
+                pos_lanes.push_back(mx::reshape(
+                    mx::arange(static_cast<int>(i) * 100, static_cast<int>(i) * 100 + lens[i] * 3, mx::int32),
+                    {lens[i], 3}));
+            }
+            auto all_pos = mx::concatenate(pos_lanes, 0);
+            auto all_trig = rope_cos_sin(all_pos, rotary, mx::bfloat16);
+            auto q_all = mx::slice(mx::reshape(proj.q, {total_rows, q_heads, 2 * full_head_dim}),
+                                   {0, 0, 0}, {total_rows, q_heads, full_head_dim});
+            auto q_all_rot = centered_norm_rope_fused(
+                q_all, w.get("qsa.q_norm.weight"), all_trig.first, all_trig.second, false);
+            std::vector<array> out_lanes, ref_states;
+            int off = 0;
+            for (size_t i = 0; i < lens.size(); ++i) {
+                auto q_lane = mx::slice(q_all_rot, {off, 0, 0}, {off + lens[i], q_heads, full_head_dim});
+                const std::pair<array, array> trig_lane{
+                    mx::slice(all_trig.first, {off, 0}, {off + lens[i], RotaryEmbedding::half}),
+                    mx::slice(all_trig.second, {off, 0}, {off + lens[i], RotaryEmbedding::half})};
+                auto lane_out = full_attention_core(
+                    w, "qsa", proj.segment(off, lens[i]), pos_lanes[i], q_caches_fused[i],
+                    rotary, true, false, false, 0, nullptr, &q_lane, &trig_lane);
+                out_lanes.push_back(std::move(lane_out));
+                ref_states.push_back(full_attention_state(
+                    w, "qsa", proj.segment(off, lens[i]), pos_lanes[i], q_caches_ref[i],
+                    rotary, true));
+                off += lens[i];
+            }
+            auto got = qsa_out_gate_lanes(out_lanes, proj.q, q_heads);
+            auto ref = mx::concatenate(std::move(ref_states), 0);
+            CHECK(exact_bf16_equal(got, ref),
+                  "QSA cohort hoisted Q RoPE + out_gate_lanes 0-ULP mismatch yarn=%d", int(yarn));
+        }
+    }
+
+    // 3. 1D real 4B slice (offset == 4u && % 16 == 4) alignment safety
+    {
+        constexpr int hq = 16;
+        constexpr std::array<int, 2> lens{3, 5};
+        constexpr int total_rows = 8;
+        auto make_4b_sliced = [](const mx::Shape& shape, uint64_t seed) {
+            size_t elems = 1;
+            for (int d : shape) elems *= static_cast<size_t>(d);
+            auto flat = mx::astype(
+                mx::random::normal({static_cast<int>(elems + 4)}, mx::float32, 0.f, 2.f,
+                                   mx::random::key(seed)),
+                mx::bfloat16);
+            mx::eval(flat);
+            auto sliced = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(2 + elems)}), shape);
+            mx::eval(sliced);
+            const size_t byte_off = sliced.offset();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(sliced.data<uint16_t>());
+            CHECK(byte_off == 4u && (byte_off % 16u) == 4u,
+                  "4B slice byte offset expected 4 (%%16==4), got %zu", byte_off);
+            CHECK((addr % 16u) == 4u,
+                  "4B slice pointer expected %%16==4, got %zu", size_t(addr % 16u));
+            return sliced;
+        };
+        auto o0 = make_4b_sliced({lens[0], hq, full_head_dim}, 8501u);
+        auto o1 = make_4b_sliced({lens[1], hq, full_head_dim}, 8502u);
+        auto qp = make_4b_sliced({total_rows, hq * 2 * full_head_dim}, 8503u);
+        std::vector<array> ol{o0, o1};
+        auto got = qsa_out_gate_lanes(ol, qp, hq);
+        auto ref0 = qsa_out_gate_stock(
+            o0, mx::slice(mx::reshape(mx::slice(qp, {0, 0}, {lens[0], hq * 2 * full_head_dim}),
+                                      {lens[0], hq, 2 * full_head_dim}),
+                          {0, 0, full_head_dim}, {lens[0], hq, 2 * full_head_dim}),
+            lens[0], hq);
+        auto ref1 = qsa_out_gate_stock(
+            o1,
+            mx::slice(mx::reshape(mx::slice(qp, {lens[0], 0}, {total_rows, hq * 2 * full_head_dim}),
+                                  {lens[1], hq, 2 * full_head_dim}),
+                      {0, 0, full_head_dim}, {lens[1], hq, 2 * full_head_dim}),
+            lens[1], hq);
+        auto ref = mx::concatenate({ref0, ref1}, 0);
+        CHECK(exact_bf16_equal(got, ref), "qsa_out_gate_lanes 1D 4B slice 0-ULP mismatch");
+
+        // Also verify gdn_out_norm::run_lanes(silu=false) on 4B slices
+        constexpr int hv = 32;
+        auto y0 = make_4b_sliced({1, lens[0], hv, 128}, 8511u);
+        auto y1 = make_4b_sliced({1, lens[1], hv, 128}, 8512u);
+        auto za = make_4b_sliced({total_rows, hv * 128}, 8513u);
+        auto nw = make_4b_sliced({128}, 8514u);
+        std::vector<array> yl{y0, y1};
+        auto got_g = vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+        auto r0 = mx::reshape(vf::gdn_out_norm::run(
+            y0, mx::reshape(mx::slice(za, {0, 0}, {lens[0], hv * 128}), {1, lens[0], hv, 128}),
+            nw, eps, false), {lens[0], hv * 128});
+        auto r1 = mx::reshape(vf::gdn_out_norm::run(
+            y1, mx::reshape(mx::slice(za, {lens[0], 0}, {total_rows, hv * 128}), {1, lens[1], hv, 128}),
+            nw, eps, false), {lens[1], hv * 128});
+        CHECK(exact_bf16_equal(got_g, mx::concatenate({r0, r1}, 0)),
+              "gdn_out_norm::run_lanes 1D 4B slice 0-ULP mismatch");
+    }
+
+    // 4. Single-lane qNaN / +-Inf / -0.0 / subnormal cross-lane isolation
+    {
+        constexpr int hq = 16;
+        constexpr std::array<int, 4> lens{4, 4, 4, 4};
+        constexpr int total_rows = 16;
+        std::vector<array> clean_lanes;
+        for (size_t i = 0; i < 4; ++i) {
+            clean_lanes.push_back(mx::astype(
+                mx::random::normal({lens[i], hq, full_head_dim}, mx::float32, 0.f, 1.f,
+                                   mx::random::key(8601u + i)),
+                mx::bfloat16));
+        }
+        auto clean_qp = mx::astype(
+            mx::random::normal({total_rows, hq * 2 * full_head_dim}, mx::float32, 0.f, 2.f,
+                               mx::random::key(8610u)),
+            mx::bfloat16);
+        auto clean_out = qsa_out_gate_lanes(clean_lanes, clean_qp, hq);
+
+        // Poison lane 1 with qNaN (0x7FC0), +Inf (0x7F80), -Inf (0xFF80), -0.0 (0x8000), +subnormal (0x0001), -subnormal (0x8001)
+        const std::array<uint16_t, 6> specials{0x7FC0u, 0x7F80u, 0xFF80u, 0x8000u, 0x0001u, 0x8001u};
+        std::vector<uint16_t> poisoned_l1(static_cast<size_t>(lens[1] * hq * full_head_dim), 0x3F80u);
+        for (size_t k = 0; k < poisoned_l1.size(); ++k) {
+            poisoned_l1[k] = specials[k % specials.size()];
+        }
+        auto poisoned_out_arr = mx::view(
+            array(poisoned_l1.data(), {lens[1], hq, full_head_dim}, mx::uint16), mx::bfloat16);
+        std::vector<array> poisoned_lanes = clean_lanes;
+        poisoned_lanes[1] = poisoned_out_arr;
+
+        auto qp_copy = mx::contiguous(clean_qp);
+        mx::eval(qp_copy);
+        std::vector<uint16_t> qp_bits(qp_copy.data<uint16_t>(), qp_copy.data<uint16_t>() + qp_copy.size());
+        const size_t row_stride = static_cast<size_t>(hq * 2 * full_head_dim);
+        for (int r = lens[0]; r < lens[0] + lens[1]; ++r) {
+            for (size_t c = 0; c < row_stride; ++c) {
+                qp_bits[static_cast<size_t>(r) * row_stride + c] = specials[(r + c) % specials.size()];
+            }
+        }
+        auto poisoned_qp = mx::view(
+            array(qp_bits.data(), {total_rows, hq * 2 * full_head_dim}, mx::uint16), mx::bfloat16);
+
+        auto got_poisoned = qsa_out_gate_lanes(poisoned_lanes, poisoned_qp, hq);
+        // Clean lanes 0, 2, 3 must be bit-identical to clean_out
+        CHECK(exact_bf16_equal(mx::slice(got_poisoned, {0, 0}, {4, hq * full_head_dim}),
+                               mx::slice(clean_out, {0, 0}, {4, hq * full_head_dim})),
+              "Lane 0 contaminated by lane 1 specials");
+        CHECK(exact_bf16_equal(mx::slice(got_poisoned, {8, 0}, {16, hq * full_head_dim}),
+                               mx::slice(clean_out, {8, 0}, {16, hq * full_head_dim})),
+              "Lanes 2..3 contaminated by lane 1 specials");
+        // Lane 1 itself must match stock (allowing canonical NaN payload differences)
+        auto q_seg1 = mx::reshape(
+            mx::slice(poisoned_qp, {4, 0}, {8, hq * 2 * full_head_dim}),
+            {4, hq, 2 * full_head_dim});
+        auto gate1 = mx::slice(q_seg1, {0, 0, full_head_dim}, {4, hq, 2 * full_head_dim});
+        auto ref_l1 = qsa_out_gate_stock(poisoned_out_arr, gate1, 4, hq);
+        CHECK(exact_bf16_equal_allow_nan(mx::slice(got_poisoned, {4, 0}, {8, hq * full_head_dim}), ref_l1),
+              "Lane 1 specials mismatch stock");
+    }
+
+    // 5. ENV=0 and CPU fallback checks
+    {
+        constexpr int hq = 16;
+        constexpr int hv = 32;
+        std::vector<array> ol{
+            mx::astype(mx::random::normal({4, hq, full_head_dim}, mx::float32, 0.f, 1.f, mx::random::key(8701u)), mx::bfloat16),
+            mx::astype(mx::random::normal({6, hq, full_head_dim}, mx::float32, 0.f, 1.f, mx::random::key(8702u)), mx::bfloat16),
+        };
+        auto qp = mx::astype(mx::random::normal({10, hq * 2 * full_head_dim}, mx::float32, 0.f, 2.f, mx::random::key(8703u)), mx::bfloat16);
+        auto ref_qsa = qsa_out_gate_lanes(ol, qp, hq);
+        {
+            ScopedEnvVar env("VESPERFORGE_QSA_OUT_GATE", "0");
+            const uint64_t b = qsa_out_gate_lanes_calls.load(std::memory_order_relaxed);
+            auto got = qsa_out_gate_lanes(ol, qp, hq);
+            CHECK(qsa_out_gate_lanes_calls.load(std::memory_order_relaxed) == b,
+                  "VESPERFORGE_QSA_OUT_GATE=0 still incremented fused counter");
+            CHECK(exact_bf16_equal(got, ref_qsa), "VESPERFORGE_QSA_OUT_GATE=0 fallback mismatch");
+        }
+        {
+            const uint64_t b = qsa_out_gate_lanes_calls.load(std::memory_order_relaxed);
+            array got = mx::zeros({0}, mx::bfloat16);
+            array ref_cpu = mx::zeros({0}, mx::bfloat16);
+            {
+                ScopedDefaultDevice cpu(mx::Device::cpu);
+                got = qsa_out_gate_lanes(ol, qp, hq);
+                auto q0 = mx::slice(mx::reshape(mx::slice(qp, {0, 0}, {4, hq * 2 * full_head_dim}),
+                                                {4, hq, 2 * full_head_dim}),
+                                    {0, 0, full_head_dim}, {4, hq, 2 * full_head_dim});
+                auto q1 = mx::slice(mx::reshape(mx::slice(qp, {4, 0}, {10, hq * 2 * full_head_dim}),
+                                                {6, hq, 2 * full_head_dim}),
+                                    {0, 0, full_head_dim}, {6, hq, 2 * full_head_dim});
+                ref_cpu = mx::concatenate({qsa_out_gate_stock(ol[0], q0, 4, hq),
+                                           qsa_out_gate_stock(ol[1], q1, 6, hq)}, 0);
+                mx::eval(got, ref_cpu);
+            }
+            CHECK(qsa_out_gate_lanes_calls.load(std::memory_order_relaxed) == b,
+                  "QSA CPU fallback incremented fused counter");
+            CHECK(exact_bf16_equal(got, ref_cpu), "QSA CPU fallback mismatch");
+        }
+
+        std::vector<array> yl{
+            mx::astype(mx::random::normal({1, 4, hv, 128}, mx::float32, 0.f, 1.f, mx::random::key(8711u)), mx::bfloat16),
+            mx::astype(mx::random::normal({1, 6, hv, 128}, mx::float32, 0.f, 1.f, mx::random::key(8712u)), mx::bfloat16),
+        };
+        auto za = mx::astype(mx::random::normal({10, hv * 128}, mx::float32, 0.f, 2.f, mx::random::key(8713u)), mx::bfloat16);
+        auto nw = mx::astype(mx::random::normal({128}, mx::float32, 0.f, 1.f, mx::random::key(8714u)), mx::bfloat16);
+        auto ref_gdn = vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+        {
+            ScopedEnvVar env("VESPERFORGE_GDN_OUT_NORM_LANES", "0");
+            const uint64_t b = vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+            auto got = vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+            CHECK(vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == b,
+                  "VESPERFORGE_GDN_OUT_NORM_LANES=0 still incremented fused counter");
+            CHECK(exact_bf16_equal(got, ref_gdn), "VESPERFORGE_GDN_OUT_NORM_LANES=0 fallback mismatch");
+        }
+        {
+            const uint64_t b = vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+            array got = mx::zeros({0}, mx::bfloat16);
+            {
+                ScopedDefaultDevice cpu(mx::Device::cpu);
+                got = vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+                mx::eval(got);
+            }
+            CHECK(vf::gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == b,
+                  "GDN CPU fallback incremented fused counter");
+            CHECK(exact_bf16_equal(got, ref_gdn), "GDN CPU fallback mismatch");
+        }
+    }
+
+    // 6. Real SDPA BLHD zero-copy regression & peak memory gate: peak_on + 28 MiB <= peak_off
+    {
+        auto measure_peak_bytes = [](auto&& fn) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            {
+                auto r = fn();
+                mx::eval(r);
+                mx::synchronize();
+            }
+            const size_t peak = mx::get_peak_memory();
+            mx::clear_cache();
+            return peak > base ? (peak - base) : 0u;
+        };
+        constexpr size_t kMinSaving = 28u * 1024u * 1024u;
+        for (int hq : {16, 24}) {
+            std::vector<array> ol;
+            ol.reserve(4);
+            for (int i = 0; i < 4; ++i) {
+                auto q_sdpa = mx::astype(
+                    mx::random::normal({1, hq, 1024, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(8801u + i * 3 + hq)),
+                    mx::bfloat16);
+                auto k_sdpa = mx::astype(
+                    mx::random::normal({1, kv_heads, 1024, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(8802u + i * 3 + hq)),
+                    mx::bfloat16);
+                auto v_sdpa = mx::astype(
+                    mx::random::normal({1, kv_heads, 1024, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(8803u + i * 3 + hq)),
+                    mx::bfloat16);
+                mx::eval(q_sdpa, k_sdpa, v_sdpa);
+                auto sdpa_out = mx::fast::scaled_dot_product_attention(
+                    q_sdpa, k_sdpa, v_sdpa, 1.0f / 16.0f, -1, "causal");
+                auto blhd = mx::transpose(mx::squeeze(sdpa_out, 0), {1, 0, 2});
+                CHECK(is_qsa_blhd_row_contiguous(blhd),
+                      "Lazy real SDPA transpose(squeeze(sdpa,0),{1,0,2}) must be BLHD row-contiguous");
+                ol.push_back(std::move(blhd));
+            }
+            auto qp = mx::astype(
+                mx::random::normal({4096, hq * 2 * full_head_dim}, mx::float32, 0.f, 2.f,
+                                   mx::random::key(8850u + hq)),
+                mx::bfloat16);
+            // Verify lazy SDPA -> qsa_out_gate_lanes 0-ULP parity before materializing ol
+            {
+                auto got_lazy = qsa_out_gate_lanes(ol, qp, hq);
+                ScopedEnvVar env("VESPERFORGE_QSA_OUT_GATE", "0");
+                auto ref_lazy = qsa_out_gate_lanes(ol, qp, hq);
+                CHECK(exact_bf16_equal(got_lazy, ref_lazy),
+                      "Real lazy SDPA BLHD qsa_out_gate_lanes 0-ULP mismatch Hq=%d", hq);
+            }
+            mx::eval(ol);
+            mx::eval(qp);
+            for (const auto& lane_arr : ol) {
+                CHECK(lane_arr.flags().row_contiguous,
+                      "Materialized real SDPA BLHD view must be physically row_contiguous");
+            }
+            const size_t peak_on = measure_peak_bytes([&] {
+                return qsa_out_gate_lanes(ol, qp, hq);
+            });
+            size_t peak_off = 0;
+            {
+                ScopedEnvVar env("VESPERFORGE_QSA_OUT_GATE", "0");
+                peak_off = measure_peak_bytes([&] {
+                    return qsa_out_gate_lanes(ol, qp, hq);
+                });
+            }
+            CHECK(peak_on + kMinSaving <= peak_off,
+                  "QSA Hq=%d real SDPA peak gate failed: on=%.2f MiB off=%.2f MiB",
+                  hq, peak_on / 1048576.0, peak_off / 1048576.0);
+        }
+
+        // Small-L sdpa_vector (2 <= L <= 8 outputs BHLD physically) and medium-L (L=17) regression:
+        // ensure lazy is_qsa_blhd_row_contiguous rejects 2 <= L <= 8 and all cases remain exact 0-ULP.
+        auto check_lazy_sdpa_case = [&](int hq, int L, int past, uint64_t seed) {
+            const int kv_len = past + L;
+            auto make_lane = [&](uint64_t s) {
+                auto q_sdpa = mx::astype(
+                    mx::random::normal({1, hq, L, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(s)),
+                    mx::bfloat16);
+                auto k_sdpa = mx::astype(
+                    mx::random::normal({1, kv_heads, kv_len, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(s + 1)),
+                    mx::bfloat16);
+                auto v_sdpa = mx::astype(
+                    mx::random::normal({1, kv_heads, kv_len, full_head_dim}, mx::float32, 0.f, 0.5f,
+                                       mx::random::key(s + 2)),
+                    mx::bfloat16);
+                mx::eval(q_sdpa, k_sdpa, v_sdpa);
+                auto sdpa_out = mx::fast::scaled_dot_product_attention(
+                    q_sdpa, k_sdpa, v_sdpa, 1.0f / 16.0f, -1, L == 1 ? "" : "causal");
+                return mx::transpose(mx::squeeze(sdpa_out, 0), {1, 0, 2});
+            };
+            auto l0 = make_lane(seed);
+            auto l1 = make_lane(seed + 10);
+            if (L >= 2 && L <= 8) {
+                CHECK(!is_qsa_blhd_row_contiguous(l0),
+                      "Lazy SDPA 2<=L<=8 (Hq=%d L=%d past=%d) must not bypass contiguous",
+                      hq, L, past);
+            }
+            auto qp = mx::astype(
+                mx::random::normal({2 * L, hq * 2 * full_head_dim}, mx::float32, 0.f, 2.f,
+                                   mx::random::key(seed + 20)),
+                mx::bfloat16);
+            mx::eval(qp);
+            std::vector<array> ol{l0, l1};
+            auto got = qsa_out_gate_lanes(ol, qp, hq);
+            array ref = mx::zeros({0}, mx::bfloat16);
+            {
+                ScopedEnvVar env("VESPERFORGE_QSA_OUT_GATE", "0");
+                ref = qsa_out_gate_lanes(ol, qp, hq);
+            }
+            CHECK(exact_bf16_equal(got, ref),
+                  "Lazy real SDPA 0-ULP mismatch Hq=%d L=%d past=%d", hq, L, past);
+        };
+        uint64_t sdpa_seed = 9500u;
+        for (int past : {0, 1024}) {
+            for (int L : {1, 2, 3, 4}) {
+                check_lazy_sdpa_case(16, L, past, sdpa_seed);
+                sdpa_seed += 30u;
+            }
+            for (int L : {1, 2}) {
+                check_lazy_sdpa_case(24, L, past, sdpa_seed);
+                sdpa_seed += 30u;
+            }
+        }
+        for (int hq : {16, 24}) {
+            for (int L : {5, 6, 7, 8, 17}) {
+                check_lazy_sdpa_case(hq, L, 128, sdpa_seed);
+                sdpa_seed += 30u;
+            }
+        }
+        for (int hv : {32, 48}) {
+            std::vector<array> yl;
+            for (int i = 0; i < 4; ++i) {
+                yl.push_back(mx::astype(
+                    mx::random::normal({1, 1024, hv, 128}, mx::float32, 0.f, 1.f,
+                                       mx::random::key(8901u + i + hv)),
+                    mx::bfloat16));
+            }
+            auto za = mx::astype(
+                mx::random::normal({4096, hv * 128}, mx::float32, 0.f, 2.f,
+                                   mx::random::key(8910u + hv)),
+                mx::bfloat16);
+            auto nw = mx::astype(
+                mx::random::normal({128}, mx::float32, 0.f, 1.f, mx::random::key(8920u + hv)),
+                mx::bfloat16);
+            mx::eval(yl);
+            mx::eval(za, nw);
+            const size_t peak_on = measure_peak_bytes([&] {
+                return vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+            });
+            size_t peak_off = 0;
+            {
+                ScopedEnvVar env("VESPERFORGE_GDN_OUT_NORM_LANES", "0");
+                peak_off = measure_peak_bytes([&] {
+                    return vf::gdn_out_norm::run_lanes(yl, za, nw, eps, false);
+                });
+            }
+            CHECK(peak_on + kMinSaving <= peak_off,
+                  "GDN Hv=%d peak gate failed: on=%.2f MiB off=%.2f MiB",
+                  hv, peak_on / 1048576.0, peak_off / 1048576.0);
+        }
+    }
+
+    if (failures == fail_start) {
+        std::printf("PASS flash_cohort_zero_concat\n");
+    }
+}
+
 int main() {
     if (!mx::metal::is_available()) {
         std::printf("Metal GPU required\n");
@@ -922,6 +1519,7 @@ int main() {
     c4_readout();
     c5_decode_eval();
     test_attn_multi_qmv();
+    test_flash_cohort_zero_concat();
     c1_bench();
     std::printf("selected pair rows: %llu\n", (unsigned long long)vf::qsa_singleton::pair_rows);
     if (failures) {

@@ -2692,6 +2692,67 @@ Array flash_cohort_attention(const Model& model, const Layer& layer, size_t inde
     states.reserve(views.size());
     if (layer.linear) {
         const auto projected = attention_detail::delta_inputs(weights, name, mixed);
+        const auto& norm_w = weights.get(name + ".norm.weight");
+        const int value_heads = projected.z.shape(1) / attention_detail::gdn_head_dim;
+        constexpr int gdn_tile_rows = 4096;
+        bool can_batch_gdn = views.size() >= 2 &&
+            views.size() <= static_cast<size_t>(gdn_out_norm::max_lanes) &&
+            gdn_out_norm::lanes_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            projected.qkv.dtype() == mx::bfloat16 && projected.z.dtype() == mx::bfloat16 &&
+            (norm_w.dtype() == mx::bfloat16 || norm_w.dtype() == mx::float32) &&
+            norm_w.shape() == mx::Shape{attention_detail::gdn_head_dim} &&
+            value_heads > 0 &&
+            gdn_out_norm::lanes_qualified(false, projected.z.dtype(), norm_w.dtype());
+        int expected_offset = 0;
+        if (can_batch_gdn) {
+            for (const auto& view : views) {
+                if (view.rows < 1 || view.rows > gdn_tile_rows || view.offset != expected_offset) {
+                    can_batch_gdn = false;
+                    break;
+                }
+                expected_offset += view.rows;
+            }
+            if (expected_offset != projected.qkv.shape(0)) {
+                can_batch_gdn = false;
+            }
+        }
+        if (can_batch_gdn) {
+            const auto& dt_bias = weights.get(name + ".dt_bias");
+            const auto& rate_log = weights.get(name + ".A_log");
+            const bool decay_beta_ok = attention_detail::gdn_decay_beta_enabled() &&
+                projected.a.dtype() == mx::bfloat16 && projected.b.dtype() == mx::bfloat16 &&
+                (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
+                (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
+                projected.a.ndim() == 2 && projected.b.shape() == projected.a.shape() &&
+                dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
+                value_heads > 0 && value_heads <= 1024 &&
+                attention_detail::gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
+            auto decay_beta_all = decay_beta_ok
+                ? attention_detail::gdn_decay_beta_fused(projected.a, projected.b, dt_bias, rate_log)
+                : attention_detail::gdn_decay_beta_stock(projected.a, projected.b, dt_bias, rate_log);
+            std::vector<Array> y_lanes;
+            y_lanes.reserve(views.size());
+            std::vector<Array> own_tails;
+            for (const auto& view : views) {
+                auto& state = view.session.layers[index].attention;
+                const std::pair<Array, Array> lane_db{
+                    mx::slice(decay_beta_all[0], {0, view.offset, 0}, {1, view.offset + view.rows, value_heads}),
+                    mx::slice(decay_beta_all[1], {0, view.offset, 0}, {1, view.offset + view.rows, value_heads})};
+                auto scan = attention_detail::delta_state_scan(
+                    weights, name, projected.segment(view.offset, view.rows), state,
+                    attention_detail::DeltaVariant::FlashNext, &lane_db);
+                y_lanes.push_back(std::move(scan.y));
+                if (scan.own_tail) {
+                    own_tails.push_back(std::move(*scan.own_tail));
+                }
+            }
+            auto flat = gdn_out_norm::run_lanes(y_lanes, projected.z, norm_w, attention_detail::eps, false);
+            if (!own_tails.empty()) {
+                flat = mx::depends({flat}, own_tails)[0];
+            }
+            return weights.linear(flat, name + ".out_proj");
+        }
         for (const auto& view : views) {
             auto& state = view.session.layers[index].attention;
             states.push_back(attention_detail::delta_state(
@@ -2700,6 +2761,87 @@ Array flash_cohort_attention(const Model& model, const Layer& layer, size_t inde
         }
     } else {
         const auto projected = attention_detail::full_inputs(weights, name, mixed);
+        const int q_heads = attention_detail::query_heads_of(projected.q);
+        bool can_batch_qsa = views.size() >= 2 &&
+            views.size() <= static_cast<size_t>(attention_detail::qsa_out_gate_max_lanes) &&
+            attention_detail::qsa_out_gate_enabled() &&
+            projected.q.dtype() == mx::bfloat16 &&
+            attention_detail::qsa_out_gate_lanes_qualified(q_heads);
+        int expected_offset = 0;
+        if (can_batch_qsa) {
+            for (const auto& view : views) {
+                if (view.rows < 1 || view.offset != expected_offset) {
+                    can_batch_qsa = false;
+                    break;
+                }
+                expected_offset += view.rows;
+            }
+            if (expected_offset != projected.q.shape(0)) {
+                can_batch_qsa = false;
+            }
+        }
+        if (can_batch_qsa) {
+            const auto& q_norm_w = weights.get(name + ".q_norm.weight");
+            const auto& k_norm_w = weights.get(name + ".k_norm.weight");
+            bool can_hoist_q_rope = attention_detail::centered_norm_rope_enabled() &&
+                projected.k.dtype() == mx::bfloat16 &&
+                q_norm_w.ndim() == 1 && q_norm_w.flags().row_contiguous &&
+                q_norm_w.shape(0) == attention_detail::full_head_dim &&
+                k_norm_w.ndim() == 1 && k_norm_w.flags().row_contiguous &&
+                k_norm_w.shape(0) == attention_detail::full_head_dim &&
+                attention_detail::centered_norm_rope_qualified(
+                    attention_detail::full_head_dim, q_norm_w.dtype(), model.rotary.yarn) &&
+                attention_detail::centered_norm_rope_qualified(
+                    attention_detail::full_head_dim, k_norm_w.dtype(), model.rotary.yarn);
+            if (can_hoist_q_rope) {
+                for (const auto& view : views) {
+                    if (view.positions.ndim() != 2 || view.positions.shape(0) != view.rows ||
+                        view.positions.shape(1) != 3) {
+                        can_hoist_q_rope = false;
+                        break;
+                    }
+                }
+            }
+            std::optional<std::pair<Array, Array>> all_trig;
+            std::optional<Array> q_all_rot;
+            if (can_hoist_q_rope) {
+                std::vector<Array> pos_parts;
+                pos_parts.reserve(views.size());
+                for (const auto& view : views) {
+                    pos_parts.push_back(view.positions);
+                }
+                auto all_positions = mx::concatenate(std::move(pos_parts), 0);
+                all_trig.emplace(attention_detail::rope_cos_sin(all_positions, model.rotary, mx::bfloat16));
+                auto q_all = mx::slice(
+                    mx::reshape(projected.q, {expected_offset, q_heads, 2 * attention_detail::full_head_dim}),
+                    {0, 0, 0}, {expected_offset, q_heads, attention_detail::full_head_dim});
+                q_all_rot.emplace(attention_detail::centered_norm_rope_fused(
+                    q_all, q_norm_w, all_trig->first, all_trig->second, false));
+            }
+            std::vector<Array> out_lanes;
+            out_lanes.reserve(views.size());
+            for (const auto& view : views) {
+                auto& state = view.session.layers[index].attention;
+                std::optional<Array> q_lane;
+                std::optional<std::pair<Array, Array>> trig_lane;
+                if (q_all_rot && all_trig) {
+                    q_lane.emplace(mx::slice(
+                        *q_all_rot, {view.offset, 0, 0},
+                        {view.offset + view.rows, q_heads, attention_detail::full_head_dim}));
+                    trig_lane.emplace(
+                        mx::slice(all_trig->first, {view.offset, 0},
+                                  {view.offset + view.rows, attention_detail::RotaryEmbedding::half}),
+                        mx::slice(all_trig->second, {view.offset, 0},
+                                  {view.offset + view.rows, attention_detail::RotaryEmbedding::half}));
+                }
+                out_lanes.push_back(attention_detail::full_attention_core(
+                    weights, name, projected.segment(view.offset, view.rows), view.positions, state,
+                    model.rotary, attention_detail::flash_kv_reuse_enabled(), false, false, 0, nullptr,
+                    q_lane ? &*q_lane : nullptr, trig_lane ? &*trig_lane : nullptr));
+            }
+            auto flat = attention_detail::qsa_out_gate_lanes(out_lanes, projected.q, q_heads);
+            return weights.linear(flat, name + ".o_proj");
+        }
         for (const auto& view : views) {
             auto& state = view.session.layers[index].attention;
             states.push_back(attention_detail::full_attention_state(
@@ -8162,6 +8304,15 @@ void prewarm_flash_mtp(const Model& model) {
         attention_detail::flash_kv_reuse_calls, attention_detail::index_f32_builds,
         attention_detail::index_f32_rows_converted, gdn::decode_calls, qsa_native::counts,
         verify_device_readouts, precision::detail::last_routing, flash_mtp::draft_head_calls);
+    struct RestoreAtomicCounter {
+        std::atomic<uint64_t>& counter;
+        uint64_t saved;
+        explicit RestoreAtomicCounter(std::atomic<uint64_t>& c)
+            : counter(c), saved(c.load(std::memory_order_relaxed)) {}
+        ~RestoreAtomicCounter() { counter.store(saved, std::memory_order_relaxed); }
+    };
+    const RestoreAtomicCounter restore_gdn_lanes(gdn_out_norm::lanes_calls);
+    const RestoreAtomicCounter restore_qsa_lanes(attention_detail::qsa_out_gate_lanes_calls);
     std::array<uint64_t, 9> hc_widths, hc_writes;
     std::copy_n(flash_hc_v2::calls_by_width, hc_widths.size(), hc_widths.begin());
     std::copy_n(flash_hc_v2::writes_by_width, hc_writes.size(), hc_writes.begin());
@@ -8203,6 +8354,16 @@ void prewarm_flash_mtp(const Model& model) {
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, false);
+        for (const auto& layer : model.layers) {
+            if (layer.linear) {
+                const auto& norm_w = model.weights.get(layer.prefix + ".linear_attn.norm.weight");
+                (void)gdn_out_norm::prewarm_lanes(false, mx::bfloat16, norm_w.dtype());
+                break;
+            }
+        }
+        if (model.flash_geom.q_heads == 16 || model.flash_geom.q_heads == 24) {
+            (void)attention_detail::prewarm_qsa_out_gate_lanes(model.flash_geom.q_heads);
+        }
         if (ple_detail::verify_batch_single_pass_enabled()) {
             for (const auto& layer : model.layers) {
                 if (layer.has_ple) {

@@ -1467,6 +1467,65 @@ inline bool gdn_decay_beta_qualified(mx::Dtype rate_dtype, mx::Dtype dt_dtype = 
     return matched[slot];
 }
 
+struct DeltaScanResult {
+    Array y;
+    std::optional<Array> own_tail;
+};
+
+inline DeltaScanResult delta_state_scan(
+    const Weights& weights, const std::string& prefix,
+    const DeltaInputs& input, AttentionCache& cache,
+    DeltaVariant variant,
+    const std::pair<Array, Array>* precomputed_decay_beta = nullptr) {
+    constexpr int tail = conv_width - 1;
+    const auto& [qkv, z_rows, a, b] = input;
+    const int rows = qkv.shape(0);
+    const int value_heads = z_rows.shape(1) / gdn_head_dim;
+    const int channels = qkv.shape(1);
+    const bool dense_variant = variant == DeltaVariant::DenseQwen;
+
+    auto history = cache.conv_tail ? *cache.conv_tail : mx::zeros({tail, channels}, qkv.dtype());
+    const auto& conv_weight = weights.get(prefix + ".conv1d.weight");
+    const bool own_tail = rows > 1 && own_prefill_tails();
+    auto [q, k, v, next_tail] = own_tail &&
+            gdn::prefill_prework_enabled() &&
+            (!dense_variant || gdn::dense_available()) &&
+            gdn::prefill_prework_eligible(qkv, history, conv_weight)
+        ? (dense_variant
+               ? gdn::prefill_prework<true>(qkv, history, conv_weight, eps)
+               : gdn::prefill_prework<false>(qkv, history, conv_weight, eps))
+        : delta_prework_stock(qkv, history, conv_weight, variant, own_tail);
+    Array decay = mx::zeros({0}, mx::float32);
+    Array beta = mx::zeros({0}, mx::bfloat16);
+    if (precomputed_decay_beta) {
+        decay = precomputed_decay_beta->first;
+        beta = precomputed_decay_beta->second;
+    } else {
+        const auto& dt_bias = weights.get(prefix + ".dt_bias");
+        const auto& rate_log = weights.get(prefix + ".A_log");
+        const bool decay_beta_ok = gdn_decay_beta_enabled() &&
+            a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
+            (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
+            (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
+            a.ndim() == 2 && b.shape() == a.shape() &&
+            dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
+            value_heads > 0 && value_heads <= 1024 &&
+            gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
+        auto decay_beta = decay_beta_ok
+            ? gdn_decay_beta_fused(a, b, dt_bias, rate_log)
+            : gdn_decay_beta_stock(a, b, dt_bias, rate_log);
+        decay = std::move(decay_beta[0]);
+        beta = std::move(decay_beta[1]);
+    }
+    auto result = delta_scan(
+        q, k, v, decay, beta,
+        cache.recurrent, rows >= 64 && gdn::tb12_enabled());
+    cache.conv_tail = std::move(next_tail);
+    cache.recurrent = std::move(result[1]);
+    return {std::move(result[0]),
+            own_tail ? std::optional<Array>(*cache.conv_tail) : std::nullopt};
+}
+
 // Each sequence owns its convolution history and recurrent state.
 inline Array delta_state(const Weights& weights, const std::string& prefix,
                          const DeltaInputs& input, AttentionCache& cache,
@@ -1522,39 +1581,12 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
         }
     }
 
-    const bool own_tail = rows > 1 && own_prefill_tails();
-    auto [q, k, v, next_tail] = own_tail &&
-            gdn::prefill_prework_enabled() &&
-            (!dense_variant || gdn::dense_available()) &&
-            gdn::prefill_prework_eligible(qkv, history, conv_weight)
-        ? (dense_variant
-               ? gdn::prefill_prework<true>(qkv, history, conv_weight, eps)
-               : gdn::prefill_prework<false>(qkv, history, conv_weight, eps))
-        : delta_prework_stock(qkv, history, conv_weight, variant, own_tail);
-    const auto& dt_bias = weights.get(prefix + ".dt_bias");
-    const auto& rate_log = weights.get(prefix + ".A_log");
-    const bool decay_beta_ok = gdn_decay_beta_enabled() &&
-        a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
-        (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
-        (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
-        a.ndim() == 2 && b.shape() == a.shape() &&
-        dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
-        value_heads > 0 && value_heads <= 1024 &&
-        gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
-    auto decay_beta = decay_beta_ok
-        ? gdn_decay_beta_fused(a, b, dt_bias, rate_log)
-        : gdn_decay_beta_stock(a, b, dt_bias, rate_log);
-    auto result = delta_scan(
-        q, k, v, decay_beta[0], decay_beta[1],
-        cache.recurrent, rows >= 64 && gdn::tb12_enabled());
+    auto scan = delta_state_scan(weights, prefix, input, cache, variant);
     const auto& norm = weights.get(prefix + ".norm.weight");
-    auto out = gdn_out_norm::run(result[0], z, norm, eps, dense_variant);
-
-    cache.conv_tail = std::move(next_tail);
-    cache.recurrent = std::move(result[1]);
+    auto out = gdn_out_norm::run(scan.y, z, norm, eps, dense_variant);
     auto flat = mx::reshape(out, {rows, value_dim});
-    return variant == DeltaVariant::DenseQwen && own_tail
-        ? mx::depends({flat}, {*cache.conv_tail})[0] : flat;
+    return variant == DeltaVariant::DenseQwen && scan.own_tail
+        ? mx::depends({flat}, {*scan.own_tail})[0] : flat;
 }
 
 // `VESPERFORGE_GDN_MULTISTEP=0` keeps one fused decode launch per row and lane.
@@ -2418,13 +2450,15 @@ inline FullInputs full_inputs(const Weights& weights, const std::string& prefix,
             weights.linear(x, p_idx, exact_lanes)};
 }
 
+// Set VESPERFORGE_QSA_OUT_GATE=0 to select the stock sigmoid gate and concatenate path.
 inline bool qsa_out_gate_enabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("VESPERFORGE_QSA_OUT_GATE");
-        return !value || std::string_view(value) != "0";
-    }();
+    const auto* value = std::getenv("VESPERFORGE_QSA_OUT_GATE");
+    const bool enabled = !value || std::string_view(value) != "0";
     return enabled && mx::default_device() == mx::Device::gpu;
 }
+
+inline constexpr int qsa_out_gate_max_lanes = 4;
+inline std::atomic<uint64_t> qsa_out_gate_lanes_calls{0};
 
 inline Array qsa_out_gate_stock(const Array& out, const Array& gate, int rows, int q_heads,
                                 mx::StreamOrDevice stream = {}) {
@@ -2500,12 +2534,253 @@ inline bool qsa_out_gate_qualified(int q_heads) {
     return false;
 }
 
-inline Array full_attention_state(const Weights& weights, const std::string& prefix,
-                                  const FullInputs& input, const Array& positions,
-                                  AttentionCache& cache, const RotaryEmbedding& rotary,
-                                  bool reuse_kv, bool decoding = false, bool singleton_selector = false,
-                                  int indexed_batch_width = 0,
-                                  const std::vector<Array>* batch_prep = nullptr) {
+// MLX GPU SDPA writes [1, L, H, D] physically on flash paths (L == 1 or L > 8) and returns a
+// transposed [1, H, L, D] view, so transpose(squeeze(sdpa, 0), {1, 0, 2}) is a zero-copy
+// row-contiguous [L, H, D] view. Small multi-row sdpa_vector (2 <= L <= 8) outputs BHLD
+// physically, so we keep L in [2, 8] conservative and materialize via contiguous.
+inline bool is_qsa_blhd_row_contiguous(const Array& a) {
+    if (vf::is_known_row_contiguous(a)) {
+        return true;
+    }
+    if (a.status() == Array::unscheduled && a.has_primitive() &&
+        std::string_view(a.primitive().name()) == "Transpose" &&
+        a.ndim() == 3 && a.inputs().size() == 1 &&
+        static_cast<const mx::Transpose&>(a.primitive()).state() == std::vector<int>{1, 0, 2}) {
+        const Array& sq = a.inputs()[0];
+        if (sq.ndim() == 3 &&
+            a.shape(0) == sq.shape(1) && a.shape(1) == sq.shape(0) && a.shape(2) == sq.shape(2)) {
+            if (sq.status() != Array::unscheduled) {
+                const auto& st = sq.strides();
+                return st.size() == 3 && st[2] == 1 &&
+                       st[0] == static_cast<int64_t>(sq.shape(2)) &&
+                       st[1] == static_cast<int64_t>(sq.shape(0)) * static_cast<int64_t>(sq.shape(2));
+            }
+            if (sq.has_primitive() &&
+                std::string_view(sq.primitive().name()) == "Squeeze" &&
+                sq.inputs().size() == 1 &&
+                static_cast<const mx::Squeeze&>(sq.primitive()).state() == std::vector<int>{0}) {
+                const Array& src = sq.inputs()[0];
+                if (src.ndim() == 4 && src.shape(0) == 1 &&
+                    src.shape(1) == sq.shape(0) && src.shape(2) == sq.shape(1) &&
+                    src.shape(3) == sq.shape(2)) {
+                    if (src.status() != Array::unscheduled) {
+                        const auto& st = src.strides();
+                        return st.size() == 4 && st[3] == 1 &&
+                               st[1] == static_cast<int64_t>(src.shape(3)) &&
+                               st[2] == static_cast<int64_t>(src.shape(1)) * static_cast<int64_t>(src.shape(3));
+                    }
+                    if (src.has_primitive() &&
+                        std::string_view(src.primitive().name()) == "ScaledDotProductAttention" &&
+                        (src.shape(2) == 1 || src.shape(2) > 8)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline Array qsa_out_gate_lanes_fused(std::span<const Array> out_lanes,
+                                      const Array& q_proj_all, int q_heads,
+                                      mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_out_gate_lanes",
+        {"out0", "out1", "out2", "out3", "q_proj_all", "lane_meta"},
+        {"y"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint col = thread_position_in_grid.x * 8u;
+        const uint head = thread_position_in_grid.y;
+        const uint row = thread_position_in_grid.z;
+        const uint e0 = uint(lane_meta[0]);
+        const uint e1 = uint(lane_meta[1]);
+        const uint e2 = uint(lane_meta[2]);
+        const uint q_heads = uint(lane_meta[5]);
+        const uint head_dim = uint(lane_meta[6]);
+        uint lane_w = 0u;
+        uint local_row = row;
+        if (row >= e2) {
+            lane_w = 3u;
+            local_row = row - e2;
+        } else if (row >= e1) {
+            lane_w = 2u;
+            local_row = row - e1;
+        } else if (row >= e0) {
+            lane_w = 1u;
+            local_row = row - e0;
+        }
+        const device bfloat16_t* out_ptr = (lane_w == 0u) ? out0
+                                         : ((lane_w == 1u) ? out1
+                                         : ((lane_w == 2u) ? out2 : out3));
+        const size_t out_off =
+            (size_t(local_row) * size_t(q_heads) + size_t(head)) * size_t(head_dim) + size_t(col);
+        const size_t gate_off =
+            ((size_t(row) * size_t(q_heads) + size_t(head)) * 2u + 1u) * size_t(head_dim) + size_t(col);
+        const size_t y_off =
+            (size_t(row) * size_t(q_heads) + size_t(head)) * size_t(head_dim) + size_t(col);
+        for (uint k = 0u; k < 8u; k += 4u) {
+            const packed_bfloat4 ov = *reinterpret_cast<const device packed_bfloat4*>(out_ptr + out_off + k);
+            const packed_bfloat4 gv = *reinterpret_cast<const device packed_bfloat4*>(q_proj_all + gate_off + k);
+            packed_bfloat4 yv;
+            for (uint i = 0u; i < 4u; ++i) {
+                const bfloat16_t g = gv[i];
+                const bfloat16_t tail = bfloat16_t(1) / (bfloat16_t(1) + metal::precise::exp(metal::abs(g)));
+                const bfloat16_t sig = (g < bfloat16_t(0)) ? tail : (bfloat16_t(1) - tail);
+                yv[i] = ov[i] * sig;
+            }
+            *reinterpret_cast<device packed_bfloat4*>(y + y_off + k) = yv;
+        }
+        )metal", "", false);
+    const int width = static_cast<int>(out_lanes.size());
+    std::array<int32_t, 8> meta{};
+    int total_rows = 0;
+    std::array<Array, qsa_out_gate_max_lanes> lanes{
+        out_lanes[0], out_lanes[0], out_lanes[0], out_lanes[0]};
+    for (int i = 0; i < qsa_out_gate_max_lanes; ++i) {
+        if (i < width) {
+            const Array& src = out_lanes[static_cast<size_t>(i)];
+            lanes[static_cast<size_t>(i)] =
+                is_qsa_blhd_row_contiguous(src) ? src : mx::contiguous(src, false, stream);
+            total_rows += src.shape(0);
+        }
+        meta[static_cast<size_t>(i)] = total_rows;
+    }
+    meta[4] = width;
+    meta[5] = q_heads;
+    meta[6] = full_head_dim;
+    meta[7] = 0;
+    const Array q_c = vf::is_known_row_contiguous(q_proj_all)
+        ? q_proj_all
+        : mx::contiguous(q_proj_all, false, stream);
+    const Array meta_arr(meta.data(), {8}, mx::int32);
+    const int tg_y = q_heads % 8 == 0 ? 8 : (q_heads % 4 == 0 ? 4 : 1);
+    return kernel({lanes[0], lanes[1], lanes[2], lanes[3], q_c, meta_arr},
+                  {{total_rows, q_heads * full_head_dim}}, {mx::bfloat16},
+                  {full_head_dim / 8, q_heads, total_rows}, {full_head_dim / 8, tg_y, 1},
+                  {}, std::nullopt, false, stream)[0];
+}
+
+inline bool qsa_out_gate_lanes_probe(int q_heads) {
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        constexpr std::array<int, 4> lens{3, 5, 1, 7};
+        constexpr int total_rows = 16;
+        std::vector<Array> out_lanes;
+        out_lanes.reserve(lens.size());
+        for (size_t i = 0; i < lens.size(); ++i) {
+            out_lanes.push_back(mx::astype(
+                mx::random::normal({lens[i], q_heads, full_head_dim}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(9301u + static_cast<uint64_t>(q_heads) * 17u + i),
+                                   stream),
+                mx::bfloat16, stream));
+        }
+        const auto q_proj_all = mx::astype(
+            mx::random::normal({total_rows, q_heads * 2 * full_head_dim}, mx::float32, 0.0f, 5.0f,
+                               mx::random::key(9401u + q_heads), stream),
+            mx::bfloat16, stream);
+        auto actual = mx::contiguous(
+            qsa_out_gate_lanes_fused(out_lanes, q_proj_all, q_heads, stream), false, stream);
+        std::vector<Array> ref_parts;
+        ref_parts.reserve(lens.size());
+        int offset = 0;
+        for (size_t i = 0; i < lens.size(); ++i) {
+            const int rows = lens[i];
+            const auto q_seg = mx::reshape(
+                mx::slice(q_proj_all, {offset, 0}, {offset + rows, q_heads * 2 * full_head_dim}, stream),
+                {rows, q_heads, 2 * full_head_dim}, stream);
+            const auto gate_i = mx::slice(
+                q_seg, {0, 0, full_head_dim}, {rows, q_heads, 2 * full_head_dim}, stream);
+            ref_parts.push_back(qsa_out_gate_stock(out_lanes[i], gate_i, rows, q_heads, stream));
+            offset += rows;
+        }
+        auto expected = mx::contiguous(mx::concatenate(std::move(ref_parts), 0, stream), false, stream);
+        mx::eval(actual, expected);
+        mx::synchronize(stream);
+        return actual.shape() == expected.shape() && actual.nbytes() == expected.nbytes() &&
+               std::memcmp(actual.data<uint16_t>(), expected.data<uint16_t>(), actual.nbytes()) == 0;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool qsa_out_gate_lanes_qualified(int q_heads) {
+    if (q_heads != 16 && q_heads != 24) {
+        return false;
+    }
+    const size_t slot = q_heads == 24 ? 1u : 0u;
+    static std::array<std::once_flag, 2> flags{};
+    static std::array<bool, 2> matched{};
+    std::call_once(flags[slot], [&] {
+        matched[slot] = qsa_out_gate_lanes_probe(q_heads);
+    });
+    return matched[slot];
+}
+
+inline bool prewarm_qsa_out_gate_lanes(int q_heads) {
+    return qsa_out_gate_lanes_qualified(q_heads);
+}
+
+inline Array qsa_out_gate_lanes(std::span<const Array> out_lanes,
+                                const Array& q_proj_all, int q_heads) {
+    bool valid = qsa_out_gate_enabled() &&
+                 out_lanes.size() >= 2 &&
+                 out_lanes.size() <= static_cast<size_t>(qsa_out_gate_max_lanes) &&
+                 q_proj_all.dtype() == mx::bfloat16 &&
+                 q_proj_all.ndim() == 2 &&
+                 q_proj_all.shape(1) == q_heads * 2 * full_head_dim;
+    int total_rows = 0;
+    if (valid) {
+        for (const auto& out : out_lanes) {
+            if (out.dtype() != mx::bfloat16 || out.ndim() != 3 ||
+                out.shape(0) < 1 || out.shape(1) != q_heads || out.shape(2) != full_head_dim) {
+                valid = false;
+                break;
+            }
+            total_rows += out.shape(0);
+        }
+        valid = valid && total_rows == q_proj_all.shape(0) &&
+                qsa_out_gate_lanes_qualified(q_heads);
+    }
+    if (valid) {
+        qsa_out_gate_lanes_calls.fetch_add(1, std::memory_order_relaxed);
+        return qsa_out_gate_lanes_fused(out_lanes, q_proj_all, q_heads);
+    }
+    std::vector<Array> parts;
+    parts.reserve(out_lanes.size());
+    int offset = 0;
+    for (const auto& out_i : out_lanes) {
+        const int rows = out_i.shape(0);
+        const auto q_seg = mx::reshape(
+            mx::slice(q_proj_all, {offset, 0}, {offset + rows, q_heads * 2 * full_head_dim}),
+            {rows, q_heads, 2 * full_head_dim});
+        const auto gate_i = mx::slice(
+            q_seg, {0, 0, full_head_dim}, {rows, q_heads, 2 * full_head_dim});
+        parts.push_back(qsa_out_gate_stock(out_i, gate_i, rows, q_heads));
+        offset += rows;
+    }
+    return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(std::move(parts), 0);
+}
+
+inline Array full_attention_core(
+    const Weights& weights, const std::string& prefix,
+    const FullInputs& input, const Array& positions,
+    AttentionCache& cache, const RotaryEmbedding& rotary,
+    bool reuse_kv, bool decoding = false, bool singleton_selector = false,
+    int indexed_batch_width = 0,
+    const std::vector<Array>* batch_prep = nullptr,
+    const Array* hoisted_q = nullptr,
+    const std::pair<Array, Array>* hoisted_trig = nullptr) {
     constexpr float scale = 1.0f / 16.0f;
     const int rows = input.q.shape(0);
     // 24 query heads (80B) or 16 (35B-A3B); the projection carries the sigmoid gate.
@@ -2516,14 +2791,15 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
 
     auto q_proj = mx::reshape(input.q,
                               {rows, q_heads, 2 * full_head_dim});
-    auto q = mx::slice(q_proj, {0, 0, 0}, {rows, q_heads, full_head_dim});
-    auto gate = mx::slice(q_proj, {0, 0, full_head_dim}, {rows, q_heads, 2 * full_head_dim});
+    auto q = hoisted_q
+        ? *hoisted_q
+        : mx::slice(q_proj, {0, 0, 0}, {rows, q_heads, full_head_dim});
     auto k = mx::reshape(input.k, {rows, kv_heads, full_head_dim});
     auto v = mx::reshape(input.v, {rows, kv_heads, full_head_dim});
     const auto index_prefix = prefix + ".indexer";
     auto index_proj = mx::reshape(input.index, {rows, index_heads + 1, index_head_dim});
     std::optional<std::vector<Array>> prep;
-    if (!batch_prep && decoding && rows == 1 && past + rows >= (block_budget + 1) * block_size
+    if (!batch_prep && !hoisted_q && decoding && rows == 1 && past + rows >= (block_budget + 1) * block_size
         && flash_qk_prep::enabled()) {
         prep = flash_qk_prep::run(q_proj, k, index_proj, positions, rotary.axes,
                                  rotary.inv_freq, rotary.yarn, rotary.attention_scale,
@@ -2546,12 +2822,17 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
     if (prepared) {
         q = (*prepared)[0];
         k = (*prepared)[1];
+    } else if (hoisted_q && hoisted_trig) {
+        shared_trig.emplace(*hoisted_trig);
+        k = centered_norm_rope_fused(k, k_norm_w, shared_trig->first, shared_trig->second, true);
     } else if (can_fuse_qk_rope) {
         shared_trig.emplace(rope_cos_sin(positions, rotary, q.dtype()));
         q = centered_norm_rope_fused(q, q_norm_w, shared_trig->first, shared_trig->second, false);
         k = centered_norm_rope_fused(k, k_norm_w, shared_trig->first, shared_trig->second, true);
     } else {
-        q = rope(centered_norm(q, q_norm_w), positions, rotary);
+        if (!hoisted_q) {
+            q = rope(centered_norm(q, q_norm_w), positions, rotary);
+        }
         k = mx::transpose(rope(centered_norm(k, k_norm_w),
                                positions, rotary), {1, 0, 2});
     }
@@ -2623,6 +2904,22 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
     auto out = outputs.size() == 1 ? outputs.front() : mx::concatenate(outputs, 0);
     updated.kv_length = past + rows;
     cache = std::move(updated);
+    return out;
+}
+
+inline Array full_attention_state(const Weights& weights, const std::string& prefix,
+                                  const FullInputs& input, const Array& positions,
+                                  AttentionCache& cache, const RotaryEmbedding& rotary,
+                                  bool reuse_kv, bool decoding = false, bool singleton_selector = false,
+                                  int indexed_batch_width = 0,
+                                  const std::vector<Array>* batch_prep = nullptr) {
+    const int rows = input.q.shape(0);
+    const int q_heads = query_heads_of(input.q);
+    auto q_proj = mx::reshape(input.q, {rows, q_heads, 2 * full_head_dim});
+    auto gate = mx::slice(q_proj, {0, 0, full_head_dim}, {rows, q_heads, 2 * full_head_dim});
+    auto out = full_attention_core(
+        weights, prefix, input, positions, cache, rotary, reuse_kv, decoding,
+        singleton_selector, indexed_batch_width, batch_prep, nullptr, nullptr);
     if (qsa_out_gate_enabled() && out.dtype() == mx::bfloat16 && gate.dtype() == mx::bfloat16 &&
         out.ndim() == 3 && gate.ndim() == 3 &&
         out.shape() == mx::Shape{rows, q_heads, full_head_dim} && gate.shape() == out.shape() &&
