@@ -51,7 +51,7 @@ inline bool supports(const Array& x, const Array& weight, const Array& bias) {
         return false;
     }
     const int rows = x.shape(0);
-    return glm_decode_profile::exact_fp32() && (rows == 1 || rows == 2 || rows == 4);
+    return glm_decode_profile::exact_fp32() && rows >= 1 && rows <= 8;
 }
 
 struct Stock {
@@ -81,21 +81,23 @@ inline std::vector<Array> score(const Array& x, const Array& weight, const Array
     static const auto compute = vf::metal_kernel("vf_glm_router_gemv_sigmoid",
         {"hidden", "weight", "bias"}, {"sigmoid", "biased"}, omlx_glm::router_logits);
     const int rows = x.shape(0);
+    const int rtile = (rows >= 1 && rows <= 8) ? rows : 1;
+    const int grid_y = (rows >= 1 && rows <= 8) ? 1 : rows;
     if (!witness) {
         return compute({x, weight, bias}, {{rows, experts}, {rows, experts}},
-                       {mx::float32, mx::float32}, {128 * (experts / 4), rows, 1}, {128, 1, 1},
-                       {}, std::nullopt, false, {});
+                       {mx::float32, mx::float32}, {128 * (experts / 4), grid_y, 1}, {128, 1, 1},
+                       {{"ROWS", rtile}}, std::nullopt, false, {});
     }
     static const auto checked = [] {
         std::string body(omlx_glm::router_logits);
         constexpr std::string_view at = "/* raw witness */";
-        body.replace(body.find(at), at.size(), "raw[i] = dot;");
+        body.replace(body.find(at), at.size(), "raw[i] = d;");
         return vf::metal_kernel("vf_glm_router_gemv_sigmoid_verify",
             {"hidden", "weight", "bias"}, {"sigmoid", "biased", "raw"}, body);
     }();
     return checked({x, weight, bias}, {{rows, experts}, {rows, experts}, {rows, experts}},
-                   {mx::float32, mx::float32, mx::float32}, {128 * (experts / 4), rows, 1}, {128, 1, 1},
-                   {}, std::nullopt, false, {});
+                   {mx::float32, mx::float32, mx::float32}, {128 * (experts / 4), grid_y, 1}, {128, 1, 1},
+                   {{"ROWS", rtile}}, std::nullopt, false, {});
 }
 
 inline Selection select(const Array& sigmoid, const Array& biased) {

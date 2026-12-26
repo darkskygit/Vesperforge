@@ -665,7 +665,25 @@ void moe() {
     check(on.select_exact, "A3 MoE in-kernel route selection probe " + on.failure);
     std::printf("INFO A3 MoE active gate_rows=%d down_rows=%d select=%d\n", on.gate_rows,
                 on.down_rows, on.select);
-    for (int lanes : {1, 2, 4}) {
+    // Verify width-3 fused router is enabled by default and matches stock 0-ULP.
+    {
+        const auto x3 = normal({3, 4096}, 803);
+        const auto before3 = vf::glm_router::counters[3][vf::glm_router::calls];
+        check(vf::glm_router::enabled(3), "A3 router enabled at width 3 by default");
+        auto cand = vf::glm_router::candidate(x3, gate, bias, 3);
+        check(cand.has_value() &&
+                  vf::glm_router::counters[3][vf::glm_router::calls] == before3 + 1,
+              "A3 router candidate hits fused path at width 3");
+        if (cand) {
+            for (int r = 0; r < 3; ++r) {
+                auto ref = vf::glm_router::stock(mx::slice(x3, {r, 0}, {r + 1, 4096}), gate, bias).selected;
+                check(same(mx::slice(cand->ids, {r, 0}, {r + 1, 8}), ref.ids) &&
+                          same(mx::slice(cand->weights, {r, 0}, {r + 1, 8}), ref.weights),
+                      "A3 router width 3 bitwise vs stock row=" + std::to_string(r));
+            }
+        }
+    }
+    for (int lanes : {1, 2, 3, 4}) {
         const auto x = normal({lanes, 4096}, 800 + lanes);
         auto [sig, biased] = score(x);
         auto [ids, weights] = select(sig, biased);

@@ -31,20 +31,7 @@ struct BatchVerifyLane {
 namespace detail {
 
 inline Array hc_mix_rows(const Array& residual, const Array& weight, float eps) {
-    const int rows = residual.shape(0);
-    if (rows <= 4) {
-        return glm_hc_mix::project(residual, weight, eps);
-    }
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm53_hc_mix_rms_gemv", {"x", "fn", "eps"}, {"mixes"},
-        omlx_glm::hc_mix_source);
-    constexpr int input = glm_hc_mix::streams * glm_hc_mix::hidden;
-    glm_hc_mix::calls += rows;
-    return kernel({residual, weight, mx::reshape(Array(eps), {1})},
-                  {{rows, glm_hc_mix::outputs}}, {mx::float32},
-                  {256 * glm_hc_mix::outputs, rows, 1}, {256, 1, 1},
-                  {{"T", residual.dtype()}, {"HCD", input}, {"MIX", glm_hc_mix::outputs}},
-                  std::nullopt, false, {})[0];
+    return glm_hc_mix::project_rows(residual, weight, eps, residual.shape(0) <= 4);
 }
 
 inline const glm_hc_decode::Status* batch_hc_v2_status(
@@ -1072,13 +1059,17 @@ inline void prewarm_batch_shapes(Weights& w) {
             std::fprintf(stderr, "vesperforge: GLM fuse_norms prewarm skipped: %s\n", error.what());
         }
     }
-    // Prewarm HC mix kernel for >4 rows (6, 8 share the same pipeline).
+    // Prewarm tiled HC mix pipelines (RTILE = 2, 3, 4 cover rows = 2, 3, 4, 6, 8).
     if (w.has(layer_name(0) + ".hc_attn_fn")) {
         const auto& fn = w.get(layer_name(0) + ".hc_attn_fn");
         if (glm_hc_mix::supports_weight(fn)) {
-            const auto res8 = glm_proj::random_rows({8, streams, hidden}, 0x6d747040u);
-            mx::eval(res8);
-            mx::eval(hc_mix_rows(res8, fn, eps));
+            std::vector<Array> out;
+            for (int r : {2, 3, 4}) {
+                const auto res = glm_proj::random_rows({r, streams, hidden}, 0x6d747040u + r);
+                mx::eval(res);
+                out.push_back(glm_hc_mix::dispatch_project(res, fn, eps));
+            }
+            mx::eval(std::move(out));
         }
     }
 

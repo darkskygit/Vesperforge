@@ -8,28 +8,46 @@ namespace vf::omlx_glm {
 inline constexpr auto router_logits = R"metal(
     const uint lane = thread_index_in_simdgroup;
     const uint expert = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
-    const uint row = threadgroup_position_in_grid.y;
-    const device bfloat16_t* vector = hidden + size_t(row) * 4096;
+    const uint base_row = threadgroup_position_in_grid.y * ROWS;
+    const uint total_rows = uint(hidden_shape[0]);
     const auto matrix = weight + size_t(expert) * 4096;
 
     // MLX's float32 BM=4, BN=1 GEMV processes four consecutive
     // products per lane per 128 inputs and reduces with shuffle-down.
-    float dot = 0.0f;
+    float dot[ROWS];
+    #pragma unroll
+    for (uint r = 0; r < ROWS; ++r) {
+        dot[r] = 0.0f;
+    }
     for (uint offset = lane * 4; offset < 4096; offset += 128) {
-        for (uint j = 0; j < 4; ++j) {
-            dot += float(matrix[offset + j]) * float(vector[offset + j]);
+        const float w0 = float(matrix[offset + 0]);
+        const float w1 = float(matrix[offset + 1]);
+        const float w2 = float(matrix[offset + 2]);
+        const float w3 = float(matrix[offset + 3]);
+        #pragma unroll
+        for (uint r = 0; r < ROWS; ++r) {
+            const uint row = min(base_row + r, total_rows - 1u);
+            const device bfloat16_t* vec = hidden + size_t(row) * 4096 + offset;
+            dot[r] += w0 * float(vec[0]);
+            dot[r] += w1 * float(vec[1]);
+            dot[r] += w2 * float(vec[2]);
+            dot[r] += w3 * float(vec[3]);
         }
     }
-    for (ushort off = 16; off >= 1; off >>= 1) {
-        dot += simd_shuffle_down(dot, off);
-    }
-    if (lane == 0) {
-        const uint i = row * 288 + expert;
-        const float y = 1 / (1 + metal::precise::exp(metal::abs(dot)));
-        const float s = dot < 0 ? y : 1 - y;
-        sigmoid[i] = s;
-        biased[i] = s + float(bias[expert]);
-        /* raw witness */
+    #pragma unroll
+    for (uint r = 0; r < ROWS; ++r) {
+        float d = dot[r];
+        for (ushort off = 16; off >= 1; off >>= 1) {
+            d += simd_shuffle_down(d, off);
+        }
+        if (lane == 0 && base_row + r < total_rows) {
+            const uint i = (base_row + r) * 288 + expert;
+            const float y = 1 / (1 + metal::precise::exp(metal::abs(d)));
+            const float s = d < 0 ? y : 1 - y;
+            sigmoid[i] = s;
+            biased[i] = s + float(bias[expert]);
+            /* raw witness */
+        }
     }
 )metal";
 

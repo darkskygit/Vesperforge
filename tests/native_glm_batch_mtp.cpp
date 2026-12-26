@@ -618,9 +618,10 @@ void test_router_rows_dtypes() {
             mx::eval(gate, bias);
             const auto tag = std::string(" weight=") + (weight_dtype == mx::float32 ? "f32" : "bf16") +
                              " bias=" + (bias_dtype == mx::float32 ? "f32" : "bf16");
-            for (int rows : {1, 2, 4}) {
+            for (int rows : {1, 2, 3, 4, 6, 8}) {
                 const auto x = random_bf16({rows, glm_router::hidden}, 3200 + rows);
-                const auto got = glm_mtp::detail::batch_router_rows(w, name, x, 0, rows);
+                const int profile_width = rows <= 4 ? rows : 4;
+                const auto got = glm_mtp::detail::batch_router_rows(w, name, x, 0, profile_width);
                 check(got.has_value(), "router rows declined rows=" + std::to_string(rows) + tag);
                 for (int r = 0; r < rows; ++r) {
                     const auto ref = glm_router::stock(
@@ -636,7 +637,7 @@ void test_router_rows_dtypes() {
             }
         }
     }
-    std::printf("PASS router rows bf16/f32 weight and bias bitwise vs stock at rows 1, 2, 4\n");
+    std::printf("PASS router rows bf16/f32 weight and bias bitwise vs stock at rows 1, 2, 3, 4, 6, 8\n");
 }
 
 void test_readout_rows() {
@@ -2317,6 +2318,201 @@ void test_mla_absorb_bf16_rows() {
     std::printf("PASS mla_absorb_bf16_rows (4B-aligned 0 ULP, guards, special-row isolation, CPU fallback)\n");
 }
 
+void test_router_and_hc_tiled_mechanical() {
+    auto make_4b_aligned_bf16 = [](mx::Shape shape, uint64_t seed) {
+        int total = 1;
+        for (int d : shape) {
+            total *= d;
+        }
+        auto flat = mx::astype(
+            mx::random::normal({total + 2}, mx::float32, 0.f, 0.5f, mx::random::key(seed)),
+            mx::bfloat16);
+        auto view = mx::reshape(mx::slice(flat, {2}, {total + 2}), shape);
+        mx::eval(view);
+        const auto addr = reinterpret_cast<std::uintptr_t>(view.data<mx::bfloat16_t>());
+        check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+              "4B-aligned BF16 fixture must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+        return view;
+    };
+    auto make_4b_aligned_fp32 = [](mx::Shape shape, uint64_t seed) {
+        int total = 1;
+        for (int d : shape) {
+            total *= d;
+        }
+        auto flat = mx::random::normal({total + 1}, mx::float32, 0.f, 0.05f, mx::random::key(seed));
+        auto view = mx::reshape(mx::slice(flat, {1}, {total + 1}), shape);
+        mx::eval(view);
+        const auto addr = reinterpret_cast<std::uintptr_t>(view.data<float>());
+        check(view.flags().row_contiguous && view.offset() == 4u && (addr % 16u) == 4u,
+              "4B-aligned FP32 fixture must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+        return view;
+    };
+
+    // (a) Width-3 router default-enabled and supports rows 1..8, rejects 0 and 9.
+    check(glm_router::enabled(3), "W=3 router must be enabled by default");
+    const auto gate_f32_4b = make_4b_aligned_fp32({glm_router::experts, glm_router::hidden}, 0x63363901u);
+    const auto gate_bf16_4b = make_4b_aligned_bf16({glm_router::experts, glm_router::hidden}, 0x63363902u);
+    const auto bias_f32_4b = make_4b_aligned_fp32({glm_router::experts}, 0x63363903u);
+    check(!glm_router::supports(mx::zeros({0, glm_router::hidden}, mx::bfloat16), gate_f32_4b, bias_f32_4b),
+          "router must reject rows=0");
+    check(!glm_router::supports(mx::zeros({9, glm_router::hidden}, mx::bfloat16), gate_f32_4b, bias_f32_4b),
+          "router must reject rows=9");
+
+    // (b) True 4B 1D-slice alignment + 0-ULP for router (rows 2,3,4,5,6,7,8) and mHC (rows 2,3,4,6,8).
+    const auto fn_f32_4b = make_4b_aligned_fp32({glm_hc_decode::mixes, glm_hc_decode::width}, 0x63363910u);
+    const auto fn_bf16_4b = make_4b_aligned_bf16({glm_hc_decode::mixes, glm_hc_decode::width}, 0x63363911u);
+    for (int rows : {2, 3, 4, 5, 6, 7, 8}) {
+        const auto x_4b = make_4b_aligned_bf16({rows, glm_router::hidden}, 0x63363920u + rows);
+        check(glm_router::supports(x_4b, gate_f32_4b, bias_f32_4b),
+              "router must support rows=" + std::to_string(rows));
+        for (const auto& gate_w : {gate_f32_4b, gate_bf16_4b}) {
+            auto scores = glm_router::score(x_4b, gate_w, bias_f32_4b, true);
+            auto sel = glm_router::select(scores[0], scores[1]);
+            const auto diffs = glm_router::compare(x_4b, gate_w, bias_f32_4b, scores, sel);
+            uint64_t total = 0;
+            for (auto d : diffs) total += d;
+            check(total == 0, "4B-aligned router 0-ULP mismatch at rows=" + std::to_string(rows));
+        }
+    }
+    for (int rows : {2, 3, 4, 6, 8}) {
+        const auto res_4b = make_4b_aligned_bf16({rows, glm_hc_mix::streams, glm_hc_mix::hidden},
+                                                 0x63363940u + rows);
+        const auto y_4b = make_4b_aligned_bf16({rows, glm_hc_mix::hidden}, 0x63363950u + rows);
+        const auto post_4b = make_4b_aligned_fp32({rows, glm_hc_mix::streams}, 0x63363960u + rows);
+        const auto comb_4b = mx::abs(make_4b_aligned_fp32({rows, glm_hc_mix::streams, glm_hc_mix::streams},
+                                                          0x63363970u + rows));
+        mx::eval(comb_4b);
+        for (const auto& fn_w : {fn_f32_4b, fn_bf16_4b}) {
+            auto got_mix = glm_hc_mix::dispatch_project(res_4b, fn_w, glm::eps);
+            std::vector<Array> ref_mix_rows;
+            ref_mix_rows.reserve(rows);
+            for (int r = 0; r < rows; ++r) {
+                auto row = mx::slice(res_4b, {r, 0, 0}, {r + 1, glm_hc_mix::streams, glm_hc_mix::hidden});
+                ref_mix_rows.push_back(glm_hc_mix::dispatch_project(row, fn_w, glm::eps));
+            }
+            auto ref_mix = mx::concatenate(std::move(ref_mix_rows), 0);
+            mx::eval(got_mix, ref_mix);
+            compare_bits(got_mix, ref_mix, "4B-aligned hc_mix 0-ULP rows=" + std::to_string(rows));
+
+            glm_hc_decode::Pending p{y_4b, res_4b, post_4b, comb_4b};
+            Array got_h = res_4b;
+            auto got_fold = glm_hc_decode::fold_mix(p, fn_w, glm::eps, 0, 0,
+                                                    glm_hc_decode::default_columns, &got_h);
+            std::vector<Array> ref_f_rows, ref_h_rows;
+            for (int r = 0; r < rows; ++r) {
+                glm_hc_decode::Pending pr{
+                    mx::slice(y_4b, {r, 0}, {r + 1, glm_hc_mix::hidden}),
+                    mx::slice(res_4b, {r, 0, 0}, {r + 1, glm_hc_mix::streams, glm_hc_mix::hidden}),
+                    mx::slice(post_4b, {r, 0}, {r + 1, glm_hc_mix::streams}),
+                    mx::slice(comb_4b, {r, 0, 0}, {r + 1, glm_hc_mix::streams, glm_hc_mix::streams}),
+                };
+                Array rh = pr.residual;
+                ref_f_rows.push_back(glm_hc_decode::fold_mix(pr, fn_w, glm::eps, 0, 0,
+                                                             glm_hc_decode::default_columns, &rh));
+                ref_h_rows.push_back(std::move(rh));
+            }
+            auto ref_fold = mx::concatenate(std::move(ref_f_rows), 0);
+            auto ref_h = mx::concatenate(std::move(ref_h_rows), 0);
+            mx::eval(got_fold, got_h, ref_fold, ref_h);
+            compare_bits(got_fold, ref_fold, "4B-aligned fold_mix scores 0-ULP rows=" + std::to_string(rows));
+            compare_bits(got_h, ref_h, "4B-aligned fold_mix residual 0-ULP rows=" + std::to_string(rows));
+        }
+    }
+
+    // (c) Row isolation: poison row 0 with qNaN, row 1 with +Inf/-Inf, keep finite neighbor rows 0-ULP.
+    for (int rows : {3, 4, 6, 8}) {
+        auto x_iso = random_bf16({rows, glm_router::hidden}, 0x63363980u + rows);
+        x_iso = mx::slice_update(
+            x_iso, mx::view(mx::full({1, glm_router::hidden}, uint16_t(0x7fc0u), mx::uint16), mx::bfloat16),
+            {0, 0}, {1, glm_router::hidden});
+        x_iso = mx::slice_update(
+            x_iso, mx::view(mx::full({1, glm_router::hidden}, uint16_t(0x7f80u), mx::uint16), mx::bfloat16),
+            {1, 0}, {2, glm_router::hidden});
+        mx::eval(x_iso);
+        auto scores = glm_router::score(x_iso, gate_f32_4b, bias_f32_4b, true);
+        mx::eval(scores);
+        for (int r = 2; r < rows; ++r) {
+            auto row_x = mx::slice(x_iso, {r, 0}, {r + 1, glm_router::hidden});
+            auto ref = glm_router::stock(row_x, gate_f32_4b, bias_f32_4b);
+            auto got_raw = mx::slice(scores[2], {r, 0}, {r + 1, glm_router::experts});
+            auto got_sig = mx::slice(scores[0], {r, 0}, {r + 1, glm_router::experts});
+            auto got_bia = mx::slice(scores[1], {r, 0}, {r + 1, glm_router::experts});
+            mx::eval(got_raw, got_sig, got_bia, ref.raw, ref.sigmoid, ref.biased);
+            check(mx::all(mx::isfinite(got_raw)).item<bool>() &&
+                  mx::all(mx::isfinite(got_sig)).item<bool>(),
+                  "router finite neighbor row contaminated by qNaN/Inf at rows=" + std::to_string(rows));
+            compare_bits(got_raw, ref.raw, "router qNaN-isolated raw rows=" + std::to_string(rows));
+            compare_bits(got_sig, ref.sigmoid, "router qNaN-isolated sig rows=" + std::to_string(rows));
+            compare_bits(got_bia, ref.biased, "router qNaN-isolated biased rows=" + std::to_string(rows));
+        }
+
+        auto res_iso = random_bf16({rows, glm_hc_mix::streams, glm_hc_mix::hidden}, 0x63363990u + rows);
+        res_iso = mx::slice_update(
+            res_iso,
+            mx::view(mx::full({1, glm_hc_mix::streams, glm_hc_mix::hidden}, uint16_t(0x7fc0u), mx::uint16),
+                     mx::bfloat16),
+            {0, 0, 0}, {1, glm_hc_mix::streams, glm_hc_mix::hidden});
+        res_iso = mx::slice_update(
+            res_iso,
+            mx::view(mx::full({1, glm_hc_mix::streams, glm_hc_mix::hidden}, uint16_t(0xff80u), mx::uint16),
+                     mx::bfloat16),
+            {1, 0, 0}, {2, glm_hc_mix::streams, glm_hc_mix::hidden});
+        mx::eval(res_iso);
+        auto mix_iso = glm_hc_mix::dispatch_project(res_iso, fn_f32_4b, glm::eps);
+        mx::eval(mix_iso);
+        for (int r = 2; r < rows; ++r) {
+            auto row_res = mx::slice(res_iso, {r, 0, 0}, {r + 1, glm_hc_mix::streams, glm_hc_mix::hidden});
+            auto ref_m = glm_hc_mix::dispatch_project(row_res, fn_f32_4b, glm::eps);
+            auto got_m = mx::slice(mix_iso, {r, 0}, {r + 1, glm_hc_mix::outputs});
+            mx::eval(got_m, ref_m);
+            check(mx::all(mx::isfinite(got_m)).item<bool>(),
+                  "hc_mix finite neighbor row contaminated by qNaN/Inf at rows=" + std::to_string(rows));
+            compare_bits(got_m, ref_m, "hc_mix qNaN-isolated rows=" + std::to_string(rows));
+        }
+    }
+
+    // (d) Physical qNaN allocator pool reuse without clear_cache after release.
+    {
+        mx::synchronize();
+        mx::clear_cache();
+        {
+            std::vector<Array> poison;
+            for (int i = 0; i < 8; ++i) {
+                auto p1 = mx::view(mx::full({8, glm_router::experts}, uint32_t(0x7fc00000u), mx::uint32),
+                                   mx::float32);
+                auto p2 = mx::view(mx::full({8, glm_hc_mix::outputs}, uint32_t(0x7fc00000u), mx::uint32),
+                                   mx::float32);
+                mx::eval(p1, p2);
+                poison.push_back(std::move(p1));
+                poison.push_back(std::move(p2));
+            }
+            mx::synchronize();
+        }
+        auto x8 = random_bf16({8, glm_router::hidden}, 0x633639a0u);
+        auto res8 = random_bf16({8, glm_hc_mix::streams, glm_hc_mix::hidden}, 0x633639a1u);
+        mx::eval(x8, res8);
+        auto s8 = glm_router::score(x8, gate_f32_4b, bias_f32_4b, true);
+        auto sel8 = glm_router::select(s8[0], s8[1]);
+        const auto diffs = glm_router::compare(x8, gate_f32_4b, bias_f32_4b, s8, sel8);
+        uint64_t total = 0;
+        for (auto d : diffs) total += d;
+        check(total == 0, "router qNaN pool reuse must match stock 0-ULP");
+        auto m8 = glm_hc_mix::dispatch_project(res8, fn_f32_4b, glm::eps);
+        std::vector<Array> ref_m8;
+        for (int r = 0; r < 8; ++r) {
+            ref_m8.push_back(glm_hc_mix::dispatch_project(
+                mx::slice(res8, {r, 0, 0}, {r + 1, glm_hc_mix::streams, glm_hc_mix::hidden}),
+                fn_f32_4b, glm::eps));
+        }
+        auto ref_m8_cat = mx::concatenate(std::move(ref_m8), 0);
+        mx::eval(m8, ref_m8_cat);
+        compare_bits(m8, ref_m8_cat, "hc_mix qNaN pool reuse must match 0-ULP");
+    }
+
+    mx::clear_cache();
+    std::printf("PASS router_and_hc_tiled_mechanical (4B-aligned, W=3, qNaN isolation, qNaN pool)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2350,6 +2546,7 @@ int main(int argc, char** argv) {
         test_readout_rows();
         test_rotated_shared_moe();
         test_mla_absorb_bf16_rows();
+        test_router_and_hc_tiled_mechanical();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;

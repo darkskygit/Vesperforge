@@ -166,11 +166,37 @@ inline void vf_hc_expand_row(CP c, PP post_row,
 }
 )metal";
 
+inline Array expand(const Pending& pending, int mode, int fused) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm_hc_decode_expand", {"x", "y", "post", "comb"}, {"h"},
+        R"metal(
+        const uint tok = threadgroup_position_in_grid.y;
+        vf_hc_expand_row<T, MODE, FUSE, 32>(comb + size_t(tok) * 16, post + size_t(tok) * 4,
+                                            x + size_t(tok) * 16384, y + size_t(tok) * 4096,
+                                            h + size_t(tok) * 16384,
+                                            simdgroup_index_in_threadgroup,
+                                            thread_index_in_simdgroup);
+        )metal", metal_header);
+    const int rows = pending.residual.shape(0);
+    return kernel({pending.residual, pending.y, pending.post, pending.comb},
+                  {pending.residual.shape()}, {pending.residual.dtype()},
+                  {1024, rows, 1}, {1024, 1, 1},
+                  {{"T", pending.residual.dtype()}, {"MODE", mode}, {"FUSE", fused}},
+                  std::nullopt, false, {})[0];
+}
+
 // Expand of the previous site, then the 24-column RMS + mix GEMV of the result.
-// Threadgroup: 256 * COLS threads; slice q of 256 threads computes column
-// block * COLS + q with the vf_glm53_hc_mix_rms_gemv arithmetic.
+// At rows == 1 a single threadgroup fuses expand and mix (256 * COLS threads);
+// at rows >= 2 a single expand plus tiled hc_mix reuses each fn weight across up
+// to four rows without redundant per-block expands or scratch buffers.
 inline Array fold_mix(const Pending& pending, const Array& fn, float eps, int mode, int fused,
                       int columns, Array* residual_out) {
+    const int rows = pending.residual.shape(0);
+    if (rows >= 2) {
+        Array next = expand(pending, mode, fused);
+        *residual_out = next;
+        return glm_hc_mix::dispatch_project(next, fn, eps);
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_glm_hc_decode_fold_mix",
         {"x", "y", "post", "comb", "fn", "eps"}, {"mixes", "h", "scratch"},
@@ -260,7 +286,6 @@ inline Array fold_mix(const Pending& pending, const Array& fn, float eps, int mo
           mixes[size_t(tok) * 24 + row] = total;
         }
         )metal", metal_header);
-    const int rows = pending.residual.shape(0);
     const int groups = mixes / columns;
     const int scratch_groups = std::max(1, groups - 1);
     auto out = kernel({pending.residual, pending.y, pending.post, pending.comb, fn,
@@ -273,25 +298,6 @@ inline Array fold_mix(const Pending& pending, const Array& fn, float eps, int mo
                       std::nullopt, false, {});
     *residual_out = out[1];
     return out[0];
-}
-
-inline Array expand(const Pending& pending, int mode, int fused) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_hc_decode_expand", {"x", "y", "post", "comb"}, {"h"},
-        R"metal(
-        const uint tok = threadgroup_position_in_grid.y;
-        vf_hc_expand_row<T, MODE, FUSE, 32>(comb + size_t(tok) * 16, post + size_t(tok) * 4,
-                                            x + size_t(tok) * 16384, y + size_t(tok) * 4096,
-                                            h + size_t(tok) * 16384,
-                                            simdgroup_index_in_threadgroup,
-                                            thread_index_in_simdgroup);
-        )metal", metal_header);
-    const int rows = pending.residual.shape(0);
-    return kernel({pending.residual, pending.y, pending.post, pending.comb},
-                  {pending.residual.shape()}, {pending.residual.dtype()},
-                  {1024, rows, 1}, {1024, 1, 1},
-                  {{"T", pending.residual.dtype()}, {"MODE", mode}, {"FUSE", fused}},
-                  std::nullopt, false, {})[0];
 }
 
 struct Weights4 {
