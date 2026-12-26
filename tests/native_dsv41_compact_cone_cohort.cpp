@@ -1,11 +1,16 @@
-// DeepSeek-V4.1 compact candidate cone parity and cold-memory indexer benchmark.
+// DeepSeek-V4.1 compact candidate cone parity, cohort tail DSpark/readout batching,
+// and cold-memory indexer benchmark.
 //
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_dsv41_compact_cone_cohort.cpp \
+//     -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp \
+//     tests/native_dsv41_compact_cone_cohort.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_compact_cone_cohort
 //   /tmp/native_dsv41_compact_cone_cohort
 //   /tmp/native_dsv41_compact_cone_cohort --bench
 
+#include "deepseek41.hpp"
+#include "deepseek41_fixture.hpp"
+#include "deepseek41_snapshot.hpp"
 #include "dsv41_indexer_cohort.hpp"
 
 #include <algorithm>
@@ -14,6 +19,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -21,6 +28,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace vf::dsv41 {
+extern thread_local uint64_t cohort_tail_readout_batch_calls;
+}
 
 namespace mx = mlx::core;
 using namespace vf::dsv41;
@@ -312,6 +323,493 @@ void test_compact_fallbacks() {
     std::puts("parity,compact placeholder mask fallback");
 }
 
+struct ScopedEnv {
+    std::string key;
+    std::optional<std::string> prev;
+    ScopedEnv(const char* k, const char* v) : key(k) {
+        if (const char* old = std::getenv(k)) prev = old;
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+    }
+    ~ScopedEnv() {
+        if (prev) setenv(key.c_str(), prev->c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+
+void require_same_bytes(const Array& a, const Array& b, std::string_view label) {
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() ||
+        std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) != 0) {
+        throw std::runtime_error(std::string(label) + " byte mismatch");
+    }
+}
+
+void add_trellis_projection(vf::Weights& weights, const std::string& key, int out_dim, int in_dim,
+                            vf::TrellisCode code, uint32_t seed) {
+    weights.tensors.erase(key + ".weight");
+    weights.tensors.erase(key + ".scales");
+    weights.tensors.erase(key + ".biases");
+    const int twidth = static_cast<int>(code);
+    auto words = mx::random::randint(0, 1 << 30, {out_dim, (in_dim * twidth) / 256},
+                                     mx::uint32, mx::random::key(seed));
+    auto rscale = mx::random::uniform(0.01f, 0.03f, {out_dim}, mx::float32, mx::random::key(seed + 1));
+    auto isign = mx::random::randint(0, 1 << 30, {in_dim / 128, 4}, mx::uint32, mx::random::key(seed + 2));
+    auto osign = mx::random::randint(0, 1 << 30, {out_dim / 128, 4}, mx::uint32, mx::random::key(seed + 3));
+    mx::eval(words, rscale, isign, osign);
+    weights.tensors.insert_or_assign(key + ".tq_words", std::move(words));
+    weights.tensors.insert_or_assign(key + ".tq_rscale", std::move(rscale));
+    weights.tensors.insert_or_assign(key + ".tq_isign", std::move(isign));
+    weights.tensors.insert_or_assign(key + ".tq_osign", std::move(osign));
+    const std::array<const char*, 1> keys{key.c_str()};
+    const std::array<uint32_t, 1> widths{static_cast<uint32_t>(twidth)};
+    weights.register_trellis_codes(keys, widths);
+}
+
+void add_affine_projection(vf::Weights& weights, const std::string& key, int out_dim, int in_dim,
+                           int bits, int group_size, uint32_t seed) {
+    weights.tensors.erase(key + ".weight");
+    const int pack = 32 / bits;
+    auto w = mx::random::randint(0, 1 << 30, {out_dim, in_dim / pack}, mx::uint32, mx::random::key(seed));
+    auto s = mx::astype(mx::random::uniform(0.005f, 0.02f, {out_dim, in_dim / group_size},
+                                            mx::float32, mx::random::key(seed + 1)), mx::bfloat16);
+    auto b = mx::astype(mx::random::uniform(-0.02f, 0.02f, {out_dim, in_dim / group_size},
+                                            mx::float32, mx::random::key(seed + 2)), mx::bfloat16);
+    mx::eval(w, s, b);
+    weights.tensors.insert_or_assign(key + ".weight", std::move(w));
+    weights.tensors.insert_or_assign(key + ".scales", std::move(s));
+    weights.tensors.insert_or_assign(key + ".biases", std::move(b));
+    weights.overrides.insert_or_assign(key, vf::Quant{group_size, bits});
+}
+
+Model build_dspark_mini_model(Config& cfg, bool trellis_weights, uint32_t seed) {
+    cfg = Config::mini_4();
+    cfg.hidden_size = 512;
+    cfg.vocab_size = 256;
+    cfg.num_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 128;
+    cfg.window_size = 16;
+    cfg.swa_ring_size = 64;
+    cfg.dspark_ring_size = 64;
+    cfg.dspark_noise_token_id = 0;
+    cfg.dspark_num_stages = 2;
+    cfg.dspark_target_layer_ids = {2, 3};
+    cfg.engram_layers.clear();
+    cfg.prefill_chunk_rows = 64;
+    cfg.global_page_rows = 64;
+    cfg.max_position_embeddings = std::max(cfg.max_position_embeddings, 4096);
+    cfg.cone_rows = cfg.default_cone_rows();
+    auto model = vf::test::build_mini_model(cfg, seed);
+
+    const std::string p0 = dspark_key(model.prefix, "mtp.0");
+    const int main_in = cfg.hidden_size * static_cast<int>(cfg.dspark_target_layer_ids.size());
+    model.weights.tensors.insert_or_assign(
+        p0 + ".main_norm.weight",
+        mx::astype(mx::random::uniform(0.5f, 1.5f, {cfg.hidden_size}, mx::float32, mx::random::key(seed + 10)),
+                   mx::bfloat16));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string ap = dspark_key(model.prefix, "mtp." + std::to_string(s) + ".attn");
+        model.weights.tensors.insert_or_assign(
+            ap + ".kv_norm.weight",
+            mx::astype(mx::random::uniform(0.5f, 1.5f, {cfg.head_dim}, mx::float32, mx::random::key(seed + 20 + s)),
+                       mx::bfloat16));
+    }
+
+    if (trellis_weights) {
+        add_trellis_projection(model.weights, model.key("head"), cfg.vocab_size, cfg.hidden_size,
+                               vf::TrellisCode::T3, seed + 100);
+        add_trellis_projection(model.weights, p0 + ".main_proj", cfg.hidden_size, main_in,
+                               vf::TrellisCode::T3, seed + 110);
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const std::string ap = dspark_key(model.prefix, "mtp." + std::to_string(s) + ".attn");
+            add_trellis_projection(model.weights, ap + ".wkv", cfg.head_dim, cfg.hidden_size,
+                                   vf::TrellisCode::T3, seed + 120 + s);
+        }
+        model.weights.finalize_trellis();
+    } else {
+        add_affine_projection(model.weights, model.key("head"), cfg.vocab_size, cfg.hidden_size,
+                              4, 64, seed + 200);
+        add_affine_projection(model.weights, p0 + ".main_proj", cfg.hidden_size, main_in,
+                              4, 64, seed + 210);
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const std::string ap = dspark_key(model.prefix, "mtp." + std::to_string(s) + ".attn");
+            add_affine_projection(model.weights, ap + ".wkv", cfg.head_dim, cfg.hidden_size,
+                                  4, 64, seed + 220 + s);
+        }
+    }
+    return model;
+}
+
+void test_cohort_tail_batch_parity() {
+    for (const bool trellis_weights : {true, false}) {
+        Config cfg;
+        auto model = build_dspark_mini_model(cfg, trellis_weights, trellis_weights ? 6101u : 6201u);
+        const SnapshotIdentity id{trellis_weights ? 6101u : 6201u, config_digest(cfg), vf::precision::exact,
+                                  kSnapshotVersion};
+        constexpr int kW = 4;
+        const std::array<std::array<int, kW>, 2> chunk_lens{
+            std::array<int, kW>{20, 20, 20, 20},
+            std::array<int, kW>{11, 8, 15, 6},
+        };
+        const auto make_segs = [&](int cidx, bool emit, bool mix_full) {
+            std::vector<PrefillSegment> segs;
+            segs.reserve(kW);
+            for (int lane = 0; lane < kW; ++lane) {
+                const int len = chunk_lens[static_cast<size_t>(cidx)][static_cast<size_t>(lane)];
+                std::vector<int32_t> toks(static_cast<size_t>(len));
+                for (int t = 0; t < len; ++t) {
+                    toks[static_cast<size_t>(t)] = ((cidx * 32 + t) * 13 + lane * 23 + 3) % cfg.vocab_size;
+                }
+                const bool full = mix_full && (lane == 1);
+                segs.push_back({std::move(toks), {}, emit, full, emit});
+            }
+            return segs;
+        };
+
+        for (const bool use_cone : {false, true}) {
+            const std::string tag = std::string(trellis_weights ? "oQ3h" : "oQ4e") +
+                                    (use_cone ? " cone=1" : " cone=0");
+            std::vector<Session> s_off, s_on;
+            std::vector<Session*> p_off, p_on;
+            s_off.reserve(kW);
+            s_on.reserve(kW);
+            for (int i = 0; i < kW; ++i) {
+                p_off.push_back(&s_off.emplace_back(cfg));
+                p_on.push_back(&s_on.emplace_back(cfg));
+            }
+            std::vector<Array> out_off, out_on;
+
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", "0");
+                const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+                const uint64_t ro0 = cohort_tail_readout_batch_calls;
+                forward_prefill_cohort(model, p_off, make_segs(0, false, false), nullptr,
+                                       vf::precision::exact, use_cone, out_off);
+                if (use_cone && p_off[0]->cone.active == nullptr) {
+                    throw std::runtime_error(tag + " ENV=0 chunk 0 must activate ConeCohort");
+                }
+                forward_prefill_cohort(model, p_off, make_segs(1, true, !use_cone), nullptr,
+                                       vf::precision::exact, use_cone, out_off);
+                if (use_cone && p_off[0]->cone.active != nullptr) {
+                    throw std::runtime_error(tag + " ENV=0 chunk 1 must flush ConeCohort");
+                }
+                if (dspark_kv_rope_quant_spans_calls != kv0 || cohort_tail_readout_batch_calls != ro0) {
+                    throw std::runtime_error(tag + " ENV=0 must keep cohort tail counters at 0");
+                }
+            }
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", nullptr);
+                const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+                const uint64_t ro0 = cohort_tail_readout_batch_calls;
+                forward_prefill_cohort(model, p_on, make_segs(0, false, false), nullptr,
+                                       vf::precision::exact, use_cone, out_on);
+                if (use_cone && p_on[0]->cone.active == nullptr) {
+                    throw std::runtime_error(tag + " default chunk 0 must activate ConeCohort");
+                }
+                forward_prefill_cohort(model, p_on, make_segs(1, true, !use_cone), nullptr,
+                                       vf::precision::exact, use_cone, out_on);
+                if (use_cone && p_on[0]->cone.active != nullptr) {
+                    throw std::runtime_error(tag + " default chunk 1 must flush ConeCohort");
+                }
+                if (cohort_tail_readout_batch_calls != ro0 + 1) {
+                    throw std::runtime_error(tag + " default must batch single-row tail final_readout");
+                }
+                if (trellis_weights && dspark_kv_rope_quant_spans_calls == kv0) {
+                    throw std::runtime_error(tag + " Trellis default must batch DSpark KV injection");
+                }
+                if (!trellis_weights && dspark_kv_rope_quant_spans_calls != kv0) {
+                    throw std::runtime_error(tag + " Affine multi-row must stay on per-lane DSpark path");
+                }
+            }
+
+            for (int i = 0; i < kW; ++i) {
+                require_same_bytes(out_on[static_cast<size_t>(i)], out_off[static_cast<size_t>(i)],
+                                   tag + " logits lane=" + std::to_string(i));
+                if (export_anchor(s_on[static_cast<size_t>(i)], id) !=
+                    export_anchor(s_off[static_cast<size_t>(i)], id)) {
+                    throw std::runtime_error(tag + " anchor mismatch lane=" + std::to_string(i));
+                }
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    require_same_bytes(s_on[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       s_off[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       tag + " dspark ring lane=" + std::to_string(i) + " stage=" + std::to_string(s));
+                }
+            }
+        }
+
+        // Cross-group > 512 row cap boundary on Trellis (W=3 x 200 = 600 > 512 -> {0,1} batched + {2} singleton).
+        if (trellis_weights) {
+            Config wide_cfg = cfg;
+            wide_cfg.dspark_ring_size = 256;
+            wide_cfg.swa_ring_size = 256;
+            wide_cfg.prefill_chunk_rows = 256;
+            wide_cfg.global_page_rows = 256;
+            model.config = wide_cfg;
+            constexpr int kWideW = 3;
+            std::vector<Session> s_off, s_on;
+            std::vector<Session*> p_off, p_on;
+            s_off.reserve(kWideW);
+            s_on.reserve(kWideW);
+            std::vector<PrefillSegment> segs;
+            for (int i = 0; i < kWideW; ++i) {
+                p_off.push_back(&s_off.emplace_back(wide_cfg));
+                p_on.push_back(&s_on.emplace_back(wide_cfg));
+                std::vector<int32_t> toks(200);
+                for (size_t t = 0; t < toks.size(); ++t) {
+                    toks[t] = static_cast<int32_t>((t * 11 + static_cast<size_t>(i) * 37 + 7) % wide_cfg.vocab_size);
+                }
+                segs.push_back({std::move(toks), {}, true, false, true});
+            }
+            std::vector<Array> out_off, out_on;
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", "0");
+                forward_prefill_cohort(model, p_off, segs, nullptr, vf::precision::exact, false, out_off);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", nullptr);
+                const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+                const uint64_t ro0 = cohort_tail_readout_batch_calls;
+                forward_prefill_cohort(model, p_on, segs, nullptr, vf::precision::exact, false, out_on);
+                if (dspark_kv_rope_quant_spans_calls != kv0 + static_cast<uint64_t>(wide_cfg.dspark_num_stages) ||
+                    cohort_tail_readout_batch_calls != ro0 + 1) {
+                    throw std::runtime_error("oQ3h >512 cap must split into one batched group plus one singleton tail");
+                }
+            }
+            for (int i = 0; i < kWideW; ++i) {
+                require_same_bytes(out_on[static_cast<size_t>(i)], out_off[static_cast<size_t>(i)],
+                                   "oQ3h >512 logits lane=" + std::to_string(i));
+                for (int s = 0; s < wide_cfg.dspark_num_stages; ++s) {
+                    require_same_bytes(s_on[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       s_off[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       "oQ3h >512 dspark ring lane=" + std::to_string(i) + " stage=" + std::to_string(s));
+                }
+            }
+        }
+
+        // Single-row (keep == 1) cohort prefill must batch BOTH DSpark and final_readout on Affine too.
+        if (!trellis_weights) {
+            std::vector<Session> s_off, s_on;
+            std::vector<Session*> p_off, p_on;
+            s_off.reserve(kW);
+            s_on.reserve(kW);
+            std::vector<PrefillSegment> segs;
+            for (int i = 0; i < kW; ++i) {
+                p_off.push_back(&s_off.emplace_back(cfg));
+                p_on.push_back(&s_on.emplace_back(cfg));
+                segs.push_back({{static_cast<int32_t>((i * 17 + 9) % cfg.vocab_size)}, {}, true, false, true});
+            }
+            std::vector<Array> out_off, out_on;
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", "0");
+                forward_prefill_cohort(model, p_off, segs, nullptr, vf::precision::exact, false, out_off);
+            }
+            {
+                ScopedEnv env("VESPERFORGE_DSV41_COHORT_TAIL_BATCH", nullptr);
+                const uint64_t kv0 = dspark_kv_rope_quant_spans_calls;
+                const uint64_t ro0 = cohort_tail_readout_batch_calls;
+                forward_prefill_cohort(model, p_on, segs, nullptr, vf::precision::exact, false, out_on);
+                if (dspark_kv_rope_quant_spans_calls != kv0 + static_cast<uint64_t>(cfg.dspark_num_stages) ||
+                    cohort_tail_readout_batch_calls != ro0 + 1) {
+                    throw std::runtime_error("oQ4e keep=1 must batch both DSpark and final_readout");
+                }
+            }
+            for (int i = 0; i < kW; ++i) {
+                require_same_bytes(out_on[static_cast<size_t>(i)], out_off[static_cast<size_t>(i)],
+                                   "oQ4e keep=1 logits lane=" + std::to_string(i));
+                if (export_anchor(s_on[static_cast<size_t>(i)], id) !=
+                    export_anchor(s_off[static_cast<size_t>(i)], id)) {
+                    throw std::runtime_error("oQ4e keep=1 anchor mismatch lane=" + std::to_string(i));
+                }
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    require_same_bytes(s_on[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       s_off[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                       "oQ4e keep=1 dspark ring lane=" + std::to_string(i) + " stage=" + std::to_string(s));
+                }
+            }
+        }
+    }
+    std::puts("parity,cohort tail DSpark + final_readout (oQ3h & oQ4e, cone=0/1, ENV=0, keep=1)");
+}
+
+void test_cohort_tail_unaligned_4b_slice() {
+    Config cfg;
+    auto model = build_dspark_mini_model(cfg, false, 6301u);
+    constexpr int kRows = 4;
+    const size_t n_elems = static_cast<size_t>(kRows * cfg.hidden_size);
+    auto base1d = mx::astype(
+        mx::random::uniform(-0.3f, 0.3f, {static_cast<int>(n_elems + 2)}, mx::float32, mx::random::key(6310u)),
+        mx::bfloat16);
+    mx::eval(base1d);
+    auto sliced1d = mx::slice(base1d, {2}, {static_cast<int>(n_elems + 2)});
+    mx::eval(sliced1d);
+    const auto addr = reinterpret_cast<uintptr_t>(sliced1d.data<void>());
+    if (sliced1d.offset() != 4u || (addr % 16u) != 4u) {
+        throw std::runtime_error("expected true 4B 1D slice offset==4u && uintptr_t%16u==4u");
+    }
+    auto x_unaligned = mx::reshape(sliced1d, {kRows, cfg.hidden_size});
+    auto x_aligned = mx::contiguous(mx::copy(x_unaligned));
+    mx::eval(x_unaligned, x_aligned);
+
+    // 1) Batched final_readout linear (exact_lanes=true) on 4B-offset view vs aligned copy.
+    auto y_unaligned = decode_linear(model.weights, x_unaligned, model.key("head"), true, false);
+    auto y_aligned = decode_linear(model.weights, x_aligned, model.key("head"), true, false);
+    require_same_bytes(y_unaligned, y_aligned, "unaligned 4B slice batched head");
+
+    // 2) Batched inject_dspark_context_kv_cohort on 4B-offset tap view vs aligned copy.
+    std::vector<Session> sa, sb;
+    std::vector<Session*> pa, pb;
+    sa.reserve(kRows);
+    sb.reserve(kRows);
+    for (int i = 0; i < kRows; ++i) {
+        pa.push_back(&sa.emplace_back(cfg));
+        pb.push_back(&sb.emplace_back(cfg));
+    }
+    std::vector<Array> taps_u{x_unaligned, x_unaligned};
+    std::vector<Array> taps_a{x_aligned, x_aligned};
+    const std::vector<int> starts{0, 3, 7, 11};
+    const std::vector<int> lens{1, 1, 1, 1};
+    inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pa, taps_u, starts, lens, true);
+    inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pb, taps_a, starts, lens, true);
+    for (int i = 0; i < kRows; ++i) {
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            require_same_bytes(sa[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                               sb[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                               "unaligned 4B slice dspark ring lane=" + std::to_string(i));
+        }
+    }
+    std::puts("parity,unaligned 4B 1D slice (offset==4u && ptr%16u==4u) 0-ULP");
+}
+
+void test_cohort_tail_row_isolation_qnan() {
+    Config cfg;
+    auto model = build_dspark_mini_model(cfg, true, 6401u);
+    constexpr int kW = 4;
+    auto h_clean = mx::astype(
+        mx::random::uniform(-0.25f, 0.25f, {kW, cfg.hc_mult, cfg.hidden_size}, mx::float32, mx::random::key(6410u)),
+        mx::bfloat16);
+    auto pre_clean = mx::astype(
+        mx::random::uniform(0.1f, 0.5f, {kW, cfg.hc_mult}, mx::float32, mx::random::key(6411u)),
+        mx::bfloat16);
+    auto tap_clean = mx::astype(
+        mx::random::uniform(-0.25f, 0.25f, {kW * 2, cfg.hidden_size}, mx::float32, mx::random::key(6412u)),
+        mx::bfloat16);
+    mx::eval(h_clean, pre_clean, tap_clean);
+
+    auto poison_lane1 = [](const Array& src, size_t lane_elems) {
+        auto c = mx::contiguous(src);
+        mx::eval(c);
+        std::vector<uint16_t> bits(c.size());
+        std::memcpy(bits.data(), c.data<void>(), bits.size() * sizeof(uint16_t));
+        constexpr std::array<uint16_t, 5> specials{0x7fc0u, 0x7f80u, 0xff80u, 0x0001u, 0x8000u};
+        for (size_t k = 0; k < lane_elems; ++k) bits[lane_elems + k] = specials[k % specials.size()];
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        return Array(std::move(buf), c.shape(), mx::bfloat16);
+    };
+
+    auto h_poison = poison_lane1(h_clean, static_cast<size_t>(cfg.hc_mult * cfg.hidden_size));
+    auto tap_poison = poison_lane1(tap_clean, static_cast<size_t>(2 * cfg.hidden_size));
+
+    auto norm_w = model.weights.get(model.key("norm.weight"));
+    auto out_clean = decode_linear(model.weights, hc_pre_norm(h_clean, pre_clean, norm_w, cfg.norm_eps),
+                                   model.key("head"), true, false);
+    auto out_poison = decode_linear(model.weights, hc_pre_norm(h_poison, pre_clean, norm_w, cfg.norm_eps),
+                                    model.key("head"), true, false);
+    for (int lane : {0, 2, 3}) {
+        require_same_bytes(mx::slice(out_clean, {lane, 0}, {lane + 1, cfg.vocab_size}),
+                           mx::slice(out_poison, {lane, 0}, {lane + 1, cfg.vocab_size}),
+                           "qNaN row isolation head lane=" + std::to_string(lane));
+    }
+
+    std::vector<Session> sc, sp;
+    std::vector<Session*> pc, pp;
+    sc.reserve(kW);
+    sp.reserve(kW);
+    for (int i = 0; i < kW; ++i) {
+        pc.push_back(&sc.emplace_back(cfg));
+        pp.push_back(&sp.emplace_back(cfg));
+    }
+    const std::vector<int> starts{0, 4, 8, 12};
+    const std::vector<int> lens{2, 2, 2, 2};
+    inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pc, {tap_clean, tap_clean}, starts, lens, false);
+    inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pp, {tap_poison, tap_poison}, starts, lens, false);
+    for (int lane : {0, 2, 3}) {
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            require_same_bytes(sc[static_cast<size_t>(lane)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                               sp[static_cast<size_t>(lane)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                               "qNaN row isolation dspark lane=" + std::to_string(lane));
+        }
+    }
+    std::puts("parity,row isolation qNaN/+Inf/-Inf/subnormal/-0.0f 0-ULP");
+}
+
+void test_cohort_tail_cpu_and_prewarm() {
+    Config cfg;
+    auto model = build_dspark_mini_model(cfg, false, 6501u);
+    (void)prewarm_decode(cfg, vf::precision::exact);
+
+    mx::set_default_device(mx::Device::cpu);
+    try {
+        constexpr int kW = 2;
+        auto h = mx::astype(
+            mx::random::uniform(-0.25f, 0.25f, {kW, cfg.hc_mult, cfg.hidden_size}, mx::float32, mx::random::key(6510u)),
+            mx::bfloat16);
+        auto pre = mx::astype(
+            mx::random::uniform(0.1f, 0.5f, {kW, cfg.hc_mult}, mx::float32, mx::random::key(6511u)),
+            mx::bfloat16);
+        auto tap = mx::astype(
+            mx::random::uniform(-0.25f, 0.25f, {kW, cfg.hidden_size}, mx::float32, mx::random::key(6512u)),
+            mx::bfloat16);
+        mx::eval(h, pre, tap);
+
+        // 1) CPU batched final_readout path (hc_pre_norm + decode_linear exact_lanes=true) vs per-lane.
+        auto norm_w = model.weights.get(model.key("norm.weight"));
+        auto batch_logits = decode_linear(model.weights, hc_pre_norm(h, pre, norm_w, cfg.norm_eps),
+                                          model.key("head"), true, false);
+        for (int i = 0; i < kW; ++i) {
+            auto hi = mx::slice(h, {i, 0, 0}, {i + 1, cfg.hc_mult, cfg.hidden_size});
+            auto pi = mx::slice(pre, {i, 0}, {i + 1, cfg.hc_mult});
+            auto ref = decode_linear(model.weights, hc_pre_norm(hi, pi, norm_w, cfg.norm_eps),
+                                     model.key("head"), false, false);
+            require_same_bytes(mx::slice(batch_logits, {i, 0}, {i + 1, cfg.vocab_size}), ref,
+                               "CPU batched head lane=" + std::to_string(i));
+        }
+
+        // 2) CPU inject_dspark_context_kv_cohort vs per-lane inject_dspark_context_kv.
+        std::vector<Session> sa, sb;
+        std::vector<Session*> pa, pb;
+        sa.reserve(kW);
+        sb.reserve(kW);
+        for (int i = 0; i < kW; ++i) {
+            pa.push_back(&sa.emplace_back(cfg));
+            pb.push_back(&sb.emplace_back(cfg));
+        }
+        const std::vector<int> starts{0, 5};
+        const std::vector<int> lens{1, 1};
+        inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, pa, {tap, tap}, starts, lens, true);
+        for (int i = 0; i < kW; ++i) {
+            auto ti = mx::slice(tap, {i, 0}, {i + 1, cfg.hidden_size});
+            inject_dspark_context_kv(model.weights, model.prefix, cfg, *pb[static_cast<size_t>(i)],
+                                     {ti, ti}, starts[static_cast<size_t>(i)], false);
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                require_same_bytes(sa[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                   sb[static_cast<size_t>(i)].dspark_rings[static_cast<size_t>(s)].ring_array(),
+                                   "CPU cohort dspark lane=" + std::to_string(i));
+            }
+        }
+    } catch (...) {
+        mx::set_default_device(mx::Device::gpu);
+        throw;
+    }
+    mx::set_default_device(mx::Device::gpu);
+    std::puts("parity,CPU cohort tail + prewarm_decode 0-ULP");
+}
+
 double time_path(Fixture& data, Path path, const Array& evict) {
     constexpr int rounds = 10;
     double ms = 0.0;
@@ -386,6 +884,10 @@ int main(int argc, char** argv) {
             test_parity();
             test_long_compact_parity();
             test_compact_fallbacks();
+            test_cohort_tail_batch_parity();
+            test_cohort_tail_unaligned_4b_slice();
+            test_cohort_tail_row_isolation_qnan();
+            test_cohort_tail_cpu_and_prewarm();
         }
         return 0;
     } catch (const std::exception& e) {
