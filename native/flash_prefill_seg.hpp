@@ -15,8 +15,8 @@
 #include "glm_prefill_moe.hpp"
 #include "oqh_fwht.hpp"
 
+#include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -196,9 +196,9 @@ inline bool qualify(const Pair& pair) {
 }
 
 // Tiles measured on a 20-core GPU with group-64 weights and one shared route scan.
-// Columns are token counts from 128 through 4096, doubling at each step.
+// Each column starts at the routes-per-expert density of its measured chunk.
 inline std::optional<Plan> measured_tile(int rows, int routes, int experts, const Pair& pair) {
-    if (rows < 128 || rows > 4096 || !std::has_single_bit(static_cast<unsigned>(rows)) ||
+    if (rows < 128 || rows > 4096 ||
         !gp::dense_enough(routes, experts) || pair.gu_bits != pair.down_bits ||
         pair.group != 64 || pair.down_group != 64 || gp::gpu_cores() != 20) {
         return std::nullopt;
@@ -220,13 +220,25 @@ inline std::optional<Plan> measured_tile(int rows, int routes, int experts, cons
         Row{db,   sb,   sb, none, none, none},
     };
     constexpr std::array flash_tiles{
-        Row{none, sb,   db, sb,   sb,   db},
-        Row{none, sb,   sb, db,   sb,   sb},
+        Row{sb,   sb,   db, sb,   sb,   db},
+        Row{sb,   sb,   sb, db,   sb,   sb},
         Row{none, none, sb, db,   none, none},
         Row{none, sb,   sb, none, none, none},
     };
-    return (qwen ? qwen_tiles : flash_tiles)[bits == 8 ? 3 : bits - 2]
-        [std::countr_zero(static_cast<unsigned>(rows)) - 7];
+    constexpr std::array qwen_density{8, 16, 32, 64, 128};
+    constexpr std::array flash_density{5, 10, 20, 40, 80};
+    const auto& thresholds = qwen ? qwen_density : flash_density;
+    const int density = routes / experts;
+    // A 64-row tile avoids the extra route-table entries of db32 in these Q4 bands.
+    if (bits == 4 && (qwen ? density >= 24 && density < 32 : density >= 30 && density < 40)) {
+        return sb;
+    }
+    if (qwen && ((bits == 2 && density >= 12 && density < 16) ||
+                 (bits == 8 && density >= 6 && density < 8))) {
+        return sb;
+    }
+    const auto bucket = std::upper_bound(thresholds.begin(), thresholds.end(), density) - thresholds.begin();
+    return (qwen ? qwen_tiles : flash_tiles)[bits == 8 ? 3 : bits - 2][bucket];
 }
 
 inline bool needs_measured_tile(const Pair& pair) {
