@@ -103,11 +103,12 @@ inline std::vector<Array> tb12(const Array& q, const Array& k, const Array& v,
                                const Array& decay, const Array& beta, const Array& initial) {
     static const auto kernel = vf::metal_kernel(
         "vesperforge_gdn_prefill_tb12",
-        {"q", "k", "v", "decay", "beta", "initial", "steps"}, {"output", "next"},
-        metal::tb12);
+        {"q", "k", "v", "decay", "beta", "initial", "steps_buf"}, {"output", "next"},
+        std::string("const int steps = steps_buf[0];\n") + metal::tb12);
     ++tb12_counts.calls;
     const int hv = v.shape(2);
-    return kernel({q, k, v, decay, beta, initial, Array(q.shape(1))},
+    const std::array<int32_t, 8> steps{q.shape(1)};
+    return kernel({q, k, v, decay, beta, initial, Array(steps.data(), {8}, mx::int32)},
                   {v.shape(), initial.shape()}, {q.dtype(), mx::float32},
                   {128 * (dim / 16), hv, 1}, {128, 1, 1},
                   {{"T", q.dtype()}, {"KeyHeads", key_heads}, {"ValueHeads", hv}},
@@ -169,12 +170,12 @@ inline Prework prefill_prework(const Array& qkv, const Array& history, const Arr
                                bool record_call = true) {
     static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_prefill_prework_dense" : "vesperforge_gdn_prefill_prework",
-        {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
+        {"qkv", "history", "weight", "params"},
         {"q", "k", "v", "tail"},
         metal::prefill_prework, metal::decode_header);
     static const auto vec_kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_prefill_prework_vec_dense" : "vesperforge_gdn_prefill_prework_vec",
-        {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
+        {"qkv", "history", "weight", "params"},
         {"q", "k", "v", "tail"},
         metal::prefill_prework_vec, metal::decode_header, true);
     const int rows = qkv.shape(0);
@@ -184,18 +185,19 @@ inline Prework prefill_prework(const Array& qkv, const Array& history, const Arr
     }
     const auto dtype = qkv.dtype();
     const float scale = 1.0f / std::sqrt(dim);
-    const Array q_scale = Array(DenseVariant ? scale * scale : scale, dtype);
-    const Array k_scale = Array(DenseVariant ? scale : 1.0f, dtype);
+    const std::array<float, 8> p{DenseVariant ? scale * scale : scale,
+                                 DenseVariant ? scale : 1.0f, eps, static_cast<float>(rows)};
+    const Array params(p.data(), {8}, mx::float32);
     const bool use_vec = prefill_prework_vec_enabled() && dtype == mx::bfloat16 &&
                          mx::to_stream(stream).device == mx::Device::gpu && (dim % 4) == 0;
     auto out = use_vec
-        ? vec_kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
+        ? vec_kernel({qkv, history, weight, params},
                      {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
                       {1, rows, hv, dim}, history.shape()},
                      {dtype, dtype, dtype, dtype},
                      {32, ((rows + 3) / 4) * 4, 2 * key_heads + hv},
                      {32, 4, 1}, geometry(dtype, DenseVariant, hv), std::nullopt, false, stream)
-        : kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
+        : kernel({qkv, history, weight, params},
                  {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
                   {1, rows, hv, dim}, history.shape()},
                  {dtype, dtype, dtype, dtype}, {32, rows, 2 * key_heads + hv},
@@ -223,8 +225,8 @@ inline std::vector<Array> decode(const Array& qkv, const Array& z, const Array& 
                                  float eps, mx::StreamOrDevice stream = {}) {
     static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_decode_fused_dense" : "vesperforge_gdn_decode_fused",
-        {"qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale", "k_scale",
-         "A_log", "dt_bias", "state_in", "norm_w", "eps"},
+        {"qkv", "z", "b_in", "a_in", "conv_state", "conv_w",
+         "A_log", "dt_bias", "state_in", "norm_w", "params"},
         {"conv_out", "state_out", "out"}, metal::decode, metal::decode_header);
     const int hv = state.shape(1);
     if (!supported_value_heads(hv) || state.shape() != recurrent_shape(hv) ||
@@ -234,13 +236,17 @@ inline std::vector<Array> decode(const Array& qkv, const Array& z, const Array& 
     ++decode_calls;
     const auto dtype = qkv.dtype();
     const float scale = 1.0f / std::sqrt(dim);
-    const Array q_scale = Array(DenseVariant ? scale * scale : scale, dtype);
-    const Array k_scale = Array(DenseVariant ? scale : 1.0f, dtype);
+    const auto make_params = [scale](float epsilon) {
+        const std::array<float, 8> params{DenseVariant ? scale * scale : scale,
+                                           DenseVariant ? scale : 1.0f, epsilon};
+        return Array(params.data(), {8}, mx::float32);
+    };
+    static const Array default_params = make_params(1e-6f);
     auto tmpl = geometry(dtype, DenseVariant, hv);
     tmpl.emplace_back("DT_F32", step_bias.dtype() == mx::float32);
     tmpl.emplace_back("W_F32", norm.dtype() == mx::float32);
-    return kernel({qkv, z, b, a, history, conv_weight, q_scale, k_scale,
-                   rate_log, step_bias, state, norm, Array(eps)},
+    return kernel({qkv, z, b, a, history, conv_weight,
+                   rate_log, step_bias, state, norm, eps == 1e-6f ? default_params : make_params(eps)},
                   {history.shape(), state.shape(), {1, hv * dim}},
                   {dtype, mx::float32, dtype}, {32, dim / 8, hv}, {32, dim / 8, 1},
                   std::move(tmpl), std::nullopt, false, stream);

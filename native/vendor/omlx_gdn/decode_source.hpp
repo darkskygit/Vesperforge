@@ -89,6 +89,11 @@ inline constexpr auto decode_header = R"metal(
 // Multirow Qwen4 L2 prework. Uses the existing depthwise taps and writes
 // a compact owning convolution tail directly from the final input rows.
 inline constexpr auto prefill_prework = R"metal(
+    const T q_scale = T(params[0]);
+    const T k_scale = T(params[1]);
+    const float eps = params[2];
+    const uint rows = uint(params[3]);
+
     const uint row = threadgroup_position_in_grid.y;
     const uint logical_head = threadgroup_position_in_grid.z;
     const uint lane = thread_index_in_simdgroup;
@@ -127,8 +132,8 @@ inline constexpr auto prefill_prework = R"metal(
                 partial = T(float(partial) + float(squared));
             }
         }
-        if (row + 3 >= uint(rows)) {
-            tail[(row + 3 - uint(rows)) * C + c] = qkv[row * C + c];
+        if (row + 3 >= rows) {
+            tail[(row + 3 - rows) * C + c] = qkv[row * C + c];
         }
     }
     if (is_q || is_k) {
@@ -170,11 +175,16 @@ inline constexpr auto prefill_prework = R"metal(
 
 // Vectorized 4-simdgroup GDN prefill prework using packed_bfloat4 loads and stores.
 inline constexpr auto prefill_prework_vec = R"metal(
+    const T q_scale = T(params[0]);
+    const T k_scale = T(params[1]);
+    const float eps = params[2];
+    const uint rows = uint(params[3]);
+
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint row = threadgroup_position_in_grid.y * 4u + sg;
     const uint logical_head = threadgroup_position_in_grid.z;
-    if (row >= uint(rows)) return;
+    if (row >= rows) return;
     const bool is_q = logical_head < HK;
     const bool is_k = logical_head >= HK && logical_head < 2 * HK;
     const size_t first = size_t(logical_head) * size_t(DK) + size_t(lane) * 4u;
@@ -198,8 +208,8 @@ inline constexpr auto prefill_prework_vec = R"metal(
         const packed_bfloat4 qcur =
             *(const device packed_bfloat4*)(qkv + size_t(r3 - 3u) * stride_c + first);
         t3 = float4(qcur);
-        if (row + 3u >= uint(rows)) {
-            *(device packed_bfloat4*)(tail + size_t(row + 3u - uint(rows)) * stride_c + first) = qcur;
+        if (row + 3u >= rows) {
+            *(device packed_bfloat4*)(tail + size_t(row + 3u - rows) * stride_c + first) = qcur;
         }
     }
 
@@ -314,8 +324,11 @@ inline constexpr auto decode = R"metal(
     auto o_state = state_out + (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
 
     float state[values_per_lane];
-    for (int i = 0; i < values_per_lane; ++i) {
-      state[i] = static_cast<float>(i_state[i]);
+    for (int pb = 0; pb < partials_per_lane; ++pb) {
+        const packed_float4 values = *(const device packed_float4*)(i_state + pb * 4);
+        for (int i = 0; i < 4; ++i) {
+            state[pb * 4 + i] = values[i];
+        }
     }
 
     if (sg < 3) {
@@ -327,17 +340,27 @@ inline constexpr auto decode = R"metal(
                                    : 2 * uint(HK) * uint(DK) + head * uint(DV));
         const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
 
+        using Packed = metal::packed_vec<T, 4>;
+        const uint first = channel_base + lane * 4;
+        const Packed curr = *(const device Packed*)(qkv + first);
+        const Packed h0 = *(const device Packed*)(conv_state + first);
+        const Packed h1 = *(const device Packed*)(conv_state + uint(C) + first);
+        const Packed h2 = *(const device Packed*)(conv_state + 2 * uint(C) + first);
+        if (write_conv) {
+            *(device Packed*)(conv_out + first) = h1;
+            *(device Packed*)(conv_out + uint(C) + first) = h2;
+            *(device Packed*)(conv_out + 2 * uint(C) + first) = curr;
+        }
         T activated[4];
         T l2acc = T(0);
         float sumsq = 0.0f;
         for (uint i = 0; i < 4; ++i) {
             uint channel = channel_base + lane * 4 + i;
             float acc = 0.0f;
-            for (uint tap = 0; tap < 3; ++tap) {
-                acc += float(conv_state[tap * uint(C) + channel])
-                     * float(conv_w[channel * 4 + tap]);
-            }
-            acc += float(qkv[channel]) * float(conv_w[channel * 4 + 3]);
+            acc += float(h0[i]) * float(conv_w[channel * 4]);
+            acc += float(h1[i]) * float(conv_w[channel * 4 + 1]);
+            acc += float(h2[i]) * float(conv_w[channel * 4 + 2]);
+            acc += float(curr[i]) * float(conv_w[channel * 4 + 3]);
             const T conv = T(acc);
             const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
             const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
@@ -349,18 +372,13 @@ inline constexpr auto decode = R"metal(
                 const T sqv = T(float(act) * float(act));
                 l2acc = T(float(l2acc) + float(sqv));
             }
-            if (write_conv) {
-                conv_out[channel] = conv_state[uint(C) + channel];
-                conv_out[uint(C) + channel] = conv_state[2 * uint(C) + channel];
-                conv_out[2 * uint(C) + channel] = qkv[channel];
-            }
         }
 
         if (is_q || is_k) {
             if constexpr (DenseVariant) {
                 sumsq = simd_sum(sumsq);
-                const float inv = metal::precise::rsqrt(sumsq / float(DK) + float(eps) / float(DK));
-                const T scale = is_q ? q_scale : k_scale;
+                const float inv = metal::precise::rsqrt(sumsq / float(DK) + params[2] / float(DK));
+                const T scale = T(params[is_q ? 0 : 1]);
                 for (uint i = 0; i < 4; ++i) {
                     const T rms = T(float(activated[i]) * inv);
                     const T value = T(float(scale) * float(rms));
@@ -377,7 +395,7 @@ inline constexpr auto decode = R"metal(
                 for (uint i = 0; i < 4; ++i) {
                     const T l2 = T(float(activated[i]) * float(inv));
                     if (is_q) {
-                        tq[lane * 4 + i] = T(float(l2) * float(q_scale));
+                        tq[lane * 4 + i] = T(float(l2) * float(T(params[0])));
                     } else {
                         tk[lane * 4 + i] = l2;
                     }
@@ -451,8 +469,10 @@ inline constexpr auto decode = R"metal(
           ty[dv_idx] = static_cast<T>(row_out);
         }
 
-        for (int i = 0; i < values_per_lane; ++i) {
-          o_state[i] = static_cast<float>(state[i]);
+        for (int pb = 0; pb < partials_per_lane; ++pb) {
+            const int e = pb * 4;
+            *(device packed_float4*)(o_state + e) =
+                packed_float4(state[e], state[e + 1], state[e + 2], state[e + 3]);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -466,21 +486,27 @@ inline constexpr auto decode = R"metal(
             sumsq += xs[i] * xs[i];
         }
         sumsq = simd_sum(sumsq);
-        float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
+        float inv = metal::precise::rsqrt(sumsq / float(DV) + params[2]);
+        using Packed = metal::packed_vec<T, 4>;
+        const Packed zs = *(const device Packed*)(z + base);
+        const auto weights = *(const device metal::packed_vec<metal::conditional_t<W_F32, float, T>, 4>*)
+            (norm_w + lane * 4);
+        Packed result;
         for (uint i = 0; i < 4; ++i) {
             const float norm_f = W_F32
-                ? (float(norm_w[lane * 4 + i]) * (xs[i] * inv))
-                : float(T(norm_w[lane * 4 + i]) * T(xs[i] * inv));
-            float zv = float(z[base + i]);
+                ? (float(weights[i]) * (xs[i] * inv))
+                : float(T(weights[i]) * T(xs[i] * inv));
+            float zv = float(zs[i]);
             float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
             float sig = zv < 0.0f ? sy : 1.0f - sy;
             if constexpr (DenseVariant) {
                 const float gate = zv * sig;
-                out[base + i] = T(norm_f * gate);
+                result[i] = T(norm_f * gate);
             } else {
-                out[base + i] = T(norm_f * sig);
+                result[i] = T(norm_f * sig);
             }
         }
+        *(device Packed*)(out + base) = result;
     }
 )metal";
 

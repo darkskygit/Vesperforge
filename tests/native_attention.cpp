@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <unordered_set>
 #include <string>
 #include <string_view>
@@ -1409,6 +1410,68 @@ bool check_gdn_fp32_and_lanes() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Poison one value head while neighboring heads share its query and key.
+    {
+        constexpr int hv = gdn::value_heads;
+        constexpr int d = gdn::dim;
+        constexpr int c = gdn::channels_for(hv);
+        const mx::Shape state_shape = gdn::recurrent_shape();
+        const auto qkv = make_4b_slice({1, c}, mx::bfloat16, 13901u, .4f);
+        const auto z = make_4b_slice({1, 1, hv, d}, mx::bfloat16, 13902u, .4f);
+        const auto gate = make_4b_slice({1, hv}, mx::bfloat16, 13903u, .4f);
+        const auto history = make_4b_slice({gdn::tail, c}, mx::bfloat16, 13904u, .2f);
+        const auto weight = make_4b_slice({c, gdn::conv_width, 1}, mx::bfloat16, 13905u, .2f);
+        const auto rate = make_4b_slice({hv}, mx::float32, 13906u, .2f);
+        const auto norm = make_4b_slice({d}, mx::float32, 13907u, .2f);
+        const auto state = make_4b_slice(state_shape, mx::float32, 13908u, .2f);
+        const auto clean = gdn::decode<true>(
+            qkv, z, gate, gate, history, weight, rate, rate, state, norm, eps);
+        Weights weights;
+        weights.tensors = {{"gdn.conv1d.weight", weight}, {"gdn.A_log", rate},
+                           {"gdn.dt_bias", rate}, {"gdn.norm.weight", norm}};
+        const DeltaInputs inputs{qkv, mx::reshape(z, {1, hv * d}), gate, gate};
+        const auto check_fallback = [&](bool fused_decode) {
+            AttentionCache got_cache, ref_cache;
+            got_cache.conv_tail = ref_cache.conv_tail = history;
+            got_cache.recurrent = ref_cache.recurrent = state;
+            const auto hits = gdn::decode_calls;
+            const auto got = delta_state(weights, "gdn", inputs, got_cache, DeltaVariant::DenseQwen, fused_decode);
+            const auto ref = delta_state(weights, "gdn", inputs, ref_cache, DeltaVariant::DenseQwen, false);
+            check(gdn::decode_calls == hits, "one-row GDN fallback must bypass the fused kernel");
+            check(memcmp_zero(got, ref) &&
+                  memcmp_zero(*got_cache.conv_tail, *ref_cache.conv_tail) &&
+                  memcmp_zero(*got_cache.recurrent, *ref_cache.recurrent),
+                  "one-row GDN fallback must match the stock route");
+        };
+        {
+            ScopedEnv off("VESPERFORGE_GDN_DECODE_FUSED", "0");
+            const precision::Scope routing(precision::testing::context_from_env());
+            check(!gdn::decode_enabled(), "VESPERFORGE_GDN_DECODE_FUSED=0 must disable fused decode");
+            check_fallback(gdn::decode_enabled());
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            check_fallback(true);
+        }
+        for (float poison : {std::numeric_limits<float>::quiet_NaN(),
+                             std::numeric_limits<float>::infinity(),
+                             -std::numeric_limits<float>::infinity()}) {
+            const auto poisoned = mx::slice_update(state, mx::full({1, 1, d, d}, poison, mx::float32),
+                                                   {0, 1, 0, 0}, {1, 2, d, d});
+            const auto got = gdn::decode<true>(
+                qkv, z, gate, gate, history, weight, rate, rate, poisoned, norm, eps);
+            check(memcmp_zero(clean[0], got[0]), "poisoned state must leave conv tail unchanged");
+            for (const auto& [lo, hi] : {std::pair{0, 1}, std::pair{2, hv}}) {
+                check(memcmp_zero(mx::slice(clean[1], {0, lo, 0, 0}, {1, hi, d, d}),
+                                  mx::slice(got[1], {0, lo, 0, 0}, {1, hi, d, d})),
+                      "poisoned head must leave other state heads bitwise unchanged");
+                check(memcmp_zero(mx::slice(clean[2], {0, lo * d}, {1, hi * d}),
+                                  mx::slice(got[2], {0, lo * d}, {1, hi * d})),
+                      "poisoned head must leave other output heads bitwise unchanged");
             }
         }
     }
