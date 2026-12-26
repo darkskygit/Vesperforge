@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -505,6 +506,114 @@ void test_multimax_real_bf16() {
     check(bits_equal(multimax_apply_stock(l_bf, w), multimax_apply(l_bf, w)),
           "multimax bf16 0-ULP stock vs fused");
     std::cout << "PASS MultiMax real BF16 constants (0 ULP stock vs fused)\n";
+}
+
+void test_latent_moe_mxfp4_decode() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    constexpr int width = 2048;
+    Ernie55Config cfg;
+    LatentMoeWeights w;
+    const auto make_bank = [](unsigned seed) {
+        auto packed = mx::random::bits({512, 2048, 256}, mx::random::key(seed));
+        auto scales = mx::random::randint(121, 126, {512, 2048, 64}, mx::uint8, mx::random::key(seed + 1));
+        mx::eval(packed, scales);
+        return Mxfp4ExpertBank3D::make(packed, scales);
+    };
+    w.w1_bank = make_bank(801);
+    w.w2_bank = make_bank(803);
+    w.w3_bank = make_bank(805);
+    const auto w1_storage = w.w1_bank.packed.data_shared_ptr();
+    const auto w3_storage = w.w3_bank.packed.data_shared_ptr();
+    const auto w1_nbytes = w.w1_bank.nbytes();
+    const auto w3_nbytes = w.w3_bank.nbytes();
+    check(w1_storage != w3_storage, "SiTU projections must use independent weight banks");
+    check(latent_moe_situ_params(cfg).size() >= 8, "SiTU params must use device address space");
+
+    const auto make_ids = [](int rows) {
+        // Rotate a small expert set to exercise reuse and preserve the original route order.
+        std::vector<uint32_t> data(rows * 10 + 1);
+        for (int r = 0; r < rows; ++r) {
+            for (int k = 0; k < 10; ++k) {
+                data[1 + r * 10 + k] = (k + r * 3) % 11;
+            }
+        }
+        auto storage = Array(data.data(), {rows * 10 + 1}, mx::uint32);
+        return mx::reshape(mx::slice(storage, {1}, {rows * 10 + 1}), {rows, 10});
+    };
+    const auto run = [&](const Array& z, const Array& ids, bool exact) {
+        std::optional<Array> inverse;
+        Array stock = project_latent_moe_stock(z, ids, w, cfg, exact, inverse);
+        if (inverse) {
+            stock = mx::take(stock, *inverse, 0);
+        }
+        std::optional<Array> fused_inverse;
+        auto fused = project_latent_moe_routes(z, ids, w, cfg, exact, fused_inverse);
+        check(!fused_inverse, "fused projection must preserve route order");
+        check(bits_equal(fused, stock), "SiTU MXFP4 decode must match stock routes at 0 ULP");
+    };
+
+    for (int rows : {1, 2, 4, 8, 16, 32, 64, 128}) {
+        auto storage = make_bf16({rows * width + 2}, static_cast<uint32_t>(820 + rows), 0.5f);
+        auto z = mx::reshape(mx::slice(storage, {2}, {rows * width + 2}), {rows, width});
+        auto ids = make_ids(rows);
+        mx::eval(z, ids);
+        check(z.offset() == 4 && reinterpret_cast<uintptr_t>(z.data<mx::bfloat16_t>()) % 16 == 4 &&
+              ids.offset() == 4 && reinterpret_cast<uintptr_t>(ids.data<uint32_t>()) % 16 == 4,
+              "SiTU MXFP4 inputs must use true 4-byte offset slices");
+        for (bool exact : {false, true}) {
+            const bool expected = exact ? rows != 1 : rows != 8;
+            check(latent_moe_mxfp4_decode_supported(z, ids, w, exact) == expected,
+                  "SiTU MXFP4 decode must use only measured winning rows");
+            if (expected) {
+                run(z, ids, exact);
+            }
+        }
+    }
+
+    const auto ids = make_ids(2);
+    const auto z = make_bf16({2, width}, 857);
+    {
+        const char* previous = std::getenv("VESPERFORGE_ERNIE55_MXFP4_DECODE");
+        const auto restore = previous ? std::optional<std::string>(previous) : std::nullopt;
+        ::setenv("VESPERFORGE_ERNIE55_MXFP4_DECODE", "0", 1);
+        std::optional<Array> inverse;
+        auto fallback = project_latent_moe_routes(z, ids, w, cfg, false, inverse);
+        if (restore) {
+            ::setenv("VESPERFORGE_ERNIE55_MXFP4_DECODE", restore->c_str(), 1);
+        } else {
+            ::unsetenv("VESPERFORGE_ERNIE55_MXFP4_DECODE");
+        }
+        check(inverse.has_value(), "ENV=0 must use sorted MLX projection");
+        std::optional<Array> stock_inverse;
+        check(bits_equal(fallback, project_latent_moe_stock(z, ids, w, cfg, false, stock_inverse)),
+              "ENV=0 must match stock at 0 ULP");
+    }
+    {
+        const auto previous = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        const bool supported = latent_moe_mxfp4_decode_supported(z, ids, w, true);
+        mx::set_default_device(previous);
+        check(!supported, "CPU must use the stock projection");
+    }
+    for (float value : {std::numeric_limits<float>::quiet_NaN(), INFINITY, -INFINITY}) {
+        auto edge = mx::concatenate({mx::full({1, width}, value, mx::bfloat16),
+                                     mx::slice(z, {1, 0}, {2, width})}, 0);
+        std::optional<Array> inverse;
+        auto stock = project_latent_moe_stock(edge, ids, w, cfg, true, inverse);
+        auto fused = project_latent_moe_mxfp4(edge, ids, w, cfg);
+        check(bits_equal(mx::isnan(fused), mx::isnan(stock)) &&
+              bits_equal(mx::isinf(fused), mx::isinf(stock)), "SiTU MXFP4 must preserve nonfinite classifications");
+        check(bits_equal(mx::where(mx::isnan(fused), mx::zeros_like(fused), fused),
+                         mx::where(mx::isnan(stock), mx::zeros_like(stock), stock)),
+              "SiTU MXFP4 must preserve non-NaN bits beside nonfinite inputs");
+    }
+    check(w.w1_bank.packed.data_shared_ptr() == w1_storage &&
+          w.w3_bank.packed.data_shared_ptr() == w3_storage &&
+          w.w1_bank.nbytes() == w1_nbytes && w.w3_bank.nbytes() == w3_nbytes,
+          "SiTU MXFP4 decode must preserve both weight banks");
+    std::cout << "PASS latent MoE MXFP4 decode: route bits, offsets, guards, and nonfinite inputs\n";
 }
 
 void test_latent_moe_mxfp4() {
@@ -3714,6 +3823,7 @@ int main() {
     test_multimax_real_bf16();
     test_multimax_verify_readout();
     test_latent_moe_mxfp4();
+    test_latent_moe_mxfp4_decode();
     test_grouped_wo_a_and_tail_fp8();
     test_fused_spine_and_moe_zero_ulp();
     test_latent_moe_weighted_sum_bits();

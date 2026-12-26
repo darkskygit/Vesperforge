@@ -9,6 +9,7 @@
 // - Dynamically loaded MultiMax piecewise logit calibration
 
 #include "bailing_quant.hpp"
+#include "dsv41_moe_fused.hpp"
 #include "ernie55_types.hpp"
 #include "metal_kernel.hpp"
 #include "text_readout.hpp"
@@ -2639,37 +2640,361 @@ inline Array latent_moe_weighted_sum_rms_norm(Array e_flat_out, const Array& wei
     return mx::fast::rms_norm(routed, norm_weight, eps);
 }
 
-// Full ERNIE 5.5 Latent MoE forward pass returning routed and shared outputs separately
-// so callers can fuse the sum into mhc_post_combine_add2.
-inline std::pair<Array, Array> latent_moe_forward_split(const Array& x,
-                                                        const LatentMoeWeights& w,
-                                                        const Ernie55Config& cfg,
-                                                        bool exact_lanes = true) {
-    const int m = x.shape(0);
-    const int top_k = cfg.num_experts_per_tok;
-    const int n_routes = m * top_k;
-    if (m == 0) {
-        Array empty = mx::zeros({0, cfg.hidden_size}, x.dtype());
-        return {empty, empty};
+namespace moe_fused = vf::dsv41::moe_fused;
+
+inline constexpr char kSituMxfp4Header[] = R"metal(
+inline bfloat ernie55_situ_mxfp4(float gate, float up, const device float* params) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float gf = float(bfloat(gate));
+    const float uf = float(bfloat(up));
+    const float gate_act = (params[0] * metal::precise::tanh(gf * params[1])) * vf_bailing_sigmoid_f32(gf);
+    return bfloat(gate_act * (params[2] * metal::precise::tanh(uf * params[3])));
+}
+)metal";
+
+inline Array project_w13_situ_mxfp4_single(const Array& x,
+                                             const Array& w1_w,
+                                             const Array& w1_s,
+                                             const Array& w3_w,
+                                             const Array& w3_s,
+                                             const Array& sorted_idx,
+                                             const Array& params) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_moe_w13_situ_mxfp4_single",
+        {"x", "w1_w", "w1_s", "w3_w", "w3_s", "sidx", "params"},
+        {"out"},
+        R"metal(
+const int route = int(threadgroup_position_in_grid.z);
+const int lane = route / TOPK;
+const int sg = int(simdgroup_index_in_threadgroup);
+const int lid = int(thread_index_in_simdgroup);
+const int out_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
+if (out_row >= N_OUT) return;
+
+const uint exp_id = sidx[route];
+
+constexpr int ROW_WBYTES = K_IN / 2;
+constexpr int ROW_GROUPS = K_IN / 32;
+const size_t exp_w_off = (size_t(exp_id) * size_t(N_OUT) + size_t(out_row)) * size_t(ROW_WBYTES);
+const size_t exp_g_off = (size_t(exp_id) * size_t(N_OUT) + size_t(out_row)) * size_t(ROW_GROUPS);
+
+const device uint8_t* w1p = (const device uint8_t*)w1_w + exp_w_off + size_t(lid * 8);
+const device uint8_t* s1p = (const device uint8_t*)w1_s + exp_g_off + size_t(lid >> 1);
+const device uint8_t* w3p = (const device uint8_t*)w3_w + exp_w_off + size_t(lid * 8);
+const device uint8_t* s3p = (const device uint8_t*)w3_s + exp_g_off + size_t(lid >> 1);
+const device bfloat* xp = (const device bfloat*)x + size_t(lane) * size_t(K_IN) + size_t(lid * 16);
+
+float acc1[RPS];
+float acc3[RPS];
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    acc1[r] = 0.0f;
+    acc3[r] = 0.0f;
+}
+
+const int valid = min(RPS, N_OUT - out_row);
+for (int k = 0; k < K_IN; k += 512) {
+    const device packed_bfloat4* x4 = (const device packed_bfloat4*)xp;
+    const float4 xv0 = float4(x4[0]);
+    const float4 xv1 = float4(x4[1]);
+    const float4 xv2 = float4(x4[2]);
+    const float4 xv3 = float4(x4[3]);
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        if (r < valid) {
+            const size_t rw_off = size_t(r) * size_t(ROW_WBYTES);
+            const size_t rg_off = size_t(r) * size_t(ROW_GROUPS);
+            const ushort4 gw = as_type<ushort4>(*(const device packed_uint2*)(w1p + rw_off));
+            const ushort4 uw = as_type<ushort4>(*(const device packed_uint2*)(w3p + rw_off));
+            const float gs = dsv41_decode_e8m0(s1p[rg_off]);
+            const float us = dsv41_decode_e8m0(s3p[rg_off]);
+            float g_dot = 0.0f;
+            float u_dot = 0.0f;
+            const float4 xarr[4] = {xv0, xv1, xv2, xv3};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const ushort gq = gw[i];
+                const ushort uq = uw[i];
+                const float4 xf = xarr[i];
+                g_dot += (xf.x * dsv41_decode_fp4_e2m1(uint8_t(gq)) +
+                          xf.y * dsv41_decode_fp4_e2m1(uint8_t(gq >> 4)) +
+                          xf.z * dsv41_decode_fp4_e2m1(uint8_t(gq >> 8)) +
+                          xf.w * dsv41_decode_fp4_e2m1(uint8_t(gq >> 12)));
+                u_dot += (xf.x * dsv41_decode_fp4_e2m1(uint8_t(uq)) +
+                          xf.y * dsv41_decode_fp4_e2m1(uint8_t(uq >> 4)) +
+                          xf.z * dsv41_decode_fp4_e2m1(uint8_t(uq >> 8)) +
+                          xf.w * dsv41_decode_fp4_e2m1(uint8_t(uq >> 12)));
+            }
+            acc1[r] += gs * g_dot;
+            acc3[r] += us * u_dot;
+        }
+    }
+    w1p += 256;
+    s1p += 16;
+    w3p += 256;
+    s3p += 16;
+    xp += 512;
+}
+
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    if (r < valid) {
+        const float g_sum = simd_sum(acc1[r]);
+        const float u_sum = simd_sum(acc3[r]);
+        if (lid == 0) {
+            out[size_t(route) * size_t(N_OUT) + size_t(out_row + r)] =
+                ernie55_situ_mxfp4(g_sum, u_sum, params);
+        }
+    }
+}
+)metal",
+        std::string(moe_fused::kMoeQuantHeader) + vf::bailing::bailing_sigmoid_source + kSituMxfp4Header,
+        true);
+    const int w = x.shape(0);
+    const int k = x.shape(1);
+    const int topk = sorted_idx.shape(1);
+    const int n = w1_w.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const int tg_x = (n + sg * rps - 1) / (sg * rps);
+    const Array x_c = x.flags().row_contiguous ? x : mx::contiguous(x);
+    return kernel(
+        {x_c, w1_w, w1_s, w3_w, w3_s,
+         sorted_idx, params},
+        {{w, topk, 1, n}},
+        {mx::bfloat16},
+        {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(w * topk)},
+        {static_cast<uint32_t>(32 * sg), 1u, 1u},
+        {{"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+inline constexpr const char* kW13SituMxfp4UnionHeader = R"metal(
+template <int K, int N, int TOPK, int RPS, int H>
+inline void ernie55_w13_mxfp4_tile(const device bfloat* x,
+                                 const device uint32_t* w1, const device uint8_t* s1,
+                                 const device uint32_t* w3, const device uint8_t* s3,
+                                 const device uint* hits,
+                                 uint expert, uint col, uint lane, const device float* params,
+                                 device bfloat* out) {
+    constexpr uint V = 16;
+    constexpr uint STEP = 32 * V;
+    constexpr uint W_STRIDE = K / 2;
+    constexpr uint G_STRIDE = K / 32;
+    const size_t row = size_t(expert) * N + col;
+    const size_t word = row * W_STRIDE + lane * 8u;
+    const size_t group = row * G_STRIDE + (lane >> 1);
+    uint routes[H];
+    uint inputs[H];
+    float gate[H][RPS] = {};
+    float up[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = (routes[h] / TOPK) * K + lane * V;
     }
 
-    const bool fast_route = ernie55_fast_route_sort_enabled();
-    MoeRouteOutput route = ernie55_moe_route(x, w, cfg, exact_lanes, /*emit_raw_scores=*/!fast_route);
-    auto [z, sg, su] = w.packed_latent_shared.out_dim != 0
-        ? vf::bailing::project_fp8_parts(x, w.packed_latent_shared,
-              std::array{&w.fc1_latent_proj, &w.shared_w1, &w.shared_w3}, exact_lanes, x.dtype())
-        : std::array{ernie55_linear(x, w.fc1_latent_proj, exact_lanes, x.dtype()),
-                     ernie55_linear(x, w.shared_w1, exact_lanes, x.dtype()),
-                     ernie55_linear(x, w.shared_w3, exact_lanes, x.dtype())};
+    for (uint k = 0; k < K; k += STEP) {
+        bfloat4 xv[H][4];
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            const device packed_bfloat4* x4 = (const device packed_bfloat4*)(x + inputs[h] + k);
+            xv[h][0] = bfloat4(x4[0]);
+            xv[h][1] = bfloat4(x4[1]);
+            xv[h][2] = bfloat4(x4[2]);
+            xv[h][3] = bfloat4(x4[3]);
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const size_t offset = word + (k >> 1) + r * W_STRIDE;
+            const size_t g_off = group + (k >> 5) + r * G_STRIDE;
+            const float gs = dsv41_decode_e8m0(s1[g_off]);
+            const float us = dsv41_decode_e8m0(s3[g_off]);
+            const ushort4 gw = as_type<ushort4>(*(const device packed_uint2*)((const device uint8_t*)w1 + offset));
+            const ushort4 uw = as_type<ushort4>(*(const device packed_uint2*)((const device uint8_t*)w3 + offset));
+            float g_dot[H] = {};
+            float u_dot[H] = {};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const ushort gq = gw[i];
+                const float gd0 = dsv41_decode_fp4_e2m1(uint8_t(gq));
+                const float gd1 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 4));
+                const float gd2 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 8));
+                const float gd3 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 12));
+                const ushort uq = uw[i];
+                const float ud0 = dsv41_decode_fp4_e2m1(uint8_t(uq));
+                const float ud1 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 4));
+                const float ud2 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 8));
+                const float ud3 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 12));
+                #pragma unroll
+                for (uint h = 0; h < H; ++h) {
+                    const float4 xf = float4(xv[h][i]);
+                    g_dot[h] += (xf.x * gd0 + xf.y * gd1 + xf.z * gd2 + xf.w * gd3);
+                    u_dot[h] += (xf.x * ud0 + xf.y * ud1 + xf.z * ud2 + xf.w * ud3);
+                }
+            }
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                gate[h][r] += gs * g_dot[h];
+                up[h][r] += us * u_dot[h];
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float g = simd_sum(gate[h][r]);
+            const float u = simd_sum(up[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * N + col + r] =
+                ernie55_situ_mxfp4(g, u, params);
+        }
+    }
+}
+)metal";
 
+inline Array project_w13_situ_mxfp4_union(const Array& x,
+                                            const Array& w1, const Array& s1,
+                                            const Array& w3, const Array& s3,
+                                            const Array& ids, const Array& table,
+                                            const Array& params) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_moe_w13_mxfp4_union",
+        {"x", "w1", "s1", "w3", "s3", "table", "params"},
+        {"out"}, R"metal(
+const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 4>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+for (; h + 1 < count; h += 2) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 2>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+if (h < count) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 1>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+)metal", std::string(moe_fused::kMoeQuantHeader) + vf::bailing::bailing_sigmoid_source + kSituMxfp4Header + kW13SituMxfp4UnionHeader);
+    const int rows = ids.shape(0);
+    const int topk = ids.shape(1);
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    return kernel({x, w1, s1, w3, s3, table, params},
+                  {{rows, topk, 1, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w1.shape(0))},
+                  {sg * 32, 1, 1},
+                  {{"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"TABLE_STRIDE", moe_fused::kMaxTableStride},
+                   {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array project_w13_situ_mxfp4_union_compact(const Array& x,
+                                                    const Array& w1, const Array& s1,
+                                                    const Array& w3, const Array& s3,
+                                                    const Array& ids, const moe_fused::CompactRouteTable& table,
+                                                    const Array& params) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_moe_w13_mxfp4_union_compact",
+        {"x", "w1", "s1", "w3", "s3", "meta", "route_hits", "params"},
+        {"out"}, R"metal(
+const uint base = threadgroup_position_in_grid.z * 3u;
+const uint count = meta[base];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = meta[base + 1u];
+const device uint* hits = route_hits + meta[base + 2u];
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 4>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+for (; h + 1 < count; h += 2) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 2>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+if (h < count) {
+    ernie55_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 1>(
+        x, w1, s1, w3, s3, hits + h, expert, col, lane, params, out);
+}
+)metal", std::string(moe_fused::kMoeQuantHeader) + vf::bailing::bailing_sigmoid_source + kSituMxfp4Header + kW13SituMxfp4UnionHeader);
+    const int rows = ids.shape(0);
+    const int topk = ids.shape(1);
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    return kernel({x, w1, s1, w3, s3, table.meta, table.hits, params},
+                  {{rows, topk, 1, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, table.meta.shape(0)},
+                  {sg * 32, 1, 1},
+                  {{"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
+
+inline Array latent_moe_situ_params(const Ernie55Config& cfg) {
+    const float beta = cfg.activation_situ_beta;
+    const float linear_beta = cfg.activation_situ_linear_beta;
+    // MLX binds a 1D input with fewer than eight elements in constant address space.
+    const float params[8] = {beta, 1.0f / beta, linear_beta, 1.0f / linear_beta};
+    return Array(params, {8}, mx::float32);
+}
+
+inline Array project_latent_moe_mxfp4(const Array& z, const Array& ids,
+                                      const LatentMoeWeights& w, const Ernie55Config& cfg) {
+    const auto params = latent_moe_situ_params(cfg);
+    const Array input = mx::contiguous(z);
+    const Array experts = mx::contiguous(ids);
+    const auto& g = w.w1_bank;
+    const auto& u = w.w3_bank;
+    const auto& d = w.w2_bank;
+    const int rows = experts.shape(0);
+    const int top_k = experts.shape(1);
+    if (rows == 1) {
+        auto act = project_w13_situ_mxfp4_single(input, g.packed, g.scales, u.packed, u.scales, experts, params);
+        return mx::squeeze(mx::gather_qmm(mx::reshape(act, {top_k, 1, g.out_dim}),
+            d.packed, d.scales, std::nullopt, std::nullopt, mx::reshape(experts, {top_k}),
+            true, d.group_size, d.bits, "mxfp4"), 1);
+    }
+    auto out = [&] {
+        if (rows <= moe_fused::kSmallMaxRows) {
+            auto table = moe_fused::expert_union(experts);
+            auto act = project_w13_situ_mxfp4_union(input, g.packed, g.scales, u.packed, u.scales, experts, table, params);
+            return moe_fused::project_w2_mxfp4_union(act, d.packed, d.scales, table);
+        }
+        auto table = moe_fused::expert_union_compact(experts, g.num_experts);
+        auto act = project_w13_situ_mxfp4_union_compact(input, g.packed, g.scales, u.packed, u.scales, experts, table, params);
+        return moe_fused::project_w2_mxfp4_union_compact(act, d.packed, d.scales, table);
+    }();
+    return mx::reshape(out, {rows * top_k, d.out_dim});
+}
+
+inline Array project_latent_moe_stock(const Array& z, const Array& expert_ids,
+                                      const LatentMoeWeights& w, const Ernie55Config& cfg,
+                                      bool exact_lanes, std::optional<Array>& inverse_order) {
+    const int m = z.shape(0);
+    const int top_k = cfg.num_experts_per_tok;
+    const int n_routes = m * top_k;
     // Keep the row-vector reduction in exact mode. The sorted matrix route may
     // select a different reduction order when an expert receives more rows.
     const bool sorted_matrix = !exact_lanes;
     // Skip route sorting for small exact-row batches where argsort overhead exceeds cache reuse.
     const bool sort_routes = m > 1 && (sorted_matrix || (m >= 4 && ernie55_sort_routes_enabled()));
 
-    Array e_flat = mx::reshape(route.expert_ids, {n_routes});
-    std::optional<Array> inverse_order;
+    Array e_flat = mx::reshape(expert_ids, {n_routes});
     Array route_e = e_flat;
     Array z_routes(0.0f);
     if (sort_routes) {
@@ -2694,23 +3019,82 @@ inline std::pair<Array, Array> latent_moe_forward_split(const Array& x,
         std::nullopt, sorted_matrix && sort_routes);
     Array act_routes = situ_glu(
         g_routes, u_routes, cfg.activation_situ_beta, cfg.activation_situ_linear_beta, z.dtype());
-    Array e_routes = mx::gather_qmm(
+    return mx::squeeze( mx::gather_qmm(
         act_routes, w.w2_bank.packed, w.w2_bank.scales, std::nullopt, std::nullopt,
         route_e, true, w.w2_bank.group_size, w.w2_bank.bits, "mxfp4",
-        std::nullopt, sorted_matrix && sort_routes);
+        std::nullopt, sorted_matrix && sort_routes), 1);
+}
+
+inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
+                                               const LatentMoeWeights& w, bool exact_lanes) {
+    // VESPERFORGE_ERNIE55_MXFP4_DECODE=0 selects the stock projection.
+    const auto* env = std::getenv("VESPERFORGE_ERNIE55_MXFP4_DECODE");
+    if ((env && std::string_view(env) == "0") || mx::default_device() != mx::Device::gpu ||
+        z.ndim() != 2 || z.shape(1) != 2048 || z.dtype() != mx::bfloat16 ||
+        ids.dtype() != mx::uint32 || ids.ndim() != 2 || ids.shape(1) != 10 ||
+        ids.shape(0) != z.shape(0)) {
+        return false;
+    }
+
+    // Only widths with paired wins in both orders enter this path.
+    const int rows = z.shape(0);
+    if (rows != 2 && rows != 4 && rows != 16 && rows != 32 && rows != 64 && rows != 128 &&
+        rows != (exact_lanes ? 8 : 1)) {
+        return false;
+    }
+    const auto supported = [](const Mxfp4ExpertBank3D& bank) {
+        return bank.num_experts == 512 && bank.in_dim == 2048 && bank.out_dim == 2048 &&
+               bank.group_size == 32 && bank.bits == 4 &&
+               bank.packed.flags().row_contiguous && bank.scales.flags().row_contiguous;
+    };
+    return supported(w.w1_bank) && supported(w.w2_bank) && supported(w.w3_bank);
+}
+
+inline Array project_latent_moe_routes(const Array& z, const Array& ids, const LatentMoeWeights& w,
+                                       const Ernie55Config& cfg, bool exact_lanes,
+                                       std::optional<Array>& inverse_order) {
+    return latent_moe_mxfp4_decode_supported(z, ids, w, exact_lanes)
+        ? project_latent_moe_mxfp4(z, ids, w, cfg)
+        : project_latent_moe_stock(z, ids, w, cfg, exact_lanes, inverse_order);
+}
+
+// Full ERNIE 5.5 Latent MoE forward pass returning routed and shared outputs separately
+// so callers can fuse the sum into mhc_post_combine_add2.
+inline std::pair<Array, Array> latent_moe_forward_split(const Array& x,
+                                                        const LatentMoeWeights& w,
+                                                        const Ernie55Config& cfg,
+                                                        bool exact_lanes = true) {
+    const int m = x.shape(0);
+    const int top_k = cfg.num_experts_per_tok;
+    if (m == 0) {
+        Array empty = mx::zeros({0, cfg.hidden_size}, x.dtype());
+        return {empty, empty};
+    }
+
+    const bool fast_route = ernie55_fast_route_sort_enabled();
+    MoeRouteOutput route = ernie55_moe_route(x, w, cfg, exact_lanes, /*emit_raw_scores=*/!fast_route);
+    auto [z, sg, su] = w.packed_latent_shared.out_dim != 0
+        ? vf::bailing::project_fp8_parts(x, w.packed_latent_shared,
+              std::array{&w.fc1_latent_proj, &w.shared_w1, &w.shared_w3}, exact_lanes, x.dtype())
+        : std::array{ernie55_linear(x, w.fc1_latent_proj, exact_lanes, x.dtype()),
+                     ernie55_linear(x, w.shared_w1, exact_lanes, x.dtype()),
+                     ernie55_linear(x, w.shared_w3, exact_lanes, x.dtype())};
+
+    std::optional<Array> inverse_order;
+    Array e_routes = project_latent_moe_routes(z, route.expert_ids, w, cfg, exact_lanes, inverse_order);
 
     Array routed_latent_t(0.0f);
     if (x.dtype() == mx::bfloat16) {
         routed_latent_t = cfg.latent_moe_use_norm
             ? latent_moe_weighted_sum_rms_norm(
-                  mx::squeeze(e_routes, 1), route.weights, {m, top_k, cfg.moe_latent_size},
+                  e_routes, route.weights, {m, top_k, cfg.moe_latent_size},
                   std::nullopt, w.latent_norm, cfg.rms_norm_eps, inverse_order)
             : latent_moe_weighted_sum_bf16(
-                  mx::squeeze(e_routes, 1), route.weights, {m, top_k, cfg.moe_latent_size},
+                  e_routes, route.weights, {m, top_k, cfg.moe_latent_size},
                   std::nullopt, inverse_order);
     } else {
         Array routed_latent = latent_moe_weighted_sum(
-            mx::squeeze(e_routes, 1), route.weights, {m, top_k, cfg.moe_latent_size},
+            e_routes, route.weights, {m, top_k, cfg.moe_latent_size},
             std::nullopt, inverse_order);
         routed_latent_t = mx::astype(routed_latent, x.dtype());
         if (cfg.latent_moe_use_norm) {
