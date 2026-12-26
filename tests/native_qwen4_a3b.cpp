@@ -489,7 +489,7 @@ void prefill_seg_remaining(const Geo& g) {
         int group, gate, down, first, last;
     };
     const int first = g.a3b ? 128 : 205;
-    const std::array cases{
+    const std::array previous{
         BankRange{32, 2, 2, g.a3b ? first : 768, 8192},
         BankRange{32, 2, 4, first, 8192},
         BankRange{32, 3, 3, first, g.a3b ? 3072 : 8192},
@@ -500,6 +500,62 @@ void prefill_seg_remaining(const Geo& g) {
         BankRange{64, 3, 6, first, 8192},
         BankRange{64, 4, 6, first, g.a3b ? 1408 : 2048},
     };
+    std::vector<BankRange> added{
+        BankRange{64, 2, 3, first, 8192},
+        BankRange{128, 2, 2, first, 8192},
+        BankRange{128, 3, 3, first, 8192},
+        BankRange{128, 4, 4, g.a3b ? 512 : 256, g.a3b ? 1536 : 1792},
+        BankRange{128, 5, 5, g.a3b ? 512 : 256, g.a3b ? 1536 : 1792},
+    };
+    if (!g.a3b) {
+        added.push_back(BankRange{32, 6, 6, 1537, 2048});
+        added.push_back(BankRange{32, 8, 8, 1537, 2048});
+    }
+
+    // Fingerprint every measured row from the previous selector, including its tile parameters.
+    constexpr std::array widths{2, 3, 4, 5, 6, 8};
+    uint64_t fingerprint = 14695981039346656037ULL;
+    int anchors = 0;
+    const auto append = [&](int value) {
+        fingerprint = (fingerprint ^ static_cast<uint64_t>(value)) * 1099511628211ULL;
+    };
+    for (const int group : {32, 64, 128}) {
+        for (const int gate : widths) {
+            for (const int down : widths) {
+                const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
+                for (int rows = first; rows <= 8192; ++rows) {
+                    if (std::ranges::any_of(added, [&](const BankRange& range) {
+                            return group == range.group && gate == range.gate && down == range.down &&
+                                   rows >= range.first && rows <= range.last;
+                        })) {
+                        continue;
+                    }
+                    const auto plan = seg::measured_tiles(rows, rows * g.top_k, g.experts, pair);
+                    if (!plan) {
+                        continue;
+                    }
+                    ++anchors;
+                    for (int value : {group, gate, down, rows}) {
+                        append(value);
+                    }
+                    for (const auto& tile : {plan->gate, plan->down}) {
+                        for (int value : {tile.sched, tile.bm, tile.bk, tile.gx, tile.pad}) {
+                            append(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(anchors == (g.a3b ? 82846 : 92483) &&
+          fingerprint == (g.a3b ? 0xc402c09991de6b74ULL : 0xd8aeca5bbb9f6a1aULL),
+          "seg E %d changed prior measured dispatch", g.experts);
+
+    std::vector<BankRange> cases(previous.begin(), previous.end());
+    cases.insert(cases.end(), added.begin(), added.end());
+    const std::vector<uint32_t> signs(g.inner / 32, 0x91538db7u);
+    const vf::oqh::Mask rotation{
+        Array(signs.data(), {g.inner / 32}, mx::uint32), 128, g.inner, signs};
     for (const auto [group, gate, down, lo, hi] : cases) {
         const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
         const auto select = [&](int rows) {
@@ -519,7 +575,7 @@ void prefill_seg_remaining(const Geo& g) {
             const auto tile = (g.a3b == (gate == 2)) ? gp::sb64 : gp::db32;
             CHECK(old && old->gate == tile && old->down == tile,
                   "seg E %d Q%d changed the 4096-row anchor", g.experts, gate);
-        } else {
+        } else if (group != 32 || gate < 4) {
             CHECK(!select(lo - 1), "seg E %d g%d %d+%d took rows below its range", g.experts, group, gate, down);
         }
 
@@ -545,16 +601,24 @@ void prefill_seg_remaining(const Geo& g) {
         CHECK(seg::usage.calls == calls && seg::usage.probes == probes,
               "seg E %d g%d %d+%d repeated prewarm work", g.experts, group, gate, down);
 
+        const auto* mask = group == 64 && gate == 2 && down == 3 ? &rotation : nullptr;
         const std::array rows_to_check{lo, (lo + hi) / 2, long_low ? hi - 1 : hi};
         for (int rows : rows_to_check) {
             const auto x = normal({rows, g.hidden}, 7600 + rows, 1.0f);
             const auto [ids, row_map] = seg_fixture_routes(g, rows);
-            const auto active = seg::reference_gate_up(x, bank->gate, bank->up, ids, row_map, {}, group, gate);
+            auto active = seg::reference_gate_up(x, bank->gate, bank->up, ids, row_map, {}, group, gate);
+            if (mask) {
+                active = vf::oqh::fwht(active, *mask);
+            }
             const auto& d = bank->down;
             const auto stock = mx::gather_qmm(active, d.weight, d.scales, d.biases, std::nullopt,
                                               ids, true, group, down, "affine", std::nullopt, true);
+            const auto selected = seg::passed(rows * g.top_k, g.experts, bank->pair, rows);
+            CHECK(selected && selected->gate == gp::sb64 && selected->down == gp::sb64,
+                  "seg E %d g%d %d+%d rows %d did not qualify the measured tile",
+                  g.experts, group, gate, down, rows);
             const auto prior_calls = seg::usage.calls;
-            const auto result = seg::routed(w, "bank", x, ids, row_map);
+            const auto result = seg::routed(w, "bank", x, ids, row_map, mask);
             CHECK(result && seg::usage.calls == prior_calls + 1 && mismatches(*result, stock) == 0,
                   "seg E %d g%d %d+%d rows %d differs from stock", g.experts, group, gate, down, rows);
         }

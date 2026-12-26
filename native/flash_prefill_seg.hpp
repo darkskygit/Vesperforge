@@ -239,16 +239,26 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
                 }
             }
             if (flash && ((bits == 4 && rows <= 1792) ||
-                          ((bits == 5 || bits == 6 || (bits == 8 && rows >= 768)) && rows <= 1536))) {
+                          (bits == 5 && rows <= 1536) ||
+                          ((bits == 6 || (bits == 8 && rows >= 768)) && rows <= 2048))) {
                 return ss;
             }
         }
         return std::nullopt;
     }
+    if (pair.group == 128 && pair.down_group == 128 && bits == down_bits) {
+        const bool short_rows = qwen ? rows >= 512 && rows <= 1536 : rows >= 256 && rows <= 1792;
+        if (bits == 2 || bits == 3 || ((bits == 4 || bits == 5) && short_rows)) {
+            return ss;
+        }
+    }
     if (pair.group != 64 || pair.down_group != 64) {
         return std::nullopt;
     }
     if (bits != down_bits) {
+        if (bits == 2 && down_bits == 3) {
+            return ss;
+        }
         if (down_bits == 6 && (bits == 3 || (bits == 4 && rows <= (qwen ? 1408 : 2048)))) {
             return ss;
         }
