@@ -437,6 +437,74 @@ int run_dense_tile_routing() {
     return 0;
 }
 
+int run_gguf_tile_routing() {
+    using namespace vf::glm_prefill_moe;
+    static_assert(!measured_gguf_tiles(768, 256, {32, 4}, {32, 6}));
+    static_assert(!measured_gguf_tiles(256, 128, {32, 4}, {32, 6}));
+    static_assert(!measured_gguf_tiles(8192, 288, {64, 3}, {64, 3}));
+    static_assert(!measured_gguf_tiles(8192, 288, {32, 4}, {32, 6}));
+    static_assert(!measured_gguf_tiles(256, 256, {32, 4}, {64, 6}));
+    if (gpu_cores() != 20) {
+        return 0;
+    }
+    const std::string prefix = "switch_mlp.";
+    struct Case {
+        int experts, group, gate_bits, down_bits;
+        std::vector<int> rows;
+    };
+    const Case cases[]{
+        {256, 32, 3, 4, {256, 512, 1024, 2048}},
+        {256, 32, 3, 6, {256, 512, 1024, 2048, 4096}},
+        {256, 32, 4, 6, {256, 512, 1024}},
+        {288, 32, 3, 6, {256, 512, 1024, 2048}},
+        {288, 32, 4, 6, {512, 1024}},
+    };
+    for (const auto& [experts, group, gate_bits, down_bits, rows] : cases) {
+        const vf::Quant gate{group, gate_bits};
+        const vf::Quant down{group, down_bits};
+        std::mt19937 rng(4180u + gate_bits);
+        Weights weights;
+        add_expert_proj(weights, rng, prefix + "gate_proj", experts, gguf_intermediate, hidden, group, gate_bits);
+        add_expert_proj(weights, rng, prefix + "up_proj", experts, gguf_intermediate, hidden, group, gate_bits);
+        add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, gguf_intermediate, group, down_bits);
+        for (const int count : rows) {
+            const auto tile = measured_gguf_tiles(count, experts, gate, down);
+            if (!tile || !seg_available(tile->gate, group, gate_bits) ||
+                !seg_available(tile->down, group, down_bits)) {
+                std::cerr << "GGUF tile prewarm failed for " << experts << ' ' << group << ' '
+                          << gate_bits << '+' << down_bits << " at " << count << " rows\n";
+                return 1;
+            }
+            std::vector<uint32_t> raw_ids(count * active_experts);
+            for (int r = 0; r < count; ++r) {
+                for (int k = 0; k < active_experts; ++k) {
+                    raw_ids[r * active_experts + k] = (r * 53 + k * 37) % experts;
+                }
+            }
+            const auto maps = route_maps(Array(raw_ids.data(), {count, active_experts}, mx::uint32), experts);
+            if (!maps) {
+                return 1;
+            }
+            const auto x = mx::random::uniform(Array(-1.f), Array(1.f), {count, hidden},
+                                                mx::bfloat16, mx::random::key(523));
+            const auto sorted = mx::expand_dims(mx::take(x, maps->row_map, 0), 1);
+            const auto g = weights.expert(sorted, maps->sorted_ids, prefix + "gate_proj", true);
+            const auto u = weights.expert(sorted, maps->sorted_ids, prefix + "up_proj", true);
+            const auto stock = weights.expert(clamped_swiglu_compiled(g, u),
+                                              maps->sorted_ids, prefix + "down_proj", true);
+            const auto before = usage.seg_calls;
+            const auto fused = routed(weights, prefix, x, maps->sorted_ids, maps->row_map);
+            if (!fused || usage.seg_calls != before + 1 || !memcmp_equal(*fused, stock)) {
+                std::cerr << "GGUF tile differs from stock for " << experts << ' ' << group << ' '
+                          << gate_bits << '+' << down_bits << " at " << count << " rows\n";
+                return 1;
+            }
+        }
+        mx::synchronize();
+    }
+    return 0;
+}
+
 int run_quant_matrix() {
     constexpr int rows = 128;
     constexpr int experts = 8;
@@ -1199,7 +1267,7 @@ int main(int argc, char** argv) {
         if (run_weighted_sum_add_tests() != 0) {
             return 1;
         }
-        if (run_measured_tile_routing() != 0) {
+        if (run_measured_tile_routing() != 0 || run_gguf_tile_routing() != 0) {
             return 1;
         }
         if (full && run_dense_tile_routing() != 0) {

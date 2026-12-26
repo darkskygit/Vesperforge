@@ -524,6 +524,58 @@ inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int 
     return std::nullopt;
 }
 
+struct TilesForPair {
+    Plan gate;
+    Plan down;
+};
+
+inline constexpr int gguf_intermediate = 1536;
+
+struct MeasuredGgufTile {
+    int rows;
+    int experts;
+    int group;
+    int gate_bits;
+    int down_bits;
+    TilesForPair tiles;
+};
+
+// These entries cover only measured BF16 GGUF banks on a 20-core GPU.
+inline constexpr std::array measured_gguf_tile_table{
+    MeasuredGgufTile{256, 256, 32, 3, 4, {sb64, sb64}},
+    MeasuredGgufTile{512, 256, 32, 3, 4, {sb64, sb64}},
+    MeasuredGgufTile{1024, 256, 32, 3, 4, {sb64, sb64}},
+    MeasuredGgufTile{2048, 256, 32, 3, 4, {sb64, sb64}},
+    MeasuredGgufTile{256, 256, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{512, 256, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{1024, 256, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{2048, 256, 32, 3, 6, {sb64, db32}},
+    MeasuredGgufTile{4096, 256, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{256, 256, 32, 4, 6, {sb64, sb64}},
+    MeasuredGgufTile{512, 256, 32, 4, 6, {sb64, sb64}},
+    MeasuredGgufTile{1024, 256, 32, 4, 6, {sb64, sb64}},
+    MeasuredGgufTile{256, 288, 32, 3, 6, {db32, db32}},
+    MeasuredGgufTile{512, 288, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{1024, 288, 32, 3, 6, {sb64, db32}},
+    MeasuredGgufTile{2048, 288, 32, 3, 6, {sb64, sb64}},
+    MeasuredGgufTile{512, 288, 32, 4, 6, {sb64, sb64}},
+    MeasuredGgufTile{1024, 288, 32, 4, 6, {sb64, sb64}},
+};
+
+inline constexpr std::optional<TilesForPair> measured_gguf_tiles(
+    int rows, int experts, Quant gate, Quant down) {
+    if (gate.group_size != down.group_size || (gate.group_size == 64 && gate.bits == down.bits)) {
+        return std::nullopt;
+    }
+    for (const auto& cell : measured_gguf_tile_table) {
+        if (cell.rows == rows && cell.experts == experts && cell.group == gate.group_size &&
+            cell.gate_bits == gate.bits && cell.down_bits == down.bits) {
+            return cell.tiles;
+        }
+    }
+    return std::nullopt;
+}
+
 inline int gpu_cores() {
     return mx::is_available(mx::Device::gpu) ? glm_kda_prefill::gpu_core_count() : 0;
 }
@@ -1148,10 +1200,25 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     }
     const auto tuned = measured_geometry ? measured_pair(routes, experts, gq.bits) : std::nullopt;
     const bool legacy_measured_geometry = measured_geometry && tokens.shape(0) <= 4096;
-    if ((gq.bits < 4 || dq.bits < 4) && !legacy_measured_geometry && !tuned) {
+    std::optional<TilesForPair> gguf_tiles;
+    // Rotated down projections use the existing dispatch.
+    if (!down_oqh && n == gguf_intermediate && k == hidden && d.weight.shape(1) == hidden &&
+        tokens.dtype() == mx::bfloat16 && routes == tokens.shape(0) * active_experts &&
+        gpu_cores() == 20) {
+        if (const auto candidate = measured_gguf_tiles(tokens.shape(0), experts, gq, dq);
+            candidate && seg_available(candidate->gate, group, gq.bits) &&
+            ((candidate->gate == candidate->down && gq.bits == dq.bits) ||
+             down_available(candidate->down, dq.group_size, dq.bits))) {
+            gguf_tiles = candidate;
+        }
+    }
+    if ((gq.bits < 4 || dq.bits < 4) && !legacy_measured_geometry && !tuned && !gguf_tiles) {
         return std::nullopt;
     }
-    if (tuned) {
+    if (gguf_tiles) {
+        gate_plan = gguf_tiles->gate;
+        down_plan = gguf_tiles->down;
+    } else if (tuned) {
         if (!gate_up_requested()) {
             return std::nullopt;
         }
@@ -1162,7 +1229,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         }
     }
     // The measured pair needs no request-time parity probe.
-    if (!tuned && !seg_available(gate_plan, group, gq.bits)) {
+    if (!gguf_tiles && !tuned && !seg_available(gate_plan, group, gq.bits)) {
         ++usage.seg_fallbacks;
         return std::nullopt;
     }
@@ -1184,7 +1251,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     if (down_oqh) {
         activated = oqh::fwht(activated, *down_oqh);
     }
-    if ((down_plan != gate_plan || dq.group_size != group || dq.bits != gq.bits) &&
+    if (!gguf_tiles && (down_plan != gate_plan || dq.group_size != group || dq.bits != gq.bits) &&
         !down_available(down_plan, dq.group_size, dq.bits)) {
         ++usage.seg_fallbacks;
         auto down_out = weights.expert(activated, sorted_ids, down, true);
