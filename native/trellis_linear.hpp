@@ -1188,8 +1188,9 @@ inline constexpr auto nax_rows_source = R"metal(
     InputA ta((device half*)xd, Extents(K, rows), Strides{1, K});
     using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
 #endif
+    constexpr int TILE_M = M_CAP > 16 ? 32 : 16;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, 128, false, true, false,
+        TILE_M, 16, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
     auto ct_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
@@ -1472,6 +1473,27 @@ inline std::optional<int> nax_scratch_size_checked(int n, int rows, int splits, 
     return static_cast<int>(body);
 }
 
+// A 32-row device tile pays for split K only when the output blocks underfill the GPU.
+inline int nax_mid_rows_nsplit(const TrellisLinearEntry& tr, int rows) {
+    if (rows <= nax_tile_rows || rows > nax_group_max_rows || !nax_adaptive_nsplit_enabled() ||
+        tr.grouped_words || tr.n <= 0 || tr.n % 128 != 0 || tr.k <= 0 ||
+        tr.rot_in < 128 || tr.rot_in > 8192) {
+        return 1;
+    }
+    const int xg = rotation_group(tr.rot_in);
+    if (xg <= 0 || xg % 128 != 0 || tr.k % xg != 0) return 1;
+    const int cores = std::max(1, vf::device_gpu_cores());
+    const int splits = nax_nsplit_for_target(tr.n, tr.k, xg, tr.rot_in, cores + cores / 2);
+    const int groups = tr.k / xg;
+    const int g_max = (groups + splits - 1) / splits;
+    constexpr size_t stage_bytes = 8u * 128u * 16u;
+    if (stage_bytes + size_t(nax_group_row_bucket(rows)) * 4u * size_t(g_max) > size_t(nax_tg_bytes) ||
+        !nax_scratch_size_checked(tr.n, rows, splits, groups)) {
+        return 1;
+    }
+    return splits;
+}
+
 inline int nax_scratch_size(int n, int rows, int splits, int xgroups) {
     // Per-block XG segment partial sums. Arrival counters live in a separate zeroed uint32 buffer.
     const auto checked = nax_scratch_size_checked(n, rows, splits, xgroups);
@@ -1642,7 +1664,7 @@ inline std::vector<array> nax_rows_tile_nsplit(const TrellisLinearEntry& tr, con
     if (!mx::metal::is_nax_available()) {
         return {dense_decode(tr, x)};
     }
-    const int rows = x.shape(0), m_cap = nax_row_bucket(rows);
+    const int rows = x.shape(0), m_cap = nax_group_row_bucket(rows);
     const int xg = rotation_group(tr.rot_in);
     const int xgroups = tr.k / xg;
     const int blocks = tr.n / 128;
@@ -2168,8 +2190,9 @@ kernel void trellis_nax_paired_swiglu(
 )metal";
             }
             src += R"metal(
+    constexpr int TILE_M = M_CAP > 16 ? 32 : 16;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, 128, false, true, false,
+        TILE_M, 16, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
     auto ct_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
@@ -2420,18 +2443,21 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         tr1.n != tr3.n || tr1.k != tr3.k || tr1.rot_in != tr3.rot_in) {
         return std::nullopt;
     }
-    if (rows > nax_tile_rows) {
-        if (prefill_int8_should_run(tr1) && prefill_int8_should_run(tr3) &&
-            same_input_signs(tr1, tr3)) {
+    const bool mid_rows = rows > nax_tile_rows;
+    if (mid_rows) {
+        const bool int8_gate = prefill_int8_should_run(tr1);
+        const bool int8_up = prefill_int8_should_run(tr3);
+        if (int8_gate || int8_up) {
+            if (!int8_gate || !int8_up || !same_input_signs(tr1, tr3)) return std::nullopt;
             const auto quantized = rotate_quant_g128(tr1, x);
             ++nax_shared_rotate_calls;
             const auto gate = dense_prefill_int8_nax(tr1, quantized, rows);
             const auto up = dense_prefill_int8_nax(tr3, quantized, rows);
             return swiglu_clamped_bf16_pair(gate, up, swiglu_limit);
         }
-        return std::nullopt;
+        if (rows > nax_group_max_rows || tr3.grouped_words) return std::nullopt;
     }
-    if (tr1.code != tr3.code || !nax_rows_supported(tr1)) {
+    if (tr1.code != tr3.code || (!mid_rows && !nax_rows_supported(tr1))) {
         return std::nullopt;
     }
     const bool same_isign = same_input_signs(tr1, tr3);
@@ -2439,7 +2465,8 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         ++nax_paired_swiglu_calls;
         return nax_t6_rows(tr1, x, kr, &tr3, swiglu_limit);
     }
-    const int splits = nax_nsplit(tr1);
+    const int splits = mid_rows ? nax_mid_rows_nsplit(tr1, rows) : nax_nsplit(tr1);
+    if (mid_rows && splits == 1) return std::nullopt;
     const int xg = rotation_group(tr1.rot_in);
     const int xgroups = tr1.k / xg;
     int scratch_size = 1;
@@ -2450,8 +2477,8 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         }
         scratch_size = *half * 2;
     }
-    const bool fused = nax_can_fuse_rotation_nsplit(tr1, rows, splits);
-    const int m_cap = nax_row_bucket(rows);
+    const bool fused = !mid_rows && nax_can_fuse_rotation_nsplit(tr1, rows, splits);
+    const int m_cap = nax_group_row_bucket(rows);
     const auto xc = mx::contiguous(x, false, mx::Device::gpu);
     std::vector<array> inputs;
     if (fused) {
@@ -4105,6 +4132,10 @@ inline array project_linear(const TrellisLinearEntry& tr, const array& x) {
             }
             if (rows > nax_tile_rows && prefill_int8_should_run(tr)) {
                 return dense_prefill_int8_nax(tr, rotate_quant_g128(tr, flat), rows);
+            }
+            if (const int splits = nax_mid_rows_nsplit(tr, rows); splits > 1) {
+                ++nax_rows_calls;
+                return nax_rows_tile_nsplit(tr, flat, splits, rotate(tr, flat))[0];
             }
             if (tile_aligned && (rows > nax_tile_rows || dense_prefill_nax_fallback(tr, rows))) {
                 return dense_prefill_nax(tr, rotate(tr, flat), rows);

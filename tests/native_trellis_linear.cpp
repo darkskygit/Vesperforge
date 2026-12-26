@@ -165,11 +165,15 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
         const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true, false);
         mx::eval(result);
         if (mx::metal::is_nax_available()) {
-            if (rows <= gpu::nax_tile_rows && gpu::nax_rows_supported(tr)) {
-                require(gpu::nax_rows_calls > before_nax_rows,
+            const bool rows_route = (rows <= gpu::nax_tile_rows && gpu::nax_rows_supported(tr)) ||
+                                    gpu::nax_mid_rows_nsplit(tr, rows) > 1;
+            if (rows_route) {
+                require(gpu::nax_rows_calls == before_nax_rows + 1 &&
+                            gpu::nax_prefill_calls == before_nax_prefill,
                         label + " width=" + std::to_string(rows) + " must hit nax_rows");
             } else if (rows > gpu::nax_tile_rows && gpu::prefill_tile_aligned(tr)) {
-                require(gpu::nax_prefill_calls > before_nax_prefill,
+                require(gpu::nax_prefill_calls == before_nax_prefill + 1 &&
+                            gpu::nax_rows_calls == before_nax_rows,
                         label + " width=" + std::to_string(rows) + " must hit dense_prefill_nax");
             }
         } else if (rows > gpu::decode_tile_rows && gpu::prefill_tile_aligned(tr)) {
@@ -2525,9 +2529,14 @@ void test_sibling_group_rows_17_to_31() {
         mx::eval({tr->words, tr->rscale, tr->signs_concat});
     }
 
-    auto set_stack_env = [](const char* val) {
-        if (val) setenv("VESPERFORGE_TRELLIS_SIBLING_STACK", val, 1);
-        else unsetenv("VESPERFORGE_TRELLIS_SIBLING_STACK");
+    ScopedEnv stack("VESPERFORGE_TRELLIS_SIBLING_STACK", "1");
+    ScopedEnv adaptive("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "1");
+    auto sibling_reference = [](std::span<const vf::TrellisLinearEntry* const> entries,
+                                const Array& x) {
+        ScopedEnv unstack("VESPERFORGE_TRELLIS_SIBLING_STACK", "0");
+        ScopedEnv legacy("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT",
+                         x.shape(0) > gpu::nax_tile_rows ? "0" : "1");
+        return gpu::project_siblings(entries, x);
     };
 
     const std::array<const vf::TrellisLinearEntry*, 2> pair{&a0, &a1};
@@ -2551,11 +2560,9 @@ void test_sibling_group_rows_17_to_31() {
         const Array x(bx.data(), {rows, k}, mx::bfloat16);
         mx::eval(x);
 
-        set_stack_env("0");
-        const auto ref_pair = gpu::project_siblings(pair, x);
-        const auto ref_quad = gpu::project_siblings(quad, x);
-        const auto ref_mixed = gpu::project_siblings(mixed, x);
-        set_stack_env("1");
+        const auto ref_pair = sibling_reference(pair, x);
+        const auto ref_quad = sibling_reference(quad, x);
+        const auto ref_mixed = sibling_reference(mixed, x);
 
         const uint64_t g0 = gpu::nax_sibling_group_calls;
         const uint64_t p0 = gpu::nax_prefill_calls;
@@ -2611,19 +2618,64 @@ void test_sibling_group_rows_17_to_31() {
                        {ref_mixed[i].data<Bf>(), ref_mixed[i].size()},
                        "sib_mixed_17_31 M=" + std::to_string(rows) + " i=" + std::to_string(i));
         }
+    }
 
-        // Verify project_linear and project_paired_swiglu keep nax_tile_rows==16 boundary unchanged.
-        if (rows > gpu::nax_tile_rows) {
-            const uint64_t r0 = gpu::nax_rows_calls;
-            const uint64_t sw0 = gpu::nax_paired_swiglu_calls;
-            const uint64_t pf0 = gpu::nax_prefill_calls;
-            (void)gpu::project_linear(a0, x);
-            require(gpu::nax_rows_calls == r0 && gpu::nax_prefill_calls == pf0 + 1u,
-                    "project_linear rows>16 must stay on dense_prefill_nax");
-            const auto sw_opt = gpu::project_paired_swiglu(sw1, sw3, x, 7.0f);
-            require(!sw_opt.has_value() && gpu::nax_paired_swiglu_calls == sw0,
-                    "project_paired_swiglu rows>16 must stay disabled");
+    // Verify the single and paired entry points against the routes selected before split K.
+    auto check_dense = [&](const Array& x, const std::string& label, bool special = false) {
+        const int rows = x.shape(0);
+        const bool split = rows > gpu::nax_tile_rows && rows <= gpu::nax_group_max_rows;
+        const auto stock = [&](const vf::TrellisLinearEntry& tr) {
+            if (rows <= gpu::nax_tile_rows) return gpu::nax_rows(tr, x);
+            return gpu::dense_prefill_nax(tr, gpu::rotate(tr, x), rows);
+        };
+        const Array ref_linear = stock(sw1);
+        const Array ref_pair = gpu::swiglu_clamped_bf16_pair(ref_linear, stock(sw3), 7.0f);
+        const uint64_t linear0 = gpu::nax_rows_calls;
+        const uint64_t paired0 = gpu::nax_paired_swiglu_calls;
+        const uint64_t prefill0 = gpu::nax_prefill_calls;
+        const Array linear = gpu::project_linear(sw1, x);
+        const auto paired = gpu::project_paired_swiglu(sw1, sw3, x, 7.0f);
+        const bool row_tile = rows <= gpu::nax_group_max_rows;
+        require(paired.has_value() == row_tile &&
+                gpu::nax_rows_calls == linear0 + row_tile &&
+                gpu::nax_paired_swiglu_calls == paired0 + row_tile &&
+                gpu::nax_prefill_calls == prefill0 + !row_tile, label + " dispatch");
+        if (split) {
+            require(linear.has_primitive() && std::string_view(linear.primitive().name()) == "TrellisNaxRowsSplit" &&
+                    linear.inputs().size() == 5, label + " device split K");
+            require(paired->has_primitive() && std::string_view(paired->primitive().name()) == "TrellisNaxPairedSwiglu" &&
+                    paired->inputs().size() == 10, label + " device paired split K");
+            const auto& slots = paired->inputs();
+            for (const auto& slot : slots) {
+                require(slot.size() >= 8, label + " paired slot size");
+            }
+            for (const auto& slot : linear.inputs()) {
+                require(slot.size() >= 8, label + " linear slot size");
+            }
+            require(slots[6].id() == slots[8].id() && slots[7].id() == slots[9].id(),
+                    label + " shared device rotation");
         }
+        auto compare = [&](const Array& got, const Array& expected, const std::string& path) {
+            mx::eval(got, expected);
+            equal_bits({got.data<Bf>(), got.size()}, {expected.data<Bf>(), expected.size()}, label + path);
+        };
+        compare(linear, ref_linear, " linear");
+        if (paired) compare(*paired, ref_pair, " paired");
+        if (special) {
+            for (const auto* out : {&linear, &*paired}) {
+                const Bf* data = out->data<Bf>();
+                for (const int r : {0, 1, 16, 17, 23}) {
+                    const Bf* row = data + size_t(r) * sw1.n;
+                    require(std::all_of(row, row + sw1.n, [](Bf v) { return std::isfinite(float(v)); }),
+                            label + " finite row isolation");
+                }
+            }
+        }
+    };
+    for (const int rows : {16, 17, 20, 24, 31, 32}) {
+        std::vector<Bf> host(size_t(rows) * k);
+        for (auto& v : host) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        check_dense(Array(host.data(), {rows, k}, mx::bfloat16), "dense rows=" + std::to_string(rows));
     }
 
     // 2. Non-16B (4B) offset mx::slice view at rows == 24.
@@ -2639,9 +2691,34 @@ void test_sibling_group_rows_17_to_31() {
                 "4B-offset slice must be evaluated row-contiguous view with offset()==4");
         require(reinterpret_cast<std::uintptr_t>(sliced.data<Bf>()) % 16u == 4u,
                 "4B-offset slice data pointer must be 4B mod 16B");
-        set_stack_env("0");
-        const auto ref = gpu::project_siblings(quad, sliced);
-        set_stack_env("1");
+        check_dense(sliced, "dense 4B offset");
+        {
+            ScopedEnv legacy("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", "0");
+            const uint64_t r0 = gpu::nax_rows_calls;
+            const uint64_t sw0 = gpu::nax_paired_swiglu_calls;
+            const uint64_t pf0 = gpu::nax_prefill_calls;
+            const auto out = gpu::project_linear(sw1, sliced);
+            require(!gpu::project_paired_swiglu(sw1, sw3, sliced, 7.0f) &&
+                    gpu::nax_rows_calls == r0 && gpu::nax_paired_swiglu_calls == sw0 &&
+                    gpu::nax_prefill_calls == pf0 + 1, "adaptive ENV=0 dense fallback");
+            const auto ref = gpu::dense_prefill_nax(sw1, gpu::rotate(sw1, sliced), rows);
+            mx::eval(out, ref);
+            equal_bits({out.data<Bf>(), out.size()}, {ref.data<Bf>(), ref.size()}, "adaptive ENV=0 parity");
+        }
+        {
+            ScopedDefaultDevice cpu(mx::Device::cpu);
+            const uint64_t r0 = gpu::nax_rows_calls;
+            const uint64_t sw0 = gpu::nax_paired_swiglu_calls;
+            const uint64_t pf0 = gpu::nax_prefill_calls;
+            const auto out = gpu::project_linear(sw1, sliced);
+            require(!gpu::project_paired_swiglu(sw1, sw3, sliced, 7.0f) &&
+                    gpu::nax_rows_calls == r0 && gpu::nax_paired_swiglu_calls == sw0 &&
+                    gpu::nax_prefill_calls == pf0, "CPU default device dense fallback");
+            const auto ref = gpu::dense_decode(sw1, sliced);
+            mx::eval(out, ref);
+            equal_bits({out.data<Bf>(), out.size()}, {ref.data<Bf>(), ref.size()}, "CPU fallback parity");
+        }
+        const auto ref = sibling_reference(quad, sliced);
         const uint64_t g0 = gpu::nax_sibling_group_calls;
         const auto got = gpu::project_siblings(quad, sliced);
         require(gpu::nax_sibling_group_calls == g0 + 1u, "4B-offset slice rows=24 must stack");
@@ -2676,9 +2753,8 @@ void test_sibling_group_rows_17_to_31() {
         bx[size_t(22) * k + 5] = bf_bits(0x7F80u);
         const Array x(bx.data(), {rows, k}, mx::bfloat16);
         mx::eval(x);
-        set_stack_env("0");
-        const auto ref = gpu::project_siblings(quad, x);
-        set_stack_env("1");
+        check_dense(x, "dense row-isolated special values", true);
+        const auto ref = sibling_reference(quad, x);
         const uint64_t g0 = gpu::nax_sibling_group_calls;
         const auto got = gpu::project_siblings(quad, x);
         require(gpu::nax_sibling_group_calls == g0 + 1u,
@@ -2706,9 +2782,7 @@ void test_sibling_group_rows_17_to_31() {
         for (mx::Dtype dt : {mx::float32, mx::float16}) {
             const Array x = mx::astype(Array(fx.data(), {rows, k}, mx::float32), dt);
             mx::eval(x);
-            set_stack_env("0");
-            const auto ref = gpu::project_siblings(pair, x);
-            set_stack_env("1");
+            const auto ref = sibling_reference(pair, x);
             const uint64_t g0 = gpu::nax_sibling_group_calls;
             const auto got = gpu::project_siblings(pair, x);
             require(gpu::nax_sibling_group_calls == g0 + 1u, "non-default dtype rows=24 must stack");
@@ -2760,9 +2834,7 @@ void test_sibling_group_rows_17_to_31() {
             for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
             const Array x(bx.data(), {rows, k_s1}, mx::bfloat16);
             mx::eval(x);
-            set_stack_env("0");
-            const auto ref = gpu::project_siblings(s1_pair, x);
-            set_stack_env("1");
+            const auto ref = sibling_reference(s1_pair, x);
             const uint64_t g0 = gpu::nax_sibling_group_calls;
             const auto got = gpu::project_siblings(s1_pair, x);
             require(gpu::nax_sibling_group_calls == g0 + 1u,
@@ -2775,7 +2847,7 @@ void test_sibling_group_rows_17_to_31() {
         }
     }
 
-    set_stack_env(nullptr);
+    std::cout << "PASS: dense and paired split K (0-ULP, dispatch, offsets, special values, and fallbacks)\n";
     std::cout << "PASS: sibling group rows=17..31 (boundaries 0/16/17/18/24/31/32, 4B slice, "
                  "row-isolated qNaN/subnormal/-0.0, f32/f16 dtypes, CPU fallback, splits==1 TILE_M==32)\n";
 }
