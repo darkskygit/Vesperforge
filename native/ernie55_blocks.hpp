@@ -1918,6 +1918,7 @@ inline bool ernie55_fast_route_sort_enabled() noexcept {
     return !(env && env[0] == '0' && env[1] == '\0');
 }
 
+inline std::atomic<uint64_t> ernie55_moe_packed_gate_calls{0};
 inline std::atomic<uint64_t> ernie55_moe_route_no_raw_scores_calls{0};
 inline std::atomic<uint64_t> ernie55_fast_route_sort_calls{0};
 
@@ -1935,8 +1936,11 @@ inline auto make_ernie55_moe_route_kernel(bool emit_raw_scores) {
         const size_t base = size_t(row) * E_MAX;
 
         for (uint e = lane; e < E_MAX; e += 32u) {
-            const float sv = vf_bailing_sigmoid_f32(logits0[base + e]) +
-                             vf_bailing_sigmoid_f32(logits1[base + e]);
+            const size_t logit_base = PACKED_LOGITS ? 2u * base : base;
+            const float v0 = logits0[logit_base + e];
+            const float v1 = PACKED_LOGITS ? logits0[logit_base + E_MAX + e]
+                                           : logits1[base + e];
+            const float sv = vf_bailing_sigmoid_f32(v0) + vf_bailing_sigmoid_f32(v1);
 )metal" +
         write_raw +
         R"metal(            s_buf[e] = sv;
@@ -2004,7 +2008,8 @@ inline MoeRouteOutput ernie55_moe_route_from_logits(const Array& logits_0,
                                                     const Array& logits_1,
                                                     const LatentMoeWeights& w,
                                                     const Ernie55Config& cfg,
-                                                    bool emit_raw_scores = true) {
+                                                    bool emit_raw_scores = true,
+                                                    bool packed_logits = false) {
     const int m = logits_0.shape(0);
     const int num_experts = cfg.n_routed_experts;
     const int top_k = cfg.num_experts_per_tok;
@@ -2030,6 +2035,7 @@ inline MoeRouteOutput ernie55_moe_route_from_logits(const Array& logits_0,
         : Array(&cfg.routed_scaling_factor, {1}, mx::float32);
     const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tpl = {
         {"E_MAX", num_experts},
+        {"PACKED_LOGITS", packed_logits},
         {"TOP_K", top_k},
         {"NORM_TOPK", cfg.norm_topk_prob ? 1 : 0},
         {"LEARNABLE_SCALE", cfg.routed_scaling_factor_learnable ? 1 : 0},
@@ -2064,6 +2070,17 @@ inline MoeRouteOutput ernie55_moe_route(const Array& x,
                                         const Ernie55Config& cfg,
                                         bool exact_lanes = true,
                                         bool emit_raw_scores = true) {
+    // From 1024 rows, the NAX split-K decision uses the row count for both
+    // [512, 4096] projections and the packed projection.
+    if (!exact_lanes && x.shape(0) >= 1024 && w.packed_gate.out_dim != 0 &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
+        mx::config::get("MLX_ENABLE_TF32", 1) &&
+        w.packed_gate.out_dim / 2 == cfg.n_routed_experts &&
+        cfg.num_experts_per_tok > 0 && cfg.num_experts_per_tok <= cfg.n_routed_experts) {
+        ernie55_moe_packed_gate_calls.fetch_add(1, std::memory_order_relaxed);
+        Array logits = ernie55_linear(x, w.packed_gate, exact_lanes, mx::float32);
+        return ernie55_moe_route_from_logits(logits, logits, w, cfg, emit_raw_scores, true);
+    }
     Array logits_0 = ernie55_linear(x, w.gate, exact_lanes, mx::float32);
     Array logits_1 = ernie55_linear(x, w.gate_1, exact_lanes, mx::float32);
     return ernie55_moe_route_from_logits(logits_0, logits_1, w, cfg, emit_raw_scores);

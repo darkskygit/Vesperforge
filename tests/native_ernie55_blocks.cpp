@@ -2981,6 +2981,68 @@ Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
     return model;
 }
 
+void test_packed_moe_router() {
+    if (mx::default_device() != mx::Device::gpu) return;
+
+    Ernie55Config cfg;
+    const int e = cfg.n_routed_experts;
+    const int d = cfg.hidden_size;
+    LatentMoeWeights separate;
+    separate.gate = LinearWeight::make_dense(make_bf16({e, d}, 3540, 0.25f));
+    separate.gate_1 = LinearWeight::make_dense(make_bf16({e, d}, 3541, 0.25f));
+    separate.e_score_correction_bias = make_f32({e}, 3542, 0.1f);
+    separate.routed_scaling_factor_param = mx::abs(make_f32({e}, 3543, 1.0f));
+
+    auto packed = separate;
+    {
+        ScopedEnv pack_off("VESPERFORGE_ERNIE55_PACK_MOE_BANKS", "0");
+        packed.pack_router();
+        check(packed.packed_gate.out_dim == 0, "router pack control keeps separate weights");
+    }
+    {
+        ScopedEnv pack_on("VESPERFORGE_ERNIE55_PACK_MOE_BANKS", "1");
+        packed.pack_router();
+    }
+    check(packed.packed_gate.out_dim == 2 * e &&
+          packed.gate.weight.data<uint16_t>() == packed.packed_gate.weight.data<uint16_t>() &&
+          packed.gate_1.weight.data<uint16_t>() ==
+              packed.packed_gate.weight.data<uint16_t>() + e * d &&
+          packed.nbytes() == separate.nbytes(), "router packing replaces equal weight bytes");
+
+    for (int m : {1, 2, 4, 8, 16, 64, 1023, 1024, 2048, 4096}) {
+        auto clean = make_bf16({m, d}, 3544 + m, 0.25f);
+        const std::vector<float> poison = {std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+        auto toxic = mx::slice_update(clean,
+            mx::astype(Array(poison.data(), {1, 3}, mx::float32), mx::bfloat16),
+            {0, 0}, {1, 3});
+        for (bool exact : {true, false}) {
+            if (exact && m > 64) continue;
+            for (bool raw : {true, false}) {
+                const auto before = ernie55_moe_packed_gate_calls.load();
+                auto ref = ernie55_moe_route(toxic, separate, cfg, exact, raw);
+                auto got = ernie55_moe_route(toxic, packed, cfg, exact, raw);
+                const bool fused = !exact && m >= 1024 && mx::metal::is_nax_available() &&
+                    mx::config::get("MLX_ENABLE_TF32", 1);
+                check(ernie55_moe_packed_gate_calls.load() == before + fused,
+                      "MoE router selects the packed prefill projection");
+                check(bits_equal(got.expert_ids, ref.expert_ids) &&
+                      bits_equal(got.weights, ref.weights) &&
+                      bits_equal(got.raw_scores, ref.raw_scores),
+                      "packed router preserves ids, weights and raw scores bitwise");
+                if (m > 1) {
+                    auto healthy = ernie55_moe_route(clean, packed, cfg, exact, raw);
+                    check(bits_equal(slice_rows(got.expert_ids, 1, m),
+                                     slice_rows(healthy.expert_ids, 1, m)) &&
+                          bits_equal(slice_rows(got.weights, 1, m),
+                                     slice_rows(healthy.weights, 1, m)),
+                          "packed router isolates non-finite input across rows");
+                }
+            }
+        }
+    }
+}
+
 void test_stacked_o_dequant_and_prefill_readout_pruning() {
     if (mx::default_device() != mx::Device::gpu) {
         return;
@@ -3655,6 +3717,7 @@ int main() {
     test_mhc_decode_proj_and_rinv_sinkhorn();
     test_mhc_branch_and_contract_norm();
     test_moe_route_no_raw_and_fast_sort_mechanical_gates();
+    test_packed_moe_router();
     test_stacked_o_dequant_and_prefill_readout_pruning();
     test_mhc_post_branch_prefill_bm8();
     mx::synchronize();

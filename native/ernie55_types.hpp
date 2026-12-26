@@ -644,10 +644,17 @@ struct DenseSituMlpWeights {
     }
 };
 
+// Set VESPERFORGE_ERNIE55_PACK_MOE_BANKS=0 to keep separate MoE projections.
+inline bool ernie55_pack_moe_banks_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_PACK_MOE_BANKS");
+    return !value || std::string_view(value) != "0";
+}
+
 // Latent MoE weights for L1..L42 and DSpark draft stages.
 struct LatentMoeWeights {
     LinearWeight gate;                  // BF16 [512, 4096]
     LinearWeight gate_1;                // BF16 [512, 4096]
+    LinearWeight packed_gate;          // BF16 [1024, 4096]
     Array e_score_correction_bias;      // F32 [512]
     Array routed_scaling_factor_param;  // F32 [512]
 
@@ -671,13 +678,39 @@ struct LatentMoeWeights {
           routed_scaling_factor_param(Array(0.0f)),
           latent_norm(Array(0.0f)) {}
 
+    void pack_router() {
+        if (packed_gate.out_dim != 0 || !ernie55_pack_moe_banks_enabled() ||
+            mx::default_device() != mx::Device::gpu ||
+            gate.out_dim != 512 || gate.in_dim != 4096 ||
+            gate.format != WeightFormat::dense || gate_1.format != WeightFormat::dense ||
+            gate.weight.dtype() != mx::bfloat16 || gate.weight.shape() != gate_1.weight.shape() ||
+            gate_1.weight.dtype() != mx::bfloat16) {
+            return;
+        }
+
+        Array joined = mx::concatenate({gate.weight, gate_1.weight}, 0);
+        const int mid = gate.out_dim;
+        const int width = gate.in_dim;
+        // Row slices share the joined buffer and keep the exact decode path.
+        Array first = mx::slice(joined, {0, 0}, {mid, width});
+        Array second = mx::slice(joined, {mid, 0}, {2 * mid, width});
+        mx::eval(joined, first, second);
+        mx::synchronize();
+        packed_gate = LinearWeight::make_dense(joined);
+        gate = LinearWeight::make_dense(first);
+        gate_1 = LinearWeight::make_dense(second);
+    }
+
     void pack_shared_projections() {
         vf::bailing::pack_fp8_parts(packed_latent_shared,
                                     std::array{&fc1_latent_proj, &shared_w1, &shared_w3});
+        pack_router();
     }
 
     size_t nbytes() const {
-        return gate.nbytes() + gate_1.nbytes() +
+        const size_t gate_bytes = packed_gate.out_dim != 0
+            ? packed_gate.nbytes() : gate.nbytes() + gate_1.nbytes();
+        return gate_bytes +
                e_score_correction_bias.nbytes() + routed_scaling_factor_param.nbytes() +
                fc1_latent_proj.nbytes() + fc2_latent_proj.nbytes() + latent_norm.nbytes() +
                w1_bank.nbytes() + w2_bank.nbytes() + w3_bank.nbytes() +
