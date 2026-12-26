@@ -6778,25 +6778,31 @@ void test_nvfp4_decode_union_mechanical_gates() {
     cfg.mlp_up_softcap = 9.0f;
 
     const auto bytes = moe.nbytes();
-    check(!inkling2_nvfp4_decode_union_eligible(moe, 4, 8), "unqualified width must use stock");
+    for (int rows : {0, 3, 4, 6, 7, 9, 17}) {
+        check(!inkling2_nvfp4_decode_union_eligible(moe, rows, 8),
+              "unqualified NVFP4 width must use stock: " + std::to_string(rows));
+    }
     mx::set_default_device(mx::Device::cpu);
     check(!inkling2_nvfp4_decode_union_eligible(moe, 1, 8), "NVFP4 union must use stock on CPU");
     mx::set_default_device(gpu);
 
     pipeline_counter::install();
-    for (const int rows : {1, 2, 8, 16}) {
+    for (const int rows : {1, 2, 5, 8, 10, 11, 12, 13, 14, 15, 16}) {
         auto backing = rand_bf16({rows * 2304 + 2}, rng);
         auto sliced = mx::slice(backing, {2}, {rows * 2304 + 2});
         mx::eval(sliced);
         check(sliced.offset() == 4, "NVFP4 fixture must have a true 4B offset");
         auto x = mx::reshape(sliced, {rows, 2304});
         check(inkling2_nvfp4_decode_union_eligible(moe, rows, 8), "qualified NVFP4 width did not dispatch");
-        auto fused = inkling2_moe_forward(x, moe, cfg, true);
-        ::setenv(env, "0", 1);
-        check(!inkling2_nvfp4_decode_union_eligible(moe, rows, 8), "NVFP4 union ENV=0 must use stock");
-        auto stock = inkling2_moe_forward(x, moe, cfg, true);
-        ::unsetenv(env);
-        check(bits_equal(fused, stock), "NVFP4 union changed BF16 bits at width " + std::to_string(rows));
+        for (const bool exact_lanes : {true, false}) {
+            auto fused = inkling2_moe_forward(x, moe, cfg, exact_lanes);
+            ::setenv(env, "0", 1);
+            check(!inkling2_nvfp4_decode_union_eligible(moe, rows, 8), "NVFP4 union ENV=0 must use stock");
+            auto stock = inkling2_moe_forward(x, moe, cfg, exact_lanes);
+            ::unsetenv(env);
+            check(bits_equal(fused, stock), "NVFP4 union changed BF16 bits at width " + std::to_string(rows) +
+                  (exact_lanes ? " in exact mode" : " in non-exact mode"));
+        }
 
         auto route = inkling2_route_metal(x, moe.gate_weight, moe.gate_bias, 8, cfg.route_scale, true);
         auto table = dsv41::moe_fused::expert_union_compact(mx::reshape(route.expert_ids, {-1}), 128);
@@ -6864,8 +6870,9 @@ void test_mxfp8_decode_union_mechanical_gates() {
     cfg.mlp_gate_softcap = 7.0f;
     cfg.mlp_up_softcap = 9.0f;
 
-    for (int rows : {0, 1, 3, 5, 9, 15, 17}) {
-        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "unqualified MXFP8 width must use stock");
+    for (int rows : {0, 1, 3, 5, 7, 17}) {
+        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8),
+              "unqualified MXFP8 width must use stock: " + std::to_string(rows));
     }
     mx::set_default_device(mx::Device::cpu);
     check(!inkling2_mxfp8_decode_union_eligible(moe, 2, 8), "MXFP8 union must use stock on CPU");
@@ -6891,7 +6898,7 @@ void test_mxfp8_decode_union_mechanical_gates() {
         return std::array<Array, 4>{fused_act, stock_act, fused_y2, stock_y2};
     };
 
-    for (const int rows : {2, 4, 8, 16}) {
+    for (const int rows : {2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
         auto backing = rand_bf16({rows * 2304 + 2}, rng);
         auto x = mx::reshape(mx::slice(backing, {2}, {rows * 2304 + 2}), {rows, 2304});
         mx::eval(x);
@@ -6902,12 +6909,15 @@ void test_mxfp8_decode_union_mechanical_gates() {
         check(bits_equal(fused_act, stock_act), "MXFP8 union changed the W13 activation bits");
         check(bits_equal(fused_y2, stock_y2), "MXFP8 union changed the W2 projection bits");
 
-        auto fused = inkling2_moe_forward(x, moe, cfg, true);
-        ::setenv(env, "0", 1);
-        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "MXFP8 union ENV=0 must use stock");
-        auto stock = inkling2_moe_forward(x, moe, cfg, true);
-        ::unsetenv(env);
-        check(bits_equal(fused, stock), "MXFP8 union changed final bits at width " + std::to_string(rows));
+        for (const bool exact_lanes : {true, false}) {
+            auto fused = inkling2_moe_forward(x, moe, cfg, exact_lanes);
+            ::setenv(env, "0", 1);
+            check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8), "MXFP8 union ENV=0 must use stock");
+            auto stock = inkling2_moe_forward(x, moe, cfg, exact_lanes);
+            ::unsetenv(env);
+            check(bits_equal(fused, stock), "MXFP8 union changed final bits at width " + std::to_string(rows) +
+                  (exact_lanes ? " in exact mode" : " in non-exact mode"));
+        }
         pipeline_counter::take();
         mx::eval(inkling2_moe_forward(x, moe, cfg, true));
         mx::synchronize();

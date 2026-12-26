@@ -826,7 +826,7 @@ inline bool inkling2_nvfp4_decode_union_eligible(const Inkling2MoeWeights& moe,
     const char* env = std::getenv("VESPERFORGE_INKLING2_NVFP4_DECODE_UNION");
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
-           (rows == 1 || rows == 2 || rows == 8 || rows == 16) && top_k == 8 &&
+           (rows == 1 || rows == 2 || rows == 5 || rows == 8 || (rows >= 10 && rows <= 16)) && top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::nvfp4 &&
            moe.w2.format == ExpertQuantFormat::nvfp4 &&
            moe.w13.num_experts == 128 && moe.w2.num_experts == 128 &&
@@ -944,7 +944,7 @@ inline bool inkling2_mxfp8_decode_union_eligible(const Inkling2MoeWeights& moe,
     const char* env = std::getenv("VESPERFORGE_INKLING2_MXFP8_DECODE_UNION");
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
-           (rows == 2 || rows == 4 || rows == 8 || rows == 16) && top_k == 8 &&
+           (rows == 2 || rows == 4 || rows == 6 || (rows >= 8 && rows <= 16)) && top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::mxfp8 &&
            moe.w2.format == ExpertQuantFormat::mxfp8 &&
            moe.w13.num_experts == 128 && moe.w2.num_experts == 128 &&
