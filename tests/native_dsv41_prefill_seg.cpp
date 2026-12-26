@@ -1103,11 +1103,77 @@ void check_grouped_packed_views() {
     std::puts("grouped packed views and nonfinite isolation: 0 ULP");
 }
 
+void check_grouped_dispatch_table() {
+    struct Cell {
+        int group, gate, down;
+        std::array<int, 9> plain_anchors;
+        bool rotated_512;
+        std::array<int, 8> rotated_rows{};
+        std::array<std::pair<int, int>, 7> plain_ranges{};
+    };
+    constexpr std::array cells{
+        Cell{32, 3, 4, {256, 384, 768, 1536}, true, {384, 768, 1024, 1536, 2048, 4096}},
+        Cell{32, 4, 4, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, true,
+             {384, 1024, 1536, 4096, 8192},
+             {{{257, 383}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
+        Cell{32, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, true,
+             {384, 768, 1024, 1536, 2048, 4096, 8192},
+             {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
+        Cell{32, 5, 5, {256, 384, 512, 768, 1024, 1536, 2048, 8192}, true},
+        Cell{32, 6, 6, {256, 384, 512, 768, 1024, 4096}, false},
+        Cell{64, 2, 4, {768, 1024, 1536, 2048}, false, {256, 384, 768}},
+        Cell{64, 3, 4, {256, 512, 768, 1536, 2048, 8192}, true, {768}, {{{513, 767}}}},
+        Cell{64, 3, 6, {256, 1024, 2048}, true, {256, 384, 768, 1024, 1536}},
+        Cell{64, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, true, {256, 384, 4096}, {{{385, 511}}}},
+        Cell{64, 5, 5, {512, 768, 1024, 2048}, true, {256, 384, 768, 1024, 1536, 2048, 8192}},
+        Cell{64, 5, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, true,
+             {256, 384, 768, 1536, 2048, 8192},
+             {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
+        Cell{64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, true, {256, 384, 768, 1024, 2048, 4096, 8192}},
+        Cell{128, 4, 4, {256, 1024, 2048, 8192}, false},
+    };
+    for (const auto& cell : cells) {
+        const seg::Shape shape{hidden, inner, production_experts, cell.gate, 10.0f, cell.group};
+        for (const bool rotated : {false, true}) {
+            std::vector<seg::Plan> expected_plans;
+            for (int rows = 255; rows <= 8193; ++rows) {
+                const bool expected = rotated
+                    ? (rows == 512 && cell.rotated_512) ||
+                          std::find(cell.rotated_rows.begin(), cell.rotated_rows.end(), rows) != cell.rotated_rows.end()
+                    : std::find(cell.plain_anchors.begin(), cell.plain_anchors.end(), rows) != cell.plain_anchors.end()
+                        || std::any_of(cell.plain_ranges.begin(), cell.plain_ranges.end(), [rows](auto range) {
+                               return rows >= range.first && rows <= range.second;
+                           });
+                const auto tile = seg::measured_tile(rows, topk, shape, 20, {cell.group, cell.down}, rotated);
+                require(tile.has_value() == expected, "grouped dispatch changed at an anchor or interval boundary");
+                if (!tile) continue;
+                const auto plan = rows <= 1024 ? seg::gp::sb64 :
+                    (rows <= 2048 ? seg::plan_for_prefill() : seg::plan_for_wide());
+                require(*tile == plan, "grouped dispatch selected a different plan");
+                if (std::find(expected_plans.begin(), expected_plans.end(), plan) == expected_plans.end()) {
+                    expected_plans.push_back(plan);
+                }
+            }
+            const auto warm = seg::measured_prefill_plans(shape, 20, {cell.group, cell.down}, rotated);
+            require(static_cast<size_t>(std::count_if(warm.begin(), warm.end(), [](const auto& plan) {
+                        return plan.has_value();
+                    })) == expected_plans.size(),
+                    "prewarm plan count did not deduplicate row counts");
+            for (const auto plan : expected_plans) {
+                require(std::count(warm.begin(), warm.end(), std::optional{plan}) == 1,
+                        "prewarm missed or repeated a measured plan");
+            }
+        }
+    }
+    std::puts("grouped anchors, measured ranges, and unique prewarm plans");
+}
+
 void check_new_measured_prefill() {
     namespace gp = vf::glm_prefill_moe;
     struct Cell {
         int gs, gate_bits, down_bits, rows;
         bool rotated;
+        float limit = 11.0f;
     };
     constexpr std::array cases{
         Cell{64, 2, 4, 768, false},
@@ -1115,13 +1181,16 @@ void check_new_measured_prefill() {
         Cell{32, 4, 6, 256, false},
         Cell{128, 4, 4, 256, false},
         Cell{64, 3, 4, 512, true},
+        Cell{64, 2, 4, 256, true, 10.0f},
+        Cell{64, 2, 4, 768, true, 10.0f},
+        Cell{64, 5, 5, 8192, true, 10.0f},
+        Cell{64, 4, 6, 448, false, 10.0f},
     };
-    for (const auto [gs, gate_bits, down_bits, rows, rotated] : cases) {
-        constexpr float limit = 11.0f;
+    for (const auto [gs, gate_bits, down_bits, rows, rotated, limit] : cases) {
         const int cores = gp::gpu_cores();
         const seg::Shape shape{hidden, inner, production_experts, gate_bits, limit, gs};
         const seg::DownShape dshape{hidden, inner, production_experts, down_bits, gs};
-        require(!seg::measured_tile(640, topk, shape, 20, {gs, down_bits}, rotated) &&
+        require(!seg::measured_tile(8193, topk, shape, 20, {gs, down_bits}, rotated) &&
                 !seg::measured_tile(rows, topk - 1, shape, 20, {gs, down_bits}, rotated),
                 "unmeasured grouped geometry selected a plan");
         const auto plan = seg::measured_tile(rows, topk, shape, cores, {gs, down_bits}, rotated);
@@ -1140,9 +1209,10 @@ void check_new_measured_prefill() {
         require(seg::down_key(*plan, other_down_group) != down_key, "down qualification key aliases group sizes");
         const auto before_down = seg::down_calls;
         const auto before_sort = gp::usage.route_sort_calls;
+        const auto gate_before = seg::verdicts().find(gate_key);
         setenv(env, "0", 1);
         seg::prewarm(weights, experts_prefix, hidden, limit);
-        require(!seg::verdicts().find(gate_key), "disabled prewarm qualified a gate plan");
+        require(seg::verdicts().find(gate_key) == gate_before, "disabled prewarm changed a gate verdict");
         setenv(env, "1", 1);
         seg::prewarm(weights, experts_prefix, hidden, limit);
         seg::prewarm(weights, experts_prefix, hidden, limit);
@@ -1159,7 +1229,7 @@ void check_new_measured_prefill() {
         require(seg::down_calls == before_down + 1 && same(fused, stock),
                 "grouped measured route or ENV=0 differs from stock");
         if (!seg::legacy_quant({gs, gate_bits}) && !seg::legacy_quant({gs, down_bits})) {
-            constexpr int unmeasured_rows = 640;
+            constexpr int unmeasured_rows = 4097;
             const auto fallback_x = tokens(unmeasured_rows, hidden);
             const auto fallback_sel = routing(unmeasured_rows, production_experts, false, 24);
             const auto fallback = routed(fallback_x, fallback_sel, weights, limit, true);
@@ -1265,6 +1335,7 @@ int main(int argc, char** argv) {
             check_production_prefill_dispatch();
             check_measured_prefill();
             check_grouped_packed_views();
+            check_grouped_dispatch_table();
             check_new_measured_prefill();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();

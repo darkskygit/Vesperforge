@@ -166,25 +166,36 @@ inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Sha
         topk != 6 || shape.group_size != down.group_size) {
         return std::nullopt;
     }
+    struct RowRange {
+        int first, last;
+    };
     struct Pair {
         int group_size, gate_bits, down_bits;
         std::array<int, measured_rows.size()> plain_rows;
         int rotated_row;
+        std::array<int, measured_rows.size() - 1> extra_rotated_rows{};
+        std::array<RowRange, measured_rows.size() - 2> plain_ranges{};
     };
     // Each entry lists the row counts that passed the paired measurements.
     constexpr std::array pairs{
-        Pair{ 32, 3, 4, {256, 384, 768, 1536}, 512},
-        Pair{ 32, 4, 4, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
-        Pair{ 32, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 32, 3, 4, {256, 384, 768, 1536}, 512, {384, 768, 1024, 1536, 2048, 4096}},
+        Pair{ 32, 4, 4, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512,
+             {384, 1024, 1536, 4096, 8192},
+             {{{257, 383}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
+        Pair{ 32, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512,
+             {384, 768, 1024, 1536, 2048, 4096, 8192},
+             {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
         Pair{ 32, 5, 5, {256, 384, 512, 768, 1024, 1536, 2048, 8192}, 512},
         Pair{ 32, 6, 6, {256, 384, 512, 768, 1024, 4096}, 0},
-        Pair{ 64, 2, 4, {768, 1024, 1536, 2048}, 0},
-        Pair{ 64, 3, 4, {256, 512, 768, 1536, 2048, 8192}, 512},
-        Pair{ 64, 3, 6, {256, 1024, 2048}, 512},
-        Pair{ 64, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
-        Pair{ 64, 5, 5, {512, 768, 1024, 2048}, 512},
-        Pair{ 64, 5, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
-        Pair{ 64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 64, 2, 4, {768, 1024, 1536, 2048}, 0, {256, 384, 768}},
+        Pair{ 64, 3, 4, {256, 512, 768, 1536, 2048, 8192}, 512, {768}, {{{513, 767}}}},
+        Pair{ 64, 3, 6, {256, 1024, 2048}, 512, {256, 384, 768, 1024, 1536}},
+        Pair{ 64, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512, {256, 384, 4096}, {{{385, 511}}}},
+        Pair{ 64, 5, 5, {512, 768, 1024, 2048}, 512, {256, 384, 768, 1024, 1536, 2048, 8192}},
+        Pair{ 64, 5, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512,
+             {256, 384, 768, 1536, 2048, 8192},
+             {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
+        Pair{ 64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, 512, {256, 384, 768, 1024, 2048, 4096, 8192}},
         Pair{128, 4, 4, {256, 1024, 2048, 8192}, 0},
     };
     if (rows < measured_rows.front() || rows > measured_rows.back()) {
@@ -193,8 +204,13 @@ inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Sha
     for (const auto& pair : pairs) {
         if (pair.group_size == shape.group_size && pair.gate_bits == shape.bits &&
             pair.down_bits == down.bits) {
-            const bool passed = rotated ? rows == pair.rotated_row :
-                std::find(pair.plain_rows.begin(), pair.plain_rows.end(), rows) != pair.plain_rows.end();
+            const bool passed = rotated
+                ? rows == pair.rotated_row ||
+                      std::find(pair.extra_rotated_rows.begin(), pair.extra_rotated_rows.end(), rows) !=
+                          pair.extra_rotated_rows.end()
+                : std::find(pair.plain_rows.begin(), pair.plain_rows.end(), rows) != pair.plain_rows.end()
+                      || std::any_of(pair.plain_ranges.begin(), pair.plain_ranges.end(),
+                                     [rows](auto range) { return rows >= range.first && rows <= range.last; });
             if (!passed) return std::nullopt;
             if (rows <= 1024) return gp::sb64;
             return rows <= 2048 ? plan_for_prefill() : plan_for_wide();
@@ -566,6 +582,27 @@ inline bool qualify_down(Plan plan, const DownShape& shape) {
     });
 }
 
+inline auto measured_prefill_plans(const Shape& shape, int cores, Quant down, bool rotated) {
+    std::array<std::optional<Plan>, 2 * measured_rows.size() - 2> plans{};
+    auto next = plans.begin();
+    const auto add = [&](int rows) {
+        const auto tile = measured_tile(rows, 6, shape, cores, down, rotated);
+        if (tile && std::find(plans.begin(), next, tile) == next) {
+            *next++ = tile;
+        }
+    };
+    for (const int rows : measured_rows) {
+        add(rows);
+    }
+    if (!rotated) {
+        // The first interior row uses the plan of its whole measured interval.
+        for (size_t i = 0; i + 2 < measured_rows.size(); ++i) {
+            add(measured_rows[i] + 1);
+        }
+    }
+    return plans;
+}
+
 inline void prewarm(const Weights& weights, const std::string& prefix, int hidden, float limit) {
     if (!requested()) {
         return;
@@ -589,8 +626,8 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
         if (d) {
             const int cores = gp::gpu_cores();
             const bool rotated = weights.rotation(prefix) != nullptr;
-            for (const int rows : measured_rows) {
-                if (const auto tile = measured_tile(rows, 6, b->shape, cores, down_quant, rotated)) {
+            for (const auto& tile : measured_prefill_plans(b->shape, cores, down_quant, rotated)) {
+                if (tile) {
                     (void)qualify(*tile, b->shape);
                     (void)qualify_down(*tile, dshape);
                 }
