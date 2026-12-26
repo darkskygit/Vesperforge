@@ -565,14 +565,45 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     }
     const bool exact_lanes = exact_prefill || (rows <= 16);
     const bool exact_mhc = exact_prefill || rows < 16;
+    const bool head_exact = exact_lanes || !full_logits;
+    std::vector<int> readout_rows;
+    bool readout_pruned_empty = false;
+    if (!full_logits) {
+        readout_rows.reserve(lanes.size());
+        if (prune_readout) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const size_t rem_i = (i < remaining_after.size()) ? remaining_after[i] : 0u;
+                if (rem_i == 0u && lanes[i].want_readout) {
+                    readout_rows.push_back(offsets[i + 1] - 1);
+                }
+            }
+            if (!readout_rows.empty() && !head_exact && readout_rows.size() < lanes.size()) {
+                readout_rows.clear();
+                for (size_t i = 1; i < offsets.size(); ++i) readout_rows.push_back(offsets[i] - 1);
+            }
+            readout_pruned_empty = readout_rows.empty();
+        } else {
+            for (size_t i = 1; i < offsets.size(); ++i) readout_rows.push_back(offsets[i] - 1);
+        }
+    }
+    const bool last_layer_captured = capture_targets && !model.layers.empty() &&
+        std::find(cfg.dspark_target_layer_ids.begin(), cfg.dspark_target_layer_ids.end(),
+                  static_cast<int>(model.layers.size() - 1)) != cfg.dspark_target_layer_ids.end();
+    const bool defer_last_combine = !full_logits && !last_layer_captured && !exact_mhc &&
+                                    ernie55_mhc_chain_enabled();
+
     const auto ids = Array(tokens.data(), {rows}, mx::int32);
     auto x = mhc_expand_streams(mx::take(model.embed_tokens, ids, 0), cfg.hc_mult);
+    std::optional<MhcBranch> attn_mix;
     std::vector<std::optional<Array>> captures(cfg.dspark_target_layer_ids.size());
     size_t stage_start = 0;
     for (size_t l = 0; l < model.layers.size(); ++l) {
         const auto& block = model.layers[l];
         const auto& attn = model.attention_configs[l];
-        const auto mix = mhc_branch(x, block.attention_mix, block.attention_norm, cfg, exact_mhc);
+        const auto mix = attn_mix
+            ? std::move(*attn_mix)
+            : mhc_branch(x, block.attention_mix, block.attention_norm, cfg, exact_mhc);
+        attn_mix.reset();
         const auto run_attention = [&]<class State>(const auto& weights, auto cohort) {
             std::vector<State*> states;
             for (const auto& lane : lanes) states.push_back(&std::get<State>(lane.session->layers[l]));
@@ -583,16 +614,63 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 std::get<Ernie55MlaDsaWeights>(block.attention), mla_dsa_forward_cohort)
             : run_attention.template operator()<Ernie55HcaState>(
                 std::get<Ernie55HcaWeights>(block.attention), hca_forward_cohort);
-        x = mhc_post_combine(x, attention, mix.post, mix.comb);
-        const auto mlp_mix = mhc_branch(x, block.mlp_mix, block.mlp_norm, cfg, exact_mhc);
-        if (cfg.is_moe_layer(l)) {
-            auto [routed_y, shared_y] = latent_moe_forward_split(
-                mlp_mix.input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
-            x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
+        auto [x_after_attn, mlp_mix] = mhc_post_branch(
+            x, attention, std::nullopt, mix.post, mix.comb,
+            block.mlp_mix, block.mlp_norm, cfg, exact_mhc);
+        x = std::move(x_after_attn);
+
+        const bool has_next_layer = l + 1 < model.layers.size();
+        if (has_next_layer) {
+            const auto& next_block = model.layers[l + 1];
+            if (cfg.is_moe_layer(l)) {
+                auto [routed_y, shared_y] = latent_moe_forward_split(
+                    mlp_mix.input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
+                auto [x_next, next_mix] = mhc_post_branch(
+                    x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb,
+                    next_block.attention_mix, next_block.attention_norm, cfg, exact_mhc);
+                x = std::move(x_next);
+                attn_mix = std::move(next_mix);
+            } else {
+                const auto mlp = dense_situ_mlp_forward(
+                    mlp_mix.input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
+                auto [x_next, next_mix] = mhc_post_branch(
+                    x, mlp, std::nullopt, mlp_mix.post, mlp_mix.comb,
+                    next_block.attention_mix, next_block.attention_norm, cfg, exact_mhc);
+                x = std::move(x_next);
+                attn_mix = std::move(next_mix);
+            }
+        } else if (defer_last_combine) {
+            if (!readout_pruned_empty) {
+                const Array idx(readout_rows.data(), {static_cast<int>(readout_rows.size())}, mx::int32);
+                const Array x_sel = mx::take(x, idx, 0);
+                Array post_sel = mx::take(mlp_mix.post, idx, 0);
+                if (readout_rows.size() == 1) {
+                    post_sel = mx::concatenate(
+                        {post_sel, mx::zeros({1, cfg.hc_mult}, post_sel.dtype())}, 0);
+                }
+                const Array comb_sel = mx::take(mlp_mix.comb, idx, 0);
+                if (cfg.is_moe_layer(l)) {
+                    auto [routed_y, shared_y] = latent_moe_forward_split(
+                        mlp_mix.input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
+                    x = mhc_post_combine_add2(
+                        x_sel, mx::take(routed_y, idx, 0), mx::take(shared_y, idx, 0),
+                        post_sel, comb_sel);
+                } else {
+                    const auto mlp = dense_situ_mlp_forward(
+                        mlp_mix.input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
+                    x = mhc_post_combine(x_sel, mx::take(mlp, idx, 0), post_sel, comb_sel);
+                }
+            }
         } else {
-            const auto mlp = dense_situ_mlp_forward(
-                mlp_mix.input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
-            x = mhc_post_combine(x, mlp, mlp_mix.post, mlp_mix.comb);
+            if (cfg.is_moe_layer(l)) {
+                auto [routed_y, shared_y] = latent_moe_forward_split(
+                    mlp_mix.input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
+                x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
+            } else {
+                const auto mlp = dense_situ_mlp_forward(
+                    mlp_mix.input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
+                x = mhc_post_combine(x, mlp, mlp_mix.post, mlp_mix.comb);
+            }
         }
         if (capture_targets) {
             for (size_t i = 0; i < captures.size(); ++i) {
@@ -606,9 +684,14 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             }
         }
         const size_t stage_layers = rows >= 64 ? 6 : 8;
-        if ((l + 1) % stage_layers == 0 && l + 1 < model.layers.size()) {
+        if ((l + 1) % stage_layers == 0 && has_next_layer) {
             std::vector<Array> stage;
             stage.push_back(x);
+            if (attn_mix) {
+                stage.push_back(attn_mix->input);
+                stage.push_back(attn_mix->post);
+                stage.push_back(attn_mix->comb);
+            }
             for (const auto& lane : lanes) {
                 for (size_t s = stage_start; s <= l; ++s) {
                     std::visit([&](const auto& state) { state.collect_roots(stage); },
@@ -683,36 +766,21 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         }
     }
 
-    const bool head_exact = exact_lanes || !full_logits;
     if (!full_logits) {
-        std::vector<int> last;
-        last.reserve(lanes.size());
-        if (prune_readout) {
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                const size_t rem_i = (i < remaining_after.size()) ? remaining_after[i] : 0u;
-                if (rem_i == 0u && lanes[i].want_readout) {
-                    last.push_back(offsets[i + 1] - 1);
-                }
-            }
-            if (last.size() < lanes.size()) {
-                detail::prefill_readout_pruned_rows.fetch_add(
-                    static_cast<uint64_t>(lanes.size() - last.size()),
-                    std::memory_order_relaxed);
-            }
-            if (last.empty()) {
-                for (const auto& lane : lanes) {
-                    lane.session->position_ += static_cast<int>(lane.tokens.size());
-                }
-                return mx::zeros({0, model.config.vocab_size}, mx::float32);
-            }
-            if (!head_exact && last.size() < lanes.size()) {
-                last.clear();
-                for (size_t i = 1; i < offsets.size(); ++i) last.push_back(offsets[i] - 1);
-            }
-        } else {
-            for (size_t i = 1; i < offsets.size(); ++i) last.push_back(offsets[i] - 1);
+        if (prune_readout && readout_rows.size() < lanes.size()) {
+            detail::prefill_readout_pruned_rows.fetch_add(
+                static_cast<uint64_t>(lanes.size() - readout_rows.size()),
+                std::memory_order_relaxed);
         }
-        x = mx::take(x, Array(last.data(), {static_cast<int>(last.size())}, mx::int32), 0);
+        if (readout_pruned_empty) {
+            for (const auto& lane : lanes) {
+                lane.session->position_ += static_cast<int>(lane.tokens.size());
+            }
+            return mx::zeros({0, model.config.vocab_size}, mx::float32);
+        }
+        if (!defer_last_combine) {
+            x = mx::take(x, Array(readout_rows.data(), {static_cast<int>(readout_rows.size())}, mx::int32), 0);
+        }
     }
     detail::prefill_lm_head_dispatches.fetch_add(1, std::memory_order_relaxed);
     const auto h = mhc_contract_norm(x, model.contract, model.norm, cfg, std::nullopt, head_exact);

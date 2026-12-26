@@ -2374,11 +2374,13 @@ void test_mhc_branch_and_contract_norm() {
     {
         const std::array before{mhc_proj_exact_dispatches, mhc_branch_dispatches, mhc_contract_norm_dispatches,
                                 mhc_post_combine_add2_dispatches, mhc_rinv_sinkhorn_dispatches,
-                                mhc_bf16_rinv_dispatches};
+                                mhc_bf16_rinv_dispatches, mhc_prefill_bm8_dispatches,
+                                mhc_post_branch_prefill_bm8_dispatches};
         prewarm_mhc_rows(packed, nw, packed_c, nw, cfg);
         check(before == std::array{mhc_proj_exact_dispatches, mhc_branch_dispatches, mhc_contract_norm_dispatches,
                                    mhc_post_combine_add2_dispatches, mhc_rinv_sinkhorn_dispatches,
-                                   mhc_bf16_rinv_dispatches},
+                                   mhc_bf16_rinv_dispatches, mhc_prefill_bm8_dispatches,
+                                   mhc_post_branch_prefill_bm8_dispatches},
               "prewarm_mhc_rows must restore dispatch counters");
     }
     std::cout << "PASS mHC branch and contract norm row kernels match stock\n";
@@ -3302,6 +3304,335 @@ void test_stacked_o_dequant_and_prefill_readout_pruning() {
     std::cout << "PASS stacked o_proj FP8 dequant (-64 MiB Peak) and prefill readout pruning mechanical gates\n";
 }
 
+void test_mhc_post_branch_prefill_bm8() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+
+    auto make_4b_sliced_1d = [](const Array& src, const mx::Shape& shape) -> Array {
+        Array c = mx::contiguous(src);
+        mx::eval(c);
+        const int elem_bytes = static_cast<int>(c.itemsize());
+        check(4 % elem_bytes == 0, "4B slice helper requires itemsize dividing 4");
+        const int pad = 4 / elem_bytes;
+        const int n = static_cast<int>(c.size());
+        Array flat = mx::reshape(c, {n});
+        Array backed = mx::concatenate({mx::zeros({pad}, c.dtype()), flat}, 0);
+        mx::eval(backed);
+        Array sliced = mx::slice(backed, {pad}, {pad + n});
+        Array reshaped = mx::reshape(sliced, shape);
+        mx::eval(reshaped);
+        check(reshaped.offset() == 4u, "4B 1D slice must have offset() == 4u");
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(reshaped.data<uint8_t>());
+        check((addr % 16u) == 4u, "4B 1D slice must have byte_addr % 16 == 4");
+        return reshaped;
+    };
+
+    auto make_mhc_weights = [](int d, uint32_t seed) -> MhcWeights {
+        MhcWeights w;
+        w.mapping_proj = make_f32({4 * d, 24}, seed, 0.05f);
+        w.alpha_pre = Array({0.7f}, {1}, mx::float32);
+        w.alpha_post = Array({1.1f}, {1}, mx::float32);
+        w.alpha_res = Array({0.9f}, {1}, mx::float32);
+        w.bias = make_f32({24}, seed + 1u, 0.3f);
+        std::vector<Array> ev;
+        w.pretranspose(ev);
+        w.bias_f32 = mhc_coefficients(w);
+        ev.push_back(*w.bias_f32);
+        mx::eval(ev);
+        return w;
+    };
+
+    auto check_pb_equal = [](const MhcPostBranch& a, const MhcPostBranch& b, const char* msg) {
+        check(memcmp_equal(a.x, b.x), msg);
+        check(memcmp_equal(a.branch.input, b.branch.input), msg);
+        check(memcmp_equal(a.branch.post, b.branch.post), msg);
+        check(memcmp_equal(a.branch.comb, b.branch.comb), msg);
+    };
+
+    // 1. Boundary row counts (N=16, 17, 2048, 4096) at production D=4096, HAS_Y1=0/1, strict 0-ULP.
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 4096;
+        cfg.hc_mult = 4;
+        cfg.hc_sinkhorn_iters = 20;
+        cfg.hc_eps = 1e-6f;
+        cfg.rms_norm_eps = 1e-6f;
+
+        const MhcWeights w = make_mhc_weights(4096, 9901u);
+        const Array nw = make_bf16({4096}, 9903u, 0.8f);
+        mx::eval(nw);
+        check(mhc_coefficients(w).size() >= 8u && mhc_row_params(cfg).size() >= 8u,
+              "all mhc_post_branch parameter slots must have size() >= 8 for device binding");
+
+        for (const int n : {16, 17, 2048, 4096}) {
+            const Array x = make_bf16({n, 4, 4096}, 9910u + static_cast<uint32_t>(n), 0.5f);
+            const Array y0 = make_bf16({n, 4096}, 9920u + static_cast<uint32_t>(n), 0.4f);
+            const Array y1 = make_bf16({n, 4096}, 9930u + static_cast<uint32_t>(n), 0.4f);
+            const Array post_in = make_f32({n, 4}, 9940u + static_cast<uint32_t>(n), 0.8f);
+            const Array comb_in = make_f32({n, 4, 4}, 9950u + static_cast<uint32_t>(n), 0.3f);
+            mx::eval(x, y0, y1, post_in, comb_in);
+
+            for (const bool has_y1 : {false, true}) {
+                const std::optional<Array> opt_y1 = has_y1 ? std::optional<Array>(y1) : std::nullopt;
+                MhcPostBranch ref{Array(0.0f), {Array(0.0f), Array(0.0f), Array(0.0f)}};
+                {
+                    ScopedEnv off("VESPERFORGE_ERNIE55_MHC_CHAIN", "0");
+                    const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+                    ref = mhc_post_branch(x, y0, opt_y1, post_in, comb_in, w, nw, cfg, false);
+                    mx::eval(ref.x, ref.branch.input, ref.branch.post, ref.branch.comb);
+                    check(mhc_post_branch_prefill_bm8_dispatches == d0,
+                          "VESPERFORGE_ERNIE55_MHC_CHAIN=0 must not dispatch chained kernel");
+                }
+                MhcPostBranch got{Array(0.0f), {Array(0.0f), Array(0.0f), Array(0.0f)}};
+                {
+                    ScopedEnv on("VESPERFORGE_ERNIE55_MHC_CHAIN", "1");
+                    const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+                    got = mhc_post_branch(x, y0, opt_y1, post_in, comb_in, w, nw, cfg, false);
+                    mx::eval(got.x, got.branch.input, got.branch.post, got.branch.comb);
+                    check(mhc_post_branch_prefill_bm8_dispatches == d0 + 1u,
+                          "chained mhc_post_branch must dispatch once");
+                }
+                check_pb_equal(got, ref, "mhc_post_branch_prefill_bm8 0-ULP parity failed");
+            }
+        }
+    }
+
+    // 2. True 1D 4B slice (offset==4u && %16==4) on all tensor slots, HAS_Y1=0/1.
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 128;
+        cfg.hc_mult = 4;
+        cfg.hc_sinkhorn_iters = 20;
+        cfg.hc_eps = 1e-6f;
+        cfg.rms_norm_eps = 1e-6f;
+        const int n = 19;
+
+        MhcWeights w = make_mhc_weights(128, 9961u);
+        w.mapping_proj_t = make_4b_sliced_1d(*w.mapping_proj_t, {24, 512});
+        const Array nw = make_4b_sliced_1d(make_bf16({128}, 9963u, 0.8f), {128});
+        const Array x = make_4b_sliced_1d(make_bf16({n, 4, 128}, 9964u, 0.5f), {n, 4, 128});
+        const Array y0 = make_4b_sliced_1d(make_bf16({n, 128}, 9965u, 0.4f), {n, 128});
+        const Array y1 = make_4b_sliced_1d(make_bf16({n, 128}, 9966u, 0.4f), {n, 128});
+        const Array post_in = make_4b_sliced_1d(make_f32({n, 4}, 9967u, 0.8f), {n, 4});
+        const Array comb_in = make_4b_sliced_1d(make_f32({n, 4, 4}, 9968u, 0.3f), {n, 4, 4});
+
+        for (const bool has_y1 : {false, true}) {
+            const std::optional<Array> opt_y1 = has_y1 ? std::optional<Array>(y1) : std::nullopt;
+            MhcPostBranch ref{Array(0.0f), {Array(0.0f), Array(0.0f), Array(0.0f)}};
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MHC_CHAIN", "0");
+                ref = mhc_post_branch(x, y0, opt_y1, post_in, comb_in, w, nw, cfg, false);
+                mx::eval(ref.x, ref.branch.input, ref.branch.post, ref.branch.comb);
+            }
+            const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+            auto got = mhc_post_branch(x, y0, opt_y1, post_in, comb_in, w, nw, cfg, false);
+            mx::eval(got.x, got.branch.input, got.branch.post, got.branch.comb);
+            check(mhc_post_branch_prefill_bm8_dispatches == d0 + 1u,
+                  "4B-sliced mhc_post_branch must dispatch");
+            check_pb_equal(got, ref, "mhc_post_branch 4B-sliced 0-ULP parity failed");
+        }
+    }
+
+    // 3. Cross-row qNaN / +-Inf / -0.0f isolation inside BM=8 tiles (HAS_Y1=0/1).
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 128;
+        cfg.hc_mult = 4;
+        cfg.hc_sinkhorn_iters = 20;
+        cfg.hc_eps = 1e-6f;
+        cfg.rms_norm_eps = 1e-6f;
+        const int n = 19;
+        const MhcWeights w = make_mhc_weights(128, 9971u);
+        const Array nw = make_bf16({128}, 9973u, 0.8f);
+        const Array post_in = make_f32({n, 4}, 9974u, 0.8f);
+        const Array comb_in = make_f32({n, 4, 4}, 9975u, 0.3f);
+
+        const float qnan = std::bit_cast<float>(0x7fc01234u);
+        const float pos_inf = std::bit_cast<float>(0x7f800000u);
+        const float neg_inf = std::bit_cast<float>(0xff800000u);
+
+        std::vector<uint16_t> clean_x(static_cast<size_t>(n) * 4 * 128);
+        std::vector<uint16_t> clean_y0(static_cast<size_t>(n) * 128);
+        std::vector<uint16_t> clean_y1(static_cast<size_t>(n) * 128);
+        for (size_t i = 0; i < clean_x.size(); ++i) {
+            const float v = 0.0625f * static_cast<float>(static_cast<int>(i % 13) - 6);
+            clean_x[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        }
+        for (size_t i = 0; i < clean_y0.size(); ++i) {
+            const float v0 = 0.0625f * static_cast<float>(static_cast<int>(i % 9) - 4);
+            const float v1 = 0.0625f * static_cast<float>(static_cast<int>(i % 7) - 3);
+            clean_y0[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(v0) >> 16);
+            clean_y1[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(v1) >> 16);
+        }
+        auto poison_x = clean_x;
+        auto poison_y0 = clean_y0;
+        auto poison_y1 = clean_y1;
+        auto put_x = [&](int r, int s, int c, float v) {
+            poison_x[(static_cast<size_t>(r) * 4u + static_cast<size_t>(s)) * 128u + c] =
+                static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        };
+        auto put_y = [](std::vector<uint16_t>& buf, int r, int c, float v) {
+            buf[static_cast<size_t>(r) * 128u + c] =
+                static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        };
+        // Poison rows 1, 5 (tile 0), 9 (tile 1), 17 (tail tile 2) with qNaN, +Inf, -Inf, -0.0f.
+        put_x(1, 0, 0, qnan);
+        put_x(5, 2, 7, pos_inf);
+        put_y(poison_y0, 9, 3, neg_inf);
+        for (int s = 0; s < 4; ++s) {
+            for (int c = 0; c < 128; ++c) put_x(17, s, c, -0.0f);
+        }
+        for (int c = 0; c < 128; ++c) {
+            put_y(poison_y0, 17, c, -0.0f);
+            put_y(poison_y1, 17, c, -0.0f);
+        }
+
+        const Array xc = mx::view(Array(clean_x.data(), {n, 4, 128}, mx::uint16), mx::bfloat16);
+        const Array xp = mx::view(Array(poison_x.data(), {n, 4, 128}, mx::uint16), mx::bfloat16);
+        const Array y0c = mx::view(Array(clean_y0.data(), {n, 128}, mx::uint16), mx::bfloat16);
+        const Array y0p = mx::view(Array(poison_y0.data(), {n, 128}, mx::uint16), mx::bfloat16);
+        const Array y1c = mx::view(Array(clean_y1.data(), {n, 128}, mx::uint16), mx::bfloat16);
+        const Array y1p = mx::view(Array(poison_y1.data(), {n, 128}, mx::uint16), mx::bfloat16);
+        mx::eval(xc, xp, y0c, y0p, y1c, y1p, nw, post_in, comb_in);
+
+        for (const bool has_y1 : {false, true}) {
+            const std::optional<Array> opt_c = has_y1 ? std::optional<Array>(y1c) : std::nullopt;
+            const std::optional<Array> opt_p = has_y1 ? std::optional<Array>(y1p) : std::nullopt;
+            auto clean_on = mhc_post_branch(xc, y0c, opt_c, post_in, comb_in, w, nw, cfg, false);
+            auto poison_on = mhc_post_branch(xp, y0p, opt_p, post_in, comb_in, w, nw, cfg, false);
+            mx::eval(clean_on.x, clean_on.branch.input, clean_on.branch.post, clean_on.branch.comb,
+                     poison_on.x, poison_on.branch.input, poison_on.branch.post, poison_on.branch.comb);
+
+            MhcPostBranch poison_off{Array(0.0f), {Array(0.0f), Array(0.0f), Array(0.0f)}};
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MHC_CHAIN", "0");
+                poison_off = mhc_post_branch(xp, y0p, opt_p, post_in, comb_in, w, nw, cfg, false);
+                mx::eval(poison_off.x, poison_off.branch.input, poison_off.branch.post, poison_off.branch.comb);
+            }
+            check_pb_equal(poison_on, poison_off, "mhc_post_branch special-value 0-ULP parity failed");
+
+            for (int r = 0; r < n; ++r) {
+                if (r == 1 || r == 5 || r == 9 || r == 17) continue;
+                check(memcmp_equal(slice_rows(clean_on.x, r, r + 1), slice_rows(poison_on.x, r, r + 1)),
+                      "mhc_post_branch must isolate NaN/Inf/-0.0f across rows in x_out");
+                check(memcmp_equal(slice_rows(clean_on.branch.input, r, r + 1),
+                                   slice_rows(poison_on.branch.input, r, r + 1)),
+                      "mhc_post_branch must isolate NaN/Inf/-0.0f across rows in branch_out");
+                check(memcmp_equal(slice_rows(clean_on.branch.post, r, r + 1),
+                                   slice_rows(poison_on.branch.post, r, r + 1)),
+                      "mhc_post_branch must isolate NaN/Inf/-0.0f across rows in post_out");
+                check(memcmp_equal(slice_rows(clean_on.branch.comb, r, r + 1),
+                                   slice_rows(poison_on.branch.comb, r, r + 1)),
+                      "mhc_post_branch must isolate NaN/Inf/-0.0f across rows in comb_out");
+            }
+        }
+    }
+
+    // 4. Fallbacks: VESPERFORGE_ERNIE55_FUSED_OPS=0, exact_lanes=true, N=15, CPU device.
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 128;
+        cfg.hc_mult = 4;
+        cfg.hc_sinkhorn_iters = 20;
+        cfg.hc_eps = 1e-6f;
+        cfg.rms_norm_eps = 1e-6f;
+        const MhcWeights w = make_mhc_weights(128, 9981u);
+        const Array nw = make_bf16({128}, 9983u, 0.8f);
+        const Array x16 = make_bf16({16, 4, 128}, 9984u, 0.5f);
+        const Array y16 = make_bf16({16, 128}, 9985u, 0.4f);
+        const Array p16 = make_f32({16, 4}, 9986u, 0.8f);
+        const Array c16 = make_f32({16, 4, 4}, 9987u, 0.3f);
+        const Array x15 = make_bf16({15, 4, 128}, 9988u, 0.5f);
+        const Array y15 = make_bf16({15, 128}, 9989u, 0.4f);
+        const Array p15 = make_f32({15, 4}, 9990u, 0.8f);
+        const Array c15 = make_f32({15, 4, 4}, 9991u, 0.3f);
+        mx::eval(nw, x16, y16, p16, c16, x15, y15, p15, c15);
+
+        const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            auto r = mhc_post_branch(x16, y16, std::nullopt, p16, c16, w, nw, cfg, false);
+            mx::eval(r.x, r.branch.input, r.branch.post, r.branch.comb);
+        }
+        {
+            auto r = mhc_post_branch(x16, y16, std::nullopt, p16, c16, w, nw, cfg, true);
+            mx::eval(r.x, r.branch.input, r.branch.post, r.branch.comb);
+        }
+        {
+            auto r = mhc_post_branch(x15, y15, std::nullopt, p15, c15, w, nw, cfg, false);
+            mx::eval(r.x, r.branch.input, r.branch.post, r.branch.comb);
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            auto r = mhc_post_branch(x16, y16, std::nullopt, p16, c16, w, nw, cfg, false);
+            mx::eval(r.x, r.branch.input, r.branch.post, r.branch.comb);
+        }
+        check(mhc_post_branch_prefill_bm8_dispatches == d0,
+              "ENV=0 / exact_lanes / N<16 / CPU fallbacks must not dispatch chained mHC kernel");
+    }
+
+    // 5. End-to-end production prefill 0-ULP (full_logits=false/true + cohort pruning) and prewarm counter.
+    {
+        const uint64_t d_before_load = mhc_post_branch_prefill_bm8_dispatches;
+        Ernie55Model model = make_tiny_ernie55_model_for_readout_test(2500);
+        check(mhc_post_branch_prefill_bm8_dispatches == d_before_load,
+              "finish_weights prewarm must not leak mhc_post_branch_prefill_bm8_dispatches");
+
+        std::vector<int32_t> toks(24);
+        for (int i = 0; i < 24; ++i) toks[static_cast<size_t>(i)] = (17 + i * 5) % 96;
+        const uint64_t expected_sites = static_cast<uint64_t>(2 * model.layers.size() - 1);
+
+        for (const bool full_logits : {false, true}) {
+            Ernie55Session s_off(model), s_on(model);
+            Array logits_off(0.0f), logits_on(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MHC_CHAIN", "0");
+                const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+                logits_off = forward_prefill(model, s_off, toks, vf::precision::exact, full_logits, false);
+                mx::eval(logits_off);
+                check(mhc_post_branch_prefill_bm8_dispatches == d0,
+                      "prefill with VESPERFORGE_ERNIE55_MHC_CHAIN=0 must dispatch 0 chained kernels");
+            }
+            {
+                ScopedEnv on("VESPERFORGE_ERNIE55_MHC_CHAIN", "1");
+                const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+                logits_on = forward_prefill(model, s_on, toks, vf::precision::exact, full_logits, false);
+                mx::eval(logits_on);
+                check(mhc_post_branch_prefill_bm8_dispatches == d0 + expected_sites,
+                      "prefill must dispatch 2*layers - 1 chained mhc_post_branch sites");
+            }
+            check(memcmp_equal(logits_on, logits_off),
+                  "end-to-end prefill with chained mHC must be 0-ULP bit-identical");
+        }
+
+        // Cohort prefill with want_readout=false (exercises readout_pruned_empty + defer_last_combine).
+        {
+            Ernie55Session s0_off(model), s1_off(model), s0_on(model), s1_on(model);
+            const std::array<PrefillLane, 2> lanes_off{{{&s0_off, toks, false}, {&s1_off, toks, true}}};
+            const std::array<PrefillLane, 2> lanes_on{{{&s0_on, toks, false}, {&s1_on, toks, true}}};
+            Array lo_off(0.0f), lo_on(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_MHC_CHAIN", "0");
+                lo_off = forward_prefill_cohort(model, lanes_off, vf::precision::exact, false, false);
+                mx::eval(lo_off);
+            }
+            {
+                ScopedEnv on("VESPERFORGE_ERNIE55_MHC_CHAIN", "1");
+                const uint64_t d0 = mhc_post_branch_prefill_bm8_dispatches;
+                lo_on = forward_prefill_cohort(model, lanes_on, vf::precision::exact, false, false);
+                mx::eval(lo_on);
+                check(mhc_post_branch_prefill_bm8_dispatches == d0 + expected_sites,
+                      "cohort prefill must dispatch 2*layers - 1 chained mhc_post_branch sites");
+            }
+            check(memcmp_equal(lo_on, lo_off),
+                  "cohort prefill with chained mHC and readout pruning must be 0-ULP bit-identical");
+        }
+    }
+
+    std::cout << "PASS mHC chained post_branch_prefill_bm8 0-ULP and end-to-end prefill gates\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3325,6 +3656,7 @@ int main() {
     test_mhc_branch_and_contract_norm();
     test_moe_route_no_raw_and_fast_sort_mechanical_gates();
     test_stacked_o_dequant_and_prefill_readout_pruning();
+    test_mhc_post_branch_prefill_bm8();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

@@ -1231,6 +1231,346 @@ inline Array mhc_post_combine_add2(const Array& x_streams,
     return out;
 }
 
+// Default enabled; set VESPERFORGE_ERNIE55_MHC_CHAIN=0 to disable chained prefill mHC.
+inline bool ernie55_mhc_chain_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_MHC_CHAIN");
+    return (env == nullptr || std::string_view(env) != "0") && ernie55_fused_ops_enabled();
+}
+
+inline thread_local uint64_t mhc_post_branch_prefill_bm8_dispatches = 0;
+
+// Output of a chained post-combine and next mHC branch site.
+struct MhcPostBranch {
+    Array x;          // [N, hc_mult, hidden_size]
+    MhcBranch branch; // next site's {input [N, D], post [N, hc_mult], comb [N, hc_mult, hc_mult]}
+};
+
+inline bool mhc_post_branch_prefill_supported(const Array& x_streams,
+                                              const Array& y0,
+                                              const std::optional<Array>& y1,
+                                              const Array& post_in,
+                                              const Array& comb_in,
+                                              const MhcWeights& next_w,
+                                              const Array& next_norm_weight,
+                                              const Ernie55Config& cfg,
+                                              bool exact_lanes) {
+    if (exact_lanes || !ernie55_mhc_chain_enabled() || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if (cfg.hc_mult != 4 || cfg.hidden_size < 8 || cfg.hidden_size > 4096 ||
+        (cfg.hidden_size % 4) != 0) {
+        return false;
+    }
+    const int n = x_streams.ndim() == 3 ? x_streams.shape(0) : 0;
+    const int d = cfg.hidden_size;
+    const int k_dim = cfg.mhc_flat_dim();
+    if (n < 16 || n > (INT32_MAX / 256) * 8) return false;
+    if (x_streams.dtype() != mx::bfloat16 || x_streams.shape(1) != 4 || x_streams.shape(2) != d) {
+        return false;
+    }
+    if (y0.ndim() != 2 || y0.dtype() != mx::bfloat16 || y0.shape(0) != n || y0.shape(1) != d) {
+        return false;
+    }
+    if (y1) {
+        if (y1->ndim() != 2 || y1->dtype() != mx::bfloat16 ||
+            y1->shape(0) != n || y1->shape(1) != d) {
+            return false;
+        }
+    }
+    if (post_in.ndim() != 2 || post_in.shape(0) < n || post_in.shape(1) != 4) return false;
+    if (comb_in.ndim() != 3 || comb_in.shape(0) != n || comb_in.shape(1) != 4 ||
+        comb_in.shape(2) != 4) {
+        return false;
+    }
+    if (!next_w.mapping_proj_t || next_w.mapping_proj_t->ndim() != 2 ||
+        next_w.mapping_proj_t->dtype() != mx::float32 ||
+        next_w.mapping_proj_t->shape(0) != 24 || next_w.mapping_proj_t->shape(1) != k_dim) {
+        return false;
+    }
+    if (next_norm_weight.ndim() != 1 || next_norm_weight.dtype() != mx::bfloat16 ||
+        next_norm_weight.shape(0) != d) {
+        return false;
+    }
+    return true;
+}
+
+// Fuse mhc_post_combine[_add2], mhc_compute_mixes_prefill_bm8 and mhc_pre_norm into one
+// 256-thread Metal pass over BM=8 rows, preserving exact 0-ULP parity with the 3-kernel path.
+inline MhcPostBranch mhc_post_branch_prefill_bm8(const Array& x_streams,
+                                                 const Array& y0,
+                                                 const std::optional<Array>& y1,
+                                                 const Array& post_in,
+                                                 const Array& comb_in,
+                                                 const MhcWeights& next_w,
+                                                 const Array& next_norm_weight,
+                                                 const Ernie55Config& cfg) {
+    constexpr int kBm = 8;
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_post_branch_prefill_bm8",
+        {"x", "y0", "y1", "post_in", "comb_in", "weight", "nw", "coef", "params"},
+        {"x_out", "branch_out", "post_out", "comb_out"},
+        std::string(R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row0 = threadgroup_position_in_grid.x * BM;
+        const uint n_rows = uint(x_shape[0]);
+        const size_t d = size_t(x_shape[2]);
+        const size_t width = size_t(HC) * d;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint active_rows = (row0 < n_rows) ? min(uint(BM), n_rows - row0) : 0u;
+        if (active_rows == 0u) return;
+
+        // Stage 1: 256T cooperative post_combine[_add2] for BM=8 rows (1 SG per row).
+        if (sg < active_rows) {
+            const size_t row = size_t(row0 + sg);
+            const size_t c_base = row * size_t(HC) * size_t(HC);
+            const size_t p_base = row * size_t(HC);
+            float cm[HC * HC];
+            float pv[HC];
+            #pragma unroll
+            for (uint j = 0u; j < HC; ++j) {
+                pv[j] = post_in[p_base + size_t(j)];
+                #pragma unroll
+                for (uint i = 0u; i < HC; ++i) {
+                    cm[i * HC + j] = comb_in[c_base + size_t(i) * size_t(HC) + size_t(j)];
+                }
+            }
+            const size_t x_row_base = row * width;
+            const size_t y_row_base = row * d;
+            for (size_t col = size_t(lane) * 4u; col < d; col += 128u) {
+                const size_t x_base = x_row_base + col;
+                float4 xv[HC];
+                #pragma unroll
+                for (uint i = 0u; i < HC; ++i) {
+                    xv[i] = vf_ernie_read_quad(x + x_base + size_t(i) * d);
+                }
+                float4 yv;
+                if constexpr (HAS_Y1 != 0) {
+                    const float4 r0 = vf_ernie_read_quad(y0 + y_row_base + col);
+                    const float4 r1 = vf_ernie_read_quad(y1 + y_row_base + col);
+                    const float4 sum = r0 + r1;
+                    yv = float4(
+                        float(static_cast<bfloat16_t>(sum.x)),
+                        float(static_cast<bfloat16_t>(sum.y)),
+                        float(static_cast<bfloat16_t>(sum.z)),
+                        float(static_cast<bfloat16_t>(sum.w)));
+                } else {
+                    yv = vf_ernie_read_quad(y0 + y_row_base + col);
+                }
+                #pragma unroll
+                for (uint j = 0u; j < HC; ++j) {
+                    float4 res = float4(0.0f);
+                    #pragma unroll
+                    for (uint i = 0u; i < HC; ++i) {
+                        res += cm[i * HC + j] * xv[i];
+                    }
+                    vf_ernie_write_quad(x_out + x_base + size_t(j) * d, res + pv[j] * yv);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+
+        // Stage 2: bm8 projection, sum_sq and SIMD Sinkhorn.
+        threadgroup float proj[BM][MIX_HC];
+        threadgroup float sum_sq[BM];
+        threadgroup float pre_s[BM][HC];
+        float acc[BM][3];
+        float sq[BM];
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            sq[m] = 0.0f;
+            acc[m][0] = 0.0f;
+            acc[m][1] = 0.0f;
+            acc[m][2] = 0.0f;
+        }
+
+        const device bfloat16_t* inputs[BM];
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            inputs[m] = x_out + size_t(min(row0 + m, n_rows - 1u)) * width;
+        }
+        const device float* w0 = weight + size_t(sg + 0u) * width;
+        const device float* w1 = weight + size_t(sg + 8u) * width;
+        const device float* w2 = weight + size_t(sg + 16u) * width;
+
+        for (size_t k = size_t(lane) * 4u; k < width; k += 128u) {
+            const float4 wv0 = vf_ernie_read_quad(w0 + k);
+            const float4 wv1 = vf_ernie_read_quad(w1 + k);
+            const float4 wv2 = vf_ernie_read_quad(w2 + k);
+            #pragma unroll
+            for (uint m = 0u; m < BM; ++m) {
+                const float4 v = vf_ernie_read_quad(inputs[m] + k);
+                if (sg == 0u) {
+                    sq[m] += v.x * v.x;
+                    sq[m] += v.y * v.y;
+                    sq[m] += v.z * v.z;
+                    sq[m] += v.w * v.w;
+                }
+                acc[m][0] += v.x * wv0.x;
+                acc[m][0] += v.y * wv0.y;
+                acc[m][0] += v.z * wv0.z;
+                acc[m][0] += v.w * wv0.w;
+
+                acc[m][1] += v.x * wv1.x;
+                acc[m][1] += v.y * wv1.y;
+                acc[m][1] += v.z * wv1.z;
+                acc[m][1] += v.w * wv1.w;
+
+                acc[m][2] += v.x * wv2.x;
+                acc[m][2] += v.y * wv2.y;
+                acc[m][2] += v.z * wv2.z;
+                acc[m][2] += v.w * wv2.w;
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            if (m < active_rows) {
+                #pragma unroll
+                for (uint j = 0u; j < 3u; ++j) {
+                    const float total = simd_sum(acc[m][j]);
+                    if (lane == 0u) proj[m][sg + j * 8u] = total;
+                }
+                if (sg == 0u) {
+                    const float total = simd_sum(sq[m]);
+                    if (lane == 0u) sum_sq[m] = total;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < active_rows) {
+            const size_t row = size_t(row0 + sg);
+            const float eps = params[0];
+            const float r = 1.0f / (sqrt(sum_sq[sg] / float(width)) + eps);
+            const float ap = coef[24];
+            const float aq = coef[25];
+            const float ar = coef[26];
+            const device float* bias = coef;
+            const threadgroup float* m = proj[sg];
+            device float* post_t = post_out + row * HC;
+            device float* comb_t = comb_out + row * (HC * HC);
+        )metal") + kMhcSinkhornSimdBody + R"metal(
+            if (lane < 4u) pre_s[sg][lane] = (1.0f / (1.0f + exp(-term))) + eps;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Stage 3: mhc_pre_norm reduction tree using pre_s from threadgroup memory.
+        threadgroup float sg_sums[2][32];
+        const float rms_eps = params[1];
+        const uint needed = uint(d / 4u);
+        const uint n_sgs = (needed + 31u) / 32u;
+        for (uint m = 0u; m < active_rows; ++m) {
+            const uint buf = m & 1u;
+            const size_t row = size_t(row0 + m);
+            const size_t x_row_base = row * width;
+            const float p0 = pre_s[m][0];
+            const float p1 = pre_s[m][1];
+            const float p2 = pre_s[m][2];
+            const float p3 = pre_s[m][3];
+            ushort4 u_bf16[4];
+            #pragma unroll
+            for (uint v = 0u; v < 4u; ++v) {
+                const uint vsg = sg + v * 8u;
+                if (vsg < n_sgs) {
+                    const size_t col = size_t(vsg * 32u + lane) * 4u;
+                    float sq_v = 0.0f;
+                    if (col < d) {
+                        const size_t x_base = x_row_base + col;
+                        float4 acc_u = float4(0.0f);
+                        acc_u += p0 * vf_ernie_read_quad(x_out + x_base + 0u * d);
+                        acc_u += p1 * vf_ernie_read_quad(x_out + x_base + 1u * d);
+                        acc_u += p2 * vf_ernie_read_quad(x_out + x_base + 2u * d);
+                        acc_u += p3 * vf_ernie_read_quad(x_out + x_base + 3u * d);
+                        u_bf16[v] = ushort4(
+                            as_type<ushort>(static_cast<bfloat16_t>(acc_u.x)),
+                            as_type<ushort>(static_cast<bfloat16_t>(acc_u.y)),
+                            as_type<ushort>(static_cast<bfloat16_t>(acc_u.z)),
+                            as_type<ushort>(static_cast<bfloat16_t>(acc_u.w)));
+                        const float4 uc = as_type<float4>(uint4(u_bf16[v]) << 16);
+                        sq_v = metal::fma(uc.x, uc.x, sq_v);
+                        sq_v = metal::fma(uc.y, uc.y, sq_v);
+                        sq_v = metal::fma(uc.z, uc.z, sq_v);
+                        sq_v = metal::fma(uc.w, uc.w, sq_v);
+                    }
+                    sq_v = simd_sum(sq_v);
+                    if (lane == 0u) sg_sums[buf][vsg] = sq_v;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const float total_sq = simd_sum((lane < n_sgs) ? sg_sums[buf][lane] : 0.0f);
+                if (lane == 0u) sg_sums[buf][0] = metal::precise::rsqrt(total_sq / float(d) + rms_eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv = sg_sums[buf][0];
+            const size_t out_row_base = row * d;
+            #pragma unroll
+            for (uint v = 0u; v < 4u; ++v) {
+                const uint vsg = sg + v * 8u;
+                if (vsg < n_sgs) {
+                    const size_t col = size_t(vsg * 32u + lane) * 4u;
+                    if (col < d) {
+                        const float4 uc = as_type<float4>(uint4(u_bf16[v]) << 16);
+                        vf_ernie_write_t4(
+                            branch_out + out_row_base + col,
+                            static_cast<bfloat16_t>(uc.x * inv) * nw[col + 0u],
+                            static_cast<bfloat16_t>(uc.y * inv) * nw[col + 1u],
+                            static_cast<bfloat16_t>(uc.z * inv) * nw[col + 2u],
+                            static_cast<bfloat16_t>(uc.w * inv) * nw[col + 3u]);
+                    }
+                }
+            }
+        }
+        )metal",
+        kErnieQuadIoHeader, true);
+
+    const auto ensure_rc = [](const Array& a) -> Array {
+        return a.flags().row_contiguous ? a : mx::contiguous(a);
+    };
+    const int n = x_streams.shape(0);
+    const int d = x_streams.shape(2);
+    const int n_tgs = (n + kBm - 1) / kBm;
+    const Array xc = ensure_rc(x_streams);
+    const Array y0c = ensure_rc(y0);
+    const Array y1c = y1 ? ensure_rc(*y1) : y0c;
+    const Array pf = ensure_rc(post_in.dtype() == mx::float32 ? post_in : mx::astype(post_in, mx::float32));
+    const Array cf = ensure_rc(comb_in.dtype() == mx::float32 ? comb_in : mx::astype(comb_in, mx::float32));
+    const Array wc = ensure_rc(*next_w.mapping_proj_t);
+    const Array nwc = ensure_rc(next_norm_weight);
+    auto res = kernel(
+        {xc, y0c, y1c, pf, cf, wc, nwc, mhc_coefficients(next_w), mhc_row_params(cfg)},
+        {{n, 4, d}, {n, d}, {n, 4}, {n, 4, 4}},
+        {mx::bfloat16, mx::bfloat16, mx::float32, mx::float32},
+        {n_tgs * 256, 1, 1}, {256, 1, 1},
+        {{"HC", 4}, {"MIX_HC", 24}, {"ITERS", cfg.hc_sinkhorn_iters}, {"BM", kBm},
+         {"HAS_Y1", y1.has_value() ? 1 : 0}},
+        std::nullopt, false, {});
+    ++mhc_post_branch_prefill_bm8_dispatches;
+    return {res[0], {res[1], res[2], res[3]}};
+}
+
+// Chained post-combine and next mHC branch with stock fallback.
+inline MhcPostBranch mhc_post_branch(const Array& x_streams,
+                                     const Array& y0,
+                                     const std::optional<Array>& y1,
+                                     const Array& post_in,
+                                     const Array& comb_in,
+                                     const MhcWeights& next_w,
+                                     const Array& next_norm_weight,
+                                     const Ernie55Config& cfg,
+                                     bool exact_lanes = true) {
+    if (mhc_post_branch_prefill_supported(
+            x_streams, y0, y1, post_in, comb_in, next_w, next_norm_weight, cfg, exact_lanes)) {
+        return mhc_post_branch_prefill_bm8(
+            x_streams, y0, y1, post_in, comb_in, next_w, next_norm_weight, cfg);
+    }
+    Array x_next = y1
+        ? mhc_post_combine_add2(x_streams, y0, *y1, post_in, comb_in)
+        : mhc_post_combine(x_streams, y0, post_in, comb_in);
+    MhcBranch next_branch = mhc_branch(x_next, next_w, next_norm_weight, cfg, exact_lanes);
+    return {std::move(x_next), std::move(next_branch)};
+}
+
 // Terminal mhc_contract stream weights:
 //   s = sigmoid(scale * (flatten(X) @ fn) / denom + base) + hc_eps
 // Supports eps_outside_sqrt = true (denom = sqrt(mean(v^2)) + rms_norm_eps)
@@ -1345,6 +1685,8 @@ struct KeepMhcDispatchCounters {
     const uint64_t add2 = mhc_post_combine_add2_dispatches;
     const uint64_t rinv = mhc_bf16_rinv_dispatches;
     const uint64_t sinkhorn = mhc_rinv_sinkhorn_dispatches;
+    const uint64_t prefill_bm8 = mhc_prefill_bm8_dispatches;
+    const uint64_t post_branch_bm8 = mhc_post_branch_prefill_bm8_dispatches;
     ~KeepMhcDispatchCounters() {
         mhc_proj_exact_dispatches = projection;
         mhc_branch_dispatches = branch;
@@ -1352,6 +1694,8 @@ struct KeepMhcDispatchCounters {
         mhc_post_combine_add2_dispatches = add2;
         mhc_bf16_rinv_dispatches = rinv;
         mhc_rinv_sinkhorn_dispatches = sinkhorn;
+        mhc_prefill_bm8_dispatches = prefill_bm8;
+        mhc_post_branch_prefill_bm8_dispatches = post_branch_bm8;
     }
 };
 
@@ -1367,6 +1711,17 @@ inline void prewarm_mhc_rows(const MhcWeights& mix, const Array& norm_weight, co
         const Array next = mhc_post_combine(x, branch.input, branch.post, branch.comb);
         mx::eval(next, mhc_post_combine_add2(next, branch.input, branch.input, branch.post, branch.comb),
                  mhc_contract_norm(next, contract, final_norm_weight, cfg));
+    }
+    if (ernie55_mhc_chain_enabled() && cfg.hc_mult == 4 && cfg.hidden_size >= 8 &&
+        cfg.hidden_size <= 4096 && (cfg.hidden_size % 4) == 0 && mix.mapping_proj_t) {
+        const Array x16 = mx::zeros({16, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16);
+        const Array y16 = mx::zeros({16, cfg.hidden_size}, mx::bfloat16);
+        const Array p16 = mx::zeros({16, cfg.hc_mult}, mx::float32);
+        const Array c16 = mx::zeros({16, cfg.hc_mult, cfg.hc_mult}, mx::float32);
+        const auto pb0 = mhc_post_branch(x16, y16, std::nullopt, p16, c16, mix, norm_weight, cfg, false);
+        const auto pb1 = mhc_post_branch(x16, y16, y16, p16, c16, mix, norm_weight, cfg, false);
+        mx::eval(pb0.x, pb0.branch.input, pb0.branch.post, pb0.branch.comb,
+                 pb1.x, pb1.branch.input, pb1.branch.post, pb1.branch.comb);
     }
 }
 
