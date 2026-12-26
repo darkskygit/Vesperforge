@@ -7,6 +7,7 @@
 // - Fused bfloat2 interleaved (gate, up) + w13_alpha + uncapped-g Softcapped SwiGLU kernel
 // - w2_alpha fused into routing weights with zero extra memory traffic
 
+#include "dsv41_moe_fused.hpp"
 #include "inkling2_fused.hpp"
 #include "inkling2_load.hpp"
 #include "metal_kernel.hpp"
@@ -728,6 +729,120 @@ inline Array inkling2_moe_wsum_decode_metal(const Array& y2,
         {{"USE_ALPHA", w2_alpha.has_value()}}, std::nullopt, false, {})[0];
 }
 
+// Decode uses the same 8-value lanes and 256-value blocks as MLX gather_qmv.
+// Share each packed weight load across two hits without combining their reductions.
+inline Array inkling2_nvfp4_union_projection(
+    const Array& x, const ExpertBank& bank,
+    const dsv41::moe_fused::CompactRouteTable& routes, int rows, bool w13,
+    float gate_cap = 1.0f, float up_cap = 1.0f) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_nvfp4_union", {"x", "w", "s", "alpha", "meta", "hits", "caps"}, {"out"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint col = thread_position_in_grid.x / 32;
+        const uint slot = thread_position_in_grid.z;
+        const uint count = meta[3 * slot];
+        if (!count) return;
+        const uint expert = meta[3 * slot + 1];
+        const uint offset = meta[3 * slot + 2];
+        const uint r0 = expert * N + 2 * col;
+        const float a = W13 ? alpha[expert] : 1.0f;
+        for (uint h = 0; h < count; h += 2) {
+            const uint route[2] = {hits[offset + h], hits[offset + min(h + 1, count - 1)]};
+            float acc[2][2] = {};
+            for (uint k = lane * 8; k < K; k += 256) {
+                float xv[2][8];
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    const uint row = W13 ? route[j] / 8 : route[j];
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) xv[j][i] = float(x[row * K + k + i]);
+                }
+                #pragma unroll
+                for (uint r = 0; r < 2; ++r) {
+                    const uint wr = r0 + r;
+                    const uint packed = w[wr * (K / 8) + k / 8];
+                    const float scale = inkling2_e4m3(s[wr * (K / 16) + k / 16]);
+                    float q[8];
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i)
+                        q[i] = dsv41_decode_fp4_e2m1(uchar(packed >> (4 * i)));
+                    #pragma unroll
+                    for (uint j = 0; j < 2; ++j) {
+                        const float dot0 = xv[j][0] * q[0] + xv[j][1] * q[1] +
+                                           xv[j][2] * q[2] + xv[j][3] * q[3];
+                        const float dot1 = xv[j][4] * q[4] + xv[j][5] * q[5] +
+                                           xv[j][6] * q[6] + xv[j][7] * q[7];
+                        // Match the separate scale multiply and lane accumulation in MLX.
+                        {
+                            #pragma clang fp contract(off)
+                            acc[j][r] += scale * (dot0 + dot1);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                const bfloat left = bfloat(simd_sum(acc[j][0]));
+                const bfloat right = bfloat(simd_sum(acc[j][1]));
+                if (lane == 0 && h + j < count) {
+                    if constexpr (W13) {
+                        const float g = float(left) * a;
+                        const float u = float(right) * a;
+                        const float sig = 1.0f / (1.0f + exp(-g));
+                        const float gc = caps[0];
+                        const float uc = caps[1];
+                        out[route[j] * (N / 2) + col] = bfloat(
+                            (gc * tanh(clamp(g / gc, -20.0f, 20.0f))) * sig *
+                            (uc * tanh(clamp(u / uc, -20.0f, 20.0f))));
+                    } else {
+                        out[route[j] * N + col * 2] = left;
+                        out[route[j] * N + col * 2 + 1] = right;
+                    }
+                }
+            }
+        }
+        )metal",
+        std::string(dsv41::moe_fused::kMoeQuantHeader) + R"metal(
+        inline float inkling2_e4m3(uchar bits) {
+            const uint magnitude = bits & 127;
+            const uint sign = uint(bits & 128) << 8;
+            const uint half_bits = magnitude == 127 ? 0x7f80u : magnitude << 7;
+            return float(as_type<half>(ushort(sign | half_bits)) * 256.0h);
+        }
+        )metal");
+    const float caps[] = {gate_cap, up_cap};
+    return kernel({x, bank.weight_u32, bank.scales_u8, bank.alpha, routes.meta, routes.hits,
+                   Array(caps, {2}, mx::float32)},
+                  {{rows, 8, w13 ? bank.out_dim / 2 : bank.out_dim}}, {mx::bfloat16},
+                  {bank.out_dim * 16, 1, routes.meta.shape(0)}, {128, 1, 1},
+                  {{"K", bank.in_dim}, {"N", bank.out_dim}, {"W13", w13}},
+                  std::nullopt, false, {})[0];
+}
+
+// VESPERFORGE_INKLING2_NVFP4_DECODE_UNION=0 uses stock gathered projections.
+inline bool inkling2_nvfp4_decode_union_eligible(const Inkling2MoeWeights& moe,
+                                                  int rows, int top_k) {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_NVFP4_DECODE_UNION");
+    return !(env && env[0] == '0' && env[1] == '\0') &&
+           mx::default_device() == mx::Device::gpu &&
+           (rows == 1 || rows == 2 || rows == 8 || rows == 16) && top_k == 8 &&
+           moe.w13.format == ExpertQuantFormat::nvfp4 &&
+           moe.w2.format == ExpertQuantFormat::nvfp4 &&
+           moe.w13.num_experts == 128 && moe.w2.num_experts == 128 &&
+           moe.w13.in_dim == 2304 && moe.w13.out_dim == 2304 &&
+           moe.w2.in_dim == 1152 && moe.w2.out_dim == 2304;
+}
+
+inline Array inkling2_nvfp4_decode_union(const Array& x, const Inkling2MoeWeights& moe,
+                                        const Inkling2Config& cfg, const RouterOutput& route) {
+    const auto table = dsv41::moe_fused::expert_union_compact(mx::reshape(route.expert_ids, {-1}), 128);
+    const int rows = x.shape(0);
+    auto act = inkling2_nvfp4_union_projection(x, moe.w13, table, rows, true,
+                                              cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+    return inkling2_nvfp4_union_projection(act, moe.w2, table, rows, false);
+}
+
 // Complete Inkling-2 MoE layer forward (without mlp_sconv, applied by caller per lane).
 inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeights& moe,
                                   const Inkling2Config& cfg, bool exact_lanes) {
@@ -775,6 +890,8 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
             ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
         return inkling2_reduce_sorted_routes_with_inverse(
             y2_sorted, sr.inverse, route.weights, route.expert_ids, alpha);
+    } else if (inkling2_nvfp4_decode_union_eligible(moe, t_len, top_k)) {
+        y2 = inkling2_nvfp4_decode_union(h_mlp_norm, moe, cfg, route);
     } else {
         // w13: [T, 1, 1, D] x [E, 2I, D] -> [T, K, 1, 2I] -> [T, K, 2I].
         Array x_in = mx::reshape(h_mlp_norm, {t_len, 1, 1, d_model});

@@ -6746,6 +6746,91 @@ void test_cohort_mtp_spans_and_batch_mechanical_gates() {
     std::cout << "PASS: cohort_mtp_spans_and_batch_mechanical_gates\n";
 }
 
+void test_nvfp4_decode_union_mechanical_gates() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    constexpr const char* env = "VESPERFORGE_INKLING2_NVFP4_DECODE_UNION";
+    const char* previous_env = std::getenv(env);
+    const std::optional<std::string> saved = previous_env
+        ? std::optional<std::string>(previous_env) : std::nullopt;
+    ::unsetenv(env);
+    const auto gpu = mx::default_device();
+    std::mt19937 rng(184);
+    Inkling2MoeWeights moe;
+    auto tile_bank = [&](int in) {
+        auto b = make_nvfp4_bank(2, 2304, in, rng, false);
+        b.weight_u32 = mx::contiguous(mx::tile(b.weight_u32, {64, 1, 1}));
+        b.scales_u8 = mx::contiguous(mx::tile(b.scales_u8, {64, 1, 1}));
+        b.alpha = mx::contiguous(mx::tile(b.alpha, {64}));
+        b.num_experts = 128;
+        mx::eval({b.weight_u32, b.scales_u8, b.alpha});
+        return b;
+    };
+    moe.w13 = tile_bank(2304);
+    moe.w2 = tile_bank(1152);
+    moe.gate_weight = rand_bf16({128, 2304}, rng, 0.1f);
+    moe.gate_bias = rand_f32({128}, rng, 0.1f);
+    Inkling2Config cfg{};
+    cfg.n_routed_experts = 128;
+    cfg.hidden_size = 2304;
+    cfg.num_experts_per_tok = 8;
+    cfg.route_scale = 8.0f;
+    cfg.mlp_gate_softcap = 7.0f;
+    cfg.mlp_up_softcap = 9.0f;
+
+    const auto bytes = moe.nbytes();
+    check(!inkling2_nvfp4_decode_union_eligible(moe, 4, 8), "unqualified width must use stock");
+    mx::set_default_device(mx::Device::cpu);
+    check(!inkling2_nvfp4_decode_union_eligible(moe, 1, 8), "NVFP4 union must use stock on CPU");
+    mx::set_default_device(gpu);
+
+    pipeline_counter::install();
+    for (const int rows : {1, 2, 8, 16}) {
+        auto backing = rand_bf16({rows * 2304 + 2}, rng);
+        auto sliced = mx::slice(backing, {2}, {rows * 2304 + 2});
+        mx::eval(sliced);
+        check(sliced.offset() == 4, "NVFP4 fixture must have a true 4B offset");
+        auto x = mx::reshape(sliced, {rows, 2304});
+        check(inkling2_nvfp4_decode_union_eligible(moe, rows, 8), "qualified NVFP4 width did not dispatch");
+        auto fused = inkling2_moe_forward(x, moe, cfg, true);
+        ::setenv(env, "0", 1);
+        check(!inkling2_nvfp4_decode_union_eligible(moe, rows, 8), "NVFP4 union ENV=0 must use stock");
+        auto stock = inkling2_moe_forward(x, moe, cfg, true);
+        ::unsetenv(env);
+        check(bits_equal(fused, stock), "NVFP4 union changed BF16 bits at width " + std::to_string(rows));
+
+        auto route = inkling2_route_metal(x, moe.gate_weight, moe.gate_bias, 8, cfg.route_scale, true);
+        auto table = dsv41::moe_fused::expert_union_compact(mx::reshape(route.expert_ids, {-1}), 128);
+        check(table.hits.size() >= 8 && table.meta.size() >= 8, "NVFP4 device buffers must hold at least eight values");
+        pipeline_counter::take();
+        mx::eval(inkling2_moe_forward(x, moe, cfg, true));
+        mx::synchronize();
+        check(pipeline_counter::take().empty(), "repeated NVFP4 decode rebuilt Metal pipelines");
+    }
+
+    std::vector<float> boundary(2304, 0.25f);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const uint32_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const Array expert_ids(ids, {1, 8}, mx::uint32);
+    const auto table = dsv41::moe_fused::expert_union_compact(mx::reshape(expert_ids, {-1}), 128);
+    for (const float value : {nan, inf, -inf}) {
+        boundary.back() = value;
+        const auto x = mx::astype(Array(boundary.data(), {1, 2304}, mx::float32), mx::bfloat16);
+        const auto gu = mx::squeeze(inkling2_gather_qmm_bank(mx::reshape(x, {1, 1, 1, 2304}),
+                                         moe.w13, std::nullopt, expert_ids, false), 2);
+        const auto stock = inkling2_interleaved_swiglu_metal(gu, expert_ids, moe.w13.alpha, true, 7, 9);
+        const auto fused = inkling2_nvfp4_union_projection(x, moe.w13, table, 1, true, 7, 9);
+        check(bits_equal(mx::isnan(fused), mx::isnan(stock)), "NVFP4 union changed the NaN mask");
+        check(bits_equal(mx::where(mx::isnan(fused), mx::zeros_like(fused), fused),
+                         mx::where(mx::isnan(stock), mx::zeros_like(stock), stock)),
+              "NVFP4 union changed a non-NaN boundary value");
+    }
+    check(moe.nbytes() == bytes, "NVFP4 union increased resident weight bytes");
+    if (saved) ::setenv(env, saved->c_str(), 1);
+    else ::unsetenv(env);
+    std::cout << "PASS: nvfp4_decode_union_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6755,6 +6840,7 @@ int main(int argc, char** argv) {
         test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
         return 0;
     }
+    test_nvfp4_decode_union_mechanical_gates();
     test_nvfp4_mxfp8_gather_qmm_parity();
     test_interleaved_swiglu_parity();
     test_sconv_static_and_dynamic_parity();
