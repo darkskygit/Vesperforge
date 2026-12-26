@@ -25,10 +25,6 @@ readme = "README.md"
 publish = false
 links = "vesperforge_native"
 
-[features]
-default = ["flash-decode-eval"]
-flash-decode-eval = []
-
 [dependencies]
 libc = "0.2"
 minijinja = { version = "2", features = ["json", "loop_controls"] }

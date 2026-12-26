@@ -2,7 +2,7 @@
 // early two-stage F_NOCACHE PLE prefetch on Qwen4-35B-A3B geometry.
 //
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" -DVESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL \
+//   -isystem "$MLX_ROOT/include/metal_cpp" \
 //   native/deepseek41.cpp native/bailing.cpp native/inkling2.cpp tests/native_flash_draft_head.cpp \
 //   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //   -framework Foundation -framework Metal -o target/native_flash_draft_head
@@ -369,6 +369,7 @@ std::vector<uint32_t> decode_plain(void* model, const std::vector<uint32_t>& pro
     uint32_t tok = prefill(session, prompt);
     out.push_back(tok);
     int pos = static_cast<int>(prompt.size());
+    const auto steps_before = vf::flash_decode_eval::counts.steps;
     for (int i = 1; i < count; ++i) {
         const auto p = make_positions(pos, 1);
         uint32_t next = 0;
@@ -378,6 +379,10 @@ std::vector<uint32_t> decode_plain(void* model, const std::vector<uint32_t>& pro
         out.push_back(next);
         tok = next;
         ++pos;
+    }
+    if (count > 1) {
+        CHECK(vf::flash_decode_eval::counts.steps > steps_before,
+              "plain Flash decode did not enter flash_decode_eval path");
     }
     vf_text_session_free(session);
     return out;

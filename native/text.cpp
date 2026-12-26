@@ -2036,7 +2036,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             qwen_eval.emplace(group, model.layers.size(), 1, fence_previous);
         }
     }
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
     const bool flash_decode = decoding && !model.dense_27b && rows == 1 && token_id &&
                               vision.empty() && mx::default_device() == mx::Device::gpu;
     const int layers = static_cast<int>(model.layers.size());
@@ -2056,7 +2055,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             pending.emplace(group, verify && std::string_view(verify) == "1");
         }
     }
-#endif
     const auto fold_flash_head = [&](bool bulk = false) {
         if (model.dense_27b || !session.flash_mtp || !session.flash_mtp->valid || session.fold_suppressed) {
             return;
@@ -2201,11 +2199,9 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                     if (prefill_pipeline) {
                         prefill_pipeline->keep(*tail);
                     }
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
                     if (pending) {
                         pending->keep(*tail);
                     }
-#endif
                 }
             };
             const auto attn_branch = [&](const Array& mixed) {
@@ -2273,7 +2269,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                 capture_tap(dflash2::TapAdapter::PostLayerHcMean4, completed);
             }
         }
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
         if (pending) {
             // Index tails can be independent until their block closes.
             keep_cache_roots(*pending, state);
@@ -2298,7 +2293,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         if (flash_decode) {
             ++flash_decode_eval::counts.layer_barriers;
         }
-#endif
         if (prefill_pipeline) {
             keep_cache_roots(*prefill_pipeline, state);
             const bool last = i + 1 == model.layers.size();
@@ -2400,7 +2394,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     if (scores.size() != vocab_size) {
         throw std::runtime_error("checkpoint output has an invalid vocabulary size");
     }
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
     if (flash_decode) {
         ++flash_decode_eval::counts.readout_barriers;
     }
@@ -2414,7 +2407,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         }
         return;
     }
-#endif
     if (qwen_eval) {
         *token_id = read_scores(scores, logits, [&](const auto&... outputs) {
             qwen_eval->finish(outputs...);

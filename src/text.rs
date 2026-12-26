@@ -7783,7 +7783,7 @@ impl TextSession<'_> {
                 ),
                 ForwardMode::Decode
                     if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55)
-                        || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
+                        || self.model.is_flash_next() =>
                 {
                     vf_text_decode_p(
                         session, ids, positions, rows, span_ptr, span_count, logits, count, token,

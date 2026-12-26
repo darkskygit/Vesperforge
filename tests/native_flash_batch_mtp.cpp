@@ -2070,9 +2070,12 @@ struct NarrowBatch {
         std::array<vf::precision::Health, width> health{};
         if (count == 1) {
             const auto pos = positions(lanes[0].position, 1);
+            const auto steps_before = vf::flash_decode_eval::counts.steps;
             ok(vf_text_decode_p(lanes[0].session, &lanes[0].tok0, pos.data(), 1, nullptr, 0, nullptr,
                                 vf::vocabulary, next.data(), plan, health.data(), error_buffer, sizeof(error_buffer)),
                "single decode");
+            CHECK(vf::flash_decode_eval::counts.steps > steps_before,
+                  "single Flash decode did not enter flash_decode_eval path");
         } else {
             std::vector<vf::DecodeLane> rows;
             for (int n = 0; n < count; ++n) rows.push_back({lanes[n].session, lanes[n].tok0, lanes[n].position});

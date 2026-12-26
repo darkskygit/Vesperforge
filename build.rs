@@ -65,9 +65,6 @@ fn main() {
             "native/probe.cpp",
             "native/deepseek41_gptq.cpp",
         ]);
-    if env::var_os("CARGO_FEATURE_FLASH_DECODE_EVAL").is_some() {
-        build.define("VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL", None);
-    }
     build.compile("vesperforge_native");
 
     println!("cargo::metadata=mlx_lib={}", lib.display());
