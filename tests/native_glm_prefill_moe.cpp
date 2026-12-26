@@ -562,7 +562,92 @@ int run_gguf_tile_routing() {
     static_assert(uses_plans(1023, 256, 32, 4, 4, sb64, sb64));
     static_assert(uses_plans(1024, 256, 32, 4, 4, sb64, sb64));
 
-    for (const int bits : {2, 3, 4, 6, 8}) {
+    static_assert(uses_plans(257, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(384, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(511, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(512, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(513, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(768, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 64, 3, 4, sb64, db32));
+    static_assert(uses_plans(257, 288, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(384, 288, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(511, 288, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(512, 288, 64, 3, 6, sb64, db32));
+    static_assert(uses_plans(513, 288, 64, 3, 6, sb64, db32));
+    static_assert(uses_plans(768, 288, 64, 3, 6, sb64, db32));
+    static_assert(uses_plans(1023, 288, 64, 3, 6, sb64, db32));
+    static_assert(uses_plans(1024, 288, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(257, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(384, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(511, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(512, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(513, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(768, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(257, 256, 64, 3, 4, sb64, db32));
+    static_assert(uses_plans(384, 256, 64, 3, 4, sb64, db32));
+    static_assert(uses_plans(511, 256, 64, 3, 4, sb64, db32));
+    static_assert(uses_plans(512, 256, 64, 3, 4, sb64, db32));
+    static_assert(uses_plans(513, 256, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(768, 256, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 64, 3, 4, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 64, 3, 4, db32, db32));
+    static_assert(uses_plans(257, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(384, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(511, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(512, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(513, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(768, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 64, 3, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 64, 3, 6, db32, db32));
+    static_assert(uses_plans(257, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(384, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(511, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(512, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(513, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(768, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 256, 64, 4, 6, sb64, sb64));
+    static_assert(uses_plans(257, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(384, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(511, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(512, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(513, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(768, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 32, 4, 4, sb64, sb64));
+    static_assert(uses_plans(257, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(384, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(511, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(512, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(513, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(768, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(257, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(384, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(511, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(512, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(513, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(768, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(1024, 288, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(513, 288, 32, 8, 8, sb64, sb64));
+    static_assert(uses_plans(768, 288, 32, 8, 8, sb64, sb64));
+    static_assert(uses_plans(1023, 288, 32, 8, 8, sb64, sb64));
+    static_assert(uses_plans(513, 256, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 5, 5, sb64, sb64));
+    static_assert(uses_plans(513, 256, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 6, 6, sb64, sb64));
+    static_assert(uses_plans(513, 256, 32, 8, 8, sb64, sb64));
+    static_assert(uses_plans(768, 256, 32, 8, 8, sb64, sb64));
+    static_assert(uses_plans(1023, 256, 32, 8, 8, sb64, sb64));
+
+    for (const int bits : {2, 3, 4, 5, 6, 8}) {
         if (measured_gguf_tiles(768, 256, {64, bits}, {64, bits}) ||
             measured_gguf_tiles(768, 288, {64, bits}, {64, bits})) {
             std::cerr << "GGUF tile selected for equal-width group-64 bank\n";
@@ -594,6 +679,19 @@ int run_gguf_tile_routing() {
         {256, 32, 2, 4, {256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}},
         {288, 32, 2, 4, {256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096}},
         {256, 32, 4, 4, {768, 1024}},
+        {288, 64, 3, 4, {384, 512, 768, 1024}},
+        {288, 64, 3, 6, {384, 512, 768, 1024}},
+        {288, 64, 4, 6, {384, 512, 768, 1024}},
+        {256, 64, 3, 4, {384, 512, 768, 1024}},
+        {256, 64, 3, 6, {384, 512, 768, 1024}},
+        {256, 64, 4, 6, {384, 512, 768, 1024}},
+        {288, 32, 4, 4, {384, 512, 768, 1024}},
+        {288, 32, 5, 5, {384, 512, 768, 1024}},
+        {288, 32, 6, 6, {384, 512, 768, 1024}},
+        {288, 32, 8, 8, {768}},
+        {256, 32, 5, 5, {768}},
+        {256, 32, 6, 6, {768}},
+        {256, 32, 8, 8, {768}},
     };
     for (const auto& [experts, group, gate_bits, down_bits, rows] : cases) {
         const vf::Quant gate{group, gate_bits};
@@ -611,15 +709,15 @@ int run_gguf_tile_routing() {
                        ((tile->gate == tile->down && gate_bits == down_bits) ||
                         seg_available(tile->down, group, down_bits));
             };
-            const bool warmed = prewarm();
-            const auto after_prewarm = usage;
-            const bool rewarmed = prewarm();
-            if (!warmed || !rewarmed || after_prewarm.seg_probe_passed != 1 ||
-                usage.seg_probe_passed != after_prewarm.seg_probe_passed ||
-                usage.seg_calls != before_prewarm.seg_calls ||
-                usage.gate_up_calls != before_prewarm.gate_up_calls ||
-                usage.routed_rows != before_prewarm.routed_rows ||
-                usage.seg_fallbacks != before_prewarm.seg_fallbacks) {
+            const auto prewarm_preserved_counts = [&] {
+                return usage.seg_probe_passed == 1 &&
+                       usage.seg_calls == before_prewarm.seg_calls &&
+                       usage.gate_up_calls == before_prewarm.gate_up_calls &&
+                       usage.routed_rows == before_prewarm.routed_rows &&
+                       usage.seg_fallbacks == before_prewarm.seg_fallbacks;
+            };
+            if (!prewarm() || !prewarm_preserved_counts() ||
+                !prewarm() || !prewarm_preserved_counts()) {
                 std::cerr << "GGUF tile prewarm failed for " << experts << ' ' << group << ' '
                           << gate_bits << '+' << down_bits << " at " << count << " rows\n";
                 return 1;
