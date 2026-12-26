@@ -17,6 +17,7 @@
 // target/native_glm_decode [--bench]
 
 #include "glm_batch.hpp"
+#include "glm_batch_mtp.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -771,6 +772,198 @@ void moe() {
 }
 
 // Quant matrix, isolated extremes, lazy slice, and qNaN pool reuse
+void union_moe() {
+    namespace moe = vf::glm_decode_moe;
+    namespace ds = vf::dsv41::moe_fused;
+    constexpr const char* toggle = "VESPERFORGE_GLM_UNION_MOE";
+    struct RestoreEnvironment {
+        const char* name;
+        std::optional<std::string> value;
+        ~RestoreEnvironment() {
+            if (value) setenv(name, value->c_str(), 1);
+            else unsetenv(name);
+        }
+    } restore{toggle, std::getenv(toggle) ? std::optional<std::string>(std::getenv(toggle))
+                                         : std::nullopt};
+    unsetenv(toggle);
+    const auto offset4 = [](const Array& x) {
+        const int n = static_cast<int>(x.size());
+        const int pad = 4 / x.itemsize();
+        auto storage = mx::concatenate({mx::zeros({pad}, x.dtype()), mx::reshape(x, {n})});
+        mx::eval(storage);
+        auto view = mx::reshape(mx::slice(storage, {pad}, {n + pad}), x.shape());
+        mx::eval(view);
+        return view;
+    };
+    const auto real_offset = [](const Array& a) {
+        return a.flags().row_contiguous && a.offset() == 4 &&
+               reinterpret_cast<uintptr_t>(a.data<void>()) % 16 == 4;
+    };
+    const auto bank_bytes = [](const Weights& w) {
+        size_t bytes = 0;
+        for (const auto& tensor : w.tensors) bytes += tensor.second.nbytes();
+        return bytes;
+    };
+    struct Case { int bits, down, group; bool rotate; };
+    const Case cases[] = {{2, 2, 64, false}, {2, 2, 64, true}, {3, 3, 64, false}, {3, 3, 64, true},
+                          {4, 4, 64, false}, {4, 4, 64, true}, {8, 8, 64, false}, {4, 6, 32, false}};
+    const std::string name = glm::layer_name(3) + ".mlp";
+    for (const int experts : {288, 256}) {
+        for (const auto [bits, down, group, rotate] : cases) {
+            Weights w;
+            const auto log = " E=" + std::to_string(experts) + " Q" + std::to_string(bits) +
+                "/Q" + std::to_string(down) + " g" + std::to_string(group) + (rotate ? " rot" : "");
+            for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
+                const bool d = proj == "down_proj";
+                auto parts = packed({experts, d ? moe::width : moe::intermediate},
+                                    d ? moe::intermediate : moe::width, d ? down : bits,
+                                    d ? 402 : (proj == "gate_proj" ? 400 : 401), group);
+                // Keep the full expert axis and exercise the last expert and a true offset.
+                if (bits == 2 && !rotate) {
+                    parts[0] = offset4(parts[0]);
+                    check(real_offset(parts[0]), "GLM union packed projection +4B " + proj + log);
+                }
+                const auto base = name + ".switch_mlp." + proj;
+                w.tensors.emplace(base + ".weight", parts[0]);
+                w.tensors.emplace(base + ".scales", parts[1]);
+                w.tensors.emplace(base + ".biases", parts[2]);
+                w.overrides.emplace(base, vf::Quant{group, d ? down : bits});
+                insert(w, name + ".shared_experts." + proj, d ? moe::width : moe::intermediate,
+                       d ? moe::intermediate : moe::width, 4, 57 + d);
+            }
+            w.tensors.emplace(name + ".gate.weight", normal({288, moe::width}, 72, 0.02f));
+            w.tensors.emplace(name + ".gate.e_score_correction_bias", mx::astype(
+                mx::concatenate({mx::ones({experts}), mx::zeros({288 - experts})}), mx::bfloat16));
+            if (rotate) {
+                w.oqh = std::make_unique<vf::oqh::Topology>();
+                const std::vector<uint32_t> words(moe::width / 32, 0x1837f64bu);
+                for (const std::string proj : {"gate", "up", "down"}) {
+                    const int cols = proj == "down" ? moe::intermediate : moe::width;
+                    w.oqh->add(name + ".switch_mlp." + proj + "_proj", 256, cols, words.data(),
+                               cols / 32);
+                }
+            }
+            const auto before = bank_bytes(w);
+            const auto plan = moe::make_union_plan(w, name);
+            check(plan && plan->gate.packed.shape(0) == experts, "GLM union binds full bank" + log);
+            if (!plan) continue;
+            for (const int rows : {1, 2, 6, 8, 17, 64, experts == 256 ? 127 : 128, 143}) {
+                if (experts == 256 && rows == 143) continue;
+                auto x = offset4(normal({rows, moe::width}, 940 + rows));
+                std::vector<uint32_t> ids_host(rows * moe::top_k);
+                for (int r = 0; r < rows; ++r) {
+                    for (int slot = 0; slot < moe::top_k; ++slot) {
+                        ids_host[r * moe::top_k + slot] = experts - 1 - (r % 4 * 3 + slot);
+                    }
+                }
+                auto ids = offset4(Array(ids_host.data(), {rows, moe::top_k}, mx::uint32));
+                auto scores = offset4(normal({rows, moe::top_k}, 360 + rows, 0.3f, mx::float32));
+                const auto tag = log + " rows=" + std::to_string(rows);
+                check(real_offset(x) && real_offset(ids) && real_offset(scores), "GLM union input +4B" + tag);
+                const auto stock = [&](const Array& input) {
+                    setenv(toggle, "0", 1);
+                    moe::State state;
+                    auto out = glm::moe(w, name, input, 3, true, state, nullptr, true,
+                                        vf::glm_router::Selection{ids, scores});
+                    unsetenv(toggle);
+                    return out;
+                };
+                const auto ref = stock(x);
+                const auto actual = moe::union_routed_moe(*plan, x, ids, scores);
+                check(memcmp_equal(ref, actual) && ref.nbytes() == actual.nbytes(),
+                      "GLM union stock parity and output bytes" + tag);
+                if (rows == 8 || rows == 64) {
+                    const auto calls = ds::w2_union_calls + ds::w2_compact_calls;
+                    const auto* profile = plan->profile();
+                    const bool enabled = profile &&
+                        std::ranges::find(profile->prefill, rows) != profile->prefill.end();
+                    moe::State state;
+                    const auto out = glm::moe(w, name, x, 3, true, state, nullptr, true,
+                                              vf::glm_router::Selection{ids, scores});
+                    check(memcmp_equal(ref, out) &&
+                              ds::w2_union_calls + ds::w2_compact_calls == calls + enabled,
+                          "GLM union prefill dispatch and parity" + tag);
+                }
+                if (rows == 8) {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float inf = std::numeric_limits<float>::infinity();
+                    const auto poisoned = mx::concatenate({
+                        mx::full({1, moe::width}, qnan, mx::bfloat16),
+                        mx::full({1, moe::width}, inf, mx::bfloat16),
+                        mx::full({1, moe::width}, -inf, mx::bfloat16),
+                        mx::slice(x, {3, 0}, {rows, moe::width})}, 0);
+                    const auto expected = stock(poisoned);
+                    const auto computed = moe::union_routed_moe(*plan, poisoned, ids, scores);
+                    check(same_or_both_nan(expected, computed) && memcmp_equal(
+                              mx::slice(actual, {3, 0}, {rows, moe::width}),
+                              mx::slice(computed, {3, 0}, {rows, moe::width})),
+                          "GLM union nonfinite rows preserve other rows" + tag);
+                }
+            }
+            for (int rows : {4, 6, 8}) {
+                const auto x = normal({rows, moe::width}, 2359 + rows);
+                vf::glm_schedule::Decode decode(8 | 32, 8);
+                moe::State state;
+                const auto run = [&] {
+                    return vf::glm_mtp::detail::batch_moe_rows(w, name, x, state, {}, 3, decode);
+                };
+                const auto calls = ds::w2_union_calls;
+                setenv(toggle, "0", 1);
+                const auto ref = run();
+                check(ds::w2_union_calls == calls && !moe::make_union_plan(w, name),
+                      "GLM union toggle uses the stock NextN path" + log);
+                unsetenv(toggle);
+                const auto out = run();
+                const auto* profile = plan->profile();
+                const bool enabled = profile &&
+                    std::ranges::find(profile->batch, rows) != profile->batch.end();
+                check(ds::w2_union_calls == calls + enabled && memcmp_equal(ref, out),
+                      "GLM union NextN dispatch and parity" + log + " rows=" + std::to_string(rows));
+            }
+            if (bits == 2 && !rotate) {
+                const auto small = ds::w2_union_calls;
+                const auto compact = ds::w2_compact_calls;
+                const auto warmed = glm::prewarm_union_moe(w, true);
+                Weights repeated;
+                const auto other = glm::layer_name(4) + ".mlp";
+                for (const auto& [key, tensor] : w.tensors) {
+                    repeated.tensors.emplace(key, tensor);
+                    repeated.tensors.emplace(other + key.substr(name.size()), tensor);
+                }
+                for (const auto& [key, quant] : w.overrides) {
+                    repeated.overrides.emplace(key, quant);
+                    repeated.overrides.emplace(other + key.substr(name.size()), quant);
+                }
+                check(warmed > 0 && glm::prewarm_union_moe(repeated, true) == warmed &&
+                          ds::w2_union_calls == small && ds::w2_compact_calls == compact,
+                      "GLM union prewarm deduplicates banks and restores routing counters" + log);
+                {
+                    struct RestoreGpu {
+                        ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+                    } gpu;
+                    mx::set_default_device(mx::Device::cpu);
+                    const auto x = mx::ones({2, moe::width}, mx::bfloat16);
+                    const auto ids = mx::reshape(mx::arange(2 * moe::top_k, mx::uint32), {2, moe::top_k});
+                    const auto scores = mx::ones({2, moe::top_k}, mx::float32);
+                    const auto run = [&] {
+                        moe::State state;
+                        return glm::moe(w, name, x, 3, true, state, nullptr, true,
+                                        vf::glm_router::Selection{ids, scores});
+                    };
+                    const auto fallback = run();
+                    setenv(toggle, "0", 1);
+                    const auto ref = run();
+                    unsetenv(toggle);
+                    check(!moe::make_union_plan(w, name) && memcmp_equal(ref, fallback) &&
+                              ds::w2_union_calls == small && ds::w2_compact_calls == compact,
+                          "GLM union CPU selects stock" + log);
+                }
+            }
+            check(bank_bytes(w) == before, "GLM union keeps checkpoint bytes" + log);
+        }
+    }
+}
+
 void moe_quant_matrix() {
     namespace moe = vf::glm_decode_moe;
     constexpr int kExperts = 16;
@@ -2337,6 +2530,7 @@ int main(int argc, char** argv) {
         kda_guard_and_edge_cases();
         moe();
         moe_quant_matrix();
+        union_moe();
         w3_batch_routed_and_hc_mix();
         mla();
         mla_sparse_batch();

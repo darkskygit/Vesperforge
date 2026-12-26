@@ -23,6 +23,7 @@
 #include "text_weights.hpp"
 
 #include <algorithm>
+#include <set>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -904,6 +905,15 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
     const auto add_shared = [&](const Array& mixed) {
         return routed_only ? mixed : mixed + mlp(w, shared, x);
     };
+    if (!decode && (rows < glm_decode_moe::union_direct_sum_min_rows || sort_prefill) && glm_decode_moe::union_input(x) &&
+        glm_decode_moe::union_routes(x, ids, weights)) {
+        if (const auto plan = glm_decode_moe::make_union_plan(w, name)) {
+            const auto* profile = plan->profile();
+            if (profile && std::ranges::find(profile->prefill, rows) != profile->prefill.end()) {
+                return add_shared(glm_decode_moe::union_routed_moe(*plan, x, ids, weights));
+            }
+        }
+    }
     std::optional<Array> fused;
     if (decode && decode->fused_moe() && rows == 1 && x.dtype() == mx::bfloat16 &&
         weights.dtype() == mx::float32) {
@@ -1157,6 +1167,53 @@ inline mx::Shape logical_shape(const Weights& w, const std::string& name) {
 // An MLA layer (and the NextN layer) keeps `kv_b_proj` or splits it into `embed_q`
 // [heads, rank, q_dim] and `unembed_out` [heads, q_dim, rank]. A layer never mixes the two
 // or keeps part of one. A layer that stores neither is left to the forward pass.
+inline size_t prewarm_union_moe(const Weights& w, bool nextn) {
+    namespace moe = glm_decode_moe;
+    namespace ds = dsv41::moe_fused;
+    if (!moe::union_enabled() || mx::default_device() != mx::Device::gpu) return 0;
+    struct CounterGuard {
+        const uint64_t small = ds::w2_union_calls;
+        const uint64_t compact = ds::w2_compact_calls;
+        ~CounterGuard() {
+            ds::w2_union_calls = small;
+            ds::w2_compact_calls = compact;
+        }
+    } guard;
+    // The small table specializes per row count. The compact table and down
+    // kernels share a specialization across rows for the same quant layout.
+    std::set<std::tuple<moe::UnionKey, int, int, int>> seen;
+    size_t warmed = 0;
+    try {
+        for (int layer = 3; layer < layers + int(nextn); ++layer) {
+            const auto plan = moe::make_union_plan(w, layer_name(layer) + ".mlp");
+            if (!plan) continue;
+            const auto* profile = plan->profile();
+            if (!profile) continue;
+            const auto warm = [&](int rows) {
+                const auto block = [](const auto& mask) { return mask ? mask->block : 0; };
+                const int size_key = rows <= ds::kSmallMaxRows ? rows :
+                    (rows < moe::union_direct_sum_min_rows ? -1 : -2);
+                if (!seen.emplace(profile->key, size_key, block(plan->input_rotation),
+                                  block(plan->down_rotation)).second) return;
+                const auto x = mx::ones({rows, hidden}, mx::bfloat16);
+                const auto ids = mx::reshape(mx::remainder(
+                    mx::arange(rows * moe::top_k, mx::uint32),
+                    Array(plan->gate.packed.shape(0), mx::uint32)), {rows, moe::top_k});
+                const auto weights = mx::ones({rows, moe::top_k}, mx::float32);
+                mx::eval(moe::union_routed_moe(*plan, x, ids, weights));
+                ++warmed;
+            };
+            for (int rows : profile->prefill) warm(rows);
+            if (nextn) {
+                for (int rows : profile->batch) warm(rows);
+            }
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM union MoE prewarm skipped: %s\n", error.what());
+    }
+    return warmed;
+}
+
 inline void check_layout(const Weights& w, bool nextn) {
     const auto count = [&](const std::string& p, std::initializer_list<const char*> names) {
         int found = 0;
@@ -1193,6 +1250,7 @@ inline void check_layout(const Weights& w, bool nextn) {
             }
         }
     }
+    prewarm_union_moe(w, nextn);
 }
 
 // The q, k and v convolutions of a KDA layer as one [3 * heads * kda_dim, 4, 1] weight. An
