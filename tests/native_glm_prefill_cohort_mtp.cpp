@@ -304,6 +304,215 @@ void test_cohort_kernels() {
     std::puts("cohort kernels: 4-byte views, qNaN/Inf, fallbacks and prewarm counts passed");
 }
 
+void test_draft_and_cohort_generalize_kernels() {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto with_specials = [&](int rows, int seed) {
+        return offset4(mx::concatenate({
+            mx::full({1, glm::hidden}, nan, mx::bfloat16),
+            mx::full({1, glm::hidden}, inf, mx::bfloat16),
+            mx::full({1, glm::hidden}, -inf, mx::bfloat16),
+            bf16({std::max(1, rows - 3), glm::hidden}, seed, 0.4f),
+        }, 0));
+    };
+    Weights w = nextn_weights(4, 4, 8);
+    const auto enorm = offset4(bf16({glm::hidden}, 601, 0.6f));
+    const auto hnorm = offset4(bf16({glm::hidden}, 602, 0.7f));
+    w.tensors.insert_or_assign(mtp::prefix + "enorm.weight", enorm);
+    w.tensors.insert_or_assign(mtp::prefix + "hnorm.weight", hnorm);
+
+    const auto embed4 = with_specials(4, 605);
+    std::array<Array, 4> pending4{
+        offset4(mx::full({1, glm::hidden}, nan, mx::bfloat16)),
+        offset4(mx::full({1, glm::hidden}, inf, mx::bfloat16)),
+        offset4(mx::full({1, glm::hidden}, -inf, mx::bfloat16)),
+        offset4(bf16({1, glm::hidden}, 606, 0.5f)),
+    };
+    for (int count : {2, 3, 4}) {
+        const auto emb = glm::row_slice(embed4, 0, count);
+        const std::span<const Array> pspan(pending4.data(), static_cast<size_t>(count));
+        setenv("VESPERFORGE_GLM_MTP_FUSE_LANES", "0", 1);
+        const auto ref = mtp::fuse_norms_lanes(w, pspan, emb);
+        unsetenv("VESPERFORGE_GLM_MTP_FUSE_LANES");
+        const auto before = mtp::fuse_lanes_calls;
+        const auto got = mtp::fuse_norms_lanes(w, pspan, emb);
+        require(mtp::fuse_lanes_calls == before + 1, "expected one fuse_norms_lanes launch");
+        match(got, ref, "fuse_norms_lanes count=" + std::to_string(count));
+    }
+    {
+        const mx::StreamContext cpu(mx::Device::cpu);
+        const auto emb = glm::row_slice(embed4, 0, 2);
+        const std::span<const Array> pspan(pending4.data(), 2);
+        const auto before = mtp::fuse_lanes_calls;
+        const auto got = mtp::fuse_norms_lanes(w, pspan, emb);
+        require(mtp::fuse_lanes_calls == before, "fuse_norms_lanes CPU fallback");
+        const auto ref = mtp::fuse_norms_stock(emb, mx::concatenate({pending4[0], pending4[1]}, 0), enorm, hnorm);
+        match(got, ref, "fuse_norms_lanes CPU parity");
+    }
+
+    const auto f_before = mtp::fuse_kernel_calls;
+    const auto l_before = mtp::fuse_lanes_calls;
+    mtp::prewarm_observe_and_readout(w);
+    require(mtp::fuse_kernel_calls == f_before &&
+            mtp::fuse_lanes_calls == l_before,
+            "prewarm_observe_and_readout preserves all counters");
+
+    // Generalized observe_cohort parity across 512-row multi-segment and single-segment pending.
+    for (const auto& bits : std::array{std::array{4, 4, 8}, std::array{8, 8, 0}, std::array{0, 0, 4}}) {
+        auto wg = nextn_weights(bits[0], bits[1], bits[2]);
+        const auto raw = bf16({4096, glm::hidden}, 620, 0.4f);
+        const auto emb = bf16({4096, glm::hidden}, 621, 0.2f);
+        const auto seed = glm::row_slice(raw, 0, 1);
+        mx::eval(raw, emb, seed);
+        for (const auto& [segs, rows_per_seg, with_pending] : std::array{
+                 std::tuple{4, 512, false},
+                 std::tuple{4, 512, true},
+                 std::tuple{2, 512, true},
+                 std::tuple{1, 2048, true},
+                 std::tuple{2, 2048, true}}) {
+            std::vector<mtp::State> expected, actual;
+            expected.reserve(segs);
+            actual.reserve(segs);
+            for (int i = 0; i < segs; ++i) {
+                auto& s0 = expected.emplace_back(rows_per_seg + 4);
+                auto& s1 = actual.emplace_back(rows_per_seg + 4);
+                if (with_pending) {
+                    s0.pending = seed;
+                    s1.pending = seed;
+                }
+            }
+            std::vector<mtp::ObserveView> v0, v1;
+            for (int i = 0; i < segs; ++i) {
+                const int first = i * rows_per_seg;
+                const int last = first + rows_per_seg;
+                v0.push_back({&expected[i], glm::row_slice(raw, first, last),
+                              glm::row_slice(emb, first, last), uint32_t(i)});
+                v1.push_back({&actual[i], glm::row_slice(raw, first, last),
+                              glm::row_slice(emb, first, last), uint32_t(i)});
+            }
+            setenv("VESPERFORGE_GLM_COHORT_GENERALIZE", "0", 1);
+            mtp::observe_cohort(wg, v0);
+            unsetenv("VESPERFORGE_GLM_COHORT_GENERALIZE");
+            mtp::observe_cohort(wg, v1);
+            for (int i = 0; i < segs; ++i) {
+                mtp::sync(expected[i]);
+                mtp::sync(actual[i]);
+                match_state(actual[i], expected[i]);
+            }
+        }
+    }
+    std::puts("draft & cohort generalize kernels: 4-byte views, qNaN/Inf, fallbacks, 0-ULP passed");
+}
+
+void probe_generalize_and_draft() {
+    auto w = nextn_weights(4, 4, 8);
+    mtp::Parameters params;
+    glm::prepare_mla_weights(w, params.absorb_key, params.absorb_value, mtp::attention);
+    const auto raw = bf16({4096, glm::hidden}, 701, 0.4f);
+    const auto emb = bf16({4096, glm::hidden}, 702, 0.2f);
+    const auto pending = bf16({1, glm::hidden}, 703, 0.3f);
+    const auto tail = bf16({3, glm::index_dim}, 704, 0.3f);
+    mx::eval(raw, emb, pending, tail);
+    setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", "0", 1);
+
+    auto bench_abba = [&](const char* name, auto run_variant) {
+        std::array<std::vector<double>, 2> times;
+        std::array<size_t, 2> peak{};
+        auto eval_once = [&](int variant, bool measure) {
+            mx::synchronize();
+            mx::reset_peak_memory();
+            const auto start = std::chrono::steady_clock::now();
+            auto res = run_variant(variant);
+            mx::eval(res);
+            mx::synchronize();
+            const auto stop = std::chrono::steady_clock::now();
+            if (measure) {
+                times[variant].push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+                peak[variant] = std::max(peak[variant], mx::get_peak_memory());
+            }
+            return res;
+        };
+        const auto base = eval_once(0, false);
+        const auto cand = eval_once(1, false);
+        require(base.size() == cand.size(), name);
+        for (size_t i = 0; i < base.size(); ++i) match(cand[i], base[i], name);
+        for (int cycle = 0; cycle < 8; ++cycle) {
+            for (int v : {0, 1, 1, 0}) eval_once(v, true);
+        }
+        for (auto& t : times) std::sort(t.begin(), t.end());
+        const double a = (times[0][7] + times[0][8]) / 2;
+        const double b = (times[1][7] + times[1][8]) / 2;
+        std::printf("ABBA %-32s base=%.4f ms cand=%.4f ms speedup=%.3fx delta=%+.2f%% peak=%.2f/%.2f MiB 0-ULP\n",
+                    name, a, b, a / b, (a - b) / a * 100.0,
+                    double(peak[0]) / (1024.0 * 1024.0), double(peak[1]) / (1024.0 * 1024.0));
+    };
+
+    auto bench_observe_shape = [&](const char* label, int segs, int seg_rows, bool with_pending) {
+        bench_abba(label, [&](int variant) {
+            setenv("VESPERFORGE_GLM_COHORT_GENERALIZE", variant ? "1" : "0", 1);
+            std::vector<mtp::State> lanes;
+            lanes.reserve(segs);
+            for (int i = 0; i < segs; ++i) {
+                auto& st = lanes.emplace_back(seg_rows + 8);
+                if (with_pending) st.pending = pending;
+                st.cache.keys_tail = tail;
+                st.cache.gate_tail = tail;
+            }
+            std::vector<mtp::ObserveView> views;
+            views.reserve(segs);
+            for (int i = 0; i < segs; ++i) {
+                const int first = i * seg_rows;
+                views.push_back({&lanes[i], glm::row_slice(raw, first, first + seg_rows),
+                                 glm::row_slice(emb, first, first + seg_rows), uint32_t(i)});
+            }
+            mtp::observe_cohort(w, views);
+            std::vector<Array> out;
+            for (const auto& st : lanes) {
+                out.push_back(st.cache.latent.active());
+                out.push_back(st.cache.pools.active());
+            }
+            unsetenv("VESPERFORGE_GLM_COHORT_GENERALIZE");
+            return out;
+        });
+    };
+
+    bench_observe_shape("observe 4x512 pending=1", 4, 512, true);
+    bench_observe_shape("observe 4x512 pending=0", 4, 512, false);
+    bench_observe_shape("observe 3x512 pending=1", 3, 512, true);
+    bench_observe_shape("observe 2x512 pending=1", 2, 512, true);
+    bench_observe_shape("observe 1x2048 pending=1", 1, 2048, true);
+    bench_observe_shape("observe 1x4096 pending=1", 1, 4096, true);
+    bench_observe_shape("observe 2x2048 inplace", 2, 2048, true);
+
+    const auto emb4 = bf16({4, glm::hidden}, 710, 0.3f);
+    std::array<Array, 4> p4{
+        bf16({1, glm::hidden}, 711, 0.3f), bf16({1, glm::hidden}, 712, 0.3f),
+        bf16({1, glm::hidden}, 713, 0.3f), bf16({1, glm::hidden}, 714, 0.3f),
+    };
+    const auto res2 = bf16({2, glm::streams, glm::hidden}, 717, 0.3f);
+    const auto norm_w = bf16({glm::hidden}, 718, 0.8f);
+    mx::eval(emb4, p4[0], p4[1], p4[2], p4[3], res2, norm_w);
+
+    for (int count : {2, 4}) {
+        const std::string label = "fuse_norms_lanes W=" + std::to_string(count);
+        const auto e = glm::row_slice(emb4, 0, count);
+        const std::span<const Array> ps(p4.data(), static_cast<size_t>(count));
+        bench_abba(label.c_str(), [&](int variant) {
+            setenv("VESPERFORGE_GLM_MTP_FUSE_LANES", variant ? "1" : "0", 1);
+            auto y = mtp::fuse_norms_lanes(w, ps, e);
+            unsetenv("VESPERFORGE_GLM_MTP_FUSE_LANES");
+            return std::vector{y};
+        });
+    }
+    bench_abba("trunk_pair readout W=2", [&](int variant) {
+        setenv("VESPERFORGE_GLM_BATCH_READOUT", variant ? "1" : "0", 1);
+        std::optional<Array> raw_opt;
+        auto normed = glm::batch_readout(res2, norm_w, &raw_opt);
+        unsetenv("VESPERFORGE_GLM_BATCH_READOUT");
+        return std::vector{std::move(*raw_opt), std::move(normed)};
+    });
+}
+
 template <class Prepare>
 void probe(const char* name, Prepare prepare) {
     std::array<std::vector<double>, 2> times;
@@ -785,14 +994,21 @@ int main(int argc, char** argv) {
         std::printf("MLX %s\n", mx::version());
         if (mode == "cohort-kernels") {
             test_cohort_kernels();
+            test_draft_and_cohort_generalize_kernels();
             return 0;
         }
         if (mode == "probe-cohort") {
             probe_cohort();
             return 0;
         }
+        if (mode == "probe-generalize") {
+            test_draft_and_cohort_generalize_kernels();
+            probe_generalize_and_draft();
+            return 0;
+        }
         if (mode != "moe") {
             test_cohort_kernels();
+            test_draft_and_cohort_generalize_kernels();
             test_nextn({4, 4, 8}, true);
             test_nextn({8, 8, 0}, false);
             test_nextn({0, 0, 4}, false);

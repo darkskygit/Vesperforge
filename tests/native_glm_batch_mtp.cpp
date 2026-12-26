@@ -3083,6 +3083,138 @@ void bench_pool_and_mixed_mla() {
     unsetenv("VESPERFORGE_GLM_SPARSE_SUBSET_BATCH");
 }
 
+void test_draft_batch_fused_norms_mechanical() {
+    auto offset4_bf16 = [](const Array& src) {
+        const int n = static_cast<int>(src.size());
+        auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(src, {n})}, 0);
+        mx::eval(flat);
+        auto view = mx::reshape(mx::slice(flat, {2}, {n + 2}), src.shape());
+        mx::eval(view);
+        check(view.flags().row_contiguous && view.offset() == 4u, "4-byte BF16 view");
+        return view;
+    };
+    Weights w;
+    w.tensors.emplace(glm_mtp::prefix + "enorm.weight", offset4_bf16(random_bf16({glm::hidden}, 9601, 0.5f)));
+    w.tensors.emplace(glm_mtp::prefix + "hnorm.weight", offset4_bf16(random_bf16({glm::hidden}, 9602, 0.5f)));
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    auto special4 = offset4_bf16(mx::concatenate({
+        mx::full({1, glm::hidden}, nan, mx::bfloat16),
+        mx::full({1, glm::hidden}, inf, mx::bfloat16),
+        mx::full({1, glm::hidden}, -inf, mx::bfloat16),
+        random_bf16({1, glm::hidden}, 9605, 0.4f),
+    }, 0));
+    std::array<Array, 4> pending4{
+        offset4_bf16(mx::full({1, glm::hidden}, nan, mx::bfloat16)),
+        offset4_bf16(mx::full({1, glm::hidden}, inf, mx::bfloat16)),
+        offset4_bf16(mx::full({1, glm::hidden}, -inf, mx::bfloat16)),
+        offset4_bf16(random_bf16({1, glm::hidden}, 9606, 0.4f)),
+    };
+    for (int count : {2, 3, 4}) {
+        auto emb = glm::row_slice(special4, 0, count);
+        std::span<const Array> pspan(pending4.data(), static_cast<size_t>(count));
+        setenv("VESPERFORGE_GLM_MTP_FUSE_LANES", "0", 1);
+        auto ref = glm_mtp::fuse_norms_lanes(w, pspan, emb);
+        unsetenv("VESPERFORGE_GLM_MTP_FUSE_LANES");
+        const uint64_t before = glm_mtp::fuse_lanes_calls;
+        auto got = glm_mtp::fuse_norms_lanes(w, pspan, emb);
+        check(glm_mtp::fuse_lanes_calls == before + 1, "fuse_norms_lanes launch count");
+        compare_bits(got, ref, "fuse_norms_lanes count=" + std::to_string(count));
+    }
+    std::printf("PASS draft_batch fused norms mechanical (4-byte views, qNaN/Inf, 0-ULP)\n");
+}
+
+void bench_draft_batch_fused_norms() {
+    Weights w;
+    w.tensors.emplace(glm_mtp::prefix + "enorm.weight", random_bf16({glm::hidden}, 9701, 0.5f));
+    w.tensors.emplace(glm_mtp::prefix + "hnorm.weight", random_bf16({glm::hidden}, 9702, 0.5f));
+    auto norm_w = random_bf16({glm::hidden}, 9705, 0.5f);
+    auto emb4 = random_bf16({4, glm::hidden}, 9706, 0.3f);
+    std::array<Array, 4> p4{
+        random_bf16({1, glm::hidden}, 9707, 0.3f),
+        random_bf16({1, glm::hidden}, 9708, 0.3f),
+        random_bf16({1, glm::hidden}, 9709, 0.3f),
+        random_bf16({1, glm::hidden}, 9710, 0.3f),
+    };
+    auto res2 = random_bf16({2, glm::streams, glm::hidden}, 9713, 0.3f);
+    mx::eval(norm_w, emb4, p4[0], p4[1], p4[2], p4[3], res2);
+
+    auto run_abba = [&](const char* label, auto run_base, auto run_opt) {
+        std::vector<double> tb, to;
+        tb.reserve(16);
+        to.reserve(16);
+        run_base();
+        run_opt();
+        mx::synchronize();
+        for (int cyc = 0; cyc < 8; ++cyc) {
+            for (int v : {0, 1, 1, 0}) {
+                mx::synchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                if (v == 0) run_base(); else run_opt();
+                mx::synchronize();
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                (v == 0 ? tb : to).push_back(ms);
+            }
+        }
+        std::sort(tb.begin(), tb.end());
+        std::sort(to.begin(), to.end());
+        const double mb = 0.5 * (tb[7] + tb[8]);
+        const double mo = 0.5 * (to[7] + to[8]);
+        std::printf("ABBA %-36s base=%.4f ms opt=%.4f ms speedup=%.3fx delta=%+.2f%%\n",
+                    label, mb, mo, mb / mo, (mb - mo) / mb * 100.0);
+    };
+
+    constexpr int K = 32;
+    for (int count : {2, 4}) {
+        auto emb = glm::row_slice(emb4, 0, count);
+        std::span<const Array> ps(p4.data(), static_cast<size_t>(count));
+        const std::string label = "32x fuse_norms_lanes W=" + std::to_string(count);
+        run_abba(label.c_str(),
+                 [&] {
+                     setenv("VESPERFORGE_GLM_MTP_FUSE_LANES", "0", 1);
+                     std::vector<Array> out;
+                     out.reserve(K);
+                     for (int k = 0; k < K; ++k) out.push_back(glm_mtp::fuse_norms_lanes(w, ps, emb));
+                     mx::eval(std::move(out));
+                 },
+                 [&] {
+                     setenv("VESPERFORGE_GLM_MTP_FUSE_LANES", "1", 1);
+                     std::vector<Array> out;
+                     out.reserve(K);
+                     for (int k = 0; k < K; ++k) out.push_back(glm_mtp::fuse_norms_lanes(w, ps, emb));
+                     mx::eval(std::move(out));
+                 });
+    }
+    run_abba("32x trunk_pair batch_readout W=2",
+             [&] {
+                 setenv("VESPERFORGE_GLM_BATCH_READOUT", "0", 1);
+                 std::vector<Array> out;
+                 out.reserve(K * 2);
+                 for (int k = 0; k < K; ++k) {
+                     std::optional<Array> raw_opt;
+                     auto normed = glm::batch_readout(res2, norm_w, &raw_opt);
+                     out.push_back(std::move(*raw_opt));
+                     out.push_back(std::move(normed));
+                 }
+                 mx::eval(std::move(out));
+             },
+             [&] {
+                 setenv("VESPERFORGE_GLM_BATCH_READOUT", "1", 1);
+                 std::vector<Array> out;
+                 out.reserve(K * 2);
+                 for (int k = 0; k < K; ++k) {
+                     std::optional<Array> raw_opt;
+                     auto normed = glm::batch_readout(res2, norm_w, &raw_opt);
+                     out.push_back(std::move(*raw_opt));
+                     out.push_back(std::move(normed));
+                 }
+                 mx::eval(std::move(out));
+             });
+    unsetenv("VESPERFORGE_GLM_MTP_FUSE_LANES");
+    unsetenv("VESPERFORGE_GLM_BATCH_READOUT");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3095,6 +3227,12 @@ int main(int argc, char** argv) {
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         if (argc == 2 && std::string_view(argv[1]) == "bench-pool-mla") {
             bench_pool_and_mixed_mla();
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "bench-draft-norms") {
+            test_draft_batch_fused_norms_mechanical();
+            bench_draft_batch_fused_norms();
             std::printf("ALL PASSED\n");
             return 0;
         }
@@ -3123,6 +3261,7 @@ int main(int argc, char** argv) {
         test_mla_absorb_bf16_rows();
         test_router_and_hc_tiled_mechanical();
         test_append_pools_and_mixed_mla_mechanical();
+        test_draft_batch_fused_norms_mechanical();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;

@@ -823,7 +823,7 @@ inline void draft_batch(const Weights& w, Parameters& params,
         }
     }
     auto x = batch_linear(w, prefix + "eh_proj",
-                          fuse_norms(w, mx::concatenate(std::move(pending_rows), 0), embeddings),
+                          fuse_norms_lanes(w, pending_rows, embeddings),
                           ProjectionFamily::dense);
     auto branch = norm(w, x, "input_layernorm");
 
@@ -1068,6 +1068,7 @@ inline void prewarm_batch_shapes(Weights& w) {
     }
     struct CounterGuard {
         const uint64_t fuse = fuse_kernel_calls;
+        const uint64_t fuse_lanes = fuse_lanes_calls;
         const uint64_t fast_hot = fast_hot_weight_calls;
         const decltype(nax_verify_qmv::calls) nax = nax_verify_qmv::calls;
         const uint64_t swiglu_calls = clamped_swiglu_kernel_calls;
@@ -1077,6 +1078,7 @@ inline void prewarm_batch_shapes(Weights& w) {
         const uint64_t pool_batch_before = append_pools_batch_hits.load(std::memory_order_relaxed);
         ~CounterGuard() {
             fuse_kernel_calls = fuse;
+            fuse_lanes_calls = fuse_lanes;
             fast_hot_weight_calls = fast_hot;
             nax_verify_qmv::calls = nax;
             clamped_swiglu_kernel_calls = swiglu_calls;
