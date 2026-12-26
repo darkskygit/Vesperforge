@@ -787,6 +787,233 @@ void test_woa_input_zero_ulp() {
     }
 }
 
+void test_woa_input_lanes_zero_ulp() {
+    struct ScopedEnvVar {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedEnvVar(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = std::string(cur);
+            setenv(k, v, 1);
+        }
+        ~ScopedEnvVar() {
+            if (prev) setenv(key, prev->c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+
+    auto assert_memcmp_equal = [](const Array& a_in, const Array& b_in, const std::string& label) {
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        require_true(a.shape() == b.shape() && a.dtype() == b.dtype() && a.nbytes() == b.nbytes(),
+                     label + " shape or dtype mismatch");
+        require_true(std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0,
+                     label + " memcmp mismatch");
+    };
+
+    const auto cfg = Config::production_40();
+    const rope::LayerInvFreqs freqs(cfg);
+    const auto& inv_freqs = freqs.for_ratio(2);
+
+    // 1. W=2, 3, 4 equal, ragged, and inactive zero-length lane cohorts via assemble_prefill_cohort_woa_input.
+    struct Case {
+        std::string label;
+        std::vector<int> lane_lengths;
+        std::vector<int> start_positions;
+        int heads;
+        int head_dim;
+        int o_groups;
+        int rope_dim;
+        int gs;
+    };
+    const std::vector<Case> cases{
+        {"woa_lanes W=2 equal vec", {16, 16}, {0, 1024}, cfg.num_heads, cfg.head_dim, cfg.o_groups, cfg.rope_head_dim, 32},
+        {"woa_lanes W=3 ragged vec", {13, 29, 7}, {512, 4096, 131072}, cfg.num_heads, cfg.head_dim, cfg.o_groups, cfg.rope_head_dim, 32},
+        {"woa_lanes W=4 ragged vec", {17, 33, 5, 19}, {100, 2000, 9000, 50000}, cfg.num_heads, cfg.head_dim, cfg.o_groups, cfg.rope_head_dim, 32},
+        {"woa_lanes W=3 with inactive zero lane", {11, 0, 17, 9}, {300, 0, 700, 1500}, cfg.num_heads, cfg.head_dim, cfg.o_groups, cfg.rope_head_dim, 32},
+        {"woa_lanes W=4 scalar gs=16", {5, 9, 3, 7}, {10, 200, 3000, 40000}, 8, 64, 2, 32, 16},
+        {"woa_lanes W=3 scalar non-div32", {7, 4, 11}, {1, 99, 1234}, 6, 42, 3, 10, 16},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& c = cases[ci];
+        Config local_cfg = cfg;
+        local_cfg.num_heads = c.heads;
+        local_cfg.head_dim = c.head_dim;
+        local_cfg.o_groups = c.o_groups;
+        local_cfg.rope_head_dim = c.rope_dim;
+        local_cfg.swa_main_group_size = c.gs;
+        std::vector<Array> parts;
+        int total_rows = 0;
+        for (size_t i = 0; i < c.lane_lengths.size(); ++i) {
+            if (c.lane_lengths[i] <= 0) continue;
+            total_rows += c.lane_lengths[i];
+            parts.push_back(synth_array({c.lane_lengths[i], c.heads, c.head_dim}, mx::bfloat16,
+                                        1700u + static_cast<uint32_t>(ci * 10u + i), 3.0f));
+        }
+        mx::eval(parts);
+
+        Array expected(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_DSV41_WOA_LANES", "0");
+            const uint64_t lanes_before = woa_input_lanes_calls;
+            expected = assemble_prefill_cohort_woa_input(
+                parts, PrefillOutput::raw, local_cfg, c.lane_lengths, c.start_positions, inv_freqs, total_rows);
+            mx::eval(expected);
+            mx::synchronize();
+            require_true(woa_input_lanes_calls == lanes_before, c.label + " ENV=0 must not dispatch woa_input_lanes");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_DSV41_WOA_LANES", "1");
+            const uint64_t lanes_before = woa_input_lanes_calls;
+            const uint64_t total_before = woa_input_calls;
+            Array actual = assemble_prefill_cohort_woa_input(
+                parts, PrefillOutput::raw, local_cfg, c.lane_lengths, c.start_positions, inv_freqs, total_rows);
+            mx::eval(actual);
+            mx::synchronize();
+            require_true(woa_input_lanes_calls == lanes_before + 1, c.label + " must dispatch woa_input_lanes");
+            require_true(woa_input_calls == total_before + 1, c.label + " must increment woa_input_calls");
+            assert_memcmp_equal(actual, expected, c.label);
+        }
+    }
+
+    // 2. True 4B 1D flat slice alignment regression: offset() == 4u && uintptr_t % 16 == 4u.
+    {
+        const std::vector<int> lens{9, 13, 7, 11};
+        const std::vector<int> starts{100, 500, 900, 1300};
+        const int total_rows = 40;
+        std::vector<Array> parts_off4;
+        std::vector<Array> parts_aligned;
+        for (size_t i = 0; i < lens.size(); ++i) {
+            const int elems = lens[i] * cfg.num_heads * cfg.head_dim;
+            Array flat = synth_array({elems + 2}, mx::bfloat16, 1800u + static_cast<uint32_t>(i), 2.5f);
+            mx::eval(flat);
+            Array off4 = mx::reshape(mx::slice(flat, {2}, {2 + elems}), {lens[i], cfg.num_heads, cfg.head_dim});
+            mx::eval(off4);
+            require_true(off4.flags().row_contiguous && off4.offset() == 4u &&
+                             (reinterpret_cast<uintptr_t>(off4.data<mx::bfloat16_t>()) % 16u) == 4u,
+                         "woa_lanes 4B 1D flat slice must satisfy row_contiguous && offset()==4u && ptr%16==4u");
+            Array aligned = mx::contiguous(off4);
+            mx::eval(aligned);
+            parts_off4.push_back(std::move(off4));
+            parts_aligned.push_back(std::move(aligned));
+        }
+        Array expected(0.0f);
+        {
+            ScopedEnvVar off("VESPERFORGE_DSV41_WOA_LANES", "0");
+            expected = assemble_prefill_cohort_woa_input(
+                parts_aligned, PrefillOutput::raw, cfg, lens, starts, inv_freqs, total_rows);
+            mx::eval(expected);
+            mx::synchronize();
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_DSV41_WOA_LANES", "1");
+            const uint64_t before = woa_input_lanes_calls;
+            Array actual = assemble_prefill_cohort_woa_input(
+                parts_off4, PrefillOutput::raw, cfg, lens, starts, inv_freqs, total_rows);
+            mx::eval(actual);
+            mx::synchronize();
+            require_true(woa_input_lanes_calls == before + 1, "woa_lanes 4B slice must hit woa_input_lanes_gpu");
+            assert_memcmp_equal(actual, expected, "woa_lanes 4B 1D slice 0-ULP");
+        }
+    }
+
+    // 3. Cross-lane qNaN / +/-Inf / -0.0 / subnormal isolation: poison Lane 1, verify Lanes 0, 2, 3 are 0-ULP.
+    {
+        const std::vector<int> lens{6, 8, 5, 7};
+        const std::vector<int> starts{256, 1024, 2048, 4096};
+        const int total_rows = 26;
+        std::vector<Array> clean_parts;
+        for (size_t i = 0; i < lens.size(); ++i) {
+            clean_parts.push_back(synth_array({lens[i], cfg.num_heads, cfg.head_dim}, mx::bfloat16,
+                                              1850u + static_cast<uint32_t>(i), 2.0f));
+        }
+        mx::eval(clean_parts);
+
+        std::vector<Array> poisoned_parts = clean_parts;
+        const size_t lane1_elems = static_cast<size_t>(lens[1]) * cfg.num_heads * cfg.head_dim;
+        std::vector<uint16_t> poison_bits(lane1_elems);
+        const std::array<uint16_t, 5> specials{0x7fc1u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u};
+        for (size_t k = 0; k < lane1_elems; ++k) poison_bits[k] = specials[k % specials.size()];
+        poisoned_parts[1] = Array(reinterpret_cast<const mx::bfloat16_t*>(poison_bits.data()),
+                                  {lens[1], cfg.num_heads, cfg.head_dim}, mx::bfloat16);
+        mx::eval(poisoned_parts[1]);
+        mx::synchronize();
+        const uint16_t* rd = poisoned_parts[1].data<uint16_t>();
+        require_true(rd[0] == 0x7fc1u && rd[1] == 0x7f80u && rd[2] == 0xff80u &&
+                         rd[3] == 0x8000u && rd[4] == 0x0001u,
+                     "woa_lanes Lane 1 poison bit readback failed");
+
+        ScopedEnvVar on("VESPERFORGE_DSV41_WOA_LANES", "1");
+        Array clean_out = assemble_prefill_cohort_woa_input(
+            clean_parts, PrefillOutput::raw, cfg, lens, starts, inv_freqs, total_rows);
+        Array poisoned_out = assemble_prefill_cohort_woa_input(
+            poisoned_parts, PrefillOutput::raw, cfg, lens, starts, inv_freqs, total_rows);
+        mx::eval(clean_out, poisoned_out);
+        mx::synchronize();
+
+        const int dim = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
+        const auto check_clean_slice = [&](int row_begin, int row_end, const std::string& tag) {
+            Array a = mx::slice(clean_out, {0, row_begin, 0}, {cfg.o_groups, row_end, dim});
+            Array b = mx::slice(poisoned_out, {0, row_begin, 0}, {cfg.o_groups, row_end, dim});
+            assert_memcmp_equal(a, b, tag);
+        };
+        check_clean_slice(0, lens[0], "woa_lanes Lane 0 isolated from Lane 1 poison");
+        check_clean_slice(lens[0] + lens[1], total_rows, "woa_lanes Lanes 2..3 isolated from Lane 1 poison");
+    }
+
+    // 4. CPU ScopedDevice fallback (0-ULP vs GPU reference, +0 GPU counters) and negative guards.
+    {
+        const std::vector<int> lens{5, 7, 4};
+        const std::vector<int> starts{11, 222, 3333};
+        std::vector<Array> parts;
+        for (size_t i = 0; i < lens.size(); ++i) {
+            parts.push_back(synth_array({lens[i], 8, 64}, mx::bfloat16, 1900u + static_cast<uint32_t>(i), 2.0f));
+        }
+        mx::eval(parts);
+        Array gpu_ref = woa_input_lanes_gpu(parts, inv_freqs, lens, starts, 2, 32, 32);
+        mx::eval(gpu_ref);
+        mx::synchronize();
+
+        const uint64_t lanes_before = woa_input_lanes_calls;
+        const uint64_t total_before = woa_input_calls;
+        Array cpu_out(0.0f);
+        {
+            struct ScopedDeviceGuard {
+                mx::Device prev = mx::default_device();
+                explicit ScopedDeviceGuard(mx::Device d) { mx::set_default_device(d); }
+                ~ScopedDeviceGuard() { mx::set_default_device(prev); }
+            } cpu_dev(mx::Device::cpu);
+            cpu_out = woa_input_lanes_gpu(parts, inv_freqs, lens, starts, 2, 32, 32);
+            mx::eval(cpu_out);
+        }
+        require_true(woa_input_lanes_calls == lanes_before && woa_input_calls == total_before,
+                     "woa_input_lanes_gpu CPU path must not increment GPU counters");
+        assert_memcmp_equal(cpu_out, gpu_ref, "woa_input_lanes_gpu CPU vs GPU 0-ULP");
+
+        bool threw_too_few = false;
+        try {
+            const std::array<Array, 1> one{parts[0]};
+            const std::array<int, 1> one_len{lens[0]};
+            const std::array<int, 1> one_start{starts[0]};
+            (void)woa_input_lanes_gpu(one, inv_freqs, one_len, one_start, 2, 32, 32);
+        } catch (const std::invalid_argument&) {
+            threw_too_few = true;
+        }
+        require_true(threw_too_few, "woa_input_lanes_gpu must reject W < 2");
+
+        bool threw_mismatch = false;
+        try {
+            const std::vector<int> bad_lens{lens[0] + 1, lens[1], lens[2]};
+            (void)woa_input_lanes_gpu(parts, inv_freqs, bad_lens, starts, 2, 32, 32);
+        } catch (const std::invalid_argument&) {
+            threw_mismatch = true;
+        }
+        require_true(threw_mismatch, "woa_input_lanes_gpu must reject mismatched lane_lengths");
+    }
+    std::puts("[woa_input_lanes] W=2..4, 4B 1D slice, Lane 1 qNaN isolation, ENV=0, CPU fallback: 0 ULP");
+}
+
 void test_grouped_woa_prefill() {
     if (!mx::metal::is_nax_available()) return;
     // Sweep every BF16 pattern, including halfway values and signed zero, at
@@ -9845,11 +10072,15 @@ void test_decode_kernel_prewarm() {
     const uint64_t saved_moe_calls = moe_fused::calls;
     const uint64_t saved_moe_w2u_calls = moe_fused::w2_union_calls;
     const uint64_t saved_moe_w2c_calls = moe_fused::w2_compact_calls;
+    const uint64_t saved_woa_calls = woa_input_calls;
+    const uint64_t saved_woa_lanes_calls = woa_input_lanes_calls;
     affine_gemv::calls = 17u;
     shared_ffn::calls = 23u;
     moe_fused::calls = 31u;
     moe_fused::w2_union_calls = 37u;
     moe_fused::w2_compact_calls = 43u;
+    woa_input_calls = 53u;
+    woa_input_lanes_calls = 59u;
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto stats = prewarm_decode(model);
@@ -9869,8 +10100,9 @@ void test_decode_kernel_prewarm() {
         moe_fused::enabled() ? (moe_fused::batch_enabled() ? (4u * 2u + 1u + 4u + 2u * 3u) : 4u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
     // Sixteen decode projection tiles and one prefill tile, two mHC norms at two widths and two weight types,
-    // two query RoPE paths, and two SWA widths per norm type. This model has no router gates.
-    const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 2u + 2u * 2u;
+    // two query RoPE paths, one multi-lane wo_a input path (when enabled), and two SWA widths per norm type.
+    const size_t expected_woa_lanes_dispatches = woa_lanes_enabled() ? 1u : 0u;
+    const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 2u + expected_woa_lanes_dispatches + 2u * 2u;
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
         indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;
@@ -9890,6 +10122,10 @@ void test_decode_kernel_prewarm() {
     require_true(moe_fused::calls == 31u, "prewarm_decode must restore moe_fused::calls");
     require_true(moe_fused::w2_union_calls == 37u, "prewarm_decode must restore moe_fused::w2_union_calls");
     require_true(moe_fused::w2_compact_calls == 43u, "prewarm_decode must restore moe_fused::w2_compact_calls");
+    require_true(woa_input_calls == 53u, "prewarm_decode must restore woa_input_calls");
+    require_true(woa_input_lanes_calls == 59u, "prewarm_decode must restore woa_input_lanes_calls");
+    woa_input_calls = saved_woa_calls;
+    woa_input_lanes_calls = saved_woa_lanes_calls;
     require_true(active_after <= active_before,
                  "prewarm_decode must not leave residual temporary GPU memory");
 
@@ -12568,6 +12804,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--woa-input") {
             test_woa_input_zero_ulp();
+            test_woa_input_lanes_zero_ulp();
             test_grouped_woa_prefill();
             test_woa8_model_lifecycle();
             return 0;
@@ -12657,6 +12894,7 @@ int main(int argc, char** argv) {
         test_swiglu_clamped_zero_ulp();
         test_layer_rope_constants_zero_ulp();
         test_woa_input_zero_ulp();
+        test_woa_input_lanes_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
         test_indexer_tile_eval_pipelining();

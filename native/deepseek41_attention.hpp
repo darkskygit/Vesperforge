@@ -4405,6 +4405,13 @@ inline std::atomic<uint64_t>& nax_sparse_prefill_calls() noexcept {
 
 inline thread_local uint64_t grouped_woa_prefill_calls = 0;
 inline thread_local uint64_t woa_input_calls = 0;
+inline thread_local uint64_t woa_input_lanes_calls = 0;
+
+// Set VESPERFORGE_DSV41_WOA_LANES=0 to fall back to concatenate + woa_input_gpu.
+inline bool woa_lanes_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_WOA_LANES");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
 
 inline constexpr auto kGroupedWoaHeader = R"metal(
 #define VF_GROUPED_WOA
@@ -8737,6 +8744,244 @@ inline Array woa_input_gpu(const Array& x, const Array& inv_freqs, const Array& 
                   std::nullopt, false, {})[0];
 }
 
+// Prepare contiguous [G, N, K] activations directly from 2..4 per-lane [lane_rows, H, D]
+// tensors without concatenating an intermediate [total_rows, H, D] buffer.
+inline Array woa_input_lanes_gpu(std::span<const Array> o_parts,
+                                 const Array& inv_freqs,
+                                 std::span<const int> lane_lengths,
+                                 std::span<const int> start_positions,
+                                 int o_groups, int rope_dim, int gs) {
+    const size_t lanes = o_parts.size();
+    if (lanes < 2 || lanes > 4 || lane_lengths.size() != lanes || start_positions.size() != lanes) {
+        throw std::invalid_argument("woa_input_lanes_gpu expects 2 to 4 active lanes with matching metadata");
+    }
+    if (o_groups <= 0 || gs <= 0 || rope_dim < 0 || (rope_dim % 2) != 0) {
+        throw std::invalid_argument("woa_input_lanes_gpu received invalid geometry");
+    }
+    const int heads = o_parts[0].ndim() == 3 ? o_parts[0].shape(1) : 0;
+    const int head_dim = o_parts[0].ndim() == 3 ? o_parts[0].shape(2) : 0;
+    if (heads <= 0 || head_dim <= 0 || (heads % o_groups) != 0 || rope_dim > head_dim) {
+        throw std::invalid_argument("woa_input_lanes_gpu received invalid lane tensor shape");
+    }
+    const int dim = (heads / o_groups) * head_dim;
+    std::array<int32_t, 12> meta{};
+    int total_rows = 0;
+    for (size_t i = 0; i < lanes; ++i) {
+        const Array& part = o_parts[i];
+        const int len = lane_lengths[i];
+        if (len <= 0 || part.ndim() != 3 || part.shape(0) != len ||
+            part.shape(1) != heads || part.shape(2) != head_dim) {
+            throw std::invalid_argument("woa_input_lanes_gpu lane shape mismatch");
+        }
+        total_rows += len;
+        meta[i] = total_rows;
+        meta[4 + i] = start_positions[i];
+    }
+    for (size_t i = lanes; i < 4; ++i) {
+        meta[i] = total_rows;
+        meta[4 + i] = 0;
+    }
+    meta[8] = total_rows;
+    meta[9] = static_cast<int32_t>(lanes);
+
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+        std::vector<Array> cpu_parts;
+        cpu_parts.reserve(lanes);
+        for (size_t i = 0; i < lanes; ++i) {
+            cpu_parts.push_back(mx::contiguous(o_parts[i].dtype() == mx::bfloat16
+                                                   ? o_parts[i]
+                                                   : mx::astype(o_parts[i], mx::bfloat16)));
+        }
+        Array inv_f = mx::contiguous(inv_freqs.dtype() == mx::float32
+                                         ? inv_freqs
+                                         : mx::astype(inv_freqs, mx::float32));
+        for (auto& p : cpu_parts) mx::eval(p);
+        mx::eval(inv_f);
+        const float* inv_ptr = inv_f.data<float>();
+        const int nope = head_dim - rope_dim;
+        const int blocks = (dim + gs - 1) / gs;
+        std::vector<mx::bfloat16_t> out_vals(static_cast<size_t>(o_groups) * total_rows * dim);
+        const auto qdq_cpu = [](float v, float scale) -> mx::bfloat16_t {
+            const float clamped = std::clamp(v / scale, -448.0f, 448.0f);
+            const uint8_t q = quant::f32_to_e4m3fn(clamped);
+            return static_cast<mx::bfloat16_t>(quant::e4m3fn_to_f32(q) * scale);
+        };
+        const auto ceil_pow2_scale = [](float x) -> float {
+            const uint32_t bits = std::bit_cast<uint32_t>(x);
+            const int exp_x = static_cast<int>((bits >> 23) & 0xFFu);
+            const uint32_t man = bits & 0x7FFFFFu;
+            const int e = (exp_x - 127) + (man != 0u ? 1 : 0);
+            const int biased = std::clamp(e + 127, 0, 254);
+            return std::bit_cast<float>(static_cast<uint32_t>(biased) << 23);
+        };
+        std::vector<float> block_vals(static_cast<size_t>(gs));
+        int row = 0;
+        for (size_t l = 0; l < lanes; ++l) {
+            const auto* src_ptr = cpu_parts[l].data<mx::bfloat16_t>();
+            const int len = lane_lengths[l];
+            for (int local_row = 0; local_row < len; ++local_row, ++row) {
+                const int pos = start_positions[l] + local_row;
+                for (int g = 0; g < o_groups; ++g) {
+                    const size_t src_base = (static_cast<size_t>(local_row) * o_groups + g) * dim;
+                    const size_t dst_base = (static_cast<size_t>(g) * total_rows + row) * dim;
+                    for (int b = 0; b < blocks; ++b) {
+                        const int col = b * gs;
+                        const int blen = std::min(gs, dim - col);
+                        float amax = 1e-4f;
+                        for (int j = 0; j < blen; ++j) {
+                            const int off = col + j;
+                            const int ch = off % head_dim;
+                            float v = 0.0f;
+                            if (ch < nope) {
+                                v = static_cast<float>(src_ptr[src_base + off]);
+                            } else {
+                                const int pair = off & ~1;
+                                const float re = static_cast<float>(src_ptr[src_base + pair]);
+                                const float im = static_cast<float>(src_ptr[src_base + pair + 1]);
+                                const float angle = static_cast<float>(pos) * inv_ptr[(ch - nope) / 2];
+                                const float c = std::cos(angle);
+                                const float s = -std::sin(angle);
+                                const float r0 = static_cast<float>(static_cast<mx::bfloat16_t>(re * c - im * s));
+                                const float r1 = static_cast<float>(static_cast<mx::bfloat16_t>(re * s + im * c));
+                                v = (ch & 1) == 0 ? r0 : r1;
+                            }
+                            block_vals[static_cast<size_t>(j)] = v;
+                            amax = std::max(amax, std::fabs(v));
+                        }
+                        const float scale = ceil_pow2_scale(amax * (1.0f / 448.0f));
+                        for (int j = 0; j < blen; ++j) {
+                            out_vals[dst_base + col + j] = qdq_cpu(block_vals[static_cast<size_t>(j)], scale);
+                        }
+                    }
+                }
+            }
+        }
+        return Array(out_vals.data(), {o_groups, total_rows, dim}, mx::bfloat16);
+    }
+
+    const int blocks = (dim + gs - 1) / gs;
+    const int total_blocks = total_rows * o_groups * blocks;
+    const bool vectorized = gs == 32 && dim % 32 == 0 && head_dim % 4 == 0 && rope_dim % 4 == 0;
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_woa_input_lanes",
+        {"o0", "o1", "o2", "o3", "inv_freqs", "lane_meta"},
+        {"out"},
+        R"metal(
+        const uint tid = thread_position_in_grid.x;
+        const uint block = tid / (VEC ? 8u : 32u);
+        const uint row_group = block / BLOCKS;
+        const uint total_rows = uint(lane_meta[8]);
+        const uint row = row_group / GROUPS;
+        if (row >= total_rows) return;
+        const uint group = row_group % GROUPS;
+        const uint col = (block % BLOCKS) * GS;
+
+        uint lane = 0u;
+        uint lane_begin = 0u;
+        if (row >= uint(lane_meta[0])) {
+            lane = 1u;
+            lane_begin = uint(lane_meta[0]);
+            if (row >= uint(lane_meta[1])) {
+                lane = 2u;
+                lane_begin = uint(lane_meta[1]);
+                if (row >= uint(lane_meta[2])) {
+                    lane = 3u;
+                    lane_begin = uint(lane_meta[2]);
+                }
+            }
+        }
+        const uint local_row = row - lane_begin;
+        const int pos = lane_meta[4u + lane] + int(local_row);
+        const device bfloat* lane_x = (lane == 0u) ? o0 : ((lane == 1u) ? o1 : ((lane == 2u) ? o2 : o3));
+        const size_t src = (size_t(local_row) * size_t(GROUPS) + size_t(group)) * size_t(DIM);
+        const size_t dst = (size_t(group) * size_t(total_rows) + size_t(row)) * size_t(DIM);
+
+        const auto qdq = [](float v, float scale) {
+            const uchar q = dsv41_f32_to_e4m3fn(clamp(v / scale, -448.0f, 448.0f));
+            return bfloat(dsv41_e4m3fn_to_f32(q) * scale);
+        };
+
+        // Keep the BF16 rounding of the standalone RoPE before finding the FP8 scale.
+        const auto rotate_pair = [&](float re, float im, uint ch) {
+            const float angle = float(pos) * inv_freqs[(ch - NOPE) / 2u];
+            const float c = cos(angle);
+            const float s = -sin(angle);
+            return bfloat2(bfloat(re * c - im * s), bfloat(re * s + im * c));
+        };
+
+        if (VEC) {
+            const uint offset = col + (tid & 7u) * 4u;
+            const uint ch = offset % HEAD_DIM;
+            bfloat4 v = bfloat4(*reinterpret_cast<const device packed_bfloat4*>(lane_x + src + size_t(offset)));
+            if (ch >= NOPE) {
+                const bfloat2 a = rotate_pair(float(v.x), float(v.y), ch);
+                const bfloat2 b = rotate_pair(float(v.z), float(v.w), ch + 2u);
+                v = bfloat4(a, b);
+            }
+            float amax = 1e-4f;
+            amax = max(amax, fabs(float(v.x)));
+            amax = max(amax, fabs(float(v.y)));
+            amax = max(amax, fabs(float(v.z)));
+            amax = max(amax, fabs(float(v.w)));
+            amax = max(amax, simd_shuffle_xor(amax, 1u));
+            amax = max(amax, simd_shuffle_xor(amax, 2u));
+            amax = max(amax, simd_shuffle_xor(amax, 4u));
+            const float scale = dsv41_ue8m0_to_f32(dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f)));
+            *reinterpret_cast<device packed_bfloat4*>(out + dst + size_t(offset)) =
+                packed_bfloat4(qdq(float(v.x), scale), qdq(float(v.y), scale),
+                               qdq(float(v.z), scale), qdq(float(v.w), scale));
+        } else {
+            const uint lane_id = thread_index_in_simdgroup;
+            const uint len = min(uint(GS), uint(DIM) - col);
+            float values[(GS + 31u) / 32u];
+            float amax = 1e-4f;
+            for (uint j = lane_id; j < len; j += 32u) {
+                const uint offset = col + j;
+                const uint ch = offset % HEAD_DIM;
+                float v;
+                if (ch < NOPE) {
+                    v = float(lane_x[src + size_t(offset)]);
+                } else {
+                    const uint pair = offset & ~1u;
+                    const auto rotated = rotate_pair(float(lane_x[src + size_t(pair)]),
+                                                     float(lane_x[src + size_t(pair + 1u)]),
+                                                     ch & ~1u);
+                    v = float(rotated[ch & 1u]);
+                }
+                values[j / 32u] = v;
+                amax = max(amax, fabs(v));
+            }
+            amax = simd_max(amax);
+            const float scale = dsv41_ue8m0_to_f32(dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f)));
+            for (uint j = lane_id; j < len; j += 32u) {
+                out[dst + size_t(col + j)] = qdq(values[j / 32u], scale);
+            }
+        }
+        )metal",
+        quant::kQuantMetalHeader, true);
+
+    auto as_bf16 = [](const Array& a) {
+        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    };
+    const Array o0 = as_bf16(o_parts[0]);
+    const Array o1 = as_bf16(o_parts[1]);
+    const Array o2 = lanes >= 3 ? as_bf16(o_parts[2]) : o0;
+    const Array o3 = lanes >= 4 ? as_bf16(o_parts[3]) : o0;
+    const Array lane_meta(meta.data(), {12}, mx::int32);
+    const int threads = total_blocks * (vectorized ? 8 : 32);
+    if (!process_counters_paused) {
+        ++woa_input_calls;
+        ++woa_input_lanes_calls;
+    }
+    return kernel({o0, o1, o2, o3, inv_freqs, lane_meta},
+                  {{o_groups, total_rows, dim}}, {mx::bfloat16},
+                  {((threads + 127) / 128) * 128, 1, 1}, {128, 1, 1},
+                  {{"VEC", vectorized}, {"HEAD_DIM", head_dim}, {"NOPE", head_dim - rope_dim},
+                   {"GROUPS", o_groups}, {"DIM", dim}, {"GS", gs}, {"BLOCKS", blocks}},
+                  std::nullopt, false, {})[0];
+}
+
 inline Array assemble_prefill_cohort_woa_input(const std::vector<Array>& o_parts,
                                                PrefillOutput output,
                                                const Config& cfg,
@@ -8744,6 +8989,31 @@ inline Array assemble_prefill_cohort_woa_input(const std::vector<Array>& o_parts
                                                std::span<const int> start_positions,
                                                const Array& inv_freqs,
                                                int total_rows) {
+    if (output == PrefillOutput::raw && o_parts.size() >= 2 && o_parts.size() <= 4 &&
+        total_rows > 0 && woa_lanes_enabled()) {
+        std::vector<int> active_lengths;
+        std::vector<int> active_starts;
+        active_lengths.reserve(o_parts.size());
+        active_starts.reserve(o_parts.size());
+        for (size_t i = 0; i < lane_lengths.size(); ++i) {
+            if (lane_lengths[i] <= 0) continue;
+            active_lengths.push_back(lane_lengths[i]);
+            active_starts.push_back(start_positions[i]);
+        }
+        if (active_lengths.size() == o_parts.size()) {
+            bool match = true;
+            for (size_t i = 0; i < o_parts.size(); ++i) {
+                if (o_parts[i].ndim() != 3 || o_parts[i].shape(0) != active_lengths[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return woa_input_lanes_gpu(o_parts, inv_freqs, active_lengths, active_starts,
+                                           cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
+            }
+        }
+    }
     const int concat_axis = (output == PrefillOutput::grouped_woa) ? 1 : 0;
     const Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, concat_axis);
     if (output != PrefillOutput::raw) return o_all;

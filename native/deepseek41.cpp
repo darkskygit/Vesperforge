@@ -2898,6 +2898,8 @@ struct RestorePrewarmCalls {
     decltype(moe_gate_single_pass_calls) saved_gate_single_pass;
     uint64_t saved_ragged_ratio0;
     uint64_t saved_owner_ratio1_siblings;
+    uint64_t saved_woa_input;
+    uint64_t saved_woa_input_lanes;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
@@ -2923,7 +2925,9 @@ struct RestorePrewarmCalls {
           saved_gate_four_row(moe_gate_four_row_calls),
           saved_gate_single_pass(moe_gate_single_pass_calls),
           saved_ragged_ratio0(ragged_ratio0_batch_calls().load(std::memory_order_relaxed)),
-          saved_owner_ratio1_siblings(owner_ratio1_sibling_calls().load(std::memory_order_relaxed)) {}
+          saved_owner_ratio1_siblings(owner_ratio1_sibling_calls().load(std::memory_order_relaxed)),
+          saved_woa_input(woa_input_calls),
+          saved_woa_input_lanes(woa_input_lanes_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
@@ -2950,6 +2954,8 @@ struct RestorePrewarmCalls {
         moe_gate_single_pass_calls = saved_gate_single_pass;
         ragged_ratio0_batch_calls().store(saved_ragged_ratio0, std::memory_order_relaxed);
         owner_ratio1_sibling_calls().store(saved_owner_ratio1_siblings, std::memory_order_relaxed);
+        woa_input_calls = saved_woa_input;
+        woa_input_lanes_calls = saved_woa_input_lanes;
     }
 };
 
@@ -3599,6 +3605,21 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             held_inputs.push_back(packed_bf16_zeros(1, cols));
             roots.push_back(rope::apply_q_tail_rope_gpu(
                 held_inputs.back(), cfg.num_heads, inv_freqs, positions, cfg.rope_head_dim));
+        }
+        if (woa_lanes_enabled() && cfg.o_groups > 0 && cfg.num_heads > 0 &&
+            (cfg.num_heads % cfg.o_groups) == 0 && cfg.head_dim > 0 &&
+            cfg.rope_head_dim >= 16 && cfg.swa_main_group_size == 32 &&
+            ((cfg.num_heads / cfg.o_groups) * cfg.head_dim) % 32 == 0 &&
+            (cfg.head_dim % 4) == 0 && (cfg.rope_head_dim % 4) == 0) {
+            const Array o0 = mx::zeros({1, cfg.num_heads, cfg.head_dim}, mx::bfloat16);
+            const Array o1 = mx::zeros({1, cfg.num_heads, cfg.head_dim}, mx::bfloat16);
+            held_inputs.push_back(o0);
+            held_inputs.push_back(o1);
+            const std::array<Array, 2> parts{o0, o1};
+            const std::array<int, 2> lens{1, 1};
+            const std::array<int, 2> starts{0, 1};
+            roots.push_back(woa_input_lanes_gpu(
+                parts, inv_freqs, lens, starts, cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size));
         }
         if (rms_norm_one_simdgroup(cfg.head_dim) && cfg.swa_main_group_size <= 64) {
             for (const int width : {1, 4}) {
