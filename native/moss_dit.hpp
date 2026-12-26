@@ -152,6 +152,12 @@ std::pair<Array, Array> qk_norm_rope_fused(
     const Array& cosine, const Array& sine, const DitConfig& cfg,
     mx::StreamOrDevice stream, bool round_norm, bool out_bhld);
 
+// Return one flat attention output for a batched pair, or separate positive and negative outputs.
+std::pair<Array, std::optional<Array>> paired_self_attention(
+    const Weights& w, const Array& qkv, const std::string& name,
+    const Array& cos_pos, const Array& sin_pos, const Array& cos_neg, const Array& sin_neg,
+    const DitConfig& cfg, bool fp16_sdpa, std::vector<Array>* sdpa_ok_flags, bool bf16_fused);
+
 uint64_t moss_dit_situ_vec4_dispatch_count();
 uint64_t moss_text_situ_count();
 uint64_t moss_qk_norm_rope_vec4_dispatch_count();

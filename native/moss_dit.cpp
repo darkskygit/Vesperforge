@@ -255,7 +255,17 @@ if (is_k) {
 }
 
 const uint rot_col = (lid & 15u) * 4u;
+#ifdef VF_MOSS_PAIR
+const device int* pair_params = params;
+const uint length = uint(pair_params[0]);
+const bool negative = row >= length;
+const uint origin = negative ? length : 0u;
+const size_t cs_off = size_t(row - origin) * 64u + size_t(rot_col);
+const device float* cosine = negative ? cos_neg : cos_pos;
+const device float* sine = negative ? sin_neg : sin_pos;
+#else
 const size_t cs_off = size_t(row) * 64u + size_t(rot_col);
+#endif
 const float4 cv = float4(*(const device packed_float4*)(cosine + cs_off));
 const float4 sv = float4(*(const device packed_float4*)(sine + cs_off));
 const float c_arr[4] = {cv.x, cv.y, cv.z, cv.w};
@@ -268,8 +278,13 @@ for (uint i = 0u; i < 4u; ++i) {
     res[i] = T(lid < 16u ? vf_rope_sub(self_f, c_arr[i], mate_f, s_arr[i])
                          : vf_rope_add(self_f, c_arr[i], mate_f, s_arr[i]));
 }
+#ifdef VF_MOSS_PAIR
+const size_t out_row = size_t(origin) * size_t(H) + size_t(head) * size_t(length)
+    + size_t(row - origin);
+#else
 const size_t out_row = OUT_BHLD ? size_t(head) * size_t(params[0]) + size_t(row)
                                 : size_t(row) * size_t(H) + size_t(head);
+#endif
 const size_t out_off = out_row * 128u + size_t(base);
 *(device packed_vec<T, 4>*)((is_k ? k_out : q_out) + out_off) =
     packed_vec<T, 4>(res[0], res[1], res[2], res[3]);
@@ -289,6 +304,84 @@ bool qk_norm_rope_supported(
         return q_w.dtype() == mx::bfloat16 && k_w.dtype() == mx::bfloat16;
     }
     return supported_dtype(qkv.dtype()) && supported_dtype(q_w.dtype()) && supported_dtype(k_w.dtype());
+}
+
+std::pair<Array, Array> qk_norm_rope_d128_pair_vec4(
+    const Array& qkv, const Array& q_w, const Array& k_w,
+    const Array& cos_pos, const Array& sin_pos, const Array& cos_neg, const Array& sin_neg,
+    const DitConfig& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_moss_qk_norm_rope_d128_pair_vec4",
+        {"qkv", "q_w", "k_w", "cos_pos", "sin_pos", "cos_neg", "sin_neg", "params"},
+        {"q_out", "k_out"}, qk_norm_rope_d128_vec4_source,
+        std::string(qk_norm_rope_header) + "\n#define VF_MOSS_PAIR 1\n", true);
+    const int split = cos_pos.shape(0);
+    const mx::Shape shape{2, cfg.heads, split, cfg.head_dim};
+    const Array params({split, 0, 0, 0, 0, 0, 0, 0}, mx::int32);
+    moss_qk_norm_rope_vec4_counter().fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel(
+        {qkv, q_w, k_w, cos_pos, sin_pos, cos_neg, sin_neg, params}, {shape, shape},
+        {qkv.dtype(), qkv.dtype()}, {32, 2 * cfg.heads, qkv.shape(0)}, {32, 1, 1},
+        {{"T", qkv.dtype()}, {"H", cfg.heads}, {"QW_T", q_w.dtype()}, {"KW_T", k_w.dtype()},
+         {"Q_ROUND_T", 0}, {"K_ROUND_T", 0}},
+        std::nullopt, false, {});
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
+Array packed_sdpa(const Array& q, const Array& k, const Array& v, float scale,
+                  mx::StreamOrDevice stream = {}) {
+    return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, "", {}, {}, false, stream);
+}
+
+Array flatten_sdpa(const Array& y, mx::StreamOrDevice stream = {}) {
+    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}, stream),
+                       {y.shape(0) * y.shape(2), y.shape(1) * y.shape(3)}, stream);
+}
+
+bool batched_sdpa_qualified() {
+    static const bool qualified = [] {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        struct StreamDrainGuard {
+            mx::Stream stream;
+            ~StreamDrainGuard() {
+                try { mx::synchronize(stream); } catch (...) {}
+            }
+        } drain{stream};
+        try {
+            for (const int n : {1, 33}) {
+                const auto random = [&](const mx::Shape& shape, uint32_t seed) {
+                    return mx::astype(mx::random::normal(shape, mx::float32, 0.f, 1.f,
+                                      mx::random::key(seed), stream), mx::bfloat16, stream);
+                };
+                const auto q = random({2, stock_heads, n, stock_dim}, 152);
+                const auto k = random(q.shape(), 153);
+                const auto qkv = random({2 * n, 3 * stock_hidden}, 154);
+                const auto values = mx::slice(qkv, {0, 2 * stock_hidden}, {2 * n, 3 * stock_hidden}, stream);
+                const auto v = mx::transpose(mx::reshape(values, {2, n, stock_heads, stock_dim}, stream),
+                                             {0, 2, 1, 3}, stream);
+                const float scale = 1.f / std::sqrt(float(stock_dim));
+                const auto y = packed_sdpa(q, k, v, scale, stream);
+                const auto flat = mx::contiguous(flatten_sdpa(y, stream), false, stream);
+                const auto single = [&](int branch) {
+                    const auto view = [&](const Array& a) {
+                        return mx::slice(a, {branch, 0, 0, 0},
+                                         {branch + 1, stock_heads, n, stock_dim}, stream);
+                    };
+                    return flatten_sdpa(packed_sdpa(view(q), view(k), view(v), scale, stream), stream);
+                };
+                const auto reference = mx::concatenate({single(0), single(1)}, 0, stream);
+                mx::eval(y, flat, reference);
+                if (flat.data<uint16_t>() != y.data<uint16_t>() ||
+                    std::memcmp(flat.data<uint16_t>(), reference.data<uint16_t>(), flat.nbytes()) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }();
+    return qualified;
 }
 
 Array rotate(const Array& x, const Array& cosine, const Array& sine, const DitConfig& cfg) {
@@ -825,8 +918,11 @@ std::pair<Array, std::optional<DitNormInput>> block(
         const auto* a_w8a8 = pre_norm1 && pre_norm1->w8a8 ? &*pre_norm1->w8a8 : nullptr;
         const auto qkv = project(a, ".proj.qkv", false, a_prescaled, a_w8a8);
         auto attention = attend(qkv, name);
-        if constexpr (std::is_same_v<decltype(attention), std::pair<Array, Array>>) {
+        if constexpr (std::is_same_v<decltype(attention), std::pair<Array, std::optional<Array>>>) {
             auto& [pos, neg] = attention;
+            if (!neg) {
+                return trunk(pos, bf16);
+            }
             // Set VESPERFORGE_MOSS_FUSED_PAIR_H256=0 to materialize the paired attention output.
             const auto* pair_env = std::getenv("VESPERFORGE_MOSS_FUSED_PAIR_H256");
             const auto* rot_env = std::getenv("VESPERFORGE_ROTATE_QUANT_H256_SG_NR8");
@@ -834,12 +930,12 @@ std::pair<Array, std::optional<DitNormInput>> block(
                 (!pair_env || std::string_view(pair_env) != "0") &&
                 (!rot_env || std::string_view(rot_env) != "0") &&
                 image_proj::is_int8_convrot_layer(w, name + ".proj.o")) {
-                o_w8a8 = norm_residual::rotate_quantize_h256_pair(pos, neg);
+                o_w8a8 = norm_residual::rotate_quantize_h256_pair(pos, *neg);
                 if (o_w8a8) {
                     return Array(0.0f, pos.dtype());
                 }
             }
-            return trunk(mx::concatenate({pos, neg}, 0), bf16);
+            return trunk(mx::concatenate({pos, *neg}, 0), bf16);
         } else {
             return trunk(attention, bf16);
         }
@@ -1315,6 +1411,54 @@ std::pair<Array, Array> qk_norm_rope_fused(
     return qk_norm_rope_fused(qkv, q_norm_weight, k_norm_weight, cosine, sine, cfg, stream, round_norm, false);
 }
 
+std::pair<Array, std::optional<Array>> paired_self_attention(
+    const Weights& w, const Array& qkv, const std::string& name,
+    const Array& cos_pos, const Array& sin_pos, const Array& cos_neg, const Array& sin_neg,
+    const DitConfig& cfg, bool fp16_sdpa, std::vector<Array>* sdpa_ok_flags, bool bf16_fused) {
+    const int split = cos_pos.shape(0);
+    const int total = qkv.shape(0);
+    const int neg_len = total - split;
+    const auto baseline = [&] {
+        return std::pair<Array, std::optional<Array>>{
+            self_attention(w, rows(qkv, 0, split), name, cos_pos, sin_pos, cfg,
+                           fp16_sdpa, sdpa_ok_flags, bf16_fused),
+            self_attention(w, rows(qkv, split, total), name, cos_neg, sin_neg, cfg,
+                           fp16_sdpa, sdpa_ok_flags, bf16_fused)};
+    };
+    if (!bf16_fused || fp16_sdpa || qkv.dtype() != mx::bfloat16 ||
+        cfg.heads != stock_heads || cfg.head_dim != stock_dim || cfg.hidden != stock_hidden ||
+        split != neg_len || (split != 1 && split <= 8) || mx::default_device() != mx::Device::gpu) {
+        return baseline();
+    }
+    // Select split Q/K preparation and split SDPA with VESPERFORGE_MOSS_PAIRED_ATTENTION=0.
+    const char* control = std::getenv("VESPERFORGE_MOSS_PAIRED_ATTENTION");
+    if ((control && std::string_view(control) == "0") ||
+        !fused_qk_rope_enabled() || !moss_qk_rope_vec4_enabled()) {
+        return baseline();
+    }
+    const auto& q_w = w.get(name + ".q_norm.weight");
+    const auto& k_w = w.get(name + ".k_norm.weight");
+    const auto packed_rope = [](const Array& a, int length) {
+        return a.shape() == mx::Shape{length, 1, 64} && a.dtype() == mx::float32 &&
+            is_known_row_contiguous(a);
+    };
+    if (!qk_norm_rope_supported(qkv, q_w, k_w, cfg, false) ||
+        qkv.shape() != mx::Shape{total, 3 * cfg.hidden} || q_w.shape() != mx::Shape{cfg.head_dim} ||
+        k_w.shape() != q_w.shape() || !is_known_row_contiguous(qkv) ||
+        !is_known_row_contiguous(q_w) || !is_known_row_contiguous(k_w) ||
+        !packed_rope(cos_pos, split) || !packed_rope(sin_pos, split) ||
+        !packed_rope(cos_neg, neg_len) || !packed_rope(sin_neg, neg_len) ||
+        !batched_sdpa_qualified()) {
+        return baseline();
+    }
+    const auto [q, k] = qk_norm_rope_d128_pair_vec4(
+        qkv, q_w, k_w, cos_pos, sin_pos, cos_neg, sin_neg, cfg);
+    const auto values = interval(qkv, 2 * cfg.hidden, 3 * cfg.hidden);
+    const auto v = mx::transpose(mx::reshape(values, {2, split, cfg.heads, cfg.head_dim}), {0, 2, 1, 3});
+    const auto y = packed_sdpa(q, k, v, 1.f / std::sqrt(float(cfg.head_dim)));
+    return {mx::contiguous(flatten_sdpa(y)), std::nullopt};
+}
+
 bool advance_dit_blocks(
     const Weights& w,
     const DitConfig& cfg,
@@ -1394,13 +1538,9 @@ bool advance_dit_blocks(
                 auto [x_next, next_a] = block(
                     w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
-                        const auto pos = self_attention(
-                            w, rows(qkv, 0, cursor.split), name, cos_pos, sin_pos, cfg,
+                        return paired_self_attention(
+                            w, qkv, name, cos_pos, sin_pos, *cos_neg, *sin_neg, cfg,
                             cursor.fp16_sdpa, sdpa_ok_flags, bf16_fused);
-                        const auto neg = self_attention(
-                            w, rows(qkv, cursor.split, cursor.total), name, *cos_neg, *sin_neg, cfg,
-                            cursor.fp16_sdpa, sdpa_ok_flags, bf16_fused);
-                        return std::pair{pos, neg};
                     },
                     std::move(cursor.pre_norm1),
                     next_norm1_name.empty() ? nullptr : &next_norm1_name,
@@ -1697,13 +1837,9 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
             auto [x_next, next_a] = block(
                 w_, cfg, std::move(x), i, m, options_, stats, projection_mode,
                 [&](const Array& qkv, const std::string& name) {
-                    const auto pos = self_attention(
-                        w_, rows(qkv, 0, split), name, cos_, sin_, cfg, options_.fp16_sdpa, nullptr,
-                                          projection_mode == ProjectionMode::bf16_fused);
-                    const auto neg = self_attention(
-                        w_, rows(qkv, split, total), name, negative.cos_, negative.sin_, cfg, options_.fp16_sdpa, nullptr,
-                                          projection_mode == ProjectionMode::bf16_fused);
-                    return std::pair{pos, neg};
+                    return paired_self_attention(
+                        w_, qkv, name, cos_, sin_, negative.cos_, negative.sin_, cfg,
+                        options_.fp16_sdpa, nullptr, projection_mode == ProjectionMode::bf16_fused);
                 },
                 std::move(pre_norm1),
                 next_norm1_name.empty() ? nullptr : &next_norm1_name,

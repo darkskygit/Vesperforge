@@ -1518,6 +1518,80 @@ bool test_mixed_qk_rope_packed() {
     return true;
 }
 
+bool test_batched_bf16_attention() {
+    const ScopedEnv fused("VESPERFORGE_MOSS_FUSED_QK_ROPE", "1");
+    const ScopedEnv vec4("VESPERFORGE_MOSS_FUSED_QK_ROPE_VEC4", "1");
+    DitConfig cfg;
+    cfg.heads = 24;
+    cfg.head_dim = 128;
+    cfg.hidden = cfg.heads * cfg.head_dim;
+
+    const auto offset_view = [](const mx::Shape& shape, mx::Dtype dtype, uint64_t seed) {
+        int count = 1;
+        for (const int dim : shape) count *= dim;
+        const int offset = dtype == mx::bfloat16 ? 2 : 1;
+        const auto base = mx::random::normal({count + offset}, dtype, mx::random::key(seed));
+        return mx::reshape(mx::slice(base, {offset}, {count + offset}), shape);
+    };
+    Weights w;
+    w.tensors.emplace("attn.q_norm.weight", offset_view({cfg.head_dim}, mx::float32, 152));
+    w.tensors.emplace("attn.k_norm.weight", offset_view({cfg.head_dim}, mx::bfloat16, 153));
+    const auto& qw = w.get("attn.q_norm.weight");
+    const auto& kw = w.get("attn.k_norm.weight");
+
+    for (const auto& [pos, neg, bf16, fp16, cpu, expected] : {
+             std::tuple{1, 1, true, false, false, true}, {9, 9, true, false, false, true},
+             {33, 33, true, false, false, true}, {7, 7, true, false, false, false},
+             {9, 11, true, false, false, false}, {9, 11, false, false, false, false},
+             {9, 9, false, true, false, false}, {9, 9, true, false, true, false}}) {
+        const auto qkv = offset_view({pos + neg, 3 * cfg.hidden},
+                                     bf16 ? mx::bfloat16 : mx::float32, 154);
+        const auto cp = offset_view({pos, 1, 64}, mx::float32, 155);
+        const auto sp = offset_view({pos, 1, 64}, mx::float32, 156);
+        const auto cn = offset_view({neg, 1, 64}, mx::float32, 157);
+        const auto sn = offset_view({neg, 1, 64}, mx::float32, 158);
+        mx::eval(qkv, qw, kw, cp, sp, cn, sn);
+        for (const auto& slot : {qkv, qw, kw, cp, sp, cn, sn}) {
+            if (slot.offset() != 4u || slot.offset() % 16 != 4u || slot.size() < 8) {
+                return fail("batched BF16 attention input requires a four-byte offset and device storage");
+            }
+        }
+
+        const ScopedDevice device(cpu ? mx::Device::cpu : mx::Device::gpu);
+        const auto run = [&](const Array& input, const char* control) {
+            const ScopedEnv env("VESPERFORGE_MOSS_PAIRED_ATTENTION", control);
+            return paired_self_attention(w, input, "attn", cp, sp, cn, sn, cfg, fp16, nullptr, bf16);
+        };
+        const auto [p_ref, n_ref] = run(qkv, "0");
+        const uint64_t before = moss_qk_norm_rope_vec4_dispatch_count();
+        const auto [p, n] = run(qkv, "1");
+        const uint64_t dispatches = moss_qk_norm_rope_vec4_dispatch_count() - before;
+        if (!n_ref || n.has_value() == expected || (expected && dispatches != 1)) {
+            return fail("batched BF16 attention route or dispatch count");
+        }
+        if (n) {
+            if (!assert_bitwise_equal("split attention positive", p, p_ref) ||
+                !assert_bitwise_equal("split attention negative", *n, *n_ref)) return false;
+        } else if (!assert_bitwise_equal("batched BF16 attention", p,
+                                        mx::concatenate({p_ref, *n_ref}, 0))) {
+            return false;
+        }
+        if (expected && pos == 33) {
+            const std::array<uint16_t, 4> bits{0x7fc1, 0x7f80, 0xff80, 0x8000};
+            // Change Q in four positive rows. All other query rows and the negative branch stay exact.
+            const auto special = mx::view(Array(bits.begin(), {4, 1}, mx::uint16), mx::bfloat16);
+            const auto altered = mx::slice_update(qkv, special, {0, 0}, {4, 1});
+            mx::eval(altered);
+            const auto [isolated, split_result] = run(altered, "1");
+            if (split_result ||
+                !assert_bitwise_equal("batched attention special value isolation",
+                    mx::slice(isolated, {4, 0}, {pos + neg, cfg.hidden}),
+                    mx::slice(p, {4, 0}, {pos + neg, cfg.hidden}))) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1528,6 +1602,7 @@ int main() {
     ok = ok && test_text_situ();
     ok = ok && test_qk_norm_rope_parity();
     ok = ok && test_mixed_qk_rope_packed();
+    ok = ok && test_batched_bf16_attention();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();
     ok = ok && test_packed_situ_w8a8();
