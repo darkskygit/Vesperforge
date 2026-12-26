@@ -484,6 +484,29 @@ inline constexpr auto rotate_quantize_h256_sg_nr8_source = R"metal(
     const uint sg = simdgroup_index_in_threadgroup;
     const size_t row_base = row * size_t(groups) * 256ul;
 
+#ifdef VF_ADALN
+    const size_t width = size_t(groups) * 256ul;
+    // Preserve the RMS reduction order of 32 logical SIMD groups.
+    threadgroup float sums[32];
+    for (uint logical_sg = sg; logical_sg < 32u; logical_sg += SG_COUNT) {
+        float squares = 0.0f;
+        for (size_t col = (logical_sg * 32u + lane) * 4u; col < width; col += 4096ul) {
+            const auto v = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(x + row_base + col);
+            for (uint j = 0; j < 4u; ++j) {
+                const float value = float(v[j]);
+                squares = metal::fma(value, value, squares);
+            }
+        }
+        const float total = simd_sum(squares);
+        if (lane == 0u) {
+            sums[logical_sg] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = simd_sum(sums[lane]);
+    const float inverse_rms = metal::precise::rsqrt(sum / float(width) + eps[0]);
+#endif
+
     // Scratch and synchronization are only for the row-wide maximum.
     threadgroup float tg_max[SG_COUNT];
     float saved[ITERS][8];
@@ -495,12 +518,56 @@ inline constexpr auto rotate_quantize_h256_sg_nr8_source = R"metal(
         const int g = int(sg) + it * SG_COUNT;
         if (g < groups) {
             const size_t off0 = row_base + size_t(g) * 256ul + size_t(lane) * 8ul;
+#if defined(VF_SWIGLU) || defined(VF_SIG_GATE) || defined(VF_MUL_GATE) || defined(VF_ADALN)
+            float h[8];
+            #pragma clang loop unroll(full)
+            for (uint part = 0; part < 2u; ++part) {
+                const size_t off = off0 + part * 4u;
+#if defined(VF_SWIGLU)
+                const auto lhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(gate + off);
+                const auto rhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(up + off);
+#elif defined(VF_SIG_GATE)
+                const auto lhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(gate_raw + off);
+                const auto rhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(attn + off);
+#elif defined(VF_MUL_GATE)
+                const auto lhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(sig_gate + off);
+                const auto rhs = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(attn + off);
+#else
+                const auto values = *reinterpret_cast<const device packed_vec<IN_T, 4>*>(x + off);
+                const size_t col = off - row_base;
+                const auto w = *reinterpret_cast<const device packed_float4*>(weight + col);
+                const auto g = *reinterpret_cast<const device packed_float4*>(gain + col);
+                const auto b = *reinterpret_cast<const device packed_float4*>(shift + col);
+#endif
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j) {
+#if defined(VF_ADALN)
+                    const float normed = (float(values[j]) * inverse_rms) * w[j];
+                    h[part * 4u + j] = float(OUT_T(g[j] * normed + b[j]));
+#elif defined(VF_MUL_GATE)
+                    h[part * 4u + j] = float(OUT_T(IN_T(float(rhs[j]) * float(lhs[j]))));
+#else
+                    const IN_T v = lhs[j];
+                    const auto sy = 1 / (1 + metal::precise::exp(metal::abs(v)));
+                    const IN_T sig = v < IN_T(0) ? sy : (IN_T(1) - sy);
+#ifdef VF_SWIGLU
+                    const IN_T silu = v * sig;
+                    const IN_T product = silu * rhs[j];
+#else
+                    const IN_T product = IN_T(float(rhs[j]) * float(sig));
+#endif
+                    h[part * 4u + j] = float(OUT_T(product));
+#endif
+                }
+            }
+#else
             const auto x0 = *reinterpret_cast<const device packed_vec<T, 4>*>(x + off0);
             const auto x1 = *reinterpret_cast<const device packed_vec<T, 4>*>(x + off0 + 4ul);
             float h[8] = {
                 float(x0.x), float(x0.y), float(x0.z), float(x0.w),
                 float(x1.x), float(x1.y), float(x1.z), float(x1.w)
             };
+#endif
             vf_image_h256_sg_nr8(h, local_nonfinite, local_amax);
             #pragma clang loop unroll(full)
             for (int i = 0; i < 8; ++i) {
@@ -548,177 +615,6 @@ inline constexpr auto rotate_quantize_h256_sg_nr8_source = R"metal(
     }
 )metal";
 
-// Single-TG 512-thread (2 parallel H_256 subgroups) per-row Conference-4 H_256
-// rotation + row absmax reduction + symmetric int8 quantization in [-127, 127].
-// For groups <= 32 (K <= 8192), ITERS is a compile-time constant <= 16 so
-// `saved[ITERS]` stays in registers (1R+1W DRAM, zero stack spill).
-inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
-    #pragma clang fp contract(off)
-#if defined(VF_ADALN) || defined(VF_SIG_GATE_W4)
-    constexpr int wings = 4;
-#else
-    constexpr int wings = 2;
-#endif
-    constexpr int simdgroups = wings * 8;
-    const int groups = params[0];
-    const int row = int(threadgroup_position_in_grid.x);
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint wing = tid >> 8;
-    const uint ltid = tid & 255u;
-    const uint hi = ltid >> 4;
-    const uint lo = ltid & 15u;
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const int64_t row_base = int64_t(row) * int64_t(groups) * 256;
-
-#ifdef VF_ADALN
-    const uint width = uint(groups) * 256u;
-    float squares = 0.0f;
-    for (uint base = tid * 4u; base < width; base += 4096u) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < 4u; ++i) {
-            const float xi = float(x[row_base + base + i]);
-            squares = metal::fma(xi, xi, squares);
-        }
-    }
-    const float sg_squares = simd_sum(squares);
-    threadgroup float sums[32];
-    if (lane == 0u) {
-        sums[sg] = sg_squares;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sum = simd_sum(sums[lane]);
-    const float inverse_rms = metal::precise::rsqrt(sum / float(width) + eps);
-#endif
-
-    threadgroup float buf[wings][272];
-    threadgroup float tg_max[simdgroups];
-    float saved[ITERS];
-    float local_amax = 0.0f;
-    bool local_nonfinite = false;
-
-    #pragma clang loop unroll(full)
-    for (int it = 0; it < ITERS; ++it) {
-        const int g = int(wing) + it * wings;
-        const bool valid = (g < groups);
-        const int col = g * 256 + int(ltid);
-#if defined(VF_SWIGLU)
-        float v = 0.0f;
-        if (valid) {
-            const IN_T g = gate[row_base + col];
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
-            const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
-            const IN_T silu_g = g * sig;
-            const IN_T prod = silu_g * up[row_base + col];
-            v = float(OUT_T(prod));
-        }
-#elif defined(VF_SIG_GATE)
-        float v = 0.0f;
-        if (valid) {
-            const IN_T gv = gate_raw[row_base + col];
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gv)));
-            const IN_T sig = (gv < IN_T(0)) ? sy : (IN_T(1) - sy);
-            const IN_T prod = IN_T(float(attn[row_base + col]) * float(sig));
-            v = float(OUT_T(prod));
-        }
-#elif defined(VF_MUL_GATE)
-        float v = 0.0f;
-        if (valid) {
-            const IN_T prod = IN_T(float(attn[row_base + col]) * float(sig_gate[row_base + col]));
-            v = float(OUT_T(prod));
-        }
-#else
-        float v = valid ? float(x[row_base + col]) : 0.0f;
-#ifdef VF_ADALN
-        if (valid) {
-            const float normed = (v * inverse_rms) * weight[col];
-            v = float(OUT_T(float(gain[col]) * normed + float(shift[col])));
-        }
-#endif
-#endif
-        if (valid && !isfinite(v)) {
-            local_nonfinite = true;
-        }
-
-        // Pass 0 (stride 1)
-        {
-            const float s01 = v + simd_shuffle_xor(v, ushort(1u));
-            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(2u));
-            const float opp = simd_shuffle_xor(v, ushort(3u));
-            v = sum4 - 2.0f * opp;
-        }
-        // Pass 1 (stride 4)
-        {
-            const float s01 = v + simd_shuffle_xor(v, ushort(4u));
-            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(8u));
-            const float opp = simd_shuffle_xor(v, ushort(12u));
-            v = sum4 - 2.0f * opp;
-        }
-
-        buf[wing][hi * 17u + lo] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float u = buf[wing][lo * 17u + hi];
-
-        // Pass 2 (original stride 16)
-        {
-            const float s01 = u + simd_shuffle_xor(u, ushort(1u));
-            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(2u));
-            const float opp = simd_shuffle_xor(u, ushort(3u));
-            u = sum4 - 2.0f * opp;
-        }
-        // Pass 3 (original stride 64)
-        {
-            const float s01 = u + simd_shuffle_xor(u, ushort(4u));
-            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(8u));
-            const float opp = simd_shuffle_xor(u, ushort(12u));
-            u = (sum4 - 2.0f * opp) * 0.0625f;
-        }
-
-        // Bijection: only this thread read buf[wing][lo * 17u + hi].
-        buf[wing][lo * 17u + hi] = u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float out_v = buf[wing][hi * 17u + lo];
-        if (valid) {
-            saved[it] = out_v;
-            if (!isfinite(out_v)) {
-                local_nonfinite = true;
-            } else {
-                local_amax = fmax(local_amax, fabs(out_v));
-            }
-        }
-    }
-
-    const float sg_max = simd_max(local_amax);
-    const bool sg_nf = simd_any(local_nonfinite);
-    if (lane == 0u) {
-        tg_max[sg] = sg_nf ? INFINITY : sg_max;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float amax = 0.0f;
-    #pragma clang loop unroll(full)
-    for (int s = 0; s < simdgroups; ++s) {
-        amax = fmax(amax, tg_max[s]);
-    }
-    const bool row_nonfinite = !isfinite(amax);
-    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
-    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
-
-    #pragma clang loop unroll(full)
-    for (int it = 0; it < ITERS; ++it) {
-        const int g = int(wing) + it * wings;
-        if (g < groups) {
-            const float qf = row_nonfinite ? 0.0f : clamp(rint(saved[it] * inv_scale), -127.0f, 127.0f);
-            out_q[row_base + int64_t(g) * 256 + ltid] = int8_t(int(qf));
-        }
-    }
-    if (tid == 0u) {
-        out_scale[row] = scale;
-    }
-)metal";
-
 // Two-pass 512-thread per-row Conference-4 H_256 rotation + symmetric int8
 // quantization for wide rows (groups > 32, K > 8192 such as 9728 / 16384).
 // Avoids thread-local register/stack arrays while keeping each 16-32 KiB row
@@ -726,7 +622,7 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
 inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     #pragma clang fp contract(off)
     const int groups = params[0];
-    const int row = int(threadgroup_position_in_grid.x);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
     const uint tid = thread_position_in_threadgroup.x;
     const uint wing = tid >> 8;
     const uint ltid = tid & 255u;
@@ -734,7 +630,7 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     const uint lo = ltid & 15u;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const int64_t row_base = int64_t(row) * int64_t(groups) * 256;
+    const size_t row_base = row * size_t(groups) * 256ul;
     const int iters = (groups + 1) >> 1;
 
     threadgroup float buf[2][272];
@@ -746,7 +642,7 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     for (int it = 0; it < iters; ++it) {
         const int g = int(wing) + (it << 1);
         const bool valid = (g < groups);
-        const int64_t idx = row_base + int64_t(g) * 256 + ltid;
+        const size_t idx = row_base + size_t(g) * 256ul + ltid;
 #if defined(VF_SWIGLU)
         float v = 0.0f;
         if (valid) {
@@ -836,7 +732,7 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     for (int it = 0; it < iters; ++it) {
         const int g = int(wing) + (it << 1);
         const bool valid = (g < groups);
-        const int64_t idx = row_base + int64_t(g) * 256 + ltid;
+        const size_t idx = row_base + size_t(g) * 256ul + ltid;
 #if defined(VF_SWIGLU)
         float v = 0.0f;
         if (valid && !row_nonfinite) {
@@ -2800,25 +2696,6 @@ RotatedQuantActivation rotate_quantize_h256(const Array& x) {
             std::nullopt,
             false,
             {});
-    } else if (groups <= 32) {
-        static const auto k_rot_reg = vf::metal_kernel(
-            "vf_rotate_quantize_h256_row_reg",
-            {"x", "params"},
-            {"out_q", "out_scale"},
-            rotate_quantize_h256_reg_source,
-            metal3_header,
-            true);
-        const int iters = (groups + 1) >> 1;
-        outs = k_rot_reg(
-            {x_2d, params},
-            {{rows, k}, {rows}},
-            {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
-            {512, 1, 1},
-            {{"ITERS", iters}},
-            std::nullopt,
-            false,
-            {});
     } else {
         static const auto k_rot_twopass = vf::metal_kernel(
             "vf_rotate_quantize_h256_row_2p",
@@ -2831,7 +2708,7 @@ RotatedQuantActivation rotate_quantize_h256(const Array& x) {
             {x_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
+            {512, rows, 1},
             {512, 1, 1},
             {},
             std::nullopt,
@@ -2846,34 +2723,45 @@ RotatedQuantActivation rotate_quantize_h256(const Array& x) {
     return out;
 }
 
+namespace {
+
+bool h256_packed_dtype(mx::Dtype dtype) {
+    return dtype == mx::float32 || dtype == mx::bfloat16 || dtype == mx::float16;
+}
+
+} // namespace
+
 RotatedQuantActivation rms_modulate_rotate_quantize_h256(
     const Array& x, const Array& weight, const Array& gain, const Array& shift, float eps,
     const Array& modulated) {
     if (mx::default_device() != mx::Device::gpu || x.ndim() != 2 ||
         x.shape() != modulated.shape() || x.size() == 0 || x.shape(1) % 256 != 0 ||
-        x.shape(1) > 8192 || weight.shape() != mx::Shape{x.shape(1)} ||
+        x.shape(1) > 16384 || weight.shape() != mx::Shape{x.shape(1)} ||
         gain.size() != static_cast<size_t>(x.shape(1)) || shift.shape() != gain.shape() ||
+        !h256_packed_dtype(x.dtype()) || !h256_packed_dtype(modulated.dtype()) ||
         weight.dtype() != mx::float32 || gain.dtype() != mx::float32 || shift.dtype() != mx::float32) {
         return rotate_quantize_h256(modulated);
     }
     const int rows = x.shape(0);
     const int width = x.shape(1);
     const int groups = width / 256;
-    constexpr int threads = 1024;
+    constexpr int threads = 256;
     static const auto kernel = vf::metal_kernel(
-        "vf_rms_modulate_rotate_quantize_h256",
+        "vf_rms_modulate_rotate_quantize_h256_sg_nr8",
         {"x", "params", "weight", "gain", "shift", "eps"},
         {"out_q", "out_scale"},
-        rotate_quantize_h256_reg_source,
-        std::string(metal3_header) + "\n#define VF_ADALN 1\n",
+        rotate_quantize_h256_sg_nr8_source,
+        std::string(rotate_quantize_h256_sg_nr8_header) + "\n#define VF_ADALN 1\n",
         true);
     auto out = kernel(
-        {x, Array({groups}, mx::int32), weight, gain, shift, Array(eps)},
+        {x, Array({groups, 0, 0, 0, 0, 0, 0, 0}, mx::int32),
+         weight, gain, shift, Array({eps, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f})},
         {{rows, width}, {rows, 1}},
         {mx::int8, mx::float32},
-        {rows * threads, 1, 1},
+        {threads, rows, 1},
         {threads, 1, 1},
-        {{"ITERS", (groups + 3) / 4}, {"OUT_T", modulated.dtype()}},
+        {{"ITERS", (groups + 7) / 8}, {"SG_COUNT", 8},
+         {"IN_T", x.dtype()}, {"OUT_T", modulated.dtype()}},
         std::nullopt,
         false,
         {});
@@ -2919,25 +2807,25 @@ RotatedQuantActivation swiglu_rotate_quantize_h256(
 
     const Array gate_2d = mx::reshape(gate, {rows, k});
     const Array up_2d = mx::reshape(up, {rows, k});
-    const Array params({groups}, mx::int32);
+    const Array params({groups, 0, 0, 0, 0, 0, 0, 0}, mx::int32);
     std::vector<Array> outs;
 
-    if (groups <= 32) {
-        static const auto k_swiglu_reg = vf::metal_kernel(
-            "vf_swiglu_rotate_quantize_h256_row_reg",
+    if (groups <= 64) {
+        static const auto k_swiglu_sg_nr8 = vf::metal_kernel(
+            "vf_swiglu_rotate_quantize_h256_sg_nr8",
             {"gate", "up", "params"},
             {"out_q", "out_scale"},
-            rotate_quantize_h256_reg_source,
-            std::string(metal3_header) + "\n#define VF_SWIGLU 1\n",
+            rotate_quantize_h256_sg_nr8_source,
+            std::string(rotate_quantize_h256_sg_nr8_header) + "\n#define VF_SWIGLU 1\n",
             true);
-        const int iters = (groups + 1) >> 1;
-        outs = k_swiglu_reg(
+        const int iters = (groups + 7) / 8;
+        outs = k_swiglu_sg_nr8(
             {gate_2d, up_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
-            {512, 1, 1},
-            {{"ITERS", iters}, {"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
+            {256, rows, 1},
+            {256, 1, 1},
+            {{"ITERS", iters}, {"SG_COUNT", 8}, {"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,
             false,
             {});
@@ -2953,7 +2841,7 @@ RotatedQuantActivation swiglu_rotate_quantize_h256(
             {gate_2d, up_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
+            {512, rows, 1},
             {512, 1, 1},
             {{"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,
@@ -3002,25 +2890,25 @@ RotatedQuantActivation mul_gate_rotate_quantize_h256(
 
     const Array attn_2d = mx::reshape(attn, {rows, k});
     const Array sig_2d = mx::reshape(sig_gate, {rows, k});
-    const Array params({groups}, mx::int32);
+    const Array params({groups, 0, 0, 0, 0, 0, 0, 0}, mx::int32);
     std::vector<Array> outs;
 
-    if (groups <= 32) {
-        static const auto k_mul_reg = vf::metal_kernel(
-            "vf_mul_gate_rotate_quantize_h256_row_reg",
+    if (groups <= 64) {
+        static const auto k_mul_sg_nr8 = vf::metal_kernel(
+            "vf_mul_gate_rotate_quantize_h256_sg_nr8",
             {"attn", "sig_gate", "params"},
             {"out_q", "out_scale"},
-            rotate_quantize_h256_reg_source,
-            std::string(metal3_header) + "\n#define VF_MUL_GATE 1\n",
+            rotate_quantize_h256_sg_nr8_source,
+            std::string(rotate_quantize_h256_sg_nr8_header) + "\n#define VF_MUL_GATE 1\n",
             true);
-        const int iters = (groups + 1) >> 1;
-        outs = k_mul_reg(
+        const int iters = (groups + 7) / 8;
+        outs = k_mul_sg_nr8(
             {attn_2d, sig_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
-            {512, 1, 1},
-            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            {256, rows, 1},
+            {256, 1, 1},
+            {{"ITERS", iters}, {"SG_COUNT", 8}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,
             false,
             {});
@@ -3036,7 +2924,7 @@ RotatedQuantActivation mul_gate_rotate_quantize_h256(
             {attn_2d, sig_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
+            {512, rows, 1},
             {512, 1, 1},
             {{"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,
@@ -3103,42 +2991,23 @@ RotatedQuantActivation sig_gate_rotate_quantize_h256(
     const Array params(params_data, {8}, mx::int32);
     std::vector<Array> outs;
 
-    if (groups <= 16) {
-        static const auto k_sig_reg_w2 = vf::metal_kernel(
-            "vf_sig_gate_rotate_quantize_h256_row_reg_w2",
+    if (groups <= 64) {
+        static const auto k_sig_sg_nr8 = vf::metal_kernel(
+            "vf_sig_gate_rotate_quantize_h256_sg_nr8",
             {"attn", "gate_raw", "params"},
             {"out_q", "out_scale"},
-            rotate_quantize_h256_reg_source,
-            std::string(metal3_header) + "\n#define VF_SIG_GATE 1\n",
-            true);
-        const int iters = (groups + 1) >> 1;
-        outs = k_sig_reg_w2(
-            {attn_2d, gate_2d, params},
+            rotate_quantize_h256_sg_nr8_source,
+            std::string(rotate_quantize_h256_sg_nr8_header) + "\n#define VF_SIG_GATE 1\n",
+            false);
+        const int iters = (groups + 7) / 8;
+        // Contiguous checks the evaluated layout, so packed SDPA outputs share their buffer.
+        outs = k_sig_sg_nr8(
+            {mx::contiguous(attn_2d), mx::contiguous(gate_2d), params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
-            {512, 1, 1},
-            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
-            std::nullopt,
-            false,
-            {});
-    } else if (groups <= 32) {
-        static const auto k_sig_reg_w4 = vf::metal_kernel(
-            "vf_sig_gate_rotate_quantize_h256_row_reg_w4",
-            {"attn", "gate_raw", "params"},
-            {"out_q", "out_scale"},
-            rotate_quantize_h256_reg_source,
-            std::string(metal3_header) + "\n#define VF_SIG_GATE 1\n#define VF_SIG_GATE_W4 1\n",
-            true);
-        constexpr int threads = 1024;
-        const int iters = (groups + 3) >> 2;
-        outs = k_sig_reg_w4(
-            {attn_2d, gate_2d, params},
-            {{rows, k}, {rows}},
-            {mx::int8, mx::float32},
-            {rows * threads, 1, 1},
-            {threads, 1, 1},
-            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            {256, rows, 1},
+            {256, 1, 1},
+            {{"ITERS", iters}, {"SG_COUNT", 8}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,
             false,
             {});
@@ -3154,7 +3023,7 @@ RotatedQuantActivation sig_gate_rotate_quantize_h256(
             {attn_2d, gate_2d, params},
             {{rows, k}, {rows}},
             {mx::int8, mx::float32},
-            {rows * 512, 1, 1},
+            {512, rows, 1},
             {512, 1, 1},
             {{"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
             std::nullopt,

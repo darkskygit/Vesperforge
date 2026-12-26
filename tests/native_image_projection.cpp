@@ -353,7 +353,7 @@ void test_rotate_quantize_h256_sg_nr8_guards() {
 
 void test_rms_modulate_rotate_quantize_matches_unfused() {
     bool exact = true;
-    for (const int width : {256, 768, 4096, 6144, 8192}) {
+    for (const int width : {256, 768, 4096, 6144, 8192, 9728, 16384}) {
         const auto x = mx::random::normal({9, width}, mx::float32, mx::random::key(601));
         const auto weight = 1.0f + mx::random::normal({width}, mx::float32, mx::random::key(604));
         const auto normed = mx::fast::rms_norm(x, weight, 1e-6f);
@@ -376,7 +376,7 @@ void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
     bool mul_gate_ok = true;
     uint32_t seed = 620;
 
-    // Cover reg single-pass (K <= 8192) and wide two-pass (K > 8192), 2D and 3D,
+    // Cover packed single-pass and wide two-pass paths, 2D and 3D,
     // across float32, bfloat16, and float16.
     const std::vector<std::pair<mx::Shape, mx::Dtype>> cases = {
         {{7, 256}, mx::float32},
@@ -384,6 +384,7 @@ void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
         {{5, 6144}, mx::bfloat16},
         {{3, 9728}, mx::bfloat16},
         {{2, 16384}, mx::bfloat16},
+        {{2, 16640}, mx::bfloat16},
         {{2, 3, 512}, mx::float16},
         {{2, 2, 9728}, mx::float32},
     };
@@ -411,9 +412,9 @@ void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
     check(swiglu_ok, "swiglu_rotate_quantize_h256_matches_unfused_0_ulp");
     check(mul_gate_ok, "mul_gate_rotate_quantize_h256_matches_unfused_0_ulp");
 
-    // Non-finite propagation on both reg (K=512) and twopass (K=9728) fused paths.
+    // Non-finite propagation on packed single-pass and wide two-pass paths.
     bool nonfinite_ok = true;
-    for (int k : {512, 9728}) {
+    for (int k : {512, 9728, 16640}) {
         std::vector<float> gv(static_cast<size_t>(3 * k), 0.5f);
         std::vector<float> uv(static_cast<size_t>(3 * k), 0.25f);
         gv[17] = std::numeric_limits<float>::quiet_NaN();
@@ -467,7 +468,7 @@ void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
                                mx::view(b.x_scale, mx::uint32)).item<bool>();
     };
 
-    // 1. 0-ULP across reg (K <= 8192) and twopass (K > 8192), 2D/3D, f32/bf16/fp16.
+    // 1. 0 ULP across both schedules, 2D/3D, and f32/bf16/fp16.
     bool grid_ok = true;
     uint32_t seed = 660;
     const std::vector<std::pair<mx::Shape, mx::Dtype>> cases = {
@@ -478,6 +479,7 @@ void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
         {{5, 6144}, mx::bfloat16},
         {{3, 9728}, mx::bfloat16},
         {{2, 16384}, mx::bfloat16},
+        {{2, 16640}, mx::bfloat16},
         {{2, 3, 512}, mx::float16},
         {{2, 2, 9728}, mx::float32},
     };
@@ -514,23 +516,21 @@ void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
         check(bit_equal_q(fused, ref), "sig_gate_rotate_quantize_h256_all65536_bf16_0_ulp");
     }
 
-    // 3. True 4B 1D flat slice alignment regression (offset == 4u && ptr % 16 == 4u) on w2, w4 & twopass.
+    // 3. True 4-byte offset on packed single-pass and wide two-pass paths.
     {
         ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
         bool slice4b_ok = true;
-        for (int k : {512, 6144, 9728}) {
-            const int rows = 3;
-            const int n = rows * k;
+        for (int k : {512, 6144, 9728, 16640}) {
             const Array flat_a = mx::astype(
-                mx::random::normal({2 + n}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++)), mx::bfloat16);
+                mx::random::normal({2 + k}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++)), mx::bfloat16);
             const Array flat_g = mx::astype(
-                mx::random::normal({2 + n}, mx::float32, 0.0f, 1.5f, mx::random::key(seed++)), mx::bfloat16);
+                mx::random::normal({2 + k}, mx::float32, 0.0f, 1.5f, mx::random::key(seed++)), mx::bfloat16);
             mx::eval(flat_a, flat_g);
-            const Array a_4b = mx::reshape(mx::slice(flat_a, {2}, {2 + n}), {rows, k});
-            const Array g_4b = mx::reshape(mx::slice(flat_g, {2}, {2 + n}), {rows, k});
+            const Array a_4b = mx::slice(flat_a, {2}, {2 + k});
+            const Array g_4b = mx::slice(flat_g, {2}, {2 + k});
             mx::eval(a_4b, g_4b);
             const bool aligned_assert =
-                a_4b.offset() == 4u &&
+                a_4b.ndim() == 1 && g_4b.ndim() == 1 && a_4b.offset() == 4u &&
                 (reinterpret_cast<uintptr_t>(a_4b.data<mx::bfloat16_t>()) % 16u) == 4u &&
                 g_4b.offset() == 4u &&
                 (reinterpret_cast<uintptr_t>(g_4b.data<mx::bfloat16_t>()) % 16u) == 4u;
@@ -541,11 +541,11 @@ void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
         check(slice4b_ok, "sig_gate_rotate_quantize_h256_4b_1d_slice_0_ulp");
     }
 
-    // 4. Row-isolated qNaN / +/-Inf / -0.0f / subnormal non-contamination on w2, w4 & twopass.
+    // 4. Row-isolated qNaN / +/-Inf / -0.0f / subnormal non-contamination across both schedules.
     {
         ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
         bool iso_ok = true;
-        for (int k : {512, 6144, 9728}) {
+        for (int k : {512, 6144, 9728, 16640}) {
             const int rows = 5;
             std::vector<float> av(static_cast<size_t>(rows * k), 0.375f);
             std::vector<float> gv(static_cast<size_t>(rows * k), 0.625f);
@@ -625,6 +625,32 @@ void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
         }
         check(lora_guard_ok, "linear_w8a8_rejects_sig_gate_quant_with_lora_bypass");
     }
+}
+
+void test_sig_gate_sdpa_layout() {
+    bool exact = true;
+    bool packed_shared = true;
+    for (const int rows : {1, 2, 8, 9, 32}) {
+        constexpr int heads = 4;
+        constexpr int dim = 64;
+        const auto q = mx::random::normal({1, heads, rows, dim}, mx::bfloat16, mx::random::key(701));
+        const auto k = mx::random::normal({1, heads, 32, dim}, mx::bfloat16, mx::random::key(702));
+        const auto v = mx::random::normal({1, heads, 32, dim}, mx::bfloat16, mx::random::key(703));
+        const auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 0.125f, -1, "");
+        const auto flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {rows, heads * dim});
+        const auto packed = mx::contiguous(flat);
+        const auto gate = mx::random::normal(flat.shape(), mx::bfloat16, mx::random::key(704));
+        const auto got = sig_gate_rotate_quantize_h256(flat, gate, mx::bfloat16);
+        const auto ref = rotate_quantize_h256(flat * mx::sigmoid(gate));
+        exact &= mx::array_equal(got.x_q, ref.x_q).item<bool>() &&
+                 bit_equal_f32(got.x_scale, ref.x_scale);
+        mx::eval(attn, flat, packed);
+        if (rows == 1 || rows > 8) {
+            packed_shared &= packed.data<void>() == attn.data<void>();
+        }
+    }
+    check(exact, "sig_gate_sdpa_layout_0_ulp");
+    check(packed_shared, "sig_gate_packed_sdpa_shares_buffer");
 }
 
 void test_w8a8_offset_and_nan_poison_0_ulp() {
@@ -2431,6 +2457,7 @@ int main() {
     test_rms_modulate_rotate_quantize_matches_unfused();
     test_swiglu_and_mul_gate_rotate_quantize_0_ulp();
     test_sig_gate_rotate_quantize_h256_0_ulp_and_guards();
+    test_sig_gate_sdpa_layout();
     test_w8a8_offset_and_nan_poison_0_ulp();
     test_saturated_k_sweep_zero_overflow();
     test_shape_matrix_scale_variants_bias_and_ref_parity();
