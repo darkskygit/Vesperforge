@@ -822,9 +822,8 @@ inline Array inkling2_nvfp4_union_projection(
 
 // Below the sorted matrix threshold, only replace sorted QMV at widths that win
 // with both uniform and skewed expert routes.
-inline bool inkling2_union_sorted_qmv_width(int rows) {
-    return rows == 24 || rows == 28 || rows == 32 || rows == 40 ||
-           rows == 48 || rows == 56 || rows == 63;
+inline bool inkling2_union_sorted_qmv_width(int rows, int min_rows) {
+    return rows >= min_rows && rows < 64;
 }
 
 // VESPERFORGE_INKLING2_NVFP4_DECODE_UNION=0 uses stock gathered projections.
@@ -834,7 +833,7 @@ inline bool inkling2_nvfp4_decode_union_eligible(const Inkling2MoeWeights& moe,
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
            (use_sorted
-                ? rows == 10 || rows == 20 || inkling2_union_sorted_qmv_width(rows)
+                ? rows == 10 || inkling2_union_sorted_qmv_width(rows, 18)
                 : rows == 1 || rows == 2 || rows == 5 || rows == 8 || (rows >= 10 && rows <= 16)) &&
            top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::nvfp4 &&
@@ -955,7 +954,7 @@ inline bool inkling2_mxfp8_decode_union_eligible(const Inkling2MoeWeights& moe,
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
            (use_sorted
-                ? rows == 10 || inkling2_union_sorted_qmv_width(rows)
+                ? rows == 10 || inkling2_union_sorted_qmv_width(rows, 17)
                 : rows == 2 || rows == 4 || rows == 6 || (rows >= 8 && rows <= 16)) &&
            top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::mxfp8 &&

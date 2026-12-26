@@ -2839,6 +2839,8 @@ void test_message_controller_scale_concat_bf16_zero_ulp() {
         Array mi = unweighted_rms_inv_f32(m, eps);
         mx::eval({x, m, xi, mi});
         mx::synchronize();
+        // Give the poisoned buffers an empty cache to populate.
+        mx::clear_cache();
 
         std::vector<uintptr_t> poisoned_addrs;
         {
@@ -6894,16 +6896,21 @@ void test_nvfp4_decode_union_mechanical_gates() {
     cfg.mlp_up_softcap = 9.0f;
 
     const auto bytes = moe.nbytes();
-    for (int rows : {0, 3, 4, 6, 7, 9, 17}) {
-        check(!inkling2_nvfp4_decode_union_eligible(moe, rows, 8),
-              "unqualified NVFP4 width must use stock: " + std::to_string(rows));
+    for (int rows = 0; rows <= 65; ++rows) {
+        const bool unsorted = rows == 1 || rows == 2 || rows == 5 || rows == 8 ||
+            (rows >= 10 && rows <= 16);
+        const bool sorted = rows == 10 || (rows >= 18 && rows <= 63);
+        check(inkling2_nvfp4_decode_union_eligible(moe, rows, 8) == unsorted,
+              "NVFP4 unsorted union gate at width " + std::to_string(rows));
+        check(inkling2_nvfp4_decode_union_eligible(moe, rows, 8, true) == sorted,
+              "NVFP4 sorted union gate at width " + std::to_string(rows));
     }
     mx::set_default_device(mx::Device::cpu);
     check(!inkling2_nvfp4_decode_union_eligible(moe, 1, 8), "NVFP4 union must use stock on CPU");
     mx::set_default_device(gpu);
 
     check_union_prewarm(moe, "vf_inkling2_nvfp4_union");
-    check_union_sorted_dispatch(moe, cfg, env, {10, 20, 24, 28, 32, 40, 48, 56, 63}, rng);
+    check_union_sorted_dispatch(moe, cfg, env, {10, 18, 20, 24, 28, 32, 39, 40, 48, 56, 63}, rng);
     for (const int rows : {1, 2, 5, 8, 10, 11, 12, 13, 14, 15, 16}) {
         auto backing = rand_bf16({rows * 2304 + 2}, rng);
         auto sliced = mx::slice(backing, {2}, {rows * 2304 + 2});
@@ -6987,16 +6994,20 @@ void test_mxfp8_decode_union_mechanical_gates() {
     cfg.mlp_gate_softcap = 7.0f;
     cfg.mlp_up_softcap = 9.0f;
 
-    for (int rows : {0, 1, 3, 5, 7, 17}) {
-        check(!inkling2_mxfp8_decode_union_eligible(moe, rows, 8),
-              "unqualified MXFP8 width must use stock: " + std::to_string(rows));
+    for (int rows = 0; rows <= 65; ++rows) {
+        const bool unsorted = rows == 2 || rows == 4 || rows == 6 || (rows >= 8 && rows <= 16);
+        const bool sorted = rows == 10 || (rows >= 17 && rows <= 63);
+        check(inkling2_mxfp8_decode_union_eligible(moe, rows, 8) == unsorted,
+              "MXFP8 unsorted union gate at width " + std::to_string(rows));
+        check(inkling2_mxfp8_decode_union_eligible(moe, rows, 8, true) == sorted,
+              "MXFP8 sorted union gate at width " + std::to_string(rows));
     }
     mx::set_default_device(mx::Device::cpu);
     check(!inkling2_mxfp8_decode_union_eligible(moe, 2, 8), "MXFP8 union must use stock on CPU");
     mx::set_default_device(gpu);
 
     check_union_prewarm(moe, "vf_inkling2_mxfp8_union");
-    check_union_sorted_dispatch(moe, cfg, env, {10, 24, 28, 32, 40, 48, 56, 63}, rng);
+    check_union_sorted_dispatch(moe, cfg, env, {10, 17, 24, 28, 32, 39, 40, 48, 56, 63}, rng);
 
     auto project = [&](const Array& x, const Array& ids) {
         const int rows = x.shape(0);
