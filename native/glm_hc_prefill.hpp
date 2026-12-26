@@ -602,19 +602,18 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         const uint row0 = threadgroup_position_in_grid.x * RM;
         const uint nrows = uint(n_rows);
         const uint rows_here = min(uint(RM), nrows - row0);
-        threadgroup float lsum[RM][32];
         threadgroup float inv_s[RM];
-        // The expand chunk (FUSED) and the K partials are live in turn.
+        // Use the same storage for the expand chunk and the score reductions.
         constexpr uint CHUNK = THREADS * 4;
         constexpr uint PART_FLOATS = PARTS * RM * MIX;
         constexpr uint CHUNK_FLOATS = FUSED ? CHUNK * 4 * sizeof(T) / 4 : 0;
         threadgroup float scratch[PART_FLOATS > CHUNK_FLOATS ? PART_FLOATS : CHUNK_FLOATS];
         threadgroup float (*part)[RM][MIX] = reinterpret_cast<threadgroup float (*)[RM][MIX]>(scratch);
+        threadgroup float (*lsum)[32] = reinterpret_cast<threadgroup float (*)[32]>(scratch);
         threadgroup T* ychunk = reinterpret_cast<threadgroup T*>(scratch);
         threadgroup float mixes[RM * MIX];
         threadgroup float pre_s[RM][4];
-        threadgroup float sums[RM][32];
-        threadgroup float rinv_s[RM];
+        threadgroup float rinv;
         // FUSED: the expand pass also keeps one THREADS * 4-column chunk of the
         // row (4 streams) in `ychunk` and sums its squares as rms_looped does,
         // so the separate sum-of-squares sweep over y is skipped.
@@ -624,6 +623,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
             const uint qid = lane / 4;
             const uint fm = (qid & 4) + (lane / 2) % 4;
             const uint fcol = (qid & 2) * 2 + (lane % 2) * 2;
+            float square_sums[RM][V];
             for (uint m = 0; m < rows_here; ++m) {
                 const uint row = row0 + m;
                 const device float* c = comb_in + size_t(row) * 16;
@@ -685,7 +685,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                             }
                         }
                         acc = simd_sum(acc);
-                        if (lane == 0) lsum[m][sg + NSG * v] = acc;
+                        if (lane == 0) square_sums[m][v] = acc;
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
                 } else if (MODE == 0) {
@@ -746,6 +746,11 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                     }
                 }
             }
+            if (MODE == 0 && FUSED && lane == 0) {
+                for (uint m = 0; m < rows_here; ++m) {
+                    for (uint v = 0; v < V; ++v) lsum[m][sg + NSG * v] = square_sums[m][v];
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
@@ -770,35 +775,26 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
             if (lane == 0) inv_s[r] = metal::precise::rsqrt(acc / K + eps[0]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // One simdgroup per (K partition, 8-column block): each output keeps
-        // its own sequential accumulation over the partition.
-        for (uint task = sg; task < PARTS * 3; task += NSG) {
-            const uint q = task / 3;
-            const uint j = task % 3;
+        // Share each residual tile across the three blocks of mix weights.
+        for (uint q = sg; q < PARTS; q += NSG) {
             const uint qid = lane / 4;
             const uint fm = (qid & 4) + (lane / 2) % 4;
             const uint fn_ = (qid & 2) * 2 + (lane % 2) * 2;
             bool ok[RT];
             float inv[RT];
             const device T* xa[RT];
+            simdgroup_matrix<float, 8, 8> c_matrix[RT][3];
             for (uint t = 0; t < RT; ++t) {
                 ok[t] = t * 8 + fm < rows_here;
                 inv[t] = ok[t] ? inv_s[t * 8 + fm] : 0.0f;
                 xa[t] = y + size_t(ok[t] ? row0 + t * 8 + fm : row0 + t * 8) * K;
+                for (uint j = 0; j < 3; ++j) c_matrix[t][j] = simdgroup_matrix<float, 8, 8>(0.0f);
             }
-            const uint col = j * 8 + fn_;
-            const device auto* f0 = fn + size_t(col) * K + fm;
-            const device auto* f1 = fn + size_t(col + 1) * K + fm;
-            simdgroup_matrix<float, 8, 8> a_matrix;
-            simdgroup_matrix<float, 8, 8> b_matrix;
-            simdgroup_matrix<float, 8, 8> c_matrix[RT];
-            for (uint t = 0; t < RT; ++t) c_matrix[t] = simdgroup_matrix<float, 8, 8>(0.0f);
             const uint kbeg = q * SLICE;
-            // Operands of U steps are loaded ahead of their (in-order) products.
-            constexpr uint U = 8 / RT;
+            constexpr uint U = 4 / RT;
             for (uint k0 = kbeg; k0 < kbeg + SLICE; k0 += 8 * U) {
                 float2 a_values[U][RT];
-                float2 b_values[U];
+                float2 b_values[U][3];
                 for (uint u = 0; u < U; ++u) {
                     const uint k = k0 + 8 * u;
                     for (uint t = 0; t < RT; ++t) {
@@ -809,18 +805,28 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                             a_values[u][t] = float2(x0 * inv[t], x1 * inv[t]);
                         }
                     }
-                    b_values[u] = float2(static_cast<float>(f0[k]), static_cast<float>(f1[k]));
+                    for (uint j = 0; j < 3; ++j) {
+                        const uint col = j * 8 + fn_;
+                        b_values[u][j] = float2(static_cast<float>(fn[size_t(col) * K + fm + k]),
+                                                static_cast<float>(fn[size_t(col + 1) * K + fm + k]));
+                    }
                 }
                 for (uint u = 0; u < U; ++u) {
-                    reinterpret_cast<thread float2&>(b_matrix.thread_elements()) = b_values[u];
                     for (uint t = 0; t < RT; ++t) {
+                        simdgroup_matrix<float, 8, 8> a_matrix;
                         reinterpret_cast<thread float2&>(a_matrix.thread_elements()) = a_values[u][t];
-                        simdgroup_multiply_accumulate(c_matrix[t], a_matrix, b_matrix, c_matrix[t]);
+                        for (uint j = 0; j < 3; ++j) {
+                            simdgroup_matrix<float, 8, 8> b_matrix;
+                            reinterpret_cast<thread float2&>(b_matrix.thread_elements()) = b_values[u][j];
+                            simdgroup_multiply_accumulate(c_matrix[t][j], a_matrix, b_matrix, c_matrix[t][j]);
+                        }
                     }
                 }
             }
             for (uint t = 0; t < RT; ++t) {
-                simdgroup_store(c_matrix[t], &part[q][t * 8][j * 8], MIX);
+                for (uint j = 0; j < 3; ++j) {
+                    simdgroup_store(c_matrix[t][j], &part[q][t * 8][j * 8], MIX);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -970,15 +976,15 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                     acc += xi * xi;
                 }
                 acc = simd_sum(acc);
-                if (lane == 0) sums[m][sg + NSG * v] = acc;
+                if (lane == 0) scratch[sg + NSG * v] = acc;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0) {
-                const float acc = simd_sum(sums[m][lane]);
-                if (lane == 0) rinv_s[m] = metal::precise::rsqrt(acc / D + eps[0]);
+                const float acc = simd_sum(scratch[lane]);
+                if (lane == 0) rinv = metal::precise::rsqrt(acc / D + eps[0]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float inv = rinv_s[m];
+            const float inv = rinv;
             for (uint v = 0; v < V; ++v) {
                 const uint lid = tid + THREADS * v;
                 device T* o = branch + size_t(row0 + m) * D + lid * 4;
@@ -987,6 +993,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
                     o[i] = w[i] * static_cast<T>(mixed[v][i] * inv);
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         )metal",
         R"metal(
@@ -994,9 +1001,8 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         #include <metal_simdgroup_matrix>
         )metal");
     const int rows = residual.shape(0);
-    // 16-row tiles halve the reads of the [24, 16384] mix weight while the
-    // partials fit threadgroup memory (at most 16 K partitions).
-    const int tile_rows = partitions <= 16 ? chain_tile_rows : invariant_rows;
+    // Keep the stock split-K partials at or below 12 KiB per threadgroup.
+    const int tile_rows = partitions <= 8 ? chain_tile_rows : invariant_rows;
     const int groups = (rows + tile_rows - 1) / tile_rows;
     const bool use_fast_sinkhorn =
         fast_sinkhorn.value_or(status_slot().fast_sinkhorn && fast_sinkhorn_requested());

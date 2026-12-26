@@ -495,6 +495,20 @@ struct PrefillHidden {
             out.push_back(x);
         }
     }
+
+    Array last_row() const {
+        const auto slice_last = [](const Array& a) {
+            mx::Shape start(a.ndim(), 0);
+            start[0] = a.shape(0) - 1;
+            return mx::slice(a, start, a.shape());
+        };
+        if (!pending) return slice_last(x);
+        const auto& p = *pending;
+        // Keep the post input in device storage. The expansion reads one row.
+        auto post = mx::concatenate({slice_last(p.post), mx::zeros({1, streams}, p.post.dtype())}, 0);
+        return glm_hc_prefill::expand(slice_last(p.residual), slice_last(p.out), post,
+            slice_last(p.comb), glm_hc_prefill::status_slot().expand_mode);
+    }
 };
 
 template<class Branch>
@@ -3745,10 +3759,12 @@ inline void prewarm_decode(const Weights& w) {
     }
 }
 
+template<int layer_count = layers>
 inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
                      const Array& embedded, glm_schedule::Decode* decode = nullptr,
                      bool decoding = false,
                      std::optional<Array>* raw_hidden = nullptr) {
+    static_assert(layer_count > 0 && layer_count <= layers);
     prewarm_decode(w);
     const int rows = embedded.shape(0);
     const bool is_decode = decoding || decode != nullptr;
@@ -3764,19 +3780,32 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
         prefill_pending.reserve(prefill_eval_step * 6 + 4);
     }
     if (grouped) {
-        decode->roots().reserve(layers * 4 + 2);
+        decode->roots().reserve(layer_count * 4 + 2);
     }
-    Hidden state{mx::broadcast_to(mx::expand_dims(embedded,1),{rows,streams,hidden})};
+    const auto initial = mx::broadcast_to(mx::expand_dims(embedded,1),{rows,streams,hidden});
+    Hidden state{initial};
+    PrefillHidden carry{initial};
+    const bool chain_prefill = !is_decode && rows >= glm_hc_prefill::chain_min_rows &&
+        mx::default_device() == mx::Device::gpu && glm_hc_prefill::chain_requested();
+    const auto retain_hidden = [&](std::vector<Array>& roots) {
+        if (chain_prefill) {
+            carry.roots(roots);
+        } else {
+            roots.push_back(state.handle());
+        }
+    };
     // Stock decode fuses hyper connections for one row only.
     const bool hc_lanes = decode && rows == 1;
     const auto site = [&](const std::string& prefix, const Array& norm_weight, auto&& branch) {
         if (hc_lanes) {
             hyper_decode(w, prefix, state, norm_weight, decode, branch);
+        } else if (chain_prefill) {
+            hyper_prefill_carry(w, prefix, carry, norm_weight, branch);
         } else {
             state.x = hyper(w, prefix, state.x, norm_weight, decode, branch);
         }
     };
-    for (int i=0; i<layers; ++i) {
+    for (int i=0; i<layer_count; ++i) {
         const auto prefix = layer_name(i);
         auto& cache = states[i];
         site(prefix+".hc_attn_",w.get(prefix+".input_layernorm.weight"),
@@ -3786,7 +3815,13 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
                                  : kda(w, params, i, h, cache, decode);
             });
         if (i >= 3 && !params.experts_ready[i]) {
-            mx::eval(state.value());
+            if (chain_prefill) {
+                std::vector<Array> roots;
+                carry.roots(roots);
+                mx::eval(roots);
+            } else {
+                mx::eval(state.value());
+            }
             stack_experts(w,i);
             params.experts_ready[i] = true;
         }
@@ -3796,7 +3831,7 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
                     w, prefix + ".mlp", h, i, !decode && params.sort_prefill, cache.decode_moe, decode);
             });
         if (decode) {
-            decode->start_layer(i, layers);
+            decode->start_layer(i, layer_count);
         }
         if (grouped) {
             auto& roots = decode->roots();
@@ -3805,31 +3840,35 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
             glm_schedule::counts.cache_roots += roots.size() - before;
             // The next token needs cache roots that do not feed the hidden state.
             // Submit each group early and retain every root for the final readout.
-            decode->submit(i + 1, layers, state.handle());
+            decode->submit(i + 1, layer_count, state.handle());
         } else if (paired_prefill) {
             const auto before = prefill_pending.size();
             retain_cache(cache, prefill_pending, nullptr);
             glm_schedule::counts.cache_roots += prefill_pending.size() - before;
-            prefill_pending.push_back(state.value());
-            if ((i + 1) % prefill_eval_step != 0 && i + 1 < layers) {
+            if (!chain_prefill) retain_hidden(prefill_pending);
+            if ((i + 1) % prefill_eval_step != 0 && i + 1 < layer_count) {
                 if (i % 3 == 2) {
                     std::vector<Array> chunk(prefill_pending.begin() + prefill_submitted,
                                              prefill_pending.end());
+                    if (chain_prefill) carry.roots(chunk);
                     vf::async_eval(std::move(chunk));
                     prefill_submitted = prefill_pending.size();
                     ++glm_schedule::counts.layer_async;
                 }
             } else {
                 // Drain the group before retaining roots from the next group.
+                if (chain_prefill) carry.roots(prefill_pending);
                 mx::eval(prefill_pending);
                 prefill_pending.clear();
                 prefill_submitted = 0;
                 ++glm_schedule::counts.layer_sync;
             }
         } else {
-            std::vector<Array> ready{state.handle()};
+            std::vector<Array> ready;
+            retain_hidden(ready);
+            const auto before = ready.size();
             retain_cache(cache, ready, decode);
-            glm_schedule::counts.cache_roots += ready.size() - 1;
+            glm_schedule::counts.cache_roots += ready.size() - before;
             if (decode && decode->verify()) {
                 mx::eval(ready);
                 decode->check_cache(ready, 1, ready.size());
@@ -3839,12 +3878,13 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
             ++glm_schedule::counts.layer_sync;
         }
     }
-    const auto& x = state.value();
-    if (raw_hidden) {
-        raw_hidden->emplace(mx::mean(x, 1));
-    }
-    auto last = mx::mean(mx::slice(x,{rows-1,0,0},{rows,streams,hidden}),1);
-    return mx::fast::rms_norm(last,w.get(std::string(trunk)+"norm.weight"),eps);
+    const auto last = [&] {
+        if (chain_prefill && !raw_hidden) return carry.last_row();
+        const auto& x = chain_prefill ? carry.value() : state.value();
+        if (raw_hidden) raw_hidden->emplace(mx::mean(x, 1));
+        return mx::slice(x, {rows-1,0,0}, {rows,streams,hidden});
+    }();
+    return mx::fast::rms_norm(mx::mean(last, 1), w.get(std::string(trunk) + "norm.weight"), eps);
 }
 
 }  // namespace vf::glm53
