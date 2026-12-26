@@ -355,19 +355,22 @@ inline bool bailing_affine_sorted_moe_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Group-64 shapes on a 20-core GPU with zero ULP drift and at least
-// 1.3x speedup at each tested ClipSwiGLU limit.
+// Group-64 row bands measured on a 20-core GPU at 0 ULP with lower peak memory.
 inline bool affine_seg_moe_qualified(int d, int i, int rows, int bits) {
     const bool air = d == 2560 && i == 768;
-    if (!air && !(d == 4096 && i == 1280)) return false;
+    if ((!air && !(d == 4096 && i == 1280)) || rows < 256 || rows > 8192) return false;
+
     switch (bits) {
         case 2:
+            return true;
         case 3:
-            return rows == 256 || rows == 512 || rows == 1024 || rows == 2048 || rows == 4096;
+            return air || rows <= 4096 || rows >= 7168;
         case 4:
-            return rows == 1024 || rows == 2048 || (air && rows == 4096);
+            if (!air) return rows >= 1024 && rows <= 3072;
+            // Keep the qualified 1024-row point and skip the slower bands on either side.
+            return rows == 1024 || (rows >= 2048 && rows <= 4096) || rows >= 7680;
         case 8:
-            return (air && rows == 512) || rows == 1024 || rows == 2048 || rows == 4096;
+            return air ? rows >= 512 : rows >= 768 && rows <= 4096;
         default:
             return false;
     }
