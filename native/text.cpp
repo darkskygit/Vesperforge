@@ -1429,7 +1429,7 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         int offset;
         int count;
     };
-    std::vector<Array> hidden_parts;
+    std::vector<flash_mtp::ObserveRows> hidden_parts;
     std::vector<Array> token_parts;
     std::vector<Piece> pieces;
     std::vector<flash_mtp::State*> heads;
@@ -1443,13 +1443,11 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         const Array ids(fold.tokens.data(), {count}, mx::uint32);
         int pairs = 0;
         if (head.pending && !head.consumed) {
-            hidden_parts.push_back(count > 1
-                ? mx::concatenate({*head.pending, flash_mtp::rows(fold.hidden, 0, count - 1)}, 0)
-                : *head.pending);
+            hidden_parts.push_back({fold.hidden, head.pending});
             token_parts.push_back(ids);
             pairs = count;
         } else if (count > 1) {
-            hidden_parts.push_back(flash_mtp::rows(fold.hidden, 0, count - 1));
+            hidden_parts.push_back({fold.hidden, std::nullopt});
             token_parts.push_back(mx::slice(ids, {1}, {count}));
             pairs = count - 1;
         }
@@ -1469,9 +1467,18 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         heads.push_back(&head);
     }
     if (total > 0) {
-        auto hidden = hidden_parts.size() == 1 ? hidden_parts.front() : mx::concatenate(hidden_parts, 0);
-        auto tokens = token_parts.size() == 1 ? token_parts.front() : mx::concatenate(token_parts, 0);
-        auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden, tokens);
+        const auto fused = [&] {
+            if (!bulk || total < 64) {
+                auto hidden = flash_mtp::concatenate_observe_rows(hidden_parts);
+                auto tokens = token_parts.size() == 1 ? token_parts.front() : mx::concatenate(token_parts, 0);
+                return flash_mtp::fuse(w, layout, embedding_name, hidden, tokens);
+            }
+            auto tokens = token_parts.size() == 1 ? token_parts.front() : mx::concatenate(token_parts, 0);
+            auto embedded = w.embedding(tokens, embedding_name);
+            auto hidden_norm = flash_mtp::centered_norm_cohort(
+                hidden_parts, w.get(layout.root + ".pre_fc_norm_hidden.weight"), embedded.dtype(), true);
+            return flash_mtp::project_observed_rows(w, layout, embedded, hidden_norm);
+        }();
         const auto attn = layout.layer + ".attn_hyper_connection";
         const bool use_bulk = bulk && fused.shape(0) >= 64 && fused.dtype() == mx::bfloat16;
         auto normed = use_bulk ? flash_hc_bulk::normalize(fused, w.get(attn + ".hc_norm.weight"))
@@ -8342,6 +8349,25 @@ void prewarm_flash_mtp(const Model& model) {
             for (const int rows : folds) {
                 roots.push_back(flash_draft_warmup(model, 1, rows, flash_mtp::DraftTier::full));
             }
+        }
+        if (model.flash_mtp && flash_mtp::centered_norm_cohort_enabled()) {
+            const auto& weight = model.weights.get(model.flash_mtp->root + ".pre_fc_norm_hidden.weight");
+            const int width = model.flash_geom.stream_width();
+            if ((width == 8192 || width == 10240)
+                && (weight.dtype() == mx::bfloat16 || weight.dtype() == mx::float32)) {
+                (void)flash_mtp::centered_norm_cohort_qualified(width, weight.dtype());
+            }
+        }
+        if (model.flash_mtp && copy_draft_enabled()) {
+            // A partial verify can copy a live BF16 buffer that the warmup graph donates.
+            // Keep both sides of a scratch update live to warm the undonated copy.
+            const int width = model.flash_geom.stream_width();
+            const int rows = flash_mtp::max_verify_rows;
+            auto scratch = mx::reshape(mx::astype(mx::arange(rows * width), mx::bfloat16), {rows, width});
+            mx::eval(scratch);
+            auto updated = mx::slice_update(scratch, mx::zeros({1, width}, mx::bfloat16),
+                                            {0, 0}, {1, width});
+            mx::eval(scratch, updated);
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, false);

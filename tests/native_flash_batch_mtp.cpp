@@ -2361,6 +2361,31 @@ void run_inflight_draft(const Geo& g) {
     vf_text_model_free(handle);
 }
 
+void check_centered_norm_cohort() {
+    using namespace vf::flash_mtp;
+    for (int width : {8192, 10240}) {
+        for (auto dtype : {mx::bfloat16, mx::float32}) {
+            if (!centered_norm_cohort_probe(width, dtype)) {
+                throw std::runtime_error("cohort centered norm differs from stock");
+            }
+        }
+        const auto raw = mx::full({5, width}, 0.5f, mx::bfloat16);
+        const auto poison = mx::full({1, width}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        const auto weight = mx::zeros({width}, mx::bfloat16);
+        const std::array<ObserveRows, 2> segments{{{raw, poison}, {raw, std::nullopt}}};
+        const auto actual = centered_norm_cohort_launch(segments, weight);
+        const auto expected = vf::attention_detail::centered_norm_stock(
+            concatenate_observe_rows(segments), weight);
+        const auto unaffected = rows(actual, 1, 9);
+        const auto clean = rows(expected, 1, 9);
+        if (!mx::all(mx::isnan(rows(actual, 0, 1))).item<bool>()
+            || !mx::all(mx::equal(mx::view(unaffected, mx::uint16),
+                                 mx::view(clean, mx::uint16))).item<bool>()) {
+            throw std::runtime_error("cohort centered norm leaked a non-finite row");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2387,6 +2412,7 @@ int main(int argc, char** argv) {
             }
         }
         if (command == "all") {
+            check_centered_norm_cohort();
             run_spec_draft(g);
             run_wide_spec(g);
             run_wide_qsa(g);

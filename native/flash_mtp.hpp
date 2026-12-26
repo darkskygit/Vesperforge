@@ -948,6 +948,191 @@ inline Array own_row(const Array& x, int row) {
     return mx::gather(x, Array(row), 0, {1, x.shape(1)});
 }
 
+struct ObserveRows {
+    Array hidden;
+    std::optional<Array> pending;
+
+    int count() const { return hidden.shape(0) - !pending; }
+};
+
+inline Array concatenate_observe_rows(std::span<const ObserveRows> segments,
+                                      mx::StreamOrDevice stream = {}) {
+    std::vector<Array> parts;
+    for (const auto& segment : segments) {
+        const int raw_rows = segment.hidden.shape(0) - 1;
+        if (segment.pending && raw_rows > 0) {
+            parts.push_back(mx::concatenate(
+                {*segment.pending, mx::slice(segment.hidden, {0, 0},
+                                             {raw_rows, segment.hidden.shape(1)}, stream)},
+                0, stream));
+        } else if (segment.pending) {
+            parts.push_back(*segment.pending);
+        } else {
+            parts.push_back(mx::slice(segment.hidden, {0, 0},
+                                      {raw_rows, segment.hidden.shape(1)}, stream));
+        }
+    }
+    return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0, stream);
+}
+
+inline Array centered_norm_cohort_launch(std::span<const ObserveRows> segments,
+                                        const Array& weight, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_mtp_centered_norm_cohort",
+        {"raw0", "raw1", "raw2", "raw3", "pending0", "pending1", "pending2", "pending3",
+         "weight", "bounds", "constants"}, {"out"}, R"metal(
+        #pragma clang fp reassociate(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint segment = row >= bounds[6] ? 3 :
+                             row >= bounds[4] ? 2 : row >= bounds[2] ? 1 : 0;
+        const uint local = row - bounds[2 * segment];
+        const bool has_pending = bounds[2 * segment + 1];
+        const device bfloat* raw = segment == 0 ? raw0 : segment == 1 ? raw1 :
+                                   segment == 2 ? raw2 : raw3;
+        const device bfloat* pending = segment == 0 ? pending0 : segment == 1 ? pending1 :
+                                       segment == 2 ? pending2 : pending3;
+        const auto input = has_pending && local == 0 ? pending : raw + size_t(local - has_pending) * D;
+        const uint col = thread_index_in_threadgroup * 4;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        threadgroup float partials[32];
+        threadgroup float inverse;
+        // Match the stock FP32 RMS norm's loop and reduction order over all four streams.
+        float sum = 0;
+        for (uint k = col; k < D; k += 4096) {
+            const auto values = *(const device packed_vec<bfloat, 4>*)(input + k);
+            for (uint j = 0; j < 4; ++j) {
+                const float value = float(values[j]);
+                sum += value * value;
+            }
+        }
+        sum = simd_sum(sum);
+        if (lane == 0) partials[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float total = simd_sum(partials[lane]);
+            if (lane == 0) inverse = metal::precise::rsqrt(total / float(D) + constants[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = col; k < D; k += 4096) {
+            const auto values = *(const device packed_vec<bfloat, 4>*)(input + k);
+            const auto scales = *(const device packed_vec<W, 4>*)(weight + k);
+            packed_vec<bfloat, 4> result;
+            for (uint j = 0; j < 4; ++j) {
+                result[j] = bfloat((float(values[j]) * inverse) * (1.0f + float(scales[j])));
+            }
+            *(device packed_vec<bfloat, 4>*)(out + size_t(row) * D + k) = result;
+        }
+        )metal");
+    std::vector<Array> args(8, segments.front().hidden);
+    std::array<uint32_t, 8> bounds{};
+    int total = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        bounds[2 * i] = total;
+        if (i < segments.size()) {
+            const auto& segment = segments[i];
+            args[i] = segment.hidden;
+            if (segment.pending) args[4 + i] = *segment.pending;
+            bounds[2 * i + 1] = segment.pending.has_value();
+            total += segment.count();
+        }
+    }
+    args.push_back(weight);
+    args.emplace_back(bounds.data(), mx::Shape{8}, mx::uint32);
+    args.emplace_back(std::initializer_list<float>{attention_detail::eps, 0, 0, 0, 0, 0, 0, 0});
+    const int width = weight.shape(0);
+    return kernel(args, {{total, width}}, {mx::bfloat16},
+                  {1024, total, 1}, {1024, 1, 1},
+                  {{"D", width}, {"W", weight.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+inline bool centered_norm_cohort_probe(int width, mx::Dtype weight_dtype) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        struct StreamDrainGuard {
+            mx::Stream stream;
+            ~StreamDrainGuard() {
+                try { mx::synchronize(stream); } catch (...) {}
+            }
+        } drain{stream};
+        const auto input = [&](int n, mx::Dtype type, unsigned seed) {
+            return mx::astype(mx::random::normal({n, width}, mx::float32, 0, 1,
+                              mx::random::key(seed), stream), type, stream);
+        };
+        const std::array<ObserveRows, 4> segments{{
+            {input(19, mx::bfloat16, 81), input(1, mx::bfloat16, 82)},
+            {input(17, mx::bfloat16, 83), std::nullopt},
+            {input(1, mx::bfloat16, 84), input(1, mx::bfloat16, 85)},
+            {input(43, mx::bfloat16, 86), input(1, mx::bfloat16, 87)},
+        }};
+        const auto weight = mx::reshape(input(1, weight_dtype, 88), {width}, stream);
+        const auto stock = attention_detail::centered_norm_stock(
+            concatenate_observe_rows(segments, stream), weight, stream);
+        const auto fused = centered_norm_cohort_launch(segments, weight, stream);
+        return mx::all(mx::equal(mx::view(stock, mx::uint16, stream),
+                                mx::view(fused, mx::uint16, stream), stream),
+                       false, stream).item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool centered_norm_cohort_qualified(int width, mx::Dtype dtype) {
+    if (width == 8192) {
+        if (dtype == mx::bfloat16) {
+            static const bool ok = centered_norm_cohort_probe(8192, mx::bfloat16);
+            return ok;
+        }
+        static const bool ok = centered_norm_cohort_probe(8192, mx::float32);
+        return ok;
+    }
+    if (dtype == mx::bfloat16) {
+        static const bool ok = centered_norm_cohort_probe(10240, mx::bfloat16);
+        return ok;
+    }
+    static const bool ok = centered_norm_cohort_probe(10240, mx::float32);
+    return ok;
+}
+
+inline bool centered_norm_cohort_enabled() {
+    // VESPERFORGE_FLASH_MTP_COHORT_NORM=0 retains the concatenated reference graph.
+    const auto* flag = std::getenv("VESPERFORGE_FLASH_MTP_COHORT_NORM");
+    return (!flag || std::string_view(flag) != "0") && mx::default_device() == mx::Device::gpu;
+}
+
+inline Array centered_norm_cohort(std::span<const ObserveRows> segments, const Array& weight,
+                                  mx::Dtype dtype, bool bulk) {
+    const int width = segments.front().hidden.shape(1);
+    if (bulk && centered_norm_cohort_enabled() && dtype == mx::bfloat16 && (width == 8192 || width == 10240)
+        && weight.shape() == mx::Shape{width}
+        && (weight.dtype() == mx::bfloat16 || weight.dtype() == mx::float32)
+        && segments.size() <= 4 && (segments.size() > 1 || segments.front().pending)
+        && std::all_of(segments.begin(), segments.end(), [width](const auto& segment) {
+            return segment.hidden.dtype() == mx::bfloat16 && segment.hidden.shape(1) == width
+                && (!segment.pending || (segment.pending->dtype() == mx::bfloat16
+                    && segment.pending->shape() == mx::Shape{1, width}));
+        }) && centered_norm_cohort_qualified(width, weight.dtype())) {
+        return centered_norm_cohort_launch(segments, weight);
+    }
+    return attention_detail::centered_norm(mx::astype(concatenate_observe_rows(segments), dtype),
+                                           weight);
+}
+
+inline Array project_observed_rows(const Weights& weights, const Layout& layout,
+                                   const Array& embedded, const Array& normed,
+                                   bool exact_lanes = false) {
+    const int count = normed.shape(0);
+    const int width = normed.shape(1);
+    const int hidden = width / streams;
+    auto e = weights.linear(
+        attention_detail::centered_norm(embedded, weights.get(layout.root + ".pre_fc_norm_embedding.weight")),
+        layout.root + ".fc_embedding", exact_lanes);
+    auto projected = weights.linear(mx::reshape(normed, {count * streams, hidden}),
+                                    layout.root + ".fc_hidden", exact_lanes);
+    auto fused = mx::reshape(projected, {count, streams, hidden}) + mx::expand_dims(e, 1);
+    return mx::reshape(fused, {count, width});
+}
+
 // fc_embedding(norm(embed)) broadcast over the streams + fc_hidden(norm(hidden)) per stream.
 inline Array fuse(const Weights& weights, const Layout& layout, const std::string& embedding_name,
                   const Array& hidden_rows, const Array& tokens, bool exact_lanes = false) {
