@@ -550,14 +550,13 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
     };
 
     if (!bound && decode.fused_moe() && !decode.verify_moe() &&
-        (rows == 4 || rows == 6 || rows == 8) && glm_decode_moe::union_input(x)) {
+        (rows >= 2 && rows <= 8) && glm_decode_moe::union_input(x)) {
         if (const auto plan = glm_decode_moe::make_union_plan(w, name)) {
-            const auto* profile = plan->profile();
-            if (profile && std::ranges::find(profile->batch, rows) != profile->batch.end()) {
+            if (const auto launch = plan->launch(rows, true)) {
                 ensure_selection();
                 if (glm_decode_moe::union_routes(x, selection->ids, selection->weights)) {
                     return separate(glm_decode_moe::union_routed_moe(
-                        *plan, x, selection->ids, selection->weights));
+                        *plan, x, selection->ids, selection->weights, *launch));
                 }
             }
         }

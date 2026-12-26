@@ -908,9 +908,8 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
     if (!decode && (rows < glm_decode_moe::union_direct_sum_min_rows || sort_prefill) && glm_decode_moe::union_input(x) &&
         glm_decode_moe::union_routes(x, ids, weights)) {
         if (const auto plan = glm_decode_moe::make_union_plan(w, name)) {
-            const auto* profile = plan->profile();
-            if (profile && std::ranges::find(profile->prefill, rows) != profile->prefill.end()) {
-                return add_shared(glm_decode_moe::union_routed_moe(*plan, x, ids, weights));
+            if (const auto launch = plan->launch(rows, false)) {
+                return add_shared(glm_decode_moe::union_routed_moe(*plan, x, ids, weights, *launch));
             }
         }
     }
@@ -1187,25 +1186,32 @@ inline size_t prewarm_union_moe(const Weights& w, bool nextn) {
         for (int layer = 3; layer < layers + int(nextn); ++layer) {
             const auto plan = moe::make_union_plan(w, layer_name(layer) + ".mlp");
             if (!plan) continue;
-            const auto* profile = plan->profile();
-            if (!profile) continue;
-            const auto warm = [&](int rows) {
+            const auto warm = [&](const moe::UnionKey& key, int rows, bool batch) {
+                const auto launch = *plan->launch(rows, batch);
                 const auto block = [](const auto& mask) { return mask ? mask->block : 0; };
-                const int size_key = rows <= ds::kSmallMaxRows ? rows :
-                    (rows < moe::union_direct_sum_min_rows ? -1 : -2);
-                if (!seen.emplace(profile->key, size_key, block(plan->input_rotation),
+                const bool small = launch == moe::UnionLaunch::legacy && rows <= ds::kSmallMaxRows;
+                const bool direct = launch == moe::UnionLaunch::compact_direct ||
+                    rows >= moe::union_direct_sum_min_rows;
+                const int size_key = small ? rows : (direct ? -2 : -1);
+                if (!seen.emplace(key, size_key, block(plan->input_rotation),
                                   block(plan->down_rotation)).second) return;
                 const auto x = mx::ones({rows, hidden}, mx::bfloat16);
                 const auto ids = mx::reshape(mx::remainder(
                     mx::arange(rows * moe::top_k, mx::uint32),
                     Array(plan->gate.packed.shape(0), mx::uint32)), {rows, moe::top_k});
                 const auto weights = mx::ones({rows, moe::top_k}, mx::float32);
-                mx::eval(moe::union_routed_moe(*plan, x, ids, weights));
+                mx::eval(moe::union_routed_moe(*plan, x, ids, weights, launch));
                 ++warmed;
             };
-            for (int rows : profile->prefill) warm(rows);
-            if (nextn) {
-                for (int rows : profile->batch) warm(rows);
+            for (const auto profiles : {std::span<const moe::UnionProfile>(moe::union_profiles),
+                                        std::span<const moe::UnionProfile>(moe::compact_union_profiles)}) {
+                const auto* profile = plan->profile(profiles);
+                if (!profile) continue;
+                for (int rows : profile->prefill) warm(profile->key, rows, false);
+                for (const auto& band : profile->prefill_bands) warm(profile->key, band.first, false);
+                if (nextn) {
+                    for (int rows : profile->batch) warm(profile->key, rows, true);
+                }
             }
         }
     } catch (const std::exception& error) {

@@ -26,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/sysctl.h>
@@ -804,12 +805,53 @@ void union_moe() {
         for (const auto& tensor : w.tensors) bytes += tensor.second.nbytes();
         return bytes;
     };
+    static constexpr moe::UnionProfile anchors[] = {
+        {{288, 2, 2, 64, false}, {2, 4, 8, 16, 32, 64, 128, 143}, {}},
+        {{288, 2, 2, 64, true}, {1, 2, 4, 8, 16, 32, 64, 128, 143}, {}},
+        {{288, 3, 3, 64, false}, {16, 32, 64}, {}},
+        {{288, 3, 3, 64, true}, {32, 64}, {}},
+        {{288, 4, 4, 64, false}, {8, 16, 32, 64, 128, 143}, {}},
+        {{288, 4, 4, 64, true}, {4, 32, 64, 128, 143}, {}},
+        {{288, 4, 6, 32, false}, {4, 16, 32, 64, 128, 143}, {}},
+        {{288, 8, 8, 64, false}, {4, 8, 16, 32, 64, 128, 143}, {}},
+        {{256, 2, 2, 64, false}, {2, 4, 8, 16, 32, 64, 127}, {4, 6, 8}},
+        {{256, 2, 2, 64, true}, {8, 16, 32, 64, 127}, {4, 6, 8}},
+        {{256, 3, 3, 64, false}, {4, 8, 16, 32}, {4, 6, 8}},
+        {{256, 3, 3, 64, true}, {8, 16, 32}, {4, 6, 8}},
+        {{256, 4, 4, 64, false}, {4, 8, 16, 32, 64, 127}, {4, 6, 8}},
+        {{256, 4, 4, 64, true}, {4, 8, 16, 32, 64, 127}, {4, 6, 8}},
+        {{256, 4, 6, 32, false}, {8, 16, 32, 64, 127}, {4, 6, 8}},
+        {{256, 8, 8, 64, false}, {2, 8, 16, 32, 64, 127}, {4, 6, 8}},
+    };
+    size_t anchor_count = 0;
+    for (const auto& old : anchors) {
+        const auto profile = std::ranges::find(moe::union_profiles, old.key, &moe::UnionProfile::key);
+        check(profile != std::end(moe::union_profiles) &&
+                  std::ranges::equal(profile->prefill, old.prefill) &&
+                  std::ranges::equal(profile->batch, old.batch),
+              "GLM union preserves the original profile widths");
+        anchor_count += old.prefill.size() + old.batch.size();
+    }
+    check(anchor_count == 112 && std::size(anchors) == std::size(moe::union_profiles),
+          "GLM union preserves all 112 original dispatch cells");
     struct Case { int bits, down, group; bool rotate; };
-    const Case cases[] = {{2, 2, 64, false}, {2, 2, 64, true}, {3, 3, 64, false}, {3, 3, 64, true},
+    std::vector<Case> cases = {{2, 2, 64, false}, {2, 2, 64, true}, {3, 3, 64, false}, {3, 3, 64, true},
                           {4, 4, 64, false}, {4, 4, 64, true}, {8, 8, 64, false}, {4, 6, 32, false}};
     const std::string name = glm::layer_name(3) + ".mlp";
     for (const int experts : {288, 256}) {
-        for (const auto [bits, down, group, rotate] : cases) {
+        auto formats = cases;
+        for (const auto& profile : moe::compact_union_profiles) {
+            const auto [e, g, d, gs, rotated] = profile.key;
+            if (e == experts && std::ranges::none_of(formats, [&](const Case& c) {
+                    return std::tuple{c.bits, c.down, c.group, c.rotate} == std::tuple{g, d, gs, rotated};
+                })) {
+                formats.push_back({g, d, gs, rotated});
+            }
+        }
+        for (const auto [bits, down, group, rotate] : formats) {
+            // Release cached allocations from the previous full expert bank.
+            mx::synchronize();
+            mx::clear_cache();
             Weights w;
             const auto log = " E=" + std::to_string(experts) + " Q" + std::to_string(bits) +
                 "/Q" + std::to_string(down) + " g" + std::to_string(group) + (rotate ? " rot" : "");
@@ -819,7 +861,7 @@ void union_moe() {
                                     d ? moe::intermediate : moe::width, d ? down : bits,
                                     d ? 402 : (proj == "gate_proj" ? 400 : 401), group);
                 // Keep the full expert axis and exercise the last expert and a true offset.
-                if (bits == 2 && !rotate) {
+                if ((bits == 2 || (bits == 5 && down == 6 && group == 64)) && !rotate) {
                     parts[0] = offset4(parts[0]);
                     check(real_offset(parts[0]), "GLM union packed projection +4B " + proj + log);
                 }
@@ -847,8 +889,29 @@ void union_moe() {
             const auto plan = moe::make_union_plan(w, name);
             check(plan && plan->gate.packed.shape(0) == experts, "GLM union binds full bank" + log);
             if (!plan) continue;
-            for (const int rows : {1, 2, 6, 8, 17, 64, experts == 256 ? 127 : 128, 143}) {
-                if (experts == 256 && rows == 143) continue;
+            if (const auto* legacy = plan->profile()) {
+                for (int rows : legacy->prefill) {
+                    check(plan->launch(rows, false) == moe::UnionLaunch::legacy,
+                          "GLM prefill anchor keeps its launch" + log + " rows=" + std::to_string(rows));
+                }
+                for (int rows : legacy->batch) {
+                    check(plan->launch(rows, true) == moe::UnionLaunch::legacy,
+                          "GLM NextN anchor keeps its launch" + log + " rows=" + std::to_string(rows));
+                }
+            }
+            const auto* compact_profile = plan->profile(moe::compact_union_profiles);
+            std::set<int> rows_to_test{1, 2, 6, 8, 17, 64, experts == 256 ? 127 : 128};
+            if (experts == 288) rows_to_test.insert(143);
+            if (compact_profile) {
+                rows_to_test.insert(compact_profile->prefill.begin(), compact_profile->prefill.end());
+                for (const auto& [first, last] : compact_profile->prefill_bands) {
+                    rows_to_test.insert({first, (first + last) / 2, last});
+                }
+            }
+            bool checked_compact_nonfinite = false;
+            for (const int rows : rows_to_test) {
+                const auto launch = plan->launch(rows, false);
+                const auto layout = launch.value_or(moe::UnionLaunch::legacy);
                 auto x = offset4(normal({rows, moe::width}, 940 + rows));
                 std::vector<uint32_t> ids_host(rows * moe::top_k);
                 for (int r = 0; r < rows; ++r) {
@@ -869,22 +932,24 @@ void union_moe() {
                     return out;
                 };
                 const auto ref = stock(x);
-                const auto actual = moe::union_routed_moe(*plan, x, ids, scores);
+                const auto actual = moe::union_routed_moe(*plan, x, ids, scores, layout);
                 check(memcmp_equal(ref, actual) && ref.nbytes() == actual.nbytes(),
                       "GLM union stock parity and output bytes" + tag);
-                if (rows == 8 || rows == 64) {
-                    const auto calls = ds::w2_union_calls + ds::w2_compact_calls;
-                    const auto* profile = plan->profile();
-                    const bool enabled = profile &&
-                        std::ranges::find(profile->prefill, rows) != profile->prefill.end();
+                {
+                    const auto small = ds::w2_union_calls;
+                    const auto compact = ds::w2_compact_calls;
+                    const bool uses_small = layout == moe::UnionLaunch::legacy && rows <= ds::kSmallMaxRows;
                     moe::State state;
                     const auto out = glm::moe(w, name, x, 3, true, state, nullptr, true,
                                               vf::glm_router::Selection{ids, scores});
                     check(memcmp_equal(ref, out) &&
-                              ds::w2_union_calls + ds::w2_compact_calls == calls + enabled,
+                              ds::w2_union_calls == small + (launch.has_value() && uses_small) &&
+                              ds::w2_compact_calls == compact + (launch.has_value() && !uses_small),
                           "GLM union prefill dispatch and parity" + tag);
                 }
-                if (rows == 8) {
+                if (rows == 8 || (rows >= 4 && layout != moe::UnionLaunch::legacy &&
+                                  !checked_compact_nonfinite)) {
+                    checked_compact_nonfinite |= layout != moe::UnionLaunch::legacy;
                     const float qnan = std::numeric_limits<float>::quiet_NaN();
                     const float inf = std::numeric_limits<float>::infinity();
                     const auto poisoned = mx::concatenate({
@@ -893,37 +958,53 @@ void union_moe() {
                         mx::full({1, moe::width}, -inf, mx::bfloat16),
                         mx::slice(x, {3, 0}, {rows, moe::width})}, 0);
                     const auto expected = stock(poisoned);
-                    const auto computed = moe::union_routed_moe(*plan, poisoned, ids, scores);
+                    const auto computed = moe::union_routed_moe(*plan, poisoned, ids, scores, layout);
                     check(same_or_both_nan(expected, computed) && memcmp_equal(
                               mx::slice(actual, {3, 0}, {rows, moe::width}),
                               mx::slice(computed, {3, 0}, {rows, moe::width})),
                           "GLM union nonfinite rows preserve other rows" + tag);
                 }
             }
-            for (int rows : {4, 6, 8}) {
+            for (int rows : {2, 3, 4, 5, 6, 7, 8}) {
                 const auto x = normal({rows, moe::width}, 2359 + rows);
                 vf::glm_schedule::Decode decode(8 | 32, 8);
                 moe::State state;
                 const auto run = [&] {
                     return vf::glm_mtp::detail::batch_moe_rows(w, name, x, state, {}, 3, decode);
                 };
-                const auto calls = ds::w2_union_calls;
+                const auto small = ds::w2_union_calls;
+                const auto compact = ds::w2_compact_calls;
                 setenv(toggle, "0", 1);
                 const auto ref = run();
-                check(ds::w2_union_calls == calls && !moe::make_union_plan(w, name),
+                check(ds::w2_union_calls == small && ds::w2_compact_calls == compact &&
+                          !moe::make_union_plan(w, name),
                       "GLM union toggle uses the stock NextN path" + log);
                 unsetenv(toggle);
                 const auto out = run();
-                const auto* profile = plan->profile();
-                const bool enabled = profile &&
-                    std::ranges::find(profile->batch, rows) != profile->batch.end();
-                check(ds::w2_union_calls == calls + enabled && memcmp_equal(ref, out),
+                const auto launch = plan->launch(rows, true);
+                check(ds::w2_union_calls == small + (launch == moe::UnionLaunch::legacy) &&
+                          ds::w2_compact_calls == compact + (launch == moe::UnionLaunch::compact) &&
+                          memcmp_equal(ref, out),
                       "GLM union NextN dispatch and parity" + log + " rows=" + std::to_string(rows));
             }
-            if (bits == 2 && !rotate) {
+            if (!rotate && ((bits == 2 && down == 2) || compact_profile)) {
                 const auto small = ds::w2_union_calls;
                 const auto compact = ds::w2_compact_calls;
+                std::set<int> expected_warmups;
+                for (const bool batch : {false, true}) {
+                    const int max_rows = batch ? 8 : 143;
+                    for (int rows = 1; rows <= max_rows; ++rows) {
+                        const auto launch = plan->launch(rows, batch);
+                        if (!launch) continue;
+                        const bool small_table = launch == moe::UnionLaunch::legacy && rows <= ds::kSmallMaxRows;
+                        const bool direct_sum = launch == moe::UnionLaunch::compact_direct ||
+                            rows >= moe::union_direct_sum_min_rows;
+                        expected_warmups.insert(small_table ? rows : (direct_sum ? -2 : -1));
+                    }
+                }
                 const auto warmed = glm::prewarm_union_moe(w, true);
+                check(warmed == expected_warmups.size(),
+                      "GLM union compact prewarm shares kernels across row counts" + log);
                 Weights repeated;
                 const auto other = glm::layer_name(4) + ".mlp";
                 for (const auto& [key, tensor] : w.tensors) {
@@ -937,7 +1018,7 @@ void union_moe() {
                 check(warmed > 0 && glm::prewarm_union_moe(repeated, true) == warmed &&
                           ds::w2_union_calls == small && ds::w2_compact_calls == compact,
                       "GLM union prewarm deduplicates banks and restores routing counters" + log);
-                {
+                if (bits == 2 && down == 2) {
                     struct RestoreGpu {
                         ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
                     } gpu;

@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -301,6 +302,7 @@ struct UnionProfile {
     UnionKey key;
     std::initializer_list<int> prefill;
     std::initializer_list<int> batch;
+    std::initializer_list<std::pair<int, int>> prefill_bands = {};
 };
 
 // Admit only widths that win in both AB and BA order at 0 ULP and no higher peak.
@@ -323,6 +325,33 @@ inline constexpr UnionProfile union_profiles[] = {
     {{256, 8, 8, 64, false}, {2, 8, 16, 32, 64, 127}, {4, 6, 8}},
 };
 
+// Compact tables share their kernel specialization across row counts.
+inline constexpr UnionProfile compact_union_profiles[] = {
+    {{256, 2, 2, 64, false}, {6, 12}, {3, 5, 7}, {{17, 63}, {65, 126}}},
+    {{256, 2, 2, 64, true}, {2, 6, 12}, {2, 3, 5}, {{17, 63}, {65, 126}}},
+    {{256, 3, 3, 64, false}, {6}, {}, {{17, 63}}},
+    {{256, 4, 4, 64, false}, {}, {2, 3, 5, 7}, {{3, 12}, {17, 63}, {65, 126}}},
+    {{256, 4, 4, 64, true}, {12}, {3, 5}, {{17, 63}, {65, 126}}},
+    {{256, 5, 5, 64, false}, {2, 6, 12}, {2, 3, 5, 7}, {{17, 63}, {65, 127}}},
+    {{256, 5, 5, 64, true}, {}, {2, 3, 7}, {{3, 12}, {17, 63}, {65, 127}}},
+    {{256, 5, 6, 64, false}, {12}, {2, 3, 5, 7}, {{17, 63}, {65, 127}}},
+    {{256, 5, 6, 64, true}, {3, 12}, {3, 5, 7}, {{17, 63}, {65, 127}}},
+    {{256, 6, 6, 64, false}, {6}, {3, 5, 7}, {{17, 63}, {65, 127}}},
+    {{256, 6, 6, 64, true}, {}, {2, 3, 5, 7}, {{2, 12}, {17, 63}, {65, 127}}},
+    {{288, 2, 2, 64, false}, {6, 12}, {}, {{17, 63}, {65, 142}}},
+    {{288, 2, 2, 64, true}, {6, 12, 142}, {}, {{17, 63}, {65, 126}}},
+    {{288, 4, 4, 64, false}, {}, {}, {{17, 63}, {65, 142}}},
+    {{288, 4, 4, 64, true}, {}, {}, {{3, 12}, {17, 63}, {65, 142}}},
+    {{288, 5, 5, 64, false}, {}, {}, {{2, 12}, {17, 63}, {65, 143}}},
+    {{288, 5, 5, 64, true}, {6, 12}, {}, {{17, 63}, {65, 143}}},
+    {{288, 5, 6, 64, false}, {3, 6}, {}, {{17, 63}, {65, 143}}},
+    {{288, 5, 6, 64, true}, {12}, {}, {{17, 63}, {65, 143}}},
+    {{288, 6, 6, 64, false}, {6, 12}, {}, {{17, 63}, {65, 143}}},
+    {{288, 6, 6, 64, true}, {6, 12}, {}, {{17, 63}, {65, 143}}},
+};
+
+enum class UnionLaunch { legacy, compact, compact_direct };
+
 struct UnionPlan {
     Projection gate;
     Projection up;
@@ -332,12 +361,27 @@ struct UnionPlan {
     std::shared_ptr<const oqh::Mask> input_rotation;
     std::shared_ptr<const oqh::Mask> down_rotation;
 
-    const UnionProfile* profile() const {
+    const UnionProfile* profile(std::span<const UnionProfile> profiles = union_profiles) const {
         if (gate_quant.group_size != down_quant.group_size) return nullptr;
         const UnionKey key{gate.packed.shape(0), gate_quant.bits, down_quant.bits,
                            gate_quant.group_size, bool(input_rotation || down_rotation)};
-        const auto it = std::ranges::find(union_profiles, key, &UnionProfile::key);
-        return it == std::end(union_profiles) ? nullptr : it;
+        const auto it = std::ranges::find(profiles, key, &UnionProfile::key);
+        return it == profiles.end() ? nullptr : &*it;
+    }
+
+    std::optional<UnionLaunch> launch(int rows, bool batch) const {
+        const auto admits = [&](const UnionProfile* entry) {
+            if (!entry) return false;
+            const auto& widths = batch ? entry->batch : entry->prefill;
+            return std::ranges::find(widths, rows) != widths.end() ||
+                (!batch && std::ranges::any_of(entry->prefill_bands, [&](const auto& band) {
+                    return band.first <= rows && rows <= band.second;
+                }));
+        };
+        if (admits(profile())) return UnionLaunch::legacy;
+        if (!admits(profile(compact_union_profiles))) return std::nullopt;
+        return !batch && rows > dsv41::moe_fused::kSmallMaxRows ?
+            UnionLaunch::compact_direct : UnionLaunch::compact;
     }
 };
 
@@ -372,7 +416,7 @@ inline std::optional<UnionPlan> make_union_plan(const Weights& w, const std::str
 }
 
 inline Array union_routed_moe(const UnionPlan& plan, const Array& x, const Array& ids,
-                             const Array& weights) {
+                             const Array& weights, UnionLaunch launch = UnionLaunch::legacy) {
     namespace ds = dsv41::moe_fused;
     const auto& [dw, scales, biases] = plan.down;
     const auto& gq = plan.gate_quant;
@@ -382,7 +426,7 @@ inline Array union_routed_moe(const UnionPlan& plan, const Array& x, const Array
         return plan.down_rotation ? oqh::fwht(act, *plan.down_rotation) : act;
     };
     const auto down = [&] {
-        if (x.shape(0) <= ds::kSmallMaxRows) {
+        if (launch == UnionLaunch::legacy && x.shape(0) <= ds::kSmallMaxRows) {
             const auto table = ds::expert_union(ids);
             const auto act = union_gate_up(input, plan.gate, plan.up, table, table, false, gq.bits, gq.group_size);
             return ds::project_w2_union(rotate_down(act), dw, scales, biases, table, dq.bits,
@@ -393,7 +437,9 @@ inline Array union_routed_moe(const UnionPlan& plan, const Array& x, const Array
         return ds::project_w2_union_compact(rotate_down(act), dw, scales, biases, table, dq.bits,
                                             true, dq.group_size);
     }();
-    if (x.shape(0) >= union_direct_sum_min_rows) return union_weighted_sum(down, weights);
+    if (x.shape(0) >= union_direct_sum_min_rows || launch == UnionLaunch::compact_direct) {
+        return union_weighted_sum(down, weights);
+    }
     return mx::astype(mx::sum(mx::astype(down, mx::float32) * mx::expand_dims(weights, -1), 1), x.dtype());
 }
 
