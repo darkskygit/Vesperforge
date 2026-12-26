@@ -1290,6 +1290,21 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         }
     }
 
+    const bool union_decode = decode != nullptr || precision::current().phase == precision::Phase::decode;
+    if (!fused && rows >= 2 && rows <= (hidden == 2560 ? 204 : 127) &&
+        (!union_decode || rows > 8) &&
+        flash_moe_epilogue::supported_geometry(hidden, k) &&
+        x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype() &&
+        mx::default_device() == mx::Device::gpu &&
+        flash_decode_moe::flag("VESPERFORGE_FLASH_UNION_MOE", true)) {
+        if (auto plan = flash_decode_moe::make_routed_plan(w, prefix);
+            plan && plan->hidden == hidden && plan->experts == experts &&
+            flash_decode_moe::union_qualified(*plan, k, rows, union_decode)) {
+            return add_shared(flash_decode_moe::affine_union_moe(
+                *plan, x_gate, x_up, selected, scores, rotation ? rotation->down.get() : nullptr));
+        }
+    }
+
     auto input_gate = mx::expand_dims(x_gate, std::vector<int>{1, 2});
     auto input_up = shared_input ? input_gate : mx::expand_dims(x_up, std::vector<int>{1, 2});
     auto ids = selected;
@@ -8099,6 +8114,37 @@ struct RestoreWarmupCounters {
     ~RestoreWarmupCounters() { counters = previous; }
 };
 
+// Compile each union projection and route table specialization once per loaded model.
+void prewarm_flash_union_moe(const Model& model) {
+    namespace union_moe = flash_decode_moe;
+    if (mx::default_device() != mx::Device::gpu ||
+        !union_moe::flag("VESPERFORGE_FLASH_UNION_MOE", true)) {
+        return;
+    }
+    const RestoreWarmupCounters restore(union_moe::ds::w2_union_calls, union_moe::ds::w2_compact_calls);
+    std::set<std::tuple<int, int, int, int, int>> warmed;
+    const int k = model.top_k;
+    for (const auto& layer : model.layers) {
+        const auto plan = union_moe::make_routed_plan(model.weights, layer.prefix + ".mlp");
+        if (!plan) continue;
+        for (const int rows : {2, 4, 8, 16, 32, 64, 128, 192}) {
+            if (!union_moe::union_qualified(*plan, k, rows, false) &&
+                !union_moe::union_qualified(*plan, k, rows, true)) {
+                continue;
+            }
+            const int rows_key = rows <= union_moe::ds::kSmallMaxRows ? rows : 0;
+            if (!warmed.emplace(plan->hidden, plan->gu_group, plan->gu_bits, plan->down_bits,
+                                rows_key).second) {
+                continue;
+            }
+            const auto x = mx::zeros({rows, plan->hidden}, mx::bfloat16);
+            const auto ids = mx::zeros({rows, k}, mx::uint32);
+            const auto scores = mx::zeros({rows, k}, mx::bfloat16);
+            mx::eval(union_moe::affine_union_moe(*plan, x, x, ids, scores, nullptr));
+        }
+    }
+}
+
 // Compile the multi-row / multi-session GDN decode pipelines for this model's head count
 // and rate dtype at load, so the first verify or batched step has no Metal JIT.
 void prewarm_gdn_multistep(const Model& model, bool dense_variant) {
@@ -10075,6 +10121,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         vf::qsa_singleton::prewarm(model.mtp_requested);
         vf::qsa_indexed_decode::prewarm(geom.q_heads);
         vf::flash_batch_qsa::prewarm(model.mtp_requested, geom.q_heads);
+        vf::prewarm_flash_union_moe(model);
         vf::prewarm_flash_mtp(model);
     });
 }

@@ -6,6 +6,7 @@
 #include "precision.hpp"
 
 #include "text_weights.hpp"
+#include "dsv41_moe_fused.hpp"
 #include "vendor/omlx_router/gemv_source.hpp"
 #include "vendor/omlx_router/softmax_source.hpp"
 
@@ -168,9 +169,9 @@ inline constexpr bool supported_top_k(int k, int experts) {
     return k >= 1 && k <= max_slots - 1 && k <= experts;
 }
 
-inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix, bool use_aliases) {
+inline std::optional<Plan> make_routed_plan(const Weights& w, const std::string& prefix,
+                                            bool use_aliases = false) {
     const auto routed = prefix + ".switch_mlp.";
-    const auto shared = prefix + ".shared_expert.";
     const auto gate_name = routed + "gate_proj";
     const auto up_name = routed + "up_proj";
     const auto down_name = routed + "down_proj";
@@ -209,14 +210,26 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
     if (!gate || !up || !down) {
         return std::nullopt;
     }
+    return Plan{std::move(*gate), std::move(*up), std::move(*down),
+                std::nullopt, std::nullopt, std::nullopt, std::nullopt, use_aliases,
+                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group};
+}
+
+inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix, bool use_aliases) {
+    auto plan = make_routed_plan(w, prefix, use_aliases);
+    if (!plan) return std::nullopt;
+
+    const auto shared = prefix + ".shared_expert.";
+    const int hidden = plan->hidden;
+    const int inner = plan->intermediate;
     std::optional<Projection> shared_gate;
     std::optional<Projection> shared_up;
     std::optional<Projection> shared_down;
     std::optional<Projection> selector;
     std::optional<Array> dense_selector;
-    auto sg = gate_quant;
-    auto sd = down_quant;
-    auto sel = gate_quant;
+    Quant sg{plan->gu_group, plan->gu_bits};
+    Quant sd{plan->down_group, plan->down_bits};
+    auto sel = sg;
     const auto selector_name = prefix + ".shared_expert_gate";
     if (w.has(shared + "gate_proj.weight") && w.has(shared + "up_proj.weight") &&
         w.has(shared + "down_proj.weight") && w.has(selector_name + ".weight")) {
@@ -256,9 +269,10 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
             }
         }
     }
-    return Plan{*gate, *up, *down, std::move(shared_gate), std::move(shared_up),
+    return Plan{std::move(plan->gate), std::move(plan->up), std::move(plan->down),
+                std::move(shared_gate), std::move(shared_up),
                 std::move(shared_down), std::move(selector), use_aliases,
-                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group,
+                hidden, inner, plan->experts, plan->gu_bits, plan->gu_group, plan->down_bits, plan->down_group,
                 sg.group_size, sel.group_size, sg.bits, sd.bits, sd.group_size, sel.bits,
                 std::move(dense_selector)};
 }
@@ -879,6 +893,195 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
                    {"DB", plan.down_bits}, {"DG", plan.down_group},
                    {"SB", plan.shared_down_bits}, {"SG", plan.shared_down_group}},
                   std::nullopt, false, {})[0];
+}
+
+// Each row width must win in both measurement orders at bitwise parity and unchanged peak memory.
+// VESPERFORGE_FLASH_UNION_MOE=0 keeps the stock routed MoE.
+struct UnionRoute {
+    int hidden;
+    int group;
+    int gate_bits;
+    int down_bits;
+    bool decode;
+    std::array<int, 6> widths;
+};
+
+inline constexpr UnionRoute union_routes[] = {
+    {2560, 64, 2, 2, false, {2, 4, 8, 16, 128, 192}},
+    {2560, 64, 4, 4, false, {16, 128, 192}},
+    {2560, 64, 4, 4, true, {16}},
+    {2560, 32, 4, 6, false, {8, 16, 32, 128, 192}},
+    {2560, 64, 8, 8, false, {4, 64, 128, 192}},
+    {2560, 64, 8, 8, true, {16, 32}},
+    {2048, 64, 4, 4, false, {32, 64}},
+    {2048, 64, 4, 4, true, {32}},
+    {2048, 32, 4, 6, false, {32}},
+    {2048, 64, 8, 8, false, {64}},
+    {2048, 64, 8, 8, true, {32}},
+};
+
+inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {
+    const bool flash = plan.hidden == 2560 && plan.intermediate == 640 &&
+                       plan.experts == 512 && topk == 10;
+    const bool qwen = plan.hidden == 2048 && plan.intermediate == 512 &&
+                      plan.experts == 256 && topk == 8;
+    if (rows < 2 || plan.aliases || !(flash || qwen) || plan.gu_group != plan.down_group) {
+        return false;
+    }
+    return std::ranges::any_of(union_routes, [&](const UnionRoute& route) {
+        return route.hidden == plan.hidden && route.group == plan.gu_group &&
+               route.gate_bits == plan.gu_bits && route.down_bits == plan.down_bits &&
+               route.decode == decode && std::ranges::find(route.widths, rows) != route.widths.end();
+    });
+}
+
+namespace ds = dsv41::moe_fused;
+inline constexpr const char* union_tile = R"metal(
+template <int BITS, int GS, int V, int K, int N, int TOPK, int RPS, int H, bool USE_LUT>
+inline void flash_union_tile(const device bfloat* x, const device bfloat* xu, const device uint32_t* w1,
+                          const device bfloat* s1, const device bfloat* b1,
+                          const device uint32_t* w3, const device bfloat* s3,
+                          const device bfloat* b3,
+                          const device uint* hits, uint expert, uint col, uint lane,
+                          device bfloat* out,
+                          const threadgroup float2* lut6) {
+    constexpr uint STEP = 32 * V;
+    constexpr size_t W_STRIDE = size_t(K) * size_t(BITS) / 8;
+    constexpr size_t G_STRIDE = size_t(K) / size_t(GS);
+    const size_t row = size_t(expert) * size_t(N) + size_t(col);
+    const size_t word = row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
+    const size_t group = row * G_STRIDE + size_t(lane / (GS / V));
+    uint routes[H];
+    size_t inputs[H];
+    float gate[H][RPS] = {};
+    float up[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = size_t(routes[h] / TOPK) * size_t(K) + size_t(lane * V);
+    }
+
+    for (uint k = 0; k < K; k += STEP) {
+        float values[H][V];
+        float sums[H];
+        float up_values[H][V];
+        float up_sums[H];
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            sums[h] = dsv41_load_vec<BITS, V>(x + inputs[h] + k, values[h]);
+            up_sums[h] = dsv41_load_vec<BITS, V>(xu + inputs[h] + k, up_values[h]);
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const size_t offset = word + size_t(k) * size_t(BITS) / 8 + size_t(r) * W_STRIDE;
+            const size_t affine = group + size_t(k / GS) + size_t(r) * G_STRIDE;
+            const float gs = float(s1[affine]);
+            const float gb = float(b1[affine]);
+            const float us = float(s3[affine]);
+            const float ub = float(b3[affine]);
+            Dsv41Packed<BITS, V> g;
+            Dsv41Packed<BITS, V> u;
+            g.load((const device uint8_t*)w1 + offset);
+            u.load((const device uint8_t*)w3 + offset);
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                gate[h][r] += g.dot(values[h], gs, gb, sums[h], lut6, USE_LUT);
+                up[h][r] += u.dot(up_values[h], us, ub, up_sums[h], lut6, USE_LUT);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float g = simd_sum(gate[h][r]);
+            const float u = simd_sum(up[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * size_t(N) + size_t(col + r)] =
+                flash_swiglu<bfloat>(g, u);
+        }
+    }
+}
+)metal";
+
+inline Array affine_union_moe(const Plan& plan, const Array& x, const Array& x_up, const Array& ids,
+                              const Array& scores, const oqh::Mask* down_rotation) {
+    const auto make_kernel = [](bool compact) {
+        auto args = std::vector<std::string>{"x", "xu", "w1", "s1", "b1", "w3", "s3", "b3"};
+        args.push_back(compact ? "meta" : "table");
+        if (compact) args.push_back("route_hits");
+        std::string body = compact ? R"metal(
+const size_t base = size_t(threadgroup_position_in_grid.z) * 3;
+const uint count = meta[base];
+if (count == 0) return;
+const uint expert = meta[base + 1];
+const device uint* hits = route_hits + meta[base + 2];
+)metal" : R"metal(
+const device uint* entry = table + size_t(threadgroup_position_in_grid.z) * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+)metal";
+        body += R"metal(
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if constexpr (USE_LUT && BITS == 3) {
+    const uint tid = thread_index_in_threadgroup;
+    if (tid < 64) lut6[tid] = float2(tid & 7, tid & 56);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+uint h = 0;
+for (; h + 1 < count; h += 2) {
+    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
+        x, xu, w1, s1, b1, w3, s3, b3, hits + h, expert, col, lane, out, lut6);
+}
+if (h < count) {
+    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
+        x, xu, w1, s1, b1, w3, s3, b3, hits + h, expert, col, lane, out, lut6);
+}
+)metal";
+        return vf::metal_kernel(compact ? "vf_flash_union_gate_up_compact" : "vf_flash_union_gate_up",
+                                args, {"out"}, body, std::string(ds::kMoeQuantHeader) +
+                                ds::kPackedQuantHeader + metal_header + union_tile);
+    };
+    static const auto small_kernel = make_kernel(false);
+    static const auto compact_kernel = make_kernel(true);
+    const int rows = ids.shape(0);
+    const int topk = ids.shape(1);
+    const int hidden = plan.hidden;
+    const int inner = plan.intermediate;
+    const int v = ds::affine_values_per_thread(plan.gu_bits, plan.gu_group, hidden);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const bool compact = rows > ds::kSmallMaxRows;
+    auto indices = mx::contiguous(mx::astype(ids, mx::uint32));
+    auto inputs = std::vector<Array>{mx::contiguous(x), mx::contiguous(x_up)};
+    plan.gate.append(inputs);
+    plan.up.append(inputs);
+    std::optional<Array> table;
+    std::optional<ds::CompactRouteTable> compact_table;
+    if (compact) {
+        compact_table = ds::expert_union_compact(indices, plan.experts);
+        inputs.insert(inputs.end(), {compact_table->meta, compact_table->hits});
+    } else {
+        table = ds::expert_union(indices);
+        inputs.push_back(*table);
+    }
+    const auto& kernel = compact ? compact_kernel : small_kernel;
+    auto act = kernel(inputs, {{rows, topk, inner}}, {mx::bfloat16},
+                      {inner / rps * 32, 1, std::min(rows * topk, plan.experts)}, {sg * 32, 1, 1},
+                      {{"BITS", plan.gu_bits}, {"GS", plan.gu_group}, {"V", v}, {"K_IN", hidden},
+                       {"N_OUT", inner}, {"TOPK", topk}, {"SG", sg}, {"RPS", rps},
+                       {"USE_LUT", plan.gu_bits == 3}, {"TABLE_STRIDE", ds::kMaxTableStride}},
+                      std::nullopt, false, {})[0];
+    if (down_rotation) act = oqh::fwht(act, *down_rotation);
+    const auto& d = plan.down;
+    auto down = compact ? ds::project_w2_union_compact(act, d.packed, d.scales, d.biases, *compact_table,
+                                                       plan.down_bits, true, plan.down_group)
+                        : ds::project_w2_union(act, d.packed, d.scales, d.biases, *table,
+                                               plan.down_bits, true, plan.down_group);
+    return mx::sum(down * mx::expand_dims(scores, -1), -2);
 }
 
 } // namespace vf::flash_decode_moe

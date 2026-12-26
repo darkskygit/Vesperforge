@@ -396,6 +396,180 @@ int check_low_bit_decode() {
     return fixture::failures != 0;
 }
 
+namespace fixture = vf::flash_test;
+
+int check_union_moe() {
+    constexpr int hidden = 2048, inner = 512, experts = 16, topk = 8;
+    std::mt19937 rng(1492);
+    for (const auto& [bits, down_bits, group] : {
+             std::tuple{2, 2, 64}, {3, 3, 64}, {4, 4, 64}, {4, 6, 32}, {8, 8, 64}}) {
+        const moe::Plan plan{
+            .gate = make_projection(rng, hidden, inner, bits, group, experts),
+            .up = make_projection(rng, hidden, inner, bits, group, experts),
+            .down = make_projection(rng, inner, hidden, down_bits, group, experts),
+            .shared_gate = std::nullopt,
+            .shared_up = std::nullopt,
+            .shared_down = std::nullopt,
+            .shared_selector = std::nullopt,
+            .hidden = hidden,
+            .intermediate = inner,
+            .experts = experts,
+            .gu_bits = bits,
+            .gu_group = group,
+            .down_bits = down_bits,
+            .down_group = group,
+        };
+        std::vector<uint32_t> signs(hidden / 32, 0x531dce0fu);
+        vf::oqh::Topology masks;
+        masks.add("model.mlp.switch_mlp.gate_proj", 64, hidden, signs.data(), signs.size());
+        masks.add("model.mlp.switch_mlp.up_proj", 64, hidden, signs.data(), signs.size());
+        masks.add("model.mlp.switch_mlp.down_proj", 64, inner, signs.data(), inner / 32);
+        const auto* rotation = masks.find("model.mlp.switch_mlp");
+        for (const int rows : {3, 12, 18, 36, 97}) {
+            const auto finite = fixture::normal({rows, hidden}, rows + 1100, 0.4f);
+            const auto backing = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(finite)}, 0);
+            mx::eval(backing);
+            const auto input = mx::reshape(mx::slice(backing, {2}, {2 + rows * hidden}), {rows, hidden});
+            mx::eval(input);
+            CHECK(reinterpret_cast<uintptr_t>(input.data<void>()) % 16 == 4,
+                  "union input must be a 4-byte-offset view");
+            std::vector<uint32_t> route_ids(rows * topk);
+            for (int row = 0; row < rows; ++row) {
+                for (int slot = 0; slot < topk; ++slot) {
+                    route_ids[row * topk + slot] = (row + 3 * slot) % (experts - 1);
+                }
+            }
+            const Array ids(route_ids.data(), {rows, topk}, mx::uint32);
+            const auto scores = mx::full({rows, topk}, 0.125f, mx::bfloat16);
+            const auto reference = [&](const Array& g, const Array& u, const vf::oqh::Mask* dn) {
+                const auto project = [&](const moe::Projection& p, const Array& x, int b) {
+                    return mx::gather_qmm(x, p.packed, p.scales, p.biases, std::nullopt, ids,
+                                          true, group, b);
+                };
+                auto gate = project(plan.gate, mx::expand_dims(g, std::vector<int>{1, 2}), bits);
+                auto up = project(plan.up, mx::expand_dims(u, std::vector<int>{1, 2}), bits);
+                auto act = swiglu(gate, up);
+                if (dn) act = vf::oqh::fwht(act, *dn);
+                auto down = project(plan.down, act, down_bits);
+                return mx::sum(mx::squeeze(down, -2) * mx::expand_dims(scores, -1), -2);
+            };
+            for (const auto* rot : {static_cast<const vf::oqh::Bank*>(nullptr), rotation}) {
+                const auto run = [&](const Array& x) {
+                    auto g = rot ? vf::oqh::fwht(x, *rot->gate) : x;
+                    auto u = rot ? vf::oqh::fwht(x, *rot->up) : x;
+                    return moe::affine_union_moe(plan, g, u, ids, scores, rot ? rot->down.get() : nullptr);
+                };
+                const auto g = rot ? vf::oqh::fwht(input, *rot->gate) : input;
+                const auto u = rot ? vf::oqh::fwht(input, *rot->up) : input;
+                const auto actual = run(input);
+                CHECK(comparison(actual, reference(g, u, rot ? rot->down.get() : nullptr)) == 0,
+                      "union %d+%d g%d rows=%d rotated=%d must match stock bitwise",
+                      bits, down_bits, group, rows, rot != nullptr);
+                const float values[] = {std::numeric_limits<float>::quiet_NaN(),
+                    std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+                const auto poison = mx::concatenate({
+                    mx::astype(Array(values, {1, 3}), mx::bfloat16),
+                    mx::slice(input, {0, 3}, {1, hidden})}, 1);
+                const auto poisoned = run(mx::concatenate({poison, mx::slice(input, {1, 0}, {rows, hidden})}));
+                CHECK(mx::any(mx::isnan(mx::slice(poisoned, {0, 0}, {1, hidden}))).item<bool>(),
+                      "union must retain the poisoned row");
+                CHECK(comparison(mx::slice(poisoned, {1, 0}, {rows, hidden}),
+                                 mx::slice(actual, {1, 0}, {rows, hidden})) == 0,
+                      "union poison must stay within its row");
+            }
+        }
+    }
+    std::cout << "union offset, formats, rotation, odd rows and poison failures: " << fixture::failures << '\n';
+    return fixture::failures != 0;
+}
+
+int check_union_dispatch() {
+    constexpr int hidden = 2048, inner = 512, experts = 256, topk = 8;
+    const std::string prefix = "model.layers.0.mlp";
+    const std::string bank = prefix + ".switch_mlp.";
+    const char* flag = "VESPERFORGE_FLASH_UNION_MOE";
+    const char* previous = std::getenv(flag);
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    vf::Model model(false, false);
+    model.layers.push_back({"model.layers.0", false, false});
+    model.layers.push_back({"model.layers.0", false, false});
+    model.top_k = topk;
+    model.normalize_top_k = true;
+    auto& w = model.weights;
+    std::mt19937 rng(8237);
+    const auto fill = [&](const std::string& name, int in, int out, int count) {
+        auto p = make_projection(rng, in, out, 4, 64, count);
+        w.overrides.insert_or_assign(name, vf::Quant{64, 4});
+        w.tensors.insert_or_assign(name + ".weight", p.packed);
+        w.tensors.insert_or_assign(name + ".scales", p.scales);
+        w.tensors.insert_or_assign(name + ".biases", p.biases);
+    };
+    fill(bank + "gate_proj", hidden, inner, experts);
+    fill(bank + "up_proj", hidden, inner, experts);
+    fill(bank + "down_proj", inner, hidden, experts);
+    const auto shared = prefix + ".shared_expert.";
+    fill(shared + "gate_proj", hidden, inner, 0);
+    fill(shared + "up_proj", hidden, inner, 0);
+    fill(shared + "down_proj", inner, hidden, 0);
+    fixture::dense(w, prefix + ".shared_expert_gate.weight", fixture::normal({1, hidden}, 211, 0.03f));
+    fixture::dense(w, prefix + ".gate.weight", fixture::normal({experts, hidden}, 212, 0.03f));
+    const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
+    const auto calls_before = union_calls();
+    setenv(flag, "1", 1);
+    pipeline_counter::take();
+    vf::prewarm_flash_union_moe(model);
+    mx::synchronize();
+    CHECK(union_calls() == calls_before, "union warmup must restore projection counters");
+    pipeline_counter::take();
+    vf::precision::Context context;
+    context.phase = vf::precision::Phase::prefill;
+    const vf::precision::Scope route(context);
+    const auto x = fixture::normal({32, hidden}, 213, 0.4f);
+    const auto gpu = vf::moe(model, prefix, x, nullptr);
+    mx::eval(gpu);
+    mx::synchronize();
+    CHECK(union_calls() == calls_before + 1, "qualified GPU prefill must run union MoE");
+    for (const auto& kernel : pipeline_counter::take()) {
+        CHECK(kernel.find("vf_flash_union_gate_up") == std::string::npos,
+              "prefill must reuse a warmed union MoE pipeline");
+    }
+    setenv(flag, "0", 1);
+    CHECK(comparison(gpu, vf::moe(model, prefix, x, nullptr)) == 0,
+          "union opt-out must match GPU stock bitwise");
+    CHECK(union_calls() == calls_before + 1, "union opt-out must use stock");
+    mx::set_default_device(mx::Device::cpu);
+    setenv(flag, "1", 1);
+    const auto cpu = vf::moe(model, prefix, x, nullptr);
+    mx::eval(cpu);
+    setenv(flag, "0", 1);
+    CHECK(comparison(cpu, vf::moe(model, prefix, x, nullptr)) == 0, "CPU fallback must match CPU stock");
+    CHECK(union_calls() == calls_before + 1, "CPU must use stock");
+    mx::set_default_device(mx::Device::gpu);
+    {
+        auto decode_context = context;
+        decode_context.phase = vf::precision::Phase::decode;
+        const vf::precision::Scope decode_route(decode_context);
+        moe::State decode;
+        const auto verify = fixture::normal({32, hidden}, 214, 0.4f);
+        setenv(flag, "1", 1);
+        const auto fused = vf::moe(model, prefix, verify, &decode, true);
+        mx::eval(fused);
+        CHECK(union_calls() == calls_before + 2, "qualified wide verification must run union MoE");
+        setenv(flag, "0", 1);
+        CHECK(comparison(fused, vf::moe(model, prefix, verify, &decode, true)) == 0,
+              "wide verification must match the stock graph bitwise");
+        setenv(flag, "1", 1);
+        const auto legacy_before = moe::counts.layers;
+        const auto short_verify = mx::slice(verify, {0, 0}, {2, hidden});
+        mx::eval(vf::moe(model, prefix, short_verify, &decode, true));
+        CHECK(union_calls() == calls_before + 2 && moe::counts.layers == legacy_before + 1,
+              "short verification must keep the existing decode fusion");
+    }
+    if (saved) setenv(flag, saved->c_str(), 1);
+    else unsetenv(flag);
+    return fixture::failures != 0;
+}
+
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
@@ -406,7 +580,10 @@ int main(int argc, char** argv) {
         const int variable = check_shared_quantization_and_geometry(384, 192, 64);
         const int minimum = check_shared_quantization_and_geometry(32, 32, 32);
         const int low_bit = check_low_bit_decode();
-        return check_dense_shared_selector() || q8 || variable || minimum || low_bit;
+        const int union_moe = check_union_moe();
+        const int union_dispatch = check_union_dispatch();
+        return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
+               union_moe || union_dispatch;
     }
     return 0;
 }
