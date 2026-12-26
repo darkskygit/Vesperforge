@@ -145,7 +145,7 @@ void test_grouped_affine_parity_and_guards() {
         CHECK(!project(mx::zeros({width, groups, k}, mx::bfloat16)),
               "width %d must fall back", width);
     }
-    CHECK(!affine::project_grouped_wgn(x, q[0], q[1], q[2], {gs, 5}, groups, rank),
+    CHECK(!affine::project_grouped_wgn(x, q[0], q[1], q[2], {gs, 7}, groups, rank),
           "unsupported bit width must fall back");
     for (int slot = 0; slot < 4; ++slot) {
         for (int size : {0, 7}) {
@@ -688,11 +688,13 @@ void test_project_f32_pair() {
                   x4, w_mismatch_g, "comp.wkv", "comp.wgate", true).has_value(),
               "mismatched kv/gate group_size must fall back");
 
-        // Unsupported bit width (3-bit).
-        auto w_b3 = make_compressor_weights(64, 3, 64, 3, 9202);
+        // Unsupported bit width (7-bit).
+        auto w_b7 = make_compressor_weights(64, 4, 64, 4, 9202);
+        w_b7.overrides.at("comp.wkv").bits = 7;
+        w_b7.overrides.at("comp.wgate").bits = 7;
         CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
-                  x4, w_b3, "comp.wkv", "comp.wgate", true).has_value(),
-              "3-bit compressor must fall back");
+                  x4, w_b7, "comp.wkv", "comp.wgate", true).has_value(),
+              "7-bit compressor must fall back");
 
         // Rows > 16 and exact_lanes=false with W > 1.
         auto w_ok = make_compressor_weights(32, 4, 32, 4, 9203);
@@ -727,6 +729,97 @@ void test_project_f32_pair() {
     }
 
     std::printf("test_project_f32_pair: ok\n");
+}
+
+void test_measured_grouped_widths() {
+    namespace affine = vf::dsv41::affine_gemv;
+    constexpr int groups = 8, rank = 512, k = 2048;
+    int hits = 0;
+    for (int bits : {2, 3, 4, 5, 6, 8}) {
+        for (int gs : {32, 64, 128}) {
+            auto q = mx::quantize(make_values(groups * rank, k, mx::bfloat16, 97 + bits + gs), gs, bits);
+            mx::eval(q);
+            bool tested_special = false;
+            for (int width = 2; width <= 64; ++width) {
+                const int count = width * groups * k;
+                auto flat = mx::reshape(make_values(1, count + 2, mx::bfloat16, 405 + width), {-1});
+                auto x = mx::reshape(mx::slice(flat, {2}, {count + 2}), {width, groups, k});
+                mx::eval(x);
+                const auto project = [&](const array& input, bool group_major) {
+                    return affine::project_grouped_wgn(input, q[0], q[1], q[2], {gs, bits},
+                                                       groups, rank, group_major);
+                };
+                auto got = project(x, false);
+                if (!got) continue;
+                ++hits;
+                CHECK(x.offset() == 4u, "grouped activation must retain its 4-byte offset");
+                auto grouped = mx::transpose(x, {1, 0, 2});
+                auto ref = mx::quantized_matmul(mx::expand_dims(grouped, 2),
+                    mx::reshape(q[0], {groups, 1, rank, k * bits / 32}),
+                    mx::reshape(q[1], {groups, 1, rank, k / gs}),
+                    mx::reshape(q[2], {groups, 1, rank, k / gs}), true, gs, bits);
+                ref = mx::reshape(mx::transpose(mx::squeeze(ref, 2), {1, 0, 2}), {width, groups * rank});
+                CHECK(bitwise_equal_bf16(*got, ref),
+                      "grouped parity b=%d gs=%d width=%d", bits, gs, width);
+                if (tested_special || bits == 4 || (bits == 8 && width != 7)) continue;
+                tested_special = true;
+                auto major = mx::contiguous(grouped);
+                mx::eval(major);
+                std::vector<uint16_t> data(major.size());
+                std::memcpy(data.data(), major.data<void>(), major.nbytes());
+                auto clean_rows = mx::slice(ref, {0, 0}, {1, groups * rank});
+                for (uint16_t special : {0x7fc0, 0x7f80, 0xff80}) {
+                    data[k + 11] = special;
+                    auto poisoned = mx::view(array(data.data(), major.shape(), mx::uint16), mx::bfloat16);
+                    auto result = project(poisoned, true);
+                    CHECK(result && bitwise_equal_bf16(
+                              mx::slice(*result, {0, 0}, {1, groups * rank}), clean_rows),
+                          "grouped row isolation b=%d gs=%d width=%d special=0x%04x",
+                          bits, gs, width, static_cast<unsigned>(special));
+                }
+            }
+        }
+    }
+    CHECK(hits == 373, "expected measured grouped dispatches, got %d", hits);
+}
+
+void test_low_bit_pair_widths() {
+    constexpr int k = 5120, n = 512;
+    for (int bits : {2, 3}) {
+        for (int gs : {32, 64, 128}) {
+            auto weights = make_compressor_weights(gs, bits, gs, bits, 432 + gs + bits);
+            const auto project = [&](const array& x) {
+                return vf::dsv41::affine_gemv::project_f32_pair(
+                    x, weights, "comp.wkv", "comp.wgate", x.shape(0) > 1);
+            };
+            for (int width = 1; width <= 16; ++width) {
+                auto flat = make_values(1, width * k + 2, mx::bfloat16, 427 + width);
+                auto x = mx::reshape(mx::slice(flat, {0, 2}, {1, width * k + 2}), {width, k});
+                mx::eval(x);
+                CHECK(x.offset() == 4u, "pair activation must retain its 4-byte offset");
+                auto got = project(x);
+                CHECK(got && memcmp_equal_f32(
+                          got->first, stock_f32_quant_aware(x, weights, "comp.wkv", width > 1)) &&
+                          memcmp_equal_f32(
+                          got->second, stock_f32_quant_aware(x, weights, "comp.wgate", width > 1)),
+                      "pair parity b=%d gs=%d width=%d", bits, gs, width);
+                if (width != 4 || !got) continue;
+                std::vector<uint16_t> data(x.size());
+                std::memcpy(data.data(), x.data<void>(), x.nbytes());
+                auto clean_kv = mx::slice(got->first, {2, 0}, {4, n});
+                auto clean_gate = mx::slice(got->second, {2, 0}, {4, n});
+                for (uint16_t special : {0x7fc0, 0x7f80, 0xff80}) {
+                    data[k + 11] = special;
+                    auto poisoned = mx::view(array(data.data(), x.shape(), mx::uint16), mx::bfloat16);
+                    auto result = project(poisoned);
+                    CHECK(result && memcmp_equal_f32(mx::slice(result->first, {2, 0}, {4, n}), clean_kv) &&
+                              memcmp_equal_f32(mx::slice(result->second, {2, 0}, {4, n}), clean_gate),
+                          "pair row isolation b=%d gs=%d special=0x%04x",
+                          bits, gs, static_cast<unsigned>(special));
+                }
+            }
+        }
+    }
 }
 
 struct LayerW {
@@ -897,6 +990,8 @@ int main(int argc, char** argv) {
         test_bypass_and_fallbacks();
         test_decode_linear_wiring();
         test_project_f32_pair();
+        test_measured_grouped_widths();
+        test_low_bit_pair_widths();
         if (failures > 0) {
             std::fprintf(stderr, "native_dsv41_affine_gemv: %d failure(s)\n", failures);
             return 1;

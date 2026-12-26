@@ -15,6 +15,7 @@
 
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
+#include "vendor/omlx_row_exact_qmv/source.hpp"
 
 #include <mlx/mlx.h>
 
@@ -23,6 +24,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace vf::dsv41::affine_gemv {
 
@@ -46,11 +49,13 @@ inline int fast_flag_for(int k, int bits) {
 }
 
 inline bool supports_layout(const Array& x, const Array& w, const Array& scales,
-                            const Array& biases, Quant params, int lanes, int k) {
+                            const Array& biases, Quant params, int lanes, int k,
+                            bool grouped = false) {
     if (!enabled() || mx::default_device() != mx::Device::gpu) {
         return false;
     }
-    if ((params.bits != 4 && params.bits != 8) ||
+    if ((params.bits != 4 && params.bits != 8 &&
+         !(grouped && (params.bits == 3 || params.bits == 6))) ||
         (params.group_size != 32 && params.group_size != 64 && params.group_size != 128)) {
         return false;
     }
@@ -62,13 +67,12 @@ inline bool supports_layout(const Array& x, const Array& w, const Array& scales,
         return false;
     }
     const int n = w.shape(0);
-    const int min_k_block = (params.bits == 4) ? 256 : 128;
+    const int min_k_block = params.bits == 4 ? 256 : 128;
     if (lanes < 2 || lanes > 64 || n <= 0 || k < 512 || (k % min_k_block) != 0 ||
         (k % params.group_size) != 0) {
         return false;
     }
-    const int pack_factor = 32 / params.bits;
-    if (w.shape(1) != k / pack_factor ||
+    if (w.shape(1) != (k / 32) * params.bits ||
         scales.shape(0) != n || scales.shape(1) != k / params.group_size ||
         biases.shape(0) != n || biases.shape(1) != k / params.group_size) {
         return false;
@@ -511,6 +515,109 @@ inline int pick_stream_tile(int lanes) {
     return 8;
 }
 
+// Keep the stock M=1 reduction while sharing a decoded weight tile across lanes.
+template<int Bits, int Group>
+inline Array launch_grouped_dynamic(const Array& x, const Array& w, const Array& scales,
+                                    const Array& biases, int groups, bool grouped_input) {
+    static const auto kernel = [] {
+        std::string header = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+        const auto set = [&header](std::string_view key, int value) {
+            header.replace(header.find(key), key.size(), std::to_string(value));
+        };
+        set("__BITS__", Bits);
+        set("__GS__", Group);
+        set("__FAST__", 1);
+        return vf::metal_kernel("vf_dsv41_affine_grouped_dynamic_b" +
+            std::to_string(Bits) + "_g" + std::to_string(Group),
+            {"x", "w", "scales", "biases", "layout"}, {"y"}, R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            constexpr int TILE = 4;
+            constexpr int RPS = 2;
+            constexpr int K_BYTES = K * BITS / 8;
+            constexpr int K_GROUPS = K / GS;
+            constexpr int THREAD_BYTES = PACKS_PER_THREAD * BYTES_PER_PACK;
+            const uint lanes = layout[0];
+            const uint tiles = (lanes + TILE - 1) / TILE;
+            const uint z = threadgroup_position_in_grid.z;
+            const uint group = z / tiles;
+            const uint first = (z % tiles) * TILE;
+            const uint active = min(uint(TILE), lanes - first);
+            const uint lid = thread_index_in_simdgroup;
+            const uint row = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup * RPS;
+            if (row >= N) return;
+            const uint valid = min(uint(RPS), N - row);
+            const size_t row0 = size_t(group) * N + row;
+            const size_t lane_stride = size_t(GROUP_MAJOR ? 1 : GROUPS) * K;
+            const size_t first_x = (GROUP_MAJOR ? size_t(group) * lanes + first :
+                                    size_t(first) * GROUPS + group) * K;
+            const device bfloat* xp = x + first_x + lid * VALUES_PER_THREAD;
+            const device uint8_t* wp = (const device uint8_t*)w + row0 * K_BYTES + lid * THREAD_BYTES;
+            const size_t scale0 = row0 * K_GROUPS + lid / SCALE_STEP_PER_THREAD;
+            float acc[RPS][TILE] = {};
+            for (int k = 0; k < K; k += BLOCK_SIZE) {
+                float xs[TILE][VALUES_PER_THREAD];
+                float sums[TILE];
+                #pragma unroll
+                for (uint l = 0; l < TILE; ++l) {
+                    if (l < active) sums[l] = load_vector(xp + l * lane_stride, xs[l]);
+                }
+                #pragma unroll
+                for (uint r = 0; r < RPS; ++r) {
+                    if (r >= valid) break;
+                    float decoded[W_TERMS];
+                    decode_w(wp + r * K_BYTES, decoded);
+                    const float s = scales[scale0 + r * K_GROUPS + k / GS];
+                    const float b = biases[scale0 + r * K_GROUPS + k / GS];
+                    #pragma unroll
+                    for (uint l = 0; l < TILE; ++l) {
+                        if (l < active) acc[r][l] += fma(s, wdot(decoded, xs[l]), sums[l] * b);
+                    }
+                }
+                xp += BLOCK_SIZE;
+                wp += SIMD_SIZE * THREAD_BYTES;
+            }
+            #pragma unroll
+            for (uint r = 0; r < RPS; ++r) {
+                #pragma unroll
+                for (uint l = 0; l < TILE; ++l) {
+                    if (r < valid && l < active) {
+                        const float value = simd_sum(acc[r][l]);
+                        if (lid == 0) y[size_t(first + l) * GROUPS * N + row0 + r] = bfloat(value);
+                    }
+                }
+            }
+            )metal", header, true);
+    }();
+    const int lanes = x.shape(grouped_input ? 1 : 0);
+    const int n = w.shape(0) / groups;
+    const Array layout({lanes, 0, 0, 0, 0, 0, 0, 0}, mx::uint32);
+    ++grouped_calls;
+    return kernel({x, w, scales, biases, layout}, {{lanes, w.shape(0)}}, {mx::bfloat16},
+                  {32, static_cast<uint32_t>(2 * ((n + 3) / 4)),
+                   static_cast<uint32_t>(groups * ((lanes + 3) / 4))}, {32, 2, 1},
+                  {{"K", x.shape(2)}, {"N", n}, {"GROUPS", groups},
+                   {"GROUP_MAJOR", grouped_input ? 1 : 0}},
+                  std::nullopt, false, {})[0];
+}
+
+template<int Group>
+inline Array dispatch_grouped_dynamic(const Array& x, const Array& w, const Array& scales,
+                                      const Array& biases, int bits, int groups, bool grouped_input) {
+    switch (bits) {
+        case 6: return launch_grouped_dynamic<6, Group>(x, w, scales, biases, groups, grouped_input);
+        default: return launch_grouped_dynamic<8, Group>(x, w, scales, biases, groups, grouped_input);
+    }
+}
+
+inline bool measured_grouped_width(Quant params, int lanes) {
+    switch (params.bits) {
+        case 3: return params.group_size == 128 && lanes == 2;
+        case 6: return lanes >= 3 && lanes != 5;
+        case 8: return lanes != 5;
+        default: return false;
+    }
+}
+
 // Set VESPERFORGE_DSV41_WOA_GROUPED_AFFINE=0 to use stock grouped quantized matmul.
 inline std::optional<Array> project_grouped_wgn(
     const Array& x, const Array& w, const Array& scales, const Array& biases,
@@ -525,12 +632,32 @@ inline std::optional<Array> project_grouped_wgn(
     }
     const int lanes = x.shape(grouped_input ? 1 : 0);
     // Only share weights at widths that improve this projection.
-    const bool profitable_width = params.bits == 4 ? lanes == 2 :
-        (lanes >= 2 && lanes <= 4) || lanes == 6 || lanes == 8 || lanes == 12 || lanes == 15;
+    const bool legacy_width = (params.bits == 4 && lanes == 2) ||
+        (params.bits == 8 &&
+         ((lanes >= 2 && lanes <= 4) || lanes == 6 || lanes == 8 || lanes == 12 || lanes == 15));
     const int k = x.shape(2);
-    if (!profitable_width || !supports_layout(x, w, scales, biases, params, lanes, k) ||
+    if (!supports_layout(x, w, scales, biases, params, lanes, k, true) ||
         w.shape(0) != int64_t(o_groups) * o_lora_rank) {
         return std::nullopt;
+    }
+    if (!legacy_width) {
+        if (o_groups != 8 || o_lora_rank != 512 || k != 2048 ||
+            !measured_grouped_width(params, lanes)) {
+            return std::nullopt;
+        }
+        switch (params.group_size) {
+            case 32: return dispatch_grouped_dynamic<32>(
+                x, w, scales, biases, params.bits, o_groups, grouped_input);
+            case 64: return dispatch_grouped_dynamic<64>(
+                x, w, scales, biases, params.bits, o_groups, grouped_input);
+            default:
+                if (params.bits == 3) {
+                    return launch_grouped_dynamic<3, 128>(
+                        x, w, scales, biases, o_groups, grouped_input);
+                }
+                return dispatch_grouped_dynamic<128>(
+                    x, w, scales, biases, params.bits, o_groups, grouped_input);
+        }
     }
     const int fast = fast_flag_for(k, params.bits);
     const int rps = params.bits == 4 ? 4 : 2;
@@ -613,7 +740,7 @@ inline std::optional<std::pair<Array, Array>> project_f32_pair(
             return false;
         }
         const auto q = weights.quant(key);
-        if ((q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
+        if ((q.bits < 2 || q.bits == 7 || q.bits > 8) ||
             (q.group_size != 32 && q.group_size != 64 && q.group_size != 128) ||
             (k * q.bits) % 32 != 0 || (k % q.group_size) != 0) {
             return false;
@@ -733,6 +860,20 @@ inline std::optional<std::pair<Array, Array>> project_f32_pair(
                     q[1] = (u >> 4) & 0xfu;
                     q[2] = (u >> 8) & 0xfu;
                     q[3] = (u >> 12) & 0xfu;
+                } else if (BITS == 2) {
+                    const uint u = wb_all[rr * ROW_BYTES + size_t(k4)];
+                    q[0] = u & 3u;
+                    q[1] = (u >> 2) & 3u;
+                    q[2] = (u >> 4) & 3u;
+                    q[3] = (u >> 6) & 3u;
+                } else if (BITS == 3) {
+                    const device uint8_t* p = wb_all + rr * ROW_BYTES + size_t(k4 >> 1) * 3;
+                    const uint packed = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+                    const uint u = packed >> ((k4 & 1) * 12);
+                    q[0] = u & 7u;
+                    q[1] = (u >> 3) & 7u;
+                    q[2] = (u >> 6) & 7u;
+                    q[3] = (u >> 9) & 7u;
                 } else if (BITS == 6) {
                     const device uint8_t* p = wb_all + rr * ROW_BYTES + size_t(k4) * 3;
                     const uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
