@@ -14,6 +14,7 @@
 #include "metal41_nax.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -222,9 +223,8 @@ void test_conference_h256_math_and_involutory() {
 }
 
 void test_rotate_quantize_h256_parity_and_zero_row() {
-    // Cover odd group count (G=1, 3), standard register path (G=4, 24),
-    // and wide two-pass path (G=38 K=9728, G=64 K=16384).
-    const int ks[] = {256, 768, 1024, 6144, 9728, 16384};
+    // Cover odd groups, the last register width and the first wide fallback.
+    const int ks[] = {256, 768, 1024, 6144, 9728, 16384, 16640};
     float max_scale_err = 0.0f;
     int max_q_diff = 0;
     bool zero_row_ok = true;
@@ -281,6 +281,74 @@ void test_rotate_quantize_h256_parity_and_zero_row() {
     check(shape_ok && max_scale_err <= 1e-6f && max_q_diff <= 1,
           "rotate_quantize_h256_reg_and_twopass_matches_cpu_fp64");
     check(zero_row_ok, "rotate_quantize_h256_zero_row_safe_floor");
+}
+
+void test_rotate_quantize_h256_sg_nr8_guards() {
+    constexpr const char* control = "VESPERFORGE_ROTATE_QUANT_H256_SG_NR8";
+    const ScopedEnvVar enabled(control, nullptr);
+    const auto legacy = [](const Array& x) {
+        const ScopedEnvVar disabled(control, "0");
+        return rotate_quantize_h256(x);
+    };
+    const auto equal = [](const RotatedQuantActivation& a, const RotatedQuantActivation& b) {
+        return mx::array_equal(a.x_q, b.x_q).item<bool>() && bit_equal_f32(a.x_scale, b.x_scale);
+    };
+
+    std::vector<mx::bfloat16_t> all_bits;
+    all_bits.reserve(65536);
+    for (uint32_t bits = 0; bits < 65536; ++bits) {
+        all_bits.push_back(std::bit_cast<mx::bfloat16_t>(static_cast<uint16_t>(bits)));
+    }
+    const Array exhaustive(all_bits.data(), {256, 256}, mx::bfloat16);
+    check(equal(rotate_quantize_h256(exhaustive), legacy(exhaustive)),
+          "rotate_quantize_h256_sg_nr8_all65536_bf16_0_ulp");
+
+    bool slice_ok = true;
+    for (const auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+        const int skip = dtype == mx::float32 ? 1 : 2;
+        for (const int k : {768, 12288, 16384, 16640}) {
+            const Array flat = mx::astype(
+                mx::random::normal({k + skip}, mx::float32, mx::random::key(k)), dtype);
+            mx::eval(flat);
+            const Array slice = mx::slice(flat, {skip}, {k + skip});
+            mx::eval(slice);
+            slice_ok &= slice.offset() == 4u &&
+                (reinterpret_cast<uintptr_t>(slice.data<void>()) % 16u) == 4u &&
+                equal(rotate_quantize_h256(slice), legacy(slice));
+        }
+    }
+    check(slice_ok, "rotate_quantize_h256_sg_nr8_env0_and_4b_slice_0_ulp");
+
+    constexpr int k = 12288;
+    std::vector<float> values(5 * k, 0.375f);
+    values[17] = std::numeric_limits<float>::quiet_NaN();
+    values[k + 4097] = std::numeric_limits<float>::infinity();
+    values[2 * k + 8193] = -std::numeric_limits<float>::infinity();
+    std::fill(values.begin() + 4 * k, values.end(), 0.0f);
+    const Array x(values.data(), {5, k}, mx::float32);
+    const auto got = rotate_quantize_h256(x);
+    const auto finite = rotate_quantize_h256(mx::slice(x, {3, 0}, {5, k}));
+    mx::eval(got.x_q, got.x_scale, finite.x_q, finite.x_scale);
+    const auto* scales = got.x_scale.data<float>();
+    const auto* bytes = got.x_q.data<int8_t>();
+    check(equal(got, legacy(x)) &&
+          std::isnan(scales[0]) && std::isnan(scales[1]) && std::isnan(scales[2]) &&
+          std::all_of(bytes, bytes + 3 * k, [](int8_t b) { return b == 0; }) &&
+          std::memcmp(bytes + 3 * k, finite.x_q.data<int8_t>(), 2 * k) == 0 &&
+          std::memcmp(scales + 3, finite.x_scale.data<float>(), 2 * sizeof(float)) == 0,
+          "rotate_quantize_h256_sg_nr8_qnan_and_inf_row_isolation");
+
+    const auto previous = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    const Array cpu_x = mx::ones({2, 768}, mx::bfloat16);
+    const auto cpu = rotate_quantize_h256(cpu_x);
+    const auto rotated = apply_conference_h256(cpu_x);
+    const auto scale = mx::maximum(mx::max(mx::abs(rotated), -1, true) / Array(127.0f), Array(1e-12f));
+    const auto q = mx::astype(mx::clip(mx::round(rotated / scale), Array(-127.0f), Array(127.0f)), mx::int8);
+    const bool cpu_ok = equal(cpu, legacy(cpu_x)) && bit_equal_f32(cpu.x_scale, scale) &&
+        mx::array_equal(cpu.x_q, q).item<bool>();
+    mx::set_default_device(previous);
+    check(cpu_ok, "rotate_quantize_h256_cpu_fallback_matches_stock_0_ulp");
 }
 
 void test_rms_modulate_rotate_quantize_matches_unfused() {
@@ -1097,8 +1165,7 @@ void test_fail_closed_validation() {
     }
     check(bad_k_rejected, "non_multiple_256_dim_fail_closed");
 
-    // NaN / +Inf activation inputs must propagate NaN through both reg (K=1024)
-    // and twopass (K=9728) rotate_quantize_h256 paths and into linear_w8a8.
+    // NaN and +Inf must propagate through shared quantization into linear_w8a8.
     bool nonfinite_propagated = true;
     for (int k : {1024, 9728}) {
         std::vector<float> xv(static_cast<size_t>(3 * k), 0.25f);
@@ -2360,6 +2427,7 @@ int main() {
     mx::set_default_device(mx::Device::gpu);
     test_conference_h256_math_and_involutory();
     test_rotate_quantize_h256_parity_and_zero_row();
+    test_rotate_quantize_h256_sg_nr8_guards();
     test_rms_modulate_rotate_quantize_matches_unfused();
     test_swiglu_and_mul_gate_rotate_quantize_0_ulp();
     test_sig_gate_rotate_quantize_h256_0_ulp_and_guards();
