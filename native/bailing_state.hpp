@@ -4,17 +4,23 @@
 // latent MLA KV pool (lossless BF16 and three-plane Q8_0), KDA recurrent and
 // short-conv state, and zero-snapshot rs_replay rollback structures.
 
+#include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
+
 #include <mlx/mlx.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -319,6 +325,97 @@ inline Array dequantize_latent_c_kv_q8(const Array& q8, const Array& scales) {
     return mx::astype(mx::reshape(qf * sf, {rows, dim}), mx::bfloat16);
 }
 
+// Set VESPERFORGE_BAILING_KV_PACK=0 to quantize and pack Q8_0 latent rows with stock MLX ops.
+inline bool bailing_kv_pack_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_KV_PACK");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline std::atomic<uint64_t>& bailing_kv_pack_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_kv_pack_dispatch_count() {
+    return bailing_kv_pack_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline bool& bailing_kv_pack_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+// Pauses the process-wide Q8_0 pack dispatch counter on this thread while a prewarm runs.
+struct PauseKvPackDispatchCounter {
+    bool saved = bailing_kv_pack_dispatch_counter_paused();
+    PauseKvPackDispatchCounter() noexcept { bailing_kv_pack_dispatch_counter_paused() = true; }
+    ~PauseKvPackDispatchCounter() noexcept { bailing_kv_pack_dispatch_counter_paused() = saved; }
+};
+
+// Quantize and pack [rows, rank] BF16 c_kv and [rows, rope] BF16 k_pe into
+// [rows, q8_row_bytes] bytes. One simdgroup owns one 32-value block, so the scale needs no
+// threadgroup memory. The output matches quantize_latent_c_kv_q8 plus concatenation at 0 ULP.
+inline Array pack_latent_kv_q8_kernel(const Array& c_kv, const Array& k_pe) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_pack_latent_kv_q8", {"c_kv", "k_pe", "params"}, {"out"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint lane = thread_index_in_simdgroup;
+        const uint block = threadgroup_position_in_grid.x;
+        const size_t row = threadgroup_position_in_grid.y;
+        const uint rank = uint(params[0]);
+        const uint rope = uint(params[1]);
+        const uint blocks = uint(params[2]);
+        const uint col = block * 32u + lane;
+        device uint8_t* dst = out + row * size_t(params[3]);
+
+        const float v = float(c_kv[row * rank + col]);
+        const float peak = simd_any(isnan(v)) ? NAN : simd_max(metal::abs(v));
+        float scale = peak / 127.0f;
+        scale = isnan(scale) || scale > 1e-8f ? scale : 1e-8f;
+        float q = rint(v / scale);
+        q = isnan(q) || q > -127.0f ? q : -127.0f;
+        q = isnan(q) || q < 127.0f ? q : 127.0f;
+        dst[col] = as_type<uint8_t>(int8_t(q));
+        if (lane == 0u) {
+            reinterpret_cast<device bfloat16_t*>(dst + rank)[block] = bfloat16_t(scale);
+        }
+        if (col < rope) {
+            reinterpret_cast<device bfloat16_t*>(dst + rank + blocks * 2u)[col] =
+                k_pe[row * rope + col];
+        }
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
+    const int rows = c_kv.shape(0);
+    const int rank = c_kv.shape(1);
+    const int rope = k_pe.shape(1);
+    const int blocks = rank / kQ8BlockSize;
+    const int row_bytes = rank + blocks * 2 + rope * 2;
+    const std::array<int32_t, 8> params{rank, rope, blocks, row_bytes, 0, 0, 0, 0};
+    const Array c = vf::is_known_row_contiguous(c_kv) ? c_kv : mx::contiguous(c_kv);
+    const Array k = vf::is_known_row_contiguous(k_pe) ? k_pe : mx::contiguous(k_pe);
+    if (!bailing_kv_pack_dispatch_counter_paused()) {
+        bailing_kv_pack_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return kernel({c, k, Array(params.data(), {8}, mx::int32)}, {{rows, row_bytes}}, {mx::uint8},
+                  {blocks * kQ8BlockSize, rows, 1}, {kQ8BlockSize, 1, 1}, {},
+                  std::nullopt, false, {})[0];
+}
+
+// Pack BF16 latent rows into the Q8_0 page layout.
+inline Array pack_latent_kv_q8(const Array& c_kv, const Array& k_pe) {
+    if (bailing_kv_pack_enabled() && mx::default_device() == mx::Device::gpu &&
+        c_kv.dtype() == mx::bfloat16 && k_pe.dtype() == mx::bfloat16 &&
+        c_kv.size() >= 8 && k_pe.size() >= 8 && k_pe.shape(1) <= c_kv.shape(1)) {
+        return pack_latent_kv_q8_kernel(c_kv, k_pe);
+    }
+    auto [q8, scales] = quantize_latent_c_kv_q8(c_kv);
+    return mx::concatenate({mx::view(mx::contiguous(q8), mx::uint8),
+                            mx::view(mx::contiguous(scales), mx::uint8),
+                            mx::view(mx::contiguous(k_pe), mx::uint8)},
+                           -1);
+}
+
 // Single page of the 4096-row paged 576-dim latent MLA KV pool.
 struct LatentKvPage {
     // BF16 mode stores [page_rows, kv_lora_rank + qk_rope_dim] BF16.
@@ -424,18 +521,16 @@ public:
             Array k_part = mx::slice(k_bf16, {src_off, 0}, {src_off + take, qk_rope_dim_});
 
             if (mode_ == LatentKvMode::bf16) {
-                Array packed = mx::concatenate({c_part, k_part}, -1);
+                // Write both planes straight into the page without a joined copy.
                 page.bf16_latent = mx::slice_update(
-                    page.bf16_latent, packed, {page_off, 0}, {page_off + take, latent_dim()});
+                    page.bf16_latent, c_part, {page_off, 0}, {page_off + take, kv_lora_rank_});
+                page.bf16_latent = mx::slice_update(
+                    page.bf16_latent, k_part, {page_off, kv_lora_rank_},
+                    {page_off + take, latent_dim()});
             } else {
-                auto [q8, sc] = quantize_latent_c_kv_q8(c_part);
-                Array packed = mx::concatenate(
-                    {mx::view(mx::contiguous(q8), mx::uint8),
-                     mx::view(mx::contiguous(sc), mx::uint8),
-                     mx::view(mx::contiguous(k_part), mx::uint8)},
-                    -1);
                 page.q8_packed = mx::slice_update(
-                    page.q8_packed, packed, {page_off, 0}, {page_off + take, q8_row_bytes()});
+                    page.q8_packed, pack_latent_kv_q8(c_part, k_part),
+                    {page_off, 0}, {page_off + take, q8_row_bytes()});
             }
 
             src_off += take;

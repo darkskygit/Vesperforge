@@ -64,6 +64,21 @@ inline bool bailing_mla_cohort_hoist_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
+// Set VESPERFORGE_BAILING_MLA_ABSORB_LANES=0 to join cohort lanes before w_uk/w_uv_t absorption.
+inline bool bailing_mla_absorb_lanes_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MLA_ABSORB_LANES");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline std::atomic<uint64_t>& bailing_mla_absorb_lanes_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_absorb_lanes_dispatch_count() {
+    return bailing_mla_absorb_lanes_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 inline std::atomic<uint64_t>& bailing_mla_absorb_rows_uk_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
@@ -767,8 +782,9 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
         return q8 ? shared_q8 : scalar_bf16;
     }();
 
-    const Array qa = mx::contiguous(q_abs);
-    const Array qp = mx::contiguous(q_pe);
+    // A packed slice of a larger buffer binds directly. mx::contiguous would copy it.
+    const Array qa = vf::is_known_row_contiguous(q_abs) ? q_abs : mx::contiguous(q_abs);
+    const Array qp = vf::is_known_row_contiguous(q_pe) ? q_pe : mx::contiguous(q_pe);
     const Array softmax_scale(scale);
     const bool multi_batch = pages > batch_pages;
     std::vector<Array> all_o, all_m, all_l;
@@ -1301,6 +1317,247 @@ inline bool qualified(bool is_uv, int rows) {
     return ok;
 }
 
+// Maps the rows of a kernel tile to cohort lanes. `lane_meta` holds the four lane ends, then
+// the row count and the head count. Unused lanes repeat the last end. The last tile repeats
+// the final row to fill itself, which keeps every row loop unrolled.
+inline constexpr auto lane_rows = R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint r_base = threadgroup_position_in_grid.z * uint(RT);
+        const uint R = uint(lane_meta[4]);
+        const uint H = uint(lane_meta[5]);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_lane = lane & 3u;
+        const uint k_lane = lane >> 2u;
+        const uint n4 = threadgroup_position_in_grid.x * 16u + sg * 4u + n_lane;
+        const device packed_float4* wp =
+            (const device packed_float4*)(w + size_t(h) * 65536ul);
+        size_t row_of[RT];
+        uint owner[RT];
+        size_t lane_row[RT];
+        size_t lane_start[RT];
+        for (uint r = 0; r < uint(RT); ++r) {
+            const uint row = min(r_base + r, R - 1u);
+            uint i = 0u;
+            uint start = 0u;
+            while (i < 3u && row >= uint(lane_meta[i])) {
+                start = uint(lane_meta[i]);
+                ++i;
+            }
+            row_of[r] = size_t(row);
+            owner[r] = i;
+            lane_start[r] = start;
+            lane_row[r] = size_t(h) * size_t(uint(lane_meta[i]) - start) + size_t(row - start);
+        }
+        float4 acc[RT];
+        for (uint r = 0; r < uint(RT); ++r) {
+            acc[r] = float4(0.0f);
+        }
+)metal";
+
+inline Array lane_meta(std::span<const int> ends, int heads) {
+    std::array<int32_t, 16> meta{};
+    const int width = static_cast<int>(ends.size()) - 1;
+    for (int i = 0; i < 4; ++i) {
+        meta[static_cast<size_t>(i)] = ends[static_cast<size_t>(std::min(i + 1, width))];
+    }
+    meta[4] = ends.back();
+    meta[5] = heads;
+    return Array(meta.data(), {16}, mx::int32);
+}
+
+// Splits the rows into the fewest even tiles of up to 8 rows. Each tile reads the weight once.
+struct LaneTiles {
+    int blocks;
+    int tile_rows;
+    explicit LaneTiles(int rows) : blocks((rows + 7) / 8), tile_rows((rows + blocks - 1) / blocks) {}
+};
+
+// Absorbs w_uk and widens the rotated keys in one pass. Both outputs are FP32 and stack the
+// lanes along the first axis, so lane rows [H * start, H * end) are a packed [H, rows, dim].
+inline std::pair<Array, Array> launch_uk_lanes(const Array& q, const Array& q_pe, const Array& w,
+                                               std::span<const int> ends) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_absorb_uk_rows_lanes", {"q", "q_pe", "w", "lane_meta"},
+        {"q_abs", "q_rope"}, std::string(lane_rows) + R"metal(
+        const size_t q_dim = size_t(q_shape[2]);
+        for (uint step = 0; step < 4u; ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const uint k = kb + dk;
+                const float4 wv = float4(wp[size_t(k) * 128ul + size_t(n4)]);
+                for (uint r = 0; r < uint(RT); ++r) {
+                    const float xv = float(q[(row_of[r] * H + h) * q_dim + size_t(k)]);
+                    acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                }
+            }
+        }
+        const uint tid = thread_index_in_threadgroup;
+        const bool copies_rope = threadgroup_position_in_grid.x == 0u && tid < 64u;
+        for (uint r = 0; r < uint(RT); ++r) {
+            float4 v = acc[r];
+            v += simd_shuffle_down(v, 16);
+            v += simd_shuffle_down(v, 8);
+            v += simd_shuffle_down(v, 4);
+            const size_t dst = lane_start[r] * H + lane_row[r];
+            if (k_lane == 0u) {
+                ((device packed_float4*)(q_abs + dst * 512ul))[n4] = packed_float4(v);
+            }
+            if (copies_rope) {
+                q_rope[dst * 64ul + tid] = float(q_pe[(row_of[r] * H + h) * 64ul + tid]);
+            }
+        }
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
+    const int rows = q.shape(0);
+    const int heads = q.shape(1);
+    const LaneTiles tiles(rows);
+    const Array qc = vf::is_known_row_contiguous(q) ? q : mx::contiguous(q);
+    const Array pc = vf::is_known_row_contiguous(q_pe) ? q_pe : mx::contiguous(q_pe);
+    const Array wc = vf::is_known_row_contiguous(w) ? w : mx::contiguous(w);
+    auto out = kernel({qc, pc, wc, lane_meta(ends, heads)},
+                      {{rows * heads, 512}, {rows * heads, 64}}, {mx::float32, mx::float32},
+                      {1024, heads, tiles.blocks}, {128, 1, 1},
+                      {{"RT", tiles.tile_rows}},
+                      std::nullopt, false, {});
+    return {std::move(out[0]), std::move(out[1])};
+}
+
+// Gates and unembeds the [H, rows, 512] FP32 latents of up to four lanes into
+// [total rows, H * 128] BF16.
+inline Array launch_uv_lanes(std::span<const Array> latents, const Array& gate, const Array& w,
+                             std::span<const int> ends) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_absorb_uv_rows_lanes",
+        {"x0", "x1", "x2", "x3", "gate", "w", "lane_meta"}, {"out"},
+        std::string("        #pragma clang fp reassociate(off)\n"
+                    "        #pragma clang fp contract(off)\n") + lane_rows + R"metal(
+        const device float* xr[RT];
+        float gr[RT];
+        for (uint r = 0; r < uint(RT); ++r) {
+            const device float* base = owner[r] == 0u ? x0 : owner[r] == 1u ? x1
+                                     : owner[r] == 2u ? x2 : x3;
+            xr[r] = base + lane_row[r] * 512ul;
+            gr[r] = gate[row_of[r] * H + h];
+        }
+        for (uint step = 0; step < 16u; ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const uint k = kb + dk;
+                const float4 wv = float4(wp[size_t(k) * 32ul + size_t(n4)]);
+                for (uint r = 0; r < uint(RT); ++r) {
+                    const float xv = xr[r][k] * gr[r];
+                    acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                }
+            }
+        }
+        for (uint r = 0; r < uint(RT); ++r) {
+            float4 v = acc[r];
+            v += simd_shuffle_down(v, 16);
+            v += simd_shuffle_down(v, 8);
+            v += simd_shuffle_down(v, 4);
+            if (k_lane == 0u) {
+                ((device packed_bfloat4*)(out + (row_of[r] * H + h) * 128ul))[n4] =
+                    packed_bfloat4(bfloat4(v));
+            }
+        }
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
+    const int rows = ends.back();
+    const int heads = w.shape(0);
+    const LaneTiles tiles(rows);
+    std::vector<Array> inputs;
+    inputs.reserve(7);
+    for (size_t i = 0; i < 4; ++i) {
+        const Array& x = latents[std::min(i, latents.size() - 1)];
+        inputs.push_back(vf::is_known_row_contiguous(x) ? x : mx::contiguous(x));
+    }
+    inputs.push_back(vf::is_known_row_contiguous(gate) ? gate : mx::contiguous(gate));
+    inputs.push_back(vf::is_known_row_contiguous(w) ? w : mx::contiguous(w));
+    inputs.push_back(lane_meta(ends, heads));
+    return kernel(inputs, {{rows, heads * 128}}, {mx::bfloat16},
+                  {256, heads, tiles.blocks}, {128, 1, 1},
+                  {{"RT", tiles.tile_rows}},
+                  std::nullopt, false, {})[0];
+}
+
+// Compares both lane kernels with the stock single-row products once per thread and pipeline.
+inline bool qualified_lanes(int rows) {
+    static thread_local std::array<std::optional<bool>, 7> cache{};
+    const int probe_rows = LaneTiles(rows).tile_rows;
+    auto& slot = cache[static_cast<size_t>(probe_rows - 2)];
+    if (slot.has_value()) {
+        return *slot;
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        constexpr int heads = 16;
+        const std::array<int, 3> ends{0, 1, probe_rows};
+        const auto normal = [&](mx::Shape shape, float scale, uint32_t key) {
+            return mx::random::normal(std::move(shape), mx::float32, 0.0f, scale,
+                                      mx::random::key(0x6c616e65u + key));
+        };
+        Array q = mx::astype(normal({probe_rows, heads, 192}, 0.5f, 0), mx::bfloat16);
+        Array pe = mx::astype(normal({probe_rows, heads, 64}, 0.5f, 1), mx::bfloat16);
+        Array gate = mx::sigmoid(normal({probe_rows, heads}, 1.0f, 2));
+        Array lat = normal({heads, probe_rows, 512}, 0.5f, 3);
+        Array w_uk = normal({heads, 128, 512}, 0.125f, 4);
+        Array w_uv_t = normal({heads, 512, 128}, 0.125f, 5);
+        const auto rows_product = [](const Array& x, const Array& w) {
+            return mx::squeeze(mx::matmul(mx::expand_dims(mx::contiguous(x), -2),
+                                          mx::expand_dims(w, -3)), -2);
+        };
+        const auto head_major = [](const Array& x) {
+            return mx::transpose(mx::astype(x, mx::float32), {1, 0, 2});
+        };
+        Array ref_abs = rows_product(head_major(mx::slice(q, {0, 0, 0}, {probe_rows, heads, 128})), w_uk);
+        Array ref_rope = head_major(pe);
+        Array ref_out = mx::astype(
+            mx::reshape(mx::transpose(rows_product(lat * mx::expand_dims(mx::transpose(gate), -1), w_uv_t),
+                                      {1, 0, 2}),
+                        {probe_rows, heads * 128}),
+            mx::bfloat16);
+        auto [got_abs, got_rope] = launch_uk_lanes(q, pe, w_uk, ends);
+        const std::array<Array, 2> latents{mx::contiguous(mx::slice(lat, {0, 0, 0}, {heads, 1, 512})),
+                                           mx::contiguous(mx::slice(lat, {0, 1, 0}, {heads, probe_rows, 512}))};
+        Array got_out = launch_uv_lanes(latents, gate, w_uv_t, ends);
+        const auto stack = [&](const Array& x) {
+            const int dim = x.shape(2);
+            return mx::concatenate({mx::reshape(mx::slice(x, {0, 0, 0}, {heads, 1, dim}), {heads, dim}),
+                                    mx::reshape(mx::slice(x, {0, 1, 0}, {heads, probe_rows, dim}),
+                                                {heads * (probe_rows - 1), dim})}, 0);
+        };
+        const std::array<std::pair<Array, Array>, 3> pairs{{
+            {mx::contiguous(stack(ref_abs)), got_abs},
+            {mx::contiguous(stack(ref_rope)), got_rope},
+            {mx::contiguous(ref_out), got_out},
+        }};
+        ok = true;
+        for (const auto& [ref, got] : pairs) {
+            mx::eval(ref, got);
+            mx::synchronize(stream);
+            ok = ok && ref.shape() == got.shape() && ref.nbytes() == got.nbytes() &&
+                std::memcmp(ref.data<uint8_t>(), got.data<uint8_t>(), ref.nbytes()) == 0;
+        }
+    } catch (...) {
+        ok = false;
+    }
+    slot = ok;
+    return ok;
+}
+
 }  // namespace mla_absorb_detail
 
 // Multi-row (R in 2..8) single-read FP32 MLA key absorption:
@@ -1345,6 +1602,68 @@ inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
         bailing_mla_absorb_rows_uv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
     }
     return out;
+}
+
+// True when a cohort of 2..4 lanes with up to 8 rows each can absorb w_uk and w_uv_t with one
+// weight read per 8-row tile. `ends` starts with 0 and holds the cumulative lane ends.
+inline bool mla_absorb_lanes_supported(const Array& q, const Array& q_pe, const Array& gate,
+                                       const Array& w_uk, const Array& w_uv_t,
+                                       std::span<const int> ends) {
+    if (!bailing_mla_absorb_rows_enabled() || !bailing_mla_absorb_lanes_enabled() ||
+        mx::default_device() != mx::Device::gpu || ends.size() < 3 || ends.size() > 5 || ends[0] != 0 ||
+        q.dtype() != mx::bfloat16 || q_pe.dtype() != mx::bfloat16 || gate.dtype() != mx::float32 ||
+        w_uk.dtype() != mx::float32 || w_uv_t.dtype() != mx::float32) {
+        return false;
+    }
+    for (size_t i = 1; i < ends.size(); ++i) {
+        const int rows = ends[i] - ends[i - 1];
+        if (rows < 1 || rows > 8) {
+            return false;
+        }
+    }
+    const int rows = ends.back();
+    const int heads = q.ndim() == 3 ? q.shape(1) : 0;
+    return heads >= 16 && q.shape(0) == rows && q.shape(2) >= 128 &&
+        q_pe.shape() == mx::Shape{rows, heads, 64} && gate.shape() == mx::Shape{rows, heads} &&
+        w_uk.shape() == mx::Shape{heads, 128, 512} && w_uv_t.shape() == mx::Shape{heads, 512, 128} &&
+        mla_absorb_detail::qualified_lanes(rows);
+}
+
+inline void count_mla_absorb_lanes_dispatch() {
+    if (!bailing_mla_absorb_rows_dispatch_counter_paused()) {
+        bailing_mla_absorb_lanes_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Absorbs the leading 128 columns of q [rows, H, >= 128] BF16 with w_uk and widens
+// q_pe [rows, H, 64] BF16. Returns one packed FP32 [H, lane rows, 512] and
+// [H, lane rows, 64] pair per lane at 0 ULP against the single-row products.
+// Call only when mla_absorb_lanes_supported holds.
+inline std::vector<std::pair<Array, Array>> mla_absorb_uk_rows_lanes(
+    const Array& q, const Array& q_pe, const Array& w_uk, std::span<const int> ends) {
+    count_mla_absorb_lanes_dispatch();
+    const auto [q_abs, q_rope] = mla_absorb_detail::launch_uk_lanes(q, q_pe, w_uk, ends);
+    const int heads = q.shape(1);
+    const auto lane = [&](const Array& x, int start, int end) {
+        const int dim = x.shape(1);
+        return mx::reshape(mx::slice(x, {start * heads, 0}, {end * heads, dim}),
+                           {heads, end - start, dim});
+    };
+    std::vector<std::pair<Array, Array>> out;
+    out.reserve(ends.size() - 1);
+    for (size_t i = 1; i < ends.size(); ++i) {
+        out.emplace_back(lane(q_abs, ends[i - 1], ends[i]), lane(q_rope, ends[i - 1], ends[i]));
+    }
+    return out;
+}
+
+// Gates the FP32 [H, lane rows, 512] latents, unembeds them with w_uv_t and returns
+// [rows, H * 128] BF16 at 0 ULP against the single-row products.
+// Call only when mla_absorb_lanes_supported holds.
+inline Array mla_absorb_uv_rows_lanes(std::span<const Array> latents, const Array& gate,
+                                      const Array& w_uv_t, std::span<const int> ends) {
+    count_mla_absorb_lanes_dispatch();
+    return mla_absorb_detail::launch_uv_lanes(latents, gate, w_uv_t, ends);
 }
 
 }  // namespace vf::bailing

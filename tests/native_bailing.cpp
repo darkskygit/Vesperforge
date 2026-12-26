@@ -3794,6 +3794,7 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
         return std::tuple{bailing_mla_kv_prep_dispatch_count(), bailing_fused_norm_dispatch_count(),
                           bailing_mla_decode_batch_dispatch_count(),
                           bailing_mla_absorb_rows_dispatch_count(),
+                          bailing_mla_absorb_lanes_dispatch_count(), bailing_kv_pack_dispatch_count(),
                           bailing_mtp_prefix_kv_batch_dispatch_count(),
                           fp8_linear_two_row_hits.load()};
     };
@@ -4852,13 +4853,34 @@ void test_verify_cohort_hoist_0ulp_and_counts() {
 
     ScopedEnv hoist_env("VESPERFORGE_BAILING_MLA_COHORT_HOIST");
     hoist_env.set("1");
-    const uint64_t uk_on0 = bailing_mla_absorb_rows_uk_dispatch_count();
-    const uint64_t uv_on0 = bailing_mla_absorb_rows_uv_dispatch_count();
+    const uint64_t lanes_on0 = bailing_mla_absorb_lanes_dispatch_count();
+    const uint64_t rows_on0 = bailing_mla_absorb_rows_dispatch_count();
     const auto res_on = forward_mtp_verify_batch(model, lanes_on);
-    check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_on0 + l_mla,
-          "HOIST=1 W=4 (lane_len=2, R=8, H=16) must increment uk dispatch count by +L_mla");
-    check(bailing_mla_absorb_rows_uv_dispatch_count() == uv_on0 + l_mla,
-          "HOIST=1 W=4 (lane_len=2, R=8, H=16) must increment uv dispatch count by +L_mla");
+    check(bailing_mla_absorb_lanes_dispatch_count() == lanes_on0 + 2 * l_mla &&
+              bailing_mla_absorb_rows_dispatch_count() == rows_on0,
+          "HOIST=1 W=4 (lane_len=2, H=16) must absorb each MLA layer with two lane kernels");
+
+    {
+        // Joined lanes keep one uk and one uv row kernel per layer.
+        ScopedEnv lanes_env("VESPERFORGE_BAILING_MLA_ABSORB_LANES");
+        lanes_env.set("0");
+        std::vector<BailingSession> sess_joined = base_sessions;
+        std::vector<PrefillLane> lanes_joined;
+        for (int i = 0; i < W; ++i) {
+            lanes_joined.push_back({&sess_joined[static_cast<size_t>(i)], verify_tokens[static_cast<size_t>(i)]});
+        }
+        const uint64_t uk_on0 = bailing_mla_absorb_rows_uk_dispatch_count();
+        const uint64_t uv_on0 = bailing_mla_absorb_rows_uv_dispatch_count();
+        const auto res_joined = forward_mtp_verify_batch(model, lanes_joined);
+        check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_on0 + l_mla &&
+                  bailing_mla_absorb_rows_uv_dispatch_count() == uv_on0 + l_mla,
+              "LANES=0 W=4 (lane_len=2, R=8, H=16) must dispatch one uk and one uv kernel per layer");
+        for (size_t i = 0; i < W; ++i) {
+            check(res_joined[i].argmax == res_on[i].argmax &&
+                      bits_equal(sess_joined[i].last_hidden(), sess_on[i].last_hidden()),
+                  "LANES=1 vs LANES=0 verify must be 0-ULP bit-exact");
+        }
+    }
 
     hoist_env.set("0");
     const uint64_t uk_off0 = bailing_mla_absorb_rows_uk_dispatch_count();
@@ -4885,6 +4907,42 @@ void test_verify_cohort_hoist_0ulp_and_counts() {
               "HOIST=1 vs HOIST=0 verify outputs must match exactly");
         check(exact_memcmp(sess_on[i].last_hidden(), sess_off[i].last_hidden()),
               "HOIST=1 vs HOIST=0 last_hidden must be 0-ULP bit-exact");
+    }
+
+    // Exact cohorts of up to 32 rows match the per-lane path in both KV modes.
+    for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        for (const auto& rows : {std::array<int, W>{3, 3, 3, 3}, std::array<int, W>{1, 8, 2, 5},
+                                 std::array<int, W>{8, 8, 8, 8}}) {
+            std::array<std::vector<int32_t>, W> chunk;
+            std::array<Array, 2> logits{Array(0.0f), Array(0.0f)};
+            std::vector<BailingSession> sessions[2];
+            for (size_t i = 0; i < W; ++i) {
+                for (int t = 0; t < rows[i]; ++t) chunk[i].push_back((7 * t + 3 * static_cast<int>(i)) % cfg.vocab_size);
+            }
+            for (const int on : {0, 1}) {
+                ScopedEnv lanes_env("VESPERFORGE_BAILING_MLA_ABSORB_LANES");
+                ScopedEnv pack_env("VESPERFORGE_BAILING_KV_PACK");
+                hoist_env.set(on ? "1" : "0");
+                lanes_env.set(on ? "1" : "0");
+                pack_env.set(on ? "1" : "0");
+                for (int i = 0; i < W; ++i) sessions[on].emplace_back(cfg, mode);
+                for (const auto* tokens : {&prompts, static_cast<const decltype(prompts)*>(&chunk)}) {
+                    std::vector<PrefillLane> lanes;
+                    for (size_t i = 0; i < W; ++i) lanes.push_back({&sessions[on][i], (*tokens)[i]});
+                    const uint64_t before = bailing_mla_absorb_lanes_dispatch_count();
+                    logits[static_cast<size_t>(on)] = forward_prefill_cohort(model, lanes, vf::precision::exact);
+                    mx::eval(logits[static_cast<size_t>(on)]);
+                    check(tokens == &prompts ||
+                              bailing_mla_absorb_lanes_dispatch_count() == before + (on ? 2 * l_mla : 0),
+                          "a cohort of short lanes must absorb each MLA layer with two lane kernels");
+                }
+            }
+            check(exact_memcmp(logits[0], logits[1]), "short-lane cohort logits must be 0-ULP bit-exact");
+            for (size_t i = 0; i < W; ++i) {
+                check(exact_memcmp(sessions[0][i].last_hidden(), sessions[1][i].last_hidden()),
+                      "short-lane cohort last_hidden must be 0-ULP bit-exact");
+            }
+        }
     }
 
     std::cout << "PASS test_verify_cohort_hoist_0ulp_and_counts\n";

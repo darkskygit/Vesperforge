@@ -682,7 +682,7 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
     }
 
     bool all_paged = bailing_mla_cohort_hoist_enabled() &&
-        lanes.size() >= 2 && total_rows <= 8 && !any_flash && q_pe_rot_all.has_value();
+        lanes.size() >= 2 && !any_flash && q_pe_rot_all.has_value();
     if (all_paged) {
         for (size_t i = 0; i < lanes.size(); ++i) {
             const int lane_len = ends[i + 1] - ends[i];
@@ -695,6 +695,35 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         }
     }
 
+    bool absorb_lanes = false;
+    if (all_paged) {
+        absorb_lanes = exact_lanes && mla_absorb_lanes_supported(
+            q_h_all, *q_pe_rot_all, g_gate_all, mla_decompose_kv_b(weights, config).first,
+            mla_cached_w_uv_t(weights, config), ends);
+        // The joined row product keeps the single-row order for up to 8 rows only.
+        all_paged = absorb_lanes || total_rows <= 8;
+    }
+
+    if (absorb_lanes) {
+        const auto queries = mla_absorb_uk_rows_lanes(
+            q_h_all, *q_pe_rot_all, mla_decompose_kv_b(weights, config).first, ends);
+        std::vector<Array> o_lanes;
+        o_lanes.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_pool = sess.mla_kv(layer);
+            const int start_pos = sess.position();
+            kv_pool.append(mx::slice(c_kv_all, {ends[i], 0}, {ends[i + 1], r_kv}),
+                           mx::slice(k_pe_rot_all, {ends[i], 0}, {ends[i + 1], rope_dim}));
+            kv_pool.retain_append_roots(start_pos, pending);
+            o_lanes.push_back(mla_decode_paged_2pass(
+                queries[i].first, queries[i].second, kv_pool, start_pos, scale));
+        }
+        Array attn_cat = mla_absorb_uv_rows_lanes(
+            o_lanes, g_gate_all, mla_cached_w_uv_t(weights, config), ends);
+        return linear_project(attn_cat, weights.dense, exact_lanes);
+    }
+
     if (all_paged) {
         auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
         (void)w_uv;
@@ -702,7 +731,7 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         Array q_nope_all = mx::slice(q_h_all, {0, 0, 0}, {total_rows, num_heads, nope_dim});
         Array qn_h_all = mx::transpose(mx::astype(q_nope_all, mx::float32), {1, 0, 2});
         Array qp_h_all = mx::transpose(mx::astype(*q_pe_rot_all, mx::float32), {1, 0, 2});
-        const bool exact_rows = exact_lanes && total_rows > 1 && total_rows <= 8;
+        const bool exact_rows = exact_lanes;
         Array q_abs_all = row_exact_matmul(qn_h_all, w_uk, exact_rows);
 
         std::vector<Array> o_lanes;
@@ -918,6 +947,7 @@ void prewarm_decode(const BailingModel& model) {
     const PauseMlaKvPrepDispatchCounter pause_dispatches;
     const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
     const PauseMlaAbsorbRowsDispatchCounter pause_mla_absorb;
+    const PauseKvPackDispatchCounter pause_kv_pack;
     try {
         const auto& cfg = model.config;
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
@@ -970,6 +1000,19 @@ void prewarm_decode(const BailingModel& model) {
                 if (auto ov = mla_absorb_uv_rows(ol_r, w_uv_t)) {
                     mx::eval(*ov);
                 }
+            }
+            // Cohorts of any length tile by 2..8 rows, with one pipeline per tile size.
+            for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
+                const std::array<int, 3> lane_ends{0, r / 2, r};
+                const Array q_r = mx::zeros({r, cfg.num_heads, cfg.qk_head_dim()}, mx::bfloat16);
+                const Array pe_r = mx::zeros({r, cfg.num_heads, cfg.qk_rope_dim}, mx::bfloat16);
+                const Array g_r = mx::ones({r, cfg.num_heads}, mx::float32);
+                if (!mla_absorb_lanes_supported(q_r, pe_r, g_r, w_uk, w_uv_t, lane_ends)) continue;
+                std::vector<Array> latents;
+                for (const auto& lane : mla_absorb_uk_rows_lanes(q_r, pe_r, w_uk, lane_ends)) {
+                    latents.push_back(lane.first);
+                }
+                mx::eval(mla_absorb_uv_rows_lanes(latents, g_r, w_uv_t, lane_ends));
             }
         }
 

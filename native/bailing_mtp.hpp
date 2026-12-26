@@ -16,6 +16,7 @@
 
 #include <mlx/mlx.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -59,8 +60,9 @@ struct MtpDraftResult {
 // summaries. The result contains the argmax and finite flag for each row.
 inline Array mtp_logit_readout(const Array& logits) {
     static const auto kernel = vf::metal_kernel(
-        "vf_bailing_mtp_logit_readout", {"input", "count"}, {"result"},
+        "vf_bailing_mtp_logit_readout", {"input", "params"}, {"result"},
         R"metal(
+        const uint count = params[0];
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint tid = thread_index_in_threadgroup;
@@ -128,7 +130,8 @@ inline Array mtp_logit_readout(const Array& logits) {
     const int tiles = (width - 1) / tile_width + 1;
     const auto reduce = [&](const Array& input, int count, int tile, int groups, bool partials, bool final) {
         const auto shape = final ? mx::Shape{rows, 2} : mx::Shape{rows, groups, 3};
-        return kernel({input, Array(static_cast<uint32_t>(count))},
+        const std::array<uint32_t, 8> params{static_cast<uint32_t>(count), 0, 0, 0, 0, 0, 0, 0};
+        return kernel({input, Array(params.data(), {8}, mx::uint32)},
                       {shape}, {mx::uint32}, {rows * 256, groups, 1}, {256, 1, 1},
                       {{"TILE", tile}, {"PARTIALS", partials}, {"FINAL", final}},
                       std::nullopt, false, {})[0];

@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <random>
 #include <string_view>
 
@@ -1388,6 +1389,294 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
     std::puts("PASS mla_absorb_uk/uv_rows R=2..8 0-ULP, 4B-slice, qNaN/Inf isolation, R=1/9/ENV/CPU guards, dActive=0B");
 }
 
+struct ScopedVar {
+    const char* name;
+    std::optional<std::string> prev;
+    ScopedVar(const char* n, const char* v) : name(n) {
+        if (const char* cur = std::getenv(n)) prev = cur;
+        setenv(n, v, 1);
+    }
+    ~ScopedVar() {
+        if (prev) setenv(name, prev->c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
+struct ScopedCpu {
+    mx::Device prev = mx::default_device();
+    ScopedCpu() { mx::set_default_device(mx::Device::cpu); }
+    ~ScopedCpu() { mx::set_default_device(prev); }
+};
+
+// Returns `x` as a packed view that starts 4 bytes into its buffer.
+Array offset_4b(const Array& x) {
+    const int lead = 4 / static_cast<int>(x.itemsize());
+    const int count = static_cast<int>(x.size());
+    Array flat = mx::contiguous(mx::concatenate(
+        {mx::zeros({lead}, x.dtype()), mx::reshape(x, {count}), mx::zeros({lead}, x.dtype())}, 0));
+    mx::eval(flat);
+    Array out = mx::reshape(mx::slice(flat, {lead}, {lead + count}), x.shape());
+    mx::eval(out);
+    check(out.flags().row_contiguous && out.offset() == 4u &&
+              reinterpret_cast<uintptr_t>(out.data<uint8_t>()) % 16u == 4u,
+          "the shifted input must be a packed view at byte 4");
+    return out;
+}
+
+bool bytes_equal(const Array& a, const Array& b) {
+    const Array ac = mx::contiguous(a);
+    const Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() &&
+        std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+void test_latent_kv_pack_0ulp_and_guards(std::mt19937& rng) {
+    const auto bf16 = [&](const mx::Shape& shape, float amplitude) {
+        Array x = mx::contiguous(mx::astype(random_array(shape, rng, amplitude), mx::bfloat16));
+        mx::eval(x);
+        return x;
+    };
+    const auto stock = [](const Array& c, const Array& k) {
+        const ScopedVar off("VESPERFORGE_BAILING_KV_PACK", "0");
+        const uint64_t before = bailing_kv_pack_dispatch_count();
+        Array out = pack_latent_kv_q8(c, k);
+        check(bailing_kv_pack_dispatch_count() == before, "KV_PACK=0 must not launch the pack kernel");
+        return out;
+    };
+    const auto compare = [&](const Array& c, const Array& k, const std::string& label) {
+        const uint64_t before = bailing_kv_pack_dispatch_count();
+        const Array got = pack_latent_kv_q8(c, k);
+        check(bailing_kv_pack_dispatch_count() == before + 1u, label + " must launch one pack kernel");
+        check(bytes_equal(got, stock(c, k)), label + " must match the stock pack at 0 ULP");
+    };
+
+    for (const auto& [rank, rope_dim] : {std::pair{512, 64}, std::pair{64, 16}}) {
+        for (const int rows : {1, 2, 7, 8, 33, 2048}) {
+            for (const float amplitude : {1e-9f, 0.25f, 300.0f}) {
+                compare(bf16({rows, rank}, amplitude), bf16({rows, rope_dim}, 0.25f),
+                        "pack rows=" + std::to_string(rows) + " rank=" + std::to_string(rank));
+            }
+        }
+    }
+    const Array c = bf16({5, 512}, 0.25f);
+    const Array k = bf16({5, 64}, 0.25f);
+    compare(offset_4b(c), offset_4b(k), "pack from a 4-byte offset");
+    compare(mx::transpose(bf16({512, 5}, 0.25f)), mx::transpose(bf16({64, 5}, 0.25f)), "pack from a transpose");
+    compare(mx::zeros({5, 512}, mx::bfloat16), k, "pack of zero rows");
+
+    // Ties, signed zeros and non-finite values. A bad value stays inside its 32-value block.
+    {
+        std::vector<float> values(3 * 512);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<float>(static_cast<int>(i % 509) - 254) * 0.5f;
+        }
+        values[0] = -0.0f;
+        const Array clean = mx::astype(Array(values.data(), {3, 512}, mx::float32), mx::bfloat16);
+        compare(clean, mx::slice(k, {0, 0}, {3, 64}), "pack of ties and signed zeros");
+        const float inf = std::numeric_limits<float>::infinity();
+        values[512 + 40] = std::numeric_limits<float>::quiet_NaN();
+        values[512 + 100] = inf;
+        values[512 + 200] = -inf;
+        const Array bad = mx::astype(Array(values.data(), {3, 512}, mx::float32), mx::bfloat16);
+        compare(bad, mx::slice(k, {0, 0}, {3, 64}), "pack of qNaN and Inf");
+        const Array got_clean = pack_latent_kv_q8(clean, mx::slice(k, {0, 0}, {3, 64}));
+        const Array got_bad = pack_latent_kv_q8(bad, mx::slice(k, {0, 0}, {3, 64}));
+        for (const auto& [start, stop] : {std::pair{0, 32}, std::pair{128, 192}, std::pair{224, 512}}) {
+            check(bytes_equal(mx::slice(got_bad, {1, start}, {2, stop}), mx::slice(got_clean, {1, start}, {2, stop})),
+                  "a non-finite value must stay inside its block");
+        }
+        for (const int row : {0, 2}) {
+            check(bytes_equal(mx::slice(got_bad, {row, 0}, {row + 1, 672}),
+                              mx::slice(got_clean, {row, 0}, {row + 1, 672})),
+                  "a non-finite value must stay inside its row");
+        }
+    }
+
+    // Appends that cross pages keep both modes byte exact and leave a held snapshot unchanged.
+    const Array c_long = bf16({23, 512}, 0.25f);
+    const Array k_long = bf16({23, 64}, 0.25f);
+    for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        PagedLatentKvPool pool(latent, rope, 8, 64, mode);
+        pool.append(mx::slice(c_long, {0, 0}, {5, 512}), mx::slice(k_long, {0, 0}, {5, 64}));
+        const PagedLatentKvPool held = pool;
+        const auto page = [&](const PagedLatentKvPool& p, size_t index, int rows) {
+            Array out = mode == LatentKvMode::bf16 ? p.read_page_packed_bf16(index, rows)
+                                                   : p.read_page_q8_packed(index, rows);
+            return mx::copy(out);
+        };
+        const Array before = page(held, 0, 8);
+        mx::eval(before);
+        pool.append(mx::slice(c_long, {5, 0}, {23, 512}), mx::slice(k_long, {5, 0}, {23, 64}));
+        check(bytes_equal(page(held, 0, 8), before), "an append must not change a held page");
+        for (int start = 0; start < 23; start += 8) {
+            const int stop = std::min(start + 8, 23);
+            const Array cs = mx::slice(c_long, {start, 0}, {stop, 512});
+            const Array ks = mx::slice(k_long, {start, 0}, {stop, 64});
+            const Array ref = mode == LatentKvMode::bf16 ? mx::concatenate({cs, ks}, -1) : stock(cs, ks);
+            check(bytes_equal(page(pool, static_cast<size_t>(start / 8), stop - start), ref),
+                  "a paged append must match the stock pack");
+        }
+    }
+
+    {
+        const uint64_t before = bailing_kv_pack_dispatch_count();
+        {
+            const PauseKvPackDispatchCounter pause;
+            mx::eval(pack_latent_kv_q8(c, k));
+        }
+        (void)pack_latent_kv_q8(mx::astype(c, mx::float32), k);
+        {
+            const ScopedCpu cpu;
+            mx::eval(pack_latent_kv_q8(c, k));
+        }
+        check(bailing_kv_pack_dispatch_count() == before,
+              "paused, FP32 and CPU packs must not change the dispatch count");
+    }
+    std::puts("PASS latent KV pack: 0 ULP, 4-byte offsets, non-finite blocks, pages, snapshots and guards");
+}
+
+void test_mla_absorb_lanes_0ulp_and_guards(std::mt19937& rng) {
+    const auto ready = [](Array x) {
+        x = mx::contiguous(x);
+        mx::eval(x);
+        return x;
+    };
+    struct Inputs {
+        Array q, q_pe, gate, w_uk, w_uv_t;
+        std::vector<Array> latents;
+        std::vector<int> ends;
+    };
+    const auto make = [&](int heads, const std::vector<int>& lane_rows) {
+        std::vector<int> ends{0};
+        std::vector<Array> latents;
+        for (const int rows : lane_rows) {
+            ends.push_back(ends.back() + rows);
+            latents.push_back(ready(random_array({heads, rows, latent}, rng, 0.5f)));
+        }
+        const int rows = ends.back();
+        return Inputs{ready(mx::astype(random_array({rows, heads, 192}, rng, 0.5f), mx::bfloat16)),
+                      ready(mx::astype(random_array({rows, heads, rope}, rng, 0.5f), mx::bfloat16)),
+                      ready(random_array({rows, heads}, rng, 1.0f)),
+                      ready(random_array({heads, 128, latent}, rng, 0.1f)),
+                      ready(random_array({heads, latent, 128}, rng, 0.1f)), std::move(latents), std::move(ends)};
+    };
+    const auto supported = [](const Inputs& in) {
+        return mla_absorb_lanes_supported(in.q, in.q_pe, in.gate, in.w_uk, in.w_uv_t, in.ends);
+    };
+    // Rows compare with stock single-row products unless `skip_row` names a poisoned one.
+    const auto compare = [&](const Inputs& in, const std::string& label, int skip_row = -1) {
+        check(supported(in), label + " must be supported");
+        const int heads = in.w_uk.shape(0);
+        const uint64_t before = bailing_mla_absorb_lanes_dispatch_count();
+        const auto queries = mla_absorb_uk_rows_lanes(in.q, in.q_pe, in.w_uk, in.ends);
+        const Array out = mla_absorb_uv_rows_lanes(in.latents, in.gate, in.w_uv_t, in.ends);
+        check(bailing_mla_absorb_lanes_dispatch_count() == before + 2u, label + " must launch two kernels");
+        for (size_t i = 0; i + 1 < in.ends.size(); ++i) {
+            for (int row = in.ends[i]; row < in.ends[i + 1]; ++row) {
+                if (row == skip_row) continue;
+                const int local = row - in.ends[i];
+                const auto head_major = [&](const Array& x, int dim) {
+                    return mx::transpose(mx::astype(mx::slice(x, {row, 0, 0}, {row + 1, heads, dim}), mx::float32),
+                                         {1, 0, 2});
+                };
+                const auto lane_row = [&](const Array& x) {
+                    return mx::slice(x, {0, local, 0}, {heads, local + 1, x.shape(2)});
+                };
+                const std::string where = label + " row " + std::to_string(row);
+                check(bytes_equal(lane_row(queries[i].first), mx::matmul(head_major(in.q, 128), in.w_uk)),
+                      where + " uk mismatch");
+                check(bytes_equal(lane_row(queries[i].second), head_major(in.q_pe, rope)), where + " rope mismatch");
+                const Array gated = lane_row(in.latents[i]) *
+                    mx::reshape(mx::slice(in.gate, {row, 0}, {row + 1, heads}), {heads, 1, 1});
+                const Array ref = mx::astype(mx::reshape(mx::matmul(gated, in.w_uv_t), {1, heads * 128}), mx::bfloat16);
+                const Array got = mx::slice(out, {row, 0}, {row + 1, heads * 128});
+                check(bytes_equal(got, ref), where + " uv mismatch");
+                check(mx::all(mx::isfinite(got)).item<bool>(), where + " must stay finite");
+            }
+        }
+    };
+
+    const std::vector<std::vector<int>> shapes{
+        {1, 1}, {1, 2}, {1, 1, 1, 1}, {2, 3}, {2, 2, 2}, {1, 3, 2, 1}, {2, 2, 2, 2}, {8, 1},
+        {1, 8, 2}, {3, 3, 3, 3}, {5, 8}, {4, 4, 4, 4}, {8, 1, 7, 1}, {8, 8, 5}, {8, 8, 8, 1}, {8, 8, 8, 8}};
+    for (const auto& lanes : shapes) {
+        for (const int heads : {16, 32, 64}) {
+            std::string label = "lanes H=" + std::to_string(heads) + " rows";
+            for (const int rows : lanes) label += " " + std::to_string(rows);
+            compare(make(heads, lanes), label);
+        }
+    }
+
+    // Every input starts at byte 4 of its buffer.
+    for (const auto& lanes : {std::vector<int>{2, 2, 2, 2}, std::vector<int>{3, 8, 1}}) {
+        Inputs in = make(16, lanes);
+        for (Array* x : {&in.q, &in.q_pe, &in.gate, &in.w_uk, &in.w_uv_t}) *x = offset_4b(*x);
+        for (Array& x : in.latents) x = offset_4b(x);
+        compare(in, "lanes from 4-byte offsets");
+    }
+    {
+        // Strided inputs are packed first.
+        Inputs in = make(16, {2, 3});
+        in.q = mx::transpose(ready(mx::transpose(in.q, {1, 0, 2})), {1, 0, 2});
+        in.gate = mx::transpose(ready(mx::transpose(in.gate)));
+        in.latents[1] = mx::transpose(ready(mx::transpose(in.latents[1], {1, 0, 2})), {1, 0, 2});
+        compare(in, "lanes from strided inputs");
+    }
+
+    // Non-finite values in one row leave every other row finite and exact.
+    for (const auto& lanes : {std::vector<int>{2, 2, 2, 2}, std::vector<int>{4, 4, 4, 4}}) {
+        const float inf = std::numeric_limits<float>::infinity();
+        for (const float value : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
+            Inputs in = make(16, lanes);
+            const int row = in.ends[1];
+            const Array bad(value);
+            in.q = ready(mx::slice_update(in.q, mx::full({1, 16, 192}, bad, mx::bfloat16), {row, 0, 0}, {row + 1, 16, 192}));
+            in.q_pe = ready(mx::slice_update(in.q_pe, mx::full({1, 16, rope}, bad, mx::bfloat16), {row, 0, 0}, {row + 1, 16, rope}));
+            in.gate = ready(mx::slice_update(in.gate, mx::full({1, 16}, bad, mx::float32), {row, 0}, {row + 1, 16}));
+            in.latents[1] = ready(mx::slice_update(in.latents[1], mx::full({16, 1, latent}, bad, mx::float32),
+                                                  {0, 0, 0}, {16, 1, latent}));
+            compare(in, "lanes beside a non-finite row", row);
+        }
+    }
+
+    // Guards decline without a launch.
+    {
+        const Inputs in = make(16, {2, 2});
+        const uint64_t before = bailing_mla_absorb_lanes_dispatch_count();
+        for (const char* name : {"VESPERFORGE_BAILING_MLA_ABSORB_LANES", "VESPERFORGE_BAILING_MLA_ABSORB_ROWS"}) {
+            const ScopedVar off(name, "0");
+            check(!supported(in), std::string(name) + "=0 must decline lanes");
+        }
+        {
+            const ScopedCpu cpu;
+            check(!supported(in), "a CPU device must decline lanes");
+        }
+        check(!supported(make(8, {2, 2})), "fewer than 16 heads must decline lanes");
+        check(!supported(make(16, {4})), "one lane must decline lanes");
+        check(!supported(make(16, {9, 1})), "a lane of 9 rows must decline lanes");
+        check(!supported(make(16, {1, 1, 1, 1, 1})), "five lanes must decline lanes");
+        Inputs wide = in;
+        wide.q = mx::astype(in.q, mx::float32);
+        check(!supported(wide), "FP32 queries must decline lanes");
+        check(bailing_mla_absorb_lanes_dispatch_count() == before, "guards and probes must not count launches");
+
+        mx::synchronize();
+        const size_t active = mx::get_active_memory();
+        {
+            const PauseMlaAbsorbRowsDispatchCounter pause;
+            for (const auto& lane : mla_absorb_uk_rows_lanes(in.q, in.q_pe, in.w_uk, in.ends)) {
+                mx::eval(lane.first, lane.second);
+            }
+            mx::eval(mla_absorb_uv_rows_lanes(in.latents, in.gate, in.w_uv_t, in.ends));
+            mx::synchronize();
+        }
+        check(bailing_mla_absorb_lanes_dispatch_count() == before, "a paused launch must not count");
+        check(mx::get_active_memory() == active, "lane absorption kept memory");
+    }
+    std::puts("PASS MLA lane absorption: 0 ULP for 2..32 rows, 4-byte offsets, non-finite rows and guards");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1411,6 +1700,8 @@ int main(int argc, char** argv) {
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         test_mla_decode_batch_0ulp_and_guards(rng);
         test_mla_absorb_rows_0ulp_and_guards(rng);
+        test_latent_kv_pack_0ulp_and_guards(rng);
+        test_mla_absorb_lanes_0ulp_and_guards(rng);
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
                              {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
