@@ -188,6 +188,8 @@ struct Inkling2AttentionWeights {
     Array rel_logits_proj_t; // [rel_extent, d_rel] BF16 (contiguous transpose for Metal)
     std::optional<Array> packed_q_projection;
     bool packed_kv = false;
+    std::optional<Array> packed_k_dynamic;  // [kv_dim + 4 * num_kv_heads, D] BF16 (global layers)
+    std::optional<Array> packed_v_dynamic;
 
     std::optional<StaticSconvWeights> k_sconv_static;
     std::optional<StaticSconvWeights> v_sconv_static;
@@ -210,6 +212,8 @@ struct Inkling2AttentionWeights {
     void clear_pack() {
         packed_q_projection.reset();
         packed_kv = false;
+        packed_k_dynamic.reset();
+        packed_v_dynamic.reset();
     }
 
     void pack(bool shared_input) {
@@ -219,6 +223,16 @@ struct Inkling2AttentionWeights {
         const bool combine_kv = shared_input && wk_dv.ndim() == 2 && wv_dv.ndim() == 2;
         packed_q_projection = pack_projection_rows(std::span(parts).first(combine_kv ? 6 : 4));
         packed_kv = combine_kv;
+        const auto pack_dynamic = [](Array& weight, std::optional<DynamicSconvWeights>& sconv,
+                                     std::optional<Array>& packed) {
+            if (!sconv || weight.ndim() != 2 || sconv->weight_proj.ndim() != 2) return;
+            const std::array<Array*, 2> rows{&weight, &sconv->weight_proj};
+            packed = pack_projection_rows(rows);
+        };
+        if (!combine_kv) {
+            pack_dynamic(wk_dv, k_sconv_dynamic, packed_k_dynamic);
+            pack_dynamic(wv_dv, v_sconv_dynamic, packed_v_dynamic);
+        }
     }
 
     size_t nbytes() const {
@@ -517,6 +531,8 @@ struct Inkling2Model {
                 lw.mlp_sconv.weight.shape() != mx::Shape{d, 1, config.sconv_kernel_size}) {
                 throw std::invalid_argument("missing or mismatched Inkling2 mlp_norm or post-layer sconv");
             }
+            const mx::Shape dynamic_shape{
+                config.kv_dim() + config.num_key_value_heads * config.sconv_kernel_size, d};
             if (lw.attn.wq_du.shape() != mx::Shape{config.q_dim(), d} ||
                 lw.attn.wk_dv.shape() != mx::Shape{config.kv_dim(), d} ||
                 lw.attn.wv_dv.shape() != mx::Shape{config.kv_dim(), d} ||
@@ -530,7 +546,9 @@ struct Inkling2Model {
                 lw.attn.rel_logits_proj_t.shape() != mx::Shape{config.rel_extent, config.d_rel} ||
                 (lw.attn.packed_q_projection && lw.attn.packed_q_projection->shape() != mx::Shape{
                     2 * config.q_dim() + config.rel_proj_in_dim() + config.num_attention_heads +
-                        (lw.attn.packed_kv ? 2 * config.kv_dim() : 0), d})) {
+                        (lw.attn.packed_kv ? 2 * config.kv_dim() : 0), d}) ||
+                (lw.attn.packed_k_dynamic && lw.attn.packed_k_dynamic->shape() != dynamic_shape) ||
+                (lw.attn.packed_v_dynamic && lw.attn.packed_v_dynamic->shape() != dynamic_shape)) {
                 throw std::invalid_argument("missing or mismatched Inkling2 attention weights");
             }
             if (config.is_core_physical_layer(l)) {
@@ -894,6 +912,7 @@ inline bool load_tensor(Inkling2Model& model, std::string_view full_name, const 
         if (global && sub == "attn.k_sconv.weight_proj") {
             expect(lw.attn.k_sconv_dynamic->weight_proj,
                    {c.num_key_value_heads * c.sconv_kernel_size, c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (global && sub == "attn.v_sconv.static_w") {
@@ -903,6 +922,7 @@ inline bool load_tensor(Inkling2Model& model, std::string_view full_name, const 
         if (global && sub == "attn.v_sconv.weight_proj") {
             expect(lw.attn.v_sconv_dynamic->weight_proj,
                    {c.num_key_value_heads * c.sconv_kernel_size, c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "mlp.gate.weight") {

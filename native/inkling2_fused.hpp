@@ -39,6 +39,13 @@ inline bool fused_sconv_prep_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_PACKED_DYNAMIC=0 to select separate K/V and dynamic
+// convolution weight projections on global layers in A/B runs.
+inline bool packed_dynamic_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_PACKED_DYNAMIC");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 // Set VESPERFORGE_INKLING2_GATE_LANES=0 to select concatenate plus
 // gate_attn_metal in A/B runs.
 inline bool gate_attn_lanes_enabled() {
@@ -55,6 +62,8 @@ inline bool sconv_f32_enabled() {
 
 inline thread_local uint64_t block_attn_res_fused_calls = 0;
 inline thread_local uint64_t block_attn_res_rms_norm_calls = 0;
+inline thread_local uint64_t block_attn_res_multi_rms_norm_calls = 0;
+inline thread_local uint64_t packed_dynamic_projection_calls = 0;
 inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
 inline thread_local uint64_t mc_rms_scale_concat_triple_calls = 0;
 inline thread_local uint64_t rms_norm_v2_fused_calls = 0;
@@ -66,6 +75,7 @@ inline std::atomic<uint64_t> qkv_r_prep_1p_calls{0};
 inline std::atomic<uint64_t> kv_prep_1p_calls{0};
 inline std::atomic<uint64_t> qr_sink_prep_1p_calls{0};
 inline std::atomic<uint64_t> sconv_qkv_r_prep_calls{0};
+inline std::atomic<uint64_t> sconv_kv_prep_calls{0};
 inline thread_local uint64_t softcap_logits_fused_calls = 0;
 
 // Describe columns of a contiguous projection without making a strided MLX input.
@@ -74,7 +84,8 @@ struct ProjectionSlice {
     int offset;
     int width;
 
-    ProjectionSlice(const Array& array) : ProjectionSlice(array, 0, array.shape(1)) {}
+    ProjectionSlice(const Array& array)
+        : source(array.ndim() == 2 ? array : mx::flatten(array, 1, -1)), offset(0), width(source.shape(1)) {}
     ProjectionSlice(const Array& array, int offset, int width) : source(array), offset(offset), width(width) {}
 
     int stride() const { return source.shape(1); }
@@ -578,6 +589,192 @@ inline Array block_attn_res_rms_norm_bf16_metal(std::span<const Array> blocks,
                   {{"M", m}, {"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
 }
 
+// Fuse BlockAttnRes for two or three queries with one weighted RMSNorm v2 per query.
+// Every query shares the block reads. Matches block_attn_res_multi_metal plus rms_norm_v2
+// per query at 0 ULP without the [rows, d] FP32 intermediates.
+inline std::vector<Array> block_attn_res_multi_rms_norm_bf16_metal(std::span<const Array> blocks,
+                                                                   const Array& query,
+                                                                   std::span<const Array> norm_weights,
+                                                                   float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_block_attn_res_multi_rms_norm_bf16",
+        {"b0", "b1", "b2", "b3", "b4", "b5", "q", "w0", "w1", "w2", "dims", "eps"},
+        {"o0", "o1", "o2"}, R"metal(
+        const uint d = dims[0];
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+        const size_t r_base = size_t(row) * size_t(d);
+
+        const device float* states[6] = {b0, b1, b2, b3, b4, b5};
+        const device bfloat16_t* weights[3] = {w0, w1, w2};
+        device bfloat16_t* outs[3] = {o0, o1, o2};
+        threadgroup float sbuf[6][128];
+        threadgroup float shared_inv[6];
+        threadgroup float shared_score[NQ][6];
+        threadgroup float local_sums[NQ][32];
+
+        const float inv_sqrt_d = rsqrt(float(d));
+
+        for (int i = int(sid); i < M; i += int(n_sg)) {
+            threadgroup float* my_buf = sbuf[sid];
+            const device float* src = states[i] + r_base;
+            float sq = 0.0f;
+            float dotp[NQ];
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) dotp[qi] = 0.0f;
+            for (uint base = 0u; base < d; base += 128u) {
+                const float4 v4 = float4(*(const device packed_float4*)(src + base + lid * 4u));
+                my_buf[lid * 4u + 0u] = v4.x;
+                my_buf[lid * 4u + 1u] = v4.y;
+                my_buf[lid * 4u + 2u] = v4.z;
+                my_buf[lid * 4u + 3u] = v4.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint k = base + s * 32u + lid;
+                    const float a = my_buf[s * 32u + lid];
+                    sq += a * a;
+                    if constexpr (M > 1) {
+                        #pragma unroll
+                        for (int qi = 0; qi < NQ; ++qi) dotp[qi] += a * q[uint(qi) * d + k];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float inv_i = rsqrt(simd_sum(sq) / float(d) + eps[0]);
+            if (lid == 0u) shared_inv[i] = inv_i;
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float sc_i = 1.0f;
+                if constexpr (M > 1) sc_i = simd_sum(dotp[qi]) * inv_i * inv_sqrt_d;
+                if (lid == 0u) shared_score[qi][i] = sc_i;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sid == 0u && lid < uint(NQ)) {
+            if constexpr (M > 1) {
+                threadgroup float* score = shared_score[lid];
+                float peak = -INFINITY;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) peak = max(peak, score[i]);
+                float norm = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    score[i] = exp(score[i] - peak);
+                    norm += score[i];
+                }
+                #pragma unroll
+                for (int i = 0; i < M; ++i) score[i] /= norm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint idx = tid * 4u;
+        float4 val[NQ];
+        float acc[NQ];
+        #pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            val[qi] = float4(0.0f);
+            acc[qi] = 0.0f;
+        }
+        if (idx < d) {
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                const float4 sv =
+                    float4(*(const device packed_float4*)(states[i] + r_base + idx)) * shared_inv[i];
+                #pragma unroll
+                for (int qi = 0; qi < NQ; ++qi) val[qi] += shared_score[qi][i] * sv;
+            }
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                acc[qi] += val[qi].x * val[qi].x;
+                acc[qi] += val[qi].y * val[qi].y;
+                acc[qi] += val[qi].z * val[qi].z;
+                acc[qi] += val[qi].w * val[qi].w;
+            }
+        }
+        #pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            const float part = simd_sum(acc[qi]);
+            if (lid == 0u) local_sums[qi][sid] = part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0u) {
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                const float s = simd_sum((lid < n_sg) ? local_sums[qi][lid] : 0.0f);
+                if (lid == 0u) local_sums[qi][0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (idx < d) {
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                const float inv = local_sums[qi][0];
+                const float4 wv = float4(*(const device packed_bfloat4*)(weights[qi] + idx));
+                const float4 o = val[qi] * inv * wv;
+                *(device packed_bfloat4*)(outs[qi] + r_base + idx) =
+                    packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+            }
+        }
+        )metal", "", true);
+    const int m = static_cast<int>(blocks.size());
+    const int nq = static_cast<int>(norm_weights.size());
+    if (m < 1 || m > 6 || nq < 2 || nq > 3) {
+        throw std::invalid_argument("invalid Inkling 2 residual block or query count");
+    }
+    const mx::Shape shape = blocks.front().shape();
+    if (shape.size() != 2 || query.shape() != mx::Shape{nq, shape[1]}) {
+        throw std::invalid_argument("Inkling 2 residual queries need one norm weight each");
+    }
+    for (const auto& block : blocks) {
+        if (block.shape() != shape) throw std::invalid_argument("mismatched Inkling 2 residual block shape");
+    }
+    const int rows = shape[0], d = shape[1];
+    if (rows == 0) return std::vector<Array>(static_cast<size_t>(nq), mx::zeros({0, d}, mx::bfloat16));
+    const bool weights_ok = std::all_of(norm_weights.begin(), norm_weights.end(), [&](const Array& w) {
+        return w.dtype() == mx::bfloat16 && w.shape() == mx::Shape{d};
+    });
+    if (mx::default_device() != mx::Device::gpu || !fused_mixing_enabled() || !fused_bar_norm_enabled() ||
+        !weights_ok || d <= 0 || (d % 128) != 0 || d > 4096) {
+        const auto row_query = [&](int qi) { return mx::reshape(mx::slice(query, {qi, 0}, {qi + 1, d}), {d}); };
+        std::vector<Array> mixed;
+        if (mx::default_device() == mx::Device::gpu && fused_mixing_enabled() && d > 0 && (d % 128) == 0) {
+            mixed = block_attn_res_multi_metal(blocks, query, eps);
+            for (int qi = 0; qi < nq; ++qi) mixed[qi] = rms_norm_v2(mixed[qi], norm_weights[qi], eps);
+        } else {
+            for (int qi = 0; qi < nq; ++qi) {
+                mixed.push_back(block_attn_res_rms_norm_bf16_metal(blocks, row_query(qi), norm_weights[qi], eps));
+            }
+        }
+        return mixed;
+    }
+    const auto as_f32 = [](const Array& a) { return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32); };
+    std::vector<Array> args;
+    args.reserve(12);
+    for (int i = 0; i < 6; ++i) args.push_back(i < m ? as_f32(blocks[i]) : args[0]);
+    args.push_back(as_f32(query));
+    for (int i = 0; i < 3; ++i) args.push_back(norm_weights[i < nq ? i : 0]);
+    // MLX binds arrays below eight elements as constants. Eight entries keep every slot in device space.
+    const int32_t dims_data[8] = {d};
+    const float eps_data[8] = {eps};
+    args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
+    args.emplace_back(eps_data, mx::Shape{8}, mx::float32);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    ++block_attn_res_multi_rms_norm_calls;
+    auto out = kernel(args, {shape, shape, nq == 3 ? shape : mx::Shape{1}},
+                      {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                      {tg_size, rows, 1}, {tg_size, 1, 1},
+                      {{"M", m}, {"NQ", nq}, {"TG_SIZE", tg_size}}, std::nullopt, false, {});
+    out.erase(out.begin() + nq, out.end());
+    return out;
+}
+
 inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionSlice& k,
                                      const ProjectionSlice& v, const ProjectionSlice& r,
                                      const ProjectionSlice& sink, const Array& q_scale, const Array& r_scale,
@@ -808,13 +1005,14 @@ struct SconvBatch {
 
 inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<const Array> states,
                                         const Array& ends, const Array& weight,
-                                        const std::optional<Array>& dynamic, int head_dim, int heads,
+                                        const std::optional<ProjectionSlice>& dynamic, int head_dim,
                                         bool out_f32 = false) {
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_sconv_batch_vec",
         {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
         {"out", "history"}, R"metal(
-        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3], nh = dims[4];
+        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3];
+        const int dyn_stride = dims[4], dyn_offset = dims[7];
         const int stride = dims[5], offset = dims[6];
         const int c4 = int(thread_position_in_grid.x);
         const int c = c4 * 4;
@@ -885,7 +1083,7 @@ inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<cons
             float4 r3 = float4(*(const device packed_bfloat4*)(x + size_t(y) * stride + offset + c));
             float4 acc = float4(0.0f);
             if constexpr (DYNAMIC) {
-                const float4 dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nh + h_idx_dyn) * 4));
+                const float4 dv = float4(*(const device packed_bfloat4*)(dyn + size_t(y) * dyn_stride + dyn_offset + h_idx_dyn * 4));
                 acc += (wt[0] + dv.x) * r3;
                 acc += (wt[1] + dv.y) * r2;
                 acc += (wt[2] + dv.z) * r1;
@@ -919,8 +1117,9 @@ inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<cons
     const int tg_x = std::min(grid_x, 128);
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
-    args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
-    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset, 0};
+    args.insert(args.end(), {ends, weight, dynamic ? dynamic->source : weight});
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, dynamic ? dynamic->stride() : 0,
+                                 x.stride(), x.offset, dynamic ? dynamic->offset : 0};
     args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
     ++sconv_vec_calls;
     auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}},
@@ -933,19 +1132,23 @@ inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<cons
 
 inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> states,
                               const Array& ends, const Array& weight,
-                              const std::optional<Array>& dynamic, int head_dim, int heads,
+                              const std::optional<ProjectionSlice>& dynamic, int head_dim, int heads,
                               bool out_f32 = false) {
     const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
     if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    if (dynamic && dynamic->width != heads * 4) {
+        throw std::invalid_argument("Inkling 2 dynamic convolution needs four weights per head");
+    }
     if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
         rows >= 64 && cols > 0 && (cols % 4) == 0 &&
         (!dynamic.has_value() || (head_dim > 0 && (head_dim % 4) == 0))) {
-        return sconv_batch_vec_metal(x, states, ends, weight, dynamic, head_dim, heads, out_f32);
+        return sconv_batch_vec_metal(x, states, ends, weight, dynamic, head_dim, out_f32);
     }
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_sconv_batch", {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
         {"out", "history"}, R"metal(
-        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3], nh = dims[4];
+        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3];
+        const int dyn_stride = dims[4], dyn_offset = dims[7];
         const int stride = dims[5], offset = dims[6];
         const int c = int(thread_position_in_grid.x);
         const int y = int(thread_position_in_grid.y);
@@ -970,7 +1173,7 @@ inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> s
                                          : x[size_t(y - lag) * stride + offset + c]);
             float w;
             if constexpr (DYNAMIC) w = float(weight[size_t(tap) * cols + c]) +
-                                        float(dyn[(size_t(y) * nh + c / hd) * 4 + tap]);
+                                        float(dyn[size_t(y) * dyn_stride + dyn_offset + (c / hd) * 4 + tap]);
             else w = float(weight[size_t(c) * 4 + tap]);
             acc += w * a;
         }
@@ -984,8 +1187,9 @@ inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> s
         )metal", "", true);
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
-    args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
-    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset, 0};
+    args.insert(args.end(), {ends, weight, dynamic ? dynamic->source : weight});
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, dynamic ? dynamic->stride() : 0,
+                                 x.stride(), x.offset, dynamic ? dynamic->offset : 0};
     args.emplace_back(dims_data, mx::Shape{8}, mx::int32);
     auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}},
                       {out_f32 ? mx::float32 : mx::bfloat16, mx::bfloat16},
@@ -1110,7 +1314,7 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
     const ProjectionSlice& r, const ProjectionSlice& sink,
     std::span<const Array> k_states, std::span<const Array> v_states,
     const Array& ends, const Array& k_weight, const Array& v_weight,
-    const std::optional<Array>& k_dynamic, const std::optional<Array>& v_dynamic,
+    const std::optional<ProjectionSlice>& k_dynamic, const std::optional<ProjectionSlice>& v_dynamic,
     const Array& q_scale, const Array& r_scale, const std::optional<Array>& tau,
     const Inkling2Config& cfg) {
     const int lanes = static_cast<int>(k_states.size());
@@ -1127,14 +1331,20 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
     const int hd = cfg.head_dim;
     const int dr = cfg.d_rel;
     const int kv_cols = nkv * hd;
+    const bool kv_only = nq == 0;
     auto fallback = [&]() -> SconvQkvRPrepResult {
         auto k_conv = sconv_batch(k, k_states, ends, k_weight, k_dynamic,
                                   is_dynamic ? hd : 1, is_dynamic ? nkv : 1);
         auto v_conv = sconv_batch(v, v_states, ends, v_weight, v_dynamic,
                                   is_dynamic ? hd : 1, is_dynamic ? nkv : 1);
+        Array kv_hist = mx::concatenate({k_conv.history, v_conv.history}, 0);
+        if (kv_only) {
+            auto [k_out, v_out] = kv_prep_metal(k_conv.output, v_conv.output, cfg);
+            const Array none = mx::zeros({1}, mx::bfloat16);
+            return {none, std::move(k_out), std::move(v_out), none, none, std::move(kv_hist), lanes};
+        }
         auto prepared = qkv_r_prep(q, k_conv.output, v_conv.output, r, sink,
                                    q_scale, r_scale, tau, cfg);
-        Array kv_hist = mx::concatenate({k_conv.history, v_conv.history}, 0);
         return {std::move(prepared[0]), std::move(prepared[1]), std::move(prepared[2]),
                 std::move(prepared[3]), std::move(prepared[4]), std::move(kv_hist), lanes};
     };
@@ -1149,14 +1359,16 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
     }
     if (!fused_mixing_enabled() || !fused_sconv_prep_enabled() ||
         mx::default_device() != mx::Device::gpu ||
-        hd <= 0 || hd > 128 || dr <= 0 || dr > 128 || nq <= 0 || nkv <= 0 ||
+        hd <= 0 || hd > 128 || dr <= 0 || dr > 128 || nq < 0 || nkv <= 0 ||
+        (kv_only && !is_dynamic) ||
         k.width != kv_cols || v.width != kv_cols ||
         q.source.dtype() != mx::bfloat16 || k.source.dtype() != mx::bfloat16 ||
         v.source.dtype() != mx::bfloat16 || r.source.dtype() != mx::bfloat16 ||
         sink.source.dtype() != mx::bfloat16 || q_scale.dtype() != mx::bfloat16 ||
         r_scale.dtype() != mx::bfloat16 || k_weight.dtype() != mx::bfloat16 ||
         v_weight.dtype() != mx::bfloat16 || ends.dtype() != mx::int32 ||
-        (is_dynamic && (k_dynamic->dtype() != mx::bfloat16 || v_dynamic->dtype() != mx::bfloat16)) ||
+        (is_dynamic && (k_dynamic->source.dtype() != mx::bfloat16 || v_dynamic->source.dtype() != mx::bfloat16 ||
+                         k_dynamic->width != nkv * 4 || v_dynamic->width != nkv * 4)) ||
         (tau.has_value() && tau->dtype() != mx::float32)) {
         return fallback();
     }
@@ -1491,7 +1703,8 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
             const uint src_stride = is_v ? dims[8] : dims[6];
             const uint src_off = is_v ? dims[9] : dims[7];
             const device bfloat16_t* weight = is_v ? vw : kw;
-            const device bfloat16_t* dyn = is_v ? vdyn : kdyn;
+            const device bfloat16_t* dyn = (is_v ? vdyn : kdyn) + (is_v ? dims[19] : dims[17]) + kvh * 4u;
+            const uint dyn_stride = is_v ? dims[18] : dims[16];
             device bfloat16_t* dst = is_v ? vo : ko;
             const uint hist_base = is_v ? (lanes * 3u) : 0u;
             const uint col = kvh * 128u + lid * 4u;
@@ -1558,7 +1771,7 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
                 const float4 r0 = float4(b0), r1 = float4(b1), r2 = float4(b2), r3 = float4(b3);
                 float4 acc = float4(0.0f);
                 if constexpr (DYNAMIC) {
-                    const float4 dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nkv + kvh) * 4u));
+                    const float4 dv = float4(*(const device packed_bfloat4*)(dyn + size_t(y) * dyn_stride));
                     acc += (wt[0] + dv.x) * r3;
                     acc += (wt[1] + dv.y) * r2;
                     acc += (wt[2] + dv.z) * r1;
@@ -1691,7 +1904,8 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
             const uint src_stride = is_v ? dims[8] : dims[6];
             const uint src_off = is_v ? dims[9] : dims[7];
             const device bfloat16_t* weight = is_v ? vw : kw;
-            const device bfloat16_t* dyn = is_v ? vdyn : kdyn;
+            const device bfloat16_t* dyn = (is_v ? vdyn : kdyn) + (is_v ? dims[19] : dims[17]) + kvh * 4u;
+            const uint dyn_stride = is_v ? dims[18] : dims[16];
             device bfloat16_t* dst = is_v ? vo : ko;
             const uint hist_base = is_v ? (lanes * 3u) : 0u;
 
@@ -1765,7 +1979,7 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
                 const size_t src_base = size_t(y) * src_stride + src_off + kvh * hd;
                 float4 dv = float4(0.0f);
                 if constexpr (DYNAMIC) {
-                    dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nkv + kvh) * 4u));
+                    dv = float4(*(const device packed_bfloat4*)(dyn + size_t(y) * dyn_stride));
                 }
                 const bool write_hist = (int(y) == ends[lane + 1] - 1);
                 const size_t h0_row = size_t(hist_base + uint(lane) * 3u + 0u) * kv_cols + kvh * hd;
@@ -1855,12 +2069,15 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
         nq, nkv, hd, dr,
         q.stride(), q.offset, k.stride(), k.offset,
         v.stride(), v.offset, r.stride(), r.offset,
-        sink.stride(), sink.offset, rows, lanes};
-    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
-    Array dims(dims_data, {16}, mx::int32);
-    Array params(p, {3}, mx::float32);
+        sink.stride(), sink.offset, rows, lanes,
+        k_dynamic ? k_dynamic->stride() : 0, k_dynamic ? k_dynamic->offset : 0,
+        v_dynamic ? v_dynamic->stride() : 0, v_dynamic ? v_dynamic->offset : 0};
+    // Eight entries keep the parameters in device space, like a tau of eight or more rows.
+    const float p[8] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
+    Array dims(dims_data, {20}, mx::int32);
+    Array params(p, {8}, mx::float32);
 
-    sconv_qkv_r_prep_calls.fetch_add(1, std::memory_order_relaxed);
+    (kv_only ? sconv_kv_prep_calls : sconv_qkv_r_prep_calls).fetch_add(1, std::memory_order_relaxed);
     if (hd == 128 && !is_dynamic && !tau.has_value() && rows < 64) {
         if (lanes == 1) {
             auto out = kernel_vec_static_1l(
@@ -1897,15 +2114,17 @@ inline SconvQkvRPrepResult sconv_qkv_r_prep(
     for (int i = 0; i < 4; ++i) args.push_back(k_states[i < lanes ? i : 0]);
     for (int i = 0; i < 4; ++i) args.push_back(v_states[i < lanes ? i : 0]);
     args.insert(args.end(), {ends, k_weight, v_weight,
-                             k_dynamic ? *k_dynamic : k_weight,
-                             v_dynamic ? *v_dynamic : v_weight,
+                             k_dynamic ? k_dynamic->source : k_weight,
+                             v_dynamic ? v_dynamic->source : v_weight,
                              tau ? *tau : params, dims, params});
 
     auto& selected = (hd == 128) ? kernel_vec_hd128 : kernel;
+    const mx::Shape unused{1};
     auto out = selected(
         args,
-        {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr},
-         {rows, nq}, {2 * lanes * 3, kv_cols}},
+        {kv_only ? unused : mx::Shape{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd},
+         kv_only ? unused : mx::Shape{rows, nq, dr}, kv_only ? unused : mx::Shape{rows, nq},
+         {2 * lanes * 3, kv_cols}},
         {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
         {(2 * nq + 2 * nkv) * 32, num_row_tiles, 1}, {32, 1, 1},
         {{"DYNAMIC", is_dynamic}, {"TAU", tau.has_value()}, {"TILE_Y", tile_y}},
@@ -2486,11 +2705,36 @@ inline Array mc_gate_mix_rms_norm_bf16_metal(
                   {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
 }
 
-inline SconvBatch dynamic_sconv_batch(const ProjectionSlice& x, const Array& h, std::span<const Array> states,
-                                      const Array& ends, const DynamicSconvWeights& weight,
-                                      int heads, int head_dim, bool exact_lanes) {
-    const auto dynamic = linear_project(h, weight.weight_proj, exact_lanes);
-    return sconv_batch(x, states, ends, weight.static_w, dynamic, head_dim, heads);
+// Fuse the dynamic K/V convolution and K/V preparation of rows that need no Q, R or sink.
+// With zero query heads the sconv_qkv_r_prep kernel launches its K and V threadgroups only.
+inline SconvQkvRPrepResult sconv_kv_prep(const ProjectionSlice& k, const ProjectionSlice& v,
+                                         std::span<const Array> k_states, std::span<const Array> v_states,
+                                         const Array& ends, const Array& k_weight, const Array& v_weight,
+                                         const ProjectionSlice& k_dynamic, const ProjectionSlice& v_dynamic,
+                                         const Inkling2Config& cfg) {
+    Inkling2Config kv_cfg = cfg;
+    kv_cfg.num_attention_heads = 0;
+    return sconv_qkv_r_prep(k, k, v, k, k, k_states, v_states, ends, k_weight, v_weight,
+                            k_dynamic, v_dynamic, k_weight, k_weight, std::nullopt, kv_cfg);
+}
+
+struct DynamicProjection {
+    ProjectionSlice kv;
+    ProjectionSlice dynamic;
+};
+
+// Project a global K or V input together with its dynamic convolution weights. Row-exact
+// kernels reduce each output row on its own, so joined rows match at 0 ULP. Dense matmul
+// takes another route for the narrow dynamic weights alone, so larger chunks project twice.
+inline DynamicProjection project_dynamic(const Array& h, const Array& weight, const Array& dynamic_weight,
+                                         const std::optional<Array>& packed, bool exact_lanes) {
+    const int rows = h.shape(0), kv_dim = weight.shape(0), dyn_dim = dynamic_weight.shape(0);
+    if (packed && packed_dynamic_enabled() && (rows <= 8 || (exact_lanes && rows <= 32))) {
+        ++packed_dynamic_projection_calls;
+        const Array joined = linear_project(h, *packed, exact_lanes);
+        return {ProjectionSlice(joined, 0, kv_dim), ProjectionSlice(joined, kv_dim, dyn_dim)};
+    }
+    return {linear_project(h, weight, exact_lanes), linear_project(h, dynamic_weight, exact_lanes)};
 }
 
 inline Array gate_attn_stock_metal(const Array& attention, const ProjectionSlice& gate) {

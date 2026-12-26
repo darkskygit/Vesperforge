@@ -204,7 +204,7 @@ void test_prep_and_sconv() {
     dw.static_w = sample({4, cols}, 85);
     dw.weight_proj = sample({nkv * 4, d}, 86);
     auto static_batch = static_sconv_batch(k, state, ends, sw);
-    auto dynamic_batch = dynamic_sconv_batch(k, h, state, ends, dw, nkv, hd, true);
+    auto dynamic_batch = sconv_batch(k, state, ends, dw.static_w, linear_project(h, dw.weight_proj, true), hd, nkv);
     for (int lane = 0; lane < 4; ++lane) {
         auto x = mx::slice(k, {offsets[lane], 0}, {offsets[lane + 1], cols});
         auto h_lane = mx::slice(h, {offsets[lane], 0}, {offsets[lane + 1], d});
@@ -261,7 +261,7 @@ void abba(const char* name, A old, B fused, size_t bytes = 0) {
     };
     (void)sample_ms(old);
     (void)sample_ms(fused);
-    std::array<double, 12> a{}, b{};
+    std::array<double, 16> a{}, b{};
     for (size_t i = 0; i < a.size(); i += 2) {
         a[i] = sample_ms(old);
         b[i] = sample_ms(fused);
@@ -270,7 +270,7 @@ void abba(const char* name, A old, B fused, size_t bytes = 0) {
     }
     std::sort(a.begin(), a.end());
     std::sort(b.begin(), b.end());
-    const double ref = (a[5] + a[6]) / 2, fast = (b[5] + b[6]) / 2;
+    const double ref = (a[7] + a[8]) / 2, fast = (b[7] + b[8]) / 2;
     std::cout << name << " old_ms=" << ref << " new_ms=" << fast << " speedup=" << ref / fast;
     if (bytes) std::cout << " old_GB/s=" << bytes / ref / 1e6 << " new_GB/s=" << bytes / fast / 1e6;
     std::cout << "\n";
@@ -1881,6 +1881,372 @@ void test_gate_attn_lanes_and_sconv_f32_zero_ulp() {
     std::cout << "PASS: gate_attn_lanes + static_sconv_batch_f32 0-ULP (offset==4u, Lane1 qNaN, prewarm, cohort)\n";
 }
 
+template <typename Call>
+size_t transient_peak(const Call& call) {
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t base = mx::get_active_memory();
+    mx::reset_peak_memory();
+    {
+        auto out = call();
+        mx::eval(out);
+        mx::synchronize();
+    }
+    return mx::get_peak_memory() - base;
+}
+
+std::vector<Array> global_mix(std::span<const Array> blocks, const Array& queries,
+                              std::span<const Array> norms, bool fused) {
+    ScopedEnv env("VESPERFORGE_INKLING2_FUSED_BAR_NORM", fused ? "1" : "0");
+    return block_attn_res_multi_rms_norm_bf16_metal(blocks, queries, norms, 1e-6f);
+}
+
+// Global layer weights and inputs for the K/V projection and preparation probes.
+struct GlobalPrepInputs {
+    Inkling2Config cfg = Inkling2Config::inkling2_mini();
+    Inkling2AttentionWeights w;
+    Array h_k, h_v, ends;
+    std::vector<Array> k_states, v_states;
+
+    GlobalPrepInputs(int rows, int d, int kv_heads, uint64_t seed)
+        : h_k(sample({rows, d}, seed)), h_v(sample({rows, d}, seed + 1)),
+          ends(std::array<int32_t, 2>{0, rows}.data(), {2}, mx::int32) {
+        cfg.hidden_size = d;
+        cfg.num_key_value_heads = kv_heads;
+        const int kv_dim = cfg.kv_dim();
+        w.wq_du = sample({8, d}, seed + 2);
+        w.wr_du = sample({8, d}, seed + 3);
+        w.gate_attn = sample({8, d}, seed + 4);
+        w.attn_sink_proj = sample({8, d}, seed + 5);
+        w.wk_dv = sample({kv_dim, d}, seed + 6);
+        w.wv_dv = sample({kv_dim, d}, seed + 7);
+        w.k_sconv_dynamic.emplace();
+        w.v_sconv_dynamic.emplace();
+        w.k_sconv_dynamic->static_w = sample({4, kv_dim}, seed + 8);
+        w.v_sconv_dynamic->static_w = sample({4, kv_dim}, seed + 9);
+        w.k_sconv_dynamic->weight_proj = sample({4 * kv_heads, d}, seed + 10);
+        w.v_sconv_dynamic->weight_proj = sample({4 * kv_heads, d}, seed + 11);
+        w.pack(false);
+        k_states.push_back(sample({3, kv_dim}, seed + 12));
+        v_states.push_back(sample({3, kv_dim}, seed + 13));
+        mx::eval({h_k, h_v, ends, w.k_sconv_dynamic->static_w, w.v_sconv_dynamic->static_w,
+                  k_states[0], v_states[0]});
+    }
+
+    std::vector<Array> run(bool packed, bool fused) const {
+        ScopedEnv pack_env("VESPERFORGE_INKLING2_PACKED_DYNAMIC", packed ? "1" : "0");
+        ScopedEnv prep_env("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", fused ? "1" : "0");
+        const auto k = project_dynamic(h_k, w.wk_dv, w.k_sconv_dynamic->weight_proj, w.packed_k_dynamic, true);
+        const auto v = project_dynamic(h_v, w.wv_dv, w.v_sconv_dynamic->weight_proj, w.packed_v_dynamic, true);
+        auto out = sconv_kv_prep(k.kv, v.kv, k_states, v_states, ends, w.k_sconv_dynamic->static_w,
+                                 w.v_sconv_dynamic->static_w, k.dynamic, v.dynamic, cfg);
+        return {out.k, out.v, out.kv_history};
+    }
+};
+
+void test_global_visit_zero_ulp() {
+    const auto offset4 = [](const Array& src) {
+        const int pad = static_cast<int>(4 / src.dtype().size()), size = static_cast<int>(src.size());
+        Array flat = mx::concatenate({mx::zeros({pad}, src.dtype()), mx::reshape(src, {size})}, 0);
+        Array view = mx::reshape(mx::slice(flat, {pad}, {pad + size}), src.shape());
+        mx::eval({flat, view});
+        const auto address = reinterpret_cast<uintptr_t>(view.data<uint8_t>());
+        check(address - reinterpret_cast<uintptr_t>(flat.data<uint8_t>()) == 4u && address % 16u == 4u,
+              "test view must start four bytes into its buffer");
+        return view;
+    };
+    const auto all_equal = [](const std::vector<Array>& a, const std::vector<Array>& b, const char* message) {
+        check(a.size() == b.size(), message);
+        for (size_t i = 0; i < a.size(); ++i) {
+            const Array x = mx::contiguous(a[i]), y = mx::contiguous(b[i]);
+            mx::eval({x, y});
+            check(x.dtype() == y.dtype() && x.shape() == y.shape() &&
+                      std::memcmp(x.data<uint8_t>(), y.data<uint8_t>(), x.nbytes()) == 0, message);
+        }
+    };
+    const auto finite = [](const Array& a) {
+        Array ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+        mx::eval(ok);
+        return ok.item<bool>();
+    };
+    // Fill rows 0 to 3 with NaN, infinities, signed zeros and subnormals. Later rows stay normal.
+    const auto poison = [](const Array& src) {
+        const int rows = src.shape(0), width = src.shape(1);
+        const Array nan(std::numeric_limits<float>::quiet_NaN()), inf(std::numeric_limits<float>::infinity());
+        Array sign = mx::reshape(mx::where(mx::arange(width, mx::int32) % Array(2) == Array(0), Array(-1.0f),
+                                           Array(1.0f)), {1, width});
+        const Array fill = mx::concatenate({
+            mx::broadcast_to(nan, {1, width}), sign * inf, sign * Array(0.0f), sign * Array(1e-40f),
+            mx::astype(mx::slice(src, {4, 0}, {rows, width}), mx::float32)}, 0);
+        Array out = mx::astype(fill, src.dtype());
+        mx::eval(out);
+        return out;
+    };
+
+    for (int d : {128, 2304, 4096}) {
+        const Array q3 = sample({3, d}, 5000 + d, mx::float32);
+        std::vector<Array> norms;
+        for (int i = 0; i < 3; ++i) norms.push_back(sample({d}, 5010 + i) + Array(1.0f, mx::bfloat16));
+        for (int rows : {1, 8}) {
+            std::vector<Array> states;
+            for (int i = 0; i < 6; ++i) states.push_back(sample({rows, d}, 5020 + rows + i, mx::float32));
+            for (int m : {1, 2, 5, 6}) {
+                const auto blocks = std::span<const Array>(states).first(static_cast<size_t>(m));
+                for (int nq : {2, 3}) {
+                    const Array q = mx::slice(q3, {3 - nq, 0}, {3, d});
+                    const auto w = std::span<const Array>(norms).last(static_cast<size_t>(nq));
+                    const uint64_t before = block_attn_res_multi_rms_norm_calls;
+                    const auto ref = global_mix(blocks, q, w, false);
+                    check(block_attn_res_multi_rms_norm_calls == before, "FUSED_BAR_NORM=0 must skip the joined mix");
+                    all_equal(global_mix(blocks, q, w, true), ref, "joined mix and norms 0-ULP mismatch");
+                    check(block_attn_res_multi_rms_norm_calls == before + 1, "joined mix must launch once");
+                }
+            }
+            std::vector<Array> shifted, shifted_norms;
+            for (const auto& state : states) shifted.push_back(offset4(state));
+            for (const auto& norm : norms) shifted_norms.push_back(offset4(norm));
+            all_equal(global_mix(shifted, offset4(q3), shifted_norms, true), global_mix(states, q3, norms, false),
+                      "joined mix 4-byte offset 0-ULP mismatch");
+        }
+        std::vector<Array> special;
+        for (int i = 0; i < 3; ++i) special.push_back(poison(sample({8, d}, 5040 + i, mx::float32)));
+        const auto got = global_mix(special, q3, norms, true);
+        all_equal(got, global_mix(special, q3, norms, false), "joined mix special-value 0-ULP mismatch");
+        for (const auto& part : got) {
+            check(finite(mx::slice(part, {2, 0}, {8, d})), "special values reached another row of the joined mix");
+        }
+    }
+
+    // Guards must take the separate kernels, and invalid shapes must throw.
+    {
+        const std::vector<Array> states{sample({2, 128}, 5100, mx::float32), sample({2, 128}, 5101, mx::float32)};
+        const Array q = sample({2, 128}, 5102, mx::float32);
+        const Array norm = sample({128}, 5103) + Array(1.0f, mx::bfloat16);
+        const std::vector<Array> norms{norm, norm};
+        const uint64_t before = block_attn_res_multi_rms_norm_calls;
+        const auto each = [&](const std::vector<Array>& blocks, const Array& queries, const std::vector<Array>& w) {
+            std::vector<Array> out;
+            const int width = queries.shape(1);
+            for (int qi = 0; qi < 2; ++qi) {
+                out.push_back(block_attn_res_rms_norm_bf16_metal(
+                    blocks, mx::reshape(mx::slice(queries, {qi, 0}, {qi + 1, width}), {width}), w[qi], 1e-6f));
+            }
+            return out;
+        };
+        const std::vector<Array> wide{mx::astype(norm, mx::float32), mx::astype(norm, mx::float32)};
+        all_equal(global_mix(states, q, wide, true), each(states, q, wide), "FP32 norm fallback mismatch");
+        const std::vector<Array> narrow{sample({2, 64}, 5104, mx::float32)};
+        const Array q64 = sample({2, 64}, 5105, mx::float32);
+        const std::vector<Array> norms64{sample({64}, 5106), sample({64}, 5107)};
+        all_equal(global_mix(narrow, q64, norms64, true), each(narrow, q64, norms64), "64-wide fallback mismatch");
+        {
+            ScopedEnv env("VESPERFORGE_INKLING2_FUSED_MIXING", "0");
+            all_equal(global_mix(states, q, norms, true), each(states, q, norms), "FUSED_MIXING=0 fallback mismatch");
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            all_equal(global_mix(states, q, norms, true), each(states, q, norms), "CPU fallback mismatch");
+        }
+        const std::vector<Array> none{mx::zeros({0, 128}, mx::float32)};
+        const auto empty = global_mix(none, q, norms, true);
+        check(empty.size() == 2 && empty[0].shape() == mx::Shape{0, 128} && empty[0].dtype() == mx::bfloat16,
+              "zero rows must return empty BF16 outputs");
+        check(block_attn_res_multi_rms_norm_calls == before, "guards must not launch the joined mix");
+        bool threw = false;
+        try {
+            (void)global_mix(std::vector<Array>{states[0], sample({3, 128}, 5108, mx::float32)}, q, norms, true);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "mismatched block shapes must throw");
+    }
+
+    // Packed weights keep their bytes, share storage and drop with clear_pack.
+    {
+        GlobalPrepInputs in(1, 128, 2, 5200);
+        const int kv_dim = in.cfg.kv_dim();
+        const size_t packed_bytes = in.w.nbytes();
+        mx::eval({in.w.wk_dv, in.w.k_sconv_dynamic->weight_proj, in.w.v_sconv_dynamic->weight_proj});
+        check(in.w.wk_dv.data<uint16_t>() == in.w.packed_k_dynamic->data<uint16_t>() &&
+                  in.w.k_sconv_dynamic->weight_proj.data<uint16_t>() ==
+                      in.w.packed_k_dynamic->data<uint16_t>() + kv_dim * 128 &&
+                  in.w.v_sconv_dynamic->weight_proj.data<uint16_t>() ==
+                      in.w.packed_v_dynamic->data<uint16_t>() + kv_dim * 128,
+              "packed dynamic weights did not share storage");
+        in.w.clear_pack();
+        check(!in.w.packed_k_dynamic && !in.w.packed_v_dynamic && in.w.nbytes() == packed_bytes,
+              "packing dynamic weights changed the weight bytes");
+    }
+
+    // K/V projection and preparation: row-exact widths join, larger chunks project twice.
+    for (int kv_heads : {4, 8}) {
+        for (int rows : {1, 8, 20, 70, 1088}) {
+            GlobalPrepInputs in(rows, 128, kv_heads, 5300 + rows);
+            const int kv_dim = in.cfg.kv_dim();
+            for (int variant = 0; variant < 3; ++variant) {
+                if (variant > 0 && rows != 8 && rows != 70) continue;
+                if (variant == 1) {
+                    in.h_k = offset4(in.h_k);
+                    in.h_v = offset4(in.h_v);
+                    in.k_states[0] = offset4(in.k_states[0]);
+                    in.v_states[0] = offset4(in.v_states[0]);
+                    in.w.k_sconv_dynamic->static_w = offset4(in.w.k_sconv_dynamic->static_w);
+                    in.w.v_sconv_dynamic->static_w = offset4(in.w.v_sconv_dynamic->static_w);
+                } else if (variant == 2) {
+                    in.h_k = poison(in.h_k);
+                    in.h_v = poison(in.h_v);
+                    const int32_t ends[] = {0, 4, rows};
+                    in.ends = Array(ends, {3}, mx::int32);
+                    in.k_states.push_back(sample({3, kv_dim}, 5400));
+                    in.v_states.push_back(sample({3, kv_dim}, 5401));
+                }
+                const auto ref = in.run(false, false);
+                const uint64_t packed = packed_dynamic_projection_calls;
+                const uint64_t fused = sconv_kv_prep_calls.load(std::memory_order_relaxed);
+                const auto got = in.run(true, true);
+                check(packed_dynamic_projection_calls == packed + (rows <= 32 ? 2 : 0),
+                      "only row-exact widths may join the dynamic projection");
+                check(sconv_kv_prep_calls.load(std::memory_order_relaxed) == fused + 1,
+                      "K/V preparation must launch once");
+                all_equal(got, ref, "global K/V preparation 0-ULP mismatch");
+                all_equal(in.run(true, false), ref, "joined projection with separate preparation mismatch");
+                if (variant == 2) {
+                    for (int i : {0, 1}) {
+                        check(finite(mx::slice(got[i], {4, 0, 0}, {rows, kv_heads, 128})),
+                              "special values reached another lane of the K/V preparation");
+                    }
+                }
+            }
+        }
+    }
+
+    // Every slot of the Q/K/V/R preparation must read a dynamic slice with its own stride and offset.
+    {
+        const GlobalPrepInputs in(4, 128, 8, 5500);
+        const auto& cfg = in.cfg;
+        const int nq = cfg.num_attention_heads, kv_dim = cfg.kv_dim();
+        const Array q = sample({4, cfg.q_dim()}, 5501), r = sample({4, cfg.rel_proj_in_dim()}, 5502);
+        const Array sink = sample({4, nq}, 5503), joined = sample({4, kv_dim + 32}, 5504);
+        const Array qs = sample({nq, 128}, 5505), rs = sample({nq, cfg.d_rel}, 5506);
+        const Array tau = mx::ones({8}, mx::float32);
+        const ProjectionSlice kv(joined, 0, kv_dim), dyn(joined, kv_dim, 32);
+        const auto prep = [&](const ProjectionSlice& k, const ProjectionSlice& kd) {
+            auto out = sconv_qkv_r_prep(q, k, k, r, sink, in.k_states, in.v_states, in.ends,
+                                        in.w.k_sconv_dynamic->static_w, in.w.v_sconv_dynamic->static_w,
+                                        kd, kd, qs, rs, tau, cfg);
+            return std::vector<Array>{out.q, out.k, out.v, out.r, out.sink, out.kv_history};
+        };
+        all_equal(prep(kv, dyn), prep(mx::contiguous(kv.view()), mx::contiguous(dyn.view())),
+                  "dynamic slice mismatch in the Q/K/V/R preparation");
+    }
+
+    // Production prefill with and without a Q tail, decode and prewarm.
+    {
+        auto cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = false;
+        const Inkling2Model model = build_fused_synthetic_model(cfg, 5600);
+        const uint64_t mixes = block_attn_res_multi_rms_norm_calls, joins = packed_dynamic_projection_calls;
+        const uint64_t preps = sconv_kv_prep_calls.load(std::memory_order_relaxed);
+        prewarm_decode(model);
+        check(block_attn_res_multi_rms_norm_calls == mixes && packed_dynamic_projection_calls == joins &&
+                  sconv_kv_prep_calls.load(std::memory_order_relaxed) == preps,
+              "prewarm_decode must restore the global visit counters");
+        const auto run = [&](bool on) {
+            const char* value = on ? "1" : "0";
+            ScopedEnv mix("VESPERFORGE_INKLING2_FUSED_BAR_NORM", value);
+            ScopedEnv pack("VESPERFORGE_INKLING2_PACKED_DYNAMIC", value);
+            ScopedEnv prep("VESPERFORGE_INKLING2_FUSED_SCONV_PREP", value);
+            Inkling2Session a(cfg), b(cfg);
+            std::vector<int32_t> prompt(40);
+            for (int i = 0; i < 40; ++i) prompt[static_cast<size_t>(i)] = (i * 37 + 5) % 120;
+            const std::span<const int32_t> tokens(prompt);
+            (void)forward_prefill(model, a, tokens.first(20), vf::precision::exact, false, 20, false);
+            std::vector<Array> out{forward_prefill(model, a, tokens.last(20), vf::precision::exact, false),
+                                   forward_prefill(model, b, tokens.first(5), vf::precision::exact, false)};
+            std::vector<Inkling2Session*> batch{&a, &b};
+            for (int step = 0; step < 2; ++step) {
+                out.push_back(forward_decode_batch(model, batch, std::vector<int32_t>{13 + step, 27 + step},
+                                                   vf::precision::exact));
+            }
+            mx::eval(out);
+            return out;
+        };
+        const auto ref = run(false);
+        check(block_attn_res_multi_rms_norm_calls == mixes && packed_dynamic_projection_calls == joins &&
+                  sconv_kv_prep_calls.load(std::memory_order_relaxed) == preps,
+              "environment controls must select the separate kernels");
+        const auto got = run(true);
+        check(block_attn_res_multi_rms_norm_calls > mixes && packed_dynamic_projection_calls > joins &&
+                  sconv_kv_prep_calls.load(std::memory_order_relaxed) >= preps + 2,
+              "production global visits must use the joined kernels");
+        all_equal(got, ref, "production global visits 0-ULP mismatch");
+    }
+    std::cout << "PASS: global visit mix, packed projection and K/V preparation 0-ULP\n";
+}
+
+void benchmark_global_visit() {
+    // Six block states at d=4096 bound the kernel. Two to five states at d=2304 are the
+    // global visits without messages in one Inkling-2-Mini pass.
+    for (int d : {4096, 2304}) {
+        const std::vector<int> counts = d == 4096 ? std::vector<int>{6} : std::vector<int>{2, 3, 4, 5};
+        for (int rows : {1, 8, 2048}) {
+            const int sites = rows == 2048 ? 1 : 8;
+            std::vector<Array> blocks;
+            for (int i = 0; i < 6; ++i) blocks.push_back(sample({rows, d}, 4000 + i, mx::float32));
+            std::vector<Array> norms;
+            for (int i = 0; i < 3; ++i) norms.push_back(sample({d}, 4010 + i) + Array(1.0f, mx::bfloat16));
+            const Array queries = sample({3, d}, 4020, mx::float32);
+            mx::eval(blocks);
+            mx::eval(norms);
+            mx::eval(queries);
+            const std::string shape = "_r" + std::to_string(rows) + "_d" + std::to_string(d);
+            const auto mix = [&](bool fused) {
+                std::vector<Array> out;
+                for (int site = 0; site < sites; ++site) {
+                    for (int m : counts) {
+                        const auto states = std::span<const Array>(blocks).first(static_cast<size_t>(m));
+                        for (auto& part : global_mix(states, queries, norms, fused)) out.push_back(std::move(part));
+                    }
+                }
+                return out;
+            };
+            const auto report = [](const std::string& name, const auto& old, const auto& fused) {
+                abba(name.c_str(), old, fused);
+                std::cout << name << " old_peak_MiB=" << transient_peak(old) / 1048576.0
+                          << " new_peak_MiB=" << transient_peak(fused) / 1048576.0 << "\n";
+            };
+            report("multi_rms_norm_q3" + shape, [&] { return mix(false); }, [&] { return mix(true); });
+            if (rows == 2048) {
+                // A final visit without a Q tail used to mix Q and drop it.
+                const auto states = std::span<const Array>(blocks).first(static_cast<size_t>(counts.back()));
+                const auto kv_norms = std::span<const Array>(norms).last(2);
+                report("multi_rms_norm_no_q_tail" + shape, [&] {
+                    auto parts = block_attn_res_multi_metal(states, queries, 1e-6f);
+                    return std::vector<Array>{rms_norm_v2(parts[1], norms[1], 1e-6f),
+                                              rms_norm_v2(parts[2], norms[2], 1e-6f)};
+                }, [&] { return global_mix(states, mx::slice(queries, {1, 0}, {3, d}), kv_norms, true); });
+            }
+            for (int kv_heads : {4, 8}) {
+                std::vector<GlobalPrepInputs> layers;
+                for (int site = 0; site < sites; ++site) layers.emplace_back(rows, d, kv_heads, 4100 + 100 * site);
+                const auto run = [&](bool packed, bool fused) {
+                    std::vector<Array> out;
+                    for (const auto& layer : layers) {
+                        for (auto& part : layer.run(packed, fused)) out.push_back(std::move(part));
+                    }
+                    return out;
+                };
+                const std::string suffix = "_kv" + std::to_string(kv_heads * 128) + shape;
+                if (rows <= 32) {
+                    report("global_packed_dynamic" + suffix, [&] { return run(false, true); },
+                           [&] { return run(true, true); });
+                }
+                report("global_kv_prep" + suffix, [&] { return run(false, false); }, [&] { return run(true, true); });
+            }
+        }
+    }
+}
+
 void benchmark() {
     {
         constexpr int d = 2304;
@@ -2011,11 +2377,15 @@ int main(int argc, char** argv) {
         test_bar_norm_and_mc_triple_zero_ulp();
         test_sconv_qkv_r_prep_zero_ulp();
         test_gate_attn_lanes_and_sconv_f32_zero_ulp();
+        test_global_visit_zero_ulp();
         test_moe_reduction();
         const bool bench = argc > 1 && std::string_view(argv[1]) == "--bench";
         test_packed_consumers(bench);
         std::cout << "PASS: Inkling 2 packed storage, residual, QKVR, SConv, and MoE parity\n";
-        if (bench) benchmark();
+        if (bench) {
+            benchmark_global_visit();
+            benchmark();
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";
         return 1;
