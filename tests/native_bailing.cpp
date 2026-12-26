@@ -5622,17 +5622,121 @@ void test_affine_decode_moe_qualification() {
                     } else if (gate == 6) {
                         expected = rows == 8 || rows == 16 || rows >= (air ? 24 : 17);
                     } else {
-                        expected = affine_decode_moe_qualified(d, i, rows, gate);
+                        switch (gate) {
+                            case 2: expected = rows >= 2; break;
+                            case 3:
+                                expected = air ? (rows >= 1 && (rows <= 8 || rows == 128))
+                                               : (rows == 1 || rows >= 32);
+                                break;
+                            case 4: expected = rows >= (air ? 16 : 2); break;
+                            case 8: expected = rows >= (air ? 64 : 16); break;
+                        }
                     }
                 }
                 check(affine_decode_moe_qualified(d, i, rows, gate, up, down) == expected,
                       "affine decode changed a row qualification D=" + std::to_string(d) +
                       " M=" + std::to_string(rows) + " bits=" + std::to_string(gate) +
                       "/" + std::to_string(up) + "/" + std::to_string(down));
+                if (expected) {
+                    check(affine_decode_bank_qualified(d, i, rows, 64, gate, up, down),
+                          "request dispatch must retain every qualified group-64 width");
+                }
             }
         }
     }
     std::cout << "PASS test_affine_decode_moe_qualification\n";
+}
+
+void test_affine_decode_measured_banks() {
+    if (mx::default_device() != mx::Device::gpu || glm_prefill_moe::gpu_cores() != 20) return;
+    check(!affine_decode_bank_qualified(2560, 768, 3, 32, 4, 4, 6) &&
+          !affine_decode_bank_qualified(2560, 768, 1, 32, 4, 3, 6) &&
+          !affine_decode_bank_qualified(2560, 768, 1, 16, 4, 4, 6),
+          "affine decode must reject unmeasured rows and bank layouts");
+    check(!affine_decode_bank_qualified(4096, 1280, 4, 32, 3, 3, 4) &&
+          !affine_decode_bank_qualified(2560, 768, 16, 64, 5, 5, 5) &&
+          !affine_decode_bank_qualified(2560, 768, 255, 128, 2, 2, 4),
+          "affine decode must reject widths that failed timing qualification");
+    ScopedEnv decode("VESPERFORGE_BAILING_AFFINE_DECODE_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    fused.set("1");
+    constexpr int experts = 512, topk = 8;
+    const auto bank = [](int out, int in, int bits, int group, unsigned seed) {
+        auto w = mx::random::bits({experts, out, in * bits / 32}, mx::random::key(seed));
+        const float levels = (1 << bits) - 1;
+        const float scale = 13.0f / (std::sqrt(float(in)) * levels);
+        auto s = mx::random::uniform(0.5f * scale, 1.5f * scale, {experts, out, in / group},
+                                     mx::bfloat16, mx::random::key(seed + 1));
+        auto b = mx::astype(s * (-0.5f * levels), mx::bfloat16);
+        mx::eval(w, s, b);
+        return ExpertBank3D::make_affine(w, s, b, bits, group);
+    };
+    const auto dispatches = [] {
+        return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
+    };
+
+    for (const auto& [d, group, bits, down_bits, widths] : affine_decode_measured_banks) {
+        const int i = d == 2560 ? 768 : 1280;
+        MoeLayerWeights w;
+        w.gate_bank = bank(i, d, bits, group, 17);
+        w.up_bank = bank(i, d, bits, group, 21);
+        w.down_bank = bank(d, i, down_bits, group, 25);
+        mx::synchronize();
+        for (const int rows : widths) {
+            const auto shape = " D=" + std::to_string(d) + " M=" + std::to_string(rows) +
+                " group=" + std::to_string(group) + " bits=" + std::to_string(bits) +
+                "/" + std::to_string(down_bits);
+            const auto padded = mx::random::uniform(-1.0f, 1.0f, {2 + rows * d},
+                                                    mx::bfloat16, mx::random::key(172));
+            const auto x = mx::reshape(mx::slice(padded, {2}, {2 + rows * d}), {rows, d});
+            std::vector<uint32_t> routes(rows * topk);
+            for (int row = 0; row < rows; ++row) {
+                for (int pick = 0; pick < topk; ++pick) {
+                    routes[row * topk + pick] = (7 * row + 13 * pick + row / 17) % experts;
+                }
+            }
+            const Array ids(routes.data(), {rows, topk}, mx::uint32);
+            mx::eval(x, ids);
+            check(x.offset() == 4 && x.flags().row_contiguous,
+                  "affine decode requires a four-byte-offset input" + shape);
+            const auto before = dispatches();
+            decode.set("0");
+            const auto stock = moe_expert_project(x, w, ids, 4.0f);
+            decode.set("1");
+            const auto actual = moe_expert_project(x, w, ids, 4.0f);
+            check(bits_equal(actual, stock) && dispatches() == before + 1,
+                  "qualified affine decode must dispatch and match stock at 0 ULP" + shape);
+            check(!affine_decode_moe(x, w.gate_bank, w.up_bank, w.down_bank, ids, 4.0f),
+                  "new affine decode widths must stay out of prewarm" + shape);
+
+            if (rows >= 4) {
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                const float inf = std::numeric_limits<float>::infinity();
+                const auto poisoned = mx::concatenate(
+                    {mx::full({1, d}, nan, mx::bfloat16), mx::full({1, d}, inf, mx::bfloat16),
+                     mx::full({1, d}, -inf, mx::bfloat16), mx::slice(x, {3, 0}, {rows, d})}, 0);
+                const auto result = moe_expert_project(poisoned, w, ids, 4.0f);
+                check(mx::all(mx::logical_not(mx::isfinite(mx::slice(result, {0, 0, 0}, {3, topk, d})))).item<bool>() &&
+                      bits_equal(mx::slice(result, {3, 0, 0}, {rows, topk, d}),
+                                 mx::slice(actual, {3, 0, 0}, {rows, topk, d})),
+                      "affine decode must isolate non-finite input rows" + shape);
+            }
+
+            if (rows == *widths.begin()) {
+                auto mismatch = w;
+                mismatch.down_bank = bank(d, i, down_bits, group == 64 ? 32 : 64, 25);
+                const auto mismatch_before = dispatches();
+                const auto fallback = moe_expert_project(x, mismatch, ids, 4.0f);
+                decode.set("0");
+                const auto reference = moe_expert_project(x, mismatch, ids, 4.0f);
+                check(bits_equal(fallback, reference) && dispatches() == mismatch_before,
+                      "different affine group sizes must use stock projection" + shape);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::cout << "PASS test_affine_decode_measured_banks\n";
 }
 
 void test_affine_seg_moe_qualification() {
@@ -6457,6 +6561,7 @@ int main(int argc, char** argv) {
     test_affine_mixed_moe();
     test_affine_decode_moe();
     test_affine_decode_moe_qualification();
+    test_affine_decode_measured_banks();
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";

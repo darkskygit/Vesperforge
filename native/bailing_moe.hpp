@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -583,7 +584,8 @@ if constexpr (MODE == 0) {
 }
 )metal", std::string(ds::kMoeQuantHeader) + ds::kPackedQuantHeader +
              bailing_sigmoid_source + bailing_affine_decode_header);
-    constexpr int sg = 4, rps = 2, topk = 8, gs = 64;
+    constexpr int sg = 4, rps = 2, topk = 8;
+    const int gs = gate.group_size;
     // The qualified mixed Q3/Q2 pair uses the same 16 values per lane as Q2 and Q3 alone.
     const int d = x.shape(1), i = gate.out_dim, bits = gate.bits;
     const int slots = mode == 0 ? topk : table.shape(0);
@@ -642,21 +644,90 @@ inline bool affine_decode_moe_qualified(int d, int i, int rows,
     return false;
 }
 
+struct AffineDecodeBank {
+    int hidden, group, gate_bits, down_bits;
+    std::initializer_list<int> rows;
+};
+
+// Each row count passed 0 ULP and both timing orders on a 20-core GPU.
+inline constexpr AffineDecodeBank affine_decode_measured_banks[] = {
+    {2560, 32, 2, 2, {1, 4, 16, 17, 128, 129, 192, 255}},
+    {2560, 32, 2, 4, {2, 4, 65, 128, 129, 192, 255}},
+    {2560, 32, 3, 3, {4, 128, 129, 192, 255}},
+    {2560, 32, 3, 4, {1, 2, 4, 16, 65, 128, 129, 192, 255}},
+    {2560, 32, 3, 6, {1, 2, 4, 17, 65, 128, 129, 192, 255}},
+    {2560, 32, 4, 4, {2, 65, 128, 129, 192, 255}},
+    {2560, 32, 4, 6, {1, 2, 16, 65, 128, 129, 192, 255}},
+    {2560, 32, 5, 5, {1, 8, 65, 128, 129, 192, 255}},
+    {2560, 32, 6, 6, {1, 4, 65, 128, 129, 192, 255}},
+    {2560, 64, 2, 4, {1, 4, 16, 17, 65, 128, 129, 192, 255}},
+    {2560, 64, 3, 4, {1, 2, 4, 8, 65, 128, 129, 192, 255}},
+    {2560, 64, 3, 6, {2, 4, 17, 65, 128, 129, 192, 255}},
+    {2560, 64, 4, 6, {1, 2, 4, 65, 128, 129, 192, 255}},
+    {2560, 64, 5, 5, {1, 2, 4, 8, 65, 128, 129, 192, 255}},
+    {2560, 64, 5, 6, {65, 128, 129, 192, 255}},
+    {2560, 128, 2, 4, {2, 8, 16, 17, 128, 129, 192}},
+    {2560, 128, 3, 4, {2, 8, 16, 128, 129, 192, 255}},
+    {2560, 128, 3, 6, {4, 8, 16, 129, 192, 255}},
+    {2560, 128, 4, 6, {1, 4, 65, 128, 129, 192, 255}},
+    {4096, 32, 2, 2, {1, 8, 16, 17, 65, 128, 129, 192, 255}},
+    {4096, 32, 2, 4, {1, 2, 4, 8, 128, 129, 192, 255}},
+    {4096, 32, 3, 3, {128, 129, 192, 255}},
+    {4096, 32, 3, 4, {128, 129, 192, 255}},
+    {4096, 32, 3, 6, {1, 65, 128, 129, 192, 255}},
+    {4096, 32, 4, 4, {1, 2, 8, 65, 128, 129, 192, 255}},
+    {4096, 32, 4, 6, {1, 16, 17, 65, 128, 129, 192, 255}},
+    {4096, 32, 5, 5, {1, 2, 16, 65, 128, 129, 192, 255}},
+    {4096, 32, 6, 6, {16, 65, 128, 129, 192, 255}},
+    {4096, 64, 2, 4, {1, 2, 4, 8, 16, 17, 65, 128, 129, 192, 255}},
+    {4096, 64, 3, 4, {65, 128, 129, 192, 255}},
+    {4096, 64, 3, 6, {1, 65, 128, 129, 192, 255}},
+    {4096, 64, 4, 6, {1, 17, 65, 128, 129, 192, 255}},
+    {4096, 64, 5, 5, {1, 2, 65, 128, 129, 192, 255}},
+    {4096, 64, 5, 6, {2, 16, 17, 65, 128, 129, 192, 255}},
+    {4096, 128, 3, 4, {4, 65, 128, 129, 192, 255}},
+    {4096, 128, 3, 6, {1, 2, 65, 128, 129, 192, 255}},
+    {4096, 128, 4, 6, {1, 2, 4, 65, 128, 129, 192, 255}},
+};
+
+inline bool affine_decode_bank_qualified(int d, int i, int rows, int gs,
+                                        int gate_bits, int up_bits, int down_bits) {
+    if (gs == 64 && affine_decode_moe_qualified(d, i, rows, gate_bits, up_bits, down_bits)) {
+        return true;
+    }
+    if (rows < 1 || rows > 255 || gate_bits != up_bits ||
+        !((d == 2560 && i == 768) || (d == 4096 && i == 1280)) ||
+        glm_prefill_moe::gpu_cores() != 20) return false;
+    for (const auto& bank : affine_decode_measured_banks) {
+        if (bank.hidden == d && bank.group == gs &&
+            bank.gate_bits == gate_bits && bank.down_bits == down_bits) {
+            return std::ranges::find(bank.rows, rows) != bank.rows.end();
+        }
+    }
+    return false;
+}
+
 inline std::optional<Array> affine_decode_moe(const Array& x, const ExpertBank3D& gate,
                                              const ExpertBank3D& up, const ExpertBank3D& down,
-                                             const Array& ids, float limit) {
+                                             const Array& ids, float limit,
+                                             bool prewarm = true) {
     namespace ds = dsv41::moe_fused;
     namespace gp = glm_prefill_moe;
     if (!bailing_affine_decode_moe_enabled() || !bailing_fused_ops_enabled() ||
         mx::default_device() != mx::Device::gpu ||
         x.ndim() != 2 || x.dtype() != mx::bfloat16) return std::nullopt;
     const int rows = x.shape(0), d = x.shape(1), i = gate.out_dim;
-    constexpr int experts = 512, topk = 8, gs = 64;
-    if (!affine_decode_moe_qualified(d, i, rows, gate.bits, up.bits, down.bits) ||
+    constexpr int experts = 512, topk = 8;
+    const int gs = gate.group_size;
+    if (!gp::valid_group(gs) || up.group_size != gs || down.group_size != gs ||
         ids.shape() != mx::Shape{rows, topk} || ids.dtype() != mx::uint32) return std::nullopt;
+    // Keep load-time prewarm on the original group-64 routes.
+    const bool qualified = prewarm
+        ? gs == 64 && affine_decode_moe_qualified(d, i, rows, gate.bits, up.bits, down.bits)
+        : affine_decode_bank_qualified(d, i, rows, gs, gate.bits, up.bits, down.bits);
+    if (!qualified) return std::nullopt;
     const auto matches = [&](const ExpertBank3D& bank, int n, int k) {
-        return bank.format == WeightFormat::affine && bank.group_size == gs &&
-            bank.num_experts == experts && bank.in_dim == k && bank.out_dim == n &&
+        return bank.format == WeightFormat::affine && bank.num_experts == experts && bank.in_dim == k && bank.out_dim == n &&
             gp::matches({bank.weight, bank.scales, bank.biases}, experts, n, k, mx::bfloat16, gs, bank.bits);
     };
     if (!matches(gate, i, d) || !matches(up, i, d) || !matches(down, d, i)) return std::nullopt;
@@ -705,7 +776,7 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
         *inverse = mx::reshape(mx::argsort(order), ids.shape());
         return mx::reshape(mx::astype(y, mx::bfloat16), {ids.shape(0), k, down.out_dim});
     }
-    if (auto fused = affine_decode_moe(x, gate, up, down, ids, limit)) {
+    if (auto fused = affine_decode_moe(x, gate, up, down, ids, limit, /*prewarm=*/false)) {
         bailing_affine_decode_moe_dispatches.fetch_add(1, std::memory_order_relaxed);
         return std::move(*fused);
     }
