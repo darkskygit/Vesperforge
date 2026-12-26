@@ -636,8 +636,8 @@ inline auto make_moe_wsum_add_scalar_kernel(bool s_bf16) {
         {"r_down", "weights", "s_down"}, {"out"}, body);
 }
 
-inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weights,
-                                        const Array& s_down) {
+inline Array moe_weighted_sum_add_scalar_metal_kernel(const Array& r_down, const Array& weights,
+                                                      const Array& s_down) {
     const int m_rows = r_down.shape(0);
     const int d_dim = r_down.shape(2);
     if (m_rows == 0) {
@@ -651,16 +651,28 @@ inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weight
     Array r_c = mx::contiguous(r_down);
     Array w_c = mx::contiguous(weights);
     Array s_c = mx::contiguous(s_down);
-    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
     if (s_bf16) {
         static const auto kernel = make_moe_wsum_add_scalar_kernel(true);
-        bailing_moe_wsum_add_bf16_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
         return kernel({r_c, w_c, s_c}, {{m_rows, d_dim}}, {mx::bfloat16},
                       {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
     }
     static const auto kernel = make_moe_wsum_add_scalar_kernel(false);
     return kernel({r_c, w_c, s_c}, {{m_rows, d_dim}}, {mx::bfloat16},
                   {grid_x, m_rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weights,
+                                        const Array& s_down) {
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    if (m_rows == 0) {
+        return mx::zeros({0, d_dim}, mx::bfloat16);
+    }
+    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (s_down.dtype() == mx::bfloat16) {
+        bailing_moe_wsum_add_bf16_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return moe_weighted_sum_add_scalar_metal_kernel(r_down, weights, s_down);
 }
 
 inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
@@ -729,9 +741,226 @@ inline bool shared_down_native_bf16(const Array& s_act, const LinearWeight& w, b
     return false;
 }
 
-inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
-                               const BailingV3Config& config, int layer_idx,
-                               bool exact_lanes = true) {
+// Set VESPERFORGE_BAILING_MOE_WSUM_NORM_FUSED=0 to disable fused MoE weighted-sum + residual RMSNorm.
+inline bool bailing_moe_wsum_norm_fused_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_MOE_WSUM_NORM_FUSED");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t>& bailing_moe_wsum_add_res_rms_norm_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_add_res_rms_norm_dispatch_count() {
+    return bailing_moe_wsum_add_res_rms_norm_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_count() {
+    return bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline bool bailing_moe_wsum_norm_dim_supported(int d) {
+    return bailing_rms_norm_metal_dim_supported(d) || (d > 4096 && d <= 8192 && (d % 4) == 0);
+}
+
+inline auto make_moe_wsum_add_residual_rms_norm_kernel(bool s_bf16) {
+    const std::string load_s = s_bf16
+        ? "            const float4 sv = float4(*(const device packed_bfloat4*)(s_down + off));\n"
+        : "            const float4 sv = float4(*(const device packed_float4*)(s_down + off));\n";
+    const std::string body =
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(h_shape[0]);
+        const uint K = uint(r_down_shape[1]);
+        const uint D = uint(h_shape[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const size_t base = size_t(row) * size_t(D);
+        const size_t w_base = size_t(row) * size_t(K);
+        const size_t r_row_base = (size_t(row) * size_t(K)) * size_t(D);
+        float4 vals[4];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const size_t r_base = r_row_base + size_t(col);
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            float a3 = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+                const float wk = weights[w_base + size_t(k)];
+                const float4 rv = float4(*(const device packed_bfloat4*)(r_down + r_base + size_t(k) * size_t(D)));
+                a0 = (rv.x * wk) + a0;
+                a1 = (rv.y * wk) + a1;
+                a2 = (rv.z * wk) + a2;
+                a3 = (rv.w * wk) + a3;
+            }
+            const size_t off = base + size_t(col);
+)metal" +
+        load_s +
+        R"metal(            const packed_bfloat4 ffn_bf = packed_bfloat4(
+                bfloat16_t(a0 + sv.x), bfloat16_t(a1 + sv.y),
+                bfloat16_t(a2 + sv.z), bfloat16_t(a3 + sv.w));
+            const float4 hv = float4(*(const device packed_bfloat4*)(h + off));
+            const float4 fv = float4(ffn_bf);
+            const float4 s_f32 = hv + fv;
+            const packed_bfloat4 h_bf = packed_bfloat4(
+                bfloat16_t(s_f32.x), bfloat16_t(s_f32.y),
+                bfloat16_t(s_f32.z), bfloat16_t(s_f32.w));
+            *(device packed_bfloat4*)(h_out + off) = h_bf;
+            const float4 v = float4(h_bf);
+            vals[it] = v;
+            const float4 sq = v * v;
+            acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
+        }
+
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s * (1.0f / float(D)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 o = (vals[it] * inv) * wv;
+            *(device packed_bfloat4*)(norm_out + base + size_t(col)) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal";
+    return vf::metal_kernel(
+        s_bf16 ? "vf_bailing_moe_wsum_add_res_rms_norm_sbf16"
+               : "vf_bailing_moe_wsum_add_res_rms_norm",
+        {"h", "r_down", "weights", "s_down", "w", "eps_buf"},
+        {"h_out", "norm_out"}, body);
+}
+
+inline std::pair<Array, Array> moe_wsum_add_residual_rms_norm_metal_kernel(
+    const Array& h, const Array& r_down, const Array& weights,
+    const Array& s_down, const Array& norm_weight, float eps) {
+    const int rows = h.shape(0);
+    const int d = h.shape(1);
+    const int tg = bailing_rms_norm_metal_tg(d);
+    const bool s_bf16 = s_down.dtype() == mx::bfloat16;
+    Array h_c = mx::contiguous(h);
+    Array r_c = mx::contiguous(r_down);
+    Array w_c = mx::contiguous(weights);
+    Array s_c = mx::contiguous(s_down);
+    Array nw_c = mx::contiguous(norm_weight);
+    const std::array<float, 8> eps_arr{eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array eps_buf(eps_arr.data(), {8}, mx::float32);
+    if (s_bf16) {
+        static const auto kernel = make_moe_wsum_add_residual_rms_norm_kernel(true);
+        auto outs = kernel({h_c, r_c, w_c, s_c, nw_c, eps_buf}, {{rows, d}, {rows, d}},
+                           {mx::bfloat16, mx::bfloat16},
+                           {tg, rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {});
+        return {outs[0], outs[1]};
+    }
+    static const auto kernel = make_moe_wsum_add_residual_rms_norm_kernel(false);
+    auto outs = kernel({h_c, r_c, w_c, s_c, nw_c, eps_buf}, {{rows, d}, {rows, d}},
+                       {mx::bfloat16, mx::bfloat16},
+                       {tg, rows, 1}, {tg, 1, 1}, {}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+inline bool moe_wsum_add_residual_rms_norm_metal_1024_launches(bool s_bf16) {
+    if (s_bf16) {
+        static const bool launched = vf::launches("Bailing MoE wsum residual RMSNorm BF16 1024-thread", [] {
+            Array z = mx::zeros({1, 4096}, mx::bfloat16);
+            Array r = mx::zeros({1, 8, 4096}, mx::bfloat16);
+            Array w = mx::zeros({1, 8}, mx::float32);
+            auto [h, n] = moe_wsum_add_residual_rms_norm_metal_kernel(
+                z, r, w, z, mx::ones({4096}, mx::bfloat16), 1e-6f);
+            mx::eval({h, n});
+        });
+        return launched;
+    }
+    static const bool launched = vf::launches("Bailing MoE wsum residual RMSNorm 1024-thread", [] {
+        Array z = mx::zeros({1, 4096}, mx::bfloat16);
+        Array r = mx::zeros({1, 8, 4096}, mx::bfloat16);
+        Array w = mx::zeros({1, 8}, mx::float32);
+        Array s = mx::zeros({1, 4096}, mx::float32);
+        auto [h, n] = moe_wsum_add_residual_rms_norm_metal_kernel(
+            z, r, w, s, mx::ones({4096}, mx::bfloat16), 1e-6f);
+        mx::eval({h, n});
+    });
+    return launched;
+}
+
+inline std::pair<Array, Array> moe_wsum_add_residual_rms_norm_metal(
+    const Array& h, const Array& r_down, const Array& weights,
+    const Array& s_down, const Array& norm_weight, float eps) {
+    bailing_moe_wsum_add_res_rms_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (s_down.dtype() == mx::bfloat16) {
+        bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return moe_wsum_add_residual_rms_norm_metal_kernel(h, r_down, weights, s_down, norm_weight, eps);
+}
+
+// Fuses MoE weighted sum, shared expert addition, residual addition, and RMSNorm
+// into one full-width Metal kernel without materializing the [M, D] FFN tensor.
+inline std::pair<Array, Array> moe_wsum_add_residual_rms_norm(
+    const Array& h, const Array& r_down, const Array& weights,
+    const Array& s_down, const Array& norm_weight, float eps) {
+    const bool s_bf16 = s_down.dtype() == mx::bfloat16;
+    if (bailing_fused_ops_enabled() &&
+        bailing_moe_wsum_norm_fused_enabled() &&
+        (!s_bf16 || bailing_moe_fast_epilogue_enabled()) &&
+        mx::default_device() == mx::Device::gpu &&
+        h.ndim() == 2 && r_down.ndim() == 3 && weights.ndim() == 2 &&
+        s_down.ndim() == 2 && norm_weight.ndim() == 1 &&
+        h.dtype() == mx::bfloat16 && r_down.dtype() == mx::bfloat16 &&
+        weights.dtype() == mx::float32 &&
+        (s_down.dtype() == mx::float32 || s_bf16) &&
+        norm_weight.dtype() == mx::bfloat16) {
+        const int rows = h.shape(0);
+        const int k = r_down.shape(1);
+        const int d = h.shape(1);
+        if (rows > 0 && k > 1 && k <= 8 &&
+            r_down.shape(0) == rows && r_down.shape(2) == d &&
+            weights.shape(0) == rows && weights.shape(1) == k &&
+            s_down.shape(0) == rows && s_down.shape(1) == d &&
+            norm_weight.shape(0) == d &&
+            bailing_moe_wsum_norm_dim_supported(d)) {
+            const size_t w_elems = static_cast<size_t>(rows) * static_cast<size_t>(k);
+            const int tg = bailing_rms_norm_metal_tg(d);
+            if (w_elems >= 8 &&
+                (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(s_bf16))) {
+                return moe_wsum_add_residual_rms_norm_metal(h, r_down, weights, s_down, norm_weight, eps);
+            }
+        }
+    }
+    Array ffn = moe_weighted_sum_add(r_down, weights, s_down);
+    return residual_rms_norm(h, ffn, norm_weight, eps);
+}
+
+inline std::tuple<Array, Array, Array> moe_layer_epilogue_inputs(
+    const Array& x, const MoeLayerWeights& w,
+    const BailingV3Config& config, int layer_idx,
+    bool exact_lanes = true) {
     const float routed_limit = config.routed_swiglu_limit(layer_idx);
     const float shared_limit = config.shared_swiglu_limit(layer_idx);
     const bool fast_epilogue = bailing_moe_fast_epilogue_enabled();
@@ -751,7 +980,22 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
             : mx::float32;
     Array s_down = linear_project(s_act, w.shared_down, exact_lanes, shared_down_dtype);
 
-    return moe_weighted_sum_add(r_down, route.weights, s_down);
+    return {std::move(r_down), std::move(route.weights), std::move(s_down)};
+}
+
+inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
+                               const BailingV3Config& config, int layer_idx,
+                               bool exact_lanes = true) {
+    auto [r_down, weights, s_down] = moe_layer_epilogue_inputs(x, w, config, layer_idx, exact_lanes);
+    return moe_weighted_sum_add(r_down, weights, s_down);
+}
+
+inline std::pair<Array, Array> moe_layer_forward_residual_norm(
+    const Array& x, const Array& h, const MoeLayerWeights& w,
+    const Array& next_norm, const BailingV3Config& config, int layer_idx,
+    bool exact_lanes = true) {
+    auto [r_down, weights, s_down] = moe_layer_epilogue_inputs(x, w, config, layer_idx, exact_lanes);
+    return moe_wsum_add_residual_rms_norm(h, r_down, weights, s_down, next_norm, config.rms_norm_eps);
 }
 
 }  // namespace vf::bailing

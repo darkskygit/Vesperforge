@@ -2957,6 +2957,7 @@ void test_bailing_fused_ops_parity() {
             const uint64_t r0 = bailing_yarn_rope_dispatch_count();
             const uint64_t p0 = bailing_mla_flash_post_dispatch_count();
             const uint64_t e0 = bailing_moe_wsum_add_dispatch_count();
+            const uint64_t f0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
 
             BailingSession sess(cfg, LatentKvMode::bf16);
             sess.mtp_enabled = true;
@@ -2977,11 +2978,12 @@ void test_bailing_fused_ops_parity() {
             const uint64_t dr = bailing_yarn_rope_dispatch_count() - r0;
             const uint64_t dp = bailing_mla_flash_post_dispatch_count() - p0;
             const uint64_t de = bailing_moe_wsum_add_dispatch_count() - e0;
+            const uint64_t df = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - f0;
             if (expect_dispatches) {
-                check(dn > 0 && dc > 0 && dr > 0 && dp > 0 && de > 0,
-                      "full trunk fused run must dispatch all 5 fused kernel counters");
+                check(dn > 0 && dc > 0 && dr > 0 && dp > 0 && df > 0,
+                      "full trunk fused run must dispatch all fused kernel counters");
             } else {
-                check(dn == 0 && dc == 0 && dr == 0 && dp == 0 && de == 0,
+                check(dn == 0 && dc == 0 && dr == 0 && dp == 0 && de == 0 && df == 0,
                       "full trunk disabled run must dispatch 0 fused kernels");
             }
             return std::tuple{pre_logits, dec_logits, draft.draft_token, verify.emitted, sess.last_hidden()};
@@ -3010,6 +3012,7 @@ void test_bailing_fused_ops_parity() {
         const uint64_t r0 = bailing_yarn_rope_dispatch_count();
         const uint64_t p0 = bailing_mla_flash_post_dispatch_count();
         const uint64_t e0 = bailing_moe_wsum_add_dispatch_count();
+        const uint64_t f0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
 
         Array x = rand_bf16({4, 512}, rng, 1.0f);
         Array w = rand_bf16({512}, rng, 1.0f);
@@ -3026,13 +3029,15 @@ void test_bailing_fused_ops_parity() {
         Array rw = rand_f32({4, 4}, rng, 0.5f);
         Array sd = rand_f32({4, 512}, rng, 1.0f);
         Array mo = moe_weighted_sum_add(rd, rw, sd);
-        mx::eval({rn, rh, rno, sw, qr, po, mo});
+        auto [mh, mn] = moe_wsum_add_residual_rms_norm(x, rd, rw, sd, w, 1e-6f);
+        mx::eval({rn, rh, rno, sw, qr, po, mo, mh, mn});
 
         check(bailing_fused_norm_dispatch_count() == n0 &&
               bailing_clip_swiglu_dispatch_count() == c0 &&
               bailing_yarn_rope_dispatch_count() == r0 &&
               bailing_mla_flash_post_dispatch_count() == p0 &&
-              bailing_moe_wsum_add_dispatch_count() == e0,
+              bailing_moe_wsum_add_dispatch_count() == e0 &&
+              bailing_moe_wsum_add_res_rms_norm_dispatch_count() == f0,
               "CPU device must dispatch 0 fused Metal kernels");
         check(mx::all(mx::isfinite(rn)).item<bool>() &&
               mx::all(mx::isfinite(rno)).item<bool>() &&
@@ -3937,6 +3942,7 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     }
     const auto statistics = [] {
         return std::tuple{bailing_mla_kv_prep_dispatch_count(), bailing_fused_norm_dispatch_count(),
+                          bailing_moe_wsum_add_res_rms_norm_dispatch_count(),
                           bailing_mla_decode_batch_dispatch_count(),
                           bailing_mla_absorb_rows_dispatch_count(),
                           bailing_mla_absorb_lanes_dispatch_count(), bailing_kv_pack_dispatch_count(),
@@ -5481,6 +5487,279 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
     std::cout << "PASS test_cohort_prefill_mtp_batch_and_ragged_kda_checks\n";
 }
 
+void test_moe_wsum_add_residual_rms_norm_0ulp() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cout << "SKIP test_moe_wsum_add_residual_rms_norm_0ulp (no GPU)\n";
+        return;
+    }
+
+    ScopedEnv env_fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv env_wsum_norm("VESPERFORGE_BAILING_MOE_WSUM_NORM_FUSED");
+    ScopedEnv env_fast("VESPERFORGE_BAILING_MOE_FAST_EPILOGUE");
+    env_fused.set("1");
+    env_wsum_norm.set("1");
+    env_fast.set("1");
+
+    auto exact_memcmp = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+            return false;
+        }
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    std::mt19937 rng(403162);
+    constexpr float eps = 1e-6f;
+    constexpr int k_top = 8;
+
+    // 1. Matrix sweep: M in {1, 2, 4, 8, 16, 33, 256} x D in {64, 2560, 4096, 8192} x s_down in {BF16, F32}.
+    const std::array<int, 7> m_cases = {1, 2, 4, 8, 16, 33, 256};
+    const std::array<int, 4> d_cases = {64, 2560, 4096, 8192};
+    for (int d : d_cases) {
+        Array nw = rand_bf16({d}, rng, 1.0f);
+        mx::eval(nw);
+        const bool expect_hit = bailing_moe_wsum_norm_dim_supported(d);
+        for (int m : m_cases) {
+            Array h = rand_bf16({m, d}, rng, 1.5f);
+            Array r_down = rand_bf16({m, k_top, d}, rng, 1.5f);
+            Array weights = rand_f32({m, k_top}, rng, 0.5f);
+            Array s_f32 = rand_f32({m, d}, rng, 1.5f);
+            Array s_bf16 = rand_bf16({m, d}, rng, 1.5f);
+            mx::eval({h, r_down, weights, s_f32, s_bf16});
+
+            for (int s_mode = 0; s_mode < 2; ++s_mode) {
+                const bool is_bf16 = (s_mode == 1);
+                const Array& s_in = is_bf16 ? s_bf16 : s_f32;
+
+                // Stock reference (VESPERFORGE_BAILING_FUSED_OPS=0).
+                env_fused.set("0");
+                env_wsum_norm.set("1");
+                const uint64_t stock_c0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+                auto [h_stock, n_stock] = moe_wsum_add_residual_rms_norm(h, r_down, weights, s_in, nw, eps);
+                mx::eval({h_stock, n_stock});
+                check(bailing_moe_wsum_add_res_rms_norm_dispatch_count() == stock_c0,
+                      "FUSED_OPS=0 must dispatch 0 moe_wsum_add_res_rms_norm kernels");
+
+                // Unfused two-kernel reference (VESPERFORGE_BAILING_MOE_WSUM_NORM_FUSED=0).
+                env_fused.set("1");
+                env_wsum_norm.set("0");
+                const uint64_t unf_c0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+                auto [h_unf, n_unf] = moe_wsum_add_residual_rms_norm(h, r_down, weights, s_in, nw, eps);
+                mx::eval({h_unf, n_unf});
+                check(bailing_moe_wsum_add_res_rms_norm_dispatch_count() == unf_c0,
+                      "WSUM_NORM_FUSED=0 must dispatch 0 moe_wsum_add_res_rms_norm kernels");
+
+                // Fused kernel.
+                env_wsum_norm.set("1");
+                const uint64_t c0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+                const uint64_t b0 = bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_count();
+                auto [h_fus, n_fus] = moe_wsum_add_residual_rms_norm(h, r_down, weights, s_in, nw, eps);
+                mx::eval({h_fus, n_fus});
+                const uint64_t dc = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c0;
+                const uint64_t db = bailing_moe_wsum_add_res_rms_norm_bf16_dispatch_count() - b0;
+                const std::string tag = "M=" + std::to_string(m) + " D=" + std::to_string(d) +
+                                        (is_bf16 ? " s=BF16" : " s=F32");
+                check(dc == (expect_hit ? 1u : 0u), "dispatch count mismatch " + tag);
+                check(db == ((expect_hit && is_bf16) ? 1u : 0u), "bf16 dispatch count mismatch " + tag);
+                check(mx::all(mx::isfinite(h_fus)).item<bool>() &&
+                      mx::all(mx::isfinite(n_fus)).item<bool>(),
+                      "fused outputs must be finite " + tag);
+                check(exact_memcmp(h_fus, h_unf) && exact_memcmp(n_fus, n_unf),
+                      "0-ULP mismatch vs unfused " + tag);
+                check(exact_memcmp(h_fus, h_stock) && exact_memcmp(n_fus, n_stock),
+                      "0-ULP mismatch vs stock FUSED_OPS=0 " + tag);
+            }
+        }
+    }
+
+    // 2. Row isolation under qNaN / +/-Inf in h, r_down, and s_down (both BF16 and F32).
+    {
+        constexpr int m = 4;
+        constexpr int d = 4096;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+
+        std::vector<float> h_v(m * d, 0.25f);
+        std::vector<float> r_v(m * k_top * d, 0.125f);
+        std::vector<float> w_v(m * k_top, 0.25f);
+        std::vector<float> s_v(m * d, 0.5f);
+        // Poison row 1 with qNaN, +Inf, -Inf; keep rows 0, 2, 3 clean.
+        h_v[1 * d + 0] = qnan;
+        h_v[1 * d + 7] = inf;
+        r_v[(1 * k_top + 3) * d + 12] = -inf;
+        s_v[1 * d + 4095] = qnan;
+
+        Array h = mx::astype(Array(h_v.data(), {m, d}, mx::float32), mx::bfloat16);
+        Array r = mx::astype(Array(r_v.data(), {m, k_top, d}, mx::float32), mx::bfloat16);
+        Array w(w_v.data(), {m, k_top}, mx::float32);
+        Array s_f32(s_v.data(), {m, d}, mx::float32);
+        Array s_bf16 = mx::astype(s_f32, mx::bfloat16);
+        Array nw = rand_bf16({d}, rng, 1.0f);
+        mx::eval({h, r, w, s_f32, s_bf16, nw});
+
+        for (int s_mode = 0; s_mode < 2; ++s_mode) {
+            const Array& s_in = (s_mode == 1) ? s_bf16 : s_f32;
+            env_fused.set("1");
+            env_wsum_norm.set("0");
+            auto [h_ref, n_ref] = moe_wsum_add_residual_rms_norm(h, r, w, s_in, nw, eps);
+            env_wsum_norm.set("1");
+            const uint64_t c0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            auto [h_fus, n_fus] = moe_wsum_add_residual_rms_norm(h, r, w, s_in, nw, eps);
+            mx::eval({h_ref, n_ref, h_fus, n_fus});
+            check(bailing_moe_wsum_add_res_rms_norm_dispatch_count() == c0 + 1u,
+                  "NaN/Inf row isolation must dispatch fused kernel");
+            check(exact_memcmp(h_fus, h_ref) && exact_memcmp(n_fus, n_ref),
+                  "NaN/Inf row isolation 0-ULP mismatch");
+            for (int clean_row : std::array<int, 3>{0, 2, 3}) {
+                Array hr = mx::slice(h_fus, {clean_row, 0}, {clean_row + 1, d});
+                Array nr = mx::slice(n_fus, {clean_row, 0}, {clean_row + 1, d});
+                check(mx::all(mx::isfinite(hr)).item<bool>() &&
+                      mx::all(mx::isfinite(nr)).item<bool>(),
+                      "clean row must remain finite under adjacent NaN/Inf row");
+            }
+        }
+    }
+
+    // 3. Recycled qNaN-poisoned Metal buffer pool reuse and lazy non-contiguous views.
+    {
+        constexpr int m = 16;
+        constexpr int d = 4096;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        Array h = rand_bf16({m, d}, rng, 1.0f);
+        Array r = rand_bf16({m, k_top, d}, rng, 1.0f);
+        Array w = rand_f32({m, k_top}, rng, 0.4f);
+        Array s = rand_bf16({m, d}, rng, 1.0f);
+        Array nw = rand_bf16({d}, rng, 1.0f);
+        mx::eval({h, r, w, s, nw});
+
+        env_fused.set("1");
+        env_wsum_norm.set("0");
+        auto [h_ref, n_ref] = moe_wsum_add_residual_rms_norm(h, r, w, s, nw, eps);
+        mx::eval({h_ref, n_ref});
+
+        std::set<const void*> poisoned;
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            std::vector<Array> trash;
+            for (int i = 0; i < 6; ++i) {
+                trash.push_back(mx::full({m, d}, qnan, mx::bfloat16));
+            }
+            mx::eval(trash);
+            mx::synchronize();
+            for (const auto& t : trash) poisoned.insert(t.data<void>());
+        }
+
+        env_wsum_norm.set("1");
+        auto [h_fus, n_fus] = moe_wsum_add_residual_rms_norm(h, r, w, s, nw, eps);
+        mx::eval({h_fus, n_fus});
+        mx::synchronize();
+        check(poisoned.contains(h_fus.data<void>()) || poisoned.contains(n_fus.data<void>()),
+              "qNaN pool moe_wsum_add_res_rms_norm did not reuse a poisoned buffer");
+        check(exact_memcmp(h_fus, h_ref) && exact_memcmp(n_fus, n_ref),
+              "qNaN pool moe_wsum_add_res_rms_norm 0-ULP mismatch");
+
+        // Non-contiguous sliced inputs.
+        Array h_pad = mx::concatenate({mx::zeros({2, d}, mx::bfloat16), h}, 0);
+        Array h_sl = mx::slice(h_pad, {2, 0}, {2 + m, d});
+        auto [h_sl_out, n_sl_out] = moe_wsum_add_residual_rms_norm(h_sl, r, w, s, nw, eps);
+        check(exact_memcmp(h_sl_out, h_ref) && exact_memcmp(n_sl_out, n_ref),
+              "sliced input moe_wsum_add_res_rms_norm 0-ULP mismatch");
+    }
+
+    // 4. End-to-end dispatch increments & 0-ULP across prefill, decode, verify, verify_batch, draft_batch.
+    {
+        auto cfg = BailingV3Config::mini_flash();
+        cfg.num_nextn_layers = 1;
+        cfg.qk_nope_dim = 128;
+        cfg.qk_rope_dim = 64;
+        cfg.v_head_dim = 128;
+        cfg.head_dim = 128;
+        cfg.kv_lora_rank = 64;
+        cfg.num_heads = 4;
+        cfg.hidden_size = 512;
+        cfg.dense_inter_size = 512;
+        cfg.moe_inter_size = 128;
+        cfg.num_experts = 16;
+        cfg.n_group = 4;
+        cfg.topk_group = 2;
+        cfg.top_k = 8;
+        cfg.q_lora_rank = 128;
+        auto model = build_synth_model(cfg, 403999u, false);
+        std::vector<int32_t> prompt(16);
+        for (int i = 0; i < 16; ++i) prompt[static_cast<size_t>(i)] = (i * 5 + 1) % cfg.vocab_size;
+
+        auto run_all_paths = [&](const char* wsum_env, bool expect_inc) {
+            env_fused.set("1");
+            env_wsum_norm.set(wsum_env);
+            BailingSession s0(cfg, LatentKvMode::bf16);
+            BailingSession s1(cfg, LatentKvMode::bf16);
+            s0.mtp_enabled = true;
+            s1.mtp_enabled = true;
+
+            const uint64_t c_pre0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            const std::array<PrefillLane, 2> pre_lanes{{{&s0, prompt}, {&s1, prompt}}};
+            Array pre_logits = forward_prefill_cohort(model, pre_lanes, vf::precision::c_bailing_prefill, true);
+            const uint64_t d_pre = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c_pre0;
+
+            const uint64_t c_dec0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            std::vector<BailingSession*> dec_sess{&s0, &s1};
+            const std::array<int32_t, 2> dec_toks{3, 5};
+            Array dec_logits = forward_decode_batch(model, dec_sess, dec_toks, vf::precision::exact);
+            const uint64_t d_dec = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c_dec0;
+
+            const uint64_t c_dr0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            const Array lh0 = s0.last_hidden();
+            const Array lh1 = s1.last_hidden();
+            const std::array<MtpDraftLane, 2> dr_lanes{{
+                {&s0, &lh0, 7, s0.position() - 1},
+                {&s1, &lh1, 9, s1.position() - 1},
+            }};
+            auto dr_res = forward_mtp_draft_batch(model, dr_lanes, vf::precision::exact);
+            const uint64_t d_dr = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c_dr0;
+
+            const uint64_t c_vb0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            const std::array<int32_t, 2> v0{7, dr_res[0].draft_token};
+            const std::array<int32_t, 2> v1{9, dr_res[1].draft_token};
+            const std::array<PrefillLane, 2> vb_lanes{{{&s0, v0}, {&s1, v1}}};
+            auto vb_res = forward_mtp_verify_batch(model, vb_lanes, vf::precision::exact);
+            const uint64_t d_vb = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c_vb0;
+
+            // Single-lane forward_mtp_verify.
+            BailingSession s2(cfg, LatentKvMode::bf16);
+            s2.mtp_enabled = true;
+            (void)forward_prefill(model, s2, prompt, vf::precision::exact, false);
+            auto dr2 = forward_mtp_draft(model, s2, s2.last_hidden(), 11, s2.position() - 1, vf::precision::exact);
+            const uint64_t c_v0 = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            const std::array<int32_t, 2> v2{11, dr2.draft_token};
+            auto v_res = forward_mtp_verify(model, s2, v2, vf::precision::exact);
+            const uint64_t d_v = bailing_moe_wsum_add_res_rms_norm_dispatch_count() - c_v0;
+
+            if (expect_inc) {
+                check(d_pre > 0 && d_dec > 0 && d_dr > 0 && d_vb > 0 && d_v > 0,
+                      "fused moe_wsum_add_res_rms_norm must increment across prefill/decode/draft/verify");
+            } else {
+                check(d_pre == 0 && d_dec == 0 && d_dr == 0 && d_vb == 0 && d_v == 0,
+                      "WSUM_NORM_FUSED=0 must dispatch 0 fused moe_wsum_add_res_rms_norm kernels");
+            }
+            return std::tuple{pre_logits, dec_logits, dr_res[0].draft_token, dr_res[1].draft_token,
+                              vb_res[0].emitted, vb_res[1].emitted, v_res.emitted, s0.last_hidden()};
+        };
+
+        auto [pre0, dec0, dr0a, dr0b, vb0a, vb0b, v0e, lh0] = run_all_paths("0", false);
+        auto [pre1, dec1, dr1a, dr1b, vb1a, vb1b, v1e, lh1] = run_all_paths("1", true);
+        check(exact_memcmp(pre1, pre0), "all-path prefill 0-ULP mismatch");
+        check(exact_memcmp(dec1, dec0), "all-path decode 0-ULP mismatch");
+        check(exact_memcmp(lh1, lh0), "all-path last_hidden 0-ULP mismatch");
+        check(dr1a == dr0a && dr1b == dr0b && vb1a == vb0a && vb1b == vb0b && v1e == v0e,
+              "all-path MTP draft/verify token mismatch");
+    }
+
+    std::cout << "PASS test_moe_wsum_add_residual_rms_norm_0ulp\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5525,6 +5804,7 @@ int main(int argc, char** argv) {
     test_moe_fast_epilogue_and_no_raw_p_0ulp();
     test_verify_cohort_hoist_0ulp_and_counts();
     test_cohort_prefill_mtp_batch_and_ragged_kda_checks();
+    test_moe_wsum_add_residual_rms_norm_0ulp();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

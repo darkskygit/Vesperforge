@@ -979,6 +979,35 @@ void prewarm_decode(const BailingModel& model) {
                 }
             }
             if (!warmed && model.mtp) prewarm_shared(model.mtp->moe);
+
+            if (bailing_moe_wsum_norm_fused_enabled() &&
+                bailing_moe_wsum_norm_dim_supported(cfg.hidden_size) &&
+                cfg.top_k > 1 && cfg.top_k <= 8) {
+                const int tg = bailing_rms_norm_metal_tg(cfg.hidden_size);
+                const int rows = (cfg.top_k >= 8) ? 1 : (8 + cfg.top_k - 1) / cfg.top_k;
+                const Array h_z = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
+                const Array r_z = mx::zeros({rows, cfg.top_k, cfg.hidden_size}, mx::bfloat16);
+                const Array w_z = mx::zeros({rows, cfg.top_k}, mx::float32);
+                const Array nw_z = mx::ones({cfg.hidden_size}, mx::bfloat16);
+                if (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(false)) {
+                    const Array s_f32 = mx::zeros({rows, cfg.hidden_size}, mx::float32);
+                    auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
+                        h_z, r_z, w_z, s_f32, nw_z, cfg.rms_norm_eps);
+                    mx::eval({ho, no});
+                    if (model.mtp) {
+                        mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, s_f32));
+                    }
+                }
+                if (bailing_moe_fast_epilogue_enabled() &&
+                    (tg <= 512 || moe_wsum_add_residual_rms_norm_metal_1024_launches(true))) {
+                    auto [ho, no] = moe_wsum_add_residual_rms_norm_metal_kernel(
+                        h_z, r_z, w_z, h_z, nw_z, cfg.rms_norm_eps);
+                    mx::eval({ho, no});
+                    if (model.mtp) {
+                        mx::eval(moe_weighted_sum_add_scalar_metal_kernel(r_z, w_z, h_z));
+                    }
+                }
+            }
         }
 
         Array kv_a = mx::zeros({1, cfg.latent_dim()}, mx::bfloat16);
@@ -1188,13 +1217,13 @@ Array forward_prefill_multimodal(const BailingModel& model,
             }
             auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
             h = std::move(h_mid);
-            Array ffn = cfg.is_moe_layer(l)
-                ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-                : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
             const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
                 ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
                 : model.final_norm;
-            auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+            auto [h_next, u_next] = cfg.is_moe_layer(l)
+                ? moe_layer_forward_residual_norm(v, h, *lw.moe, next_norm, cfg, l, true)
+                : residual_rms_norm(h, bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true),
+                                    next_norm, cfg.rms_norm_eps);
             h = std::move(h_next);
             u = std::move(u_next);
             if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
@@ -1268,13 +1297,13 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
             : kda_layer_prefill_cohort(u, *lw.kda, lanes, ends, l, cfg, exact_lanes, pending);
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
-        Array ffn = cfg.is_moe_layer(l)
-            ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
-            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
-        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        auto [h_next, u_next] = cfg.is_moe_layer(l)
+            ? moe_layer_forward_residual_norm(v, h, *lw.moe, next_norm, cfg, l, exact_lanes)
+            : residual_rms_norm(h, bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes),
+                                next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
         if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
@@ -1372,13 +1401,13 @@ Array forward_decode_batch(const BailingModel& model,
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
 
-        Array ffn = cfg.is_moe_layer(l)
-            ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
-            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
-        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        auto [h_next, u_next] = cfg.is_moe_layer(l)
+            ? moe_layer_forward_residual_norm(v, h, *lw.moe, next_norm, cfg, l, exact_lanes)
+            : residual_rms_norm(h, bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), exact_lanes),
+                                next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
     }
@@ -1515,13 +1544,13 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
 
-        Array ffn = cfg.is_moe_layer(l)
-            ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
-        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        auto [h_next, u_next] = cfg.is_moe_layer(l)
+            ? moe_layer_forward_residual_norm(v, h, *lw.moe, next_norm, cfg, l, true)
+            : residual_rms_norm(h, bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true),
+                                next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
     }
@@ -1668,8 +1697,8 @@ std::vector<MtpDraftResult> forward_mtp_draft_batch(
     Array u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
     Array attn = mla_layer_draft_batch(u, mtp.mla, lanes, mtp_layer, cfg);
     auto [h, v] = residual_rms_norm(x, attn, mtp.post_attention_layernorm, cfg.rms_norm_eps);
-    Array ffn = moe_layer_forward(v, mtp.moe, cfg, mtp_layer, true);
-    auto [out, normed] = residual_rms_norm(h, ffn, mtp.final_layernorm, cfg.rms_norm_eps);
+    auto [out, normed] = moe_layer_forward_residual_norm(
+        v, h, mtp.moe, mtp.final_layernorm, cfg, mtp_layer, true);
     (void)out;
     Array logits = linear_project(normed, draft_head, true, mx::float32);
 
@@ -1787,13 +1816,13 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
         h = std::move(h_mid);
 
-        Array ffn = cfg.is_moe_layer(l)
-            ? moe_layer_forward(v, *lw.moe, cfg, l, true)
-            : bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true);
         const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
             ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
             : model.final_norm;
-        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        auto [h_next, u_next] = cfg.is_moe_layer(l)
+            ? moe_layer_forward_residual_norm(v, h, *lw.moe, next_norm, cfg, l, true)
+            : residual_rms_norm(h, bailing_dense_mlp_forward(v, lw, cfg.shared_swiglu_limit(l), true),
+                                next_norm, cfg.rms_norm_eps);
         h = std::move(h_next);
         u = std::move(u_next);
     }
