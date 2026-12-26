@@ -1600,13 +1600,23 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
         return compact_tail && !rotated && w2.bits == 4;
     }
     if (w13.group_size == 64) {
-        if (compact_tail && !rotated && w13.bits == w2.bits && (w2.bits == 2 || w2.bits == 3)) {
-            return true;
+        const bool same_bits = w13.bits == w2.bits;
+        const bool mixed_2_3 = w13.bits == 2 && w2.bits == 3;
+        if (compact_tail) {
+            if (rotated) {
+                if (mixed_2_3 || (same_bits &&
+                    (w2.bits == 2 || w2.bits == 4 ||
+                     (w2.bits == 3 && rows <= 224) ||
+                     (w2.bits == 5 && rows <= 192)))) {
+                    return true;
+                }
+            } else if (same_bits && (w2.bits == 2 || w2.bits == 3)) {
+                return true;
+            }
         }
-        return wide && ((w13.bits == w2.bits &&
-            (w13.bits == 2 || w13.bits == 3 || w13.bits == 4 ||
-             (!rotated && (w13.bits == 5 || w13.bits == 6 || w13.bits == 8)))) ||
-            (w13.bits == 2 && w2.bits == 3));
+        return wide && (mixed_2_3 || (same_bits &&
+            (w2.bits == 2 || w2.bits == 3 || w2.bits == 4 ||
+             (!rotated && (w2.bits == 5 || w2.bits == 6 || w2.bits == 8)))));
     }
     if (rotated) {
         return false;
@@ -1616,7 +1626,7 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
     }
     const bool shared_rows = rows == 4 || rows == 16 || rows == 32 || rows == 64 || rows == 128;
     if (w13.group_size == 32 && w13.bits == 3 && w2.bits == 4) {
-        return shared_rows || wide || (compact_tail && rows <= 192);
+        return shared_rows || compact_tail;
     }
     if (w13.bits != w2.bits) {
         return false;

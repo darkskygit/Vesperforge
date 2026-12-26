@@ -1708,8 +1708,9 @@ void run_generalized_affine_zero_ulp_suite() {
                 mx::zeros({rows, topk}, mx::uint32), mx::zeros({rows, topk}, mx::float32),
                 weights, ep, swiglu_limit);
         };
-        require_true(dispatch(255).has_value(), "qualified compact mixed-bit route must fuse");
-        require_true(!dispatch(256).has_value() && !dispatch(254).has_value() && !dispatch(8).has_value(),
+        require_true(dispatch(254).has_value() && dispatch(255).has_value(),
+                     "qualified compact mixed-bit routes must fuse");
+        require_true(!dispatch(256).has_value() && !dispatch(127).has_value() && !dispatch(8).has_value(),
                      "unqualified widths must use stock");
         const auto before = fused::calls;
         setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
@@ -1734,14 +1735,21 @@ void run_measured_extension_suite() {
     using vf::QuantMode;
     struct Bank {
         QuantMode mode;
-        int group, gate, down, last;
+        int group, gate, down;
+        bool rotated;
+        std::vector<std::pair<int, int>> bands;
     };
-    constexpr Bank banks[] = {
-        {QuantMode::mxfp4, 32, 4, 4, 255},
-        {QuantMode::affine, 64, 2, 2, 255},
-        {QuantMode::affine, 64, 3, 3, 255},
-        {QuantMode::affine, 32, 4, 6, 255},
-        {QuantMode::affine, 32, 3, 4, 192},
+    const Bank banks[] = {
+        {QuantMode::mxfp4, 32, 4, 4, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 2, 2, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 3, 3, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 32, 4, 6, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 32, 3, 4, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 2, 2, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 3, 3, true, {{129, 160}, {161, 192}, {193, 224}}},
+        {QuantMode::affine, 64, 4, 4, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 2, 3, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 5, 5, true, {{129, 160}, {161, 192}}},
     };
 
     // Compare dispatch with the prior admission table across every supported bank and width.
@@ -1770,8 +1778,11 @@ void run_measured_extension_suite() {
                 const fused::W13Layout w13{mode, gate, group};
                 for (int rows = 0; rows <= 256; ++rows) {
                     const bool added = std::ranges::any_of(banks, [&](const Bank& bank) {
-                        return !rotated && mode == bank.mode && group == bank.group && gate == bank.gate &&
-                            down == bank.down && rows >= 129 && rows <= bank.last;
+                        return rotated == bank.rotated && mode == bank.mode && group == bank.group &&
+                            gate == bank.gate && down == bank.down &&
+                            std::ranges::any_of(bank.bands, [&](const auto& band) {
+                                return rows >= band.first && rows <= band.second;
+                            });
                     });
                     require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
                                  (added || base_admitted(rows, w13, down, rotated)),
@@ -1816,29 +1827,41 @@ void run_measured_extension_suite() {
             mx::synchronize();
             mx::clear_cache();
         }
-        for (const auto& [first, last] : std::array{
-                 std::pair{129, 160}, std::pair{161, 192}, std::pair{193, 224}, std::pair{225, 255}}) {
-            if (last > bank_shape.last) break;
+        vf::oqh::Topology rotation;
+        if (bank_shape.rotated) {
+            for (const auto& [suffix, cols] : std::array{
+                     std::pair{".w1", hidden}, std::pair{".w3", hidden}, std::pair{".w2", inter}}) {
+                const std::vector<uint32_t> signs(cols / 32, 0x1837f64bu);
+                rotation.add(ep + suffix, 256, cols, signs.data(), signs.size());
+            }
+        }
+        const auto* masks = bank_shape.rotated ? rotation.find(ep) : nullptr;
+        for (const auto& [first, last] : bank_shape.bands) {
             const int middle = (first + last) / 2;
             for (const int rows : {first, middle, last}) {
                 const auto tag = "measured_extension_g" + std::to_string(group) + "_b" +
-                    std::to_string(bank_shape.gate) + "_" + std::to_string(bank_shape.down) + "_R" +
+                    std::to_string(bank_shape.gate) + "_" + std::to_string(bank_shape.down) +
+                    (bank_shape.rotated ? "_rotated_R" : "_R") +
                     std::to_string(rows);
                 const auto x = make_distinct_lanes_bf16(rows, hidden, 550 + rows);
                 const auto [ids, sw] = ds::sort_moe_routes(make_unsorted_routes(
                     rows, topk, experts, OverlapKind::partial_random, 560 + rows));
                 const auto project = [&](const array& input) {
                     const auto before = fused::w2_compact_calls;
-                    auto got = fused::project_routed(input, ids, sw, weights, ep, limit);
+                    const auto feed = masks ? vf::oqh::fwht(input, *masks->gate) : input;
+                    auto got = fused::project_routed(feed, ids, sw, weights, ep, limit,
+                                                     masks ? masks->down.get() : nullptr);
                     require_true(got.has_value() && (mxfp4 || fused::w2_compact_calls == before + 1),
                                  tag + " must use compact expert projections");
                     return *got;
                 };
-                const auto expanded = mx::expand_dims(mx::expand_dims(x, 1), 2);
+                const auto feed = masks ? vf::oqh::fwht(x, *masks->gate) : x;
+                const auto expanded = mx::expand_dims(mx::expand_dims(feed, 1), 2);
                 const auto gate = weights.expert(expanded, ids, ep + ".w1");
                 const auto up = weights.expert(expanded, ids, ep + ".w3");
                 auto act = mx::astype(mx::multiply(ds::swiglu_clamped(gate, up, limit),
                                                   mx::expand_dims(mx::expand_dims(sw, -1), -1)), mx::bfloat16);
+                if (masks) act = vf::oqh::fwht(act, *masks->down);
                 const auto ref = mx::squeeze(weights.expert(act, ids, ep + ".w2"), 2);
                 const auto got = project(x);
                 require_memcmp_bf16(ref, got, tag);
