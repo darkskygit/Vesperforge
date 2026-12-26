@@ -4,6 +4,7 @@
 #include <mlx/config.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -990,14 +991,14 @@ void prewarm_decode(const BailingModel& model) {
                         ds::w2_compact_calls = compact;
                     }
                 } restore_down_counters;
-                std::array<bool, 9> warmed_bits{};
+                std::vector<std::array<int, 3>> warmed_bits;
                 const auto warm_affine = [&](const MoeLayerWeights& w) {
-                    const int bits = w.gate_bank.bits;
-                    const int i = w.gate_bank.out_dim;
-                    // All compact row counts share a pipeline. The small table
-                    // specializes its launch by route count, so warm each eligible size.
-                    if (!affine_decode_moe_qualified(cfg.hidden_size, i, 128, bits) ||
-                        warmed_bits[bits]) return;
+                    const std::array bits{w.gate_bank.bits, w.up_bank.bits, w.down_bank.bits};
+                    if (std::ranges::find(warmed_bits, bits) != warmed_bits.end()) return;
+                    const auto qualified = [&](int rows) {
+                        return affine_decode_moe_qualified(cfg.hidden_size, w.gate_bank.out_dim, rows,
+                                                           bits[0], bits[1], bits[2]);
+                    };
                     const auto warm = [&](int rows) {
                         const Array input = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
                         const Array ids = mx::reshape(
@@ -1009,11 +1010,18 @@ void prewarm_decode(const BailingModel& model) {
                         }
                         return false;
                     };
-                    if (!warm(128)) return;
-                    for (int rows = 1; rows <= 16; ++rows) {
-                        if (affine_decode_moe_qualified(cfg.hidden_size, i, rows, bits)) warm(rows);
+                    // Compact row counts share a pipeline. Keep the existing warm size
+                    // when it qualifies and find another compact size for tail-only widths.
+                    bool warmed = qualified(128) && warm(128);
+                    if (!warmed) {
+                        for (int rows = 17; rows <= 255 && !warmed; ++rows) {
+                            if (rows != 128 && qualified(rows)) warmed = warm(rows);
+                        }
                     }
-                    warmed_bits[bits] = true;
+                    for (int rows = 1; rows <= 16; ++rows) {
+                        if (qualified(rows)) warmed = warm(rows) || warmed;
+                    }
+                    if (warmed) warmed_bits.push_back(bits);
                 };
                 for (const auto& layer : model.layers) {
                     if (layer.moe) warm_affine(*layer.moe);

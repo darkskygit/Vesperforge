@@ -5782,6 +5782,151 @@ void test_affine_seg_moe() {
     std::cout << "PASS test_affine_seg_moe\n";
 }
 
+void test_affine_mixed_moe() {
+    namespace ds = dsv41::moe_fused;
+    namespace gp = glm_prefill_moe;
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
+        gp::gpu_cores() != 20) return;
+
+    ScopedEnv decode("VESPERFORGE_BAILING_AFFINE_DECODE_MOE");
+    ScopedEnv seg("VESPERFORGE_BAILING_AFFINE_SEG_MOE");
+    ScopedEnv sorted("VESPERFORGE_BAILING_AFFINE_SORTED_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv prewarm("VESPERFORGE_SKIP_DECODE_PREWARM");
+    sorted.set("1");
+    fused.set("1");
+    prewarm.set("0");
+
+    constexpr int experts = 512, topk = 8, group = 64;
+    const auto bank = [](int out, int in, int bits, unsigned seed) {
+        const auto w = mx::random::bits({experts, out, in * bits / 32}, mx::random::key(seed));
+        const float levels = (1 << bits) - 1;
+        const float scale = 13.0f / (std::sqrt(float(in)) * levels);
+        const auto s = mx::random::uniform(0.5f * scale, 1.5f * scale, {experts, out, in / group},
+                                           mx::bfloat16, mx::random::key(seed + 1));
+        const auto b = mx::astype(s * (-0.5f * levels), mx::bfloat16);
+        mx::eval(w, s, b);
+        mx::synchronize();
+        mx::clear_cache();
+        return ExpertBank3D::make_affine(w, s, b, bits, group);
+    };
+    const auto dispatches = [] {
+        return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
+    };
+    struct Fixture {
+        int d, i, gate, up, down, tail_rows, seg_rows;
+    };
+    constexpr Fixture fixtures[] = {
+        {2560, 768, 2, 2, 3, 160, 1024},
+        {4096, 1280, 3, 2, 3, 192, 0},
+        {2560, 768, 6, 6, 6, 255, 512},
+    };
+    for (const auto& [d, i, gate, up, down, tail_rows, seg_rows] : fixtures) {
+        const MoeLayerWeights w = [&] {
+            MoeLayerWeights weights;
+            weights.gate_bank = bank(i, d, gate, 17);
+            weights.up_bank = bank(i, d, up, 21);
+            weights.down_bank = bank(d, i, down, 25);
+            return weights;
+        }();
+        if (gate == 2 && down == 3) {
+            decode.set("1");
+            BailingModel model;
+            model.config = BailingV3Config::ling32_air();
+            model.layers.resize(3);
+            model.layers[0].moe = w;
+            model.layers[0].moe->down_bank = bank(d, i, 2, 31);
+            model.layers[1].moe = w;
+            model.layers[2].moe = w;
+            pipeline_counter::install();
+            (void)pipeline_counter::take();
+            const auto count = dispatches();
+            const auto small = ds::w2_union_calls, compact = ds::w2_compact_calls;
+            prewarm_decode(model);
+            mx::synchronize();
+            const auto pipes = pipeline_counter::take();
+            check(std::ranges::any_of(pipes, [](const auto& name) {
+                return name.find("vf_dsv41_moe_w2_union_compact") != std::string::npos;
+            }), "prewarm must build the second down width for the same gate and up widths");
+            prewarm_decode(model);
+            mx::synchronize();
+            check(pipeline_counter::take().empty(), "repeated mixed-bit prewarm must reuse pipelines");
+            check(dispatches() == count && ds::w2_union_calls == small && ds::w2_compact_calls == compact,
+                  "mixed-bit prewarm must restore request counters");
+        }
+
+        for (int rows : {tail_rows, seg_rows}) {
+            if (rows == 0) continue;
+            const bool segmented = rows >= 256;
+            std::mt19937 rng(172);
+            const auto padded = rand_bf16({2 + rows * d}, rng, 1.0f);
+            const auto x = mx::reshape(mx::slice(padded, {2}, {2 + rows * d}), {rows, d});
+            std::vector<uint32_t> routes(rows * topk);
+            for (int row = 0; row < rows; ++row) {
+                for (int pick = 0; pick < topk; ++pick) {
+                    routes[row * topk + pick] = (7 * row + 13 * pick + row / 17) % experts;
+                }
+            }
+            const Array ids(routes.data(), {rows, topk}, mx::uint32);
+            mx::eval(x, ids);
+            check(x.offset() == 4 && x.flags().row_contiguous,
+                  "mixed MoE requires a real four-byte input offset");
+
+            const auto project = [&](const Array& input, bool gpu_sorted) {
+                std::optional<Array> inverse;
+                auto y = moe_expert_project(input, w, ids, 4.0f, false, &inverse);
+                check(inverse.has_value() == gpu_sorted, "mixed MoE must preserve the route layout contract");
+                if (inverse) {
+                    y = mx::take(mx::reshape(y, {rows * topk, d}), mx::reshape(*inverse, {-1}), 0);
+                    y = mx::reshape(y, {rows, topk, d});
+                }
+                return y;
+            };
+            const auto count = dispatches();
+            const auto sorts = gp::usage.route_sort_calls;
+            const auto compact = ds::w2_compact_calls;
+            decode.set("0");
+            seg.set("0");
+            const auto stock = project(x, segmented);
+            mx::eval(stock);
+            check(dispatches() == count && gp::usage.route_sort_calls == sorts &&
+                  ds::w2_compact_calls == compact, "ENV=0 must use the stock mixed MoE path");
+
+            decode.set("1");
+            seg.set("1");
+            const auto actual = project(x, segmented);
+            check(bits_equal(actual, stock), "mixed MoE four-byte-offset projection must match at 0 ULP");
+            check(dispatches() == count + !segmented && gp::usage.route_sort_calls == sorts + segmented &&
+                  ds::w2_compact_calls == compact + !segmented, "mixed MoE must use its qualified path");
+
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            const float inf = std::numeric_limits<float>::infinity();
+            const auto tail = mx::slice(x, {3, 0}, {rows, d});
+            const auto poisoned = mx::concatenate(
+                {mx::full({1, d}, nan, mx::bfloat16), mx::full({1, d}, inf, mx::bfloat16),
+                 mx::full({1, d}, -inf, mx::bfloat16), tail}, 0);
+            const auto bad = project(poisoned, segmented);
+            const auto poisoned_rows = mx::slice(bad, {0, 0, 0}, {3, topk, d});
+            check(mx::all(mx::logical_not(mx::isfinite(poisoned_rows))).item<bool>() &&
+                  bits_equal(mx::slice(bad, {3, 0, 0}, {rows, topk, d}),
+                             mx::slice(actual, {3, 0, 0}, {rows, topk, d})),
+                  "NaN and infinity must stay within their own mixed MoE token rows");
+
+            const auto before_cpu = dispatches();
+            const auto sorts_before_cpu = gp::usage.route_sort_calls;
+            const auto compact_before_cpu = ds::w2_compact_calls;
+            mx::set_default_device(mx::Device::cpu);
+            (void)project(x, false);
+            mx::set_default_device(mx::Device::gpu);
+            check(dispatches() == before_cpu && gp::usage.route_sort_calls == sorts_before_cpu &&
+                  ds::w2_compact_calls == compact_before_cpu, "CPU must fall back from mixed MoE kernels");
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::cout << "PASS test_affine_mixed_moe\n";
+}
+
 void test_affine_sorted_moe() {
     if (mx::default_device() != mx::Device::gpu) return;
     ScopedEnv sorted("VESPERFORGE_BAILING_AFFINE_SORTED_MOE");
@@ -6231,6 +6376,7 @@ int main(int argc, char** argv) {
     test_cohort_prefill_mtp_batch_and_ragged_kda_checks();
     test_moe_wsum_add_residual_rms_norm_0ulp();
     test_affine_sorted_moe();
+    test_affine_mixed_moe();
     test_affine_decode_moe();
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
