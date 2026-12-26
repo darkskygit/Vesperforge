@@ -4,7 +4,9 @@
 
 #include <cassert>
 #include <iostream>
+#include <map>
 #include <random>
+#include <set>
 #include <string_view>
 
 namespace mx = mlx::core;
@@ -399,10 +401,44 @@ int check_low_bit_decode() {
 namespace fixture = vf::flash_test;
 
 int check_union_moe() {
-    constexpr int hidden = 2048, inner = 512, experts = 16, topk = 8;
-    std::mt19937 rng(1492);
+    struct Format {
+        int hidden;
+        int bits;
+        int down_bits;
+        int group;
+        std::set<int> widths;
+        bool check_rotated;
+    };
+    std::vector<Format> formats;
     for (const auto& [bits, down_bits, group] : {
              std::tuple{2, 2, 64}, {3, 3, 64}, {4, 4, 64}, {4, 6, 32}, {8, 8, 64}}) {
+        formats.push_back({2048, bits, down_bits, group, {3, 12, 18, 36, 97}, true});
+    }
+
+    // Sample the endpoints and midpoint of every qualified band.
+    std::map<std::tuple<int, int, int, int>, std::set<int>> bands;
+    constexpr size_t legacy_route_count = 44;
+    for (size_t i = 0; i < std::size(moe::union_routes); ++i) {
+        const auto& route = moe::union_routes[i];
+        if (i >= legacy_route_count) {
+            CHECK(route.last_row <= moe::ds::kSmallMaxRows || route.first_row > moe::ds::kSmallMaxRows,
+                  "union H=%d %d+%d g%d decode=%d rows=%d..%d crosses the kernel cutoff",
+                  route.hidden, route.gate_bits, route.down_bits, route.group, route.decode,
+                  route.first_row, route.last_row);
+        }
+        auto& rows = bands[{route.hidden, route.gate_bits, route.down_bits, route.group}];
+        rows.insert({route.first_row, (route.first_row + route.last_row) / 2, route.last_row});
+    }
+    for (auto& [key, rows] : bands) {
+        const auto [hidden, bits, down_bits, group] = key;
+        formats.push_back({hidden, bits, down_bits, group, std::move(rows), false});
+    }
+
+    constexpr int experts = 16;
+    std::mt19937 rng(1492);
+    for (const auto& [hidden, bits, down_bits, group, widths, check_rotated] : formats) {
+        const int inner = hidden / 4;
+        const int topk = hidden == 2560 ? 10 : 8;
         const moe::Plan plan{
             .gate = make_projection(rng, hidden, inner, bits, group, experts),
             .up = make_projection(rng, hidden, inner, bits, group, experts),
@@ -426,7 +462,7 @@ int check_union_moe() {
         signs[0] ^= 0x01340004u;
         masks.add("model.mlp.switch_mlp.up_proj", 64, hidden, signs.data(), signs.size());
         const auto* rotation = masks.find("model.mlp.switch_mlp");
-        for (const int rows : {3, 12, 18, 36, 97}) {
+        for (const int rows : widths) {
             const auto finite = fixture::normal({rows, hidden}, rows + 1100, 0.4f);
             const auto backing = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(finite)}, 0);
             mx::eval(backing);
@@ -437,7 +473,7 @@ int check_union_moe() {
             std::vector<uint32_t> route_ids(rows * topk);
             for (int row = 0; row < rows; ++row) {
                 for (int slot = 0; slot < topk; ++slot) {
-                    route_ids[row * topk + slot] = (row + 3 * slot) % (experts - 1);
+                    route_ids[row * topk + slot] = (row + (check_rotated ? 3 : 7) * slot) % (experts - 1);
                 }
             }
             const Array ids(route_ids.data(), {rows, topk}, mx::uint32);
@@ -455,6 +491,7 @@ int check_union_moe() {
                 return mx::sum(mx::squeeze(down, -2) * mx::expand_dims(scores, -1), -2);
             };
             for (const auto* rot : {static_cast<const vf::oqh::Bank*>(nullptr), rotation}) {
+                if (rot && !check_rotated) continue;
                 const auto run = [&](const Array& x) {
                     auto g = rot ? vf::oqh::fwht(x, *rot->gate) : x;
                     const auto up = rot ? vf::oqh::fwht(x, *rot->up) : x;
@@ -466,8 +503,8 @@ int check_union_moe() {
                 const auto u = rot ? vf::oqh::fwht(input, *rot->up) : input;
                 const auto actual = run(input);
                 CHECK(comparison(actual, reference(g, u, rot ? rot->down.get() : nullptr)) == 0,
-                      "union %d+%d g%d rows=%d rotated=%d must match stock bitwise",
-                      bits, down_bits, group, rows, rot != nullptr);
+                      "union H=%d %d+%d g%d rows=%d rotated=%d must match stock bitwise",
+                      hidden, bits, down_bits, group, rows, rot != nullptr);
                 const float values[] = {std::numeric_limits<float>::quiet_NaN(),
                     std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
                 const auto poison = mx::concatenate({
