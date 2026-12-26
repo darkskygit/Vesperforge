@@ -208,14 +208,21 @@ inline std::optional<Pair> passed(int routes, int experts, Pair pair) {
     return std::nullopt;
 }
 
-// The prefill MoE runs on chunks and cohorts of 1,024 to 8,192 rows (and on longer ones that
-// keep the plans of 8,192 rows), with `top_k` routes per row. Probe every plan pair that one of
-// these row counts selects, and its stock down fallback when it fails.
+// Below four sorted routes per expert MLX selects gather_qmv, which rounds differently.
+inline constexpr bool supports_rows(int rows, int64_t routes, int experts) {
+    return rows >= 128 && experts > 0 && routes >= int64_t{4} * experts;
+}
+
+// Probe every plan pair used by eligible chunks up to 8,192 rows, and its stock down
+// fallback when it fails. Longer chunks reuse the plans of 8,192 rows.
 inline void prewarm(int experts, int top_k, Pair pair) {
-    constexpr int min_rows = 1024, max_rows = 8192;
+    constexpr int max_rows = 8192;
     std::set<decltype(pair.key())> tried;
-    for (int rows = min_rows; rows <= max_rows; ++rows) {
+    for (int rows = 128; rows <= max_rows; ++rows) {
         const int routes = rows * top_k;
+        if (!supports_rows(rows, routes, experts)) {
+            continue;
+        }
         pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
         pair.down = down_plan_for(routes, experts, pair.inner, pair.hidden);
         if (!tried.insert(pair.key()).second) {
@@ -295,7 +302,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     }
     const auto found = banks(weights, prefix, tokens.shape(1));
     const int routes = ids.shape(0);
-    if (!found || routes < 8) {
+    if (!found || !supports_rows(tokens.shape(0), routes, found->experts)) {
         return std::nullopt;
     }
     const auto pair = passed(routes, found->experts, found->pair);

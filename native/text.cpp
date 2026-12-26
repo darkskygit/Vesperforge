@@ -1318,13 +1318,12 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         ids = maps.sorted_ids;
         inverse = maps.inverse;
         const auto& row_map = maps.row_map;
-        if (model.prefill_gate_up && flash_prefill_moe::supports_rows(rows) &&
-            x.dtype() == mx::bfloat16 && shared_input) {
-            // NAX shared-tile gate/up + down (64/96/128-row schedules), then the 64-row
-            // gate/up kernel with the stock down projection.
-            const oqh::Mask* down_mask = rotation ? rotation->down.get() : nullptr;
-            routed_down = flash_prefill_seg::routed(w, routed, x_gate, ids, row_map, down_mask);
-            if (!routed_down) {
+        if (model.prefill_gate_up && x.dtype() == mx::bfloat16 && shared_input) {
+            if (flash_prefill_seg::supports_rows(rows, int64_t{rows} * k, experts)) {
+                const oqh::Mask* down_mask = rotation ? rotation->down.get() : nullptr;
+                routed_down = flash_prefill_seg::routed(w, routed, x_gate, ids, row_map, down_mask);
+            }
+            if (!routed_down && flash_prefill_moe::supports_rows(rows)) {
                 activated = flash_prefill_moe::activate(w, routed, x_gate, ids, row_map);
             }
         }

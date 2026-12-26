@@ -129,6 +129,71 @@ void k2_decode_moe(const Geo& g) {
     unsetenv("VESPERFORGE_FLASH_DECODE_MOE_VERIFY");
 }
 
+void prefill_moe_rows(const Geo& g) {
+    namespace seg = vf::flash_prefill_seg;
+    std::printf("== Prefill MoE row boundary (E %d, K %d)\n", g.experts, g.top_k);
+    vf::Model model(false, false);
+    model.top_k = g.top_k;
+    model.normalize_top_k = true;
+    moe_layer(model.weights, "layer", g, 64, 6500);
+
+    constexpr const char* mlp = "layer.mlp";
+    const std::string bank = std::string(mlp) + ".switch_mlp";
+    if (!g.a3b) {
+        const auto down = bank + ".down_proj";
+        affine(model.weights, down, {g.experts, g.hidden, g.inner}, 64, 8, 6508);
+        const std::vector<uint32_t> signs(g.inner / 32, 0x91538db7u);
+        model.weights.oqh = std::make_unique<vf::oqh::Topology>();
+        model.weights.oqh->add(down, 128, g.inner, signs.data(), signs.size());
+    }
+    const bool available = vf::flash_prefill_moe::available(g.hidden, g.inner);
+    seg::prewarm(model.weights, bank, g.hidden, g.top_k);
+    const auto probes = seg::usage.probes;
+
+    const int first_seg_row = g.a3b ? 128 : 205;
+    for (int rows : {16, 64, 127, 128, 204, 205, 256, 512, 768, 1024}) {
+        const auto x = normal({rows, g.hidden}, 6600 + rows, 1.0f);
+        model.prefill_gate_up = false;
+        const auto stock = vf::moe(model, mlp, x, nullptr);
+        mx::eval(stock);
+
+        const auto before = seg::usage.calls;
+        model.prefill_gate_up = available;
+        const auto out = vf::moe(model, mlp, x, nullptr);
+        CHECK(mismatches(out, stock) == 0, "E %d rows %d differs from stock", g.experts, rows);
+        CHECK(seg::usage.calls - before == (available && seg::requested() && rows >= first_seg_row ? 1u : 0u),
+              "E %d rows %d unexpected seg dispatch", g.experts, rows);
+    }
+
+    const auto x = normal({256, g.hidden}, 6900, 1.0f);
+    model.prefill_gate_up = false;
+    const auto stock = vf::moe(model, mlp, x, nullptr);
+    mx::eval(stock);
+    model.prefill_gate_up = available;
+    const auto before = seg::usage.calls;
+    const auto* setting = std::getenv("VESPERFORGE_FLASH_PREFILL_SEG");
+    const auto previous = setting ? std::optional<std::string>(setting) : std::nullopt;
+    setenv("VESPERFORGE_FLASH_PREFILL_SEG", "0", 1);
+    const auto disabled = vf::moe(model, mlp, x, nullptr);
+    CHECK(mismatches(disabled, stock) == 0 && seg::usage.calls == before,
+          "E %d VESPERFORGE_FLASH_PREFILL_SEG=0 must use stock MoE", g.experts);
+    if (previous) {
+        setenv("VESPERFORGE_FLASH_PREFILL_SEG", previous->c_str(), 1);
+    } else {
+        unsetenv("VESPERFORGE_FLASH_PREFILL_SEG");
+    }
+
+    mx::set_default_device(mx::Device::cpu);
+    const auto cpu = vf::moe(model, mlp, x, nullptr);
+    mx::eval(cpu);
+    model.prefill_gate_up = false;
+    const auto cpu_stock = vf::moe(model, mlp, x, nullptr);
+    CHECK(mismatches(cpu, cpu_stock) == 0 && seg::usage.calls == before,
+          "E %d CPU must use stock MoE", g.experts);
+    mx::set_default_device(mx::Device::gpu);
+    CHECK(seg::usage.probes == probes, "E %d request probed after prewarm", g.experts);
+}
+
 void k3_prefill(const Geo& g) {
     std::printf("== K3 prefill MoE, epilogue, HC bulk (H %d)\n", g.hidden);
     CHECK(vf::flash_prefill_moe::requested() ? vf::flash_prefill_moe::qualified(g.hidden, g.inner) : true,
@@ -916,6 +981,8 @@ int main(int argc, char** argv) {
             k1_router(g);
             k2_decode_moe(g);
             k3_prefill(g);
+            prefill_moe_rows(geometry("a3b"));
+            prefill_moe_rows(geometry("80b"));
             k4_gdn(g);
             k5_qsa(g);
             k6_ple(g);
