@@ -115,10 +115,22 @@ inline constexpr Plan plan_for(int routes, int experts) {
 }
 
 // These paired gate/up and down tiles are measured for the production
-// geometry on a 20-core GPU. Columns double from 256 through 8192 tokens.
+// geometry on a 20-core GPU. Power-of-two columns double from 256 through
+// 8192 tokens. Other row counts use measured routes-per-expert bands.
 inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Shape& shape, int cores) {
     if (cores != 20 || shape.hidden != 5120 || shape.inner != 2304 || shape.experts != 384 ||
-        topk != 6 || rows < 256 || rows > 8192 || !std::has_single_bit(static_cast<unsigned>(rows))) {
+        topk != 6 || rows < 256 || rows > 8192) {
+        return std::nullopt;
+    }
+    if (!std::has_single_bit(static_cast<unsigned>(rows))) {
+        const int routes = rows * topk;
+        const int experts = shape.experts;
+        const bool q2_band = shape.bits == 2 && routes >= 6 * experts && routes < 8 * experts;
+        const bool q4_band = shape.bits == 4 && routes >= 8 * experts && routes <= 12 * experts;
+        const bool q8_band = shape.bits == 8 && routes < 8 * experts;
+        if (q2_band || q4_band || q8_band) {
+            return gp::sb64;
+        }
         return std::nullopt;
     }
     using Row = std::array<std::optional<Plan>, 6>;
@@ -511,7 +523,7 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
         }
         if (d && d->second == b->shape.bits) {
             const int cores = gp::gpu_cores();
-            for (int rows = 256; rows <= 8192; rows *= 2) {
+            for (const int rows : {256, 384, 512, 768, 1024, 2048, 4096, 8192}) {
                 if (const auto tile = measured_tile(rows, 6, b->shape, cores)) {
                     (void)qualify(*tile, b->shape);
                     (void)qualify_down(*tile, {hidden, b->shape.inner, experts, d->second});

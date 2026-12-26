@@ -45,10 +45,16 @@ bool same(const Array& a, const Array& b) {
 }
 
 Array hashed_words(const mx::Shape& shape, int size, uint32_t seed) {
-    auto words = mx::arange(size, mx::uint32) + Array(seed);
-    words = mx::bitwise_xor(words, mx::right_shift(words, Array(16u))) * Array(0x7feb352du);
-    words = mx::bitwise_xor(words, mx::right_shift(words, Array(15u))) * Array(0x846ca68bu);
-    return mx::reshape(mx::bitwise_xor(words, mx::right_shift(words, Array(16u))), shape);
+    // Fill the packed bank directly so large fixtures need no temporary hash buffers.
+    Array packed(mx::allocator::malloc(static_cast<size_t>(size) * sizeof(uint32_t)), shape, mx::uint32);
+    auto* words = packed.data<uint32_t>();
+    for (int i = 0; i < size; ++i) {
+        uint32_t word = static_cast<uint32_t>(i) + seed;
+        word = (word ^ (word >> 16)) * 0x7feb352du;
+        word = (word ^ (word >> 15)) * 0x846ca68bu;
+        words[i] = word ^ (word >> 16);
+    }
+    return packed;
 }
 
 vf::Weights make_weights(int experts, int width, int expansion, int gu_bits, int down_bits) {
@@ -350,17 +356,37 @@ void check_production_widths() {
 
 void check_measured_prefill() {
     namespace gp = vf::glm_prefill_moe;
-    for (const int bits : {2, 3, 4, 8}) {
-        const seg::Shape shape{hidden, inner, production_experts, bits, 7.0f};
-        const auto first = seg::measured_tile(256, topk, shape, 20);
-        require(first == (bits == 3 ? seg::plan_for_wide() : gp::sb64),
-                "measured plan does not match the bit-width dispatch");
-        const auto long_tile = seg::measured_tile(8192, topk, shape, 20);
-        require(long_tile.has_value() == (bits == 3),
-                "long measured plan must only use the qualified bit width");
-        require(!seg::measured_tile(256, topk, shape, 19) &&
+    using Row = std::array<std::optional<seg::Plan>, 6>;
+    constexpr auto none = std::nullopt;
+    constexpr auto sb = gp::sb64;
+    constexpr seg::Plan db64{1, 64, 64, gp::seg_gx, 0};
+    constexpr auto wide = seg::plan_for_wide();
+    constexpr std::array anchors{
+        Row{sb,   db64, none, gp::seg64, none, none},
+        Row{wide, none, none, none,      none, wide},
+        Row{sb,   none, none, none,      none, none},
+        Row{sb,   sb,   none, none,      db64, none},
+    };
+    constexpr std::array widths{2, 3, 4, 8};
+    for (size_t w = 0; w < widths.size(); ++w) {
+        const seg::Shape shape{hidden, inner, production_experts, widths[w], 7.0f};
+        for (size_t a = 0; a < anchors[w].size(); ++a) {
+            require(seg::measured_tile(256 << a, topk, shape, 20) == anchors[w][a],
+                    "legacy measured tile changed");
+        }
+        for (const int rows : {257, 383, 384, 385, 511, 513, 767, 768, 769, 1023, 1536, 3072, 6144, 8191}) {
+            const bool q2_band = widths[w] == 2 && rows >= 384 && rows <= 511;
+            const bool q4_band = widths[w] == 4 && rows >= 513 && rows <= 768;
+            const bool q8_band = widths[w] == 8 && rows >= 257 && rows <= 511;
+            const std::optional<seg::Plan> expected = q2_band || q4_band || q8_band
+                ? std::optional{sb} : none;
+            require(seg::measured_tile(rows, topk, shape, 20) == expected,
+                    "continuous measured tile does not match its qualified density band");
+        }
+        require(!seg::measured_tile(384, topk, shape, 19) &&
                 !seg::measured_tile(255, topk, shape, 20) &&
-                !seg::measured_tile(256, topk - 1, shape, 20),
+                !seg::measured_tile(8193, topk, shape, 20) &&
+                !seg::measured_tile(384, topk - 1, shape, 20),
                 "unmeasured GPU or route geometry selected a measured plan");
     }
 
@@ -391,6 +417,67 @@ void check_measured_prefill() {
     mx::synchronize();
     mx::clear_cache();
     std::puts("8192-token 3-bit prefill and measured tile fallback: 0 ULP");
+}
+
+void check_production_prefill_dispatch() {
+    namespace gp = vf::glm_prefill_moe;
+    constexpr float limit = 12.0f;
+    const int cores = gp::gpu_cores();
+    for (const int bits : {2, 3, 4, 8}) {
+        const auto weights = make_weights(production_experts, hidden, inner, bits, bits);
+        const seg::Shape shape{hidden, inner, production_experts, bits, limit};
+        const seg::DownShape down{hidden, inner, production_experts, bits};
+        const auto cold_gate = seg::key(seg::plan_for(), shape);
+        const auto cold_down = seg::down_key(seg::plan_for(), down);
+        const auto before_down = seg::down_calls;
+        const auto before_sort = gp::usage.route_sort_calls;
+        setenv(env, "0", 1);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        require(!seg::requested() && !seg::verdicts().find(cold_gate) && !seg::down_verdicts().find(cold_down),
+                "disabled prewarm populated a verdict");
+        setenv(env, "1", 1);
+        mx::set_default_device(mx::Device::cpu);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        const bool cpu_untouched = !seg::requested() &&
+            !seg::verdicts().find(seg::key(seg::plan_for(), shape)) &&
+            !seg::down_verdicts().find(seg::down_key(seg::plan_for(), down));
+        mx::set_default_device(mx::Device::gpu);
+        require(cpu_untouched && !seg::verdicts().find(cold_gate) && !seg::down_verdicts().find(cold_down),
+                "CPU prewarm populated a verdict");
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        require(seg::verdicts().find(cold_gate).has_value() && seg::down_verdicts().find(cold_down).has_value() &&
+                seg::down_calls == before_down && gp::usage.route_sort_calls == before_sort,
+                "prewarm missed the default route or changed request counters");
+
+        for (const int rows : {255, 256, 257, 384, 511, 512, 513, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192}) {
+            const auto measured = seg::measured_tile(rows, topk, shape, cores);
+            if (measured) {
+                require(seg::verdicts().find(seg::key(*measured, shape)).value_or(false) &&
+                        seg::down_verdicts().find(seg::down_key(*measured, down)).value_or(false),
+                        "prewarm missed a continuous tile");
+            }
+            const auto x = tokens(rows, hidden);
+            const auto route = routing(rows, production_experts, true, 24);
+            const auto hits = seg::down_calls;
+            const auto sorts = gp::usage.route_sort_calls;
+            const auto candidate = routed(x, route, weights, limit, true);
+            const auto plan = measured.value_or(seg::plan_for(rows * topk, production_experts));
+            const bool sorted = seg::stock_uses_sorted_qmm(rows * topk, production_experts);
+            const bool expect_down = sorted && (measured || rows * topk <= plan.bm * production_experts) &&
+                seg::down_verdicts().find(seg::down_key(plan, down)).value_or(false);
+            require(seg::down_calls == hits + expect_down, "production prefill selected the wrong down route");
+            if (!sorted) {
+                require(gp::usage.route_sort_calls == sorts, "sparse prefill selected the route sort");
+            }
+            const auto after_sort = gp::usage.route_sort_calls;
+            const auto stock = routed(x, route, weights, limit, false);
+            require(seg::down_calls == hits + expect_down && gp::usage.route_sort_calls == after_sort &&
+                    same(candidate, stock), "production prefill differs from the stock control");
+            std::printf("production prefill rows=%d bits=%d measured=%d: 0 ULP\n", rows, bits, bool(measured));
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
 }
 
 void check_seg_down_guards_and_standalone() {
@@ -1025,6 +1112,7 @@ int main(int argc, char** argv) {
             check_verify_nax_routed();
             check_production_widths();
             check_wide_bits_and_tail_lane();
+            check_production_prefill_dispatch();
             check_measured_prefill();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();
