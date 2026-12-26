@@ -348,6 +348,51 @@ void check_production_widths() {
     }
 }
 
+void check_measured_prefill() {
+    namespace gp = vf::glm_prefill_moe;
+    for (const int bits : {2, 3, 4, 8}) {
+        const seg::Shape shape{hidden, inner, production_experts, bits, 7.0f};
+        const auto first = seg::measured_tile(256, topk, shape, 20);
+        require(first == (bits == 3 ? seg::plan_for_wide() : gp::sb64),
+                "measured plan does not match the bit-width dispatch");
+        const auto long_tile = seg::measured_tile(8192, topk, shape, 20);
+        require(long_tile.has_value() == (bits == 3),
+                "long measured plan must only use the qualified bit width");
+        require(!seg::measured_tile(256, topk, shape, 19) &&
+                !seg::measured_tile(255, topk, shape, 20) &&
+                !seg::measured_tile(256, topk - 1, shape, 20),
+                "unmeasured GPU or route geometry selected a measured plan");
+    }
+
+    constexpr int rows = 8192;
+    constexpr int bits = 3;
+    constexpr float limit = 7.0f;
+    const auto weights = make_weights(production_experts, hidden, inner, bits, bits);
+    const auto before_down = seg::down_calls;
+    const auto before_sort = gp::usage.route_sort_calls;
+    setenv(env, "1", 1);
+    mx::set_default_device(mx::Device::cpu);
+    const bool cpu_requested = seg::requested();
+    seg::prewarm(weights, experts_prefix, hidden, limit);
+    mx::set_default_device(mx::Device::gpu);
+    require(!cpu_requested, "CPU selected segmented MoE");
+    seg::prewarm(weights, experts_prefix, hidden, limit);
+    require(seg::down_calls == before_down && gp::usage.route_sort_calls == before_sort,
+            "prewarm changed request dispatch counters");
+
+    const auto x = tokens(rows, hidden);
+    const auto sel = routing(rows, production_experts, false, 24);
+    const auto fused = routed(x, sel, weights, limit, true);
+    const uint64_t expected_hits = gp::gpu_cores() == 20 ? 1 : 0;
+    require(seg::down_calls == before_down + expected_hits, "long prefill selected the wrong down route");
+    const auto stock = routed(x, sel, weights, limit, false);
+    require(seg::down_calls == before_down + expected_hits && same(fused, stock),
+            "long prefill differs from the stock control");
+    mx::synchronize();
+    mx::clear_cache();
+    std::puts("8192-token 3-bit prefill and measured tile fallback: 0 ULP");
+}
+
 void check_seg_down_guards_and_standalone() {
     namespace gp = vf::glm_prefill_moe;
     const auto plan = seg::plan_for();
@@ -980,6 +1025,7 @@ int main(int argc, char** argv) {
             check_verify_nax_routed();
             check_production_widths();
             check_wide_bits_and_tail_lane();
+            check_measured_prefill();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();
         }

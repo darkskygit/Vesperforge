@@ -114,6 +114,31 @@ inline constexpr Plan plan_for(int routes, int experts) {
     return routes > 32 * experts ? plan_for_wide() : plan_for_prefill();
 }
 
+// These paired gate/up and down tiles are measured for the production
+// geometry on a 20-core GPU. Columns double from 256 through 8192 tokens.
+inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Shape& shape, int cores) {
+    if (cores != 20 || shape.hidden != 5120 || shape.inner != 2304 || shape.experts != 384 ||
+        topk != 6 || rows < 256 || rows > 8192 || !std::has_single_bit(static_cast<unsigned>(rows))) {
+        return std::nullopt;
+    }
+    using Row = std::array<std::optional<Plan>, 6>;
+    constexpr auto none = std::nullopt;
+    constexpr auto sb = gp::sb64;
+    constexpr Plan db64{1, 64, 64, gp::seg_gx, 0};
+    constexpr auto wide = plan_for_wide();
+    constexpr std::array tiles{
+        Row{sb,   db64, none, gp::seg64, none, none},
+        Row{wide, none, none, none,      none, wide},
+        Row{sb,   none, none, none,      none, none},
+        Row{sb,   sb,   none, none,      db64, none},
+    };
+    if (shape.bits != 2 && shape.bits != 3 && shape.bits != 4 && shape.bits != 8) {
+        return std::nullopt;
+    }
+    return tiles[shape.bits == 8 ? 3 : shape.bits - 2]
+        [std::countr_zero(static_cast<unsigned>(rows)) - 8];
+}
+
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
                      const Array& row_w, const gp::Tiles& tiles, int bits, float limit,
                      mx::StreamOrDevice stream = {}) {
@@ -482,6 +507,15 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
             (void)qualify(plan, b->shape);
             if (d) {
                 (void)qualify_down(plan, {hidden, b->shape.inner, b->shape.experts, d->second});
+            }
+        }
+        if (d && d->second == b->shape.bits) {
+            const int cores = gp::gpu_cores();
+            for (int rows = 256; rows <= 8192; rows *= 2) {
+                if (const auto tile = measured_tile(rows, 6, b->shape, cores)) {
+                    (void)qualify(*tile, b->shape);
+                    (void)qualify_down(*tile, {hidden, b->shape.inner, experts, d->second});
+                }
             }
         }
     } else {
