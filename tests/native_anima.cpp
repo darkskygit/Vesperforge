@@ -2837,6 +2837,432 @@ void test_anima_fused_exact_gelu_0ulp_and_guards() {
     }
 }
 
+void test_anima_fused_quant_h256_0ulp_and_guards() {
+    auto make_w8a8 = [](Weights& w, const std::string& prefix, int out_n, int in_k, uint32_t seed) {
+        Array wt = mx::random::randint(-120, 121, {out_n, in_k}, mx::int8, mx::random::key(seed));
+        Array ws = mx::random::uniform(0.005f, 0.02f, {out_n}, mx::float32, mx::random::key(seed + 1));
+        const std::string cq = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+        std::vector<uint8_t> cq_bytes(cq.begin(), cq.end());
+        Array cqa(cq_bytes.data(), {static_cast<int>(cq_bytes.size())}, mx::uint8);
+        mx::eval(wt, ws, cqa);
+        w.tensors.emplace(prefix + ".weight", std::move(wt));
+        w.tensors.emplace(prefix + ".weight_scale", std::move(ws));
+        w.tensors.emplace(prefix + ".comfy_quant", std::move(cqa));
+    };
+    auto check_qx_equal = [&](const vf::image_proj::RotatedQuantActivation& a,
+                              const vf::image_proj::RotatedQuantActivation& b) -> bool {
+        if (!bit_equal_raw(a.x_q, b.x_q)) {
+            return false;
+        }
+        if (a.x_scale.shape() != b.x_scale.shape() || a.x_scale.dtype() != b.x_scale.dtype()) {
+            return false;
+        }
+        auto ac = mx::contiguous(a.x_scale);
+        auto bc = mx::contiguous(b.x_scale);
+        mx::eval(ac, bc);
+        const float* pa = ac.data<float>();
+        const float* pb = bc.data<float>();
+        for (size_t i = 0; i < ac.size(); ++i) {
+            if (std::isnan(pa[i]) && std::isnan(pb[i])) {
+                continue;
+            }
+            uint32_t ua = 0, ub = 0;
+            std::memcpy(&ua, pa + i, sizeof(uint32_t));
+            std::memcpy(&ub, pb + i, sizeof(uint32_t));
+            if (ua != ub) {
+                return false;
+            }
+        }
+        return true;
+    };
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    // 1. Exhaustive 65,536 BF16 bit-pattern 0-ULP sweep for exact_gelu_rotate_quantize_h256
+    //    and cross_attn_cast_rotate_quantize_h256.
+    {
+        std::vector<uint16_t> all_bits(65536u);
+        for (uint32_t b = 0; b < 65536u; ++b) {
+            all_bits[b] = static_cast<uint16_t>(b);
+        }
+        Array x_bf16 = mx::view(Array(all_bits.data(), {256, 256}, mx::uint16), mx::bfloat16);
+        Array x_f32 = mx::astype(x_bf16, mx::float32);
+        mx::eval(x_bf16, x_f32);
+
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+        const auto got_gelu = exact_gelu_rotate_quantize_h256(x_bf16);
+        const uint64_t dg = exact_gelu_rotate_quantize_h256_hit_count() - g0;
+
+        const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+        const auto got_cast = cross_attn_cast_rotate_quantize_h256(x_f32, mx::bfloat16);
+        const uint64_t dc = cross_attn_cast_rotate_quantize_h256_hit_count() - c0;
+
+        vf::image_proj::RotatedQuantActivation ref_gelu;
+        vf::image_proj::RotatedQuantActivation ref_cast;
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            ref_gelu = exact_gelu_rotate_quantize_h256(x_bf16);
+            ref_cast = cross_attn_cast_rotate_quantize_h256(x_f32, mx::bfloat16);
+        }
+        check(dg == 1ULL && check_qx_equal(got_gelu, ref_gelu),
+              "anima_fused_quant_exact_gelu_exhaustive_65536_bf16_0ulp");
+        check(dc == 1ULL && check_qx_equal(got_cast, ref_cast),
+              "anima_fused_quant_cross_cast_exhaustive_65536_bf16_0ulp");
+    }
+
+    // 2. Multi-width parity including 2-pass wide path (groups > 48: K = 12800).
+    {
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        for (int k : {256, 2048, 8192, 12288, 12800}) {
+            Array xb = synth_bf16({4, k}, 9600u + static_cast<uint32_t>(k), 1.5f);
+            Array xf = synth_f32({4, k}, 9700u + static_cast<uint32_t>(k), 1.5f);
+            mx::eval(xb, xf);
+
+            const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+            const auto gg = exact_gelu_rotate_quantize_h256(xb);
+            const uint64_t dg = exact_gelu_rotate_quantize_h256_hit_count() - g0;
+
+            const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+            const auto gc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+            const uint64_t dc = cross_attn_cast_rotate_quantize_h256_hit_count() - c0;
+
+            vf::image_proj::RotatedQuantActivation rg, rc;
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+                rg = exact_gelu_rotate_quantize_h256(xb);
+                rc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+            }
+            check(dg == 1ULL && check_qx_equal(gg, rg) && dc == 1ULL && check_qx_equal(gc, rc),
+                  "anima_fused_quant_multi_width_including_2p_0ulp");
+        }
+        for (int d : {256, 2048, 3072, 4096}) {
+            Array x = synth_bf16({5, d}, 9800u + static_cast<uint32_t>(d), 1.0f);
+            Array u = synth_bf16({5, d}, 9850u + static_cast<uint32_t>(d), 1.0f);
+            Array g = synth_bf16({1, d}, 9900u + static_cast<uint32_t>(d), 0.5f);
+            Array sc = synth_bf16({1, d}, 9950u + static_cast<uint32_t>(d), 0.25f);
+            Array sh = synth_bf16({1, d}, 9980u + static_cast<uint32_t>(d), 0.25f);
+            mx::eval(x, u, g, sc, sh);
+
+            const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+            const auto gl = layernorm_adaln_rotate_quantize_h256(x, sc, sh, 1e-6f, mx::bfloat16);
+            const uint64_t dl = layernorm_adaln_rotate_quantize_h256_hit_count() - l0;
+
+            const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+            const auto [gy, gr] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                x, g, u, sc, sh, 1e-6f, mx::bfloat16);
+            const uint64_t dr = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0;
+
+            vf::image_proj::RotatedQuantActivation rl, rr;
+            Array ry(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+                rl = layernorm_adaln_rotate_quantize_h256(x, sc, sh, 1e-6f, mx::bfloat16);
+                std::tie(ry, rr) = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                    x, g, u, sc, sh, 1e-6f, mx::bfloat16);
+            }
+            check(dl == 1ULL && dr == 1ULL && check_qx_equal(gl, rl) &&
+                      bit_equal_raw(gy, ry) && check_qx_equal(gr, rr),
+                  "anima_fused_quant_ln_adaln_multi_width_0ulp");
+        }
+    }
+
+    // 3. True 1D 4B offset slice (offset == 4u && ptr % 16 == 4) for all 4 kernels.
+    {
+        constexpr int rows = 4;
+        constexpr int d = 256;
+        const int total = rows * d;
+        Array base_xb = synth_bf16({2 + total}, 9501u, 1.2f);
+        Array base_ub = synth_bf16({2 + total}, 9502u, 1.2f);
+        Array base_xf = synth_f32({1 + total}, 9503u, 1.2f);
+        Array g = synth_bf16({1, d}, 9504u, 0.5f);
+        Array sc = synth_bf16({1, d}, 9505u, 0.25f);
+        Array sh = synth_bf16({1, d}, 9506u, 0.25f);
+        mx::eval(base_xb, base_ub, base_xf, g, sc, sh);
+        mx::synchronize();
+
+        Array xs_b = mx::reshape(mx::slice(base_xb, {2}, {2 + total}), {rows, d});
+        Array us_b = mx::reshape(mx::slice(base_ub, {2}, {2 + total}), {rows, d});
+        Array xs_f = mx::reshape(mx::slice(base_xf, {1}, {1 + total}), {rows, d});
+        mx::eval(xs_b, us_b, xs_f);
+        mx::synchronize();
+
+        const uintptr_t b_base = reinterpret_cast<uintptr_t>(base_xb.data<void>());
+        const uintptr_t b_ptr = reinterpret_cast<uintptr_t>(xs_b.data<void>());
+        const uintptr_t f_base = reinterpret_cast<uintptr_t>(base_xf.data<void>());
+        const uintptr_t f_ptr = reinterpret_cast<uintptr_t>(xs_f.data<void>());
+        check(xs_b.flags().row_contiguous && (b_ptr - b_base) == 4u && (b_ptr % 16u) == 4u &&
+                  xs_f.flags().row_contiguous && (f_ptr - f_base) == 4u && (f_ptr % 16u) == 4u,
+              "anima_fused_quant_1d_4b_offset_slice_geometry");
+
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+        const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+        const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+        const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+        const auto gg = exact_gelu_rotate_quantize_h256(xs_b);
+        const auto gc = cross_attn_cast_rotate_quantize_h256(xs_f, mx::bfloat16);
+        const auto gl = layernorm_adaln_rotate_quantize_h256(xs_b, sc, sh, 1e-6f, mx::bfloat16);
+        const auto [gy, gr] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+            xs_b, g, us_b, sc, sh, 1e-6f, mx::bfloat16);
+        const bool all_hit =
+            (exact_gelu_rotate_quantize_h256_hit_count() - g0 == 1ULL) &&
+            (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == 1ULL) &&
+            (layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == 1ULL) &&
+            (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == 1ULL);
+
+        vf::image_proj::RotatedQuantActivation rg, rc, rl, rr;
+        Array ry(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            rg = exact_gelu_rotate_quantize_h256(xs_b);
+            rc = cross_attn_cast_rotate_quantize_h256(xs_f, mx::bfloat16);
+            rl = layernorm_adaln_rotate_quantize_h256(xs_b, sc, sh, 1e-6f, mx::bfloat16);
+            std::tie(ry, rr) = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                xs_b, g, us_b, sc, sh, 1e-6f, mx::bfloat16);
+        }
+        check(all_hit && check_qx_equal(gg, rg) && check_qx_equal(gc, rc) &&
+                  check_qx_equal(gl, rl) && bit_equal_raw(gy, ry) && check_qx_equal(gr, rr),
+              "anima_fused_quant_1d_4b_offset_slice_0ulp");
+    }
+
+    // 4. Row-isolated qNaN / +Inf / -Inf isolation across all 4 kernels.
+    {
+        constexpr int rows = 7;
+        constexpr int d = 256;
+        std::vector<float> vf_data(static_cast<size_t>(rows * d));
+        uint32_t s = 9555u;
+        for (float& v : vf_data) {
+            s = s * 1664525u + 1013904223u;
+            v = (static_cast<float>((s >> 16) & 0xFF) / 128.0f) - 1.0f;
+        }
+        vf_data[1 * d + 5] = std::numeric_limits<float>::quiet_NaN();
+        vf_data[3 * d + 17] = std::numeric_limits<float>::infinity();
+        vf_data[5 * d + 200] = -std::numeric_limits<float>::infinity();
+        Array xf(vf_data.data(), {rows, d}, mx::float32);
+        Array xb = mx::astype(xf, mx::bfloat16);
+        Array ub = mx::zeros({rows, d}, mx::bfloat16);
+        Array g = synth_bf16({1, d}, 9556u, 0.5f);
+        Array sc = synth_bf16({1, d}, 9557u, 0.25f);
+        Array sh = synth_bf16({1, d}, 9558u, 0.25f);
+        mx::eval(xf, xb, ub, g, sc, sh);
+
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        const auto gg = exact_gelu_rotate_quantize_h256(xb);
+        const auto gc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+        const auto gl = layernorm_adaln_rotate_quantize_h256(xb, sc, sh, 1e-6f, mx::bfloat16);
+        const auto [gy, gr] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+            xb, g, ub, sc, sh, 1e-6f, mx::bfloat16);
+
+        vf::image_proj::RotatedQuantActivation rg, rc, rl, rr;
+        Array ry(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            rg = exact_gelu_rotate_quantize_h256(xb);
+            rc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+            rl = layernorm_adaln_rotate_quantize_h256(xb, sc, sh, 1e-6f, mx::bfloat16);
+            std::tie(ry, rr) = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                xb, g, ub, sc, sh, 1e-6f, mx::bfloat16);
+        }
+        auto check_isolation = [](const Array& scale_arr) -> bool {
+            auto sc_c = mx::contiguous(scale_arr);
+            mx::eval(sc_c);
+            const float* p = sc_c.data<float>();
+            for (int r = 0; r < rows; ++r) {
+                const bool expect_nan = (r == 1 || r == 3 || r == 5);
+                if (expect_nan != std::isnan(p[r])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        check(check_qx_equal(gg, rg) && check_qx_equal(gc, rc) &&
+                  check_qx_equal(gl, rl) && bit_equal_raw(gy, ry) && check_qx_equal(gr, rr) &&
+                  check_isolation(gg.x_scale) && check_isolation(gc.x_scale) &&
+                  check_isolation(gl.x_scale) && check_isolation(gr.x_scale),
+              "anima_fused_quant_row_isolated_qnan_inf_0ulp");
+    }
+
+    // 5. CPU fail-closed negative test under env=1 (0 hits, 0-ULP).
+    {
+        ScopedDev cpu(mx::Device::cpu);
+        ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+        Array xb = synth_bf16({3, 256}, 9561u, 1.0f);
+        Array ub = synth_bf16({3, 256}, 9562u, 1.0f);
+        Array xf = synth_f32({3, 256}, 9563u, 1.0f);
+        Array g = synth_bf16({1, 256}, 9564u, 0.5f);
+        Array sc = synth_bf16({1, 256}, 9565u, 0.25f);
+        Array sh = synth_bf16({1, 256}, 9566u, 0.25f);
+        mx::eval(xb, ub, xf, g, sc, sh);
+
+        const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+        const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+        const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+        const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+        const auto gg = exact_gelu_rotate_quantize_h256(xb);
+        const auto gc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+        const auto gl = layernorm_adaln_rotate_quantize_h256(xb, sc, sh, 1e-6f, mx::bfloat16);
+        const auto [gy, gr] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+            xb, g, ub, sc, sh, 1e-6f, mx::bfloat16);
+        const bool zero_hits =
+            (exact_gelu_rotate_quantize_h256_hit_count() - g0 == 0ULL) &&
+            (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == 0ULL) &&
+            (layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == 0ULL) &&
+            (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == 0ULL);
+
+        vf::image_proj::RotatedQuantActivation rg, rc, rl, rr;
+        Array ry(0.0f);
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            rg = exact_gelu_rotate_quantize_h256(xb);
+            rc = cross_attn_cast_rotate_quantize_h256(xf, mx::bfloat16);
+            rl = layernorm_adaln_rotate_quantize_h256(xb, sc, sh, 1e-6f, mx::bfloat16);
+            std::tie(ry, rr) = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                xb, g, ub, sc, sh, 1e-6f, mx::bfloat16);
+        }
+        check(zero_hits && check_qx_equal(gg, rg) && check_qx_equal(gc, rc) &&
+                  check_qx_equal(gl, rl) && bit_equal_raw(gy, ry) && check_qx_equal(gr, rr),
+              "anima_fused_quant_cpu_fail_closed_zero_hits_0ulp");
+    }
+
+    // 6. Full 2-layer W8A8 DiT block parity + hit accounting + LoRA fail-closed guard.
+    {
+        DitConfig cfg;
+        cfg.num_layers = 2;
+        cfg.hidden_size = 512;
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 1024;
+        cfg.adaln_rank = 64;
+        cfg.context_pad_len = 16;
+
+        Weights w;
+        uint32_t s = 96000u;
+        w.tensors.emplace("x_embedder.proj.1.weight", synth_bf16({cfg.hidden_size, 64}, s++));
+        w.tensors.emplace("final_layer.linear.weight", synth_bf16({64, cfg.hidden_size}, s++));
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            const std::string blk = "blocks." + std::to_string(i);
+            make_w8a8(w, blk + ".self_attn.q_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            make_w8a8(w, blk + ".self_attn.k_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            make_w8a8(w, blk + ".self_attn.v_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            make_w8a8(w, blk + ".self_attn.output_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            w.tensors.emplace(blk + ".self_attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, s++));
+            w.tensors.emplace(blk + ".self_attn.k_norm.weight", synth_norm_bf16(cfg.head_dim, s++));
+
+            make_w8a8(w, blk + ".cross_attn.q_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            make_w8a8(w, blk + ".cross_attn.output_proj", cfg.hidden_size, cfg.hidden_size, s += 3);
+            w.tensors.emplace(blk + ".cross_attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, s++));
+
+            make_w8a8(w, blk + ".mlp.layer1", cfg.ffn_size, cfg.hidden_size, s += 3);
+            make_w8a8(w, blk + ".mlp.layer2", cfg.hidden_size, cfg.ffn_size, s += 3);
+        }
+        vf::image_proj::prepare_convrot_weights(w);
+
+        CrossKvCache kv;
+        kv.valid_tokens = 6;
+        kv.pad_tokens = 10;
+        kv.use_sink = true;
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            CrossKvLayer l;
+            l.k = synth_f32({1, cfg.num_heads, 6, cfg.head_dim}, s++, 0.25f);
+            l.v = synth_f32({1, cfg.num_heads, 6, cfg.head_dim}, s++, 0.25f);
+            mx::eval(l.k, l.v);
+            kv.layers.push_back(std::move(l));
+        }
+        StepModulation mod;
+        auto mk_vec = [&]() {
+            Array v = synth_bf16({1, cfg.hidden_size}, s++, 0.15f);
+            mx::eval(v);
+            return v;
+        };
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            mod.blocks.push_back({{mk_vec(), mk_vec(), mk_vec()},
+                                  {mk_vec(), mk_vec(), mk_vec()},
+                                  {mk_vec(), mk_vec(), mk_vec()}});
+        }
+        mod.final_scale = mk_vec();
+        mod.final_shift = mk_vec();
+
+        Array latent = synth_f32({1, 16, 10, 14}, s++, 0.35f);
+        auto rope = build_3d_ntk_rope(5, 7, cfg);
+        mx::eval(latent, rope.cos, rope.sin);
+
+        Array v_fused(0.0f), v_stock(0.0f);
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+            const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+            const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+            v_fused = dit_forward_modulated(w, latent, kv, rope, mod, cfg, nullptr);
+            mx::eval(v_fused);
+            check((layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == 1ULL) &&
+                      (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == 5ULL) &&
+                      (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == 2ULL) &&
+                      (exact_gelu_rotate_quantize_h256_hit_count() - g0 == 2ULL),
+                  "anima_fused_quant_2l_w8a8_dit_exact_hit_counts");
+        }
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+            const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+            v_stock = dit_forward_modulated(w, latent, kv, rope, mod, cfg, nullptr);
+            mx::eval(v_stock);
+            check((layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == 0ULL) &&
+                      (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == 0ULL) &&
+                      (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == 0ULL) &&
+                      (exact_gelu_rotate_quantize_h256_hit_count() - g0 == 0ULL) &&
+                      bit_equal_raw(v_fused, v_stock),
+                  "anima_fused_quant_2l_w8a8_dit_env0_zero_hits_and_0ulp");
+        }
+
+        // LoRA bypass on block 0 sites forces fail-closed unfused paths on those sites at 0-ULP.
+        AnimaLoraBypasses bypasses;
+        auto add_lora = [&](const std::string& key, int out_n, int in_k) {
+            const uint32_t s_down = s++;
+            const uint32_t s_up = s++;
+            bypasses.layers[key].emplace_back(
+                synth_bf16({4, in_k}, s_down, 0.05f),
+                synth_bf16({out_n, 4}, s_up, 0.05f),
+                0.5f);
+        };
+        add_lora("blocks.0.self_attn.q_proj", cfg.hidden_size, cfg.hidden_size);
+        add_lora("blocks.0.cross_attn.q_proj", cfg.hidden_size, cfg.hidden_size);
+        add_lora("blocks.0.cross_attn.output_proj", cfg.hidden_size, cfg.hidden_size);
+        add_lora("blocks.0.mlp.layer1", cfg.ffn_size, cfg.hidden_size);
+        add_lora("blocks.0.mlp.layer2", cfg.hidden_size, cfg.ffn_size);
+
+        Array v_lora_fused(0.0f), v_lora_stock(0.0f);
+        {
+            ScopedEnvVar en("VESPERFORGE_ANIMA_FUSED_QUANT", "1");
+            const uint64_t l0 = layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t r0 = gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count();
+            const uint64_t c0 = cross_attn_cast_rotate_quantize_h256_hit_count();
+            const uint64_t g0 = exact_gelu_rotate_quantize_h256_hit_count();
+            v_lora_fused = dit_forward_modulated(w, latent, kv, rope, mod, cfg, &bypasses);
+            mx::eval(v_lora_fused);
+            check((layernorm_adaln_rotate_quantize_h256_hit_count() - l0 == 0ULL) &&
+                      (gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() - r0 == 3ULL) &&
+                      (cross_attn_cast_rotate_quantize_h256_hit_count() - c0 == 1ULL) &&
+                      (exact_gelu_rotate_quantize_h256_hit_count() - g0 == 1ULL),
+                  "anima_fused_quant_lora_fail_closed_hit_counts");
+        }
+        {
+            ScopedEnvVar dis("VESPERFORGE_ANIMA_FUSED_QUANT", "0");
+            v_lora_stock = dit_forward_modulated(w, latent, kv, rope, mod, cfg, &bypasses);
+            mx::eval(v_lora_stock);
+            check(bit_equal_raw(v_lora_fused, v_lora_stock),
+                  "anima_fused_quant_lora_fail_closed_0ulp");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2859,6 +3285,7 @@ int main() {
     test_run_handle_parity_and_cancellation();
     test_anima_fused_layernorm_adaln_0ulp_and_guards();
     test_anima_fused_exact_gelu_0ulp_and_guards();
+    test_anima_fused_quant_h256_0ulp_and_guards();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

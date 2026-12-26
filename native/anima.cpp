@@ -60,6 +60,23 @@ uint64_t layernorm_adaln_fused_hit_count() noexcept;
 uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept;
 Array exact_gelu(const Array& x);
 uint64_t exact_gelu_fused_hit_count() noexcept;
+vf::image_proj::RotatedQuantActivation exact_gelu_rotate_quantize_h256(const Array& x);
+vf::image_proj::RotatedQuantActivation layernorm_adaln_rotate_quantize_h256(
+    const Array& x, const Array& scale, const Array& shift, float eps, mx::Dtype trunk_dtype);
+std::pair<Array, vf::image_proj::RotatedQuantActivation>
+gated_residual_layernorm_adaln_rotate_quantize_h256(const Array& x,
+                                                    const Array& gate,
+                                                    const Array& update,
+                                                    const Array& scale,
+                                                    const Array& shift,
+                                                    float eps,
+                                                    mx::Dtype trunk_dtype);
+vf::image_proj::RotatedQuantActivation cross_attn_cast_rotate_quantize_h256(
+    const Array& x, mx::Dtype out_dtype);
+uint64_t exact_gelu_rotate_quantize_h256_hit_count() noexcept;
+uint64_t layernorm_adaln_rotate_quantize_h256_hit_count() noexcept;
+uint64_t gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() noexcept;
+uint64_t cross_attn_cast_rotate_quantize_h256_hit_count() noexcept;
 
 namespace {
 
@@ -77,9 +94,20 @@ bool anima_fused_gelu_enabled() noexcept {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// VESPERFORGE_ANIMA_FUSED_QUANT=0 disables fused activation, LayerNorm AdaLN,
+// and cross-attention cast Conference-4 H_256 quantization kernels for A/B runs.
+bool anima_fused_quant_enabled() noexcept {
+    const char* v = std::getenv("VESPERFORGE_ANIMA_FUSED_QUANT");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 std::atomic<uint64_t> g_anima_ln_adaln_hits{0};
 std::atomic<uint64_t> g_anima_res_ln_adaln_hits{0};
 std::atomic<uint64_t> g_anima_exact_gelu_hits{0};
+std::atomic<uint64_t> g_anima_exact_gelu_rot_quant_hits{0};
+std::atomic<uint64_t> g_anima_ln_adaln_rot_quant_hits{0};
+std::atomic<uint64_t> g_anima_res_ln_adaln_rot_quant_hits{0};
+std::atomic<uint64_t> g_anima_cross_cast_rot_quant_hits{0};
 
 bool anima_norm_width_supported(int d) noexcept {
     return d >= 256 && d <= 4096 && (d % 256 == 0);
@@ -1023,8 +1051,28 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
         h_final = layernorm_adaln_fused(
             x, modulation.final_scale, modulation.final_shift, cfg.norm_eps, trunk_dtype);
     } else {
+        auto can_skip_h1 = [&](int layer_idx) {
+            if (!anima_fused_quant_enabled()) {
+                return false;
+            }
+            const std::string p = "blocks." + std::to_string(layer_idx) + ".self_attn.";
+            return vf::image_proj::is_int8_convrot_layer(w, p + "q_proj") &&
+                   vf::image_proj::is_int8_convrot_layer(w, p + "k_proj") &&
+                   vf::image_proj::is_int8_convrot_layer(w, p + "v_proj") &&
+                   bypasses_for(bypasses, p + "q_proj").empty() &&
+                   bypasses_for(bypasses, p + "k_proj").empty() &&
+                   bypasses_for(bypasses, p + "v_proj").empty();
+        };
+
         const auto& first = modulation.blocks.front().self_attn;
-        Array h1 = layernorm_adaln_fused(x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+        Array h1(0.0f);
+        std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
+        if (can_skip_h1(0)) {
+            h1_qx = layernorm_adaln_rotate_quantize_h256(
+                x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+        } else {
+            h1 = layernorm_adaln_fused(x, first.scale, first.shift, cfg.norm_eps, trunk_dtype);
+        }
 
         std::vector<Array> prev_eval;
         for (int i = 0; i < cfg.num_layers; ++i) {
@@ -1037,22 +1085,35 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 const std::string q_key = blk + ".self_attn.q_proj";
                 const std::string k_key = blk + ".self_attn.k_proj";
                 const std::string v_key = blk + ".self_attn.v_proj";
-                std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
-                if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
-                    vf::image_proj::is_int8_convrot_layer(w, k_key) ||
-                    vf::image_proj::is_int8_convrot_layer(w, v_key)) {
-                    h1_qx = vf::image_proj::rotate_quantize_h256(h1);
+                Array q(0.0f);
+                Array k(0.0f);
+                Array v(0.0f);
+                if (h1_qx.has_value()) {
+                    q = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, q_key, trunk_dtype, {}),
+                                    {l_img, h, dh});
+                    k = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, k_key, trunk_dtype, {}),
+                                    {l_img, h, dh});
+                    v = mx::reshape(vf::image_proj::linear_w8a8(*h1_qx, w, v_key, trunk_dtype, {}),
+                                    {l_img, h, dh});
+                    h1_qx.reset();
+                } else {
+                    std::optional<vf::image_proj::RotatedQuantActivation> local_h1_qx;
+                    if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
+                        vf::image_proj::is_int8_convrot_layer(w, k_key) ||
+                        vf::image_proj::is_int8_convrot_layer(w, v_key)) {
+                        local_h1_qx = vf::image_proj::rotate_quantize_h256(h1);
+                    }
+                    const auto* h1_qx_ptr = local_h1_qx ? &*local_h1_qx : nullptr;
+                    q = mx::reshape(
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
+                        {l_img, h, dh});
+                    k = mx::reshape(
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
+                        {l_img, h, dh});
+                    v = mx::reshape(
+                        vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
+                        {l_img, h, dh});
                 }
-                const auto* h1_qx_ptr = h1_qx ? &*h1_qx : nullptr;
-                auto q = mx::reshape(
-                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
-                    {l_img, h, dh});
-                auto k = mx::reshape(
-                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
-                    {l_img, h, dh});
-                const auto v = mx::reshape(
-                    vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
-                    {l_img, h, dh});
 
                 const auto& q_norm_w = w.get(blk + ".self_attn.q_norm.weight");
                 const auto& k_norm_w = w.get(blk + ".self_attn.k_norm.weight");
@@ -1087,15 +1148,30 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
             // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
             Array ca_out(0.0f);
             {
-                auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
-                    x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
-                    cfg.norm_eps, trunk_dtype);
-                x = std::move(x_after_sa);
-                sa_out = Array(0.0f);
                 const std::string cq_key = blk + ".cross_attn.q_proj";
-                auto q = mx::reshape(
-                    vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
-                    {l_img, h, dh});
+                const bool skip_h2 =
+                    anima_fused_quant_enabled() &&
+                    vf::image_proj::is_int8_convrot_layer(w, cq_key) &&
+                    bypasses_for(bypasses, cq_key).empty();
+                Array q(0.0f);
+                if (skip_h2) {
+                    auto [x_after_sa, h2_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                        x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
+                        cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_after_sa);
+                    sa_out = Array(0.0f);
+                    q = mx::reshape(vf::image_proj::linear_w8a8(h2_qx, w, cq_key, trunk_dtype, {}),
+                                    {l_img, h, dh});
+                } else {
+                    auto [x_after_sa, h2] = gated_residual_layernorm_adaln_fused(
+                        x, mod.self_attn.gate, sa_out, mod.cross_attn.scale, mod.cross_attn.shift,
+                        cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_after_sa);
+                    sa_out = Array(0.0f);
+                    q = mx::reshape(
+                        vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
+                        {l_img, h, dh});
+                }
                 const auto& cq_norm_w = w.get(blk + ".cross_attn.q_norm.weight");
                 const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
                 Array q32(0.0f);
@@ -1110,33 +1186,78 @@ Array dit_forward_modulated(const Weights& w, const Array& latent_nchw,
                 }
                 auto attn = mx::fast::scaled_dot_product_attention(
                     q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
-                if (attn.dtype() != trunk_dtype) {
-                    attn = mx::astype(attn, trunk_dtype);
-                }
-                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
                 const std::string co_key = blk + ".cross_attn.output_proj";
-                ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+                if (anima_fused_quant_enabled() &&
+                    attn.dtype() != trunk_dtype &&
+                    vf::image_proj::is_int8_convrot_layer(w, co_key) &&
+                    bypasses_for(bypasses, co_key).empty()) {
+                    const auto attn_flat_f32 =
+                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+                    const auto co_qx = cross_attn_cast_rotate_quantize_h256(attn_flat_f32, trunk_dtype);
+                    ca_out = vf::image_proj::linear_w8a8(co_qx, w, co_key, trunk_dtype, {});
+                } else {
+                    if (attn.dtype() != trunk_dtype) {
+                        attn = mx::astype(attn, trunk_dtype);
+                    }
+                    const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+                    ca_out = vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+                }
             }
 
             // 3. Exact erf GELU FFN (zero bias) fused into next block or final norm
             {
-                auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
-                    x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
-                    cfg.norm_eps, trunk_dtype);
-                x = std::move(x_after_ca);
-                ca_out = Array(0.0f);
                 const std::string m1_key = blk + ".mlp.layer1";
                 const std::string m2_key = blk + ".mlp.layer2";
-                const auto ff_mid = exact_gelu(
-                    vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
-                const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
+                const bool skip_h3 =
+                    anima_fused_quant_enabled() &&
+                    vf::image_proj::is_int8_convrot_layer(w, m1_key) &&
+                    bypasses_for(bypasses, m1_key).empty();
+                Array m1_out(0.0f);
+                if (skip_h3) {
+                    auto [x_after_ca, h3_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                        x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
+                        cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_after_ca);
+                    ca_out = Array(0.0f);
+                    m1_out = vf::image_proj::linear_w8a8(h3_qx, w, m1_key, trunk_dtype, {});
+                } else {
+                    auto [x_after_ca, h3] = gated_residual_layernorm_adaln_fused(
+                        x, mod.cross_attn.gate, ca_out, mod.mlp.scale, mod.mlp.shift,
+                        cfg.norm_eps, trunk_dtype);
+                    x = std::move(x_after_ca);
+                    ca_out = Array(0.0f);
+                    m1_out = vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key));
+                }
+                Array ff(0.0f);
+                if (anima_fused_quant_enabled() &&
+                    vf::image_proj::is_int8_convrot_layer(w, m2_key) &&
+                    bypasses_for(bypasses, m2_key).empty()) {
+                    const auto ff_qx = exact_gelu_rotate_quantize_h256(m1_out);
+                    m1_out = Array(0.0f);
+                    ff = vf::image_proj::linear_w8a8(ff_qx, w, m2_key, trunk_dtype, {});
+                } else {
+                    const auto ff_mid = exact_gelu(m1_out);
+                    m1_out = Array(0.0f);
+                    ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
+                }
                 if (i + 1 < cfg.num_layers) {
                     const auto& next = modulation.blocks[static_cast<size_t>(i) + 1].self_attn;
-                    auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
-                        x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
-                    x = std::move(x_next);
-                    h1 = std::move(h1_next);
-                    std::vector<Array> cur_eval{x, h1};
+                    std::vector<Array> cur_eval;
+                    if (can_skip_h1(i + 1)) {
+                        auto [x_next, h1_next_qx] = gated_residual_layernorm_adaln_rotate_quantize_h256(
+                            x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
+                        x = std::move(x_next);
+                        h1 = Array(0.0f);
+                        h1_qx = std::move(h1_next_qx);
+                        cur_eval = {x, h1_qx->x_q, h1_qx->x_scale};
+                    } else {
+                        auto [x_next, h1_next] = gated_residual_layernorm_adaln_fused(
+                            x, mod.mlp.gate, ff, next.scale, next.shift, cfg.norm_eps, trunk_dtype);
+                        x = std::move(x_next);
+                        h1 = std::move(h1_next);
+                        h1_qx.reset();
+                        cur_eval = {x, h1};
+                    }
                     vf::async_eval(cur_eval);
                     if (!prev_eval.empty()) {
                         mx::eval(prev_eval);
@@ -2466,6 +2587,771 @@ uint64_t gated_residual_layernorm_adaln_fused_hit_count() noexcept {
 
 uint64_t exact_gelu_fused_hit_count() noexcept {
     return g_anima_exact_gelu_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t exact_gelu_rotate_quantize_h256_hit_count() noexcept {
+    return g_anima_exact_gelu_rot_quant_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t layernorm_adaln_rotate_quantize_h256_hit_count() noexcept {
+    return g_anima_ln_adaln_rot_quant_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t gated_residual_layernorm_adaln_rotate_quantize_h256_hit_count() noexcept {
+    return g_anima_res_ln_adaln_rot_quant_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t cross_attn_cast_rotate_quantize_h256_hit_count() noexcept {
+    return g_anima_cross_cast_rot_quant_hits.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+inline constexpr auto anima_nr8_h256_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+inline void vf_anima_h4_reg(thread float& a0, thread float& a1, thread float& a2, thread float& a3) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float s01 = a0 + a1;
+    const float s23 = a2 + a3;
+    const float sum4 = s01 + s23;
+    const float r0 = sum4 - 2.0f * a3;
+    const float r1 = sum4 - 2.0f * a2;
+    const float r2 = sum4 - 2.0f * a1;
+    const float r3 = sum4 - 2.0f * a0;
+    a0 = r0;
+    a1 = r1;
+    a2 = r2;
+    a3 = r3;
+}
+
+inline void vf_anima_h256_sg_nr8(thread float h[8], thread bool& local_nonfinite, thread float& local_amax) {
+    #pragma clang fp reassociate(off) contract(off)
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        if (!isfinite(h[i])) {
+            local_nonfinite = true;
+        }
+    }
+    // Pass 0 (stride 1): within each 4-element register group.
+    vf_anima_h4_reg(h[0], h[1], h[2], h[3]);
+    vf_anima_h4_reg(h[4], h[5], h[6], h[7]);
+
+    // Pass 1 (stride 4): pair h[k], h[k+4] with lane^1.
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) {
+        const float s01 = h[k] + h[k + 4];
+        const float sum4 = s01 + simd_shuffle_xor(s01, ushort(1u));
+        const float mate_lo = simd_shuffle_xor(h[k], ushort(1u));
+        const float mate_hi = simd_shuffle_xor(h[k + 4], ushort(1u));
+        h[k] = sum4 - 2.0f * mate_hi;
+        h[k + 4] = sum4 - 2.0f * mate_lo;
+    }
+
+    // Pass 2 (stride 16 = lane xor 2, 4, 6) and Pass 3 (stride 64 = lane xor 8, 16, 24).
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        float v = h[i];
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(2u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(4u));
+            const float opp = simd_shuffle_xor(v, ushort(6u));
+            v = sum4 - 2.0f * opp;
+        }
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(8u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(16u));
+            const float opp = simd_shuffle_xor(v, ushort(24u));
+            v = (sum4 - 2.0f * opp) * 0.0625f;
+        }
+        h[i] = v;
+        if (!isfinite(v)) {
+            local_nonfinite = true;
+        } else {
+            local_amax = fmax(local_amax, fabs(v));
+        }
+    }
+}
+)metal";
+
+inline constexpr auto anima_h256_nr8_reg_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const int groups = params[0];
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * size_t(groups) * 256ul;
+
+    threadgroup float tg_max[32];
+    float saved[ITERS][8];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t off0 = row_base + size_t(g) * 256ul + size_t(lane) * 8ul;
+            float h[8];
+#if defined(VF_ANIMA_EXACT_GELU)
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+            const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+            const float raw[8] = {
+                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+            };
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                const float x32 = raw[i];
+                const float y32 = (0.5f * x32) * (1.0f + erf(x32 * kInvSqrt2));
+                h[i] = float(bfloat16_t(y32));
+            }
+#else
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                h[i] = float(OUT_T(x[off0 + size_t(i)]));
+            }
+#endif
+            vf_anima_h256_sg_nr8(h, local_nonfinite, local_amax);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                saved[it][i] = h[i];
+            }
+        }
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float amax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int s = 0; s < SG_COUNT; ++s) {
+        amax = fmax(amax, tg_max[s]);
+    }
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    auto q_byte = [&](float v) -> int8_t {
+        const float qf = row_nonfinite ? 0.0f : clamp(rint(v * inv_scale), -127.0f, 127.0f);
+        return int8_t(int(qf));
+    };
+
+    #pragma clang loop unroll(full)
+    for (int it = 0; it < ITERS; ++it) {
+        const int g = int(sg) + it * SG_COUNT;
+        if (g < groups) {
+            const size_t off0 = row_base + size_t(g) * 256ul + size_t(lane) * 8ul;
+            *reinterpret_cast<device packed_char4*>(out_q + off0) = packed_char4(
+                q_byte(saved[it][0]), q_byte(saved[it][1]),
+                q_byte(saved[it][2]), q_byte(saved[it][3]));
+            *reinterpret_cast<device packed_char4*>(out_q + off0 + 4ul) = packed_char4(
+                q_byte(saved[it][4]), q_byte(saved[it][5]),
+                q_byte(saved[it][6]), q_byte(saved[it][7]));
+        }
+    }
+    if (tid == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+inline constexpr auto anima_h256_nr8_2p_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const int groups = params[0];
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * size_t(groups) * 256ul;
+
+    threadgroup float tg_max[16];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    for (int g = int(sg); g < groups; g += 16) {
+        const size_t off0 = row_base + size_t(g) * 256ul + size_t(lane) * 8ul;
+        float h[8];
+#if defined(VF_ANIMA_EXACT_GELU)
+        constexpr float kInvSqrt2 = 0.70710678118654752440f;
+        const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+        const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+        const float raw[8] = {
+            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+        };
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            const float x32 = raw[i];
+            const float y32 = (0.5f * x32) * (1.0f + erf(x32 * kInvSqrt2));
+            h[i] = float(bfloat16_t(y32));
+        }
+#else
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            h[i] = float(OUT_T(x[off0 + size_t(i)]));
+        }
+#endif
+        vf_anima_h256_sg_nr8(h, local_nonfinite, local_amax);
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float amax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int s = 0; s < 16; ++s) {
+        amax = fmax(amax, tg_max[s]);
+    }
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    auto q_byte = [&](float v) -> int8_t {
+        const float qf = row_nonfinite ? 0.0f : clamp(rint(v * inv_scale), -127.0f, 127.0f);
+        return int8_t(int(qf));
+    };
+
+    for (int g = int(sg); g < groups; g += 16) {
+        const size_t off0 = row_base + size_t(g) * 256ul + size_t(lane) * 8ul;
+        float h[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (!row_nonfinite) {
+#if defined(VF_ANIMA_EXACT_GELU)
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+            const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+            const float raw[8] = {
+                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+            };
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                const float x32 = raw[i];
+                const float y32 = (0.5f * x32) * (1.0f + erf(x32 * kInvSqrt2));
+                h[i] = float(bfloat16_t(y32));
+            }
+#else
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                h[i] = float(OUT_T(x[off0 + size_t(i)]));
+            }
+#endif
+            bool dummy_nf = false;
+            float dummy_amax = 0.0f;
+            vf_anima_h256_sg_nr8(h, dummy_nf, dummy_amax);
+        }
+        *reinterpret_cast<device packed_char4*>(out_q + off0) = packed_char4(
+            q_byte(h[0]), q_byte(h[1]), q_byte(h[2]), q_byte(h[3]));
+        *reinterpret_cast<device packed_char4*>(out_q + off0 + 4ul) = packed_char4(
+            q_byte(h[4]), q_byte(h[5]), q_byte(h[6]), q_byte(h[7]));
+    }
+    if (tid == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+} // namespace
+
+vf::image_proj::RotatedQuantActivation exact_gelu_rotate_quantize_h256(const Array& x) {
+    if (x.ndim() < 1) {
+        throw std::runtime_error("exact_gelu_rotate_quantize_h256 requires rank >= 1");
+    }
+    const int k = x.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        throw std::runtime_error("exact_gelu_rotate_quantize_h256 requires last dim divisible by 256");
+    }
+    const int groups = k / 256;
+    const int rows = static_cast<int>(x.size() / static_cast<size_t>(k));
+    mx::Shape sshape = x.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        vf::image_proj::RotatedQuantActivation out;
+        out.x_q = mx::zeros(x.shape(), mx::int8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        return out;
+    }
+
+    if (!anima_fused_quant_enabled() ||
+        !anima_fused_gelu_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 ||
+        anima_exact_gelu_erf_header().empty()) {
+        return vf::image_proj::rotate_quantize_h256(exact_gelu(x));
+    }
+
+    const Array x_2d = x.ndim() == 2 ? x : mx::reshape(x, {rows, k});
+    const int32_t params_data[8] = {groups, rows, k, 0, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+    std::vector<Array> outs;
+
+    if (groups <= 48) {
+        static const auto k_gelu_reg = vf::metal_kernel(
+            "vf_anima_exact_gelu_rot_quant_h256_nr8",
+            {"x", "params"},
+            {"out_q", "out_scale"},
+            anima_h256_nr8_reg_source,
+            std::string(anima_nr8_h256_header) + "\n" + anima_exact_gelu_erf_header() +
+                "\n#define VF_ANIMA_EXACT_GELU 1\n",
+            true);
+        const int sg_count = groups <= 16 ? groups : 16;
+        const int tg_size = sg_count * 32;
+        const int iters = (groups + sg_count - 1) / sg_count;
+        outs = k_gelu_reg(
+            {x_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {tg_size, rows, 1},
+            {tg_size, 1, 1},
+            {{"SG_COUNT", sg_count}, {"ITERS", iters}},
+            std::nullopt,
+            false,
+            {});
+    } else {
+        static const auto k_gelu_2p = vf::metal_kernel(
+            "vf_anima_exact_gelu_rot_quant_h256_nr8_2p",
+            {"x", "params"},
+            {"out_q", "out_scale"},
+            anima_h256_nr8_2p_source,
+            std::string(anima_nr8_h256_header) + "\n" + anima_exact_gelu_erf_header() +
+                "\n#define VF_ANIMA_EXACT_GELU 1\n",
+            true);
+        outs = k_gelu_2p(
+            {x_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {512, rows, 1},
+            {512, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {});
+    }
+
+    g_anima_exact_gelu_rot_quant_hits.fetch_add(1, std::memory_order_relaxed);
+    vf::image_proj::RotatedQuantActivation out;
+    out.x_q = x.ndim() == 2 ? std::move(outs[0]) : mx::reshape(outs[0], x.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
+vf::image_proj::RotatedQuantActivation cross_attn_cast_rotate_quantize_h256(
+    const Array& x, mx::Dtype out_dtype) {
+    if (x.ndim() < 1) {
+        throw std::runtime_error("cross_attn_cast_rotate_quantize_h256 requires rank >= 1");
+    }
+    const int k = x.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        throw std::runtime_error("cross_attn_cast_rotate_quantize_h256 requires last dim divisible by 256");
+    }
+    const int groups = k / 256;
+    const int rows = static_cast<int>(x.size() / static_cast<size_t>(k));
+    mx::Shape sshape = x.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        vf::image_proj::RotatedQuantActivation out;
+        out.x_q = mx::zeros(x.shape(), mx::int8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        return out;
+    }
+
+    const bool supported_dtype =
+        (x.dtype() == mx::float32 || x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
+        (out_dtype == mx::float32 || out_dtype == mx::bfloat16 || out_dtype == mx::float16);
+    if (!anima_fused_quant_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        !supported_dtype) {
+        const Array casted = x.dtype() == out_dtype ? x : mx::astype(x, out_dtype);
+        return vf::image_proj::rotate_quantize_h256(casted);
+    }
+
+    const Array x_2d = x.ndim() == 2 ? x : mx::reshape(x, {rows, k});
+    const int32_t params_data[8] = {groups, rows, k, 0, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+    std::vector<Array> outs;
+
+    if (groups <= 48) {
+        static const auto k_cast_reg = vf::metal_kernel(
+            "vf_anima_cast_rot_quant_h256_nr8",
+            {"x", "params"},
+            {"out_q", "out_scale"},
+            anima_h256_nr8_reg_source,
+            anima_nr8_h256_header,
+            true);
+        const int sg_count = groups <= 16 ? groups : 16;
+        const int tg_size = sg_count * 32;
+        const int iters = (groups + sg_count - 1) / sg_count;
+        outs = k_cast_reg(
+            {x_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {tg_size, rows, 1},
+            {tg_size, 1, 1},
+            {{"SG_COUNT", sg_count}, {"ITERS", iters}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    } else {
+        static const auto k_cast_2p = vf::metal_kernel(
+            "vf_anima_cast_rot_quant_h256_nr8_2p",
+            {"x", "params"},
+            {"out_q", "out_scale"},
+            anima_h256_nr8_2p_source,
+            anima_nr8_h256_header,
+            true);
+        outs = k_cast_2p(
+            {x_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {512, rows, 1},
+            {512, 1, 1},
+            {{"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    }
+
+    g_anima_cross_cast_rot_quant_hits.fetch_add(1, std::memory_order_relaxed);
+    vf::image_proj::RotatedQuantActivation out;
+    out.x_q = x.ndim() == 2 ? std::move(outs[0]) : mx::reshape(outs[0], x.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
+vf::image_proj::RotatedQuantActivation layernorm_adaln_rotate_quantize_h256(
+    const Array& x, const Array& scale, const Array& shift, float eps, mx::Dtype trunk_dtype) {
+    auto fallback = [&]() {
+        return vf::image_proj::rotate_quantize_h256(
+            layernorm_adaln_fused(x, scale, shift, eps, trunk_dtype));
+    };
+    const bool supported =
+        anima_fused_quant_enabled() &&
+        anima_fused_norm_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        anima_norm_width_supported(x.shape(1)) &&
+        x.size() >= 8 &&
+        x.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        scale.dtype() == mx::bfloat16 &&
+        shift.dtype() == mx::bfloat16 &&
+        scale.ndim() >= 1 && scale.ndim() <= 2 &&
+        shift.ndim() >= 1 && shift.ndim() <= 2 &&
+        scale.size() == static_cast<size_t>(x.shape(1)) &&
+        shift.size() == static_cast<size_t>(x.shape(1)) &&
+        scale.shape(scale.ndim() - 1) == x.shape(1) &&
+        shift.shape(shift.ndim() - 1) == x.shape(1) &&
+        is_known_row_contiguous(x) &&
+        is_known_row_contiguous(scale) &&
+        is_known_row_contiguous(shift);
+    if (!supported) {
+        return fallback();
+    }
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = d / 8;
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_anima_layernorm_adaln_rot_quant_h256_nr8",
+        {"x", "sc", "shift", "params"},
+        {"q_out", "scale_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t row_base = row * size_t(D);
+        const size_t col0 = size_t(tid) * 8ul;
+        const size_t off0 = row_base + col0;
+
+        const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+        const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+        float vals[8] = {
+            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+        };
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) sum += vals[i];
+        threadgroup float sh[32];
+        const float sg_s = simd_sum(sum);
+        if (lane == 0u) sh[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean = simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D);
+
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            vsum = metal::fma(diff, diff, vsum);
+        }
+        const float sg_v = simd_sum(vsum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_std = metal::precise::rsqrt(
+            simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D) + params[0]);
+
+        const packed_bfloat4 sc0 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0);
+        const packed_bfloat4 sc1 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0 + 4ul);
+        const packed_bfloat4 sh0 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0);
+        const packed_bfloat4 sh1 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0 + 4ul);
+        auto step_h = [&](int idx, bfloat scb, bfloat shb) -> float {
+            const float norm = (vals[idx] - mean) * inv_std;
+            const bfloat ln_bf = bfloat(norm * 1.0f + 0.0f);
+            const bfloat gain_bf = bfloat(1.0f) + scb;
+            const bfloat mul_bf = ln_bf * gain_bf;
+            const bfloat h_bf = mul_bf + shb;
+            return float(h_bf);
+        };
+        float h[8] = {
+            step_h(0, sc0.x, sh0.x), step_h(1, sc0.y, sh0.y),
+            step_h(2, sc0.z, sh0.z), step_h(3, sc0.w, sh0.w),
+            step_h(4, sc1.x, sh1.x), step_h(5, sc1.y, sh1.y),
+            step_h(6, sc1.z, sh1.z), step_h(7, sc1.w, sh1.w)
+        };
+
+        bool local_nonfinite = false;
+        float local_amax = 0.0f;
+        vf_anima_h256_sg_nr8(h, local_nonfinite, local_amax);
+
+        const float sg_max = simd_max(local_amax);
+        const bool sg_nf = simd_any(local_nonfinite);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_nf ? INFINITY : sg_max;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float amax = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < SG_COUNT; ++s) {
+            amax = fmax(amax, sh[s]);
+        }
+        const bool row_nonfinite = !isfinite(amax);
+        const float q_scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+        const float inv_scale = row_nonfinite ? 0.0f : (1.0f / q_scale);
+
+        auto q_byte = [&](float v) -> int8_t {
+            const float qf = row_nonfinite ? 0.0f : clamp(rint(v * inv_scale), -127.0f, 127.0f);
+            return int8_t(int(qf));
+        };
+        *reinterpret_cast<device packed_char4*>(q_out + off0) =
+            packed_char4(q_byte(h[0]), q_byte(h[1]), q_byte(h[2]), q_byte(h[3]));
+        *reinterpret_cast<device packed_char4*>(q_out + off0 + 4ul) =
+            packed_char4(q_byte(h[4]), q_byte(h[5]), q_byte(h[6]), q_byte(h[7]));
+        if (tid == 0u) {
+            scale_out[row] = q_scale;
+        }
+        )metal",
+        anima_nr8_h256_header,
+        false);
+    const float params_data[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const Array params(params_data, {8}, mx::float32);
+    g_anima_ln_adaln_rot_quant_hits.fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel(
+        {x, mx::reshape(scale, {d}), mx::reshape(shift, {d}), params},
+        {{rows, d}, {rows, 1}},
+        {mx::int8, mx::float32},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"SG_COUNT", sg_count}},
+        std::nullopt,
+        false,
+        {});
+    vf::image_proj::RotatedQuantActivation out;
+    out.x_q = std::move(outs[0]);
+    out.x_scale = std::move(outs[1]);
+    return out;
+}
+
+std::pair<Array, vf::image_proj::RotatedQuantActivation>
+gated_residual_layernorm_adaln_rotate_quantize_h256(const Array& x,
+                                                    const Array& gate,
+                                                    const Array& update,
+                                                    const Array& scale,
+                                                    const Array& shift,
+                                                    float eps,
+                                                    mx::Dtype trunk_dtype) {
+    auto fallback = [&]() -> std::pair<Array, vf::image_proj::RotatedQuantActivation> {
+        auto [y, h] = gated_residual_layernorm_adaln_fused(
+            x, gate, update, scale, shift, eps, trunk_dtype);
+        auto qx = vf::image_proj::rotate_quantize_h256(h);
+        return {std::move(y), std::move(qx)};
+    };
+    const bool supported =
+        anima_fused_quant_enabled() &&
+        anima_fused_norm_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        update.shape() == x.shape() &&
+        anima_norm_width_supported(x.shape(1)) &&
+        x.size() >= 8 &&
+        x.dtype() == mx::bfloat16 &&
+        update.dtype() == mx::bfloat16 &&
+        gate.dtype() == mx::bfloat16 &&
+        scale.dtype() == mx::bfloat16 &&
+        shift.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        gate.ndim() >= 1 && gate.ndim() <= 2 &&
+        scale.ndim() >= 1 && scale.ndim() <= 2 &&
+        shift.ndim() >= 1 && shift.ndim() <= 2 &&
+        gate.size() == static_cast<size_t>(x.shape(1)) &&
+        scale.size() == static_cast<size_t>(x.shape(1)) &&
+        shift.size() == static_cast<size_t>(x.shape(1)) &&
+        gate.shape(gate.ndim() - 1) == x.shape(1) &&
+        scale.shape(scale.ndim() - 1) == x.shape(1) &&
+        shift.shape(shift.ndim() - 1) == x.shape(1) &&
+        is_known_row_contiguous(x) &&
+        is_known_row_contiguous(update) &&
+        is_known_row_contiguous(gate) &&
+        is_known_row_contiguous(scale) &&
+        is_known_row_contiguous(shift);
+    if (!supported) {
+        return fallback();
+    }
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = d / 8;
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_anima_gated_residual_layernorm_adaln_rot_quant_h256_nr8",
+        {"x", "gate", "upd", "sc", "shift", "params"},
+        {"y_out", "q_out", "scale_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t row_base = row * size_t(D);
+        const size_t col0 = size_t(tid) * 8ul;
+        const size_t off0 = row_base + col0;
+
+        const packed_bfloat4 x0 = *reinterpret_cast<const device packed_bfloat4*>(x + off0);
+        const packed_bfloat4 x1 = *reinterpret_cast<const device packed_bfloat4*>(x + off0 + 4ul);
+        const packed_bfloat4 u0 = *reinterpret_cast<const device packed_bfloat4*>(upd + off0);
+        const packed_bfloat4 u1 = *reinterpret_cast<const device packed_bfloat4*>(upd + off0 + 4ul);
+        const packed_bfloat4 g0 = *reinterpret_cast<const device packed_bfloat4*>(gate + col0);
+        const packed_bfloat4 g1 = *reinterpret_cast<const device packed_bfloat4*>(gate + col0 + 4ul);
+
+        float vals[8];
+        auto step_y = [&](bfloat xb, bfloat gb, bfloat ub, int idx) -> bfloat {
+            const bfloat prod = gb * ub;
+            const bfloat yb = xb + prod;
+            vals[idx] = float(yb);
+            return yb;
+        };
+        *reinterpret_cast<device packed_bfloat4*>(y_out + off0) = packed_bfloat4(
+            step_y(x0.x, g0.x, u0.x, 0), step_y(x0.y, g0.y, u0.y, 1),
+            step_y(x0.z, g0.z, u0.z, 2), step_y(x0.w, g0.w, u0.w, 3));
+        *reinterpret_cast<device packed_bfloat4*>(y_out + off0 + 4ul) = packed_bfloat4(
+            step_y(x1.x, g1.x, u1.x, 4), step_y(x1.y, g1.y, u1.y, 5),
+            step_y(x1.z, g1.z, u1.z, 6), step_y(x1.w, g1.w, u1.w, 7));
+
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) sum += vals[i];
+        threadgroup float sh[32];
+        const float sg_s = simd_sum(sum);
+        if (lane == 0u) sh[sg] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean = simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D);
+
+        float vsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            vsum = metal::fma(diff, diff, vsum);
+        }
+        const float sg_v = simd_sum(vsum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_std = metal::precise::rsqrt(
+            simd_sum((lane < uint(SG_COUNT)) ? sh[lane] : 0.0f) / float(D) + params[0]);
+
+        const packed_bfloat4 sc0 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0);
+        const packed_bfloat4 sc1 = *reinterpret_cast<const device packed_bfloat4*>(sc + col0 + 4ul);
+        const packed_bfloat4 sh0 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0);
+        const packed_bfloat4 sh1 = *reinterpret_cast<const device packed_bfloat4*>(shift + col0 + 4ul);
+        auto step_h = [&](int idx, bfloat scb, bfloat shb) -> float {
+            const float norm = (vals[idx] - mean) * inv_std;
+            const bfloat ln_bf = bfloat(norm * 1.0f + 0.0f);
+            const bfloat gain_bf = bfloat(1.0f) + scb;
+            const bfloat mul_bf = ln_bf * gain_bf;
+            const bfloat h_bf = mul_bf + shb;
+            return float(h_bf);
+        };
+        float h[8] = {
+            step_h(0, sc0.x, sh0.x), step_h(1, sc0.y, sh0.y),
+            step_h(2, sc0.z, sh0.z), step_h(3, sc0.w, sh0.w),
+            step_h(4, sc1.x, sh1.x), step_h(5, sc1.y, sh1.y),
+            step_h(6, sc1.z, sh1.z), step_h(7, sc1.w, sh1.w)
+        };
+
+        bool local_nonfinite = false;
+        float local_amax = 0.0f;
+        vf_anima_h256_sg_nr8(h, local_nonfinite, local_amax);
+
+        const float sg_max = simd_max(local_amax);
+        const bool sg_nf = simd_any(local_nonfinite);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) sh[sg] = sg_nf ? INFINITY : sg_max;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float amax = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < SG_COUNT; ++s) {
+            amax = fmax(amax, sh[s]);
+        }
+        const bool row_nonfinite = !isfinite(amax);
+        const float q_scale = row_nonfinite ? NAN : fmax(amax / 127.0f, 1e-12f);
+        const float inv_scale = row_nonfinite ? 0.0f : (1.0f / q_scale);
+
+        auto q_byte = [&](float v) -> int8_t {
+            const float qf = row_nonfinite ? 0.0f : clamp(rint(v * inv_scale), -127.0f, 127.0f);
+            return int8_t(int(qf));
+        };
+        *reinterpret_cast<device packed_char4*>(q_out + off0) =
+            packed_char4(q_byte(h[0]), q_byte(h[1]), q_byte(h[2]), q_byte(h[3]));
+        *reinterpret_cast<device packed_char4*>(q_out + off0 + 4ul) =
+            packed_char4(q_byte(h[4]), q_byte(h[5]), q_byte(h[6]), q_byte(h[7]));
+        if (tid == 0u) {
+            scale_out[row] = q_scale;
+        }
+        )metal",
+        anima_nr8_h256_header,
+        false);
+    const float params_data[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const Array params(params_data, {8}, mx::float32);
+    g_anima_res_ln_adaln_rot_quant_hits.fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel(
+        {x, mx::reshape(gate, {d}), update, mx::reshape(scale, {d}), mx::reshape(shift, {d}), params},
+        {{rows, d}, {rows, d}, {rows, 1}},
+        {mx::bfloat16, mx::int8, mx::float32},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"SG_COUNT", sg_count}},
+        std::nullopt,
+        false,
+        {});
+    vf::image_proj::RotatedQuantActivation qx;
+    qx.x_q = std::move(outs[1]);
+    qx.x_scale = std::move(outs[2]);
+    return {std::move(outs[0]), std::move(qx)};
 }
 
 Array exact_gelu(const Array& x) {
