@@ -3851,6 +3851,59 @@ void test_mtp_dual_rmsnorm_concat_and_kv_prep() {
     std::cout << "PASS test_mtp_dual_rmsnorm_concat_and_kv_prep\n";
 }
 
+void test_mtp_dual_norm_ragged_f32() {
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv dual("VESPERFORGE_BAILING_MTP_DUAL_NORM");
+    fused.set("1");
+    dual.set("1");
+    std::mt19937 rng(156);
+    const auto equal = [](const Array& actual, const Array& expected) {
+        return mx::array_equal(mx::view(actual, mx::uint16), mx::view(expected, mx::uint16)).item<bool>();
+    };
+    constexpr int d = 4096;
+    constexpr int rows = 37;
+    constexpr float eps = 1e-6f;
+    auto emb = rand_bf16({rows, d}, rng, 0.7f);
+    auto raw = rand_bf16({rows - 2, d}, rng, 0.7f);
+    const auto make_weight = [&](mx::Dtype dtype) {
+        auto w = mx::random::normal({d + 8}, dtype, 1.0f, 0.25f, mx::random::key(91));
+        mx::eval(w);
+        const int offset = 4 / w.itemsize();
+        return mx::slice(w, {offset}, {offset + d});
+    };
+    const std::array<int32_t, rows> ids{};
+    auto nan = mx::full({1, d}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+    auto inf = mx::full({1, d}, -std::numeric_limits<float>::infinity(), mx::bfloat16);
+    mx::eval(emb, raw, nan, inf);
+    const auto tokens = std::span<const int32_t>(ids);
+    const std::array<MtpPrefixKvLane, 4> lanes{{
+        {nullptr, mx::slice(raw, {0, 0}, {15, d}), tokens.first(16), 4, nan},
+        {nullptr, mx::slice(raw, {15, 0}, {16, d}), tokens.subspan(16, 1), 0},
+        {nullptr, mx::slice(raw, {16, 0}, {30, d}), tokens.subspan(17, 15), 99, inf},
+        {nullptr, mx::slice(raw, {30, 0}, {35, d}), tokens.last(5), 0}
+    }};
+    std::vector<Array> parts;
+    for (const auto& lane : lanes) parts.push_back(lane.joined_hiddens());
+    const auto joined = mx::concatenate(parts, 0);
+    for (auto [e_type, h_type] : {std::pair{mx::float32, mx::float32}, {mx::bfloat16, mx::float32},
+                                 {mx::float32, mx::bfloat16}, {mx::bfloat16, mx::bfloat16}}) {
+        const auto ew = make_weight(e_type);
+        const auto hw = make_weight(h_type);
+        dual.set("0");
+        const auto reference = mtp_dual_rms_norm_concat_cohort(emb, ew, hw, eps, lanes);
+        dual.set("1");
+        const auto before = bailing_mtp_dual_norm_dispatch_count();
+        const auto got = mtp_dual_rms_norm_concat_cohort(emb, ew, hw, eps, lanes);
+        check(bailing_mtp_dual_norm_dispatch_count() == before + 1, "ragged NextN must fuse");
+        check(equal(got, reference), "ragged NextN mixed weights and lane boundaries must match at 0 ULP");
+        const auto single = mtp_dual_rms_norm_concat(emb, ew, joined, hw, eps);
+        check(equal(single, reference), "single NextN mixed weights must match at 0 ULP");
+        const auto healthy = mx::slice(got, {18, 0}, {rows, 2 * d});
+        check(mx::all(mx::isfinite(healthy)).item<bool>(), "nonfinite previous hidden must stay in its row");
+    }
+    std::cout << "PASS test_mtp_dual_norm_ragged_f32\n";
+}
+
 // Lanes that finish at different times shrink the batch. After load and full-width steps, the
 // narrower steps must not build a Metal pipeline. Each mode runs in its own process, because
 // pipelines stay cached for the life of the process.
@@ -5466,6 +5519,7 @@ int main(int argc, char** argv) {
     test_yarn_rope_strided_zero_copy_parity();
     test_moe_weighted_sum_vec4_guards();
     test_mtp_dual_rmsnorm_concat_and_kv_prep();
+    test_mtp_dual_norm_ragged_f32();
     test_kda_head128_cohort_and_epilogue_production_entrypoints();
     test_mla_decode_batch_and_mtp_prefix_kv_batch_0ulp();
     test_moe_fast_epilogue_and_no_raw_p_0ulp();

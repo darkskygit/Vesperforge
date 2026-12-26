@@ -884,11 +884,10 @@ void fold_mtp_prefix_cohort(const BailingModel& model,
         Array prefix = rows == 1
             ? session.last_hidden()
             : mx::slice(lane_h, {0, 0}, {rows - 1, d});
-        if (pos > 0 && rows > 1) {
-            prefix = mx::concatenate({session.last_hidden(), prefix}, 0);
-        }
+        std::optional<Array> previous;
+        if (pos > 0 && rows > 1) previous = session.last_hidden();
         mtp_lanes.push_back({&session.mla_kv(model.config.num_hidden_layers),
-                             std::move(prefix), lanes[i].tokens.subspan(skip), start});
+                             std::move(prefix), lanes[i].tokens.subspan(skip), start, std::move(previous)});
         mtp_meta.push_back({&session, start, rows - skip});
     }
     if (mtp_lanes.empty()) return;
@@ -952,6 +951,20 @@ void prewarm_decode(const BailingModel& model) {
         const auto& cfg = model.config;
         if (bailing_fused_ops_enabled()) {
             const Array x = mx::zeros({1, cfg.hidden_size}, mx::bfloat16);
+            if (model.mtp && mtp_dual_rms_norm_concat_supported(x, model.mtp->enorm, model.mtp->hnorm)) {
+                const auto& e = model.mtp->enorm;
+                const auto& h = model.mtp->hnorm;
+                const float eps = cfg.rms_norm_eps;
+                if (mtp_dual_rms_norm_concat_launches(e.dtype(), h.dtype(), false, cfg.hidden_size)) {
+                    mx::eval(mtp_dual_rms_norm_concat_kernel(x, e, x, h, eps));
+                }
+                if (mtp_dual_rms_norm_concat_launches(e.dtype(), h.dtype(), true, cfg.hidden_size)) {
+                    const std::array<int32_t, 1> token{};
+                    const std::array<MtpPrefixKvLane, 2> lanes{{{nullptr, x, token}, {nullptr, x, token}}};
+                    const auto emb = mx::zeros({2, cfg.hidden_size}, mx::bfloat16);
+                    mx::eval(mtp_dual_rms_norm_concat_kernel(emb, e, x, h, eps, lanes));
+                }
+            }
             const auto prewarm_shared = [&](const MoeLayerWeights& w) {
                 if (!fp8_block_swiglu_supported(x, w.shared_gate_up)) return false;
                 // All decode row counts share a pipeline. Compile it without recording a request dispatch.

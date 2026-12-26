@@ -20,7 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -162,35 +162,62 @@ inline bool bailing_mtp_dual_norm_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
+struct MtpPrefixKvLane {
+    PagedLatentKvPool* mtp_kv = nullptr;
+    Array trunk_hiddens{0.0f};
+    std::span<const int32_t> token_ids;
+    int start_pos = 0;
+    std::optional<Array> previous_hidden = std::nullopt;
+
+    Array joined_hiddens() const {
+        return previous_hidden ? mx::concatenate({*previous_hidden, trunk_hiddens}, 0) : trunk_hiddens;
+    }
+};
+
 inline Array mtp_dual_rms_norm_concat_kernel(const Array& emb, const Array& enorm,
-                                             const Array& h, const Array& hnorm, float eps) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_bailing_mtp_dual_rms_norm_concat_bf16",
-        {"emb", "enorm", "h", "hnorm", "eps_buf"},
-        {"out"},
-        R"metal(
+                                             const Array& h, const Array& hnorm, float eps,
+                                             std::span<const MtpPrefixKvLane> lanes = {},
+                                             mx::StreamOrDevice stream = {}) {
+    const auto make_kernel = [](bool cohort) {
+        std::vector<std::string> inputs{"emb", "enorm", "h", "hnorm", "eps_buf"};
+        if (cohort) {
+            inputs.insert(inputs.end(), {"h1", "h2", "h3", "prev0", "prev1", "prev2", "prev3", "bounds"});
+        }
+        return vf::metal_kernel(
+            cohort ? "vf_bailing_mtp_dual_rms_norm_cohort" : "vf_bailing_mtp_dual_rms_norm_concat",
+            inputs, {"out"}, R"metal(
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
-        const uint row = threadgroup_position_in_grid.x;
-        const uint half_id = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint half_id = threadgroup_position_in_grid.x;
         const uint tid = thread_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
-        const uint rows = uint(emb_shape[0]);
         const uint D = uint(emb_shape[1]);
         const uint TG = threads_per_threadgroup.x;
-        if (row >= rows) return;
-
-        const device bfloat16_t* src = (half_id == 0u) ? emb : h;
-        const device bfloat16_t* w = (half_id == 0u) ? enorm : hnorm;
-        const size_t src_base = size_t(row) * size_t(D);
-        const size_t dst_base = size_t(row) * (size_t(D) * 2ul) + (half_id == 0u ? 0ul : size_t(D));
+        const device bfloat16_t* src = emb + size_t(row) * D;
+        )metal" + (cohort ? std::string(R"metal(
+        if (half_id == 1u) {
+            const uint segment = row >= bounds[6] ? 3 : row >= bounds[4] ? 2 : row >= bounds[2] ? 1 : 0;
+            const uint local = row - bounds[2 * segment];
+            const uint has_previous = bounds[2 * segment + 1];
+            if (has_previous && local == 0u) {
+                src = segment == 0 ? prev0 : segment == 1 ? prev1 : segment == 2 ? prev2 : prev3;
+            } else {
+                const device bfloat16_t* raw = segment == 0 ? h : segment == 1 ? h1 : segment == 2 ? h2 : h3;
+                src = raw + size_t(local - has_previous) * D;
+            }
+        }
+        )metal") : std::string(R"metal(
+        if (half_id == 1u) src = h + size_t(row) * D;
+        )metal")) + R"metal(
+        const size_t dst_base = (size_t(row) * 2ul + half_id) * D;
 
         float4 vals[4];
         float acc = 0.0f;
         uint it = 0u;
         for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
-            const float4 v = float4(*(const device packed_bfloat4*)(src + src_base + col));
+            const float4 v = float4(*(const device packed_bfloat4*)(src + col));
             vals[it] = v;
             const float4 sq = v * v;
             acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
@@ -216,59 +243,129 @@ inline Array mtp_dual_rms_norm_concat_kernel(const Array& emb, const Array& enor
         const float inv = sg_sums[0];
         it = 0u;
         for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
-            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            float4 wv;
+            if (half_id == 0u) {
+                if constexpr (E_F32) wv = float4(*(const device packed_float4*)(enorm + col));
+                else wv = float4(*(const device packed_bfloat4*)(enorm + col));
+            } else {
+                if constexpr (H_F32) wv = float4(*(const device packed_float4*)(hnorm + col));
+                else wv = float4(*(const device packed_bfloat4*)(hnorm + col));
+            }
             const float4 o = (vals[it] * inv) * wv;
             *(device packed_bfloat4*)(out + dst_base + col) =
                 packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
         }
-        )metal",
-        "", false);
-
+        )metal", "", false);
+    };
+    static const auto single_kernel = make_kernel(false);
+    static const auto cohort_kernel = make_kernel(true);
+    const bool cohort = !lanes.empty();
+    const auto& kernel = cohort ? cohort_kernel : single_kernel;
     const int rows = emb.shape(0);
     const int d = emb.shape(1);
     const int tg = bailing_rms_norm_metal_tg(d);
-    Array eps_buf(&eps, {1}, mx::float32);
-    return kernel({emb, enorm, h, hnorm, eps_buf}, {{rows, 2 * d}}, {mx::bfloat16},
-                  {rows * tg, 2, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+    const std::array<float, 8> epsilon{eps};
+    std::vector<Array> inputs{emb, enorm, h, hnorm, Array(epsilon.data(), {8}, mx::float32)};
+    if (cohort) {
+        for (size_t i = 1; i < 4; ++i) {
+            inputs.push_back(i < lanes.size() && lanes[i].trunk_hiddens.size() ? lanes[i].trunk_hiddens : emb);
+        }
+        std::array<uint32_t, 8> bounds{};
+        uint32_t start = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            bounds[2 * i] = start;
+            if (i < lanes.size()) {
+                bounds[2 * i + 1] = lanes[i].previous_hidden.has_value();
+                inputs.push_back(lanes[i].previous_hidden.value_or(emb));
+                start += static_cast<uint32_t>(lanes[i].token_ids.size());
+            } else {
+                inputs.push_back(emb);
+            }
+        }
+        inputs.emplace_back(bounds.data(), mx::Shape{8}, mx::uint32);
+    }
+    return kernel(inputs, {{rows, 2 * d}}, {mx::bfloat16}, {2 * tg, rows, 1}, {tg, 1, 1},
+                  {{"E_F32", enorm.dtype() == mx::float32}, {"H_F32", hnorm.dtype() == mx::float32}},
+                  std::nullopt, false, stream)[0];
 }
 
-inline bool mtp_dual_rms_norm_concat_1024_launches() {
-    static const bool launched = vf::launches("Bailing MTP dual RMSNorm 1024-thread", [] {
-        auto z = mx::zeros({1, 4096}, mx::bfloat16);
-        auto w = mx::ones({4096}, mx::bfloat16);
-        auto probe = mtp_dual_rms_norm_concat_kernel(z, w, z, w, 1e-6f);
-        mx::eval(probe);
-    });
-    return launched;
+inline bool mtp_dual_rms_norm_concat_supported(const Array& emb, const Array& enorm,
+                                               const Array& hnorm) {
+    const auto valid_weight = [&](const Array& weight) {
+        return (weight.dtype() == mx::bfloat16 || weight.dtype() == mx::float32) &&
+               weight.ndim() == 1 && weight.shape(0) == emb.shape(1) &&
+               vf::is_known_row_contiguous(weight);
+    };
+    return bailing_fused_ops_enabled() && bailing_mtp_dual_norm_enabled() &&
+           mx::default_device() == mx::Device::gpu && emb.dtype() == mx::bfloat16 &&
+           emb.ndim() == 2 && emb.shape(0) > 0 && bailing_rms_norm_metal_dim_supported(emb.shape(1)) &&
+           vf::is_known_row_contiguous(emb) && valid_weight(enorm) && valid_weight(hnorm);
+}
+
+inline bool mtp_dual_rms_norm_concat_launches(mx::Dtype e_dtype, mx::Dtype h_dtype,
+                                              bool cohort, int d) {
+    if (bailing_rms_norm_metal_tg(d) <= 512) return true;
+    const auto probe = [](mx::Dtype e_type, mx::Dtype h_type, bool batched) {
+        return vf::launches("Bailing MTP dual RMSNorm 1024-thread", [=] {
+            const auto stream = vf::new_stream(mx::Device::gpu);
+            struct Drain {
+                mx::Stream stream;
+                ~Drain() {
+                    try { mx::synchronize(stream); } catch (...) {}
+                }
+            } drain{stream};
+            const auto z = mx::zeros({2, 4096}, mx::bfloat16, stream);
+            const auto raw = mx::zeros({1, 4096}, mx::bfloat16, stream);
+            const auto e = mx::ones({4096}, e_type, stream);
+            const auto h = mx::ones({4096}, h_type, stream);
+            const std::array<int32_t, 1> token{};
+            const std::array<MtpPrefixKvLane, 2> lanes{{{nullptr, raw, token}, {nullptr, raw, token}}};
+            mx::eval(mtp_dual_rms_norm_concat_kernel(z, e, batched ? raw : z, h, 1e-6f,
+                batched ? std::span<const MtpPrefixKvLane>(lanes) : std::span<const MtpPrefixKvLane>{},
+                stream));
+        });
+    };
+    const size_t slot = (e_dtype == mx::float32 ? 2u : 0u) + (h_dtype == mx::float32 ? 1u : 0u) +
+                        (cohort ? 4u : 0u);
+    static std::array<std::once_flag, 8> flags;
+    static std::array<bool, 8> supported{};
+    std::call_once(flags[slot], [&] { supported[slot] = probe(e_dtype, h_dtype, cohort); });
+    return supported[slot];
 }
 
 inline Array mtp_dual_rms_norm_concat(const Array& emb, const Array& enorm,
                                       const Array& h, const Array& hnorm, float eps) {
-    if (bailing_fused_ops_enabled() && bailing_mtp_dual_norm_enabled() &&
-        mx::default_device() == mx::Device::gpu &&
-        emb.dtype() == mx::bfloat16 && enorm.dtype() == mx::bfloat16 &&
-        h.dtype() == mx::bfloat16 && hnorm.dtype() == mx::bfloat16 &&
-        emb.ndim() == 2 && h.ndim() == 2 && enorm.ndim() == 1 && hnorm.ndim() == 1 &&
-        emb.shape(0) > 0 && emb.shape(0) == h.shape(0) && emb.shape(1) == h.shape(1) &&
-        enorm.shape(0) == emb.shape(1) && hnorm.shape(0) == emb.shape(1) &&
-        emb.size() >= 8 && h.size() >= 8 && enorm.size() >= 8 && hnorm.size() >= 8 &&
-        bailing_rms_norm_metal_dim_supported(emb.shape(1))) {
-        const int rows = emb.shape(0);
-        const int d = emb.shape(1);
-        const int tg = bailing_rms_norm_metal_tg(d);
-        const bool grid_safe = static_cast<size_t>(rows) <=
-            static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(tg);
-        if (grid_safe &&
-            (tg <= 512 || mtp_dual_rms_norm_concat_1024_launches()) &&
-            vf::is_known_row_contiguous(emb) && vf::is_known_row_contiguous(h) &&
-            vf::is_known_row_contiguous(enorm) && vf::is_known_row_contiguous(hnorm)) {
-            bailing_mtp_dual_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-            return mtp_dual_rms_norm_concat_kernel(emb, enorm, h, hnorm, eps);
-        }
+    if (mtp_dual_rms_norm_concat_supported(emb, enorm, hnorm) &&
+        h.dtype() == mx::bfloat16 && emb.shape() == h.shape() &&
+        vf::is_known_row_contiguous(h) &&
+        mtp_dual_rms_norm_concat_launches(enorm.dtype(), hnorm.dtype(), false, emb.shape(1))) {
+        bailing_mtp_dual_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return mtp_dual_rms_norm_concat_kernel(emb, enorm, h, hnorm, eps);
     }
     Array e_n = rms_norm(emb, enorm, eps);
     Array h_n = rms_norm(h, hnorm, eps);
     return mx::concatenate({e_n, h_n}, -1);
+}
+
+inline Array mtp_dual_rms_norm_concat_cohort(const Array& emb, const Array& enorm, const Array& hnorm,
+                                             float eps, std::span<const MtpPrefixKvLane> lanes) {
+    const auto valid_hidden = [](const Array& h) {
+        return h.dtype() == mx::bfloat16 && vf::is_known_row_contiguous(h);
+    };
+    if (mtp_dual_rms_norm_concat_supported(emb, enorm, hnorm) &&
+        mtp_dual_rms_norm_concat_launches(enorm.dtype(), hnorm.dtype(), true, emb.shape(1)) &&
+        std::all_of(lanes.begin(), lanes.end(), [&](const auto& lane) {
+            return (!lane.trunk_hiddens.size() || valid_hidden(lane.trunk_hiddens)) &&
+                   (!lane.previous_hidden || valid_hidden(*lane.previous_hidden));
+        })) {
+        const auto& h = lanes.front().trunk_hiddens;
+        bailing_mtp_dual_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return mtp_dual_rms_norm_concat_kernel(emb, enorm, h.size() ? h : emb, hnorm, eps, lanes);
+    }
+    std::vector<Array> hidden_parts;
+    hidden_parts.reserve(lanes.size());
+    for (const auto& lane : lanes) hidden_parts.push_back(lane.joined_hiddens());
+    return mtp_dual_rms_norm_concat(emb, enorm, mx::concatenate(hidden_parts, 0), hnorm, eps);
 }
 
 // Fuse token embedding and trunk hidden state via eh_proj.
@@ -330,13 +427,6 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
     mtp_kv.append(c_kv, k_pe_rot);
 }
 
-struct MtpPrefixKvLane {
-    PagedLatentKvPool* mtp_kv = nullptr;
-    Array trunk_hiddens{0.0f};
-    std::span<const int32_t> token_ids;
-    int start_pos = 0;
-};
-
 inline std::atomic<uint64_t>& bailing_mtp_prefix_kv_batch_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
@@ -370,7 +460,8 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
         }
         const int seq_len = static_cast<int>(lane.token_ids.size());
         if (seq_len <= 0 || lane.trunk_hiddens.ndim() != 2 ||
-            lane.trunk_hiddens.shape(0) != seq_len ||
+            lane.trunk_hiddens.shape(0) != seq_len - lane.previous_hidden.has_value() ||
+            (lane.previous_hidden && lane.previous_hidden->shape() != mx::Shape{1, config.hidden_size}) ||
             lane.trunk_hiddens.shape(1) != config.hidden_size) {
             throw std::invalid_argument("mtp_cache_prefix_kv_batch lane shape mismatch");
         }
@@ -379,31 +470,30 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
 
     if (lanes.size() == 1 || lanes.size() > 4 || !bailing_mtp_prefix_kv_batch_enabled()) {
         for (const auto& lane : lanes) {
-            mtp_cache_prefix_kv_only(word_embeddings, mtp, *lane.mtp_kv, lane.trunk_hiddens,
+            mtp_cache_prefix_kv_only(word_embeddings, mtp, *lane.mtp_kv, lane.joined_hiddens(),
                                      lane.token_ids, lane.start_pos, config, exact_lanes);
         }
         return;
     }
 
     std::vector<int32_t> flat_tokens;
-    std::vector<Array> hidden_parts;
     std::array<MlaRopeSpan, 4> spans{};
     flat_tokens.reserve(static_cast<size_t>(total_rows));
-    hidden_parts.reserve(lanes.size());
     int end_row = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
         if (lanes[i].mtp_kv->length() > lanes[i].start_pos) {
             lanes[i].mtp_kv->truncate(lanes[i].start_pos);
         }
         flat_tokens.insert(flat_tokens.end(), lanes[i].token_ids.begin(), lanes[i].token_ids.end());
-        hidden_parts.push_back(lanes[i].trunk_hiddens);
         end_row += static_cast<int>(lanes[i].token_ids.size());
         spans[i] = {end_row, lanes[i].start_pos};
     }
 
     bailing_mtp_prefix_kv_batch_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-    Array all_hiddens = mx::concatenate(hidden_parts, 0);
-    Array x = mtp_embed_fuse_batch(word_embeddings, flat_tokens, all_hiddens, mtp, config, exact_lanes);
+    Array ids(flat_tokens.data(), {total_rows}, mx::int32);
+    Array emb = mx::take(word_embeddings, ids, 0);
+    Array cat = mtp_dual_rms_norm_concat_cohort(emb, mtp.enorm, mtp.hnorm, config.rms_norm_eps, lanes);
+    Array x = linear_project(cat, mtp.eh_proj, exact_lanes);
     Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
     Array kv_a = linear_project(u, mtp.mla.kv_a_proj_with_mqa, exact_lanes);
     const std::span<const MlaRopeSpan> span_view(spans.data(), lanes.size());
