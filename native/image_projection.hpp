@@ -150,6 +150,15 @@ RotatedQuantActivation swiglu_rotate_quantize_h256(
 RotatedQuantActivation mul_gate_rotate_quantize_h256(
     const Array& attn, const Array& sig_gate, mx::Dtype out_dtype);
 
+// Applies fused sigmoid-gated multiplication (attn * sigmoid(gate_raw), truncated
+// to out_dtype) followed by Conference-4 H_256 rotation and per-row symmetric int8
+// quantization. Leaves x_orig unpopulated, so callers with LoRA bypasses must use
+// the unfused path. Set VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT=0 to fall back to
+// mul_gate_rotate_quantize_h256(attn, mx::sigmoid(gate_raw), out_dtype).
+RotatedQuantActivation sig_gate_rotate_quantize_h256(
+    const Array& attn, const Array& gate_raw, mx::Dtype out_dtype);
+uint64_t sig_gate_rotate_quantize_h256_dispatch_count() noexcept;
+
 // Returns true when the active GPU passed the W8A8 Metal 4 NAX qualification probe.
 bool w8a8_nax_available(mx::Device device = mx::Device::gpu);
 

@@ -386,6 +386,179 @@ void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
     check(lora_guard_ok, "linear_w8a8_rejects_fused_quant_with_lora_bypass");
 }
 
+void test_sig_gate_rotate_quantize_h256_0_ulp_and_guards() {
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    auto bit_equal_q = [](const RotatedQuantActivation& a, const RotatedQuantActivation& b) {
+        return mx::array_equal(a.x_q, b.x_q).item<bool>() &&
+               mx::array_equal(mx::view(a.x_scale, mx::uint32),
+                               mx::view(b.x_scale, mx::uint32)).item<bool>();
+    };
+
+    // 1. 0-ULP across reg (K <= 8192) and twopass (K > 8192), 2D/3D, f32/bf16/fp16.
+    bool grid_ok = true;
+    uint32_t seed = 660;
+    const std::vector<std::pair<mx::Shape, mx::Dtype>> cases = {
+        {{7, 256}, mx::float32},
+        {{7, 768}, mx::bfloat16},
+        {{5, 3072}, mx::bfloat16},
+        {{3, 5120}, mx::float16},
+        {{5, 6144}, mx::bfloat16},
+        {{3, 9728}, mx::bfloat16},
+        {{2, 16384}, mx::bfloat16},
+        {{2, 3, 512}, mx::float16},
+        {{2, 2, 9728}, mx::float32},
+    };
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+        for (const auto& [shape, dt] : cases) {
+            const Array a_raw = mx::random::normal(shape, mx::float32, 0.0f, 1.2f, mx::random::key(seed++));
+            const Array g_raw = mx::random::normal(shape, mx::float32, 0.0f, 1.5f, mx::random::key(seed++));
+            const Array attn = dt == mx::float32 ? a_raw : mx::astype(a_raw, dt);
+            const Array gate = dt == mx::float32 ? g_raw : mx::astype(g_raw, dt);
+            mx::eval(attn, gate);
+
+            const uint64_t c0 = sig_gate_rotate_quantize_h256_dispatch_count();
+            const auto fused = sig_gate_rotate_quantize_h256(attn, gate, dt);
+            const uint64_t hits = sig_gate_rotate_quantize_h256_dispatch_count() - c0;
+            const auto ref = mul_gate_rotate_quantize_h256(attn, mx::sigmoid(gate), dt);
+            grid_ok &= (hits == 1u) && bit_equal_q(fused, ref);
+        }
+    }
+    check(grid_ok, "sig_gate_rotate_quantize_h256_grid_0_ulp_and_hits");
+
+    // 2. Exhaustive 65,536 BF16 gate values (positive, negative, -0.0, subnormal, Inf, qNaN).
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+        std::vector<uint16_t> all_u16(65536);
+        for (int i = 0; i < 65536; ++i) {
+            all_u16[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        }
+        const Array attn = mx::ones({256, 256}, mx::bfloat16);
+        const Array gate(reinterpret_cast<const mx::bfloat16_t*>(all_u16.data()), {256, 256}, mx::bfloat16);
+        mx::eval(attn, gate);
+        const auto fused = sig_gate_rotate_quantize_h256(attn, gate, mx::bfloat16);
+        const auto ref = mul_gate_rotate_quantize_h256(attn, mx::sigmoid(gate), mx::bfloat16);
+        check(bit_equal_q(fused, ref), "sig_gate_rotate_quantize_h256_all65536_bf16_0_ulp");
+    }
+
+    // 3. True 4B 1D flat slice alignment regression (offset == 4u && ptr % 16 == 4u) on w2, w4 & twopass.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+        bool slice4b_ok = true;
+        for (int k : {512, 6144, 9728}) {
+            const int rows = 3;
+            const int n = rows * k;
+            const Array flat_a = mx::astype(
+                mx::random::normal({2 + n}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++)), mx::bfloat16);
+            const Array flat_g = mx::astype(
+                mx::random::normal({2 + n}, mx::float32, 0.0f, 1.5f, mx::random::key(seed++)), mx::bfloat16);
+            mx::eval(flat_a, flat_g);
+            const Array a_4b = mx::reshape(mx::slice(flat_a, {2}, {2 + n}), {rows, k});
+            const Array g_4b = mx::reshape(mx::slice(flat_g, {2}, {2 + n}), {rows, k});
+            mx::eval(a_4b, g_4b);
+            const bool aligned_assert =
+                a_4b.offset() == 4u &&
+                (reinterpret_cast<uintptr_t>(a_4b.data<mx::bfloat16_t>()) % 16u) == 4u &&
+                g_4b.offset() == 4u &&
+                (reinterpret_cast<uintptr_t>(g_4b.data<mx::bfloat16_t>()) % 16u) == 4u;
+            const auto fused = sig_gate_rotate_quantize_h256(a_4b, g_4b, mx::bfloat16);
+            const auto ref = mul_gate_rotate_quantize_h256(a_4b, mx::sigmoid(g_4b), mx::bfloat16);
+            slice4b_ok &= aligned_assert && bit_equal_q(fused, ref);
+        }
+        check(slice4b_ok, "sig_gate_rotate_quantize_h256_4b_1d_slice_0_ulp");
+    }
+
+    // 4. Row-isolated qNaN / +/-Inf / -0.0f / subnormal non-contamination on w2, w4 & twopass.
+    {
+        ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+        bool iso_ok = true;
+        for (int k : {512, 6144, 9728}) {
+            const int rows = 5;
+            std::vector<float> av(static_cast<size_t>(rows * k), 0.375f);
+            std::vector<float> gv(static_cast<size_t>(rows * k), 0.625f);
+            gv[17] = std::numeric_limits<float>::quiet_NaN();
+            av[static_cast<size_t>(k + 33)] = std::numeric_limits<float>::infinity();
+            gv[static_cast<size_t>(2 * k + 5)] = -std::numeric_limits<float>::infinity();
+            av[static_cast<size_t>(3 * k + 1)] = -0.0f;
+            gv[static_cast<size_t>(3 * k + 2)] = 1e-40f;
+            const Array a(av.data(), {rows, k}, mx::float32);
+            const Array g(gv.data(), {rows, k}, mx::float32);
+            const auto fused = sig_gate_rotate_quantize_h256(a, g, mx::float32);
+            const auto ref = mul_gate_rotate_quantize_h256(a, mx::sigmoid(g), mx::float32);
+            const Array sc = mx::contiguous(fused.x_scale);
+            mx::eval(sc);
+            const float* sp = sc.data<float>();
+            iso_ok &= std::isnan(sp[0]) && std::isnan(sp[1]) &&
+                      std::isfinite(sp[2]) && std::isfinite(sp[3]) && std::isfinite(sp[4]) &&
+                      bit_equal_q(fused, ref);
+        }
+        check(iso_ok, "sig_gate_rotate_quantize_h256_row_isolation_qnan_inf_0_ulp");
+    }
+
+    // 5. ENV=0, CPU ScopedDevice, empty rows==0, invalid shape, and LoRA fail-closed guard.
+    {
+        const Array a = mx::astype(mx::random::normal({4, 512}, mx::float32, mx::random::key(seed++)), mx::bfloat16);
+        const Array g = mx::astype(mx::random::normal({4, 512}, mx::float32, mx::random::key(seed++)), mx::bfloat16);
+        mx::eval(a, g);
+        const auto ref = mul_gate_rotate_quantize_h256(a, mx::sigmoid(g), mx::bfloat16);
+
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", "0");
+            const uint64_t c0 = sig_gate_rotate_quantize_h256_dispatch_count();
+            const auto got = sig_gate_rotate_quantize_h256(a, g, mx::bfloat16);
+            check(sig_gate_rotate_quantize_h256_dispatch_count() == c0 && bit_equal_q(got, ref),
+                  "sig_gate_rotate_quantize_h256_env0_zero_hits_and_0_ulp");
+        }
+        {
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+            ScopedDev cpu(mx::Device::cpu);
+            const uint64_t c0 = sig_gate_rotate_quantize_h256_dispatch_count();
+            const auto got = sig_gate_rotate_quantize_h256(a, g, mx::bfloat16);
+            const auto cpu_ref = mul_gate_rotate_quantize_h256(a, mx::sigmoid(g), mx::bfloat16);
+            check(sig_gate_rotate_quantize_h256_dispatch_count() == c0 && bit_equal_q(got, cpu_ref),
+                  "sig_gate_rotate_quantize_h256_cpu_zero_hits_and_0_ulp");
+        }
+        {
+            const Array empty_a = mx::zeros({0, 256}, mx::bfloat16);
+            const Array empty_g = mx::zeros({0, 256}, mx::bfloat16);
+            const auto got = sig_gate_rotate_quantize_h256(empty_a, empty_g, mx::bfloat16);
+            check(got.x_q.shape() == mx::Shape{0, 256} && got.x_scale.shape() == mx::Shape{0, 1},
+                  "sig_gate_rotate_quantize_h256_empty_rows_ok");
+        }
+        bool bad_shape_threw = false;
+        try {
+            (void)sig_gate_rotate_quantize_h256(mx::zeros({2, 128}, mx::bfloat16),
+                                                mx::zeros({2, 128}, mx::bfloat16), mx::bfloat16);
+        } catch (const std::runtime_error&) {
+            bad_shape_threw = true;
+        }
+        check(bad_shape_threw, "sig_gate_rotate_quantize_h256_rejects_bad_width");
+
+        bool lora_guard_ok = false;
+        {
+            const auto qx = sig_gate_rotate_quantize_h256(a, g, mx::bfloat16);
+            Weights w;
+            w.tensors.emplace("sg.weight", mx::ones({32, 512}, mx::int8));
+            w.tensors.emplace("sg.weight_scale", mx::ones({32}, mx::float32));
+            w.tensors.emplace("sg.comfy_quant", default_comfy_quant());
+            const std::vector<LoraBypass> loras{
+                LoraBypass(mx::ones({4, 512}, mx::float32), mx::ones({32, 4}, mx::float32), 1.0f),
+            };
+            try {
+                (void)linear_w8a8(qx, w, "sg", mx::bfloat16, loras);
+            } catch (const std::runtime_error&) {
+                lora_guard_ok = true;
+            }
+        }
+        check(lora_guard_ok, "linear_w8a8_rejects_sig_gate_quant_with_lora_bypass");
+    }
+}
+
 void test_w8a8_offset_and_nan_poison_0_ulp() {
     if (mx::metal::is_nax_available()) {
         check(w8a8_nax_available(mx::Device::gpu), "w8a8_nax_probe_passed_on_nax_gpu");
@@ -2189,6 +2362,7 @@ int main() {
     test_rotate_quantize_h256_parity_and_zero_row();
     test_rms_modulate_rotate_quantize_matches_unfused();
     test_swiglu_and_mul_gate_rotate_quantize_0_ulp();
+    test_sig_gate_rotate_quantize_h256_0_ulp_and_guards();
     test_w8a8_offset_and_nan_poison_0_ulp();
     test_saturated_k_sweep_zero_overflow();
     test_shape_matrix_scale_variants_bias_and_ref_parity();

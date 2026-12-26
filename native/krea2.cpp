@@ -76,6 +76,10 @@ uint64_t rms_adaln_cast_fused_hit_count() noexcept;
 uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept;
 void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
+Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32);
+uint64_t krea2_step_mod_6d_dispatch_count() noexcept;
+uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept;
+void clear_krea2_resident_mod_norm_cache() noexcept;
 
 namespace {
 
@@ -989,10 +993,178 @@ bool krea2_pipe_stage_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Set VESPERFORGE_KREA2_STEP_MOD_6D=0 to disable resident FP32 norm/mod
+// hoisting and the fused vf_krea2_step_mod_6d modulation kernel for A/B runs.
+bool krea2_step_mod_6d_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_STEP_MOD_6D");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 thread_local uint64_t g_dit_pipe_stage_steps = 0;
 thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
 std::atomic<uint64_t> g_gated_res_rms_adaln_cast_fused_hits{0};
+std::atomic<uint64_t> g_krea2_step_mod_6d_dispatches{0};
+std::atomic<uint64_t> g_krea2_resident_mod_norm_cache_hits{0};
 thread_local std::optional<bool> g_rms_adaln_wide_qualified_override;
+
+struct ResidentLayerModNorm {
+    uint64_t mod_id = 0;
+    uint64_t pre_id = 0;
+    uint64_t post_id = 0;
+    int d = 0;
+    Array mod_lin_f32{0.0f};
+    Array norm_weight1{0.0f};
+    Array norm_weight2{0.0f};
+};
+
+struct ResidentLastModNorm {
+    uint64_t mod_id = 0;
+    uint64_t norm_id = 0;
+    int d = 0;
+    Array mod_lin_f32{0.0f};
+    Array norm_weight{0.0f};
+};
+
+struct ResidentModNormCache {
+    const Weights* owner = nullptr;
+    std::vector<std::optional<ResidentLayerModNorm>> layers;
+    std::optional<ResidentLastModNorm> last;
+};
+
+std::mutex g_resident_mod_norm_mutex;
+ResidentModNormCache g_resident_mod_norm_cache;
+
+struct ResolvedLayerModNorm {
+    Array mod_lin_f32;
+    Array norm_weight1;
+    Array norm_weight2;
+};
+
+struct ResolvedLastModNorm {
+    Array mod_lin_f32;
+    Array norm_weight;
+};
+
+ResolvedLayerModNorm resolve_resident_layer_mod_norm(
+    const Weights& w,
+    int layer,
+    int num_layers,
+    int d,
+    const Array& mod_lin_raw,
+    const Array& prenorm_scale,
+    const Array& postnorm_scale) {
+    const uint64_t mod_id = mod_lin_raw.id();
+    const uint64_t pre_id = prenorm_scale.id();
+    const uint64_t post_id = postnorm_scale.id();
+    {
+        std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
+        if (g_resident_mod_norm_cache.owner == &w &&
+            static_cast<size_t>(layer) < g_resident_mod_norm_cache.layers.size() &&
+            g_resident_mod_norm_cache.layers[static_cast<size_t>(layer)].has_value()) {
+            const auto& entry = *g_resident_mod_norm_cache.layers[static_cast<size_t>(layer)];
+            if (entry.mod_id == mod_id && entry.pre_id == pre_id &&
+                entry.post_id == post_id && entry.d == d) {
+                g_krea2_resident_mod_norm_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                return {entry.mod_lin_f32, entry.norm_weight1, entry.norm_weight2};
+            }
+        }
+    }
+    Array mod_lin_f32 = mx::reshape(
+        mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
+        {6, d});
+    Array norm_weight1 = Array(1.0f, mx::float32) + mx::astype(prenorm_scale, mx::float32);
+    Array norm_weight2 = Array(1.0f, mx::float32) + mx::astype(postnorm_scale, mx::float32);
+    {
+        std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
+        if (g_resident_mod_norm_cache.owner != &w) {
+            g_resident_mod_norm_cache.owner = &w;
+            g_resident_mod_norm_cache.layers.clear();
+            g_resident_mod_norm_cache.last.reset();
+        }
+        if (g_resident_mod_norm_cache.layers.size() < static_cast<size_t>(num_layers)) {
+            g_resident_mod_norm_cache.layers.resize(static_cast<size_t>(num_layers));
+        }
+        auto& entry = g_resident_mod_norm_cache.layers[static_cast<size_t>(layer)].emplace();
+        entry.mod_id = mod_id;
+        entry.pre_id = pre_id;
+        entry.post_id = post_id;
+        entry.d = d;
+        entry.mod_lin_f32 = mod_lin_f32;
+        entry.norm_weight1 = norm_weight1;
+        entry.norm_weight2 = norm_weight2;
+    }
+    return {std::move(mod_lin_f32), std::move(norm_weight1), std::move(norm_weight2)};
+}
+
+ResolvedLastModNorm resolve_resident_last_mod_norm(
+    const Weights& w,
+    int d,
+    const Array& last_mod_raw,
+    const Array& last_norm_scale) {
+    const uint64_t mod_id = last_mod_raw.id();
+    const uint64_t norm_id = last_norm_scale.id();
+    {
+        std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
+        if (g_resident_mod_norm_cache.owner == &w &&
+            g_resident_mod_norm_cache.last.has_value() &&
+            g_resident_mod_norm_cache.last->mod_id == mod_id &&
+            g_resident_mod_norm_cache.last->norm_id == norm_id &&
+            g_resident_mod_norm_cache.last->d == d) {
+            g_krea2_resident_mod_norm_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            return {g_resident_mod_norm_cache.last->mod_lin_f32,
+                    g_resident_mod_norm_cache.last->norm_weight};
+        }
+    }
+    Array mod_lin_f32 = mx::reshape(
+        last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
+        {2, d});
+    const Array w32 = last_norm_scale.dtype() == mx::float32
+        ? last_norm_scale
+        : mx::astype(last_norm_scale, mx::float32);
+    Array norm_weight = Array(1.0f, mx::float32) + w32;
+    {
+        std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
+        if (g_resident_mod_norm_cache.owner != &w) {
+            g_resident_mod_norm_cache.owner = &w;
+            g_resident_mod_norm_cache.layers.clear();
+        }
+        auto& last = g_resident_mod_norm_cache.last.emplace();
+        last.mod_id = mod_id;
+        last.norm_id = norm_id;
+        last.d = d;
+        last.mod_lin_f32 = mod_lin_f32;
+        last.norm_weight = norm_weight;
+    }
+    return {std::move(mod_lin_f32), std::move(norm_weight)};
+}
+
+void hoist_resident_mod_norm_for_run(const Weights& w, const DitConfig& cfg, int resident_layers) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_step_mod_6d_enabled()) {
+        return;
+    }
+    std::vector<Array> to_eval;
+    to_eval.reserve(static_cast<size_t>(std::max(0, resident_layers)) * 3 + 2);
+    for (int i = 0; i < resident_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        auto resolved = resolve_resident_layer_mod_norm(
+            w, i, cfg.num_layers, cfg.hidden_size,
+            w.get(blk + ".mod.lin"),
+            w.get(blk + ".prenorm.scale"),
+            w.get(blk + ".postnorm.scale"));
+        to_eval.push_back(std::move(resolved.mod_lin_f32));
+        to_eval.push_back(std::move(resolved.norm_weight1));
+        to_eval.push_back(std::move(resolved.norm_weight2));
+    }
+    if (w.has("last.modulation.lin") && w.has("last.norm.scale")) {
+        auto last_resolved = resolve_resident_last_mod_norm(
+            w, cfg.hidden_size, w.get("last.modulation.lin"), w.get("last.norm.scale"));
+        to_eval.push_back(std::move(last_resolved.mod_lin_f32));
+        to_eval.push_back(std::move(last_resolved.norm_weight));
+    }
+    if (!to_eval.empty()) {
+        mx::eval(to_eval);
+    }
+}
 
 inline constexpr auto krea2_gated_res_rms_adaln_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
@@ -1516,8 +1688,8 @@ Array run_fusion_block(const Weights& w,
         const std::string wok = blk + ".attn.wo";
         if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
             vf::image_proj::is_int8_convrot_layer(w, wok)) {
-            const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
-                attn_flat, mx::sigmoid(gate_raw), attn_flat.dtype());
+            const auto qwo = vf::image_proj::sig_gate_rotate_quantize_h256(
+                attn_flat, gate_raw, attn_flat.dtype());
             x = x + vf::image_proj::linear_w8a8(qwo, w, wok, attn_flat.dtype());
         } else {
             x = x + linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), w, wok, loras);
@@ -1660,6 +1832,79 @@ uint64_t dit_pipe_stage_step_count() noexcept {
     return g_dit_pipe_stage_steps;
 }
 
+uint64_t krea2_step_mod_6d_dispatch_count() noexcept {
+    return g_krea2_step_mod_6d_dispatches.load(std::memory_order_relaxed);
+}
+
+uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept {
+    return g_krea2_resident_mod_norm_cache_hits.load(std::memory_order_relaxed);
+}
+
+void clear_krea2_resident_mod_norm_cache() noexcept {
+    std::lock_guard<std::mutex> lock(g_resident_mod_norm_mutex);
+    g_resident_mod_norm_cache.owner = nullptr;
+    g_resident_mod_norm_cache.layers.clear();
+    g_resident_mod_norm_cache.last.reset();
+}
+
+Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32) {
+    if (temb_mod_6d.ndim() != 2 || mod_lin_f32.ndim() != 2 ||
+        temb_mod_6d.shape(0) != 6 || mod_lin_f32.shape() != temb_mod_6d.shape() ||
+        temb_mod_6d.shape(1) <= 0) {
+        throw std::runtime_error("step_mod_6d_fused requires matching [6, D] tensors with D > 0");
+    }
+    const int d = temb_mod_6d.shape(1);
+    if (mx::default_device() != mx::Device::gpu ||
+        !krea2_step_mod_6d_enabled() ||
+        temb_mod_6d.dtype() != mx::float32 ||
+        mod_lin_f32.dtype() != mx::float32) {
+        const auto t32 = temb_mod_6d.dtype() == mx::float32 ? temb_mod_6d : mx::astype(temb_mod_6d, mx::float32);
+        const auto m32 = mod_lin_f32.dtype() == mx::float32 ? mod_lin_f32 : mx::astype(mod_lin_f32, mx::float32);
+        const auto mod = t32 + m32;
+        const auto gain1 = Array(1.0f, mx::float32) + mx::slice(mod, {0, 0}, {1, d});
+        const auto shift1 = mx::slice(mod, {1, 0}, {2, d});
+        const auto gate1 = mx::slice(mod, {2, 0}, {3, d});
+        const auto gain2 = Array(1.0f, mx::float32) + mx::slice(mod, {3, 0}, {4, d});
+        const auto shift2 = mx::slice(mod, {4, 0}, {5, d});
+        const auto gate2 = mx::slice(mod, {5, 0}, {6, d});
+        return mx::concatenate({gain1, shift1, gate1, gain2, shift2, gate2}, 0);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_step_mod_6d",
+        {"temb_mod_6d", "mod_lin_f32", "dims"},
+        {"mod_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const int d = dims[0];
+        const int rows = dims[1];
+        const int c = int(thread_position_in_grid.x);
+        const int r = int(thread_position_in_grid.y);
+        if (c >= d || r >= rows) {
+            return;
+        }
+        const size_t idx = size_t(r) * size_t(d) + size_t(c);
+        const float m = temb_mod_6d[idx] + mod_lin_f32[idx];
+        mod_out[idx] = (r == 0 || r == 3) ? (1.0f + m) : m;
+        )metal",
+        "",
+        true);
+    const int32_t dims_data[8] = {d, 6, 0, 0, 0, 0, 0, 0};
+    const Array dims(dims_data, {8}, mx::int32);
+    const int tg_x = std::min(256, d);
+    const int grid_x = ((d + tg_x - 1) / tg_x) * tg_x;
+    g_krea2_step_mod_6d_dispatches.fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {temb_mod_6d, mod_lin_f32, dims},
+        {{6, d}},
+        {mx::float32},
+        {grid_x, 6, 1},
+        {tg_x, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
 TimestepMod compute_timestep_mod(const Weights& w,
                                  float sigma,
                                  const DitConfig& cfg,
@@ -1732,6 +1977,8 @@ Array dit_forward_with_mod(const Weights& w,
     // Streamed blocks run one at a time: the previous block finishes and drops its
     // weights before the next block starts to read, so at most two streamed blocks are live.
     const bool pipe_stage_enabled = krea2_pipe_stage_enabled();
+    const bool use_step_mod_6d =
+        mx::default_device() == mx::Device::gpu && krea2_step_mod_6d_enabled();
     std::vector<Array> prev_pipe_roots;
     std::optional<Weights> next_block;
     for (int i = 0; i < cfg.num_layers; ++i) {
@@ -1792,17 +2039,54 @@ Array dit_forward_with_mod(const Weights& w,
             prev_pipe_roots.clear();
         }
         const auto& mod_lin_raw = bw.get(blk + ".mod.lin");
-        const auto mod_lin_f32 = mx::reshape(
-            mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
-            {6, d});
-        const auto mod = temb_mod_6d + mod_lin_f32;
-
-        const auto scale1 = mx::slice(mod, {0, 0}, {1, d});
-        const auto shift1 = mx::slice(mod, {1, 0}, {2, d});
-        const auto gate1 = mx::slice(mod, {2, 0}, {3, d});
-        const auto scale2 = mx::slice(mod, {3, 0}, {4, d});
-        const auto shift2 = mx::slice(mod, {4, 0}, {5, d});
-        const auto gate2 = mx::slice(mod, {5, 0}, {6, d});
+        const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
+        const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
+        Array norm_weight1(0.0f);
+        Array norm_weight2(0.0f);
+        Array gain1(0.0f);
+        Array shift1(0.0f);
+        Array gate1(0.0f);
+        Array gain2(0.0f);
+        Array shift2(0.0f);
+        Array gate2(0.0f);
+        if (use_step_mod_6d) {
+            Array mod_lin_f32(0.0f);
+            if (!is_streamed(i)) {
+                auto resolved = resolve_resident_layer_mod_norm(
+                    w, i, cfg.num_layers, d, mod_lin_raw, norm_scale1, norm_scale2);
+                mod_lin_f32 = std::move(resolved.mod_lin_f32);
+                norm_weight1 = std::move(resolved.norm_weight1);
+                norm_weight2 = std::move(resolved.norm_weight2);
+            } else {
+                mod_lin_f32 = mx::reshape(
+                    mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
+                    {6, d});
+                norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+                norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+            }
+            const auto mod_out = step_mod_6d_fused(temb_mod_6d, mod_lin_f32);
+            gain1 = mx::slice(mod_out, {0, 0}, {1, d});
+            shift1 = mx::slice(mod_out, {1, 0}, {2, d});
+            gate1 = mx::slice(mod_out, {2, 0}, {3, d});
+            gain2 = mx::slice(mod_out, {3, 0}, {4, d});
+            shift2 = mx::slice(mod_out, {4, 0}, {5, d});
+            gate2 = mx::slice(mod_out, {5, 0}, {6, d});
+        } else {
+            const auto mod_lin_f32 = mx::reshape(
+                mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
+                {6, d});
+            const auto mod = temb_mod_6d + mod_lin_f32;
+            const auto scale1 = mx::slice(mod, {0, 0}, {1, d});
+            shift1 = mx::slice(mod, {1, 0}, {2, d});
+            gate1 = mx::slice(mod, {2, 0}, {3, d});
+            const auto scale2 = mx::slice(mod, {3, 0}, {4, d});
+            shift2 = mx::slice(mod, {4, 0}, {5, d});
+            gate2 = mx::slice(mod, {5, 0}, {6, d});
+            norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+            gain1 = Array(1.0f, mx::float32) + scale1;
+            norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+            gain2 = Array(1.0f, mx::float32) + scale2;
+        }
 
         // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
         std::optional<Array> prefetched_h2;
@@ -1810,9 +2094,6 @@ Array dit_forward_with_mod(const Weights& w,
             Array attn_gated(0.0f);
             std::optional<vf::image_proj::RotatedQuantActivation> qwo_stage;
             {
-                const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
-                const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
-                const auto gain1 = Array(1.0f, mx::float32) + scale1;
 
                 Array h1 = x;
                 std::optional<vf::image_proj::RotatedQuantActivation> qh;
@@ -1872,8 +2153,8 @@ Array dit_forward_with_mod(const Weights& w,
                     q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
                 const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
                 if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
-                    qwo_stage.emplace(vf::image_proj::mul_gate_rotate_quantize_h256(
-                        attn_flat, mx::sigmoid(gate_raw), trunk_dtype));
+                    qwo_stage.emplace(vf::image_proj::sig_gate_rotate_quantize_h256(
+                        attn_flat, gate_raw, trunk_dtype));
                 } else {
                     attn_gated = attn_sig_gate_fused(attn_flat, gate_raw);
                 }
@@ -1893,9 +2174,6 @@ Array dit_forward_with_mod(const Weights& w,
                     attn_gated = Array(0.0f);
                 }
                 if (!all_i8_block) {
-                    const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
-                    const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-                    const auto gain2 = Array(1.0f, mx::float32) + scale2;
                     auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
                         x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
                     x = std::move(x_next);
@@ -1910,9 +2188,6 @@ Array dit_forward_with_mod(const Weights& w,
                 pipe_stage_step(prev_pipe_roots, {x});
             }
         } else {
-            const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
-            const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
-            const auto gain1 = Array(1.0f, mx::float32) + scale1;
 
             const bool q_i8 = vf::image_proj::is_int8_convrot_layer(bw, wqk);
             const bool k_i8 = vf::image_proj::is_int8_convrot_layer(bw, wkk);
@@ -1982,8 +2257,8 @@ Array dit_forward_with_mod(const Weights& w,
             Array wo_out(0.0f);
             if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
                 vf::image_proj::is_int8_convrot_layer(bw, wok)) {
-                const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
-                    attn_flat, mx::sigmoid(gate_raw), trunk_dtype);
+                const auto qwo = vf::image_proj::sig_gate_rotate_quantize_h256(
+                    attn_flat, gate_raw, trunk_dtype);
                 wo_out = vf::image_proj::linear_w8a8(qwo, bw, wok, trunk_dtype);
             } else {
                 wo_out = linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), bw, wok, loras);
@@ -1996,9 +2271,6 @@ Array dit_forward_with_mod(const Weights& w,
             Array ff_act(0.0f);
             std::optional<vf::image_proj::RotatedQuantActivation> qff_stage;
             {
-                const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
-                const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-                const auto gain2 = Array(1.0f, mx::float32) + scale2;
 
                 Array h2 = x;
                 std::optional<vf::image_proj::RotatedQuantActivation> qh;
@@ -2050,10 +2322,6 @@ Array dit_forward_with_mod(const Weights& w,
             }
             pipe_stage_step(prev_pipe_roots, {x});
         } else {
-            const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
-            const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-            const auto gain2 = Array(1.0f, mx::float32) + scale2;
-
             const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(bw, fgk);
             const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(bw, fuk);
             const bool any_i8 = fg_i8 || fu_i8;
@@ -2101,15 +2369,24 @@ Array dit_forward_with_mod(const Weights& w,
     // Final layer uses raw temb (not temb_mod) + last.modulation.lin -> (scale, shift).
     const auto x_img = mx::slice(x, {l_txt, 0}, {seq, d});
     const auto& last_mod_raw = w.get("last.modulation.lin");
-    const auto last_mod_f32 = mx::reshape(
-        last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
-        {2, d});
+    const auto& last_norm_scale = w.get("last.norm.scale");
+    const auto x_img_f32 = x_img.dtype() == mx::float32 ? x_img : mx::astype(x_img, mx::float32);
+    Array last_mod_f32(0.0f);
+    Array norm_f(0.0f);
+    if (use_step_mod_6d) {
+        auto last_resolved = resolve_resident_last_mod_norm(w, d, last_mod_raw, last_norm_scale);
+        last_mod_f32 = std::move(last_resolved.mod_lin_f32);
+        norm_f = mx::fast::rms_norm(x_img_f32, last_resolved.norm_weight, cfg.norm_eps);
+    } else {
+        last_mod_f32 = mx::reshape(
+            last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
+            {2, d});
+        norm_f = zero_center_rms_norm(x_img_f32, last_norm_scale, cfg.norm_eps);
+    }
     const auto final_mod = tm.temb + last_mod_f32;
     const auto scale_f = mx::slice(final_mod, {0, 0}, {1, d});
     const auto shift_f = mx::slice(final_mod, {1, 0}, {2, d});
 
-    const auto x_img_f32 = x_img.dtype() == mx::float32 ? x_img : mx::astype(x_img, mx::float32);
-    const auto norm_f = zero_center_rms_norm(x_img_f32, w.get("last.norm.scale"), cfg.norm_eps);
     const auto h_final = adaln_mod_cast_fused(
         norm_f, Array(1.0f, mx::float32) + scale_f, shift_f, trunk_dtype);
     const auto out_tokens = linear_typed(h_final, w, "last.linear", loras);
@@ -3361,6 +3638,7 @@ struct VfKrea2Run {
     bool rgb8_taken = false;
 
     void release_gpu_state() noexcept {
+        vf::krea2::clear_krea2_resident_mod_norm_cache();
         pos_vlm_taps.reset();
         neg_vlm_taps.reset();
         dit_weights.reset();
@@ -3678,6 +3956,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 if (resident < run->dcfg.num_layers) {
                     run->dit_stream.emplace(split_streamed_layers(*run->dit_weights, run->dcfg, resident));
                 }
+                hoist_resident_mod_norm_for_run(*run->dit_weights, run->dcfg, resident);
                 vf::image_proj::finalize_nvfp4_weights(*run->dit_weights);
                 run->transformer.check();
                 for (const auto& [lora, scale] : run->loras) {
@@ -3755,6 +4034,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     if (!lat_finite.item<bool>()) {
                         throw std::runtime_error("Krea 2 DiT produced non-finite latent values");
                     }
+                    vf::krea2::clear_krea2_resident_mod_norm_cache();
                     run->dit_weights.reset();
                     run->dit_stream.reset();
                     run->timestep_mods.clear();

@@ -66,6 +66,10 @@ uint64_t rms_adaln_cast_fused_hit_count() noexcept;
 uint64_t gated_residual_rms_adaln_cast_fused_hit_count() noexcept;
 void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
+Array step_mod_6d_fused(const Array& temb_mod_6d, const Array& mod_lin_f32);
+uint64_t krea2_step_mod_6d_dispatch_count() noexcept;
+uint64_t krea2_resident_mod_norm_cache_hit_count() noexcept;
+void clear_krea2_resident_mod_norm_cache() noexcept;
 
 } // namespace vf::krea2
 
@@ -4377,6 +4381,261 @@ void test_krea2_attn_sig_gate_0ulp_and_guards() {
     }
 }
 
+void test_krea2_sig_gate_rot_quant_and_step_mod_6d_0ulp_and_guards() {
+    struct ScopedDev {
+        mx::Device prev;
+        explicit ScopedDev(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDev() { mx::set_default_device(prev); }
+    };
+
+    auto stock_step_mod = [](const Array& temb_mod_6d, const Array& mod_lin_f32) {
+        const int d = temb_mod_6d.shape(1);
+        const auto mod = temb_mod_6d + mod_lin_f32;
+        return mx::concatenate({
+            Array(1.0f, mx::float32) + mx::slice(mod, {0, 0}, {1, d}),
+            mx::slice(mod, {1, 0}, {2, d}),
+            mx::slice(mod, {2, 0}, {3, d}),
+            Array(1.0f, mx::float32) + mx::slice(mod, {3, 0}, {4, d}),
+            mx::slice(mod, {4, 0}, {5, d}),
+            mx::slice(mod, {5, 0}, {6, d}),
+        }, 0);
+    };
+
+    uint32_t seed = 11200;
+
+    // 1. Direct step_mod_6d_fused: 0-ULP across widths, true 4B 1D slice, row isolation, ENV=0, CPU, invalid shape.
+    {
+        bool direct_ok = true;
+        for (int d : {256, 3072, 6144}) {
+            const Array tm6 = synth_f32({6, d}, seed, 0.5f);
+            const Array ml = synth_f32({6, d}, seed, 0.5f);
+            mx::eval(tm6, ml);
+
+            ScopedEnvVar en("VESPERFORGE_KREA2_STEP_MOD_6D", nullptr);
+            const uint64_t h0 = krea2_step_mod_6d_dispatch_count();
+            const Array got = step_mod_6d_fused(tm6, ml);
+            const Array ref = stock_step_mod(tm6, ml);
+            direct_ok &= (krea2_step_mod_6d_dispatch_count() == h0 + 1u) && bit_equal_f32(got, ref);
+        }
+        check(direct_ok, "krea2_step_mod_6d_direct_widths_0_ulp_and_hits");
+
+        // True 4B 1D flat slice (offset == 4u && ptr % 16 == 4u).
+        {
+            const int d = 512;
+            const int n = 6 * d;
+            const Array flat_t = synth_f32({1 + n}, seed, 0.5f);
+            const Array flat_m = synth_f32({1 + n}, seed, 0.5f);
+            mx::eval(flat_t, flat_m);
+            const Array t_4b = mx::reshape(mx::slice(flat_t, {1}, {1 + n}), {6, d});
+            const Array m_4b = mx::reshape(mx::slice(flat_m, {1}, {1 + n}), {6, d});
+            mx::eval(t_4b, m_4b);
+            const bool aligned_assert =
+                t_4b.offset() == 4u &&
+                (reinterpret_cast<uintptr_t>(t_4b.data<float>()) % 16u) == 4u &&
+                m_4b.offset() == 4u &&
+                (reinterpret_cast<uintptr_t>(m_4b.data<float>()) % 16u) == 4u;
+            ScopedEnvVar en("VESPERFORGE_KREA2_STEP_MOD_6D", nullptr);
+            const Array got = step_mod_6d_fused(t_4b, m_4b);
+            const Array ref = stock_step_mod(t_4b, m_4b);
+            check(aligned_assert && bit_equal_f32(got, ref),
+                  "krea2_step_mod_6d_4b_1d_slice_0_ulp");
+        }
+
+        // Row-isolated qNaN / +/-Inf / -0.0f.
+        {
+            const int d = 256;
+            std::vector<float> tv(static_cast<size_t>(6 * d), 0.25f);
+            std::vector<float> mv(static_cast<size_t>(6 * d), 0.125f);
+            tv[5] = std::numeric_limits<float>::quiet_NaN();
+            mv[static_cast<size_t>(3 * d + 7)] = std::numeric_limits<float>::infinity();
+            tv[static_cast<size_t>(1 * d + 3)] = -0.0f;
+            mv[static_cast<size_t>(1 * d + 3)] = -0.0f;
+            const Array tm6(tv.data(), {6, d}, mx::float32);
+            const Array ml(mv.data(), {6, d}, mx::float32);
+            ScopedEnvVar en("VESPERFORGE_KREA2_STEP_MOD_6D", nullptr);
+            const Array got = mx::contiguous(step_mod_6d_fused(tm6, ml));
+            const Array ref = mx::contiguous(stock_step_mod(tm6, ml));
+            mx::eval(got, ref);
+            mx::synchronize();
+            const bool eq_bits = std::memcmp(got.data<uint32_t>(), ref.data<uint32_t>(), got.nbytes()) == 0;
+            const float* gp = got.data<float>();
+            bool clean_ok = true;
+            for (int r : {2, 4, 5}) {
+                for (int c = 0; c < d; ++c) {
+                    if (!std::isfinite(gp[static_cast<size_t>(r * d + c)])) {
+                        clean_ok = false;
+                    }
+                }
+            }
+            check(eq_bits && clean_ok && std::isnan(gp[5]) && std::isinf(gp[3 * d + 7]),
+                  "krea2_step_mod_6d_row_isolation_qnan_inf_0_ulp");
+        }
+
+        // ENV=0 and CPU ScopedDevice record 0 hits and match stock at 0-ULP.
+        {
+            const Array tm6 = synth_f32({6, 256}, seed, 0.4f);
+            const Array ml = synth_f32({6, 256}, seed, 0.4f);
+            mx::eval(tm6, ml);
+            const Array ref = stock_step_mod(tm6, ml);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_STEP_MOD_6D", "0");
+                const uint64_t h0 = krea2_step_mod_6d_dispatch_count();
+                const Array got = step_mod_6d_fused(tm6, ml);
+                check(krea2_step_mod_6d_dispatch_count() == h0 && bit_equal_f32(got, ref),
+                      "krea2_step_mod_6d_env0_zero_hits_and_0_ulp");
+            }
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_STEP_MOD_6D", nullptr);
+                ScopedDev cpu(mx::Device::cpu);
+                const uint64_t h0 = krea2_step_mod_6d_dispatch_count();
+                const Array got = step_mod_6d_fused(tm6, ml);
+                const Array cpu_ref = stock_step_mod(tm6, ml);
+                check(krea2_step_mod_6d_dispatch_count() == h0 && bit_equal_f32(got, cpu_ref),
+                      "krea2_step_mod_6d_cpu_zero_hits_and_0_ulp");
+            }
+            bool bad_shape_threw = false;
+            try {
+                (void)step_mod_6d_fused(mx::zeros({5, 256}, mx::float32), mx::zeros({5, 256}, mx::float32));
+            } catch (const std::runtime_error&) {
+                bad_shape_threw = true;
+            }
+            check(bad_shape_threw, "krea2_step_mod_6d_rejects_bad_shape");
+        }
+    }
+
+    // 2. Real production entry points: dit_forward_with_mod (INT8 block_pipe & non-pipe, Dense BF16)
+    //    and run_text_fusion_and_txt_in across multi-step cache reuse, ENV=0, and CPU.
+    {
+        for (bool i8 : {true, false}) {
+            DitConfig cfg = make_synth_dit_cfg();
+            cfg.num_layers = 2;
+            auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, i8, i8 ? 11250 : 11300);
+            Weights w;
+            normalize_krea2_tensors(raw, w, &cfg);
+            const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+            const Array txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+            const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+            const auto tm0 = compute_timestep_mod(w, 0.8f, cfg);
+            const auto tm1 = compute_timestep_mod(w, 0.4f, cfg);
+            mx::eval(lat, txt, rope.cos, rope.sin, tm0.temb, tm0.temb_mod, tm1.temb, tm1.temb_mod);
+
+            clear_krea2_resident_mod_norm_cache();
+            Array out_def_0(0.0f), out_def_1(0.0f);
+            uint64_t sig_hits_0 = 0, mod_hits_0 = 0, cache_hits_0 = 0;
+            uint64_t sig_hits_1 = 0, mod_hits_1 = 0, cache_hits_1 = 0;
+            {
+                ScopedEnvVar en_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+                ScopedEnvVar en_mod("VESPERFORGE_KREA2_STEP_MOD_6D", nullptr);
+                const uint64_t s0 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count();
+                const uint64_t m0 = krea2_step_mod_6d_dispatch_count();
+                const uint64_t c0 = krea2_resident_mod_norm_cache_hit_count();
+                out_def_0 = dit_forward_with_mod(w, lat, txt, rope, tm0, cfg);
+                mx::eval(out_def_0);
+                sig_hits_0 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count() - s0;
+                mod_hits_0 = krea2_step_mod_6d_dispatch_count() - m0;
+                cache_hits_0 = krea2_resident_mod_norm_cache_hit_count() - c0;
+
+                const uint64_t s1 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count();
+                const uint64_t m1 = krea2_step_mod_6d_dispatch_count();
+                const uint64_t c1 = krea2_resident_mod_norm_cache_hit_count();
+                out_def_1 = dit_forward_with_mod(w, lat, txt, rope, tm1, cfg);
+                mx::eval(out_def_1);
+                sig_hits_1 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count() - s1;
+                mod_hits_1 = krea2_step_mod_6d_dispatch_count() - m1;
+                cache_hits_1 = krea2_resident_mod_norm_cache_hit_count() - c1;
+            }
+
+            Array out_stock_0(0.0f), out_stock_1(0.0f);
+            uint64_t stock_sig = 0, stock_mod = 0, stock_cache = 0;
+            {
+                ScopedEnvVar dis_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", "0");
+                ScopedEnvVar dis_mod("VESPERFORGE_KREA2_STEP_MOD_6D", "0");
+                const uint64_t s0 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count();
+                const uint64_t m0 = krea2_step_mod_6d_dispatch_count();
+                const uint64_t c0 = krea2_resident_mod_norm_cache_hit_count();
+                out_stock_0 = dit_forward_with_mod(w, lat, txt, rope, tm0, cfg);
+                out_stock_1 = dit_forward_with_mod(w, lat, txt, rope, tm1, cfg);
+                mx::eval(out_stock_0, out_stock_1);
+                stock_sig = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count() - s0;
+                stock_mod = krea2_step_mod_6d_dispatch_count() - m0;
+                stock_cache = krea2_resident_mod_norm_cache_hit_count() - c0;
+            }
+
+            const uint64_t expected_sig = i8 ? static_cast<uint64_t>(cfg.num_layers) : 0u;
+            const uint64_t expected_mod = static_cast<uint64_t>(cfg.num_layers);
+            const uint64_t expected_cache_step1 = static_cast<uint64_t>(cfg.num_layers + 1);
+            check(sig_hits_0 == expected_sig && sig_hits_1 == expected_sig &&
+                      mod_hits_0 == expected_mod && mod_hits_1 == expected_mod &&
+                      cache_hits_0 == 0u && cache_hits_1 == expected_cache_step1 &&
+                      stock_sig == 0u && stock_mod == 0u && stock_cache == 0u &&
+                      bit_equal_f32(out_def_0, out_stock_0) &&
+                      bit_equal_f32(out_def_1, out_stock_1),
+                  i8 ? "krea2_dit_i8_sig_gate_and_step_mod_6d_multistep_0_ulp"
+                     : "krea2_dit_bf16_step_mod_6d_multistep_0_ulp");
+
+            if (i8) {
+                // Non-pipe INT8 path + TextFusion INT8 path also hit sig_gate_rotate_quantize_h256 at 0-ULP.
+                ScopedEnvVar dis_pipe("VESPERFORGE_KREA2_PIPE_STAGE", "0");
+                Array np_def(0.0f), np_stock(0.0f);
+                uint64_t np_sig = 0;
+                {
+                    ScopedEnvVar en_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+                    const uint64_t s0 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count();
+                    np_def = dit_forward_with_mod(w, lat, txt, rope, tm0, cfg);
+                    mx::eval(np_def);
+                    np_sig = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count() - s0;
+                }
+                {
+                    ScopedEnvVar dis_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", "0");
+                    np_stock = dit_forward_with_mod(w, lat, txt, rope, tm0, cfg);
+                    mx::eval(np_stock);
+                }
+                check(np_sig == static_cast<uint64_t>(cfg.num_layers) && bit_equal_f32(np_def, np_stock),
+                      "krea2_dit_i8_nonpipe_sig_gate_0_ulp");
+
+                // Quantize txtfusion.*.attn.wo to verify run_fusion_block routes through sig_gate_rotate_quantize_h256.
+                auto tf_raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 11350);
+                const int td = cfg.text_hidden_size;
+                const int tf_qd = cfg.text_fusion_num_heads * cfg.text_fusion_head_dim;
+                for (const char* group : {"txtfusion.layerwise_blocks", "txtfusion.refiner_blocks"}) {
+                    const int count = std::string(group) == "txtfusion.layerwise_blocks"
+                        ? cfg.num_layerwise_blocks
+                        : cfg.num_refiner_blocks;
+                    for (int li = 0; li < count; ++li) {
+                        const std::string p = std::string(group) + "." + std::to_string(li) + ".attn.wo";
+                        tf_raw.erase(p + ".weight");
+                        add_int8_convrot(tf_raw, p, td, tf_qd, seed);
+                    }
+                }
+                Weights tf_w;
+                normalize_krea2_tensors(tf_raw, tf_w, &cfg);
+                const Array taps = synth_typed({4, cfg.num_taps, td}, seed, mx::bfloat16, 0.2f);
+                mx::eval(taps);
+                Array tf_def(0.0f), tf_stock(0.0f);
+                uint64_t tf_sig = 0;
+                {
+                    ScopedEnvVar en_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", nullptr);
+                    const uint64_t s0 = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count();
+                    tf_def = run_text_fusion_and_txt_in(tf_w, taps, cfg);
+                    mx::eval(tf_def);
+                    tf_sig = vf::image_proj::sig_gate_rotate_quantize_h256_dispatch_count() - s0;
+                }
+                {
+                    ScopedEnvVar dis_sig("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT", "0");
+                    tf_stock = run_text_fusion_and_txt_in(tf_w, taps, cfg);
+                    mx::eval(tf_stock);
+                }
+                const uint64_t expected_tf_sig =
+                    static_cast<uint64_t>(cfg.num_layerwise_blocks + cfg.num_refiner_blocks);
+                check(tf_sig == expected_tf_sig && bit_equal_f32(mx::astype(tf_def, mx::float32),
+                                                                 mx::astype(tf_stock, mx::float32)),
+                      "krea2_text_fusion_i8_sig_gate_0_ulp");
+            }
+            clear_krea2_resident_mod_norm_cache();
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4397,6 +4656,7 @@ int main() {
     test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak();
     test_krea2_gated_residual_rms_adaln_0ulp_and_guards();
     test_krea2_attn_sig_gate_0ulp_and_guards();
+    test_krea2_sig_gate_rot_quant_and_step_mod_6d_0ulp_and_guards();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

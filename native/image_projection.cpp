@@ -411,7 +411,7 @@ inline constexpr auto conference_h256_source = R"metal(
 // `saved[ITERS]` stays in registers (1R+1W DRAM, zero stack spill).
 inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
     #pragma clang fp contract(off)
-#ifdef VF_ADALN
+#if defined(VF_ADALN) || defined(VF_SIG_GATE_W4)
     constexpr int wings = 4;
 #else
     constexpr int wings = 2;
@@ -467,6 +467,15 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
             const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
             const IN_T silu_g = g * sig;
             const IN_T prod = silu_g * up[row_base + col];
+            v = float(OUT_T(prod));
+        }
+#elif defined(VF_SIG_GATE)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T gv = gate_raw[row_base + col];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gv)));
+            const IN_T sig = (gv < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T prod = IN_T(float(attn[row_base + col]) * float(sig));
             v = float(OUT_T(prod));
         }
 #elif defined(VF_MUL_GATE)
@@ -605,6 +614,15 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
             const IN_T prod = silu_g * up[idx];
             v = float(OUT_T(prod));
         }
+#elif defined(VF_SIG_GATE)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T gv = gate_raw[idx];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gv)));
+            const IN_T sig = (gv < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T prod = IN_T(float(attn[idx]) * float(sig));
+            v = float(OUT_T(prod));
+        }
 #elif defined(VF_MUL_GATE)
         float v = 0.0f;
         if (valid) {
@@ -684,6 +702,15 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
             const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
             const IN_T silu_g = g * sig;
             const IN_T prod = silu_g * up[idx];
+            v = float(OUT_T(prod));
+        }
+#elif defined(VF_SIG_GATE)
+        float v = 0.0f;
+        if (valid && !row_nonfinite) {
+            const IN_T gv = gate_raw[idx];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gv)));
+            const IN_T sig = (gv < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T prod = IN_T(float(attn[idx]) * float(sig));
             v = float(OUT_T(prod));
         }
 #elif defined(VF_MUL_GATE)
@@ -2850,6 +2877,125 @@ RotatedQuantActivation mul_gate_rotate_quantize_h256(
 
     RotatedQuantActivation out;
     out.x_q = mx::reshape(outs[0], attn.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
+namespace {
+
+std::atomic<uint64_t> g_sig_gate_rotate_quantize_h256_dispatches{0};
+
+// Set VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT=0 to disable the fused sigmoid +
+// multiply + Conference-4 H_256 rotation + int8 quantization kernel for A/B runs.
+bool sig_gate_rotate_quantize_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_FUSED_SIG_ROT_QUANT");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+} // namespace
+
+uint64_t sig_gate_rotate_quantize_h256_dispatch_count() noexcept {
+    return g_sig_gate_rotate_quantize_h256_dispatches.load(std::memory_order_relaxed);
+}
+
+RotatedQuantActivation sig_gate_rotate_quantize_h256(
+    const Array& attn, const Array& gate_raw, mx::Dtype out_dtype) {
+    if (attn.ndim() < 1 || attn.shape() != gate_raw.shape()) {
+        throw std::runtime_error("sig_gate_rotate_quantize_h256 requires matching rank >= 1 shapes");
+    }
+    const int k = attn.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        throw std::runtime_error("sig_gate_rotate_quantize_h256 requires last dim divisible by 256");
+    }
+    const int groups = k / 256;
+    const int rows = static_cast<int>(attn.size() / static_cast<size_t>(k));
+    mx::Shape sshape = attn.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        RotatedQuantActivation out;
+        out.x_q = mx::zeros(attn.shape(), mx::int8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        return out;
+    }
+
+    const bool supported_dtype =
+        attn.dtype() == gate_raw.dtype() &&
+        (attn.dtype() == mx::float32 || attn.dtype() == mx::bfloat16 || attn.dtype() == mx::float16) &&
+        (out_dtype == mx::float32 || out_dtype == mx::bfloat16 || out_dtype == mx::float16);
+    if (mx::default_device() != mx::Device::gpu || !supported_dtype ||
+        !sig_gate_rotate_quantize_enabled()) {
+        return mul_gate_rotate_quantize_h256(attn, mx::sigmoid(gate_raw), out_dtype);
+    }
+
+    const Array attn_2d = attn.ndim() == 2 ? attn : mx::reshape(attn, {rows, k});
+    const Array gate_2d = gate_raw.ndim() == 2 ? gate_raw : mx::reshape(gate_raw, {rows, k});
+    const int32_t params_data[8] = {groups, rows, k, 0, 0, 0, 0, 0};
+    const Array params(params_data, {8}, mx::int32);
+    std::vector<Array> outs;
+
+    if (groups <= 16) {
+        static const auto k_sig_reg_w2 = vf::metal_kernel(
+            "vf_sig_gate_rotate_quantize_h256_row_reg_w2",
+            {"attn", "gate_raw", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_reg_source,
+            std::string(metal3_header) + "\n#define VF_SIG_GATE 1\n",
+            true);
+        const int iters = (groups + 1) >> 1;
+        outs = k_sig_reg_w2(
+            {attn_2d, gate_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    } else if (groups <= 32) {
+        static const auto k_sig_reg_w4 = vf::metal_kernel(
+            "vf_sig_gate_rotate_quantize_h256_row_reg_w4",
+            {"attn", "gate_raw", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_reg_source,
+            std::string(metal3_header) + "\n#define VF_SIG_GATE 1\n#define VF_SIG_GATE_W4 1\n",
+            true);
+        constexpr int threads = 1024;
+        const int iters = (groups + 3) >> 2;
+        outs = k_sig_reg_w4(
+            {attn_2d, gate_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * threads, 1, 1},
+            {threads, 1, 1},
+            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    } else {
+        static const auto k_sig_twopass = vf::metal_kernel(
+            "vf_sig_gate_rotate_quantize_h256_row_2p",
+            {"attn", "gate_raw", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_twopass_source,
+            std::string(metal3_header) + "\n#define VF_SIG_GATE 1\n",
+            true);
+        outs = k_sig_twopass(
+            {attn_2d, gate_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    }
+    g_sig_gate_rotate_quantize_h256_dispatches.fetch_add(1, std::memory_order_relaxed);
+
+    RotatedQuantActivation out;
+    out.x_q = attn.ndim() == 2 ? outs[0] : mx::reshape(outs[0], attn.shape());
     out.x_scale = mx::reshape(outs[1], sshape);
     return out;
 }
