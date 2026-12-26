@@ -957,6 +957,120 @@ struct ScopedDefaultDevice {
     ~ScopedDefaultDevice() { mx::set_default_device(prev); }
 };
 
+static void test_index_key_lanes() {
+    using namespace vf::attention_detail;
+    for (const bool yarn : {false, true}) {
+        const RotaryEmbedding rotary(yarn);
+        for (const auto dtype : {mx::bfloat16, mx::float32}) {
+            CHECK(index_keys_lanes_qualified(dtype, yarn),
+                  "QSA lane probe rejected the 4-byte weight view");
+            vf::Weights weights;
+            const int offset = dtype == mx::float32 ? 1 : 2;
+            auto backing = mx::astype(mx::random::normal({128 + offset}, mx::float32, 0.f,
+                                          0.25f, mx::random::key(947u)), dtype);
+            auto weight = mx::slice(backing, {offset}, {offset + 128});
+            mx::eval(weight);
+            CHECK(weight.ndim() == 1 && weight.offset() == 4u && weight.flags().row_contiguous,
+                  "QSA lane test weight is not a contiguous 1D view at byte 4");
+            weights.tensors.emplace("idx.k_layernorm.weight", weight);
+            for (const int width : {2, 3, 4}) {
+                for (const int rpl : {1, 2}) {
+                    for (const bool nonfinite : {false, true}) {
+                        std::array<vf::AttentionCache, 4> reference, packed, frontier;
+                        std::array<vf::AttentionCache*, 4> refs;
+                        std::array<IndexFirstTail, 4> first;
+                        std::vector<int32_t> positions, all_tails;
+                        const float specials[] = {std::numeric_limits<float>::quiet_NaN(),
+                                                  std::numeric_limits<float>::infinity(),
+                                                  -std::numeric_limits<float>::infinity()};
+                        auto data = mx::random::normal({width * rpl, 128}, mx::float32, 0.f,
+                                                       1.f, mx::random::key(457u));
+                        if (nonfinite) {
+                            const array poison(specials, {1, 3}, mx::float32);
+                            for (int r = 0; r < width * rpl; ++r) {
+                                data = mx::slice_update(data, poison, {r, 0}, {r + 1, 3});
+                            }
+                        }
+                        constexpr int key_start = index_heads * index_head_dim;
+                        const auto projection = mx::concatenate(
+                            {mx::zeros({width * rpl, key_start}, mx::bfloat16),
+                             mx::astype(data, mx::bfloat16)}, 1);
+                        const auto raw = mx::slice(projection, {0, key_start},
+                                                  {width * rpl, key_start + index_head_dim});
+                        for (int n = 0; n < width; ++n) {
+                            const int count = n == 0 ? 3 : n - 1;
+                            const int end = 1048400 + count;
+                            for (int r = 0; r < rpl; ++r) {
+                                positions.insert(positions.end(), {end+r, end+r+9, end+r-9});
+                            }
+                            if (count) {
+                                all_tails.clear();
+                                for (int r = end - count; r < end; ++r) {
+                                    all_tails.insert(all_tails.end(), {r, r+9, r-9});
+                                }
+                                reference[n].index_tail = mx::astype(
+                                    mx::random::normal({count, 128}, mx::float32, 0.f, 1.f,
+                                                       mx::random::key(751u + n)), mx::bfloat16);
+                                mx::eval(*reference[n].index_tail);
+                                reference[n].index_tail_positions = array(all_tails.data(), {count, 3}, mx::int32);
+                            }
+                            refs[n] = &packed[n];
+                        }
+                        const array pos(positions.data(), {width * rpl, 3}, mx::int32);
+                        packed = frontier = reference;
+                        for (int n = 0; n < width; ++n) {
+                            const int start = n * rpl;
+                            append_index_keys(weights, "idx", mx::slice(raw, {start, 0}, {start+rpl, 128}),
+                                              mx::slice(pos, {start, 0}, {start+rpl, 3}), reference[n], rotary);
+                            if (rpl == 2) {
+                                append_index_keys(weights, "idx", mx::slice(raw, {start, 0}, {start+1, 128}),
+                                                  mx::slice(pos, {start, 0}, {start+1, 3}), frontier[n], rotary);
+                            }
+                        }
+                        auto caches = std::span(refs).first(width);
+                        auto snaps = rpl == 2 ? std::span(first).first(width) : std::span<IndexFirstTail>{};
+                        {
+                            ScopedEnvVar off("VESPERFORGE_QSA_INDEX_KEYS_LANES", "0");
+                            CHECK(!append_index_keys_lanes(weights, "idx", raw, pos, caches, rpl,
+                                                           rotary, false, snaps), "QSA lane ENV=0 did not decline");
+                        }
+                        {
+                            ScopedDefaultDevice cpu(mx::Device::cpu);
+                            CHECK(!append_index_keys_lanes(weights, "idx", raw, pos, caches, rpl,
+                                                           rotary, false, snaps), "QSA lane CPU did not decline");
+                        }
+                        CHECK(append_index_keys_lanes(weights, "idx", raw, pos, caches, rpl,
+                                                      rotary, false, snaps), "QSA lane kernel declined W=%d", width);
+                        const auto equal_keys = [&](const auto& a, const auto& b) {
+                            return bool(a) == bool(b) && (!a || (nonfinite
+                                ? exact_bf16_equal_allow_nan(*a, *b) : exact_bf16_equal(*a, *b)));
+                        };
+                        const auto equal_pos = [](const std::optional<array>& a, const std::optional<array>& b) {
+                            if (bool(a) != bool(b)) return false;
+                            if (!a) return true;
+                            auto lhs = mx::contiguous(*a), rhs = mx::contiguous(*b);
+                            mx::eval(lhs, rhs);
+                            return lhs.shape() == rhs.shape() &&
+                                std::memcmp(lhs.data<int32_t>(), rhs.data<int32_t>(), lhs.nbytes()) == 0;
+                        };
+                        for (int n = 0; n < width; ++n) {
+                            CHECK(equal_keys(reference[n].index_keys, packed[n].index_keys) &&
+                                  equal_keys(reference[n].index_tail, packed[n].index_tail) &&
+                                  equal_pos(reference[n].index_tail_positions, packed[n].index_tail_positions),
+                                  "QSA lane cache differs W=%d rpl=%d lane=%d", width, rpl, n);
+                            if (rpl == 2) {
+                                CHECK(equal_keys(frontier[n].index_tail, first[n].keys) &&
+                                      equal_pos(frontier[n].index_tail_positions, first[n].positions),
+                                      "QSA lane first frontier differs W=%d lane=%d", width, n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void test_flash_cohort_zero_concat() {
     using namespace vf::attention_detail;
     std::printf("== Flash/Qwen cohort zero-concat\n");
@@ -1520,6 +1634,7 @@ int main() {
     c5_decode_eval();
     test_attn_multi_qmv();
     test_flash_cohort_zero_concat();
+    test_index_key_lanes();
     c1_bench();
     std::printf("selected pair rows: %llu\n", (unsigned long long)vf::qsa_singleton::pair_rows);
     if (failures) {

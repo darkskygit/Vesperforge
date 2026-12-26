@@ -2148,11 +2148,20 @@ void run_narrow_tail(const Geo& g) {
     mx::synchronize();
     const auto active = mx::get_active_memory();
     const auto calls = vf::row_exact_qmv::calls;
+    const auto prep = vf::flash_batch_qk_prep::dispatches;
+    const auto pair = vf::flash_mtp::pair_lane_layers;
+    const auto sparse = vf::flash_batch_attention::sparse_lane_layers;
+    const auto updates = vf::qsa_singleton::bank_updates;
+    const auto grows = vf::qsa_singleton::bank_grows;
     vf::prewarm_flash_mtp(model);
     mx::synchronize();
     check_no_pipeline("a second decode prewarm");
     CHECK(mx::get_active_memory() <= active, "a second decode prewarm kept scratch arrays");
     CHECK(vf::row_exact_qmv::calls == calls, "decode prewarm changed request statistics");
+    CHECK(vf::flash_batch_qk_prep::dispatches == prep && vf::flash_mtp::pair_lane_layers == pair &&
+          vf::flash_batch_attention::sparse_lane_layers == sparse &&
+          vf::qsa_singleton::bank_updates == updates && vf::qsa_singleton::bank_grows == grows,
+          "decode prewarm changed QSA request statistics");
 
     // Run NAX first, so an exact step cannot build a pipeline that a NAX step is missing. The
     // scheduler gives a single lane the exact plan.

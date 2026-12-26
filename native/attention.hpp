@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2113,6 +2114,261 @@ inline void append_index_keys(const Weights& weights, const std::string& prefix,
         cache.index_tail = prefill_tail_rows(raw, complete, from_prefill);
         cache.index_tail_positions = prefill_tail_rows(positions, complete, from_prefill);
     }
+}
+
+inline bool index_keys_lanes_enabled() {
+    // Set VESPERFORGE_QSA_INDEX_KEYS_LANES=0 to prepare each lane independently.
+    const auto* flag = std::getenv("VESPERFORGE_QSA_INDEX_KEYS_LANES");
+    return (!flag || std::string_view(flag) != "0") &&
+           index_keys_fuse_enabled() && mx::default_device() == mx::Device::gpu;
+}
+
+inline std::vector<Array> index_keys_lanes_kernel(
+    const std::vector<Array>& inputs, int width, int rows_per_lane, int pooled, int tails,
+    const RotaryEmbedding& rotary, bool first, mx::StreamOrDevice stream = {}) {
+    // Pool and tail rows share one BF16 output to keep the kernel at 16 buffer slots.
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_append_index_keys_lanes",
+        {"raw", "pos", "weight", "axes", "inv_freq", "kt0", "kt1", "kt2", "kt3",
+         "kp0", "kp1", "kp2", "kp3", "meta"}, {"keys_out", "tail_pos_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row_lane = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup;
+        const uint base = lane * 4u;
+        const int prior = meta[row_lane];
+        const int pool = meta[4u + row_lane];
+        const int begin = meta[12u + row_lane];
+        const int total = prior + RPL;
+        const int end = FIRST && prior == 2 ? 3 : total;
+        const size_t pooled = size_t(max(max(meta[4], meta[5]), max(meta[6], meta[7])) + 1);
+        const device T* kt = row_lane == 0 ? kt0 : row_lane == 1 ? kt1 : row_lane == 2 ? kt2 : kt3;
+        const device int* kp = row_lane == 0 ? kp0 : row_lane == 1 ? kp1 : row_lane == 2 ? kp2 : kp3;
+        const size_t raw_stride = size_t(meta[16]);
+        const size_t tail_stride = size_t(meta[17u + row_lane]);
+        const device T* lane_raw = raw + size_t(row_lane) * RPL * raw_stride;
+        const device int* lane_pos = pos + size_t(row_lane) * RPL * 3u;
+        for (int row = begin; row < end; ++row) {
+            const size_t dst = size_t(meta[8u + row_lane] + row - begin);
+            const device T* src = row < prior ? kt + size_t(row) * tail_stride
+                                             : lane_raw + size_t(row - prior) * raw_stride;
+            *(device packed_vec<T, 4>*)(keys_out + (pooled + dst) * 128u + base) =
+                *(const device packed_vec<T, 4>*)(src + base);
+            if (lane < 3u) {
+                tail_pos_out[dst * 3u + lane] = row < prior ? kp[size_t(row) * 3u + lane]
+                                                          : lane_pos[size_t(row - prior) * 3u + lane];
+            }
+        }
+        if (pool < 0) return;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int row = 0; row < 4; ++row) {
+            const device T* src = row < prior ? kt + size_t(row) * tail_stride
+                                             : lane_raw + size_t(row - prior) * raw_stride;
+            const auto rv = vec<T, 4>(*(const device packed_vec<T, 4>*)(src + base));
+            for (uint i = 0; i < 4; ++i) acc[i] += float(rv[i]);
+        }
+        float values[4];
+        float sum = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            const float v = float(T(acc[i] * 0.25f));
+            values[i] = v;
+            sum += v * v;
+        }
+        sum = simd_sum(sum);
+        const float inv = metal::precise::rsqrt(sum * (1.0f / 128.0f) + 1e-6f);
+        const auto w = vec<W, 4>(*(const device packed_vec<W, 4>*)(weight + base));
+        const device int* start_pos = prior ? kp : lane_pos;
+        device T* out = keys_out + size_t(pool) * 128u + base;
+        for (uint i = 0; i < 4; ++i) {
+            const T norm = T((values[i] * inv) * (1.0f + float(w[i])));
+            const float self = float(norm);
+            const float mate = simd_shuffle_xor(self, 8u);
+            if (lane >= 16u) {
+                out[i] = norm;
+                continue;
+            }
+            const uint col = (lane & 7u) * 4u + i;
+            const float angle = float(start_pos[axes[col]]) * inv_freq[col];
+            const float c = metal::precise::cos(angle);
+            const float s = metal::precise::sin(angle);
+            if constexpr (YARN) {
+                const T a = norm * T(c * as_type<float>(SCALE_BITS));
+                const T b = T(mate) * T(s * as_type<float>(SCALE_BITS));
+                out[i] = lane < 8u ? a - b : a + b;
+            } else {
+                const float a = self * c;
+                const float b = mate * s;
+                out[i] = T(lane < 8u ? a - b : a + b);
+            }
+        }
+        )metal", "", false);
+    return kernel(inputs,
+        {{std::max(1, pooled + tails), index_head_dim}, {std::max(1, tails), 3}},
+        {mx::bfloat16, mx::int32},
+        {32, width, 1}, {32, 1, 1}, {{"T", mx::bfloat16}, {"W", inputs[2].dtype()},
+         {"RPL", rows_per_lane}, {"FIRST", first}, {"YARN", rotary.yarn},
+         {"SCALE_BITS", static_cast<int>(std::bit_cast<uint32_t>(rotary.attention_scale))}},
+        std::nullopt, false, stream);
+}
+
+inline bool index_keys_lanes_probe(mx::Dtype dtype, bool yarn) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        struct StreamDrainGuard {
+            mx::Stream stream;
+            ~StreamDrainGuard() noexcept {
+                try { mx::synchronize(stream); } catch (...) {}
+            }
+        } drain{stream};
+
+        const RotaryEmbedding rotary(yarn);
+        auto raw = mx::astype(mx::random::normal({4, index_head_dim}, mx::float32, 0.f, 1.5f,
+                                  mx::random::key(9631u), stream), mx::bfloat16, stream);
+        const int shift = dtype == mx::float32 ? 1 : 2;
+        auto full_weight = mx::astype(mx::random::normal({index_head_dim + shift}, mx::float32,
+                                         0.f, 0.25f, mx::random::key(9632u), stream), dtype, stream);
+        auto weight = mx::slice(full_weight, {shift}, {index_head_dim + shift}, stream);
+        const int32_t pos_data[] = {1048300, 1048303, 1048307, 1048301, 1048310, 1048312,
+                                    1048302, 1048314, 1048315, 1048303, 1048316, 1048319};
+        const Array pos(pos_data, {4, 3}, mx::int32);
+        const auto [c, si] = rope_cos_sin(mx::slice(pos, {0, 0}, {1, 3}, stream), rotary,
+                                          raw.dtype(), stream);
+        auto expected = pool4_norm_rope_fused(raw, weight, c, si, 1, 1, stream);
+        auto old_keys = mx::slice(raw, {0, 0}, {3, index_head_dim}, stream);
+        auto old_pos = mx::slice(pos, {0, 0}, {3, 3}, stream);
+        constexpr int key_start = index_heads * index_head_dim;
+        auto new_rows = mx::broadcast_to(mx::slice(raw, {3, 0}, {4, index_head_dim}, stream),
+                                         {2, index_head_dim}, stream);
+        auto projection = mx::concatenate(
+            {mx::zeros({2, key_start}, mx::bfloat16, stream), new_rows}, 1, stream);
+        auto new_keys = mx::slice(projection, {0, key_start}, {2, key_start + index_head_dim}, stream);
+        const int64_t descriptor[] = {3, 0, 0, 0, 0, -1, -1, -1, 0, 0, 0, 0, 4, 0, 0, 0,
+                                      key_start + index_head_dim, index_head_dim, 0, 0, 0};
+        const Array meta(descriptor, {21}, mx::int64);
+        auto got = index_keys_lanes_kernel(
+            {new_keys, pos, weight, rotary.axes, rotary.inv_freq, old_keys, raw, raw, raw,
+             old_pos, pos, pos, pos, meta}, 2, 1, 1, 1, rotary, false, stream);
+        mx::eval(expected, got[0], weight);
+        if (weight.offset() != 4u) return false;
+        const auto* ref = expected.data<uint16_t>();
+        const auto* actual = got[0].data<uint16_t>();
+        return std::equal(ref, ref + expected.size(), actual);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool index_keys_lanes_qualified(mx::Dtype dtype, bool yarn) {
+    const int i = (dtype == mx::float32 ? 2 : 0) + static_cast<int>(yarn);
+    thread_local std::array<std::optional<bool>, 4> qualified;
+    if (!qualified[i]) qualified[i] = index_keys_lanes_probe(dtype, yarn);
+    return *qualified[i];
+}
+
+struct IndexFirstTail {
+    std::optional<Array> keys, positions;
+};
+
+// Return false before touching any lane when the packed route is unavailable.
+inline bool append_index_keys_lanes(
+    const Weights& weights, const std::string& prefix, const Array& raw, const Array& positions,
+    std::span<AttentionCache* const> caches, int rows_per_lane, const RotaryEmbedding& rotary,
+    bool bank, std::span<IndexFirstTail> first = {}) {
+    const int width = static_cast<int>(caches.size());
+    if (!index_keys_lanes_enabled() || width < 2 || width > 4 ||
+        (rows_per_lane != 1 && rows_per_lane != 2) ||
+        (!first.empty() && (rows_per_lane != 2 || first.size() != caches.size())) ||
+        raw.shape() != mx::Shape{width * rows_per_lane, index_head_dim} ||
+        raw.dtype() != mx::bfloat16 || positions.shape() != mx::Shape{width * rows_per_lane, 3} ||
+        positions.dtype() != mx::int32) {
+        return false;
+    }
+    // Keep packed key vectors in their source rows. Passing physical row strides avoids
+    // materializing the raw-key slice of the wider index projection.
+    std::array<int64_t, 21> meta{};
+    std::fill_n(meta.begin() + 4, 4, -1);
+    std::vector<int64_t> strides;
+    const auto row_stride = [&](const Array& keys) -> std::optional<int64_t> {
+        if (!index_keys_synthesize_strides(keys, strides) || strides.size() != 2 || strides[1] != 1) {
+            return std::nullopt;
+        }
+        return strides[0];
+    };
+    const auto raw_stride = row_stride(raw);
+    if (!raw_stride) return false;
+    meta[16] = *raw_stride;
+    int pooled = 0, tails = 0;
+    for (int lane = 0; lane < width; ++lane) {
+        const auto& cache = *caches[lane];
+        if (cache.index_tail.has_value() != cache.index_tail_positions.has_value()) return false;
+        const int prior = cache.index_tail ? cache.index_tail->shape(0) : 0;
+        if (cache.index_tail &&
+            (prior < 1 || prior >= block_size ||
+             cache.index_tail->shape() != mx::Shape{prior, index_head_dim} ||
+             cache.index_tail->dtype() != mx::bfloat16 ||
+             cache.index_tail_positions->shape() != mx::Shape{prior, 3} ||
+             cache.index_tail_positions->dtype() != mx::int32)) return false;
+        if (prior) {
+            const auto stride = row_stride(*cache.index_tail);
+            if (!stride) return false;
+            meta[17 + lane] = *stride;
+        }
+        const int total = prior + rows_per_lane;
+        const int begin = !first.empty() && prior == 2 ? 0 : total / block_size * block_size;
+        meta[lane] = prior;
+        meta[4 + lane] = total >= block_size ? pooled++ : -1;
+        meta[8 + lane] = tails;
+        meta[12 + lane] = begin;
+        tails += total - begin;
+        if (!first.empty() && prior == 2) --tails;
+    }
+    const auto& weight = weights.get(prefix + ".k_layernorm.weight");
+    if (weight.shape() != mx::Shape{index_head_dim} ||
+        (weight.dtype() != mx::float32 && weight.dtype() != mx::bfloat16) ||
+        !pool4_norm_rope_qualified(weight.dtype(), rotary.yarn) ||
+        !index_keys_lanes_qualified(weight.dtype(), rotary.yarn)) return false;
+
+    const auto pad_positions = [](const Array& pos) {
+        if (pos.size() >= 8) return pos;
+        return mx::concatenate({pos, mx::zeros({3 - pos.shape(0), 3}, mx::int32)}, 0);
+    };
+    const auto all_pos = pad_positions(positions);
+    const Array params(meta.data(), {static_cast<int>(meta.size())}, mx::int64);
+    std::vector<Array> inputs{raw, mx::contiguous(all_pos), mx::contiguous(weight),
+                              mx::contiguous(rotary.axes), mx::contiguous(rotary.inv_freq)};
+    for (int i = 0; i < 4; ++i) {
+        inputs.push_back(i < width && meta[i] ? *caches[i]->index_tail : raw);
+    }
+    for (int i = 0; i < 4; ++i) {
+        inputs.push_back(i < width && meta[i]
+            ? mx::contiguous(pad_positions(*caches[i]->index_tail_positions)) : inputs[1]);
+    }
+    inputs.push_back(params);
+    if (std::any_of(inputs.begin(), inputs.end(), [](const Array& a) { return a.size() < 8; })) {
+        return false;
+    }
+
+    const auto outputs = index_keys_lanes_kernel(inputs, width, rows_per_lane, pooled, tails,
+                                                 rotary, !first.empty());
+    const auto tail = [&](int start, int count) -> IndexFirstTail {
+        if (!count) return {};
+        return {mx::slice(outputs[0], {pooled + start, 0}, {pooled + start + count, index_head_dim}),
+                mx::slice(outputs[1], {start, 0}, {start + count, 3})};
+    };
+    for (int lane = 0; lane < width; ++lane) {
+        auto& cache = *caches[lane];
+        const int prior = meta[lane];
+        const int pool = meta[4 + lane];
+        if (pool >= 0) {
+            append_pooled_index(cache, mx::slice(outputs[0], {pool, 0}, {pool + 1, index_head_dim}), bank);
+        }
+        const int start = meta[8 + lane];
+        auto final = tail(start, (prior + rows_per_lane) % block_size);
+        cache.index_tail = std::move(final.keys);
+        cache.index_tail_positions = std::move(final.positions);
+        if (!first.empty()) first[lane] = tail(start, (prior + 1) % block_size);
+    }
+    return true;
 }
 
 // Sparse batch decode accepts either the FP32 dots or one order key per block.

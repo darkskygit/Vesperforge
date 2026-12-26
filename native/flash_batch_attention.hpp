@@ -61,24 +61,34 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
     std::vector<Array> queries, keys, values, banks, gates;
     std::vector<int> blocks, tails, key_tokens;
     std::vector<AttentionCache*> caches;
+    std::array<int32_t, 12> position_data{};
+    for (int n = 0; n < width; ++n) {
+        caches.push_back(lanes[n].attention);
+        std::fill_n(position_data.data() + n * 3, 3, lanes[n].position);
+    }
+    const Array positions_all(position_data.data(), {width, 3}, mx::int32);
+    const auto index_all = mx::reshape(projections.index, {width, index_heads + 1, index_head_dim});
+    const auto raw_all = mx::squeeze(mx::slice(index_all, {0, index_heads, 0},
+                                             {width, index_heads + 1, index_head_dim}), 1);
+    const bool indexed = append_index_keys_lanes(weights, index_prefix, raw_all, positions_all, caches,
+                                                 1, rotary, qsa_singleton::bank_enabled());
     for (int n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
         auto& cache = *lane.attention;
         const int past = cache.kv_length;
         auto input = projections.lane(n);
-        const int32_t position_row[] = {lane.position, lane.position, lane.position};
-        const Array positions(position_row, {1, 3}, mx::int32);
         auto q_proj = mx::reshape(input.q, {1, q_heads, 2 * full_head_dim});
         gates.push_back(mx::slice(q_proj, {0, 0, full_head_dim}, {1, q_heads, 2 * full_head_dim}));
         auto v = mx::transpose(mx::reshape(input.v, {1, kv_heads, full_head_dim}), {1, 0, 2});
-        auto index_proj = mx::reshape(input.index, {1, index_heads + 1, index_head_dim});
         auto q = mx::slice(prep[0], {n, 0, 0}, {n + 1, q_heads, full_head_dim});
         auto k = mx::transpose(mx::slice(prep[1], {n, 0, 0}, {n + 1, kv_heads, full_head_dim}), {1, 0, 2});
         if (!cache.paged) append_attention_kv(cache, k, v, past, reuse);
-        auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
-                                              {1, index_heads + 1, index_head_dim}), 1);
-        append_index_keys(weights, index_prefix, raw_keys, positions, cache, rotary,
-                          qsa_singleton::bank_enabled());
+        if (!indexed) {
+            append_index_keys(weights, index_prefix,
+                              mx::slice(raw_all, {n, 0}, {n + 1, index_head_dim}),
+                              mx::slice(positions_all, {n, 0}, {n + 1, 3}), cache, rotary,
+                              qsa_singleton::bank_enabled());
+        }
         banks.push_back(index_score_keys(cache));
         const int end = past + 1;
         const int lane_blocks = end / block_size;
@@ -88,7 +98,6 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         queries.push_back(q);
         keys.push_back(k);
         values.push_back(v);
-        caches.push_back(&cache);
     }
     // Score all W lanes in one fused BF16 pass when qualified; otherwise fall back to per-lane
     // head-score dispatches and the batched selector.

@@ -1439,7 +1439,9 @@ template<class AfterRow>
 RowStage rows_stage(const Weights& weights, const std::string& prefix,
                     const attention_detail::FullInputs& input, const Array& positions,
                     AttentionCache& cache, const attention_detail::RotaryEmbedding& rotary,
-                    bool reuse_kv, AfterRow&& after_row) {
+                    bool reuse_kv, AfterRow&& after_row,
+                    const std::vector<Array>* lane_prep = nullptr, int lane_start = 0,
+                    const attention_detail::IndexFirstTail* first_tail = nullptr, int packed_prior = 0) {
     using namespace attention_detail;
     const int rows = input.q.shape(0);
     if (rows < 2 || rows > max_verify_rows || positions.shape() != mx::Shape{rows, 3}) {
@@ -1464,19 +1466,25 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
     const bool batch_prep = past + 1 >= pair_dense_limit + 1 && flash_qk_prep::enabled() &&
                             flash_batch_qk_prep::enabled();
     // The batched kernel matches the per-row preparation bit for bit for 2 to 8 rows.
-    if (batch_prep) {
-        if (auto prep = flash_batch_qk_prep::run(
+    std::optional<std::vector<Array>> own_prep;
+    if (!lane_prep && batch_prep) {
+        own_prep = flash_batch_qk_prep::run(
                 q_proj, k_proj, index_proj, positions, rotary.axes, rotary.inv_freq, rotary.yarn,
                 rotary.attention_scale, weights.get(prefix + ".q_norm.weight"),
                 weights.get(prefix + ".k_norm.weight"),
-                weights.get(prefix + ".indexer.q_layernorm.weight"), updated.qk_scales)) {
-            batch_k = mx::transpose((*prep)[1], {1, 0, 2});
-            batch_index_q = (*prep)[2];
-            for (int r = 0; r < rows; ++r) {
-                prepared[r] = RowQueries{row3((*prep)[0], r),
-                                         mx::slice(*batch_k, {0, r, 0}, {kv_heads, r + 1, full_head_dim}),
-                                         row3(*batch_index_q, r)};
-            }
+                weights.get(prefix + ".indexer.q_layernorm.weight"), updated.qk_scales);
+        if (own_prep) lane_prep = &*own_prep;
+    }
+    if (lane_prep) {
+        const auto segment = [&](const Array& x) {
+            return mx::slice(x, {lane_start, 0, 0}, {lane_start + rows, x.shape(1), x.shape(2)});
+        };
+        batch_k = mx::transpose(segment((*lane_prep)[1]), {1, 0, 2});
+        batch_index_q = segment((*lane_prep)[2]);
+        for (int r = 0; r < rows; ++r) {
+            prepared[r] = RowQueries{row3((*lane_prep)[0], lane_start + r),
+                                     mx::slice(*batch_k, {0, r, 0}, {kv_heads, r + 1, full_head_dim}),
+                                     row3(*batch_index_q, r)};
         }
     }
     for (int r = 0; r < rows; ++r) {
@@ -1501,17 +1509,21 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
     const auto raw = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
                                            {rows, index_heads + 1, index_head_dim}), 1);
     const bool bank = qsa_singleton::bank_enabled();
-    const int prior_blocks = updated.index_keys ? index_prefix(updated).shape(0) : 0;
-    const int prior_tail_rows = updated.index_tail ? static_cast<int>(updated.index_tail->shape(0)) : 0;
+    const int prior_tail_rows = first_tail ? packed_prior :
+        (updated.index_tail ? updated.index_tail->shape(0) : 0);
+    const int prior_blocks = (updated.index_keys ? index_prefix(updated).shape(0) : 0) -
+        (first_tail ? (prior_tail_rows + rows) / block_size : 0);
     Array combined_raw = raw;
     Array combined_pos = positions;
-    if (prior_tail_rows > 0) {
+    if (!first_tail && prior_tail_rows > 0) {
         combined_raw = mx::concatenate({*updated.index_tail, raw}, 0);
         combined_pos = mx::concatenate({*updated.index_tail_positions, positions}, 0);
         updated.index_tail.reset();
         updated.index_tail_positions.reset();
     }
-    append_index_keys(weights, prefix + ".indexer", combined_raw, combined_pos, updated, rotary, bank);
+    if (!first_tail) {
+        append_index_keys(weights, prefix + ".indexer", combined_raw, combined_pos, updated, rotary, bank);
+    }
     const int final_blocks = updated.index_keys ? index_prefix(updated).shape(0) : 0;
     const int final_bank_rows = updated.index_bank_rows;
     std::array<int, max_verify_rows> blocks{};
@@ -1531,7 +1543,10 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
             } else {
                 frontier.index_bank_rows = 0;
             }
-            if (rem == 0) {
+            if (first_tail) {
+                frontier.index_tail = first_tail->keys;
+                frontier.index_tail_positions = first_tail->positions;
+            } else if (rem == 0) {
                 frontier.index_tail.reset();
                 frontier.index_tail_positions.reset();
             } else {
@@ -1772,12 +1787,36 @@ std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std
             return std::nullopt;
         }
     }
+    const int pair_rows = 2 * width;
+    const int heads = query_heads_of(input.q);
+    const auto index_proj = mx::reshape(input.index, {pair_rows, index_heads + 1, index_head_dim});
+    const auto raw = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
+                                         {pair_rows, index_heads + 1, index_head_dim}), 1);
+    std::optional<std::vector<Array>> prep;
+    if (index_keys_lanes_enabled() && flash_qk_prep::enabled() && flash_batch_qk_prep::enabled()) {
+        prep = flash_batch_qk_prep::run(
+            mx::reshape(input.q, {pair_rows, heads, 2 * full_head_dim}),
+            mx::reshape(input.k, {pair_rows, kv_heads, full_head_dim}), index_proj,
+            positions, rotary.axes, rotary.inv_freq, rotary.yarn, rotary.attention_scale,
+            weights.get(prefix + ".q_norm.weight"), weights.get(prefix + ".k_norm.weight"),
+            weights.get(prefix + ".indexer.q_layernorm.weight"), caches.front()->qk_scales);
+    }
+    std::array<IndexFirstTail, 4> first_tails;
+    std::array<int, 4> prior{};
+    for (int n = 0; n < width; ++n) {
+        if (caches[n]->index_tail) prior[n] = caches[n]->index_tail->shape(0);
+    }
+    const bool indexed = append_index_keys_lanes(weights, prefix + ".indexer", raw, positions,
+                                                 caches, 2, rotary, qsa_singleton::bank_enabled(),
+                                                 std::span(first_tails).first(width));
     std::vector<RowStage> stages;
     stages.reserve(width);
     for (int n = 0; n < width; ++n) {
         stages.push_back(rows_stage(weights, prefix, input.segment(2 * n, 2),
                                     mx::slice(positions, {2 * n, 0}, {2 * n + 2, 3}), *caches[n], rotary,
-                                    reuse_kv, [&](int, const AttentionCache& cache) { after_first(n, cache); }));
+                                    reuse_kv, [&](int, const AttentionCache& cache) { after_first(n, cache); },
+                                    prep ? &*prep : nullptr, prep ? 2 * n : 0,
+                                    indexed ? &first_tails[n] : nullptr, prior[n]));
     }
     std::vector<Array> index_queries, banks;
     std::vector<int> blocks, key_tokens;
@@ -1790,7 +1829,8 @@ std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std
         blocks.insert(blocks.end(), {stage.blocks[0], stage.score_bank->shape(0)});
         key_tokens.insert(key_tokens.end(), {stage.past + 1, stage.past + 2});
     }
-    auto selected = flash_batch_qsa::pair_tokens(mx::concatenate(index_queries, 0), banks, blocks, key_tokens);
+    auto selected = flash_batch_qsa::pair_tokens(prep ? (*prep)[2] : mx::concatenate(index_queries, 0),
+                                                banks, blocks, key_tokens);
     if (!selected && qsa_singleton::pair_scores_qualified()) {
         std::vector<Array> scores;
         for (int n = 0; n < width; ++n) {
