@@ -6421,6 +6421,329 @@ void test_moe_fast_route_mechanical_gates() {
     std::cout << "PASS: moe_fast_route_mechanical_gates\n";
 }
 
+// 38. Cohort MTP multi-span BF16 capture and per-layer cross-lane batched KV projection gates:
+//     1D 4B-offset slices (offset == 4u && %16 == 4), pruned-prefix qNaN/±Inf isolation,
+//     prewarm_decode counter restoration, ENV=0 and CPU fallbacks, and heterogeneous
+//     keep=0 / keep=1088 / keep=2048 / non-64-aligned keep=37 / dspark_disabled 0-ULP parity.
+void test_cohort_mtp_spans_and_batch_mechanical_gates() {
+    struct ScopedEnv {
+        const char* name;
+        ScopedEnv(const char* n, const char* v) : name(n) { ::setenv(name, v, 1); }
+        ~ScopedEnv() { ::unsetenv(name); }
+    };
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    std::mt19937 rng(3801);
+    const int d = 128;
+    const float eps = 1e-6f;
+    const float alpha4[4] = {0.15f, 0.25f, 0.30f, 0.30f};
+    const Array w = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+    mx::eval(w);
+
+    // 38a. True 1D 4B-offset slices (byte offset == 4u && %16 == 4) for FP32 and BF16 inputs.
+    {
+        constexpr int total_rows = 20;
+        const std::array<std::pair<int, int>, 3> spans = {{{2, 3}, {9, 4}, {15, 5}}};
+
+        Array flat_f32 = rand_f32({1 + total_rows * d}, rng, 0.5f);
+        mx::eval(flat_f32);
+        Array slice_f32 = mx::reshape(mx::slice(flat_f32, {1}, {1 + total_rows * d}), {total_rows, d});
+        mx::eval(slice_f32);
+        check(slice_f32.offset() == 4u && (slice_f32.offset() % 16u) == 4u &&
+              slice_f32.flags().row_contiguous,
+              "FP32 1D slice must have true 4B offset (offset==4u && %16==4)");
+
+        Array flat_bf16 = rand_bf16({2 + total_rows * d}, rng, 0.5f);
+        mx::eval(flat_bf16);
+        Array slice_bf16 = mx::reshape(mx::slice(flat_bf16, {2}, {2 + total_rows * d}), {total_rows, d});
+        mx::eval(slice_bf16);
+        check(slice_bf16.offset() == 4u && (slice_bf16.offset() % 16u) == 4u &&
+              slice_bf16.flags().row_contiguous,
+              "BF16 1D slice must have true 4B offset (offset==4u && %16==4)");
+
+        Array gpu_f32(0.0f), stock_f32(0.0f), gpu_bf16(0.0f), stock_bf16(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "1");
+            const uint64_t c0 = mtp_cast_bf16_spans_calls;
+            gpu_f32 = mtp_cast_bf16_spans_metal(slice_f32, spans);
+            gpu_bf16 = mtp_cast_bf16_spans_metal(slice_bf16, spans);
+            check(mtp_cast_bf16_spans_calls == c0 + 2,
+                  "mtp_cast_bf16_spans_metal must dispatch GPU kernel for 4B-offset FP32 and BF16");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "0");
+            const uint64_t c0 = mtp_cast_bf16_spans_calls;
+            stock_f32 = mtp_cast_bf16_spans_metal(slice_f32, spans);
+            stock_bf16 = mtp_cast_bf16_spans_metal(slice_bf16, spans);
+            check(mtp_cast_bf16_spans_calls == c0,
+                  "ENV=0 must bypass mtp_cast_bf16_spans_metal (+0)");
+        }
+        check(bits_equal(gpu_f32, stock_f32) && bits_equal(gpu_bf16, stock_bf16),
+              "4B-offset mtp_cast_bf16_spans_metal must match stock at 0 ULP");
+
+        // 4B-offset BF16 inputs to 7-slot mtp_fuse4_rms_norm_spans_metal.
+        std::array<Array, 4> hs = {Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        for (int t = 0; t < 4; ++t) {
+            Array fb = rand_bf16({2 + total_rows * d}, rng, 0.4f);
+            mx::eval(fb);
+            hs[static_cast<size_t>(t)] =
+                mx::reshape(mx::slice(fb, {2}, {2 + total_rows * d}), {total_rows, d});
+        }
+        mx::eval({hs[0], hs[1], hs[2], hs[3]});
+        check(hs[0].offset() == 4u && (hs[0].offset() % 16u) == 4u,
+              "BF16 1D h0 slice must have true 4B offset (offset==4u && %16==4)");
+        Array f_gpu(0.0f), f_stock(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "1");
+            const uint64_t c0 = mtp_fuse4_spans_calls;
+            f_gpu = mtp_fuse4_rms_norm_spans_metal(hs[0], hs[1], hs[2], hs[3], spans, alpha4, w, eps);
+            check(mtp_fuse4_spans_calls == c0 + 1,
+                  "mtp_fuse4_rms_norm_spans_metal must dispatch 7-slot GPU kernel (+1)");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "0");
+            const uint64_t c0 = mtp_fuse4_spans_calls;
+            f_stock = mtp_fuse4_rms_norm_spans_metal(hs[0], hs[1], hs[2], hs[3], spans, alpha4, w, eps);
+            check(mtp_fuse4_spans_calls == c0,
+                  "ENV=0 must bypass mtp_fuse4_rms_norm_spans_metal (+0)");
+        }
+        check(bits_equal(f_gpu, f_stock),
+              "4B-offset mtp_fuse4_rms_norm_spans_metal must match stock at 0 ULP");
+    }
+
+    // 38b. Pruned prefix poisoned with qNaN / +Inf / -Inf must not contaminate active spans.
+    {
+        constexpr int total_rows = 16;
+        const std::array<std::pair<int, int>, 2> spans = {{{4, 4}, {12, 4}}};
+        std::vector<float> buf(static_cast<size_t>(total_rows * d), 0.0f);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+        for (int r = 0; r < total_rows; ++r) {
+            const bool active = (r >= 4 && r < 8) || (r >= 12 && r < 16);
+            for (int c = 0; c < d; ++c) {
+                if (active) {
+                    buf[static_cast<size_t>(r * d + c)] = dist(rng);
+                } else if (c % 3 == 0) {
+                    buf[static_cast<size_t>(r * d + c)] = std::numeric_limits<float>::quiet_NaN();
+                } else if (c % 3 == 1) {
+                    buf[static_cast<size_t>(r * d + c)] = std::numeric_limits<float>::infinity();
+                } else {
+                    buf[static_cast<size_t>(r * d + c)] = -std::numeric_limits<float>::infinity();
+                }
+            }
+        }
+        Array poisoned_f32(buf.data(), {total_rows, d}, mx::float32);
+        Array poisoned_bf16 = mx::astype(poisoned_f32, mx::bfloat16);
+        mx::eval({poisoned_f32, poisoned_bf16});
+
+        Array cast_gpu(0.0f), cast_stock(0.0f), fuse_gpu(0.0f), fuse_stock(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "1");
+            cast_gpu = mtp_cast_bf16_spans_metal(poisoned_f32, spans);
+            fuse_gpu = mtp_fuse4_rms_norm_spans_metal(
+                poisoned_bf16, poisoned_bf16, poisoned_bf16, poisoned_bf16, spans, alpha4, w, eps);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "0");
+            cast_stock = mtp_cast_bf16_spans_metal(poisoned_f32, spans);
+            fuse_stock = mtp_fuse4_rms_norm_spans_metal(
+                poisoned_bf16, poisoned_bf16, poisoned_bf16, poisoned_bf16, spans, alpha4, w, eps);
+        }
+        Array cast_fin = mx::all(mx::isfinite(cast_gpu));
+        Array fuse_fin = mx::all(mx::isfinite(fuse_gpu));
+        mx::eval({cast_fin, fuse_fin});
+        check(cast_fin.item<bool>() && fuse_fin.item<bool>(),
+              "pruned prefix qNaN/±Inf must not contaminate active span outputs");
+        check(bits_equal(cast_gpu, cast_stock) && bits_equal(fuse_gpu, fuse_stock),
+              "poisoned-prefix span outputs must match stock at 0 ULP");
+    }
+
+    // 38c. Empty spans guard and CPU fallback.
+    {
+        Array src_f32 = rand_f32({8, d}, rng, 0.3f);
+        Array src_bf16 = mx::astype(src_f32, mx::bfloat16);
+        mx::eval({src_f32, src_bf16});
+        const std::vector<std::pair<int, int>> empty_spans;
+        const uint64_t c0 = mtp_cast_bf16_spans_calls;
+        const uint64_t f0 = mtp_fuse4_spans_calls;
+        Array e_cast = mtp_cast_bf16_spans_metal(src_f32, empty_spans);
+        Array e_fuse = mtp_fuse4_rms_norm_spans_metal(
+            src_bf16, src_bf16, src_bf16, src_bf16, empty_spans, alpha4, w, eps);
+        check(e_cast.shape() == mx::Shape{0, d} && e_fuse.shape() == mx::Shape{0, d} &&
+              mtp_cast_bf16_spans_calls == c0 && mtp_fuse4_spans_calls == f0,
+              "empty spans must return {0, d} without launching GPU kernels");
+
+        const std::array<std::pair<int, int>, 2> spans = {{{1, 3}, {5, 2}}};
+        Array gpu_cast = mtp_cast_bf16_spans_metal(src_f32, spans);
+        Array gpu_fuse = mtp_fuse4_rms_norm_spans_metal(
+            src_bf16, src_bf16, src_bf16, src_bf16, spans, alpha4, w, eps);
+        mx::eval({gpu_cast, gpu_fuse});
+        Array cpu_cast(0.0f), cpu_fuse(0.0f);
+        {
+            const ScopedDevice cpu_guard(mx::Device::cpu);
+            const uint64_t cc0 = mtp_cast_bf16_spans_calls;
+            const uint64_t cf0 = mtp_fuse4_spans_calls;
+            cpu_cast = mtp_cast_bf16_spans_metal(src_f32, spans);
+            cpu_fuse = mtp_fuse4_rms_norm_spans_metal(
+                src_bf16, src_bf16, src_bf16, src_bf16, spans, alpha4, w, eps);
+            check(mtp_cast_bf16_spans_calls == cc0 && mtp_fuse4_spans_calls == cf0,
+                  "CPU default device must bypass Metal span kernels (+0)");
+        }
+        check(bits_equal(gpu_cast, cpu_cast), "CPU fallback cast_bf16_spans must match GPU at 0 ULP");
+        Array fuse_diff = mx::max(mx::abs(mx::astype(gpu_fuse, mx::float32) -
+                                          mx::astype(cpu_fuse, mx::float32)));
+        mx::eval(fuse_diff);
+        check(fuse_diff.item<float>() <= 1e-2f, "CPU fallback fuse4_rms_norm_spans must match GPU");
+    }
+
+    // 38d. prewarm_decode isomorphic prewarm and counter restoration.
+    {
+        const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        const Inkling2Model model = build_synthetic_model(cfg, 3802);
+        const uint64_t c_cast = mtp_cast_bf16_spans_calls;
+        const uint64_t c_fuse = mtp_fuse4_spans_calls;
+        const uint64_t c_batch = mtp_cohort_layer_batch_calls;
+        prewarm_decode(model);
+        check(mtp_cast_bf16_spans_calls == c_cast &&
+              mtp_fuse4_spans_calls == c_fuse &&
+              mtp_cohort_layer_batch_calls == c_batch,
+              "prewarm_decode must restore all cohort MTP thread-local counters");
+    }
+
+    // 38e. inject_mtp_context_kv_cohort: BM=64 probe, heterogeneous lanes (keep=0, 1088, 2048,
+    //      non-64-aligned 37 fallback, dspark_disabled), and ENV=0 strict 0-ULP parity.
+    {
+        Inkling2Config cfg;
+        cfg.hidden_size = 256;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 64;
+        cfg.mtp_num_layers = 3;
+        Inkling2Model model(cfg);
+        model.mtp.emplace();
+        model.mtp->fuse_alpha = {
+            0.15f, 0.25f, 0.30f, 0.30f,
+            0.10f, 0.20f, 0.35f, 0.35f,
+            0.20f, 0.20f, 0.25f, 0.35f,
+        };
+        const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        model.mtp->layers.resize(3);
+        for (int l = 0; l < 3; ++l) {
+            auto& ml = model.mtp->layers[static_cast<size_t>(l)];
+            ml.dflare_norm = rand_bf16({cfg.hidden_size}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.k_proj_ctx = rand_bf16({kv_dim, cfg.hidden_size}, rng, 0.1f);
+            ml.v_proj_ctx = rand_bf16({kv_dim, cfg.hidden_size}, rng, 0.1f);
+            ml.k_norm_ctx = rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            mx::eval({ml.dflare_norm, ml.k_proj_ctx, ml.v_proj_ctx, ml.k_norm_ctx});
+        }
+        check(inkling2_mtp_bm64_batch_is_exact(model, true),
+              "BM=64 private-stream 0-ULP probe must pass for dense BF16 MTP KV projection");
+
+        // 4 lanes: lane 0 keep=1088/2048/37, lane 1 keep=1088/2048/37, lane 2 keep=0/0/0, lane 3 dspark_disabled.
+        // ml=0 (1088, 1088) -> batched (+1); ml=1 (2048, 2048) -> batched (+1); ml=2 (37, 37) -> non-64 fallback (+0).
+        constexpr int total_rows = 4096;
+        std::vector<Array> captured;
+        captured.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            captured.push_back(rand_bf16({total_rows, cfg.hidden_size}, rng, 0.35f));
+        }
+        mx::eval(captured);
+
+        Inkling2Session fa0(cfg), fa1(cfg), fa2(cfg), fa3(cfg);
+        Inkling2Session fb0(cfg), fb1(cfg), fb2(cfg), fb3(cfg);
+        fa3.disable_dspark();
+        fb3.disable_dspark();
+
+        std::array<std::vector<MtpCohortLayerSpan>, 3> spans_a = {{
+            {MtpCohortLayerSpan{&fa0, 960, 1088}, MtpCohortLayerSpan{&fa1, 3008, 1088}},
+            {MtpCohortLayerSpan{&fa0, 0, 2048}, MtpCohortLayerSpan{&fa1, 2048, 2048}},
+            {MtpCohortLayerSpan{&fa0, 2011, 37}, MtpCohortLayerSpan{&fa1, 4059, 37}},
+        }};
+        std::array<std::vector<MtpCohortLayerSpan>, 3> spans_b = {{
+            {MtpCohortLayerSpan{&fb0, 960, 1088}, MtpCohortLayerSpan{&fb1, 3008, 1088}},
+            {MtpCohortLayerSpan{&fb0, 0, 2048}, MtpCohortLayerSpan{&fb1, 2048, 2048}},
+            {MtpCohortLayerSpan{&fb0, 2011, 37}, MtpCohortLayerSpan{&fb1, 4059, 37}},
+        }};
+
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "1");
+            const uint64_t b0 = mtp_cohort_layer_batch_calls;
+            const uint64_t f0 = mtp_fuse4_spans_calls;
+            inject_mtp_context_kv_cohort(model, captured, spans_a, true);
+            check(mtp_cohort_layer_batch_calls == b0 + 2 && mtp_fuse4_spans_calls == f0 + 2,
+                  "cohort injection must batch only 64-aligned layers ml=0,1 and fall back on ml=2 (keep=37)");
+        }
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "0");
+            const uint64_t b0 = mtp_cohort_layer_batch_calls;
+            inject_mtp_context_kv_cohort(model, captured, spans_b, true);
+            check(mtp_cohort_layer_batch_calls == b0,
+                  "ENV=0 must disable cohort layer batching (+0)");
+        }
+
+        for (int ml = 0; ml < 3; ++ml) {
+            check(bits_equal(fa0.mtp_kv(ml).swa_ring.raw_k(), fb0.mtp_kv(ml).swa_ring.raw_k()) &&
+                  bits_equal(fa0.mtp_kv(ml).swa_ring.raw_v(), fb0.mtp_kv(ml).swa_ring.raw_v()) &&
+                  bits_equal(fa1.mtp_kv(ml).swa_ring.raw_k(), fb1.mtp_kv(ml).swa_ring.raw_k()) &&
+                  bits_equal(fa1.mtp_kv(ml).swa_ring.raw_v(), fb1.mtp_kv(ml).swa_ring.raw_v()),
+                  "heterogeneous cohort MTP KV injection must match ENV=0 at 0 ULP");
+            check(!fa2.mtp_kv(ml).swa_ring.allocated() && !fa3.mtp_kv(ml).swa_ring.allocated(),
+                  "keep=0 and dspark_disabled lanes must remain unallocated");
+        }
+    }
+
+    // 38f. End-to-end forward_prefill_cohort W=2 s_len=2048 tail chunk (any_mtp_pruned=true,
+    //      any_capture_pruned=false): verifies zero-concat capture + cohort batching at 0 ULP.
+    {
+        const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        const Inkling2Model model = build_synthetic_model(cfg, 3803);
+        std::vector<int32_t> tok0(2048), tok1(2048);
+        for (int i = 0; i < 2048; ++i) {
+            tok0[static_cast<size_t>(i)] = (i * 7 + 1) % cfg.unpadded_vocab_size;
+            tok1[static_cast<size_t>(i)] = (i * 11 + 3) % cfg.unpadded_vocab_size;
+        }
+        Inkling2Session sa0(cfg), sa1(cfg), sb0(cfg), sb1(cfg);
+        const std::array<PrefillLane, 2> lanes_a = {
+            PrefillLane{&sa0, tok0, 0, true},
+            PrefillLane{&sa1, tok1, 0, true},
+        };
+        const std::array<PrefillLane, 2> lanes_b = {
+            PrefillLane{&sb0, tok0, 0, true},
+            PrefillLane{&sb1, tok1, 0, true},
+        };
+        Array la(0.0f), lb(0.0f);
+        {
+            ScopedEnv prune_on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            ScopedEnv spans_on("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "1");
+            const uint64_t b0 = mtp_cohort_layer_batch_calls;
+            const uint64_t c0 = mtp_cast_bf16_spans_calls;
+            la = forward_prefill_cohort(model, lanes_a, vf::precision::exact, false);
+            check(mtp_cohort_layer_batch_calls > b0,
+                  "W=2 s_len=2048 tail chunk must dispatch cohort MTP layer batching");
+            check(mtp_cast_bf16_spans_calls == c0,
+                  "all-retained tail chunk (any_capture_pruned=false) must skip span capture kernel");
+        }
+        {
+            ScopedEnv prune_on("VESPERFORGE_INKLING2_MTP_PRUNE", "1");
+            ScopedEnv spans_off("VESPERFORGE_INKLING2_COHORT_MTP_SPANS", "0");
+            lb = forward_prefill_cohort(model, lanes_b, vf::precision::exact, false);
+        }
+        check(bits_equal(la, lb), "W=2 s_len=2048 cohort prefill logits must match ENV=0 at 0 ULP");
+        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+            check(bits_equal(sa0.mtp_kv(ml).swa_ring.raw_k(), sb0.mtp_kv(ml).swa_ring.raw_k()) &&
+                  bits_equal(sa0.mtp_kv(ml).swa_ring.raw_v(), sb0.mtp_kv(ml).swa_ring.raw_v()) &&
+                  bits_equal(sa1.mtp_kv(ml).swa_ring.raw_k(), sb1.mtp_kv(ml).swa_ring.raw_k()) &&
+                  bits_equal(sa1.mtp_kv(ml).swa_ring.raw_v(), sb1.mtp_kv(ml).swa_ring.raw_v()),
+                  "W=2 s_len=2048 cohort prefill MTP KV rings must match ENV=0 at 0 ULP");
+        }
+    }
+
+    std::cout << "PASS: cohort_mtp_spans_and_batch_mechanical_gates\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6467,6 +6790,7 @@ int main(int argc, char** argv) {
     test_mtp_fuse4_dual_kv_and_cross_pass_q_mechanical_gates();
     test_moe_fast_route_sort_mechanical_gates();
     test_moe_fast_route_mechanical_gates();
+    test_cohort_mtp_spans_and_batch_mechanical_gates();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

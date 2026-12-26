@@ -10,6 +10,7 @@
 #include "inkling2_load.hpp"
 #include "precision.hpp"
 #include "row_contiguous.hpp"
+#include "stream_sync.hpp"
 
 #include <mlx/config.h>
 #include <mlx/mlx.h>
@@ -37,6 +38,13 @@ inline bool mtp_fuse_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Set VESPERFORGE_INKLING2_COHORT_MTP_SPANS=0 to disable multi-span BF16 capture and
+// cross-lane per-layer batched MTP context KV projection in A/B runs.
+inline bool cohort_mtp_spans_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_COHORT_MTP_SPANS");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 // Set VESPERFORGE_INKLING2_MARKOV_SHORTLIST=0 to scan the full Markov head at every step.
 inline bool markov_shortlist_enabled() {
     const char* env = std::getenv("VESPERFORGE_INKLING2_MARKOV_SHORTLIST");
@@ -46,6 +54,9 @@ inline bool markov_shortlist_enabled() {
 inline thread_local uint64_t mtp_fuse4_rms_norm_calls = 0;
 inline thread_local uint64_t mtp_dual_kv_proj_calls = 0;
 inline thread_local uint64_t mtp_prefill_pruned_chunks = 0;
+inline thread_local uint64_t mtp_cast_bf16_spans_calls = 0;
+inline thread_local uint64_t mtp_fuse4_spans_calls = 0;
+inline thread_local uint64_t mtp_cohort_layer_batch_calls = 0;
 inline thread_local uint64_t cross_pass_q_cache_hits = 0;
 inline thread_local uint64_t markov_shortlist_calls = 0;
 inline thread_local uint64_t markov_rnn_fused_calls = 0;
@@ -192,7 +203,7 @@ inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
 )metal", true);
 
     const auto contig = [](const Array& a) {
-        return a.flags().row_contiguous ? a : mx::contiguous(a);
+        return vf::is_known_row_contiguous(a) ? a : mx::contiguous(a);
     };
     const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
     const int grid_x = std::min(rows, 65535);
@@ -325,7 +336,7 @@ inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
 )metal", true);
 
     const auto contig = [](const Array& a) {
-        return a.flags().row_contiguous ? a : mx::contiguous(a);
+        return vf::is_known_row_contiguous(a) ? a : mx::contiguous(a);
     };
     const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
     const int grid_x = std::min(rows, 65535);
@@ -341,6 +352,281 @@ inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
                       {grid_x * tg_size, grid_y, 1}, {tg_size, 1, 1},
                       {{"TG_SIZE", tg_size}}, std::nullopt, false, {});
     return {std::move(res[0]), std::move(res[1]), std::move(res[2])};
+}
+
+// Multi-span direct gather and optional FP32 -> BF16 cast for cohort MTP capture.
+// Uses packed_float4 / packed_bfloat4 loads and 64-bit row indexing; never reads pruned prefix rows.
+inline Array mtp_cast_bf16_spans_metal(const Array& src,
+                                       std::span<const std::pair<int, int>> spans) {
+    const int d = src.ndim() == 2 ? src.shape(1) : 0;
+    const auto stock = [&]() -> Array {
+        if (src.ndim() != 2 || spans.empty()) {
+            return mx::zeros({0, d}, mx::bfloat16);
+        }
+        std::vector<Array> parts;
+        parts.reserve(spans.size());
+        for (const auto& [start, len] : spans) {
+            if (len > 0) {
+                parts.push_back(mx::slice(src, {start, 0}, {start + len, d}));
+            }
+        }
+        if (parts.empty()) {
+            return mx::zeros({0, d}, mx::bfloat16);
+        }
+        Array sliced = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+        return sliced.dtype() == mx::bfloat16 ? sliced : mx::astype(sliced, mx::bfloat16);
+    };
+
+    if (!cohort_mtp_spans_enabled() || mx::default_device() != mx::Device::gpu ||
+        src.ndim() != 2 || (src.dtype() != mx::float32 && src.dtype() != mx::bfloat16) ||
+        d < 4 || (d % 4) != 0 || spans.empty()) {
+        return stock();
+    }
+
+    int out_rows = 0;
+    std::vector<std::pair<int, int>> active_spans;
+    active_spans.reserve(spans.size());
+    for (const auto& [start, len] : spans) {
+        if (len > 0) {
+            active_spans.emplace_back(start, len);
+            out_rows += len;
+        }
+    }
+    if (out_rows <= 0) {
+        return mx::zeros({0, d}, mx::bfloat16);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_cast_bf16_spans",
+        {"src", "span_meta"},
+        {"out"},
+        R"metal(
+        const uint num_spans = uint(span_meta[0]);
+        const uint out_rows = uint(span_meta[1]);
+        const uint d = uint(span_meta[2]);
+        const uint grid_x = uint(span_meta[3]);
+        const uint out_row = threadgroup_position_in_grid.y * grid_x + threadgroup_position_in_grid.x;
+        if (out_row >= out_rows) return;
+
+        uint src_row = 0u;
+        bool found = false;
+        for (uint s = 0u; s < num_spans; ++s) {
+            const uint s_src = uint(span_meta[4u + 3u * s]);
+            const uint s_out = uint(span_meta[4u + 3u * s + 1u]);
+            const uint s_len = uint(span_meta[4u + 3u * s + 2u]);
+            if (out_row >= s_out && out_row < s_out + s_len) {
+                src_row = s_src + (out_row - s_out);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+
+        const size_t src_base = size_t(src_row) * size_t(d);
+        const size_t out_base = size_t(out_row) * size_t(d);
+        for (uint idx = thread_index_in_threadgroup * 4u; idx < d; idx += TG_SIZE * 4u) {
+            *(device packed_bfloat4*)(out + out_base + idx) = load_as_bf4(src + src_base + idx);
+        }
+        )metal",
+        R"metal(
+inline packed_bfloat4 load_as_bf4(const device float* p) {
+    const float4 v = float4(*(const device packed_float4*)p);
+    return packed_bfloat4(bfloat16_t(v.x), bfloat16_t(v.y), bfloat16_t(v.z), bfloat16_t(v.w));
+}
+inline packed_bfloat4 load_as_bf4(const device bfloat16_t* p) {
+    return *(const device packed_bfloat4*)p;
+}
+)metal", true);
+
+    const Array src_c = vf::is_known_row_contiguous(src) ? src : mx::contiguous(src);
+    const int tg_size = std::min(512, ((d / 4 + 31) / 32) * 32);
+    const int grid_x = std::min(out_rows, 65535);
+    const int grid_y = (out_rows + grid_x - 1) / grid_x;
+    const size_t meta_size = std::max<size_t>(12, 4 + 3 * active_spans.size());
+    std::vector<int32_t> meta(meta_size, 0);
+    meta[0] = static_cast<int32_t>(active_spans.size());
+    meta[1] = out_rows;
+    meta[2] = d;
+    meta[3] = grid_x;
+    int out_off = 0;
+    for (size_t s = 0; s < active_spans.size(); ++s) {
+        meta[4 + 3 * s + 0] = active_spans[s].first;
+        meta[4 + 3 * s + 1] = out_off;
+        meta[4 + 3 * s + 2] = active_spans[s].second;
+        out_off += active_spans[s].second;
+    }
+    Array span_meta(meta.data(), {static_cast<int>(meta.size())}, mx::int32);
+    ++mtp_cast_bf16_spans_calls;
+    return kernel({src_c, span_meta}, {{out_rows, d}}, {mx::bfloat16},
+                  {grid_x * tg_size, grid_y, 1}, {tg_size, 1, 1},
+                  {{"T", src_c.dtype()}, {"TG_SIZE", tg_size}},
+                  std::nullopt, false, {})[0];
+}
+
+// 7-slot multi-span 4-tap FP32 weighted sum + RMSNorm v2 -> BF16 for one MTP layer.
+// Reads each active lane's tail span directly from captured_targets[0..3] with zero concat.
+inline Array mtp_fuse4_rms_norm_spans_metal(const Array& h0,
+                                            const Array& h1,
+                                            const Array& h2,
+                                            const Array& h3,
+                                            std::span<const std::pair<int, int>> spans,
+                                            const float* alpha4,
+                                            const Array& weight,
+                                            float eps) {
+    const int d = h0.ndim() == 2 ? h0.shape(1) : 0;
+    const auto stock = [&]() -> Array {
+        if (h0.ndim() != 2 || spans.empty()) {
+            return mx::zeros({0, d}, mx::bfloat16);
+        }
+        std::array<std::vector<Array>, 4> parts;
+        const Array* hs[4] = {&h0, &h1, &h2, &h3};
+        for (const auto& [start, len] : spans) {
+            if (len <= 0) continue;
+            for (int t = 0; t < 4; ++t) {
+                parts[static_cast<size_t>(t)].push_back(mx::slice(*hs[t], {start, 0}, {start + len, d}));
+            }
+        }
+        if (parts[0].empty()) {
+            return mx::zeros({0, d}, mx::bfloat16);
+        }
+        std::array<Array, 4> cat = {Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+        for (int t = 0; t < 4; ++t) {
+            auto& p = parts[static_cast<size_t>(t)];
+            cat[static_cast<size_t>(t)] = p.size() == 1 ? p[0] : mx::concatenate(p, 0);
+        }
+        return mtp_fuse4_rms_norm_metal(cat[0], cat[1], cat[2], cat[3], alpha4, weight, eps);
+    };
+
+    if (!cohort_mtp_spans_enabled() || !mtp_fuse_enabled() || mx::default_device() != mx::Device::gpu ||
+        h0.ndim() != 2 || h1.ndim() != 2 || h2.ndim() != 2 || h3.ndim() != 2 ||
+        h0.shape() != h1.shape() || h0.shape() != h2.shape() || h0.shape() != h3.shape() ||
+        h0.dtype() != mx::bfloat16 || h1.dtype() != mx::bfloat16 ||
+        h2.dtype() != mx::bfloat16 || h3.dtype() != mx::bfloat16 ||
+        weight.ndim() != 1 || weight.dtype() != mx::bfloat16 ||
+        d < 8 || (d % 4) != 0 || d > 4096 || weight.shape(0) != d || spans.empty()) {
+        return stock();
+    }
+
+    int out_rows = 0;
+    std::vector<std::pair<int, int>> active_spans;
+    active_spans.reserve(spans.size());
+    for (const auto& [start, len] : spans) {
+        if (len > 0) {
+            active_spans.emplace_back(start, len);
+            out_rows += len;
+        }
+    }
+    if (out_rows <= 0) {
+        return mx::zeros({0, d}, mx::bfloat16);
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mtp_fuse4_rms_norm_spans",
+        {"h0", "h1", "h2", "h3", "w", "params", "span_meta"},
+        {"ctx_ml"},
+        R"metal(
+        const uint num_spans = uint(span_meta[0]);
+        const uint out_rows = uint(span_meta[1]);
+        const uint d = uint(span_meta[2]);
+        const uint grid_x = uint(span_meta[3]);
+        const uint out_row = threadgroup_position_in_grid.y * grid_x + threadgroup_position_in_grid.x;
+        if (out_row >= out_rows) return;
+
+        uint src_row = 0u;
+        bool found = false;
+        for (uint s = 0u; s < num_spans; ++s) {
+            const uint s_src = uint(span_meta[4u + 3u * s]);
+            const uint s_out = uint(span_meta[4u + 3u * s + 1u]);
+            const uint s_len = uint(span_meta[4u + 3u * s + 2u]);
+            if (out_row >= s_out && out_row < s_out + s_len) {
+                src_row = s_src + (out_row - s_out);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_sums[32];
+        const size_t src_base = size_t(src_row) * size_t(d);
+        const size_t out_base = size_t(out_row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 val = float4(0.0f);
+        float acc = 0.0f;
+        if (idx < d) {
+            const float4 v0 = float4(*(const device packed_bfloat4*)(h0 + src_base + idx));
+            const float4 v1 = float4(*(const device packed_bfloat4*)(h1 + src_base + idx));
+            const float4 v2 = float4(*(const device packed_bfloat4*)(h2 + src_base + idx));
+            const float4 v3 = float4(*(const device packed_bfloat4*)(h3 + src_base + idx));
+            val = mix4_no_fma(v0, v1, v2, v3, params[0], params[1], params[2], params[3]);
+            acc += val.x * val.x;
+            acc += val.y * val.y;
+            acc += val.z * val.z;
+            acc += val.w * val.w;
+        }
+        acc = simd_sum(acc);
+        if (lid == 0) local_sums[sid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            float s = (lid < n_sg) ? local_sums[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0) local_sums[0] = metal::precise::rsqrt(s / float(d) + params[4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = local_sums[0];
+
+        if (idx < d) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + idx));
+            const float4 o = val * inv * wv;
+            *(device packed_bfloat4*)(ctx_ml + out_base + idx) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal",
+        R"metal(
+inline float4 mix4_no_fma(float4 v0, float4 v1, float4 v2, float4 v3,
+                          float a0, float a1, float a2, float a3) {
+#pragma clang fp contract(off)
+    float4 s = v0 * a0;
+    s = s + (v1 * a1);
+    s = s + (v2 * a2);
+    s = s + (v3 * a3);
+    return s;
+}
+)metal", true);
+
+    const auto contig = [](const Array& a) {
+        return vf::is_known_row_contiguous(a) ? a : mx::contiguous(a);
+    };
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int grid_x = std::min(out_rows, 65535);
+    const int grid_y = (out_rows + grid_x - 1) / grid_x;
+    const float params_buf[8] = {alpha4[0], alpha4[1], alpha4[2], alpha4[3], eps, 0.0f, 0.0f, 0.0f};
+    const size_t meta_size = std::max<size_t>(12, 4 + 3 * active_spans.size());
+    std::vector<int32_t> meta(meta_size, 0);
+    meta[0] = static_cast<int32_t>(active_spans.size());
+    meta[1] = out_rows;
+    meta[2] = d;
+    meta[3] = grid_x;
+    int out_off = 0;
+    for (size_t s = 0; s < active_spans.size(); ++s) {
+        meta[4 + 3 * s + 0] = active_spans[s].first;
+        meta[4 + 3 * s + 1] = out_off;
+        meta[4 + 3 * s + 2] = active_spans[s].second;
+        out_off += active_spans[s].second;
+    }
+    Array params_arr(params_buf, {8}, mx::float32);
+    Array span_meta(meta.data(), {static_cast<int>(meta.size())}, mx::int32);
+    ++mtp_fuse4_spans_calls;
+    return kernel({contig(h0), contig(h1), contig(h2), contig(h3), contig(weight),
+                   params_arr, span_meta},
+                  {{out_rows, d}}, {mx::bfloat16},
+                  {grid_x * tg_size, grid_y, 1}, {tg_size, 1, 1},
+                  {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
 }
 
 // Zero-VRAM dual-weight row-exact BF16 projection for 9..16 rows (matches dense_linear_exact_wide_metal at 0 ULP).
@@ -658,6 +944,205 @@ inline void inject_mtp_context_kv_batch(const Inkling2Model& model,
             Array k_i = mx::slice(k_all, {r0, 0, 0}, {r1, num_kv, hd});
             Array v_i = mx::slice(v_all, {r0, 0, 0}, {r1, num_kv, hd});
             sessions[i]->mtp_kv(l).append(k_i, v_i);
+        }
+    }
+}
+
+struct MtpCohortLayerSpan {
+    Inkling2Session* session = nullptr;
+    int src_start = 0;
+    int len = 0;
+};
+
+// Verify on a private GPU stream that concatenating 64-aligned (>= 1088) rows into one
+// dense BF16 MTP context KV projection matches per-lane projection at 0 ULP (memcmp == 0).
+inline bool inkling2_mtp_bm64_batch_is_exact(const Inkling2Model& model, bool exact_lanes) {
+    if (!model.mtp || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto& cfg = model.config;
+    const int d = cfg.hidden_size;
+    const int out_dim = cfg.num_key_value_heads * cfg.head_dim;
+    if (d <= 0 || out_dim <= 0) {
+        return false;
+    }
+    struct Key {
+        int d = 0;
+        int out_dim = 0;
+        bool exact_lanes = true;
+        bool operator==(const Key&) const = default;
+    };
+    const Key key{d, out_dim, exact_lanes};
+    static thread_local std::vector<std::pair<Key, bool>> cache;
+    for (const auto& entry : cache) {
+        if (entry.first == key) {
+            return entry.second;
+        }
+    }
+
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        constexpr int m0 = 1088;
+        constexpr int m1 = 2048;
+        auto x_cat = mx::astype(
+            mx::random::normal({m0 + m1, d}, mx::float32, 0.0f, 0.4f, mx::random::key(0x696e3130u)),
+            mx::bfloat16);
+        auto w = mx::astype(
+            mx::random::normal({out_dim, d}, mx::float32, 0.0f, 0.2f, mx::random::key(0x696e3131u)),
+            mx::bfloat16);
+        auto x0 = mx::slice(x_cat, {0, 0}, {m0, d});
+        auto x1 = mx::slice(x_cat, {m0, 0}, {m0 + m1, d});
+        auto y_cat = linear_project(x_cat, w, exact_lanes, mx::bfloat16);
+        auto y_cat0 = mx::contiguous(mx::slice(y_cat, {0, 0}, {m0, out_dim}));
+        auto y_cat1 = mx::contiguous(mx::slice(y_cat, {m0, 0}, {m0 + m1, out_dim}));
+        auto y0 = mx::contiguous(linear_project(x0, w, exact_lanes, mx::bfloat16));
+        auto y1 = mx::contiguous(linear_project(x1, w, exact_lanes, mx::bfloat16));
+        mx::eval({y_cat0, y_cat1, y0, y1});
+        ok = y_cat0.shape() == y0.shape() && y_cat1.shape() == y1.shape() &&
+             y_cat0.dtype() == mx::bfloat16 && y0.dtype() == mx::bfloat16 &&
+             std::memcmp(y_cat0.data<mx::bfloat16_t>(), y0.data<mx::bfloat16_t>(), y0.nbytes()) == 0 &&
+             std::memcmp(y_cat1.data<mx::bfloat16_t>(), y1.data<mx::bfloat16_t>(), y1.nbytes()) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    cache.emplace_back(key, ok);
+    return ok;
+}
+
+// Per-layer cross-lane batched MTP context KV injection for large 64-aligned cohort prefill chunks.
+// Non-64-aligned or single-lane layers fall back per lane to guarantee strict 0-ULP parity.
+inline void inject_mtp_context_kv_cohort(
+    const Inkling2Model& model,
+    const std::vector<Array>& captured_targets,
+    const std::array<std::vector<MtpCohortLayerSpan>, 3>& layer_spans,
+    bool exact_lanes) {
+    if (!model.mtp || captured_targets.size() != 4) {
+        return;
+    }
+    const auto& cfg = model.config;
+    const auto& mtp = *model.mtp;
+    const int d = cfg.hidden_size;
+    const int num_kv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim;
+    const int total_cap = captured_targets[0].shape(0);
+
+    const bool gpu_ok = cohort_mtp_spans_enabled() && mtp_fuse_enabled() &&
+                        mx::default_device() == mx::Device::gpu &&
+                        d >= 8 && (d % 4) == 0 && d <= 4096;
+    std::array<bool, 3> can_batch_layer = {false, false, false};
+    bool any_candidate = false;
+    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+        const auto& active = layer_spans[static_cast<size_t>(ml)];
+        if (!gpu_ok || active.size() < 2) continue;
+        bool all_aligned = true;
+        for (const auto& sp : active) {
+            if (sp.len < 1088 || (sp.len % 64) != 0) {
+                all_aligned = false;
+                break;
+            }
+        }
+        if (all_aligned) {
+            can_batch_layer[static_cast<size_t>(ml)] = true;
+            any_candidate = true;
+        }
+    }
+    if (any_candidate && !inkling2_mtp_bm64_batch_is_exact(model, exact_lanes)) {
+        can_batch_layer = {false, false, false};
+    }
+
+    auto spans_cover_full_contiguous = [&](const std::vector<MtpCohortLayerSpan>& active) -> bool {
+        int expected = 0;
+        for (const auto& sp : active) {
+            if (sp.src_start != expected) return false;
+            expected += sp.len;
+        }
+        return expected == total_cap;
+    };
+    auto spans_equal = [](const std::vector<MtpCohortLayerSpan>& a,
+                          const std::vector<MtpCohortLayerSpan>& b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].session != b[i].session || a[i].src_start != b[i].src_start || a[i].len != b[i].len) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (cfg.mtp_num_layers == 3 &&
+        can_batch_layer[0] && can_batch_layer[1] && can_batch_layer[2] &&
+        spans_equal(layer_spans[0], layer_spans[1]) &&
+        spans_equal(layer_spans[0], layer_spans[2]) &&
+        spans_cover_full_contiguous(layer_spans[0])) {
+        auto ctxs = mtp_fuse4_rms_norm_3l_metal(
+            captured_targets[0], captured_targets[1], captured_targets[2], captured_targets[3],
+            mtp.fuse_alpha.data(),
+            mtp.layers[0].dflare_norm, mtp.layers[1].dflare_norm, mtp.layers[2].dflare_norm,
+            cfg.rms_norm_eps);
+        for (int ml = 0; ml < 3; ++ml) {
+            auto [k_all, v_all] = project_mtp_context_kv_layer(
+                model, ml, ctxs[static_cast<size_t>(ml)], exact_lanes);
+            ++mtp_cohort_layer_batch_calls;
+            int out_off = 0;
+            for (const auto& sp : layer_spans[static_cast<size_t>(ml)]) {
+                Array k_i = mx::slice(k_all, {out_off, 0, 0}, {out_off + sp.len, num_kv, hd});
+                Array v_i = mx::slice(v_all, {out_off, 0, 0}, {out_off + sp.len, num_kv, hd});
+                sp.session->mtp_kv(ml).append(k_i, v_i);
+                out_off += sp.len;
+            }
+        }
+        return;
+    }
+
+    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+        const auto& active = layer_spans[static_cast<size_t>(ml)];
+        if (active.empty()) continue;
+        if (can_batch_layer[static_cast<size_t>(ml)]) {
+            std::vector<std::pair<int, int>> spans_ml;
+            spans_ml.reserve(active.size());
+            for (const auto& sp : active) {
+                spans_ml.emplace_back(sp.src_start, sp.len);
+            }
+            const auto& ml_w = mtp.layers[static_cast<size_t>(ml)];
+            Array ctx_ml = mtp_fuse4_rms_norm_spans_metal(
+                captured_targets[0], captured_targets[1], captured_targets[2], captured_targets[3],
+                spans_ml, mtp.fuse_alpha.data() + ml * 4, ml_w.dflare_norm, cfg.rms_norm_eps);
+            auto [k_all, v_all] = project_mtp_context_kv_layer(model, ml, ctx_ml, exact_lanes);
+            ++mtp_cohort_layer_batch_calls;
+            int out_off = 0;
+            for (const auto& sp : active) {
+                Array k_i = mx::slice(k_all, {out_off, 0, 0}, {out_off + sp.len, num_kv, hd});
+                Array v_i = mx::slice(v_all, {out_off, 0, 0}, {out_off + sp.len, num_kv, hd});
+                sp.session->mtp_kv(ml).append(k_i, v_i);
+                out_off += sp.len;
+            }
+        } else {
+            for (const auto& sp : active) {
+                std::vector<Array> layer_targets;
+                layer_targets.reserve(4);
+                for (int t = 0; t < 4; ++t) {
+                    if (sp.src_start == 0 && sp.len == total_cap) {
+                        layer_targets.push_back(captured_targets[static_cast<size_t>(t)]);
+                    } else {
+                        layer_targets.push_back(
+                            mx::slice(captured_targets[static_cast<size_t>(t)],
+                                      {sp.src_start, 0}, {sp.src_start + sp.len, d}));
+                    }
+                }
+                inject_mtp_context_kv_layer(model, *sp.session, ml, layer_targets, exact_lanes);
+            }
         }
     }
 }

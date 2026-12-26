@@ -405,17 +405,17 @@ inline void run_logical_visit(const Inkling2Model& model,
             if (mtp_capture_starts == nullptr) {
                 captured_targets[static_cast<size_t>(slot)] = mx::astype(partial, mx::bfloat16);
             } else {
-                std::vector<Array> parts;
-                parts.reserve(lanes.size());
+                std::vector<std::pair<int, int>> spans;
+                spans.reserve(lanes.size());
                 for (size_t i = 0; i < lanes.size(); ++i) {
                     const int a = ends[i] + (*mtp_capture_starts)[i];
                     const int b = ends[i + 1];
                     if (a < b) {
-                        parts.push_back(mx::slice(partial, {a, 0}, {b, d}));
+                        spans.emplace_back(a, b - a);
                     }
                 }
-                Array sliced = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
-                captured_targets[static_cast<size_t>(slot)] = mx::astype(sliced, mx::bfloat16);
+                captured_targets[static_cast<size_t>(slot)] =
+                    mtp_cast_bf16_spans_metal(partial, spans);
             }
         }
     }
@@ -1159,13 +1159,17 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     std::vector<int> capture_ends(lanes.size() + 1, 0);
     bool any_mtp_keep = false;
     bool any_mtp_pruned = false;
+    bool any_capture_pruned = false;
     if (capture_targets) {
         for (size_t i = 0; i < lanes.size(); ++i) {
             const int s_len = ends[i + 1] - ends[i];
             if (lanes[i].session->dspark_disabled()) {
                 mtp_capture_starts[i] = s_len;
                 capture_ends[i + 1] = capture_ends[i];
-                if (prune_mtp) any_mtp_pruned = true;
+                if (prune_mtp) {
+                    any_mtp_pruned = true;
+                    if (s_len > 0) any_capture_pruned = true;
+                }
                 continue;
             }
             const int rem_i = mtp_rem[i];
@@ -1189,11 +1193,12 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             mtp_capture_starts[i] = s_len - max_keep;
             capture_ends[i + 1] = capture_ends[i] + max_keep;
             if (max_keep > 0) any_mtp_keep = true;
+            if (mtp_capture_starts[i] > 0) any_capture_pruned = true;
         }
     }
     const bool need_capture_targets = capture_targets && (!prune_mtp || any_mtp_keep);
     const std::vector<int>* capture_starts_ptr =
-        (need_capture_targets && any_mtp_pruned) ? &mtp_capture_starts : nullptr;
+        (need_capture_targets && any_capture_pruned) ? &mtp_capture_starts : nullptr;
     std::vector<Array> captured_targets(need_capture_targets ? 4 : 0, Array(0.0f));
     const ExternalTapSpec* external_tap_spec = nullptr;
     for (const auto& lane : lanes) {
@@ -1333,14 +1338,14 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                     captured_targets[3] = src_h;
                     return;
                 }
-                std::vector<Array> parts;
-                parts.reserve(lanes.size());
+                std::vector<std::pair<int, int>> spans;
+                spans.reserve(lanes.size());
                 for (size_t i = 0; i < lanes.size(); ++i) {
                     const int a = ends[i] + mtp_capture_starts[i];
                     const int b = ends[i + 1];
-                    if (a < b) parts.push_back(mx::slice(src_h, {a, 0}, {b, d}));
+                    if (a < b) spans.emplace_back(a, b - a);
                 }
-                captured_targets[3] = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+                captured_targets[3] = mtp_cast_bf16_spans_metal(src_h, spans);
                 return;
             }
             // Slice surviving tail rows directly from pruned_final->h_out_tail without zero padding
@@ -1409,14 +1414,14 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             if (capture_starts_ptr == nullptr) {
                 captured_targets[3] = h_out;
             } else {
-                std::vector<Array> parts;
-                parts.reserve(lanes.size());
+                std::vector<std::pair<int, int>> spans;
+                spans.reserve(lanes.size());
                 for (size_t i = 0; i < lanes.size(); ++i) {
                     const int a = ends[i] + mtp_capture_starts[i];
                     const int b = ends[i + 1];
-                    if (a < b) parts.push_back(mx::slice(h_out, {a, 0}, {b, d}));
+                    if (a < b) spans.emplace_back(a, b - a);
                 }
-                captured_targets[3] = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+                captured_targets[3] = mtp_cast_bf16_spans_metal(h_out, spans);
             }
         }
         if (external_tap_spec) {
@@ -1545,6 +1550,91 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 }
             }
         } else if (capture_targets) {
+            std::array<std::vector<MtpCohortLayerSpan>, 3> cohort_layer_spans;
+            bool use_cohort_batch = false;
+            if (lanes.size() >= 2 && need_capture_targets &&
+                cohort_mtp_spans_enabled() && mtp_fuse_enabled() &&
+                mx::default_device() == mx::Device::gpu) {
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    auto& sess = *lanes[i].session;
+                    if (sess.dspark_disabled() || lane_max_keep[i] <= 0) continue;
+                    const int c1 = capture_starts_ptr ? capture_ends[i + 1] : ends[i + 1];
+                    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                        const int keep_l = mtp_keep[i][static_cast<size_t>(ml)];
+                        if (keep_l > 0) {
+                            cohort_layer_spans[static_cast<size_t>(ml)].push_back(
+                                MtpCohortLayerSpan{&sess, c1 - keep_l, keep_l});
+                        }
+                    }
+                }
+                for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                    const auto& active = cohort_layer_spans[static_cast<size_t>(ml)];
+                    if (active.size() < 2) continue;
+                    bool all_aligned = true;
+                    for (const auto& sp : active) {
+                        if (sp.len < 1088 || (sp.len % 64) != 0) {
+                            all_aligned = false;
+                            break;
+                        }
+                    }
+                    if (all_aligned) {
+                        use_cohort_batch = true;
+                        break;
+                    }
+                }
+            }
+
+            if (use_cohort_batch) {
+                for (int t = 0; t < 4; ++t) {
+                    if (captured_targets[static_cast<size_t>(t)].ndim() != 2) {
+                        throw std::logic_error("missing captured target hidden state for MTP");
+                    }
+                }
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    auto& sess = *lanes[i].session;
+                    if (sess.dspark_disabled()) continue;
+                    const int s_len = ends[i + 1] - ends[i];
+                    if (lane_max_keep[i] == 0) {
+                        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                            sess.mtp_kv(ml).advance_overwritten(s_len);
+                        }
+                        ++mtp_prefill_pruned_chunks;
+                        continue;
+                    }
+                    bool any_layer_skipped = false;
+                    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                        const int skip_l = mtp_skip[i][static_cast<size_t>(ml)];
+                        if (skip_l > 0) {
+                            any_layer_skipped = true;
+                            sess.mtp_kv(ml).advance_overwritten(skip_l);
+                        }
+                    }
+                    if (any_layer_skipped) {
+                        ++mtp_prefill_pruned_chunks;
+                    }
+                }
+                inject_mtp_context_kv_cohort(model, captured_targets, cohort_layer_spans, exact_lanes);
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    auto& sess = *lanes[i].session;
+                    if (sess.dspark_disabled()) continue;
+                    const int start_pos = sess.position();
+                    for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+                        sess.mtp_kv(ml).retain_roots(start_pos, pending_roots);
+                    }
+                    if (lane_max_keep[i] > 0 && (!prune_mtp || mtp_rem[i] <= 0)) {
+                        const int c1 = capture_starts_ptr ? capture_ends[i + 1] : ends[i + 1];
+                        std::vector<Array> lane_last_targets;
+                        lane_last_targets.reserve(4);
+                        for (int t = 0; t < 4; ++t) {
+                            lane_last_targets.push_back(
+                                mx::slice(captured_targets[static_cast<size_t>(t)], {c1 - 1, 0}, {c1, d}));
+                        }
+                        sess.set_last_target_hiddens(std::move(lane_last_targets));
+                    } else {
+                        sess.set_last_target_hiddens({});
+                    }
+                }
+            } else {
             for (size_t i = 0; i < lanes.size(); ++i) {
                 auto& sess = *lanes[i].session;
                 if (sess.dspark_disabled()) continue;
@@ -1630,6 +1720,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 } else {
                     sess.set_last_target_hiddens({});
                 }
+            }
             }
         }
 
@@ -1723,6 +1814,9 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t fuse4 = mtp_fuse4_rms_norm_calls;
         uint64_t dual_kv = mtp_dual_kv_proj_calls;
         uint64_t pruned = mtp_prefill_pruned_chunks;
+        uint64_t cast_spans = mtp_cast_bf16_spans_calls;
+        uint64_t fuse4_spans = mtp_fuse4_spans_calls;
+        uint64_t cohort_batch = mtp_cohort_layer_batch_calls;
         uint64_t q_hits = cross_pass_q_cache_hits;
         uint64_t shortlist = markov_shortlist_calls;
         uint64_t rnn_fused = markov_rnn_fused_calls;
@@ -1738,6 +1832,9 @@ void prewarm_decode(const Inkling2Model& model) {
             mtp_fuse4_rms_norm_calls = fuse4;
             mtp_dual_kv_proj_calls = dual_kv;
             mtp_prefill_pruned_chunks = pruned;
+            mtp_cast_bf16_spans_calls = cast_spans;
+            mtp_fuse4_spans_calls = fuse4_spans;
+            mtp_cohort_layer_batch_calls = cohort_batch;
             cross_pass_q_cache_hits = q_hits;
             markov_shortlist_calls = shortlist;
             markov_rnn_fused_calls = rnn_fused;
@@ -1780,6 +1877,11 @@ void prewarm_decode(const Inkling2Model& model) {
             roots.push_back(std::move(c3[0]));
             roots.push_back(std::move(c3[1]));
             roots.push_back(std::move(c3[2]));
+            const std::array<std::pair<int, int>, 1> prewarm_span = {{{0, 1}}};
+            roots.push_back(mtp_cast_bf16_spans_metal(mx::zeros({1, cfg.hidden_size}, mx::float32), prewarm_span));
+            roots.push_back(mtp_cast_bf16_spans_metal(h, prewarm_span));
+            roots.push_back(mtp_fuse4_rms_norm_spans_metal(
+                h, h, h, h, prewarm_span, alpha12, w, cfg.rms_norm_eps));
             constexpr int vocab = 32;
             const int rank = cfg.mtp_markov_rank;
             roots.push_back(inkling2_markov_fused_argmax_metal(
