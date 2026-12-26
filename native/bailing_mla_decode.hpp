@@ -2,6 +2,7 @@
 
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "stream_sync.hpp"
 
 #include <array>
@@ -51,7 +52,7 @@ inline bool bailing_mla_decode_batch_enabled() {
 }
 
 // Set VESPERFORGE_BAILING_MLA_ABSORB_ROWS=0 to keep stock row_exact_matmul for
-// multi-row (R in 4..8) FP32 MLA w_uk and w_uv_t absorption.
+// multi-row (R in 2..8) FP32 MLA w_uk and w_uv_t absorption.
 inline bool bailing_mla_absorb_rows_enabled() {
     const char* env = std::getenv("VESPERFORGE_BAILING_MLA_ABSORB_ROWS");
     return !(env && std::string_view(env) == "0");
@@ -1193,11 +1194,12 @@ inline Array launch_uk(const Array& x, const Array& w) {
                 op[n4] = packed_float4(v[0], v[1], v[2], v[3]);
             }
         }
-        )metal");
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
     const int heads = x.shape(0);
     const int rows = x.shape(1);
-    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
-    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    const Array xc = vf::is_known_row_contiguous(x) ? x : mx::contiguous(x);
+    const Array wc = vf::is_known_row_contiguous(w) ? w : mx::contiguous(w);
     return kernel({xc, wc}, {{heads, rows, 512}}, {mx::float32},
                   {1024, heads, 1}, {128, 1, 1}, {{"R", rows}},
                   std::nullopt, false, {})[0];
@@ -1240,22 +1242,23 @@ inline Array launch_uv(const Array& x, const Array& w) {
                 op[n4] = packed_float4(v[0], v[1], v[2], v[3]);
             }
         }
-        )metal");
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
     const int heads = x.shape(0);
     const int rows = x.shape(1);
-    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
-    const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
+    const Array xc = vf::is_known_row_contiguous(x) ? x : mx::contiguous(x);
+    const Array wc = vf::is_known_row_contiguous(w) ? w : mx::contiguous(w);
     return kernel({xc, wc}, {{heads, rows, 128}}, {mx::float32},
                   {256, heads, 1}, {128, 1, 1}, {{"R", rows}},
                   std::nullopt, false, {})[0];
 }
 
 inline bool qualified(bool is_uv, int rows) {
-    if (rows < 4 || rows > 8) {
+    if (rows < 2 || rows > 8) {
         return false;
     }
-    static thread_local std::array<std::array<std::optional<bool>, 5>, 2> cache{};
-    auto& slot = cache[is_uv ? 1 : 0][static_cast<size_t>(rows - 4)];
+    static thread_local std::array<std::array<std::optional<bool>, 7>, 2> cache{};
+    auto& slot = cache[is_uv ? 1 : 0][static_cast<size_t>(rows - 2)];
     if (slot.has_value()) {
         return *slot;
     }
@@ -1300,7 +1303,7 @@ inline bool qualified(bool is_uv, int rows) {
 
 }  // namespace mla_absorb_detail
 
-// Multi-row (R in 4..8) single-read FP32 MLA key absorption:
+// Multi-row (R in 2..8) single-read FP32 MLA key absorption:
 // x [H, R, 128] @ w_uk [H, 128, 512] -> [H, R, 512] at exact 0-ULP parity with M=1 GEMV.
 inline std::optional<Array> mla_absorb_uk_rows(const Array& x, const Array& w) {
     if (!bailing_mla_absorb_rows_enabled() ||
@@ -1308,7 +1311,7 @@ inline std::optional<Array> mla_absorb_uk_rows(const Array& x, const Array& w) {
         x.dtype() != mx::float32 || w.dtype() != mx::float32 ||
         x.ndim() != 3 || w.ndim() != 3 ||
         x.shape(0) < 16 || x.shape(0) != w.shape(0) ||
-        x.shape(1) < 4 || x.shape(1) > 8 ||
+        x.shape(1) < 2 || x.shape(1) > 8 ||
         x.shape(2) != 128 || w.shape(1) != 128 || w.shape(2) != 512) {
         return std::nullopt;
     }
@@ -1322,7 +1325,7 @@ inline std::optional<Array> mla_absorb_uk_rows(const Array& x, const Array& w) {
     return out;
 }
 
-// Multi-row (R in 4..8) single-read FP32 MLA value unembedding:
+// Multi-row (R in 2..8) single-read FP32 MLA value unembedding:
 // x [H, R, 512] @ w_uv_t [H, 512, 128] -> [H, R, 128] at exact 0-ULP parity with M=1 GEMV.
 inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
     if (!bailing_mla_absorb_rows_enabled() ||
@@ -1330,7 +1333,7 @@ inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
         x.dtype() != mx::float32 || w.dtype() != mx::float32 ||
         x.ndim() != 3 || w.ndim() != 3 ||
         x.shape(0) < 16 || x.shape(0) != w.shape(0) ||
-        x.shape(1) < 4 || x.shape(1) > 8 ||
+        x.shape(1) < 2 || x.shape(1) > 8 ||
         x.shape(2) != 512 || w.shape(1) != 512 || w.shape(2) != 128) {
         return std::nullopt;
     }

@@ -4864,10 +4864,10 @@ void test_verify_cohort_hoist_0ulp_and_counts() {
     const uint64_t uk_off0 = bailing_mla_absorb_rows_uk_dispatch_count();
     const uint64_t uv_off0 = bailing_mla_absorb_rows_uv_dispatch_count();
     const auto res_off = forward_mtp_verify_batch(model, lanes_off);
-    check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_off0,
-          "HOIST=0 W=4 (lane_len=2) must keep uk dispatch count +0");
-    check(bailing_mla_absorb_rows_uv_dispatch_count() == uv_off0,
-          "HOIST=0 W=4 (lane_len=2) must keep uv dispatch count +0");
+    check(bailing_mla_absorb_rows_uk_dispatch_count() == uk_off0 + W * l_mla,
+          "HOIST=0 W=4 (lane_len=2) must dispatch per-lane R=2 uk W*L_mla times");
+    check(bailing_mla_absorb_rows_uv_dispatch_count() == uv_off0 + W * l_mla,
+          "HOIST=0 W=4 (lane_len=2) must dispatch per-lane R=2 uv W*L_mla times");
 
     const auto exact_memcmp = [](const Array& a, const Array& b) {
         Array ac = mx::contiguous(a);

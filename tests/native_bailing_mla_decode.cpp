@@ -1139,12 +1139,12 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
 
     constexpr int nope = 128;
 
-    // 1. R in 4..8 0-ULP parity and dispatch counter +1 across H in {16, 32, 64}.
+    // 1. R in 2..8 0-ULP parity and dispatch counter +1 across H in {16, 32, 64}.
     for (int heads : {16, 32, 64}) {
         const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
         const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
         mx::eval(w_uk, w_uv_t);
-        for (int r : {4, 5, 6, 7, 8}) {
+        for (int r : {2, 3, 4, 5, 6, 7, 8}) {
             const Array qn = random_array({heads, r, nope}, rng, 0.5f);
             const Array ol = random_array({heads, r, latent}, rng, 0.5f);
             mx::eval(qn, ol);
@@ -1155,9 +1155,9 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
             const Array got_uv = row_exact_matmul(ol, w_uv_t, true);
             mx::eval(got_uk, got_uv);
             check(bailing_mla_absorb_rows_uk_dispatch_count() == uk0 + 1u,
-                  "R>=4 uk row_exact_matmul must dispatch +1");
+                  "R>=2 uk row_exact_matmul must dispatch +1");
             check(bailing_mla_absorb_rows_uv_dispatch_count() == uv0 + 1u,
-                  "R>=4 uv row_exact_matmul must dispatch +1");
+                  "R>=2 uv row_exact_matmul must dispatch +1");
 
             Array ref_uk(0.0f), ref_uv(0.0f);
             {
@@ -1178,19 +1178,20 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
         }
     }
 
-    // 2. Strict R=1..3 negative gate (+0 dispatches), plus R=9, H<16, and PauseMlaAbsorbRowsDispatchCounter.
+    // 2. Strict R=1/R=9 negative gate (+0 dispatches), H<16, lazy non-contiguous input,
+    //    and PauseMlaAbsorbRowsDispatchCounter across R in {2, 3, 4}.
     {
         constexpr int heads = 16;
         const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
         const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
         mx::eval(w_uk, w_uv_t);
-        for (int r : {1, 2, 3, 9}) {
+        for (int r : {1, 9}) {
             const Array qn = random_array({heads, r, nope}, rng, 0.5f);
             const Array ol = random_array({heads, r, latent}, rng, 0.5f);
             mx::eval(qn, ol);
             const uint64_t d0 = bailing_mla_absorb_rows_dispatch_count();
-            check(!mla_absorb_uk_rows(qn, w_uk).has_value(), "R outside 4..8 must not dispatch uk");
-            check(!mla_absorb_uv_rows(ol, w_uv_t).has_value(), "R outside 4..8 must not dispatch uv");
+            check(!mla_absorb_uk_rows(qn, w_uk).has_value(), "R outside 2..8 must not dispatch uk");
+            check(!mla_absorb_uv_rows(ol, w_uv_t).has_value(), "R outside 2..8 must not dispatch uv");
             const Array yk = row_exact_matmul(qn, w_uk, true);
             const Array yv = row_exact_matmul(ol, w_uv_t, true);
             mx::eval(yk, yv);
@@ -1200,8 +1201,8 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
         for (int bad_h : {8, 15}) {
             const Array w_uk_small = random_array({bad_h, nope, latent}, rng, 0.1f);
             const Array w_uv_small = random_array({bad_h, latent, nope}, rng, 0.1f);
-            const Array qn_small = random_array({bad_h, 4, nope}, rng, 0.5f);
-            const Array ol_small = random_array({bad_h, 4, latent}, rng, 0.5f);
+            const Array qn_small = random_array({bad_h, 2, nope}, rng, 0.5f);
+            const Array ol_small = random_array({bad_h, 2, latent}, rng, 0.5f);
             mx::eval(w_uk_small, w_uv_small, qn_small, ol_small);
             const uint64_t d0 = bailing_mla_absorb_rows_dispatch_count();
             check(!mla_absorb_uk_rows(qn_small, w_uk_small).has_value(),
@@ -1214,19 +1215,42 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
             check(bailing_mla_absorb_rows_dispatch_count() == d0,
                   "H=" + std::to_string(bad_h) + " must keep absorb dispatch count +0");
         }
-        const Array qn4 = random_array({heads, 4, nope}, rng, 0.5f);
-        const Array ol4 = random_array({heads, 4, latent}, rng, 0.5f);
-        mx::eval(qn4, ol4);
-        const uint64_t p0 = bailing_mla_absorb_rows_dispatch_count();
-        {
-            const PauseMlaAbsorbRowsDispatchCounter pause;
-            auto ok = mla_absorb_uk_rows(qn4, w_uk);
-            auto ov = mla_absorb_uv_rows(ol4, w_uv_t);
-            check(ok.has_value() && ov.has_value(), "paused R=4 absorb calls must still run");
-            mx::eval(*ok, *ov);
+        for (int r : {2, 3}) {
+            const Array qn_t_src = random_array({r, heads, nope}, rng, 0.5f);
+            const Array ol_t_src = random_array({r, heads, latent}, rng, 0.5f);
+            mx::eval(qn_t_src, ol_t_src);
+            const Array qn_lazy_t = mx::transpose(qn_t_src, {1, 0, 2});
+            const Array ol_lazy_t = mx::transpose(ol_t_src, {1, 0, 2});
+            check(!vf::is_known_row_contiguous(qn_lazy_t) && !vf::is_known_row_contiguous(ol_lazy_t),
+                  "lazy transpose inputs must not be classified as row contiguous");
+            auto ok = mla_absorb_uk_rows(qn_lazy_t, w_uk);
+            auto ov = mla_absorb_uv_rows(ol_lazy_t, w_uv_t);
+            check(ok.has_value() && ov.has_value(), "lazy transpose absorb must dispatch");
+            Array ref_uk(0.0f), ref_uv(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_BAILING_MLA_ABSORB_ROWS", "0");
+                ref_uk = row_exact_matmul(qn_lazy_t, w_uk, true);
+                ref_uv = row_exact_matmul(ol_lazy_t, w_uv_t, true);
+                mx::eval(ref_uk, ref_uv);
+            }
+            check(bits_equal(*ok, ref_uk) && bits_equal(*ov, ref_uv),
+                  "lazy transpose absorb 0-ULP mismatch R=" + std::to_string(r));
         }
-        check(bailing_mla_absorb_rows_dispatch_count() == p0,
-              "PauseMlaAbsorbRowsDispatchCounter must preserve dispatch count");
+        for (int r : {2, 3, 4}) {
+            const Array qn_r = random_array({heads, r, nope}, rng, 0.5f);
+            const Array ol_r = random_array({heads, r, latent}, rng, 0.5f);
+            mx::eval(qn_r, ol_r);
+            const uint64_t p0 = bailing_mla_absorb_rows_dispatch_count();
+            {
+                const PauseMlaAbsorbRowsDispatchCounter pause;
+                auto ok = mla_absorb_uk_rows(qn_r, w_uk);
+                auto ov = mla_absorb_uv_rows(ol_r, w_uv_t);
+                check(ok.has_value() && ov.has_value(), "paused R=2..4 absorb calls must still run");
+                mx::eval(*ok, *ov);
+            }
+            check(bailing_mla_absorb_rows_dispatch_count() == p0,
+                  "PauseMlaAbsorbRowsDispatchCounter must preserve dispatch count");
+        }
     }
 
     // 3. 1D flat 4-byte-offset slices (offset()==4u, uintptr_t%16==4u) on both x and w.
@@ -1246,7 +1270,7 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
                   (reinterpret_cast<uintptr_t>(w_uv_4b.data<uint8_t>()) % 16u) == 4u,
               "w_uv_4b must be row_contiguous with offset()==4u and uintptr_t%16==4u");
 
-        for (int r : {4, 8}) {
+        for (int r : {2, 3, 4, 8}) {
             const int qn_elems = heads * r * nope;
             const int ol_elems = heads * r * latent;
             Array qn_flat = random_array({qn_elems + 4}, rng, 0.5f);
@@ -1279,49 +1303,60 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
         }
     }
 
-    // 4. qNaN and +/-Inf row isolation across rows, plus CPU negative guard and dActive == 0 B.
+    // 4. qNaN and +/-Inf row isolation across rows (R in {2, 3, 8}), plus CPU negative guard and dActive == 0 B.
     {
         constexpr int heads = 16;
-        constexpr int r = 8;
         const Array w_uk = random_array({heads, nope, latent}, rng, 0.1f);
         const Array w_uv_t = random_array({heads, latent, nope}, rng, 0.1f);
         mx::eval(w_uk, w_uv_t);
 
-        std::vector<float> qn_host(static_cast<size_t>(heads * r * nope));
-        std::vector<float> ol_host(static_cast<size_t>(heads * r * latent));
-        for (size_t i = 0; i < qn_host.size(); ++i) {
-            qn_host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.04f;
-        }
-        for (size_t i = 0; i < ol_host.size(); ++i) {
-            ol_host[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.04f;
-        }
-        for (int h = 0; h < heads; ++h) {
-            qn_host[static_cast<size_t>((h * r + 1) * nope)] = std::numeric_limits<float>::quiet_NaN();
-            qn_host[static_cast<size_t>((h * r + 2) * nope)] = std::numeric_limits<float>::infinity();
-            qn_host[static_cast<size_t>((h * r + 2) * nope + 1)] = -std::numeric_limits<float>::infinity();
-            ol_host[static_cast<size_t>((h * r + 1) * latent)] = std::numeric_limits<float>::quiet_NaN();
-            ol_host[static_cast<size_t>((h * r + 2) * latent)] = std::numeric_limits<float>::infinity();
-            ol_host[static_cast<size_t>((h * r + 2) * latent + 1)] = -std::numeric_limits<float>::infinity();
-        }
-        const Array qn = Array(qn_host.data(), {heads, r, nope}, mx::float32);
-        const Array ol = Array(ol_host.data(), {heads, r, latent}, mx::float32);
-        mx::eval(qn, ol);
+        for (int r : {2, 3, 8}) {
+            std::vector<float> qn_host(static_cast<size_t>(heads * r * nope));
+            std::vector<float> ol_host(static_cast<size_t>(heads * r * latent));
+            for (size_t i = 0; i < qn_host.size(); ++i) {
+                qn_host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.04f;
+            }
+            for (size_t i = 0; i < ol_host.size(); ++i) {
+                ol_host[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.04f;
+            }
+            for (int h = 0; h < heads; ++h) {
+                qn_host[static_cast<size_t>((h * r + 1) * nope)] = std::numeric_limits<float>::quiet_NaN();
+                ol_host[static_cast<size_t>((h * r + 1) * latent)] = std::numeric_limits<float>::quiet_NaN();
+                if (r >= 3) {
+                    qn_host[static_cast<size_t>((h * r + 2) * nope)] = std::numeric_limits<float>::infinity();
+                    qn_host[static_cast<size_t>((h * r + 2) * nope + 1)] = -std::numeric_limits<float>::infinity();
+                    ol_host[static_cast<size_t>((h * r + 2) * latent)] = std::numeric_limits<float>::infinity();
+                    ol_host[static_cast<size_t>((h * r + 2) * latent + 1)] = -std::numeric_limits<float>::infinity();
+                } else {
+                    qn_host[static_cast<size_t>((h * r + 1) * nope + 1)] = std::numeric_limits<float>::infinity();
+                    ol_host[static_cast<size_t>((h * r + 1) * latent + 1)] = -std::numeric_limits<float>::infinity();
+                }
+            }
+            const Array qn = Array(qn_host.data(), {heads, r, nope}, mx::float32);
+            const Array ol = Array(ol_host.data(), {heads, r, latent}, mx::float32);
+            mx::eval(qn, ol);
 
-        auto got_uk = mla_absorb_uk_rows(qn, w_uk);
-        auto got_uv = mla_absorb_uv_rows(ol, w_uv_t);
-        check(got_uk.has_value() && got_uv.has_value(), "qNaN/Inf test absorb must dispatch");
-        mx::eval(*got_uk, *got_uv);
-        for (int clean_r : {0, 3, 4, 5, 6, 7}) {
-            const Array got_uk_r = mx::slice(*got_uk, {0, clean_r, 0}, {heads, clean_r + 1, latent});
-            const Array got_uv_r = mx::slice(*got_uv, {0, clean_r, 0}, {heads, clean_r + 1, nope});
-            const Array ref_uk_r = mx::matmul(mx::slice(qn, {0, clean_r, 0}, {heads, clean_r + 1, nope}), w_uk);
-            const Array ref_uv_r = mx::matmul(mx::slice(ol, {0, clean_r, 0}, {heads, clean_r + 1, latent}), w_uv_t);
-            mx::eval(got_uk_r, got_uv_r, ref_uk_r, ref_uv_r);
-            check(mx::all(mx::isfinite(got_uk_r)).item<bool>() && mx::all(mx::isfinite(got_uv_r)).item<bool>(),
-                  "clean row must stay finite under qNaN/Inf siblings");
-            check(bits_equal(got_uk_r, ref_uk_r) && bits_equal(got_uv_r, ref_uv_r),
-                  "clean row must match singleton M=1 matmul at 0-ULP");
+            auto got_uk = mla_absorb_uk_rows(qn, w_uk);
+            auto got_uv = mla_absorb_uv_rows(ol, w_uv_t);
+            check(got_uk.has_value() && got_uv.has_value(), "qNaN/Inf test absorb must dispatch");
+            mx::eval(*got_uk, *got_uv);
+            for (int clean_r = 0; clean_r < r; ++clean_r) {
+                if (clean_r == 1 || (r >= 3 && clean_r == 2)) continue;
+                const Array got_uk_r = mx::slice(*got_uk, {0, clean_r, 0}, {heads, clean_r + 1, latent});
+                const Array got_uv_r = mx::slice(*got_uv, {0, clean_r, 0}, {heads, clean_r + 1, nope});
+                const Array ref_uk_r = mx::matmul(mx::slice(qn, {0, clean_r, 0}, {heads, clean_r + 1, nope}), w_uk);
+                const Array ref_uv_r = mx::matmul(mx::slice(ol, {0, clean_r, 0}, {heads, clean_r + 1, latent}), w_uv_t);
+                mx::eval(got_uk_r, got_uv_r, ref_uk_r, ref_uv_r);
+                check(mx::all(mx::isfinite(got_uk_r)).item<bool>() && mx::all(mx::isfinite(got_uv_r)).item<bool>(),
+                      "clean row must stay finite under qNaN/Inf siblings");
+                check(bits_equal(got_uk_r, ref_uk_r) && bits_equal(got_uv_r, ref_uv_r),
+                      "clean row must match singleton M=1 matmul at 0-ULP");
+            }
         }
+
+        const Array qn = random_array({heads, 3, nope}, rng, 0.5f);
+        const Array ol = random_array({heads, 3, latent}, rng, 0.5f);
+        mx::eval(qn, ol);
 
         // CPU negative guard.
         {
@@ -1350,7 +1385,7 @@ void test_mla_absorb_rows_0ulp_and_guards(std::mt19937& rng) {
                   std::to_string(static_cast<int64_t>(active_after) - static_cast<int64_t>(active_before)));
     }
 
-    std::puts("PASS mla_absorb_uk/uv_rows R=4..8 0-ULP, 4B-slice, qNaN/Inf isolation, R=1..3/ENV/CPU guards, dActive=0B");
+    std::puts("PASS mla_absorb_uk/uv_rows R=2..8 0-ULP, 4B-slice, qNaN/Inf isolation, R=1/9/ENV/CPU guards, dActive=0B");
 }
 
 }  // namespace

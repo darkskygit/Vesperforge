@@ -958,9 +958,9 @@ void prewarm_decode(const BailingModel& model) {
                     mx::eval(out);
                 }
             }
-            // Prewarm R = 4..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
-            // batched decode (W = 4) and MTP verify cohorts (R = 4..8) incur zero cold compiles.
-            for (const int r : {4, 5, 6, 7, 8}) {
+            // Prewarm R = 2..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
+            // batched decode (W = 2..4) and MTP verify cohorts (R = 2..8) incur zero cold compiles.
+            for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
                 Array qn_r = mx::zeros({cfg.num_heads, r, cfg.qk_nope_dim}, mx::float32);
                 Array ol_r = mx::zeros({cfg.num_heads, r, cfg.kv_lora_rank}, mx::float32);
                 mx::eval(qn_r, ol_r);
