@@ -467,6 +467,83 @@ void matrix_expert_tails(bool nax) {
           "unaligned down projection keeps the scalar reduction");
 }
 
+void nax_expert_16_rows() {
+    constexpr int m = 41;
+    constexpr int k = 192;
+    constexpr int n = 128;
+    constexpr int experts = 3;
+    const auto ids = route_ids(m, 2, experts);
+    const auto narrow = pack_fp8_expert_tiles(ids, experts, 16);
+    const auto wide = pack_fp8_expert_tiles(ids, experts, 32);
+    check(narrow && wide, "NAX expert tile schedules");
+    const auto gate = fp8({experts, n, k}, 64);
+    const auto up = fp8({experts, n, k}, 65);
+    const auto scale = scales({experts, 1, 2}, 66);
+    auto clean = bf16({m, k}, 67, 0.2f);
+    auto x = mx::concatenate({rows(clean, 0, m - 1),
+                              mx::full({1, k}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16)}, 0);
+    mx::eval(x, gate, up, scale, narrow->table, wide->table);
+    for (const bool fused : {false, true}) {
+        const Array* u = fused ? &up : nullptr;
+        const Array* us = fused ? &scale : nullptr;
+        const auto ref = fp8_expert_project_matrix(x, gate, scale, ids, *wide, u, us, 4.0f, true);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+        std::set<const void*> poisoned_buffers;
+        {
+            std::vector<Array> poison;
+            for (int i = 0; i < 8; ++i) {
+                poison.push_back(mx::full(ref.shape(), std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(poison);
+            mx::synchronize();
+            for (const auto& buffer : poison) poisoned_buffers.insert(buffer.data<void>());
+        }
+        const auto got = fp8_expert_project_matrix(x, gate, scale, ids, *narrow, u, us, 4.0f, true);
+        mx::eval(got);
+        check(poisoned_buffers.count(got.data<void>()) == 1, "BM=16 NAX must reuse a poisoned output buffer");
+        check(bits_equal(ref, got), "BM=16 and BM=32 NAX must match at 0 ULP");
+        check(mx::all(mx::isfinite(rows(got, 0, m - 1))).item<bool>(), "NAX tail poison stays in its row");
+        check(mx::all(mx::isnan(rows(got, m - 1, m))).item<bool>(), "NAX tail poison is preserved");
+    }
+    std::cout << "PASS BM=16 NAX parity and NaN isolation\n";
+}
+
+void nax_expert_prefill_dispatch() {
+    constexpr int experts = 512;
+    constexpr int top_k = 8;
+    constexpr int d = 128;
+    MoeLayerWeights weights;
+    const auto bank = [](uint32_t seed) {
+        return ExpertBank3D::make_fp8_block(fp8({experts, d, d}, seed),
+                                          scales({experts, 1, 1}, seed + 1));
+    };
+    weights.gate_bank = bank(68);
+    weights.up_bank = bank(70);
+    weights.down_bank = bank(72);
+    const auto& g = weights.gate_bank;
+    const auto& u = weights.up_bank;
+    const auto& dwn = weights.down_bank;
+    mx::eval(g.weight, g.scales, u.weight, u.scales, dwn.weight, dwn.scales);
+    for (const int m : {256, 512, 768}) {
+        const auto x = bf16({m, d}, 74, 0.25f);
+        const auto ids = route_ids(m, top_k, experts);
+        const auto tiles = pack_fp8_expert_tiles(ids, experts, 16);
+        check(tiles.has_value(), "NAX prefill tile schedule");
+        const auto act = fp8_expert_project_matrix(x, g.weight, g.scales, ids, *tiles,
+                                                   &u.weight, &u.scales, 4.0f, true);
+        const auto nax = fp8_expert_project_matrix(act, dwn.weight, dwn.scales, ids, *tiles,
+                                                   nullptr, nullptr, 0.0f, true);
+        const auto scalar = moe_expert_project(x, weights, ids, 4.0f, true);
+        const auto dispatched = moe_expert_project(x, weights, ids, 4.0f, false);
+        check(!bits_equal(scalar, nax), "prefill fixture must distinguish scalar and NAX routes");
+        check(bits_equal(dispatched, m == 256 ? scalar : nax),
+              "prefill must keep the scalar route at M=256 and dispatch BM=16 NAX at M=512/768");
+    }
+    std::cout << "PASS FP8 prefill scalar and BM=16 NAX dispatch\n";
+}
+
 void matrix_expert_clipping(bool nax) {
     constexpr int m = 8;
     constexpr int n = 65;
@@ -1418,6 +1495,8 @@ int main() {
     matrix_expert_clipping(false);
     if (mx::metal::is_nax_available()) {
         matrix_expert_tails(true);
+        nax_expert_16_rows();
+        nax_expert_prefill_dispatch();
         matrix_expert_clipping(true);
     }
     exact_routed_mlp();

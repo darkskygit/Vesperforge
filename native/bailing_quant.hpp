@@ -867,10 +867,10 @@ inline Array fp8_expert_project_matrix(const Array& x, const Array& w, const Arr
         #pragma unroll
         for (uint16_t i = 0; i < g0.get_capacity(); ++i) {
             g0[i] = 0.0f;
-            g1[i] = 0.0f;
+            if constexpr (STRIPS > 1) g1[i] = 0.0f;
             if constexpr (FUSED) {
                 u0[i] = 0.0f;
-                u1[i] = 0.0f;
+                if constexpr (STRIPS > 1) u1[i] = 0.0f;
             }
         }
         #else
@@ -918,13 +918,22 @@ inline Array fp8_expert_project_matrix(const Array& x, const Array& w, const Arr
                 #ifdef VF_FP8_MOE_NAX
                 auto b = inputs.template slice<BK, 16>(0, BM + sg_n);
                 auto a0 = inputs.template slice<BK, 16>(0, 0);
-                auto a1 = inputs.template slice<BK, 16>(0, STRIP);
                 if (p == 0) {
                     op.run(a0, b, g0);
-                    if (strips > 1) op.run(a1, b, g1);
+                    if constexpr (STRIPS > 1) {
+                        if (strips > 1) {
+                            auto a1 = inputs.template slice<BK, 16>(0, STRIP);
+                            op.run(a1, b, g1);
+                        }
+                    }
                 } else if constexpr (FUSED) {
                     op.run(a0, b, u0);
-                    if (strips > 1) op.run(a1, b, u1);
+                    if constexpr (STRIPS > 1) {
+                        if (strips > 1) {
+                            auto a1 = inputs.template slice<BK, 16>(0, STRIP);
+                            op.run(a1, b, u1);
+                        }
+                    }
                 }
                 #else
                 #pragma unroll
@@ -967,11 +976,11 @@ inline Array fp8_expert_project_matrix(const Array& x, const Array& w, const Arr
             #ifdef VF_FP8_MOE_NAX
             SharedOutput g(scratch.totals[0] + sg_n, Extents(16, STRIP), Strides{1, BN});
             if (strip == 0) g0.store(g);
-            else g1.store(g);
+            else if constexpr (STRIPS > 1) g1.store(g);
             if constexpr (FUSED) {
                 SharedOutput u(scratch.totals[1] + sg_n, Extents(16, STRIP), Strides{1, BN});
                 if (strip == 0) u0.store(u);
-                else u1.store(u);
+                else if constexpr (STRIPS > 1) u1.store(u);
             }
             #else
             if (!DENSE || sg_m / STRIP == strip) {

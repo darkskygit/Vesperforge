@@ -362,9 +362,10 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
                             vf::bfloat_simdgroup_matrix_supported() &&
                             x.dtype() == mx::bfloat16 && gate.in_dim % 64 == 0 &&
                             (!fp8_down || down.in_dim % 64 == 0) && routes >= 8 * experts;
-        const bool nax = matrix && routes >= 16 * experts && mx::metal::is_nax_available();
+        const bool nax = matrix && mx::metal::is_nax_available();
         // Grow the tile only when there are enough rows to fill it.
-        const int matrix_rows = nax || routes >= 32 * experts ? 32 : routes >= 16 * experts ? 16 : 8;
+        const int matrix_rows = nax ? (routes >= 16 * experts ? 32 : 16)
+                                    : (routes >= 32 * experts ? 32 : routes >= 16 * experts ? 16 : 8);
         const auto tiles = pack_fp8_expert_tiles(ids, gate.num_experts, matrix ? matrix_rows : 0);
         if (matrix && tiles) {
             auto act = fp8_expert_project_matrix(x, gate.weight, gate.scales, ids, *tiles,
