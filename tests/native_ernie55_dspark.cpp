@@ -2024,14 +2024,9 @@ void test_prefill_tail_trim_and_capture_targets_0ulp() {
             skipped_ref = dspark_prefill_tail_skipped_rows() - s0;
         }
         check(skipped_ref == 0, "tail_trim: ENV=0 must skip 0 rows");
-        if (len <= 1024) {
-            check(skipped_opt == 0u, "tail_trim: single-chunk prefill must skip 0 rows");
-        } else if (len == 1100) {
-            // Chunk 0 has 1024 rows and rem=76 < 144, so keep=68 and skip=956.
-            check(skipped_opt == 956u, "tail_trim: L=1100 W=1 must skip exact 956 rows in chunk 0");
-        } else if (len == 2048) {
-            check(skipped_opt == 1024u, "tail_trim: L=2048 W=1 must skip exact 1024 rows in chunk 0");
-        }
+        const uint64_t expected_skip = (len <= 144) ? 0u : static_cast<uint64_t>(len - 144);
+        check(skipped_opt == expected_skip,
+              "tail_trim: single-lane prefill must skip exact overwritten + tail-excess rows");
         check(bytes_equal_dspark(logits_opt, logits_ref), "tail_trim: single-lane logits 0-ULP");
         check(sess_opt.dspark_state->committed_length() == len &&
                   sess_ref.dspark_state->committed_length() == len,
@@ -2121,7 +2116,8 @@ void test_prefill_tail_trim_and_capture_targets_0ulp() {
             ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_PREFILL_TAIL_DSPARK", "0");
             (void)forward_prefill(model, sess_ref, cont, vf::precision::exact, false, true);
         }
-        check(skipped_cont == 1024u, "tail_trim: position>0 continuation must skip exact 1024 rows");
+        check(skipped_cont == 1904u,
+              "tail_trim: position>0 continuation must skip exact 1904 rows (1024 + 880)");
         check(sess_opt.dspark_state->committed_length() == 2098 &&
                   sess_ref.dspark_state->committed_length() == 2098,
               "tail_trim: position>0 continuation committed length mismatch");
@@ -2209,8 +2205,9 @@ void test_prefill_tail_trim_and_capture_targets_0ulp() {
                       dspark_cohort_commit_hit_count() == ch0,
                   "tail_trim: ragged ENV=0 must record 0 skips and 0 cohort hits");
         }
-        // Lane 0 skips 7*256=1792 rows, Lane 1 skips 256-(144-44)=156 rows in chunk 0, Lanes 2 and 3 skip 0.
-        check(skipped_opt == 1948u, "tail_trim: ragged W=4 must skip exact 1948 overwritten rows");
+        // Lane 0 skips 7*256 + (256-144) = 1904 rows, Lane 1 skips 256-(144-44)=156 rows in chunk 0,
+        // Lane 2 skips 145-144=1 row, Lane 3 skips 0.
+        check(skipped_opt == 2061u, "tail_trim: ragged W=4 must skip exact 2061 overwritten/excess rows");
         check(cohort_hits_opt == 1u, "tail_trim: ragged W=4 chunk 0 must hit cohort commit once");
         check(bytes_equal_dspark(out_opt, out_ref), "tail_trim: ragged W=4 logits must match at 0-ULP");
         for (size_t i = 0; i < 4; ++i) {
@@ -3633,6 +3630,349 @@ void test_markov_top256_shortlist_multimax_0ulp_and_guards() {
     std::cout << "[PASS] test_markov_top256_shortlist_multimax_0ulp_and_guards\n";
 }
 
+void test_c102_tail_trim_span_fold_concat_and_shared_fp8_0ulp() {
+    // 1. finish_weights() prewarm must warm span-fold + concat-taps with zero counter leak.
+    {
+        const uint64_t fs0 = dspark_fold_mean_spans_hit_count();
+        const uint64_t ct0 = dspark_concat_taps_hit_count();
+        auto model = make_mini_e2e_dspark_model(4096);
+        (void)model;
+        check(dspark_fold_mean_spans_hit_count() == fs0 &&
+                  dspark_concat_taps_hit_count() == ct0,
+              "c102: finish_weights prewarm must not leak span-fold or concat-taps hit counters");
+    }
+
+    // 2. 1D true 4B-offset slice (offset() == 4u && offset() % 16 == 4u) for both
+    //    fold_target_streams_mean_spans and concat_target_taps_bf16.
+    {
+        constexpr int n = 12;
+        constexpr int hc = 4;
+        constexpr int d = 64;
+        const int total = n * hc * d;
+        Array base = mx::random::normal({2 + total}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9401));
+        mx::eval(base);
+        mx::synchronize();
+        Array shifted = mx::reshape(mx::slice(base, {2}, {2 + total}), {n, hc, d});
+        mx::eval(shifted);
+        mx::synchronize();
+        check(shifted.flags().row_contiguous && shifted.offset() == 4u && (shifted.offset() % 16u) == 4u,
+              "c102: 1D 4B-offset slice for span-fold must have offset==4u && %16==4");
+
+        const std::array<DsparkRowSpan, 3> spans{{{1, 2}, {5, 3}, {10, 2}}};
+        Array got_fold(0.0f), ref_fold(0.0f);
+        uint64_t hits_fold = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_fold_mean_spans_hit_count();
+            got_fold = fold_target_streams_mean_spans(shifted, spans);
+            hits_fold = dspark_fold_mean_spans_hit_count() - h0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            const uint64_t h0 = dspark_fold_mean_spans_hit_count();
+            ref_fold = fold_target_streams_mean_spans(shifted, spans);
+            check(dspark_fold_mean_spans_hit_count() == h0,
+                  "c102: span-fold ENV=0 must record 0 hits");
+        }
+        check(hits_fold == 1u && bytes_equal_dspark(got_fold, ref_fold),
+              "c102: span-fold 4B-offset slice must hit GPU kernel at 0-ULP");
+
+        // 1D true 4B-offset slice for concat_target_taps_bf16.
+        constexpr int rows_c = 7;
+        const int elem_c = rows_c * d;
+        Array b0 = mx::random::normal({2 + elem_c}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9402));
+        Array b1 = mx::random::normal({2 + elem_c}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9403));
+        Array b2 = mx::random::normal({2 + elem_c}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(9404));
+        mx::eval(b0, b1, b2);
+        mx::synchronize();
+        Array t0 = mx::reshape(mx::slice(b0, {2}, {2 + elem_c}), {rows_c, d});
+        Array t1 = mx::reshape(mx::slice(b1, {2}, {2 + elem_c}), {rows_c, d});
+        Array t2 = mx::reshape(mx::slice(b2, {2}, {2 + elem_c}), {rows_c, d});
+        mx::eval(t0, t1, t2);
+        mx::synchronize();
+        check(t0.offset() == 4u && (t0.offset() % 16u) == 4u &&
+                  t1.offset() == 4u && t2.offset() == 4u,
+              "c102: 1D 4B-offset slices for concat-taps must have offset==4u && %16==4");
+        Array got_cat(0.0f), ref_cat(0.0f);
+        uint64_t hits_cat = 0;
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_concat_taps_hit_count();
+            got_cat = concat_target_taps_bf16(t0, t1, t2);
+            hits_cat = dspark_concat_taps_hit_count() - h0;
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            const uint64_t h0 = dspark_concat_taps_hit_count();
+            ref_cat = concat_target_taps_bf16(t0, t1, t2);
+            check(dspark_concat_taps_hit_count() == h0,
+                  "c102: concat-taps ENV=0 must record 0 hits");
+        }
+        check(hits_cat == 1u && bytes_equal_dspark(got_cat, ref_cat),
+              "c102: concat-taps 4B-offset slice must hit GPU kernel at 0-ULP");
+    }
+
+    // 3. Discarded prefix qNaN / +/-Inf isolation with kept tail finite / -0.0f / subnormal.
+    {
+        constexpr int n = 16;
+        constexpr int hc = 4;
+        constexpr int d = 64;
+        std::vector<float> buf(static_cast<size_t>(n * hc * d), 0.25f);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        for (int r = 0; r < n; ++r) {
+            const bool discarded = (r < 4) || (r >= 6 && r < 11) || (r == 15);
+            for (int s = 0; s < hc; ++s) {
+                for (int c = 0; c < d; ++c) {
+                    const size_t idx = (static_cast<size_t>(r) * hc + s) * d + c;
+                    if (discarded) {
+                        buf[idx] = (c % 3 == 0) ? qnan : ((c % 3 == 1) ? pinf : ninf);
+                    } else if (c == 0) {
+                        buf[idx] = -0.0f;
+                    } else if (c == 1) {
+                        buf[idx] = 1e-40f;  // subnormal in bf16
+                    } else {
+                        buf[idx] = 0.125f * static_cast<float>((r + s + c) % 11 - 5);
+                    }
+                }
+            }
+        }
+        Array x = mx::astype(Array(buf.data(), {n, hc, d}, mx::float32), mx::bfloat16);
+        mx::eval(x);
+        mx::synchronize();
+        const std::array<DsparkRowSpan, 2> spans{{{4, 2}, {11, 4}}};
+        Array got(0.0f), ref(0.0f);
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_FUSED", "1");
+            const uint64_t h0 = dspark_fold_mean_spans_hit_count();
+            got = fold_target_streams_mean_spans(x, spans);
+            check(dspark_fold_mean_spans_hit_count() == h0 + 1u,
+                  "c102: qNaN/Inf isolation test must hit GPU span-fold kernel");
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            ref = fold_target_streams_mean_spans(x, spans);
+        }
+        Array all_fin = mx::all(mx::isfinite(mx::astype(got, mx::float32)));
+        mx::eval(all_fin);
+        check(all_fin.item<bool>() && bytes_equal_dspark(got, ref),
+              "c102: discarded prefix qNaN/±Inf must not contaminate kept tail spans (0-ULP)");
+    }
+
+    // 4. CPU device fallback for both fold_target_streams_mean_spans and concat_target_taps_bf16.
+    {
+        Array x = make_bf16({8, 4, 64}, 9410u);
+        Array t0 = make_bf16({4, 64}, 9411u);
+        Array t1 = make_bf16({4, 64}, 9412u);
+        Array t2 = make_bf16({4, 64}, 9413u);
+        mx::eval(x, t0, t1, t2);
+        const std::array<DsparkRowSpan, 2> spans{{{1, 2}, {5, 2}}};
+        Array ref_f(0.0f), ref_c(0.0f);
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_FUSED", "0");
+            ref_f = fold_target_streams_mean_spans(x, spans);
+            ref_c = concat_target_taps_bf16(t0, t1, t2);
+        }
+        const auto prev_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        try {
+            const uint64_t fs0 = dspark_fold_mean_spans_hit_count();
+            const uint64_t ct0 = dspark_concat_taps_hit_count();
+            Array cpu_f = fold_target_streams_mean_spans(x, spans);
+            Array cpu_c = concat_target_taps_bf16(t0, t1, t2);
+            check(dspark_fold_mean_spans_hit_count() == fs0 &&
+                      dspark_concat_taps_hit_count() == ct0 &&
+                      bytes_equal_dspark(cpu_f, ref_f) &&
+                      bytes_equal_dspark(cpu_c, ref_c),
+                  "c102: CPU fallback must record 0 GPU hits and match at 0-ULP");
+            mx::set_default_device(prev_dev);
+        } catch (...) {
+            mx::set_default_device(prev_dev);
+            throw;
+        }
+    }
+
+    // 5. Shared FP8 single-dequantization on heterogeneous {144, 8, 144, 15} crossing
+    //    the 16-row threshold, plus <2 ge16 guard, ENV=0, and CPU fallback.
+    {
+        auto make_fp8_w = [](int out_d, int in_d, uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::uniform_int_distribution<uint32_t> dist(0u, 110u);
+            std::vector<uint8_t> w(static_cast<size_t>(out_d) * static_cast<size_t>(in_d));
+            for (auto& b : w) b = static_cast<uint8_t>(dist(rng));
+            const int sr = (out_d + 127) / 128;
+            const int sc = (in_d + 127) / 128;
+            std::vector<float> s(static_cast<size_t>(sr) * static_cast<size_t>(sc), 0.05f);
+            Array wa(w.data(), {out_d, in_d}, mx::uint8);
+            Array sa(s.data(), {sr, sc}, mx::float32);
+            mx::eval(wa, sa);
+            return LinearWeight::make_fp8_block(wa, sa);
+        };
+        Ernie55Config cfg;
+        cfg.hidden_size = 256;
+        cfg.hc_mult = 4;
+        cfg.dspark_num_stages = 3;
+        cfg.dspark_target_layer_ids = {1, 2, 3};
+        cfg.sliding_window = 128;
+        cfg.head_dim = 512;
+        cfg.qk_nope_head_dim = 448;
+        cfg.qk_rope_head_dim = 64;
+        cfg.q_lora_rank = 128;
+        cfg.rope_interleave = true;
+        cfg.rms_norm_eps = 1e-6f;
+
+        Ernie55DsparkWeights dw;
+        dw.feature_projection = make_fp8_w(cfg.hidden_size, 3 * cfg.hidden_size, 9420u);
+        dw.feature_norm = make_pos_bf16({cfg.hidden_size}, 9421u);
+        dw.stages.resize(cfg.dspark_num_stages);
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            auto q_w = make_fp8_w(cfg.q_lora_rank, cfg.hidden_size, 9430u + static_cast<uint32_t>(s) * 4u);
+            auto kv_w = make_fp8_w(cfg.head_dim, cfg.hidden_size, 9431u + static_cast<uint32_t>(s) * 4u);
+            dw.stages[s].attn.linear_q_down_proj = q_w;
+            dw.stages[s].attn.linear_kv_proj = kv_w;
+            vf::bailing::pack_fp8_parts(
+                dw.stages[s].attn.packed_qkv,
+                std::array{&dw.stages[s].attn.linear_q_down_proj, &dw.stages[s].attn.linear_kv_proj},
+                false);
+            dw.stages[s].attn.kv_layernorm = make_pos_bf16({cfg.head_dim}, 9432u + static_cast<uint32_t>(s) * 4u);
+        }
+
+        const std::array<int, 4> lens = {144, 8, 144, 15};
+        std::array<Array, 4> caps = {
+            make_bf16({lens[0], 3 * cfg.hidden_size}, 9440u),
+            make_bf16({lens[1], 3 * cfg.hidden_size}, 9441u),
+            make_bf16({lens[2], 3 * cfg.hidden_size}, 9442u),
+            make_bf16({lens[3], 3 * cfg.hidden_size}, 9443u),
+        };
+        Array packed = mx::concatenate({caps[0], caps[1], caps[2], caps[3]}, 0);
+        mx::eval(packed);
+
+        std::vector<Ernie55DsparkState> st_coh, st_pack, st_ref;
+        for (int i = 0; i < 4; ++i) {
+            st_coh.emplace_back(cfg);
+            st_pack.emplace_back(cfg);
+            st_ref.emplace_back(cfg);
+        }
+        std::array<DsparkCommitLane, 4> cl_coh = {
+            DsparkCommitLane{&st_coh[0], caps[0], 0},
+            DsparkCommitLane{&st_coh[1], caps[1], 0},
+            DsparkCommitLane{&st_coh[2], caps[2], 0},
+            DsparkCommitLane{&st_coh[3], caps[3], 0},
+        };
+        std::array<DsparkCommitLane, 4> cl_ref = {
+            DsparkCommitLane{&st_ref[0], caps[0], 0},
+            DsparkCommitLane{&st_ref[1], caps[1], 0},
+            DsparkCommitLane{&st_ref[2], caps[2], 0},
+            DsparkCommitLane{&st_ref[3], caps[3], 0},
+        };
+        std::array<DsparkPackedCommitLane, 4> pl_pack = {
+            DsparkPackedCommitLane{&st_pack[0], 0, lens[0]},
+            DsparkPackedCommitLane{&st_pack[1], 0, lens[1]},
+            DsparkPackedCommitLane{&st_pack[2], 0, lens[2]},
+            DsparkPackedCommitLane{&st_pack[3], 0, lens[3]},
+        };
+
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            const uint64_t h0 = dspark_cohort_shared_fp8_hit_count();
+            commit_context_cohort(cfg, dw, cl_coh, /*exact_lanes=*/false);
+            commit_context_cohort_packed(cfg, dw, pl_pack, packed, /*exact_lanes=*/false);
+            check(dspark_cohort_shared_fp8_hit_count() == h0 + 2u,
+                  "c102: heterogeneous {144,8,144,15} FP8 commit must hit shared FP8 path twice");
+        }
+        {
+            ScopedEnvVarDspark dis("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "0");
+            const uint64_t h0 = dspark_cohort_shared_fp8_hit_count();
+            commit_context_cohort(cfg, dw, cl_ref, /*exact_lanes=*/false);
+            check(dspark_cohort_shared_fp8_hit_count() == h0,
+                  "c102: COHORT_COMMIT=0 must not hit shared FP8 path");
+        }
+        for (int i = 0; i < 4; ++i) {
+            check(st_coh[i].committed_length() == lens[i] &&
+                      st_pack[i].committed_length() == lens[i] &&
+                      st_ref[i].committed_length() == lens[i],
+                  "c102: heterogeneous shared FP8 committed length mismatch");
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                check(bytes_equal_dspark(st_coh[i].stage_rings[s].ring_array(),
+                                         st_ref[i].stage_rings[s].ring_array()) &&
+                          bytes_equal_dspark(st_pack[i].stage_rings[s].ring_array(),
+                                             st_ref[i].stage_rings[s].ring_array()),
+                      "c102: heterogeneous {144,8,144,15} shared FP8 rings must match stock at 0-ULP");
+            }
+        }
+
+        // Guard: <2 lanes with keep >= 16 must bypass shared FP8 path.
+        {
+            ScopedEnvVarDspark en("VESPERFORGE_ERNIE55_DSPARK_COHORT_COMMIT", "1");
+            std::vector<Ernie55DsparkState> st_g;
+            for (int i = 0; i < 3; ++i) st_g.emplace_back(cfg);
+            std::array<DsparkCommitLane, 3> cl_g = {
+                DsparkCommitLane{&st_g[0], caps[0], 0},  // 144 (>=16)
+                DsparkCommitLane{&st_g[1], caps[1], 0},  // 8 (<16)
+                DsparkCommitLane{&st_g[2], caps[3], 0},  // 15 (<16)
+            };
+            const uint64_t h0 = dspark_cohort_shared_fp8_hit_count();
+            commit_context_cohort(cfg, dw, cl_g, /*exact_lanes=*/false);
+            check(dspark_cohort_shared_fp8_hit_count() == h0,
+                  "c102: <2 lanes with keep>=16 must bypass shared FP8 path");
+        }
+    }
+
+    // 6. Peak memory gate on 4x1024 D=4096 tail fold+concat: peak_on + 160 MiB <= peak_off.
+    {
+        constexpr int total_rows = 4096;
+        constexpr int hc = 4;
+        constexpr int d = 4096;
+        constexpr int ring_cap = 144;
+        std::array<Array, 3> taps = {
+            mx::zeros({total_rows, hc, d}, mx::bfloat16),
+            mx::zeros({total_rows, hc, d}, mx::bfloat16),
+            mx::zeros({total_rows, hc, d}, mx::bfloat16),
+        };
+        mx::eval(taps[0], taps[1], taps[2]);
+        mx::synchronize();
+
+        std::array<DsparkRowSpan, 4> spans = {
+            DsparkRowSpan{1024 - ring_cap, ring_cap},
+            DsparkRowSpan{2048 - ring_cap, ring_cap},
+            DsparkRowSpan{3072 - ring_cap, ring_cap},
+            DsparkRowSpan{4096 - ring_cap, ring_cap},
+        };
+
+        auto measure_peak = [&](bool compact) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            if (compact) {
+                Array f0 = fold_target_streams_mean_spans(taps[0], spans);
+                Array f1 = fold_target_streams_mean_spans(taps[1], spans);
+                Array f2 = fold_target_streams_mean_spans(taps[2], spans);
+                Array cat = concat_target_taps_bf16(f0, f1, f2);
+                mx::eval(cat);
+            } else {
+                Array f0 = fold_target_streams_mean(taps[0]);
+                Array f1 = fold_target_streams_mean(taps[1]);
+                Array f2 = fold_target_streams_mean(taps[2]);
+                Array cat = mx::concatenate({f0, f1, f2}, 1);
+                mx::eval(cat);
+            }
+            mx::synchronize();
+            const size_t pk = mx::get_peak_memory();
+            return pk > base ? pk - base : 0u;
+        };
+
+        const size_t peak_off = measure_peak(false);
+        const size_t peak_on = measure_peak(true);
+        constexpr size_t kMinSavings = 160ull * 1024ull * 1024ull;
+        check(peak_on + kMinSavings <= peak_off,
+              "c102: compact span-fold + concat-taps must save at least 160 MiB peak on 4x1024 D=4096");
+    }
+
+    std::cout << "[PASS] test_c102_tail_trim_span_fold_concat_and_shared_fp8_0ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3654,6 +3994,7 @@ int main() {
         test_batch_propose_nan_inf_isolation_and_guards();
         test_batch_propose_accepted_0_to_gamma_rollback_0ulp();
         test_markov_top256_shortlist_multimax_0ulp_and_guards();
+        test_c102_tail_trim_span_fold_concat_and_shared_fp8_0ulp();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

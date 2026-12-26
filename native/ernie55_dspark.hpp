@@ -298,18 +298,44 @@ inline bool ernie55_markov_top256_enabled() {
 namespace dspark_detail {
 
 inline std::atomic<uint64_t> fold_mean_hits{0};
+inline std::atomic<uint64_t> fold_mean_spans_hits{0};
+inline std::atomic<uint64_t> concat_taps_hits{0};
 inline std::atomic<uint64_t> add_multimax_readout_hits{0};
 inline std::atomic<uint64_t> prefill_tail_skipped_rows{0};
 inline std::atomic<uint64_t> cohort_commit_hits{0};
+inline std::atomic<uint64_t> cohort_shared_fp8_hits{0};
 inline std::atomic<uint64_t> markov_w1_t_hits{0};
 inline std::atomic<uint64_t> batch_propose_hits{0};
 inline std::atomic<uint64_t> markov_shortlist_hits{0};
 inline std::atomic<uint64_t> markov_step_hits{0};
 
+inline bool& prewarm_counters_paused() noexcept {
+    thread_local bool paused = false;
+    return paused;
+}
+
 }  // namespace dspark_detail
+
+struct PauseDsparkPrewarmCounters {
+    bool saved = dspark_detail::prewarm_counters_paused();
+    PauseDsparkPrewarmCounters() noexcept {
+        dspark_detail::prewarm_counters_paused() = true;
+    }
+    ~PauseDsparkPrewarmCounters() noexcept {
+        dspark_detail::prewarm_counters_paused() = saved;
+    }
+};
 
 inline uint64_t dspark_fold_mean_hit_count() noexcept {
     return dspark_detail::fold_mean_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_fold_mean_spans_hit_count() noexcept {
+    return dspark_detail::fold_mean_spans_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_concat_taps_hit_count() noexcept {
+    return dspark_detail::concat_taps_hits.load(std::memory_order_relaxed);
 }
 
 inline uint64_t dspark_add_multimax_readout_hit_count() noexcept {
@@ -322,6 +348,10 @@ inline uint64_t dspark_prefill_tail_skipped_rows() noexcept {
 
 inline uint64_t dspark_cohort_commit_hit_count() noexcept {
     return dspark_detail::cohort_commit_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t dspark_cohort_shared_fp8_hit_count() noexcept {
+    return dspark_detail::cohort_shared_fp8_hits.load(std::memory_order_relaxed);
 }
 
 inline uint64_t dspark_markov_w1_t_hit_count() noexcept {
@@ -414,6 +444,201 @@ inline Array fold_target_streams_mean(const Array& h_streams) {
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
     return mx::astype(mx::multiply(acc, Array(inv_hc, mx::float32)), mx::bfloat16);
+}
+
+struct DsparkRowSpan {
+    int start = 0;
+    int count = 0;
+};
+
+// Fold up to 4 row spans of a 4-stream target hidden state [N, hc_mult, D]
+// directly into a compact [total_keep, D] BF16 tensor in one GPU pass without
+// reading discarded prefix rows.
+inline Array fold_target_streams_mean_spans(const Array& h_streams,
+                                            std::span<const DsparkRowSpan> spans) {
+    if (h_streams.ndim() != 3 || h_streams.shape(1) <= 0) {
+        throw std::invalid_argument("fold_target_streams_mean_spans: expected [T, hc_mult, D]");
+    }
+    const int n = h_streams.shape(0);
+    const int hc = h_streams.shape(1);
+    const int d = h_streams.shape(2);
+    std::vector<DsparkRowSpan> active;
+    active.reserve(spans.size());
+    int total_keep = 0;
+    for (const auto& sp : spans) {
+        if (sp.start < 0 || sp.count < 0 || sp.start > n || sp.count > n - sp.start) {
+            throw std::out_of_range("fold_target_streams_mean_spans: span out of range");
+        }
+        if (sp.count > 0) {
+            active.push_back(sp);
+            total_keep += sp.count;
+        }
+    }
+    if (total_keep == 0) {
+        return mx::zeros({0, d}, mx::bfloat16);
+    }
+    const size_t total_q =
+        (d > 0 && (d % 4) == 0) ? (static_cast<size_t>(total_keep) * static_cast<size_t>(d / 4)) : 0u;
+    const size_t grid_x = ((total_q + 255u) / 256u) * 256u;
+    const size_t out_numel = static_cast<size_t>(total_keep) * static_cast<size_t>(d);
+    if (ernie55_dspark_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        h_streams.dtype() == mx::bfloat16 &&
+        h_streams.size() >= 8 &&
+        out_numel >= 8 &&
+        d > 0 && (d % 4) == 0 &&
+        active.size() <= 4 &&
+        is_known_row_contiguous(h_streams) &&
+        grid_x > 0 &&
+        grid_x <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_fold_streams_mean_spans_v4",
+            {"x", "span_meta", "inv_hc"},
+            {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const uint gid = thread_position_in_grid.x;
+            const uint total_keep = uint(span_meta[0]);
+            const uint hc = uint(span_meta[1]);
+            const uint d = uint(span_meta[2]);
+            const uint q_per_row = d / 4u;
+            const size_t total_q = size_t(total_keep) * size_t(q_per_row);
+            if (size_t(gid) >= total_q) return;
+            const uint out_row = uint(size_t(gid) / size_t(q_per_row));
+            const size_t q = size_t(gid) % size_t(q_per_row);
+            uint src_row = 0u;
+            if (out_row < uint(span_meta[8])) {
+                src_row = uint(span_meta[4]) + out_row;
+            } else if (out_row < uint(span_meta[9])) {
+                src_row = uint(span_meta[5]) + (out_row - uint(span_meta[8]));
+            } else if (out_row < uint(span_meta[10])) {
+                src_row = uint(span_meta[6]) + (out_row - uint(span_meta[9]));
+            } else {
+                src_row = uint(span_meta[7]) + (out_row - uint(span_meta[10]));
+            }
+            const size_t base = size_t(src_row) * size_t(hc) * size_t(d) + q * 4ul;
+            const packed_bfloat4 v0 = *reinterpret_cast<const device packed_bfloat4*>(x + base);
+            float4 acc = float4(float(v0.x), float(v0.y), float(v0.z), float(v0.w));
+            for (uint s = 1u; s < hc; ++s) {
+                const packed_bfloat4 vs =
+                    *reinterpret_cast<const device packed_bfloat4*>(x + base + size_t(s) * size_t(d));
+                acc = acc + float4(float(vs.x), float(vs.y), float(vs.z), float(vs.w));
+            }
+            const float inv = inv_hc[0];
+            acc = acc * inv;
+            *reinterpret_cast<device packed_bfloat4*>(out + size_t(gid) * 4ul) =
+                packed_bfloat4(bfloat(acc.x), bfloat(acc.y), bfloat(acc.z), bfloat(acc.w));
+            )metal",
+            "",
+            false);
+        int32_t span_meta[12] = {
+            total_keep, hc, d, static_cast<int32_t>(active.size()),
+            0, 0, 0, 0,
+            total_keep, total_keep, total_keep, total_keep};
+        int cum = 0;
+        for (size_t k = 0; k < active.size(); ++k) {
+            span_meta[4 + k] = active[k].start;
+            cum += active[k].count;
+            span_meta[8 + k] = cum;
+        }
+        const float inv = 1.0f / static_cast<float>(hc);
+        const float inv_buf[8] = {inv, inv, inv, inv, inv, inv, inv, inv};
+        if (!dspark_detail::prewarm_counters_paused()) {
+            dspark_detail::fold_mean_spans_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        return kernel(
+            {h_streams, Array(span_meta, {12}, mx::int32), Array(inv_buf, {8}, mx::float32)},
+            {{total_keep, d}},
+            {mx::bfloat16},
+            {static_cast<int>(grid_x), 1, 1},
+            {256, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    std::vector<Array> parts;
+    parts.reserve(active.size());
+    for (const auto& sp : active) {
+        Array sub = mx::slice(h_streams, {sp.start, 0, 0}, {sp.start + sp.count, hc, d});
+        Array hf = sub.dtype() == mx::float32 ? sub : mx::astype(sub, mx::float32);
+        Array acc = mx::squeeze(mx::slice(hf, {0, 0, 0}, {sp.count, 1, d}), 1);
+        for (int s = 1; s < hc; ++s) {
+            acc = mx::add(acc, mx::squeeze(mx::slice(hf, {0, s, 0}, {sp.count, s + 1, d}), 1));
+        }
+        parts.push_back(mx::astype(mx::multiply(acc, Array(inv_hc, mx::float32)), mx::bfloat16));
+    }
+    return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
+}
+
+// Concatenate 3 compact target tap tensors [N, D] BF16 horizontally into [N, 3*D] BF16
+// in one coalesced GPU pass.
+inline Array concat_target_taps_bf16(const Array& t0, const Array& t1, const Array& t2) {
+    if (t0.ndim() != 2 || t1.ndim() != 2 || t2.ndim() != 2 ||
+        t0.shape() != t1.shape() || t0.shape() != t2.shape()) {
+        throw std::invalid_argument("concat_target_taps_bf16: expected 3 matching 2D tensors");
+    }
+    const int n = t0.shape(0);
+    const int d = t0.shape(1);
+    if (n == 0) {
+        return mx::zeros({0, 3 * d}, mx::bfloat16);
+    }
+    const size_t total_q =
+        (d > 0 && (d % 4) == 0) ? (static_cast<size_t>(n) * static_cast<size_t>(d / 4)) : 0u;
+    const size_t grid_x = ((total_q + 255u) / 256u) * 256u;
+    if (ernie55_dspark_fused_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        t0.dtype() == mx::bfloat16 &&
+        t1.dtype() == mx::bfloat16 &&
+        t2.dtype() == mx::bfloat16 &&
+        t0.size() >= 8 && t1.size() >= 8 && t2.size() >= 8 &&
+        d > 0 && (d % 4) == 0 &&
+        is_known_row_contiguous(t0) &&
+        is_known_row_contiguous(t1) &&
+        is_known_row_contiguous(t2) &&
+        grid_x > 0 &&
+        grid_x <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_concat_target_taps3_bf16_v4",
+            {"t0", "t1", "t2", "dims"},
+            {"out"},
+            R"metal(
+            const uint gid = thread_position_in_grid.x;
+            const uint n_rows = uint(dims[0]);
+            const uint d = uint(dims[1]);
+            const uint q_per_row = d / 4u;
+            const size_t total_q = size_t(n_rows) * size_t(q_per_row);
+            if (size_t(gid) >= total_q) return;
+            const size_t row = size_t(gid) / size_t(q_per_row);
+            const size_t q = size_t(gid) % size_t(q_per_row);
+            const size_t in_off = row * size_t(d) + q * 4ul;
+            const size_t out_row = row * size_t(d) * 3ul + q * 4ul;
+            const packed_bfloat4 v0 = *reinterpret_cast<const device packed_bfloat4*>(t0 + in_off);
+            const packed_bfloat4 v1 = *reinterpret_cast<const device packed_bfloat4*>(t1 + in_off);
+            const packed_bfloat4 v2 = *reinterpret_cast<const device packed_bfloat4*>(t2 + in_off);
+            *reinterpret_cast<device packed_bfloat4*>(out + out_row) = v0;
+            *reinterpret_cast<device packed_bfloat4*>(out + out_row + size_t(d)) = v1;
+            *reinterpret_cast<device packed_bfloat4*>(out + out_row + size_t(d) * 2ul) = v2;
+            )metal",
+            "",
+            false);
+        const int32_t dims[8] = {n, d, 0, 0, 0, 0, 0, 0};
+        if (!dspark_detail::prewarm_counters_paused()) {
+            dspark_detail::concat_taps_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        return kernel(
+            {t0, t1, t2, Array(dims, {8}, mx::int32)},
+            {{n, 3 * d}},
+            {mx::bfloat16},
+            {static_cast<int>(grid_x), 1, 1},
+            {256, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {})[0];
+    }
+    return mx::concatenate({t0, t1, t2}, 1);
 }
 
 // Fuses row_base + bias, MultiMax shaping, and finite lowest-ID argmax readout
@@ -1463,6 +1688,119 @@ struct DsparkCommitLane {
     int start_pos = 0;
 };
 
+namespace dspark_detail {
+
+struct SharedFp8CommitLane {
+    Ernie55DsparkState* state = nullptr;
+    Array tail_bf16{0.0f};
+    int pos_base = 0;
+    int keep = 0;
+    int final_total = 0;
+};
+
+// For multi-lane !exact_lanes GPU commits with >=2 lanes of >=16 rows,
+// dequantize each FP8 block-128 weight once and multiply each lane separately
+// to preserve per-lane GEMM tiling at 0 ULP while eliminating duplicate FP8
+// dequantization buffers and bandwidth.
+inline bool try_commit_context_lanes_shared_fp8(const Ernie55Config& cfg,
+                                                const Ernie55DsparkWeights& w,
+                                                std::span<const SharedFp8CommitLane> active) {
+    if (active.size() < 2 || mx::default_device() != mx::Device::gpu ||
+        !ernie55_dspark_cohort_commit_enabled()) {
+        return false;
+    }
+    int n_ge16 = 0;
+    for (const auto& item : active) {
+        if (item.keep >= 16) {
+            ++n_ge16;
+        }
+    }
+    if (n_ge16 < 2) {
+        return false;
+    }
+    auto can_share_fp8 = [](const LinearWeight& lw) -> bool {
+        return lw.format == WeightFormat::fp8_block_128 &&
+               static_cast<size_t>(lw.out_dim) * static_cast<size_t>(lw.in_dim) * sizeof(uint16_t) <=
+                   vf::bailing::fp8_prefill_budget;
+    };
+    bool any_shared_fp8 = can_share_fp8(w.feature_projection);
+    for (int s = 0; !any_shared_fp8 && s < cfg.dspark_num_stages; ++s) {
+        const auto& sa = w.stages[static_cast<size_t>(s)].attn;
+        const LinearWeight kv_w = (sa.packed_qkv.out_dim == 0)
+            ? sa.linear_kv_proj
+            : vf::bailing::fp8_part_view(sa.packed_qkv, cfg.q_lora_rank, sa.packed_qkv.out_dim);
+        any_shared_fp8 = can_share_fp8(kv_w);
+    }
+    if (!any_shared_fp8) {
+        return false;
+    }
+
+    auto project_lanes = [&](const std::vector<Array>& xs, const LinearWeight& lw) {
+        std::vector<Array> ys;
+        ys.reserve(xs.size());
+        if (can_share_fp8(lw)) {
+            Array wt = mx::transpose(
+                vf::bailing::dequantize_fp8_block_128_bf16_metal(lw.weight, lw.scales));
+            for (const auto& x : xs) {
+                if (x.shape(0) >= 16) {
+                    Array xb = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
+                    ys.push_back(mx::astype(mx::matmul(xb, wt), mx::bfloat16));
+                } else {
+                    ys.push_back(ernie55_linear(x, lw, false, mx::bfloat16));
+                }
+            }
+        } else {
+            for (const auto& x : xs) {
+                ys.push_back(ernie55_linear(x, lw, false, mx::bfloat16));
+            }
+        }
+        return ys;
+    };
+
+    cohort_shared_fp8_hits.fetch_add(1, std::memory_order_relaxed);
+    std::vector<Array> tails;
+    tails.reserve(active.size());
+    for (const auto& item : active) {
+        tails.push_back(item.tail_bf16);
+    }
+    auto feat_projs = project_lanes(tails, w.feature_projection);
+    std::vector<Array> feats;
+    feats.reserve(active.size());
+    for (size_t i = 0; i < active.size(); ++i) {
+        feats.push_back(rms_norm(feat_projs[i], w.feature_norm, cfg.rms_norm_eps, mx::bfloat16));
+    }
+
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+    std::vector<std::vector<int>> lane_positions(active.size());
+    for (size_t i = 0; i < active.size(); ++i) {
+        lane_positions[i].resize(static_cast<size_t>(active[i].keep));
+        for (int r = 0; r < active[i].keep; ++r) {
+            lane_positions[i][static_cast<size_t>(r)] = active[i].pos_base + r;
+        }
+    }
+
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& sa = w.stages[static_cast<size_t>(s)].attn;
+        const LinearWeight kv_w = (sa.packed_qkv.out_dim == 0)
+            ? sa.linear_kv_proj
+            : vf::bailing::fp8_part_view(sa.packed_qkv, cfg.q_lora_rank, sa.packed_qkv.out_dim);
+        auto kv_projs = project_lanes(feats, kv_w);
+        for (size_t i = 0; i < active.size(); ++i) {
+            Array kv_rot = hca_kv_rms_norm_rope(
+                kv_projs[i], sa.kv_layernorm, plain_freqs, lane_positions[i],
+                cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
+            active[i].state->stage_rings[static_cast<size_t>(s)].write_rows(
+                active[i].pos_base, kv_rot);
+        }
+    }
+    for (const auto& item : active) {
+        item.state->total_tokens = item.final_total;
+    }
+    return true;
+}
+
+}  // namespace dspark_detail
+
 // Commit multiple lanes' target captures in one batched feature_projection +
 // rms_norm + per-stage kv_proj + hca_kv_rms_norm_rope pass, reading each weight
 // once across all active lanes while preserving row-exact 0-ULP parity.
@@ -1553,6 +1891,17 @@ inline void commit_context_cohort(const Ernie55Config& cfg,
     }
     if (active.size() == 1 || !ernie55_dspark_cohort_commit_enabled() ||
         mx::default_device() != mx::Device::gpu || !can_batch_exact) {
+        if (!exact_lanes && active.size() >= 2) {
+            std::vector<dspark_detail::SharedFp8CommitLane> shared_lanes;
+            shared_lanes.reserve(active.size());
+            for (const auto& item : active) {
+                shared_lanes.push_back(
+                    {item.state, item.tail_bf16, item.pos_base, item.keep, item.final_total});
+            }
+            if (dspark_detail::try_commit_context_lanes_shared_fp8(cfg, w, shared_lanes)) {
+                return;
+            }
+        }
         for (const auto& lane : lanes) {
             if (lane.captures_cat.shape(0) > 0) {
                 commit_context(cfg, w, *lane.state, lane.captures_cat, lane.start_pos,
@@ -1602,6 +1951,149 @@ inline void commit_context_cohort(const Ernie55Config& cfg,
     }
     for (const auto& item : active) {
         item.state->total_tokens = item.final_total;
+    }
+}
+
+struct DsparkPackedCommitLane {
+    Ernie55DsparkState* state = nullptr;
+    int start_pos = 0;
+    int keep = 0;
+};
+
+// Commit already-packed trailing rows [sum(keep), K * hidden_size] directly across
+// active lanes without per-lane slicing or re-concatenation on the batched exact path.
+inline void commit_context_cohort_packed(const Ernie55Config& cfg,
+                                         const Ernie55DsparkWeights& w,
+                                         std::span<const DsparkPackedCommitLane> lanes,
+                                         const Array& all_tails,
+                                         bool exact_lanes = true) {
+    if (cfg.dspark_num_stages <= 0 || lanes.empty()) {
+        return;
+    }
+    if (static_cast<int>(w.stages.size()) != cfg.dspark_num_stages) {
+        throw std::logic_error("commit_context_cohort_packed: DSpark stage count mismatch");
+    }
+    const int expected_in =
+        static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+    if (all_tails.ndim() != 2 || all_tails.shape(1) != expected_in) {
+        throw std::invalid_argument(
+            "commit_context_cohort_packed: all_tails must be [T, K * hidden_size]");
+    }
+    int total_keep = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.state ||
+            static_cast<int>(lane.state->stage_rings.size()) != cfg.dspark_num_stages) {
+            throw std::logic_error("commit_context_cohort_packed: DSpark stage count mismatch");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].state == lane.state) {
+                throw std::invalid_argument(
+                    "commit_context_cohort_packed: duplicate DSpark state");
+            }
+        }
+        if (lane.keep <= 0 || lane.keep > lane.state->stage_rings[0].ring_size()) {
+            throw std::invalid_argument("commit_context_cohort_packed: invalid keep count");
+        }
+        if (lane.start_pos != lane.state->total_tokens) {
+            throw std::logic_error(
+                "commit_context_cohort_packed: start_pos must match state.total_tokens");
+        }
+        if (lane.start_pos < 0 || lane.start_pos > cfg.max_position_embeddings ||
+            lane.keep > cfg.max_position_embeddings - lane.start_pos) {
+            throw std::length_error(
+                "commit_context_cohort_packed: sequence exceeds max_position_embeddings");
+        }
+        total_keep += lane.keep;
+    }
+    if (all_tails.shape(0) != total_keep) {
+        throw std::invalid_argument("commit_context_cohort_packed: row count mismatch");
+    }
+    Array all_tails_bf16 =
+        all_tails.dtype() == mx::bfloat16 ? all_tails : mx::astype(all_tails, mx::bfloat16);
+    if (lanes.size() == 1) {
+        commit_context(cfg, w, *lanes[0].state, all_tails_bf16, lanes[0].start_pos, exact_lanes);
+        return;
+    }
+
+    bool can_batch_exact = exact_lanes;
+    if (!exact_lanes) {
+        bool has_affine = (w.feature_projection.format == WeightFormat::affine);
+        for (const auto& st : w.stages) {
+            const auto& kv_w = (st.attn.packed_qkv.out_dim != 0) ? st.attn.packed_qkv
+                                                                 : st.attn.linear_kv_proj;
+            if (kv_w.format == WeightFormat::affine) {
+                has_affine = true;
+                break;
+            }
+        }
+        bool all_sub_16 = true;
+        for (const auto& lane : lanes) {
+            if (lane.keep >= 16) {
+                all_sub_16 = false;
+                break;
+            }
+        }
+        can_batch_exact = !has_affine && all_sub_16;
+    }
+    if (!ernie55_dspark_cohort_commit_enabled() ||
+        mx::default_device() != mx::Device::gpu || !can_batch_exact) {
+        if (!exact_lanes && lanes.size() >= 2) {
+            std::vector<dspark_detail::SharedFp8CommitLane> shared_lanes;
+            shared_lanes.reserve(lanes.size());
+            int row_off = 0;
+            for (const auto& lane : lanes) {
+                Array lane_slice = mx::slice(
+                    all_tails_bf16, {row_off, 0}, {row_off + lane.keep, expected_in});
+                shared_lanes.push_back(
+                    {lane.state, std::move(lane_slice), lane.start_pos, lane.keep,
+                     lane.start_pos + lane.keep});
+                row_off += lane.keep;
+            }
+            if (dspark_detail::try_commit_context_lanes_shared_fp8(cfg, w, shared_lanes)) {
+                return;
+            }
+        }
+        int row_off = 0;
+        for (const auto& lane : lanes) {
+            Array lane_slice = mx::slice(
+                all_tails_bf16, {row_off, 0}, {row_off + lane.keep, expected_in});
+            commit_context(cfg, w, *lane.state, lane_slice, lane.start_pos, exact_lanes);
+            row_off += lane.keep;
+        }
+        return;
+    }
+
+    std::vector<int> commit_positions;
+    commit_positions.reserve(static_cast<size_t>(total_keep));
+    for (const auto& lane : lanes) {
+        for (int r = 0; r < lane.keep; ++r) {
+            commit_positions.push_back(lane.start_pos + r);
+        }
+    }
+
+    constexpr bool proj_exact = true;
+    dspark_detail::cohort_commit_hits.fetch_add(1, std::memory_order_relaxed);
+    Array feat_proj = ernie55_linear(all_tails_bf16, w.feature_projection, proj_exact, mx::bfloat16);
+    Array feat = rms_norm(feat_proj, w.feature_norm, cfg.rms_norm_eps, mx::bfloat16);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& sa = w.stages[static_cast<size_t>(s)].attn;
+        Array kv_proj = ernie55_project_kv(feat, sa.packed_qkv, sa.linear_kv_proj,
+                                           cfg.q_lora_rank, proj_exact);
+        Array kv_rot = hca_kv_rms_norm_rope(
+            kv_proj, sa.kv_layernorm, plain_freqs, commit_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, cfg.rms_norm_eps);
+        int row_off = 0;
+        for (const auto& lane : lanes) {
+            Array lane_kv = mx::slice(kv_rot, {row_off, 0}, {row_off + lane.keep, cfg.head_dim});
+            lane.state->stage_rings[static_cast<size_t>(s)].write_rows(lane.start_pos, lane_kv);
+            row_off += lane.keep;
+        }
+    }
+    for (const auto& lane : lanes) {
+        lane.state->total_tokens = lane.start_pos + lane.keep;
     }
 }
 

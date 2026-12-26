@@ -372,6 +372,16 @@ void Ernie55Model::finish_weights() {
             true, true);
         mx::eval(pw_vha);
     }
+    if (dspark && mx::default_device() == mx::Device::gpu && config.hidden_size >= 8 &&
+        (config.hidden_size % 4) == 0) {
+        const PauseDsparkPrewarmCounters pause_dspark;
+        Array pw_x = mx::zeros({8, config.hc_mult, config.hidden_size}, mx::bfloat16);
+        mx::eval(pw_x);
+        const std::array<DsparkRowSpan, 2> pw_spans{{{0, 2}, {4, 2}}};
+        Array pw_f = fold_target_streams_mean_spans(pw_x, pw_spans);
+        Array pw_c = concat_target_taps_bf16(pw_f, pw_f, pw_f);
+        mx::eval(pw_f, pw_c);
+    }
 }
 
 Ernie55Session::Ernie55Session(const Ernie55Model& m, bool capture_enabled)
@@ -484,7 +494,8 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     const bool trim_tail = ernie55_prefill_tail_dspark_enabled();
     std::vector<int> dspark_keep(lanes.size(), 0);
     std::vector<int> dspark_skip(lanes.size(), 0);
-    bool capture_targets = verify_capture != nullptr;
+    bool need_full_capture = verify_capture != nullptr;
+    int total_dspark_keep = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
         const auto& lane = lanes[i];
         const int count_i = static_cast<int>(lane.tokens.size());
@@ -499,7 +510,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         if (stream_dspark) {
             const size_t rem_i = (i < remaining_after.size()) ? remaining_after[i] : 0u;
             const int ring_cap = lane.session->dspark_state->stage_rings[0].ring_size();
-            if (trim_tail && rem_i > 0u) {
+            if (trim_tail) {
                 int keep_i = (rem_i >= static_cast<size_t>(ring_cap))
                     ? 0
                     : std::min(count_i, ring_cap - static_cast<int>(rem_i));
@@ -514,9 +525,28 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 dspark_skip[i] = 0;
             }
         }
-        capture_targets |= lane.session->capture_targets || (dspark_keep[i] > 0);
+        need_full_capture |= lane.session->capture_targets;
+        total_dspark_keep += dspark_keep[i];
     }
     const int rows = offsets.back();
+    const bool use_compact_capture = trim_tail && !need_full_capture && (total_dspark_keep > 0);
+    const bool capture_targets = need_full_capture || (total_dspark_keep > 0);
+    std::vector<DsparkRowSpan> keep_spans;
+    std::vector<DsparkPackedCommitLane> packed_commit_lanes;
+    if (use_compact_capture) {
+        keep_spans.reserve(lanes.size());
+        packed_commit_lanes.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (dspark_keep[i] > 0) {
+                keep_spans.push_back({offsets[i] + dspark_skip[i], dspark_keep[i]});
+                packed_commit_lanes.push_back({
+                    &*lanes[i].session->dspark_state,
+                    positions[i] + dspark_skip[i],
+                    dspark_keep[i],
+                });
+            }
+        }
+    }
     const bool exact_lanes = exact_prefill || (rows <= 16);
     const bool exact_mhc = exact_prefill || rows < 16;
     const auto ids = Array(tokens.data(), {rows}, mx::int32);
@@ -553,7 +583,11 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         if (capture_targets) {
             for (size_t i = 0; i < captures.size(); ++i) {
                 if (cfg.dspark_target_layer_ids[i] == static_cast<int>(l)) {
-                    captures[i] = fold_target_streams_mean(x);
+                    if (use_compact_capture && total_dspark_keep < rows) {
+                        captures[i] = fold_target_streams_mean_spans(x, keep_spans);
+                    } else {
+                        captures[i] = fold_target_streams_mean(x);
+                    }
                 }
             }
         }
@@ -581,7 +615,22 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
                 static_cast<uint64_t>(dspark_skip[i]), std::memory_order_relaxed);
         }
     }
-    if (capture_targets) {
+    if (use_compact_capture) {
+        Array all_tails(0.0f);
+        if (captures.size() == 1) {
+            all_tails = captures[0].value();
+        } else if (captures.size() == 3) {
+            all_tails = concat_target_taps_bf16(
+                captures[0].value(), captures[1].value(), captures[2].value());
+        } else {
+            std::vector<Array> parts;
+            parts.reserve(captures.size());
+            for (const auto& capture : captures) parts.push_back(capture.value());
+            all_tails = mx::concatenate(parts, 1);
+        }
+        commit_context_cohort_packed(
+            cfg, *model.dspark, packed_commit_lanes, all_tails, draft_exact_lanes);
+    } else if (capture_targets) {
         std::vector<Array> parts;
         parts.reserve(captures.size());
         for (const auto& capture : captures) parts.push_back(capture.value());
