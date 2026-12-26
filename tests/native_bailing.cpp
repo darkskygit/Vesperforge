@@ -5490,6 +5490,119 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
     std::cout << "PASS test_cohort_prefill_mtp_batch_and_ragged_kda_checks\n";
 }
 
+void test_affine_decode_moe() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    ScopedEnv decode("VESPERFORGE_BAILING_AFFINE_DECODE_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv prewarm("VESPERFORGE_SKIP_DECODE_PREWARM");
+    decode.set("1");
+    fused.set("1");
+    prewarm.set("0");
+    constexpr int d = 2560, i = 768;
+    const auto bank = [](int out, int in, int bits, unsigned seed) {
+        auto w = mx::random::bits({512, out, in * bits / 32}, mx::random::key(seed));
+        auto s = mx::random::uniform(0.0078125f, 0.03125f, {512, out, in / 64},
+                                     mx::bfloat16, mx::random::key(seed + 1));
+        auto b = mx::astype(s * (-0.5f * ((1 << bits) - 1)), mx::bfloat16);
+        mx::eval(w, s, b);
+        mx::synchronize();
+        return ExpertBank3D::make_affine(w, s, b, bits, 64);
+    };
+    const auto count = [] {
+        return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
+    };
+    for (int bits : {2, 3}) {
+        MoeLayerWeights w;
+        w.gate_bank = bank(i, d, bits, 11);
+        w.up_bank = bank(i, d, bits, 13);
+        w.down_bank = bank(d, i, bits, 15);
+        if (bits == 3) {
+            namespace ds = dsv41::moe_fused;
+            BailingModel model;
+            model.config = BailingV3Config::ling32_air();
+            model.layers.resize(2);
+            model.layers[0].moe = w;
+            model.layers[1].moe = w;
+            pipeline_counter::install();
+            (void)pipeline_counter::take();
+            const auto dispatches = count();
+            const auto small = ds::w2_union_calls, compact = ds::w2_compact_calls;
+            prewarm_decode(model);
+            mx::synchronize();
+            const auto pipes = pipeline_counter::take();
+            check(std::ranges::any_of(pipes, [](const auto& name) {
+                return name.find("vf_bailing_affine_decode_gate_up") != std::string::npos;
+            }), "load-time prewarm must build affine decode pipelines");
+            prewarm_decode(model);
+            mx::synchronize();
+            check(pipeline_counter::take().empty(), "affine decode prewarm must reuse pipelines");
+            check(count() == dispatches && ds::w2_union_calls == small && ds::w2_compact_calls == compact,
+                  "affine decode prewarm must leave request counters unchanged");
+        }
+
+        const std::vector<int> row_counts = bits == 2 ? std::vector<int>{2, 17, 32}
+                                                       : std::vector<int>{1, 3, 7, 128};
+        for (int rows : row_counts) {
+            std::mt19937 rng(172);
+            const Array packed = rand_bf16({2 + rows * d}, rng, 6.0f);
+            const Array offset = mx::reshape(mx::slice(packed, {2}, {2 + rows * d}), {rows, d});
+            const Array ids = mx::remainder(mx::reshape(mx::arange(rows * 8, mx::uint32), {rows, 8}),
+                                            Array(9u));
+            mx::eval(offset, ids);
+            check(offset.offset() == 4 && offset.flags().row_contiguous,
+                  "affine decode test requires a real four-byte offset");
+            for (float limit : {0.0f, 4.0f}) {
+                const auto before = count();
+                decode.set("0");
+                const Array stock = moe_expert_project(offset, w, ids, limit);
+                mx::eval(stock);
+                check(count() == before, "ENV=0 must bypass affine decode");
+                decode.set("1");
+                for (bool exact : {false, true}) {
+                    std::optional<Array> inverse;
+                    const auto actual = moe_expert_project(offset, w, ids, limit, exact, &inverse);
+                    check(!inverse && bits_equal(actual, stock),
+                          "affine decode projection must match stock at 0 ULP");
+                }
+                check(count() == before + 2, "both precision lanes must dispatch affine decode");
+            }
+            if (rows == 2) {
+                const auto before = count();
+                mx::set_default_device(mx::Device::cpu);
+                decode.set("0");
+                const Array stock = moe_expert_project(offset, w, ids, 4.0f);
+                decode.set("1");
+                const Array actual = moe_expert_project(offset, w, ids, 4.0f);
+                check(bits_equal(actual, stock) && count() == before, "CPU must use stock affine decode");
+                mx::set_default_device(mx::Device::gpu);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    namespace ds = dsv41::moe_fused;
+    const auto clip = vf::metal_kernel(
+        "vf_test_bailing_affine_decode_clip", {"gate", "up", "lim"}, {"out"}, R"metal(
+        const uint lane = thread_position_in_grid.x;
+        out[lane] = vf_bailing_affine_clip(float(gate[lane]), float(up[lane]), lim[0]);
+        )metal", std::string(ds::kMoeQuantHeader) + ds::kPackedQuantHeader +
+                 bailing_sigmoid_source + bailing_affine_decode_header);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::array<float, 8> gate{nan, -nan, inf, -inf, 1.0f, -1.0f, 0.0f, -0.0f};
+    const std::array<float, 8> up{1.0f, nan, inf, -inf, -inf, -nan, inf, -inf};
+    const auto g = mx::astype(Array(gate.data(), {1, 8}, mx::float32), mx::bfloat16);
+    const auto u = mx::astype(Array(up.data(), {1, 8}, mx::float32), mx::bfloat16);
+    for (float limit : {0.0f, 4.0f}) {
+        const std::array<float, 8> limits{limit};
+        const auto y = clip({g, u, Array(limits.data(), {8}, mx::float32)}, {{1, 8}},
+                            {mx::bfloat16}, {8, 1, 1}, {8, 1, 1}, {}, std::nullopt, false, {})[0];
+        check(bits_equal(y, clip_swiglu_metal(g, u, limit)),
+              "affine decode clip must preserve NaN and infinity bits");
+    }
+    std::cout << "PASS test_affine_decode_moe\n";
+}
+
 void test_affine_seg_moe_qualification() {
     constexpr std::array anchors{256, 512, 1024, 2048, 4096};
     constexpr std::array widths{2, 3, 4, 8};
@@ -6118,6 +6231,7 @@ int main(int argc, char** argv) {
     test_cohort_prefill_mtp_batch_and_ragged_kda_checks();
     test_moe_wsum_add_residual_rms_norm_0ulp();
     test_affine_sorted_moe();
+    test_affine_decode_moe();
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";

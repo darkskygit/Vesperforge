@@ -10,6 +10,7 @@
 #include "bailing_kda.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "dsv41_moe_fused.hpp"
 #include "glm_prefill_moe.hpp"
 #include "metal_kernel.hpp"
 
@@ -437,6 +438,189 @@ inline std::optional<Array> affine_seg_moe(
                        {ids.shape(0), ids.shape(1), d});
 }
 
+// Use the same per-lane affine dot and reduction as stock gather_qmv.
+inline constexpr const char* bailing_affine_decode_header = R"metal(
+inline bfloat vf_bailing_affine_clip(float gate, float up, float limit) {
+    #pragma clang fp contract(off)
+    const float gi = float(bfloat(gate));
+    float ui = float(bfloat(up));
+    float act = gi * vf_bailing_sigmoid_f32(gi);
+    if (limit > 0.0f) {
+        act = metal::isnan(act) ? act : (act > limit ? limit : act);
+        ui = metal::isnan(ui) ? ui : (ui < -limit ? -limit : (ui > limit ? limit : ui));
+    }
+    return bfloat(act * ui);
+}
+
+template <int BITS, int GS, int V, int K, int N, int TOPK, int RPS, int H, bool USE_LUT>
+inline void vf_bailing_affine_gate_up_tile(const device bfloat* x, const device uint32_t* w1,
+                          const device bfloat* s1, const device bfloat* b1,
+                          const device uint32_t* w3, const device bfloat* s3,
+                          const device bfloat* b3,
+                          const thread uint* hits, uint expert, uint col, uint lane,
+                          float limit, device bfloat* out,
+                          const threadgroup float2* lut6) {
+    constexpr uint STEP = 32 * V;
+    constexpr size_t W_STRIDE = size_t(K) * size_t(BITS) / 8;
+    constexpr size_t G_STRIDE = size_t(K) / size_t(GS);
+    const size_t row = size_t(expert) * size_t(N) + size_t(col);
+    const size_t word = row * W_STRIDE + size_t(lane) * size_t(V * BITS / 8);
+    const size_t group = row * G_STRIDE + size_t(lane / (GS / V));
+    uint routes[H];
+    size_t inputs[H];
+    float gate[H][RPS] = {};
+    float up[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = size_t(routes[h] / TOPK) * size_t(K) + size_t(lane * V);
+    }
+
+    for (uint k = 0; k < K; k += STEP) {
+        float values[H][V];
+        float sums[H];
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            sums[h] = dsv41_load_vec<BITS, V>(x + inputs[h] + k, values[h]);
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const size_t offset = word + size_t(k) * size_t(BITS) / 8 + size_t(r) * W_STRIDE;
+            const size_t affine = group + size_t(k / GS) + size_t(r) * G_STRIDE;
+            const float gs = float(s1[affine]);
+            const float gb = float(b1[affine]);
+            const float us = float(s3[affine]);
+            const float ub = float(b3[affine]);
+            Dsv41Packed<BITS, V> g;
+            Dsv41Packed<BITS, V> u;
+            g.load((const device uint8_t*)w1 + offset);
+            u.load((const device uint8_t*)w3 + offset);
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                gate[h][r] += g.dot(values[h], gs, gb, sums[h], lut6, USE_LUT);
+                up[h][r] += u.dot(values[h], us, ub, sums[h], lut6, USE_LUT);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float g = simd_sum(gate[h][r]);
+            const float u = simd_sum(up[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * size_t(N) + size_t(col + r)] =
+                vf_bailing_affine_clip(g, u, limit);
+        }
+    }
+}
+)metal";
+
+inline Array affine_decode_gate_up(const Array& x, const ExpertBank3D& gate,
+                                   const ExpertBank3D& up, const Array& table,
+                                   const Array& hits, float limit, int mode) {
+    namespace ds = dsv41::moe_fused;
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_affine_decode_gate_up",
+        {"x", "w1", "s1", "b1", "w3", "s3", "b3", "table", "hits", "lim"}, {"out"},
+        R"metal(
+const uint slot = threadgroup_position_in_grid.z;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint base = slot * (MODE == 1 ? TABLE_STRIDE : 3u);
+const uint count = MODE == 0 ? 1u : table[base];
+if (count == 0) return;
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if constexpr (USE_LUT && BITS == 3) {
+    const uint tid = thread_index_in_threadgroup;
+    if (tid < 64) lut6[tid] = float2(tid & 7, tid & 56);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+if constexpr (MODE == 0) {
+    const uint route = slot;
+    vf_bailing_affine_gate_up_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
+        x, w1, s1, b1, w3, s3, b3, &route, table[slot], col, lane, lim[0], out, lut6);
+} else {
+    const uint expert = table[base + 1];
+    const device uint* routes = MODE == 1 ? table + base + 2 : hits + table[base + 2];
+    uint h = 0;
+    for (; h + 1 < count; h += 2) {
+        const uint pair[2] = {routes[h], routes[h + 1]};
+        vf_bailing_affine_gate_up_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
+            x, w1, s1, b1, w3, s3, b3, pair, expert, col, lane, lim[0], out, lut6);
+    }
+    if (h < count) {
+        const uint route = routes[h];
+        vf_bailing_affine_gate_up_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
+            x, w1, s1, b1, w3, s3, b3, &route, expert, col, lane, lim[0], out, lut6);
+    }
+}
+)metal", std::string(ds::kMoeQuantHeader) + ds::kPackedQuantHeader +
+             bailing_sigmoid_source + bailing_affine_decode_header);
+    constexpr int sg = 4, rps = 2, topk = 8, gs = 64;
+    const int d = x.shape(1), i = gate.out_dim, bits = gate.bits;
+    const int slots = mode == 0 ? topk : table.shape(0);
+    const std::array<float, 8> limits{limit};
+    return kernel({x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+                   table, hits, Array(limits.data(), {8}, mx::float32)},
+                  {{x.shape(0), topk, i}}, {mx::bfloat16},
+                  {i / rps * 32, 1, slots}, {sg * 32, 1, 1},
+                  {{"BITS", bits}, {"GS", gs}, {"V", ds::affine_values_per_thread(bits, gs, d)},
+                   {"K_IN", d}, {"N_OUT", i}, {"TOPK", topk}, {"TABLE_STRIDE", ds::kMaxTableStride},
+                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", bits == 3}, {"MODE", mode}},
+                  std::nullopt, false, {})[0];
+}
+
+// Set VESPERFORGE_BAILING_AFFINE_DECODE_MOE=0 to use stock affine gather.
+inline bool bailing_affine_decode_moe_enabled() {
+    return glm_prefill_moe::env_flag("VESPERFORGE_BAILING_AFFINE_DECODE_MOE", true);
+}
+
+inline std::atomic<uint64_t> bailing_affine_decode_moe_dispatches{0};
+
+inline bool affine_decode_moe_qualified(int d, int i, int rows, int bits) {
+    const bool air = d == 2560 && i == 768;
+    if ((!air && !(d == 4096 && i == 1280)) || rows < 1 || rows > 128) return false;
+    switch (bits) {
+        case 2: return rows >= 2;
+        case 3: return air ? (rows <= 8 || rows == 128) : (rows == 1 || rows >= 32);
+        case 4: return rows >= (air ? 16 : 2);
+        case 8: return rows >= (air ? 64 : 16);
+        default: return false;
+    }
+}
+
+inline std::optional<Array> affine_decode_moe(const Array& x, const ExpertBank3D& gate,
+                                             const ExpertBank3D& up, const ExpertBank3D& down,
+                                             const Array& ids, float limit) {
+    namespace ds = dsv41::moe_fused;
+    namespace gp = glm_prefill_moe;
+    if (!bailing_affine_decode_moe_enabled() || !bailing_fused_ops_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.ndim() != 2 || x.dtype() != mx::bfloat16) return std::nullopt;
+    const int rows = x.shape(0), d = x.shape(1), i = gate.out_dim, bits = gate.bits;
+    constexpr int experts = 512, topk = 8, gs = 64;
+    if (!affine_decode_moe_qualified(d, i, rows, bits) ||
+        ids.shape() != mx::Shape{rows, topk} || ids.dtype() != mx::uint32) return std::nullopt;
+    const auto matches = [&](const ExpertBank3D& bank, int n, int k) {
+        return bank.format == WeightFormat::affine && bank.bits == bits && bank.group_size == gs &&
+            bank.num_experts == experts && bank.in_dim == k && bank.out_dim == n &&
+            gp::matches({bank.weight, bank.scales, bank.biases}, experts, n, k, mx::bfloat16, gs, bits);
+    };
+    if (!matches(gate, i, d) || !matches(up, i, d) || !matches(down, d, i)) return std::nullopt;
+
+    if (rows == 1) {
+        return expert_bank_project(affine_decode_gate_up(x, gate, up, ids, ids, limit, 0), down, ids);
+    }
+    if (rows <= 16) {
+        const Array table = ds::expert_union(ids);
+        const Array act = affine_decode_gate_up(x, gate, up, table, table, limit, 1);
+        return ds::project_w2_union(act, down.weight, down.scales, down.biases, table, bits, true, gs);
+    }
+    const auto table = ds::expert_union_compact(ids, experts);
+    const Array act = affine_decode_gate_up(x, gate, up, table.meta, table.hits, limit, 2);
+    return ds::project_w2_union_compact(act, down.weight, down.scales, down.biases, table, bits, true, gs);
+}
+
 inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
                                 const Array& ids, float limit, bool exact_lanes = true,
                                 std::optional<Array>* inverse = nullptr) {
@@ -467,6 +651,10 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
         Array y = affine_expert_gather(act, down, sorted_ids, true);
         *inverse = mx::reshape(mx::argsort(order), ids.shape());
         return mx::reshape(mx::astype(y, mx::bfloat16), {ids.shape(0), k, down.out_dim});
+    }
+    if (auto fused = affine_decode_moe(x, gate, up, down, ids, limit)) {
+        bailing_affine_decode_moe_dispatches.fetch_add(1, std::memory_order_relaxed);
+        return std::move(*fused);
     }
     if (gate.format == WeightFormat::fp8_block_128 && up.format == WeightFormat::fp8_block_128 &&
         gate.weight.shape() == up.weight.shape() && gate.scales.shape() == up.scales.shape()) {

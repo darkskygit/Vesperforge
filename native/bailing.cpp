@@ -980,6 +980,47 @@ void prewarm_decode(const BailingModel& model) {
             }
             if (!warmed && model.mtp) prewarm_shared(model.mtp->moe);
 
+            if (bailing_affine_decode_moe_enabled()) {
+                namespace ds = dsv41::moe_fused;
+                struct RestoreDownCounters {
+                    uint64_t small = ds::w2_union_calls;
+                    uint64_t compact = ds::w2_compact_calls;
+                    ~RestoreDownCounters() {
+                        ds::w2_union_calls = small;
+                        ds::w2_compact_calls = compact;
+                    }
+                } restore_down_counters;
+                std::array<bool, 9> warmed_bits{};
+                const auto warm_affine = [&](const MoeLayerWeights& w) {
+                    const int bits = w.gate_bank.bits;
+                    const int i = w.gate_bank.out_dim;
+                    // All compact row counts share a pipeline. The small table
+                    // specializes its launch by route count, so warm each eligible size.
+                    if (!affine_decode_moe_qualified(cfg.hidden_size, i, 128, bits) ||
+                        warmed_bits[bits]) return;
+                    const auto warm = [&](int rows) {
+                        const Array input = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
+                        const Array ids = mx::reshape(
+                            mx::remainder(mx::arange(rows * 8, mx::uint32), Array(512u)), {rows, 8});
+                        if (auto y = affine_decode_moe(input, w.gate_bank, w.up_bank,
+                                                       w.down_bank, ids, 0.0f)) {
+                            mx::eval(*y);
+                            return true;
+                        }
+                        return false;
+                    };
+                    if (!warm(128)) return;
+                    for (int rows = 1; rows <= 16; ++rows) {
+                        if (affine_decode_moe_qualified(cfg.hidden_size, i, rows, bits)) warm(rows);
+                    }
+                    warmed_bits[bits] = true;
+                };
+                for (const auto& layer : model.layers) {
+                    if (layer.moe) warm_affine(*layer.moe);
+                }
+                if (model.mtp) warm_affine(model.mtp->moe);
+            }
+
             if (bailing_moe_wsum_norm_fused_enabled() &&
                 bailing_moe_wsum_norm_dim_supported(cfg.hidden_size) &&
                 cfg.top_k > 1 && cfg.top_k <= 8) {
