@@ -15,6 +15,8 @@
 #include "glm_prefill_moe.hpp"
 #include "oqh_fwht.hpp"
 
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,7 +62,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
         {tokens, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
          tiles.tiles, tiles.count, Array({n, k}), mx::reshape(Array(0.0f, tokens.dtype()), {1}, stream),
          row_map},
-        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
+        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, gp::seg_wm(plan.bm, plan.sched)},
         {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 1}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}},
@@ -193,9 +195,55 @@ inline bool qualify(const Pair& pair) {
     });
 }
 
-// The pair that passed its probe for this many routes, preferring the selected down plan
-// over the stock one, or nullopt. Never probes.
-inline std::optional<Pair> passed(int routes, int experts, Pair pair) {
+// Tiles measured on a 20-core GPU with group-64 weights and one shared route scan.
+// Columns are token counts from 128 through 4096, doubling at each step.
+inline std::optional<Plan> measured_tile(int rows, int routes, int experts, const Pair& pair) {
+    if (rows < 128 || rows > 4096 || !std::has_single_bit(static_cast<unsigned>(rows)) ||
+        !gp::dense_enough(routes, experts) || pair.gu_bits != pair.down_bits ||
+        pair.group != 64 || pair.down_group != 64 || gp::gpu_cores() != 20) {
+        return std::nullopt;
+    }
+    const bool qwen = pair.hidden == 2048 && pair.inner == 512 && experts == 256 && routes == rows * 8;
+    const bool flash = pair.hidden == 2560 && pair.inner == 640 && experts == 512 && routes == rows * 10;
+    const int bits = pair.gu_bits;
+    if ((!qwen && !flash) || (bits != 2 && bits != 3 && bits != 4 && bits != 8)) {
+        return std::nullopt;
+    }
+    using Row = std::array<std::optional<Plan>, 6>;
+    constexpr auto none = std::nullopt;
+    constexpr auto sb = gp::sb64;
+    constexpr auto db = gp::db32;
+    constexpr std::array qwen_tiles{
+        Row{db,   db,   sb, sb,   db,   sb},
+        Row{db,   sb,   sb, sb,   sb,   db},
+        Row{none, none, db, sb,   none, none},
+        Row{db,   sb,   sb, none, none, none},
+    };
+    constexpr std::array flash_tiles{
+        Row{none, sb,   db, sb,   sb,   db},
+        Row{none, sb,   sb, db,   sb,   sb},
+        Row{none, none, sb, db,   none, none},
+        Row{none, sb,   sb, none, none, none},
+    };
+    return (qwen ? qwen_tiles : flash_tiles)[bits == 8 ? 3 : bits - 2]
+        [std::countr_zero(static_cast<unsigned>(rows)) - 7];
+}
+
+inline bool needs_measured_tile(const Pair& pair) {
+    return pair.gu_bits < 4 || pair.down_bits < 4;
+}
+
+// Prefer the measured pair if its probe passed. Never probe on the request path.
+inline std::optional<Pair> passed(int routes, int experts, Pair pair, int rows = 0) {
+    if (const auto tile = measured_tile(rows, routes, experts, pair)) {
+        pair.gate = pair.down = *tile;
+        if (verdicts().find(pair.key()).value_or(false)) {
+            return pair;
+        }
+    }
+    if (needs_measured_tile(pair)) {
+        return std::nullopt;
+    }
     pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
     pair.down = down_plan_for(routes, experts, pair.inner, pair.hidden);
     if (verdicts().find(pair.key()).value_or(false)) {
@@ -221,6 +269,15 @@ inline void prewarm(int experts, int top_k, Pair pair) {
     for (int rows = 128; rows <= max_rows; ++rows) {
         const int routes = rows * top_k;
         if (!supports_rows(rows, routes, experts)) {
+            continue;
+        }
+        if (const auto tile = measured_tile(rows, routes, experts, pair)) {
+            pair.gate = pair.down = *tile;
+            if (tried.insert(pair.key()).second) {
+                (void)qualify(pair);
+            }
+        }
+        if (needs_measured_tile(pair)) {
             continue;
         }
         pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
@@ -258,9 +315,8 @@ inline std::optional<Banks> banks(const Weights& weights, const std::string& pre
     const auto uq = weights.quant(up);
     const auto dq = weights.quant(down);
     const auto valid_group = [](int g) { return g == 32 || g == 64 || g == 128; };
-    const auto valid_bits = [](int b) { return b == 4 || b == 5 || b == 6 || b == 8; };
-    if (!valid_bits(gq.bits) || uq.bits != gq.bits || uq.group_size != gq.group_size ||
-        !valid_group(gq.group_size) || !valid_bits(dq.bits) || !valid_group(dq.group_size)) {
+    if (!gp::valid_bits(gq.bits) || uq.bits != gq.bits || uq.group_size != gq.group_size ||
+        !valid_group(gq.group_size) || !gp::valid_bits(dq.bits) || !valid_group(dq.group_size)) {
         return std::nullopt;
     }
     Banks out{{weights.get(gate + ".weight"), weights.get(gate + ".scales"), weights.get(gate + ".biases")},
@@ -305,7 +361,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     if (!found || !supports_rows(tokens.shape(0), routes, found->experts)) {
         return std::nullopt;
     }
-    const auto pair = passed(routes, found->experts, found->pair);
+    const auto pair = passed(routes, found->experts, found->pair, tokens.shape(0));
     if (!pair) {
         return std::nullopt;
     }

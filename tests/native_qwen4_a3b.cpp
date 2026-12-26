@@ -194,6 +194,91 @@ void prefill_moe_rows(const Geo& g) {
     CHECK(seg::usage.probes == probes, "E %d request probed after prewarm", g.experts);
 }
 
+void prefill_seg_quantizations(const Geo& g) {
+    namespace seg = vf::flash_prefill_seg;
+    namespace gp = vf::glm_prefill_moe;
+    if (!seg::requested() || gp::gpu_cores() != 20) {
+        return;
+    }
+    constexpr int rows = 512;
+    constexpr int group = 64;
+    const int routes = rows * g.top_k;
+    const auto x = normal({rows, g.hidden}, 7400, 1.0f);
+    std::vector<std::pair<uint32_t, uint32_t>> ordered;
+    for (int row = 0; row < rows; ++row) {
+        for (int lane = 0; lane < g.top_k; ++lane) {
+            ordered.emplace_back((row * 53 + lane * 37) % g.experts, row);
+        }
+    }
+    std::sort(ordered.begin(), ordered.end());
+    std::vector<uint32_t> expert_ids, token_rows;
+    for (const auto& [expert, row] : ordered) {
+        expert_ids.push_back(expert);
+        token_rows.push_back(row);
+    }
+    const Array ids(expert_ids.data(), {routes}, mx::uint32);
+    const Array row_map(token_rows.data(), {routes}, mx::uint32);
+    const int sparse = 4 * g.experts - 1;
+    const auto sparse_ids = mx::slice(ids, {0}, {sparse});
+    const auto sparse_rows = mx::slice(row_map, {0}, {sparse});
+    for (int bits : {2, 3, 4, 8}) {
+        Weights w;
+        affine(w, "bank.gate_proj", {g.experts, g.inner, g.hidden}, group, bits, 7401);
+        affine(w, "bank.up_proj", {g.experts, g.inner, g.hidden}, group, bits, 7402);
+        affine(w, "bank.down_proj", {g.experts, g.hidden, g.inner}, group, bits, 7403);
+        const auto bank = seg::banks(w, "bank", g.hidden);
+        CHECK(bank.has_value(), "seg E %d Q%d bank declined", g.experts, bits);
+        if (!bank) {
+            continue;
+        }
+        const auto calls = seg::usage.calls;
+        seg::prewarm(w, "bank", g.hidden, g.top_k);
+        const auto probes = seg::usage.probes;
+        seg::prewarm(w, "bank", g.hidden, g.top_k);
+        CHECK(seg::usage.calls == calls && seg::usage.probes == probes,
+              "seg E %d Q%d prewarm changed production calls or repeated a probe", g.experts, bits);
+        const auto plan = seg::passed(routes, g.experts, bank->pair, rows);
+        const auto expected = (g.a3b ? bits == 4 : bits == 2) ? gp::db32 : gp::sb64;
+        CHECK(plan && plan->gate == expected && plan->down == expected,
+              "seg E %d Q%d measured plan unavailable", g.experts, bits);
+        const auto a = seg::reference_gate_up(x, bank->gate, bank->up, ids, row_map, {}, group, bits);
+        const auto& down = bank->down;
+        const auto stock = mx::gather_qmm(a, down.weight, down.scales, down.biases, std::nullopt,
+                                          ids, true, group, bits, "affine", std::nullopt, true);
+        const auto out = seg::routed(w, "bank", x, ids, row_map);
+        CHECK(out && mismatches(*out, stock) == 0 && seg::usage.calls == calls + 1,
+              "seg E %d Q%d routed projection differs from stock", g.experts, bits);
+        const auto after = seg::usage.calls;
+        CHECK(!seg::routed(w, "bank", x, sparse_ids, sparse_rows),
+              "seg E %d Q%d took sparse routes", g.experts, bits);
+        const auto narrow = mx::slice(x, {0, 0}, {rows, g.hidden - 64});
+        CHECK(!seg::routed(w, "bank", narrow, ids, row_map),
+              "seg E %d Q%d took unsupported geometry", g.experts, bits);
+        if (bits < 4) {
+            auto mixed = bank->pair;
+            mixed.down_bits = 4;
+            CHECK(!seg::passed(routes, g.experts, mixed, rows) &&
+                  !seg::passed(routes, g.experts, bank->pair, rows + 1),
+                  "seg E %d Q%d took an unmeasured pair", g.experts, bits);
+        }
+        const auto* value = std::getenv("VESPERFORGE_FLASH_PREFILL_SEG");
+        const auto previous = value ? std::optional<std::string>(value) : std::nullopt;
+        setenv("VESPERFORGE_FLASH_PREFILL_SEG", "0", 1);
+        CHECK(!seg::routed(w, "bank", x, ids, row_map), "seg E %d Q%d ignored ENV=0", g.experts, bits);
+        if (previous) {
+            setenv("VESPERFORGE_FLASH_PREFILL_SEG", previous->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_FLASH_PREFILL_SEG");
+        }
+        mx::set_default_device(mx::Device::cpu);
+        CHECK(!seg::routed(w, "bank", x, ids, row_map), "seg E %d Q%d ran on CPU", g.experts, bits);
+        mx::set_default_device(mx::Device::gpu);
+        CHECK(seg::usage.calls == after && seg::usage.probes == probes,
+              "seg E %d Q%d guard changed usage or probed", g.experts, bits);
+    }
+    mx::clear_cache();
+}
+
 void k3_prefill(const Geo& g) {
     std::printf("== K3 prefill MoE, epilogue, HC bulk (H %d)\n", g.hidden);
     CHECK(vf::flash_prefill_moe::requested() ? vf::flash_prefill_moe::qualified(g.hidden, g.inner) : true,
@@ -983,6 +1068,8 @@ int main(int argc, char** argv) {
             k3_prefill(g);
             prefill_moe_rows(geometry("a3b"));
             prefill_moe_rows(geometry("80b"));
+            prefill_seg_quantizations(geometry("a3b"));
+            prefill_seg_quantizations(geometry("80b"));
             k4_gdn(g);
             k5_qsa(g);
             k6_ple(g);
