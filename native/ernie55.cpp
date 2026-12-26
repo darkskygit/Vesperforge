@@ -194,6 +194,7 @@ void Ernie55Model::finish_weights() {
                                         std::array{&w->linear_q_down_proj, &w->linear_kv_proj}, false);
             vf::bailing::pack_fp8_parts(w->packed_compressor,
                                         std::array{&w->compressor_linear_wkv, &w->compressor_linear_wgate});
+            w->pack_dense_compressor();
             w->linear_o_group_proj.weight = mx::contiguous(w->linear_o_group_proj.weight);
             w->linear_o_group_proj.scales = mx::contiguous(w->linear_o_group_proj.scales);
             if (w->linear_o_group_proj.format == WeightFormat::fp8_block_128) {

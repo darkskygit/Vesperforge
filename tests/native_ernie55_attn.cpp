@@ -15,6 +15,7 @@
 //   DYLD_LIBRARY_PATH="$MLX_ROOT/lib" /tmp/native_ernie55_attn
 
 #include "ernie55_attn.hpp"
+#include <mlx/memory.h>
 
 #include <algorithm>
 #include <cmath>
@@ -4687,6 +4688,87 @@ void test_fused_indexer_q_and_strided_rope_0ulp() {
     std::cout << "[PASS] test_fused_indexer_q_and_strided_rope_0ulp\n";
 }
 
+void test_packed_dense_hca_compressor() {
+    if (!mx::metal::is_nax_available() || !mx::config::get("MLX_ENABLE_TF32", 1)) return;
+
+    constexpr char flag[] = "VESPERFORGE_ERNIE55_PACK_DENSE_COMPRESSOR";
+    constexpr int rows = 1024, hidden = 4096, dim = 512;
+    ScopedEnv enabled(flag, "1");
+    std::mt19937 rng(1409);
+    Ernie55HcaWeights plain;
+    plain.compressor_linear_wkv = rand_dense_lw(dim, hidden, rng);
+    plain.compressor_linear_wgate = rand_dense_lw(dim, hidden, rng);
+    plain.compressor_ape = rand_f32({128, dim}, rng);
+    plain.compressor_norm = rand_bf16({dim}, rng);
+    auto packed = plain;
+    Array x = rand_bf16({rows, hidden}, rng);
+
+    {
+        ScopedEnv disabled(flag, "0");
+        auto off = plain;
+        off.pack_dense_compressor();
+        check(off.packed_dense_compressor.out_dim == 0, "HCA dense pack must honor ENV=0");
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        auto cpu_weights = plain;
+        cpu_weights.pack_dense_compressor();
+        check(cpu_weights.packed_dense_compressor.out_dim == 0, "HCA dense pack must skip CPU");
+    }
+    packed.pack_dense_compressor();
+    check(packed.packed_dense_compressor.out_dim == 2 * dim, "HCA dense pack must join both BF16 weights");
+    if (packed.packed_dense_compressor.out_dim != 2 * dim) return;
+    const auto& kv = packed.compressor_linear_wkv.weight;
+    const auto& gate = packed.compressor_linear_wgate.weight;
+    const auto& joined = packed.packed_dense_compressor.weight;
+    check(kv.data_shared_ptr() == joined.data_shared_ptr() &&
+          gate.data_shared_ptr() == joined.data_shared_ptr() &&
+          mx::get_array_buffer_size({joined, kv, gate}) ==
+              mx::get_array_buffer_size({plain.compressor_linear_wkv.weight, plain.compressor_linear_wgate.weight}),
+          "HCA dense pack and both row views must preserve backing bytes");
+    check(bits_equal(kv, plain.compressor_linear_wkv.weight) &&
+          bits_equal(gate, plain.compressor_linear_wgate.weight), "HCA dense pack must preserve weight bits");
+
+    check(hca_use_packed_dense_compressor(x, packed, false), "HCA dense prefill must use packed projection");
+    auto compare = [&](const Array& input, bool exact, bool expect_packed) {
+        const bool fast = hca_use_packed_dense_compressor(input, packed, exact);
+        check(fast == expect_packed, "HCA dense packed dispatch differs from expected route");
+        const auto [v_ref, g_ref] = ernie55_project_hca_compressor(input, plain, exact);
+        const auto [v, g] = hca_project_compressor_for_pool(input, packed, exact, fast);
+        const int n = input.shape(0);
+        check(bits_equal(v_ref, fast ? mx::slice(v, {0, 0}, {n, dim}) : v) &&
+              bits_equal(g_ref, fast ? mx::slice(g, {0, dim}, {n, 2 * dim}) : g),
+              "HCA dense compressor projections must match at 0 ULP with isolated nonfinite rows");
+    };
+
+    const uint16_t specials[] = {0x7fc0u, 0x7f80u, 0xff80u};
+    x = mx::slice_update(x, mx::view(Array(specials, {3, 1}, mx::uint16), mx::bfloat16),
+                         {127, 0}, {130, 1});
+    compare(x, false, true);
+    compare(mx::slice(x, {126, 0}, {131, hidden}), true, false);
+    {
+        ScopedEnv disabled(flag, "0");
+        compare(x, false, false);
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        compare(mx::slice(x, {126, 0}, {131, hidden}), false, false);
+        check(!hca_use_packed_dense_compressor(x, packed, false), "HCA packed prefill must skip CPU");
+    }
+
+    const Ernie55AttnConfig cfg;
+    const Array swa = rand_bf16({rows, dim}, rng);
+    const Array yarn = detail::yarn_inv_freqs_gpu(64, cfg.compress_rope_theta,
+        cfg.original_max_position_embeddings, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
+    Ernie55HcaState ref(cfg), got(cfg);
+    const auto [vr, gr] = ernie55_project_hca_compressor(x, plain, false);
+    const auto [vp, gp] = hca_project_compressor_for_pool(x, packed, false, true);
+    hca_update_state_from_proj(cfg, plain, ref, vr, gr, swa, yarn, 0, rows);
+    hca_update_state_from_proj(cfg, packed, got, vp, gp, swa, yarn, 0, rows, true);
+    check(bits_equal(ref.global_pool.page_ptr(0)->rows, got.global_pool.page_ptr(0)->rows),
+          "HCA fused pool must read both packed columns at 0 ULP");
+}
+
 void test_packed_hca_compressor_and_mla_indexer_0ulp() {
     std::mt19937 rng(20261225);
 
@@ -6187,6 +6269,7 @@ int main() {
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
     test_packed_hca_compressor_and_mla_indexer_0ulp();
+    test_packed_dense_hca_compressor();
     test_mla_absorb_rows_0ulp_and_guards();
     test_vha_and_mla_absorb_lanes_0ulp_and_guards();
     test_vha_head_major_and_mla_prefill_uv_lanes();

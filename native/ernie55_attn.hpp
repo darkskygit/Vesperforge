@@ -196,9 +196,16 @@ struct Ernie55AttnConfig {
 // Weight structures
 // ---------------------------------------------------------------------------
 
+// Set VESPERFORGE_ERNIE55_PACK_DENSE_COMPRESSOR=0 to keep separate BF16 projections.
+inline bool ernie55_pack_dense_compressor_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_PACK_DENSE_COMPRESSOR");
+    return !value || std::string_view(value) != "0";
+}
+
 struct Ernie55HcaWeights {
     LinearWeight packed_qkv;
     LinearWeight packed_compressor;
+    LinearWeight packed_dense_compressor;
     LinearWeight linear_q_down_proj;       // [q_lora_rank, hidden_size]
     Array q_layernorm;                     // [q_lora_rank] BF16
     LinearWeight linear_q_up_proj;         // [num_attention_heads * head_dim, q_lora_rank]
@@ -225,6 +232,28 @@ struct Ernie55HcaWeights {
           compressor_norm(Array(0.0f)),
           vha_postmix_U(Array(0.0f)),
           vha_postmix_V(Array(0.0f)) {}
+
+    void pack_dense_compressor() {
+        auto& kv = compressor_linear_wkv;
+        auto& gate = compressor_linear_wgate;
+        if (packed_dense_compressor.out_dim != 0 || !ernie55_pack_dense_compressor_enabled() ||
+            mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
+            kv.format != vf::bailing::WeightFormat::dense ||
+            gate.format != vf::bailing::WeightFormat::dense ||
+            kv.weight.shape() != mx::Shape{512, 4096} || gate.weight.shape() != kv.weight.shape() ||
+            kv.weight.dtype() != mx::bfloat16 || gate.weight.dtype() != mx::bfloat16) {
+            return;
+        }
+
+        Array joined = mx::concatenate({kv.weight, gate.weight}, 0);
+        Array kv_view = mx::slice(joined, {0, 0}, {512, 4096});
+        Array gate_view = mx::slice(joined, {512, 0}, {1024, 4096});
+        mx::eval(joined, kv_view, gate_view);
+        mx::synchronize();
+        packed_dense_compressor = LinearWeight::make_dense(joined);
+        kv = LinearWeight::make_dense(kv_view);
+        gate = LinearWeight::make_dense(gate_view);
+    }
 
     void invalidate_cache() const { cached_o_groups.clear(); }
 
@@ -3127,7 +3156,8 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
     const Array& swa_kv_all,
     const Array& yarn_freqs,
     std::span<const int> start_positions,
-    std::span<const int> row_counts) {
+    std::span<const int> row_counts,
+    bool packed_vg = false) {
     const int width = static_cast<int>(states.size());
     std::vector<HcaSwaSource> swa_sources(static_cast<size_t>(width));
     if (width == 0) {
@@ -3160,7 +3190,8 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
         (cfg.qk_rope_head_dim % 2) == 0 &&
         v_all.ndim() == 2 && g_all.ndim() == 2 &&
         v_all.dtype() == mx::float32 && g_all.dtype() == mx::float32 &&
-        v_all.shape(1) == 512 && g_all.shape(1) == 512 &&
+        v_all.shape(1) == (packed_vg ? 1024 : 512) &&
+        g_all.shape(1) == v_all.shape(1) &&
         w.compressor_ape.ndim() == 2 &&
         w.compressor_ape.shape(0) == C && w.compressor_ape.shape(1) == 512 &&
         weight_dtype_ok(w.compressor_ape.dtype()) &&
@@ -3170,13 +3201,18 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
         yarn_freqs.size() >= static_cast<size_t>(cfg.qk_rope_head_dim / 2);
 
     const int total_rows = v_all.shape(0);
+    auto project_rows = [&](const Array& projected, int begin, int end, int col) {
+        if (!packed_vg && begin == 0 && end == total_rows) return projected;
+        return mx::slice(projected, {begin, col}, {end, col + D});
+    };
+    const int gate_col = packed_vg ? D : 0;
     if (!eligible) {
         int begin = 0;
         for (int lane = 0; lane < width; ++lane) {
             const int seq = row_counts[static_cast<size_t>(lane)];
             const int end = begin + seq;
-            Array v_l = (begin == 0 && end == total_rows) ? v_all : mx::slice(v_all, {begin, 0}, {end, D});
-            Array g_l = (begin == 0 && end == total_rows) ? g_all : mx::slice(g_all, {begin, 0}, {end, D});
+            Array v_l = project_rows(v_all, begin, end, 0);
+            Array g_l = project_rows(g_all, begin, end, gate_col);
             Array swa_l = (begin == 0 && end == total_rows) ? swa_kv_all : mx::slice(swa_kv_all, {begin, 0}, {end, D});
             swa_sources[static_cast<size_t>(lane)] = hca_update_state_from_proj_stock(
                 cfg, w, *states[static_cast<size_t>(lane)], v_l, g_l, swa_l, yarn_freqs,
@@ -3271,7 +3307,7 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
 
     if (total_blocks > 0) {
         Array v_c = mx::contiguous(v_all);
-        Array g_c = mx::contiguous(g_all);
+        Array g_c = packed_vg ? v_c : mx::contiguous(g_all);
         Array ape_c = mx::contiguous(w.compressor_ape);
         Array nw_c = mx::contiguous(w.compressor_norm);
         Array inv_c = mx::contiguous(yarn_freqs);
@@ -3323,7 +3359,7 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
                         gv = vf_hca_load_f4(pgate + poff);
                     } else {
                         const size_t src_row = size_t(base_row + (r - split_r));
-                        const size_t goff = src_row * 512u + size_t(col);
+                        const size_t goff = src_row * VG_ROW_STRIDE + (VG_ROW_STRIDE - 512) + size_t(col);
                         const size_t aoff = size_t(r) * 512u + size_t(col);
                         const float4 gr = vf_hca_load_f4(g_all + goff);
                         const float4 av = float4(float(ape[aoff + 0u]), float(ape[aoff + 1u]),
@@ -3376,7 +3412,7 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
                         vv = vf_hca_load_f4(pkv + poff);
                     } else {
                         const size_t src_row = size_t(base_row + (r - split_r));
-                        const size_t voff = src_row * 512u + size_t(col);
+                        const size_t voff = src_row * VG_ROW_STRIDE + size_t(col);
                         vv = vf_hca_load_f4(v_all + voff);
                     }
                     if (WRITE_PREV && prev_idx >= 0) {
@@ -3461,7 +3497,7 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
             {256, total_blocks, 1}, {256, 1, 1},
             {{"T_APE", ape_c.dtype()}, {"T_NW", nw_c.dtype()},
              {"ROPE_OFF", cfg.qk_nope_head_dim}, {"ROPE_DIM", cfg.qk_rope_head_dim},
-             {"WRITE_PREV", write_prev}},
+             {"WRITE_PREV", write_prev}, {"VG_ROW_STRIDE", packed_vg ? 1024 : 512}},
             std::nullopt, false, {});
         compressed_all = std::move(outs[0]);
         if (write_prev) {
@@ -3513,8 +3549,8 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
                 state.pending = std::make_shared<HcaPendingBlock>(C, D);
                 const int r0 = lp.row_begin + lp.tail_off;
                 const int r1 = r0 + lp.tail_len;
-                Array vp = (r0 == 0 && r1 == total_rows) ? v_all : mx::slice(v_all, {r0, 0}, {r1, D});
-                Array gp_raw = (r0 == 0 && r1 == total_rows) ? g_all : mx::slice(g_all, {r0, 0}, {r1, D});
+                Array vp = project_rows(v_all, r0, r1, 0);
+                Array gp_raw = project_rows(g_all, r0, r1, gate_col);
                 Array ape_sl = mx::slice(get_ape_f32(), {0, 0}, {lp.tail_len, D});
                 Array gp = mx::add(gp_raw, ape_sl);
                 state.pending->kv_f32 = mx::slice_update(state.pending->kv_f32, vp, {0, 0}, {lp.tail_len, D});
@@ -3528,8 +3564,8 @@ inline std::vector<HcaSwaSource> hca_update_states_from_proj_cohort(
             }
             const int r0 = lp.row_begin;
             const int r1 = r0 + lp.tail_len;
-            Array vp = (r0 == 0 && r1 == total_rows) ? v_all : mx::slice(v_all, {r0, 0}, {r1, D});
-            Array gp_raw = (r0 == 0 && r1 == total_rows) ? g_all : mx::slice(g_all, {r0, 0}, {r1, D});
+            Array vp = project_rows(v_all, r0, r1, 0);
+            Array gp_raw = project_rows(g_all, r0, r1, gate_col);
             Array ape_sl = mx::slice(get_ape_f32(), {lp.tail_slot, 0}, {lp.tail_slot + lp.tail_len, D});
             Array gp = mx::add(gp_raw, ape_sl);
             state.pending->kv_f32 = mx::slice_update(
@@ -3569,12 +3605,13 @@ inline HcaSwaSource hca_update_state_from_proj(const Ernie55AttnConfig& cfg,
                                                const Array& swa_kv,
                                                const Array& yarn_freqs,
                                                int start_pos,
-                                               int seq) {
+                                               int seq,
+                                               bool packed_vg = false) {
     const std::vector<Ernie55HcaState*> states{&state};
     const std::array<int, 1> starts{start_pos};
     const std::array<int, 1> counts{seq};
     return hca_update_states_from_proj_cohort(
-        cfg, w, states, v_new, g_proj, swa_kv, yarn_freqs, starts, counts)[0];
+        cfg, w, states, v_new, g_proj, swa_kv, yarn_freqs, starts, counts, packed_vg)[0];
 }
 
 inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
@@ -3706,13 +3743,14 @@ inline Array hca_core_attention_from_proj(const Ernie55AttnConfig& cfg,
                                           const Array& q_rot,
                                           const Array& yarn_freqs,
                                           int start_pos,
-                                          bool exact_lanes = true) {
+                                          bool exact_lanes = true,
+                                          bool packed_vg = false) {
     const int seq = q_rot.shape(0);
     if (seq == 0) {
         return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, q_rot.dtype());
     }
     HcaSwaSource swa = hca_update_state_from_proj(
-        cfg, w, state, v_new, g_proj, swa_kv, yarn_freqs, start_pos, seq);
+        cfg, w, state, v_new, g_proj, swa_kv, yarn_freqs, start_pos, seq, packed_vg);
     return hca_attention_single_lane(cfg, w, state, q_rot, swa, start_pos, exact_lanes);
 }
 
@@ -3772,6 +3810,20 @@ inline std::array<Array, 2> ernie55_project_hca_compressor(const Array& x,
         x, w.packed_compressor,
         std::array{&w.compressor_linear_wkv, &w.compressor_linear_wgate},
         exact_lanes, mx::float32);
+}
+
+inline bool hca_use_packed_dense_compressor(const Array& x, const Ernie55HcaWeights& w,
+                                            bool exact_lanes) {
+    return !exact_lanes && x.shape(0) >= 1024 && w.packed_dense_compressor.out_dim != 0 &&
+        hca_compress_fused_enabled() && ernie55_pack_dense_compressor_enabled() &&
+        mx::metal::is_nax_available() && mx::config::get("MLX_ENABLE_TF32", 1);
+}
+
+inline std::array<Array, 2> hca_project_compressor_for_pool(
+    const Array& x, const Ernie55HcaWeights& w, bool exact_lanes, bool packed_vg) {
+    if (!packed_vg) return ernie55_project_hca_compressor(x, w, exact_lanes);
+    Array vg = ernie55_linear(x, w.packed_dense_compressor, false, mx::float32);
+    return {vg, vg};
 }
 
 inline std::array<Array, 3> ernie55_project_mla_qkv_ik(const Array& x,
@@ -3847,7 +3899,8 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         return mx::zeros({0, cfg.num_attention_heads, cfg.head_dim}, x.dtype());
     }
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
-    auto [v_new, g_proj] = ernie55_project_hca_compressor(x_bf16, w, exact_lanes);
+    const bool packed_vg = hca_use_packed_dense_compressor(x_bf16, w, exact_lanes);
+    auto [v_new, g_proj] = hca_project_compressor_for_pool(x_bf16, w, exact_lanes, packed_vg);
     const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
         cfg.qk_rope_head_dim, cfg.compress_rope_theta,
         cfg.original_max_position_embeddings, cfg.yarn_factor,
@@ -3862,7 +3915,7 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         raw_kv_proj, w.kv_layernorm, yarn_freqs, positions,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
     Array attn_out = hca_core_attention_from_proj(
-        cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes);
+        cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes, packed_vg);
     return apply_vha_coalesced_opt_rope(
         attn_out, w.vha_postmix_U, w.vha_postmix_V,
         &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
@@ -3937,13 +3990,14 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false, cfg.rms_norm_eps);
 
     // Hoist lane-independent KV and compressor projections out of the lane loop.
-    auto [v_all, g_all] = ernie55_project_hca_compressor(x_bf16, w, exact_lanes);
+    const bool packed_vg = hca_use_packed_dense_compressor(x_bf16, w, exact_lanes);
+    auto [v_all, g_all] = hca_project_compressor_for_pool(x_bf16, w, exact_lanes, packed_vg);
     Array swa_kv_all = hca_kv_rms_norm_rope(
         kv, w.kv_layernorm, yarn_freqs, positions,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, cfg.rms_norm_eps);
 
     std::vector<HcaSwaSource> swa_sources = hca_update_states_from_proj_cohort(
-        cfg, w, states, v_all, g_all, swa_kv_all, yarn_freqs, start_positions, row_counts);
+        cfg, w, states, v_all, g_all, swa_kv_all, yarn_freqs, start_positions, row_counts, packed_vg);
 
     // Merge up to 4 lanes into one fixed-block Split-K global + SWA launch.
     std::vector<Array> merged_pages;
