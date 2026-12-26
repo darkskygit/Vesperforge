@@ -244,9 +244,10 @@ struct State {
 
 // Rows of one fold: head inputs, the following tokens and the hidden rows' positions.
 struct Pairs {
-    Array hidden;     // [rows, hidden]
+    Array hidden;     // [rows, hidden] (or [rows - 1, hidden] when pending_hidden is set)
     Array tokens;     // [rows] uint32
     Array positions;  // [rows, 3] int32
+    std::optional<Array> pending_hidden = std::nullopt;  // Optional [1, hidden] prefix row.
 };
 
 inline Array norm(const Weights& weights, const Array& x, std::string_view prefix,
@@ -270,6 +271,15 @@ inline std::atomic<uint64_t>& fuse_norms_dispatch_counter() {
 
 inline uint64_t fuse_norms_dispatch_count() {
     return fuse_norms_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& fuse_norms_lanes_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t fuse_norms_lanes_dispatch_count() {
+    return fuse_norms_lanes_dispatch_counter().load(std::memory_order_relaxed);
 }
 
 // Set VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS=0 to select the stock norm and concat path.
@@ -413,15 +423,185 @@ inline Array fuse_norms_bf16(const Array& embedded, const Array& hidden,
     return fuse_norms_stock(embedded, hidden, enorm, hnorm, eps);
 }
 
+inline Array fuse_norms_bf16_lanes_launch(const Array& embedded,
+                                          std::span<const Array> hiddens,
+                                          const Array& enorm, const Array& hnorm,
+                                          float eps, int rows, int d, int tg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qwen27_mtp_fuse_norms_lanes_bf16",
+        {"embed", "h0", "h1", "h2", "h3", "enorm", "hnorm", "params", "eps_buf", "bounds"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(params[0]);
+        const uint D = uint(params[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const uint seg = row >= bounds[3] ? 3u
+                       : row >= bounds[2] ? 2u
+                       : row >= bounds[1] ? 1u : 0u;
+        const size_t h_base = size_t(row - bounds[seg]) * size_t(D);
+        const device bfloat16_t* h_src = seg == 0u ? h0
+                                       : seg == 1u ? h1
+                                       : seg == 2u ? h2 : h3;
+        const size_t e_base = size_t(row) * size_t(D);
+        float4 ve[2];
+        float4 vh[2];
+        float acc_e = 0.0f;
+        float acc_h = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 ev = float4(*(const device packed_bfloat4*)(embed + e_base + size_t(col)));
+            const float4 hv = float4(*(const device packed_bfloat4*)(h_src + h_base + size_t(col)));
+            ve[it] = ev;
+            vh[it] = hv;
+            acc_e = metal::fma(ev.x, ev.x, acc_e);
+            acc_e = metal::fma(ev.y, ev.y, acc_e);
+            acc_e = metal::fma(ev.z, ev.z, acc_e);
+            acc_e = metal::fma(ev.w, ev.w, acc_e);
+            acc_h = metal::fma(hv.x, hv.x, acc_h);
+            acc_h = metal::fma(hv.y, hv.y, acc_h);
+            acc_h = metal::fma(hv.z, hv.z, acc_h);
+            acc_h = metal::fma(hv.w, hv.w, acc_h);
+        }
+        acc_e = simd_sum(acc_e);
+        acc_h = simd_sum(acc_h);
+        threadgroup float sums_e[32];
+        threadgroup float sums_h[32];
+        threadgroup float inv_s[2];
+        if (lane == 0u) {
+            sums_e[sg] = acc_e;
+            sums_h[sg] = acc_h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            const float te = simd_sum(lane < num_sg ? sums_e[lane] : 0.0f);
+            const float th = simd_sum(lane < num_sg ? sums_h[lane] : 0.0f);
+            if (lane == 0u) {
+                inv_s[0] = metal::precise::rsqrt(te / float(D) + eps_buf[0]);
+                inv_s[1] = metal::precise::rsqrt(th / float(D) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_e = inv_s[0];
+        const float inv_h = inv_s[1];
+        const size_t obase = size_t(row) * size_t(2u * D);
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const packed_bfloat4 we_bf = *(const device packed_bfloat4*)(enorm + size_t(col));
+            const packed_bfloat4 wh_bf = *(const device packed_bfloat4*)(hnorm + size_t(col));
+            const float4 ev = ve[it];
+            const float4 hv = vh[it];
+            packed_bfloat4 oe;
+            packed_bfloat4 oh;
+            oe.x = we_bf.x * bfloat16_t(ev.x * inv_e);
+            oe.y = we_bf.y * bfloat16_t(ev.y * inv_e);
+            oe.z = we_bf.z * bfloat16_t(ev.z * inv_e);
+            oe.w = we_bf.w * bfloat16_t(ev.w * inv_e);
+            oh.x = wh_bf.x * bfloat16_t(hv.x * inv_h);
+            oh.y = wh_bf.y * bfloat16_t(hv.y * inv_h);
+            oh.z = wh_bf.z * bfloat16_t(hv.z * inv_h);
+            oh.w = wh_bf.w * bfloat16_t(hv.w * inv_h);
+            *(device packed_bfloat4*)(out + obase + size_t(col)) = oe;
+            *(device packed_bfloat4*)(out + obase + size_t(D) + size_t(col)) = oh;
+        }
+        )metal", "", true);
+    const int32_t params[8] = {rows, d, 0, 0, 0, 0, 0, 0};
+    const float eps_buf[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t bounds[8] = {0u, static_cast<uint32_t>(rows), static_cast<uint32_t>(rows),
+                          static_cast<uint32_t>(rows), 0u, 0u, 0u, 0u};
+    uint32_t cursor = 0u;
+    for (size_t i = 0; i < hiddens.size(); ++i) {
+        bounds[i] = cursor;
+        cursor += static_cast<uint32_t>(hiddens[i].shape(0));
+    }
+    const Array& h0 = hiddens[0];
+    const Array& h1 = hiddens.size() > 1 ? hiddens[1] : h0;
+    const Array& h2 = hiddens.size() > 2 ? hiddens[2] : h0;
+    const Array& h3 = hiddens.size() > 3 ? hiddens[3] : h0;
+    return kernel({embedded, h0, h1, h2, h3, enorm, hnorm,
+                   Array(params, {8}, mx::int32), Array(eps_buf, {8}, mx::float32),
+                   Array(bounds, {8}, mx::uint32)},
+                  {{rows, 2 * d}}, {mx::bfloat16},
+                  {tg, rows, 1}, {tg, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline bool fuse_norms_lanes_1024_launches() {
+    static const bool launched = vf::launches("Qwen27 MTP fuse norms lanes 1024-thread", [] {
+        Array z = mx::zeros({2, 4096}, mx::bfloat16);
+        Array h = mx::zeros({1, 4096}, mx::bfloat16);
+        Array w = mx::ones({4096}, mx::bfloat16);
+        const std::array<Array, 2> segs{h, h};
+        Array out = fuse_norms_bf16_lanes_launch(z, segs, w, w, attention_detail::eps, 2, 4096, 1024);
+        mx::eval(out);
+    });
+    return launched;
+}
+
+inline Array fuse_norms_bf16_lanes(const Array& embedded, std::span<const Array> hiddens,
+                                   const Array& enorm, const Array& hnorm, float eps) {
+    if (hiddens.size() == 1) {
+        return fuse_norms_bf16(embedded, hiddens[0], enorm, hnorm, eps);
+    }
+    if (fuse_norms_enabled() &&
+        hiddens.size() >= 2 && hiddens.size() <= 4 &&
+        embedded.ndim() == 2 && embedded.dtype() == mx::bfloat16 &&
+        enorm.dtype() == mx::bfloat16 && hnorm.dtype() == mx::bfloat16) {
+        const int rows = embedded.shape(0);
+        const int d = embedded.shape(1);
+        const bool weight_ok = enorm.ndim() == 1 && hnorm.ndim() == 1 &&
+            enorm.shape(0) == d && hnorm.shape(0) == d;
+        size_t total_rows = 0;
+        bool segs_ok = rows >= 1 && weight_ok && d >= 8 && (d % 4) == 0 && d <= 8192;
+        for (const auto& h : hiddens) {
+            if (!segs_ok) break;
+            if (h.ndim() != 2 || h.dtype() != mx::bfloat16 ||
+                h.shape(0) < 1 || h.shape(1) != d) {
+                segs_ok = false;
+                break;
+            }
+            total_rows += static_cast<size_t>(h.shape(0));
+        }
+        if (segs_ok && total_rows == static_cast<size_t>(rows) &&
+            total_rows <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            const int tg = qwen35::residual_rms_norm_tg(d);
+            const bool launch_ok = (tg <= 512 || fuse_norms_lanes_1024_launches()) &&
+                (d <= 4096 || qwen35::residual_rms_norm_wide_qualified(d));
+            if (launch_ok) {
+                fuse_norms_lanes_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+                return fuse_norms_bf16_lanes_launch(embedded, hiddens, enorm, hnorm, eps, rows, d, tg);
+            }
+        }
+    }
+    std::vector<Array> owned(hiddens.begin(), hiddens.end());
+    Array h_all = mx::concatenate(std::move(owned), 0);
+    return fuse_norms_bf16(embedded, h_all, enorm, hnorm, eps);
+}
+
 inline Array fuse(const Weights& weights, const Layout& layout, const Pairs& pairs) {
     auto embedded = weights.embedding(pairs.tokens, std::string(layout.embedding));
-    auto hidden = pairs.hidden.dtype() == embedded.dtype()
-        ? pairs.hidden : mx::astype(pairs.hidden, embedded.dtype());
-    auto joined = fuse_norms_bf16(
-        embedded, hidden,
-        weights.get(name(layout.root, "pre_fc_norm_embedding.weight")),
-        weights.get(name(layout.root, "pre_fc_norm_hidden.weight")),
-        attention_detail::eps);
+    const auto& enorm = weights.get(name(layout.root, "pre_fc_norm_embedding.weight"));
+    const auto& hnorm = weights.get(name(layout.root, "pre_fc_norm_hidden.weight"));
+    Array joined = [&] {
+        if (pairs.pending_hidden) {
+            auto p = pairs.pending_hidden->dtype() == embedded.dtype()
+                ? *pairs.pending_hidden : mx::astype(*pairs.pending_hidden, embedded.dtype());
+            auto h = pairs.hidden.dtype() == embedded.dtype()
+                ? pairs.hidden : mx::astype(pairs.hidden, embedded.dtype());
+            const std::array<Array, 2> segs{std::move(p), std::move(h)};
+            return fuse_norms_bf16_lanes(embedded, segs, enorm, hnorm, attention_detail::eps);
+        }
+        auto hidden = pairs.hidden.dtype() == embedded.dtype()
+            ? pairs.hidden : mx::astype(pairs.hidden, embedded.dtype());
+        return fuse_norms_bf16(embedded, hidden, enorm, hnorm, attention_detail::eps);
+    }();
     return weights.linear(joined, name(layout.root, "fc"));
 }
 
@@ -1006,14 +1186,17 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
                                    : mx::concatenate(std::move(outputs), 0);
     };
 
-    auto embedded = weights.embedding(mx::concatenate(std::move(tokens), 0),
+    auto embedded = weights.embedding(tokens.size() == 1
+                                          ? std::move(tokens[0])
+                                          : mx::concatenate(std::move(tokens), 0),
                                       std::string(layout.embedding));
-    auto h_all = mx::concatenate(std::move(hidden), 0);
-    if (h_all.dtype() != embedded.dtype()) {
-        h_all = mx::astype(std::move(h_all), embedded.dtype());
+    for (auto& h : hidden) {
+        if (h.dtype() != embedded.dtype()) {
+            h = mx::astype(std::move(h), embedded.dtype());
+        }
     }
-    auto joined = fuse_norms_bf16(
-        embedded, h_all,
+    auto joined = fuse_norms_bf16_lanes(
+        embedded, hidden,
         weights.get(name(layout.root, "pre_fc_norm_embedding.weight")),
         weights.get(name(layout.root, "pre_fc_norm_hidden.weight")),
         attention_detail::eps);
@@ -1199,20 +1382,23 @@ inline void observe(const Weights& weights, const Layout& layout,
     if (state.pending && !state.consumed) {
         const int32_t first[] = {state.pending_position, state.pending_position,
                                  state.pending_position};
-        auto head_rows = count > 1
-            ? mx::concatenate({*state.pending, rows(hidden, 0, count - 1)}, 0) : *state.pending;
         auto head_positions = count > 1
             ? mx::concatenate({Array(first, {1, 3}, mx::int32),
                                mx::slice(positions, {0, 0}, {count - 1, 3})}, 0)
             : Array(first, {1, 3}, mx::int32);
-        pairs.emplace(Pairs{std::move(head_rows), tokens, std::move(head_positions)});
+        if (count > 1) {
+            pairs.emplace(Pairs{rows(hidden, 0, count - 1), tokens, std::move(head_positions),
+                                *state.pending});
+        } else {
+            pairs.emplace(Pairs{*state.pending, tokens, std::move(head_positions)});
+        }
     } else if (count > 1) {
         pairs.emplace(Pairs{rows(hidden, 0, count - 1), mx::slice(tokens, {1}, {count}),
                             mx::slice(positions, {0, 0}, {count - 1, 3})});
     }
     if (pairs) {
         append(weights, layout, rotary, state, *pairs);
-        state.stats.folded_rows += pairs->hidden.shape(0);
+        state.stats.folded_rows += pairs->tokens.shape(0);
     }
     state.pending = own_row(hidden, count - 1);
     state.pending_position = last_position;

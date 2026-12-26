@@ -2241,6 +2241,283 @@ void check_fuse_norms_kernel() {
     std::puts("PASS: qwen27_mtp_fuse_norms");
 }
 
+void check_fuse_norms_lanes_kernel() {
+    using namespace vf::qwen27_mtp;
+    const float eps = vf::attention_detail::eps;
+    const auto stock_lanes = [eps](const Array& e, std::span<const Array> hiddens,
+                                   const Array& we, const Array& wh) {
+        std::vector<Array> owned(hiddens.begin(), hiddens.end());
+        return fuse_norms_stock(e, mx::concatenate(std::move(owned), 0), we, wh, eps);
+    };
+
+    // (a) 1D 4B-offset slices (ptr % 8 == 4) for packed_bfloat4 alignment safety.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        const int d = 128;
+        const std::array<int, 3> lane_rows{1, 2, 3};
+        const int total_rows = 6;
+        auto make_4b_view = [&](int r, uint64_t key) {
+            const int n = r * d;
+            Array flat = mx::astype(
+                mx::random::normal({2 + n}, mx::float32, 0.f, 1.0f, mx::random::key(key)),
+                mx::bfloat16);
+            Array view = mx::reshape(mx::slice(flat, {2}, {2 + n}), {r, d});
+            mx::eval(view);
+            require(view.flags().row_contiguous, "1D 4B-offset view must be row_contiguous");
+            require((reinterpret_cast<uintptr_t>(view.data<void>()) % 8u) == 4u,
+                    "1D 4B-offset view must have ptr % 8 == 4");
+            return view;
+        };
+        Array e_4b = make_4b_view(total_rows, 501);
+        std::vector<Array> h_4b;
+        for (size_t i = 0; i < lane_rows.size(); ++i) {
+            h_4b.push_back(make_4b_view(lane_rows[i], 502 + i));
+        }
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(510)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(511)), mx::bfloat16);
+        mx::eval(we, wh);
+        const uint64_t before = fuse_norms_lanes_dispatch_count();
+        Array got = fuse_norms_bf16_lanes(e_4b, h_4b, we, wh, eps);
+        require(fuse_norms_lanes_dispatch_count() == before + 1,
+                "1D 4B-offset fuse_norms_lanes must dispatch fused kernel");
+        require(memcmp_same(got, stock_lanes(e_4b, h_4b, we, wh)),
+                "1D 4B-offset fuse_norms_lanes parity");
+    }
+
+    // (b) Minimum size() >= 8 device slots (D=8, 1-row lanes across 2, 3, and 4 lanes).
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        const int d = 8;
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(520)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(521)), mx::bfloat16);
+        mx::eval(we, wh);
+        for (int num_lanes : {2, 3, 4}) {
+            Array e = mx::astype(mx::random::normal({num_lanes, d}, mx::float32, 0.f, 1.0f, mx::random::key(522 + num_lanes)), mx::bfloat16);
+            std::vector<Array> segs;
+            for (int i = 0; i < num_lanes; ++i) {
+                segs.push_back(mx::astype(
+                    mx::random::normal({1, d}, mx::float32, 0.f, 1.0f, mx::random::key(530 + num_lanes * 8 + i)),
+                    mx::bfloat16));
+                require(segs.back().size() == 8, "minimum lane slot size must be 8");
+            }
+            mx::eval(e);
+            mx::eval(segs);
+            const uint64_t before = fuse_norms_lanes_dispatch_count();
+            Array got = fuse_norms_bf16_lanes(e, segs, we, wh, eps);
+            require(fuse_norms_lanes_dispatch_count() == before + 1,
+                    "D=8 fuse_norms_lanes must dispatch fused kernel");
+            require(memcmp_same(got, stock_lanes(e, segs, we, wh)),
+                    "D=8 fuse_norms_lanes parity");
+        }
+    }
+
+    // (c) Cross-row and cross-lane qNaN / +/-Inf / -0.0f isolation across D={256, 4096, 5120}.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        const std::array<uint16_t, 6> poison{0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x7f7fu, 0xff7fu};
+        for (int d : {256, 4096, 5120}) {
+            // 4 lanes with rows {2, 2, 1, 2} -> total 7 rows.
+            const std::array<int, 4> counts{2, 2, 1, 2};
+            const int total = 7;
+            std::vector<uint16_t> eb(static_cast<size_t>(total * d), 0x3f80u);
+            std::vector<uint16_t> web(static_cast<size_t>(d), 0x3f80u);
+            std::vector<uint16_t> whb(static_cast<size_t>(d), 0x3f80u);
+            for (int c = 0; c < d; ++c) {
+                web[size_t(c)] = static_cast<uint16_t>(0x3f00u + ((c * 7) % 32));
+                whb[size_t(c)] = static_cast<uint16_t>(0x3f00u + ((c * 11) % 32));
+            }
+            for (size_t i = 0; i < poison.size(); ++i) {
+                eb[i] = poison[i];
+            }
+            // Row 4 (lane 2 row 0): all -0.0f in embed.
+            std::fill(eb.begin() + static_cast<std::ptrdiff_t>(4 * d),
+                      eb.begin() + static_cast<std::ptrdiff_t>(5 * d), 0x8000u);
+            if (d > 4096) {
+                std::fill(eb.begin() + static_cast<std::ptrdiff_t>(6 * d + 4096),
+                          eb.begin() + static_cast<std::ptrdiff_t>(7 * d), 0x4000u);
+            }
+
+            std::vector<Array> segs;
+            for (int lane = 0; lane < 4; ++lane) {
+                const int r = counts[lane];
+                std::vector<uint16_t> hb(static_cast<size_t>(r * d), 0x3f80u);
+                if (lane == 0) {
+                    // Lane 0 row 0 poisoned with qNaN/+Inf/-Inf/-0.0f; row 1 pure finite.
+                    for (size_t i = 0; i < poison.size(); ++i) hb[i] = poison[i];
+                    for (int c = 0; c < d; ++c) {
+                        hb[size_t(d) + size_t(c)] = static_cast<uint16_t>(0x3d80u + ((c * 13) % 32));
+                    }
+                } else if (lane == 1) {
+                    // Lane 1 row 0 poisoned with +Inf/-Inf; row 1 pure finite.
+                    hb[0] = 0x7f80u;
+                    hb[1] = 0xff80u;
+                    for (int c = 0; c < d; ++c) {
+                        hb[size_t(d) + size_t(c)] = static_cast<uint16_t>(0xbd80u + ((c * 17) % 32));
+                    }
+                } else if (lane == 2) {
+                    // Lane 2 row 0 all -0.0f.
+                    std::fill(hb.begin(), hb.end(), 0x8000u);
+                } else {
+                    // Lane 3 rows 0 & 1 pure finite, distinct wide tail.
+                    for (int c = 0; c < d; ++c) {
+                        hb[size_t(c)] = static_cast<uint16_t>(0x3e00u + ((c * 5) % 24));
+                        hb[size_t(d) + size_t(c)] = static_cast<uint16_t>(0x3e80u + ((c * 9) % 24));
+                    }
+                    if (d > 4096) {
+                        std::fill(hb.begin() + static_cast<std::ptrdiff_t>(d + 4096),
+                                  hb.end(), 0x4080u);
+                    }
+                }
+                segs.push_back(bf16_bits(hb, {r, d}));
+            }
+            Array e = bf16_bits(eb, {total, d});
+            Array we = bf16_bits(web, {d});
+            Array wh = bf16_bits(whb, {d});
+
+            const uint64_t before = fuse_norms_lanes_dispatch_count();
+            Array got = fuse_norms_bf16_lanes(e, segs, we, wh, eps);
+            Array ref = stock_lanes(e, segs, we, wh);
+            require(memcmp_same(got, ref), "fuse_norms_lanes cross-row/lane isolation parity");
+
+            Array got_f32 = mx::contiguous(mx::astype(got, mx::float32));
+            mx::eval(got_f32);
+            mx::synchronize();
+            const float* gp = got_f32.data<float>();
+            for (int clean_row : {1, 3, 5, 6}) {
+                const float ve = gp[size_t(clean_row) * size_t(2 * d) + 16u];
+                const float vh = gp[size_t(clean_row) * size_t(2 * d) + size_t(d) + 16u];
+                require(std::isfinite(ve) && std::isfinite(vh) && ve != 0.0f && vh != 0.0f,
+                        "clean row must stay finite and nonzero after adjacent lane/row NaN/Inf");
+            }
+            const int tg = vf::qwen35::residual_rms_norm_tg(d);
+            const bool qualified = (tg <= 512 || fuse_norms_lanes_1024_launches()) &&
+                (d <= 4096 || vf::qwen35::residual_rms_norm_wide_qualified(d));
+            require(fuse_norms_lanes_dispatch_count() - before == (qualified ? 1u : 0u),
+                    "fuse_norms_lanes dispatch count mismatch");
+        }
+    }
+
+    // (d) observe() continuation and draft_lanes() multi-lane 0-ULP + ENV=0 / CPU fallback.
+    {
+        const int d = 128;
+        Array e = mx::astype(mx::random::normal({3, d}, mx::float32, 0.f, 1.0f, mx::random::key(561)), mx::bfloat16);
+        Array h0 = mx::astype(mx::random::normal({1, d}, mx::float32, 0.f, 1.0f, mx::random::key(562)), mx::bfloat16);
+        Array h1 = mx::astype(mx::random::normal({2, d}, mx::float32, 0.f, 1.0f, mx::random::key(563)), mx::bfloat16);
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(564)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(565)), mx::bfloat16);
+        mx::eval(e, h0, h1, we, wh);
+        const std::array<Array, 2> segs{h0, h1};
+
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "0");
+            const uint64_t before = fuse_norms_lanes_dispatch_count();
+            Array got = fuse_norms_bf16_lanes(e, segs, we, wh, eps);
+            require(fuse_norms_lanes_dispatch_count() == before, "env=0 must not dispatch fuse_norms_lanes");
+            require(memcmp_same(got, stock_lanes(e, segs, we, wh)), "env=0 fuse_norms_lanes parity");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+            const uint64_t before = fuse_norms_lanes_dispatch_count();
+            // Negative guards: D=4, D=10, FP32, and >4 lanes.
+            Array e4 = mx::zeros({2, 4}, mx::bfloat16);
+            Array h4 = mx::zeros({1, 4}, mx::bfloat16);
+            Array w4 = mx::ones({4}, mx::bfloat16);
+            const std::array<Array, 2> s4{h4, h4};
+            require(memcmp_same(fuse_norms_bf16_lanes(e4, s4, w4, w4, eps),
+                                stock_lanes(e4, s4, w4, w4)), "D=4 lanes fallback parity");
+            Array e5 = mx::astype(mx::random::normal({5, d}, mx::float32, 0.f, 1.0f, mx::random::key(566)), mx::bfloat16);
+            const std::array<Array, 5> s5{h0, h0, h0, h0, h0};
+            require(memcmp_same(fuse_norms_bf16_lanes(e5, s5, we, wh, eps),
+                                stock_lanes(e5, s5, we, wh)), "5-lane fallback parity");
+            Array ef = mx::astype(e, mx::float32);
+            const std::array<Array, 2> sf{mx::astype(h0, mx::float32), mx::astype(h1, mx::float32)};
+            require(memcmp_same(fuse_norms_bf16_lanes(ef, sf, mx::astype(we, mx::float32),
+                                                      mx::astype(wh, mx::float32), eps),
+                                stock_lanes(ef, sf, mx::astype(we, mx::float32),
+                                            mx::astype(wh, mx::float32))), "FP32 lanes fallback parity");
+            require(fuse_norms_lanes_dispatch_count() == before,
+                    "negative guards must record zero lanes hits");
+
+            mx::set_default_device(mx::Device::cpu);
+            require(memcmp_same(fuse_norms_bf16_lanes(e, segs, we, wh, eps),
+                                stock_lanes(e, segs, we, wh)), "CPU lanes fallback parity");
+            mx::set_default_device(mx::Device::gpu);
+            require(fuse_norms_lanes_dispatch_count() == before, "CPU lanes path must record zero hits");
+        }
+
+        // End-to-end observe() continuation chunk 0-ULP parity (ENV=1 vs ENV=0).
+        Fixture fixture(4);
+        const auto& w = fixture.model.weights;
+        const auto& rotary = fixture.model.rotary;
+        Array h_init = fixture.uniform({4, hidden}, 1.0f);
+        Array h_cont = fixture.uniform({6, hidden}, 1.0f);
+        const uint32_t t_init_raw[4] = {11u, 22u, 33u, 44u};
+        const uint32_t t_cont_raw[6] = {55u, 66u, 77u, 88u, 99u, 111u};
+        Array t_init(t_init_raw, {4}, mx::uint32);
+        Array t_cont(t_cont_raw, {6}, mx::uint32);
+        Array p_init = position_rows(0, 4);
+        Array p_cont = position_rows(4, 6);
+        mx::eval(h_init, h_cont, t_init, t_cont, p_init, p_cont);
+
+        State st_fused, st_stock;
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+            observe(w, qwen27, rotary, st_fused, h_init, t_init, p_init, 3);
+            const uint64_t b_obs = fuse_norms_lanes_dispatch_count();
+            observe(w, qwen27, rotary, st_fused, h_cont, t_cont, p_cont, 9);
+            mx::synchronize();
+            const bool wide_ok = (vf::qwen35::residual_rms_norm_tg(hidden) <= 512 ||
+                                  fuse_norms_lanes_1024_launches()) &&
+                                 vf::qwen35::residual_rms_norm_wide_qualified(hidden);
+            require(fuse_norms_lanes_dispatch_count() - b_obs == (wide_ok ? 1u : 0u),
+                    "observe() continuation must dispatch zero-concat fuse_norms_lanes");
+        }
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "0");
+            const uint64_t b_obs = fuse_norms_lanes_dispatch_count();
+            observe(w, qwen27, rotary, st_stock, h_init, t_init, p_init, 3);
+            observe(w, qwen27, rotary, st_stock, h_cont, t_cont, p_cont, 9);
+            mx::synchronize();
+            require(fuse_norms_lanes_dispatch_count() == b_obs,
+                    "env=0 observe() continuation must not dispatch fuse_norms_lanes");
+        }
+        same_cache(st_fused.kv, st_stock.kv, "observe() continuation zero-concat KV");
+        same_bits(*st_fused.pending, *st_stock.pending, "observe() continuation pending");
+        require(st_fused.stats.folded_rows == 9 && st_stock.stats.folded_rows == 9,
+                "observe() continuation folded_rows mismatch");
+
+        // End-to-end draft_lanes() W=4 multi-lane 0-ULP parity (ENV=1 vs ENV=0).
+        {
+            const uint64_t b_dl = fuse_norms_lanes_dispatch_count();
+            Run batch_fused(fixture.model, 4, false, 15, false);
+            Run batch_stock(fixture.model, 4, false, 15, false);
+            {
+                ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+                batch_fused.verify(true);
+            }
+            const bool wide_ok = (vf::qwen35::residual_rms_norm_tg(hidden) <= 512 ||
+                                  fuse_norms_lanes_1024_launches()) &&
+                                 vf::qwen35::residual_rms_norm_wide_qualified(hidden);
+            require(fuse_norms_lanes_dispatch_count() - b_dl >= (wide_ok ? 1u : 0u),
+                    "draft_lanes() must dispatch zero-concat fuse_norms_lanes");
+            {
+                ScopedEnvVar off("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "0");
+                const uint64_t b_off = fuse_norms_lanes_dispatch_count();
+                batch_stock.verify(true);
+                require(fuse_norms_lanes_dispatch_count() == b_off,
+                        "env=0 draft_lanes() must not dispatch fuse_norms_lanes");
+            }
+            for (size_t n = 0; n < 4; ++n) {
+                same_state(*batch_fused.sessions[n], *batch_stock.sessions[n],
+                           "draft_lanes() zero-concat lane=" + std::to_string(n));
+                require(batch_fused.steps[n].draft == batch_stock.steps[n].draft,
+                        "draft_lanes() zero-concat draft token mismatch");
+            }
+        }
+    }
+    std::puts("PASS: qwen27_mtp_fuse_norms_lanes");
+}
+
 void check_batch_decode_resumes_mtp(vf::Model& model) {
     Run batch(model, 4, false, 15, false);
     Run serial(model, 4, false, 15, false);
@@ -2451,6 +2728,7 @@ int main(int argc, char** argv) {
         } else {
             check_shortlist();
             check_fuse_norms_kernel();
+            check_fuse_norms_lanes_kernel();
             check_k_norm_rope_transpose_kernel();
             check_q_norm_rope_kernel();
             check_draft_lanes_fold_batch();
