@@ -1,8 +1,9 @@
 // Build on Apple silicon with MLX_ROOT set.
 // clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_blocks.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_blocks.cpp native/ernie55.cpp \
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_blocks
 
+#include "ernie55.hpp"
 #include "ernie55_blocks.hpp"
 #include <mlx/config.h>
 
@@ -2641,6 +2642,453 @@ void test_moe_route_no_raw_and_fast_sort_mechanical_gates() {
     std::cout << "PASS ERNIE 5.5 MoE 2-output router + single-TG stable counting sort mechanical gates\n";
 }
 
+Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
+    Ernie55Config cfg;
+    cfg.vocab_size = 96;
+    cfg.hidden_size = 64;
+    cfg.num_hidden_layers = 2;
+    cfg.intermediate_size = 128;
+    cfg.max_position_embeddings = max_pos;
+    cfg.compress_ratios = {128, 128};
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = cfg.v_head_dim = 64;
+    cfg.qk_nope_head_dim = cfg.qk_rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.kv_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 128;
+    cfg.vha_rank = 4;
+    cfg.hybrid_mla_num_attention_heads = cfg.hybrid_mla_num_key_value_heads = 4;
+    cfg.hybrid_mla_q_lora_rank = cfg.hybrid_mla_kv_lora_rank = 64;
+    cfg.hybrid_mla_qk_nope_head_dim = cfg.hybrid_mla_qk_rope_head_dim = 32;
+    cfg.hybrid_mla_v_head_dim = 32;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 4;
+    cfg.sliding_window = 12;
+    cfg.moe_latent_size = cfg.moe_intermediate_size = 64;
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.dspark_num_stages = 0;
+
+    Ernie55Model model(cfg, false);
+    std::mt19937 rng(8101u);
+    const int d = cfg.hidden_size;
+    const int m = cfg.mhc_proj_dim();
+    const auto rand_arr = [&](const mx::Shape& shape, mx::Dtype dtype = mx::bfloat16) {
+        size_t count = 1;
+        for (int dim : shape) count *= static_cast<size_t>(dim);
+        std::vector<float> vals(count);
+        for (float& v : vals) v = (static_cast<int>(rng() % 1025) - 512) * (0.11f / 512.0f);
+        return mx::astype(Array(vals.data(), shape, mx::float32), dtype);
+    };
+    const auto load = [&](std::string key, const mx::Shape& shape, mx::Dtype dtype = mx::bfloat16) {
+        model.load_tensor(std::move(key), rand_arr(shape, dtype));
+    };
+    const auto norm = [&](std::string key, int dim) {
+        model.load_tensor(std::move(key), mx::ones({dim}, mx::bfloat16));
+    };
+    const auto fp8 = [&](std::string key, int out, int in) {
+        std::vector<uint8_t> vals(static_cast<size_t>(out) * static_cast<size_t>(in));
+        const std::array<uint8_t, 8> codes = {0x14, 0x18, 0x20, 0x22, 0x94, 0x98, 0xA0, 0xA2};
+        for (uint8_t& v : vals) v = codes[rng() % codes.size()];
+        model.load_tensor(key + "_scale_inv", mx::full({(out + 127) / 128, (in + 127) / 128}, 0.3f));
+        model.load_tensor(std::move(key), Array(vals.data(), {out, in}, mx::uint8));
+    };
+
+    load("model.embed_tokens.weight", {cfg.vocab_size, d});
+    load("lm_head.weight", {cfg.vocab_size, d});
+    load("model.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32);
+    load("model.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32);
+    model.load_tensor("model.mhc_contract.hc_head_scale", Array({0.8f}));
+    norm("model.norm.weight", d);
+    model.load_tensor("model.lm_head.multimax_ranges",
+                      mx::astype(Array({0.1f, 0.25f, 0.3f, 0.0f}), mx::bfloat16));
+    model.load_tensor("model.lm_head.multimax_ts",
+                      mx::astype(Array({-0.13f, 0.28f, -0.10f, -0.03f}), mx::bfloat16));
+
+    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+        const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+        const auto attn = prefix + "self_attn.";
+        const auto core = attn + "core_attention.";
+        for (const std::string_view branch :
+             {"self_attention_hyper_connection.", "mlp_hyper_connection."}) {
+            const auto mix = prefix + std::string(branch);
+            load(mix + "mapping_proj.weight", {cfg.mhc_flat_dim(), m}, mx::float32);
+            load(mix + "bias", {m}, mx::float32);
+            for (const char* alpha : {"alpha_pre", "alpha_post", "alpha_res"}) {
+                model.load_tensor(mix + alpha, Array({1.0f}));
+            }
+        }
+        norm(prefix + "input_layernorm.weight", d);
+        norm(prefix + "post_attention_layernorm.weight", d);
+        load(attn + "vha_postmix_U", {4, 4});
+        load(attn + "vha_postmix_V", {4, 4});
+        load(attn + "linear_q_down_proj.weight", {64, d});
+        norm(attn + "q_layernorm.weight", 64);
+        fp8(attn + "linear_q_up_proj.weight", 256, 64);
+        load(attn + "linear_kv_proj.weight", {64, d});
+        norm(attn + "kv_layernorm.weight", 64);
+        load(core + "attn_sink", {4}, mx::float32);
+        load(core + "compressor.ape", {128, 64}, mx::float32);
+        load(core + "compressor.linear_wkv.weight", {64, d});
+        load(core + "compressor.linear_wgate.weight", {64, d});
+        norm(core + "compressor.norm.weight", 64);
+        fp8(attn + "linear_o_group_proj", 256, 128);
+        load(attn + "gate_proj.weight", {256, 64});
+        load(attn + "o_proj.weight", {d, 256});
+        if (cfg.is_moe_layer(layer)) {
+            const auto moe = prefix + "block_sparse_moe.";
+            load(moe + "gate.weight", {4, d});
+            load(moe + "gate.weight_1", {4, d});
+            load(moe + "e_score_correction_bias", {4}, mx::float32);
+            model.load_tensor(moe + "gate.routed_scaling_factor_param",
+                              Array({1.0f, 1.7f, 2.1f, 3.0f}));
+            load(moe + "fc1_latent_proj.weight", {64, d});
+            load(moe + "fc2_latent_proj.weight", {d, 64});
+            norm(moe + "latent_norm.weight", 64);
+            load(moe + "shared_experts.w1.weight", {64, d});
+            load(moe + "shared_experts.w2.weight", {d, 64});
+            load(moe + "shared_experts.w3.weight", {64, d});
+            for (int projection = 0; projection < 3; ++projection) {
+                std::vector<uint32_t> packed(4 * 64 * 8);
+                for (auto& word : packed) word = rng();
+                const auto scales = mx::full({4, 64, 2}, Array(uint8_t{122}), mx::uint8);
+                model.load_expert_bank(layer, projection, Array(packed.data(), {4, 64, 8}), scales);
+            }
+        } else {
+            fp8(prefix + "mlp.gate_proj.weight", 128, d);
+            load(prefix + "mlp.up_proj.weight", {128, d});
+            load(prefix + "mlp.down_proj.weight", {d, 128});
+        }
+    }
+    model.finish_weights();
+    return model;
+}
+
+void test_stacked_o_dequant_and_prefill_readout_pruning() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+
+    // Helper: slice a 1D flat buffer at exactly 4-byte offset (offset() == 4u && byte_addr % 16 == 4).
+    auto make_4b_sliced_1d = [](const Array& src, const mx::Shape& shape) -> Array {
+        Array c = mx::contiguous(src);
+        mx::eval(c);
+        const int elem_bytes = static_cast<int>(c.itemsize());
+        check(4 % elem_bytes == 0, "4B slice helper requires itemsize dividing 4");
+        const int pad = 4 / elem_bytes;
+        const int n = static_cast<int>(c.size());
+        Array flat = mx::reshape(c, {n});
+        Array backed = mx::concatenate({mx::zeros({pad}, c.dtype()), flat}, 0);
+        mx::eval(backed);
+        Array sliced = mx::slice(backed, {pad}, {pad + n});
+        Array reshaped = mx::reshape(sliced, shape);
+        mx::eval(reshaped);
+        check(reshaped.offset() == 4u, "4B 1D slice must have offset() == 4u");
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(reshaped.data<uint8_t>());
+        check((addr % 16u) == 4u, "4B 1D slice must have byte_addr % 16 == 4");
+        return reshaped;
+    };
+
+    // 1. True 4B 1D slice (offset==4u && %16==4) 0-ULP parity on grouped_o_proj_3d.
+    {
+        constexpr int o_groups = 4;
+        constexpr int g_out = 256;
+        constexpr int g_in = 256;
+        constexpr int seq = 24;
+        const int total_out = o_groups * g_out;
+
+        const Array w_raw = make_fp8_bytes({total_out, g_in}, 9801u);
+        const Array s_raw = make_fp8_scales({total_out / 128, g_in / 128}, 9802u, 0.02f);
+        const Array x_raw = make_bf16({seq, o_groups, g_in}, 9803u, 0.6f);
+
+        const Array w_4b = make_4b_sliced_1d(w_raw, {total_out, g_in});
+        const Array s_4b = make_4b_sliced_1d(s_raw, {total_out / 128, g_in / 128});
+        const Array x_4b = make_4b_sliced_1d(x_raw, {seq, o_groups, g_in});
+
+        const LinearWeight stacked = LinearWeight::make_fp8_block(w_4b, s_4b);
+        std::vector<LinearWeight> groups;
+        groups.reserve(o_groups);
+        for (int g = 0; g < o_groups; ++g) {
+            groups.push_back(vf::bailing::fp8_part_view(stacked, g * g_out, (g + 1) * g_out));
+        }
+
+        Array ref(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT", "0");
+            const uint64_t d0 = ernie55_stacked_o_dequant_dispatches();
+            ref = detail::grouped_o_proj_3d(x_4b, stacked, groups, o_groups, g_out, g_in, false);
+            mx::eval(ref);
+            check(ernie55_stacked_o_dequant_dispatches() == d0,
+                  "ENV=0 must not dispatch stacked o_proj FP8 dequant");
+        }
+        Array got(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT", "1");
+            const uint64_t d0 = ernie55_stacked_o_dequant_dispatches();
+            got = detail::grouped_o_proj_3d(x_4b, stacked, groups, o_groups, g_out, g_in, false);
+            mx::eval(got);
+            check(ernie55_stacked_o_dequant_dispatches() == d0 + 1,
+                  "ENV=1 must dispatch stacked o_proj FP8 dequant");
+        }
+        check(memcmp_equal(got, ref),
+              "stacked o_proj FP8 dequant 4B-sliced 0-ULP parity failed");
+    }
+
+    // 2. Row & group isolation with qNaN / +-Inf / -0.0f / subnormal.
+    {
+        constexpr int o_groups = 4;
+        constexpr int g_out = 256;
+        constexpr int g_in = 256;
+        constexpr int seq = 20;
+        const int total_out = o_groups * g_out;
+
+        const Array w_u8 = make_fp8_bytes({total_out, g_in}, 9811u);
+        const Array scales = make_fp8_scales({total_out / 128, g_in / 128}, 9812u, 0.02f);
+        mx::eval(w_u8, scales);
+        const LinearWeight stacked = LinearWeight::make_fp8_block(w_u8, scales);
+        std::vector<LinearWeight> groups;
+        groups.reserve(o_groups);
+        for (int g = 0; g < o_groups; ++g) {
+            groups.push_back(vf::bailing::fp8_part_view(stacked, g * g_out, (g + 1) * g_out));
+        }
+
+        const float qnan = std::bit_cast<float>(0x7fc01234u);
+        const float pos_inf = std::bit_cast<float>(0x7f800000u);
+        const float neg_inf = std::bit_cast<float>(0xff800000u);
+        const float subnorm = std::bit_cast<float>(0x00010000u);
+        const int row_elems = o_groups * g_in;
+
+        std::vector<uint16_t> clean_u16(static_cast<size_t>(seq) * row_elems);
+        for (size_t i = 0; i < clean_u16.size(); ++i) {
+            const float v = 0.0625f * static_cast<float>(static_cast<int>(i % 11) - 5);
+            clean_u16[i] = static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        }
+        std::vector<uint16_t> poison_u16 = clean_u16;
+        const auto put = [&](int r, int g, int k, float v) {
+            poison_u16[static_cast<size_t>(r) * row_elems + static_cast<size_t>(g) * g_in + k] =
+                static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+        };
+        // Poison only group 1 on rows 2, 5, 9, 13, 17 with special values.
+        put(2, 1, 0, qnan);
+        put(5, 1, 3, pos_inf);
+        put(9, 1, 7, neg_inf);
+        put(13, 1, 11, -0.0f);
+        put(17, 1, 15, subnorm);
+
+        const Array x_clean = mx::view(Array(clean_u16.data(), {seq, o_groups, g_in}, mx::uint16), mx::bfloat16);
+        const Array x_poison = mx::view(Array(poison_u16.data(), {seq, o_groups, g_in}, mx::uint16), mx::bfloat16);
+        mx::eval(x_clean, x_poison);
+
+        Array y_clean_on(0.0f), y_poison_on(0.0f), y_poison_off(0.0f);
+        {
+            ScopedEnv on("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT", "1");
+            y_clean_on = detail::grouped_o_proj_3d(x_clean, stacked, groups, o_groups, g_out, g_in, false);
+            y_poison_on = detail::grouped_o_proj_3d(x_poison, stacked, groups, o_groups, g_out, g_in, false);
+            mx::eval(y_clean_on, y_poison_on);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT", "0");
+            y_poison_off = detail::grouped_o_proj_3d(x_poison, stacked, groups, o_groups, g_out, g_in, false);
+            mx::eval(y_poison_off);
+        }
+        check(memcmp_equal(y_poison_on, y_poison_off),
+              "stacked o_proj FP8 dequant special-value parity failed");
+
+        // Verify group 0, 2, 3 are uncontaminated even on poisoned rows, and non-poisoned rows are uncontaminated everywhere.
+        for (int r = 0; r < seq; ++r) {
+            if (r == 2 || r == 5 || r == 9 || r == 13 || r == 17) {
+                for (int g : {0, 2, 3}) {
+                    Array cg = mx::slice(y_clean_on, {r, g * g_out}, {r + 1, (g + 1) * g_out});
+                    Array pg = mx::slice(y_poison_on, {r, g * g_out}, {r + 1, (g + 1) * g_out});
+                    check(memcmp_equal(cg, pg),
+                          "stacked o_proj FP8 dequant must isolate qNaN/Inf across groups");
+                }
+            } else {
+                check(memcmp_equal(slice_rows(y_clean_on, r, r + 1),
+                                   slice_rows(y_poison_on, r, r + 1)),
+                      "stacked o_proj FP8 dequant must isolate qNaN/Inf across rows");
+            }
+        }
+    }
+
+    // 3. Fallbacks (!stacked, g_out%128!=0, CPU), prewarm numel>=8 zero counter leak, and W=4 cohort readout pruning.
+    {
+        // Fallback: g_out % 128 != 0 and !stacked and CPU.
+        {
+            const Array x16 = make_bf16({16, 2, 128}, 9821u, 0.5f);
+            const Array w_bad = make_fp8_bytes({2 * 192, 128}, 9822u);
+            const Array s_bad = make_fp8_scales({(2 * 192 + 127) / 128, 1}, 9823u, 0.02f);
+            GroupedLinearWeight gw_bad;
+            gw_bad.num_groups = 2;
+            gw_bad.group_out_dim = 192;
+            gw_bad.group_in_dim = 128;
+            gw_bad.stacked = LinearWeight::make_fp8_block(w_bad, s_bad);
+            for (int g = 0; g < 2; ++g) {
+                gw_bad.groups.push_back(LinearWeight::make_fp8_block(
+                    make_fp8_bytes({192, 128}, 9824u + static_cast<uint32_t>(g)),
+                    make_fp8_scales({2, 1}, 9826u + static_cast<uint32_t>(g), 0.02f)));
+            }
+            const uint64_t d0 = ernie55_stacked_o_dequant_dispatches();
+            Array out_bad = grouped_wo_a_project(x16, gw_bad, false, mx::bfloat16);
+            mx::eval(out_bad);
+            check(ernie55_stacked_o_dequant_dispatches() == d0,
+                  "g_out % 128 != 0 must not dispatch stacked o_proj FP8 dequant");
+
+            GroupedLinearWeight gw_dense;
+            gw_dense.num_groups = 2;
+            gw_dense.group_out_dim = 128;
+            gw_dense.group_in_dim = 128;
+            gw_dense.stacked = LinearWeight::make_dense(make_bf16({256, 128}, 9828u, 0.2f));
+            for (int g = 0; g < 2; ++g) {
+                gw_dense.groups.push_back(LinearWeight::make_dense(
+                    make_bf16({128, 128}, 9829u + static_cast<uint32_t>(g), 0.2f)));
+            }
+            Array out_dense = grouped_wo_a_project(x16, gw_dense, false, mx::bfloat16);
+            mx::eval(out_dense);
+            check(ernie55_stacked_o_dequant_dispatches() == d0,
+                  "non-FP8 stacked weight must not dispatch stacked o_proj FP8 dequant");
+
+            // CPU device fallback.
+            const Array w_cpu = make_fp8_bytes({256, 128}, 9831u);
+            const Array s_cpu = make_fp8_scales({2, 1}, 9832u, 0.02f);
+            LinearWeight st_cpu = LinearWeight::make_fp8_block(w_cpu, s_cpu);
+            std::vector<LinearWeight> gr_cpu;
+            for (int g = 0; g < 2; ++g) gr_cpu.push_back(vf::bailing::fp8_part_view(st_cpu, g * 128, (g + 1) * 128));
+            const mx::Device prev_dev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            Array out_cpu = detail::grouped_o_proj_3d(x16, st_cpu, gr_cpu, 2, 128, 128, false);
+            mx::set_default_device(prev_dev);
+            check(out_cpu.ndim() == 0 && ernie55_stacked_o_dequant_dispatches() == d0,
+                  "CPU device must fall back with +0 stacked o_proj dispatches");
+        }
+
+        // Prewarm numel>=8 zero counter leak + W=4 heterogeneous cohort readout pruning.
+        const uint64_t d_before_load = ernie55_stacked_o_dequant_dispatches();
+        Ernie55Model model = make_tiny_ernie55_model_for_readout_test(2500);
+        check(ernie55_stacked_o_dequant_dispatches() == d_before_load,
+              "finish_weights prewarm must not leak stacked_o_dequant dispatch counter");
+
+        auto make_tokens = [](int len, int seed) {
+            std::vector<int32_t> toks(static_cast<size_t>(len));
+            for (int i = 0; i < len; ++i) toks[static_cast<size_t>(i)] = (seed + i * 7) % 96;
+            return toks;
+        };
+        const std::vector<int32_t> t0 = make_tokens(512, 3);
+        const std::vector<int32_t> t1 = make_tokens(1536, 11);
+        const std::vector<int32_t> t2 = make_tokens(1024, 23);
+        const std::vector<int32_t> t3 = make_tokens(2048, 37);
+
+        for (bool exact_prefill : {false, true}) {
+            Ernie55Session s0_off(model), s1_off(model), s2_off(model), s3_off(model);
+            Ernie55Session s0_on(model), s1_on(model), s2_on(model), s3_on(model);
+            const std::array<PrefillLane, 4> lanes_off{{
+                {&s0_off, t0, true},
+                {&s1_off, t1, true},
+                {&s2_off, t2, true},
+                {&s3_off, t3, true},
+            }};
+            const std::array<PrefillLane, 4> lanes_on{{
+                {&s0_on, t0, true},
+                {&s1_on, t1, true},
+                {&s2_on, t2, true},
+                {&s3_on, t3, true},
+            }};
+
+            Array logits_off(0.0f);
+            uint64_t lm_off = 0;
+            {
+                ScopedEnv off("VESPERFORGE_ERNIE55_PRUNE_PREFILL_READOUT", "0");
+                const uint64_t l0 = ernie55_prefill_lm_head_dispatches();
+                logits_off = forward_prefill_cohort(model, lanes_off, vf::precision::exact, false, exact_prefill);
+                mx::eval(logits_off);
+                lm_off = ernie55_prefill_lm_head_dispatches() - l0;
+            }
+            Array logits_on(0.0f);
+            uint64_t lm_on = 0;
+            uint64_t pruned_rows = 0;
+            {
+                ScopedEnv on("VESPERFORGE_ERNIE55_PRUNE_PREFILL_READOUT", "1");
+                const uint64_t l0 = ernie55_prefill_lm_head_dispatches();
+                const uint64_t p0 = ernie55_prefill_readout_pruned_rows();
+                logits_on = forward_prefill_cohort(model, lanes_on, vf::precision::exact, false, exact_prefill);
+                mx::eval(logits_on);
+                lm_on = ernie55_prefill_lm_head_dispatches() - l0;
+                pruned_rows = ernie55_prefill_readout_pruned_rows() - p0;
+            }
+            check(memcmp_equal(logits_on, logits_off),
+                  "W=4 heterogeneous prefill readout pruning must be 0-ULP bit-identical");
+            check(s0_on.position() == 512 && s1_on.position() == 1536 &&
+                  s2_on.position() == 1024 && s3_on.position() == 2048,
+                  "W=4 heterogeneous prefill must advance all session positions");
+            check(lm_off == 8u && lm_on == 4u && pruned_rows == 16u,
+                  "W=4 heterogeneous prefill must skip lm_head on all 4 intermediate chunks and prune 16 rows");
+        }
+
+        // All want_readout=false must skip lm_head on every chunk (0 dispatches).
+        {
+            Ernie55Session s0(model), s1(model), s2(model), s3(model);
+            const std::array<PrefillLane, 4> lanes{{
+                {&s0, t0, false},
+                {&s1, t1, false},
+                {&s2, t2, false},
+                {&s3, t3, false},
+            }};
+            ScopedEnv on("VESPERFORGE_ERNIE55_PRUNE_PREFILL_READOUT", "1");
+            const uint64_t l0 = ernie55_prefill_lm_head_dispatches();
+            Array out = forward_prefill_cohort(model, lanes, vf::precision::exact, false, false);
+            mx::eval(out);
+            check(out.shape(0) == 0 && ernie55_prefill_lm_head_dispatches() == l0,
+                  "want_readout=false cohort must dispatch 0 lm_head evaluations");
+        }
+    }
+
+    // 4. Full production size peak memory hard assertion: peak_on + 60 MiB <= peak_off.
+    {
+        constexpr int o_groups = 8;
+        constexpr int g_out = 1024;
+        constexpr int g_in = 4096;
+        constexpr int seq = 1024;
+        const int total_out = o_groups * g_out;
+
+        const Array w_u8 = make_fp8_bytes({total_out, g_in}, 9851u);
+        const Array scales = make_fp8_scales({total_out / 128, g_in / 128}, 9852u, 0.02f);
+        const Array x = make_bf16({seq, o_groups, g_in}, 9853u, 0.5f);
+        mx::eval(w_u8, scales, x);
+        const LinearWeight stacked = LinearWeight::make_fp8_block(w_u8, scales);
+        std::vector<LinearWeight> groups;
+        groups.reserve(o_groups);
+        for (int g = 0; g < o_groups; ++g) {
+            groups.push_back(vf::bailing::fp8_part_view(stacked, g * g_out, (g + 1) * g_out));
+        }
+        for (auto& g : groups) mx::eval(g.weight, g.scales);
+        mx::synchronize();
+
+        auto measure_peak = [&](const char* env_val) -> size_t {
+            ScopedEnv env("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT", env_val);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                Array out = detail::grouped_o_proj_3d(x, stacked, groups, o_groups, g_out, g_in, false);
+                mx::eval(out);
+                mx::synchronize();
+            }
+            const size_t peak = mx::get_peak_memory();
+            mx::clear_cache();
+            return peak;
+        };
+
+        const size_t peak_off = measure_peak("0");
+        const size_t peak_on = measure_peak("1");
+        check(peak_on + 60u * 1024u * 1024u <= peak_off,
+              "stacked o_proj FP8 dequant must reduce full-size peak memory by at least 60 MiB");
+    }
+
+    std::cout << "PASS stacked o_proj FP8 dequant (-64 MiB Peak) and prefill readout pruning mechanical gates\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2661,6 +3109,7 @@ int main() {
     test_latent_moe_wsum_fused_bf16_and_rms_norm();
     test_mhc_decode_proj_and_rinv_sinkhorn();
     test_moe_route_no_raw_and_fast_sort_mechanical_gates();
+    test_stacked_o_dequant_and_prefill_readout_pruning();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

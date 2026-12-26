@@ -158,6 +158,7 @@ void Ernie55Model::finish_weights() {
 
     std::optional<Array> prewarm_mla_uk;
     std::optional<Array> prewarm_mla_uv;
+    bool prewarm_fp8_o_dequant = false;
     for (size_t l = 0; l < layers.size(); ++l) {
         const auto prefix = "model.layers." + std::to_string(l) + ".";
         const auto attn = prefix + "self_attn.";
@@ -191,6 +192,9 @@ void Ernie55Model::finish_weights() {
                                         std::array{&w->compressor_linear_wkv, &w->compressor_linear_wgate});
             w->linear_o_group_proj.weight = mx::contiguous(w->linear_o_group_proj.weight);
             w->linear_o_group_proj.scales = mx::contiguous(w->linear_o_group_proj.scales);
+            if (w->linear_o_group_proj.format == WeightFormat::fp8_block_128) {
+                prewarm_fp8_o_dequant = true;
+            }
             const auto& groups = w->o_group_weights(attention_configs[l]);
             std::vector<Array> group_views{w->linear_o_group_proj.weight, w->linear_o_group_proj.scales};
             group_views.reserve(2 + groups.size() * 2);
@@ -309,6 +313,14 @@ void Ernie55Model::finish_weights() {
     for (auto& block : layers) {
         block.attention_mix.mapping_proj = Array(0.0f);
         block.mlp_mix.mapping_proj = Array(0.0f);
+    }
+    if (prewarm_fp8_o_dequant && mx::default_device() == mx::Device::gpu) {
+        const PauseStackedODequantDispatchCounter pause_o_dequant;
+        Array pw_w = mx::zeros({128, 1024}, mx::uint8);
+        Array pw_s = mx::ones({1, 8}, mx::float32);
+        mx::eval(pw_w, pw_s);
+        Array pw_out = vf::bailing::dequantize_fp8_block_128_bf16_metal(pw_w, pw_s);
+        mx::eval(pw_out);
     }
     if (prewarm_mla_uk && prewarm_mla_uv && mx::default_device() == mx::Device::gpu) {
         const PauseMlaAbsorbRowsDispatchCounter pause_absorb;
@@ -435,7 +447,8 @@ Array join(const std::vector<Array>& rows) {
 
 Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, bool full_logits,
                 bool exact_prefill, bool draft_exact_lanes, bool defer_dspark_commit = false,
-                Array* verify_capture = nullptr, std::span<const size_t> remaining_after = {}) {
+                Array* verify_capture = nullptr, std::span<const size_t> remaining_after = {},
+                bool prune_readout = false) {
     const auto& cfg = model.config;
     std::vector<int32_t> tokens;
     std::vector<int> offsets{0};
@@ -580,12 +593,38 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         }
     }
 
+    const bool head_exact = exact_lanes || !full_logits;
     if (!full_logits) {
         std::vector<int> last;
-        for (size_t i = 1; i < offsets.size(); ++i) last.push_back(offsets[i] - 1);
+        last.reserve(lanes.size());
+        if (prune_readout) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const size_t rem_i = (i < remaining_after.size()) ? remaining_after[i] : 0u;
+                if (rem_i == 0u && lanes[i].want_readout) {
+                    last.push_back(offsets[i + 1] - 1);
+                }
+            }
+            if (last.size() < lanes.size()) {
+                detail::prefill_readout_pruned_rows.fetch_add(
+                    static_cast<uint64_t>(lanes.size() - last.size()),
+                    std::memory_order_relaxed);
+            }
+            if (last.empty()) {
+                for (const auto& lane : lanes) {
+                    lane.session->position_ += static_cast<int>(lane.tokens.size());
+                }
+                return mx::zeros({0, model.config.vocab_size}, mx::float32);
+            }
+            if (!head_exact && last.size() < lanes.size()) {
+                last.clear();
+                for (size_t i = 1; i < offsets.size(); ++i) last.push_back(offsets[i] - 1);
+            }
+        } else {
+            for (size_t i = 1; i < offsets.size(); ++i) last.push_back(offsets[i] - 1);
+        }
         x = mx::take(x, Array(last.data(), {static_cast<int>(last.size())}, mx::int32), 0);
     }
-    const bool head_exact = exact_lanes || !full_logits;
+    detail::prefill_lm_head_dispatches.fetch_add(1, std::memory_order_relaxed);
     const auto h = mhc_contract_norm(x, model.contract, model.norm, cfg, std::nullopt, head_exact);
     const auto logits = multimax_apply(ernie55_linear(h, model.lm_head, head_exact, mx::float32),
                                        model.multimax);
@@ -616,6 +655,7 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
     }
     constexpr size_t chunk_rows = 1024;
     const size_t per_lane = chunk_rows / lanes.size();
+    const bool prune_readout = !full_logits && ernie55_prune_prefill_readout_enabled();
     std::vector<std::vector<Array>> outputs(lanes.size());
     for (const auto& lane : lanes) lane.session->capture.reset();
     for (size_t offset = 0;; offset += per_lane) {
@@ -634,19 +674,23 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
             remaining_after.push_back(rem);
         }
         const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes,
-                                      false, nullptr, remaining_after);
+                                      false, nullptr, remaining_after, prune_readout);
         int start = 0;
         std::vector<Array> roots;
         for (size_t i = 0; i < chunk.size(); ++i) {
             const int count = full_logits ? static_cast<int>(chunk[i].tokens.size()) : 1;
             const auto lane_index = active[i];
-            if (full_logits || (lanes[lane_index].want_readout &&
-                                offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size())) {
+            const bool emit = full_logits ||
+                              (lanes[lane_index].want_readout &&
+                               offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size());
+            if (emit) {
                 auto scores = mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
                 outputs[lane_index].push_back(scores);
                 roots.push_back(scores);
             }
-            start += count;
+            if (!prune_readout || emit) {
+                start += count;
+            }
             chunk[i].session->collect_roots(roots);
         }
         if (!more) {

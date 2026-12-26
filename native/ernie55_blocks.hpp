@@ -2143,6 +2143,52 @@ inline Array latent_moe_forward(const Array& x,
     return total.dtype() == x.dtype() ? total : mx::astype(total, x.dtype());
 }
 
+// Control for A/B stock per-group FP8 dequantization + mx::stack in HCA grouped_o_proj_3d.
+// Default enabled; set VESPERFORGE_ERNIE55_STACKED_O_DEQUANT=0 to restore stock path.
+inline bool ernie55_stacked_o_dequant_enabled() noexcept {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_STACKED_O_DEQUANT");
+    return !env || std::string_view(env) != "0";
+}
+
+// Control for A/B readout pruning in ERNIE 5.5 prefill run_chunk.
+// Default enabled; set VESPERFORGE_ERNIE55_PRUNE_PREFILL_READOUT=0 to restore stock path.
+inline bool ernie55_prune_prefill_readout_enabled() noexcept {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_PRUNE_PREFILL_READOUT");
+    return !env || std::string_view(env) != "0";
+}
+
+namespace detail {
+
+inline std::atomic<uint64_t> stacked_o_dequant_dispatches{0};
+inline std::atomic<int> stacked_o_dequant_counter_paused{0};
+inline std::atomic<uint64_t> prefill_readout_pruned_rows{0};
+inline std::atomic<uint64_t> prefill_lm_head_dispatches{0};
+
+}  // namespace detail
+
+struct PauseStackedODequantDispatchCounter {
+    PauseStackedODequantDispatchCounter() noexcept {
+        detail::stacked_o_dequant_counter_paused.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~PauseStackedODequantDispatchCounter() noexcept {
+        detail::stacked_o_dequant_counter_paused.fetch_sub(1, std::memory_order_relaxed);
+    }
+    PauseStackedODequantDispatchCounter(const PauseStackedODequantDispatchCounter&) = delete;
+    PauseStackedODequantDispatchCounter& operator=(const PauseStackedODequantDispatchCounter&) = delete;
+};
+
+inline uint64_t ernie55_stacked_o_dequant_dispatches() noexcept {
+    return detail::stacked_o_dequant_dispatches.load(std::memory_order_relaxed);
+}
+
+inline uint64_t ernie55_prefill_readout_pruned_rows() noexcept {
+    return detail::prefill_readout_pruned_rows.load(std::memory_order_relaxed);
+}
+
+inline uint64_t ernie55_prefill_lm_head_dispatches() noexcept {
+    return detail::prefill_lm_head_dispatches.load(std::memory_order_relaxed);
+}
+
 namespace detail {
 
 // Single-launch grid.z=o_groups FP8 projection from contiguous checkpoint buffers.
@@ -2166,13 +2212,28 @@ inline Array grouped_o_proj_3d(const Array& o_mixed,
     Array xc = mx::contiguous(o_mixed);
     if (!exact_lanes && seq >= 16 &&
         size_t(o_groups) * size_t(g_out) * size_t(g_in) * sizeof(uint16_t) <= vf::bailing::fp8_prefill_budget) {
-        std::vector<Array> w_deq;
-        w_deq.reserve(static_cast<size_t>(o_groups));
-        for (int g = 0; g < o_groups; ++g) {
-            w_deq.push_back(vf::bailing::dequantize_fp8_block_128_bf16_metal(
-                groups[static_cast<size_t>(g)].weight, groups[static_cast<size_t>(g)].scales));
+        Array w3(0.0f);
+        const int expected_kb = (g_in + kFp8BlockSize - 1) / kFp8BlockSize;
+        if (ernie55_stacked_o_dequant_enabled() &&
+            stacked.weight.ndim() == 2 && stacked.weight.shape(0) == total_out &&
+            stacked.weight.shape(1) == g_in && stacked.scales.ndim() == 2 &&
+            stacked.scales.shape(0) == total_out / kFp8BlockSize &&
+            stacked.scales.shape(1) == expected_kb) {
+            if (stacked_o_dequant_counter_paused.load(std::memory_order_relaxed) == 0) {
+                stacked_o_dequant_dispatches.fetch_add(1, std::memory_order_relaxed);
+            }
+            Array w_flat = vf::bailing::dequantize_fp8_block_128_bf16_metal(
+                stacked.weight, stacked.scales);
+            w3 = mx::transpose(mx::reshape(w_flat, {o_groups, g_out, g_in}), {0, 2, 1});
+        } else {
+            std::vector<Array> w_deq;
+            w_deq.reserve(static_cast<size_t>(o_groups));
+            for (int g = 0; g < o_groups; ++g) {
+                w_deq.push_back(vf::bailing::dequantize_fp8_block_128_bf16_metal(
+                    groups[static_cast<size_t>(g)].weight, groups[static_cast<size_t>(g)].scales));
+            }
+            w3 = mx::transpose(mx::stack(w_deq, 0), {0, 2, 1});
         }
-        Array w3 = mx::transpose(mx::stack(w_deq, 0), {0, 2, 1});
         Array x3 = mx::transpose(mx::reshape(mx::astype(xc, mx::bfloat16), {seq, o_groups, g_in}), {1, 0, 2});
         return mx::reshape(mx::transpose(mx::matmul(x3, w3), {1, 0, 2}), {seq, total_out});
     }
