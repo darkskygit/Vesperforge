@@ -2,8 +2,11 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 namespace vf::ernie55 {
 
@@ -240,6 +243,12 @@ inline constexpr auto kNax = R"metal(
 #endif
 )metal";
 
+// Set VESPERFORGE_ERNIE55_PREFILL_DEDUP=0 to disable upfront contiguous deduplication.
+inline bool prefill_dedup_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_PREFILL_DEDUP");
+    return !(env && std::string_view(env) == "0");
+}
+
 template<class Pool>
 inline Array run(const Array& q, const Array& rope, const Array& sink, const Array& swa,
                  const Array& selected, const Pool& pool, int start, int ratio,
@@ -257,17 +266,33 @@ inline Array run(const Array& q, const Array& rope, const Array& sink, const Arr
         for (int i = 0; i < kPageBindings; ++i) names.push_back("p" + std::to_string(i));
         return vf::metal_kernel("ernie_prefill_nax", names, {"out"}, std::string(kGeometry) + kNax, kHeader);
     }();
-    Array state = mx::zeros({1}, mx::float32);
+    const bool dedup = prefill_dedup_enabled();
+    const Array dummy_bf16 = mx::zeros({8}, mx::bfloat16);
+    const Array dummy_i32 = mx::zeros({8}, mx::int32);
+    const Array q_in = dedup ? (vf::is_known_row_contiguous(q) ? q : mx::contiguous(q)) : q;
+    const Array rope_in = dedup
+        ? (mla ? (vf::is_known_row_contiguous(rope) ? rope : mx::contiguous(rope)) : dummy_bf16)
+        : rope;
+    const Array swa_in = dedup
+        ? (!mla ? (vf::is_known_row_contiguous(swa) ? swa : mx::contiguous(swa)) : dummy_bf16)
+        : swa;
+    const Array selected_in = dedup
+        ? ((mla && selection_width > 0)
+               ? (vf::is_known_row_contiguous(selected) ? selected : mx::contiguous(selected))
+               : dummy_i32)
+        : selected;
+    const Array page_dummy = dedup ? dummy_bf16 : q;
+    Array state = mx::zeros({8}, mx::float32);
     for (int b = 0; b < num_batches; ++b) {
         const bool last = b + 1 == num_batches;
         const int first = b * batch_rows;
         const int end = std::min(first + batch_rows, total);
         const int32_t dims[] = {heads, start, page_rows, first, end, selection_width, ratio,
                                 window, base, ring, std::bit_cast<int32_t>(scale)};
-        std::vector<Array> args{q, rope, sink_f32, swa, selected, Array(dims, {11}, mx::int32), state};
+        std::vector<Array> args{q_in, rope_in, sink_f32, swa_in, selected_in, Array(dims, {11}, mx::int32), state};
         for (int i = 0; i < kPageBindings; ++i) {
             const int page = b * kPageBindings + i;
-            args.push_back(page * page_rows < end ? pool.page_ptr(page)->rows : q);
+            args.push_back(page * page_rows < end ? pool.page_ptr(page)->rows : page_dummy);
         }
         const auto dtype = last ? mx::bfloat16 : mx::float32;
         state = kernel(

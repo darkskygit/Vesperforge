@@ -475,6 +475,109 @@ void hca_compressor_fused_parity() {
     std::printf("HCA compressor fused parity, special values, and negative fallbacks passed\n");
 }
 
+void prefill_dedup_parity_and_peak() {
+    auto make_4b_slice_3d = [](int d0, int d1, int d2, uint64_t seed) -> array {
+        const size_t n = static_cast<size_t>(d0) * static_cast<size_t>(d1) * static_cast<size_t>(d2);
+        array flat = random({static_cast<int>(n + 4)}, seed);
+        mx::eval(flat);
+        array sl = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(n + 2)}), {d0, d1, d2});
+        mx::eval(sl);
+        if (!sl.flags().row_contiguous || sl.offset() != 4u ||
+            (reinterpret_cast<uintptr_t>(sl.data<uint8_t>()) % 16u) != 4u) {
+            throw std::runtime_error("4B slice must be row_contiguous with offset()==4u and %16u==4u");
+        }
+        return sl;
+    };
+
+    // 1. Non-contiguous lazy transpose q_abs parity (1-page and 16-page multi-batch) + peak drop.
+    {
+        auto c1 = make_case(true, 256, 0, 512, 0, 64);
+        array q_hm = random({64, 256, 512}, 501);
+        mx::eval(q_hm);
+        auto run_case = [&](bool dedup, size_t* peak_out) -> array {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_DEDUP", dedup ? "1" : "0");
+            if (peak_out) {
+                mx::synchronize();
+                mx::clear_cache();
+                mx::reset_peak_memory();
+            }
+            array q_lazy = mx::transpose(q_hm, {1, 0, 2});
+            c1.q = q_lazy;
+            array out = candidate(c1);
+            mx::eval(out);
+            mx::synchronize();
+            if (peak_out) *peak_out = mx::get_peak_memory();
+            return out;
+        };
+        array ref = run_case(false, nullptr);
+        array got = run_case(true, nullptr);
+        if (!bitwise_equal(ref, got)) {
+            throw std::runtime_error("MLA prefill dedup 1-page 0-ULP mismatch");
+        }
+        ref = array(0.0f);
+        got = array(0.0f);
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_before = mx::get_active_memory();
+        size_t peak_off = 0, peak_on = 0;
+        { array o = run_case(false, &peak_off); (void)o; }
+        { array o = run_case(true, &peak_on); (void)o; }
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_after = mx::get_active_memory();
+        if (active_after != active_before) {
+            throw std::runtime_error("MLA prefill dedup leaked active memory");
+        }
+        // 15 redundant copies of [256, 64, 512] bf16 = 240 MiB saved; assert >= 128 MiB.
+        if (peak_on + (128ull << 20) > peak_off) {
+            throw std::runtime_error("MLA prefill dedup did not save expected >= 128 MiB peak");
+        }
+    }
+
+    // 2. Multi-batch (16 pages -> 2 batches) non-contiguous lazy transpose q_abs 0-ULP.
+    {
+        auto c2 = make_case(true, 33, 15 * 64 - 1, 64, 137, 64);
+        array q_hm = random({64, 33, 512}, 502);
+        mx::eval(q_hm);
+        array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_DEDUP", "0");
+            c2.q = mx::transpose(q_hm, {1, 0, 2});
+            ref = candidate(c2);
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_DEDUP", "1");
+            c2.q = mx::transpose(q_hm, {1, 0, 2});
+            got = candidate(c2);
+        }
+        if (!bitwise_equal(ref, got)) {
+            throw std::runtime_error("MLA prefill dedup multi-batch 0-ULP mismatch");
+        }
+    }
+
+    // 3. HCA non-contiguous lazy transpose + 4B-sliced MLA/HCA 0-ULP.
+    for (bool mla : {false, true}) {
+        auto c = make_case(mla, 32, mla ? 127 : 128 * 4 - 15, 64, mla ? 137 : 0, 64);
+        c.q = make_4b_slice_3d(32, 64, 512, mla ? 503 : 504);
+        if (mla) {
+            c.rope = make_4b_slice_3d(32, 64, 64, 505);
+        }
+        array ref(0.0f), got(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_DEDUP", "0");
+            ref = candidate(c);
+        }
+        {
+            ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_DEDUP", "1");
+            got = candidate(c);
+        }
+        if (!bitwise_equal(ref, got)) {
+            throw std::runtime_error("4B-sliced prefill dedup 0-ULP mismatch");
+        }
+    }
+    std::printf("Prefill dedup 0-ULP, 4B-slice, and peak savings passed\n");
+}
+
 } // namespace
 
 int main() {
@@ -496,6 +599,7 @@ int main() {
         poisoned_tails();
         empty_attention_and_negative_infinity_sink();
         hca_compressor_fused_parity();
+        prefill_dedup_parity_and_peak();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

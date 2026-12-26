@@ -2093,15 +2093,17 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
                                           int rope_offset = 0,
                                           int rope_dim = 0,
                                           bool interleaved = true,
-                                          bool inverse = true) {
+                                          bool inverse = true,
+                                          bool head_major = false) {
     if (inv_freqs != nullptr && positions != nullptr && rope_dim < 0) {
         throw std::invalid_argument("invalid RoPE slice bounds");
     }
-    if (o.ndim() == 3 && o.shape(0) == 0) {
-        return o;
+    if (o.ndim() == 3 && (head_major ? o.shape(1) == 0 : o.shape(0) == 0)) {
+        return head_major ? mx::transpose(o, {1, 0, 2}) : o;
     }
     auto fallback = [&]() -> Array {
-        Array mixed = apply_vha_postmix(o, u, v);
+        Array o_tm = head_major ? mx::transpose(o, {1, 0, 2}) : o;
+        Array mixed = apply_vha_postmix(o_tm, u, v);
         if (inv_freqs != nullptr && positions != nullptr && rope_dim > 0) {
             return apply_partial_rope_positions(
                 mixed, *inv_freqs, *positions, rope_offset, rope_dim, interleaved, inverse);
@@ -2115,8 +2117,8 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
         o.dtype() != mx::bfloat16) {
         return fallback();
     }
-    const int seq = o.shape(0);
-    const int h = o.shape(1);
+    const int seq = head_major ? o.shape(1) : o.shape(0);
+    const int h = head_major ? o.shape(0) : o.shape(1);
     const int d = o.shape(2);
     const int r = u.shape(1);
     if (seq <= 0 || h != 64 || d < 16 || (d % 16) != 0 ||
@@ -2140,7 +2142,7 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
         }
     }
 
-    Array oc = mx::contiguous(o);
+    Array oc = vf::is_known_row_contiguous(o) ? o : mx::contiguous(o);
     Array uc = mx::contiguous(u.dtype() == mx::float32 ? u : mx::astype(u, mx::float32));
     Array vc = mx::contiguous(v.dtype() == mx::float32 ? v : mx::astype(v, mx::float32));
 
@@ -2156,6 +2158,8 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
 
+        const bool head_major = params[3] != 0;
+        const size_t lane_seq = size_t(params[4]);
         const size_t t_base = t * 64u * size_t(D_DIM);
         threadgroup ushort tile[64][16];
 
@@ -2163,8 +2167,11 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
         const uint load_vec = tid & 3u;
         for (uint rb = 0u; rb < 64u; rb += 16u) {
             const uint hr = rb + load_row_base;
+            const size_t src_off = head_major
+                ? (size_t(hr) * lane_seq + t) * size_t(D_DIM)
+                : t_base + size_t(hr) * size_t(D_DIM);
             const device packed_ushort4* src = reinterpret_cast<const device packed_ushort4*>(
-                o + t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u);
+                o + src_off + size_t(d_base) + size_t(load_vec) * 4u);
             const ushort4 w = ushort4(*src);
             tile[hr][load_vec * 4u + 0u] = w.x;
             tile[hr][load_vec * 4u + 1u] = w.y;
@@ -2245,13 +2252,27 @@ inline Array apply_vha_coalesced_opt_rope(const Array& o,
         }
         )metal", "", true);
 
-    Array dummy_f = mx::zeros({1}, mx::float32);
-    Array dummy_i = mx::zeros({1}, mx::int32);
-    const Array pos_arr = fuse_rope ? detail::make_int32_array(positions->data(), {seq}) : dummy_i;
-    const int32_t pvals[3] = {rope_offset, rope_dim, inverse ? 1 : 0};
+    Array dummy_f = mx::zeros({8}, mx::float32);
+    Array dummy_i = mx::zeros({8}, mx::int32);
+    Array pos_arr = dummy_i;
+    if (fuse_rope) {
+        if (seq >= 8) {
+            pos_arr = detail::make_int32_array(positions->data(), {seq});
+        } else {
+            int32_t padded[8] = {};
+            for (int i = 0; i < seq; ++i) {
+                padded[i] = static_cast<int32_t>((*positions)[static_cast<size_t>(i)]);
+            }
+            pos_arr = detail::make_int32_array(padded, {8});
+        }
+    }
+    const int32_t pvals[8] = {
+        rope_offset, rope_dim, inverse ? 1 : 0,
+        head_major ? 1 : 0, seq, 0, 0, 0
+    };
     Array out = kernel(
         {oc, uc, vc, fuse_rope ? mx::contiguous(*inv_freqs) : dummy_f, pos_arr,
-         detail::make_int32_array(pvals, {3})},
+         detail::make_int32_array(pvals, {8})},
         {{seq, h, d}}, {mx::bfloat16},
         {(d / 16) * 64, seq, 1}, {64, 1, 1},
         {{"D_DIM", d}, {"R_DIM", r}, {"FUSE_ROPE", fuse_rope}},
@@ -2293,7 +2314,8 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
                                                 int rope_offset = 0,
                                                 int rope_dim = 0,
                                                 bool interleaved = true,
-                                                bool inverse = true) {
+                                                bool inverse = true,
+                                                bool head_major = false) {
     if (inv_freqs != nullptr && positions != nullptr && rope_dim < 0) {
         throw std::invalid_argument("invalid RoPE slice bounds");
     }
@@ -2301,9 +2323,14 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
         return mx::zeros({0, u.ndim() == 2 ? u.shape(0) : 0, 0}, mx::bfloat16);
     }
     auto fallback = [&]() -> Array {
+        if (head_major) {
+            Array cat = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 1);
+            return apply_vha_coalesced_opt_rope(
+                cat, u, v, inv_freqs, positions, rope_offset, rope_dim, interleaved, inverse, true);
+        }
         Array cat = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
         return apply_vha_coalesced_opt_rope(
-            cat, u, v, inv_freqs, positions, rope_offset, rope_dim, interleaved, inverse);
+            cat, u, v, inv_freqs, positions, rope_offset, rope_dim, interleaved, inverse, false);
     };
     const int width = static_cast<int>(lane_outs.size());
     const bool fuse_rope = (inv_freqs != nullptr && positions != nullptr && rope_dim > 0);
@@ -2324,8 +2351,10 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
     int32_t lane_ends[4] = {0, 0, 0, 0};
     for (int i = 0; i < width; ++i) {
         const Array& o = lane_outs[static_cast<size_t>(i)];
+        const int lane_rows = o.ndim() == 3 ? (head_major ? o.shape(1) : o.shape(0)) : 0;
+        const int lane_h = o.ndim() == 3 ? (head_major ? o.shape(0) : o.shape(1)) : 0;
         if (o.ndim() != 3 || o.dtype() != mx::bfloat16 ||
-            o.shape(0) <= 0 || o.shape(1) != h ||
+            lane_rows <= 0 || lane_h != h ||
             o.shape(2) < 16 || (o.shape(2) % 16) != 0) {
             return fallback();
         }
@@ -2334,10 +2363,10 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
         } else if (o.shape(2) != d) {
             return fallback();
         }
-        if (seq > INT32_MAX - o.shape(0)) {
+        if (seq > INT32_MAX - lane_rows) {
             return fallback();
         }
-        seq += o.shape(0);
+        seq += lane_rows;
         lane_ends[i] = static_cast<int32_t>(seq);
     }
     for (int i = width; i < 4; ++i) {
@@ -2362,7 +2391,7 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
     }
 
     auto make_lane_input = [](const Array& a) -> Array {
-        return a.flags().row_contiguous ? a : mx::contiguous(a);
+        return vf::is_known_row_contiguous(a) ? a : mx::contiguous(a);
     };
     Array o0 = make_lane_input(lane_outs[0]);
     Array o1 = make_lane_input(lane_outs[1]);
@@ -2386,20 +2415,27 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
         const size_t e0 = size_t(params[3]);
         const size_t e1 = size_t(params[4]);
         const size_t e2 = size_t(params[5]);
+        const size_t e3 = size_t(params[6]);
+        const bool head_major = params[7] != 0;
         const device bfloat* o_src;
         size_t local_t;
+        size_t lane_seq;
         if (t < e0) {
             o_src = o0;
             local_t = t;
+            lane_seq = e0;
         } else if (t < e1) {
             o_src = o1;
             local_t = t - e0;
+            lane_seq = e1 - e0;
         } else if (t < e2) {
             o_src = o2;
             local_t = t - e1;
+            lane_seq = e2 - e1;
         } else {
             o_src = o3;
             local_t = t - e2;
+            lane_seq = e3 - e2;
         }
 
         const size_t src_t_base = local_t * 64u * size_t(D_DIM);
@@ -2411,8 +2447,11 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
         const uint load_vec = tid & 3u;
         for (uint rb = 0u; rb < 64u; rb += 16u) {
             const uint hr = rb + load_row_base;
+            const size_t src_off = head_major
+                ? (size_t(hr) * lane_seq + local_t) * size_t(D_DIM)
+                : src_t_base + size_t(hr) * size_t(D_DIM);
             const device packed_ushort4* src = reinterpret_cast<const device packed_ushort4*>(
-                o_src + src_t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u);
+                o_src + src_off + size_t(d_base) + size_t(load_vec) * 4u);
             const ushort4 w = ushort4(*src);
             tile[hr][load_vec * 4u + 0u] = w.x;
             tile[hr][load_vec * 4u + 1u] = w.y;
@@ -2511,7 +2550,7 @@ inline Array apply_vha_coalesced_opt_rope_lanes(const std::vector<Array>& lane_o
     }
     const int32_t pvals[8] = {
         rope_offset, rope_dim, inverse ? 1 : 0,
-        lane_ends[0], lane_ends[1], lane_ends[2], lane_ends[3], width
+        lane_ends[0], lane_ends[1], lane_ends[2], lane_ends[3], head_major ? 1 : 0
     };
     Array out = kernel(
         {o0, o1, o2, o3, uc, vc, fuse_rope ? mx::contiguous(*inv_freqs) : dummy_f, pos_arr,
@@ -5253,6 +5292,59 @@ inline bool qualified_uv_lanes(int total_rows) {
     return ok;
 }
 
+inline bool qualified_uv_head_major_lanes() {
+    static thread_local std::optional<bool> cached;
+    if (cached.has_value()) {
+        return *cached;
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        constexpr int probe_heads = 64;
+        constexpr int r0 = 32;
+        constexpr int r1 = 64;
+        constexpr uint32_t seed = 0x653536a7u;
+        Array x0 = mx::astype(
+            mx::random::normal({r0, probe_heads, 512}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(seed)),
+            mx::bfloat16);
+        Array x1 = mx::astype(
+            mx::random::normal({r1, probe_heads, 512}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(seed + 17u)),
+            mx::bfloat16);
+        Array w_bf = mx::astype(
+            mx::random::normal({probe_heads, 512, 256}, mx::float32, 0.0f, 0.125f,
+                               mx::random::key(seed + 100u)),
+            mx::bfloat16);
+        Array x_cat = mx::concatenate({x0, x1}, 0);
+        Array ref = mx::matmul(mx::transpose(x_cat, {1, 0, 2}), w_bf);
+        Array y0 = mx::matmul(mx::transpose(x0, {1, 0, 2}), w_bf);
+        Array y1 = mx::matmul(mx::transpose(x1, {1, 0, 2}), w_bf);
+        Array got = mx::concatenate({y0, y1}, 1);
+        Array ref_c = mx::contiguous(ref);
+        Array got_c = mx::contiguous(got);
+        mx::eval(ref_c, got_c);
+        mx::synchronize(stream);
+        ok = ref_c.shape() == got_c.shape() && ref_c.nbytes() == got_c.nbytes() &&
+             std::memcmp(ref_c.data<uint8_t>(), got_c.data<uint8_t>(), ref_c.nbytes()) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    cached = ok;
+    return ok;
+}
+
 }  // namespace mla_absorb_detail
 
 // Multi-row (R in 2..32) single-read FP32 MLA key absorption with direct BF16 I/O:
@@ -5463,19 +5555,79 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
             start_positions[static_cast<size_t>(lane)], exact_lanes));
         begin = end;
     }
-    Array o_exp(0.0f);
-    if (exact_lanes && lane_lats.size() >= 2 && lane_lats.size() <= 4) {
-        if (auto fast = mla_absorb_uv_rows_lanes(lane_lats, w_uv_t)) {
-            o_exp = std::move(*fast);
+    Array o_mixed(0.0f);
+    bool mixed_done = false;
+    if (!exact_lanes &&
+        vha_lanes_enabled() &&
+        ernie55_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        w_uv_t.ndim() == 3 &&
+        w_uv_t.shape(0) == 64 &&
+        w_uv_t.shape(1) == 512 &&
+        w_uv_t.shape(2) == 256 &&
+        w.vha_postmix_U.ndim() == 2 &&
+        w.vha_postmix_V.ndim() == 2 &&
+        w.vha_postmix_U.shape(0) == 64 &&
+        w.vha_postmix_V.shape(0) == 64) {
+        if (lane_lats.size() == 1 &&
+            lane_lats[0].ndim() == 3 &&
+            lane_lats[0].shape(0) >= 16 &&
+            lane_lats[0].shape(1) == 64 &&
+            lane_lats[0].shape(2) == 512) {
+            Array w_uv_bf = w_uv_t.dtype() == mx::bfloat16
+                ? w_uv_t
+                : mx::astype(w_uv_t, mx::bfloat16);
+            Array lat_bf = lane_lats[0].dtype() == mx::bfloat16
+                ? lane_lats[0]
+                : mx::astype(lane_lats[0], mx::bfloat16);
+            Array y_h = mx::matmul(mx::transpose(lat_bf, {1, 0, 2}), w_uv_bf);
+            o_mixed = apply_vha_coalesced_opt_rope(
+                y_h, w.vha_postmix_U, w.vha_postmix_V,
+                nullptr, nullptr, 0, 0, true, true, /*head_major=*/true);
+            mixed_done = true;
+        } else if (lane_lats.size() >= 2 && lane_lats.size() <= 4) {
+            bool all_ready = true;
+            for (const Array& lat : lane_lats) {
+                if (lat.ndim() != 3 || lat.shape(0) < 32 ||
+                    lat.shape(1) != 64 || lat.shape(2) != 512) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready && mla_absorb_detail::qualified_uv_head_major_lanes()) {
+                Array w_uv_bf = w_uv_t.dtype() == mx::bfloat16
+                    ? w_uv_t
+                    : mx::astype(w_uv_t, mx::bfloat16);
+                std::vector<Array> lane_hm;
+                lane_hm.reserve(lane_lats.size());
+                for (const Array& lat : lane_lats) {
+                    Array lat_bf = lat.dtype() == mx::bfloat16
+                        ? lat
+                        : mx::astype(lat, mx::bfloat16);
+                    lane_hm.push_back(mx::matmul(mx::transpose(lat_bf, {1, 0, 2}), w_uv_bf));
+                }
+                o_mixed = apply_vha_coalesced_opt_rope_lanes(
+                    lane_hm, w.vha_postmix_U, w.vha_postmix_V,
+                    nullptr, nullptr, 0, 0, true, true, /*head_major=*/true);
+                mixed_done = true;
+            }
+        }
+    }
+    if (!mixed_done) {
+        Array o_exp(0.0f);
+        if (exact_lanes && lane_lats.size() >= 2 && lane_lats.size() <= 4) {
+            if (auto fast = mla_absorb_uv_rows_lanes(lane_lats, w_uv_t)) {
+                o_exp = std::move(*fast);
+            } else {
+                Array o_lat_all = mx::concatenate(lane_lats, 0);
+                o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+            }
         } else {
-            Array o_lat_all = mx::concatenate(lane_lats, 0);
+            Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
             o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
         }
-    } else {
-        Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
-        o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
+        o_mixed = apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
     }
-    Array o_mixed = apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
     return mla_dsa_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 
