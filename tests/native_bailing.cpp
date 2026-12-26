@@ -5487,6 +5487,136 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
     std::cout << "PASS test_cohort_prefill_mtp_batch_and_ragged_kda_checks\n";
 }
 
+void test_affine_sorted_moe() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    ScopedEnv sorted("VESPERFORGE_BAILING_AFFINE_SORTED_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    ScopedEnv epilogue("VESPERFORGE_BAILING_MOE_FAST_EPILOGUE");
+    ScopedEnv fused_norm("VESPERFORGE_BAILING_MOE_WSUM_NORM_FUSED");
+    ScopedEnv vec("VESPERFORGE_BAILING_MOE_WSUM_VEC");
+    fused.set("1");
+    epilogue.set("1");
+    fused_norm.set("1");
+    std::mt19937 rng(408);
+    constexpr int m = 32, k = 8, d = 128, i = 64, e = 32;
+    Array x = rand_bf16({m, d}, rng, 0.5f);
+    std::array<uint32_t, m * k> routes{};
+    for (int row = 0; row < m; ++row) {
+        for (int lane = 0; lane < k; ++lane) {
+            routes[row * k + lane] = (row * 7 + lane * 3) % e;
+        }
+    }
+    Array ids(routes.data(), {m, k}, mx::uint32);
+    Array weights = rand_f32({m, k}, rng, 0.25f);
+    Array shared = rand_f32({m, d}, rng, 0.25f);
+    for (int bits : {2, 3, 4, 6, 8}) {
+        MoeLayerWeights w;
+        w.gate_bank = quantize_expert_bank_affine(rand_f32({e, i, d}, rng), bits, 64);
+        w.up_bank = quantize_expert_bank_affine(rand_f32({e, i, d}, rng), bits, 64);
+        w.down_bank = quantize_expert_bank_affine(rand_f32({e, d, i}, rng), bits, 64);
+        std::optional<Array> inverse;
+        sorted.set("0");
+        Array stock = moe_expert_project(x, w, ids, 7.0f, false, &inverse);
+        check(!inverse, "ENV=0 must disable sorted affine projection");
+        sorted.set("1");
+        Array exact = moe_expert_project(x, w, ids, 7.0f, true, &inverse);
+        check(!inverse && bits_equal(exact, stock), "exact affine projection must stay at 0 ULP");
+
+        Array projected = moe_expert_project(x, w, ids, 7.0f, false, &inverse);
+        check(inverse.has_value() && inverse->dtype() == mx::uint32 &&
+              inverse->shape() == ids.shape(), "GPU affine prefill must return inverse routes");
+        Array reordered = moe_down_route_order(projected, &*inverse);
+        Array ref = moe_weighted_sum_add(stock, weights, shared);
+        Array got = moe_weighted_sum_add(projected, weights, shared, &*inverse);
+        check(bits_equal(got, moe_weighted_sum_add(reordered, weights, shared)),
+              "sorted affine reduction must match explicit take at 0 ULP");
+        check(mx::all(mx::isfinite(got)).item<bool>() && max_abs_diff(got, ref) < 0.05f &&
+              mx::max(mx::abs(mx::astype(got, mx::float32) - mx::astype(ref, mx::float32)) /
+                      (0.1f + mx::abs(mx::astype(ref, mx::float32)))).item<float>() < 0.15f,
+              "sorted affine prefill must stay finite and close to stock");
+
+        if (bits == 4) {
+            Array small = mx::slice(ids, {0, 0}, {e * 4 / k - 1, k});
+            Array small_x = mx::slice(x, {0, 0}, {small.shape(0), d});
+            (void)moe_expert_project(small_x, w, small, 7.0f, false, &inverse);
+            check(!inverse, "affine batches below four routes per expert must stay unsorted");
+            mx::set_default_device(mx::Device::cpu);
+            Array cpu = moe_expert_project(x, w, ids, 7.0f, false, &inverse);
+            check(!inverse && bits_equal(cpu, moe_expert_project(x, w, ids, 7.0f, true)),
+                  "CPU affine projection must use stock gather");
+            mx::set_default_device(mx::Device::gpu);
+        }
+    }
+
+    // Reverse the routed rows. Slice the inverse at a four-byte offset, and
+    // keep non-finite routes in separate token rows.
+    for (int width : {128, 4096}) {
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint32_t> offset_ids(m * k + 1);
+        for (int j = 0; j < m * k; ++j) offset_ids[j + 1] = m * k - 1 - j;
+        Array padded(offset_ids.data(), {m * k + 1}, mx::uint32);
+        Array inverse = mx::reshape(mx::slice(padded, {1}, {m * k + 1}), {m, k});
+        Array poison = mx::concatenate({mx::full({1, width}, nan, mx::bfloat16),
+                                       mx::full({1, width}, inf, mx::bfloat16),
+                                       mx::full({1, width}, -inf, mx::bfloat16)}, 0);
+        Array data = rand_bf16({m * k - 3, width}, rng, 0.4f);
+        Array ordered = mx::reshape(mx::concatenate({poison, data}, 0), {m, k, width});
+        Array original = moe_down_route_order(ordered, &inverse);
+        Array h = rand_bf16({m, width}, rng);
+        Array norm = mx::ones({width}, mx::bfloat16);
+        for (auto dtype : {mx::float32, mx::bfloat16}) {
+            Array s = mx::astype(rand_f32({m, width}, rng), dtype);
+            for (const char* use_vec : {"0", "1"}) {
+                vec.set(use_vec);
+                auto start = bailing_moe_wsum_add_dispatch_count();
+                Array actual = moe_weighted_sum_add(ordered, weights, s, &inverse);
+                check(bailing_moe_wsum_add_dispatch_count() == start + 1 &&
+                      bits_equal(actual, moe_weighted_sum_add(original, weights, s)),
+                      "scalar and vec4 inverse weighted sum must match explicit take at 0 ULP");
+            }
+            auto start = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+            auto [actual_h, actual_n] = moe_wsum_add_residual_rms_norm(
+                h, ordered, weights, s, norm, 1e-6f, &inverse);
+            check(bailing_moe_wsum_add_res_rms_norm_dispatch_count() == start + 1,
+                  "inverse residual RMSNorm must dispatch the fused kernel");
+            auto [ref_h, ref_n] = moe_wsum_add_residual_rms_norm(h, original, weights, s, norm, 1e-6f);
+            check(bits_equal(actual_h, ref_h) && bits_equal(actual_n, ref_n),
+                  "inverse residual RMSNorm must match explicit take at 0 ULP");
+            check(mx::all(mx::isfinite(mx::slice(actual_n, {0, 0}, {m - 1, width}))).item<bool>(),
+                  "inverse residual RMSNorm must isolate non-finite routes");
+        }
+    }
+
+    Array small = rand_bf16({2, 2, d}, rng);
+    Array small_w = rand_f32({2, 2}, rng);
+    Array small_s = rand_f32({2, d}, rng);
+    Array small_h = rand_bf16({2, d}, rng);
+    Array small_n = mx::ones({d}, mx::bfloat16);
+    Array small_inverse = mx::reshape(mx::arange(3, -1, -1, mx::int32), {2, 2});
+    small_inverse = mx::astype(small_inverse, mx::uint32);
+    Array original = moe_down_route_order(small, &small_inverse);
+    auto reduce = [&](bool gpu) {
+        mx::set_default_device(gpu ? mx::Device::gpu : mx::Device::cpu);
+        auto start = bailing_moe_wsum_add_dispatch_count();
+        auto start_norm = bailing_moe_wsum_add_res_rms_norm_dispatch_count();
+        check(bits_equal(moe_weighted_sum_add(small, small_w, small_s, &small_inverse),
+                         moe_weighted_sum_add(original, small_w, small_s)),
+              "small or CPU inverse weighted sum must match explicit take");
+        auto [ah, an] = moe_wsum_add_residual_rms_norm(
+            small_h, small, small_w, small_s, small_n, 1e-6f, &small_inverse);
+        auto [rh, rn] = moe_wsum_add_residual_rms_norm(small_h, original, small_w, small_s, small_n, 1e-6f);
+        check(bits_equal(ah, rh) && bits_equal(an, rn) &&
+              bailing_moe_wsum_add_dispatch_count() == start &&
+              bailing_moe_wsum_add_res_rms_norm_dispatch_count() == start_norm,
+              "small or CPU inverse inputs must avoid custom device loads");
+    };
+    reduce(true);
+    reduce(false);
+    mx::set_default_device(mx::Device::gpu);
+    std::cout << "PASS test_affine_sorted_moe\n";
+}
+
 void test_moe_wsum_add_residual_rms_norm_0ulp() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cout << "SKIP test_moe_wsum_add_residual_rms_norm_0ulp (no GPU)\n";
@@ -5805,6 +5935,7 @@ int main(int argc, char** argv) {
     test_verify_cohort_hoist_0ulp_and_counts();
     test_cohort_prefill_mtp_batch_and_ragged_kda_checks();
     test_moe_wsum_add_residual_rms_norm_0ulp();
+    test_affine_sorted_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

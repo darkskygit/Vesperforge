@@ -1627,6 +1627,14 @@ struct ExpertBank3D {
 };
 
 // Project through a 3D expert bank for selected expert_ids [M, top_k].
+inline Array affine_expert_gather(const Array& x, const ExpertBank3D& bank,
+                                  const Array& ids, bool sorted_indices = false) {
+    Array x_in = x.dtype() == bank.scales.dtype() ? x : mx::astype(x, bank.scales.dtype());
+    return mx::gather_qmm(x_in, bank.weight, bank.scales, bank.biases,
+                          std::nullopt, ids, true, bank.group_size, bank.bits,
+                          "affine", std::nullopt, sorted_indices);
+}
+
 // x can be [M, K] (broadcast across top_k) or [M, top_k, K] (per-expert input).
 // Returns [M, top_k, out_dim].
 inline Array expert_bank_project(const Array& x, const ExpertBank3D& bank,
@@ -1645,12 +1653,7 @@ inline Array expert_bank_project(const Array& x, const ExpertBank3D& bank,
     Array x_flat = mx::reshape(x_3d, {m_rows * top_k, 1, bank.in_dim});
 
     if (bank.format == WeightFormat::affine) {
-        Array x_in = x_flat.dtype() == bank.scales.dtype()
-            ? x_flat
-            : mx::astype(x_flat, bank.scales.dtype());
-        Array y = mx::gather_qmm(x_in, bank.weight, bank.scales, bank.biases,
-                                 std::nullopt, e_flat, true,
-                                 bank.group_size, bank.bits, "affine");
+        Array y = affine_expert_gather(x_flat, bank, e_flat);
         y = mx::reshape(y, {m_rows, top_k, bank.out_dim});
         return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
     }
