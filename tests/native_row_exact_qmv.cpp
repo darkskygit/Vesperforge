@@ -1,6 +1,7 @@
 #include "text_weights.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 #include <vector>
@@ -597,6 +598,233 @@ bool verify_b4_m2_register_tiled() {
     return true;
 }
 
+bool verify_large_vocab() {
+    constexpr int n = 32768;
+    constexpr int k = 512;
+
+    // 1. Exhaustive Q4 BF16 rows=9..32: hits on [9,32]\{12,16}, bypasses on 12/16.
+    {
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 907), 64, 4);
+        mx::eval(pack);
+        for (int rows = 9; rows <= 32; ++rows) {
+            auto x = values(rows, k, mx::bfloat16, 911 + rows);
+            mx::eval(x);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            const bool expect_hit = (rows != 12 && rows != 16);
+            auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], 64, 4);
+            if (!result ||
+                row_exact_qmv::large_vocab_calls != lv_before + (expect_hit ? 1 : 0) ||
+                row_exact_qmv::calls[rows] != calls_before + 1 ||
+                !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], 64, 4))) {
+                return false;
+            }
+        }
+    }
+
+    // 2. Q4 BF16 across groups 32/64/128 and Q8 (BF16/FP16) across groups 32/64/128.
+    for (int group : {32, 64, 128}) {
+        auto pack4 = mx::quantize(values(n, k, mx::bfloat16, 953 + group), group, 4);
+        mx::eval(pack4);
+        for (int rows : {12, 14, 16, 21, 28, 32}) {
+            auto x = values(rows, k, mx::bfloat16, 977 + rows + group);
+            mx::eval(x);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            const bool expect_hit = (rows != 12 && rows != 16);
+            auto result = row_exact_qmv::project(x, pack4[0], pack4[1], pack4[2], group, 4);
+            if (!result ||
+                row_exact_qmv::large_vocab_calls != lv_before + (expect_hit ? 1 : 0) ||
+                !memcmp_equal(*result, single_row_ref(x, pack4[0], pack4[1], pack4[2], group, 4))) {
+                return false;
+            }
+        }
+
+        const mx::Dtype q8_dtype = group == 128 ? mx::float16 : mx::bfloat16;
+        auto pack8 = mx::quantize(values(n, k, q8_dtype, 991 + group), group, 8);
+        mx::eval(pack8);
+        for (int rows : {12, 14, 16, 17, 21, 28, 32}) {
+            auto x = values(rows, k, q8_dtype, 997 + rows + group);
+            mx::eval(x);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            const bool expect_hit = (rows >= 17);
+            auto result = row_exact_qmv::project(x, pack8[0], pack8[1], pack8[2], group, 8);
+            if (!result ||
+                row_exact_qmv::large_vocab_calls != lv_before + (expect_hit ? 1 : 0) ||
+                !memcmp_equal(*result, single_row_ref(x, pack8[0], pack8[1], pack8[2], group, 8))) {
+                return false;
+            }
+        }
+    }
+
+    auto pack_q4 = mx::quantize(values(n, k, mx::bfloat16, 1009), 64, 4);
+    auto pack_q8 = mx::quantize(values(n, k, mx::bfloat16, 1013), 64, 8);
+    mx::eval(pack_q4);
+    mx::eval(pack_q8);
+
+    // 3. True 1D 4-byte offset slice (offset == 4u && uintptr_t % 16u == 4u) for Q4 and Q8.
+    for (int bits : {4, 8}) {
+        const auto& pack = bits == 4 ? pack_q4 : pack_q8;
+        const std::vector<int> slice_rows =
+            bits == 4 ? std::vector<int>{14, 21, 28, 32} : std::vector<int>{21, 28, 32};
+        for (int rows : slice_rows) {
+            auto flat = mx::reshape(values(1, rows * k + 2, mx::bfloat16, 1019 + rows + bits),
+                                    {rows * k + 2});
+            mx::eval(flat);
+            mx::synchronize();
+            auto x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + rows * k}), {rows, k});
+            mx::eval(x_off4);
+            mx::synchronize();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(x_off4.data<void>());
+            if (!x_off4.flags().row_contiguous || x_off4.offset() != 4u || (addr % 16u) != 4u) {
+                return false;
+            }
+            auto ref_off4 = single_row_ref(x_off4, pack[0], pack[1], pack[2], 64, bits);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            auto res_off4 = row_exact_qmv::project(x_off4, pack[0], pack[1], pack[2], 64, bits);
+            if (!res_off4 ||
+                row_exact_qmv::large_vocab_calls != lv_before + 1 ||
+                !memcmp_equal(*res_off4, ref_off4)) {
+                return false;
+            }
+        }
+    }
+
+    // 4. Row-isolated qNaN / +-Inf / finite extremes and strided lazy slice for Q4 and Q8.
+    for (int bits : {4, 8}) {
+        const auto& pack = bits == 4 ? pack_q4 : pack_q8;
+        constexpr int rows = 21;
+        auto base = values(rows, k, mx::bfloat16, 1031 + bits);
+        auto base_u16 = mx::contiguous(mx::view(base, mx::uint16));
+        mx::eval(base_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + base_u16.size());
+        raw[0] = 0x7000u;           // finite extreme in row 0
+        raw[1] = 0x8000u;           // -0.0 in row 0
+        raw[2] = 0x0001u;           // subnormal in row 0
+        raw[5 * k] = 0x7fc0u;       // isolated qNaN in row 5
+        raw[13 * k] = 0x7f80u;      // isolated +Inf in row 13
+        raw[20 * k] = 0xff80u;      // isolated -Inf in row 20
+        Array x_ext = mx::view(Array(raw.data(), {rows, k}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        auto ref_ext = single_row_ref(x_ext, pack[0], pack[1], pack[2], 64, bits);
+        const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+        auto res_ext = row_exact_qmv::project(x_ext, pack[0], pack[1], pack[2], 64, bits);
+        if (!res_ext ||
+            row_exact_qmv::large_vocab_calls != lv_before + 1 ||
+            !memcmp_equal(*res_ext, ref_ext) ||
+            !mx::all(mx::isfinite(mx::slice(*res_ext, {0, 0}, {5, n}))).item<bool>() ||
+            !mx::all(mx::isfinite(mx::slice(*res_ext, {6, 0}, {13, n}))).item<bool>() ||
+            !mx::all(mx::isfinite(mx::slice(*res_ext, {14, 0}, {20, n}))).item<bool>()) {
+            return false;
+        }
+
+        auto wide = values(rows, k * 2, mx::bfloat16, 1039 + bits);
+        mx::eval(wide);
+        auto x_strided = mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2});
+        if (x_strided.is_available()) {
+            return false;
+        }
+        auto ref_contig = mx::contiguous(mx::copy(mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2})));
+        mx::eval(ref_contig);
+        auto expected_strided = single_row_ref(ref_contig, pack[0], pack[1], pack[2], 64, bits);
+        const uint64_t lv_strided = row_exact_qmv::large_vocab_calls;
+        auto res_strided = row_exact_qmv::project(x_strided, pack[0], pack[1], pack[2], 64, bits);
+        if (!res_strided || row_exact_qmv::large_vocab_calls != lv_strided + 1) {
+            return false;
+        }
+        mx::eval(*res_strided, x_strided);
+        if (x_strided.flags().row_contiguous || x_strided.strides()[1] != 2 ||
+            !memcmp_equal(*res_strided, expected_strided)) {
+            return false;
+        }
+    }
+
+    // 5. ENV=0 fallback, CPU fallback, and negative gate guards (n < 32768, n % 8 != 0,
+    //    rows <= 8, Q4 FP16, 6-bit).
+    {
+        constexpr int rows = 28;
+        auto x = values(rows, k, mx::bfloat16, 1049);
+        mx::eval(x);
+        auto expected_q4 = single_row_ref(x, pack_q4[0], pack_q4[1], pack_q4[2], 64, 4);
+        auto expected_q8 = single_row_ref(x, pack_q8[0], pack_q8[1], pack_q8[2], 64, 8);
+        mx::eval(expected_q4, expected_q8);
+
+        struct EnvGuard {
+            EnvGuard() { setenv("VESPERFORGE_ROW_EXACT_LARGE_VOCAB", "0", 1); }
+            ~EnvGuard() { unsetenv("VESPERFORGE_ROW_EXACT_LARGE_VOCAB"); }
+        };
+        {
+            EnvGuard guard;
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            auto r4 = row_exact_qmv::project(x, pack_q4[0], pack_q4[1], pack_q4[2], 64, 4);
+            auto r8 = row_exact_qmv::project(x, pack_q8[0], pack_q8[1], pack_q8[2], 64, 8);
+            if (!r4 || !r8 ||
+                row_exact_qmv::large_vocab_calls != lv_before ||
+                !memcmp_equal(*r4, expected_q4) ||
+                !memcmp_equal(*r8, expected_q8)) {
+                return false;
+            }
+        }
+
+        {
+            auto pack_below = mx::quantize(values(32760, k, mx::bfloat16, 1051), 64, 4);
+            auto pack_unaligned = mx::quantize(values(32770, k, mx::bfloat16, 1061), 64, 4);
+            auto pack_fp16 = mx::quantize(values(n, k, mx::float16, 1069), 64, 4);
+            auto pack_b6 = mx::quantize(values(n, k, mx::bfloat16, 1087), 64, 6);
+            auto x8 = values(8, k, mx::bfloat16, 1063);
+            auto x_fp16 = values(14, k, mx::float16, 1091);
+            mx::eval(pack_below);
+            mx::eval(pack_unaligned);
+            mx::eval(pack_fp16);
+            mx::eval(pack_b6);
+            mx::eval(x8, x_fp16);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            auto r_below = row_exact_qmv::project(x, pack_below[0], pack_below[1], pack_below[2], 64, 4);
+            auto r_unaligned = row_exact_qmv::project(
+                x, pack_unaligned[0], pack_unaligned[1], pack_unaligned[2], 64, 4);
+            auto r_rows8 = row_exact_qmv::project(x8, pack_q4[0], pack_q4[1], pack_q4[2], 64, 4);
+            auto r_fp16 = row_exact_qmv::project(x_fp16, pack_fp16[0], pack_fp16[1], pack_fp16[2], 64, 4);
+            auto r_b6 = row_exact_qmv::project(x, pack_b6[0], pack_b6[1], pack_b6[2], 64, 6);
+            if (!r_below || !r_unaligned || !r_rows8 || !r_fp16 || !r_b6 ||
+                row_exact_qmv::large_vocab_calls != lv_before ||
+                !memcmp_equal(*r_below, single_row_ref(x, pack_below[0], pack_below[1], pack_below[2], 64, 4)) ||
+                !memcmp_equal(*r_unaligned, single_row_ref(x, pack_unaligned[0], pack_unaligned[1], pack_unaligned[2], 64, 4)) ||
+                !memcmp_equal(*r_rows8, single_row_ref(x8, pack_q4[0], pack_q4[1], pack_q4[2], 64, 4)) ||
+                !memcmp_equal(*r_fp16, single_row_ref(x_fp16, pack_fp16[0], pack_fp16[1], pack_fp16[2], 64, 4)) ||
+                !memcmp_equal(*r_b6, single_row_ref(x, pack_b6[0], pack_b6[1], pack_b6[2], 64, 6))) {
+                return false;
+            }
+        }
+
+        // CPU fallback through Weights::linear(..., true).
+        {
+            Weights weights;
+            weights.tensors.insert_or_assign("lm_head.weight", pack_q4[0]);
+            weights.tensors.insert_or_assign("lm_head.scales", pack_q4[1]);
+            weights.tensors.insert_or_assign("lm_head.biases", pack_q4[2]);
+            weights.overrides.insert_or_assign("lm_head", Quant{64, 4});
+            struct RestoreGpu {
+                ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+            } restore_gpu;
+            mx::set_default_device(mx::Device::cpu);
+            precision::Context ctx;
+            ctx.default_row_exact_qmv = true;
+            const precision::Scope scope(ctx);
+            const uint64_t lv_before = row_exact_qmv::large_vocab_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            auto out_cpu = weights.linear(x, "lm_head", true);
+            auto expected_cpu = single_row_ref(x, pack_q4[0], pack_q4[1], pack_q4[2], 64, 4);
+            if (row_exact_qmv::large_vocab_calls != lv_before ||
+                row_exact_qmv::calls[rows] != calls_before ||
+                !memcmp_equal(out_cpu, expected_cpu)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 bool unsupported() {
     auto x = values(4, 128, mx::bfloat16, 11);
     auto pack = mx::quantize(values(16, 128, mx::bfloat16, 73), 32, 4);
@@ -689,6 +917,10 @@ int main() {
         }
         if (!verify_b4_m2_register_tiled()) {
             std::printf("{\"status\":\"fail\",\"stage\":\"b4_m2_register_tiled\"}\n");
+            return 1;
+        }
+        if (!verify_large_vocab()) {
+            std::printf("{\"status\":\"fail\",\"stage\":\"large_vocab\"}\n");
             return 1;
         }
         const bool fallback = unsupported();

@@ -20,6 +20,28 @@ using mx::array;
 inline thread_local std::array<uint64_t, 33> calls{};
 inline thread_local uint64_t paired_four_calls = 0;
 inline thread_local uint64_t register_tile_calls = 0;
+inline thread_local uint64_t large_vocab_calls = 0;
+
+inline constexpr int kLargeVocabMinN = 32768;
+
+// Set VESPERFORGE_ROW_EXACT_LARGE_VOCAB=0 to fall back to the multi-pass row_exact_qmv kernels.
+inline bool large_vocab_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ROW_EXACT_LARGE_VOCAB");
+    return !env || std::string_view(env) != "0";
+}
+
+inline bool use_large_vocab(int rows, int n, int bits, mx::Dtype dtype) {
+    if (!large_vocab_enabled() || n < kLargeVocabMinN || (n % 8) != 0 || rows > 32) {
+        return false;
+    }
+    if (bits == 4 && dtype == mx::bfloat16) {
+        return rows >= 9 && rows != 12 && rows != 16;
+    }
+    if (bits == 8) {
+        return rows >= 17;
+    }
+    return false;
+}
 
 // `VESPERFORGE_BATCH_ROW_EXACT_QMV` is parsed by Rust into the call's routing.
 inline bool enabled() {
@@ -319,6 +341,180 @@ array launch_q4_blocked(const array& x, const array& w, const array& scales, con
         std::nullopt, false, {})[0];
 }
 
+inline constexpr auto q4_large_vocab_source = R"metal(
+    #pragma clang fp contract(off)
+    constexpr int outputs = 4;
+    constexpr int values = 16;
+    constexpr int block = 32 * values;
+    constexpr int packs = values / 4;
+    constexpr int weight_stride = K_SIZE / 8;
+    constexpr int affine_stride = K_SIZE / GS;
+    constexpr int input_stride = K_SIZE / 4;
+    const int lane = int(thread_index_in_simdgroup);
+    const int first_n = int(threadgroup_position_in_grid.z) * outputs;
+    const int first_r = int(simdgroup_index_in_threadgroup) * TILE_R;
+    const auto wp = w + size_t(first_n) * weight_stride + lane * 2;
+    const auto xp = (const device packed_bfloat4*)x + size_t(first_r) * input_stride + lane * packs;
+    const auto sc = scales + size_t(first_n) * affine_stride + lane / (GS / values);
+    const auto bs = biases + size_t(first_n) * affine_stride + lane / (GS / values);
+    float output[outputs][TILE_R] = {};
+    for (int k = 0; k < K_SIZE; k += block) {
+        uint2 packed[outputs];
+        #pragma unroll
+        for (int n = 0; n < outputs; ++n) {
+            packed[n] = uint2(*(const device packed_uint2*)(wp + size_t(n) * weight_stride + k / 8));
+        }
+        float sum[TILE_R] = {};
+        float dot[outputs][TILE_R] = {};
+        #pragma unroll
+        for (int i = 0; i < packs; ++i) {
+            float4 decoded[outputs];
+            #pragma unroll
+            for (int n = 0; n < outputs; ++n) {
+                const uint16_t p = uint16_t(packed[n][i / 2] >> (16 * (i % 2)));
+                decoded[n] = float4(p & 0x000f, p & 0x00f0, p & 0x0f00, p & 0xf000);
+            }
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                if (FULL_TILE || first_r + r < ROWS) {
+                    float4 in = float4(bfloat4(xp[size_t(r) * input_stride + k / 4 + i]));
+                    sum[r] += in.x + in.y + in.z + in.w;
+                    in *= float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+                    #pragma unroll
+                    for (int n = 0; n < outputs; ++n) {
+                        dot[n][r] += dot_pack(in, decoded[n]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < outputs; ++n) {
+            const float s = sc[size_t(n) * affine_stride + k / GS];
+            const float b = bs[size_t(n) * affine_stride + k / GS];
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                if (FULL_TILE || first_r + r < ROWS) {
+                    output[n][r] += fma(s, dot[n][r], sum[r] * b);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < outputs; ++n) {
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (FULL_TILE || first_r + r < ROWS) {
+                const float value = simd_sum(output[n][r]);
+                if (lane == 0) {
+                    y[size_t(first_r + r) * N_SIZE + first_n + n] = bfloat16_t(value);
+                }
+            }
+        }
+    }
+)metal";
+
+inline constexpr auto q8_large_vocab_source = R"metal(
+    constexpr int outputs = 4;
+    const int lane = int(thread_index_in_simdgroup);
+    const int first_n = int(threadgroup_position_in_grid.z) * outputs;
+    const int first_r = int(simdgroup_index_in_threadgroup) * TILE_R;
+    constexpr int weight_stride = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    constexpr int affine_stride = K_SIZE / GS;
+    auto ws = (const device uint8_t*)w + size_t(first_n) * weight_stride
+        + lane * PACKS_PER_THREAD * BYTES_PER_PACK;
+    auto sc = scales + size_t(first_n) * affine_stride + lane / SCALE_STEP_PER_THREAD;
+    auto bs = biases + size_t(first_n) * affine_stride + lane / SCALE_STEP_PER_THREAD;
+    const auto xp = x + size_t(first_r) * K_SIZE + lane * VALUES_PER_THREAD;
+    float accum[TILE_R][outputs] = {};
+    for (int k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+        float xs[TILE_R][VALUES_PER_THREAD];
+        float sums[TILE_R];
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (FULL_TILE || first_r + r < ROWS) {
+                sums[r] = load_vector<T>(xp + size_t(r) * K_SIZE + k, xs[r]);
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < outputs; ++n) {
+            float wq[W_TERMS];
+            decode_w(ws + size_t(n) * weight_stride, wq);
+            const float s = sc[size_t(n) * affine_stride];
+            const float b = bs[size_t(n) * affine_stride];
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                if (FULL_TILE || first_r + r < ROWS) {
+                    accum[r][n] += s * wdot(wq, xs[r]) + sums[r] * b;
+                }
+            }
+        }
+        ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+        sc += BLOCK_SIZE / GS;
+        bs += BLOCK_SIZE / GS;
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE_R; ++r) {
+        if (FULL_TILE || first_r + r < ROWS) {
+            #pragma unroll
+            for (int n = 0; n < outputs; ++n) {
+                const float value = simd_sum(accum[r][n]);
+                if (lane == 0) {
+                    y[size_t(first_r + r) * N_SIZE + first_n + n] = T(value);
+                }
+            }
+        }
+    }
+)metal";
+
+inline int large_vocab_tile_r(int rows) {
+    if (rows % 4 == 0) return 4;
+    if (rows % 3 == 0 && rows <= 24) return 3;
+    if (rows % 2 == 0 && rows <= 16) return 2;
+    return 4;
+}
+
+template<int Group>
+array launch_q4_large_vocab(const array& x, const array& w, const array& scales,
+                            const array& biases) {
+    static const auto kernel = vf::metal_kernel("vf_row_exact_qmv_q4_large_vocab",
+        {"x", "w", "scales", "biases"}, {"y"}, q4_large_vocab_source,
+        q4_blocked_header, true);
+    const int rows = x.shape(0), n = w.shape(0), k = x.shape(1);
+    const int tile_r = large_vocab_tile_r(rows);
+    const int sg = (rows + tile_r - 1) / tile_r;
+    const bool full_tile = (rows % tile_r == 0);
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, sg, n / 4}, {32, sg, 1},
+        {{"K_SIZE", k}, {"N_SIZE", n}, {"TILE_R", tile_r}, {"ROWS", rows},
+         {"GS", Group}, {"FULL_TILE", full_tile}},
+        std::nullopt, false, {})[0];
+}
+
+template<int Group>
+array launch_q8_large_vocab(const array& x, const array& w, const array& scales,
+                            const array& biases) {
+    static const auto kernel = [] {
+        auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+        const auto set = [&code](std::string_view key, int value) {
+            code.replace(code.find(key), key.size(), std::to_string(value));
+        };
+        set("__BITS__", 8);
+        set("__GS__", Group);
+        set("__FAST__", 1);
+        return vf::metal_kernel("vf_row_exact_qmv_q8_large_vocab_g" + std::to_string(Group),
+            {"x", "w", "scales", "biases"}, {"y"}, q8_large_vocab_source, code, true);
+    }();
+    const int rows = x.shape(0), n = w.shape(0), k = x.shape(1);
+    const int tile_r = large_vocab_tile_r(rows);
+    const int sg = (rows + tile_r - 1) / tile_r;
+    const bool full_tile = (rows % tile_r == 0);
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, sg, n / 4}, {32, sg, 1},
+        {{"T", x.dtype()}, {"K_SIZE", k}, {"N_SIZE", n}, {"TILE_R", tile_r},
+         {"ROWS", rows}, {"FULL_TILE", full_tile}},
+        std::nullopt, false, {})[0];
+}
+
 inline bool use_tg_wide(int rows, int outputs) {
     return (rows == 3 || rows == 4 || rows == 5 || rows == 6 || rows == 8) &&
            outputs >= 512 && outputs % 8 == 0;
@@ -328,6 +524,17 @@ template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
     const int rows = x.shape(0), n = w.shape(0);
+    if (use_large_vocab(rows, n, Bits, x.dtype())) {
+        if constexpr (Bits == 4) {
+            auto out = launch_q4_large_vocab<Group>(x, w, scales, biases);
+            ++large_vocab_calls;
+            return out;
+        } else if constexpr (Bits == 8) {
+            auto out = launch_q8_large_vocab<Group>(x, w, scales, biases);
+            ++large_vocab_calls;
+            return out;
+        }
+    }
     int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     bool use_register_tile = false;
     if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
