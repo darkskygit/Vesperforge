@@ -2384,6 +2384,75 @@ void test_mhc_branch_and_contract_norm() {
     std::cout << "PASS mHC branch and contract norm row kernels match stock\n";
 }
 
+void test_multimax_verify_readout() {
+    constexpr int width = 8196;
+    constexpr int rows = 5;
+    MultiMaxWeights w;
+    const float ranges[] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float ts[] = {0.0f, 0.0f, 0.0f, -0.25f};
+    w.ranges = Array(ranges, {4}, mx::bfloat16);
+    w.ts = Array(ts, {4}, mx::bfloat16);
+    w.params_f32 = w.metal_params();
+    mx::eval(*w.params_f32);
+    check(w.params_f32->size() == 8, "MultiMax uses 8 FP32 device parameters");
+
+    const float short_values[] = {-1.0f, 2.0f, 1.0f, -3.0f, 4.0f, 5.0f, 0.0f, 2.0f, -2.0f};
+    for (const int cols : {4, 8, 9}) {
+        const Array short_input(short_values, {1, cols}, mx::float32);
+        check(bits_equal(multimax_verify_readout(short_input, w),
+                         vf::verify_readout(multimax_apply_stock(short_input, w))),
+              "MultiMax short input matches stock across the fused dispatch boundary");
+    }
+    const auto empty = multimax_verify_readout(mx::zeros({0, 8}, mx::float32), w);
+    mx::eval(empty);
+    check(empty.shape() == mx::Shape{0, 2} && empty.dtype() == mx::uint32,
+          "MultiMax empty input returns an empty uint32 readout");
+
+    std::vector<float> values(1 + rows * width, -1.0f);
+    values[1] = -0.0f;
+    values[2] = 0.0f;
+    values[1 + 4097] = 0.0f;
+    values[1 + width + 4095] = std::numeric_limits<float>::quiet_NaN();
+    values[1 + 2 * width + 4096] = std::numeric_limits<float>::infinity();
+    values[1 + 3 * width + width - 1] = -std::numeric_limits<float>::infinity();
+    // The negative quadratic makes 2.0 the peak. Values 1.0 and 3.0 tie.
+    values[1 + 4 * width + 3] = 1.0f;
+    values[1 + 4 * width + 4096] = 3.0f;
+    values[1 + 4 * width + width - 1] = 4.0f;
+
+    Array storage(values.data(), {1 + rows * width}, mx::float32);
+    mx::eval(storage);
+    auto offset = mx::slice(storage, {1}, {1 + rows * width});
+    mx::eval(offset);
+    check(offset.offset() == 4u &&
+              reinterpret_cast<uintptr_t>(offset.data<void>()) % 16u == 4u,
+          "MultiMax uses a true 1D 4-byte-offset input");
+    auto input = mx::reshape(offset, {rows, width});
+    mx::eval(input);
+    check(input.offset() == 4u, "MultiMax keeps the input offset after reshape");
+
+    const auto expected = vf::verify_readout(multimax_apply_stock(input, w));
+    const auto readout = multimax_verify_readout(input, w);
+    check(bits_equal(readout, expected), "MultiMax fused verify matches stock on special values");
+    const auto* pairs = readout.data<uint32_t>();
+    check(pairs[0] == 1 && pairs[1] == 0 && pairs[2] == 0 && pairs[4] == 0 &&
+              pairs[6] == 0 && pairs[8] == 1 && pairs[9] == 3,
+          "MultiMax preserves finite rows and selects the lowest tied ID across tiles");
+
+    {
+        ScopedEnv disabled("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+        check(bits_equal(multimax_verify_readout(input, w), expected),
+              "MultiMax fused-ops switch preserves the verify readout");
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        auto finite = Array(values.data() + 1, {1, width}, mx::float32);
+        check(bits_equal(multimax_verify_readout(finite, w),
+                         vf::verify_readout(multimax_apply_stock(finite, w))),
+              "MultiMax CPU fallback matches the stock graph");
+    }
+}
+
 void test_moe_route_no_raw_and_fast_sort_mechanical_gates() {
     struct ScopedEnv {
         const char* name;
@@ -3242,6 +3311,7 @@ int main() {
     test_mhc_compute_mixes();
     test_situ_glu_and_dense_mlp();
     test_multimax_real_bf16();
+    test_multimax_verify_readout();
     test_latent_moe_mxfp4();
     test_grouped_wo_a_and_tail_fp8();
     test_fused_spine_and_moe_zero_ulp();

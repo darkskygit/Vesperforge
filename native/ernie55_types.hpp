@@ -617,9 +617,19 @@ struct MultiMaxWeights {
     Array ranges;  // BF16 [4]
     Array ts;      // BF16 [4]
 
+    std::optional<Array> params_f32;
+
     MultiMaxWeights() : ranges(Array(0.0f)), ts(Array(0.0f)) {}
 
-    size_t nbytes() const { return ranges.nbytes() + ts.nbytes(); }
+    Array metal_params() const {
+        if (params_f32) return *params_f32;
+        return mx::concatenate({mx::reshape(mx::astype(ranges, mx::float32), {4}),
+                                mx::reshape(mx::astype(ts, mx::float32), {4})});
+    }
+
+    size_t nbytes() const {
+        return ranges.nbytes() + ts.nbytes() + (params_f32 ? params_f32->nbytes() : 0);
+    }
 };
 
 // Layer-0 dense SiTU-GLU MLP weights.

@@ -155,6 +155,8 @@ void Ernie55Model::finish_weights() {
     linear("lm_head.weight", lm_head);
     load("model.lm_head.multimax_ranges", multimax.ranges);
     load("model.lm_head.multimax_ts", multimax.ts);
+    multimax.params_f32 = multimax.metal_params();
+    mx::eval(*multimax.params_f32);
 
     std::optional<Array> prewarm_mla_uk;
     std::optional<Array> prewarm_mla_uv;
@@ -499,7 +501,7 @@ Array join(const std::vector<Array>& rows) {
 Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, bool full_logits,
                 bool exact_prefill, bool draft_exact_lanes, bool defer_dspark_commit = false,
                 Array* verify_capture = nullptr, std::span<const size_t> remaining_after = {},
-                bool prune_readout = false) {
+                bool prune_readout = false, bool verify_readout_only = false) {
     const auto& cfg = model.config;
     std::vector<int32_t> tokens;
     std::vector<int> offsets{0};
@@ -714,8 +716,9 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     }
     detail::prefill_lm_head_dispatches.fetch_add(1, std::memory_order_relaxed);
     const auto h = mhc_contract_norm(x, model.contract, model.norm, cfg, std::nullopt, head_exact);
-    const auto logits = multimax_apply(ernie55_linear(h, model.lm_head, head_exact, mx::float32),
-                                       model.multimax);
+    const auto raw_logits = ernie55_linear(h, model.lm_head, head_exact, mx::float32);
+    const auto logits = verify_readout_only ? multimax_verify_readout(raw_logits, model.multimax)
+                                           : multimax_apply(raw_logits, model.multimax);
     for (const auto& lane : lanes) lane.session->position_ += static_cast<int>(lane.tokens.size());
     return logits;
 }
@@ -847,8 +850,15 @@ std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
     }
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     Array captures(0.0f);
-    const auto logits = run_chunk(model, chunk, true, true, draft_exact_lanes, true, &captures);
-    const auto targets = read_verify_targets(logits);
+    const auto readout = run_chunk(model, chunk, true, true, draft_exact_lanes, true, &captures,
+                                  {}, false, true);
+    mx::eval(readout);
+    const auto* pairs = readout.data<uint32_t>();
+    std::vector<uint32_t> targets(static_cast<size_t>(readout.shape(0)));
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (!pairs[2 * i]) throw std::runtime_error("non-finite ERNIE 5.5 verify logits");
+        targets[i] = pairs[2 * i + 1];
+    }
     std::vector<DsparkVerifyResult> results;
     std::vector<DsparkCommitLane> commit_lanes;
     commit_lanes.reserve(lanes.size());

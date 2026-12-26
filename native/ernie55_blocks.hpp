@@ -11,6 +11,7 @@
 #include "bailing_quant.hpp"
 #include "ernie55_types.hpp"
 #include "metal_kernel.hpp"
+#include "text_readout.hpp"
 
 #include <mlx/mlx.h>
 
@@ -2612,8 +2613,20 @@ inline Array multimax_apply_stock(const Array& logits, const MultiMaxWeights& w)
     return out.dtype() == logits.dtype() ? out : mx::astype(out, logits.dtype());
 }
 
-// Single-pass GPU Metal kernel for MultiMax that avoids materializing
-// intermediate [N, vocab_size] tensors while matching multimax_apply_stock at 0 ULP.
+inline const std::string kMultiMaxHeader = std::string(kErnieQuadIoHeader) + R"metal(
+inline float4 vf_multimax(float4 l, device const float* p) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float4 d0 = max(p[0] - l, 0.0f);
+    const float4 d1 = max(l - p[1], 0.0f);
+    const float4 d2 = max(p[2] - l, 0.0f);
+    const float4 d3 = max(l - p[3], 0.0f);
+    float4 y = l + p[4] * d0;
+    y = y + p[5] * d1;
+    y = y + p[6] * (d2 * d2);
+    return y + p[7] * (d3 * d3);
+}
+)metal";
+
 inline Array multimax_apply(const Array& logits, const MultiMaxWeights& w) {
     if (w.ranges.size() != 4 || w.ts.size() != 4) {
         throw std::invalid_argument("multimax_apply: ranges and ts must have 4 elements");
@@ -2663,6 +2676,113 @@ inline Array multimax_apply(const Array& logits, const MultiMaxWeights& w) {
         {{"T", lc.dtype()}},
         std::nullopt, false, {})[0];
     return mx::reshape(flat_out, logits.shape());
+}
+
+inline Array multimax_verify_readout(const Array& logits, const MultiMaxWeights& w) {
+    if (!ernie55_fused_ops_enabled() || mx::default_device() != mx::Device::gpu) {
+        return vf::verify_readout(multimax_apply_stock(logits, w));
+    }
+    if (logits.dtype() != mx::float32 || logits.ndim() != 2 || logits.size() < 8 ||
+        logits.shape(1) % 4 != 0 ||
+        w.ranges.size() != 4 || w.ts.size() != 4) {
+        return vf::verify_readout(multimax_apply(logits, w));
+    }
+
+    static const auto tiles = vf::metal_kernel(
+        "vf_ernie55_multimax_verify_tiles", {"logits", "params", "dims"},
+        {"maxima", "indices", "finite"},
+        R"metal(
+        const uint width = uint(dims[0]);
+        const uint tile = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint simd = simdgroup_index_in_threadgroup;
+        const uint begin = tile * 4096u;
+        const uint end = min(begin + 4096u, width);
+        const size_t row_base = size_t(row) * width;
+        float best = -INFINITY;
+        uint id = 0xffffffffu;
+        uint ok = 1u;
+        for (uint col = begin + 4u * tid; col < end; col += 1024u) {
+            const float4 values = vf_multimax(vf_ernie_read_quad(logits + row_base + col), params);
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                const float v = values[j];
+                const bool valid = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                ok &= uint(valid);
+                if (valid && v > best) {
+                    best = v;
+                    id = col + j;
+                }
+            }
+        }
+        const float simd_best = simd_max(best);
+        const uint simd_id = simd_min(best == simd_best ? id : 0xffffffffu);
+        const uint simd_ok = simd_min(ok);
+        threadgroup float shared_max[8];
+        threadgroup uint shared_id[8];
+        threadgroup uint shared_ok[8];
+        if (lane == 0) {
+            shared_max[simd] = simd_best;
+            shared_id[simd] = simd_id;
+            shared_ok[simd] = simd_ok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            const float v = lane < 8 ? shared_max[lane] : -INFINITY;
+            const float tile_best = simd_max(v);
+            const uint tile_id = simd_min(lane < 8 && v == tile_best ? shared_id[lane] : 0xffffffffu);
+            const uint tile_ok = simd_min(lane < 8 ? shared_ok[lane] : 1u);
+            if (lane == 0) {
+                const size_t idx = size_t(row) * uint(dims[2]) + tile;
+                maxima[idx] = tile_best;
+                indices[idx] = tile_id;
+                finite[idx] = tile_ok;
+            }
+        }
+        )metal", kMultiMaxHeader);
+    static const auto finish = vf::metal_kernel(
+        "vf_ernie55_multimax_verify_finish", {"maxima", "indices", "finite", "dims"}, {"out"},
+        R"metal(
+        const uint row = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup;
+        const uint count = uint(dims[1]);
+        const size_t base = size_t(row) * uint(dims[2]);
+        float best = -INFINITY;
+        uint id = 0xffffffffu;
+        uint ok = 1u;
+        for (uint tile = lane; tile < count; tile += 32u) {
+            const size_t idx = base + tile;
+            const float v = maxima[idx];
+            if (v > best) {
+                best = v;
+                id = indices[idx];
+            }
+            ok &= finite[idx];
+        }
+        const float row_best = simd_max(best);
+        const uint row_id = simd_min(best == row_best ? id : 0xffffffffu);
+        const uint row_ok = simd_min(ok);
+        if (lane == 0) {
+            out[size_t(row) * 2u] = row_ok;
+            out[size_t(row) * 2u + 1u] = row_id == 0xffffffffu ? 0u : row_id;
+        }
+        )metal");
+    const int rows = logits.shape(0);
+    const int width = logits.shape(1);
+    const int count = (width - 1) / 4096 + 1;
+    // Keep the tile summaries in device address space, even for one short row.
+    const int stride = std::max(count, 8);
+    const int dims[8] = {width, count, stride};
+    const Array shape(dims, {8}, mx::int32);
+    const auto parts = tiles(
+        {logits, w.metal_params(), shape}, {{rows, stride}, {rows, stride}, {rows, stride}},
+        {mx::float32, mx::uint32, mx::uint32}, {256 * count, rows, 1}, {256, 1, 1},
+        {}, std::nullopt, false, {});
+    return finish(
+        {parts[0], parts[1], parts[2], shape}, {{rows, 2}}, {mx::uint32},
+        {32, rows, 1}, {32, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 }  // namespace vf::ernie55
