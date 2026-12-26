@@ -1035,6 +1035,7 @@ METAL_FUNC bool tile_of(
 
 } // namespace omlx_gqmm
 
+inline float vf_bailing_sigmoid_f32(float);
 namespace omlx_gqmm {
 
 // The unfused path's activation on the two rounded projections, op for op
@@ -1059,6 +1060,11 @@ METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a, float row_w) {
     const float sig = (fg < 0.0f) ? y : (1.0f - y);
     const float weighted = ((fg * sig) * fu) * row_w;
     return static_cast<T>(weighted);
+  } else if constexpr (EPI == 5) {
+    const float fg = float(g), fu = float(u), lim = a.weighted_limit;
+    const float silu = fg * vf_bailing_sigmoid_f32(fg);
+    return static_cast<T>((lim > 0.0f && !metal::isnan(silu) ? min(silu, lim) : silu) *
+                          (lim > 0.0f && !metal::isnan(fu) ? clamp(fu, -lim, lim) : fu));
   } else if constexpr (EPI == 3) {
     const float fg = Minimum()(Multiply()(float(g), a.gate_scale), a.bound);
     const float fu = Minimum()(

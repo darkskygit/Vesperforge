@@ -10,6 +10,7 @@
 #include "bailing_kda.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "glm_prefill_moe.hpp"
 #include "metal_kernel.hpp"
 
 #include <mlx/mlx.h>
@@ -354,6 +355,85 @@ inline bool bailing_affine_sorted_moe_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Group-64 shapes on a 20-core GPU with zero ULP drift and at least
+// 1.3x speedup at each tested ClipSwiGLU limit.
+inline bool affine_seg_moe_qualified(int d, int i, int rows, int bits) {
+    const bool air = d == 2560 && i == 768;
+    if (!air && !(d == 4096 && i == 1280)) return false;
+    switch (bits) {
+        case 2:
+        case 3:
+            return rows == 256 || rows == 512 || rows == 1024 || rows == 2048 || rows == 4096;
+        case 4:
+            return rows == 1024 || rows == 2048 || (air && rows == 4096);
+        case 8:
+            return (air && rows == 512) || rows == 1024 || rows == 2048 || rows == 4096;
+        default:
+            return false;
+    }
+}
+
+inline std::optional<Array> affine_seg_moe(
+    const Array& x, const ExpertBank3D& gate, const ExpertBank3D& up,
+    const ExpertBank3D& down, const Array& ids, float limit, std::optional<Array>& inverse) {
+    namespace gp = glm_prefill_moe;
+    // Set VESPERFORGE_BAILING_AFFINE_SEG_MOE=0 to retain sorted affine gather.
+    if (!gp::env_flag("VESPERFORGE_BAILING_AFFINE_SEG_MOE", true) ||
+        !bailing_fused_ops_enabled() || !mx::metal::is_nax_available() ||
+        x.ndim() != 2 || x.dtype() != mx::bfloat16) {
+        return std::nullopt;
+    }
+    const int d = x.shape(1), i = gate.out_dim, e = gate.num_experts;
+    const int gs = gate.group_size, bits = gate.bits;
+    const gp::Packed g{gate.weight, gate.scales, gate.biases};
+    const gp::Packed u{up.weight, up.scales, up.biases};
+    const gp::Packed w{down.weight, down.scales, down.biases};
+    if (e != 512 || ids.ndim() != 2 || ids.shape(1) != 8 || ids.shape(0) != x.shape(0) ||
+        gs != 64 || up.group_size != gs || down.group_size != gs ||
+        up.bits != bits || down.bits != bits ||
+        !affine_seg_moe_qualified(d, i, x.shape(0), bits) || gp::gpu_cores() != 20 ||
+        !gp::matches(g, e, i, d, x.dtype(), gs, bits) ||
+        !gp::matches(u, e, i, d, x.dtype(), gs, bits) ||
+        !gp::matches(w, e, d, i, x.dtype(), gs, bits)) {
+        return std::nullopt;
+    }
+    const auto maps = gp::route_maps(ids, e);
+    if (!maps) return std::nullopt;
+
+    const int routes = static_cast<int>(ids.size());
+    const auto measured = gp::measured_tile(routes / e, bits);
+    const auto gate_plan = measured.value_or(gp::plan_for(routes, e, d, i * 2));
+    const auto down_plan = measured.value_or(gp::plan_for(routes, e, i, d));
+    const auto tiles = gp::scan_tiles(maps->sorted_ids, e, gate_plan);
+    const auto down_tiles = gp::down_tiles_for(maps->sorted_ids, e, tiles, down_plan);
+
+    static const auto project = vf::metal_kernel(
+        "vf_bailing_affine_seg_gate_up",
+        {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
+         "lim", "rmap"},
+        {"y"}, omlx_moe::seg::split_act_source(
+            "    const omlx_gqmm::ActArgs<T> args{T(0), 0, 0, 0, 0, 0, lim[0], nullptr};\n"),
+        gp::seg_header() + bailing_sigmoid_source);
+    // Row-mapped vector loads need eight-byte alignment. An unevaluated
+    // slice can acquire its offset only when MLX schedules it.
+    const Array tokens = x.status() == Array::Status::unscheduled || x.offset() % 8 != 0
+        ? mx::take(x, mx::arange(x.shape(0), mx::uint32), 0)
+        : mx::contiguous(x, false);
+    const int wm = gp::seg_wm(gate_plan.bm, gate_plan.sched);
+    const Array activated = project(
+        {tokens, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases,
+         tiles.tiles, tiles.count, Array({2 * i, d}), Array(&limit, {1}, mx::float32),
+         maps->row_map},
+        {{routes, 1, i}}, {mx::bfloat16}, gp::seg_grid(tiles, 2 * i), {32, 2, wm},
+        {{"T", mx::bfloat16}, {"GS", gs}, {"BITS", bits}, {"SCHED", gate_plan.sched},
+         {"EPI", 5}, {"ALIGN_K", d % gate_plan.bk == 0}, {"BM", gate_plan.bm},
+         {"BK", gate_plan.bk}, {"GX", gate_plan.gx}, {"PAD", gate_plan.pad}},
+        std::nullopt, false, {})[0];
+    inverse = mx::reshape(maps->inverse, ids.shape());
+    return mx::reshape(gp::seg_down(activated, w, down_tiles, down.group_size, down.bits),
+                       {ids.shape(0), ids.shape(1), d});
+}
+
 inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
                                 const Array& ids, float limit, bool exact_lanes = true,
                                 std::optional<Array>* inverse = nullptr) {
@@ -368,6 +448,9 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
         routes >= 16 && routes >= 4u * static_cast<size_t>(gate.num_experts) &&
         routes <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
         bailing_affine_sorted_moe_enabled()) {
+        if (auto seg = affine_seg_moe(x, gate, up, down, ids, limit, *inverse)) {
+            return std::move(*seg);
+        }
         const int n = static_cast<int>(routes);
         const int k = ids.shape(1);
         Array flat_ids = mx::reshape(mx::astype(ids, mx::uint32), {n});

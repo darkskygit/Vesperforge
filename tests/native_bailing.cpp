@@ -5477,7 +5477,10 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
         }
         const uint64_t commit_before = kda_cohort_commit_dispatch_count();
         const uint64_t stock_before = kda_stock_fused_dispatch_count();
+        const auto routes_before = glm_prefill_moe::usage.route_sort_calls;
         prewarm_decode(model);
+        check(glm_prefill_moe::usage.route_sort_calls == routes_before,
+              "prewarm_decode must not dispatch segmented MoE route sorting");
         check(kda_cohort_commit_dispatch_count() == commit_before,
               "prewarm_decode must not perturb KDA cohort commit dispatch counter");
         check(kda_stock_fused_dispatch_count() == stock_before,
@@ -5485,6 +5488,100 @@ void test_cohort_prefill_mtp_batch_and_ragged_kda_checks() {
     }
 
     std::cout << "PASS test_cohort_prefill_mtp_batch_and_ragged_kda_checks\n";
+}
+
+void test_affine_seg_moe() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
+        glm_prefill_moe::gpu_cores() != 20) return;
+    ScopedEnv seg("VESPERFORGE_BAILING_AFFINE_SEG_MOE");
+    ScopedEnv sorted("VESPERFORGE_BAILING_AFFINE_SORTED_MOE");
+    ScopedEnv fused("VESPERFORGE_BAILING_FUSED_OPS");
+    sorted.set("1");
+    fused.set("1");
+    constexpr int e = 512, k = 8, m = 2048;
+    std::mt19937 rng(172);
+    std::vector<uint32_t> route(m * k);
+    for (int row = 0; row < m; ++row) {
+        for (int pick = 0; pick < k; ++pick) route[row * k + pick] = (7 * row + 13 * pick) % e;
+    }
+    const Array ids(route.data(), {m, k}, mx::uint32);
+    const Array weights = rand_f32({m, k}, rng, 0.25f);
+    auto bank = [](int out, int in, int bits, unsigned seed) {
+        auto w = mx::random::bits({e, out, in * bits / 32}, mx::random::key(seed));
+        const float levels = (1 << bits) - 1;
+        const float scale = 13.0f / (std::sqrt(float(in)) * levels);
+        auto s = mx::random::uniform(0.5f * scale, 1.5f * scale, {e, out, in / 64},
+                                     mx::bfloat16, mx::random::key(seed + 1));
+        auto b = mx::astype(s * (-0.5f * levels), mx::bfloat16);
+        mx::eval(w, s, b);
+        return ExpertBank3D::make_affine(w, s, b, bits, 64);
+    };
+    for (const auto& [d, i] : {std::pair{2560, 768}, std::pair{4096, 1280}}) {
+        const Array x = mx::concatenate({rand_bf16({1, d}, rng, 16.0f),
+                                         rand_bf16({m - 1, d}, rng, 1.0f)}, 0);
+        const Array shared = rand_f32({m, d}, rng);
+        const Array padded = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(x, {-1})});
+        const Array offset = mx::reshape(mx::slice(padded, {2}, {2 + m * d}), {m, d});
+        mx::eval(offset);
+        check(offset.flags().row_contiguous && offset.offset() == 4,
+              "affine segmented MoE requires a four-byte-offset test input");
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const Array poisoned = mx::concatenate(
+            {mx::full({1, d}, nan, mx::bfloat16), mx::full({1, d}, inf, mx::bfloat16),
+             mx::full({1, d}, -inf, mx::bfloat16), mx::slice(x, {3, 0}, {m, d})}, 0);
+        for (int bits : {2, 3, 4, 8}) {
+            MoeLayerWeights w;
+            w.gate_bank = bank(i, d, bits, 17);
+            w.up_bank = bank(i, d, bits, 21);
+            w.down_bank = bank(d, i, bits, 25);
+            const auto bank_bytes = [&] {
+                return w.gate_bank.nbytes() + w.up_bank.nbytes() + w.down_bank.nbytes();
+            };
+            const size_t bytes_before = bank_bytes();
+            auto reduce = [&](const Array& input, float limit, bool exact = false) {
+                std::optional<Array> inverse;
+                auto y = moe_expert_project(input, w, ids, limit, exact, &inverse);
+                check(inverse.has_value() != exact, "affine prefill inverse must follow exact mode");
+                return moe_weighted_sum_add(y, weights, shared, inverse ? &*inverse : nullptr);
+            };
+            const std::string shape = " D=" + std::to_string(d) + " bits=" + std::to_string(bits);
+            for (float limit : {0.0f, 4.0f, 10.0f}) {
+                seg.set("0");
+                const auto start = glm_prefill_moe::usage.route_sort_calls;
+                const Array reference = reduce(x, limit);
+                check(glm_prefill_moe::usage.route_sort_calls == start,
+                      "segmented ENV=0 must bypass counting route sort" + shape);
+                seg.set("1");
+                const Array actual = reduce(x, limit);
+                check(glm_prefill_moe::usage.route_sort_calls == start + 1,
+                      "segmented gate/up must use counting route sort" + shape);
+                check(bits_equal(actual, reference), "segmented MoE must match sorted gather at 0 ULP" + shape);
+                if (limit == 4.0f) {
+                    check(bits_equal(reduce(offset, limit), reference),
+                          "segmented MoE four-byte-offset input must match at 0 ULP" + shape);
+                    const auto bad = reduce(poisoned, limit);
+                    check(mx::all(mx::isnan(mx::slice(bad, {0, 0}, {3, d}))).item<bool>() &&
+                          bits_equal(mx::slice(bad, {3, 0}, {m, d}),
+                                     mx::slice(actual, {3, 0}, {m, d})),
+                          "non-finite token rows must stay isolated" + shape);
+                }
+            }
+            check(bank_bytes() == bytes_before, "segmented MoE must reuse packed weights" + shape);
+            seg.set("0");
+            const Array exact = reduce(x, 4.0f, true);
+            seg.set("1");
+            check(bits_equal(exact, reduce(x, 4.0f, true)), "exact lanes must bypass segmentation" + shape);
+            mx::set_default_device(mx::Device::cpu);
+            std::optional<Array> inverse;
+            (void)moe_expert_project(x, w, ids, 4.0f, false, &inverse);
+            mx::set_default_device(mx::Device::gpu);
+            check(!inverse, "CPU affine projection must bypass segmentation" + shape);
+            mx::synchronize();
+            mx::clear_cache();
+        }
+    }
+    std::cout << "PASS test_affine_seg_moe\n";
 }
 
 void test_affine_sorted_moe() {
@@ -5936,6 +6033,7 @@ int main(int argc, char** argv) {
     test_cohort_prefill_mtp_batch_and_ragged_kda_checks();
     test_moe_wsum_add_residual_rms_norm_0ulp();
     test_affine_sorted_moe();
+    test_affine_seg_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
