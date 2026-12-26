@@ -1749,6 +1749,12 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 64, 3, 3, true, {{129, 160}, {161, 192}, {193, 224}}},
         {QuantMode::affine, 64, 4, 4, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
         {QuantMode::affine, 64, 2, 3, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
+        {QuantMode::affine, 64, 2, 3, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 2, 4, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 32, 2, 2, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 4, 4, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 2, 4, true, {{160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 32, 3, 3, true, {{129, 160}, {160, 192}, {192, 224}}},
         {QuantMode::affine, 64, 5, 5, true, {{129, 160}, {161, 192}}},
     };
 
@@ -1787,6 +1793,11 @@ void run_measured_extension_suite() {
                     require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
                                  (added || base_admitted(rows, w13, down, rotated)),
                                  "measured MoE width admission changed outside the qualified bands");
+                    for (const int down_group : {32, 64, 128}) {
+                        if (down_group == group) continue;
+                        require_true(!fused::measured_extension(rows, w13, {down_group, down}, rotated),
+                                     "measured MoE admission requires matching group sizes");
+                    }
                 }
             }
         }
@@ -1835,10 +1846,17 @@ void run_measured_extension_suite() {
                 rotation.add(ep + suffix, 256, cols, signs.data(), signs.size());
             }
         }
-        const auto* masks = bank_shape.rotated ? rotation.find(ep) : nullptr;
+        const auto* masks = rotation.find(ep);
+        require_true(bank_shape.rotated == (masks != nullptr), "expected measured bank rotation");
+        if (masks) {
+            require_true(masks->gate && masks->gate == masks->up && masks->down,
+                         "expected shared gate and up rotation plus down rotation");
+        }
+        std::set<int> checked_rows;
         for (const auto& [first, last] : bank_shape.bands) {
             const int middle = (first + last) / 2;
             for (const int rows : {first, middle, last}) {
+                if (!checked_rows.insert(rows).second) continue;
                 const auto tag = "measured_extension_g" + std::to_string(group) + "_b" +
                     std::to_string(bank_shape.gate) + "_" + std::to_string(bank_shape.down) +
                     (bank_shape.rotated ? "_rotated_R" : "_R") +

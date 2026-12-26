@@ -1602,7 +1602,11 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
     if (w13.group_size == 64) {
         const bool same_bits = w13.bits == w2.bits;
         const bool mixed_2_3 = w13.bits == 2 && w2.bits == 3;
+        const bool mixed_2_4 = w13.bits == 2 && w2.bits == 4;
         if (compact_tail) {
+            if (mixed_2_4) {
+                return !rotated || rows >= 160;
+            }
             if (rotated) {
                 if (mixed_2_3 || (same_bits &&
                     (w2.bits == 2 || w2.bits == 4 ||
@@ -1610,7 +1614,8 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
                      (w2.bits == 5 && rows <= 192)))) {
                     return true;
                 }
-            } else if (same_bits && (w2.bits == 2 || w2.bits == 3)) {
+            } else if (mixed_2_3 ||
+                       (same_bits && (w2.bits == 2 || w2.bits == 3 || w2.bits == 4))) {
                 return true;
             }
         }
@@ -1619,7 +1624,8 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
              (!rotated && (w2.bits == 5 || w2.bits == 6 || w2.bits == 8)))));
     }
     if (rotated) {
-        return false;
+        return compact_tail && w13.group_size == 32 && w13.bits == w2.bits &&
+            (w2.bits == 2 || (w2.bits == 3 && rows <= 224));
     }
     if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
         return compact_tail;
