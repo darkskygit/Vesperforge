@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,19 +59,19 @@ Array hashed_words(const mx::Shape& shape, int size, uint32_t seed) {
     return packed;
 }
 
-vf::Weights make_weights(int experts, int width, int expansion, int gu_bits, int down_bits) {
+vf::Weights make_weights(int experts, int width, int expansion, int gu_bits, int down_bits, int gs = 64) {
     vf::Weights weights;
     const auto add = [&](const std::string& name, int n, int k, int bits, uint32_t seed) {
         auto words = hashed_words({experts, n, k * bits / 32}, experts * n * (k * bits / 32), seed);
-        auto scales = mx::astype(mx::remainder(mx::arange(experts * n * (k / 64)), Array(31)), mx::float32);
-        scales = mx::reshape((scales + Array(1.0f)) * Array(0.002f), {experts, n, k / 64});
+        auto scales = mx::astype(mx::remainder(mx::arange(experts * n * (k / gs)), Array(31)), mx::float32);
+        scales = mx::reshape((scales + Array(1.0f)) * Array(0.002f), {experts, n, k / gs});
         auto biases = mx::astype(scales * Array(-float(1 << (bits - 1)) + 0.25f), mx::bfloat16);
         scales = mx::astype(scales, mx::bfloat16);
         mx::eval(words, scales, biases);
         weights.tensors.emplace(name + ".weight", std::move(words));
         weights.tensors.emplace(name + ".scales", std::move(scales));
         weights.tensors.emplace(name + ".biases", std::move(biases));
-        weights.overrides.emplace(name, vf::Quant{64, bits});
+        weights.overrides.emplace(name, vf::Quant{gs, bits});
     };
     const std::string ep = experts_prefix;
     add(ep + ".w1", expansion, width, gu_bits, 7789u);
@@ -371,16 +373,21 @@ void check_measured_prefill() {
     for (size_t w = 0; w < widths.size(); ++w) {
         const seg::Shape shape{hidden, inner, production_experts, widths[w], 7.0f};
         for (size_t a = 0; a < anchors[w].size(); ++a) {
-            require(seg::measured_tile(256 << a, topk, shape, 20) == anchors[w][a],
+            require(seg::measured_tile(256 << a, topk, shape, 20) == anchors[w][a] &&
+                    seg::measured_tile(256 << a, topk, shape, 20, {64, widths[w]}, false) == anchors[w][a] &&
+                    seg::measured_tile(256 << a, topk, shape, 20, {64, widths[w]}, true) == anchors[w][a],
                     "legacy measured tile changed");
         }
-        for (const int rows : {257, 383, 384, 385, 511, 513, 767, 768, 769, 1023, 1536, 3072, 6144, 8191}) {
+        for (int rows = 257; rows < 8192; ++rows) {
+            if (std::has_single_bit(static_cast<unsigned>(rows))) continue;
             const bool q2_band = widths[w] == 2 && rows >= 384 && rows <= 511;
             const bool q4_band = widths[w] == 4 && rows >= 513 && rows <= 768;
             const bool q8_band = widths[w] == 8 && rows >= 257 && rows <= 511;
             const std::optional<seg::Plan> expected = q2_band || q4_band || q8_band
                 ? std::optional{sb} : none;
-            require(seg::measured_tile(rows, topk, shape, 20) == expected,
+            require(seg::measured_tile(rows, topk, shape, 20) == expected &&
+                    seg::measured_tile(rows, topk, shape, 20, {64, widths[w]}, false) == expected &&
+                    seg::measured_tile(rows, topk, shape, 20, {64, widths[w]}, true) == expected,
                     "continuous measured tile does not match its qualified density band");
         }
         require(!seg::measured_tile(384, topk, shape, 19) &&
@@ -1023,6 +1030,149 @@ void check_k64_cancellation_parity() {
     std::puts("K=64 cancellation (routed + unit-weight) and +4B sliced packed_uint2/4 parity: 0 ULP");
 }
 
+void check_grouped_packed_views() {
+    namespace gp = vf::glm_prefill_moe;
+    constexpr int e = 8, k = 256, n = 256, rows = 64;
+    const auto slice_plus4 = [](const Array& aligned) {
+        const auto flat = mx::reshape(aligned, {-1});
+        const auto pad = mx::concatenate({mx::zeros({1}, mx::uint32), flat}, 0);
+        const auto view = mx::reshape(mx::slice(pad, {1}, {static_cast<int>(pad.size())}), aligned.shape());
+        mx::eval(pad, view);
+        require(view.data<uint32_t>() == pad.data<uint32_t>() + 1, "packed view lacks a true four-byte offset");
+        require(view.nbytes() == aligned.nbytes(), "packed view changed the logical weight size");
+        return view;
+    };
+    constexpr std::array formats{std::array{32, 5, 6}, std::array{64, 6, 5}, std::array{128, 4, 6}};
+    const auto sel = routing(rows, e, true, topk);
+    const auto [sorted_idx, sorted_w] = dsv::sort_moe_routes(sel);
+    const auto maps = gp::counting_route_maps_weighted(sorted_idx, sorted_w, e);
+    require(maps.has_value(), "grouped packed view route sort failed");
+    const auto tiles = gp::scan_tiles(maps->sorted_ids, e, gp::sb64);
+    const auto x = tokens(rows, k);
+    const auto sorted_x = mx::expand_dims(mx::take(x, maps->row_map, 0), 1);
+    const auto finite = mx::reshape(mx::less(maps->row_map, Array(uint32_t(rows - 3))), {-1, 1, 1});
+    const auto poison_values = Array({std::numeric_limits<float>::quiet_NaN(),
+                                      std::numeric_limits<float>::infinity(),
+                                      -std::numeric_limits<float>::infinity()});
+    const auto poison_index = mx::clip(mx::astype(maps->row_map, mx::int32) - Array(rows - 3),
+                                      Array(0), Array(2));
+    const auto poison_route_w = mx::where(mx::reshape(finite, {-1}), maps->w_sorted,
+                                          mx::take(poison_values, poison_index, 0));
+    const auto nonfinite = [](const Array& value) {
+        const Array exponent(uint16_t{0x7f80});
+        return mx::equal(mx::bitwise_and(mx::view(value, mx::uint16), exponent), exponent);
+    };
+    for (const auto [gs, gate_bits, down_bits] : formats) {
+        auto weights = make_weights(e, k, n, gate_bits, down_bits, gs);
+        const auto b = seg::banks(weights, experts_prefix, k, 7.0f);
+        const auto d = seg::down_bank(weights, experts_prefix, k, e, n, true);
+        require(b && d && b->shape.group_size == gs && d->second == down_bits, "grouped banks were rejected");
+        require(!seg::banks(weights, experts_prefix, k, 7.0f, false) &&
+                !seg::down_bank(weights, experts_prefix, k, e, n, false), "decode accepted a prefill-only format");
+        const gp::Packed gate{slice_plus4(b->gate.weight), b->gate.scales, b->gate.biases};
+        const gp::Packed up{slice_plus4(b->up.weight), b->up.scales, b->up.biases};
+        const gp::Packed down{slice_plus4(d->first.weight), d->first.scales, d->first.biases};
+        const auto gather = [&](const Array& input, const gp::Packed& bank, int bits) {
+            return mx::gather_qmm(input, bank.weight, bank.scales, bank.biases, std::nullopt, maps->sorted_ids, true,
+                                  gs, bits, "affine", std::nullopt, true);
+        };
+        const auto stock_gate = gather(sorted_x, b->gate, gate_bits);
+        const auto stock_up = gather(sorted_x, b->up, gate_bits);
+        const auto stock_act = seg::stock_activation(stock_gate, stock_up, maps->w_sorted, 7.0f);
+        const auto project = [&](const Array& route_w) {
+            return seg::gate_up(x, gate, up, maps->row_map, route_w, tiles, gate_bits, 7.0f, {}, gs);
+        };
+        const auto act = project(maps->w_sorted);
+        const auto output = gp::seg_down(act, down, tiles, gs, down_bits);
+        require(same(act, stock_act) && same(output, gather(stock_act, d->first, down_bits)),
+                "grouped mixed-bit four-byte view differs from stock");
+
+        const auto stock_poison_act = seg::stock_activation(stock_gate, stock_up, poison_route_w, 7.0f);
+        const auto stock_poison = gather(stock_poison_act, d->first, down_bits);
+        const auto poison_act = project(poison_route_w);
+        const auto poisoned = gp::seg_down(poison_act, down, tiles, gs, down_bits);
+        for (const auto& value : {stock_poison, poisoned}) {
+            const auto bad = nonfinite(value);
+            const auto bad_row = mx::any(bad, -1, true);
+            require(mx::all(mx::where(finite, mx::logical_not(bad_row), bad_row)).item<bool>(),
+                    "poisoned grouped output must be nonfinite only on poisoned rows");
+            require(same(mx::where(finite, value, output), output),
+                    "NaN or infinity from one token changed a different token");
+        }
+    }
+    std::puts("grouped packed views and nonfinite isolation: 0 ULP");
+}
+
+void check_new_measured_prefill() {
+    namespace gp = vf::glm_prefill_moe;
+    struct Cell {
+        int gs, gate_bits, down_bits, rows;
+        bool rotated;
+    };
+    constexpr std::array cases{
+        Cell{64, 2, 4, 768, false},
+        Cell{64, 5, 6, 512, false},
+        Cell{32, 4, 6, 256, false},
+        Cell{128, 4, 4, 256, false},
+        Cell{64, 3, 4, 512, true},
+    };
+    for (const auto [gs, gate_bits, down_bits, rows, rotated] : cases) {
+        constexpr float limit = 11.0f;
+        const int cores = gp::gpu_cores();
+        const seg::Shape shape{hidden, inner, production_experts, gate_bits, limit, gs};
+        const seg::DownShape dshape{hidden, inner, production_experts, down_bits, gs};
+        require(!seg::measured_tile(640, topk, shape, 20, {gs, down_bits}, rotated) &&
+                !seg::measured_tile(rows, topk - 1, shape, 20, {gs, down_bits}, rotated),
+                "unmeasured grouped geometry selected a plan");
+        const auto plan = seg::measured_tile(rows, topk, shape, cores, {gs, down_bits}, rotated);
+        require(plan.has_value() == (cores == 20), "grouped measured dispatch changed");
+        if (!plan) continue;
+
+        auto weights = make_weights(production_experts, hidden, inner, gate_bits, down_bits, gs);
+        if (rotated) rotate_down(weights, inner, 256);
+        const auto gate_key = seg::key(*plan, shape);
+        auto other_group = shape;
+        other_group.group_size = gs == 32 ? 128 : 32;
+        require(seg::key(*plan, other_group) != gate_key, "gate qualification key aliases group sizes");
+        const auto down_key = seg::down_key(*plan, dshape);
+        auto other_down_group = dshape;
+        other_down_group.group_size = other_group.group_size;
+        require(seg::down_key(*plan, other_down_group) != down_key, "down qualification key aliases group sizes");
+        const auto before_down = seg::down_calls;
+        const auto before_sort = gp::usage.route_sort_calls;
+        setenv(env, "0", 1);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        require(!seg::verdicts().find(gate_key), "disabled prewarm qualified a gate plan");
+        setenv(env, "1", 1);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        require(seg::verdicts().find(gate_key).value_or(false) &&
+                seg::down_verdicts().find(down_key).value_or(false), "grouped prewarm missed the measured pair");
+        require(seg::down_calls == before_down && gp::usage.route_sort_calls == before_sort,
+                "repeated grouped prewarm changed request counters");
+
+        const auto x = tokens(rows, hidden);
+        const auto sel = routing(rows, production_experts, true, 24);
+        const auto fused = routed(x, sel, weights, limit, true);
+        require(seg::down_calls == before_down + 1, "measured grouped down did not dispatch");
+        const auto stock = routed(x, sel, weights, limit, false);
+        require(seg::down_calls == before_down + 1 && same(fused, stock),
+                "grouped measured route or ENV=0 differs from stock");
+        if (!seg::legacy_quant({gs, gate_bits}) && !seg::legacy_quant({gs, down_bits})) {
+            constexpr int unmeasured_rows = 640;
+            const auto fallback_x = tokens(unmeasured_rows, hidden);
+            const auto fallback_sel = routing(unmeasured_rows, production_experts, false, 24);
+            const auto fallback = routed(fallback_x, fallback_sel, weights, limit, true);
+            require(seg::down_calls == before_down + 1 &&
+                    same(fallback, routed(fallback_x, fallback_sel, weights, limit, false)),
+                    "unmeasured grouped route did not use the stock fallback");
+        }
+        std::printf("measured grouped prefill group=%d gate=%d down=%d rows=%d rotated=%d: 0 ULP\n",
+                    gs, gate_bits, down_bits, rows, rotated);
+    }
+    mx::clear_cache();
+}
+
 void check_wide_bits_and_tail_lane() {
     namespace gp = vf::glm_prefill_moe;
     require(!seg::stock_uses_sorted_qmm(64, 0), "stock_uses_sorted_qmm must reject zero experts");
@@ -1114,6 +1264,8 @@ int main(int argc, char** argv) {
             check_wide_bits_and_tail_lane();
             check_production_prefill_dispatch();
             check_measured_prefill();
+            check_grouped_packed_views();
+            check_new_measured_prefill();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();
         }

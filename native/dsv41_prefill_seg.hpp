@@ -71,20 +71,23 @@ inline Array stock_activation(const Array& gate, const Array& up, const Array& r
 struct Shape {
     int hidden, inner, experts, bits;
     float limit;
+    int group_size = group;
 };
 
 struct DownShape {
     int hidden, inner, experts, bits;
+    int group_size = group;
 };
 
 inline auto key(Plan plan, const Shape& shape) {
     return std::tuple{mx::default_device(), plan.sched, plan.bm, plan.bk, plan.gx, plan.pad,
-                      shape.hidden, shape.inner, shape.experts, shape.bits, std::bit_cast<uint32_t>(shape.limit)};
+                      shape.hidden, shape.inner, shape.experts, shape.bits, shape.group_size,
+                      std::bit_cast<uint32_t>(shape.limit)};
 }
 
 inline auto down_key(Plan plan, const DownShape& shape) {
     return std::tuple{mx::default_device(), plan.sched, plan.bm, plan.bk, plan.gx, plan.pad,
-                      shape.hidden, shape.inner, shape.experts, shape.bits};
+                      shape.hidden, shape.inner, shape.experts, shape.bits, shape.group_size};
 }
 
 inline thread_local uint64_t down_calls = 0;
@@ -118,8 +121,8 @@ inline constexpr Plan plan_for(int routes, int experts) {
 // geometry on a 20-core GPU. Power-of-two columns double from 256 through
 // 8192 tokens. Other row counts use measured routes-per-expert bands.
 inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Shape& shape, int cores) {
-    if (cores != 20 || shape.hidden != 5120 || shape.inner != 2304 || shape.experts != 384 ||
-        topk != 6 || rows < 256 || rows > 8192) {
+    if (shape.group_size != group || cores != 20 || shape.hidden != 5120 || shape.inner != 2304 ||
+        shape.experts != 384 || topk != 6 || rows < 256 || rows > 8192) {
         return std::nullopt;
     }
     if (!std::has_single_bit(static_cast<unsigned>(rows))) {
@@ -151,9 +154,58 @@ inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Sha
         [std::countr_zero(static_cast<unsigned>(rows)) - 8];
 }
 
+inline constexpr std::array measured_rows{256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192};
+
+inline constexpr std::optional<Plan> measured_tile(int rows, int topk, const Shape& shape, int cores,
+                                                   Quant down, bool rotated) {
+    if (shape.group_size == group && down.group_size == group && shape.bits == down.bits &&
+        (shape.bits == 2 || shape.bits == 3 || shape.bits == 4 || shape.bits == 8)) {
+        return measured_tile(rows, topk, shape, cores);
+    }
+    if (cores != 20 || shape.hidden != 5120 || shape.inner != 2304 || shape.experts != 384 ||
+        topk != 6 || shape.group_size != down.group_size) {
+        return std::nullopt;
+    }
+    struct Pair {
+        int group_size, gate_bits, down_bits;
+        std::array<int, measured_rows.size()> plain_rows;
+        int rotated_row;
+    };
+    // Each entry lists the row counts that passed the paired measurements.
+    constexpr std::array pairs{
+        Pair{ 32, 3, 4, {256, 384, 768, 1536}, 512},
+        Pair{ 32, 4, 4, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 32, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 32, 5, 5, {256, 384, 512, 768, 1024, 1536, 2048, 8192}, 512},
+        Pair{ 32, 6, 6, {256, 384, 512, 768, 1024, 4096}, 0},
+        Pair{ 64, 2, 4, {768, 1024, 1536, 2048}, 0},
+        Pair{ 64, 3, 4, {256, 512, 768, 1536, 2048, 8192}, 512},
+        Pair{ 64, 3, 6, {256, 1024, 2048}, 512},
+        Pair{ 64, 4, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 64, 5, 5, {512, 768, 1024, 2048}, 512},
+        Pair{ 64, 5, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{ 64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, 512},
+        Pair{128, 4, 4, {256, 1024, 2048, 8192}, 0},
+    };
+    if (rows < measured_rows.front() || rows > measured_rows.back()) {
+        return std::nullopt;
+    }
+    for (const auto& pair : pairs) {
+        if (pair.group_size == shape.group_size && pair.gate_bits == shape.bits &&
+            pair.down_bits == down.bits) {
+            const bool passed = rotated ? rows == pair.rotated_row :
+                std::find(pair.plain_rows.begin(), pair.plain_rows.end(), rows) != pair.plain_rows.end();
+            if (!passed) return std::nullopt;
+            if (rows <= 1024) return gp::sb64;
+            return rows <= 2048 ? plan_for_prefill() : plan_for_wide();
+        }
+    }
+    return std::nullopt;
+}
+
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
                      const Array& row_w, const gp::Tiles& tiles, int bits, float limit,
-                     mx::StreamOrDevice stream = {}) {
+                     mx::StreamOrDevice stream = {}, int group_size = group) {
     static const auto project = vf::metal_kernel(
         "vf_dsv41_prefill_seg_gate_up",
         {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params", "lim", "rmap", "row_w"},
@@ -169,7 +221,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
          mx::reshape(Array(limit, mx::float32), {1}, stream), row_map,
          mx::contiguous(row_w, false, stream)},
         {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, gp::seg_wm(plan.bm, plan.sched)},
-        {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
+        {{"T", tokens.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 4}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}}, std::nullopt, false, stream)[0];
 }
@@ -179,23 +231,33 @@ struct Banks {
     Shape shape;
 };
 
+inline constexpr bool supported_quant(Quant quant, bool allow_wide_bits) {
+    if (allow_wide_bits) {
+        return gp::valid_group(quant.group_size) && gp::valid_bits(quant.bits);
+    }
+    return quant.group_size == group && (quant.bits == 2 || quant.bits == 3);
+}
+
+inline constexpr bool legacy_quant(Quant quant) {
+    return quant.group_size == group &&
+           (quant.bits == 2 || quant.bits == 3 || quant.bits == 4 || quant.bits == 8);
+}
+
 inline std::optional<Banks> banks(const Weights& weights, const std::string& prefix, int hidden, float limit,
                                   bool allow_wide_bits = true) {
     const auto gate = prefix + ".w1";
     const auto up = prefix + ".w3";
-    const auto valid_bits = [allow_wide_bits](int bits) {
-        return bits == 2 || bits == 3 || (allow_wide_bits && (bits == 4 || bits == 8));
-    };
     for (const auto* name : {&gate, &up}) {
         const auto quant = weights.quant(*name);
-        if (!weights.affine(*name) || quant.group_size != group || !valid_bits(quant.bits) ||
+        if (!weights.affine(*name) || !supported_quant(quant, allow_wide_bits) ||
             !weights.has(*name + ".weight") || !weights.has(*name + ".scales") ||
             !weights.has(*name + ".biases")) {
             return std::nullopt;
         }
     }
-    const auto bits = weights.quant(gate).bits;
-    if (weights.quant(up).bits != bits) {
+    const auto [gs, bits] = weights.quant(gate);
+    const auto up_quant = weights.quant(up);
+    if (up_quant.bits != bits || up_quant.group_size != gs) {
         return std::nullopt;
     }
     const auto packed = [&](const std::string& name) -> Packed {
@@ -208,11 +270,11 @@ inline std::optional<Banks> banks(const Weights& weights, const std::string& pre
     const int experts = result.gate.weight.shape(0);
     const int inner = result.gate.weight.shape(1);
     if (experts > 1024 || inner < 256 || inner % 64 || hidden % 64 ||
-        !gp::matches(result.gate, experts, inner, hidden, mx::bfloat16, group, bits) ||
-        !gp::matches(result.up, experts, inner, hidden, mx::bfloat16, group, bits)) {
+        !gp::matches(result.gate, experts, inner, hidden, mx::bfloat16, gs, bits) ||
+        !gp::matches(result.up, experts, inner, hidden, mx::bfloat16, gs, bits)) {
         return std::nullopt;
     }
-    result.shape = {hidden, inner, experts, bits, limit};
+    result.shape = {hidden, inner, experts, bits, limit, gs};
     return result;
 }
 
@@ -221,18 +283,14 @@ inline std::optional<std::pair<Packed, int>> down_bank(const Weights& weights, c
                                                        bool allow_wide_bits = false) {
     const auto down = prefix + ".w2";
     const auto quant = weights.quant(down);
-    const auto valid_bits = [allow_wide_bits](int bits) {
-        return bits == 2 || bits == 3 || (allow_wide_bits && (bits == 4 || bits == 8));
-    };
     if (experts <= 0 || experts > 1024 || hidden % 64 != 0 || inner % 64 != 0 ||
-        !weights.affine(down) || quant.group_size != group ||
-        !valid_bits(quant.bits) || !weights.has(down + ".weight") ||
+        !weights.affine(down) || !supported_quant(quant, allow_wide_bits) || !weights.has(down + ".weight") ||
         !weights.has(down + ".scales") || !weights.has(down + ".biases")) {
         return std::nullopt;
     }
     Packed packed{weights.get(down + ".weight"), weights.get(down + ".scales"), weights.get(down + ".biases")};
     if (packed.weight.ndim() != 3 ||
-        !gp::matches(packed, experts, hidden, inner, mx::bfloat16, group, quant.bits)) {
+        !gp::matches(packed, experts, hidden, inner, mx::bfloat16, quant.group_size, quant.bits)) {
         return std::nullopt;
     }
     return std::pair{std::move(packed), quant.bits};
@@ -245,7 +303,8 @@ inline std::pair<Array, gp::Tiles> project_with_tiles(const Array& tokens, const
     const auto mapped_rows = mx::contiguous(mx::astype(row_map, mx::uint32), false);
     auto gate_tiles = gp::scan_tiles(sorted_ids, b.shape.experts, plan);
     dsv41::profile_eval(dsv41::ProfilePhase::moe_take, gate_tiles.tiles, gate_tiles.count, mapped_rows);
-    auto act = gate_up(tokens, b.gate, b.up, mapped_rows, row_w, gate_tiles, b.shape.bits, b.shape.limit);
+    auto act = gate_up(tokens, b.gate, b.up, mapped_rows, row_w, gate_tiles, b.shape.bits,
+                       b.shape.limit, {}, b.shape.group_size);
     return {std::move(act), std::move(gate_tiles)};
 }
 
@@ -394,7 +453,7 @@ inline bool probe(Plan plan, const Shape& shape, mx::Stream stream) {
     const int experts = std::min(shape.experts, static_cast<int>(counts.size()));
     const auto pack = [&](int n, int k, uint32_t seed, int bits) {
         const mx::Shape weights{experts, n, k * bits / 32};
-        const mx::Shape params{experts, n, k / group};
+        const mx::Shape params{experts, n, k / shape.group_size};
         auto words = mx::arange(experts * n * weights[2], mx::uint32, stream);
         words = mx::add(mx::multiply(words, Array(1664525u), stream), Array(seed), stream);
         auto groups = mx::arange(experts * n * params[2], mx::int32, stream);
@@ -430,12 +489,12 @@ inline bool probe(Plan plan, const Shape& shape, mx::Stream stream) {
     const auto sorted = mx::expand_dims(mx::take(x, row_map, 0, stream), 1, stream);
     const auto stock = [&](const Array& input, const Packed& w, int bits) {
         return mx::gather_qmm(input, w.weight, w.scales, w.biases, std::nullopt, ids, true,
-                              group, bits, "affine", std::nullopt, true, stream);
+                              shape.group_size, bits, "affine", std::nullopt, true, stream);
     };
     const auto expected = stock_activation(stock(sorted, gate, shape.bits), stock(sorted, up, shape.bits),
                                            row_w, shape.limit, stream);
     const auto tiles = gp::scan_tiles(ids, shape.experts, plan, stream);
-    const auto activated = gate_up(x, gate, up, row_map, row_w, tiles, shape.bits, shape.limit, stream);
+    const auto activated = gate_up(x, gate, up, row_map, row_w, tiles, shape.bits, shape.limit, stream, shape.group_size);
     return same_bf16(activated, expected, stream) && probe_indexed_sum(stream);
 }
 
@@ -443,7 +502,7 @@ inline bool probe_down(Plan plan, const DownShape& shape, mx::Stream stream) {
     constexpr std::array counts{70, 0, 5, 33, 64, 17, 140, 11, 129, 3};
     const int experts = std::min(shape.experts, static_cast<int>(counts.size()));
     const mx::Shape weights{experts, shape.hidden, shape.inner * shape.bits / 32};
-    const mx::Shape params{experts, shape.hidden, shape.inner / group};
+    const mx::Shape params{experts, shape.hidden, shape.inner / shape.group_size};
     auto words = mx::arange(experts * shape.hidden * weights[2], mx::uint32, stream);
     words = mx::add(mx::multiply(words, Array(1664525u), stream), Array(539389u), stream);
     auto groups = mx::arange(experts * shape.hidden * params[2], mx::int32, stream);
@@ -469,9 +528,9 @@ inline bool probe_down(Plan plan, const DownShape& shape, mx::Stream stream) {
                                 Array(2.5f), stream), mx::bfloat16, stream),
         {routes, 1, shape.inner}, stream);
     const auto expected = mx::gather_qmm(act, down.weight, down.scales, down.biases, std::nullopt, ids, true,
-                                         group, shape.bits, "affine", std::nullopt, true, stream);
+                                         shape.group_size, shape.bits, "affine", std::nullopt, true, stream);
     const auto tiles = gp::scan_tiles(ids, shape.experts, plan, stream);
-    const auto projected = gp::seg_down(act, down, tiles, group, shape.bits, stream);
+    const auto projected = gp::seg_down(act, down, tiles, shape.group_size, shape.bits, stream);
     return same_bf16(projected, expected, stream);
 }
 
@@ -511,37 +570,42 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
     if (!requested()) {
         return;
     }
+    const auto down_name = prefix + ".w2";
+    const auto down_quant = weights.quant(down_name);
+    constexpr std::array default_plans{plan_for(), plan_for_prefill(), plan_for_wide()};
     int experts = 0;
     if (const auto b = banks(weights, prefix, hidden, limit)) {
         experts = b->shape.experts;
-        const auto d = down_bank(weights, prefix, hidden, b->shape.experts, b->shape.inner, true);
-        for (const Plan plan : {plan_for(), plan_for_prefill(), plan_for_wide()}) {
-            (void)qualify(plan, b->shape);
-            if (d) {
-                (void)qualify_down(plan, {hidden, b->shape.inner, b->shape.experts, d->second});
+        const auto d = down_bank(weights, prefix, hidden, experts, b->shape.inner, true);
+        const DownShape dshape{hidden, b->shape.inner, experts, down_quant.bits, down_quant.group_size};
+        for (const auto plan : default_plans) {
+            if (legacy_quant({b->shape.group_size, b->shape.bits})) {
+                (void)qualify(plan, b->shape);
+            }
+            if (d && legacy_quant(down_quant)) {
+                (void)qualify_down(plan, dshape);
             }
         }
-        if (d && d->second == b->shape.bits) {
+        if (d) {
             const int cores = gp::gpu_cores();
-            for (const int rows : {256, 384, 512, 768, 1024, 2048, 4096, 8192}) {
-                if (const auto tile = measured_tile(rows, 6, b->shape, cores)) {
+            const bool rotated = weights.rotation(prefix) != nullptr;
+            for (const int rows : measured_rows) {
+                if (const auto tile = measured_tile(rows, 6, b->shape, cores, down_quant, rotated)) {
                     (void)qualify(*tile, b->shape);
-                    (void)qualify_down(*tile, {hidden, b->shape.inner, experts, d->second});
+                    (void)qualify_down(*tile, dshape);
                 }
             }
         }
-    } else {
-        const auto down = prefix + ".w2";
-        if (weights.has(down + ".weight") && weights.has(down + ".scales")) {
-            const auto& w = weights.get(down + ".weight");
-            const auto& s = weights.get(down + ".scales");
-            if (w.ndim() == 3 && s.ndim() == 3) {
-                experts = w.shape(0);
-                const int inner = s.shape(2) * group;
-                if (const auto d = down_bank(weights, prefix, hidden, experts, inner, true)) {
-                    for (const Plan plan : {plan_for(), plan_for_prefill(), plan_for_wide()}) {
-                        (void)qualify_down(plan, {hidden, inner, experts, d->second});
-                    }
+    } else if (legacy_quant(down_quant) && weights.has(down_name + ".weight") &&
+               weights.has(down_name + ".scales")) {
+        const auto& w = weights.get(down_name + ".weight");
+        const auto& scales = weights.get(down_name + ".scales");
+        if (w.ndim() == 3 && scales.ndim() == 3) {
+            experts = w.shape(0);
+            const int inner = scales.shape(2) * group;
+            if (down_bank(weights, prefix, hidden, experts, inner, true)) {
+                for (const auto plan : default_plans) {
+                    (void)qualify_down(plan, {hidden, inner, experts, down_quant.bits});
                 }
             }
         }

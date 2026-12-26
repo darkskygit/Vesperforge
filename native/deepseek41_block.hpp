@@ -1684,14 +1684,17 @@ inline Array moe_forward_routed(const Array& x,
         std::optional<Array> act;
         std::optional<glm_prefill_moe::Tiles> gate_tiles;
         bool measured_pair = false;
+        const auto down_quant = seg_req && !tap ? weights.quant(ep + ".w2") : Quant{};
         if (banks && dsv41_prefill_seg::stock_uses_sorted_qmm(ids.shape(0), banks->shape.experts)) {
             auto plan = dsv41_prefill_seg::plan_for(ids.shape(0), banks->shape.experts);
-            const auto tile = dsv41_prefill_seg::measured_tile(n, topk, banks->shape, glm_prefill_moe::gpu_cores());
+            const auto tile = dsv41_prefill_seg::measured_tile(
+                n, topk, banks->shape, glm_prefill_moe::gpu_cores(), down_quant, rotation != nullptr);
             if (tile) {
                 const auto down_b = dsv41_prefill_seg::down_bank(
                     weights, ep, dim, num_experts, banks->shape.inner, true);
-                const dsv41_prefill_seg::DownShape dshape{dim, banks->shape.inner, num_experts, banks->shape.bits};
-                measured_pair = down_b && down_b->second == banks->shape.bits &&
+                const dsv41_prefill_seg::DownShape dshape{
+                    dim, banks->shape.inner, num_experts, down_quant.bits, down_quant.group_size};
+                measured_pair = down_b &&
                     dsv41_prefill_seg::verdicts().find(dsv41_prefill_seg::key(*tile, banks->shape)).value_or(false) &&
                     dsv41_prefill_seg::down_verdicts().find(dsv41_prefill_seg::down_key(*tile, dshape)).value_or(false);
                 if (measured_pair) {
@@ -1699,7 +1702,8 @@ inline Array moe_forward_routed(const Array& x,
                 }
             }
             if (measured_pair ||
-                dsv41_prefill_seg::verdicts().find(dsv41_prefill_seg::key(plan, banks->shape)).value_or(false)) {
+                (dsv41_prefill_seg::legacy_quant({banks->shape.group_size, banks->shape.bits}) &&
+                 dsv41_prefill_seg::verdicts().find(dsv41_prefill_seg::key(plan, banks->shape)).value_or(false))) {
                 profile_eval(ProfilePhase::moe_take, ids, inv, row_map, w_sorted);
                 auto [projected, tiles] = dsv41_prefill_seg::project_with_tiles(
                     x_w1, ids, row_map, w_sorted, *banks, plan);
@@ -1733,10 +1737,12 @@ inline Array moe_forward_routed(const Array& x,
             : dsv41_prefill_seg::plan_for(ids.shape(0), num_experts);
         if (!tap && seg_req && weighted_act.dtype() == mx::bfloat16 && num_experts > 0 &&
             dsv41_prefill_seg::stock_uses_sorted_qmm(ids.shape(0), num_experts) &&
-            (measured_pair || ids.shape(0) <= down_plan.bm * num_experts)) {
+            (measured_pair || (dsv41_prefill_seg::legacy_quant(down_quant) &&
+                              ids.shape(0) <= down_plan.bm * num_experts))) {
             const int inner = weighted_act.shape(-1);
             if (const auto down_b = dsv41_prefill_seg::down_bank(weights, ep, dim, num_experts, inner, true)) {
-                const dsv41_prefill_seg::DownShape dshape{dim, inner, num_experts, down_b->second};
+                const dsv41_prefill_seg::DownShape dshape{
+                    dim, inner, num_experts, down_quant.bits, down_quant.group_size};
                 if (measured_pair || dsv41_prefill_seg::down_verdicts().find(
                         dsv41_prefill_seg::down_key(down_plan, dshape)).value_or(false)) {
                     if (!gate_tiles) {
@@ -1744,7 +1750,7 @@ inline Array moe_forward_routed(const Array& x,
                         gate_tiles = glm_prefill_moe::scan_tiles(sorted_ids, num_experts, down_plan);
                     }
                     down_sorted = glm_prefill_moe::seg_down(
-                        weighted_act, down_b->first, *gate_tiles, dsv41_prefill_seg::group, down_b->second);
+                        weighted_act, down_b->first, *gate_tiles, down_quant.group_size, down_quant.bits);
                     ++dsv41_prefill_seg::down_calls;
                     used_seg_down = true;
                 }
