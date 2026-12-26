@@ -567,12 +567,111 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
     std::optional<Array> kv_b_bf16;
     Array q_h_all = mx::reshape(q_flat, {total_rows, num_heads, qk_dim});
     bool any_flash = false;
+    bool all_flash = flash_ok && !lanes.empty() && lanes.size() <= 4;
     if (flash_ok) {
         for (size_t i = 0; i < lanes.size(); ++i) {
             if (ends[i + 1] - ends[i] > 8) {
                 any_flash = true;
-                break;
+            } else {
+                all_flash = false;
             }
+        }
+    }
+    if (all_flash) {
+        std::array<int, 4> skips{};
+        bool any_skip = false;
+        const int tile_rows = mla_prefill_detail::kBlockQ;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int lane_len = ends[i + 1] - ends[i];
+            skips[i] = prune_queries && !lanes[i].session->mtp_enabled
+                ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
+            if (skips[i] > 0) {
+                any_skip = true;
+            }
+        }
+        if (lanes.size() >= 2 || any_skip) {
+            kv_b_bf16 = mla_cached_kv_b_bf16(weights);
+            std::array<MlaRopeSpan, 4> flash_spans{};
+            std::array<int, 4> q_offsets{};
+            int active_q = 0;
+            size_t active_span_count = 0;
+            std::optional<Array> q_pe_rot_flash_all;
+            if (!any_skip) {
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    q_offsets[i] = ends[i];
+                }
+                active_q = total_rows;
+                q_pe_rot_flash_all.emplace(apply_interleaved_yarn_rope_spans(
+                    mx::slice(q_h_all, {0, 0, nope_dim}, {total_rows, num_heads, qk_dim}),
+                    span_view, config, true));
+            } else {
+                std::vector<Array> q_pe_parts;
+                q_pe_parts.reserve(lanes.size());
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    const int s0 = ends[i];
+                    const int s1 = ends[i + 1];
+                    const int valid_i = (s1 - s0) - skips[i];
+                    q_offsets[i] = active_q;
+                    if (valid_i > 0) {
+                        q_pe_parts.push_back(mx::slice(
+                            q_h_all, {s0 + skips[i], 0, nope_dim}, {s1, num_heads, qk_dim}));
+                        active_q += valid_i;
+                        flash_spans[active_span_count++] = {
+                            active_q, lanes[i].session->position() + skips[i]};
+                    }
+                }
+                if (active_q > 0) {
+                    Array q_pe_active = q_pe_parts.size() == 1
+                        ? std::move(q_pe_parts[0])
+                        : mx::concatenate(q_pe_parts, 0);
+                    q_pe_rot_flash_all.emplace(apply_interleaved_yarn_rope_spans(
+                        q_pe_active,
+                        std::span<const MlaRopeSpan>(flash_spans.data(), active_span_count),
+                        config, true));
+                }
+            }
+
+            std::array<MlaFlashPostLane, 4> post_lanes{};
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                auto& sess = *lanes[i].session;
+                auto& kv_pool = sess.mla_kv(layer);
+                const int start_pos = sess.position();
+                const int s0 = ends[i];
+                const int s1 = ends[i + 1];
+                const int lane_len = s1 - s0;
+                const int skip = skips[i];
+                const int valid = lane_len - skip;
+
+                Array c_kv = single ? c_kv_all : mx::slice(c_kv_all, {s0, 0}, {s1, r_kv});
+                Array k_pe_rot = single ? k_pe_rot_all : mx::slice(k_pe_rot_all, {s0, 0}, {s1, rope_dim});
+                kv_pool.append(c_kv, k_pe_rot);
+                kv_pool.retain_append_roots(start_pos, pending);
+
+                post_lanes[i].lane_rows = lane_len;
+                post_lanes[i].skip_rows = skip;
+                if (valid > 0 && q_pe_rot_flash_all.has_value()) {
+                    Array q_nope_act = mx::slice(
+                        q_h_all, {s0 + skip, 0, 0}, {s1, num_heads, nope_dim});
+                    Array q_pe_act = (active_q == valid)
+                        ? *q_pe_rot_flash_all
+                        : mx::slice(*q_pe_rot_flash_all,
+                                    {0, q_offsets[i], 0},
+                                    {num_heads, q_offsets[i] + valid, rope_dim});
+                    auto raw = mla_prefill_flash_paged_raw(
+                        q_nope_act, q_pe_act, kv_pool, *kv_b_bf16,
+                        start_pos + skip, scale, nope_dim, config.v_head_dim, true);
+                    if (raw.has_state) {
+                        post_lanes[i].o_run = std::move(raw.o_run);
+                        post_lanes[i].l_run = std::move(raw.l_run);
+                        post_lanes[i].valid_rows = valid;
+                    }
+                }
+            }
+
+            Array attn_cat = mla_flash_post_lanes(
+                std::span<const MlaFlashPostLane>(post_lanes.data(), lanes.size()),
+                g_gate_all, num_heads, config.v_head_dim);
+            return linear_project(attn_cat, weights.dense, exact_lanes);
         }
     }
     std::optional<Array> q_pe_rot_all;
@@ -873,6 +972,8 @@ void prewarm_decode(const BailingModel& model) {
                 }
             }
         }
+
+        prewarm_mla_flash_post_lanes(cfg.num_heads, cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.v_head_dim);
 
         // An append copies the whole latent page when a snapshot or an unfinished step holds it.
         // MLX picks the copy pipeline by type and element count, so copy the full page and the

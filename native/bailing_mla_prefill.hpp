@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -35,6 +36,15 @@ inline std::atomic<uint64_t>& bailing_mla_flash_post_dispatch_counter() {
 
 inline uint64_t bailing_mla_flash_post_dispatch_count() {
     return bailing_mla_flash_post_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& bailing_mla_flash_post_lanes_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_flash_post_lanes_dispatch_count() {
+    return bailing_mla_flash_post_lanes_dispatch_counter().load(std::memory_order_relaxed);
 }
 
 inline bool mla_prefill_flash_supported(int nope_dim, int rope_dim, int v_dim) {
@@ -715,20 +725,260 @@ inline Array mla_flash_post(const Array& o_run, const Array& l_run,
     return mx::astype(mx::reshape(y, {seq_q, num_heads * v_dim}), mx::bfloat16);
 }
 
-// Fused paged Flash-MLA prefill for Ling-3.2 (nope=128, rope=64, v=128).
-// Inputs:
-//   q_nope:    [seq_q, H, 128] BF16
-//   q_pe:      [seq_q, H, 64]  BF16 (or [H, seq_q, 64] BF16 when q_pe_pretransposed is true)
-//   kv_pool:   PagedLatentKvPool (BF16 or Q8_0)
-//   g_gate:    [seq_q, H]      FP32
-//   kv_b_bf16: [H * 256, r_kv] BF16 (native [H, nope + v, r_kv] layout)
-// Output:
-//   [seq_q, H * 128] BF16 with FP32 (o / l) * g_gate applied.
-inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
-                                     const PagedLatentKvPool& kv_pool, const Array& g_gate,
-                                     const Array& kv_b_bf16, int start_pos, float scale,
-                                     int nope_dim, int v_dim,
-                                     bool q_pe_pretransposed = false) {
+struct MlaFlashRawResult {
+    Array o_run;
+    Array l_run;
+    bool has_state = false;
+};
+
+struct MlaFlashPostLane {
+    Array o_run = Array(0.0f);
+    Array l_run = Array(0.0f);
+    int lane_rows = 0;
+    int skip_rows = 0;
+    int valid_rows = 0;
+};
+
+// Fuses multi-lane (1..4) inverse-l scaling, head-wise sigmoid gate, [H, M_w, D] to
+// [total_rows, H*D] transpose, leading skip zero-fill, and cohort concat into one pass.
+// Matches per-lane mla_flash_post + zero-prefix + mx::concatenate at 0 ULP.
+inline Array mla_flash_post_lanes_metal(std::span<const MlaFlashPostLane> lanes,
+                                        const Array& g_all, int total_rows,
+                                        int num_heads, int v_dim) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_flash_post_lanes_bf16",
+        {"o0", "o1", "o2", "o3", "l0", "l1", "l2", "l3", "g_all", "lane_meta"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint d_idx = thread_position_in_threadgroup.x;
+        const uint tg_x = threads_per_threadgroup.x;
+        const uint h = threadgroup_position_in_grid.x;
+        const uint m = thread_position_in_grid.y;
+        const uint num_lanes = uint(lane_meta[0]);
+        const uint total_rows = uint(lane_meta[1]);
+        const uint H = uint(lane_meta[2]);
+        const uint D = uint(lane_meta[3]);
+        const uint d_vecs = D >> 2u;
+        if (m >= total_rows || h >= H || d_idx >= d_vecs) return;
+
+        uint lane = 0u;
+        uint start_row = 0u;
+        if (num_lanes > 1u && m >= uint(lane_meta[4])) {
+            lane = 1u;
+            start_row = uint(lane_meta[4]);
+            if (num_lanes > 2u && m >= uint(lane_meta[5])) {
+                lane = 2u;
+                start_row = uint(lane_meta[5]);
+                if (num_lanes > 3u && m >= uint(lane_meta[6])) {
+                    lane = 3u;
+                    start_row = uint(lane_meta[6]);
+                }
+            }
+        }
+
+        const uint local_m = m - start_row;
+        const uint skip = uint(lane_meta[8u + lane]);
+        const uint valid = uint(lane_meta[12u + lane]);
+        const size_t dst_row = (size_t(m) * size_t(H) + size_t(h)) * size_t(D);
+        if (local_m < skip || valid == 0u || (local_m - skip) >= valid) {
+            const packed_bfloat4 zero_v(
+                bfloat16_t(0), bfloat16_t(0), bfloat16_t(0), bfloat16_t(0));
+            for (uint v = d_idx; v < d_vecs; v += tg_x) {
+                *(device packed_bfloat4*)(out + dst_row + size_t(v) * 4u) = zero_v;
+            }
+            return;
+        }
+
+        const uint t = local_m - skip;
+        const device float* o_ptr =
+            (lane == 0u) ? o0 : ((lane == 1u) ? o1 : ((lane == 2u) ? o2 : o3));
+        const device float* l_ptr =
+            (lane == 0u) ? l0 : ((lane == 1u) ? l1 : ((lane == 2u) ? l2 : l3));
+
+        const size_t ml_idx = size_t(h) * size_t(valid) + size_t(t);
+        const float l = l_ptr[ml_idx];
+        const float inv_l = (l > 0.0f) ? metal::precise::divide(1.0f, l) : 0.0f;
+        const float g = g_all[size_t(m) * size_t(H) + size_t(h)];
+        const float sc = inv_l * g;
+
+        const size_t src_row = ml_idx * size_t(D);
+        for (uint v = d_idx; v < d_vecs; v += tg_x) {
+            const size_t col = size_t(v) * 4u;
+            const float4 ov = *(const device packed_float4*)(o_ptr + src_row + col);
+            const float4 y = ov * sc;
+            *(device packed_bfloat4*)(out + dst_row + col) =
+                packed_bfloat4(bfloat16_t(y.x), bfloat16_t(y.y), bfloat16_t(y.z), bfloat16_t(y.w));
+        }
+        )metal");
+
+    std::array<int32_t, 16> meta{};
+    meta[0] = static_cast<int32_t>(lanes.size());
+    meta[1] = static_cast<int32_t>(total_rows);
+    meta[2] = static_cast<int32_t>(num_heads);
+    meta[3] = static_cast<int32_t>(v_dim);
+
+    int first_valid = -1;
+    int end_acc = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        end_acc += lanes[i].lane_rows;
+        meta[4 + i] = static_cast<int32_t>(end_acc);
+        meta[8 + i] = static_cast<int32_t>(lanes[i].skip_rows);
+        meta[12 + i] = static_cast<int32_t>(lanes[i].valid_rows);
+        if (first_valid < 0 && lanes[i].valid_rows > 0) {
+            first_valid = static_cast<int>(i);
+        }
+    }
+    for (size_t i = lanes.size(); i < 4; ++i) {
+        meta[4 + i] = static_cast<int32_t>(end_acc);
+    }
+    if (first_valid < 0) {
+        return mx::zeros({total_rows, num_heads * v_dim}, mx::bfloat16);
+    }
+
+    Array o_fallback = mx::contiguous(lanes[static_cast<size_t>(first_valid)].o_run);
+    Array l_fallback = mx::contiguous(lanes[static_cast<size_t>(first_valid)].l_run);
+    std::array<Array, 4> o_arr{o_fallback, o_fallback, o_fallback, o_fallback};
+    std::array<Array, 4> l_arr{l_fallback, l_fallback, l_fallback, l_fallback};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (lanes[i].valid_rows > 0) {
+            o_arr[i] = static_cast<int>(i) == first_valid ? o_fallback : mx::contiguous(lanes[i].o_run);
+            l_arr[i] = static_cast<int>(i) == first_valid ? l_fallback : mx::contiguous(lanes[i].l_run);
+        }
+    }
+    Array g_c = mx::contiguous(g_all.dtype() == mx::float32 ? g_all : mx::astype(g_all, mx::float32));
+    Array lane_meta(meta.data(), {16}, mx::int32);
+
+    const int d_vecs = v_dim / 4;
+    const int tg_x = std::min(16, d_vecs);
+    const int tg_y = std::min(total_rows, std::max(1, 256 / tg_x));
+    const int grid_y = ((total_rows + tg_y - 1) / tg_y) * tg_y;
+    bailing_mla_flash_post_lanes_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {o_arr[0], o_arr[1], o_arr[2], o_arr[3],
+         l_arr[0], l_arr[1], l_arr[2], l_arr[3],
+         g_c, lane_meta},
+        {{total_rows, num_heads * v_dim}}, {mx::bfloat16},
+        {num_heads * tg_x, grid_y, 1}, {tg_x, tg_y, 1},
+        {}, std::nullopt, false, {})[0];
+}
+
+inline Array mla_flash_post_lanes(std::span<const MlaFlashPostLane> lanes,
+                                  const Array& g_all, int num_heads, int v_dim) {
+    if (lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("mla_flash_post_lanes supports 1..4 lanes");
+    }
+    int total_rows = 0;
+    for (const auto& lane : lanes) {
+        if (lane.lane_rows < 0 || lane.skip_rows < 0 || lane.valid_rows < 0 ||
+            lane.skip_rows > lane.lane_rows ||
+            lane.skip_rows + lane.valid_rows > lane.lane_rows) {
+            throw std::invalid_argument("invalid mla_flash_post_lanes row bounds");
+        }
+        total_rows += lane.lane_rows;
+    }
+    if (total_rows == 0) {
+        return mx::zeros({0, num_heads * v_dim}, mx::bfloat16);
+    }
+
+    bool gpu_eligible = bailing_fused_ops_enabled() &&
+                        mx::default_device() == mx::Device::gpu &&
+                        g_all.ndim() == 2 &&
+                        g_all.shape(0) == total_rows &&
+                        g_all.shape(1) == num_heads &&
+                        num_heads > 0 && v_dim >= 8 &&
+                        (v_dim % 4) == 0 && (v_dim / 4) <= 256 &&
+                        static_cast<size_t>(total_rows) * static_cast<size_t>(num_heads) >= 8 &&
+                        static_cast<size_t>(total_rows) * static_cast<size_t>(v_dim / 4) <=
+                            static_cast<size_t>(std::numeric_limits<int>::max());
+    if (gpu_eligible) {
+        for (const auto& lane : lanes) {
+            if (lane.valid_rows == 0) continue;
+            if (lane.o_run.ndim() != 3 || lane.l_run.ndim() != 2 ||
+                lane.o_run.shape(0) != num_heads || lane.o_run.shape(1) != lane.valid_rows ||
+                lane.o_run.shape(2) != v_dim ||
+                lane.l_run.shape(0) != num_heads || lane.l_run.shape(1) != lane.valid_rows ||
+                lane.o_run.dtype() != mx::float32 || lane.l_run.dtype() != mx::float32 ||
+                static_cast<size_t>(num_heads) * static_cast<size_t>(lane.valid_rows) < 8) {
+                gpu_eligible = false;
+                break;
+            }
+        }
+    }
+    if (gpu_eligible) {
+        return mla_flash_post_lanes_metal(lanes, g_all, total_rows, num_heads, v_dim);
+    }
+
+    std::vector<Array> parts;
+    parts.reserve(lanes.size());
+    int row_off = 0;
+    for (const auto& lane : lanes) {
+        if (lane.lane_rows == 0) continue;
+        if (lane.valid_rows == 0) {
+            parts.push_back(mx::zeros({lane.lane_rows, num_heads * v_dim}, mx::bfloat16));
+        } else {
+            const int v_start = row_off + lane.skip_rows;
+            const int v_end = v_start + lane.valid_rows;
+            Array g_lane = (v_start == 0 && v_end == total_rows)
+                ? g_all
+                : mx::slice(g_all, {v_start, 0}, {v_end, num_heads});
+            Array tail = mla_flash_post(lane.o_run, lane.l_run, g_lane);
+            const int suffix_rows = lane.lane_rows - lane.skip_rows - lane.valid_rows;
+            if (lane.skip_rows == 0 && suffix_rows == 0) {
+                parts.push_back(std::move(tail));
+            } else {
+                std::vector<Array> segs;
+                segs.reserve(3);
+                if (lane.skip_rows > 0) {
+                    segs.push_back(mx::zeros({lane.skip_rows, num_heads * v_dim}, mx::bfloat16));
+                }
+                segs.push_back(std::move(tail));
+                if (suffix_rows > 0) {
+                    segs.push_back(mx::zeros({suffix_rows, num_heads * v_dim}, mx::bfloat16));
+                }
+                parts.push_back(mx::concatenate(segs, 0));
+            }
+        }
+        row_off += lane.lane_rows;
+    }
+    return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
+}
+
+// Prewarms the multi-lane Flash-MLA post-scaling pipeline with numel >= 8 device buffers,
+// restoring its dispatch counter so load-time prewarm leaves telemetry untouched.
+inline void prewarm_mla_flash_post_lanes(int num_heads, int nope_dim, int rope_dim, int v_dim) {
+    if (num_heads <= 0 || !mla_prefill_flash_supported(nope_dim, rope_dim, v_dim)) {
+        return;
+    }
+    const uint64_t saved =
+        bailing_mla_flash_post_lanes_dispatch_counter().load(std::memory_order_relaxed);
+    struct CounterRestore {
+        uint64_t saved;
+        ~CounterRestore() {
+            bailing_mla_flash_post_lanes_dispatch_counter().store(
+                saved, std::memory_order_relaxed);
+        }
+    } restore{saved};
+
+    const int prewarm_rows = std::max(1, (8 + num_heads - 1) / num_heads);
+    Array o_p = mx::zeros({num_heads, prewarm_rows, v_dim}, mx::float32);
+    Array l_p = mx::ones({num_heads, prewarm_rows}, mx::float32);
+    Array g_p = mx::ones({2 * prewarm_rows, num_heads}, mx::float32);
+    mx::eval(o_p, l_p, g_p);
+    std::array<MlaFlashPostLane, 2> post_lanes = {
+        MlaFlashPostLane{o_p, l_p, prewarm_rows, 0, prewarm_rows},
+        MlaFlashPostLane{o_p, l_p, prewarm_rows, 0, prewarm_rows},
+    };
+    mx::eval(mla_flash_post_lanes(post_lanes, g_p, num_heads, v_dim));
+}
+
+// Raw paged Flash-MLA prefill returning FP32 unnormalized [H, seq_q, v_dim] o_run
+// and [H, seq_q] l_run so cohort callers can fuse multi-lane post-scaling and concat.
+inline MlaFlashRawResult mla_prefill_flash_paged_raw(const Array& q_nope, const Array& q_pe,
+                                                     const PagedLatentKvPool& kv_pool,
+                                                     const Array& kv_b_bf16, int start_pos,
+                                                     float scale, int nope_dim, int v_dim,
+                                                     bool q_pe_pretransposed = false) {
     const int seq_q = q_nope.shape(0);
     const int num_heads = q_nope.shape(1);
     const int rope_dim = q_pe.shape(2);
@@ -736,14 +986,16 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
         throw std::invalid_argument(
             "mla_prefill_flash_paged requires GPU and nope_dim=128, rope_dim=64, v_dim=128");
     }
+    Array dummy_o = mx::zeros({1, 1, 128}, mx::float32);
+    Array dummy_ml = mx::zeros({1, 16}, mx::float32);
     if (seq_q <= 0) {
-        return mx::zeros({0, num_heads * v_dim}, mx::bfloat16);
+        return {std::move(dummy_o), std::move(dummy_ml), false};
     }
     const int total_k = kv_pool.length();
     const int r_kv = kv_pool.kv_lora_rank();
     const int page_rows = kv_pool.page_rows();
     if (total_k <= 0) {
-        return mx::zeros({seq_q, num_heads * v_dim}, mx::bfloat16);
+        return {std::move(dummy_o), std::move(dummy_ml), false};
     }
 
     Array qn_h = mx::contiguous(mx::transpose(
@@ -762,8 +1014,6 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
         ? 4096
         : std::max(256, ((64 * 1024 * 1024) / bytes_per_row) & ~63);
 
-    Array dummy_o = mx::zeros({1, 1, 128}, mx::float32);
-    Array dummy_ml = mx::zeros({1, 16}, mx::float32);
     Array o_run = dummy_o;
     Array m_run = dummy_ml;
     Array l_run = dummy_ml;
@@ -830,11 +1080,31 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
         }
     }
 
-    if (!has_state) {
+    return {std::move(o_run), std::move(l_run), has_state};
+}
+
+// Fused paged Flash-MLA prefill for Ling-3.2 (nope=128, rope=64, v=128).
+// Inputs:
+//   q_nope:    [seq_q, H, 128] BF16
+//   q_pe:      [seq_q, H, 64]  BF16 (or [H, seq_q, 64] BF16 when q_pe_pretransposed is true)
+//   kv_pool:   PagedLatentKvPool (BF16 or Q8_0)
+//   g_gate:    [seq_q, H]      FP32
+//   kv_b_bf16: [H * 256, r_kv] BF16 (native [H, nope + v, r_kv] layout)
+// Output:
+//   [seq_q, H * 128] BF16 with FP32 (o / l) * g_gate applied.
+inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
+                                     const PagedLatentKvPool& kv_pool, const Array& g_gate,
+                                     const Array& kv_b_bf16, int start_pos, float scale,
+                                     int nope_dim, int v_dim,
+                                     bool q_pe_pretransposed = false) {
+    const int seq_q = q_nope.shape(0);
+    const int num_heads = q_nope.shape(1);
+    auto raw = mla_prefill_flash_paged_raw(
+        q_nope, q_pe, kv_pool, kv_b_bf16, start_pos, scale, nope_dim, v_dim, q_pe_pretransposed);
+    if (!raw.has_state) {
         return mx::zeros({seq_q, num_heads * v_dim}, mx::bfloat16);
     }
-
-    return mla_flash_post(o_run, l_run, g_gate);
+    return mla_flash_post(raw.o_run, raw.l_run, g_gate);
 }
 
 }  // namespace vf::bailing

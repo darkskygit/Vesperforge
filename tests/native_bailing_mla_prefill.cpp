@@ -507,6 +507,401 @@ void test_nax_prefill_nonfinite_and_page_chain() {
     std::cout << "[PASS] test_nax_prefill_nonfinite_and_page_chain (max_ulp=0)\n";
 }
 
+void check_bf16_bits(const Array& actual, const Array& expected, const std::string& name) {
+    Array a = mx::contiguous(actual);
+    Array b = mx::contiguous(expected);
+    mx::eval({a, b});
+    mx::synchronize();
+    check(a.shape() == b.shape(), name + ": shape mismatch");
+    check(a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16, name + ": dtype mismatch");
+    check(a.flags().row_contiguous && b.flags().row_contiguous, name + ": contiguity mismatch");
+    check(std::memcmp(a.data<uint16_t>(), b.data<uint16_t>(), a.nbytes()) == 0,
+          name + ": bf16 bits differ (>0 ULP)");
+}
+
+Array reference_post_lanes(const std::vector<MlaFlashPostLane>& lanes,
+                           const Array& g_all, int num_heads, int v_dim) {
+    std::vector<Array> parts;
+    parts.reserve(lanes.size());
+    int row_off = 0;
+    for (const auto& lane : lanes) {
+        if (lane.lane_rows == 0) continue;
+        if (lane.valid_rows == 0) {
+            parts.push_back(mx::zeros({lane.lane_rows, num_heads * v_dim}, mx::bfloat16));
+        } else {
+            Array g_lane = mx::slice(
+                g_all, {row_off + lane.skip_rows, 0},
+                {row_off + lane.skip_rows + lane.valid_rows, num_heads});
+            Array tail = mla_flash_post(lane.o_run, lane.l_run, g_lane);
+            const int suffix = lane.lane_rows - lane.skip_rows - lane.valid_rows;
+            if (lane.skip_rows == 0 && suffix == 0) {
+                parts.push_back(std::move(tail));
+            } else {
+                std::vector<Array> segs;
+                if (lane.skip_rows > 0) {
+                    segs.push_back(mx::zeros({lane.skip_rows, num_heads * v_dim}, mx::bfloat16));
+                }
+                segs.push_back(std::move(tail));
+                if (suffix > 0) {
+                    segs.push_back(mx::zeros({suffix, num_heads * v_dim}, mx::bfloat16));
+                }
+                parts.push_back(mx::concatenate(segs, 0));
+            }
+        }
+        row_off += lane.lane_rows;
+    }
+    return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
+}
+
+void test_mla_flash_post_lanes_and_hoisted_rope() {
+    constexpr int v_dim = 128;
+    std::mt19937 rng(104104);
+
+    // 1. W = 2, 3, 4 x H in {32, 64} x {skip==0, mixed skip>0, valid==0} strict 0-ULP.
+    struct LaneSpec {
+        int lane_rows;
+        int skip_rows;
+        int valid_rows;
+    };
+    const std::vector<std::pair<const char*, std::vector<LaneSpec>>> configs = {
+        {"W2_skip0", {{19, 0, 19}, {37, 0, 37}}},
+        {"W3_mixed_skip", {{64, 0, 64}, {96, 64, 32}, {80, 64, 16}}},
+        {"W4_skip0", {{17, 0, 17}, {32, 0, 32}, {1, 0, 1}, {65, 0, 65}}},
+        {"W4_mixed_and_valid0", {{64, 64, 0}, {80, 64, 16}, {33, 0, 33}, {128, 64, 64}}},
+        {"W2_all_valid0", {{16, 16, 0}, {32, 32, 0}}},
+    };
+
+    for (int num_heads : {32, 64}) {
+        for (const auto& [name, specs] : configs) {
+            std::vector<MlaFlashPostLane> lanes;
+            lanes.reserve(specs.size());
+            int total_rows = 0;
+            bool any_valid = false;
+            for (const auto& sp : specs) {
+                total_rows += sp.lane_rows;
+                if (sp.valid_rows > 0) {
+                    any_valid = true;
+                    Array o = rand_f32({num_heads, sp.valid_rows, v_dim}, rng, 2.0f);
+                    Array l = mx::abs(rand_f32({num_heads, sp.valid_rows}, rng, 3.0f)) + Array(0.25f);
+                    lanes.push_back({std::move(o), std::move(l), sp.lane_rows, sp.skip_rows, sp.valid_rows});
+                } else {
+                    lanes.push_back({Array(0.0f), Array(0.0f), sp.lane_rows, sp.skip_rows, 0});
+                }
+            }
+            Array g_all = mx::sigmoid(rand_f32({total_rows, num_heads}, rng, 2.0f));
+            mx::eval(g_all);
+
+            const uint64_t before = bailing_mla_flash_post_lanes_dispatch_count();
+            Array actual = mla_flash_post_lanes(lanes, g_all, num_heads, v_dim);
+            Array expected = reference_post_lanes(lanes, g_all, num_heads, v_dim);
+            check_bf16_bits(actual, expected,
+                            std::string(name) + "_H" + std::to_string(num_heads));
+            const uint64_t after = bailing_mla_flash_post_lanes_dispatch_count();
+            if (any_valid) {
+                check(after == before + 1,
+                      std::string(name) + ": expected 1 mla_flash_post_lanes dispatch");
+            } else {
+                check(after == before,
+                      std::string(name) + ": expected 0 dispatches when all valid==0");
+            }
+        }
+    }
+
+    // 2. True 1D 4-byte slice alignment check (offset == 4u && offset % 16 == 4).
+    {
+        constexpr int H = 32;
+        constexpr int M0 = 13;
+        constexpr int M1 = 19;
+        auto make_4b_sliced = [&](const mx::Shape& shape, float scale, float bias, bool positive) {
+            size_t total = 1;
+            for (int d : shape) total *= static_cast<size_t>(d);
+            Array base = rand_f32({static_cast<int>(total + 1)}, rng, scale);
+            Array raw = positive ? (mx::abs(base) + Array(bias)) : (base + Array(bias));
+            mx::eval(raw);
+            Array sl = mx::slice(raw, {1}, {static_cast<int>(total + 1)});
+            Array reshaped = mx::reshape(sl, shape);
+            mx::eval(reshaped);
+            check(reshaped.offset() == 4u && (reshaped.offset() % 16u) == 4u,
+                  "expected 1D 4B slice offset == 4 && % 16 == 4");
+            check(reshaped.flags().row_contiguous, "4B slice must stay row_contiguous");
+            return reshaped;
+        };
+
+        std::vector<MlaFlashPostLane> lanes = {
+            {make_4b_sliced({H, M0, v_dim}, 1.5f, 0.0f, false),
+             make_4b_sliced({H, M0}, 2.0f, 0.5f, true), M0, 0, M0},
+            {make_4b_sliced({H, M1, v_dim}, 1.5f, 0.0f, false),
+             make_4b_sliced({H, M1}, 2.0f, 0.5f, true), M1 + 7, 7, M1},
+        };
+        Array g_all = make_4b_sliced({M0 + M1 + 7, H}, 0.5f, 0.5f, true);
+        check(lanes[0].o_run.offset() == 4u && (lanes[0].o_run.offset() % 16u) == 4u,
+              "o0 offset must remain 4B");
+        check(lanes[0].l_run.offset() == 4u && (lanes[0].l_run.offset() % 16u) == 4u,
+              "l0 offset must remain 4B");
+        check(g_all.offset() == 4u && (g_all.offset() % 16u) == 4u,
+              "g_all offset must remain 4B");
+        Array actual = mla_flash_post_lanes(lanes, g_all, H, v_dim);
+        Array expected = reference_post_lanes(lanes, g_all, H, v_dim);
+        check_bf16_bits(actual, expected, "4B_offset_slice");
+    }
+
+    // 3. Single-lane qNaN / +-Inf / -0.0f / subnormal / l_in==0 cross-lane isolation.
+    {
+        constexpr int H = 32;
+        constexpr int M = 8;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float sub = 1e-40f;
+
+        Array o_clean = rand_f32({H, M, v_dim}, rng, 1.0f);
+        Array l_clean = mx::abs(rand_f32({H, M}, rng, 2.0f)) + Array(0.5f);
+        std::vector<float> o_bad_vec(static_cast<size_t>(H) * M * v_dim, 0.25f);
+        o_bad_vec[0] = nan;
+        o_bad_vec[1] = inf;
+        o_bad_vec[2] = -inf;
+        o_bad_vec[3] = -0.0f;
+        o_bad_vec[4] = sub;
+        Array o_bad(o_bad_vec.data(), {H, M, v_dim}, mx::float32);
+
+        std::vector<float> l_bad_vec(static_cast<size_t>(H) * M, 1.0f);
+        l_bad_vec[0] = 0.0f;
+        l_bad_vec[1] = nan;
+        l_bad_vec[2] = inf;
+        l_bad_vec[3] = -inf;
+        l_bad_vec[4] = -0.0f;
+        l_bad_vec[5] = sub;
+        Array l_bad(l_bad_vec.data(), {H, M}, mx::float32);
+
+        std::vector<MlaFlashPostLane> lanes = {
+            {o_clean, l_clean, M, 0, M},
+            {o_bad, l_bad, M, 0, M},
+            {o_clean, l_clean, M, 0, M},
+        };
+        Array g_all = mx::sigmoid(rand_f32({3 * M, H}, rng, 1.5f));
+        mx::eval({o_clean, l_clean, o_bad, l_bad, g_all});
+
+        Array actual = mla_flash_post_lanes(lanes, g_all, H, v_dim);
+        Array expected = reference_post_lanes(lanes, g_all, H, v_dim);
+        check_bf16_bits(actual, expected, "nonfinite_isolation");
+
+        Array lane0_out = mx::slice(actual, {0, 0}, {M, H * v_dim});
+        Array lane2_out = mx::slice(actual, {2 * M, 0}, {3 * M, H * v_dim});
+        Array fin0 = mx::all(mx::isfinite(lane0_out));
+        Array fin2 = mx::all(mx::isfinite(lane2_out));
+        mx::eval({fin0, fin2});
+        check(fin0.item<bool>() && fin2.item<bool>(),
+              "clean lanes contaminated by poisoned lane");
+    }
+
+    // 4. VESPERFORGE_BAILING_FUSED_OPS=0 and CPU fallback parity (0 GPU dispatches).
+    {
+        constexpr int H = 32;
+        constexpr int M0 = 12;
+        constexpr int M1 = 16;
+        std::vector<MlaFlashPostLane> lanes = {
+            {rand_f32({H, M0, v_dim}, rng, 1.0f),
+             mx::abs(rand_f32({H, M0}, rng, 2.0f)) + Array(0.5f), M0, 0, M0},
+            {rand_f32({H, M1, v_dim}, rng, 1.0f),
+             mx::abs(rand_f32({H, M1}, rng, 2.0f)) + Array(0.5f), M1 + 8, 8, M1},
+        };
+        Array g_all = mx::sigmoid(rand_f32({M0 + M1 + 8, H}, rng, 1.0f));
+        mx::eval(g_all);
+
+        Array gpu_out = mla_flash_post_lanes(lanes, g_all, H, v_dim);
+        mx::eval(gpu_out);
+
+        // ENV=0 fallback
+        const char* prev_env = std::getenv("VESPERFORGE_BAILING_FUSED_OPS");
+        std::string saved_env = prev_env ? prev_env : "";
+        const bool had_env = prev_env != nullptr;
+        setenv("VESPERFORGE_BAILING_FUSED_OPS", "0", 1);
+        const uint64_t env_before = bailing_mla_flash_post_lanes_dispatch_count();
+        Array env0_out = mla_flash_post_lanes(lanes, g_all, H, v_dim);
+        mx::eval(env0_out);
+        const uint64_t env_after = bailing_mla_flash_post_lanes_dispatch_count();
+        if (had_env) setenv("VESPERFORGE_BAILING_FUSED_OPS", saved_env.c_str(), 1);
+        else unsetenv("VESPERFORGE_BAILING_FUSED_OPS");
+        check(env_after == env_before, "ENV=0 must not dispatch mla_flash_post_lanes_metal");
+        check_bf16_bits(env0_out, gpu_out, "ENV0_fallback");
+
+        // CPU device fallback
+        const auto saved_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t cpu_before = bailing_mla_flash_post_lanes_dispatch_count();
+        Array cpu_out = mla_flash_post_lanes(lanes, g_all, H, v_dim);
+        mx::eval(cpu_out);
+        const uint64_t cpu_after = bailing_mla_flash_post_lanes_dispatch_count();
+        mx::set_default_device(saved_dev);
+        check(cpu_after == cpu_before, "CPU device must not dispatch mla_flash_post_lanes_metal");
+        const auto cpu_stats = compare_outputs(cpu_out, gpu_out);
+        check(cpu_stats.all_finite && cpu_stats.max_abs == 0.0f, "CPU fallback must match GPU");
+    }
+
+    // 5. End-to-end hoisted apply_interleaved_yarn_rope_spans + mla_prefill_flash_paged_raw +
+    //    mla_flash_post_lanes matches per-lane mla_prefill_flash_paged + concat at 0 ULP.
+    {
+        BailingV3Config cfg;
+        cfg.num_heads = 32;
+        cfg.qk_nope_dim = 128;
+        cfg.qk_rope_dim = 64;
+        cfg.v_head_dim = 128;
+        cfg.kv_lora_rank = 512;
+        cfg.max_position_embeddings = 16384;
+        const float scale = mla_softmax_scale(cfg);
+
+        Array kv_b = rand_bf16({cfg.num_heads * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank},
+                               rng, 0.12f);
+        const std::array<int, 3> lens{64, 128, 80};
+        const std::array<int, 3> starts{0, 128, 64};
+        const std::array<int, 3> skips{0, 64, 64};
+        const int total_rows = lens[0] + lens[1] + lens[2];
+        Array q_all = rand_bf16({total_rows, cfg.num_heads, cfg.qk_head_dim()}, rng, 0.25f);
+        Array g_all = mx::sigmoid(rand_f32({total_rows, cfg.num_heads}, rng, 1.0f));
+        mx::eval({kv_b, q_all, g_all});
+
+        std::vector<PagedLatentKvPool> pools;
+        for (int i = 0; i < 3; ++i) {
+            const int total_k = starts[i] + lens[i];
+            PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 256, total_k + 256,
+                                   LatentKvMode::bf16);
+            Array c_kv = rand_bf16({total_k, cfg.kv_lora_rank}, rng, 0.25f);
+            Array k_pe = rand_bf16({total_k, cfg.qk_rope_dim}, rng, 0.25f);
+            pool.append(c_kv, k_pe);
+            std::vector<Array> roots;
+            pool.retain_append_roots(0, roots);
+            mx::eval(roots);
+            pools.push_back(std::move(pool));
+        }
+
+        // Reference per-lane path
+        std::vector<Array> ref_lanes;
+        int off = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int s0 = off;
+            const int s1 = off + lens[i];
+            const int sk = skips[i];
+            Array q_nope = mx::slice(q_all, {s0 + sk, 0, 0}, {s1, cfg.num_heads, cfg.qk_nope_dim});
+            Array q_pe = mx::slice(q_all, {s0 + sk, 0, cfg.qk_nope_dim},
+                                   {s1, cfg.num_heads, cfg.qk_head_dim()});
+            Array g_l = mx::slice(g_all, {s0 + sk, 0}, {s1, cfg.num_heads});
+            Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, starts[i] + sk, cfg, true);
+            Array tail = mla_prefill_flash_paged(
+                q_nope, q_pe_rot, pools[i], g_l, kv_b, starts[i] + sk, scale,
+                cfg.qk_nope_dim, cfg.v_head_dim, true);
+            if (sk > 0) {
+                ref_lanes.push_back(mx::concatenate(
+                    {mx::zeros({sk, cfg.num_heads * cfg.v_head_dim}, mx::bfloat16), tail}, 0));
+            } else {
+                ref_lanes.push_back(std::move(tail));
+            }
+            off = s1;
+        }
+        Array ref_cat = mx::concatenate(ref_lanes, 0);
+
+        // Hoisted multi-span RoPE + raw paged Flash-MLA + mla_flash_post_lanes
+        std::vector<Array> q_pe_parts;
+        std::array<MlaRopeSpan, 3> fspans{};
+        std::array<int, 3> q_offs{};
+        int active_q = 0;
+        off = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int s0 = off;
+            const int s1 = off + lens[i];
+            const int valid = lens[i] - skips[i];
+            q_offs[i] = active_q;
+            q_pe_parts.push_back(mx::slice(q_all, {s0 + skips[i], 0, cfg.qk_nope_dim},
+                                           {s1, cfg.num_heads, cfg.qk_head_dim()}));
+            active_q += valid;
+            fspans[i] = {active_q, starts[i] + skips[i]};
+            off = s1;
+        }
+        Array q_pe_rot_all = apply_interleaved_yarn_rope_spans(
+            mx::concatenate(q_pe_parts, 0), fspans, cfg, true);
+        std::array<MlaFlashPostLane, 3> post_lanes{};
+        off = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int s0 = off;
+            const int s1 = off + lens[i];
+            const int valid = lens[i] - skips[i];
+            Array q_nope = mx::slice(q_all, {s0 + skips[i], 0, 0},
+                                     {s1, cfg.num_heads, cfg.qk_nope_dim});
+            Array q_pe_l = mx::slice(q_pe_rot_all, {0, q_offs[i], 0},
+                                     {cfg.num_heads, q_offs[i] + valid, cfg.qk_rope_dim});
+            auto raw = mla_prefill_flash_paged_raw(
+                q_nope, q_pe_l, pools[i], kv_b, starts[i] + skips[i], scale,
+                cfg.qk_nope_dim, cfg.v_head_dim, true);
+            post_lanes[i] = {std::move(raw.o_run), std::move(raw.l_run), lens[i], skips[i], valid};
+            off = s1;
+        }
+        Array fused_cat = mla_flash_post_lanes(post_lanes, g_all, cfg.num_heads, cfg.v_head_dim);
+        check_bf16_bits(fused_cat, ref_cat, "hoisted_rope_and_post_lanes_e2e");
+    }
+
+    // 6. Prewarm zero-counter-leak check (numel >= 8 device buffers, counter delta == 0).
+    {
+        for (int num_heads : {4, 32, 64}) {
+            const uint64_t before = bailing_mla_flash_post_lanes_dispatch_count();
+            prewarm_mla_flash_post_lanes(num_heads, 128, 64, v_dim);
+            const uint64_t after = bailing_mla_flash_post_lanes_dispatch_count();
+            check(after == before,
+                  "prewarm_mla_flash_post_lanes must not leak dispatch counter for H=" +
+                      std::to_string(num_heads));
+        }
+    }
+
+    // 7. Peak memory gate and full 4096-row 0-ULP check: 4x1024 H=32 peak_on + 28 MiB <= peak_off.
+    {
+        constexpr int H = 32;
+        constexpr int W = 4;
+        constexpr int lane_rows = 1024;
+        constexpr int total_rows = W * lane_rows;
+        std::vector<MlaFlashPostLane> lanes;
+        std::vector<Array> ins;
+        for (int w = 0; w < W; ++w) {
+            Array o = rand_f32({H, lane_rows, v_dim}, rng, 1.0f);
+            Array l = mx::abs(rand_f32({H, lane_rows}, rng, 2.0f)) + Array(0.5f);
+            ins.push_back(o);
+            ins.push_back(l);
+            lanes.push_back({std::move(o), std::move(l), lane_rows, 0, lane_rows});
+        }
+        Array g_all = mx::sigmoid(rand_f32({total_rows, H}, rng, 1.0f));
+        ins.push_back(g_all);
+        mx::eval(ins);
+        mx::synchronize();
+
+        check_bf16_bits(mla_flash_post_lanes(lanes, g_all, H, v_dim),
+                        reference_post_lanes(lanes, g_all, H, v_dim),
+                        "4x1024_H32_full_4096_rows");
+
+        auto measure_peak_bytes = [&](bool fused_path) {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t active0 = mx::get_active_memory();
+            Array out = fused_path
+                ? mla_flash_post_lanes(lanes, g_all, H, v_dim)
+                : reference_post_lanes(lanes, g_all, H, v_dim);
+            mx::eval(out);
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            return peak > active0 ? peak - active0 : 0;
+        };
+        const size_t peak_off = measure_peak_bytes(false);
+        const size_t peak_on = measure_peak_bytes(true);
+        constexpr size_t kMinSavingsBytes = 28u * 1024u * 1024u;
+        std::printf("[PEAK] 4x1024_H32_skip0: peak_off=%.2f MiB peak_on=%.2f MiB delta=%+.2f MiB\n",
+                    static_cast<double>(peak_off) / (1024.0 * 1024.0),
+                    static_cast<double>(peak_on) / (1024.0 * 1024.0),
+                    static_cast<double>(static_cast<ptrdiff_t>(peak_on) -
+                                        static_cast<ptrdiff_t>(peak_off)) /
+                        (1024.0 * 1024.0));
+        check(peak_on + kMinSavingsBytes <= peak_off,
+              "4x1024 H=32 peak_on + 28 MiB must be <= peak_off");
+    }
+
+    std::cout << "[PASS] test_mla_flash_post_lanes_and_hoisted_rope (max_ulp=0)\n";
+}
+
 void run_ab_benchmark(int max_old_pages, int seq_q, const std::vector<int>& page_counts) {
     constexpr int num_heads = 32;
     constexpr int nope_dim = 128;
@@ -655,6 +1050,7 @@ int main(int argc, char** argv) {
         test_parity_matrix();
         test_v_tail_nan_regression();
         test_nax_prefill_nonfinite_and_page_chain();
+        test_mla_flash_post_lanes_and_hoisted_rope();
         test_memory_watermark_200k();
     } else if (bench_seq_q > 0) {
         run_ab_benchmark(max_old_pages, bench_seq_q, {2, 16, 50});
