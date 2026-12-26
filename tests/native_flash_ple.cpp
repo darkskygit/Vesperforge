@@ -2274,6 +2274,645 @@ void test_batch_ple_project_parity_and_guards() {
     std::printf("PASS batch PLE negative guards (empty W=0, f32 dtype, aliased cache, CPU fallback)\n");
 }
 
+void test_verify_batch_ple_parity_and_guards() {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device d) : prev(mx::default_device()) {
+            mx::set_default_device(d);
+        }
+        ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+    };
+
+    constexpr uint32_t eos = 248044;
+    const std::string layer = "language_model.model.layers.0";
+    const std::string ple_prefix = layer + ".ple.";
+
+    auto make_apply_weights = [&](int h, mx::Dtype w_dtype, uint64_t seed) {
+        const int c = h * ple_detail::streams;
+        Weights w;
+        auto put = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt, uint64_t s) {
+            auto arr = mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, 0.25f, mx::random::key(s)), dt);
+            mx::eval(arr);
+            w.tensors.insert_or_assign(ple_prefix + name, std::move(arr));
+        };
+        put("norm_key.weight", {c}, w_dtype, seed + 1);
+        put("norm_query.weight", {c}, w_dtype, seed + 2);
+        put("norm_conv.weight", {c}, w_dtype, seed + 3);
+        put("conv1d.weight", {c, 4, 1}, mx::bfloat16, seed + 4);
+        return w;
+    };
+
+    // 1. prepare_verify_batch + apply_verify_batch_single_pass across resident & streamed
+    //    MappedSource, W in {2, 3, 4}, R in {2, 3, 4}, mixed empty/non-empty tails, EOS boundaries,
+    //    intermediate PleMark snapshots, and post-rollback continuation (0-ULP).
+    for (bool use_mapped : {false, true}) {
+        Weights w;
+        StreamedLayer streamed;
+        ple_detail::MappedSource source{};
+        if (use_mapped) {
+            populate_ple_weights(w, layer, PleLayerConfig{4, 32, 8, mx::bfloat16, true, 0}, 30100);
+            add_streamed_layer(w, streamed, layer, 160, 32, 4, true, 30101);
+            source = streamed.source;
+        } else {
+            populate_ple_weights(w, layer, PleLayerConfig{4, 32, 8, mx::bfloat16, true, 0}, 30200);
+        }
+
+        const int c = ple_detail::channels;
+        for (int width : {2, 3, 4}) {
+            for (int rpl : {2, 3, 4}) {
+                const int total_rows = width * rpl;
+                auto x = random_bf16({total_rows, c},
+                                     30300u + uint64_t(width * 10 + rpl) + (use_mapped ? 100u : 0u), 1.2f);
+                std::vector<uint32_t> tokens(static_cast<size_t>(total_rows));
+                for (int idx = 0; idx < total_rows; ++idx) {
+                    tokens[static_cast<size_t>(idx)] =
+                        (idx % 5 == 1) ? eos : static_cast<uint32_t>(100 + idx * 17);
+                }
+
+                std::array<PleCache, 4> ref_caches, got_caches;
+                std::array<PleCache*, 4> got_ptrs{};
+                for (int n = 0; n < width; ++n) {
+                    ref_caches[n].hash_tables = ple_detail::read_hash_tables(
+                        w, ple_prefix + "ple_embedding", source.shard_rows);
+                    got_caches[n].hash_tables = ref_caches[n].hash_tables;
+                    const std::array<uint32_t, 2> init_hist = (n == 0)
+                        ? std::array<uint32_t, 2>{eos, eos}
+                        : std::array<uint32_t, 2>{uint32_t(50 + n), uint32_t(60 + n)};
+                    ref_caches[n].token_history = init_hist;
+                    got_caches[n].token_history = init_hist;
+                    if ((n % 2) == 1) {
+                        auto tail = random_bf16({ple_detail::conv_history, c},
+                                                30400u + uint64_t(width * 16 + rpl * 4 + n), 0.5f);
+                        ref_caches[n].conv_tail = tail;
+                        got_caches[n].conv_tail = tail;
+                    }
+                    got_ptrs[n] = &got_caches[n];
+                }
+
+                // Reference: serial per-token prepare + per-row apply + mark capture.
+                std::vector<Array> ref_embs;
+                std::array<std::array<std::array<uint32_t, 2>, 4>, 4> ref_hists{};
+                for (int n = 0; n < width; ++n) {
+                    const auto saved_h = ref_caches[n].token_history;
+                    for (int r = 0; r < rpl; ++r) {
+                        auto step = ple_detail::prepare(
+                            w, ple_prefix, {&tokens[size_t(n * rpl + r)], 1}, eos, ref_caches[n],
+                            source, false);
+                        ref_hists[n][r] = step.token_history;
+                        ref_caches[n].token_history = step.token_history;
+                        ref_embs.push_back(std::move(step.embedded));
+                    }
+                    ref_caches[n].token_history = saved_h;
+                }
+                auto ref_all = mx::concatenate(std::move(ref_embs), 0);
+                auto ref_keys = w.linear(ref_all, ple_prefix + "key_proj", true);
+                auto ref_vals = w.linear(ref_all, ple_prefix + "value_proj", true);
+                std::vector<Array> ref_outs;
+                std::vector<tx::PleMark> ref_marks(static_cast<size_t>(width * (rpl - 1)));
+                for (int n = 0; n < width; ++n) {
+                    for (int r = 0; r < rpl; ++r) {
+                        const int gr = n * rpl + r;
+                        ref_outs.push_back(ple_detail::apply(
+                            w, ple_prefix, mx::slice(x, {gr, 0}, {gr + 1, c}),
+                            mx::slice(ref_keys, {gr, 0}, {gr + 1, c}),
+                            mx::slice(ref_vals, {gr, 0}, {gr + 1, ple_detail::hidden_size}),
+                            ref_caches[n], ref_hists[n][r], false));
+                        if (r + 1 < rpl) {
+                            ref_marks[static_cast<size_t>(n * (rpl - 1) + r)] = tx::capture(ref_caches[n]);
+                        }
+                    }
+                }
+                auto ref_out = x + mx::concatenate(std::move(ref_outs), 0);
+                mx::eval(ref_out, ref_all);
+
+                // Batched verify path.
+                ScopedEnv on("VESPERFORGE_PLE_VERIFY_BATCH", "1");
+                const uint64_t vp_before = ple_detail::verify_batch_prepare_calls.load(std::memory_order_relaxed);
+                const uint64_t va_before = ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed);
+                auto bstep = ple_detail::prepare_verify_batch(
+                    w, ple_prefix, tokens, rpl, eos,
+                    std::span<PleCache* const>(got_ptrs.data(), width), source);
+                check(bstep.has_value(), "prepare_verify_batch succeeds");
+                check(ple_detail::verify_batch_prepare_calls.load(std::memory_order_relaxed) == vp_before + 1,
+                      "prepare_verify_batch increments verify_batch_prepare_calls");
+                check(exact_memcmp_equal(bstep->embedded, ref_all),
+                      "prepare_verify_batch embedded matches reference at 0-ULP");
+
+                auto got_keys = w.linear(bstep->embedded, ple_prefix + "key_proj", true);
+                auto got_vals = w.linear(bstep->embedded, ple_prefix + "value_proj", true);
+                std::vector<tx::PleMark> got_marks(static_cast<size_t>(width * (rpl - 1)));
+                auto got_out = ple_detail::apply_verify_batch_single_pass(
+                    w, ple_prefix, x, got_keys, got_vals,
+                    std::span<PleCache* const>(got_ptrs.data(), width), rpl,
+                    bstep->token_histories, true,
+                    [&](int lane, int r, const PleCache& cache) {
+                        got_marks[static_cast<size_t>(lane * (rpl - 1) + r)] = tx::capture(cache);
+                    });
+                check(got_out.has_value(), "apply_verify_batch_single_pass succeeds");
+                check(ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed) == va_before + 1,
+                      "apply_verify_batch_single_pass increments verify_batch_single_pass_calls");
+                mx::eval(*got_out);
+                check(exact_memcmp_equal(*got_out, ref_out),
+                      "apply_verify_batch_single_pass output matches reference at 0-ULP");
+
+                for (int n = 0; n < width; ++n) {
+                    check(got_caches[n].token_history == ref_caches[n].token_history,
+                          "verify batch final token_history matches reference");
+                    check(got_caches[n].conv_tail && ref_caches[n].conv_tail &&
+                              exact_memcmp_equal(*got_caches[n].conv_tail, *ref_caches[n].conv_tail),
+                          "verify batch final conv_tail matches reference at 0-ULP");
+                    for (int r = 0; r + 1 < rpl; ++r) {
+                        const auto& gm = got_marks[static_cast<size_t>(n * (rpl - 1) + r)];
+                        const auto& rm = ref_marks[static_cast<size_t>(n * (rpl - 1) + r)];
+                        check(gm.token_history == rm.token_history,
+                              "verify batch intermediate PleMark token_history matches");
+                        check(gm.conv_tail && rm.conv_tail &&
+                                  exact_memcmp_equal(*gm.conv_tail, *rm.conv_tail),
+                              "verify batch intermediate PleMark conv_tail matches at 0-ULP");
+                    }
+                }
+
+                // Rollback lane 0 to row 0 mark and run a subsequent 1-token step (0-ULP).
+                tx::restore(got_caches[0], got_marks[0]);
+                tx::restore(ref_caches[0], ref_marks[0]);
+                auto x_next = random_bf16({1, c}, 30500u + uint64_t(width * 10 + rpl), 1.0f);
+                const uint32_t next_tok = 777u;
+                auto got_next = vf::ple(w, layer, x_next, {&next_tok, 1}, eos, got_caches[0], source, true, true);
+                auto ref_next = vf::ple(w, layer, x_next, {&next_tok, 1}, eos, ref_caches[0], source, false, true);
+                check(exact_memcmp_equal(got_next, ref_next),
+                      "post-rollback continuation after verify batch matches at 0-ULP");
+            }
+        }
+    }
+    std::printf("PASS verify batch PLE full parity + rollback (W=2..4, R=2..4, resident+mapped, 0-ULP)\n");
+
+    // 2. Row-isolated special values (qNaN, +/-Inf, subnormal 0x0001, +/-0.0, finite) across
+    //    H in {2048, 2560}, nk/nq/nc in {bf16, f32}, add_residual in {false, true}, W=4, R=4.
+    for (int h : {2048, 2560}) {
+        const int c = h * ple_detail::streams;
+        constexpr int width = 4;
+        constexpr int rpl = 4;
+        constexpr int total_rows = width * rpl;
+        for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+            auto w = make_apply_weights(h, w_dtype, 31000u + uint64_t(h) + (w_dtype == mx::float32 ? 29u : 0u));
+            auto hid = random_bf16({total_rows, c}, 31100u + uint64_t(h), 1.3f);
+            auto kp = random_bf16({total_rows, c}, 31110u + uint64_t(h), 1.3f);
+            auto val = random_bf16({total_rows, h}, 31120u + uint64_t(h), 1.1f);
+            {
+                auto u16 = mx::contiguous(mx::view(hid, mx::uint16));
+                mx::eval(u16);
+                mx::synchronize();
+                std::vector<uint16_t> raw(u16.data<uint16_t>(), u16.data<uint16_t>() + u16.size());
+                raw[size_t(0 * rpl + 0) * c + 0] = 0x7fc0u;  // lane 0, r=0: qNaN
+                raw[size_t(1 * rpl + 1) * c + 0] = 0x7f80u;  // lane 1, r=1: +Inf
+                raw[size_t(1 * rpl + 1) * c + 1] = 0xff80u;  // lane 1, r=1: -Inf
+                raw[size_t(2 * rpl + 2) * c + 0] = 0x0001u;  // lane 2, r=2: BF16 subnormal
+                raw[size_t(2 * rpl + 2) * c + 1] = 0x8000u;  // lane 2, r=2: -0.0
+                raw[size_t(2 * rpl + 2) * c + 2] = 0x0000u;  // lane 2, r=2: +0.0
+                // lane 3: purely finite
+                hid = mx::view(Array(raw.data(), {total_rows, c}, mx::uint16), mx::bfloat16);
+                mx::eval(hid);
+            }
+            for (bool add_res : {false, true}) {
+                std::array<PleCache, width> rc, gc;
+                std::array<PleCache*, width> g_ptrs{};
+                std::array<std::array<std::array<uint32_t, 2>, 4>, 4> hists{};
+                for (int n = 0; n < width; ++n) {
+                    for (int r = 0; r < rpl; ++r) {
+                        hists[n][r] = {uint32_t(10 + n * 4 + r), uint32_t(20 + n * 4 + r)};
+                    }
+                    if (n != 0) {
+                        auto t = random_bf16({ple_detail::conv_history, c},
+                                             31150u + uint64_t(h + n), 0.4f);
+                        rc[n].conv_tail = t;
+                        gc[n].conv_tail = t;
+                    }
+                    g_ptrs[n] = &gc[n];
+                }
+                std::vector<Array> ref_rows;
+                for (int n = 0; n < width; ++n) {
+                    for (int r = 0; r < rpl; ++r) {
+                        const int gr = n * rpl + r;
+                        ref_rows.push_back(ple_detail::apply(
+                            w, ple_prefix, mx::slice(hid, {gr, 0}, {gr + 1, c}),
+                            mx::slice(kp, {gr, 0}, {gr + 1, c}),
+                            mx::slice(val, {gr, 0}, {gr + 1, h}),
+                            rc[n], hists[n][r], add_res));
+                    }
+                }
+                auto ref = mx::concatenate(std::move(ref_rows), 0);
+                mx::eval(ref);
+                for (int n = 0; n < width; ++n) mx::eval(*rc[n].conv_tail);
+
+                ScopedEnv on("VESPERFORGE_PLE_VERIFY_BATCH", "1");
+                auto got = ple_detail::apply_verify_batch_single_pass(
+                    w, ple_prefix, hid, kp, val, g_ptrs, rpl, hists, add_res,
+                    [](int, int, const PleCache&) {});
+                check(got.has_value(), "row-isolated special values hits verify batch kernel");
+                mx::eval(*got);
+                check(exact_memcmp_equal(*got, ref),
+                      "row-isolated special values verify batch output memcmp==0");
+                for (int n = 0; n < width; ++n) {
+                    check(gc[n].conv_tail && rc[n].conv_tail &&
+                              exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                          "row-isolated special values verify batch conv_tail memcmp==0");
+                }
+            }
+        }
+    }
+
+    // 2b. 8-block qNaN buffer pool poisoning reuse for verify batch (W=4, R=4).
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        constexpr int width = 4;
+        constexpr int rpl = 4;
+        constexpr int total_rows = width * rpl;
+        auto w = make_apply_weights(h, mx::bfloat16, 31200u);
+        auto hid = random_bf16({total_rows, c}, 31201u, 1.2f);
+        auto kp = random_bf16({total_rows, c}, 31202u, 1.2f);
+        auto val = random_bf16({total_rows, h}, 31203u, 1.0f);
+        std::array<PleCache, width> rc, gc;
+        std::array<PleCache*, width> g_ptrs{};
+        std::array<std::array<std::array<uint32_t, 2>, 4>, 4> hists{};
+        for (int n = 0; n < width; ++n) {
+            auto t = random_bf16({ple_detail::conv_history, c}, 31210u + uint64_t(n), 0.5f);
+            rc[n].conv_tail = t;
+            gc[n].conv_tail = t;
+            g_ptrs[n] = &gc[n];
+            for (int r = 0; r < rpl; ++r) hists[n][r] = {uint32_t(n), uint32_t(r)};
+        }
+        std::vector<Array> ref_rows;
+        for (int n = 0; n < width; ++n) {
+            for (int r = 0; r < rpl; ++r) {
+                const int gr = n * rpl + r;
+                ref_rows.push_back(ple_detail::apply(
+                    w, ple_prefix, mx::slice(hid, {gr, 0}, {gr + 1, c}),
+                    mx::slice(kp, {gr, 0}, {gr + 1, c}),
+                    mx::slice(val, {gr, 0}, {gr + 1, h}),
+                    rc[n], hists[n][r], true));
+            }
+        }
+        auto ref = mx::concatenate(std::move(ref_rows), 0);
+        mx::eval(ref);
+        for (int n = 0; n < width; ++n) mx::eval(*rc[n].conv_tail);
+        mx::synchronize();
+
+        mx::clear_cache();
+        std::unordered_set<const void*> poisoned;
+        {
+            Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+            std::vector<Array> pool;
+            for (int i = 0; i < 8; ++i) {
+                pool.push_back(mx::view(mx::full({total_rows, c}, qnan_scalar, mx::uint16), mx::bfloat16));
+                pool.push_back(mx::view(mx::full({ple_detail::conv_history + rpl - 1, c}, qnan_scalar,
+                                                 mx::uint16),
+                                        mx::bfloat16));
+            }
+            mx::eval(pool);
+            mx::synchronize();
+            for (const auto& arr : pool) {
+                poisoned.insert(arr.data<void>());
+            }
+        }
+
+        ScopedEnv on("VESPERFORGE_PLE_VERIFY_BATCH", "1");
+        auto got = ple_detail::apply_verify_batch_single_pass(
+            w, ple_prefix, hid, kp, val, g_ptrs, rpl, hists, true,
+            [](int, int, const PleCache&) {});
+        check(got.has_value(), "qNaN pool test hits verify batch kernel");
+        mx::eval(*got);
+        for (int n = 0; n < width; ++n) mx::eval(*gc[n].conv_tail);
+        mx::synchronize();
+        check(poisoned.contains(got->data<void>()),
+              "verify batch output reused 8-block poisoned qNaN pool buffer");
+        check(exact_memcmp_equal(*got, ref), "verify batch qNaN poisoned output memcmp==0");
+        for (int n = 0; n < width; ++n) {
+            check(exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                  "verify batch qNaN poisoned conv_tail memcmp==0");
+        }
+    }
+    std::printf("PASS verify batch PLE row-isolated qNaN/Inf/subnormal + 8-block qNaN pool (0-ULP)\n");
+
+    // 3. True 4B 1D slice view (offset == 4u && uintptr_t % 16u == 4u) hits verify batch safely at 0-ULP.
+    {
+        const int h = 2560;
+        const int c = h * ple_detail::streams;
+        constexpr int width = 3;
+        constexpr int rpl = 4;
+        constexpr int total_rows = width * rpl;
+        auto w = make_apply_weights(h, mx::bfloat16, 31300u);
+        auto raw_h = random_bf16({total_rows * c + 2}, 31301u, 1.0f);
+        auto raw_k = random_bf16({total_rows * c + 2}, 31302u, 1.0f);
+        auto raw_v = random_bf16({total_rows * h + 2}, 31303u, 1.0f);
+        auto hid_4b = mx::reshape(mx::slice(raw_h, {2}, {total_rows * c + 2}), {total_rows, c});
+        auto kp_4b = mx::reshape(mx::slice(raw_k, {2}, {total_rows * c + 2}), {total_rows, c});
+        auto val_4b = mx::reshape(mx::slice(raw_v, {2}, {total_rows * h + 2}), {total_rows, h});
+        mx::eval(hid_4b, kp_4b, val_4b);
+        const size_t byte_offset =
+            static_cast<size_t>(reinterpret_cast<const uint8_t*>(hid_4b.data<void>()) -
+                                reinterpret_cast<const uint8_t*>(raw_h.data<void>()));
+        check(byte_offset == 4u && (reinterpret_cast<uintptr_t>(hid_4b.data<void>()) % 16u) == 4u,
+              "true 4B 1D slice has offset==4u && uintptr_t%16u==4u");
+
+        std::array<PleCache, width> rc, gc;
+        std::array<PleCache*, width> g_ptrs{};
+        std::array<std::array<std::array<uint32_t, 2>, 4>, 4> hists{};
+        for (int n = 0; n < width; ++n) {
+            auto raw_t = random_bf16({ple_detail::conv_history * c + 2}, 31310u + uint64_t(n), 0.4f);
+            auto t_4b = mx::reshape(mx::slice(raw_t, {2}, {ple_detail::conv_history * c + 2}),
+                                    {ple_detail::conv_history, c});
+            mx::eval(t_4b);
+            check((reinterpret_cast<uintptr_t>(t_4b.data<void>()) % 16u) == 4u,
+                  "4B 1D slice conv_tail has uintptr_t%16u==4u");
+            rc[n].conv_tail = t_4b;
+            gc[n].conv_tail = t_4b;
+            g_ptrs[n] = &gc[n];
+            for (int r = 0; r < rpl; ++r) hists[n][r] = {uint32_t(10 + n), uint32_t(20 + r)};
+        }
+
+        std::vector<Array> ref_rows;
+        for (int n = 0; n < width; ++n) {
+            for (int r = 0; r < rpl; ++r) {
+                const int gr = n * rpl + r;
+                ref_rows.push_back(ple_detail::apply(
+                    w, ple_prefix, mx::slice(hid_4b, {gr, 0}, {gr + 1, c}),
+                    mx::slice(kp_4b, {gr, 0}, {gr + 1, c}),
+                    mx::slice(val_4b, {gr, 0}, {gr + 1, h}),
+                    rc[n], hists[n][r], true));
+            }
+        }
+        auto ref = mx::concatenate(std::move(ref_rows), 0);
+        mx::eval(ref);
+
+        ScopedEnv on("VESPERFORGE_PLE_VERIFY_BATCH", "1");
+        const uint64_t va_before = ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed);
+        auto got = ple_detail::apply_verify_batch_single_pass(
+            w, ple_prefix, hid_4b, kp_4b, val_4b, g_ptrs, rpl, hists, true,
+            [](int, int, const PleCache&) {});
+        check(got.has_value(), "4B-offset 1D slice hits apply_verify_batch_single_pass");
+        mx::eval(*got);
+        check(ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed) == va_before + 1,
+              "4B-offset 1D slice increments verify_batch_single_pass_calls");
+        check(exact_memcmp_equal(*got, ref), "4B-offset 1D slice verify batch output memcmp==0");
+        for (int n = 0; n < width; ++n) {
+            check(exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                  "4B-offset 1D slice verify batch conv_tail memcmp==0");
+        }
+    }
+    std::printf("PASS verify batch PLE 4B 1D slice view (offset==4u && ptr%%16==4u, 0-ULP)\n");
+
+    // 4. Negative guards: ENV=0, CPU device, prewarm qualification, invalid dtype, aliased cache, bad R/W.
+    {
+        const int h = 2560;
+        const int c = h * ple_detail::streams;
+        auto w = make_apply_weights(h, mx::bfloat16, 31400u);
+        auto hid = random_bf16({4, c}, 31401u);
+        auto kp = random_bf16({4, c}, 31402u);
+        auto val = random_bf16({4, h}, 31403u);
+        std::array<PleCache, 2> caches;
+        std::array<PleCache*, 2> ptrs{&caches[0], &caches[1]};
+        std::array<std::array<std::array<uint32_t, 2>, 4>, 4> hists{};
+
+        // 4a. Prewarm qualification succeeds for both H=2048/2560 and bf16/f32 without touching telemetry.
+        {
+            const uint64_t va_before = ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed);
+            check(ple_detail::verify_batch_single_pass_qualified(2048, mx::bfloat16),
+                  "prewarm verify_batch_single_pass_qualified(2048, bf16)");
+            check(ple_detail::verify_batch_single_pass_qualified(2048, mx::float32),
+                  "prewarm verify_batch_single_pass_qualified(2048, f32)");
+            check(ple_detail::verify_batch_single_pass_qualified(2560, mx::bfloat16),
+                  "prewarm verify_batch_single_pass_qualified(2560, bf16)");
+            check(ple_detail::verify_batch_single_pass_qualified(2560, mx::float32),
+                  "prewarm verify_batch_single_pass_qualified(2560, f32)");
+            check(ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed) == va_before,
+                  "prewarm qualification does not increment verify_batch_single_pass_calls");
+        }
+
+        // 4b. VESPERFORGE_PLE_VERIFY_BATCH=0 disables verify batch.
+        {
+            ScopedEnv off("VESPERFORGE_PLE_VERIFY_BATCH", "0");
+            const uint64_t va_before = ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed);
+            auto res = ple_detail::apply_verify_batch_single_pass(
+                w, ple_prefix, hid, kp, val, ptrs, 2, hists, true, [](int, int, const PleCache&) {});
+            check(!res.has_value() &&
+                      ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed) == va_before,
+                  "VESPERFORGE_PLE_VERIFY_BATCH=0 skips verify batch kernel");
+        }
+
+        // 4c. ScopedDefaultDevice(cpu) skips verify batch.
+        {
+            ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+            const uint64_t va_before = ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed);
+            auto res = ple_detail::apply_verify_batch_single_pass(
+                w, ple_prefix, hid, kp, val, ptrs, 2, hists, true, [](int, int, const PleCache&) {});
+            check(!res.has_value() &&
+                      ple_detail::verify_batch_single_pass_calls.load(std::memory_order_relaxed) == va_before,
+                  "ScopedDefaultDevice(cpu) skips verify batch kernel");
+        }
+
+        // 4d. float32 hidden, aliased PleCache*, and out-of-range R rejected.
+        {
+            auto hid_f32 = mx::astype(hid, mx::float32);
+            mx::eval(hid_f32);
+            check(!ple_detail::apply_verify_batch_single_pass(
+                       w, ple_prefix, hid_f32, kp, val, ptrs, 2, hists, true,
+                       [](int, int, const PleCache&) {})
+                       .has_value(),
+                  "float32 hidden skips verify batch kernel");
+            std::array<PleCache*, 2> alias_ptrs{&caches[0], &caches[0]};
+            check(!ple_detail::apply_verify_batch_single_pass(
+                       w, ple_prefix, hid, kp, val, alias_ptrs, 2, hists, true,
+                       [](int, int, const PleCache&) {})
+                       .has_value(),
+                  "aliased PleCache* rejected by verify batch kernel");
+            check(!ple_detail::apply_verify_batch_single_pass(
+                       w, ple_prefix, hid, kp, val, ptrs, 1, hists, true,
+                       [](int, int, const PleCache&) {})
+                       .has_value(),
+                  "R=1 rejected by verify batch kernel");
+        }
+    }
+    std::printf("PASS verify batch PLE negative guards (ENV=0, CPU, prewarm, f32, alias, bad R)\n");
+}
+
+void run_bench_verify() {
+    constexpr int layers = 48;
+    constexpr uint32_t eos = 248044;
+    constexpr int h = ple_detail::hidden_size;
+    constexpr int c = ple_detail::channels;
+
+    Weights w;
+    const std::string layer0 = "language_model.model.layers.0";
+    const std::string ple_prefix = layer0 + ".ple.";
+    populate_ple_weights(w, layer0, PleLayerConfig{4, 32, 16, mx::bfloat16, true, 0}, 40001);
+
+    for (int l = 1; l < layers; ++l) {
+        const std::string lp = "language_model.model.layers." + std::to_string(l) + ".ple.";
+        w.tensors.insert_or_assign(lp + "norm_key.weight", random_bf16({c}, 41000u + uint64_t(l) * 4));
+        w.tensors.insert_or_assign(lp + "norm_query.weight", random_bf16({c}, 41001u + uint64_t(l) * 4));
+        w.tensors.insert_or_assign(lp + "norm_conv.weight", random_bf16({c}, 41002u + uint64_t(l) * 4));
+        w.tensors.insert_or_assign(lp + "conv1d.weight", random_bf16({c, 4, 1}, 41003u + uint64_t(l) * 4));
+    }
+
+    std::printf("\n== Benchmark: 48L H=2560 Verify PLE (prepare + apply + marks + residual) 8-round ABBA ==\n");
+    for (int rpl : {2, 4}) {
+        for (int width : {2, 3, 4}) {
+            const int total_rows = width * rpl;
+            auto x_init = random_bf16({total_rows, c}, 42000u + uint64_t(width * 10 + rpl), 1.0f);
+            auto keys = random_bf16({total_rows, c}, 42010u + uint64_t(width * 10 + rpl), 1.0f);
+            auto vals = random_bf16({total_rows, h}, 42020u + uint64_t(width * 10 + rpl), 1.0f);
+            std::vector<uint32_t> toks(static_cast<size_t>(total_rows));
+            for (int i = 0; i < total_rows; ++i) toks[static_cast<size_t>(i)] = static_cast<uint32_t>(101 + i * 13);
+
+            std::vector<std::array<PleCache, 4>> caches_a(layers), caches_b(layers);
+            for (int l = 0; l < layers; ++l) {
+                for (int n = 0; n < width; ++n) {
+                    auto tail = random_bf16({ple_detail::conv_history, c},
+                                            43000u + uint64_t(l * 8 + n), 0.4f);
+                    caches_a[l][n].conv_tail = tail;
+                    caches_b[l][n].conv_tail = tail;
+                }
+            }
+
+            auto run_48l = [&](bool batched, std::vector<std::array<PleCache, 4>>& caches) {
+                setenv("VESPERFORGE_PLE_VERIFY_BATCH", batched ? "1" : "0", 1);
+                std::vector<Array> evals;
+                evals.reserve(layers * 2);
+                std::vector<tx::PleMark> marks(static_cast<size_t>(layers * width * (rpl - 1)));
+                Array last_out(0.0f);
+                for (int l = 0; l < layers; ++l) {
+                    const std::string lp = "language_model.model.layers." + std::to_string(l) + ".ple.";
+                    std::array<PleCache*, 4> ptrs{};
+                    for (int n = 0; n < width; ++n) ptrs[n] = &caches[l][n];
+                    if (batched) {
+                        auto bstep = ple_detail::prepare_verify_batch(
+                            w, ple_prefix, toks, rpl, eos,
+                            std::span<PleCache* const>(ptrs.data(), width), {});
+                        auto fused = ple_detail::apply_verify_batch_single_pass(
+                            w, lp, x_init, keys, vals,
+                            std::span<PleCache* const>(ptrs.data(), width), rpl,
+                            bstep->token_histories, true,
+                            [&](int lane, int r, const PleCache& cache) {
+                                marks[static_cast<size_t>((l * width + lane) * (rpl - 1) + r)] =
+                                    tx::capture(cache);
+                            });
+                        evals.push_back(std::move(bstep->embedded));
+                        last_out = std::move(*fused);
+                        evals.push_back(last_out);
+                    } else {
+                        std::array<std::array<std::array<uint32_t, 2>, 4>, 4> hists{};
+                        std::vector<Array> embs;
+                        embs.reserve(static_cast<size_t>(width * (rpl / 2)));
+                        for (int n = 0; n < width; ++n) {
+                            const auto saved = caches[l][n].token_history;
+                            for (int r = 0; r < rpl; r += 2) {
+                                auto both = ple_detail::prepare(
+                                    w, ple_prefix, {&toks[size_t(n * rpl + r)], 2}, eos,
+                                    caches[l][n], {}, true);
+                                hists[n][r] = {caches[l][n].token_history[1], toks[size_t(n * rpl + r)]};
+                                hists[n][r + 1] = both.token_history;
+                                caches[l][n].token_history = both.token_history;
+                                embs.push_back(std::move(both.embedded));
+                            }
+                            caches[l][n].token_history = saved;
+                        }
+                        evals.push_back(embs.size() == 1 ? std::move(embs.front())
+                                                         : mx::concatenate(std::move(embs), 0));
+                        std::vector<Array> outs;
+                        outs.reserve(static_cast<size_t>(total_rows));
+                        for (int n = 0; n < width; ++n) {
+                            for (int r = 0; r < rpl; ++r) {
+                                const int gr = n * rpl + r;
+                                outs.push_back(ple_detail::apply(
+                                    w, lp, mx::slice(x_init, {gr, 0}, {gr + 1, c}),
+                                    mx::slice(keys, {gr, 0}, {gr + 1, c}),
+                                    mx::slice(vals, {gr, 0}, {gr + 1, h}),
+                                    caches[l][n], hists[n][r], false));
+                                if (r + 1 < rpl) {
+                                    marks[static_cast<size_t>((l * width + n) * (rpl - 1) + r)] =
+                                        tx::capture(caches[l][n]);
+                                }
+                            }
+                        }
+                        last_out = x_init + mx::concatenate(std::move(outs), 0);
+                        evals.push_back(last_out);
+                    }
+                }
+                mx::eval(evals);
+                mx::synchronize();
+                return last_out;
+            };
+
+            // Warmup & 0-ULP check.
+            {
+                auto warm_a = run_48l(false, caches_a);
+                auto warm_b = run_48l(true, caches_b);
+                check(exact_memcmp_equal(warm_b, warm_a), "bench 48L verify 0-ULP parity");
+            }
+            mx::synchronize();
+            mx::reset_peak_memory();
+            (void)run_48l(false, caches_a);
+            const size_t peak_a = mx::get_peak_memory();
+            mx::synchronize();
+            mx::reset_peak_memory();
+            (void)run_48l(true, caches_b);
+            const size_t peak_b = mx::get_peak_memory();
+
+            auto time_ms = [&](bool batched, std::vector<std::array<PleCache, 4>>& caches) {
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)run_48l(batched, caches);
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            };
+
+            std::vector<double> a_ms, b_ms;
+            for (int r = 0; r < 8; ++r) {
+                a_ms.push_back(time_ms(false, caches_a));
+                b_ms.push_back(time_ms(true, caches_b));
+                b_ms.push_back(time_ms(true, caches_b));
+                a_ms.push_back(time_ms(false, caches_a));
+            }
+            auto median = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                return 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+            };
+            const double med_a = median(a_ms);
+            const double med_b = median(b_ms);
+            const double gain_pct = (med_a - med_b) / med_a * 100.0;
+            const double speedup = med_a / med_b;
+            std::printf("  W=%d R=%d 48L verify PLE: base=%.3f ms, batch=%.3f ms, saved=%.3f ms (%+.2f%%, %.2fx), peak_delta=%lld B (base=%.2f MiB, batch=%.2f MiB)\n",
+                        width, rpl, med_a, med_b, med_a - med_b, gain_pct, speedup,
+                        static_cast<long long>(peak_b) - static_cast<long long>(peak_a),
+                        double(peak_a) / (1024.0 * 1024.0), double(peak_b) / (1024.0 * 1024.0));
+        }
+    }
+    unsetenv("VESPERFORGE_PLE_VERIFY_BATCH");
+}
+
 void run_bench_batch() {
     constexpr int layers = 40;
     constexpr uint32_t eos = 248044;
@@ -2413,9 +3052,11 @@ int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::gpu);
     bool bench = false;
     bool bench_batch = false;
+    bool bench_verify = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench") bench = true;
         if (std::string_view(argv[i]) == "--bench-batch") bench_batch = true;
+        if (std::string_view(argv[i]) == "--bench-verify") bench_verify = true;
     }
 
     test_quant_spec_and_parity("Q4_g32 BF16 (oQ4e-mtp PLE spec)",
@@ -2441,12 +3082,16 @@ int main(int argc, char** argv) {
     test_short_token_fuse_parity_and_guards();
     test_slice_safe_and_single_pass_guards();
     test_batch_ple_project_parity_and_guards();
+    test_verify_batch_ple_parity_and_guards();
 
     if (bench) {
         run_bench();
     }
     if (bench_batch) {
         run_bench_batch();
+    }
+    if (bench_verify) {
+        run_bench_verify();
     }
 
     if (failures > 0) {

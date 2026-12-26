@@ -5292,54 +5292,101 @@ std::vector<FlashTrunkBatchLaneResult> verify_flash_trunk_lanes(
                 const auto ple_prefix = prefix + ".ple.";
                 const auto embedding_prefix = ple_prefix + "ple_embedding";
                 const auto& ple_src = model.ple_source(static_cast<size_t>(i));
-                std::vector<std::array<std::array<uint32_t, 2>, flash_mtp::max_verify_rows>> histories(width);
-                std::vector<Array> embedded;
-                for (size_t n = 0; n < width; ++n) {
-                    auto& state = sessions[n]->layers[i];
-                    const auto lane_ids = ids.subspan(n * static_cast<size_t>(rows_per_lane),
-                                                      static_cast<size_t>(rows_per_lane));
-                    ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
-                    const auto history = state.ple.token_history;
-                    const bool pack = ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple);
-                    for (int r = 0; r < rows_per_lane; r += 2) {
-                        if (pack) {
-                            auto both = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(r, 2),
-                                                            model.eos, state.ple, ple_src, true);
-                            histories[n][r] = {state.ple.token_history[1], lane_ids[r]};
-                            histories[n][r + 1] = both.token_history;
-                            state.ple.token_history = both.token_history;
-                            embedded.push_back(std::move(both.embedded));
-                            ++ple_pair_gathers;
+                bool batched_applied = false;
+                if (rows_per_lane <= ple_detail::max_verify_batch_rows &&
+                    ple_detail::verify_batch_single_pass_enabled()) {
+                    std::array<PleCache*, max_lanes> ple_caches{};
+                    for (size_t n = 0; n < width; ++n) {
+                        ple_caches[n] = &sessions[n]->layers[i].ple;
+                    }
+                    if (auto batch = ple_detail::prepare_verify_batch(
+                            w, ple_prefix, ids, rows_per_lane, model.eos,
+                            std::span<PleCache* const>(ple_caches.data(), width), ple_src)) {
+                        const auto keys = w.linear(batch->embedded, ple_prefix + "key_proj", true);
+                        const auto values = w.linear(batch->embedded, ple_prefix + "value_proj", true);
+                        if (auto fused = ple_detail::apply_verify_batch_single_pass(
+                                w, ple_prefix, x, keys, values,
+                                std::span<PleCache* const>(ple_caches.data(), width), rows_per_lane,
+                                batch->token_histories, true,
+                                [&](int lane, int r, const PleCache& cache) {
+                                    ple_after_row[mark_idx(i, static_cast<size_t>(lane), r)] =
+                                        transaction::capture(cache);
+                                })) {
+                            x = std::move(*fused);
+                            batched_applied = true;
                         } else {
-                            for (int j = r; j < r + 2; ++j) {
-                                auto step = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(j, 1),
+                            std::vector<Array> outs;
+                            outs.reserve(static_cast<size_t>(rows));
+                            for (size_t n = 0; n < width; ++n) {
+                                auto& state = sessions[n]->layers[i];
+                                for (int r = 0; r < rows_per_lane; ++r) {
+                                    const int global_r = static_cast<int>(n) * rows_per_lane + r;
+                                    outs.push_back(ple_detail::apply(
+                                        w, ple_prefix, projection_row(x, global_r),
+                                        projection_row(keys, global_r),
+                                        projection_row(values, global_r), state.ple,
+                                        batch->token_histories[n][r]));
+                                    if (r + 1 < rows_per_lane) {
+                                        ple_after_row[mark_idx(i, n, r)] =
+                                            transaction::capture(state.ple);
+                                    }
+                                }
+                            }
+                            x = x + mx::concatenate(std::move(outs), 0);
+                            batched_applied = true;
+                        }
+                    }
+                }
+                if (!batched_applied) {
+                    std::vector<std::array<std::array<uint32_t, 2>, flash_mtp::max_verify_rows>> histories(width);
+                    std::vector<Array> embedded;
+                    for (size_t n = 0; n < width; ++n) {
+                        auto& state = sessions[n]->layers[i];
+                        const auto lane_ids = ids.subspan(n * static_cast<size_t>(rows_per_lane),
+                                                          static_cast<size_t>(rows_per_lane));
+                        ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
+                        const auto history = state.ple.token_history;
+                        const bool pack = ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple);
+                        for (int r = 0; r < rows_per_lane; r += 2) {
+                            if (pack) {
+                                auto both = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(r, 2),
                                                                 model.eos, state.ple, ple_src, true);
-                                histories[n][j] = step.token_history;
-                                state.ple.token_history = step.token_history;
-                                embedded.push_back(std::move(step.embedded));
+                                histories[n][r] = {state.ple.token_history[1], lane_ids[r]};
+                                histories[n][r + 1] = both.token_history;
+                                state.ple.token_history = both.token_history;
+                                embedded.push_back(std::move(both.embedded));
+                                ++ple_pair_gathers;
+                            } else {
+                                for (int j = r; j < r + 2; ++j) {
+                                    auto step = ple_detail::prepare(w, ple_prefix, lane_ids.subspan(j, 1),
+                                                                    model.eos, state.ple, ple_src, true);
+                                    histories[n][j] = step.token_history;
+                                    state.ple.token_history = step.token_history;
+                                    embedded.push_back(std::move(step.embedded));
+                                }
+                            }
+                        }
+                        state.ple.token_history = history;
+                    }
+                    const auto all = embedded.size() == 1 ? embedded.front() : mx::concatenate(std::move(embedded), 0);
+                    const auto keys = w.linear(all, ple_prefix + "key_proj", true);
+                    const auto values = w.linear(all, ple_prefix + "value_proj", true);
+                    std::vector<Array> outs;
+                    outs.reserve(static_cast<size_t>(rows));
+                    for (size_t n = 0; n < width; ++n) {
+                        auto& state = sessions[n]->layers[i];
+                        for (int r = 0; r < rows_per_lane; ++r) {
+                            const int global_r = static_cast<int>(n) * rows_per_lane + r;
+                            outs.push_back(ple_detail::apply(
+                                w, ple_prefix, projection_row(x, global_r), projection_row(keys, global_r),
+                                projection_row(values, global_r), state.ple, histories[n][r]));
+                            if (r + 1 < rows_per_lane) {
+                                ple_after_row[mark_idx(i, n, r)] = transaction::capture(state.ple);
                             }
                         }
                     }
-                    state.ple.token_history = history;
+                    x = x + mx::concatenate(std::move(outs), 0);
                 }
-                const auto all = embedded.size() == 1 ? embedded.front() : mx::concatenate(std::move(embedded), 0);
-                const auto keys = w.linear(all, ple_prefix + "key_proj", true);
-                const auto values = w.linear(all, ple_prefix + "value_proj", true);
-                std::vector<Array> outs;
-                outs.reserve(static_cast<size_t>(rows));
-                for (size_t n = 0; n < width; ++n) {
-                    auto& state = sessions[n]->layers[i];
-                    for (int r = 0; r < rows_per_lane; ++r) {
-                        const int global_r = static_cast<int>(n) * rows_per_lane + r;
-                        outs.push_back(ple_detail::apply(
-                            w, ple_prefix, projection_row(x, global_r), projection_row(keys, global_r),
-                            projection_row(values, global_r), state.ple, histories[n][r]));
-                        if (r + 1 < rows_per_lane) {
-                            ple_after_row[mark_idx(i, n, r)] = transaction::capture(state.ple);
-                        }
-                    }
-                }
-                x = x + mx::concatenate(std::move(outs), 0);
             }
             const auto capture_tap = [&](dflash2::TapAdapter source, const Array& input) {
                 if (const auto slot = taps.slot_for(i, source)) {
@@ -6826,48 +6873,90 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             const auto ple_prefix = prefix + ".ple.";
             const auto embedding_prefix = ple_prefix + "ple_embedding";
             const auto& ple_src = model.ple_source(static_cast<size_t>(i));
-            std::vector<ple_detail::Step> firsts, seconds;
-            std::vector<Array> embedded;
-            for (size_t n = 0; n < width; ++n) {
-                auto& state = lanes[n].session->layers[i];
-                const uint32_t* pair = ids.data() + 2 * n;
-                ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
-                const auto history = state.ple.token_history;
-                ple_detail::Step first{Array(0.0f), history};
-                ple_detail::Step second{Array(0.0f), history};
-                if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
-                    auto both = ple_detail::prepare(w, ple_prefix, {pair, 2}, model.eos, state.ple,
-                                                    ple_src, true);
-                    first.token_history = {history[1], pair[0]};
-                    second.token_history = both.token_history;
-                    embedded.push_back(std::move(both.embedded));
-                    ++ple_pair_gathers;
-                } else {
-                    first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, ple_src, true);
-                    state.ple.token_history = first.token_history;
-                    second = ple_detail::prepare(w, ple_prefix, {pair + 1, 1}, model.eos, state.ple,
-                                                 ple_src, true);
-                    embedded.push_back(mx::concatenate({first.embedded, second.embedded}, 0));
+            bool batched_applied = false;
+            if (ple_detail::verify_batch_single_pass_enabled()) {
+                std::array<PleCache*, max_lanes> ple_caches{};
+                for (size_t n = 0; n < width; ++n) {
+                    ple_caches[n] = &lanes[n].session->layers[i].ple;
                 }
-                state.ple.token_history = history;
-                firsts.push_back(std::move(first));
-                seconds.push_back(std::move(second));
+                if (auto batch = ple_detail::prepare_verify_batch(
+                        w, ple_prefix, {ids.data(), static_cast<size_t>(rows)}, 2, model.eos,
+                        std::span<PleCache* const>(ple_caches.data(), width), ple_src)) {
+                    const auto keys = w.linear(batch->embedded, ple_prefix + "key_proj", true);
+                    const auto values = w.linear(batch->embedded, ple_prefix + "value_proj", true);
+                    if (auto fused = ple_detail::apply_verify_batch_single_pass(
+                            w, ple_prefix, x, keys, values,
+                            std::span<PleCache* const>(ple_caches.data(), width), 2,
+                            batch->token_histories, true,
+                            [&](int lane, int, const PleCache& cache) {
+                                ple_after_first[i * width + static_cast<size_t>(lane)] =
+                                    transaction::capture(cache);
+                            })) {
+                        x = std::move(*fused);
+                        batched_applied = true;
+                    } else {
+                        std::vector<Array> outs;
+                        outs.reserve(static_cast<size_t>(rows));
+                        for (size_t n = 0; n < width; ++n) {
+                            auto& state = lanes[n].session->layers[i];
+                            const int r = static_cast<int>(2 * n);
+                            outs.push_back(ple_detail::apply(
+                                w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                projection_row(values, r), state.ple, batch->token_histories[n][0]));
+                            ple_after_first[i * width + n] = transaction::capture(state.ple);
+                            outs.push_back(ple_detail::apply(
+                                w, ple_prefix, projection_row(x, r + 1), projection_row(keys, r + 1),
+                                projection_row(values, r + 1), state.ple, batch->token_histories[n][1]));
+                        }
+                        x = x + mx::concatenate(std::move(outs), 0);
+                        batched_applied = true;
+                    }
+                }
             }
-            auto all = mx::concatenate(std::move(embedded), 0);
-            const auto keys = w.linear(all, ple_prefix + "key_proj", true);
-            const auto values = w.linear(all, ple_prefix + "value_proj", true);
-            std::vector<Array> outs;
-            for (size_t n = 0; n < width; ++n) {
-                auto& state = lanes[n].session->layers[i];
-                const int r = static_cast<int>(2 * n);
-                outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r), projection_row(keys, r),
-                                                 projection_row(values, r), state.ple, firsts[n].token_history));
-                ple_after_first[i * width + n] = transaction::capture(state.ple);
-                outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r + 1),
-                                                 projection_row(keys, r + 1), projection_row(values, r + 1),
-                                                 state.ple, seconds[n].token_history));
+            if (!batched_applied) {
+                std::vector<ple_detail::Step> firsts, seconds;
+                std::vector<Array> embedded;
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = lanes[n].session->layers[i];
+                    const uint32_t* pair = ids.data() + 2 * n;
+                    ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
+                    const auto history = state.ple.token_history;
+                    ple_detail::Step first{Array(0.0f), history};
+                    ple_detail::Step second{Array(0.0f), history};
+                    if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
+                        auto both = ple_detail::prepare(w, ple_prefix, {pair, 2}, model.eos, state.ple,
+                                                        ple_src, true);
+                        first.token_history = {history[1], pair[0]};
+                        second.token_history = both.token_history;
+                        embedded.push_back(std::move(both.embedded));
+                        ++ple_pair_gathers;
+                    } else {
+                        first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, ple_src, true);
+                        state.ple.token_history = first.token_history;
+                        second = ple_detail::prepare(w, ple_prefix, {pair + 1, 1}, model.eos, state.ple,
+                                                     ple_src, true);
+                        embedded.push_back(mx::concatenate({first.embedded, second.embedded}, 0));
+                    }
+                    state.ple.token_history = history;
+                    firsts.push_back(std::move(first));
+                    seconds.push_back(std::move(second));
+                }
+                auto all = mx::concatenate(std::move(embedded), 0);
+                const auto keys = w.linear(all, ple_prefix + "key_proj", true);
+                const auto values = w.linear(all, ple_prefix + "value_proj", true);
+                std::vector<Array> outs;
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = lanes[n].session->layers[i];
+                    const int r = static_cast<int>(2 * n);
+                    outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                                     projection_row(values, r), state.ple, firsts[n].token_history));
+                    ple_after_first[i * width + n] = transaction::capture(state.ple);
+                    outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r + 1),
+                                                     projection_row(keys, r + 1), projection_row(values, r + 1),
+                                                     state.ple, seconds[n].token_history));
+                }
+                x = x + mx::concatenate(std::move(outs), 0);
             }
-            x = x + mx::concatenate(std::move(outs), 0);
         }
         const auto attn = [&](const Array& mixed) {
             std::vector<Array> outs;
@@ -8101,6 +8190,16 @@ void prewarm_flash_mtp(const Model& model) {
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, false);
+        if (ple_detail::verify_batch_single_pass_enabled()) {
+            for (const auto& layer : model.layers) {
+                if (layer.has_ple) {
+                    const auto& nk = model.weights.get(layer.prefix + ".ple.norm_key.weight");
+                    const int h = static_cast<int>(nk.size()) / streams;
+                    (void)ple_detail::verify_batch_single_pass_qualified(h, nk.dtype());
+                    break;
+                }
+            }
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Flash decode prewarm failed: %s\n", error.what());
     }

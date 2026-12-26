@@ -783,7 +783,10 @@ inline thread_local uint64_t prefill_fuse_calls = 0;
 inline std::atomic<uint64_t> short_single_pass_calls{0};
 inline std::atomic<uint64_t> batch_prepare_calls{0};
 inline std::atomic<uint64_t> batch_single_pass_calls{0};
+inline std::atomic<uint64_t> verify_batch_prepare_calls{0};
+inline std::atomic<uint64_t> verify_batch_single_pass_calls{0};
 inline constexpr int max_batch_lanes = 4;
+inline constexpr int max_verify_batch_rows = 4;
 
 // Set VESPERFORGE_PLE_PREFILL_FUSE=0 to select the unfused eager PLE prefill path.
 inline bool prefill_fuse_enabled() {
@@ -804,9 +807,21 @@ inline bool batch_single_pass_enabled() {
     return (!flag || std::string_view(flag) != "0") && short_single_pass_enabled();
 }
 
+// Set VESPERFORGE_PLE_VERIFY_BATCH=0 to disable batched multi-lane multi-row verify PLE.
+inline bool verify_batch_single_pass_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_PLE_VERIFY_BATCH");
+    return (!flag || std::string_view(flag) != "0") && batch_single_pass_enabled();
+}
+
 struct BatchStep {
     Array embedded;
     std::array<std::array<uint32_t, 2>, max_batch_lanes> token_histories{};
+};
+
+struct VerifyBatchStep {
+    Array embedded;
+    std::array<std::array<std::array<uint32_t, 2>, max_verify_batch_rows>, max_batch_lanes>
+        token_histories{};
 };
 
 inline bool distinct_caches(std::span<PleCache* const> caches) {
@@ -1039,6 +1054,237 @@ inline std::optional<BatchStep> prepare_batch(const Weights& weights, const std:
     packed_decode_calls += static_cast<uint64_t>(width);
     host_packed_decode_calls += static_cast<uint64_t>(width);
     batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+    return step;
+}
+
+inline std::optional<VerifyBatchStep> prepare_verify_batch(
+    const Weights& weights, const std::string& prefix, std::span<const uint32_t> tokens,
+    int rows_per_lane, uint32_t eos_id, std::span<PleCache* const> caches,
+    const MappedSource& source) {
+    const int width = static_cast<int>(caches.size());
+    if (width < 2 || width > max_batch_lanes || rows_per_lane < 2 ||
+        rows_per_lane > max_verify_batch_rows ||
+        tokens.size() != static_cast<size_t>(width) * static_cast<size_t>(rows_per_lane) ||
+        !distinct_caches(caches)) {
+        return std::nullopt;
+    }
+    const auto embedding_prefix = prefix + "ple_embedding";
+    for (int n = 0; n < width; ++n) {
+        ensure_hash_tables(weights, embedding_prefix, eos_id, *caches[n], source);
+    }
+
+    const int total_rows = width * rows_per_lane;
+    VerifyBatchStep step{Array(0.0f), {}};
+    if (source) {
+        const int bits = source.bits;
+        const int group_size = source.group_size;
+        const int hw = source.head_width;
+        if (!supported_head_width(hw)) {
+            throw std::runtime_error("unsupported mapped PLE row layout or token count");
+        }
+        const int positions = total_rows * heads;
+        auto pack_lanes = [&](uint8_t* weight_base, size_t weight_lane_bytes,
+                              uint8_t* scales_base, size_t scales_lane_bytes,
+                              uint8_t* biases_base, size_t biases_lane_bytes) {
+            for (int n = 0; n < width; ++n) {
+                const uint32_t* lane_toks = tokens.data() + size_t(n) * size_t(rows_per_lane);
+                uint32_t boundary[2]{caches[n]->token_history[0], caches[n]->token_history[1]};
+                if (!source.pack(source.tables, &*caches[n]->hash_tables, lane_toks,
+                                 size_t(rows_per_lane), eos_id, boundary,
+                                 weight_base ? weight_base + size_t(n) * weight_lane_bytes : nullptr,
+                                 scales_base ? scales_base + size_t(n) * scales_lane_bytes : nullptr,
+                                 biases_base ? biases_base + size_t(n) * biases_lane_bytes : nullptr)) {
+                    throw std::runtime_error("could not gather mapped PLE rows");
+                }
+                auto h = caches[n]->token_history;
+                for (int r = 0; r < rows_per_lane; ++r) {
+                    h = {h[1], lane_toks[r]};
+                    step.token_histories[n][r] = h;
+                }
+            }
+            mapped_calls += static_cast<uint64_t>(width);
+        };
+
+        if (source.gguf_encoding) {
+            const auto encoding = *source.gguf_encoding;
+            if (encoding == gguf::Encoding::bf16 || encoding == gguf::Encoding::f16) {
+                const bool f16 = encoding == gguf::Encoding::f16;
+                const size_t lane_elements = size_t(rows_per_lane) * size_t(heads) * size_t(hw);
+                const size_t total_elements = size_t(width) * lane_elements;
+                Array out(mx::allocator::malloc(total_elements * sizeof(uint16_t)),
+                          {total_rows, heads * hw}, mx::bfloat16);
+                auto* values = out.data<uint16_t>();
+                pack_lanes(reinterpret_cast<uint8_t*>(values), lane_elements * sizeof(uint16_t),
+                           nullptr, 0, nullptr, 0);
+                if (f16) {
+                    std::transform(values, values + total_elements, values, f16_to_bf16_rne);
+                }
+                step.embedded = std::move(out);
+                verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+                return step;
+            }
+            const auto format = gguf::layout(encoding);
+            const bool nonlinear = encoding == gguf::Encoding::iq4_nl;
+            if (format.columns != 32 || (!nonlinear && format.bits == 0) ||
+                positions > std::numeric_limits<int32_t>::max() / hw) {
+                throw std::runtime_error("unsupported GGUF PLE row encoding or token count");
+            }
+            const int row_bytes = hw / format.columns * format.bytes;
+            Array packed(mx::allocator::malloc(size_t(positions) * size_t(row_bytes)),
+                         {positions, row_bytes}, mx::uint8);
+            pack_lanes(packed.data<uint8_t>(), size_t(rows_per_lane) * size_t(heads) * size_t(row_bytes),
+                       nullptr, 0, nullptr, 0);
+            if (!nonlinear) {
+                const auto parts = gguf::affine(packed, positions * hw / format.columns,
+                                                encoding, format);
+                const int groups = hw / format.columns;
+                auto values = mx::dequantize(mx::reshape(parts[0], {positions, groups * format.bits}),
+                                             mx::reshape(parts[1], {positions, groups}),
+                                             mx::reshape(parts[2], {positions, groups}),
+                                             format.columns, format.bits);
+                step.embedded = mx::reshape(std::move(values), {total_rows, heads * hw});
+                verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+                return step;
+            }
+            Array out(mx::allocator::malloc(size_t(positions) * size_t(hw) * sizeof(mx::bfloat16_t)),
+                      {total_rows, heads * hw}, mx::bfloat16);
+            for (int row = 0; row < positions; ++row) {
+                iq4_nl::dequantize_row_cpu(packed.data<uint8_t>() + size_t(row) * size_t(row_bytes),
+                                          hw,
+                                          out.data<mx::bfloat16_t>() + size_t(row) * size_t(hw));
+            }
+            step.embedded = std::move(out);
+            verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+            return step;
+        }
+
+        if ((bits < 2 || bits > 6) && bits != 8) {
+            throw std::runtime_error("unsupported mapped PLE affine bit width");
+        }
+        if ((group_size != 32 && group_size != 64 && group_size != 128) ||
+            hw % group_size != 0 || hw * bits % 32 != 0) {
+            throw std::runtime_error("unsupported mapped PLE affine layout");
+        }
+        const int packed_width = hw * bits / 32;
+        const int groups = hw / group_size;
+        Array packed(mx::allocator::malloc(size_t(positions) * size_t(packed_width) * sizeof(uint32_t)),
+                     {positions, packed_width}, mx::uint32);
+        Array scales(mx::allocator::malloc(size_t(positions) * size_t(groups) * sizeof(uint16_t)),
+                     {positions, groups}, mx::bfloat16);
+        Array biases(mx::allocator::malloc(size_t(positions) * size_t(groups) * sizeof(uint16_t)),
+                     {positions, groups}, mx::bfloat16);
+        const size_t lane_rows = size_t(rows_per_lane) * size_t(heads);
+        pack_lanes(packed.data<uint8_t>(), lane_rows * size_t(packed_width) * sizeof(uint32_t),
+                   scales.data<uint8_t>(), lane_rows * size_t(groups) * sizeof(uint16_t),
+                   biases.data<uint8_t>(), lane_rows * size_t(groups) * sizeof(uint16_t));
+        if (source.f16_scales) {
+            for (auto* values : {scales.data<uint16_t>(), biases.data<uint16_t>()}) {
+                std::transform(values, values + size_t(positions) * size_t(groups),
+                               values, f16_to_bf16_rne);
+            }
+        }
+        step.embedded = mx::reshape(mx::dequantize(std::move(packed), std::move(scales),
+                                                   std::move(biases), group_size, bits),
+                                    {total_rows, heads * hw});
+        verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+        return step;
+    }
+
+    if (!packed_row_enabled()) {
+        return std::nullopt;
+    }
+    const auto shard_prefix = embedding_prefix + ".ngram_embedding.shards.";
+    const auto* cache = ensure_host_shards(weights, shard_prefix, caches[0]->host_shards);
+    if (!cache) {
+        return std::nullopt;
+    }
+
+    struct Loc {
+        int32_t shard;
+        int32_t row;
+    };
+    std::array<Loc, max_batch_lanes * max_verify_batch_rows * heads> locs{};
+    int pos = 0;
+    bool in_bounds = true;
+    for (int n = 0; n < width; ++n) {
+        auto next_history = caches[n]->token_history;
+        for (int r = 0; r < rows_per_lane; ++r) {
+            hash_token(tokens[size_t(n) * size_t(rows_per_lane) + size_t(r)], eos_id,
+                       *caches[n]->hash_tables, next_history,
+                       [&](int32_t shard, int32_t row) {
+                           if (shard < 0 || shard >= shards || row < 0 ||
+                               row >= cache->entries[shard].rows) {
+                               in_bounds = false;
+                               return;
+                           }
+                           locs[pos++] = {shard, row};
+                       });
+            step.token_histories[n][r] = next_history;
+        }
+    }
+    if (!in_bounds) {
+        return std::nullopt;
+    }
+
+    const int count = pos;
+    if (cache->iq4_nl || cache->dense_dtype) {
+        const size_t total_values = static_cast<size_t>(count) * static_cast<size_t>(cache->head_width);
+        Array out(mx::allocator::malloc(total_values * sizeof(mx::bfloat16_t)),
+                  {total_rows, heads * cache->head_width}, mx::bfloat16);
+        auto* dst = out.data<uint16_t>();
+        for (int i = 0; i < count; ++i) {
+            const auto& entry = cache->entries[locs[i].shard];
+            const size_t row = static_cast<size_t>(locs[i].row);
+            const auto* src = entry.weight + row * entry.weight_row_bytes;
+            auto* target = dst + size_t(i) * size_t(cache->head_width);
+            if (cache->iq4_nl) {
+                iq4_nl::dequantize_row_cpu(src, cache->head_width,
+                                           out.data<mx::bfloat16_t>() + size_t(i) * size_t(cache->head_width));
+            } else {
+                std::memcpy(target, src, size_t(cache->head_width) * sizeof(uint16_t));
+                if (*cache->dense_dtype == mx::float16) {
+                    std::transform(target, target + cache->head_width, target, f16_to_bf16_rne);
+                }
+            }
+        }
+        step.embedded = std::move(out);
+        packed_decode_calls += static_cast<uint64_t>(total_rows);
+        host_packed_decode_calls += static_cast<uint64_t>(total_rows);
+        verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+        return step;
+    }
+
+    const size_t packed_row_bytes = static_cast<size_t>(cache->packed_cols) * sizeof(uint32_t);
+    const size_t group_row_bytes = static_cast<size_t>(cache->group_cols) * cache->scales_dtype.size();
+
+    Array packed(mx::allocator::malloc(static_cast<size_t>(count) * packed_row_bytes),
+                 {count, cache->packed_cols}, mx::uint32);
+    Array scales(mx::allocator::malloc(static_cast<size_t>(count) * group_row_bytes),
+                 {count, cache->group_cols}, cache->scales_dtype);
+    Array biases(mx::allocator::malloc(static_cast<size_t>(count) * group_row_bytes),
+                 {count, cache->group_cols}, cache->biases_dtype);
+
+    auto* packed_dst = packed.data<uint8_t>();
+    auto* scales_dst = scales.data<uint8_t>();
+    auto* biases_dst = biases.data<uint8_t>();
+
+    for (int i = 0; i < count; ++i) {
+        const auto& entry = cache->entries[locs[i].shard];
+        const size_t row = static_cast<size_t>(locs[i].row);
+        std::memcpy(packed_dst + static_cast<size_t>(i) * packed_row_bytes,
+                    entry.weight + row * entry.weight_row_bytes, packed_row_bytes);
+        std::memcpy(scales_dst + static_cast<size_t>(i) * group_row_bytes,
+                    entry.scales + row * entry.scale_row_bytes, group_row_bytes);
+        std::memcpy(biases_dst + static_cast<size_t>(i) * group_row_bytes,
+                    entry.biases + row * entry.bias_row_bytes, group_row_bytes);
+    }
+
+    auto values = mx::dequantize(std::move(packed), std::move(scales), std::move(biases),
+                                 cache->group_size, cache->bits);
+    step.embedded = mx::reshape(std::move(values), {total_rows, heads * cache->head_width});
+    packed_decode_calls += static_cast<uint64_t>(total_rows);
+    host_packed_decode_calls += static_cast<uint64_t>(total_rows);
+    verify_batch_prepare_calls.fetch_add(1, std::memory_order_relaxed);
     return step;
 }
 
@@ -1720,6 +1966,258 @@ inline std::vector<Array> ple_batch_single_pass(const Array& hidden, const Array
     return dispatch(ple_batch_single_pass_kernel<4>());
 }
 
+template <int Lanes>
+inline const auto& ple_verify_batch_single_pass_kernel() {
+    static_assert(Lanes >= 2 && Lanes <= max_batch_lanes);
+    static const auto kernel = [] {
+        std::vector<std::string> inputs{"hidden", "key_proj", "values"};
+        std::vector<std::string> outputs{"out_x"};
+        for (int i = 0; i < Lanes; ++i) {
+            inputs.push_back("h" + std::to_string(i));
+            outputs.push_back("t" + std::to_string(i));
+        }
+        inputs.insert(inputs.end(), {"nk", "nq", "nc", "cw", "constants"});
+        std::string src = R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint lane_idx = row / 4;
+        const uint stream = row % 4;
+        const uint lid = thread_index_in_threadgroup;
+        const uint col = lid * 4;
+        const uint c0 = stream * uint(H) + col;
+        const size_t w_off = size_t(c0);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        constexpr uint simds = H / 128;
+
+        const vec<W, 4> nkv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nk + w_off));
+        const vec<W, 4> nqv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nq + w_off));
+        const vec<W, 4> ncv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nc + w_off));
+        vec<T, 4> cw_local[4];
+        for (uint i = 0; i < 4; ++i) {
+            cw_local[i] = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + size_t(c0 + i) * 4));
+        }
+        )metal";
+        if constexpr (Lanes == 2) {
+            src += R"metal(
+        const device T* h_ptr = (lane_idx == 0u) ? h0 : h1;
+        device T* t_ptr = (lane_idx == 0u) ? t0 : t1;
+        )metal";
+        } else if constexpr (Lanes == 3) {
+            src += R"metal(
+        const device T* h_ptr = (lane_idx == 0u) ? h0 : ((lane_idx == 1u) ? h1 : h2);
+        device T* t_ptr = (lane_idx == 0u) ? t0 : ((lane_idx == 1u) ? t1 : t2);
+        )metal";
+        } else {
+            src += R"metal(
+        const device T* h_ptr = (lane_idx == 0u) ? h0
+                              : ((lane_idx == 1u) ? h1 : ((lane_idx == 2u) ? h2 : h3));
+        device T* t_ptr = (lane_idx == 0u) ? t0
+                        : ((lane_idx == 1u) ? t1 : ((lane_idx == 2u) ? t2 : t3));
+        )metal";
+        }
+        src += R"metal(
+        const bool has_hist = constants[4u + lane_idx] != 0.0f;
+        const size_t row_stride = size_t(uint(4 * H));
+
+        if (has_hist) {
+            for (uint hr = 0; hr < 8u; ++hr) {
+                *(device packed_vec<T, 4>*)(t_ptr + size_t(hr) * row_stride + size_t(c0)) =
+                    *(const device packed_vec<T, 4>*)(
+                        h_ptr + size_t(hr + 1u) * row_stride + size_t(c0));
+            }
+        } else {
+            const packed_vec<T, 4> zero4 = packed_vec<T, 4>(vec<T, 4>(T(0)));
+            for (uint hr = 0; hr < 8u; ++hr) {
+                *(device packed_vec<T, 4>*)(t_ptr + size_t(hr) * row_stride + size_t(c0)) = zero4;
+            }
+        }
+
+        threadgroup float s_pk[simds];
+        threadgroup float s_pq[simds];
+        threadgroup T s_dot[simds];
+        vec<T, 4> out_n0 = vec<T, 4>(T(0));
+
+        for (uint r = 0; r < uint(NR); ++r) {
+            const uint global_row = lane_idx * uint(NR) + r;
+            const size_t off = size_t(global_row) * row_stride + size_t(c0);
+
+            const vec<T, 4> hv = vec<T, 4>(*(const device packed_vec<T, 4>*)(hidden + off));
+            const vec<T, 4> kv = vec<T, 4>(*(const device packed_vec<T, 4>*)(key_proj + off));
+
+            float pk = 0.0f;
+            float pq = 0.0f;
+            for (uint n = 0; n < 4; ++n) {
+                const float fk = float(kv[n]);
+                const float fq = float(hv[n]);
+                pk = fk * fk + pk;
+                pq = fq * fq + pq;
+            }
+            pk = simd_sum(pk);
+            pq = simd_sum(pq);
+            if (r > 0u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (lane == 0) {
+                s_pk[sg] = pk;
+                s_pq[sg] = pq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float sum_k = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+            const float sum_q = simd_sum(lane < simds ? s_pq[lane] : 0.0f);
+            volatile float mean_k = sum_k * constants[0];
+            volatile float mean_q = sum_q * constants[0];
+            const float inv_k = metal::precise::rsqrt(mean_k + constants[1]);
+            const float inv_q = metal::precise::rsqrt(mean_q + constants[1]);
+
+            T acc = T(0);
+            for (uint n = 0; n < 4; ++n) {
+                const T kn = T((float(kv[n]) * inv_k) * (1.0f + float(nkv[n])));
+                const T qn = T((float(hv[n]) * inv_q) * (1.0f + float(nqv[n])));
+                const T p = kn * qn;
+                acc = p + acc;
+            }
+            acc = T(simd_sum(float(acc)));
+            if (lane == 0) {
+                s_dot[sg] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const T dot_t = T(simd_sum(lane < simds ? float(s_dot[lane]) : 0.0f));
+
+            const T g0 = dot_t / T(constants[2]);
+            const T abs_g = metal::abs(g0);
+            const T clamped = metal::max(abs_g, T(1e-6f));
+            const T sq = T(metal::sqrt(float(clamped)));
+            const T sgn = g0 > T(0) ? T(1) : (g0 < T(0) ? T(-1) : (g0 == T(0) ? T(0) : g0));
+            const T g1 = sgn * sq;
+            const T tail = T(1) / (T(1) + metal::precise::exp(metal::abs(g1)));
+            const T sig = g1 < T(0) ? tail : (T(1) - tail);
+
+            const vec<T, 4> vv = vec<T, 4>(*(const device packed_vec<T, 4>*)(
+                values + size_t(global_row) * uint(H) + col));
+            vec<T, 4> gv;
+            float pg = 0.0f;
+            for (uint n = 0; n < 4; ++n) {
+                gv[n] = sig * vv[n];
+                const float fg = float(gv[n]);
+                pg = fg * fg + pg;
+            }
+            pg = simd_sum(pg);
+            if (lane == 0) {
+                s_pk[sg] = pg;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float sum_g = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+            volatile float mean_g = sum_g * constants[0];
+            const float inv_g = metal::precise::rsqrt(mean_g + constants[1]);
+            vec<T, 4> out_n;
+            for (uint n = 0; n < 4; ++n) {
+                out_n[n] = T((float(gv[n]) * inv_g) * (1.0f + float(ncv[n])));
+            }
+
+            vec<T, 4> x_taps[4];
+            for (uint tap = 0; tap < 3; ++tap) {
+                const uint wr = r + tap * 3u;
+                if (wr < 9u) {
+                    x_taps[tap] = has_hist
+                        ? vec<T, 4>(*(const device packed_vec<T, 4>*)(
+                              h_ptr + size_t(wr) * row_stride + size_t(c0)))
+                        : vec<T, 4>(T(0));
+                } else {
+                    x_taps[tap] = out_n0;
+                }
+            }
+            x_taps[3] = out_n;
+            if (NR == 4 && r == 0u) {
+                out_n0 = out_n;
+            }
+
+            vec<T, 4> ov;
+            for (uint i = 0; i < 4; ++i) {
+                const vec<T, 4> w = cw_local[i];
+                float cacc = 0.0f;
+                for (uint tap = 0; tap < 4; ++tap) {
+                    cacc += float(x_taps[tap][i]) * float(w[tap]);
+                }
+                const T conv = T(cacc);
+                const T tail_s = T(1) / (T(1) + metal::precise::exp(metal::abs(conv)));
+                const T s = conv < T(0) ? tail_s : (T(1) - tail_s);
+                const T silu_v = conv * s;
+                const T res = gv[i] + silu_v;
+                ov[i] = (ADD_RESIDUAL == 1) ? (hv[i] + res) : res;
+            }
+            *(device packed_vec<T, 4>*)(out_x + off) = packed_vec<T, 4>(ov);
+            *(device packed_vec<T, 4>*)(t_ptr + size_t(8u + r) * row_stride + size_t(c0)) =
+                packed_vec<T, 4>(out_n);
+        }
+        )metal";
+        return vf::metal_kernel("vf_ple_verify_batch_single_pass_w" + std::to_string(Lanes),
+                                std::move(inputs), std::move(outputs), std::move(src), "", false);
+    }();
+    return kernel;
+}
+
+inline std::vector<Array> ple_verify_batch_single_pass(const Array& hidden, const Array& key_proj,
+                                                       const Array& values,
+                                                       std::span<const Array* const> histories,
+                                                       int rows_per_lane, const Array& nk,
+                                                       const Array& nq, const Array& nc,
+                                                       const Array& cw, bool add_residual,
+                                                       mx::StreamOrDevice stream = {}) {
+    const int width = static_cast<int>(histories.size());
+    const int c = hidden.shape(1);
+    const int h = c / streams;
+    const int tg = h / 4;
+    std::array<float, 8> cvals{
+        1.0f / static_cast<float>(h), norm_eps, std::sqrt(static_cast<float>(h)), 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+    };
+    std::vector<Array> args;
+    args.reserve(static_cast<size_t>(width) + 8);
+    args.push_back(hidden);
+    args.push_back(key_proj);
+    args.push_back(values);
+    for (int i = 0; i < width; ++i) {
+        if (histories[i]) {
+            args.push_back(*histories[i]);
+            cvals[4 + i] = 1.0f;
+        } else {
+            // Unread placeholder when constants[4 + i] == 0.0f.
+            args.push_back(hidden);
+            cvals[4 + i] = 0.0f;
+        }
+    }
+    args.push_back(nk);
+    args.push_back(nq);
+    args.push_back(nc);
+    args.push_back(cw);
+    args.emplace_back(cvals.data(), mx::Shape{8}, mx::float32);
+
+    const int tail_rows = conv_history + rows_per_lane - 1;
+    std::vector<mx::Shape> out_shapes;
+    std::vector<mx::Dtype> out_dtypes;
+    out_shapes.reserve(static_cast<size_t>(width) + 1);
+    out_dtypes.reserve(static_cast<size_t>(width) + 1);
+    out_shapes.push_back(hidden.shape());
+    out_dtypes.push_back(hidden.dtype());
+    for (int i = 0; i < width; ++i) {
+        out_shapes.push_back({tail_rows, c});
+        out_dtypes.push_back(hidden.dtype());
+    }
+
+    auto dispatch = [&](const auto& kernel) {
+        return kernel(std::move(args), std::move(out_shapes), std::move(out_dtypes),
+                      {tg, width * streams, 1}, {tg, 1, 1},
+                      {{"T", hidden.dtype()}, {"W", nk.dtype()}, {"H", h}, {"NR", rows_per_lane},
+                       {"ADD_RESIDUAL", add_residual ? 1 : 0}},
+                      std::nullopt, false, stream);
+    };
+    if (width == 2) return dispatch(ple_verify_batch_single_pass_kernel<2>());
+    if (width == 3) return dispatch(ple_verify_batch_single_pass_kernel<3>());
+    return dispatch(ple_verify_batch_single_pass_kernel<4>());
+}
+
 inline bool prefill_fuse_probe(int h, mx::Dtype weight_dtype) {
     try {
         mx::synchronize();
@@ -2036,6 +2534,200 @@ inline std::optional<Array> apply_batch_single_pass(
     prefill_fuse_calls += static_cast<uint64_t>(width);
     short_single_pass_calls.fetch_add(static_cast<uint64_t>(width), std::memory_order_relaxed);
     batch_single_pass_calls.fetch_add(1, std::memory_order_relaxed);
+    return std::move(out[0]);
+}
+
+inline bool verify_batch_single_pass_probe(int h, mx::Dtype weight_dtype) {
+    try {
+        mx::synchronize();
+        const auto stream = ple_probe_stream();
+        const PleStreamDrainGuard drain{stream};
+        const int width = h * streams;
+        auto sample = [&](const mx::Shape& shape, uint32_t seed, float scale, mx::Dtype dtype) {
+            return mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed), stream),
+                dtype, stream);
+        };
+        const auto nk = sample({width}, 6404u + h, 0.25f, weight_dtype);
+        const auto nq = sample({width}, 6405u + h, 0.25f, weight_dtype);
+        const auto nc = sample({width}, 6406u + h, 0.25f, weight_dtype);
+        const auto cw = sample({width, 4, 1}, 6408u + h, 0.25f, mx::bfloat16);
+        const auto zeros_hist = mx::zeros({conv_history, width}, mx::bfloat16, stream);
+
+        auto same = [&](const Array& a, const Array& b) {
+            return mx::array_equal(mx::view(a, mx::uint16, stream),
+                                   mx::view(b, mx::uint16, stream), false, stream).item<bool>();
+        };
+
+        for (int lanes : {2, 3, 4}) {
+            for (int rpl : {2, 3, 4}) {
+                const int total_rows = lanes * rpl;
+                const uint32_t seed = static_cast<uint32_t>(lanes * 61 + rpl * 17);
+                const auto hidden = sample({total_rows, width}, 6411u + h + seed, 1.5f, mx::bfloat16);
+                const auto key_proj = sample({total_rows, width}, 6412u + h + seed, 1.5f, mx::bfloat16);
+                const auto values = sample({total_rows, h}, 6413u + h + seed, 1.2f, mx::bfloat16);
+
+                std::vector<Array> lane_hists;
+                lane_hists.reserve(static_cast<size_t>(lanes));
+                std::vector<const Array*> hist_ptrs(static_cast<size_t>(lanes), nullptr);
+                for (int n = 0; n < lanes; ++n) {
+                    lane_hists.push_back(sample({conv_history, width}, 6420u + h + seed + n, 0.5f,
+                                                mx::bfloat16));
+                }
+                for (int n = 1; n < lanes; ++n) {
+                    hist_ptrs[n] = &lane_hists[n];
+                }
+
+                std::vector<Array> ref_delta_rows, ref_sum_rows;
+                std::vector<std::vector<Array>> ref_tails(static_cast<size_t>(lanes));
+                for (int n = 0; n < lanes; ++n) {
+                    Array cur_hist = hist_ptrs[n] ? *hist_ptrs[n] : zeros_hist;
+                    for (int r = 0; r < rpl; ++r) {
+                        const int gr = n * rpl + r;
+                        auto h_row = mx::slice(hidden, {gr, 0}, {gr + 1, width}, stream);
+                        auto k_row = mx::slice(key_proj, {gr, 0}, {gr + 1, width}, stream);
+                        auto v_row = mx::slice(values, {gr, 0}, {gr + 1, h}, stream);
+                        auto sp_d = ple_short_single_pass(h_row, k_row, v_row, cur_hist, nk, nq, nc,
+                                                          cw, false, stream);
+                        auto sp_s = ple_short_single_pass(h_row, k_row, v_row, cur_hist, nk, nq, nc,
+                                                          cw, true, stream);
+                        ref_delta_rows.push_back(std::move(sp_d[0]));
+                        ref_sum_rows.push_back(std::move(sp_s[0]));
+                        cur_hist = sp_d[1];
+                        ref_tails[static_cast<size_t>(n)].push_back(cur_hist);
+                    }
+                }
+                auto ref_delta = mx::concatenate(std::move(ref_delta_rows), 0, stream);
+                auto ref_sum = mx::concatenate(std::move(ref_sum_rows), 0, stream);
+
+                auto got_delta = ple_verify_batch_single_pass(hidden, key_proj, values, hist_ptrs,
+                                                              rpl, nk, nq, nc, cw, false, stream);
+                auto got_sum = ple_verify_batch_single_pass(hidden, key_proj, values, hist_ptrs,
+                                                            rpl, nk, nq, nc, cw, true, stream);
+                if (!same(got_delta[0], ref_delta) || !same(got_sum[0], ref_sum)) {
+                    return false;
+                }
+                for (int n = 0; n < lanes; ++n) {
+                    for (int r = 0; r < rpl; ++r) {
+                        auto slice_d = mx::slice(got_delta[1 + n], {r, 0}, {r + conv_history, width},
+                                                 stream);
+                        auto slice_s = mx::slice(got_sum[1 + n], {r, 0}, {r + conv_history, width},
+                                                 stream);
+                        if (!same(slice_d, ref_tails[static_cast<size_t>(n)][static_cast<size_t>(r)]) ||
+                            !same(slice_s, ref_tails[static_cast<size_t>(n)][static_cast<size_t>(r)])) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool verify_batch_single_pass_qualified(int h, mx::Dtype weight_dtype) {
+    if (!short_single_pass_qualified(h, weight_dtype)) {
+        return false;
+    }
+    if (h == 2048) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = verify_batch_single_pass_probe(2048, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = verify_batch_single_pass_probe(2048, mx::bfloat16);
+            return ok;
+        }
+        return false;
+    }
+    if (h == 2560) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = verify_batch_single_pass_probe(2560, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = verify_batch_single_pass_probe(2560, mx::bfloat16);
+            return ok;
+        }
+    }
+    return false;
+}
+
+template <class CaptureMark>
+inline std::optional<Array> apply_verify_batch_single_pass(
+    const Weights& weights, const std::string& prefix, const Array& hidden,
+    const Array& key_proj, const Array& values, std::span<PleCache* const> caches,
+    int rows_per_lane,
+    const std::array<std::array<std::array<uint32_t, 2>, max_verify_batch_rows>, max_batch_lanes>&
+        token_histories,
+    bool add_residual, CaptureMark&& capture_mark) {
+    const int width = static_cast<int>(caches.size());
+    if (width < 2 || width > max_batch_lanes || rows_per_lane < 2 ||
+        rows_per_lane > max_verify_batch_rows || !distinct_caches(caches) ||
+        !verify_batch_single_pass_enabled()) {
+        return std::nullopt;
+    }
+    const int total_rows = width * rows_per_lane;
+    if (hidden.ndim() != 2 || hidden.shape(0) != total_rows) {
+        return std::nullopt;
+    }
+    const int channels = hidden.shape(1);
+    const int hidden_size = channels / streams;
+    if ((hidden_size != 2048 && hidden_size != 2560) || channels != hidden_size * streams) {
+        return std::nullopt;
+    }
+    const auto& norm_key = weights.get(prefix + "norm_key.weight");
+    const auto& norm_query = weights.get(prefix + "norm_query.weight");
+    const auto& norm_conv = weights.get(prefix + "norm_conv.weight");
+    const auto& conv_weight = weights.get(prefix + "conv1d.weight");
+
+    if (key_proj.ndim() != 2 || key_proj.shape(0) != total_rows ||
+        values.ndim() != 2 || values.shape(0) != total_rows ||
+        norm_key.dtype() != norm_query.dtype() || norm_key.dtype() != norm_conv.dtype() ||
+        !is_bf16_vec4_aligned_2d(hidden, channels) ||
+        !is_bf16_vec4_aligned_2d(key_proj, channels) ||
+        !is_bf16_vec4_aligned_2d(values, hidden_size) ||
+        !is_vec4_aligned_1d(norm_key, channels) ||
+        !is_vec4_aligned_1d(norm_query, channels) ||
+        !is_vec4_aligned_1d(norm_conv, channels) ||
+        !is_conv_weight_vec4_aligned(conv_weight, channels)) {
+        return std::nullopt;
+    }
+
+    std::array<const Array*, max_batch_lanes> hist_ptrs{};
+    for (int n = 0; n < width; ++n) {
+        if (caches[n]->conv_tail) {
+            const auto& tail = *caches[n]->conv_tail;
+            if (tail.shape() != mx::Shape{conv_history, channels} ||
+                !is_bf16_vec4_aligned_2d(tail, channels)) {
+                return std::nullopt;
+            }
+            hist_ptrs[n] = &tail;
+        }
+    }
+    if (!verify_batch_single_pass_qualified(hidden_size, norm_key.dtype())) {
+        return std::nullopt;
+    }
+
+    auto out = ple_verify_batch_single_pass(
+        hidden, key_proj, values, std::span<const Array* const>(hist_ptrs.data(), width),
+        rows_per_lane, norm_key, norm_query, norm_conv, conv_weight, add_residual);
+    for (int n = 0; n < width; ++n) {
+        const auto& window_tail = out[1 + n];
+        for (int r = 0; r + 1 < rows_per_lane; ++r) {
+            caches[n]->conv_tail = mx::slice(window_tail, {r, 0}, {r + conv_history, channels});
+            caches[n]->token_history = token_histories[n][r];
+            capture_mark(n, r, *caches[n]);
+        }
+        caches[n]->conv_tail = mx::slice(window_tail, {rows_per_lane - 1, 0},
+                                         {rows_per_lane - 1 + conv_history, channels});
+        caches[n]->token_history = token_histories[n][rows_per_lane - 1];
+    }
+    prefill_fuse_calls += static_cast<uint64_t>(total_rows);
+    short_single_pass_calls.fetch_add(static_cast<uint64_t>(total_rows), std::memory_order_relaxed);
+    verify_batch_single_pass_calls.fetch_add(1, std::memory_order_relaxed);
     return std::move(out[0]);
 }
 
