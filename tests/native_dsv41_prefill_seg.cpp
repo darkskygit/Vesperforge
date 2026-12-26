@@ -1103,6 +1103,22 @@ void check_grouped_packed_views() {
     std::puts("grouped packed views and nonfinite isolation: 0 ULP");
 }
 
+struct MeasuredBand {
+    int first, mid, last;
+};
+
+struct AddedPrefill {
+    int group, gate, down;
+    bool rotated;
+    std::array<MeasuredBand, 4> bands;
+};
+
+constexpr std::array added_prefill{
+    AddedPrefill{64, 2, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}}}},
+    AddedPrefill{64, 3, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {4097, 6144, 8192}}}},
+    AddedPrefill{64, 3, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}}}},
+};
+
 void check_grouped_dispatch_table() {
     struct Cell {
         int group, gate, down;
@@ -1137,13 +1153,21 @@ void check_grouped_dispatch_table() {
         for (const bool rotated : {false, true}) {
             std::vector<seg::Plan> expected_plans;
             for (int rows = 255; rows <= 8193; ++rows) {
-                const bool expected = rotated
+                const bool previous = rotated
                     ? (rows == 512 && cell.rotated_512) ||
                           std::find(cell.rotated_rows.begin(), cell.rotated_rows.end(), rows) != cell.rotated_rows.end()
                     : std::find(cell.plain_anchors.begin(), cell.plain_anchors.end(), rows) != cell.plain_anchors.end()
                         || std::any_of(cell.plain_ranges.begin(), cell.plain_ranges.end(), [rows](auto range) {
                                return rows >= range.first && rows <= range.second;
                            });
+                const bool added = std::any_of(added_prefill.begin(), added_prefill.end(), [&](const auto& add) {
+                    return add.group == cell.group && add.gate == cell.gate && add.down == cell.down &&
+                           add.rotated == rotated &&
+                           std::any_of(add.bands.begin(), add.bands.end(), [rows](auto band) {
+                               return rows >= band.first && rows <= band.last;
+                           });
+                });
+                const bool expected = previous || added;
                 const auto tile = seg::measured_tile(rows, topk, shape, 20, {cell.group, cell.down}, rotated);
                 require(tile.has_value() == expected, "grouped dispatch changed at an anchor or interval boundary");
                 if (!tile) continue;
@@ -1243,6 +1267,54 @@ void check_new_measured_prefill() {
     mx::clear_cache();
 }
 
+void check_added_measured_prefill() {
+    const int cores = seg::gp::gpu_cores();
+    if (cores != 20) return;
+    constexpr float limit = 10.0f;
+    for (const auto& cell : added_prefill) {
+        auto weights = make_weights(production_experts, hidden, inner, cell.gate, cell.down, cell.group);
+        if (cell.rotated) rotate_down(weights, inner, 256);
+        setenv(env, "1", 1);
+        seg::prewarm(weights, experts_prefix, hidden, limit);
+        const seg::Shape shape{hidden, inner, production_experts, cell.gate, limit, cell.group};
+        const seg::DownShape down{hidden, inner, production_experts, cell.down, cell.group};
+        for (const auto& band : cell.bands) {
+            if (band.first == 0) continue;
+            for (const int rows : {band.first, band.mid, band.last}) {
+                const auto plan = seg::measured_tile(rows, topk, shape, cores, {cell.group, cell.down}, cell.rotated);
+                require(plan && seg::verdicts().find(seg::key(*plan, shape)).value_or(false) &&
+                        seg::down_verdicts().find(seg::down_key(*plan, down)).value_or(false),
+                        "prewarm missed an added prefill band");
+                const auto x = tokens(rows, hidden);
+                auto sel = routing(rows, production_experts, true, 24);
+                const auto before = seg::down_calls;
+                const auto fused = routed(x, sel, weights, limit, true);
+                const auto stock = routed(x, sel, weights, limit, false);
+                require(seg::down_calls == before + 1 && same(fused, stock),
+                        "added prefill band did not dispatch at 0 ULP");
+                if (rows == cell.bands.front().mid) {
+                    constexpr auto infinity = std::numeric_limits<float>::infinity();
+                    const auto ids = mx::reshape(mx::arange(rows), {rows, 1});
+                    const auto finite = ids >= Array(3);
+                    const auto poisons = mx::where(ids == Array(0), Array(std::numeric_limits<float>::quiet_NaN()),
+                                                   mx::where(ids == Array(1), Array(infinity), Array(-infinity)));
+                    sel.weights = mx::where(finite, sel.weights, poisons);
+                    const auto poisoned = routed(x, sel, weights, limit, true);
+                    const auto bad = mx::any(mx::logical_not(mx::isfinite(poisoned)), -1, true);
+                    require(seg::down_calls == before + 2 &&
+                            mx::all(mx::equal(bad, mx::logical_not(finite))).item<bool>() &&
+                            same(mx::where(finite, poisoned, fused), fused),
+                            "NaN or infinity from one prefill token changed another token");
+                }
+                std::printf("added prefill group=%d gate=%d down=%d rows=%d rotated=%d: 0 ULP\n",
+                            cell.group, cell.gate, cell.down, rows, cell.rotated);
+                mx::synchronize();
+            }
+        }
+        mx::clear_cache();
+    }
+}
+
 void check_wide_bits_and_tail_lane() {
     namespace gp = vf::glm_prefill_moe;
     require(!seg::stock_uses_sorted_qmm(64, 0), "stock_uses_sorted_qmm must reject zero experts");
@@ -1337,6 +1409,7 @@ int main(int argc, char** argv) {
             check_grouped_packed_views();
             check_grouped_dispatch_table();
             check_new_measured_prefill();
+            check_added_measured_prefill();
             check_k64_cancellation_parity();
             check_gate_rejects_expert_count_mismatch();
         }
