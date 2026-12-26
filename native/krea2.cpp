@@ -1247,6 +1247,7 @@ std::pair<Array, Array> gated_residual_rms_adaln_launch(const Array& x,
     const int d = x.shape(1);
     const int tg_size = (d >= 4096) ? 1024 : (d / 4);
     const int sg_count = tg_size / 32;
+    const float params[8] = {eps};
     static const auto kernel = vf::metal_kernel(
         "vf_krea2_gated_residual_rms_adaln_cast",
         {"x", "proj", "gate", "norm_w", "gain", "shift", "eps"},
@@ -1257,7 +1258,7 @@ std::pair<Array, Array> gated_residual_rms_adaln_launch(const Array& x,
     auto outs = kernel(
         {x, proj_out, mx::reshape(gate_f32, {d}), norm_weight_f32,
          mx::reshape(gain_f32, {d}), mx::reshape(shift_f32, {d}),
-         Array({eps}, mx::float32)},
+         Array(params, {8}, mx::float32)},
         {{rows, d}, {rows, d}},
         {mx::bfloat16, mx::bfloat16},
         {tg_size, rows, 1},
@@ -1349,6 +1350,7 @@ Array rms_adaln_cast_launch(const Array& x,
     const int d = x.shape(1);
     const int tg_size = (d >= 4096) ? 1024 : (d / 4);
     const int sg_count = tg_size / 32;
+    const float params[8] = {eps};
     static const auto kernel = vf::metal_kernel(
         "vf_krea2_rms_adaln_cast",
         {"x", "norm_w", "gain", "shift", "eps"},
@@ -1357,7 +1359,7 @@ Array rms_adaln_cast_launch(const Array& x,
         "",
         true);
     return kernel(
-        {x, norm_weight_f32, gain_f32, shift_f32, Array({eps}, mx::float32)},
+        {x, norm_weight_f32, gain_f32, shift_f32, Array(params, {8}, mx::float32)},
         {{rows, d}},
         {trunk_dtype},
         {tg_size, rows, 1},
@@ -2829,9 +2831,7 @@ Array dit_forward_with_mod(const Weights& w,
 
             Array h1 = x;
             if (!skip_h1) {
-                const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
-                h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
+                h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
@@ -2885,7 +2885,15 @@ Array dit_forward_with_mod(const Weights& w,
             } else {
                 wo_out = linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), bw, wok, loras);
             }
-            x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+            if (!vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
+                !vf::image_proj::is_int8_convrot_layer(bw, fuk)) {
+                auto [x_next, h2_next] = gated_residual_rms_adaln_cast_fused(
+                    x, wo_out, gate1, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
+                x = std::move(x_next);
+                prefetched_h2 = std::move(h2_next);
+            } else {
+                x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+            }
         }
 
         // 2. SwiGLU FFN
@@ -2957,10 +2965,11 @@ Array dit_forward_with_mod(const Weights& w,
                 norm_weight2.shape() == mx::Shape{d};
 
             Array h2 = x;
-            if (!skip_h2) {
-                const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
-                h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
+            if (prefetched_h2) {
+                h2 = std::move(*prefetched_h2);
+                prefetched_h2.reset();
+            } else if (!skip_h2) {
+                h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
@@ -2992,25 +3001,24 @@ Array dit_forward_with_mod(const Weights& w,
     const auto x_img = mx::slice(x, {l_txt, 0}, {seq, d});
     const auto& last_mod_raw = w.get("last.modulation.lin");
     const auto& last_norm_scale = w.get("last.norm.scale");
-    const auto x_img_f32 = x_img.dtype() == mx::float32 ? x_img : mx::astype(x_img, mx::float32);
     Array last_mod_f32(0.0f);
-    Array norm_f(0.0f);
+    Array last_norm_weight(0.0f);
     if (use_step_mod_6d) {
         auto last_resolved = resolve_resident_last_mod_norm(w, d, last_mod_raw, last_norm_scale);
         last_mod_f32 = std::move(last_resolved.mod_lin_f32);
-        norm_f = mx::fast::rms_norm(x_img_f32, last_resolved.norm_weight, cfg.norm_eps);
+        last_norm_weight = std::move(last_resolved.norm_weight);
     } else {
         last_mod_f32 = mx::reshape(
             last_mod_raw.dtype() == mx::float32 ? last_mod_raw : mx::astype(last_mod_raw, mx::float32),
             {2, d});
-        norm_f = zero_center_rms_norm(x_img_f32, last_norm_scale, cfg.norm_eps);
+        last_norm_weight = Array(1.0f, mx::float32) + mx::astype(last_norm_scale, mx::float32);
     }
     const auto final_mod = tm.temb + last_mod_f32;
     const auto scale_f = mx::slice(final_mod, {0, 0}, {1, d});
     const auto shift_f = mx::slice(final_mod, {1, 0}, {2, d});
 
-    const auto h_final = adaln_mod_cast_fused(
-        norm_f, Array(1.0f, mx::float32) + scale_f, shift_f, trunk_dtype);
+    const auto h_final = rms_adaln_cast_fused(
+        x_img, last_norm_weight, Array(1.0f, mx::float32) + scale_f, shift_f, cfg.norm_eps, trunk_dtype);
     const auto out_tokens = linear_typed(h_final, w, "last.linear", loras);
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
     return unpatchify_symmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);

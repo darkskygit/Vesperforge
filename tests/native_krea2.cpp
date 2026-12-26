@@ -3338,9 +3338,9 @@ void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
             noact_k2_hits = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         check(pipe_hits == static_cast<uint64_t>(4 * cfg.num_layers) &&
-                  k1_hits == static_cast<uint64_t>(cfg.num_layers) &&
+                  k1_hits == static_cast<uint64_t>(cfg.num_layers + 1) &&
                   k2_hits == static_cast<uint64_t>(cfg.num_layers) &&
-                  nopipe_hits == 0 && nopipe_k1_hits == 0 && nopipe_k2_hits == 0 &&
+                  nopipe_hits == 0 && nopipe_k1_hits == k1_hits && nopipe_k2_hits == k2_hits &&
                   noact_pipe_hits == 0 && noact_k1_hits == 0 && noact_k2_hits == 0 &&
                   all_finite(out_pipe) &&
                   bit_equal_f32(out_pipe, out_nopipe) &&
@@ -3736,10 +3736,26 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
             r_dis = gated_residual_rms_adaln_cast_fused_hit_count() - r0;
         }
         check(direct_hits == 0 && bit_equal_raw(direct_got, ref) &&
-                  p_def == 4 && k_def == 1 && r_def == 1 &&
+                  p_def == 4 && k_def == 2 && r_def == 1 &&
                   p_dis == 0 && k_dis == 0 && r_dis == 0 &&
                   all_finite(dit_dis) && bit_equal_f32(dit_dis, dit_default),
               "krea2_rms_adaln_cast_wide_probe_false_fallback_0_ulp");
+    }
+
+    {
+        constexpr int d = 6144;
+        const auto x = synth_typed({4, d}, seed, mx::bfloat16, 0.4f);
+        const auto backing = 1.0f + synth_f32({d + 1}, seed, 0.12f);
+        mx::eval(backing);
+        const auto w = mx::slice(backing, {1}, {d + 1});
+        mx::eval(w);
+        const auto shift = synth_f32({d}, seed, 0.12f);
+        const auto got = rms_adaln_cast_fused(x, w, w, shift, eps, mx::bfloat16);
+        const auto ref = stock_rms_adaln(x, w, w, shift, eps, mx::bfloat16);
+        check(w.ndim() == 1 && w.offset() == 4u &&
+                  reinterpret_cast<uintptr_t>(w.data<float>()) % 16u == 4u &&
+                  bit_equal_raw(got, ref),
+              "krea2_rms_adaln_cast_weight_4b_slice_0_ulp");
     }
 
     // 3. Unevaluated lazy mx::slice input (!is_available()) must stay 0-ULP vs stock graph.
@@ -3844,9 +3860,10 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
         mx::eval(lat, txt, rope.cos, rope.sin);
         mx::synchronize();
 
-        auto measure_net_peak = [&](const char* env_val, Array& out_arr,
+        auto measure_net_peak = [&](const char* pipe, const char* activations, Array& out_arr,
                                     uint64_t& pipe_hits, uint64_t& k1_hits) -> size_t {
-            ScopedEnvVar toggle("VESPERFORGE_KREA2_PIPE_STAGE", env_val);
+            ScopedEnvVar toggle("VESPERFORGE_KREA2_PIPE_STAGE", pipe);
+            ScopedEnvVar activation_toggle("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", activations);
             mx::synchronize();
             mx::clear_cache();
             mx::reset_peak_memory();
@@ -3869,14 +3886,14 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
         {
             Array warm_a(0.0f), warm_b(0.0f);
             uint64_t pa = 0, ka = 0, pb = 0, kb = 0;
-            (void)measure_net_peak("0", warm_a, pa, ka);
-            (void)measure_net_peak(nullptr, warm_b, pb, kb);
+            (void)measure_net_peak("0", "0", warm_a, pa, ka);
+            (void)measure_net_peak(nullptr, nullptr, warm_b, pb, kb);
         }
 
         Array out_stock(0.0f), out_pipe(0.0f);
         uint64_t p_stock = 0, k_stock = 0, p_pipe = 0, k_pipe = 0;
-        const size_t net_stock = measure_net_peak("0", out_stock, p_stock, k_stock);
-        const size_t net_pipe = measure_net_peak(nullptr, out_pipe, p_pipe, k_pipe);
+        const size_t net_stock = measure_net_peak("0", "0", out_stock, p_stock, k_stock);
+        const size_t net_pipe = measure_net_peak(nullptr, nullptr, out_pipe, p_pipe, k_pipe);
         std::printf("  krea2_bf16_pipe_stage net_peak: stock=%.1f MiB pipe=%.1f MiB delta=%.1f MiB\n",
                     static_cast<double>(net_stock) / (1024.0 * 1024.0),
                     static_cast<double>(net_pipe) / (1024.0 * 1024.0),
@@ -3885,7 +3902,7 @@ void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
         constexpr size_t kMinBf16PipeSave = 16ULL * 1024ULL * 1024ULL;
         check(p_stock == 0 && k_stock == 0 &&
                   p_pipe == static_cast<uint64_t>(4 * cfg.num_layers) &&
-                  k_pipe == static_cast<uint64_t>(2 * cfg.num_layers) &&
+                  k_pipe == static_cast<uint64_t>(2 * cfg.num_layers + 1) &&
                   all_finite(out_pipe) &&
                   bit_equal_f32(out_pipe, out_stock) &&
                   net_pipe + kMinBf16PipeSave <= net_stock,
