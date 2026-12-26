@@ -4599,12 +4599,252 @@ inline Array mla_dsa_latent_attn_from_proj(const Ernie55AttnConfig& cfg,
     return run_seg(0, seq, start_pos + seq <= bypass_limit);
 }
 
+// Set VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS=0 to keep the stock transpose and
+// row_exact_matmul path for multi-row (R in 2..32) FP32 w_uk / w_uv_t absorption.
+inline bool mla_absorb_rows_enabled() {
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_MLA_ABSORB_ROWS");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline std::atomic<uint64_t>& mla_absorb_rows_uk_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t>& mla_absorb_rows_uv_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t mla_absorb_rows_uk_dispatch_count() {
+    return mla_absorb_rows_uk_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline uint64_t mla_absorb_rows_uv_dispatch_count() {
+    return mla_absorb_rows_uv_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline uint64_t mla_absorb_rows_dispatch_count() {
+    return mla_absorb_rows_uk_dispatch_count() + mla_absorb_rows_uv_dispatch_count();
+}
+
+inline bool& mla_absorb_rows_dispatch_counter_paused() {
+    thread_local bool paused = false;
+    return paused;
+}
+
+struct PauseMlaAbsorbRowsDispatchCounter {
+    bool saved = mla_absorb_rows_dispatch_counter_paused();
+    PauseMlaAbsorbRowsDispatchCounter() noexcept {
+        mla_absorb_rows_dispatch_counter_paused() = true;
+    }
+    ~PauseMlaAbsorbRowsDispatchCounter() noexcept {
+        mla_absorb_rows_dispatch_counter_paused() = saved;
+    }
+};
+
+namespace mla_absorb_detail {
+
+inline constexpr int kMinRows = 2;
+inline constexpr int kMaxRows = 32;
+inline constexpr int kMaxTileRows = 8;
+
+inline Array launch(const Array& x, const Array& w, int k_dim, int n_dim) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mla_absorb_rows", {"x", "w"}, {"out"}, R"metal(
+        const uint h = threadgroup_position_in_grid.y;
+        const uint r_base = threadgroup_position_in_grid.z * uint(RT);
+        const uint r_total = uint(x_shape[0]);
+        const uint H = uint(x_shape[1]);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint n_lane = lane & 3u;
+        const uint k_lane = lane >> 2u;
+        const uint n4 = threadgroup_position_in_grid.x * 8u + sg * 4u + n_lane;
+        const device packed_float4* wp =
+            (const device packed_float4*)(w + size_t(h) * size_t(K_DIM) * size_t(N_DIM)) + n4;
+        const size_t x_s0 = size_t(x_strides[0]);
+        const size_t x_s1 = size_t(x_strides[1]);
+        const device bfloat* xh = x + size_t(h) * x_s1;
+        float4 acc[RT];
+        for (uint r = 0; r < uint(RT); ++r) {
+            acc[r] = float4(0.0f);
+        }
+        for (uint step = 0; step < uint(K_STEPS); ++step) {
+            const uint kb = step * 32u + k_lane * 4u;
+            const device packed_float4* wk = wp + kb * uint(N4);
+            for (uint dk = 0; dk < 4u; ++dk) {
+                const float4 wv = float4(wk[dk * uint(N4)]);
+                const uint k = kb + dk;
+                for (uint r = 0; r < uint(RT); ++r) {
+                    const uint row = r_base + r;
+                    if (!HAS_TAIL || row < r_total) {
+                        const float xv = float(xh[size_t(row) * x_s0 + size_t(k)]);
+                        acc[r] = metal::fma(wv, float4(xv), acc[r]);
+                    }
+                }
+            }
+        }
+        for (uint r = 0; r < uint(RT); ++r) {
+            const uint row = r_base + r;
+            if (!HAS_TAIL || row < r_total) {
+                float4 v = acc[r];
+                v += simd_shuffle_down(v, 16);
+                v += simd_shuffle_down(v, 8);
+                v += simd_shuffle_down(v, 4);
+                if (k_lane == 0u) {
+                    const size_t obase = (size_t(row) * size_t(H) + size_t(h)) * size_t(N_DIM) +
+                        size_t(n4) * 4ul;
+                    *(device bfloat4*)(out + obase) = bfloat4(v);
+                }
+            }
+        }
+        )metal",
+        "", false);
+
+    const int rows = x.shape(0);
+    const int heads = x.shape(1);
+    const int rt = rows <= kMaxTileRows ? rows : kMaxTileRows;
+    const int r_blocks = (rows + rt - 1) / rt;
+    const bool has_tail = (rows % rt) != 0;
+    const int grid_x = ((n_dim / 4) / 8) * 64;
+    std::vector<int64_t> x_st;
+    const bool direct_x = partial_rope_synthesize_strides(x, x_st, 0) &&
+        x_st.size() == 3 && x_st[0] >= 0 && x_st[1] >= 0 && x_st[2] == 1;
+    const Array xc = direct_x ? x : mx::contiguous(x);
+    const Array wc = (w.is_available() && w.flags().row_contiguous) ? w : mx::contiguous(w);
+    return kernel(
+        {xc, wc}, {{rows, heads, n_dim}}, {mx::bfloat16},
+        {grid_x, heads, r_blocks}, {64, 1, 1},
+        {{"RT", rt},
+         {"HAS_TAIL", has_tail},
+         {"K_DIM", k_dim},
+         {"N_DIM", n_dim},
+         {"K_STEPS", k_dim / 32},
+         {"N4", n_dim / 4}},
+        std::nullopt, false, {})[0];
+}
+
+inline bool qualified(bool is_uv, int rows) {
+    if (rows < kMinRows || rows > kMaxRows) {
+        return false;
+    }
+    const int rt = rows <= kMaxTileRows ? rows : kMaxTileRows;
+    const bool has_tail = (rows % rt) != 0;
+    const size_t slot_idx = has_tail ? 7u : static_cast<size_t>(rt - kMinRows);
+    static thread_local std::array<std::array<std::optional<bool>, 8>, 2> cache{};
+    auto& slot = cache[is_uv ? 1 : 0][slot_idx];
+    if (slot.has_value()) {
+        return *slot;
+    }
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = false;
+    try {
+        static thread_local const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        const mx::StreamContext scope(stream);
+        const PauseMlaAbsorbRowsDispatchCounter pause_probe;
+        constexpr int probe_heads = 8;
+        const int probe_rows = has_tail ? 11 : rt;
+        const int k = is_uv ? 512 : 192;
+        const int n = is_uv ? 256 : 512;
+        const uint32_t seed = 0x65353561u + static_cast<uint32_t>(is_uv ? 32 : 0) +
+            static_cast<uint32_t>(slot_idx);
+        Array x = mx::astype(
+            mx::random::normal({probe_rows, probe_heads, k}, mx::float32, 0.0f, 0.5f,
+                               mx::random::key(seed)),
+            mx::bfloat16);
+        Array w = mx::random::normal({probe_heads, k, n}, mx::float32, 0.0f, 0.125f,
+                                     mx::random::key(seed + 100u));
+        Array x_h = mx::transpose(mx::astype(x, mx::float32), {1, 0, 2});
+        Array ref = mx::astype(
+            mx::transpose(mx::squeeze(mx::matmul(mx::expand_dims(x_h, -2),
+                                                 mx::expand_dims(w, -3)),
+                                      -2),
+                          {1, 0, 2}),
+            mx::bfloat16);
+        Array got = launch(x, w, k, n);
+        Array ref_c = mx::contiguous(ref);
+        Array got_c = mx::contiguous(got);
+        mx::eval(ref_c, got_c);
+        mx::synchronize(stream);
+        ok = ref_c.shape() == got_c.shape() && ref_c.nbytes() == got_c.nbytes() &&
+            std::memcmp(ref_c.data<uint8_t>(), got_c.data<uint8_t>(), ref_c.nbytes()) == 0;
+    } catch (...) {
+        ok = false;
+    }
+    slot = ok;
+    return ok;
+}
+
+}  // namespace mla_absorb_detail
+
+// Multi-row (R in 2..32) single-read FP32 MLA key absorption with direct BF16 I/O:
+// x [R, H, 192] bf16 @ w_uk [H, 192, 512] fp32 -> [R, H, 512] bf16 at 0-ULP parity.
+inline std::optional<Array> mla_absorb_uk_rows(const Array& x, const Array& w) {
+    if (!mla_absorb_rows_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 || w.dtype() != mx::float32 ||
+        x.ndim() != 3 || w.ndim() != 3 ||
+        x.shape(0) < mla_absorb_detail::kMinRows || x.shape(0) > mla_absorb_detail::kMaxRows ||
+        x.shape(1) < 1 || x.shape(1) != w.shape(0) ||
+        x.shape(2) != 192 || w.shape(1) != 192 || w.shape(2) != 512) {
+        return std::nullopt;
+    }
+    if (!mla_absorb_detail::qualified(false, x.shape(0))) {
+        return std::nullopt;
+    }
+    Array out = mla_absorb_detail::launch(x, w, 192, 512);
+    if (!mla_absorb_rows_dispatch_counter_paused()) {
+        mla_absorb_rows_uk_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return out;
+}
+
+// Multi-row (R in 2..32) single-read FP32 MLA value unembedding with direct BF16 I/O:
+// x [R, H, 512] bf16 @ w_uv_t [H, 512, 256] fp32 -> [R, H, 256] bf16 at 0-ULP parity.
+inline std::optional<Array> mla_absorb_uv_rows(const Array& x, const Array& w) {
+    if (!mla_absorb_rows_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 || w.dtype() != mx::float32 ||
+        x.ndim() != 3 || w.ndim() != 3 ||
+        x.shape(0) < mla_absorb_detail::kMinRows || x.shape(0) > mla_absorb_detail::kMaxRows ||
+        x.shape(1) < 1 || x.shape(1) != w.shape(0) ||
+        x.shape(2) != 512 || w.shape(1) != 512 || w.shape(2) != 256) {
+        return std::nullopt;
+    }
+    if (!mla_absorb_detail::qualified(true, x.shape(0))) {
+        return std::nullopt;
+    }
+    Array out = mla_absorb_detail::launch(x, w, 512, 256);
+    if (!mla_absorb_rows_dispatch_counter_paused()) {
+        mla_absorb_rows_uv_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+    return out;
+}
+
 inline Array mla_absorb_matmul(const Array& inp, const Array& proj, bool exact_lanes) {
     if (!exact_lanes && inp.shape(0) >= 16) {
         Array x_h = mx::transpose(
             inp.dtype() == mx::bfloat16 ? inp : mx::astype(inp, mx::bfloat16), {1, 0, 2});
         Array w_bf = proj.dtype() == mx::bfloat16 ? proj : mx::astype(proj, mx::bfloat16);
         return mx::transpose(mx::matmul(x_h, w_bf), {1, 0, 2});
+    }
+    if (exact_lanes) {
+        if (auto fast = mla_absorb_uk_rows(inp, proj)) {
+            return std::move(*fast);
+        }
+        if (auto fast = mla_absorb_uv_rows(inp, proj)) {
+            return std::move(*fast);
+        }
     }
     Array x_h = mx::transpose(mx::astype(inp, mx::float32), {1, 0, 2});
     return mx::astype(mx::transpose(row_exact_matmul(x_h, proj, exact_lanes), {1, 0, 2}),

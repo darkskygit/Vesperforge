@@ -156,6 +156,8 @@ void Ernie55Model::finish_weights() {
     load("model.lm_head.multimax_ranges", multimax.ranges);
     load("model.lm_head.multimax_ts", multimax.ts);
 
+    std::optional<Array> prewarm_mla_uk;
+    std::optional<Array> prewarm_mla_uv;
     for (size_t l = 0; l < layers.size(); ++l) {
         const auto prefix = "model.layers." + std::to_string(l) + ".";
         const auto attn = prefix + "self_attn.";
@@ -228,6 +230,11 @@ void Ernie55Model::finish_weights() {
             const auto [uk, uv] = mla.decompose_kv_b(attention_configs[l]);
             const auto sink = mla.softmax_offset_f32();
             mx::eval(uk, uv, sink);
+            if (!prewarm_mla_uk && uk.ndim() == 3 && uk.shape(1) == 192 && uk.shape(2) == 512 &&
+                uv.ndim() == 3 && uv.shape(1) == 512 && uv.shape(2) == 256) {
+                prewarm_mla_uk = uk;
+                prewarm_mla_uv = uv;
+            }
             loaded_bytes_ += uk.nbytes() + uv.nbytes() + sink.nbytes();
             loaded_bytes_ -= mla.kv_b_proj.nbytes() + mla.softmax_offset.nbytes();
             mla.kv_b_proj = LinearWeight{};
@@ -302,6 +309,21 @@ void Ernie55Model::finish_weights() {
     for (auto& block : layers) {
         block.attention_mix.mapping_proj = Array(0.0f);
         block.mlp_mix.mapping_proj = Array(0.0f);
+    }
+    if (prewarm_mla_uk && prewarm_mla_uv && mx::default_device() == mx::Device::gpu) {
+        const PauseMlaAbsorbRowsDispatchCounter pause_absorb;
+        const int heads = prewarm_mla_uk->shape(0);
+        for (const int r : {2, 3, 4, 5, 6, 7, 8, 9}) {
+            Array qn_r = mx::zeros({r, heads, 192}, mx::bfloat16);
+            Array ol_r = mx::zeros({r, heads, 512}, mx::bfloat16);
+            mx::eval(qn_r, ol_r);
+            if (auto ok = mla_absorb_uk_rows(qn_r, *prewarm_mla_uk)) {
+                mx::eval(*ok);
+            }
+            if (auto ov = mla_absorb_uv_rows(ol_r, *prewarm_mla_uv)) {
+                mx::eval(*ov);
+            }
+        }
     }
 }
 
