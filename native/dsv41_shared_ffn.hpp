@@ -533,7 +533,7 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     const bool qualified = mxfp4 || q1.bits == 5 ? small_batch || wide :
         q1.bits == 3 ? rows == 1 || small_batch || wide :
         q1.bits == 2 ? rows == 3 || rows == 4 || wide :
-        q1.bits == 6 && (rows == 2 || rows == 3);
+        q1.bits == 6 && (rows == 2 || rows == 3 || wide);
     if (!qualified) {
         return std::nullopt;
     }

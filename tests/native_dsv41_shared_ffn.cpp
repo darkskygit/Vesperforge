@@ -691,7 +691,8 @@ void test_packed_shared_dispatch() {
             };
             const auto x = make_distinct_lanes_bf16(rows, kSharedK, 30000 + rows);
             const bool expected = bits == 3 || ((bits == 4 || bits == 5) && rows >= 2) ||
-                (bits == 2 && rows >= 3) || (bits == 6 && (rows == 2 || rows == 3));
+                (bits == 2 && rows >= 3) ||
+                (bits == 6 && (rows == 2 || rows == 3 || rows == 8 || rows == 12 || rows == 16));
             const auto label = "packed shared FFN bits=" + std::to_string(bits) + " W=" + std::to_string(rows);
             const auto view = slice_with_four_byte_offset(x);
             const auto before = vf::dsv41::shared_ffn::calls;
