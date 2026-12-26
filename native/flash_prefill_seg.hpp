@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -195,18 +196,62 @@ inline bool qualify(const Pair& pair) {
     });
 }
 
-// Tiles measured on a 20-core GPU with group-64 weights and one shared route scan.
-// Each column starts at the routes-per-expert density of its measured chunk.
-inline std::optional<Plan> measured_tile(int rows, int routes, int experts, const Pair& pair) {
-    if (rows < 128 || rows > 4096 ||
-        !gp::dense_enough(routes, experts) || pair.gu_bits != pair.down_bits ||
-        pair.group != 64 || pair.down_group != 64 || gp::gpu_cores() != 20) {
+struct TilesForPair {
+    Plan gate, down;
+};
+
+// Each new entry covers the measured row count. The original group-64 table
+// below still selects by density for the widths and rows it already covers.
+inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int experts, const Pair& pair) {
+    if (rows < 128 || rows > 8192 || !gp::dense_enough(routes, experts) || gp::gpu_cores() != 20) {
         return std::nullopt;
     }
     const bool qwen = pair.hidden == 2048 && pair.inner == 512 && experts == 256 && routes == rows * 8;
     const bool flash = pair.hidden == 2560 && pair.inner == 640 && experts == 512 && routes == rows * 10;
+    if (!qwen && !flash) {
+        return std::nullopt;
+    }
+    constexpr auto ss = TilesForPair{gp::sb64, gp::sb64};
+    constexpr auto dd = TilesForPair{gp::db32, gp::db32};
+    constexpr auto sd = TilesForPair{gp::sb64, gp::db32};
     const int bits = pair.gu_bits;
-    if ((!qwen && !flash) || (bits != 2 && bits != 3 && bits != 4 && bits != 8)) {
+    const int down_bits = pair.down_bits;
+    const bool measured_rows = std::has_single_bit(static_cast<unsigned>(rows));
+    if (pair.group == 32 && pair.down_group == 32 && qwen && measured_rows && rows <= 1024) {
+        if (((bits == 4 || bits == 5 || bits == 6) && bits == down_bits) ||
+            (bits == 4 && down_bits == 6) || (bits == 8 && down_bits == 8 && rows >= 512)) {
+            return ss;
+        }
+    }
+    if (pair.group != 64 || pair.down_group != 64) {
+        return std::nullopt;
+    }
+    if (bits != down_bits) {
+        if ((bits != 2 && bits != 3) || down_bits != 4 || !measured_rows) {
+            return std::nullopt;
+        }
+        // The two tile heights can differ for mixed precision. Equal heights share
+        // a single route scan, including all of the original density table entries.
+        using MixedRow = std::array<std::optional<TilesForPair>, 7>;
+        constexpr auto none = std::nullopt;
+        constexpr std::array mixed_qwen{
+            MixedRow{ss, dd, dd, sd, ss, ss, ss},
+            MixedRow{ss, ss, ss, ss, ss, ss, ss},
+        };
+        constexpr std::array mixed_flash{
+            MixedRow{none, sd, sd, sd, ss, ss, ss},
+            MixedRow{none, ss, ss, ss, ss, dd, ss},
+        };
+        const auto column = std::countr_zero(static_cast<unsigned>(rows)) - 7;
+        return (qwen ? mixed_qwen : mixed_flash)[bits - 2][column];
+    }
+    if (measured_rows && rows <= 1024 && (bits == 5 || bits == 6)) {
+        return ss;
+    }
+    if (rows == 8192 && (bits == 2 || bits == 3)) {
+        return ss;
+    }
+    if (rows > 4096 || (bits != 2 && bits != 3 && bits != 4 && bits != 8)) {
         return std::nullopt;
     }
     using Row = std::array<std::optional<Plan>, 6>;
@@ -231,29 +276,34 @@ inline std::optional<Plan> measured_tile(int rows, int routes, int experts, cons
     const int density = routes / experts;
     // A 64-row tile avoids the extra route-table entries of db32 in these Q4 bands.
     if (bits == 4 && (qwen ? density >= 24 && density < 32 : density >= 30 && density < 40)) {
-        return sb;
+        return ss;
     }
     if (qwen && ((bits == 2 && density >= 12 && density < 16) ||
                  (bits == 8 && density >= 6 && density < 8))) {
-        return sb;
+        return ss;
     }
     const auto bucket = std::upper_bound(thresholds.begin(), thresholds.end(), density) - thresholds.begin();
-    return (qwen ? qwen_tiles : flash_tiles)[bits == 8 ? 3 : bits - 2][bucket];
+    const auto tile = (qwen ? qwen_tiles : flash_tiles)[bits == 8 ? 3 : bits - 2][bucket];
+    if (tile) {
+        return TilesForPair{*tile, *tile};
+    }
+    return std::nullopt;
 }
 
-inline bool needs_measured_tile(const Pair& pair) {
+inline bool needs_measured_tiles(const Pair& pair) {
     return pair.gu_bits < 4 || pair.down_bits < 4;
 }
 
 // Prefer the measured pair if its probe passed. Never probe on the request path.
 inline std::optional<Pair> passed(int routes, int experts, Pair pair, int rows = 0) {
-    if (const auto tile = measured_tile(rows, routes, experts, pair)) {
-        pair.gate = pair.down = *tile;
+    if (const auto tile = measured_tiles(rows, routes, experts, pair)) {
+        pair.gate = tile->gate;
+        pair.down = tile->down;
         if (verdicts().find(pair.key()).value_or(false)) {
             return pair;
         }
     }
-    if (needs_measured_tile(pair)) {
+    if (needs_measured_tiles(pair)) {
         return std::nullopt;
     }
     pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
@@ -273,8 +323,8 @@ inline constexpr bool supports_rows(int rows, int64_t routes, int experts) {
     return rows >= 128 && experts > 0 && routes >= int64_t{4} * experts;
 }
 
-// Probe every plan pair used by eligible chunks up to 8,192 rows, and its stock down
-// fallback when it fails. Longer chunks reuse the plans of 8,192 rows.
+// Probe the measured and generic pairs for eligible chunks up to 8,192 rows.
+// A set deduplicates pairs shared across row counts, including the stock down fallback.
 inline void prewarm(int experts, int top_k, Pair pair) {
     constexpr int max_rows = 8192;
     std::set<decltype(pair.key())> tried;
@@ -283,13 +333,14 @@ inline void prewarm(int experts, int top_k, Pair pair) {
         if (!supports_rows(rows, routes, experts)) {
             continue;
         }
-        if (const auto tile = measured_tile(rows, routes, experts, pair)) {
-            pair.gate = pair.down = *tile;
+        if (const auto tile = measured_tiles(rows, routes, experts, pair)) {
+            pair.gate = tile->gate;
+            pair.down = tile->down;
             if (tried.insert(pair.key()).second) {
                 (void)qualify(pair);
             }
         }
-        if (needs_measured_tile(pair)) {
+        if (needs_measured_tiles(pair)) {
             continue;
         }
         pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);

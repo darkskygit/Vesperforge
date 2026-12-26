@@ -194,6 +194,25 @@ void prefill_moe_rows(const Geo& g) {
     CHECK(seg::usage.probes == probes, "E %d request probed after prewarm", g.experts);
 }
 
+// Vary expert assignment by token and keep route density fixed across quantizations.
+std::pair<Array, Array> seg_fixture_routes(const Geo& g, int rows, int unused_tail = 0) {
+    std::vector<std::pair<uint32_t, uint32_t>> ordered;
+    for (int row = 0; row < rows; ++row) {
+        for (int lane = 0; lane < g.top_k; ++lane) {
+            ordered.emplace_back((row * 53 + lane * 37) % g.experts,
+                                 row < rows - unused_tail ? row : 0);
+        }
+    }
+    std::sort(ordered.begin(), ordered.end());
+    std::vector<uint32_t> experts, token_rows;
+    for (const auto& [expert, row] : ordered) {
+        experts.push_back(expert);
+        token_rows.push_back(row);
+    }
+    const mx::Shape shape{rows * g.top_k};
+    return {Array(experts.data(), shape, mx::uint32), Array(token_rows.data(), shape, mx::uint32)};
+}
+
 void prefill_seg_quantizations(const Geo& g) {
     namespace seg = vf::flash_prefill_seg;
     namespace gp = vf::glm_prefill_moe;
@@ -222,20 +241,7 @@ void prefill_seg_quantizations(const Geo& g) {
         for (int rows : {192, 205, 384, 512, 768, 1536, 3072}) {
             const int routes = rows * g.top_k;
             const auto x = normal({rows, g.hidden}, 7400 + rows, 1.0f);
-            std::vector<std::pair<uint32_t, uint32_t>> ordered;
-            for (int row = 0; row < rows; ++row) {
-                for (int lane = 0; lane < g.top_k; ++lane) {
-                    ordered.emplace_back((row * 53 + lane * 37) % g.experts, row);
-                }
-            }
-            std::sort(ordered.begin(), ordered.end());
-            std::vector<uint32_t> expert_ids, token_rows;
-            for (const auto& [expert, row] : ordered) {
-                expert_ids.push_back(expert);
-                token_rows.push_back(row);
-            }
-            const Array ids(expert_ids.data(), {routes}, mx::uint32);
-            const Array row_map(token_rows.data(), {routes}, mx::uint32);
+            const auto [ids, row_map] = seg_fixture_routes(g, rows);
             const auto plan = seg::passed(routes, g.experts, bank->pair, rows);
             if (rows == 512) {
                 const auto expected = (g.a3b ? bits == 4 : bits == 2) ? gp::db32 : gp::sb64;
@@ -277,7 +283,7 @@ void prefill_seg_quantizations(const Geo& g) {
             if (bits < 4) {
                 auto mixed = bank->pair;
                 mixed.down_bits = 4;
-                CHECK(!seg::passed(routes, g.experts, mixed, rows) &&
+                CHECK(!seg::passed(127 * g.top_k, g.experts, mixed, 127) &&
                       !seg::passed(4097 * g.top_k, g.experts, bank->pair, 4097),
                       "seg E %d Q%d took an unmeasured pair", g.experts, bits);
             }
@@ -298,6 +304,122 @@ void prefill_seg_quantizations(const Geo& g) {
         CHECK(seg::usage.probes == probes, "seg E %d Q%d request probed after prewarm", g.experts, bits);
     }
     mx::clear_cache();
+}
+
+void prefill_seg_extended(const Geo& g) {
+    namespace seg = vf::flash_prefill_seg;
+    namespace gp = vf::glm_prefill_moe;
+    if (!seg::requested() || gp::gpu_cores() != 20) {
+        return;
+    }
+    struct Quantization {
+        int group, gate, down;
+    };
+    std::vector<Quantization> cases{{64, 2, 2}, {64, 3, 3}, {64, 4, 4}, {64, 5, 5},
+                                    {64, 6, 6}, {64, 8, 8}, {64, 2, 4}, {64, 3, 4}};
+    if (g.a3b) {
+        cases.insert(cases.end(), {{32, 4, 4}, {32, 5, 5}, {32, 6, 6}, {32, 8, 8}, {32, 4, 6}});
+    }
+    constexpr auto prefix = "bank";
+    for (const auto [group, gate_bits, down_bits] : cases) {
+        Weights w;
+        affine(w, "bank.gate_proj", {g.experts, g.inner, g.hidden}, group, gate_bits, 7501);
+        affine(w, "bank.up_proj", {g.experts, g.inner, g.hidden}, group, gate_bits, 7502);
+        affine(w, "bank.down_proj", {g.experts, g.hidden, g.inner}, group, down_bits, 7503);
+        const auto bank = seg::banks(w, prefix, g.hidden);
+        CHECK(bank && bank->pair.group == group && bank->pair.down_group == group &&
+                  bank->pair.gu_bits == gate_bits && bank->pair.down_bits == down_bits,
+              "seg E %d invalid g%d %d+%d bank", g.experts, group, gate_bits, down_bits);
+        if (!bank) {
+            continue;
+        }
+        const bool mixed_low = gate_bits < 4 && gate_bits != down_bits;
+        const std::vector<uint32_t> signs(g.inner / 32, 0x91538db7u);
+        const vf::oqh::Mask rotation{
+            Array(signs.data(), {g.inner / 32}, mx::uint32), 128, g.inner, signs};
+        const auto calls = seg::usage.calls;
+        seg::prewarm(w, prefix, g.hidden, g.top_k);
+        const auto probes = seg::usage.probes;
+        seg::prewarm(w, prefix, g.hidden, g.top_k);
+        CHECK(seg::usage.probes == probes && seg::usage.calls == calls,
+              "seg E %d g%d %d+%d repeated probe or counted prewarm", g.experts, group, gate_bits, down_bits);
+
+        for (int rows : {128, 256, 512, 1024, 2048, 4096, 8192}) {
+            if (group == 64 && !mixed_low && gate_bits != 5 && gate_bits != 6 && rows != 8192) {
+                continue;
+            }
+            const int routes = rows * g.top_k;
+            if (!seg::supports_rows(rows, routes, g.experts)) {
+                continue;
+            }
+            const auto selected = seg::passed(routes, g.experts, bank->pair, rows);
+            const bool hero = group == 32 && gate_bits == 4 && down_bits == 6;
+            const bool low_long = group == 64 && rows == 8192 && gate_bits == down_bits && gate_bits < 4;
+            if (low_long || (hero && rows == 512)) {
+                CHECK(selected && selected->gate == gp::sb64 && selected->down == gp::sb64,
+                      "seg E %d g%d %d+%d rows %d lost the measured plan",
+                      g.experts, group, gate_bits, down_bits, rows);
+            }
+
+            if (g.a3b && mixed_low && gate_bits == 2 && rows == 1024) {
+                CHECK(selected && selected->gate == gp::sb64 && selected->down == gp::db32,
+                      "mixed precision lost its independently measured gate/up and down plans");
+            }
+
+            const bool check_offset = hero && rows == 512;
+            const auto [ids, row_map] = seg_fixture_routes(g, rows, check_offset ? 3 : 0);
+            auto x = normal({rows, g.hidden}, 7600 + rows, 1.0f);
+            if (check_offset) {
+                const std::array<uint16_t, 3> poison{0x7fc0u, 0x7f80u, 0xff80u};
+                const Array words(poison.data(), {3, 1}, mx::uint16);
+                auto flat = mx::concatenate({
+                    mx::zeros({2}, mx::bfloat16),
+                    mx::reshape(mx::slice(x, {0, 0}, {rows - 3, g.hidden}), {-1}),
+                    mx::reshape(mx::broadcast_to(mx::view(words, mx::bfloat16), {3, g.hidden}), {-1})});
+                x = mx::reshape(mx::slice(flat, {2}, {2 + rows * g.hidden}), {rows, g.hidden});
+                mx::eval(x);
+                CHECK(x.flags().row_contiguous && reinterpret_cast<uintptr_t>(x.data<void>()) % 8u == 4u,
+                      "seg input must be a row-contiguous 1D slice at byte offset 4");
+            }
+
+            const auto before = seg::usage.calls;
+            const auto result = seg::routed(w, prefix, x, ids, row_map, mixed_low ? &rotation : nullptr);
+            if (!selected) {
+                CHECK(!result && seg::usage.calls == before, "seg used an unqualified pair");
+                continue;
+            }
+            auto active = seg::reference_gate_up(x, bank->gate, bank->up, ids, row_map, {}, group, gate_bits);
+            if (mixed_low) {
+                active = vf::oqh::fwht(active, rotation);
+            }
+            const auto& d = bank->down;
+            const auto stock = mx::gather_qmm(active, d.weight, d.scales, d.biases, std::nullopt,
+                                              ids, true, group, down_bits, "affine", std::nullopt, true);
+            CHECK(result && mismatches(*result, stock) == 0 && seg::usage.calls == before + 1,
+                  "seg E %d g%d %d+%d rows %d differs from stock",
+                  g.experts, group, gate_bits, down_bits, rows);
+            if (check_offset && result) {
+                CHECK(mx::all(mx::isfinite(*result)).item<bool>(), "seg read an unrouted nonfinite token");
+                const auto active_calls = seg::usage.calls;
+                const auto* setting = std::getenv("VESPERFORGE_FLASH_PREFILL_SEG");
+                const auto previous = setting ? std::optional<std::string>(setting) : std::nullopt;
+                setenv("VESPERFORGE_FLASH_PREFILL_SEG", "0", 1);
+                CHECK(!seg::routed(w, prefix, x, ids, row_map), "seg g32 ignored ENV=0");
+                if (previous) {
+                    setenv("VESPERFORGE_FLASH_PREFILL_SEG", previous->c_str(), 1);
+                } else {
+                    unsetenv("VESPERFORGE_FLASH_PREFILL_SEG");
+                }
+                mx::set_default_device(mx::Device::cpu);
+                CHECK(!seg::routed(w, prefix, x, ids, row_map), "seg g32 ran on CPU");
+                mx::set_default_device(mx::Device::gpu);
+                CHECK(seg::usage.calls == active_calls, "seg g32 fallback changed call count");
+            }
+        }
+        CHECK(seg::usage.probes == probes, "seg request probed after prewarm");
+        mx::synchronize();
+        mx::clear_cache();
+    }
 }
 
 void k3_prefill(const Geo& g) {
@@ -1091,6 +1213,8 @@ int main(int argc, char** argv) {
             prefill_moe_rows(geometry("80b"));
             prefill_seg_quantizations(geometry("a3b"));
             prefill_seg_quantizations(geometry("80b"));
+            prefill_seg_extended(geometry("a3b"));
+            prefill_seg_extended(geometry("80b"));
             k4_gdn(g);
             k5_qsa(g);
             k6_ple(g);
