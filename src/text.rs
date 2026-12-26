@@ -677,6 +677,14 @@ enum MtpBatchRoute {
     Bailing,
 }
 
+/// Native entry point of a batched DFlash2 verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DFlash2BatchRoute {
+    Qwen27,
+    Flash,
+    Inkling2,
+}
+
 /// Session state that decides whether a lane can join a batched MTP verification.
 #[derive(Clone, Copy, Debug)]
 struct MtpLaneFacts {
@@ -4839,19 +4847,28 @@ impl TextModel {
         }).collect())
     }
 
-    /// Verify one to four armed Qwen3.8-27B DFlash2 lanes in one trunk pass.
-    pub fn dflash2_verify_qwen27_batch(
+    fn dflash2_verify_batch(
         &self,
+        route: DFlash2BatchRoute,
         lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
     ) -> Result<Vec<DFlash2Step>, TextError> {
-        if !self.dflash2_loaded() || self.kind != ModelKind::Qwen27 {
-            return Err(TextError::other(
-                "batched Qwen27 DFlash2 verification requires Qwen3.8-27B with loaded draft".into(),
-            ));
+        let (kind_ok, label, required) = match route {
+            DFlash2BatchRoute::Qwen27 => (self.kind == ModelKind::Qwen27, "Qwen27", "Qwen3.8-27B"),
+            DFlash2BatchRoute::Flash => (
+                matches!(self.kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B),
+                "Flash",
+                "Flash-Next or Qwen4",
+            ),
+            DFlash2BatchRoute::Inkling2 => (self.kind == ModelKind::Inkling2, "Inkling2", "Inkling-2"),
+        };
+        if !self.dflash2_loaded() || !kind_ok {
+            return Err(TextError::other(format!(
+                "batched {label} DFlash2 verification requires {required} with loaded draft"
+            )));
         }
         if lanes.is_empty() || lanes.len() > 4 {
             return Err(TextError::other(format!(
-                "Qwen27 DFlash2 batch verification requires 1 to 4 lanes, got {}",
+                "{label} DFlash2 batch verification requires 1 to 4 lanes, got {}",
                 lanes.len()
             )));
         }
@@ -4859,22 +4876,40 @@ impl TextModel {
         let mut positions = Vec::with_capacity(lanes.len());
         for (session, tok0, max_rows, spec) in lanes.iter() {
             validate_dflash2_sampling(spec, false)?;
+            if route == DFlash2BatchRoute::Inkling2 && spec.temperature > 0.0 {
+                return Err(TextError::other(
+                    "Inkling-2 DFlash2 supports greedy exact decoding only".into(),
+                ));
+            }
             if !std::ptr::eq(session.model, self) {
                 return Err(TextError::other(
                     "DFlash2 lanes must be sessions of one model".into(),
                 ));
             }
-            if !session.ready || !session.dflash2_has_draft() {
-                return Err(TextError::other(
-                    "Qwen27 DFlash2 batch lane requires a ready armed draft".into(),
-                ));
+            match route {
+                DFlash2BatchRoute::Inkling2 => {
+                    if !session.ready || !session.dflash2_active() {
+                        return Err(TextError::other(
+                            "Inkling2 DFlash2 batch lane requires a ready active session".into(),
+                        ));
+                    }
+                }
+                DFlash2BatchRoute::Qwen27 | DFlash2BatchRoute::Flash => {
+                    if !session.ready || !session.dflash2_has_draft() {
+                        return Err(TextError::other(format!(
+                            "{label} DFlash2 batch lane requires a ready armed draft"
+                        )));
+                    }
+                }
             }
-            if !(session.plan.allows_dflash2(self.kind)
-                || (lanes.len() == 1 && session.plan.allows_single_dflash2(self.kind)))
-            {
-                return Err(TextError::other(
-                    "unsupported precision plan for Qwen27 DFlash2 verification".into(),
-                ));
+            let plan_allowed = session.plan.allows_dflash2(self.kind)
+                || (route == DFlash2BatchRoute::Qwen27
+                    && lanes.len() == 1
+                    && session.plan.allows_single_dflash2(self.kind));
+            if !plan_allowed {
+                return Err(TextError::other(format!(
+                    "unsupported precision plan for {label} DFlash2 verification"
+                )));
             }
             if *max_rows < 2 {
                 return Err(TextError::other(format!(
@@ -4935,17 +4970,39 @@ impl TextModel {
             session.ready = false;
         }
         let result = native_call(|err, cap| unsafe {
-            vf_text_dflash2_verify_qwen27_batch(
-                inputs.as_ptr(),
-                inputs.len(),
-                plan.bits(),
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
+            let (lanes_ptr, count, out) = (inputs.as_ptr(), inputs.len(), steps.as_mut_ptr());
+            match route {
+                DFlash2BatchRoute::Qwen27 => vf_text_dflash2_verify_qwen27_batch(
+                    lanes_ptr,
+                    count,
+                    plan.bits(),
+                    out,
+                    err,
+                    cap,
+                ),
+                DFlash2BatchRoute::Flash => vf_text_dflash2_verify_flash_batch(
+                    lanes_ptr,
+                    count,
+                    plan.bits(),
+                    out,
+                    err,
+                    cap,
+                ),
+                DFlash2BatchRoute::Inkling2 => vf_text_dflash2_verify_inkling2_batch(
+                    lanes_ptr,
+                    count,
+                    plan.bits(),
+                    out,
+                    err,
+                    cap,
+                ),
+            }
         });
         if let Err(err) = result {
-            if plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_nonfinite_mtp_logits() {
+            if route == DFlash2BatchRoute::Qwen27
+                && plan.intersects(Plan::DFLASH2_NAX_VERIFY)
+                && err.is_nonfinite_mtp_logits()
+            {
                 for (session, _, _, _) in lanes.iter_mut() {
                     session.ready = true;
                 }
@@ -4973,133 +5030,20 @@ impl TextModel {
             .collect())
     }
 
+    /// Verify one to four armed Qwen3.8-27B DFlash2 lanes in one trunk pass.
+    pub fn dflash2_verify_qwen27_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
+    ) -> Result<Vec<DFlash2Step>, TextError> {
+        self.dflash2_verify_batch(DFlash2BatchRoute::Qwen27, lanes)
+    }
+
     /// Verify one to four armed Flash-Next or Qwen4-35B DFlash2 lanes with batched draft commit and proposal.
     pub fn dflash2_verify_flash_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
     ) -> Result<Vec<DFlash2Step>, TextError> {
-        if !self.dflash2_loaded()
-            || !matches!(self.kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
-        {
-            return Err(TextError::other(
-                "batched Flash DFlash2 verification requires Flash-Next or Qwen4 with loaded draft"
-                    .into(),
-            ));
-        }
-        if lanes.is_empty() || lanes.len() > 4 {
-            return Err(TextError::other(format!(
-                "Flash DFlash2 batch verification requires 1 to 4 lanes, got {}",
-                lanes.len()
-            )));
-        }
-        let mut budgets = Vec::with_capacity(lanes.len());
-        let mut positions = Vec::with_capacity(lanes.len());
-        for (session, tok0, max_rows, spec) in lanes.iter() {
-            validate_dflash2_sampling(spec, false)?;
-            if !std::ptr::eq(session.model, self) {
-                return Err(TextError::other(
-                    "DFlash2 lanes must be sessions of one model".into(),
-                ));
-            }
-            if !session.ready || !session.dflash2_has_draft() {
-                return Err(TextError::other(
-                    "Flash DFlash2 batch lane requires a ready armed draft".into(),
-                ));
-            }
-            if !session.plan.allows_dflash2(self.kind) {
-                return Err(TextError::other(
-                    "unsupported precision plan for Flash DFlash2 verification".into(),
-                ));
-            }
-            if *max_rows < 2 {
-                return Err(TextError::other(format!(
-                    "DFlash2 batch verification requires max_rows >= 2, got {max_rows}"
-                )));
-            }
-            let budget = (*max_rows).min(session.context_left()).min(MTP_VERIFY_ROWS);
-            if budget < 2 {
-                return Err(TextError::context_limit(format!(
-                    "text input exceeds session context length {}",
-                    session.context_len
-                )));
-            }
-            session.check_ids(&[*tok0], session.consumed)?;
-            budgets.push(budget);
-            positions.push(session.next_position);
-        }
-        let (max_projected, growth) =
-            lanes
-                .iter()
-                .zip(&budgets)
-                .fold((0, 0), |(max, bytes), ((s, _, _, _), budget)| {
-                    let end = s.consumed + *budget;
-                    (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
-                });
-        self.maybe_evict_resident_tables(false, max_projected, growth)?;
-        let inputs: Vec<_> = lanes
-            .iter()
-            .zip(positions)
-            .zip(&budgets)
-            .map(
-                |(((session, tok0, _, spec), position), budget)| NativeDFlash2BatchLane {
-                    session: session.native.as_ptr(),
-                    tok0: *tok0,
-                    position,
-                    remaining_budget: *budget as u32,
-                    sample: SampleParams::new(spec, session.consumed as u64 + 1),
-                },
-            )
-            .collect();
-        let mut steps = vec![
-            NativeDFlash2BatchStep {
-                tokens: [0; MTP_VERIFY_ROWS],
-                count: 0,
-                next_armed: false,
-                stopped: false,
-                nonfinite: false,
-            };
-            lanes.len()
-        ];
-        let plan = dflash2_batch_plan(
-            lanes
-                .iter()
-                .map(|(session, _, _, _)| session.plan.for_decode()),
-        );
-        for (session, _, _, _) in lanes.iter_mut() {
-            session.ready = false;
-        }
-        let result = native_call(|err, cap| unsafe {
-            vf_text_dflash2_verify_flash_batch(
-                inputs.as_ptr(),
-                inputs.len(),
-                plan.bits(),
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
-        });
-        if let Err(err) = result {
-            return Err(err);
-        }
-        Ok(lanes
-            .iter_mut()
-            .zip(steps)
-            .map(|((session, _, _, _), step)| {
-                let count = step.count as usize;
-                if !step.nonfinite {
-                    session.consumed += count;
-                    session.next_position += count as i32;
-                }
-                session.ready = true;
-                DFlash2Step {
-                    tokens: step.tokens,
-                    count,
-                    next_armed: step.next_armed,
-                    stopped: step.stopped,
-                    nonfinite: step.nonfinite,
-                }
-            })
-            .collect())
+        self.dflash2_verify_batch(DFlash2BatchRoute::Flash, lanes)
     }
 
     /// Verify one to four Inkling-2 DFlash2 lanes with batched trunk verification,
@@ -5108,131 +5052,7 @@ impl TextModel {
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize, &SamplingSpec)],
     ) -> Result<Vec<DFlash2Step>, TextError> {
-        if !self.dflash2_loaded() || self.kind != ModelKind::Inkling2 {
-            return Err(TextError::other(
-                "batched Inkling2 DFlash2 verification requires Inkling-2 with loaded draft"
-                    .into(),
-            ));
-        }
-        if lanes.is_empty() || lanes.len() > 4 {
-            return Err(TextError::other(format!(
-                "Inkling2 DFlash2 batch verification requires 1 to 4 lanes, got {}",
-                lanes.len()
-            )));
-        }
-        let mut budgets = Vec::with_capacity(lanes.len());
-        let mut positions = Vec::with_capacity(lanes.len());
-        for (session, tok0, max_rows, spec) in lanes.iter() {
-            validate_dflash2_sampling(spec, false)?;
-            if spec.temperature > 0.0 {
-                return Err(TextError::other(
-                    "Inkling-2 DFlash2 supports greedy exact decoding only".into(),
-                ));
-            }
-            if !std::ptr::eq(session.model, self) {
-                return Err(TextError::other(
-                    "DFlash2 lanes must be sessions of one model".into(),
-                ));
-            }
-            if !session.ready || !session.dflash2_active() {
-                return Err(TextError::other(
-                    "Inkling2 DFlash2 batch lane requires a ready active session".into(),
-                ));
-            }
-            if !session.plan.allows_dflash2(self.kind) {
-                return Err(TextError::other(
-                    "unsupported precision plan for Inkling2 DFlash2 verification".into(),
-                ));
-            }
-            if *max_rows < 2 {
-                return Err(TextError::other(format!(
-                    "DFlash2 batch verification requires max_rows >= 2, got {max_rows}"
-                )));
-            }
-            let budget = (*max_rows).min(session.context_left()).min(MTP_VERIFY_ROWS);
-            if budget < 2 {
-                return Err(TextError::context_limit(format!(
-                    "text input exceeds session context length {}",
-                    session.context_len
-                )));
-            }
-            session.check_ids(&[*tok0], session.consumed)?;
-            budgets.push(budget);
-            positions.push(session.next_position);
-        }
-        let (max_projected, growth) =
-            lanes
-                .iter()
-                .zip(&budgets)
-                .fold((0, 0), |(max, bytes), ((s, _, _, _), budget)| {
-                    let end = s.consumed + *budget;
-                    (max.max(end), bytes + s.projected_kv_growth(s.consumed, end))
-                });
-        self.maybe_evict_resident_tables(false, max_projected, growth)?;
-        let inputs: Vec<_> = lanes
-            .iter()
-            .zip(positions)
-            .zip(&budgets)
-            .map(
-                |(((session, tok0, _, spec), position), budget)| NativeDFlash2BatchLane {
-                    session: session.native.as_ptr(),
-                    tok0: *tok0,
-                    position,
-                    remaining_budget: *budget as u32,
-                    sample: SampleParams::new(spec, session.consumed as u64 + 1),
-                },
-            )
-            .collect();
-        let mut steps = vec![
-            NativeDFlash2BatchStep {
-                tokens: [0; MTP_VERIFY_ROWS],
-                count: 0,
-                next_armed: false,
-                stopped: false,
-                nonfinite: false,
-            };
-            lanes.len()
-        ];
-        let plan = dflash2_batch_plan(
-            lanes
-                .iter()
-                .map(|(session, _, _, _)| session.plan.for_decode()),
-        );
-        for (session, _, _, _) in lanes.iter_mut() {
-            session.ready = false;
-        }
-        let result = native_call(|err, cap| unsafe {
-            vf_text_dflash2_verify_inkling2_batch(
-                inputs.as_ptr(),
-                inputs.len(),
-                plan.bits(),
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
-        });
-        if let Err(err) = result {
-            return Err(err);
-        }
-        Ok(lanes
-            .iter_mut()
-            .zip(steps)
-            .map(|((session, _, _, _), step)| {
-                let count = step.count as usize;
-                if !step.nonfinite {
-                    session.consumed += count;
-                    session.next_position += count as i32;
-                }
-                session.ready = true;
-                DFlash2Step {
-                    tokens: step.tokens,
-                    count,
-                    next_armed: step.next_armed,
-                    stopped: step.stopped,
-                    nonfinite: step.nonfinite,
-                }
-            })
-            .collect())
+        self.dflash2_verify_batch(DFlash2BatchRoute::Inkling2, lanes)
     }
 
     pub fn max_context(&self) -> usize {

@@ -79,22 +79,14 @@ inline std::vector<Array> prepare(const Array& combined, const Array& history, c
 //                  the same FP32 reduction tree per row). Default "percore":
 //                  one head per threadgroup, with inputs and decay staged in
 //                  12-token blocks. "rows" (VESPERFORGE_GLM_KDA_PERCORE=0):
-//                  R value rows per
-//                  simdgroup share one k/q/gate load per step and interleave R
-//                  independent dependency chains (R = 4; 8 and 16 via
-//                  VESPERFORGE_GLM_KDA_SCAN_ROWS). Opt-in "staged"
-//                  (VESPERFORGE_GLM_KDA_SCAN=staged): k, q, gate and beta staged
-//                  per 12-token block in threadgroup memory, gate computed in the
-//                  kernel, CB value rows of one head per threadgroup;
+//                  R value rows per simdgroup share one k/q/gate load per step
+//                  and interleave R independent dependency chains (R = 4; 8 and
+//                  16 via VESPERFORGE_GLM_KDA_SCAN_ROWS);
 //   norm gate    : rms_norm(fp32(y), fp32(o_norm)) * sigmoid(fp32(gate)) cast
 //                  to BF16 in one pass (rms_single_row order for 128 columns).
 // Measured on an M4 (10-core GPU, MLX 0.32.5, 1,024 rows, median of 5): master's
-// scan 9.4 ms, rows R=4 6.4 ms, R=8 6.3 ms, staged CB=32 13.4 ms (gates
-// included); the scan is latency bound, so register reuse across rows beats
-// threadgroup staging there.
+// scan 9.4 ms, rows R=4 6.4 ms, R=8 6.3 ms.
 // ---------------------------------------------------------------------------
-
-inline constexpr int block_tokens = 12;
 
 struct Lane {
     std::optional<Array> conv;      // [3, channels] or empty (zeros)
@@ -109,13 +101,13 @@ struct Advanced {
     std::vector<Array> recurrent; // per lane [heads, dim, dim] FP32
 };
 
-enum class Scan { rows, staged, percore };
+enum class Scan { rows, percore };
 
 struct Plan {
     bool probed = false;
     bool enabled = false;
     Scan scan = Scan::rows;
-    int value_rows = 0; // rows/staged: value rows per SIMD/threadgroup; percore: groups for 1 lane
+    int value_rows = 0; // rows: value rows per simdgroup; percore: groups for 1 lane
     bool split_prework = false;
     bool fused_norm_gate = false;
 };
@@ -151,11 +143,6 @@ inline bool split_requested() { return env_flag("VESPERFORGE_GLM_KDA_SPLIT_QKV",
 // VESPERFORGE_GLM_KDA_FUSED_GATE=0 disables the CB=128 fused norm_gate epilogue
 // and runs the separate norm_gate launch for A/B verification.
 inline bool fused_gate_requested() { return env_flag("VESPERFORGE_GLM_KDA_FUSED_GATE", true); }
-
-inline bool staged_requested() {
-    const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_SCAN");
-    return setting && std::string_view(setting) == "staged";
-}
 
 inline int rows_requested() {
     const auto* setting = std::getenv("VESPERFORGE_GLM_KDA_SCAN_ROWS");
@@ -712,128 +699,6 @@ inline int percore_groups(int lanes = 1) {
     return percore_groups_for_cores(lanes, gpu_core_count());
 }
 
-inline std::array<Array, 2> lane_recurrence(const Array& q, const Array& k, const Array& v,
-                                            const Array& forget, const Array& beta,
-                                            const Array& a_log, const Array& dt_bias,
-                                            const Array& initial, const Array& table,
-                                            int lanes, int value_rows) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm53_kda_staged_scan",
-        {"q", "k", "v", "forget", "beta", "a_log", "dt_bias", "initial", "lanes"}, {"y", "next"},
-        R"metal(
-        constexpr int H = 64, DK = 128, NT = CB * 32;
-        constexpr int NQK = (TB * DK + NT - 1) / NT;
-        constexpr int NV = (TB * CB + NT - 1) / NT;
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint blk = threadgroup_position_in_grid.x;
-        const uint h = threadgroup_position_in_grid.y;
-        const uint li = threadgroup_position_in_grid.z;
-        const int offset = lanes[2 * li];
-        const int steps = lanes[2 * li + 1];
-        const uint channel = blk * CB + sg;
-        const uint key = lane * 4;
-
-        threadgroup T k_s[2][TB][DK];
-        threadgroup T q_s[2][TB][DK];
-        threadgroup float g_s[2][TB][DK];
-        threadgroup T v_s[2][TB][CB];
-        threadgroup float b_s[2][TB];
-
-        const float rate = metal::precise::exp(float(a_log[h]));
-        const size_t base = ((size_t(li) * H + h) * DK + channel) * DK + key;
-        float state[4];
-        for (uint i = 0; i < 4; ++i) state[i] = initial[base + i];
-
-        T pk[NQK], pq[NQK], pf[NQK], pv[NV];
-        T pb = T(0);
-        // Register prefetch of block rows [T0, T0 + TT) (macros: MSL has no lambdas).
-#define VF_KDA_FETCH(T0, TT) { \
-            for (int j = 0; j < NQK; ++j) { \
-                const int p = int(tid) + j * NT; \
-                if (p < (TT) * DK) { \
-                    const size_t off = (size_t(offset + (T0) + p / DK) * H + h) * DK + p % DK; \
-                    pk[j] = k[off]; \
-                    pq[j] = q[off]; \
-                    pf[j] = forget[off]; \
-                } \
-            } \
-            for (int j = 0; j < NV; ++j) { \
-                const int p = int(tid) + j * NT; \
-                if (p < (TT) * CB) { \
-                    pv[j] = v[(size_t(offset + (T0) + p / CB) * H + h) * DK + blk * CB + p % CB]; \
-                } \
-            } \
-            if (int(tid) < (TT)) pb = beta[size_t(offset + (T0) + int(tid)) * H + h]; \
-        }
-        // Stage the prefetched rows into buffer BUF. The gate is master's
-        // exp(-5 * sigmoid((fp32(forget) + fp32(dt_bias)) * exp(A_log))) and beta
-        // is float(sigmoid(beta)) with the sigmoid in the input dtype.
-#define VF_KDA_STAGE(BUF, TT) { \
-            for (int j = 0; j < NQK; ++j) { \
-                const int p = int(tid) + j * NT; \
-                if (p < (TT) * DK) { \
-                    const int r = p / DK, d = p % DK; \
-                    k_s[BUF][r][d] = pk[j]; \
-                    q_s[BUF][r][d] = pq[j]; \
-                    const float shifted = float(pf[j]) + float(dt_bias[h * DK + d]); \
-                    g_s[BUF][r][d] = metal::precise::exp(-5.0f * vf_kda_sigmoid<float>(shifted * rate)); \
-                } \
-            } \
-            for (int j = 0; j < NV; ++j) { \
-                const int p = int(tid) + j * NT; \
-                if (p < (TT) * CB) v_s[BUF][p / CB][p % CB] = pv[j]; \
-            } \
-            if (int(tid) < (TT)) b_s[BUF][tid] = float(vf_kda_sigmoid<T>(pb)); \
-        }
-
-        VF_KDA_FETCH(0, min(TB, steps))
-        VF_KDA_STAGE(0, min(TB, steps))
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        int buf = 0;
-        for (int t0 = 0; t0 < steps; t0 += TB) {
-            const int tt = min(TB, steps - t0);
-            const int tn = min(TB, steps - t0 - TB);
-            if (tn > 0) VF_KDA_FETCH(t0 + TB, tn)
-            for (int t = 0; t < tt; ++t) {
-                const threadgroup float* decay = &g_s[buf][t][key];
-                const threadgroup T* kt = &k_s[buf][t][key];
-                const threadgroup T* qt = &q_s[buf][t][key];
-                float prediction = 0.f;
-                for (uint i = 0; i < 4; ++i) {
-                    state[i] *= decay[i];
-                    prediction += state[i] * float(kt[i]);
-                }
-                const float delta = (float(v_s[buf][t][sg]) - simd_sum(prediction)) * b_s[buf][t];
-                float result = 0.f;
-                for (uint i = 0; i < 4; ++i) {
-                    state[i] += float(kt[i]) * delta;
-                    result += state[i] * float(qt[i]);
-                }
-                result = simd_sum(result);
-                if (lane == 0) {
-                    y[(size_t(offset + t0 + t) * H + h) * DK + channel] = static_cast<T>(result);
-                }
-            }
-            if (tn > 0) VF_KDA_STAGE(buf ^ 1, tn)
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            buf ^= 1;
-        }
-        for (uint i = 0; i < 4; ++i) next[base + i] = state[i];
-#undef VF_KDA_FETCH
-#undef VF_KDA_STAGE
-        )metal",
-        sigmoid_header);
-    const int threads = value_rows * 32;
-    auto out = kernel({q, k, v, forget, beta, a_log, dt_bias, initial, table},
-                      {q.shape(), {lanes, heads, dim, dim}}, {q.dtype(), mx::float32},
-                      {threads * (dim / value_rows), heads, lanes}, {threads, 1, 1},
-                      {{"T", q.dtype()}, {"CB", value_rows}, {"TB", block_tokens}},
-                      std::nullopt, false, {});
-    return {out[0], out[1]};
-}
-
 // rms_norm(fp32(y), fp32(norm), 1e-5) * sigmoid(fp32(gate)) -> BF16, lane rows only.
 inline Array norm_gate(const Array& y, const Array& gate, const Array& norm,
                        const Array& table, int lanes, int longest) {
@@ -912,15 +777,10 @@ Advanced advance_lanes(const Array& forget, const Array& beta, const Array& gate
             next = std::move(n);
         }
     } else {
-        auto [y, n] = [&] {
-            if (plan.scan == Scan::staged) {
-                return lane_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial, table, count,
-                                       plan.value_rows);
-            }
-            auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
-            return rows_recurrence(q, k, v, decay, beta_s, initial, table, count,
-                                   plan.scan == Scan::percore ? rows_requested() : plan.value_rows);
-        }();
+        auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
+        auto [y, n] = rows_recurrence(
+            q, k, v, decay, beta_s, initial, table, count,
+            plan.scan == Scan::percore ? rows_requested() : plan.value_rows);
         mixed = norm_gate(y, gate, norm_weight, table, count, longest);
         next = std::move(n);
     }
@@ -1033,10 +893,9 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
     }
     const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
     const uint32_t env_bits =
-        (staged_requested() ? 1u : 0u) |
-        (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true) ? 2u : 0u) |
-        (split_requested() ? 4u : 0u) |
-        (fused_gate_requested() ? 8u : 0u) |
+        (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true) ? 1u : 0u) |
+        (split_requested() ? 2u : 0u) |
+        (fused_gate_requested() ? 4u : 0u) |
         (static_cast<uint32_t>(rows_requested()) << 4) |
         (static_cast<uint32_t>(percore_groups(1)) << 10) |
         (static_cast<uint32_t>(percore_groups(2)) << 20);
@@ -1107,11 +966,7 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
         };
         // The requested arm first, master-layout rows (R = 1) last.
         std::vector<Plan> candidates;
-        if (staged_requested()) {
-            for (int value_rows : {32, 16, 8}) {
-                candidates.push_back({true, true, Scan::staged, value_rows, false, false});
-            }
-        } else if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
+        if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
             const int groups1 = percore_groups(1);
             const int groups2 = percore_groups(2);
             if (fused_gate_requested() && (groups1 == heads || groups2 == heads)) {
@@ -1127,8 +982,7 @@ const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
                                               ? (candidate.fused_norm_gate
                                                      ? " percore fused_gate groups="
                                                      : " percore groups=")
-                                              : candidate.scan == Scan::staged ? " staged CB="
-                                                                               : " rows R=") +
+                                              : " rows R=") +
                 std::to_string(candidate.value_rows);
             try {
                 if (candidate.scan == Scan::percore) {
