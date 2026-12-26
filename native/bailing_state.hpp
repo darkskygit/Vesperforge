@@ -764,17 +764,6 @@ public:
         return mla_kv_[static_cast<size_t>(slot)];
     }
 
-    size_t state_bytes() const {
-        size_t total = 0;
-        for (const auto& s : kda_states_) {
-            total += s.allocated_bytes();
-        }
-        for (const auto& kv : mla_kv_) {
-            total += kv.allocated_bytes();
-        }
-        return total;
-    }
-
     void collect_state_roots(std::vector<Array>& out) const {
         for (const auto& state : kda_states_) {
             state.collect_roots(out);

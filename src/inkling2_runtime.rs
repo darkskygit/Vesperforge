@@ -514,7 +514,6 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     pub(super) fn vf_inkling2_dspark_stats(session: *const c_void, out: *mut u64);
-    pub(super) fn vf_text_session_cache_bytes(session: *const c_void) -> u64;
 }
 
 #[cfg(test)]

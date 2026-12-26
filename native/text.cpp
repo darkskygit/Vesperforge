@@ -2552,12 +2552,6 @@ void read_batch_scores(const Array& scores, std::span<uint32_t> next,
     }
 }
 
-struct PrefillLane {
-    Session* session;
-    const uint32_t* tokens;
-    const int32_t* positions;
-};
-
 struct CohortView {
     Session& session;
     std::span<const uint32_t> tokens;
@@ -3219,19 +3213,6 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             glm_mtp::observe_cohort(model.weights, observe_views);
         }
     }
-}
-
-void prefill_lanes(std::span<const PrefillLane> lanes, int rows, std::span<uint32_t> next) {
-    if (lanes.size() < 2 || lanes.size() > 4 || rows < 1 || rows > 1024 || !lanes.front().session ||
-        !lanes.front().session->model.dense_27b || mx::default_device() != mx::Device::gpu) {
-        throw std::invalid_argument("batch prefill needs 2 to 4 Dense Qwen chunks on GPU");
-    }
-    std::vector<VfCohortSegment> segments;
-    for (const auto& lane : lanes) {
-        segments.push_back({lane.session, lane.tokens, lane.positions, static_cast<uint32_t>(rows),
-                            next.empty() ? 0 : vf_cohort_emit_seed});
-    }
-    prefill_cohort(lanes.front().session->model, segments, next);
 }
 
 void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -9956,13 +9937,6 @@ int vf_text_session_reset(void* handle, char* error, size_t capacity) noexcept {
     });
 }
 
-extern "C" uint64_t vf_text_session_cache_bytes(const void* handle) noexcept {
-    if (!handle) return 0;
-    const auto& session = *static_cast<const vf::Session*>(handle);
-    if (session.ernie55) return session.ernie55->state_bytes();
-    return session.inkling2 ? session.inkling2->state_bytes() : 0;
-}
-
 uint64_t vf_text_session_prefill_cohort_id(const void* handle) noexcept {
     const auto& session = *static_cast<const vf::Session*>(handle);
     return session.deepseek ? vf::dsv41::cone_cohort_id(*session.deepseek) : 0;
@@ -11425,17 +11399,6 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
     });
 }
 
-extern "C" int vf_qwen27_prefill_batch_p(const vf::PrefillLane* lanes, size_t count, int32_t rows,
-                                         uint32_t* next, uint32_t plan, char* error,
-                                         size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] {
-        const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
-        vf::precision::Scope scope(vf::call_context(model, plan, vf::precision::Phase::prefill,
-                                                    nullptr, 0));
-        vf::prefill_lanes({lanes, count}, rows, {next, next ? count : 0});
-    });
-}
-
 extern "C" void vf_qwen27_prefill_timing(uint64_t* out) noexcept {
     std::copy(vf::qwen27_prefill_phases.begin(), vf::qwen27_prefill_phases.end(), out);
     out[7] = vf::qwen27_prefill_async_submissions;
@@ -12786,15 +12749,6 @@ extern "C" int vf_text_dflash2_verify_inkling2_batch(
                                                     vf::precision::Phase::decode, nullptr, 0));
         vf::verify_inkling2_dflash2_lanes({lanes, count}, {steps, count});
     });
-}
-
-extern "C" void vf_text_lazy_mask_stats(uint64_t* fast_hits, uint64_t* fallbacks) noexcept {
-    if (fast_hits) {
-        *fast_hits = vf::lazy_mask_fast_hits.load(std::memory_order_relaxed);
-    }
-    if (fallbacks) {
-        *fallbacks = vf::lazy_mask_fallback_calls.load(std::memory_order_relaxed);
-    }
 }
 
 extern "C" void vf_text_session_dflash2_stats(const void* handle, uint64_t* out) noexcept {

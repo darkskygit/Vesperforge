@@ -846,20 +846,6 @@ public:
         return out;
     }
 
-    size_t state_bytes() const {
-        size_t total = 0;
-        for (const auto& kv : kv_slots_) {
-            total += kv.allocated_bytes();
-        }
-        for (const auto& sc : sconv_states_) {
-            total += sc.allocated_bytes();
-        }
-        for (const auto& mkv : mtp_kv_slots_) {
-            total += mkv.allocated_bytes();
-        }
-        return total;
-    }
-
     void collect_state_roots(std::vector<Array>& out) const {
         for (const auto& sc : sconv_states_) {
             sc.collect_roots(out);

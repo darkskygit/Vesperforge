@@ -363,16 +363,6 @@ pub enum ModelLoad {
 }
 
 impl ModelLoad {
-    /// Load for a batch run with `streams` slots. `before_weights` sets the allocator.
-    pub fn load_batch(
-        self,
-        path: &Path,
-        streams: usize,
-        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
-    ) -> Result<TextModel, TextError> {
-        self.load_batch_with_options(path, streams, &crate::quant_convert::Options::default(), before_weights)
-    }
-
     /// Load for a batch run with explicit conversion options and `streams` slots.
     pub fn load_batch_with_options(
         self,
@@ -396,14 +386,9 @@ impl ModelLoad {
         }
     }
 
-    /// Load for one session at a time (prompt runs and the server). Uses the
-    /// single-stream batch profile so Flash/Qwen4 checkpoints enable their
-    /// lossless fused kernels before the load-time prewarm.
-    pub fn load_single(self, path: &Path) -> Result<TextModel, TextError> {
-        self.load_batch(path, 1, |_| Ok(()))
-    }
-
-    /// Like [`Self::load_single`], using explicit conversion [`Options`](crate::quant_convert::Options).
+    /// Load for one session at a time using explicit conversion
+    /// [`Options`](crate::quant_convert::Options). Uses the single-stream batch profile so
+    /// Flash/Qwen4 checkpoints enable their lossless fused kernels before the load-time prewarm.
     pub fn load_single_with_options(
         self,
         path: &Path,
@@ -412,56 +397,12 @@ impl ModelLoad {
         self.load_batch_with_options(path, 1, convert, |_| Ok(()))
     }
 
-    /// Like [`Self::load_single_with_options`], skipping GLM's direct base-cache clamp so
-    /// `WiredLimitArbiter` owns the 4 GiB cache ceiling for `vf-serve`.
-    pub fn load_served_with_options(
-        self,
-        path: &Path,
-        streams: usize,
-        convert: &crate::quant_convert::Options,
-        options: crate::text::TextLoadOptions,
-    ) -> Result<TextModel, TextError> {
-        let (sparse_nax, mtp, auto_dense, auto_flash) = match self {
-            Self::GlmSparseNax { mtp } => (true, mtp, false, false),
-            Self::Mtp => (false, true, false, false),
-            Self::AutoMtp { dense, flash } => (false, false, dense, flash),
-            Self::Plain => (false, false, false, false),
-        };
-        TextModel::load_served_policy_with_options(
-            path,
-            streams,
-            sparse_nax,
-            mtp,
-            auto_dense,
-            auto_flash,
-            convert,
-            options,
-        )
-    }
-
     /// The next weaker loader to try when this one fails: drop the head, then the NAX route.
     pub fn degrade(self) -> Option<Self> {
         match self {
             Self::GlmSparseNax { mtp: true } => Some(Self::GlmSparseNax { mtp: false }),
             Self::GlmSparseNax { mtp: false } | Self::Mtp | Self::AutoMtp { .. } => Some(Self::Plain),
             Self::Plain => None,
-        }
-    }
-
-    /// [`Self::load_single`], degrading step by step until a loader succeeds.
-    pub fn load_single_with_fallback(self, path: &Path) -> Result<(Self, TextModel), TextError> {
-        let mut load = self;
-        loop {
-            match load.load_single(path) {
-                Ok(model) => return Ok((load, model)),
-                Err(error) => match load.degrade() {
-                    Some(next) => {
-                        eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
-                        load = next;
-                    }
-                    None => return Err(error),
-                },
-            }
         }
     }
 }

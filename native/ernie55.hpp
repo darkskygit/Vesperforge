@@ -71,7 +71,6 @@ struct Ernie55Session {
     // Rewind a speculative suffix within the HCA ring's rollback slack.
     void truncate(int new_length);
     void collect_roots(std::vector<Array>& roots) const;
-    size_t state_bytes() const;
 
     const Ernie55Model& model;
     bool capture_targets;

@@ -1293,7 +1293,6 @@ pub struct TextLoadOptions {
 enum LoadMode {
     Any,
     Batch(usize),
-    FlashBatch,
     GlmSparseNax,
 }
 
@@ -1301,7 +1300,6 @@ impl LoadMode {
     fn streams(self) -> usize {
         match self {
             Self::Batch(n) => n.max(1),
-            Self::FlashBatch => 2,
             Self::Any | Self::GlmSparseNax => 1,
         }
     }
@@ -1408,14 +1406,6 @@ fn make_grammar_oracle(state: &mut GrammarOracleState<'_>) -> NativeGreedyGramma
         fill_mask: grammar_oracle_fill_mask,
         advance_token: grammar_oracle_advance_token,
     }
-}
-
-/// Cumulative process-wide counters of lazy constrained verify rows: `(fast_hits, mask_fallbacks)`.
-pub fn lazy_mask_stats() -> (u64, u64) {
-    let mut fast = 0u64;
-    let mut fallback = 0u64;
-    unsafe { vf_text_lazy_mask_stats(&mut fast, &mut fallback) };
-    (fast, fallback)
 }
 
 fn dflash2_batch_plan(mut plans: impl Iterator<Item = Plan>) -> Plan {
@@ -1907,50 +1897,6 @@ impl TextModel {
         Ok(Some(outcomes))
     }
 
-    pub fn prefill_batch_greedy(
-        &self,
-        sessions: &mut [&mut TextSession<'_>],
-    ) -> Result<Option<Vec<u32>>, TextError> {
-        let Some((rows, complete)) = sessions.first().and_then(|s| s.next_prefill_chunk()) else {
-            return Err(TextError::other("no batch prefill chunk is available".into()));
-        };
-        let plan = sessions[0].plan.for_prefill();
-        if self.kind != ModelKind::Qwen27 || !(2..=4).contains(&sessions.len()) || !(2..=1024).contains(&rows)
-            || sessions.iter().any(|s| {
-                !std::ptr::eq(s.model, self) || s.next_prefill_chunk() != Some((rows, complete))
-                    || s.plan.for_prefill() != plan
-            })
-        {
-            return Err(TextError::other("batch prefill needs equal Dense Qwen chunks".into()));
-        }
-        let lanes: Vec<_> = sessions.iter().map(|s| {
-            let p = s.pending_prefill.as_ref().expect("validated prefill");
-            NativePrefillLane {
-                session: s.native.as_ptr(),
-                tokens: p.tokens[p.cursor..].as_ptr(),
-                positions: p.positions[p.cursor..].as_ptr().cast(),
-            }
-        }).collect();
-        let mut next = vec![0; lanes.len()];
-        let next_ptr = if complete { next.as_mut_ptr() } else { std::ptr::null_mut() };
-        let result = native_call(|error, capacity| unsafe {
-            vf_qwen27_prefill_batch_p(lanes.as_ptr(), lanes.len(), rows as i32, next_ptr,
-                                      plan.for_prefill().bits(), error, capacity)
-        });
-        for session in sessions {
-            let mut p = session.pending_prefill.take().expect("validated prefill");
-            if result.is_ok() {
-                p.cursor += rows;
-                if complete {
-                    session.complete_prefill(p.cursor, p.next_position);
-                } else {
-                    session.pending_prefill = Some(p);
-                }
-            }
-        }
-        result.map(|()| complete.then_some(next))
-    }
-
     /// Load a model for the shared text batch entry point.
     pub fn load_batch(path: impl AsRef<Path>) -> Result<Self, TextError> {
         Self::load_batch_with(path, |_| Ok(()))
@@ -2124,18 +2070,6 @@ impl TextModel {
         )
     }
 
-    /// Load a Flash-Next checkpoint for existing batch callers.
-    pub fn load_flash_batch(path: impl AsRef<Path>) -> Result<Self, TextError> {
-        Self::load_checkpoint_with_options(
-            path.as_ref(),
-            LoadMode::FlashBatch,
-            false,
-            AutoMtp::OFF,
-            &quant_convert::Options::default(),
-            |_| Ok(()),
-        )
-    }
-
     fn load_checkpoint(
         path: &Path,
         mode: LoadMode,
@@ -2195,21 +2129,6 @@ impl TextModel {
             true,
             want_mtp,
         )
-    }
-
-    pub(crate) fn load_served_policy_with_options(
-        path: &Path,
-        streams: usize,
-        sparse_nax: bool,
-        mtp: bool,
-        auto_dense: bool,
-        auto_flash: bool,
-        convert: &quant_convert::Options,
-        options: TextLoadOptions,
-    ) -> Result<Self, TextError> {
-        finish_steps(Self::served_policy_steps(
-            path, streams, sparse_nax, mtp, auto_dense, auto_flash, convert, options,
-        ))
     }
 
     /// Begin a served text load using the selected engine policy.
@@ -2451,9 +2370,6 @@ impl TextModel {
         };
         let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
         if is_glm {
-            if matches!(mode, LoadMode::FlashBatch) {
-                return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
-            }
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
             return Self::load_glm(
                 path,
@@ -2482,9 +2398,6 @@ impl TextModel {
         }
         let auto = if flash_next { auto_mtp.flash } else { auto_mtp.dense };
         let mtp = mtp || (auto && has_checkpoint_mtp(path, flash_next, gguf));
-        if matches!(mode, LoadMode::FlashBatch) && !flash_next {
-            return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
-        }
         let eos = cfg.primary_eos()?;
         let plan = if gguf.is_some() { cfg.gguf_layer_plan(family)? } else { cfg.layer_plan(family)? };
         let text = &cfg.text_config;
@@ -7753,12 +7666,6 @@ impl TextSession<'_> {
         if self.model.kind == ModelKind::DeepSeek41 { self.dspark_stats() } else { DeepSeekDsparkStats::default() }
     }
 
-    /// Allocated KV and convolution buffers in the active Inkling 2 session.
-    pub fn inkling2_cache_bytes(&self) -> Option<u64> {
-        (self.model.kind == ModelKind::Inkling2)
-            .then(|| unsafe { inkling2_runtime::vf_text_session_cache_bytes(self.native.as_ptr()) })
-    }
-
     /// Head counters of this session.
     pub fn mtp_stats(&self) -> MtpStats {
         let mut out = [0u64; 8];
@@ -9353,13 +9260,6 @@ struct DeepSeekLookahead {
 }
 
 #[repr(C)]
-struct NativePrefillLane {
-    session: *mut c_void,
-    tokens: *const u32,
-    positions: *const i32,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NativeDecodeLane {
     session: *mut c_void,
@@ -9637,7 +9537,6 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_text_lazy_mask_stats(fast_hits: *mut u64, fallbacks: *mut u64);
     fn vf_text_dflash2_verify_qwen27_batch(
         lanes: *const NativeDFlash2BatchLane,
         count: usize,
@@ -9892,10 +9791,6 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_prefill_pause_next_table(paused: *const c_void, session: *const c_void) -> usize;
     fn vf_dsv41_prefill_pause_free(paused: *mut c_void);
-    fn vf_qwen27_prefill_batch_p(
-        lanes: *const NativePrefillLane, count: usize, rows: i32, next: *mut u32, plan: u32,
-        error: *mut c_char, capacity: usize,
-    ) -> i32;
     fn vf_text_model_set_max_context(model: *mut c_void, max_context: usize);
     fn vf_text_model_free(model: *mut c_void);
     fn vf_dsv41_model_new(

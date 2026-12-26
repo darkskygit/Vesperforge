@@ -466,14 +466,6 @@ void Ernie55Session::collect_roots(std::vector<Array>& roots) const {
     if (capture) roots.push_back(capture->rows);
 }
 
-size_t Ernie55Session::state_bytes() const {
-    std::vector<Array> roots;
-    collect_roots(roots);
-    size_t bytes = 0;
-    for (const auto& root : roots) bytes += root.nbytes();
-    return bytes;
-}
-
 namespace {
 
 Array join(const std::vector<Array>& rows) {
