@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
 
@@ -452,6 +453,203 @@ inline Array launch_packed(const Array& x, const Array& w1, const Array& s1,
                   std::nullopt, false, {})[0];
 }
 
+inline constexpr auto kPackedProjection = R"metal(
+template<int Active, int K_SIZE, typename Scale>
+inline void shared_packed_project(const device bfloat* x,
+    const device uint* w1, const device Scale* s1,
+#ifndef SHARED_MXFP4
+    const device bfloat* b1,
+#endif
+    const device uint* w3, const device Scale* s3,
+#ifndef SHARED_MXFP4
+    const device bfloat* b3,
+#endif
+    device bfloat* out, int first, int n, int n_size, int lane, float limit) {
+    #pragma clang fp contract(off)
+    constexpr int STRIDE = K_SIZE * BITS / 8;
+    auto g = (const device uint8_t*)w1 + n * STRIDE + lane * PACK_BYTES;
+    auto u = (const device uint8_t*)w3 + n * STRIDE + lane * PACK_BYTES;
+    auto gs = s1 + n * (K_SIZE / GS) + lane / (GS / VPT);
+    auto us = s3 + n * (K_SIZE / GS) + lane / (GS / VPT);
+#ifndef SHARED_MXFP4
+    auto gb = b1 + n * (K_SIZE / GS) + lane / (GS / VPT);
+    auto ub = b3 + n * (K_SIZE / GS) + lane / (GS / VPT);
+#endif
+    float gate[Active] = {};
+    float up[Active] = {};
+    for (int k = 0; k < K_SIZE; k += 32 * VPT) {
+#ifdef SHARED_MXFP4
+        float wg[VPT], wu[VPT];
+        const auto gw = *(const device packed_uint2*)g;
+        const auto uw = *(const device packed_uint2*)u;
+        #pragma unroll
+        for (int i = 0; i < VPT; ++i) {
+            wg[i] = shared_decode_e2m1(gw[i / 8] >> (4 * (i % 8)));
+            wu[i] = shared_decode_e2m1(uw[i / 8] >> (4 * (i % 8)));
+        }
+        const float sg = shared_decode_e8m0(*gs), su = shared_decode_e8m0(*us);
+#else
+        float wg[W_TERMS], wu[W_TERMS];
+        decode_w(g, wg);
+        decode_w(u, wu);
+        const float sg = *gs, su = *us, bg = *gb, bu = *ub;
+#endif
+        #pragma unroll
+        for (int r = 0; r < Active; ++r) {
+            auto xr = x + (first + r) * K_SIZE + lane * VPT + k;
+#ifdef SHARED_MXFP4
+            float dg = 0.0f, du = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; i += 4) {
+                const float4 v = float4(*(const device packed_bfloat4*)(xr + i));
+                dg += shared_dot4(v, wg + i);
+                du += shared_dot4(v, wu + i);
+            }
+            gate[r] += sg * dg;
+            up[r] += su * du;
+#else
+            float values[VPT];
+            const float sum = load_vector(xr, values);
+            gate[r] += fma(sg, wdot(wg, values), sum * bg);
+            up[r] += fma(su, wdot(wu, values), sum * bu);
+#endif
+        }
+        g += 32 * PACK_BYTES;
+        u += 32 * PACK_BYTES;
+        gs += 32 * VPT / GS;
+        us += 32 * VPT / GS;
+#ifndef SHARED_MXFP4
+        gb += 32 * VPT / GS;
+        ub += 32 * VPT / GS;
+#endif
+    }
+
+    #pragma unroll
+    for (int r = 0; r < Active; ++r) {
+        const float g_sum = simd_sum(gate[r]);
+        const float u_sum = simd_sum(up[r]);
+        if (lane == 0) {
+            out[(first + r) * n_size + n] = dsv41_sf_swiglu_clamped_bf16(g_sum, u_sum, limit);
+        }
+    }
+}
+)metal";
+
+inline constexpr auto kPackedWideBody = R"metal(
+    const int lane = int(thread_index_in_simdgroup);
+    const int n = int(thread_position_in_grid.y);
+    const int first = int(threadgroup_position_in_grid.z) * TILE_R;
+#ifdef SHARED_MXFP4
+#define PROJECT(R) shared_packed_project<R, K_SIZE>(x, w1, s1, w3, s3, out, first, n, N_SIZE, lane, limit_arr[0])
+#else
+#define PROJECT(R) shared_packed_project<R, K_SIZE>(x, w1, s1, b1, w3, s3, b3, out, first, n, N_SIZE, lane, limit_arr[0])
+#endif
+    if constexpr (TILE_R < 4) {
+        PROJECT(TILE_R);
+    } else {
+        const int valid = min(4, int(limit_arr[1]) - first);
+        if (valid == 4) {
+            PROJECT(4);
+        } else if (valid == 3) {
+            PROJECT(3);
+        } else if (valid == 2) {
+            PROJECT(2);
+        } else {
+            PROJECT(1);
+        }
+    }
+#undef PROJECT
+)metal";
+
+template<int Bits, int Group = (Bits == 4 ? 32 : 64)>
+inline Array launch_packed_wide(const Array& x, const Array& w1, const Array& s1,
+                           const std::optional<Array>& b1, const Array& w3, const Array& s3,
+                           const std::optional<Array>& b3, float limit) {
+    static const auto kernel = [] {
+        std::string header = kSharedFfnHeader;
+        if constexpr (Bits == 4) {
+            header += kMxfp4Header;
+            header += kPackedProjection;
+            return vf::metal_kernel("vf_dsv41_shared_ffn_mxfp4_wide",
+                {"x", "w1", "s1", "w3", "s3", "limit_arr"}, {"out"}, kPackedWideBody, header, true);
+        } else {
+            header += std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+            header += "constant constexpr int VPT = VALUES_PER_THREAD;\n"
+                      "constant constexpr int PACK_BYTES = PACKS_PER_THREAD * BYTES_PER_PACK;\n";
+            header.replace(header.find("__BITS__"), 8, std::to_string(Bits));
+            header.replace(header.find("__GS__"), 6, std::to_string(Group));
+            header.replace(header.find("__FAST__"), 8, "1");
+            header += kPackedProjection;
+            return vf::metal_kernel("vf_dsv41_shared_ffn_b" + std::to_string(Bits) + "_g" + std::to_string(Group) + "_wide",
+                {"x", "w1", "s1", "b1", "w3", "s3", "b3", "limit_arr"}, {"out"},
+                kPackedWideBody, header, true);
+        }
+    }();
+    std::vector<Array> in{x, w1, s1};
+    if constexpr (Bits != 4) in.push_back(*b1);
+    in.push_back(w3);
+    in.push_back(s3);
+    if constexpr (Bits != 4) in.push_back(*b3);
+    // Keep every input in a device buffer, including the runtime clamp limit.
+    const int n = w1.shape(0), rows = x.shape(0);
+    in.push_back(Array({limit, static_cast<float>(rows), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
+    constexpr int tile = 4;
+    return kernel(in, {{rows, n}}, {mx::bfloat16}, {32, n, (rows + tile - 1) / tile}, {32, 4, 1},
+                  {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", tile}},
+                  std::nullopt, false, {})[0];
+}
+
+constexpr uint64_t row_mask(std::initializer_list<int> widths) {
+    uint64_t mask = 0;
+    for (int width : widths) {
+        mask |= uint64_t{1} << (width - 1);
+    }
+    return mask;
+}
+
+inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
+    // Retain the existing narrow launches and admit wide shapes measured against stock.
+    if (rows < 1 || rows > 64) {
+        return false;
+    }
+    const auto width = uint64_t{1} << (rows - 1);
+    if (mxfp4) {
+        return width & row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64});
+    }
+    if (bits < 2 || bits > 6) {
+        return false;
+    }
+    constexpr uint64_t grouped_widths[][5] = {
+        {
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            0,
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+        },
+        {
+            row_mask({3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+            row_mask({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+            0,
+            row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+            row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+        },
+        {
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            0,
+            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_mask({6, 8, 16, 24, 32}),
+        },
+    };
+    switch (group) {
+        case 32: return width & grouped_widths[0][bits - 2];
+        case 64: return width & grouped_widths[1][bits - 2];
+        case 128: return width & grouped_widths[2][bits - 2];
+    }
+    return false;
+}
+
 }  // namespace detail
 
 inline std::optional<Array> project_w13_swiglu(const Array& x,
@@ -519,7 +717,7 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
 
     // MXFP4 uses fp_qmv_fast's 16 values per lane when K is a multiple of 512.
     const bool mxfp4 = mode == QuantMode::mxfp4 && q1.bits == 4 && q1.group_size == 32;
-    if ((!mxfp4 && (mode != QuantMode::affine || q1.group_size != 64)) ||
+    if ((!mxfp4 && mode != QuantMode::affine) ||
         mx::default_device() != mx::Device::gpu || x.dtype() != mx::bfloat16 ||
         x.shape(1) != 5120 || x.shape(1) % 512 != 0 ||
         weights.trellis_linear(k1) || weights.trellis_linear(k3) ||
@@ -527,14 +725,7 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
         return std::nullopt;
     }
 
-    // Keep widths with a repeatable gain in both AB and BA at this projection shape.
-    const bool wide = rows == 8 || rows == 12 || rows == 16;
-    const bool small_batch = rows >= 2 && rows <= 4;
-    const bool qualified = mxfp4 || q1.bits == 5 ? small_batch || wide :
-        q1.bits == 3 ? rows == 1 || small_batch || wide :
-        q1.bits == 2 ? rows == 3 || rows == 4 || wide :
-        q1.bits == 6 && (rows == 2 || rows == 3 || wide);
-    if (!qualified) {
+    if (!detail::packed_width_supported(mxfp4, q1.group_size, q1.bits, rows)) {
         return std::nullopt;
     }
 
@@ -562,12 +753,29 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     const auto b1 = weights.biases(k1);
     const auto b3 = weights.biases(k3);
     ++calls;
+    if (mxfp4) {
+        if (rows < 4) {
+            return detail::launch_packed<4>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        }
+        return detail::launch_packed_wide<4, 32>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+    }
+    const auto launch = [&]<int Bits>() -> Array {
+        if (rows < 4) {
+            return detail::launch_packed<Bits>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        }
+        if (q1.group_size == 32) {
+            return detail::launch_packed_wide<Bits, 32>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        }
+        if (q1.group_size == 128) {
+            return detail::launch_packed_wide<Bits, 128>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        }
+        return detail::launch_packed_wide<Bits, 64>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+    };
     switch (q1.bits) {
-        case 2: return detail::launch_packed<2>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
-        case 3: return detail::launch_packed<3>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
-        case 4: return detail::launch_packed<4>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
-        case 5: return detail::launch_packed<5>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
-        case 6: return detail::launch_packed<6>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        case 2: return launch.template operator()<2>();
+        case 3: return launch.template operator()<3>();
+        case 5: return launch.template operator()<5>();
+        case 6: return launch.template operator()<6>();
     }
     return std::nullopt;
 }

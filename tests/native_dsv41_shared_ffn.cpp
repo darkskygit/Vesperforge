@@ -637,9 +637,9 @@ constexpr int kSharedK = 5120;
 constexpr int kSharedN = 2304;
 const std::string kSharedPrefix = "shared_experts";
 
-vf::Weights make_packed_shared(int bits, vf::QuantMode mode, uint64_t seed) {
+vf::Weights make_packed_shared(int bits, vf::QuantMode mode, uint64_t seed, int affine_group = 64) {
     const bool mxfp4 = mode == vf::QuantMode::mxfp4;
-    const int group = mxfp4 ? 32 : 64;
+    const int group = mxfp4 ? 32 : affine_group;
     vf::Weights weights;
     for (const std::string& key : {kSharedPrefix + ".w1", kSharedPrefix + ".w3"}) {
         auto wf = random_input({kSharedN, kSharedK}, mx::bfloat16, seed++) * array(0.05f, mx::bfloat16);
@@ -678,22 +678,48 @@ void test_packed_shared_dispatch() {
     ctx.default_row_exact_qmv = true;
     vf::precision::Scope scope(ctx);
     constexpr float limit = 7.0f;
-    for (const int bits : {2, 3, 4, 5, 6}) {
-        auto weights = make_packed_shared(bits, bits == 4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine,
-                                          58000 + bits);
+    const struct {
+        int bits;
+        int group;
+        std::vector<int> widths;
+    } formats[] = {
+        {2, 32, {4, 6, 8, 12, 16, 24, 32}},
+        {2, 64, {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
+        {2, 128, {4, 6, 8, 12, 16, 24, 32}},
+        {3, 32, {4, 6, 8, 12, 16, 24, 32}},
+        {3, 64, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
+        {3, 128, {4, 6, 8, 12, 16, 24, 32}},
+        {4, 32, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64}},
+        {5, 32, {4, 6, 8, 12, 16, 24, 32}},
+        {5, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
+        {5, 128, {4, 6, 8, 12, 16, 24, 32}},
+        {6, 32, {4, 6, 8, 12, 16, 24, 32}},
+        {6, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
+        {6, 128, {6, 8, 16, 24, 32}},
+    };
+    for (const auto& [bits, group, widths] : formats) {
+        const auto mode = bits == 4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine;
+        auto weights = make_packed_shared(bits, mode, 58000 + bits, group);
+        size_t weight_bytes = 0;
         for (auto& [key, tensor] : weights.tensors) {
+            weight_bytes += tensor.nbytes();
             tensor = slice_with_four_byte_offset(tensor);
         }
-        for (const int rows : {1, 2, 3, 4, 8, 12, 16}) {
+        bool wide_pipeline_built = false;
+        for (int rows = 1; rows <= 65; ++rows) {
             const auto dispatch = [&](const array& x, bool verify_nax = false) {
                 return vf::dsv41::shared_ffn::project_shared_w13_swiglu(
                     weights, x, kSharedPrefix, limit, true, verify_nax);
             };
+            const bool expected = std::find(widths.begin(), widths.end(), rows) != widths.end();
+            const auto label = "packed shared FFN bits=" + std::to_string(bits) + " g=" +
+                std::to_string(group) + " W=" + std::to_string(rows);
+            if (!expected) {
+                const auto x = mx::zeros({rows, kSharedK}, mx::bfloat16);
+                if (dispatch(x)) throw std::runtime_error(label + " unexpectedly fused");
+                continue;
+            }
             const auto x = make_distinct_lanes_bf16(rows, kSharedK, 30000 + rows);
-            const bool expected = bits == 3 || ((bits == 4 || bits == 5) && rows >= 2) ||
-                (bits == 2 && rows >= 3) ||
-                (bits == 6 && (rows == 2 || rows == 3 || rows == 8 || rows == 12 || rows == 16));
-            const auto label = "packed shared FFN bits=" + std::to_string(bits) + " W=" + std::to_string(rows);
             const auto view = slice_with_four_byte_offset(x);
             const auto before = vf::dsv41::shared_ffn::calls;
             auto fused = dispatch(view);
@@ -701,18 +727,26 @@ void test_packed_shared_dispatch() {
                 throw std::runtime_error(label + " dispatch mismatch");
             }
             if (!fused) continue;
-            auto stock = stock_packed_shared(weights, view, limit);
-            assert_zero_ulp(label.c_str(), stock, *fused);
-            if (stock.nbytes() != fused->nbytes()) {
-                throw std::runtime_error(label + " changed output bytes");
-            }
+            pipeline_counter::take();
+            mx::eval(*fused);
             const auto built = pipeline_counter::take();
             const std::string name = bits == 4 ? "vf_dsv41_shared_ffn_mxfp4" :
                 "vf_dsv41_shared_ffn_b" + std::to_string(bits);
-            if (std::none_of(built.begin(), built.end(), [&](const std::string& kernel) {
+            const auto builds = std::count_if(built.begin(), built.end(), [&](const std::string& kernel) {
                 return kernel.find(name) != std::string::npos;
-            })) {
+            });
+            if (rows >= 4) {
+                if ((wide_pipeline_built && builds != 0) || (!wide_pipeline_built && builds == 0)) {
+                    throw std::runtime_error(label + " wide Metal pipeline reuse mismatch");
+                }
+                wide_pipeline_built = true;
+            } else if (builds == 0) {
                 throw std::runtime_error(label + " missing Metal pipeline creation");
+            }
+            auto stock = stock_packed_shared(weights, view, limit);
+            assert_zero_ulp(label.c_str(), stock, slice_with_four_byte_offset(*fused));
+            if (stock.nbytes() != fused->nbytes()) {
+                throw std::runtime_error(label + " changed output bytes");
             }
 
             if (dispatch(view, true)) throw std::runtime_error(label + " fused NAX control");
@@ -744,6 +778,13 @@ void test_packed_shared_dispatch() {
                                     mx::slice(*with_poison, {1, 0}, {rows, kSharedN}));
                 }
             }
+        }
+        size_t final_weight_bytes = 0;
+        for (const auto& [key, tensor] : weights.tensors) {
+            final_weight_bytes += tensor.nbytes();
+        }
+        if (weight_bytes != final_weight_bytes) {
+            throw std::runtime_error("packed shared FFN changed weight bytes");
         }
     }
     std::puts("PASS packed shared FFN dispatch, four-byte views, nonfinite isolation and pipeline reuse");
