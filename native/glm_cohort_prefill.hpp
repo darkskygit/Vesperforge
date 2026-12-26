@@ -923,6 +923,7 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
         auto normal = [&](mx::Shape shape, int seed, float scale, mx::Dtype dtype) {
             return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, key(seed)), dtype);
         };
+        prewarm_cohort_pools();
         // MLA multi-lane transpose + join kernel (all inputs and lane_meta have numel >= 8).
         if (cohort::mla_join_requested()) {
             struct MlaCountRestore {

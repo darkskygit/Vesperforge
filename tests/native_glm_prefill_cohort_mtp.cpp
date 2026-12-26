@@ -184,6 +184,236 @@ std::array<double, N> medians(Run run) {
     return result;
 }
 
+Array offset4(const Array& input) {
+    const int size = static_cast<int>(input.size());
+    const auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(input, {size})});
+    mx::eval(flat);
+    const auto view = mx::reshape(mx::slice(flat, {2}, {size + 2}), input.shape());
+    mx::eval(view);
+    require(view.flags().row_contiguous && view.offset() == 4u &&
+            reinterpret_cast<uintptr_t>(view.data<uint8_t>()) % 16u == 4u, "4-byte BF16 view");
+    return view;
+}
+
+void test_cohort_kernels() {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto with_specials = [&](int width, int seed) {
+        return offset4(mx::concatenate({
+            mx::full({1, width}, nan, mx::bfloat16),
+            mx::full({1, width}, inf, mx::bfloat16),
+            mx::full({1, width}, -inf, mx::bfloat16),
+            bf16({13, width}, seed, 0.4f),
+        }, 0));
+    };
+    std::vector<Array> pool_rows;
+    for (float value : {nan, inf, -inf, 0.0f}) {
+        pool_rows.push_back(mx::full({1, glm::index_dim}, value, mx::bfloat16));
+        pool_rows.push_back(bf16({3, glm::index_dim}, 510 + pool_rows.size(), 0.4f));
+    }
+    const auto keys = offset4(mx::concatenate(pool_rows, 0));
+    const auto gates = offset4(bf16(keys.shape(), 511, 0.4f));
+    const auto ape = offset4(bf16({glm::pool_width, glm::index_dim}, 512, 0.4f));
+    const auto tail = offset4(bf16({3, glm::index_dim}, 513, 0.4f));
+    Weights weights;
+    weights.tensors.emplace("pool.index_kpool_compress_ape", ape);
+    const auto seed = [&](std::array<glm::Cache, 4>& caches, int width) {
+        std::vector<glm::PoolSegment> spans;
+        for (int lane = 0; lane < width; ++lane) {
+            if (lane != 0) {
+                caches[lane].keys_tail = caches[lane].gate_tail = glm::row_slice(tail, 0, lane);
+            }
+            spans.push_back({&caches[lane], lane * 4, 4});
+        }
+        return spans;
+    };
+    for (int width = 1; width <= 4; ++width) {
+        std::array<glm::Cache, 4> baseline, candidate;
+        const auto a = seed(baseline, width);
+        const auto b = seed(candidate, width);
+        setenv("VESPERFORGE_GLM_COHORT_POOLS", "0", 1);
+        require(!glm::try_append_pools_cohort(keys, gates, ape, b), "pool ENV=0 fallback");
+        for (auto span : a) {
+            glm::append_pools_normed(weights, "pool", glm::row_slice(keys, span.first, span.first + 4),
+                                     glm::row_slice(gates, span.first, span.first + 4), *span.cache);
+        }
+        unsetenv("VESPERFORGE_GLM_COHORT_POOLS");
+        const auto calls = glm::pool_compress_fused_hits.load();
+        require(glm::try_append_pools_cohort(keys, gates, ape, b), "cohort pool accepted 4-byte view");
+        require(glm::pool_compress_fused_hits.load() == calls + 1, "one pool dispatch");
+        for (int lane = 0; lane < width; ++lane) {
+            match(candidate[lane].pools.active(), baseline[lane].pools.active(), "cohort pools special values");
+            match(candidate[lane].keys_tail, baseline[lane].keys_tail, "cohort key tail");
+            match(candidate[lane].gate_tail, baseline[lane].gate_tail, "cohort gate tail");
+        }
+    }
+    std::array<glm::Cache, 4> caches;
+    const auto spans = seed(caches, 4);
+    require(!glm::try_append_pools_cohort(mx::zeros({0, glm::index_dim}, mx::bfloat16),
+                                         gates, ape, spans), "empty pool keys");
+    require(!glm::try_append_pools_cohort(mx::astype(keys, mx::float32), gates, ape, spans),
+            "pool dtype fallback");
+    const auto transposed = mx::transpose(bf16({glm::index_dim, 16}, 514, 0.4f));
+    mx::eval(transposed);
+    require(!glm::try_append_pools_cohort(transposed, gates, ape, spans), "pool layout fallback");
+    {
+        const mx::StreamContext cpu(mx::Device::cpu);
+        require(!glm::try_append_pools_cohort(keys, gates, ape, spans), "pool CPU fallback");
+    }
+
+    const auto raw = with_specials(glm::hidden, 515);
+    const auto embedding = offset4(bf16(raw.shape(), 516, 0.3f));
+    const auto pending = offset4(bf16({1, glm::hidden}, 517, 0.2f));
+    const std::array views{mtp::ObserveView{nullptr, raw, embedding, 0},
+                           mtp::ObserveView{nullptr, embedding, raw, 1}};
+    const std::array segments{mtp::ObserveSegment{&views[0], pending, 0, 16},
+                              mtp::ObserveSegment{&views[1], std::nullopt, 16, 31}};
+    const auto norm_weight = offset4(bf16({glm::hidden}, 518, 0.7f));
+    weights.tensors.emplace(mtp::prefix + "enorm.weight", norm_weight);
+    weights.tensors.emplace(mtp::prefix + "hnorm.weight", norm_weight);
+    weights.tensors.emplace(std::string(glm::trunk) + "norm.weight", norm_weight);
+    setenv("VESPERFORGE_GLM_COHORT_NORMS_256", "0", 1);
+    const auto old_norms = mtp::fuse_norms_cohort(weights, segments);
+    unsetenv("VESPERFORGE_GLM_COHORT_NORMS_256");
+    const auto calls = mtp::fuse_kernel_calls;
+    match(mtp::fuse_norms_cohort(weights, segments), old_norms, "cohort norms 4-byte view");
+    require(mtp::fuse_kernel_calls == calls + 1, "one cohort norms dispatch");
+    const auto pool_hits = glm::pool_compress_fused_hits.load();
+    mtp::prewarm_observe_and_readout(weights);
+    require(mtp::fuse_kernel_calls == calls + 1 && glm::pool_compress_fused_hits.load() == pool_hits,
+            "prewarm preserves pool and norm counters");
+
+    const auto residual = offset4(mx::broadcast_to(
+        mx::expand_dims(glm::row_slice(raw, 0, 4), 1), {4, glm::streams, glm::hidden}));
+    for (int width = 1; width <= 4; ++width) {
+        const auto input = mx::slice(residual, {0, 0, 0}, {width, glm::streams, glm::hidden});
+        std::optional<Array> raw_ref, raw_out;
+        setenv("VESPERFORGE_GLM_BATCH_READOUT", "0", 1);
+        const auto reference = glm::batch_readout(input, norm_weight, &raw_ref);
+        unsetenv("VESPERFORGE_GLM_BATCH_READOUT");
+        match(glm::batch_readout(input, norm_weight, &raw_out), reference, "batch readout 4-byte view");
+        match(raw_out, raw_ref, "batch raw readout");
+    }
+    {
+        const mx::StreamContext cpu(mx::Device::cpu);
+        setenv("VESPERFORGE_GLM_BATCH_READOUT", "0", 1);
+        const auto reference = glm::batch_readout(residual, norm_weight);
+        unsetenv("VESPERFORGE_GLM_BATCH_READOUT");
+        match(glm::batch_readout(residual, norm_weight), reference, "batch readout CPU fallback");
+    }
+    std::puts("cohort kernels: 4-byte views, qNaN/Inf, fallbacks and prewarm counts passed");
+}
+
+template <class Prepare>
+void probe(const char* name, Prepare prepare) {
+    std::array<std::vector<double>, 2> times;
+    std::array<size_t, 2> peak{};
+    auto run = [&](int variant, bool measure) {
+        for (const char* flag : {"VESPERFORGE_GLM_COHORT_POOLS", "VESPERFORGE_GLM_COHORT_NORMS_256",
+                                 "VESPERFORGE_GLM_BATCH_READOUT"}) {
+            setenv(flag, variant ? "1" : "0", 1);
+        }
+        auto sample = prepare();
+        mx::synchronize();
+        mx::reset_peak_memory();
+        const auto start = std::chrono::steady_clock::now();
+        auto result = sample();
+        mx::eval(result);
+        mx::synchronize();
+        const auto stop = std::chrono::steady_clock::now();
+        if (measure) {
+            times[variant].push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+            peak[variant] = std::max(peak[variant], mx::get_peak_memory());
+        }
+        return result;
+    };
+    const auto baseline = run(0, false);
+    const auto candidate = run(1, false);
+    require(baseline.size() == candidate.size(), name);
+    for (size_t i = 0; i < baseline.size(); ++i) match(candidate[i], baseline[i], name);
+    for (int cycle = 0; cycle < 8; ++cycle) {
+        for (int v : {0, 1, 1, 0}) run(v, true);
+    }
+    for (auto& t : times) std::sort(t.begin(), t.end());
+    const double a = (times[0][7] + times[0][8]) / 2;
+    const double b = (times[1][7] + times[1][8]) / 2;
+    std::printf("%s base=%.4f ms candidate=%.4f ms speedup=%.3fx peak=%zu/%zu bytes 0 ULP\n",
+                name, a, b, a / b, peak[0], peak[1]);
+}
+
+void probe_cohort() {
+    auto w = nextn_weights(4, 4, 8);
+    const auto raw = bf16({cohort_rows, glm::hidden}, 101, 0.4f);
+    const auto emb = bf16({cohort_rows, glm::hidden}, 102, 0.2f);
+    const auto keys = bf16({cohort_rows, glm::index_dim}, 103, 0.4f);
+    const auto gate = bf16(keys.shape(), 104, 0.2f);
+    const auto tail = bf16({3, glm::index_dim}, 105, 0.3f);
+    const auto pending = bf16({1, glm::hidden}, 106, 0.3f);
+    const auto residual = bf16({4, glm::streams, glm::hidden}, 107, 0.3f);
+    const auto weight = bf16({glm::hidden}, 108, 0.8f);
+    mx::eval(raw, emb, keys, gate, tail, pending, residual, weight);
+    setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", "0", 1);
+    const auto indexer = mtp::attention + "indexer";
+    mx::eval(w.get(indexer + ".index_kpool_compress_ape"));
+    auto setup = [&] {
+        std::vector<mtp::State> lanes;
+        lanes.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            auto& state = lanes.emplace_back(2048);
+            state.pending = pending;
+            state.cache.keys_tail = tail;
+            state.cache.gate_tail = tail;
+        }
+        return lanes;
+    };
+    auto work = [&](bool all) {
+        return [&, all, lanes = setup()]() mutable {
+            std::vector<mtp::ObserveView> views;
+            std::vector<mtp::ObserveSegment> segments;
+            std::vector<glm::PoolSegment> pools;
+            views.reserve(4);
+            std::vector<Array> result;
+            for (int i = 0; i < 4; ++i) {
+                const int first = i * segment_rows;
+                const int last = first + segment_rows;
+                views.push_back({&lanes[i], glm::row_slice(raw, first, last),
+                    glm::row_slice(emb, first, last), uint32_t(i)});
+                segments.push_back({&views.back(), pending, first, last});
+                pools.push_back({&lanes[i].cache, first, segment_rows});
+            }
+            if (all) {
+                mtp::observe_cohort(w, views);
+            } else {
+                result.push_back(mtp::fuse_norms_cohort(w, segments));
+                bool appended = false;
+                if (glm::cohort_pools_enabled()) {
+                    const auto normed = mx::fast::layer_norm(
+                        keys, w.get(indexer + ".k_norm.weight"), w.get(indexer + ".k_norm.bias"), 1e-6f);
+                    appended = glm::try_append_pools_cohort(normed, gate,
+                        w.get(indexer + ".index_kpool_compress_ape"), pools);
+                    require(appended, "cohort pool kernel");
+                }
+                if (!appended) for (const auto& s : pools) {
+                    glm::append_pools(w, indexer, glm::row_slice(keys, s.first, s.first + s.rows),
+                        glm::row_slice(gate, s.first, s.first + s.rows), *s.cache);
+                }
+            }
+            for (const auto& state : lanes) {
+                if (all) result.push_back(state.cache.latent.active());
+                result.push_back(state.cache.pools.active());
+                result.push_back(*state.cache.keys_tail);
+                result.push_back(*state.cache.gate_tail);
+            }
+            return result;
+        };
+    };
+    probe("norms and pools", [&] { return work(false); });
+    probe("observe_cohort", [&] { return work(true); });
+    probe("batch readout", [&] { return [&] {
+        return std::vector{glm::batch_readout(residual, weight)};
+    }; });
+}
+
 void test_nextn(const std::array<int, 3>& bits, bool bench) {
     auto w = nextn_weights(bits[0], bits[1], bits[2]);
     mtp::Parameters params;
@@ -553,7 +783,16 @@ int main(int argc, char** argv) {
         require(mx::metal::is_nax_available(), "Metal NAX GPU required");
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         std::printf("MLX %s\n", mx::version());
+        if (mode == "cohort-kernels") {
+            test_cohort_kernels();
+            return 0;
+        }
+        if (mode == "probe-cohort") {
+            probe_cohort();
+            return 0;
+        }
         if (mode != "moe") {
+            test_cohort_kernels();
             test_nextn({4, 4, 8}, true);
             test_nextn({8, 8, 0}, false);
             test_nextn({0, 0, 4}, false);

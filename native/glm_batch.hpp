@@ -37,6 +37,22 @@ Array map_rows(const Array& rows, Apply&& apply) {
     return mx::concatenate(std::move(results), 0);
 }
 
+// VESPERFORGE_GLM_BATCH_READOUT=0 keeps per-lane mean and norm for comparisons.
+inline Array batch_readout(const Array& residual, const Array& weight, std::optional<Array>* raw_out = nullptr) {
+    const char* flag = std::getenv("VESPERFORGE_GLM_BATCH_READOUT");
+    if (residual.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu &&
+        !(flag && std::string_view(flag) == "0")) {
+        auto raw = mx::mean(residual, 1);
+        auto normed = mx::fast::rms_norm(raw, weight, eps);
+        if (raw_out) *raw_out = std::move(raw);
+        return normed;
+    }
+    if (raw_out) *raw_out = mx::mean(residual, 1);
+    return map_rows(residual, [&](int, const Array& lane) {
+        return mx::fast::rms_norm(mx::mean(lane, 1), weight, eps);
+    });
+}
+
 inline Array batch_linear(const Weights& w, const std::string& name, const Array& x,
                           ProjectionFamily family) {
     const int width = x.shape(0);
@@ -674,13 +690,7 @@ inline Array batch_decode(Weights& w, Parameters& params, BatchCaches caches,
             ++glm_schedule::counts.layer_sync;
         }
     }
-    const auto& x = state.value();
-    if (raw_out) {
-        *raw_out = mx::mean(x, 1);
-    }
-    auto normalized = map_rows(x, [&](int, const Array& lane) {
-        return mx::fast::rms_norm(mx::mean(lane, 1), w.get(std::string(trunk) + "norm.weight"), eps);
-    });
+    auto normalized = batch_readout(state.value(), w.get(std::string(trunk) + "norm.weight"), raw_out);
     return batch_linear(w, "lm_head", normalized, ProjectionFamily::head);
 }
 

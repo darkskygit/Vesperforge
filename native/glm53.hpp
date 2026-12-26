@@ -1547,8 +1547,195 @@ inline Array compress_pools_4(const Array& keys, const Array& gate, const Array&
     return mx::sum(prob * packed, 1);
 }
 
+struct PoolSegment {
+    Cache* cache;
+    int first;
+    int rows;
+};
+
+// VESPERFORGE_GLM_COHORT_POOLS=0 selects the per-segment pool graph.
+inline bool cohort_pools_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_GLM_COHORT_POOLS");
+    return pool_compress_fused_enabled() && !(flag && std::string_view(flag) == "0") &&
+           mx::default_device() == mx::Device::gpu;
+}
+
+inline bool try_append_pools_cohort(const Array& keys, const Array& gate, const Array& ape,
+                                    std::span<const PoolSegment> segments) {
+    const auto supported = [](const Array& a) {
+        return a.ndim() == 2 && a.shape(0) > 0 && a.shape(1) == index_dim &&
+               a.dtype() == mx::bfloat16 && is_known_row_contiguous(a);
+    };
+    if (!cohort_pools_enabled() || segments.empty() || segments.size() > 4 ||
+        !supported(keys) || !supported(gate) || gate.shape() != keys.shape() ||
+        !supported(ape) || ape.shape(0) != pool_width) {
+        return false;
+    }
+    // Each entry stores its input start, old tail length, cumulative pool end
+    // and tail output start. Slot 14 is therefore the total pool count.
+    std::array<int32_t, 16> meta{};
+    std::vector<Array> inputs{keys, gate, ape, keys, keys, keys, keys, gate, gate, gate, gate};
+    int pools = 0;
+    int tail_rows = 0;
+    for (size_t n = 0; n < segments.size(); ++n) {
+        const auto& [cache, first, rows] = segments[n];
+        if (rows <= 0 || first < 0 || rows > keys.shape(0) - first ||
+            cache->keys_tail.has_value() != cache->gate_tail.has_value()) {
+            return false;
+        }
+        for (size_t prior = 0; prior < n; ++prior) {
+            if (segments[prior].cache == cache) return false;
+        }
+        int tail = 0;
+        if (cache->keys_tail) {
+            const auto& kt = *cache->keys_tail;
+            const auto& gt = *cache->gate_tail;
+            if (!supported(kt) || !supported(gt) || gt.shape() != kt.shape() ||
+                kt.shape(0) >= pool_width) {
+                return false;
+            }
+            tail = kt.shape(0);
+            inputs[3 + n] = kt;
+            inputs[7 + n] = gt;
+        }
+        const int complete = (rows + tail) / pool_width;
+        pools += complete;
+        meta[n * 4] = first;
+        meta[n * 4 + 1] = tail;
+        meta[n * 4 + 2] = pools;
+        meta[n * 4 + 3] = tail_rows;
+        tail_rows += (rows + tail) % pool_width;
+    }
+    if (pools == 0) {
+        return false;
+    }
+    for (size_t n = segments.size(); n < 4; ++n) {
+        meta[n * 4 + 2] = pools;
+        meta[n * 4 + 3] = tail_rows;
+    }
+    inputs.emplace_back(meta.data(), mx::Shape{16}, mx::int32);
+    // Pass the start of each tail range plus a final sentinel to the same kernel.
+    static const auto kernel = vf::metal_kernel(
+        "vf_glm53_pool_compress_4_cohort",
+        {"keys", "gate", "ape", "kt0", "kt1", "kt2", "kt3", "gt0", "gt1", "gt2", "gt3", "meta"},
+        {"pools_out", "keys_out", "gate_out"},
+        R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const uint lane = thread_position_in_grid.x;
+            const int packet = int(thread_position_in_grid.y);
+            const bool is_tail = packet >= meta[14];
+            const int row = is_tail ? packet - meta[14] : packet;
+            const int s = is_tail ? (row >= meta[15] ? 3 : row >= meta[11] ? 2 : row >= meta[7] ? 1 : 0)
+                                  : (row >= meta[10] ? 3 : row >= meta[6] ? 2 : row >= meta[2] ? 1 : 0);
+            const int first = meta[4 * s];
+            const int tail = meta[4 * s + 1];
+            const int pool_start = s == 0 ? 0 : meta[4 * s - 2];
+            const int complete = meta[4 * s + 2] - pool_start;
+            const device bfloat* kt = s == 0 ? kt0 : s == 1 ? kt1 : s == 2 ? kt2 : kt3;
+            const device bfloat* gt = s == 0 ? gt0 : s == 1 ? gt1 : s == 2 ? gt2 : gt3;
+            const device packed_bfloat4* a4 = (const device packed_bfloat4*)ape;
+            if (is_tail) {
+                const int r = complete * 4 + row - meta[4 * s + 3];
+                const size_t src = size_t(r < tail ? r : first + r - tail) * 32ul + lane;
+                const size_t dst = size_t(row) * 32ul + lane;
+                ((device packed_bfloat4*)keys_out)[dst] =
+                    ((const device packed_bfloat4*)(r < tail ? kt : keys))[src];
+                ((device packed_bfloat4*)gate_out)[dst] =
+                    ((const device packed_bfloat4*)(r < tail ? gt : gate))[src];
+                return;
+            }
+            bfloat4 kb[4];
+            float4 lf[4];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+                const int input = (row - pool_start) * 4 + r;
+                const size_t src = size_t(input < tail ? input : first + input - tail) * 32ul + lane;
+                kb[r] = bfloat4(((const device packed_bfloat4*)(input < tail ? kt : keys))[src]);
+                const bfloat4 gv = bfloat4(((const device packed_bfloat4*)(input < tail ? gt : gate))[src]);
+                const bfloat4 av = bfloat4(a4[r * 32 + lane]);
+                lf[r] = float4(bfloat4(gv.x + av.x, gv.y + av.y, gv.z + av.z, gv.w + av.w));
+            }
+            const float4 mxv = max(max(lf[0], lf[1]), max(lf[2], lf[3]));
+            const float4 e0 = metal::precise::exp(lf[0] - mxv);
+            const float4 e1 = metal::precise::exp(lf[1] - mxv);
+            const float4 e2 = metal::precise::exp(lf[2] - mxv);
+            const float4 e3 = metal::precise::exp(lf[3] - mxv);
+            const float4 sum_e = e0 + e1 + e2 + e3;
+            const bfloat4 p0 = bfloat4(e0 / sum_e);
+            const bfloat4 p1 = bfloat4(e1 / sum_e);
+            const bfloat4 p2 = bfloat4(e2 / sum_e);
+            const bfloat4 p3 = bfloat4(e3 / sum_e);
+            const bfloat4 m0 = p0 * kb[0];
+            const bfloat4 m1 = p1 * kb[1];
+            const bfloat4 m2 = p2 * kb[2];
+            const bfloat4 m3 = p3 * kb[3];
+            bfloat4 acc = bfloat4(bfloat(0.0f));
+            acc = acc + m0;
+            acc = acc + m1;
+            acc = acc + m2;
+            acc = acc + m3;
+            ((device packed_bfloat4*)pools_out)[size_t(row) * 32ul + lane] = packed_bfloat4(acc);
+        )metal",
+        "", true);
+    // The 2D dispatch can use the pool count directly without specializing by shape.
+    const int tail_storage = std::max(1, tail_rows);
+    const auto out = kernel(inputs,
+        {{pools, index_dim}, {tail_storage, index_dim}, {tail_storage, index_dim}},
+        {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {32, pools + tail_rows, 1}, {32, 1, 1}, {},
+        std::nullopt, false, {});
+    int pool_start = 0;
+    for (size_t n = 0; n < segments.size(); ++n) {
+        auto& cache = *segments[n].cache;
+        const int end = meta[n * 4 + 2];
+        if (end > pool_start) cache.pools.append(row_slice(out[0], pool_start, end));
+        pool_start = end;
+        const int tail_start = meta[n * 4 + 3];
+        const int tail_end = n + 1 < segments.size() ? meta[n * 4 + 7] : tail_rows;
+        if (tail_start < tail_end) {
+            cache.keys_tail = row_slice(out[1], tail_start, tail_end);
+            cache.gate_tail = row_slice(out[2], tail_start, tail_end);
+        } else {
+            cache.keys_tail.reset();
+            cache.gate_tail.reset();
+        }
+    }
+    pool_compress_fused_hits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+inline void prewarm_cohort_pools() {
+    if (!cohort_pools_enabled()) return;
+    const auto keys = glm_proj::random_rows({16, index_dim}, 0x70726568u);
+    const auto tail = glm_proj::random_rows({3, index_dim}, 0x70726569u);
+    const auto ape = row_slice(keys, 0, pool_width);
+    mx::eval(keys, tail);
+    Cache first, second;
+    first.keys_tail = first.gate_tail = tail;
+    second.keys_tail = second.gate_tail = tail;
+    const std::array segments{PoolSegment{&first, 0, 8}, PoolSegment{&second, 8, 8}};
+    struct Restore {
+        bool counted = false;
+        ~Restore() {
+            if (counted) pool_compress_fused_hits.fetch_sub(1, std::memory_order_relaxed);
+        }
+    } restore;
+    restore.counted = try_append_pools_cohort(keys, keys, ape, segments);
+    if (restore.counted) {
+        mx::eval(first.pools.active(), second.pools.active(), *first.keys_tail, *second.gate_tail);
+    }
+}
+
 inline void append_pools_normed(const Weights& w, const std::string& name, Array keys,
                                 Array gate, Cache& cache) {
+    if (cache.keys_tail && keys.ndim() == 2 && keys.shape(0) >= pool_width &&
+        cohort_pools_enabled()) {
+        const std::array segments{PoolSegment{&cache, 0, keys.shape(0)}};
+        if (try_append_pools_cohort(keys, gate, w.get(name + ".index_kpool_compress_ape"),
+                                    segments)) {
+            return;
+        }
+    }
     if (cache.keys_tail) {
         keys = mx::concatenate({*cache.keys_tail, keys}, 0);
         gate = mx::concatenate({*cache.gate_tail, gate}, 0);

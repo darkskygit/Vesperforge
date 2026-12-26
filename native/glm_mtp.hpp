@@ -539,14 +539,17 @@ struct ObserveSegment {
 // Dispatch one threadgroup per paired row. Reading the input segments in
 // place avoids copying both 4096-wide inputs before the rowwise norms.
 inline Array fuse_norms_cohort(const Weights& w, std::span<const ObserveSegment> segments) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_mtp_fuse_norms_cohort",
+    // VESPERFORGE_GLM_COHORT_NORMS_256=0 keeps the original launch for comparisons.
+    const bool compact = glm_kda_prefill::env_flag("VESPERFORGE_GLM_COHORT_NORMS_256", true);
+    const auto make_kernel = [](bool compact) {
+        return vf::metal_kernel(
+        compact ? "vf_glm_mtp_fuse_norms_cohort_256" : "vf_glm_mtp_fuse_norms_cohort",
         {"raw0", "embedding0", "pending0", "raw1", "embedding1", "pending1",
          "raw2", "embedding2", "pending2", "raw3", "embedding3", "pending3",
          "enorm", "hnorm", "eps", "bounds"}, {"out"},
         R"metal(
         constexpr uint D = 4096;
-        const uint row = threadgroup_position_in_grid.x;
+        const uint row = COMPACT ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
         const uint lid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
@@ -564,10 +567,57 @@ inline Array fuse_norms_cohort(const Weights& w, std::span<const ObserveSegment>
                                     segment == 2 ? embedding2 : embedding3;
         const device T* pending = segment == 0 ? pending0 : segment == 1 ? pending1 :
                                   segment == 2 ? pending2 : pending3;
-        const device T* er = embedding + size_t(i + !pair_pending) * D + lid * 4;
+        const device T* er = embedding + size_t(i + !pair_pending) * D;
         const device T* hr = (pair_pending && i == 0 ? pending :
-                              raw + size_t(i - pair_pending) * D) + lid * 4;
-        )metal" + std::string(fuse_norms_body));
+                              raw + size_t(i - pair_pending) * D);
+        )metal" + (compact ? std::string(R"metal(
+        float xe[4][4], xh[4][4];
+        #pragma clang loop unroll(full)
+        for (uint quad = 0; quad < 4; ++quad) {
+            const uint col = (lid + quad * 256) * 4;
+            float ae = 0.0f, ah = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) {
+                xe[quad][j] = float(er[col + j]);
+                xh[quad][j] = float(hr[col + j]);
+                ae += xe[quad][j] * xe[quad][j];
+                ah += xh[quad][j] * xh[quad][j];
+            }
+            ae = simd_sum(ae);
+            ah = simd_sum(ah);
+            if (lane == 0) {
+                sums_e[sg + quad * 8] = ae;
+                sums_h[sg + quad * 8] = ah;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float ae = simd_sum(sums_e[lane]);
+            const float ah = simd_sum(sums_h[lane]);
+            if (lane == 0) {
+                inv_s[0] = metal::precise::rsqrt(ae / D + eps[0]);
+                inv_s[1] = metal::precise::rsqrt(ah / D + eps[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device T* dst = out + size_t(row) * (2 * D);
+        #pragma clang loop unroll(full)
+        for (uint quad = 0; quad < 4; ++quad) {
+            const uint col = (lid + quad * 256) * 4;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) {
+                dst[col + j] = enorm[col + j] * static_cast<T>(xe[quad][j] * inv_s[0]);
+                dst[D + col + j] = hnorm[col + j] * static_cast<T>(xh[quad][j] * inv_s[1]);
+            }
+        }
+        )metal") : std::string(R"metal(
+        er += lid * 4;
+        hr += lid * 4;
+        )metal") + fuse_norms_body));
+    };
+    static const auto old_kernel = make_kernel(false);
+    static const auto compact_kernel = make_kernel(true);
+    const auto& kernel = compact ? compact_kernel : old_kernel;
 
     std::array<uint32_t, 8> bounds;
     bounds.fill(segments.back().last);
@@ -585,12 +635,13 @@ inline Array fuse_norms_cohort(const Weights& w, std::span<const ObserveSegment>
     }
     inputs.push_back(mx::contiguous(w.get(prefix + "enorm.weight"), false));
     inputs.push_back(mx::contiguous(w.get(prefix + "hnorm.weight"), false));
-    inputs.push_back(mx::reshape(Array(glm53::eps), {1}));
+    inputs.push_back(mx::full({8}, glm53::eps, mx::float32));
     inputs.emplace_back(bounds.data(), mx::Shape{8}, mx::uint32);
     const int rows = segments.back().last;
     ++fuse_kernel_calls;
     return kernel(inputs, {{rows, 2 * glm53::hidden}}, {mx::bfloat16},
-                  {1024 * rows, 1, 1}, {1024, 1, 1}, {{"T", mx::bfloat16}},
+                  compact ? std::tuple{256, rows, 1} : std::tuple{1024 * rows, 1, 1},
+                  {compact ? 256 : 1024, 1, 1}, {{"T", mx::bfloat16}, {"COMPACT", compact}},
                   std::nullopt, false, {})[0];
 }
 
@@ -678,11 +729,33 @@ inline void observe_cohort(const Weights& w, std::span<const ObserveView> views)
                 w.get(attention + "kv_a_layernorm.weight"), glm53::eps);
             const auto keys = joined_observe_projection(w, local, indexer + ".wk", glm53::index_dim);
             const auto gates = joined_observe_projection(w, local, gate, glm53::index_dim, true);
-            for (const auto& segment : segments) {
-                const auto [first, last] = std::pair{segment.first, segment.last};
-                append_observation(w, *segment.view->state, {glm53::row_slice(latent, first, last),
-                                                             glm53::row_slice(keys, first, last),
-                                                             glm53::row_slice(gates, first, last)});
+            std::vector<glm53::PoolSegment> pools;
+            bool appended = false;
+            if (glm53::cohort_pools_enabled()) {
+                pools.reserve(segments.size());
+                for (const auto& segment : segments) {
+                    pools.push_back({&segment.view->state->cache, segment.first,
+                                     segment.last - segment.first});
+                }
+                const auto keys_normed = mx::fast::layer_norm(
+                    mx::contiguous(keys, false), w.get(indexer + ".k_norm.weight"), w.get(indexer + ".k_norm.bias"), 1e-6f);
+                if (glm53::try_append_pools_cohort(keys_normed, mx::contiguous(gates, false),
+                        w.get(indexer + ".index_kpool_compress_ape"), pools)) {
+                    for (const auto& segment : segments) {
+                        auto& state = *segment.view->state;
+                        state.cache.latent.append(glm53::row_slice(latent, segment.first, segment.last));
+                        state.stats.folded_rows += segment.last - segment.first;
+                    }
+                    appended = true;
+                }
+            }
+            if (!appended) {
+                for (const auto& segment : segments) {
+                    const auto [first, last] = std::pair{segment.first, segment.last};
+                    append_observation(w, *segment.view->state, {glm53::row_slice(latent, first, last),
+                                                                 glm53::row_slice(keys, first, last),
+                                                                 glm53::row_slice(gates, first, last)});
+                }
             }
         } else {
             for (const auto& s : segments) {
@@ -839,6 +912,32 @@ inline std::array<std::optional<Array>, 4> mla_pair_projections(
     return outputs;
 }
 
+inline void prewarm_observe_and_readout(const Weights& w) {
+    if (mx::default_device() != mx::Device::gpu) return;
+    struct Restore {
+        uint64_t calls = fuse_kernel_calls;
+        ~Restore() { fuse_kernel_calls = calls; }
+    } restore;
+    using namespace glm53;
+    if (w.has(prefix + "enorm.weight") && w.has(prefix + "hnorm.weight") &&
+        w.get(prefix + "enorm.weight").dtype() == mx::bfloat16 &&
+        w.get(prefix + "hnorm.weight").dtype() == mx::bfloat16 && fuse_kernel_available()) {
+        const auto x = glm_proj::random_rows({2, hidden}, 0x6d747045u);
+        const ObserveView view{nullptr, x, x, 0};
+        const std::array segments{ObserveSegment{&view, std::nullopt, 0, 1}};
+        mx::eval(fuse_norms_cohort(w, segments));
+    }
+    prewarm_cohort_pools();
+    const std::string name = std::string(trunk) + "norm.weight";
+    if (w.has(name)) {
+        const auto& weight = w.get(name);
+        for (int width = 2; width <= 4; ++width) {
+            mx::eval(batch_readout(glm_proj::random_rows({width, streams, hidden},
+                                                        0x6d747046u + width), weight));
+        }
+    }
+}
+
 inline void prewarm_pair(Weights& w) {
     using namespace glm53;
     const auto saved_schedule = glm_schedule::counts;
@@ -868,6 +967,7 @@ inline void prewarm_pair(Weights& w) {
         // rows=2 sparse MLA decode SDPA so the first draft or verify_mtp2 step at >= 2048
         // tokens pays no synchronous qualification probe or Metal JIT stall.
         if (mx::default_device() == mx::Device::gpu) {
+            prewarm_observe_and_readout(w);
             constexpr int prewarm_pools = pool_budget + 1;
             constexpr int prewarm_past = pool_budget * pool_width;
             constexpr int prewarm_context = prewarm_pools * pool_width;
