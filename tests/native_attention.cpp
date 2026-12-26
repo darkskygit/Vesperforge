@@ -861,11 +861,391 @@ bool check_qsa_simdgroup() {
     return pass;
 }
 
+bool check_gdn_out_norm() {
+    using namespace attention_detail;
+    bool pass = true;
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = cur;
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+            mx::set_default_device(dev);
+        }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+    auto memcmp_zero = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+               std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+    auto check_gn = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            std::cerr << "FAIL gdn_out_norm: " << what << '\n';
+            pass = false;
+        }
+    };
+
+    // 1. Prewarm (numel >= 8) and counter isolation across all 8 dtype/silu combinations.
+    {
+        const uint64_t before = gdn_out_norm::calls.load(std::memory_order_relaxed);
+        for (bool silu : {false, true}) {
+            for (mx::Dtype y_dtype : {mx::bfloat16, mx::float16}) {
+                for (mx::Dtype w_dtype : {y_dtype, mx::float32}) {
+                    check_gn(gdn_out_norm::prewarm(silu, y_dtype, w_dtype),
+                             "prewarm qualified failed");
+                }
+            }
+        }
+        check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == before,
+                 "prewarm must not increment gdn_out_norm::calls");
+    }
+
+    // 2. True 4B 1D slice alignment (offset == 4 bytes && byte_addr % 16 == 4) and 8B offset.
+    {
+        ScopedEnv def("VESPERFORGE_FLASH_GDN_OUT_NORM", nullptr);
+        constexpr int seq = 7;
+        constexpr int hv = 6;
+        constexpr int dim = 128;
+        constexpr int total = seq * hv * dim;
+        for (bool silu : {false, true}) {
+            for (mx::Dtype y_dtype : {mx::bfloat16, mx::float16}) {
+                for (mx::Dtype w_dtype : {y_dtype, mx::float32}) {
+                    for (int elem_off : {2, 4}) {
+                        auto flat_y = mx::astype(
+                            mx::random::normal({elem_off + total}, mx::float32, 0.0f, 1.0f,
+                                               mx::random::key(9901u + elem_off)),
+                            y_dtype);
+                        auto flat_z = mx::astype(
+                            mx::random::normal({elem_off + total}, mx::float32, 0.0f, 4.0f,
+                                               mx::random::key(9911u + elem_off)),
+                            y_dtype);
+                        const int w_off = (w_dtype == mx::float32) ? 1 : elem_off;
+                        auto flat_w = mx::astype(
+                            mx::random::normal({w_off + dim}, mx::float32, 0.0f, 1.0f,
+                                               mx::random::key(9921u + w_off)),
+                            w_dtype);
+                        mx::eval(flat_y, flat_z, flat_w);
+                        mx::synchronize();
+
+                        auto y_sl = mx::reshape(mx::slice(flat_y, {elem_off}, {elem_off + total}),
+                                                {1, seq, hv, dim});
+                        auto z_sl = mx::reshape(mx::slice(flat_z, {elem_off}, {elem_off + total}),
+                                                {1, seq, hv, dim});
+                        auto w_sl = mx::slice(flat_w, {w_off}, {w_off + dim});
+                        mx::eval(y_sl, z_sl, w_sl);
+                        mx::synchronize();
+
+                        if (elem_off == 2) {
+                            const size_t y_byte_off = y_sl.offset();
+                            const size_t z_byte_off = z_sl.offset();
+                            const size_t w_byte_off = w_sl.offset();
+                            const auto y_addr = reinterpret_cast<uintptr_t>(y_sl.data<char>());
+                            const auto z_addr = reinterpret_cast<uintptr_t>(z_sl.data<char>());
+                            const auto w_addr = reinterpret_cast<uintptr_t>(w_sl.data<char>());
+                            check_gn(y_byte_off == 4u && (y_addr % 16u) == 4u,
+                                     "y 1D slice must have offset==4B and byte_addr%16==4");
+                            check_gn(z_byte_off == 4u && (z_addr % 16u) == 4u,
+                                     "z 1D slice must have offset==4B and byte_addr%16==4");
+                            check_gn(w_byte_off == 4u && (w_addr % 16u) == 4u,
+                                     "w 1D slice must have offset==4B and byte_addr%16==4");
+                        }
+
+                        Array ref = [&] {
+                            ScopedEnv off("VESPERFORGE_FLASH_GDN_OUT_NORM", "0");
+                            const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+                            auto out = gdn_out_norm::run(y_sl, z_sl, w_sl, 1e-6f, silu);
+                            check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b,
+                                     "ENV=0 must not hit fused gdn_out_norm");
+                            return out;
+                        }();
+                        const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+                        auto got = gdn_out_norm::run(y_sl, z_sl, w_sl, 1e-6f, silu);
+                        check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1,
+                                 "default enabled 4B/8B slice must hit fused gdn_out_norm");
+                        check_gn(memcmp_zero(got, ref), "4B/8B 1D slice memcmp==0");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Cross-head/cross-row special value physical isolation (qNaN, +-Inf, -0.0, subnormals).
+    {
+        ScopedEnv def("VESPERFORGE_FLASH_GDN_OUT_NORM", nullptr);
+        constexpr int seq = 4;
+        constexpr int hv = 8;
+        constexpr int dim = 128;
+        for (bool silu : {false, true}) {
+            for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+                auto y_base = mx::astype(
+                    mx::random::normal({1, seq, hv, dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9931u)),
+                    mx::bfloat16);
+                auto z_base = mx::astype(
+                    mx::random::normal({1, seq, hv, dim}, mx::float32, 0.0f, 3.0f, mx::random::key(9932u)),
+                    mx::bfloat16);
+                auto w = mx::astype(
+                    mx::random::normal({dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9933u)),
+                    w_dtype);
+                auto y_u16 = mx::contiguous(mx::view(y_base, mx::uint16));
+                auto z_u16 = mx::contiguous(mx::view(z_base, mx::uint16));
+                mx::eval(y_u16, z_u16, w);
+                mx::synchronize();
+
+                std::vector<uint16_t> yb(y_u16.data<uint16_t>(), y_u16.data<uint16_t>() + y_u16.size());
+                std::vector<uint16_t> zb(z_u16.data<uint16_t>(), z_u16.data<uint16_t>() + z_u16.size());
+                auto row_off = [](int s, int h) -> size_t {
+                    return (static_cast<size_t>(s) * hv + static_cast<size_t>(h)) * dim;
+                };
+                // Poison row (1, 2) with qNaN, +Inf, -Inf, -0.0, subnormals.
+                const size_t p0 = row_off(1, 2);
+                static constexpr uint16_t kPoison[] = {
+                    0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u, 0x8001u
+                };
+                for (size_t i = 0; i < 6; ++i) {
+                    yb[p0 + i] = kPoison[i];
+                    zb[p0 + i] = kPoison[(i + 1) % 6];
+                }
+                // Row (2, 5): pure -0.0 and subnormals for exact signbit verification.
+                const size_t p1 = row_off(2, 5);
+                for (int i = 0; i < dim; ++i) {
+                    yb[p1 + i] = (i % 2 == 0) ? 0x8000u : 0x0001u;
+                    zb[p1 + i] = (i % 3 == 0) ? 0x8000u : 0x8001u;
+                }
+
+                auto y = mx::view(Array(yb.data(), {1, seq, hv, dim}, mx::uint16), mx::bfloat16);
+                auto z = mx::view(Array(zb.data(), {1, seq, hv, dim}, mx::uint16), mx::bfloat16);
+                auto ref = gdn_out_norm::reference(y, z, w, 1e-6f, silu);
+                const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+                auto got = gdn_out_norm::run(y, z, w, 1e-6f, silu);
+                check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1,
+                         "special values test must hit fused gdn_out_norm");
+
+                auto got_u16 = mx::contiguous(mx::view(got, mx::uint16));
+                auto ref_u16 = mx::contiguous(mx::view(ref, mx::uint16));
+                mx::eval(got_u16, ref_u16);
+                mx::synchronize();
+                const auto* gp = got_u16.data<uint16_t>();
+                const auto* rp = ref_u16.data<uint16_t>();
+                for (int s = 0; s < seq; ++s) {
+                    for (int h = 0; h < hv; ++h) {
+                        const size_t off = row_off(s, h);
+                        if (s == 1 && h == 2) {
+                            // Poisoned row: NaN must remain NaN on both sides.
+                            for (int i = 0; i < dim; ++i) {
+                                const bool g_nan = ((gp[off + i] & 0x7fffu) > 0x7f80u);
+                                const bool r_nan = ((rp[off + i] & 0x7fffu) > 0x7f80u);
+                                check_gn(g_nan == r_nan && (g_nan || gp[off + i] == rp[off + i]),
+                                         "poisoned row NaN/bit parity");
+                            }
+                        } else {
+                            // Neighbor rows & -0.0/subnormal row: exact bit parity including signbit.
+                            check_gn(std::memcmp(gp + off, rp + off, dim * sizeof(uint16_t)) == 0,
+                                     "neighbor/signbit row memcmp==0");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Full gate matrix (seq in {1, 3, 63, 64, 257}, dense_variant in {true, false},
+    //    weight in {bf16, f16, f32}), delta_state DenseQwen wiring, and negative fallbacks.
+    {
+        ScopedEnv def("VESPERFORGE_FLASH_GDN_OUT_NORM", nullptr);
+        for (int seq : {1, 3, 63, 64, 257}) {
+            for (bool silu : {false, true}) {
+                for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+                    auto y = mx::astype(
+                        mx::random::normal({1, seq, 4, 128}, mx::float32, 0.0f, 1.0f,
+                                           mx::random::key(9940u + seq)),
+                        mx::bfloat16);
+                    auto z = mx::astype(
+                        mx::random::normal({1, seq, 4, 128}, mx::float32, 0.0f, 3.0f,
+                                           mx::random::key(9950u + seq)),
+                        mx::bfloat16);
+                    auto w = mx::astype(
+                        mx::random::normal({128}, mx::float32, 0.0f, 1.0f, mx::random::key(9960u)),
+                        w_dtype);
+                    const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+                    auto got = gdn_out_norm::run(y, z, w, 1e-6f, silu);
+                    auto ref = gdn_out_norm::reference(y, z, w, 1e-6f, silu);
+                    check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1,
+                             "seq=" + std::to_string(seq) + " must hit fused gdn_out_norm");
+                    check_gn(memcmp_zero(got, ref),
+                             "seq=" + std::to_string(seq) + " memcmp==0");
+                }
+            }
+        }
+
+        // End-to-end delta_state(..., DeltaVariant::DenseQwen, false) wiring with BF16 and FP32 norm.weight.
+        for (mx::Dtype norm_dtype : {mx::bfloat16, mx::float32}) {
+            constexpr int hv = 32;
+            constexpr int channels = gdn::channels_for(hv);
+            constexpr int value_dim = hv * gdn_head_dim;
+            const std::string pfx = "layer.linear_attn";
+            Weights w;
+            w.tensors.insert_or_assign(
+                pfx + ".conv1d.weight",
+                mx::astype(mx::random::normal({channels, conv_width, 1}, mx::float32, 0.0f, 0.25f,
+                                              mx::random::key(9971u)),
+                           mx::bfloat16));
+            w.tensors.insert_or_assign(
+                pfx + ".A_log",
+                mx::astype(mx::random::normal({hv}, mx::float32, 0.0f, 0.5f, mx::random::key(9972u)),
+                           mx::float32));
+            w.tensors.insert_or_assign(
+                pfx + ".dt_bias",
+                mx::astype(mx::random::normal({hv}, mx::float32, 0.0f, 0.5f, mx::random::key(9973u)),
+                           mx::bfloat16));
+            w.tensors.insert_or_assign(
+                pfx + ".norm.weight",
+                mx::astype(mx::random::normal({gdn_head_dim}, mx::float32, 0.0f, 0.5f,
+                                              mx::random::key(9974u)),
+                           norm_dtype));
+            for (int rows : {1, 7, 64}) {
+                DeltaInputs inp{
+                    mx::astype(mx::random::normal({rows, channels}, mx::float32, 0.0f, 0.5f,
+                                                  mx::random::key(9980u + rows)),
+                               mx::bfloat16),
+                    mx::astype(mx::random::normal({rows, value_dim}, mx::float32, 0.0f, 1.0f,
+                                                  mx::random::key(9990u + rows)),
+                               mx::bfloat16),
+                    mx::astype(mx::random::normal({rows, hv}, mx::float32, 0.0f, 0.5f,
+                                                  mx::random::key(10000u + rows)),
+                               mx::bfloat16),
+                    mx::astype(mx::random::normal({rows, hv}, mx::float32, 0.0f, 1.0f,
+                                                  mx::random::key(10010u + rows)),
+                               mx::bfloat16),
+                };
+                AttentionCache c_ref, c_got;
+                Array ref = [&] {
+                    ScopedEnv off("VESPERFORGE_FLASH_GDN_OUT_NORM", "0");
+                    return delta_state(w, pfx, inp, c_ref, DeltaVariant::DenseQwen, false);
+                }();
+                const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+                Array got = delta_state(w, pfx, inp, c_got, DeltaVariant::DenseQwen, false);
+                check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1,
+                         "delta_state DenseQwen rows=" + std::to_string(rows) + " must hit gdn_out_norm");
+                check_gn(memcmp_zero(got, ref),
+                         "delta_state DenseQwen rows=" + std::to_string(rows) + " memcmp==0");
+            }
+        }
+
+        // Negative guards: ENV=0, CPU device, D!=128, unsupported y dtype.
+        auto y8 = mx::astype(
+            mx::random::normal({1, 8, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(10021u)),
+            mx::bfloat16);
+        auto z8 = mx::astype(
+            mx::random::normal({1, 8, 4, 128}, mx::float32, 0.0f, 2.0f, mx::random::key(10022u)),
+            mx::bfloat16);
+        auto w128 = mx::astype(
+            mx::random::normal({128}, mx::float32, 0.0f, 1.0f, mx::random::key(10023u)),
+            mx::bfloat16);
+        mx::eval(y8, z8, w128);
+        {
+            ScopedEnv off("VESPERFORGE_FLASH_GDN_OUT_NORM", "0");
+            const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+            auto out = gdn_out_norm::run(y8, z8, w128, 1e-6f, true);
+            mx::eval(out);
+            check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b,
+                     "ENV=0 negative guard must have 0 hits");
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+            auto out = gdn_out_norm::run(y8, z8, w128, 1e-6f, true);
+            mx::eval(out);
+            check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b,
+                     "CPU device negative guard must have 0 hits");
+        }
+        {
+            auto y64 = mx::slice(y8, {0, 0, 0, 0}, {1, 8, 4, 64});
+            auto z64 = mx::slice(z8, {0, 0, 0, 0}, {1, 8, 4, 64});
+            auto w64 = mx::slice(w128, {0}, {64});
+            const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+            auto out = gdn_out_norm::run(y64, z64, w64, 1e-6f, true);
+            auto ref = gdn_out_norm::reference(y64, z64, w64, 1e-6f, true);
+            check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b,
+                     "D!=128 negative guard must have 0 hits");
+            check_gn(memcmp_zero(out, ref), "D!=128 fallback memcmp==0");
+        }
+        {
+            auto yf32 = mx::astype(y8, mx::float32);
+            auto zf32 = mx::astype(z8, mx::float32);
+            auto wf32 = mx::astype(w128, mx::float32);
+            const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
+            auto out = gdn_out_norm::run(yf32, zf32, wf32, 1e-6f, true);
+            auto ref = gdn_out_norm::reference(yf32, zf32, wf32, 1e-6f, true);
+            check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b,
+                     "float32 y/z negative guard must have 0 hits");
+            check_gn(memcmp_zero(out, ref), "float32 y/z fallback memcmp==0");
+        }
+    }
+
+    // 5. Memory gate: rows=4096, Hv=48, Dv=128 peak_fused <= peak_ref.
+    {
+        ScopedEnv def("VESPERFORGE_FLASH_GDN_OUT_NORM", nullptr);
+        const mx::Shape shape{1, 4096, 48, 128};
+        auto y = mx::astype(
+            mx::random::normal(shape, mx::float32, 0.0f, 1.0f, mx::random::key(10031u)),
+            mx::bfloat16);
+        auto z = mx::astype(
+            mx::random::normal(shape, mx::float32, 0.0f, 3.0f, mx::random::key(10032u)),
+            mx::bfloat16);
+        auto w = mx::astype(
+            mx::random::normal({128}, mx::float32, 0.0f, 1.0f, mx::random::key(10033u)),
+            mx::bfloat16);
+        mx::eval(y, z, w);
+        mx::synchronize();
+
+        mx::clear_cache();
+        mx::synchronize();
+        mx::reset_peak_memory();
+        {
+            auto ref = gdn_out_norm::reference(y, z, w, 1e-6f, true);
+            mx::eval(ref);
+            mx::synchronize();
+        }
+        const size_t peak_ref = mx::get_peak_memory();
+
+        mx::clear_cache();
+        mx::synchronize();
+        mx::reset_peak_memory();
+        {
+            auto got = gdn_out_norm::run(y, z, w, 1e-6f, true);
+            mx::eval(got);
+            mx::synchronize();
+        }
+        const size_t peak_fused = mx::get_peak_memory();
+        check_gn(peak_fused <= peak_ref,
+                 "peak_fused (" + std::to_string(peak_fused) + ") > peak_ref (" +
+                     std::to_string(peak_ref) + ")");
+    }
+    if (pass) {
+        std::cout << "gdn_out_norm 4B-slice, qNaN/signbit isolation, prewarm, guards, and peak checks passed\n";
+    }
+    return pass;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--qsa-simdgroup") {
         mx::set_default_device(mx::Device::gpu);
         try {
-            return check_qsa_simdgroup() ? 0 : 1;
+            return (check_qsa_simdgroup() && check_gdn_out_norm()) ? 0 : 1;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

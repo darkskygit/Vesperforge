@@ -1508,9 +1508,7 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
         q, k, v, decay_beta[0], decay_beta[1],
         cache.recurrent, rows >= 64 && gdn::tb12_enabled());
     const auto& norm = weights.get(prefix + ".norm.weight");
-    auto out = dense_variant
-        ? gdn_out_norm::reference(result[0], z, norm, eps, true)
-        : gdn_out_norm::run(result[0], z, norm, eps, false);
+    auto out = gdn_out_norm::run(result[0], z, norm, eps, dense_variant);
 
     cache.conv_tail = std::move(next_tail);
     cache.recurrent = std::move(result[1]);
