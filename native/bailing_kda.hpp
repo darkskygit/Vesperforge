@@ -10,6 +10,7 @@
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 
 #include <mlx/mlx.h>
 
@@ -1245,9 +1246,30 @@ inline void validate_kda_fused_inputs(
     }
 }
 
-// QKD-only prework kernel for prefill (T >= 64):
+inline Array bailing_kda_prework_qkd_dims(
+    int seq_len, int num_heads, int head_dim, bool write_conv_state) {
+    std::array<int32_t, 8> dims_arr{};
+    dims_arr[0] = seq_len;
+    dims_arr[1] = num_heads;
+    dims_arr[2] = head_dim;
+    dims_arr[3] = write_conv_state ? 1 : 0;
+    return Array(dims_arr.data(), {8}, mx::int32);
+}
+
+inline Array bailing_kda_prework_qkd_params(
+    float q_scale, float eps, float lower_bound) {
+    std::array<float, 8> params_arr{};
+    params_arr[0] = q_scale;
+    params_arr[1] = eps;
+    params_arr[2] = lower_bound;
+    return Array(params_arr.data(), {8}, mx::float32);
+}
+
+// QKD-only prework kernel for prefill (T >= 64, head_dim == 128):
 // Computes q_out, k_out, decay_out = exp(g_log) once per element, beta, next_cq, and next_ck.
 // Drops v_out materialization so percore recurrence fuses V conv1d + SiLU with zero redundancy.
+// Uses 256 threads (8 SIMD groups per threadgroup), 128-bit coalesced vector loads/stores,
+// {8} device metadata buffers, and a 4 KiB per-threadgroup scratchpad to preserve 0-ULP reduction order.
 inline KdaPreworkQkdResult vf_bailing_kda_prework_qkd_metal(
     const Array& q_raw, const Array& k_raw,
     const Array& f_raw, const Array& b_raw,
@@ -1256,6 +1278,9 @@ inline KdaPreworkQkdResult vf_bailing_kda_prework_qkd_metal(
     const Array& a_log, const Array& dt_bias,
     int num_heads, int head_dim, float q_scale, float eps, float lower_bound,
     bool write_conv_state = true) {
+    if (head_dim != 128) {
+        throw std::invalid_argument("bailing KDA QKD prework requires head_dim == 128");
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_kda_prework_qkd_metal",
         {"q_raw", "k_raw", "f_raw", "b_raw",
@@ -1264,19 +1289,24 @@ inline KdaPreworkQkdResult vf_bailing_kda_prework_qkd_metal(
         {"q_out", "k_out", "decay_out", "beta", "next_cq", "next_ck"},
         R"metal(
         #pragma clang fp contract(off)
+        constexpr uint D = 128u;
         const uint lane = thread_index_in_simdgroup;
-        const uint yh = thread_position_in_grid.y;
-        const uint t = thread_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint yh = threadgroup_position_in_grid.z * 8u + sg;
+        const uint t = threadgroup_position_in_grid.y;
         const uint T_len = uint(dims[0]);
         const uint H = uint(dims[1]);
-        const uint D = uint(dims[2]);
         const uint write_conv = uint(dims[3]);
         if (t >= T_len || yh >= 3u * H) return;
 
-        const uint stream = yh / H;
+        const uint stream = (yh < H) ? 0u : ((yh < 2u * H) ? 1u : 2u);
         const uint h = yh - stream * H;
+        const uint col0 = lane * 4u;
         const size_t P = size_t(H) * size_t(D);
+        const size_t ch0 = size_t(h) * size_t(D) + size_t(col0);
         const size_t th_base = (size_t(t) * size_t(H) + size_t(h)) * size_t(D);
+
+        threadgroup float act_buf[8][128];
 
         if (stream < 2u) {
             const device T* raw = (stream == 0u) ? q_raw : k_raw;
@@ -1285,80 +1315,105 @@ inline KdaPreworkQkdResult vf_bailing_kda_prework_qkd_metal(
             device T* nstate = (stream == 0u) ? next_cq : next_ck;
             device float* dst = (stream == 0u) ? q_out : k_out;
 
-            float act[E];
-            float sumsq = 0.0f;
+            const vec<T, 4> w0 = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + (ch0 + 0u) * size_t(4)));
+            const vec<T, 4> w1 = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + (ch0 + 1u) * size_t(4)));
+            const vec<T, 4> w2 = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + (ch0 + 2u) * size_t(4)));
+            const vec<T, 4> w3 = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + (ch0 + 3u) * size_t(4)));
+
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            float acc2 = 0.0f;
+            float acc3 = 0.0f;
             const bool emit_tail = (write_conv != 0u) && (t + 1u == T_len);
-            for (uint i = 0; i < E; ++i) {
-                const uint col = lane + i * 32u;
-                const size_t ch = size_t(h) * size_t(D) + size_t(col);
-                float acc = 0.0f;
-                for (uint tap = 0; tap < 4u; ++tap) {
-                    const int64_t idx = int64_t(t) + int64_t(tap) - 3;
-                    const T xv = (idx < 0)
-                        ? cstate[size_t(idx + 3) * P + ch]
-                        : raw[size_t(idx) * P + ch];
-                    if (emit_tail && tap > 0u) {
-                        nstate[size_t(tap - 1u) * P + ch] = xv;
-                    }
-                    acc = metal::fma(float(xv), float(cw[ch * size_t(4) + size_t(tap)]), acc);
+            #pragma clang loop unroll(full)
+            for (uint tap = 0u; tap < 4u; ++tap) {
+                const int64_t idx = int64_t(t) + int64_t(tap) - 3;
+                const vec<T, 4> xv = (idx < 0)
+                    ? vec<T, 4>(*(const device packed_vec<T, 4>*)(cstate + size_t(idx + 3) * P + ch0))
+                    : vec<T, 4>(*(const device packed_vec<T, 4>*)(raw + size_t(idx) * P + ch0));
+                if (emit_tail && tap > 0u) {
+                    *(device packed_vec<T, 4>*)(nstate + size_t(tap - 1u) * P + ch0) = packed_vec<T, 4>(xv);
                 }
-                const float silu = acc * vf_bailing_sigmoid_f32(acc);
-                act[i] = silu;
-                sumsq = metal::fma(silu, silu, sumsq);
+                acc0 = metal::fma(float(xv[0]), float(w0[tap]), acc0);
+                acc1 = metal::fma(float(xv[1]), float(w1[tap]), acc1);
+                acc2 = metal::fma(float(xv[2]), float(w2[tap]), acc2);
+                acc3 = metal::fma(float(xv[3]), float(w3[tap]), acc3);
+            }
+
+            const float s0 = acc0 * vf_bailing_sigmoid_f32(acc0);
+            const float s1 = acc1 * vf_bailing_sigmoid_f32(acc1);
+            const float s2 = acc2 * vf_bailing_sigmoid_f32(acc2);
+            const float s3 = acc3 * vf_bailing_sigmoid_f32(acc3);
+
+            act_buf[sg][col0 + 0u] = s0;
+            act_buf[sg][col0 + 1u] = s1;
+            act_buf[sg][col0 + 2u] = s2;
+            act_buf[sg][col0 + 3u] = s3;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float sumsq = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float a = act_buf[sg][lane + i * 32u];
+                sumsq = metal::fma(a, a, sumsq);
             }
             const float inv = metal::precise::rsqrt(simd_sum(sumsq) + params[1]);
             const float sc = (stream == 0u) ? params[0] : 1.0f;
-            for (uint i = 0; i < E; ++i) {
-                const uint col = lane + i * 32u;
-                dst[th_base + size_t(col)] = (act[i] * inv) * sc;
-            }
+            const float4 out4 = float4(
+                (s0 * inv) * sc,
+                (s1 * inv) * sc,
+                (s2 * inv) * sc,
+                (s3 * inv) * sc);
+            *(device packed_float4*)(dst + th_base + size_t(col0)) = packed_float4(out4);
         } else {
             const float slope = metal::precise::exp(a_log[h]);
             const float lb = params[2];
-            for (uint i = 0; i < E; ++i) {
-                const uint col = lane + i * 32u;
-                const size_t ch = size_t(h) * size_t(D) + size_t(col);
-                const float shifted = float(f_raw[size_t(t) * P + ch]) + dt_bias[ch];
-                const float g_val = lb * vf_bailing_sigmoid_f32(slope * shifted);
-                decay_out[th_base + size_t(col)] = metal::precise::exp(g_val);
-            }
+            const vec<T, 4> fv = vec<T, 4>(*(const device packed_vec<T, 4>*)(f_raw + size_t(t) * P + ch0));
+            const float4 db = float4(*(const device packed_float4*)(dt_bias + ch0));
+            const float4 out4 = float4(
+                metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[0]) + db[0]))),
+                metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[1]) + db[1]))),
+                metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[2]) + db[2]))),
+                metal::precise::exp(lb * vf_bailing_sigmoid_f32(slope * (float(fv[3]) + db[3]))));
+            *(device packed_float4*)(decay_out + th_base + size_t(col0)) = packed_float4(out4);
             if (lane == 0u) {
                 beta[size_t(t) * size_t(H) + size_t(h)] =
                     vf_bailing_sigmoid_f32(float(b_raw[size_t(t) * size_t(H) + size_t(h)]));
             }
         }
         )metal",
-        bailing_sigmoid_source, true);
+        bailing_sigmoid_source, false);
 
     const int seq_len = q_raw.shape(0);
     const int proj_dim = num_heads * head_dim;
-    const int elems = head_dim / 32;
 
-    auto to_bf16 = [](const Array& a) {
-        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    auto ensure_bf16_contig = [](const Array& a) {
+        Array b = (a.dtype() == mx::bfloat16) ? a : mx::astype(a, mx::bfloat16);
+        return vf::is_known_row_contiguous(b) ? b : mx::contiguous(b);
     };
-    auto to_f32 = [](const Array& a) {
-        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    auto ensure_f32_contig = [](const Array& a) {
+        Array b = (a.dtype() == mx::float32) ? a : mx::astype(a, mx::float32);
+        return vf::is_known_row_contiguous(b) ? b : mx::contiguous(b);
     };
 
-    const std::array<int32_t, 4> dims_arr = {
-        seq_len, num_heads, head_dim, write_conv_state ? 1 : 0};
-    const std::array<float, 3> params_arr = {q_scale, eps, lower_bound};
-    Array dims(dims_arr.data(), {4}, mx::int32);
-    Array params(params_arr.data(), {3}, mx::float32);
+    Array dims = bailing_kda_prework_qkd_dims(seq_len, num_heads, head_dim, write_conv_state);
+    Array params = bailing_kda_prework_qkd_params(q_scale, eps, lower_bound);
 
     const mx::Shape qkd_shape{seq_len, num_heads, head_dim};
     const mx::Shape beta_shape{seq_len, num_heads};
     const mx::Shape conv_shape = write_conv_state ? mx::Shape{3, proj_dim} : mx::Shape{1};
+    const int gy = (3 * num_heads + 7) / 8;
 
     auto outs = kernel(
-        {to_bf16(q_raw), to_bf16(k_raw), to_bf16(f_raw), to_bf16(b_raw),
-         to_bf16(conv_q), to_bf16(conv_k), to_bf16(w_q), to_bf16(w_k),
-         to_f32(a_log), to_f32(dt_bias), dims, params},
+        {ensure_bf16_contig(q_raw), ensure_bf16_contig(k_raw),
+         ensure_bf16_contig(f_raw), ensure_bf16_contig(b_raw),
+         ensure_bf16_contig(conv_q), ensure_bf16_contig(conv_k),
+         ensure_bf16_contig(w_q), ensure_bf16_contig(w_k),
+         ensure_f32_contig(a_log), ensure_f32_contig(dt_bias), dims, params},
         {qkd_shape, qkd_shape, qkd_shape, beta_shape, conv_shape, conv_shape},
         {mx::float32, mx::float32, mx::float32, mx::float32, mx::bfloat16, mx::bfloat16},
-        {32, 3 * num_heads, seq_len}, {32, 4, 1},
-        {{"T", mx::bfloat16}, {"E", elems}}, std::nullopt, false, {});
+        {256, seq_len, gy}, {256, 1, 1},
+        {{"T", mx::bfloat16}}, std::nullopt, false, {});
     return {outs[0], outs[1], outs[2], outs[3], outs[4], outs[5]};
 }
 

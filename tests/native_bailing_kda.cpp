@@ -1914,6 +1914,299 @@ void test_ragged_cohort_verify_commit_zero_ulp_and_guards() {
     std::cout << "PASS test_ragged_cohort_verify_commit_zero_ulp_and_guards\n";
 }
 
+void test_prework_qkd_vec4_and_mechanics() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    std::mt19937 rng(9701);
+
+    constexpr int d = 128;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(d));
+    constexpr float eps = 1e-6f;
+    constexpr float lb = -5.0f;
+
+    // 1. Device-buffer homogeneity: dims and params metadata buffers and all kernel input slots >= 8 elements.
+    {
+        bool dev_buf_ok = true;
+        for (bool wc : {true, false}) {
+            dev_buf_ok = dev_buf_ok && (bailing_kda_prework_qkd_dims(64, 64, d, wc).size() >= 8u);
+        }
+        dev_buf_ok = dev_buf_ok && (bailing_kda_prework_qkd_params(q_scale, eps, lb).size() >= 8u);
+        check(dev_buf_ok, "prework_qkd dims and params device buffers must have size >= 8");
+
+        bool threw_bad_dim = false;
+        try {
+            Array z = mx::zeros({4, 64 * 64}, mx::bfloat16);
+            Array zb = mx::zeros({4, 64}, mx::bfloat16);
+            Array zc = mx::zeros({3, 64 * 64}, mx::bfloat16);
+            Array zw = mx::zeros({64 * 64, 4}, mx::bfloat16);
+            Array za = mx::zeros({64}, mx::float32);
+            Array zd = mx::zeros({64 * 64}, mx::float32);
+            (void)vf_bailing_kda_prework_qkd_metal(
+                z, z, z, zb, zc, zc, zw, zw, za, zd, 64, 64, q_scale, eps, lb, true);
+        } catch (const std::invalid_argument&) {
+            threw_bad_dim = true;
+        }
+        check(threw_bad_dim, "prework_qkd must reject head_dim != 128");
+    }
+
+    // 2. 1D 4-byte offset slice (offset == 4u && offset % 16 == 4) parity vs aligned and stock prework.
+    auto shift_bf16 = [](const Array& src) {
+        const int n = static_cast<int>(src.size());
+        Array pad = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(src, {n})}, 0);
+        mx::eval(pad);
+        return mx::reshape(mx::slice(pad, {2}, {2 + n}), src.shape());
+    };
+    auto shift_f32 = [](const Array& src) {
+        const int n = static_cast<int>(src.size());
+        Array pad = mx::concatenate({mx::zeros({1}, mx::float32), mx::reshape(src, {n})}, 0);
+        mx::eval(pad);
+        return mx::reshape(mx::slice(pad, {1}, {1 + n}), src.shape());
+    };
+    auto is_4b = [](const Array& a) {
+        return a.offset() == 4u && (a.offset() % 16u) == 4u;
+    };
+
+    for (const auto& [h, t] : std::vector<std::pair<int, int>>{{10, 65}, {64, 77}}) {
+        const int p = h * d;
+        Array q_raw = rand_bf16({t, p}, rng, 0.35f);
+        Array k_raw = rand_bf16({t, p}, rng, 0.35f);
+        Array v_raw = rand_bf16({t, p}, rng, 0.35f);
+        Array f_raw = rand_bf16({t, p}, rng, 0.45f);
+        Array b_raw = rand_bf16({t, h}, rng, 0.45f);
+        Array conv_q = rand_bf16({3, p}, rng, 0.3f);
+        Array conv_k = rand_bf16({3, p}, rng, 0.3f);
+        Array conv_v = rand_bf16({3, p}, rng, 0.3f);
+        Array w_q = rand_bf16({p, 4}, rng, 0.3f);
+        Array w_k = rand_bf16({p, 4}, rng, 0.3f);
+        Array w_v = rand_bf16({p, 4}, rng, 0.3f);
+        Array a_log = rand_f32({h}, rng, 0.3f);
+        Array dt_bias = rand_f32({p}, rng, 0.3f);
+        mx::eval({q_raw, k_raw, v_raw, f_raw, b_raw,
+                  conv_q, conv_k, conv_v, w_q, w_k, w_v, a_log, dt_bias});
+
+        check(q_raw.size() >= 8u && k_raw.size() >= 8u && f_raw.size() >= 8u &&
+                  b_raw.size() >= 8u && conv_q.size() >= 8u && conv_k.size() >= 8u &&
+                  w_q.size() >= 8u && w_k.size() >= 8u && a_log.size() >= 8u && dt_bias.size() >= 8u,
+              "prework_qkd all tensor input slots must have size >= 8");
+
+        Array q_off = shift_bf16(q_raw);
+        Array k_off = shift_bf16(k_raw);
+        Array f_off = shift_bf16(f_raw);
+        Array b_off = shift_bf16(b_raw);
+        Array cq_off = shift_bf16(conv_q);
+        Array ck_off = shift_bf16(conv_k);
+        Array wq_off = shift_bf16(w_q);
+        Array wk_off = shift_bf16(w_k);
+        Array al_off = shift_f32(a_log);
+        Array dt_off = shift_f32(dt_bias);
+        mx::eval({q_off, k_off, f_off, b_off, cq_off, ck_off, wq_off, wk_off, al_off, dt_off});
+
+        check(is_4b(q_off) && is_4b(k_off) && is_4b(f_off) && is_4b(b_off) &&
+                  is_4b(cq_off) && is_4b(ck_off) && is_4b(wq_off) && is_4b(wk_off) &&
+                  is_4b(al_off) && is_4b(dt_off),
+              "prework_qkd 1D 4-byte sliced views must preserve offset == 4 && offset % 16 == 4");
+
+        for (bool wc : {true, false}) {
+            auto r_ref = vf_bailing_kda_prework_qkd_metal(
+                q_raw, k_raw, f_raw, b_raw, conv_q, conv_k, w_q, w_k,
+                a_log, dt_bias, h, d, q_scale, eps, lb, wc);
+            auto r_off = vf_bailing_kda_prework_qkd_metal(
+                q_off, k_off, f_off, b_off, cq_off, ck_off, wq_off, wk_off,
+                al_off, dt_off, h, d, q_scale, eps, lb, wc);
+            auto r_stock = vf_bailing_kda_prework_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, conv_q, conv_k, conv_v,
+                w_q, w_k, w_v, a_log, dt_bias, h, d, q_scale, eps, lb, wc);
+
+            check(bits_equal(r_ref.q_h, r_off.q_h) &&
+                      bits_equal(r_ref.k_h, r_off.k_h) &&
+                      bits_equal(r_ref.decay, r_off.decay) &&
+                      bits_equal(r_ref.beta, r_off.beta),
+                  "prework_qkd 4-byte offset view must match aligned at 0 ULP");
+            check(bits_equal(r_ref.q_h, r_stock.q_h) &&
+                      bits_equal(r_ref.k_h, r_stock.k_h) &&
+                      bits_equal(r_ref.beta, r_stock.beta),
+                  "prework_qkd q/k/beta must match stock prework at 0 ULP");
+            check(max_abs_diff(r_ref.decay, mx::exp(r_stock.g_log)) <= 1e-6f,
+                  "prework_qkd decay must match exp(stock g_log)");
+            if (wc) {
+                check(bits_equal(r_ref.next_cq, r_off.next_cq) &&
+                          bits_equal(r_ref.next_ck, r_off.next_ck) &&
+                          bits_equal(r_ref.next_cq, r_stock.next_cq) &&
+                          bits_equal(r_ref.next_ck, r_stock.next_ck),
+                      "prework_qkd next_cq/next_ck must match aligned and stock at 0 ULP");
+            }
+        }
+    }
+
+    // 3. Cross-row and cross-head qNaN / +Inf / -Inf / -0.0f isolation.
+    {
+        constexpr int h = 64;
+        constexpr int t = 64;
+        constexpr int p = h * d;
+        Array q_clean = rand_bf16({t, p}, rng, 0.3f);
+        Array k_clean = rand_bf16({t, p}, rng, 0.3f);
+        Array f_clean = rand_bf16({t, p}, rng, 0.3f);
+        Array b_clean = rand_bf16({t, h}, rng, 0.3f);
+        Array conv_q = rand_bf16({3, p}, rng, 0.25f);
+        Array conv_k = rand_bf16({3, p}, rng, 0.25f);
+        Array w_q = rand_bf16({p, 4}, rng, 0.25f);
+        Array w_k = rand_bf16({p, 4}, rng, 0.25f);
+        Array a_log = rand_f32({h}, rng, 0.2f);
+        Array dt_bias = rand_f32({p}, rng, 0.2f);
+        mx::eval({q_clean, k_clean, f_clean, b_clean, conv_q, conv_k, w_q, w_k, a_log, dt_bias});
+
+        auto copy_bf16_bits = [](const Array& a) {
+            Array u = mx::contiguous(mx::view(a, mx::uint16));
+            mx::eval(u);
+            const uint16_t* ptr = u.data<uint16_t>();
+            return std::vector<uint16_t>(ptr, ptr + u.size());
+        };
+        std::vector<uint16_t> qb = copy_bf16_bits(q_clean);
+        std::vector<uint16_t> kb = copy_bf16_bits(k_clean);
+        std::vector<uint16_t> fb = copy_bf16_bits(f_clean);
+        std::vector<uint16_t> bb = copy_bf16_bits(b_clean);
+
+        constexpr uint16_t bf16_qnan = 0x7fc0u;
+        constexpr uint16_t bf16_pinf = 0x7f80u;
+        constexpr uint16_t bf16_ninf = 0xff80u;
+        constexpr uint16_t bf16_nzero = 0x8000u;
+        constexpr int poison_row = 10;
+        const std::array<uint16_t, 4> specials = {bf16_qnan, bf16_pinf, bf16_ninf, bf16_nzero};
+        for (int head = 0; head < 4; ++head) {
+            const uint16_t pat = specials[static_cast<size_t>(head)];
+            for (int col = 0; col < d; ++col) {
+                const size_t idx = static_cast<size_t>(poison_row) * p + static_cast<size_t>(head) * d + col;
+                qb[idx] = pat;
+                kb[idx] = pat;
+                fb[idx] = pat;
+            }
+            bb[static_cast<size_t>(poison_row) * h + head] = pat;
+        }
+
+        Array q_sp = mx::view(Array(qb.data(), {t, p}, mx::uint16), mx::bfloat16);
+        Array k_sp = mx::view(Array(kb.data(), {t, p}, mx::uint16), mx::bfloat16);
+        Array f_sp = mx::view(Array(fb.data(), {t, p}, mx::uint16), mx::bfloat16);
+        Array b_sp = mx::view(Array(bb.data(), {t, h}, mx::uint16), mx::bfloat16);
+
+        auto r_clean = vf_bailing_kda_prework_qkd_metal(
+            q_clean, k_clean, f_clean, b_clean, conv_q, conv_k, w_q, w_k,
+            a_log, dt_bias, h, d, q_scale, eps, lb, true);
+        auto r_sp = vf_bailing_kda_prework_qkd_metal(
+            q_sp, k_sp, f_sp, b_sp, conv_q, conv_k, w_q, w_k,
+            a_log, dt_bias, h, d, q_scale, eps, lb, true);
+
+        // Cross-head isolation: heads [4, 64) across all rows must be finite and 0-ULP vs clean.
+        auto slice_clean_heads = [](const Array& a) {
+            return mx::slice(a, {0, 4, 0}, {t, h, d});
+        };
+        check(all_finite(slice_clean_heads(r_sp.q_h)) &&
+                  all_finite(slice_clean_heads(r_sp.k_h)) &&
+                  all_finite(slice_clean_heads(r_sp.decay)) &&
+                  all_finite(mx::slice(r_sp.beta, {0, 4}, {t, h})),
+              "prework_qkd clean sibling heads must stay finite under poisoned heads 0..3");
+        check(bits_equal(slice_clean_heads(r_sp.q_h), slice_clean_heads(r_clean.q_h)) &&
+                  bits_equal(slice_clean_heads(r_sp.k_h), slice_clean_heads(r_clean.k_h)) &&
+                  bits_equal(slice_clean_heads(r_sp.decay), slice_clean_heads(r_clean.decay)) &&
+                  bits_equal(mx::slice(r_sp.beta, {0, 4}, {t, h}),
+                             mx::slice(r_clean.beta, {0, 4}, {t, h})),
+              "prework_qkd clean sibling heads must match clean reference at 0 ULP");
+
+        // Cross-row isolation within poisoned heads [0, 3): rows [0, 10) and [14, 64) are outside K=4 window.
+        for (const auto& [r0, r1] : std::vector<std::pair<int, int>>{{0, poison_row}, {poison_row + 4, t}}) {
+            auto sl = [&](const Array& a) { return mx::slice(a, {r0, 0, 0}, {r1, 3, d}); };
+            check(all_finite(sl(r_sp.q_h)) && all_finite(sl(r_sp.k_h)) &&
+                      all_finite(sl(r_sp.decay)) &&
+                      all_finite(mx::slice(r_sp.beta, {r0, 0}, {r1, 3})),
+                  "prework_qkd non-overlapping rows in poisoned heads must stay finite");
+            check(bits_equal(sl(r_sp.q_h), sl(r_clean.q_h)) &&
+                      bits_equal(sl(r_sp.k_h), sl(r_clean.k_h)) &&
+                      bits_equal(sl(r_sp.decay), sl(r_clean.decay)) &&
+                      bits_equal(mx::slice(r_sp.beta, {r0, 0}, {r1, 3}),
+                                 mx::slice(r_clean.beta, {r0, 0}, {r1, 3})),
+                  "prework_qkd non-overlapping rows in poisoned heads must match clean at 0 ULP");
+        }
+        // Tail conv states [61, 64) must be finite and 0-ULP across all 64 heads.
+        check(all_finite(r_sp.next_cq) && all_finite(r_sp.next_ck) &&
+                  bits_equal(r_sp.next_cq, r_clean.next_cq) &&
+                  bits_equal(r_sp.next_ck, r_clean.next_ck),
+              "prework_qkd tail conv states must be isolated from row-10 poison at 0 ULP");
+    }
+
+    // 4. ENV=0, CPU fallback, and prewarm/probe dispatch counter isolation.
+    {
+        constexpr int h = 64;
+        constexpr int t = 64;
+        constexpr int p = h * d;
+        Array q_raw = rand_bf16({t, p}, rng, 0.25f);
+        Array k_raw = rand_bf16({t, p}, rng, 0.25f);
+        Array v_raw = rand_bf16({t, p}, rng, 0.25f);
+        Array f_raw = rand_bf16({t, p}, rng, 0.25f);
+        Array g_raw = rand_bf16({t, p}, rng, 0.25f);
+        Array b_raw = rand_bf16({t, h}, rng, 0.25f);
+        Array conv_q = rand_bf16({3, p}, rng, 0.2f);
+        Array conv_k = rand_bf16({3, p}, rng, 0.2f);
+        Array conv_v = rand_bf16({3, p}, rng, 0.2f);
+        Array w_q = rand_bf16({p, 4}, rng, 0.2f);
+        Array w_k = rand_bf16({p, 4}, rng, 0.2f);
+        Array w_v = rand_bf16({p, 4}, rng, 0.2f);
+        Array a_log = rand_f32({h}, rng, 0.2f);
+        Array dt_bias = rand_f32({p}, rng, 0.2f);
+        Array o_norm = rand_bf16({d}, rng, 1.0f);
+        Array state_in = rand_f32({h, d, d}, rng, 0.1f);
+        mx::eval({q_raw, k_raw, v_raw, f_raw, g_raw, b_raw,
+                  conv_q, conv_k, conv_v, w_q, w_k, w_v,
+                  a_log, dt_bias, o_norm, state_in});
+
+        // Probe/prewarm calls must not perturb dispatch counters.
+        const uint64_t qkd_before = kda_qkd_vfuse_dispatch_count();
+        const uint64_t epi_before = kda_percore_v_epilogue_dispatch_count();
+        const uint64_t stk_before = kda_stock_fused_dispatch_count();
+        check(kda_qkd_vfuse_probe_once(128) && kda_qkd_vfuse_epilogue_probe_once(),
+              "prework_qkd runtime parity probes must succeed");
+        check(kda_qkd_vfuse_dispatch_count() == qkd_before &&
+                  kda_percore_v_epilogue_dispatch_count() == epi_before &&
+                  kda_stock_fused_dispatch_count() == stk_before,
+              "prework_qkd prewarm/parity probes must preserve dispatch counters");
+
+        // VESPERFORGE_BAILING_KDA_FUSED=0 disables fused Metal dispatch.
+        {
+            ScopedEnvVar disable_fused("VESPERFORGE_BAILING_KDA_FUSED", "0");
+            const uint64_t q0 = kda_qkd_vfuse_dispatch_count();
+            const uint64_t e0 = kda_percore_v_epilogue_dispatch_count();
+            auto res = vf_bailing_kda_fused_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                conv_q, conv_k, conv_v, w_q, w_k, w_v,
+                a_log, dt_bias, o_norm, state_in,
+                h, d, q_scale, eps, lb, true, true, true);
+            mx::eval({res.gated, res.state_out});
+            check(all_finite(res.gated) && all_finite(res.state_out),
+                  "VESPERFORGE_BAILING_KDA_FUSED=0 output must be finite");
+            check(kda_qkd_vfuse_dispatch_count() == q0 &&
+                      kda_percore_v_epilogue_dispatch_count() == e0,
+                  "VESPERFORGE_BAILING_KDA_FUSED=0 must not dispatch QKD percore_v kernels");
+        }
+
+        // CPU default device fallback must not dispatch Metal QKD kernels.
+        {
+            ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+            const uint64_t q0 = kda_qkd_vfuse_dispatch_count();
+            const uint64_t e0 = kda_percore_v_epilogue_dispatch_count();
+            auto res = vf_bailing_kda_fused_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                conv_q, conv_k, conv_v, w_q, w_k, w_v,
+                a_log, dt_bias, o_norm, state_in,
+                h, d, q_scale, eps, lb, true, true, true);
+            mx::eval({res.gated, res.state_out});
+            check(all_finite(res.gated) && all_finite(res.state_out),
+                  "CPU fallback fused_gated_metal output must be finite");
+            check(kda_qkd_vfuse_dispatch_count() == q0 &&
+                      kda_percore_v_epilogue_dispatch_count() == e0,
+                  "CPU fallback must not dispatch Metal QKD kernels");
+        }
+    }
+
+    std::cout << "PASS test_prework_qkd_vec4_and_mechanics\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1926,6 +2219,7 @@ int main() {
     test_kda_isolated_special_values();
     test_cohort_commit_zero_ulp_and_controls();
     test_ragged_cohort_verify_commit_zero_ulp_and_guards();
+    test_prework_qkd_vec4_and_mechanics();
     run_microbenchmarks();
     std::cout << "ALL native_bailing_kda TESTS PASSED\n";
     return 0;
