@@ -1242,8 +1242,10 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         return mask ? oqh::fwht(x, *mask) : x;
     };
     const Array x_gate = rotation ? rotate_input(rotation->gate) : x;
-    const Array x_up = !rotation ? x : rotation->up == rotation->gate ? x_gate : rotate_input(rotation->up);
     const bool shared_input = !rotation || rotation->up == rotation->gate;
+    const std::optional<Array> separate_up = shared_input ? std::nullopt
+                                                         : std::optional{rotate_input(rotation->up)};
+    const Array& x_up = separate_up ? *separate_up : x_gate;
 
     const auto shared = prefix + ".shared_expert";
     const bool fuse_shared = !w.has_fast_mlp(shared);
@@ -1300,8 +1302,14 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         if (auto plan = flash_decode_moe::make_routed_plan(w, prefix);
             plan && plan->hidden == hidden && plan->experts == experts &&
             flash_decode_moe::union_qualified(*plan, k, rows, union_decode)) {
-            return add_shared(flash_decode_moe::affine_union_moe(
-                *plan, x_gate, x_up, selected, scores, rotation ? rotation->down.get() : nullptr));
+            auto down = flash_decode_moe::affine_union_down(
+                *plan, x_gate, x_up, selected, rotation ? rotation->down.get() : nullptr);
+            auto [shared_down, selector] = compute_shared();
+            if (flash_moe_epilogue::shared_requested() && shared_down.dtype() == mx::bfloat16 &&
+                selector.dtype() == mx::bfloat16 && selector.size() >= 8) {
+                return flash_decode_moe::combine_unsorted_add_shared(down, scores, shared_down, selector);
+            }
+            return flash_decode_moe::combine_unsorted(down, scores) + mx::sigmoid(selector) * shared_down;
         }
     }
 
@@ -8122,25 +8130,40 @@ void prewarm_flash_union_moe(const Model& model) {
         return;
     }
     const RestoreWarmupCounters restore(union_moe::ds::w2_union_calls, union_moe::ds::w2_compact_calls);
-    std::set<std::tuple<int, int, int, int, int>> warmed;
+    std::set<std::tuple<int, int, int, int, bool, int>> warmed;
     const int k = model.top_k;
     for (const auto& layer : model.layers) {
-        const auto plan = union_moe::make_routed_plan(model.weights, layer.prefix + ".mlp");
+        const auto prefix = layer.prefix + ".mlp";
+        const auto plan = union_moe::make_routed_plan(model.weights, prefix);
         if (!plan) continue;
-        for (const int rows : {2, 4, 8, 16, 32, 64, 128, 192}) {
-            if (!union_moe::union_qualified(*plan, k, rows, false) &&
-                !union_moe::union_qualified(*plan, k, rows, true)) {
+        const auto* rotation = model.weights.rotation(prefix + ".switch_mlp");
+        const bool same_input = !rotation || rotation->gate == rotation->up;
+        for (const auto& route : union_moe::union_routes) {
+            if (route.hidden != plan->hidden || route.group != plan->gu_group ||
+                route.gate_bits != plan->gu_bits || route.down_bits != plan->down_bits ||
+                !union_moe::union_qualified(*plan, k, route.first_row, route.decode)) {
                 continue;
             }
-            const int rows_key = rows <= union_moe::ds::kSmallMaxRows ? rows : 0;
-            if (!warmed.emplace(plan->hidden, plan->gu_group, plan->gu_bits, plan->down_bits,
-                                rows_key).second) {
-                continue;
+            const int last = std::min(route.last_row,
+                                      std::max(route.first_row, union_moe::ds::kSmallMaxRows + 1));
+            for (int rows = route.first_row; rows <= last; ++rows) {
+                const int rows_key = rows <= union_moe::ds::kSmallMaxRows ? rows : 0;
+                if (!warmed.emplace(plan->hidden, plan->gu_group, plan->gu_bits, plan->down_bits,
+                                    same_input, rows_key).second) {
+                    continue;
+                }
+                const auto x = mx::zeros({rows, plan->hidden}, mx::bfloat16);
+                const auto up = x;
+                const auto ids = mx::zeros({rows, k}, mx::uint32);
+                const auto scores = mx::zeros({rows, k}, mx::bfloat16);
+                const auto down = union_moe::affine_union_down(*plan, x, same_input ? x : up, ids, nullptr);
+                mx::eval(union_moe::combine_unsorted(down, scores));
+                if (rows >= 8 && flash_moe_epilogue::shared_requested()) {
+                    const auto shared = mx::zeros({rows, plan->hidden}, mx::bfloat16);
+                    const auto selector = mx::zeros({rows, 1}, mx::bfloat16);
+                    mx::eval(union_moe::combine_unsorted_add_shared(down, scores, shared, selector));
+                }
             }
-            const auto x = mx::zeros({rows, plan->hidden}, mx::bfloat16);
-            const auto ids = mx::zeros({rows, k}, mx::uint32);
-            const auto scores = mx::zeros({rows, k}, mx::bfloat16);
-            mx::eval(union_moe::affine_union_moe(*plan, x, x, ids, scores, nullptr));
         }
     }
 }

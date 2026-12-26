@@ -38,7 +38,7 @@ moe::Projection make_projection(std::mt19937& rng, int k, int n, int bits, int g
         packed_shape.insert(packed_shape.begin(), experts);
         meta_shape.insert(meta_shape.begin(), experts);
     }
-    std::vector<uint32_t> packed((experts > 0 ? experts : 1) * n * k * bits / 32);
+    std::vector<uint32_t> packed(size_t(experts > 0 ? experts : 1) * n * k * bits / 32);
     std::vector<float> scales((experts > 0 ? experts : 1) * n * k / group);
     std::vector<float> biases(scales.size());
     for (auto& value : packed) {
@@ -422,8 +422,9 @@ int check_union_moe() {
         std::vector<uint32_t> signs(hidden / 32, 0x531dce0fu);
         vf::oqh::Topology masks;
         masks.add("model.mlp.switch_mlp.gate_proj", 64, hidden, signs.data(), signs.size());
-        masks.add("model.mlp.switch_mlp.up_proj", 64, hidden, signs.data(), signs.size());
         masks.add("model.mlp.switch_mlp.down_proj", 64, inner, signs.data(), inner / 32);
+        signs[0] ^= 0x01340004u;
+        masks.add("model.mlp.switch_mlp.up_proj", 64, hidden, signs.data(), signs.size());
         const auto* rotation = masks.find("model.mlp.switch_mlp");
         for (const int rows : {3, 12, 18, 36, 97}) {
             const auto finite = fixture::normal({rows, hidden}, rows + 1100, 0.4f);
@@ -456,8 +457,10 @@ int check_union_moe() {
             for (const auto* rot : {static_cast<const vf::oqh::Bank*>(nullptr), rotation}) {
                 const auto run = [&](const Array& x) {
                     auto g = rot ? vf::oqh::fwht(x, *rot->gate) : x;
-                    auto u = rot ? vf::oqh::fwht(x, *rot->up) : x;
-                    return moe::affine_union_moe(plan, g, u, ids, scores, rot ? rot->down.get() : nullptr);
+                    const auto up = rot ? vf::oqh::fwht(x, *rot->up) : x;
+                    const auto down = moe::affine_union_down(plan, g, rot ? up : g, ids,
+                                                            rot ? rot->down.get() : nullptr);
+                    return moe::combine_unsorted(down, scores);
                 };
                 const auto g = rot ? vf::oqh::fwht(input, *rot->gate) : input;
                 const auto u = rot ? vf::oqh::fwht(input, *rot->up) : input;
@@ -480,6 +483,59 @@ int check_union_moe() {
         }
     }
     std::cout << "union offset, formats, rotation, odd rows and poison failures: " << fixture::failures << '\n';
+    return fixture::failures != 0;
+}
+
+int check_unsorted_combine() {
+    const auto offset = [](const Array& v) {
+        const auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(v)});
+        mx::eval(flat);
+        const auto view = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(flat.size())}), v.shape());
+        mx::eval(view);
+        CHECK(view.size() >= 8 && reinterpret_cast<uintptr_t>(view.data<void>()) % 16 == 4,
+              "combine input must be a 4-byte-offset device view");
+        return view;
+    };
+    constexpr int rows = 13;
+    for (const auto& [hidden, k] : {std::pair{2048, 8}, std::pair{2560, 10}}) {
+        const auto down = offset(fixture::normal({rows, k, hidden}, 460, 0.8f));
+        const auto scores = offset(mx::abs(fixture::normal({rows, k}, 461, 0.6f)) +
+                                   mx::full({rows, k}, 0.125f, mx::bfloat16));
+        const auto shared = offset(fixture::normal({rows, hidden}, 462, 0.5f));
+        const auto selector = offset(fixture::normal({rows, 1}, 463, 3.0f));
+        const auto expected = mx::sum(down * mx::expand_dims(scores, -1), -2);
+        const auto expected_shared = expected + mx::sigmoid(selector) * shared;
+        CHECK(comparison(moe::combine_unsorted(down, scores), expected) == 0,
+              "unsorted combine H=%d must match the stock reduction bitwise", hidden);
+        CHECK(comparison(moe::combine_unsorted_add_shared(down, scores, shared, selector),
+                         expected_shared) == 0,
+              "unsorted shared combine H=%d must match the stock graph bitwise", hidden);
+
+        const float values[] = {std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity()};
+        auto poisoned = down;
+        for (int row = 0; row < 3; ++row) {
+            poisoned = mx::slice_update(poisoned, mx::full({1, 1, hidden}, values[row], mx::bfloat16),
+                                        {row, 0, 0}, {row + 1, 1, hidden});
+        }
+        poisoned = offset(poisoned);
+        for (bool add_shared : {false, true}) {
+            const auto actual = add_shared ? moe::combine_unsorted_add_shared(poisoned, scores, shared, selector)
+                                           : moe::combine_unsorted(poisoned, scores);
+            const auto& finite = add_shared ? expected_shared : expected;
+            CHECK(mx::all(mx::isnan(mx::slice(actual, {0, 0}, {1, hidden}))).item<bool>(),
+                  "combine must retain the NaN row");
+            for (int row = 1; row < 3; ++row) {
+                const auto expected_inf = mx::full({1, hidden}, values[row], mx::bfloat16);
+                CHECK(comparison(mx::slice(actual, {row, 0}, {row + 1, hidden}), expected_inf) == 0,
+                      "combine must retain the signed infinity row");
+            }
+            CHECK(comparison(mx::slice(actual, {3, 0}, {rows, hidden}),
+                             mx::slice(finite, {3, 0}, {rows, hidden})) == 0,
+                  "combine poison must stay within its row");
+        }
+    }
     return fixture::failures != 0;
 }
 
@@ -550,7 +606,7 @@ int check_union_dispatch() {
         decode_context.phase = vf::precision::Phase::decode;
         const vf::precision::Scope decode_route(decode_context);
         moe::State decode;
-        const auto verify = fixture::normal({32, hidden}, 214, 0.4f);
+        const auto verify = fixture::normal({48, hidden}, 214, 0.4f);
         setenv(flag, "1", 1);
         const auto fused = vf::moe(model, prefix, verify, &decode, true);
         mx::eval(fused);
@@ -582,8 +638,9 @@ int main(int argc, char** argv) {
         const int low_bit = check_low_bit_decode();
         const int union_moe = check_union_moe();
         const int union_dispatch = check_union_dispatch();
+        const int unsorted_combine = check_unsorted_combine();
         return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
-               union_moe || union_dispatch;
+               union_moe || union_dispatch || unsorted_combine;
     }
     return 0;
 }

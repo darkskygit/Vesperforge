@@ -895,7 +895,8 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
                   std::nullopt, false, {})[0];
 }
 
-// Each row width must win in both measurement orders at bitwise parity and unchanged peak memory.
+// Bands span representative widths that win in both measurement orders at bitwise parity
+// and no peak memory increase. A failed sample splits a band.
 // VESPERFORGE_FLASH_UNION_MOE=0 keeps the stock routed MoE.
 struct UnionRoute {
     int hidden;
@@ -903,21 +904,55 @@ struct UnionRoute {
     int gate_bits;
     int down_bits;
     bool decode;
-    std::array<int, 6> widths;
+    int first_row;
+    int last_row;
 };
 
 inline constexpr UnionRoute union_routes[] = {
-    {2560, 64, 2, 2, false, {2, 4, 8, 16, 128, 192}},
-    {2560, 64, 4, 4, false, {16, 128, 192}},
-    {2560, 64, 4, 4, true, {16}},
-    {2560, 32, 4, 6, false, {8, 16, 32, 128, 192}},
-    {2560, 64, 8, 8, false, {4, 64, 128, 192}},
-    {2560, 64, 8, 8, true, {16, 32}},
-    {2048, 64, 4, 4, false, {32, 64}},
-    {2048, 64, 4, 4, true, {32}},
-    {2048, 32, 4, 6, false, {32}},
-    {2048, 64, 8, 8, false, {64}},
-    {2048, 64, 8, 8, true, {32}},
+    {2560, 64, 2, 2, false, 2, 204},
+    {2560, 64, 2, 2, true, 9, 9},
+    {2560, 64, 2, 2, true, 16, 16},
+    {2560, 64, 2, 2, true, 48, 64},
+    {2560, 64, 3, 3, false, 8, 8},
+    {2560, 64, 3, 3, false, 24, 204},
+    {2560, 64, 3, 3, true, 16, 16},
+    {2560, 64, 3, 3, true, 24, 64},
+    {2560, 64, 4, 4, false, 24, 204},
+    {2560, 64, 4, 4, true, 9, 12},
+    {2560, 64, 4, 4, true, 24, 24},
+    {2560, 64, 4, 4, true, 48, 64},
+    {2560, 32, 4, 6, false, 12, 12},
+    {2560, 32, 4, 6, false, 48, 48},
+    {2560, 32, 4, 6, false, 96, 204},
+    {2560, 32, 4, 6, true, 16, 16},
+    {2560, 32, 4, 6, true, 24, 32},
+    {2560, 32, 4, 6, true, 64, 64},
+    {2560, 64, 8, 8, false, 8, 8},
+    {2560, 64, 8, 8, false, 16, 16},
+    {2560, 64, 8, 8, false, 32, 32},
+    {2560, 64, 8, 8, false, 64, 204},
+    {2560, 64, 8, 8, true, 9, 16},
+    {2560, 64, 8, 8, true, 32, 48},
+    {2048, 64, 2, 2, false, 3, 8},
+    {2048, 64, 2, 2, false, 16, 24},
+    {2048, 64, 2, 2, false, 48, 127},
+    {2048, 64, 2, 2, true, 9, 9},
+    {2048, 64, 2, 2, true, 24, 24},
+    {2048, 64, 2, 2, true, 48, 48},
+    {2048, 64, 3, 3, false, 3, 3},
+    {2048, 64, 3, 3, false, 8, 8},
+    {2048, 64, 3, 3, false, 24, 24},
+    {2048, 64, 3, 3, false, 127, 127},
+    {2048, 64, 4, 4, false, 3, 4},
+    {2048, 64, 4, 4, false, 32, 32},
+    {2048, 64, 4, 4, false, 64, 127},
+    {2048, 64, 4, 4, true, 48, 48},
+    {2048, 32, 4, 6, false, 8, 8},
+    {2048, 32, 4, 6, false, 16, 127},
+    {2048, 64, 8, 8, false, 3, 3},
+    {2048, 64, 8, 8, false, 8, 16},
+    {2048, 64, 8, 8, false, 32, 127},
+    {2048, 64, 8, 8, true, 16, 64},
 };
 
 inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {
@@ -931,13 +966,13 @@ inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {
     return std::ranges::any_of(union_routes, [&](const UnionRoute& route) {
         return route.hidden == plan.hidden && route.group == plan.gu_group &&
                route.gate_bits == plan.gu_bits && route.down_bits == plan.down_bits &&
-               route.decode == decode && std::ranges::find(route.widths, rows) != route.widths.end();
+               route.decode == decode && rows >= route.first_row && rows <= route.last_row;
     });
 }
 
 namespace ds = dsv41::moe_fused;
 inline constexpr const char* union_tile = R"metal(
-template <int BITS, int GS, int V, int K, int N, int TOPK, int RPS, int H, bool USE_LUT>
+template <int BITS, int GS, int V, int K, int N, int TOPK, int RPS, int H, bool USE_LUT, bool SAME_INPUT>
 inline void flash_union_tile(const device bfloat* x, const device bfloat* xu, const device uint32_t* w1,
                           const device bfloat* s1, const device bfloat* b1,
                           const device uint32_t* w3, const device bfloat* s3,
@@ -964,12 +999,14 @@ inline void flash_union_tile(const device bfloat* x, const device bfloat* xu, co
     for (uint k = 0; k < K; k += STEP) {
         float values[H][V];
         float sums[H];
-        float up_values[H][V];
-        float up_sums[H];
+        float up_values[SAME_INPUT ? 1 : H][SAME_INPUT ? 1 : V];
+        float up_sums[SAME_INPUT ? 1 : H];
         #pragma unroll
         for (uint h = 0; h < H; ++h) {
             sums[h] = dsv41_load_vec<BITS, V>(x + inputs[h] + k, values[h]);
-            up_sums[h] = dsv41_load_vec<BITS, V>(xu + inputs[h] + k, up_values[h]);
+            if constexpr (!SAME_INPUT) {
+                up_sums[h] = dsv41_load_vec<BITS, V>(xu + inputs[h] + k, up_values[h]);
+            }
         }
         #pragma unroll
         for (uint r = 0; r < RPS; ++r) {
@@ -986,7 +1023,11 @@ inline void flash_union_tile(const device bfloat* x, const device bfloat* xu, co
             #pragma unroll
             for (uint h = 0; h < H; ++h) {
                 gate[h][r] += g.dot(values[h], gs, gb, sums[h], lut6, USE_LUT);
-                up[h][r] += u.dot(up_values[h], us, ub, up_sums[h], lut6, USE_LUT);
+                if constexpr (SAME_INPUT) {
+                    up[h][r] += u.dot(values[h], us, ub, sums[h], lut6, USE_LUT);
+                } else {
+                    up[h][r] += u.dot(up_values[h], us, ub, up_sums[h], lut6, USE_LUT);
+                }
             }
         }
     }
@@ -1003,8 +1044,86 @@ inline void flash_union_tile(const device bfloat* x, const device bfloat* xu, co
 }
 )metal";
 
-inline Array affine_union_moe(const Plan& plan, const Array& x, const Array& x_up, const Array& ids,
-                              const Array& scores, const oqh::Mask* down_rotation) {
+inline Array combine_unsorted_impl(const Array& down, const Array& scores,
+                                   const Array* shared_down, const Array* selector) {
+    const auto make_kernel = [](bool shared) {
+        std::vector<std::string> args{"down", "scores"};
+        if (shared) args.insert(args.end(), {"shared_down", "selector"});
+        std::string body = R"metal(
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+const uint col = thread_position_in_grid.x * 8;
+const uint row = thread_position_in_grid.y;
+const uint lid = thread_position_in_threadgroup.x;
+threadgroup bfloat weights[K];
+threadgroup bfloat shared_gate;
+if (lid < K) weights[lid] = scores[size_t(row) * K + lid];
+)metal";
+        if (shared) body += R"metal(
+if (lid == 0) {
+    const bfloat g = selector[row];
+    const bfloat tail = bfloat(1) / (bfloat(1) + metal::precise::exp(metal::abs(g)));
+    shared_gate = g < bfloat(0) ? tail : bfloat(1) - tail;
+}
+)metal";
+        body += R"metal(
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (col >= WIDTH) return;
+const size_t out_off = size_t(row) * WIDTH + col;
+bfloat sums[8][8] = {};
+for (uint slot = 0; slot < K; ++slot) {
+    const size_t offset = (size_t(row) * K + slot) * WIDTH + col;
+    const float weight = float(weights[slot]);
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const bfloat product = bfloat(float(down[offset + j]) * weight);
+        sums[slot & 7][j] = bfloat(float(product) + float(sums[slot & 7][j]));
+    }
+}
+#pragma unroll
+for (uint j = 0; j < 8; ++j) {
+    bfloat acc = sums[0][j];
+    #pragma unroll
+    for (uint lane = 1; lane < 8; ++lane) {
+        acc = bfloat(float(sums[lane][j]) + float(acc));
+    }
+)metal";
+        if (shared) body += R"metal(
+    const bfloat scaled = shared_gate * shared_down[out_off + j];
+    acc = acc + scaled;
+)metal";
+        body += R"metal(
+    out[out_off + j] = acc;
+}
+)metal";
+        return vf::metal_kernel(shared ? "vf_flash_union_combine_add_shared" : "vf_flash_union_combine",
+                                args, {"out"}, body);
+    };
+    static const auto routed_kernel = make_kernel(false);
+    static const auto shared_kernel = make_kernel(true);
+    const int rows = scores.shape(0);
+    const int k = scores.shape(1);
+    const int hidden = down.shape(-1);
+    std::vector<Array> inputs{down, scores};
+    if (shared_down) inputs.insert(inputs.end(), {*shared_down, *selector});
+    constexpr int threads = 64;
+    const int cols = (hidden / 8 + threads - 1) / threads * threads;
+    const auto& kernel = shared_down ? shared_kernel : routed_kernel;
+    return kernel(inputs, {{rows, hidden}}, {mx::bfloat16}, {cols, rows, 1}, {threads, 1, 1},
+                  {{"K", k}, {"WIDTH", hidden}}, std::nullopt, false, {})[0];
+}
+
+inline Array combine_unsorted(const Array& down, const Array& scores) {
+    return combine_unsorted_impl(down, scores, nullptr, nullptr);
+}
+
+inline Array combine_unsorted_add_shared(const Array& down, const Array& scores,
+                                        const Array& shared_down, const Array& selector) {
+    return combine_unsorted_impl(down, scores, &shared_down, &selector);
+}
+
+inline Array affine_union_down(const Plan& plan, const Array& x, const Array& x_up,
+                               const Array& ids, const oqh::Mask* down_rotation) {
     const auto make_kernel = [](bool compact) {
         auto args = std::vector<std::string>{"x", "xu", "w1", "s1", "b1", "w3", "s3", "b3"};
         args.push_back(compact ? "meta" : "table");
@@ -1033,11 +1152,11 @@ const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threa
 const uint lane = thread_index_in_simdgroup;
 uint h = 0;
 for (; h + 1 < count; h += 2) {
-    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
+    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT, SAME_INPUT>(
         x, xu, w1, s1, b1, w3, s3, b3, hits + h, expert, col, lane, out, lut6);
 }
 if (h < count) {
-    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
+    flash_union_tile<BITS, GS, V, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT, SAME_INPUT>(
         x, xu, w1, s1, b1, w3, s3, b3, hits + h, expert, col, lane, out, lut6);
 }
 )metal";
@@ -1056,7 +1175,9 @@ if (h < count) {
     constexpr int rps = 2;
     const bool compact = rows > ds::kSmallMaxRows;
     auto indices = mx::contiguous(mx::astype(ids, mx::uint32));
-    auto inputs = std::vector<Array>{mx::contiguous(x), mx::contiguous(x_up)};
+    const bool same_input = &x == &x_up;
+    auto gate_input = mx::contiguous(x);
+    auto inputs = std::vector<Array>{gate_input, same_input ? gate_input : mx::contiguous(x_up)};
     plan.gate.append(inputs);
     plan.up.append(inputs);
     std::optional<Array> table;
@@ -1073,15 +1194,15 @@ if (h < count) {
                       {inner / rps * 32, 1, std::min(rows * topk, plan.experts)}, {sg * 32, 1, 1},
                       {{"BITS", plan.gu_bits}, {"GS", plan.gu_group}, {"V", v}, {"K_IN", hidden},
                        {"N_OUT", inner}, {"TOPK", topk}, {"SG", sg}, {"RPS", rps},
-                       {"USE_LUT", plan.gu_bits == 3}, {"TABLE_STRIDE", ds::kMaxTableStride}},
+                       {"USE_LUT", plan.gu_bits == 3}, {"SAME_INPUT", same_input},
+                       {"TABLE_STRIDE", ds::kMaxTableStride}},
                       std::nullopt, false, {})[0];
     if (down_rotation) act = oqh::fwht(act, *down_rotation);
     const auto& d = plan.down;
-    auto down = compact ? ds::project_w2_union_compact(act, d.packed, d.scales, d.biases, *compact_table,
+    return compact ? ds::project_w2_union_compact(act, d.packed, d.scales, d.biases, *compact_table,
                                                        plan.down_bits, true, plan.down_group)
                         : ds::project_w2_union(act, d.packed, d.scales, d.biases, *table,
                                                plan.down_bits, true, plan.down_group);
-    return mx::sum(down * mx::expand_dims(scores, -1), -2);
 }
 
 } // namespace vf::flash_decode_moe
