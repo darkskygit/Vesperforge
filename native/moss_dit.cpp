@@ -17,6 +17,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace vf::moss {
@@ -815,6 +816,7 @@ std::pair<Array, std::optional<DitNormInput>> block(
     const bool fuse_w8a8 = moss_w8a8_enabled(options, projection_mode);
 
     // Stage 0: norm1, QKV projection, and self-attention.
+    std::optional<image_proj::RotatedQuantActivation> o_w8a8;
     Array attn_out = [&] {
         const auto a = pre_norm1
             ? std::move(pre_norm1->original)
@@ -822,11 +824,33 @@ std::pair<Array, std::optional<DitNormInput>> block(
         const auto* a_prescaled = pre_norm1 && pre_norm1->prescaled ? &*pre_norm1->prescaled : nullptr;
         const auto* a_w8a8 = pre_norm1 && pre_norm1->w8a8 ? &*pre_norm1->w8a8 : nullptr;
         const auto qkv = project(a, ".proj.qkv", false, a_prescaled, a_w8a8);
-        return trunk(attend(qkv, name), bf16);
+        auto attention = attend(qkv, name);
+        if constexpr (std::is_same_v<decltype(attention), std::pair<Array, Array>>) {
+            auto& [pos, neg] = attention;
+            // Set VESPERFORGE_MOSS_FUSED_PAIR_H256=0 to materialize the paired attention output.
+            const auto* pair_env = std::getenv("VESPERFORGE_MOSS_FUSED_PAIR_H256");
+            const auto* rot_env = std::getenv("VESPERFORGE_ROTATE_QUANT_H256_SG_NR8");
+            if (fuse_w8a8 && mx::default_device() == mx::Device::gpu &&
+                (!pair_env || std::string_view(pair_env) != "0") &&
+                (!rot_env || std::string_view(rot_env) != "0") &&
+                image_proj::is_int8_convrot_layer(w, name + ".proj.o")) {
+                o_w8a8 = norm_residual::rotate_quantize_h256_pair(pos, neg);
+                if (o_w8a8) {
+                    return Array(0.0f, pos.dtype());
+                }
+            }
+            return trunk(mx::concatenate({pos, neg}, 0), bf16);
+        } else {
+            return trunk(attention, bf16);
+        }
     }();
     pre_norm1.reset();
     if (pipe_prev) {
-        pipe_stage_step(pipe_prev, {attn_out}, stats);
+        if (o_w8a8) {
+            pipe_stage_step(pipe_prev, {o_w8a8->x_q, o_w8a8->x_scale}, stats);
+        } else {
+            pipe_stage_step(pipe_prev, {attn_out}, stats);
+        }
     }
 
     // Stage 1: attention output projection, residual add, and norm2.
@@ -834,7 +858,9 @@ std::pair<Array, std::optional<DitNormInput>> block(
     std::optional<fp16_nax::PrescaledTensor> b_prescaled;
     std::optional<image_proj::RotatedQuantActivation> b_w8a8;
     {
-        const auto attn_proj = project(attn_out, ".proj.o", true);
+        const auto attn_proj = project(attn_out, ".proj.o", true, nullptr,
+                                       o_w8a8 ? &*o_w8a8 : nullptr);
+        o_w8a8.reset();
         attn_out = Array(0.0f);
         const auto& norm2_w = w.get(name + ".norm2.weight");
         if (norm_residual::enabled(options.compiled_residual, bf16, x, m.gate1, attn_proj,
@@ -1374,7 +1400,7 @@ bool advance_dit_blocks(
                         const auto neg = self_attention(
                             w, rows(qkv, cursor.split, cursor.total), name, *cos_neg, *sin_neg, cfg,
                             cursor.fp16_sdpa, sdpa_ok_flags, bf16_fused);
-                        return mx::concatenate({pos, neg}, 0);
+                        return std::pair{pos, neg};
                     },
                     std::move(cursor.pre_norm1),
                     next_norm1_name.empty() ? nullptr : &next_norm1_name,
@@ -1677,7 +1703,7 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                     const auto neg = self_attention(
                         w_, rows(qkv, split, total), name, negative.cos_, negative.sin_, cfg, options_.fp16_sdpa, nullptr,
                                           projection_mode == ProjectionMode::bf16_fused);
-                    return mx::concatenate({pos, neg}, 0);
+                    return std::pair{pos, neg};
                 },
                 std::move(pre_norm1),
                 next_norm1_name.empty() ? nullptr : &next_norm1_name,

@@ -4,6 +4,7 @@
 #include "metal_kernel.hpp"
 #include "moss_fp16.hpp"
 #include "image_projection.hpp"
+#include "row_contiguous.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -426,6 +428,113 @@ for (uint i = 0; i < 8; ++i) {
 }
 if (sg == 0 && lane == 0) out_scale[row] = q_scale;
 )metal";
+
+inline std::optional<Array> paired_attention_rows(const Array& x) {
+    if (x.ndim() != 2 || x.shape(0) <= 0 || x.shape(1) != hidden) {
+        return std::nullopt;
+    }
+    if (vf::is_known_row_contiguous(x)) {
+        return x;
+    }
+    const auto input_of = [](const Array& a, std::string_view name) -> const Array* {
+        return a.status() == Array::Status::unscheduled && a.has_primitive() &&
+            a.primitive().name() == name && a.inputs().size() == 1 ? &a.inputs()[0] : nullptr;
+    };
+    const auto* transposed = input_of(x, "Reshape");
+    const auto* attention = transposed ? input_of(*transposed, "Transpose") : nullptr;
+    const int rows = x.shape(0);
+    if (!attention || !attention->has_primitive() ||
+        attention->primitive().name() != std::string_view("ScaledDotProductAttention") ||
+        attention->shape() != mx::Shape{1, 24, rows, 128} ||
+        static_cast<const mx::Transpose&>(transposed->primitive()).state() != std::vector<int>{0, 2, 1, 3} ||
+        (rows != 1 && rows <= 8)) {
+        return std::nullopt;
+    }
+    // These SDPA lengths produce packed rows after the transpose. Contiguous declares
+    // that layout to the kernel and shares the buffer when MLX evaluates the view.
+    return mx::contiguous(x);
+}
+
+inline std::optional<image_proj::RotatedQuantActivation> rotate_quantize_h256_pair(
+    const Array& pos, const Array& neg) {
+    const auto dtype = pos.dtype();
+    if (mx::default_device() != mx::Device::gpu ||
+        (dtype != mx::float32 && dtype != mx::bfloat16) || neg.dtype() != dtype) {
+        return std::nullopt;
+    }
+    const auto pos_rows = paired_attention_rows(pos);
+    const auto neg_rows = paired_attention_rows(neg);
+    if (!pos_rows || !neg_rows || pos.shape(0) > std::numeric_limits<int>::max() - neg.shape(0)) {
+        return std::nullopt;
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_moss_rotate_quantize_h256_pair", {"pos", "neg", "params"}, {"out_q", "out_scale"},
+        R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr uint width = 3072;
+    constexpr uint groups = width / 256;
+    constexpr uint simdgroups = 8;
+    const device int* dimensions = params;
+    const size_t split = size_t(dimensions[0]);
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const device T* input = row < split ? pos + row * width : neg + (row - split) * width;
+
+    float saved[2][8];
+    bool nonfinite = false;
+    float local_amax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint it = 0; it < 2; ++it) {
+        const uint group = sg + it * simdgroups;
+        if (group < groups) {
+            const size_t col = size_t(group) * 256u + lane * 8u;
+            const float4 lo = float4(*(const device packed_vec<T, 4>*)(input + col));
+            const float4 hi = float4(*(const device packed_vec<T, 4>*)(input + col + 4u));
+            float h[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+            vf_moss_h256_sg_nr8(h, nonfinite, local_amax);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8; ++i) saved[it][i] = h[i];
+        }
+    }
+    const float group_max = simd_max(local_amax);
+    const bool group_invalid = simd_any(nonfinite);
+    threadgroup float maxima[simdgroups];
+    if (lane == 0) maxima[sg] = group_invalid ? INFINITY : group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float amax = simd_max(lane < simdgroups ? maxima[lane] : 0.0f);
+    const bool invalid = !isfinite(amax);
+    const float scale = invalid ? NAN : fmax(amax / 127.0f, 1e-12f);
+    const float inv_scale = invalid ? 0.0f : 1.0f / scale;
+    const auto quant = [&](float v) -> int8_t {
+        return invalid ? int8_t(0) : int8_t(int(clamp(rint(v * inv_scale), -127.0f, 127.0f)));
+    };
+    #pragma clang loop unroll(full)
+    for (uint it = 0; it < 2; ++it) {
+        const uint group = sg + it * simdgroups;
+        if (group < groups) {
+            const size_t off = row * width + size_t(group) * 256u + lane * 8u;
+            const auto& h = saved[it];
+            *(device packed_char4*)(out_q + off) =
+                packed_char4(quant(h[0]), quant(h[1]), quant(h[2]), quant(h[3]));
+            *(device packed_char4*)(out_q + off + 4u) =
+                packed_char4(quant(h[4]), quant(h[5]), quant(h[6]), quant(h[7]));
+        }
+    }
+    if (sg == 0 && lane == 0) out_scale[row] = scale;
+)metal", moss_h256_header, false);
+    // MLX binds fewer than eight elements to constant memory.
+    const Array params({pos.shape(0), 0, 0, 0, 0, 0, 0, 0}, mx::int32);
+    const int rows = pos.shape(0) + neg.shape(0);
+    auto out = kernel({*pos_rows, *neg_rows, params}, {{rows, hidden}, {rows, 1}},
+        {mx::int8, mx::float32}, {256, rows, 1}, {256, 1, 1},
+        {{"T", dtype}}, std::nullopt, false, {});
+    image_proj::RotatedQuantActivation q;
+    q.x_q = std::move(out[0]);
+    q.x_scale = std::move(out[1]);
+    return q;
+}
 
 inline std::pair<Array, image_proj::RotatedQuantActivation> apply_w8a8(
     const Array& x, const Array& gate, const Array& proj, const Array& weight,

@@ -474,6 +474,24 @@ bool test_convrot_w8a8_parity() {
         if (!assert_bitwise_equal("convrot_stock_width_w8a8_env", fused_output, stock_output)) {
             return false;
         }
+
+        const auto neg = mx::random::normal({9, text_in}, mx::float32, mx::random::key(8182));
+        Denoiser negative(weights, neg, 5, 5, step_options);
+        const auto paired = [&](const char* fused, int skip_layer) {
+            ScopedEnv env("VESPERFORGE_MOSS_FUSED_PAIR_H256", fused);
+            auto [p, n] = denoiser.forward_pair(negative, latent, 0.75f, skip_layer,
+                                                nullptr, ProjectionMode::fp32, {});
+            mx::eval(p, n);
+            return std::pair{p, n};
+        };
+        for (const int skip_layer : {-1, 0}) {
+            const auto [base_pos, base_neg] = paired("0", skip_layer);
+            const auto [fused_pos, fused_neg] = paired("1", skip_layer);
+            if (!assert_bitwise_equal("convrot_stock_width_pair_pos", fused_pos, base_pos) ||
+                !assert_bitwise_equal("convrot_stock_width_pair_neg", fused_neg, base_neg)) {
+                return false;
+            }
+        }
     }
 
     // 1. Non-aligned small-M single forward (M = 25 + 10 = 35, exercises w8a8_nax_sg1 / edge).
@@ -549,7 +567,7 @@ bool test_convrot_w8a8_parity() {
         quantized_pristine.dtype = NativeDType::i8;
         bool rejected_lora = false;
         try {
-            direct_model.apply_lora_to_tensor("layers.0.proj.ffn_down.weight", quantized_pristine, nullptr, 0, true);
+            direct_model.apply_lora_to_tensor("layers.0.proj.o.weight", quantized_pristine, nullptr, 0, true);
         } catch (const std::runtime_error& error) {
             rejected_lora = std::string_view(error.what()).find("LoRA fusion on quantized MOSS weight") != std::string_view::npos;
         }
@@ -1311,6 +1329,47 @@ bool test_packed_situ_w8a8() {
     return fell_back || fail("W8A8 excludes CPU");
 }
 
+bool test_rotate_quantize_h256_pair() {
+    constexpr int width = norm_residual::hidden;
+    // Slice a flat allocation before reshaping so the binding starts four bytes into it.
+    const auto source = mx::random::normal({2 * width + 1}, mx::float32, mx::random::key(847));
+    const auto pos = mx::reshape(mx::slice(source, {1}, {2 * width + 1}), {2, width});
+    mx::eval(pos);
+    if (pos.offset() != 4u) return fail("paired H256 expected a 4-byte slice");
+
+    const auto neg = Array({std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}, mx::float32);
+    const auto special = mx::concatenate(
+        {mx::reshape(neg, {3, 1}), mx::ones({3, width - 1}, mx::float32)}, 1);
+    for (const auto dtype : {mx::float32, mx::bfloat16}) {
+        const auto p = mx::astype(pos, dtype);
+        const auto n = mx::astype(special, dtype);
+        const auto got = norm_residual::rotate_quantize_h256_pair(p, n);
+        if (!got) return fail("paired H256 supported input");
+        const auto ref = image_proj::rotate_quantize_h256(mx::concatenate({p, n}, 0));
+        const auto pos_only = image_proj::rotate_quantize_h256(p);
+        if (!assert_bitwise_equal("paired H256 q", got->x_q, ref.x_q) ||
+            !assert_bitwise_equal("paired H256 scales", got->x_scale, ref.x_scale) ||
+            !assert_bitwise_equal("paired H256 special value isolation q",
+                mx::slice(got->x_q, {0, 0}, {2, width}), pos_only.x_q) ||
+            !assert_bitwise_equal("paired H256 special value isolation scale",
+                mx::slice(got->x_scale, {0, 0}, {2, 1}), pos_only.x_scale)) {
+            return false;
+        }
+    }
+    const auto noncontiguous = mx::transpose(mx::random::normal({width, 2}, mx::float32, mx::random::key(848)));
+    mx::eval(noncontiguous);
+    if (norm_residual::rotate_quantize_h256_pair(pos, noncontiguous)) {
+        return fail("paired H256 rejects noncontiguous rows");
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        if (norm_residual::rotate_quantize_h256_pair(pos, pos)) return fail("paired H256 excludes CPU");
+    }
+    return true;
+}
+
 bool test_norm_residual_w8a8() {
     constexpr int width = norm_residual::hidden;
     // Compare aligned reference inputs with true 4-byte views for every vector load.
@@ -1473,6 +1532,7 @@ int main() {
     ok = ok && test_convrot_w8a8_parity();
     ok = ok && test_packed_situ_w8a8();
     ok = ok && test_norm_residual_w8a8();
+    ok = ok && test_rotate_quantize_h256_pair();
     if (!ok) {
         return 1;
     }
