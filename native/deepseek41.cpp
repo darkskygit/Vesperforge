@@ -447,6 +447,331 @@ size_t PrefillPause::next_engram_table(const Config& config) const {
                                              [this](int layer) { return layer < next_layer(); }));
 }
 
+thread_local uint64_t cone_gather_midpoint_lanes_calls = 0;
+thread_local uint64_t cone_compact_spans_calls = 0;
+
+// Set VESPERFORGE_DSV41_FUSED_CONE_GATHER=0 to disable fused DS_CONE midpoint wraparound gather
+// and h/pre_mix single-kernel compaction.
+bool cone_gather_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Gather 1..4 DS_CONE midpoint ring ranges directly into contiguous (h, pre_mix) without
+// per-lane wraparound concatenations or multi-lane concatenate allocations.
+std::pair<Array, Array> cone_gather_midpoint_lanes_gpu(
+    const std::vector<const Array*>& h_rings,
+    const std::vector<const Array*>& pre_rings,
+    const std::vector<int>& s0s,
+    const std::vector<int>& lens,
+    const std::vector<int>& caps,
+    int hc_mult,
+    int hidden_size) {
+    const size_t width = h_rings.size();
+    bool can_fuse = width >= 1 && width <= 4 &&
+                    pre_rings.size() == width && s0s.size() == width &&
+                    lens.size() == width && caps.size() == width &&
+                    hc_mult > 0 && hidden_size > 0 &&
+                    mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+                    cone_gather_enabled();
+    int64_t total_rows_i64 = 0;
+    const int64_t row_elems_i64 = static_cast<int64_t>(hc_mult) * static_cast<int64_t>(hidden_size);
+    if (row_elems_i64 <= 0 || row_elems_i64 > std::numeric_limits<int>::max()) {
+        can_fuse = false;
+    }
+    if (can_fuse) {
+        for (size_t i = 0; i < width; ++i) {
+            const Array* hr = h_rings[i];
+            const Array* pr = pre_rings[i];
+            if (!hr || !pr || caps[i] <= 0 || s0s[i] < 0 || s0s[i] >= caps[i] ||
+                lens[i] < 0 || lens[i] > caps[i] ||
+                hr->ndim() != 3 || hr->shape(0) != caps[i] ||
+                hr->shape(1) != hc_mult || hr->shape(2) != hidden_size ||
+                hr->dtype() != mx::bfloat16 || !is_known_row_contiguous(*hr) ||
+                hr->size() < 8 ||
+                pr->ndim() != 2 || pr->shape(0) != caps[i] || pr->shape(1) != hc_mult ||
+                pr->dtype() != mx::float32 || !is_known_row_contiguous(*pr) ||
+                pr->size() < 8) {
+                can_fuse = false;
+                break;
+            }
+            total_rows_i64 += lens[i];
+        }
+    }
+    if (total_rows_i64 <= 0 || total_rows_i64 > std::numeric_limits<int>::max()) {
+        can_fuse = false;
+    }
+    // Single non-wrapping lane is already a zero-copy slice; keep it free of copies.
+    if (width == 1 && s0s[0] + lens[0] <= caps[0]) {
+        return {mx::slice(*h_rings[0], {s0s[0], 0, 0}, {s0s[0] + lens[0], hc_mult, hidden_size}),
+                mx::slice(*pre_rings[0], {s0s[0], 0}, {s0s[0] + lens[0], hc_mult})};
+    }
+
+    if (can_fuse) {
+        ++cone_gather_midpoint_lanes_calls;
+        const int total_rows = static_cast<int>(total_rows_i64);
+        const int row_elems = static_cast<int>(row_elems_i64);
+        int32_t mvals[20] = {};
+        mvals[0] = total_rows;
+        mvals[1] = static_cast<int32_t>(width);
+        mvals[2] = row_elems;
+        mvals[3] = hc_mult;
+        int cur = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            if (i < width) {
+                mvals[16 + i] = cur;
+                cur += lens[i];
+                mvals[4 + i] = cur;
+                mvals[8 + i] = s0s[i];
+                mvals[12 + i] = caps[i];
+            } else {
+                mvals[16 + i] = total_rows;
+                mvals[4 + i] = total_rows;
+                mvals[8 + i] = 0;
+                mvals[12 + i] = 1;
+            }
+        }
+        static const auto kernel = vf::metal_kernel(
+            "vf_dsv41_cone_gather_midpoint_lanes",
+            {"h0", "h1", "h2", "h3", "p0", "p1", "p2", "p3", "meta"},
+            {"h_out", "pre_out"},
+            R"metal(
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint out_row = threadgroup_position_in_grid.y;
+            const uint total_rows = uint(meta[0]);
+            if (out_row >= total_rows) return;
+
+            uint lane = 0u;
+            if (out_row >= uint(meta[4])) lane = 1u;
+            if (lane == 1u && out_row >= uint(meta[5])) lane = 2u;
+            if (lane == 2u && out_row >= uint(meta[6])) lane = 3u;
+
+            const uint local_row = out_row - uint(meta[16u + lane]);
+            const uint cap = uint(meta[12u + lane]);
+            uint src_row = uint(meta[8u + lane]) + local_row;
+            if (src_row >= cap) src_row -= cap;
+
+            const device bfloat* h_src = (lane == 0u) ? h0 : ((lane == 1u) ? h1 : ((lane == 2u) ? h2 : h3));
+            const device uint* p_src = (const device uint*)(
+                (lane == 0u) ? p0 : ((lane == 1u) ? p1 : ((lane == 2u) ? p2 : p3)));
+
+            const uint row_elems = uint(meta[2]);
+            const uint hc = uint(meta[3]);
+            const size_t dst_h_base = size_t(out_row) * size_t(row_elems);
+            const size_t src_h_base = size_t(src_row) * size_t(row_elems);
+            const device bfloat* src_ptr = h_src + src_h_base;
+            device bfloat* dst_ptr = h_out + dst_h_base;
+            if (((row_elems & 7u) == 0u) &&
+                ((((ulong)(src_ptr) | (ulong)(dst_ptr)) & 15ul) == 0ul)) {
+                const uint vec8 = row_elems >> 3;
+                const device uint4* src8 = (const device uint4*)src_ptr;
+                device uint4* dst8 = (device uint4*)dst_ptr;
+                for (uint i = tid; i < vec8; i += 256u) {
+                    dst8[i] = src8[i];
+                }
+            } else {
+                const uint vec4 = row_elems >> 2;
+                const device packed_ushort4* src4 = (const device packed_ushort4*)src_ptr;
+                device packed_ushort4* dst4 = (device packed_ushort4*)dst_ptr;
+                for (uint i = tid; i < vec4; i += 256u) {
+                    dst4[i] = src4[i];
+                }
+                const uint tail_start = vec4 << 2;
+                if (tail_start + tid < row_elems) {
+                    ((device ushort*)dst_ptr)[tail_start + tid] =
+                        ((const device ushort*)src_ptr)[tail_start + tid];
+                }
+            }
+            for (uint i = tid; i < hc; i += 256u) {
+                ((device uint*)pre_out)[size_t(out_row) * size_t(hc) + size_t(i)] =
+                    p_src[size_t(src_row) * size_t(hc) + size_t(i)];
+            }
+            )metal",
+            "",
+            true);
+        const Array& h0 = *h_rings[0];
+        const Array& h1 = *(width > 1 ? h_rings[1] : h_rings[0]);
+        const Array& h2 = *(width > 2 ? h_rings[2] : h_rings[0]);
+        const Array& h3 = *(width > 3 ? h_rings[3] : h_rings[0]);
+        const Array& p0 = *pre_rings[0];
+        const Array& p1 = *(width > 1 ? pre_rings[1] : pre_rings[0]);
+        const Array& p2 = *(width > 2 ? pre_rings[2] : pre_rings[0]);
+        const Array& p3 = *(width > 3 ? pre_rings[3] : pre_rings[0]);
+        auto outs = kernel(
+            {h0, h1, h2, h3, p0, p1, p2, p3, Array(mvals, {20}, mx::int32)},
+            {{total_rows, hc_mult, hidden_size}, {total_rows, hc_mult}},
+            {mx::bfloat16, mx::float32},
+            {256, total_rows, 1},
+            {256, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {});
+        return {std::move(outs[0]), std::move(outs[1])};
+    }
+
+    std::vector<Array> h_parts;
+    std::vector<Array> pre_parts;
+    h_parts.reserve(width);
+    pre_parts.reserve(width);
+    for (size_t i = 0; i < width; ++i) {
+        const int s0 = s0s[i];
+        const int len = lens[i];
+        const int cap = caps[i];
+        if (s0 + len <= cap) {
+            h_parts.push_back(mx::slice(*h_rings[i], {s0, 0, 0}, {s0 + len, hc_mult, hidden_size}));
+            pre_parts.push_back(mx::slice(*pre_rings[i], {s0, 0}, {s0 + len, hc_mult}));
+        } else {
+            const int second = len - (cap - s0);
+            h_parts.push_back(mx::concatenate(
+                {mx::slice(*h_rings[i], {s0, 0, 0}, {cap, hc_mult, hidden_size}),
+                 mx::slice(*h_rings[i], {0, 0, 0}, {second, hc_mult, hidden_size})}, 0));
+            pre_parts.push_back(mx::concatenate(
+                {mx::slice(*pre_rings[i], {s0, 0}, {cap, hc_mult}),
+                 mx::slice(*pre_rings[i], {0, 0}, {second, hc_mult})}, 0));
+        }
+    }
+    Array h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
+    Array pre = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
+    return {std::move(h), std::move(pre)};
+}
+
+// Compact multiple row spans of (h, pre_mix) in a single Metal dispatch (halving concat launches).
+std::pair<Array, Array> cone_compact_spans_gpu(
+    const Array& h_in,
+    const Array& pre_in,
+    const std::vector<int>& src_starts,
+    const std::vector<int>& lens) {
+    const size_t width = src_starts.size();
+    const int hc_mult = (h_in.ndim() == 3) ? h_in.shape(1) : 0;
+    const int hidden_size = (h_in.ndim() == 3) ? h_in.shape(2) : 0;
+    if (width == 1) {
+        return {mx::slice(h_in, {src_starts[0], 0, 0}, {src_starts[0] + lens[0], hc_mult, hidden_size}),
+                mx::slice(pre_in, {src_starts[0], 0}, {src_starts[0] + lens[0], hc_mult})};
+    }
+
+    const int64_t row_elems_i64 = static_cast<int64_t>(hc_mult) * static_cast<int64_t>(hidden_size);
+    bool can_fuse = width >= 2 && width <= 8 && lens.size() == width &&
+                    h_in.ndim() == 3 && pre_in.ndim() == 2 &&
+                    h_in.shape(0) == pre_in.shape(0) && h_in.shape(1) == pre_in.shape(1) &&
+                    hc_mult > 0 && hidden_size > 0 &&
+                    row_elems_i64 <= std::numeric_limits<int>::max() &&
+                    h_in.dtype() == mx::bfloat16 && pre_in.dtype() == mx::float32 &&
+                    is_known_row_contiguous(h_in) && is_known_row_contiguous(pre_in) &&
+                    h_in.size() >= 8 && pre_in.size() >= 8 &&
+                    mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+                    cone_gather_enabled();
+    int64_t total_out_i64 = 0;
+    if (can_fuse) {
+        const int in_rows = h_in.shape(0);
+        for (size_t i = 0; i < width; ++i) {
+            if (src_starts[i] < 0 || lens[i] < 0 || src_starts[i] + lens[i] > in_rows) {
+                can_fuse = false;
+                break;
+            }
+            total_out_i64 += lens[i];
+        }
+    }
+    if (total_out_i64 <= 0 || total_out_i64 > std::numeric_limits<int>::max()) {
+        can_fuse = false;
+    }
+
+    if (can_fuse) {
+        ++cone_compact_spans_calls;
+        const int total_out = static_cast<int>(total_out_i64);
+        const int row_elems = static_cast<int>(row_elems_i64);
+        int32_t mvals[28] = {};
+        mvals[0] = total_out;
+        mvals[1] = static_cast<int32_t>(width);
+        mvals[2] = row_elems;
+        mvals[3] = hc_mult;
+        int cur = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            if (i < width) {
+                mvals[12 + i] = cur;
+                cur += lens[i];
+                mvals[4 + i] = cur;
+                mvals[20 + i] = src_starts[i];
+            } else {
+                mvals[12 + i] = total_out;
+                mvals[4 + i] = total_out;
+                mvals[20 + i] = 0;
+            }
+        }
+        static const auto kernel = vf::metal_kernel(
+            "vf_dsv41_cone_compact_spans",
+            {"h_in", "pre_in", "meta"},
+            {"h_out", "pre_out"},
+            R"metal(
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint out_row = threadgroup_position_in_grid.y;
+            const uint total_out = uint(meta[0]);
+            if (out_row >= total_out) return;
+
+            const uint width = uint(meta[1]);
+            uint lane = 0u;
+            while (lane + 1u < width && out_row >= uint(meta[4u + lane])) {
+                ++lane;
+            }
+            const uint src_row = uint(meta[20u + lane]) + (out_row - uint(meta[12u + lane]));
+            const uint row_elems = uint(meta[2]);
+            const uint hc = uint(meta[3]);
+            const size_t dst_h_base = size_t(out_row) * size_t(row_elems);
+            const size_t src_h_base = size_t(src_row) * size_t(row_elems);
+            const device bfloat* src_ptr = h_in + src_h_base;
+            device bfloat* dst_ptr = h_out + dst_h_base;
+            if (((row_elems & 7u) == 0u) &&
+                ((((ulong)(src_ptr) | (ulong)(dst_ptr)) & 15ul) == 0ul)) {
+                const uint vec8 = row_elems >> 3;
+                const device uint4* src8 = (const device uint4*)src_ptr;
+                device uint4* dst8 = (device uint4*)dst_ptr;
+                for (uint i = tid; i < vec8; i += 256u) {
+                    dst8[i] = src8[i];
+                }
+            } else {
+                const uint vec4 = row_elems >> 2;
+                const device packed_ushort4* src4 = (const device packed_ushort4*)src_ptr;
+                device packed_ushort4* dst4 = (device packed_ushort4*)dst_ptr;
+                for (uint i = tid; i < vec4; i += 256u) {
+                    dst4[i] = src4[i];
+                }
+                const uint tail_start = vec4 << 2;
+                if (tail_start + tid < row_elems) {
+                    ((device ushort*)dst_ptr)[tail_start + tid] =
+                        ((const device ushort*)src_ptr)[tail_start + tid];
+                }
+            }
+            for (uint i = tid; i < hc; i += 256u) {
+                ((device uint*)pre_out)[size_t(out_row) * size_t(hc) + size_t(i)] =
+                    ((const device uint*)pre_in)[size_t(src_row) * size_t(hc) + size_t(i)];
+            }
+            )metal",
+            "",
+            true);
+        auto outs = kernel(
+            {h_in, pre_in, Array(mvals, {28}, mx::int32)},
+            {{total_out, hc_mult, hidden_size}, {total_out, hc_mult}},
+            {mx::bfloat16, mx::float32},
+            {256, total_out, 1},
+            {256, 1, 1},
+            {},
+            std::nullopt,
+            false,
+            {});
+        return {std::move(outs[0]), std::move(outs[1])};
+    }
+
+    std::vector<Array> h_parts;
+    std::vector<Array> pre_parts;
+    h_parts.reserve(width);
+    pre_parts.reserve(width);
+    for (size_t i = 0; i < width; ++i) {
+        h_parts.push_back(mx::slice(h_in, {src_starts[i], 0, 0}, {src_starts[i] + lens[i], hc_mult, hidden_size}));
+        pre_parts.push_back(mx::slice(pre_in, {src_starts[i], 0}, {src_starts[i] + lens[i], hc_mult}));
+    }
+    return {mx::concatenate(h_parts, 0), mx::concatenate(pre_parts, 0)};
+}
+
 namespace {
 
 struct CohortRouteMasks {
@@ -1430,7 +1755,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                 replay_starts[l - mid][i] = start;
             }
         }
-        std::vector<Array> h_parts, pre_parts;
+        std::vector<const Array*> mid_h_rings, mid_pre_rings;
+        std::vector<int> mid_s0s, mid_caps;
+        mid_h_rings.reserve(width);
+        mid_pre_rings.reserve(width);
+        mid_s0s.reserve(width);
+        mid_caps.reserve(width);
         std::vector<int> starts, lengths, original_lengths;
         std::vector<std::vector<uint8_t>> row_kinds(width);
         std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
@@ -1446,10 +1776,19 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             starts.push_back(start);
             lengths.push_back(len);
             if (slice_replay) original_lengths.push_back(rows.end - rows.start);
-            h_parts.emplace_back(0.0f);
-            pre_parts.emplace_back(0.0f);
-            cohort.lanes[i].midpoint.read_range_gpu(start, len, h_parts.back(), pre_parts.back(), row_kinds[i]);
-            if (!chunk_all_non_bos && rows.has_row_kinds) masks[i] = &row_kinds[i];
+            const auto& mid_buf = cohort.lanes[i].midpoint;
+            mid_h_rings.push_back(&*mid_buf.h_bf16);
+            mid_pre_rings.push_back(&*mid_buf.pre_mix_f32);
+            mid_s0s.push_back(start % mid_buf.capacity);
+            mid_caps.push_back(mid_buf.capacity);
+            if (!chunk_all_non_bos && rows.has_row_kinds) {
+                row_kinds[i].resize(static_cast<size_t>(len));
+                for (int r = 0; r < len; ++r) {
+                    row_kinds[i][static_cast<size_t>(r)] =
+                        mid_buf.image_mask[static_cast<size_t>((start + r) % mid_buf.capacity)];
+                }
+                masks[i] = &row_kinds[i];
+            }
             if (cfg.has_dspark() && rows.end > final_ends[i] - cfg.dspark_ring_size) {
                 need_dspark_taps = true;
             }
@@ -1459,10 +1798,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             active_profile->totals.cone_replay_rows +=
                 std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
         }
-        auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
-        auto pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
-        h_parts.clear();
-        pre_parts.clear();
+        auto [h, pre_mix] = cone_gather_midpoint_lanes_gpu(
+            mid_h_rings, mid_pre_rings, mid_s0s, lengths, mid_caps, cfg.hc_mult, cfg.hidden_size);
 
         const auto append_rings = [&](std::vector<Array>& roots) {
             for (const auto* session : sessions) {
@@ -1475,6 +1812,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         for (int l = mid; l < layer_end; ++l) {
             const auto& next_starts = replay_starts[l - mid];
             if (next_starts != starts) {
+                std::vector<int> span_starts(width, 0);
                 int offset = 0;
                 for (size_t i = 0; i < width; ++i) {
                     const int end = offset + lengths[i];
@@ -1490,16 +1828,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                             }
                         }
                     }
-                    h_parts.push_back(mx::slice(h, {offset + skip, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size}));
-                    pre_parts.push_back(mx::slice(pre_mix, {offset + skip, 0}, {end, cfg.hc_mult}));
+                    span_starts[i] = offset + skip;
                     starts[i] = start;
                     lengths[i] -= skip;
                     offset = end;
                 }
-                h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
-                pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
-                h_parts.clear();
-                pre_parts.clear();
+                std::tie(h, pre_mix) = cone_compact_spans_gpu(h, pre_mix, span_starts, lengths);
             }
             if (active_profile) {
                 active_profile->totals.cone_replay_layer_rows +=
@@ -2900,6 +3234,9 @@ struct RestorePrewarmCalls {
     uint64_t saved_owner_ratio1_siblings;
     uint64_t saved_woa_input;
     uint64_t saved_woa_input_lanes;
+    uint64_t saved_swa_stitch;
+    uint64_t saved_cone_gather;
+    uint64_t saved_cone_compact;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
@@ -2927,7 +3264,10 @@ struct RestorePrewarmCalls {
           saved_ragged_ratio0(ragged_ratio0_batch_calls().load(std::memory_order_relaxed)),
           saved_owner_ratio1_siblings(owner_ratio1_sibling_calls().load(std::memory_order_relaxed)),
           saved_woa_input(woa_input_calls),
-          saved_woa_input_lanes(woa_input_lanes_calls) {}
+          saved_woa_input_lanes(woa_input_lanes_calls),
+          saved_swa_stitch(swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed)),
+          saved_cone_gather(cone_gather_midpoint_lanes_calls),
+          saved_cone_compact(cone_compact_spans_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
@@ -2956,6 +3296,9 @@ struct RestorePrewarmCalls {
         owner_ratio1_sibling_calls().store(saved_owner_ratio1_siblings, std::memory_order_relaxed);
         woa_input_calls = saved_woa_input;
         woa_input_lanes_calls = saved_woa_input_lanes;
+        swa_rope_pack_fp8_stitch_hits.store(saved_swa_stitch, std::memory_order_relaxed);
+        cone_gather_midpoint_lanes_calls = saved_cone_gather;
+        cone_compact_spans_calls = saved_cone_compact;
     }
 };
 
@@ -3979,6 +4322,35 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             mx::eval(roots);
             clear_temps();
             prewarm_long_indexer(cfg);
+            {
+                std::vector<Array> helper_roots;
+                if (swa_rope_pack_fp8_stitch_enabled() && swa_rope_pack_fp8_enabled() &&
+                    cfg.head_dim >= 32 && (cfg.head_dim % 32) == 0 &&
+                    cfg.rope_head_dim > 0 && (cfg.rope_head_dim % 4) == 0 &&
+                    cfg.rope_head_dim <= cfg.head_dim && cfg.swa_main_group_size == 32) {
+                    const Array stitch_freqs = mx::zeros({std::max(8, cfg.rope_head_dim / 2)}, mx::float32);
+                    const Array wkv_stitch = mx::zeros({1, cfg.head_dim}, mx::bfloat16);
+                    const Array ring_stitch = mx::zeros({2, cfg.packed_swa_bytes_per_row()}, mx::uint8);
+                    helper_roots.push_back(swa_rope_pack_fp8_stitch_gpu(
+                        wkv_stitch, ring_stitch, stitch_freqs, 1, 1, cfg.rope_head_dim, 1, 1, 2,
+                        cfg.swa_main_group_size));
+                }
+                if (cone_gather_enabled() && cfg.hc_mult > 0 && cfg.hidden_size > 0) {
+                    const int warm_cap = std::max(2, (8 + cfg.hc_mult - 1) / cfg.hc_mult);
+                    const Array h_ring = mx::zeros({warm_cap, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16);
+                    const Array pre_ring = mx::zeros({warm_cap, cfg.hc_mult}, mx::float32);
+                    auto [gh, gp] = cone_gather_midpoint_lanes_gpu(
+                        {&h_ring, &h_ring}, {&pre_ring, &pre_ring}, {1, 1},
+                        {warm_cap, warm_cap}, {warm_cap, warm_cap},
+                        cfg.hc_mult, cfg.hidden_size);
+                    auto [ch, cp] = cone_compact_spans_gpu(gh, gp, {1, warm_cap + 1}, {1, 1});
+                    helper_roots.push_back(std::move(ch));
+                    helper_roots.push_back(std::move(cp));
+                }
+                if (!helper_roots.empty()) {
+                    mx::eval(helper_roots);
+                }
+            }
             mx::synchronize();
             mx::clear_cache();
         } else {

@@ -31,6 +31,21 @@
 
 namespace vf::dsv41 {
 extern thread_local uint64_t cohort_tail_readout_batch_calls;
+extern thread_local uint64_t cone_gather_midpoint_lanes_calls;
+extern thread_local uint64_t cone_compact_spans_calls;
+std::pair<Array, Array> cone_gather_midpoint_lanes_gpu(
+    const std::vector<const Array*>& h_rings,
+    const std::vector<const Array*>& pre_rings,
+    const std::vector<int>& s0s,
+    const std::vector<int>& lens,
+    const std::vector<int>& caps,
+    int hc_mult,
+    int hidden_size);
+std::pair<Array, Array> cone_compact_spans_gpu(
+    const Array& h_in,
+    const Array& pre_in,
+    const std::vector<int>& src_starts,
+    const std::vector<int>& lens);
 }
 
 namespace mx = mlx::core;
@@ -810,6 +825,535 @@ void test_cohort_tail_cpu_and_prewarm() {
     std::puts("parity,CPU cohort tail + prewarm_decode 0-ULP");
 }
 
+void test_swa_stitch_and_cone_gather_parity() {
+    auto restore_env = []() {
+        unsetenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH");
+        unsetenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER");
+    };
+    struct EnvGuard {
+        ~EnvGuard() {
+            unsetenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH");
+            unsetenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER");
+        }
+    } guard;
+
+    // 1) Half A: swa_rope_pack_fp8_stitch_gpu across wraparound, non-wraparound, and non-4B stride tail (dim=64 -> stride=66).
+    struct SwaCase {
+        int seqlen;
+        int dim;
+        int rope_dim;
+        int ring_size;
+        int old_valid;
+        int s0;
+    };
+    for (const auto& tc : std::array<SwaCase, 3>{
+             SwaCase{128, 512, 64, 144, 127, 80},   // wraparound s0+old_valid=207>144
+             SwaCase{96, 512, 64, 144, 64, 10},     // non-wraparound
+             SwaCase{48, 64, 16, 32, 25, 20},       // stride=66 (non-4B tail) + wraparound
+         }) {
+        const int stride = tc.dim + tc.dim / 32;
+        auto wkv = mx::astype(
+            mx::random::uniform(-2.0f, 2.0f, {tc.seqlen, tc.dim}, mx::float32, mx::random::key(7100 + tc.seqlen)),
+            mx::bfloat16);
+        auto old_ring = mx::astype(
+            mx::random::randint(0, 255, {tc.ring_size, stride}, mx::int32, mx::random::key(7200 + tc.seqlen)),
+            mx::uint8);
+        auto inv_freqs = mx::random::uniform(1e-4f, 1.0f, {tc.rope_dim / 2}, mx::float32, mx::random::key(7300));
+        mx::eval(wkv, old_ring, inv_freqs);
+
+        setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "0", 1);
+        const uint64_t h_off0 = swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed);
+        auto ref = swa_rope_pack_fp8_stitch_gpu(wkv, old_ring, inv_freqs, 1024, 1, tc.rope_dim,
+                                                tc.old_valid, tc.s0, tc.ring_size, 32);
+        if (swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed) != h_off0) {
+            throw std::runtime_error("VESPERFORGE_DSV41_FUSED_SWA_STITCH=0 must bypass fused stitch kernel");
+        }
+
+        setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "1", 1);
+        const uint64_t h_on0 = swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed);
+        auto got = swa_rope_pack_fp8_stitch_gpu(wkv, old_ring, inv_freqs, 1024, 1, tc.rope_dim,
+                                                tc.old_valid, tc.s0, tc.ring_size, 32);
+        if (swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed) != h_on0 + 1) {
+            throw std::runtime_error("swa_rope_pack_fp8_stitch_gpu did not dispatch fused kernel");
+        }
+        require_same_bytes(ref, got, "swa_rope_pack_fp8_stitch GPU 0-ULP");
+
+        mx::set_default_device(mx::Device::cpu);
+        try {
+            const uint64_t h_cpu0 = swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed);
+            auto cpu_out = swa_rope_pack_fp8_stitch_gpu(wkv, old_ring, inv_freqs, 1024, 1, tc.rope_dim,
+                                                        tc.old_valid, tc.s0, tc.ring_size, 32);
+            if (swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed) != h_cpu0) {
+                throw std::runtime_error("CPU swa_rope_pack_fp8_stitch_gpu must not hit GPU kernel");
+            }
+            require_same_bytes(ref, cpu_out, "swa_rope_pack_fp8_stitch CPU 0-ULP");
+        } catch (...) {
+            mx::set_default_device(mx::Device::gpu);
+            throw;
+        }
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    // 2) Half B: cone_gather_midpoint_lanes_gpu + cone_compact_spans_gpu (W=1..4, wrap/nowrap, zero-len lane, ENV=0, CPU).
+    constexpr int hc = 4;
+    constexpr int hidden = 256;
+    struct ConeCase {
+        std::vector<int> caps;
+        std::vector<int> s0s;
+        std::vector<int> lens;
+        std::vector<int> skips;
+    };
+    for (const auto& tc : std::array<ConeCase, 4>{
+             ConeCase{{48}, {32}, {32}, {8}},
+             ConeCase{{48, 64}, {36, 10}, {24, 20}, {4, 8}},
+             ConeCase{{48, 48, 48}, {30, 0, 40}, {28, 0, 16}, {6, 0, 4}},
+             ConeCase{{64, 64, 64, 64}, {48, 40, 12, 56}, {32, 36, 20, 24}, {8, 12, 4, 8}},
+         }) {
+        const size_t W = tc.caps.size();
+        std::vector<Array> h_rings, p_rings;
+        std::vector<const Array*> h_ptrs, p_ptrs;
+        std::vector<int> c_starts, c_lens;
+        int off = 0;
+        for (size_t i = 0; i < W; ++i) {
+            h_rings.push_back(mx::astype(
+                mx::random::uniform(-1.0f, 1.0f, {tc.caps[i], hc, hidden}, mx::float32, mx::random::key(7400 + int(i))),
+                mx::bfloat16));
+            p_rings.push_back(
+                mx::random::uniform(-1.0f, 1.0f, {tc.caps[i], hc}, mx::float32, mx::random::key(7500 + int(i))));
+            mx::eval(h_rings.back(), p_rings.back());
+            c_starts.push_back(off + tc.skips[i]);
+            c_lens.push_back(tc.lens[i] - tc.skips[i]);
+            off += tc.lens[i];
+        }
+        for (size_t i = 0; i < W; ++i) {
+            h_ptrs.push_back(&h_rings[i]);
+            p_ptrs.push_back(&p_rings[i]);
+        }
+
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+        const uint64_t g_off0 = cone_gather_midpoint_lanes_calls;
+        const uint64_t c_off0 = cone_compact_spans_calls;
+        auto [ref_h, ref_p] = cone_gather_midpoint_lanes_gpu(h_ptrs, p_ptrs, tc.s0s, tc.lens, tc.caps, hc, hidden);
+        auto [ref_ch, ref_cp] = cone_compact_spans_gpu(ref_h, ref_p, c_starts, c_lens);
+        if (cone_gather_midpoint_lanes_calls != g_off0 || cone_compact_spans_calls != c_off0) {
+            throw std::runtime_error("VESPERFORGE_DSV41_FUSED_CONE_GATHER=0 must bypass fused cone kernels");
+        }
+
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+        const uint64_t g_on0 = cone_gather_midpoint_lanes_calls;
+        const uint64_t c_on0 = cone_compact_spans_calls;
+        auto [got_h, got_p] = cone_gather_midpoint_lanes_gpu(h_ptrs, p_ptrs, tc.s0s, tc.lens, tc.caps, hc, hidden);
+        auto [got_ch, got_cp] = cone_compact_spans_gpu(got_h, got_p, c_starts, c_lens);
+        if (cone_gather_midpoint_lanes_calls != g_on0 + 1) {
+            throw std::runtime_error("cone_gather_midpoint_lanes_gpu did not dispatch fused kernel");
+        }
+        if (W >= 2 && cone_compact_spans_calls != c_on0 + 1) {
+            throw std::runtime_error("cone_compact_spans_gpu did not dispatch fused kernel");
+        }
+        require_same_bytes(ref_h, got_h, std::string("cone_gather h GPU W=") + std::to_string(W));
+        require_same_bytes(ref_p, got_p, "cone_gather pre GPU 0-ULP");
+        require_same_bytes(ref_ch, got_ch, "cone_compact h GPU 0-ULP");
+        require_same_bytes(ref_cp, got_cp, "cone_compact pre GPU 0-ULP");
+
+        mx::set_default_device(mx::Device::cpu);
+        try {
+            const uint64_t g_cpu0 = cone_gather_midpoint_lanes_calls;
+            const uint64_t c_cpu0 = cone_compact_spans_calls;
+            auto [cpu_h, cpu_p] = cone_gather_midpoint_lanes_gpu(h_ptrs, p_ptrs, tc.s0s, tc.lens, tc.caps, hc, hidden);
+            auto [cpu_ch, cpu_cp] = cone_compact_spans_gpu(cpu_h, cpu_p, c_starts, c_lens);
+            if (cone_gather_midpoint_lanes_calls != g_cpu0 || cone_compact_spans_calls != c_cpu0) {
+                throw std::runtime_error("CPU cone gather/compact must not hit GPU kernels");
+            }
+            require_same_bytes(ref_h, cpu_h, "cone_gather h CPU 0-ULP");
+            require_same_bytes(ref_p, cpu_p, "cone_gather pre CPU 0-ULP");
+            require_same_bytes(ref_ch, cpu_ch, "cone_compact h CPU 0-ULP");
+            require_same_bytes(ref_cp, cpu_cp, "cone_compact pre CPU 0-ULP");
+        } catch (...) {
+            mx::set_default_device(mx::Device::gpu);
+            throw;
+        }
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    // 3) Small-input (< 8 elements) device-address-space guard: pre_in {1, 4} (numel=4 < 8) must
+    //    fall back safely instead of binding constant* to a device* kernel parameter.
+    {
+        auto h_tiny = mx::astype(
+            mx::random::uniform(-1.0f, 1.0f, {1, hc, hidden}, mx::float32, mx::random::key(7590)), mx::bfloat16);
+        auto p_tiny = mx::random::uniform(-1.0f, 1.0f, {1, hc}, mx::float32, mx::random::key(7591));
+        mx::eval(h_tiny, p_tiny);
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+        auto [ref_th, ref_tp] = cone_compact_spans_gpu(h_tiny, p_tiny, {0, 1}, {1, 0});
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+        const uint64_t c_tiny0 = cone_compact_spans_calls;
+        auto [got_th, got_tp] = cone_compact_spans_gpu(h_tiny, p_tiny, {0, 1}, {1, 0});
+        if (cone_compact_spans_calls != c_tiny0) {
+            throw std::runtime_error("cone_compact_spans_gpu with pre_in.size() < 8 must fall back");
+        }
+        require_same_bytes(ref_th, got_th, "cone_compact numel<8 fallback h 0-ULP");
+        require_same_bytes(ref_tp, got_tp, "cone_compact numel<8 fallback pre 0-ULP");
+    }
+    restore_env();
+    std::puts("parity,swa_stitch + cone_gather/compact GPU/ENV=0/CPU/numel<8 0-ULP");
+}
+
+void test_swa_stitch_cone_unaligned_4b_slice() {
+    struct EnvGuard {
+        ~EnvGuard() {
+            unsetenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH");
+            unsetenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER");
+        }
+    } guard;
+
+    // 1) Half A: true 1D 4-byte offset slices (byte_offset == 4u && %16 == 4u).
+    constexpr int seqlen = 32;
+    constexpr int dim = 512;
+    constexpr int rope_dim = 64;
+    constexpr int stride = dim + dim / 32;
+    constexpr int ring_size = 48;
+    constexpr int old_valid = 31;
+    constexpr int s0 = 28;
+    auto wkv_flat = mx::astype(
+        mx::random::uniform(-1.5f, 1.5f, {2 + seqlen * dim}, mx::float32, mx::random::key(7601)), mx::bfloat16);
+    auto ring_flat = mx::astype(
+        mx::random::randint(0, 255, {4 + ring_size * stride}, mx::int32, mx::random::key(7602)), mx::uint8);
+    auto freq_flat = mx::random::uniform(1e-4f, 1.0f, {1 + rope_dim / 2}, mx::float32, mx::random::key(7603));
+    mx::eval(wkv_flat, ring_flat, freq_flat);
+    auto wkv_u = mx::reshape(mx::slice(wkv_flat, {2}, {2 + seqlen * dim}), {seqlen, dim});
+    auto ring_u = mx::reshape(mx::slice(ring_flat, {4}, {4 + ring_size * stride}), {ring_size, stride});
+    auto freq_u = mx::slice(freq_flat, {1}, {1 + rope_dim / 2});
+    mx::eval(wkv_u, ring_u, freq_u);
+    if (wkv_u.offset() != 4u || (reinterpret_cast<uintptr_t>(wkv_u.data<void>()) % 16u) != 4u ||
+        ring_u.offset() != 4u || (reinterpret_cast<uintptr_t>(ring_u.data<void>()) % 16u) != 4u ||
+        freq_u.offset() != 4u || (reinterpret_cast<uintptr_t>(freq_u.data<void>()) % 16u) != 4u) {
+        throw std::runtime_error("Half A unaligned 4B slice precondition failed");
+    }
+    setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "0", 1);
+    auto ref_swa = swa_rope_pack_fp8_stitch_gpu(wkv_u, ring_u, freq_u, 100, 1, rope_dim, old_valid, s0, ring_size, 32);
+    setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "1", 1);
+    const uint64_t h0 = swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed);
+    auto got_swa = swa_rope_pack_fp8_stitch_gpu(wkv_u, ring_u, freq_u, 100, 1, rope_dim, old_valid, s0, ring_size, 32);
+    if (swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed) != h0 + 1) {
+        throw std::runtime_error("Half A unaligned 4B slice did not hit fused kernel");
+    }
+    require_same_bytes(ref_swa, got_swa, "Half A unaligned 4B slice 0-ULP");
+
+    // 2) Half B: true 1D 4-byte offset slices for cone_gather and cone_compact (exercises ALIGNED16=0 path).
+    constexpr int cap = 32;
+    constexpr int hc = 4;
+    constexpr int hidden = 128;
+    std::vector<Array> h_u, p_u;
+    std::vector<const Array*> h_ptrs, p_ptrs;
+    for (int i = 0; i < 2; ++i) {
+        auto hf = mx::astype(
+            mx::random::uniform(-1.0f, 1.0f, {2 + cap * hc * hidden}, mx::float32, mx::random::key(7610 + i)),
+            mx::bfloat16);
+        auto pf = mx::random::uniform(-1.0f, 1.0f, {1 + cap * hc}, mx::float32, mx::random::key(7620 + i));
+        mx::eval(hf, pf);
+        h_u.push_back(mx::reshape(mx::slice(hf, {2}, {2 + cap * hc * hidden}), {cap, hc, hidden}));
+        p_u.push_back(mx::reshape(mx::slice(pf, {1}, {1 + cap * hc}), {cap, hc}));
+        mx::eval(h_u.back(), p_u.back());
+        if (h_u.back().offset() != 4u || (reinterpret_cast<uintptr_t>(h_u.back().data<void>()) % 16u) != 4u ||
+            p_u.back().offset() != 4u || (reinterpret_cast<uintptr_t>(p_u.back().data<void>()) % 16u) != 4u) {
+            throw std::runtime_error("Half B unaligned 4B slice precondition failed");
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        h_ptrs.push_back(&h_u[static_cast<size_t>(i)]);
+        p_ptrs.push_back(&p_u[static_cast<size_t>(i)]);
+    }
+    const std::vector<int> s0s{24, 20};
+    const std::vector<int> lens{16, 20};
+    const std::vector<int> caps{cap, cap};
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+    auto [ref_h, ref_p] = cone_gather_midpoint_lanes_gpu(h_ptrs, p_ptrs, s0s, lens, caps, hc, hidden);
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+    const uint64_t g0 = cone_gather_midpoint_lanes_calls;
+    auto [got_h, got_p] = cone_gather_midpoint_lanes_gpu(h_ptrs, p_ptrs, s0s, lens, caps, hc, hidden);
+    if (cone_gather_midpoint_lanes_calls != g0 + 1) {
+        throw std::runtime_error("Half B unaligned 4B gather did not hit fused kernel");
+    }
+    require_same_bytes(ref_h, got_h, "Half B unaligned 4B gather h 0-ULP");
+    require_same_bytes(ref_p, got_p, "Half B unaligned 4B gather pre 0-ULP");
+
+    // Unaligned 4B input for cone_compact_spans_gpu.
+    const int tot = lens[0] + lens[1];
+    auto chf = mx::astype(
+        mx::random::uniform(-1.0f, 1.0f, {2 + tot * hc * hidden}, mx::float32, mx::random::key(7630)), mx::bfloat16);
+    auto cpf = mx::random::uniform(-1.0f, 1.0f, {1 + tot * hc}, mx::float32, mx::random::key(7631));
+    mx::eval(chf, cpf);
+    auto ch_u = mx::reshape(mx::slice(chf, {2}, {2 + tot * hc * hidden}), {tot, hc, hidden});
+    auto cp_u = mx::reshape(mx::slice(cpf, {1}, {1 + tot * hc}), {tot, hc});
+    mx::eval(ch_u, cp_u);
+    if (ch_u.offset() != 4u || (reinterpret_cast<uintptr_t>(ch_u.data<void>()) % 16u) != 4u ||
+        cp_u.offset() != 4u || (reinterpret_cast<uintptr_t>(cp_u.data<void>()) % 16u) != 4u) {
+        throw std::runtime_error("Half B unaligned 4B compact slice precondition failed");
+    }
+    const std::vector<int> c_starts{4, lens[0] + 6};
+    const std::vector<int> c_lens{lens[0] - 4, lens[1] - 6};
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+    auto [ref_ch, ref_cp] = cone_compact_spans_gpu(ch_u, cp_u, c_starts, c_lens);
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+    const uint64_t c0 = cone_compact_spans_calls;
+    auto [got_ch, got_cp] = cone_compact_spans_gpu(ch_u, cp_u, c_starts, c_lens);
+    if (cone_compact_spans_calls != c0 + 1) {
+        throw std::runtime_error("Half B unaligned 4B compact did not hit fused kernel");
+    }
+    require_same_bytes(ref_ch, got_ch, "Half B unaligned 4B compact h 0-ULP");
+    require_same_bytes(ref_cp, got_cp, "Half B unaligned 4B compact pre 0-ULP");
+
+    // 3) Lazy (unscheduled) 4B-offset views: must not misclassify as 16B aligned before eval.
+    std::vector<Array> h_lazy, p_lazy;
+    std::vector<const Array*> h_lazy_ptrs, p_lazy_ptrs;
+    for (int i = 0; i < 2; ++i) {
+        auto hf = mx::astype(
+            mx::random::uniform(-1.0f, 1.0f, {2 + cap * hc * hidden}, mx::float32, mx::random::key(7640 + i)),
+            mx::bfloat16);
+        auto pf = mx::random::uniform(-1.0f, 1.0f, {1 + cap * hc}, mx::float32, mx::random::key(7650 + i));
+        mx::eval(hf, pf);
+        h_lazy.push_back(mx::reshape(mx::slice(hf, {2}, {2 + cap * hc * hidden}), {cap, hc, hidden}));
+        p_lazy.push_back(mx::reshape(mx::slice(pf, {1}, {1 + cap * hc}), {cap, hc}));
+        if (h_lazy.back().status() != Array::Status::unscheduled ||
+            p_lazy.back().status() != Array::Status::unscheduled) {
+            throw std::runtime_error("lazy 4B gather view must remain unscheduled before dispatch");
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        h_lazy_ptrs.push_back(&h_lazy[static_cast<size_t>(i)]);
+        p_lazy_ptrs.push_back(&p_lazy[static_cast<size_t>(i)]);
+    }
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+    auto [ref_lh, ref_lp] = cone_gather_midpoint_lanes_gpu(h_lazy_ptrs, p_lazy_ptrs, s0s, lens, caps, hc, hidden);
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+    const uint64_t gl0 = cone_gather_midpoint_lanes_calls;
+    auto [got_lh, got_lp] = cone_gather_midpoint_lanes_gpu(h_lazy_ptrs, p_lazy_ptrs, s0s, lens, caps, hc, hidden);
+    if (cone_gather_midpoint_lanes_calls != gl0 + 1) {
+        throw std::runtime_error("lazy 4B gather did not hit fused kernel");
+    }
+    require_same_bytes(ref_lh, got_lh, "lazy 4B gather h 0-ULP");
+    require_same_bytes(ref_lp, got_lp, "lazy 4B gather pre 0-ULP");
+
+    auto ch_lazy = mx::reshape(mx::slice(chf, {2}, {2 + tot * hc * hidden}), {tot, hc, hidden});
+    auto cp_lazy = mx::reshape(mx::slice(cpf, {1}, {1 + tot * hc}), {tot, hc});
+    if (ch_lazy.status() != Array::Status::unscheduled || cp_lazy.status() != Array::Status::unscheduled) {
+        throw std::runtime_error("lazy 4B compact view must remain unscheduled before dispatch");
+    }
+    setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+    const uint64_t cl0 = cone_compact_spans_calls;
+    auto [got_lch, got_lcp] = cone_compact_spans_gpu(ch_lazy, cp_lazy, c_starts, c_lens);
+    if (cone_compact_spans_calls != cl0 + 1) {
+        throw std::runtime_error("lazy 4B compact did not hit fused kernel");
+    }
+    require_same_bytes(ref_ch, got_lch, "lazy 4B compact h 0-ULP");
+    require_same_bytes(ref_cp, got_lcp, "lazy 4B compact pre 0-ULP");
+    std::puts("parity,swa_stitch + cone unaligned 4B slice (eval & lazy, offset==4u && %16==4) 0-ULP");
+}
+
+void test_swa_stitch_cone_skipped_slot_qnan_inf_isolation() {
+    constexpr int cap = 32;
+    constexpr int hc = 4;
+    constexpr int hidden = 128;
+    constexpr std::array<uint16_t, 5> bf16_specials{0x7fc0u, 0x7f80u, 0xff80u, 0x0001u, 0x8000u};
+    constexpr std::array<uint32_t, 5> f32_specials{0x7fc00000u, 0x7f800000u, 0xff800000u, 0x00000001u, 0x80000000u};
+
+    auto poison_rows_bf16 = [&](const Array& src, const std::vector<bool>& poison_row) {
+        auto c = mx::contiguous(src);
+        mx::eval(c);
+        std::vector<uint16_t> bits(c.size());
+        std::memcpy(bits.data(), c.data<void>(), bits.size() * sizeof(uint16_t));
+        const size_t row_elems = c.size() / static_cast<size_t>(c.shape(0));
+        for (int r = 0; r < c.shape(0); ++r) {
+            if (!poison_row[static_cast<size_t>(r)]) continue;
+            for (size_t k = 0; k < row_elems; ++k) {
+                bits[static_cast<size_t>(r) * row_elems + k] = bf16_specials[k % bf16_specials.size()];
+            }
+        }
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        return Array(std::move(buf), c.shape(), mx::bfloat16);
+    };
+    auto poison_rows_f32 = [&](const Array& src, const std::vector<bool>& poison_row) {
+        auto c = mx::contiguous(src);
+        mx::eval(c);
+        std::vector<uint32_t> bits(c.size());
+        std::memcpy(bits.data(), c.data<void>(), bits.size() * sizeof(uint32_t));
+        const size_t row_elems = c.size() / static_cast<size_t>(c.shape(0));
+        for (int r = 0; r < c.shape(0); ++r) {
+            if (!poison_row[static_cast<size_t>(r)]) continue;
+            for (size_t k = 0; k < row_elems; ++k) {
+                bits[static_cast<size_t>(r) * row_elems + k] = f32_specials[k % f32_specials.size()];
+            }
+        }
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint32_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint32_t));
+        return Array(std::move(buf), c.shape(), mx::float32);
+    };
+
+    // 1) Half A: unused ring slots outside [s0, s0 + old_valid) mod ring_size poisoned.
+    constexpr int ring_size = 48;
+    constexpr int dim = 512;
+    constexpr int stride = dim + dim / 32;
+    constexpr int old_valid = 30;
+    constexpr int s0 = 30;  // uses [30..47] and [0..11]; slots [12..29] are unused
+    auto wkv = mx::astype(
+        mx::random::uniform(-1.0f, 1.0f, {16, dim}, mx::float32, mx::random::key(7701)), mx::bfloat16);
+    auto ring_clean = mx::astype(
+        mx::random::randint(0, 200, {ring_size, stride}, mx::int32, mx::random::key(7702)), mx::uint8);
+    auto inv_freqs = mx::random::uniform(1e-4f, 1.0f, {32}, mx::float32, mx::random::key(7703));
+    mx::eval(wkv, ring_clean, inv_freqs);
+    auto ring_poison = mx::slice_update(ring_clean, mx::full({18, stride}, uint8_t{0xff}, mx::uint8),
+                                        {12, 0}, {30, stride});
+    mx::eval(ring_poison);
+    auto swa_clean = swa_rope_pack_fp8_stitch_gpu(wkv, ring_clean, inv_freqs, 200, 1, 64, old_valid, s0, ring_size, 32);
+    auto swa_poison = swa_rope_pack_fp8_stitch_gpu(wkv, ring_poison, inv_freqs, 200, 1, 64, old_valid, s0, ring_size, 32);
+    require_same_bytes(swa_clean, swa_poison, "Half A unused ring slot isolation");
+
+    // 2) Half B gather: unused midpoint ring slots poisoned with qNaN/±Inf/subnormal/-0.0f.
+    std::vector<Array> hc_rings, hp_rings, pc_rings, pp_rings;
+    std::vector<const Array*> hc_ptrs, hp_ptrs, pc_ptrs, pp_ptrs;
+    const std::vector<int> s0s{22, 18};
+    const std::vector<int> lens{16, 20};
+    const std::vector<int> caps{cap, cap};
+    for (int i = 0; i < 2; ++i) {
+        auto hr = mx::astype(
+            mx::random::uniform(-1.0f, 1.0f, {cap, hc, hidden}, mx::float32, mx::random::key(7710 + i)), mx::bfloat16);
+        auto pr = mx::random::uniform(-1.0f, 1.0f, {cap, hc}, mx::float32, mx::random::key(7720 + i));
+        mx::eval(hr, pr);
+        std::vector<bool> unused(static_cast<size_t>(cap), true);
+        for (int r = 0; r < lens[static_cast<size_t>(i)]; ++r) {
+            unused[static_cast<size_t>((s0s[static_cast<size_t>(i)] + r) % cap)] = false;
+        }
+        hp_rings.push_back(poison_rows_bf16(hr, unused));
+        pp_rings.push_back(poison_rows_f32(pr, unused));
+        hc_rings.push_back(std::move(hr));
+        pc_rings.push_back(std::move(pr));
+    }
+    for (int i = 0; i < 2; ++i) {
+        hc_ptrs.push_back(&hc_rings[static_cast<size_t>(i)]);
+        hp_ptrs.push_back(&hp_rings[static_cast<size_t>(i)]);
+        pc_ptrs.push_back(&pc_rings[static_cast<size_t>(i)]);
+        pp_ptrs.push_back(&pp_rings[static_cast<size_t>(i)]);
+    }
+    auto [gh_clean, gp_clean] = cone_gather_midpoint_lanes_gpu(hc_ptrs, pc_ptrs, s0s, lens, caps, hc, hidden);
+    auto [gh_poison, gp_poison] = cone_gather_midpoint_lanes_gpu(hp_ptrs, pp_ptrs, s0s, lens, caps, hc, hidden);
+    require_same_bytes(gh_clean, gh_poison, "Half B gather unused slot qNaN/Inf isolation h");
+    require_same_bytes(gp_clean, gp_poison, "Half B gather unused slot qNaN/Inf isolation pre");
+
+    // 3) Half B compact: skipped prefix rows poisoned with qNaN/±Inf/subnormal/-0.0f.
+    const std::vector<int> c_starts{6, lens[0] + 8};
+    const std::vector<int> c_lens{lens[0] - 6, lens[1] - 8};
+    std::vector<bool> skipped(static_cast<size_t>(lens[0] + lens[1]), true);
+    for (int i = 0; i < 2; ++i) {
+        for (int r = 0; r < c_lens[static_cast<size_t>(i)]; ++r) {
+            skipped[static_cast<size_t>(c_starts[static_cast<size_t>(i)] + r)] = false;
+        }
+    }
+    auto ch_poison_in = poison_rows_bf16(gh_clean, skipped);
+    auto cp_poison_in = poison_rows_f32(gp_clean, skipped);
+    auto [ch_clean, cp_clean] = cone_compact_spans_gpu(gh_clean, gp_clean, c_starts, c_lens);
+    auto [ch_poison, cp_poison] = cone_compact_spans_gpu(ch_poison_in, cp_poison_in, c_starts, c_lens);
+    require_same_bytes(ch_clean, ch_poison, "Half B compact skipped slot qNaN/Inf isolation h");
+    require_same_bytes(cp_clean, cp_poison, "Half B compact skipped slot qNaN/Inf isolation pre");
+    std::puts("parity,swa_stitch + cone skipped-slot qNaN/±Inf/subnormal/-0.0f isolation 0-ULP");
+}
+
+void test_swa_stitch_cone_prewarm_and_e2e_cohort() {
+    struct EnvGuard {
+        ~EnvGuard() {
+            unsetenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH");
+            unsetenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER");
+        }
+    } guard;
+
+    // 1) prewarm_decode isomorphic prewarm + counter restoration.
+    {
+        Config cfg;
+        auto model = build_dspark_mini_model(cfg, false, 7801u);
+        setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "0", 1);
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "0", 1);
+        const auto off_stats = prewarm_decode(model);
+
+        setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", "1", 1);
+        setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", "1", 1);
+        const uint64_t swa_sentinel = 12345u;
+        const uint64_t g_sentinel = 23456u;
+        const uint64_t c_sentinel = 34567u;
+        const uint64_t swa_orig = swa_rope_pack_fp8_stitch_hits.exchange(swa_sentinel, std::memory_order_relaxed);
+        const uint64_t g_orig = cone_gather_midpoint_lanes_calls;
+        const uint64_t c_orig = cone_compact_spans_calls;
+        cone_gather_midpoint_lanes_calls = g_sentinel;
+        cone_compact_spans_calls = c_sentinel;
+        mx::synchronize();
+        const size_t active_before = mx::get_active_memory();
+        const auto on_stats = prewarm_decode(model);
+        mx::synchronize();
+        const size_t active_after = mx::get_active_memory();
+        const uint64_t swa_after = swa_rope_pack_fp8_stitch_hits.exchange(swa_orig, std::memory_order_relaxed);
+        const uint64_t g_after = cone_gather_midpoint_lanes_calls;
+        const uint64_t c_after = cone_compact_spans_calls;
+        cone_gather_midpoint_lanes_calls = g_orig;
+        cone_compact_spans_calls = c_orig;
+
+        if (on_stats.dispatches != off_stats.dispatches) {
+            throw std::runtime_error("prewarm_decode helper prewarm must preserve decode dispatch count");
+        }
+        if (swa_after != swa_sentinel || g_after != g_sentinel || c_after != c_sentinel) {
+            throw std::runtime_error("prewarm_decode failed to restore swa_stitch/cone dispatch counters");
+        }
+        if (active_after > active_before) {
+            throw std::runtime_error("prewarm_decode leaked GPU memory");
+        }
+    }
+
+    // 2) End-to-end ConeCohort prefill parity for both Trellis and Affine weights.
+    for (const bool trellis_weights : {true, false}) {
+        Config cfg;
+        auto model = build_dspark_mini_model(cfg, trellis_weights, trellis_weights ? 7811u : 7821u);
+        cfg.swa_ring_size = 24;  // ring_size - window_size = 8 < chunk(20), triggering swa_rope_pack_fp8_stitch!
+        cfg.cone_rows = 32;
+        constexpr int kW = 2;
+        const auto run_e2e = [&](bool fused) {
+            setenv("VESPERFORGE_DSV41_FUSED_SWA_STITCH", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_DSV41_FUSED_CONE_GATHER", fused ? "1" : "0", 1);
+            std::vector<Session> sessions;
+            sessions.reserve(kW);
+            std::vector<Session*> ptrs;
+            for (int i = 0; i < kW; ++i) ptrs.push_back(&sessions.emplace_back(cfg));
+            std::vector<Array> logits;
+            for (int cidx = 0; cidx < 3; ++cidx) {
+                std::vector<PrefillSegment> segs;
+                for (int lane = 0; lane < kW; ++lane) {
+                    std::vector<int32_t> toks(20);
+                    for (int t = 0; t < 20; ++t) {
+                        toks[static_cast<size_t>(t)] = ((cidx * 29 + t) * 7 + lane * 19 + 1) % cfg.vocab_size;
+                    }
+                    segs.push_back({std::move(toks), {}, cidx == 2, false, cidx == 2});
+                }
+                forward_prefill_cohort(model, ptrs, segs, nullptr, vf::precision::exact, true, logits);
+            }
+            for (auto& l : logits) mx::eval(l);
+            mx::synchronize();
+            return logits;
+        };
+        const auto ref_logits = run_e2e(false);
+        const uint64_t swa0 = swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed);
+        const uint64_t g0 = cone_gather_midpoint_lanes_calls;
+        const auto got_logits = run_e2e(true);
+        if (swa_rope_pack_fp8_stitch_hits.load(std::memory_order_relaxed) <= swa0) {
+            throw std::runtime_error("E2E ConeCohort did not hit swa_rope_pack_fp8_stitch");
+        }
+        if (cone_gather_midpoint_lanes_calls <= g0) {
+            throw std::runtime_error("E2E ConeCohort did not hit cone_gather_midpoint_lanes");
+        }
+        for (int i = 0; i < kW; ++i) {
+            require_same_bytes(ref_logits[static_cast<size_t>(i)], got_logits[static_cast<size_t>(i)],
+                               std::string("E2E ConeCohort ") + (trellis_weights ? "Trellis" : "Affine") +
+                                   " lane=" + std::to_string(i));
+        }
+    }
+    std::puts("parity,swa_stitch + cone prewarm_decode + E2E ConeCohort Trellis & Affine 0-ULP");
+}
+
 double time_path(Fixture& data, Path path, const Array& evict) {
     constexpr int rounds = 10;
     double ms = 0.0;
@@ -888,6 +1432,10 @@ int main(int argc, char** argv) {
             test_cohort_tail_unaligned_4b_slice();
             test_cohort_tail_row_isolation_qnan();
             test_cohort_tail_cpu_and_prewarm();
+            test_swa_stitch_and_cone_gather_parity();
+            test_swa_stitch_cone_unaligned_4b_slice();
+            test_swa_stitch_cone_skipped_slot_qnan_inf_isolation();
+            test_swa_stitch_cone_prewarm_and_e2e_cohort();
         }
         return 0;
     } catch (const std::exception& e) {
