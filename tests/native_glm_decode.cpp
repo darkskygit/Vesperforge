@@ -856,6 +856,32 @@ void union_moe() {
         {{288, 5, 6, 64, true}, {12}, {}, {{17, 63}, {65, 143}}},
         {{288, 6, 6, 64, false}, {6, 12}, {}, {{17, 63}, {65, 143}}},
         {{288, 6, 6, 64, true}, {6, 12}, {}, {{17, 63}, {65, 143}}},
+        {{256, 8, 8, 64, false}, {}, {2, 3, 5, 7}, {{3, 7}, {9, 15}, {17, 31}, {33, 63}, {65, 126}}},
+        {{288, 8, 8, 64, false}, {}, {}, {{2, 3}, {5, 7}, {9, 15}, {17, 31}, {33, 63}, {65, 127}, {129, 142}}},
+        {{256, 2, 4, 64, false}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 126}}},
+        {{288, 2, 4, 64, false}, {}, {}, {{2, 16}, {17, 143}}},
+        {{256, 2, 4, 64, true}, {}, {5, 7}, {{2, 16}, {17, 126}}},
+        {{288, 2, 4, 64, true}, {2, 16}, {}, {{17, 143}}},
+        {{256, 3, 4, 64, false}, {16, 17}, {2, 3, 5, 7}},
+        {{288, 3, 4, 64, false}, {17}, {}, {{2, 16}}},
+        {{256, 3, 4, 64, true}, {16, 17}, {2, 3, 5, 7}},
+        {{288, 3, 4, 64, true}, {17}, {}, {{2, 16}}},
+        {{256, 3, 6, 64, false}, {17}, {2, 3, 5, 7}, {{2, 16}}},
+        {{288, 3, 6, 64, false}, {17, 80}, {}, {{2, 16}}},
+        {{256, 3, 6, 64, true}, {17}, {2, 3, 5, 7}, {{2, 16}}},
+        {{288, 3, 6, 64, true}, {17, 80}, {}, {{2, 16}}},
+        {{256, 4, 6, 64, false}, {9, 16, 17, 71}, {3, 7}},
+        {{288, 4, 6, 64, false}, {9, 16, 17}, {}},
+        {{256, 4, 6, 64, true}, {17}, {2, 3, 7}, {{2, 16}}},
+        {{288, 4, 6, 64, true}, {17}, {}, {{2, 16}}},
+        {{256, 2, 3, 64, false}, {9, 16, 17}, {3, 5, 7}},
+        {{288, 2, 3, 64, false}, {9, 16, 17}, {}},
+        {{256, 2, 3, 64, true}, {9, 16, 17}, {2, 3}},
+        {{288, 2, 3, 64, true}, {16, 17}, {}},
+        {{256, 4, 6, 32, false}, {}, {2, 3, 5, 7}, {{2, 7}, {9, 15}, {17, 31}, {33, 63}}},
+        {{288, 4, 6, 32, false}, {65, 96, 142}, {}, {{2, 3}, {5, 15}, {17, 31}, {33, 63}}},
+        {{256, 3, 6, 32, false}, {2, 16, 17}, {5, 7}},
+        {{288, 3, 6, 32, false}, {2, 16, 17}, {}},
     };
     const std::span<const moe::UnionProfile> compact_profiles = moe::compact_union_profiles;
     constexpr auto original_count = std::size(compact_anchors);
@@ -868,7 +894,8 @@ void union_moe() {
                   std::ranges::equal(current.prefill_bands, old.prefill_bands),
               "GLM union preserves original compact profile " + std::to_string(i));
     }
-    for (size_t i = original_count; i < compact_profiles.size(); ++i) {
+    constexpr size_t first_extended_profile = 21;
+    for (size_t i = first_extended_profile; i < compact_profiles.size(); ++i) {
         const auto& profile = compact_profiles[i];
         const auto end = compact_profiles.begin() + i;
         check(std::ranges::find(compact_profiles.begin(), end, profile.key, &moe::UnionProfile::key) == end,
@@ -884,7 +911,8 @@ void union_moe() {
             }
         }
     }
-    const auto new_profiles = compact_profiles.subspan(std::min(original_count, compact_profiles.size()));
+    const auto extended_profiles = compact_profiles.subspan(
+        std::min(first_extended_profile, compact_profiles.size()));
     static constexpr struct {
         moe::UnionKey key;
         bool batch;
@@ -927,7 +955,8 @@ void union_moe() {
             const auto log = " E=" + std::to_string(experts) + " Q" + std::to_string(bits) +
                 "/Q" + std::to_string(down) + " g" + std::to_string(group) + (rotate ? " rot" : "");
             const moe::UnionKey key{experts, bits, down, group, rotate};
-            const bool added = std::ranges::find(new_profiles, key, &moe::UnionProfile::key) != new_profiles.end();
+            const bool added = std::ranges::find(extended_profiles, key, &moe::UnionProfile::key) !=
+                extended_profiles.end();
             for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
                 const bool d = proj == "down_proj";
                 auto parts = packed({experts, d ? moe::width : moe::intermediate},
@@ -1055,7 +1084,11 @@ void union_moe() {
                 }
             }
             for (int rows : {2, 3, 4, 5, 6, 7, 8}) {
-                const auto x = normal({rows, moe::width}, 2359 + rows);
+                auto x = normal({rows, moe::width}, 2359 + rows);
+                if (added && group == 32) {
+                    x = offset4(x);
+                    check(real_offset(x), "GLM union NextN input +4B" + log + " rows=" + std::to_string(rows));
+                }
                 vf::glm_schedule::Decode decode(8 | 32, 8);
                 moe::State state;
                 const auto run = [&] {
