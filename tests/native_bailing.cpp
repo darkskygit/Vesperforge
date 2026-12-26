@@ -5603,6 +5603,38 @@ void test_affine_decode_moe() {
     std::cout << "PASS test_affine_decode_moe\n";
 }
 
+void test_affine_decode_moe_qualification() {
+    if (glm_prefill_moe::gpu_cores() != 20) return;
+    constexpr std::array banks{
+        std::array{2, 2, 2}, std::array{2, 2, 3}, std::array{3, 2, 3},
+        std::array{3, 3, 3}, std::array{4, 4, 4}, std::array{6, 6, 6}, std::array{8, 8, 8},
+    };
+    for (const auto& [d, i] : {std::pair{2560, 768}, std::pair{4096, 1280}}) {
+        const bool air = d == 2560;
+        for (const auto& [gate, up, down] : banks) {
+            for (int rows = 0; rows <= 256; ++rows) {
+                bool expected = rows >= 129 && rows <= 255;
+                if (rows <= 128) {
+                    if (gate == 2 && down == 3) {
+                        expected = rows >= 17 || (air ? rows == 1 || rows == 4 || rows == 8 : rows == 16);
+                    } else if (gate == 3 && up == 2) {
+                        expected = rows >= 18;
+                    } else if (gate == 6) {
+                        expected = rows == 8 || rows == 16 || rows >= (air ? 24 : 17);
+                    } else {
+                        expected = affine_decode_moe_qualified(d, i, rows, gate);
+                    }
+                }
+                check(affine_decode_moe_qualified(d, i, rows, gate, up, down) == expected,
+                      "affine decode changed a row qualification D=" + std::to_string(d) +
+                      " M=" + std::to_string(rows) + " bits=" + std::to_string(gate) +
+                      "/" + std::to_string(up) + "/" + std::to_string(down));
+            }
+        }
+    }
+    std::cout << "PASS test_affine_decode_moe_qualification\n";
+}
+
 void test_affine_seg_moe_qualification() {
     constexpr std::array anchors{256, 512, 1024, 2048, 4096};
     constexpr std::array widths{2, 3, 4, 8};
@@ -5626,6 +5658,30 @@ void test_affine_seg_moe_qualification() {
     check(!affine_seg_moe_qualified(2560, 1280, 384, 2) &&
           !affine_seg_moe_qualified(2560, 768, 384, 5),
           "affine segmented MoE must reject unmeasured shapes and widths");
+    constexpr std::array mixed_anchors{256, 512, 1024, 2048, 4096, 8192};
+    constexpr std::array mixed_widths{
+        std::pair{2, 3}, std::pair{2, 4}, std::pair{3, 4}, std::pair{4, 6}, std::pair{6, 6},
+    };
+    for (const auto& [d, i] : {std::pair{2560, 768}, std::pair{4096, 1280}}) {
+        for (const auto& [gate, down] : mixed_widths) {
+            for (int rows : mixed_anchors) {
+                const bool expected = d != 4096 || down != 6 || rows != 512;
+                check(affine_seg_moe_qualified(d, i, rows, gate, down) == expected,
+                      "mixed affine prefill changed an established row anchor D=" + std::to_string(d) +
+                      " M=" + std::to_string(rows) + " bits=" + std::to_string(gate) +
+                      "/" + std::to_string(down));
+            }
+            check(!affine_seg_moe_qualified(d, i, 255, gate, down) &&
+                  !affine_seg_moe_qualified(d, i, 8193, gate, down),
+                  "mixed affine prefill must reject rows outside the measured envelope");
+        }
+    }
+    check(affine_seg_moe_qualified(2560, 768, 257, 6, 6) &&
+          !affine_seg_moe_qualified(2560, 768, 258, 6, 6) &&
+          !affine_seg_moe_qualified(2560, 768, 384, 6, 6) &&
+          !affine_seg_moe_qualified(2560, 768, 511, 6, 6) &&
+          affine_seg_moe_qualified(2560, 768, 513, 6, 6),
+          "Air 6-bit prefill must preserve its gap below the 512-row anchor");
     std::cout << "PASS test_affine_seg_moe_qualification\n";
 }
 
@@ -5814,14 +5870,18 @@ void test_affine_mixed_moe() {
         return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
     };
     struct Fixture {
-        int d, i, gate, up, down, tail_rows, seg_rows;
+        int d, i, gate, up, down;
+        std::vector<int> rows;
     };
-    constexpr Fixture fixtures[] = {
-        {2560, 768, 2, 2, 3, 160, 1024},
-        {4096, 1280, 3, 2, 3, 192, 0},
-        {2560, 768, 6, 6, 6, 255, 512},
+    const Fixture fixtures[] = {
+        {2560, 768, 2, 2, 3, {17, 65, 127, 130, 160, 176, 253, 257, 384, 1024, 8191}},
+        {4096, 1280, 3, 2, 3, {18, 65, 127, 145, 192, 253}},
+        {2560, 768, 6, 6, 6, {24, 65, 127, 130, 224, 255, 257, 512, 513, 768}},
+        {4096, 1280, 4, 4, 6, {257, 384, 511, 513, 768, 1023}},
+        {4096, 1280, 6, 6, 6, {17, 65, 127, 130, 224, 253, 257, 384, 511, 513, 768, 1023}},
     };
-    for (const auto& [d, i, gate, up, down, tail_rows, seg_rows] : fixtures) {
+
+    for (const auto& [d, i, gate, up, down, row_counts] : fixtures) {
         const MoeLayerWeights w = [&] {
             MoeLayerWeights weights;
             weights.gate_bank = bank(i, d, gate, 17);
@@ -5829,6 +5889,10 @@ void test_affine_mixed_moe() {
             weights.down_bank = bank(d, i, down, 25);
             return weights;
         }();
+        const auto bank_bytes = [&] {
+            return w.gate_bank.nbytes() + w.up_bank.nbytes() + w.down_bank.nbytes();
+        };
+        const auto bytes_before = bank_bytes();
         if (gate == 2 && down == 3) {
             decode.set("1");
             BailingModel model;
@@ -5841,6 +5905,7 @@ void test_affine_mixed_moe() {
             pipeline_counter::install();
             (void)pipeline_counter::take();
             const auto count = dispatches();
+            const auto sorts = gp::usage.route_sort_calls;
             const auto small = ds::w2_union_calls, compact = ds::w2_compact_calls;
             prewarm_decode(model);
             mx::synchronize();
@@ -5851,13 +5916,15 @@ void test_affine_mixed_moe() {
             prewarm_decode(model);
             mx::synchronize();
             check(pipeline_counter::take().empty(), "repeated mixed-bit prewarm must reuse pipelines");
-            check(dispatches() == count && ds::w2_union_calls == small && ds::w2_compact_calls == compact,
-                  "mixed-bit prewarm must restore request counters");
+            check(dispatches() == count && ds::w2_union_calls == small &&
+                  ds::w2_compact_calls == compact && gp::usage.route_sort_calls == sorts &&
+                  bank_bytes() == bytes_before, "mixed-bit prewarm must preserve request counters and packed weights");
         }
 
-        for (int rows : {tail_rows, seg_rows}) {
-            if (rows == 0) continue;
+        for (int rows : row_counts) {
             const bool segmented = rows >= 256;
+            const auto shape = " D=" + std::to_string(d) + " M=" + std::to_string(rows) +
+                " bits=" + std::to_string(gate) + "/" + std::to_string(up) + "/" + std::to_string(down);
             std::mt19937 rng(172);
             const auto padded = rand_bf16({2 + rows * d}, rng, 1.0f);
             const auto x = mx::reshape(mx::slice(padded, {2}, {2 + rows * d}), {rows, d});
@@ -5874,7 +5941,7 @@ void test_affine_mixed_moe() {
 
             const auto project = [&](const Array& input, bool gpu_sorted) {
                 std::optional<Array> inverse;
-                auto y = moe_expert_project(input, w, ids, 4.0f, false, &inverse);
+                auto y = moe_expert_project(input, w, ids, 4.0f, !segmented, &inverse);
                 check(inverse.has_value() == gpu_sorted, "mixed MoE must preserve the route layout contract");
                 if (inverse) {
                     y = mx::take(mx::reshape(y, {rows * topk, d}), mx::reshape(*inverse, {-1}), 0);
@@ -5895,9 +5962,19 @@ void test_affine_mixed_moe() {
             decode.set("1");
             seg.set("1");
             const auto actual = project(x, segmented);
-            check(bits_equal(actual, stock), "mixed MoE four-byte-offset projection must match at 0 ULP");
+            check(bits_equal(actual, stock), "mixed MoE four-byte-offset projection must match at 0 ULP" + shape);
             check(dispatches() == count + !segmented && gp::usage.route_sort_calls == sorts + segmented &&
-                  ds::w2_compact_calls == compact + !segmented, "mixed MoE must use its qualified path");
+                  ds::w2_compact_calls == compact + !segmented, "mixed MoE must use its qualified path" + shape);
+
+            if (rows == 384 && gate == 2 && down == 3) {
+                seg.set("0");
+                const auto reference = moe_expert_project(x, w, ids, 4.0f, true);
+                seg.set("1");
+                std::optional<Array> inverse;
+                const auto exact = moe_expert_project(x, w, ids, 4.0f, true, &inverse);
+                check(!inverse && bits_equal(exact, reference) && gp::usage.route_sort_calls == sorts + 1,
+                      "exact lanes must bypass the mixed segmented MoE interval");
+            }
 
             const float nan = std::numeric_limits<float>::quiet_NaN();
             const float inf = std::numeric_limits<float>::infinity();
@@ -5921,6 +5998,7 @@ void test_affine_mixed_moe() {
             check(dispatches() == before_cpu && gp::usage.route_sort_calls == sorts_before_cpu &&
                   ds::w2_compact_calls == compact_before_cpu, "CPU must fall back from mixed MoE kernels");
         }
+        check(bank_bytes() == bytes_before, "mixed MoE must reuse packed weights");
         mx::synchronize();
         mx::clear_cache();
     }
@@ -6378,6 +6456,7 @@ int main(int argc, char** argv) {
     test_affine_sorted_moe();
     test_affine_mixed_moe();
     test_affine_decode_moe();
+    test_affine_decode_moe_qualification();
     test_affine_seg_moe_qualification();
     test_affine_seg_moe();
     std::cout << "ALL native_bailing TESTS PASSED\n";

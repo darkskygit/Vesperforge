@@ -383,32 +383,15 @@ inline bool affine_seg_moe_qualified(int d, int i, int rows, int gate_bits, int 
     if (gate_bits == down_bits && gate_bits != 6) {
         return affine_seg_moe_qualified(d, i, rows, gate_bits);
     }
-    if (!((d == 2560 && i == 768) || (d == 4096 && i == 1280)) || rows < 256 || rows > 8192) {
-        return false;
-    }
-    // Keep measured rows for independently packed gate/up and down banks.
-    struct Cell {
-        int hidden;
-        std::array<int, 2> bits;
-        std::array<int, 6> rows;
-    };
-    static constexpr Cell cells[] = {
-        {2560, {2, 3}, {256, 512, 1024, 2048, 4096, 8192}},
-        {2560, {2, 4}, {256, 512, 1024, 2048, 4096, 8192}},
-        {2560, {3, 4}, {256, 512, 1024, 2048, 4096, 8192}},
-        {2560, {4, 6}, {256, 512, 1024, 2048, 4096, 8192}},
-        {2560, {6, 6}, {256, 512, 1024, 2048, 4096, 8192}},
-        {4096, {2, 3}, {256, 512, 1024, 2048, 4096, 8192}},
-        {4096, {2, 4}, {256, 512, 1024, 2048, 4096, 8192}},
-        {4096, {3, 4}, {256, 512, 1024, 2048, 4096, 8192}},
-        {4096, {4, 6}, {256, 1024, 2048, 4096, 8192}},
-        {4096, {6, 6}, {256, 1024, 2048, 4096, 8192}},
-    };
-    const std::array bits{gate_bits, down_bits};
-    return std::ranges::any_of(cells, [&](const Cell& cell) {
-        return d == cell.hidden && bits == cell.bits &&
-            std::ranges::find(cell.rows, rows) != cell.rows.end();
-    });
+    const bool air = d == 2560 && i == 768;
+    if ((!air && !(d == 4096 && i == 1280)) || rows < 256 || rows > 8192) return false;
+
+    // Air 6-bit loses at intermediate rows below the 512-row anchor.
+    if (air && gate_bits == 6 && down_bits == 6) return rows <= 257 || rows >= 512;
+    // Keep the unqualified Flash 512-row anchor between the measured intervals.
+    if (down_bits == 6 && (gate_bits == 4 || gate_bits == 6)) return air || rows != 512;
+    return (gate_bits == 2 && (down_bits == 3 || down_bits == 4)) ||
+        (gate_bits == 3 && down_bits == 4);
 }
 
 inline std::optional<Array> affine_seg_moe(
@@ -637,39 +620,26 @@ inline bool affine_decode_moe_qualified(int d, int i, int rows, int bits) {
 
 inline bool affine_decode_moe_qualified(int d, int i, int rows,
                                        int gate_bits, int up_bits, int down_bits) {
-    if (rows <= 128 && gate_bits == up_bits && gate_bits == down_bits && gate_bits != 6) {
+    const bool uniform = gate_bits == up_bits && gate_bits == down_bits;
+    if (rows <= 128 && uniform && gate_bits != 6) {
         return affine_decode_moe_qualified(d, i, rows, gate_bits);
     }
-    if (!((d == 2560 && i == 768) || (d == 4096 && i == 1280)) ||
+    const bool air = d == 2560 && i == 768;
+    if ((!air && !(d == 4096 && i == 1280)) ||
         rows < 1 || rows > 255 || glm_prefill_moe::gpu_cores() != 20) return false;
 
-    // Mixed widths and compact tail rows qualify at the measured 20-core points.
-    struct Cell {
-        int hidden;
-        std::array<int, 3> bits;
-        std::array<int, 13> rows;
-    };
-    static constexpr Cell cells[] = {
-        {2560, {2, 2, 2}, {129, 160, 192, 254, 255}},
-        {2560, {2, 2, 3}, {1, 4, 8, 32, 64, 128, 129, 160, 192, 254, 255}},
-        {2560, {3, 2, 3}, {32, 64, 128, 129, 160, 192, 254, 255}},
-        {2560, {3, 3, 3}, {129, 160, 192, 254, 255}},
-        {2560, {4, 4, 4}, {129, 160, 192, 254, 255}},
-        {2560, {6, 6, 6}, {8, 16, 32, 64, 128, 129, 160, 192, 254, 255}},
-        {2560, {8, 8, 8}, {129, 160, 192, 254, 255}},
-        {4096, {2, 2, 2}, {129, 160, 192, 254, 255}},
-        {4096, {2, 2, 3}, {16, 32, 64, 128, 129, 160, 192, 254, 255}},
-        {4096, {3, 2, 3}, {32, 64, 128, 129, 160, 192, 254, 255}},
-        {4096, {3, 3, 3}, {129, 160, 192, 254, 255}},
-        {4096, {4, 4, 4}, {129, 160, 192, 254, 255}},
-        {4096, {6, 6, 6}, {8, 16, 32, 64, 128, 129, 160, 192, 254, 255}},
-        {4096, {8, 8, 8}, {129, 160, 192, 254, 255}},
-    };
-    const std::array bits{gate_bits, up_bits, down_bits};
-    return std::ranges::any_of(cells, [&](const Cell& cell) {
-        return d == cell.hidden && bits == cell.bits &&
-            std::ranges::find(cell.rows, rows) != cell.rows.end();
-    });
+    // Compact decode uses the same pipelines for every row count above 16.
+    if (uniform) {
+        if (gate_bits == 6) return rows == 8 || rows == 16 || rows >= (air ? 24 : 17);
+        return rows >= 129 && (gate_bits == 2 || gate_bits == 3 || gate_bits == 4 || gate_bits == 8);
+    }
+    if (up_bits == 2 && down_bits == 3) {
+        if (gate_bits == 2) {
+            return rows >= 17 || (air ? rows == 1 || rows == 4 || rows == 8 : rows == 16);
+        }
+        if (gate_bits == 3) return rows >= 18;
+    }
+    return false;
 }
 
 inline std::optional<Array> affine_decode_moe(const Array& x, const ExpertBank3D& gate,
