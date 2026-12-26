@@ -18,10 +18,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1272,7 +1274,8 @@ void run_generalized_affine_zero_ulp_suite() {
     constexpr int topk = 6;
     constexpr float swiglu_limit = 7.0f;
 
-    auto make_bank = [&](int inter, int w13_bits, int w13_gs, int w2_bits, int w2_gs, uint64_t seed) {
+    auto make_bank = [&](int inter, int w13_bits, int w13_gs, int w2_bits, int w2_gs,
+                         uint64_t seed, bool offset = false) {
         vf::Weights weights;
         const std::string ffn = "layer.ffn";
         const std::string ep = ffn + ".experts";
@@ -1282,6 +1285,23 @@ void run_generalized_affine_zero_ulp_suite() {
             auto bi = make_sb_bf16({num_experts, rows, cols / gs}, s + 21u);
             mx::eval(w, sc, bi);
             verify_full_u32_coverage(w);
+            if (offset) {
+                auto add_offset = [](const array& value) {
+                    const int size = static_cast<int>(value.size());
+                    const int padding = 4 / value.itemsize();
+                    auto padded = mx::concatenate(
+                        {mx::zeros({padding}, value.dtype()), mx::reshape(value, {size})});
+                    mx::eval(padded);
+                    auto view = mx::reshape(mx::slice(padded, {padding}, {size + padding}), value.shape());
+                    mx::eval(view);
+                    require_true(view.offset() == 4 && view.flags().row_contiguous,
+                                 "expected a row-contiguous view with a 4-byte offset");
+                    return view;
+                };
+                w = add_offset(w);
+                sc = add_offset(sc);
+                bi = add_offset(bi);
+            }
             weights.tensors.emplace(key + ".weight", std::move(w));
             weights.tensors.emplace(key + ".scales", std::move(sc));
             weights.tensors.emplace(key + ".biases", std::move(bi));
@@ -1612,6 +1632,97 @@ void run_generalized_affine_zero_ulp_suite() {
             weights.tensors.clear();
             mx::clear_cache();
         }
+    }
+
+    // Exercise compact union with real offsets and nonfinite rows sharing experts.
+    for (const auto& [bits, down_bits, gs] : std::array{
+             std::tuple{2, 2, 64}, std::tuple{2, 2, 32}, std::tuple{3, 3, 32},
+             std::tuple{2, 2, 128}, std::tuple{3, 3, 128}, std::tuple{3, 4, 32}}) {
+        constexpr int inter = 512;
+        auto weights = make_bank(inter, bits, gs, down_bits, gs, 87600, true);
+        const auto& w1 = weights.get(ep + ".w1.weight");
+        const auto& s1 = weights.get(ep + ".w1.scales");
+        const auto& b1 = weights.get(ep + ".w1.biases");
+        const auto& w3 = weights.get(ep + ".w3.weight");
+        const auto& s3 = weights.get(ep + ".w3.scales");
+        const auto& b3 = weights.get(ep + ".w3.biases");
+        const auto& w2 = weights.get(ep + ".w2.weight");
+        const auto& s2 = weights.get(ep + ".w2.scales");
+        const auto& b2 = weights.get(ep + ".w2.biases");
+        for (int width : {4, 129, 160, 192, 224, 255}) {
+            const auto x = make_distinct_lanes_bf16(width, hidden, 87700 + width);
+            const auto [sidx, sw] = vf::dsv41::sort_moe_routes(
+                make_unsorted_routes(width, topk, num_experts, OverlapKind::full_shared, 87800 + width));
+            const auto tag = "offset_b" + std::to_string(bits) + "_w2b" + std::to_string(down_bits) +
+                "_g" + std::to_string(gs) + "_R" + std::to_string(width);
+            auto project = [&](const array& input) {
+                if (width <= fused::kSmallMaxRows) {
+                    auto table = fused::expert_union(sidx);
+                    auto act = fused::project_w13_swiglu_union(
+                        input, w1, s1, b1, w3, s3, b3, sw, table, bits, swiglu_limit, true, gs);
+                    return fused::project_w2_union(act, w2, s2, b2, table, down_bits, true, gs);
+                }
+                auto table = fused::expert_union_compact(sidx, num_experts);
+                auto act = fused::project_w13_swiglu_union_compact(
+                    input, w1, s1, b1, w3, s3, b3, sw, table, bits, swiglu_limit, true, gs);
+                return fused::project_w2_union_compact(act, w2, s2, b2, table, down_bits, true, gs);
+            };
+            auto got = project(x);
+            require_memcmp_bf16(stock_project_routed(x, sidx, sw, weights, ep), got, tag);
+            if (width == 4 || width == 255) {
+                mx::eval(x);
+                std::vector<mx::bfloat16_t> input(x.data<mx::bfloat16_t>(), x.data<mx::bfloat16_t>() + x.size());
+                input[hidden] = mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN());
+                input[2 * hidden] = mx::bfloat16_t(std::numeric_limits<float>::infinity());
+                input[3 * hidden] = mx::bfloat16_t(-std::numeric_limits<float>::infinity());
+                const auto poisoned = project(array(input.data(), {width, hidden}, mx::bfloat16));
+                const auto first_clean = mx::slice(poisoned, {0, 0, 0}, {1, topk, hidden});
+                require_memcmp_bf16(mx::slice(got, {0, 0, 0}, {1, topk, hidden}), first_clean, tag + "_first_clean");
+                if (width > 4) {
+                    const auto clean_tail = mx::slice(poisoned, {4, 0, 0}, {width, topk, hidden});
+                    require_memcmp_bf16(mx::slice(got, {4, 0, 0}, {width, topk, hidden}), clean_tail, tag + "_clean_tail");
+                }
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
+    // Lazy production banks let the dispatch guards run without allocating full expert weights.
+    {
+        constexpr int experts = 384, dim = 5120, inter = 2304;
+        vf::Weights weights;
+        auto add = [&](const char* suffix, int n, int k, int bits) {
+            const auto key = ep + suffix;
+            weights.overrides.emplace(key, vf::Quant{32, bits});
+            weights.modes.emplace(key, vf::QuantMode::affine);
+            weights.tensors.emplace(key + ".weight", mx::zeros({experts, n, k * bits / 32}, mx::uint32));
+            weights.tensors.emplace(key + ".scales", mx::zeros({experts, n, k / 32}, mx::bfloat16));
+            weights.tensors.emplace(key + ".biases", mx::zeros({experts, n, k / 32}, mx::bfloat16));
+        };
+        add(".w1", inter, dim, 3);
+        add(".w3", inter, dim, 3);
+        add(".w2", dim, inter, 4);
+        auto dispatch = [&](int rows) {
+            return fused::project_routed(mx::zeros({rows, dim}, mx::bfloat16),
+                mx::zeros({rows, topk}, mx::uint32), mx::zeros({rows, topk}, mx::float32),
+                weights, ep, swiglu_limit);
+        };
+        require_true(dispatch(255).has_value(), "qualified compact mixed-bit route must fuse");
+        require_true(!dispatch(256).has_value() && !dispatch(254).has_value() && !dispatch(8).has_value(),
+                     "unqualified widths must use stock");
+        const auto before = fused::calls;
+        setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+        const bool env_fallback = !dispatch(255).has_value();
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        setenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH", "0", 1);
+        const bool batch_fallback = !dispatch(255).has_value();
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
+        mx::set_default_device(mx::Device::cpu);
+        const bool cpu_fallback = !dispatch(255).has_value();
+        mx::set_default_device(mx::Device::gpu);
+        require_true(env_fallback && batch_fallback && cpu_fallback && fused::calls == before,
+                     "disabled, batch-disabled or CPU dispatch must use stock");
     }
 
     std::printf("PASS [generalized_affine_zero_ulp]: 4/5/6/8-bit x g32/g64/g128 W=1,4,8,20 + extreme isolation + qNaN pool + lazy slice 0-ULP\n");

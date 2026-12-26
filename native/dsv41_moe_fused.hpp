@@ -2,9 +2,8 @@
 
 // Bit-exact fused routed MoE decode projection for DeepSeek-V4.1.
 //
-// Fuses w1, w3 and clamped weighted SwiGLU for affine (gs=64 at 2/3-bit,
-// gs=32/64/128 at 5/6-bit for W=1 and 4/5/6/8-bit for W>=2) and MXFP4
-// (gs=32, 4-bit, U8 E8M0) expert banks. Multirow batches share the expert
+// Fuses w1, w3 and clamped weighted SwiGLU for affine and MXFP4 expert banks.
+// Multirow batches share the expert
 // weights for both projections while keeping each route's MLX reduction.
 // Affine unpacking, MXFP4 E2M1/E8M0 decoding and qdot reduction order adapt
 // Apple MLX 0.32.5 (quantized.h, fp4.h, fp8.h, fp_quantized.h, MIT license,
@@ -601,6 +600,7 @@ for (int r = 0; r < RPS; ++r) {
 
 inline constexpr int kSmallMaxRows = 16;
 inline constexpr int kMaxRows = 128;
+inline constexpr int kMaxPrefillRows = 255;
 inline constexpr int kMaxTopK = 16;
 inline constexpr int kSmallMaxRoutes = kSmallMaxRows * kMaxTopK;
 inline constexpr int kMaxTableStride = kSmallMaxRoutes + 2;
@@ -1462,7 +1462,7 @@ inline constexpr bool supported_affine_group(int group_size) {
 
 inline constexpr bool supported_affine_spec(int bits, int group_size, int rows) {
     if (bits == 2 || bits == 3) {
-        return group_size == 64;
+        return supported_affine_group(group_size);
     }
     if (!supported_affine_group(group_size)) {
         return false;
@@ -1529,7 +1529,7 @@ inline std::optional<W13Layout> check_layout(const Array& x,
     const int w = x.shape(0);
     const int k_in = x.shape(1);
     const int topk = sorted_idx.shape(1);
-    const bool width_ok = (w == 1) || (w >= 2 && w <= kMaxRows && batch_enabled());
+    const bool width_ok = (w == 1) || (w >= 2 && w <= kMaxPrefillRows && batch_enabled());
     if (!width_ok || topk < 1 || topk > kMaxTopK ||
         sorted_idx.shape(0) != w || sorted_w.shape(0) != w || sorted_w.shape(1) != topk) {
         return std::nullopt;
@@ -1589,7 +1589,45 @@ inline bool moe_lut_enabled() {
     return !env || std::strcmp(env, "0") != 0;
 }
 
-// Compute routed expert down outputs [R, topk, hidden] in BF16 for R = 1..128 by default
+// Production shapes measured against the unsorted gather_qmm path.
+inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool rotated) {
+    const bool wide = rows == 129 || rows == 160 || rows == 192 || rows == 224 || rows == kMaxPrefillRows;
+    if (w13.group_size != w2.group_size) {
+        return false;
+    }
+    if (w13.mode == QuantMode::mxfp4) {
+        return wide && !rotated && w2.bits == 4;
+    }
+    if (w13.group_size == 64) {
+        return wide && ((w13.bits == w2.bits &&
+            (w13.bits == 2 || w13.bits == 3 || w13.bits == 4 ||
+             (!rotated && (w13.bits == 5 || w13.bits == 6 || w13.bits == 8)))) ||
+            (w13.bits == 2 && w2.bits == 3));
+    }
+    if (rotated) {
+        return false;
+    }
+    if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
+        return wide;
+    }
+    const bool shared_rows = rows == 4 || rows == 16 || rows == 32 || rows == 64 || rows == 128;
+    if (w13.group_size == 32 && w13.bits == 3 && w2.bits == 4) {
+        return shared_rows || wide;
+    }
+    if (w13.bits != w2.bits) {
+        return false;
+    }
+    const bool grouped_wide = w13.group_size == 32 ? wide : rows == kMaxPrefillRows;
+    if (w13.bits == 2) {
+        return shared_rows || rows == 2 || rows == 8 || grouped_wide;
+    }
+    return w13.bits == 3 &&
+        (shared_rows || rows == 8 || grouped_wide ||
+         (w13.group_size == 32 && (rows == 1 || rows == 2)));
+}
+
+// Compute routed expert down outputs [R, topk, hidden] in BF16 up to R=255
+// for measured DeepSeek-V4.1 banks (up to R=128 for the existing route).
 // (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to one row), matching stock
 // gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit. `x` feeds both w1 and w3
 // (rotated when the bank is), and `down` rotates the weighted activations before w2.
@@ -1608,6 +1646,26 @@ inline std::optional<Array> project_routed(const Array& x,
     const std::string k3 = ep + ".w3";
     const std::string k2 = ep + ".w2";
     const auto& w1_w = weights.get(k1 + ".weight");
+    const int rows = x.shape(0);
+    const bool extended = rows > kMaxRows ||
+        (w13->mode == QuantMode::affine && w13->bits <= 3 && w13->group_size != 64);
+    if (extended) {
+        if (x.shape(1) != 5120 || w1_w.shape(1) != 2304 ||
+            w1_w.shape(0) != 384 || sorted_idx.shape(1) != 6) {
+            return std::nullopt;
+        }
+        const auto q2 = weights.quant(k2);
+        if (!measured_extension(rows, *w13, q2, down != nullptr)) {
+            return std::nullopt;
+        }
+        const bool down_valid = w13->mode == QuantMode::affine
+            ? has_packed_affine(weights, k2) &&
+                packed_affine_layout(weights, k2, 384, 5120, 2304, q2.bits, q2.group_size)
+            : has_packed_mxfp4(weights, k2) && packed_mxfp4_layout(weights, k2, 384, 5120, 2304);
+        if (!down_valid) {
+            return std::nullopt;
+        }
+    }
     const auto& w1_s = weights.get(k1 + ".scales");
     const auto& w3_w = weights.get(k3 + ".weight");
     const auto& w3_s = weights.get(k3 + ".scales");
@@ -1662,7 +1720,8 @@ inline std::optional<Array> project_routed(const Array& x,
             if (has_packed_affine(weights, k2)) {
                 const auto q = weights.quant(k2);
                 const int w2_k = wact.shape(-1);
-                if (supported_affine_spec(q.bits, q.group_size, x.shape(0))) {
+                const bool grouped_low_bit = q.bits <= 3 && q.group_size != 64;
+                if ((extended || !grouped_low_bit) && supported_affine_spec(q.bits, q.group_size, rows)) {
                     const int w2_v = affine_values_per_thread(q.bits, q.group_size, w2_k);
                     if (w2_k % w2_v == 0 && q.group_size % w2_v == 0 &&
                         packed_affine_layout(weights, k2, w1_w.shape(0), x.shape(1), w2_k, q.bits, q.group_size)) {
