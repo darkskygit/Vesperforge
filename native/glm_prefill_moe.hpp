@@ -507,6 +507,23 @@ inline constexpr std::optional<Plan> measured_tile(int density, int bits) {
     return std::nullopt;
 }
 
+// The paired plans below match stock MLX at the full routed geometry.
+inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int bits) {
+    if (experts == 288 && bits == 2 &&
+        (routes == 6144 * active_experts || routes == 8192 * active_experts)) {
+        return seg64;
+    }
+    if (bits == 3 && routes == 8192 * active_experts) {
+        if (experts == 288) {
+            return seg64;
+        }
+        if (experts == 256) {
+            return sb64;
+        }
+    }
+    return std::nullopt;
+}
+
 inline int gpu_cores() {
     return mx::is_available(mx::Device::gpu) ? glm_kda_prefill::gpu_core_count() : 0;
 }
@@ -1123,21 +1140,29 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     // These choices were measured with BF16 activations and group-64 weights on a 20-core GPU.
     const bool measured_geometry = gq.bits == dq.bits && group == 64 && dq.group_size == group &&
         k == hidden && n == intermediate && d.weight.shape(1) == hidden &&
-        tokens.dtype() == mx::bfloat16 && experts >= 128 && tokens.shape(0) <= 4096 &&
+        tokens.dtype() == mx::bfloat16 && experts >= 128 &&
         routes == tokens.shape(0) * active_experts && gpu_cores() == 20;
     // The 256-row rotated Q4 bank is faster with the stock down projection.
     if (down_oqh && measured_geometry && experts == 288 && gq.bits == 4 && tokens.shape(0) == 256) {
         return std::nullopt;
     }
-    if ((gq.bits < 4 || dq.bits < 4) && !measured_geometry) {
+    const auto tuned = measured_geometry ? measured_pair(routes, experts, gq.bits) : std::nullopt;
+    const bool legacy_measured_geometry = measured_geometry && tokens.shape(0) <= 4096;
+    if ((gq.bits < 4 || dq.bits < 4) && !legacy_measured_geometry && !tuned) {
         return std::nullopt;
     }
-    if (measured_geometry) {
+    if (tuned) {
+        if (!gate_up_requested()) {
+            return std::nullopt;
+        }
+        gate_plan = down_plan = *tuned;
+    } else if (legacy_measured_geometry) {
         if (const auto tile = measured_tile(routes / experts, gq.bits)) {
             gate_plan = down_plan = *tile;
         }
     }
-    if (!seg_available(gate_plan, group, gq.bits)) {
+    // The measured pair needs no request-time parity probe.
+    if (!tuned && !seg_available(gate_plan, group, gq.bits)) {
         ++usage.seg_fallbacks;
         return std::nullopt;
     }
