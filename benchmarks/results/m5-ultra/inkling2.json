@@ -71,27 +71,27 @@
           },
           "1M": {
             "metrics": {
-              "prefill": 1262.5787779434881,
-              "decode": 32.56627121055437,
-              "memory": 54.20465072989464,
-              "tg_active": 32.57011308617673,
-              "e2e": 797.2997383750001,
-              "ttft_min": 793.399998083,
-              "ttft_max": 793.399998083
+              "prefill": 1273.2472286077634,
+              "decode": 34.147714880966014,
+              "memory": 54.14964284002781,
+              "tg_active": 34.15484705015747,
+              "e2e": 790.471290375,
+              "ttft_min": 786.75215425,
+              "ttft_max": 786.75215425
             },
             "status": "ok",
-            "engineVersion": "0.0.71",
+            "engineVersion": "0.0.72",
             "checkpoint": "thinkingmachines/Inkling-2-Mini",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.71",
-              "tarballSha256": "475211de8a2527eec907a980ee54962acf590c57f2e2e0ce0c9e04419dd2bb8e",
-              "binarySha256": "ab0d43220ab8e0bbb2295486df62da3794def27d9788a699a484ca8e9888919f",
+              "releaseTag": "v0.0.72",
+              "tarballSha256": "d4447fe47d6de16d05c4b7cfa15fe31618ce9f8c9041a42b89f7cbd8dca57246",
+              "binarySha256": "3f393d219315eb0f0e3ee664f433952f0d6b196581249cc4bc37e53059b47b29",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 802.3761756252497,
-              "measuredAt": "2026-12-25T14:42:26.646859Z",
-              "cellDigest": "22fe255628a2bd0c502d82db29ceebeaae481f23ca55e47443e464784da1e465",
+              "wallSeconds": 804.7640058337711,
+              "measuredAt": "2026-12-26T11:52:35.472994Z",
+              "cellDigest": "5635d3a06f855c1f3049e713ac9e0fe15cb772e54ce308eb53e60f491a110a09",
               "inputTokens": [
                 1001730
               ],
@@ -141,32 +141,32 @@
           },
           "200K": {
             "metrics": {
-              "prefill": 3479.9009448696165,
-              "decode": 70.03005657632471,
-              "memory": 49.65820284187794,
-              "tg_active": 70.4848178244993,
-              "e2e": 237.062580917,
-              "ttft_min": 229.808552792,
-              "ttft_max": 229.808552792
+              "prefill": 3534.667632252472,
+              "decode": 74.32761446508557,
+              "memory": 49.529449224472046,
+              "tg_active": 74.85819955708772,
+              "e2e": 233.120946083,
+              "ttft_min": 226.286339542,
+              "ttft_max": 226.286339542
             },
             "status": "ok",
-            "engineVersion": "0.0.71",
+            "engineVersion": "0.0.72",
             "checkpoint": "thinkingmachines/Inkling-2-Mini",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.71",
-              "tarballSha256": "475211de8a2527eec907a980ee54962acf590c57f2e2e0ce0c9e04419dd2bb8e",
-              "binarySha256": "ab0d43220ab8e0bbb2295486df62da3794def27d9788a699a484ca8e9888919f",
+              "releaseTag": "v0.0.72",
+              "tarballSha256": "d4447fe47d6de16d05c4b7cfa15fe31618ce9f8c9041a42b89f7cbd8dca57246",
+              "binarySha256": "3f393d219315eb0f0e3ee664f433952f0d6b196581249cc4bc37e53059b47b29",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 241.08422054210678,
-              "measuredAt": "2026-12-25T14:46:27.797935Z",
-              "cellDigest": "d38086f6a3e048b2384a72e70f64351838f6dbd21d3f5fe6b91ff5b2460b2212",
+              "wallSeconds": 236.85085233440623,
+              "measuredAt": "2026-12-26T11:57:51.247026Z",
+              "cellDigest": "0a3e585fd0b7669cd7f0211a90bfcd67cb2cf0ff1184d0cae693d69a67998869",
               "inputTokens": [
-                199821,
-                199425,
-                198629,
-                201836
+                199873,
+                199469,
+                198644,
+                201861
               ],
               "outputTokens": [
                 128,
