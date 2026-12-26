@@ -2,14 +2,13 @@
 
 // Bit-exact fused shared-expert gate+up+SwiGLU projection for DeepSeek-V4.1.
 //
-// Fuses affine quantized w1, w3 and clamped BF16 SwiGLU into one Metal dispatch
-// for multi-row exact-lane batches (W >= 2). Streams 4-element BF16 chunks into
-// both projections while reusing packed w1/w3 words across TILE_R rows, matching
-// MLX qmv_fast + swiglu_clamped_bf16 at 0 ULP.
+// Fuse quantized w1, w3 and clamped BF16 SwiGLU in one Metal dispatch.
+// Reuse packed weights across TILE_R rows while preserving the stock reduction.
 
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "text_weights.hpp"
+#include "vendor/omlx_row_exact_qmv/source.hpp"
 
 #include <mlx/mlx.h>
 
@@ -321,6 +320,138 @@ inline Array launch(const Array& x,
                   std::nullopt, false, {})[0];
 }
 
+inline constexpr auto kPackedBody = R"metal(
+    #pragma clang fp contract(off)
+    const int lane = int(thread_index_in_simdgroup);
+    const int n = int(thread_position_in_grid.y);
+    const int first = int(threadgroup_position_in_grid.z) * TILE_R;
+    constexpr int STRIDE = K_SIZE * BITS / 8;
+    auto g = (const device uint8_t*)w1 + n * STRIDE + lane * PACK_BYTES;
+    auto u = (const device uint8_t*)w3 + n * STRIDE + lane * PACK_BYTES;
+    auto gs = s1 + n * (K_SIZE / GS) + lane / (GS / VPT);
+    auto us = s3 + n * (K_SIZE / GS) + lane / (GS / VPT);
+#ifndef SHARED_MXFP4
+    auto gb = b1 + n * (K_SIZE / GS) + lane / (GS / VPT);
+    auto ub = b3 + n * (K_SIZE / GS) + lane / (GS / VPT);
+#endif
+    float gate[TILE_R] = {};
+    float up[TILE_R] = {};
+    for (int k = 0; k < K_SIZE; k += 32 * VPT) {
+#ifdef SHARED_MXFP4
+        float wg[VPT], wu[VPT];
+        const auto gw = *(const device packed_uint2*)g;
+        const auto uw = *(const device packed_uint2*)u;
+        #pragma unroll
+        for (int i = 0; i < VPT; ++i) {
+            wg[i] = shared_decode_e2m1(gw[i / 8] >> (4 * (i % 8)));
+            wu[i] = shared_decode_e2m1(uw[i / 8] >> (4 * (i % 8)));
+        }
+        const float sg = shared_decode_e8m0(*gs), su = shared_decode_e8m0(*us);
+#else
+        float wg[W_TERMS], wu[W_TERMS];
+        decode_w(g, wg);
+        decode_w(u, wu);
+        const float sg = *gs, su = *us, bg = *gb, bu = *ub;
+#endif
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            if (first + r < ROWS) {
+                auto xr = x + (first + r) * K_SIZE + lane * VPT + k;
+#ifdef SHARED_MXFP4
+                float dg = 0.0f, du = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < VPT; i += 4) {
+                    const float4 v = float4(*(const device packed_bfloat4*)(xr + i));
+                    dg += shared_dot4(v, wg + i);
+                    du += shared_dot4(v, wu + i);
+                }
+                gate[r] += sg * dg;
+                up[r] += su * du;
+#else
+                float values[VPT];
+                const float sum = load_vector(xr, values);
+                gate[r] += fma(sg, wdot(wg, values), sum * bg);
+                up[r] += fma(su, wdot(wu, values), sum * bu);
+#endif
+            }
+        }
+        g += 32 * PACK_BYTES;
+        u += 32 * PACK_BYTES;
+        gs += 32 * VPT / GS;
+        us += 32 * VPT / GS;
+#ifndef SHARED_MXFP4
+        gb += 32 * VPT / GS;
+        ub += 32 * VPT / GS;
+#endif
+    }
+
+    #pragma unroll
+    for (int r = 0; r < TILE_R; ++r) {
+        if (first + r < ROWS) {
+            const float g_sum = simd_sum(gate[r]);
+            const float u_sum = simd_sum(up[r]);
+            if (lane == 0) {
+                out[(first + r) * N_SIZE + n] = dsv41_sf_swiglu_clamped_bf16(g_sum, u_sum, limit_arr[0]);
+            }
+        }
+    }
+)metal";
+
+inline constexpr auto kMxfp4Header = R"metal(
+#define SHARED_MXFP4
+constant constexpr int BITS = 4, GS = 32, VPT = 16, PACK_BYTES = 8;
+
+inline float shared_decode_e2m1(uint bits) {
+    const half magnitude = as_type<half>(ushort((bits & 7u) << 9)) * 16384.0h;
+    return float((bits & 8u) ? -magnitude : magnitude);
+}
+
+inline float shared_decode_e8m0(uint bits) {
+    return as_type<float>(bits == 0u ? 0x400000u : bits == 255u ? 0x7fc00000u : bits << 23);
+}
+
+inline float shared_dot4(float4 x, const thread float* w) {
+    #pragma clang fp contract(off)
+    return x[0] * w[0] + x[1] * w[1] + x[2] * w[2] + x[3] * w[3];
+}
+)metal";
+
+template<int Bits>
+inline Array launch_packed(const Array& x, const Array& w1, const Array& s1,
+                           const std::optional<Array>& b1, const Array& w3, const Array& s3,
+                           const std::optional<Array>& b3, float limit) {
+    static const auto kernel = [] {
+        std::string header = kSharedFfnHeader;
+        if constexpr (Bits == 4) {
+            header += kMxfp4Header;
+            return vf::metal_kernel("vf_dsv41_shared_ffn_mxfp4",
+                {"x", "w1", "s1", "w3", "s3", "limit_arr"}, {"out"}, kPackedBody, header, true);
+        } else {
+            header += std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
+            header += "constant constexpr int VPT = VALUES_PER_THREAD;\n"
+                      "constant constexpr int PACK_BYTES = PACKS_PER_THREAD * BYTES_PER_PACK;\n";
+            header.replace(header.find("__BITS__"), 8, std::to_string(Bits));
+            header.replace(header.find("__GS__"), 6, "64");
+            header.replace(header.find("__FAST__"), 8, "1");
+            return vf::metal_kernel("vf_dsv41_shared_ffn_b" + std::to_string(Bits),
+                {"x", "w1", "s1", "b1", "w3", "s3", "b3", "limit_arr"}, {"out"},
+                kPackedBody, header, true);
+        }
+    }();
+    std::vector<Array> in{x, w1, s1};
+    if constexpr (Bits != 4) in.push_back(*b1);
+    in.push_back(w3);
+    in.push_back(s3);
+    if constexpr (Bits != 4) in.push_back(*b3);
+    // Keep every input in a device buffer, including the runtime clamp limit.
+    in.push_back(Array({limit, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}));
+    const int n = w1.shape(0), rows = x.shape(0);
+    const int tile = std::min(4, rows);
+    return kernel(in, {{rows, n}}, {mx::bfloat16}, {32, n, (rows + tile - 1) / tile}, {32, 4, 1},
+                  {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", tile}, {"ROWS", rows}},
+                  std::nullopt, false, {})[0];
+}
+
 }  // namespace detail
 
 inline std::optional<Array> project_w13_swiglu(const Array& x,
@@ -348,9 +479,9 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
                                                       float swiglu_limit,
                                                       bool exact_lanes,
                                                       bool use_verify_nax) {
-    // Production dispatch starts at W >= 2 for 4-bit and W == 2 or W >= 4 for 8-bit,
+    // Affine dispatch starts at W >= 2 for 4-bit and W == 2 or W >= 4 for 8-bit,
     // bypassing W == 1 (stock M=1 qmv_fast wins) and 8-bit W == 3 (unfused affine_gemv wins).
-    if (!enabled() || !exact_lanes || use_verify_nax || x.ndim() != 2 || x.shape(0) < 2) {
+    if (!enabled() || !exact_lanes || use_verify_nax || x.ndim() != 2 || x.shape(0) < 1) {
         return std::nullopt;
     }
     const std::string k1 = sp + ".w1";
@@ -358,8 +489,7 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     const bool fast_w1 = x.shape(0) <= 4 && weights.has_fast(k1);
     const bool fast_w3 = x.shape(0) <= 4 && weights.has_fast(k3);
     if (fast_w1 || fast_w3 || weights.is_iq4_nl(k1) || weights.is_iq4_nl(k3) ||
-        !weights.has(k1 + ".scales") || !weights.has(k3 + ".scales") ||
-        !weights.affine(k1) || !weights.affine(k3)) {
+        !weights.has(k1 + ".scales") || !weights.has(k3 + ".scales")) {
         return std::nullopt;
     }
     const auto q1 = weights.quant(k1);
@@ -367,7 +497,8 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     if (q1.group_size != q3.group_size || q1.bits != q3.bits) {
         return std::nullopt;
     }
-    if (q1.bits == 8 && x.shape(0) == 3) {
+    const auto mode = weights.mode(k1);
+    if (mode != weights.mode(k3)) {
         return std::nullopt;
     }
     const auto& ctx = precision::current();
@@ -375,10 +506,70 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
         ctx.has(precision::nax_verify_qmv_bit(q1.group_size))) {
         return std::nullopt;
     }
-    return project_w13_swiglu(x,
-                              weights.get(k1 + ".weight"), weights.get(k1 + ".scales"), weights.get(k1 + ".biases"),
-                              weights.get(k3 + ".weight"), weights.get(k3 + ".scales"), weights.get(k3 + ".biases"),
-                              q1.group_size, q1.bits, swiglu_limit);
+    const int rows = x.shape(0);
+    if (mode == QuantMode::affine && (q1.bits == 4 || q1.bits == 8)) {
+        if (rows < 2 || (q1.bits == 8 && rows == 3)) {
+            return std::nullopt;
+        }
+        return project_w13_swiglu(x,
+                                  weights.get(k1 + ".weight"), weights.get(k1 + ".scales"), weights.get(k1 + ".biases"),
+                                  weights.get(k3 + ".weight"), weights.get(k3 + ".scales"), weights.get(k3 + ".biases"),
+                                  q1.group_size, q1.bits, swiglu_limit);
+    }
+
+    // MXFP4 uses fp_qmv_fast's 16 values per lane when K is a multiple of 512.
+    const bool mxfp4 = mode == QuantMode::mxfp4 && q1.bits == 4 && q1.group_size == 32;
+    if ((!mxfp4 && (mode != QuantMode::affine || q1.group_size != 64)) ||
+        mx::default_device() != mx::Device::gpu || x.dtype() != mx::bfloat16 ||
+        x.shape(1) != 5120 || x.shape(1) % 512 != 0 ||
+        weights.trellis_linear(k1) || weights.trellis_linear(k3) ||
+        weights.global_scale(k1) || weights.global_scale(k3)) {
+        return std::nullopt;
+    }
+
+    // Keep widths with a repeatable gain in both AB and BA at this projection shape.
+    const bool wide = rows == 8 || rows == 12 || rows == 16;
+    const bool small_batch = rows >= 2 && rows <= 4;
+    const bool qualified = mxfp4 || q1.bits == 5 ? small_batch || wide :
+        q1.bits == 3 ? rows == 1 || small_batch || wide :
+        q1.bits == 2 ? rows == 3 || rows == 4 || wide :
+        q1.bits == 6 && (rows == 2 || rows == 3);
+    if (!qualified) {
+        return std::nullopt;
+    }
+
+    constexpr int n = 2304;
+    const mx::Shape weight_shape{n, x.shape(1) * q1.bits / 32};
+    const mx::Shape scale_shape{n, x.shape(1) / q1.group_size};
+    const auto layout = [&](const std::string& key) {
+        if (!weights.has(key + ".weight") || (!mxfp4 && !weights.has(key + ".biases"))) {
+            return false;
+        }
+        const auto matches = [](const Array& input, const mx::Shape& shape, mx::Dtype dtype) {
+            return input.shape() == shape && input.dtype() == dtype && input.flags().row_contiguous;
+        };
+        return matches(weights.get(key + ".weight"), weight_shape, mx::uint32) &&
+            matches(weights.get(key + ".scales"), scale_shape, mxfp4 ? mx::uint8 : mx::bfloat16) &&
+            (mxfp4 || matches(weights.get(key + ".biases"), scale_shape, mx::bfloat16));
+    };
+    if (!layout(k1) || !layout(k3)) {
+        return std::nullopt;
+    }
+    const auto& w1 = weights.get(k1 + ".weight");
+    const auto& s1 = weights.get(k1 + ".scales");
+    const auto& w3 = weights.get(k3 + ".weight");
+    const auto& s3 = weights.get(k3 + ".scales");
+    const auto b1 = weights.biases(k1);
+    const auto b3 = weights.biases(k3);
+    ++calls;
+    switch (q1.bits) {
+        case 2: return detail::launch_packed<2>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        case 3: return detail::launch_packed<3>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        case 4: return detail::launch_packed<4>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        case 5: return detail::launch_packed<5>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+        case 6: return detail::launch_packed<6>(x, w1, s1, b1, w3, s3, b3, swiglu_limit);
+    }
+    return std::nullopt;
 }
 
 }  // namespace vf::dsv41::shared_ffn

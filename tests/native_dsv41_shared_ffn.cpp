@@ -13,6 +13,7 @@
 
 #include "deepseek41_block.hpp"
 #include "dsv41_shared_ffn.hpp"
+#include "metal_pipeline_counter.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/backend/metal/device.h>
@@ -632,6 +633,199 @@ void run_parity_tests() {
                 static_cast<unsigned long long>(vf::dsv41::shared_ffn::calls));
 }
 
+constexpr int kSharedK = 5120;
+constexpr int kSharedN = 2304;
+const std::string kSharedPrefix = "shared_experts";
+
+vf::Weights make_packed_shared(int bits, vf::QuantMode mode, uint64_t seed) {
+    const bool mxfp4 = mode == vf::QuantMode::mxfp4;
+    const int group = mxfp4 ? 32 : 64;
+    vf::Weights weights;
+    for (const std::string& key : {kSharedPrefix + ".w1", kSharedPrefix + ".w3"}) {
+        auto wf = random_input({kSharedN, kSharedK}, mx::bfloat16, seed++) * array(0.05f, mx::bfloat16);
+        auto q = mx::quantize(wf, group, bits, mxfp4 ? "mxfp4" : "affine");
+        mx::eval(q);
+        weights.tensors.emplace(key + ".weight", q[0]);
+        weights.tensors.emplace(key + ".scales", q[1]);
+        if (!mxfp4) weights.tensors.emplace(key + ".biases", q[2]);
+        weights.overrides[key] = {group, bits};
+        weights.modes[key] = mode;
+    }
+    return weights;
+}
+
+array stock_packed_shared(const vf::Weights& weights, const array& x, float limit) {
+    return vf::dsv41::swiglu_clamped_bf16(
+        vf::dsv41::decode_linear(weights, x, kSharedPrefix + ".w1", true),
+        vf::dsv41::decode_linear(weights, x, kSharedPrefix + ".w3", true), limit, mx::bfloat16);
+}
+
+array slice_with_four_byte_offset(const array& a) {
+    const int start = static_cast<int>(4 / a.itemsize());
+    const int size = static_cast<int>(a.size());
+    auto backing = mx::concatenate({mx::zeros({start}, a.dtype()), mx::reshape(a, {size})});
+    auto view = mx::reshape(mx::slice(backing, {start}, {start + size}), a.shape());
+    mx::eval(view);
+    if (view.offset() != 4 || view.size() < 8 || !view.flags().row_contiguous) {
+        throw std::runtime_error("packed shared FFN fixture lost its device buffer view");
+    }
+    return view;
+}
+
+void test_packed_shared_dispatch() {
+    vf::precision::Context ctx{};
+    ctx.phase = vf::precision::Phase::decode;
+    ctx.default_row_exact_qmv = true;
+    vf::precision::Scope scope(ctx);
+    constexpr float limit = 7.0f;
+    for (const int bits : {2, 3, 4, 5, 6}) {
+        auto weights = make_packed_shared(bits, bits == 4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine,
+                                          58000 + bits);
+        for (auto& [key, tensor] : weights.tensors) {
+            tensor = slice_with_four_byte_offset(tensor);
+        }
+        for (const int rows : {1, 2, 3, 4, 8, 12, 16}) {
+            const auto dispatch = [&](const array& x, bool verify_nax = false) {
+                return vf::dsv41::shared_ffn::project_shared_w13_swiglu(
+                    weights, x, kSharedPrefix, limit, true, verify_nax);
+            };
+            const auto x = make_distinct_lanes_bf16(rows, kSharedK, 30000 + rows);
+            const bool expected = bits == 3 || ((bits == 4 || bits == 5) && rows >= 2) ||
+                (bits == 2 && rows >= 3) || (bits == 6 && (rows == 2 || rows == 3));
+            const auto label = "packed shared FFN bits=" + std::to_string(bits) + " W=" + std::to_string(rows);
+            const auto view = slice_with_four_byte_offset(x);
+            const auto before = vf::dsv41::shared_ffn::calls;
+            auto fused = dispatch(view);
+            if (fused.has_value() != expected || vf::dsv41::shared_ffn::calls != before + expected) {
+                throw std::runtime_error(label + " dispatch mismatch");
+            }
+            if (!fused) continue;
+            auto stock = stock_packed_shared(weights, view, limit);
+            assert_zero_ulp(label.c_str(), stock, *fused);
+            if (stock.nbytes() != fused->nbytes()) {
+                throw std::runtime_error(label + " changed output bytes");
+            }
+            const auto built = pipeline_counter::take();
+            const std::string name = bits == 4 ? "vf_dsv41_shared_ffn_mxfp4" :
+                "vf_dsv41_shared_ffn_b" + std::to_string(bits);
+            if (std::none_of(built.begin(), built.end(), [&](const std::string& kernel) {
+                return kernel.find(name) != std::string::npos;
+            })) {
+                throw std::runtime_error(label + " missing Metal pipeline creation");
+            }
+
+            if (dispatch(view, true)) throw std::runtime_error(label + " fused NAX control");
+            setenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED", "0", 1);
+            const bool fused_disabled = dispatch(view).has_value();
+            unsetenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED");
+            mx::set_default_device(mx::Device::cpu);
+            const bool fused_cpu = dispatch(view).has_value();
+            mx::set_default_device(mx::Device::gpu);
+            if (fused_disabled || fused_cpu) throw std::runtime_error(label + " bypass mismatch");
+
+            for (const float special : {std::numeric_limits<float>::quiet_NaN(),
+                                        std::numeric_limits<float>::infinity(),
+                                        -std::numeric_limits<float>::infinity()}) {
+                const auto poisoned = mx::concatenate({
+                    mx::full({1, kSharedK}, array(special), mx::bfloat16),
+                    mx::slice(view, {1, 0}, {rows, kSharedK})}, 0);
+                mx::eval(poisoned);
+                pipeline_counter::take();
+                auto with_poison = dispatch(poisoned);
+                if (!with_poison) throw std::runtime_error(label + " rejected nonfinite test input");
+                mx::eval(*with_poison);
+                if (!pipeline_counter::take().empty()) {
+                    throw std::runtime_error(label + " rebuilt a warmed pipeline");
+                }
+                assert_zero_ulp(label.c_str(), stock_packed_shared(weights, poisoned, limit), *with_poison);
+                if (rows > 1) {
+                    assert_zero_ulp(label.c_str(), mx::slice(*fused, {1, 0}, {rows, kSharedN}),
+                                    mx::slice(*with_poison, {1, 0}, {rows, kSharedN}));
+                }
+            }
+        }
+    }
+    std::puts("PASS packed shared FFN dispatch, four-byte views, nonfinite isolation and pipeline reuse");
+}
+
+template<int Bits>
+void run_packed_abba() {
+    constexpr bool mxfp4 = Bits == 4;
+    constexpr int k = kSharedK;
+    constexpr float limit = 7.0f;
+    vf::precision::Context ctx{};
+    ctx.phase = vf::precision::Phase::decode;
+    ctx.default_row_exact_qmv = true;
+    vf::precision::Scope scope(ctx);
+    std::vector<vf::Weights> layers;
+    layers.reserve(61);
+    for (size_t l = 0; l < 61; ++l) {
+        layers.push_back(make_packed_shared(Bits, mxfp4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine,
+                                           123000 + 2 * l));
+    }
+    mx::synchronize();
+    for (int rows : {1, 2, 3, 4, 8, 12, 16}) {
+        const auto x = make_distinct_lanes_bf16(rows, k, 4481 + rows);
+        mx::eval(x);
+        auto stock = [&] {
+            std::vector<array> out;
+            for (const auto& w : layers) {
+                out.push_back(stock_packed_shared(w, x, limit));
+            }
+            return out;
+        };
+        auto fused = [&] {
+            std::vector<array> out;
+            for (const auto& w : layers) {
+                const auto g = kSharedPrefix + ".w1", u = kSharedPrefix + ".w3";
+                out.push_back(vf::dsv41::shared_ffn::detail::launch_packed<Bits>(
+                    x, w.get(g + ".weight"), w.get(g + ".scales"), w.biases(g),
+                    w.get(u + ".weight"), w.get(u + ".scales"), w.biases(u), limit));
+            }
+            return out;
+        };
+        size_t peak_stock, mismatches = 0;
+        long long nbytes_delta = 0;
+        int max_ulp = 0;
+        {
+            mx::reset_peak_memory();
+            auto a = stock();
+            mx::eval(a);
+            mx::synchronize();
+            peak_stock = mx::get_peak_memory();
+            auto b = fused();
+            mx::eval(b);
+            for (size_t l = 0; l < a.size(); ++l) {
+                const auto diff = compare_bf16_exact(a[l], b[l]);
+                mismatches += diff.count;
+                nbytes_delta += static_cast<long long>(b[l].nbytes()) - static_cast<long long>(a[l].nbytes());
+                max_ulp = std::max(max_ulp, diff.max_ulp);
+            }
+        }
+        mx::synchronize();
+        mx::reset_peak_memory();
+        mx::eval(fused());
+        mx::synchronize();
+        const size_t peak_fused = mx::get_peak_memory();
+        std::printf("format=%s bits=%d rows=%d mismatches=%zu max_ulp=%d stock_peak=%zu fused_peak=%zu delta_peak=%lld nbytes_delta=%lld\n",
+                    mxfp4 ? "mxfp4" : "affine", Bits, rows, mismatches, max_ulp, peak_stock, peak_fused,
+                    static_cast<long long>(peak_fused) - static_cast<long long>(peak_stock), nbytes_delta);
+        int ab = 0, ba = 0;
+        for (int rep = 0; rep < 8; ++rep) {
+            const double a0 = bench_40l_ms(stock, 0, 1);
+            const double b0 = bench_40l_ms(fused, 0, 1);
+            const double b1 = bench_40l_ms(fused, 0, 1);
+            const double a1 = bench_40l_ms(stock, 0, 1);
+            ab += b0 > 0 && b0 < a0;
+            ba += b1 > 0 && b1 < a1;
+            std::printf("  rep=%d stock_AB=%.6f fused_AB=%.6f fused_BA=%.6f stock_BA=%.6f ms\n",
+                        rep + 1, a0, b0, b1, a1);
+        }
+        std::printf("  wins AB=%d/8 BA=%d/8\n", ab, ba);
+        std::fflush(stdout);
+    }
+}
+
 void run_bench_ab() {
     vf::precision::Context ctx{};
     ctx.phase = vf::precision::Phase::decode;
@@ -788,7 +982,13 @@ void run_bench_moe_sum_hc_post() {
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::gpu);
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench-ab") {
+        const std::string_view arg = argv[i];
+        if (arg == "--packed-2") { run_packed_abba<2>(); return 0; }
+        if (arg == "--packed-3") { run_packed_abba<3>(); return 0; }
+        if (arg == "--packed-4") { run_packed_abba<4>(); return 0; }
+        if (arg == "--packed-5") { run_packed_abba<5>(); return 0; }
+        if (arg == "--packed-6") { run_packed_abba<6>(); return 0; }
+        if (arg == "--bench-ab") {
             run_bench_ab();
             return 0;
         }
@@ -797,6 +997,8 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
+    pipeline_counter::install();
+    test_packed_shared_dispatch();
     run_parity_tests();
     test_moe_sum_hc_post_zero_ulp();
     test_moe_sum_hc_post_forward();
