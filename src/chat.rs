@@ -137,7 +137,6 @@ impl ChatTokenizer {
 
     /// Exact raw bytes of an ordinary (non-special) token ID, including incomplete UTF-8 byte
     /// pieces in byte-level BPE / Tiktoken vocabularies; returns `None` for special or out-of-range IDs.
-    #[allow(dead_code)]
     pub fn raw_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         match self {
             Self::Hf(tokenizer) => {
@@ -170,7 +169,6 @@ impl ChatTokenizer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn decode_stream(
         &self,
         skip_special_tokens: bool,
@@ -212,11 +210,9 @@ impl ChatTokenizer {
     }
 }
 
-#[allow(dead_code)]
 pub struct ChatDecodeStream<F>(F);
 
 impl<F: FnMut(u32) -> CliResult<Option<String>>> ChatDecodeStream<F> {
-    #[allow(dead_code)]
     pub fn step(&mut self, token: u32) -> CliResult<Option<String>> {
         (self.0)(token)
     }
@@ -585,7 +581,6 @@ impl Codec for PromptCodec<'_> {
     }
 }
 
-#[allow(dead_code)]
 fn is_deepseek41_model_type(model_type: Option<&str>) -> bool {
     matches!(
         model_type,
@@ -593,7 +588,6 @@ fn is_deepseek41_model_type(model_type: Option<&str>) -> bool {
     )
 }
 
-#[allow(dead_code)]
 fn is_deepseek41_template(template: &str) -> bool {
     template.contains("<｜DSML｜ calls>")
         || template.contains("｜DSML｜")
@@ -602,7 +596,6 @@ fn is_deepseek41_template(template: &str) -> bool {
 
 /// Copy of a Hugging Face tokenizer with no added tokens, padding or truncation, or `None`
 /// when it has no added tokens. The original tokenizer keeps its table for decoding.
-#[allow(dead_code)]
 fn literal_tokenizer(tokenizer: &ChatTokenizer) -> CliResult<Option<Tokenizer>> {
     let ChatTokenizer::Hf(tokenizer) = tokenizer else {
         return Ok(None);
@@ -672,7 +665,6 @@ impl Chat {
             .to_vec())
     }
 
-    #[allow(dead_code)]
     pub fn template_source(&self) -> Option<&str> {
         match &self.template {
             ChatTemplate::Jinja(source, _) => Some(source),
@@ -684,7 +676,6 @@ impl Chat {
         }
     }
 
-    #[allow(dead_code)]
     pub fn dialect_kind(&self) -> Option<DialectKind> {
         match &self.template {
             ChatTemplate::Ernie55(_) => Some(DialectKind::Ernie55),
@@ -708,7 +699,6 @@ impl Chat {
         Self::load_with_raw(model, false)
     }
 
-    #[allow(dead_code)]
     pub fn load_with_raw(model: &Path, raw: bool) -> CliResult<Self> {
         if gguf::is_gguf(model) {
             return Self::from_gguf_with_raw(model, &Checkpoint::open(model)?, raw);
@@ -816,12 +806,10 @@ impl Chat {
         })
     }
 
-    #[allow(dead_code)]
     pub fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
         Self::from_gguf_with_raw(path, checkpoint, false)
     }
 
-    #[allow(dead_code)]
     pub fn from_gguf_with_raw(path: &Path, checkpoint: &Checkpoint, raw: bool) -> CliResult<Self> {
         let tokens = checkpoint.strings("tokenizer.ggml.tokens")?;
         let tokenizer = ChatTokenizer::from_gguf(checkpoint, &tokens)?;
@@ -900,12 +888,10 @@ impl Chat {
         Ok(ids)
     }
 
-    #[allow(dead_code)]
     pub fn is_eos(&self, token: u32) -> bool {
         self.eos_token_ids.contains(&token)
     }
 
-    #[allow(dead_code)]
     pub fn eos_ids(&self) -> &[u32] {
         &self.eos_token_ids
     }
@@ -920,7 +906,6 @@ impl Chat {
         self.prompt_with_effort(user, system, image_count, Some(thinking), None)
     }
 
-    #[allow(dead_code)]
     pub fn prompt_with_effort(
         &self,
         user: &str,
@@ -1120,19 +1105,16 @@ impl Chat {
     }
 }
 
-#[allow(dead_code)]
 const DS41_IMG: &str = "<｜deepseek_image｜>";
 
 /// A rendered DeepSeek-V4.1 prompt and the byte spans of its control tokens. Text outside the
 /// spans encodes as ordinary text, so control spellings that callers supply never become IDs.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ds41Prompt {
     pub text: String,
     pub special_spans: Vec<(usize, usize)>,
 }
 
-#[allow(dead_code)]
 impl Ds41Prompt {
     fn push_text(&mut self, text: &str) {
         self.text.push_str(text);
@@ -1200,13 +1182,11 @@ impl Ds41Prompt {
     }
 }
 
-#[allow(dead_code)]
 fn ds41_image_text_error() -> Box<dyn Error + Send + Sync> {
     format!("Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks.").into()
 }
 
 /// Text of the text and image blocks, joined by blank lines. Other block types are dropped.
-#[allow(dead_code)]
 fn ds41_joined_text(blocks: &[Value]) -> CliResult<Ds41Prompt> {
     let mut parts = Vec::new();
     for block in blocks {
@@ -1231,7 +1211,6 @@ fn ds41_joined_text(blocks: &[Value]) -> CliResult<Ds41Prompt> {
     Ok(Ds41Prompt::join(parts, "\n\n"))
 }
 
-#[allow(dead_code)]
 fn ds41_qualified_name(name: &str, ns: Option<&Value>) -> CliResult<String> {
     let mut ns_str = ns.and_then(|v| {
         if v.is_object() {
@@ -1264,7 +1243,6 @@ fn ds41_qualified_name(name: &str, ns: Option<&Value>) -> CliResult<String> {
     })
 }
 
-#[allow(dead_code)]
 fn ds41_render_tools(out: &mut Ds41Prompt, tools: &[Value]) -> CliResult<()> {
     let mut schemas = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -1296,7 +1274,6 @@ fn ds41_render_tools(out: &mut Ds41Prompt, tools: &[Value]) -> CliResult<()> {
 
 /// Tool call arguments as an object. JSON strings, including double-encoded ones, are
 /// decoded first. Anything else is wrapped as `{"arguments": value}`.
-#[allow(dead_code)]
 fn ds41_call_arguments(raw: &Value) -> serde_json::Map<String, Value> {
     let mut value = raw.clone();
     for _ in 0..2 {
@@ -1313,7 +1290,6 @@ fn ds41_call_arguments(raw: &Value) -> serde_json::Map<String, Value> {
 }
 
 /// Render a DeepSeek-V4.1 conversation the way the `1214` chat template and encoder do.
-#[allow(dead_code)]
 pub fn render_deepseek41(
     messages: &[Value],
     tools: Option<&[Value]>,

@@ -25,7 +25,6 @@ void insert_pack(Weights& weights, const std::string& prefix, const std::vector<
 }
 
 void check_routing() {
-    unsetenv("VESPERFORGE_FAST_HOT_WEIGHTS");
     Weights weights;
     weights.defaults = {128, 8};
     weights.has_fast_hot_weights = true;
@@ -60,9 +59,8 @@ void check_routing() {
             check(false, true, false);
             check(true, true, rows <= 4);
             check(true, false, false);
-            // Under an active Plan::exact scope, VESPERFORGE_FAST_HOT_WEIGHTS=1 must never
-            // bypass exact routing even if the caller passes allow=true.
-            setenv("VESPERFORGE_FAST_HOT_WEIGHTS", "1", 1);
+            // Under an active Plan::exact scope, exact routing must never be bypassed
+            // even if the caller passes allow=true.
             {
                 precision::Context exact_ctx;
                 exact_ctx.plan = precision::exact;
@@ -78,7 +76,6 @@ void check_routing() {
                 const precision::Scope lossy_scope(lossy_ctx);
                 check(true, true, rows <= 4);
             }
-            unsetenv("VESPERFORGE_FAST_HOT_WEIGHTS");
             assert(mx::array_equal(weights.linear(x, "hot"), exact).item<bool>());
             assert(fast_hot_weight_calls == before + (rows <= 4 ? 2 : 0));
         }
