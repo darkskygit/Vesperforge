@@ -220,6 +220,98 @@ int run_verify(int rows, int experts) {
     return ok ? 0 : 1;
 }
 
+int run_measured_tile_routing() {
+    constexpr int experts = 128;
+    constexpr int group = 64;
+    constexpr int top_k = prefill_moe::active_experts;
+    constexpr int hidden = prefill_moe::hidden;
+    constexpr int intermediate = prefill_moe::intermediate;
+    using namespace vf::glm_prefill_moe;
+    static_assert(!dense_enough(4 * experts - 1, experts));
+    static_assert(dense_enough(4 * experts, experts));
+    static_assert(measured_tile(15, 3) == sb64);
+    static_assert(measured_tile(16, 3) == db32);
+    static_assert(measured_tile(31, 3) == db32);
+    static_assert(measured_tile(32, 3) == sb64);
+    static_assert(measured_tile(63, 2) == sb64);
+    static_assert(!measured_tile(64, 2));
+    static_assert(!measured_tile(3, 4));
+    static_assert(measured_tile(4, 4) == sb64);
+    static_assert(!measured_tile(5, 4));
+    static_assert(!measured_tile(15, 4));
+    static_assert(measured_tile(16, 4) == sb64);
+    static_assert(measured_tile(32, 4) == sb64);
+    static_assert(!measured_tile(33, 4));
+    static_assert(!measured_tile(3, 8));
+    static_assert(measured_tile(4, 8) == sb64);
+    static_assert(measured_tile(32, 8) == sb64);
+    static_assert(!measured_tile(33, 8));
+
+    if (gpu_cores() != 20) {
+        return 0;
+    }
+    for (const auto& [bits, rows] : {std::pair{2, 64}, std::pair{3, 256}, std::pair{4, 64}, std::pair{8, 64}}) {
+        std::mt19937 rng(523u + static_cast<uint32_t>(bits));
+        const std::string prefix = "switch_mlp.";
+        Weights weights;
+        add_expert_proj(weights, rng, prefix + "gate_proj", experts, intermediate, hidden, group, bits);
+        add_expert_proj(weights, rng, prefix + "up_proj", experts, intermediate, hidden, group, bits);
+        add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, intermediate, group, bits);
+        std::vector<float> values(static_cast<size_t>(rows) * hidden);
+        for (auto& value : values) {
+            value = static_cast<float>(static_cast<int>(rng() % 1025) - 512) / 512.0f;
+        }
+        auto x = mx::astype(Array(values.data(), {rows, hidden}), mx::bfloat16);
+        std::vector<uint32_t> raw_ids(rows * top_k);
+        for (unsigned i = 0; i < raw_ids.size(); ++i) {
+            raw_ids[i] = (i * 17u) % experts;
+        }
+        const auto maps = route_maps(Array(raw_ids.data(), {rows, top_k}, mx::uint32), experts);
+        if (!maps) {
+            return 1;
+        }
+        mx::eval(x, maps->sorted_ids, maps->row_map);
+        const auto plan = *measured_tile(rows * top_k / experts, bits);
+        const auto before = usage;
+        if (!seg_available(plan, group, bits) || !seg_available(plan, group, bits) ||
+            usage.seg_probe_passed != 1 || usage.seg_calls != before.seg_calls ||
+            usage.gate_up_calls != before.gate_up_calls || usage.routed_rows != before.routed_rows) {
+            std::cerr << "segmented prewarm count mismatch for bits=" << bits << '\n';
+            return 1;
+        }
+        const auto fused = routed(weights, prefix, x, maps->sorted_ids, maps->row_map);
+        auto sorted = mx::expand_dims(mx::take(x, maps->row_map, 0), 1);
+        auto gate = weights.expert(sorted, maps->sorted_ids, prefix + "gate_proj", true);
+        auto up = weights.expert(sorted, maps->sorted_ids, prefix + "up_proj", true);
+        auto stock = weights.expert(clamped_swiglu(gate, up), maps->sorted_ids, prefix + "down_proj", true);
+        if (!fused || !memcmp_equal(*fused, stock) || usage.seg_calls != before.seg_calls + 1 ||
+            usage.gate_up_calls != before.gate_up_calls + 1 ||
+            usage.routed_rows != before.routed_rows + static_cast<uint64_t>(rows * top_k)) {
+            std::cerr << "segmented routed parity or count mismatch for bits=" << bits << '\n';
+            return 1;
+        }
+        const auto after = usage;
+        auto sparse_ids = mx::slice(maps->sorted_ids, {0}, {4 * experts - 1});
+        auto sparse_rows = mx::slice(maps->row_map, {0}, {4 * experts - 1});
+        const auto fallback = [&] { return !routed(weights, prefix, x, maps->sorted_ids, maps->row_map); };
+        const bool sparse_fallback = !routed(weights, prefix, x, sparse_ids, sparse_rows);
+        set_flag("VESPERFORGE_GLM_PREFILL_MOE_SEG", "0");
+        const bool env_fallback = fallback();
+        unsetenv("VESPERFORGE_GLM_PREFILL_MOE_SEG");
+        const auto device = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        const bool cpu_fallback = fallback();
+        mx::set_default_device(device);
+        if (!sparse_fallback || !env_fallback || !cpu_fallback || usage.seg_calls != after.seg_calls ||
+            usage.gate_up_calls != after.gate_up_calls || usage.routed_rows != after.routed_rows) {
+            std::cerr << "segmented fallback count mismatch for bits=" << bits << '\n';
+            return 1;
+        }
+        mx::synchronize();
+    }
+    return 0;
+}
+
 int run_quant_matrix() {
     constexpr int rows = 128;
     constexpr int experts = 8;
@@ -542,9 +634,9 @@ int run_quant_matrix() {
         }
     }
 
-    // Shared matches() accepts 2-bit and 3-bit banks for other models, while GLM routed() and activate() still reject them.
-    if (prefill_moe::valid_bits(2) || prefill_moe::valid_bits(3)) {
-        std::cerr << "valid_bits() accepted 2-bit or 3-bit\n";
+    // Packed banks may match even when their geometry keeps them on the stock route.
+    if (!prefill_moe::valid_bits(2) || !prefill_moe::valid_bits(3)) {
+        std::cerr << "valid_bits() rejected 2-bit or 3-bit\n";
         return 1;
     }
     for (int bits : {2, 3}) {
@@ -596,7 +688,7 @@ int run_quant_matrix() {
         mx::eval(x, ids, row_map);
         if (prefill_moe::routed(weights, pfx, x, ids, row_map).has_value() ||
             prefill_moe::activate(weights, pfx, x, ids, row_map).has_value()) {
-            std::cerr << "routed() or activate() accepted " << bits << "-bit bank\n";
+            std::cerr << "routed() or activate() accepted an unqualified " << bits << "-bit shape\n";
             return 1;
         }
     }
@@ -960,6 +1052,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (run_weighted_sum_add_tests() != 0) {
+            return 1;
+        }
+        if (run_measured_tile_routing() != 0) {
             return 1;
         }
         return run_quant_matrix();

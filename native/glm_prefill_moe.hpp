@@ -93,13 +93,13 @@ inline constexpr bool valid_group(int group) {
 }
 
 inline constexpr bool valid_bits(int bits) {
-    return bits == 4 || bits == 5 || bits == 6 || bits == 8;
+    return bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8;
 }
 
 inline bool matches(const Packed& packed, int experts, int n, int k, mx::Dtype dtype,
                     int group = 64, int bits = 4) {
     if (experts <= 0 || n <= 0 || n % 32 != 0 || k <= 0 || k % 64 != 0 ||
-        !valid_group(group) || (bits != 2 && bits != 3 && !valid_bits(bits)) ||
+        !valid_group(group) || !valid_bits(bits) ||
         k % group != 0 || (k * bits) % 32 != 0) {
         return false;
     }
@@ -480,6 +480,31 @@ inline constexpr int seg_gx = 32;
 inline constexpr Plan seg128{0, 128, 128, seg_gx, 8192};
 inline constexpr Plan seg96{0, 96, 128, seg_gx, 0};
 inline constexpr Plan seg64{0, 64, 128, seg_gx, 0};
+inline constexpr Plan db32{1, 32, 64, 4, 0};
+inline constexpr Plan sb64{2, 64, 128, 4, 0};
+
+inline constexpr bool dense_enough(int routes, int experts) {
+    // Below four routes per expert, stock MLX can select a different reduction.
+    return experts > 0 && routes / 4 >= experts;
+}
+
+// Both projections use the same measured tile so they can share the scan.
+inline constexpr std::optional<Plan> measured_tile(int density, int bits) {
+    if (density < 4) {
+        return std::nullopt;
+    }
+    if ((bits == 4 && (density == 4 || (density >= 16 && density <= 32))) ||
+        (bits == 8 && density <= 32)) {
+        return sb64;
+    }
+    if (bits == 3 && density >= 16 && density < 32) {
+        return db32;
+    }
+    if (bits < 4 && density < 64) {
+        return sb64;
+    }
+    return std::nullopt;
+}
 
 inline int gpu_cores() {
     return mx::is_available(mx::Device::gpu) ? glm_kda_prefill::gpu_core_count() : 0;
@@ -529,7 +554,8 @@ inline Plan gate_up_plan_for(int routes, int experts, int k, int n) {
 inline Plan down_plan_for(int routes, int experts, int k, int n, Quant quant) {
     const auto stock = uncapped_plan_for(routes, experts, k, n);
     if (stock != seg128 && k == intermediate && n == hidden &&
-        valid_group(quant.group_size) && valid_bits(quant.bits) && routes >= 80 * experts) {
+        valid_group(quant.group_size) && quant.bits >= 4 && valid_bits(quant.bits) &&
+        routes >= 80 * experts) {
         return cap_tile_rows(seg96, gpu_cores());
     }
     return cap_tile_rows(stock, gpu_cores());
@@ -1003,7 +1029,7 @@ inline bool seg_probe(Plan plan, mx::Stream stream, int group = 64, int bits = 4
 }
 
 inline bool seg_supported_plan(Plan plan) {
-    return plan == seg64 || plan == seg96 || plan == seg128 ||
+    return plan == seg64 || plan == seg96 || plan == seg128 || plan == db32 || plan == sb64 ||
            (plan.sched == 1 && (plan.bm == 64 || plan.bm == 96) && plan.bk == 64 &&
             (plan.gx == 0 || plan.gx == seg_gx) && plan.pad == 0);
 }
@@ -1081,6 +1107,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     const int k = tokens.shape(1);
     const int routes = ids.shape(0);
     if (u.weight.shape(0) != experts || u.weight.shape(1) != n || routes < 8 ||
+        !dense_enough(routes, experts) ||
         static_cast<uint64_t>(tokens.shape(0)) * k >= (uint64_t{1} << 32) ||
         !matches(g, experts, n, k, tokens.dtype(), group, gq.bits) ||
         !matches(u, experts, n, k, tokens.dtype(), group, uq.bits) ||
@@ -1088,8 +1115,21 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         !matches(d, experts, d.weight.shape(1), n, tokens.dtype(), dq.group_size, dq.bits)) {
         return std::nullopt;
     }
-    const auto gate_plan = gate_up_plan_for(routes, experts, k, n * 2);
-    const auto down_plan = down_plan_for(routes, experts, n, d.weight.shape(1), dq);
+    auto gate_plan = gate_up_plan_for(routes, experts, k, n * 2);
+    auto down_plan = down_plan_for(routes, experts, n, d.weight.shape(1), dq);
+    // These choices were measured with BF16 activations and group-64 weights on a 20-core GPU.
+    const bool measured_geometry = gq.bits == dq.bits && group == 64 && dq.group_size == group &&
+        k == hidden && n == intermediate && d.weight.shape(1) == hidden &&
+        tokens.dtype() == mx::bfloat16 && experts >= 128 && tokens.shape(0) <= 4096 &&
+        routes == tokens.shape(0) * active_experts && gpu_cores() == 20;
+    if ((gq.bits < 4 || dq.bits < 4) && !measured_geometry) {
+        return std::nullopt;
+    }
+    if (measured_geometry) {
+        if (const auto tile = measured_tile(routes / experts, gq.bits)) {
+            gate_plan = down_plan = *tile;
+        }
+    }
     if (!seg_available(gate_plan, group, gq.bits)) {
         ++usage.seg_fallbacks;
         return std::nullopt;
@@ -1147,7 +1187,7 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const auto up_quant = weights.quant(up);
     const int bits = gate_quant.bits;
     const int group = gate_quant.group_size;
-    if (!valid_bits(bits) || !valid_group(group) || up_quant.bits != bits ||
+    if (bits < 4 || !valid_bits(bits) || !valid_group(group) || up_quant.bits != bits ||
         up_quant.group_size != group) {
         return std::nullopt;
     }
@@ -1160,6 +1200,7 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const int k = tokens.shape(1);
     const int routes = ids.shape(0);
     if (u.weight.shape(0) != experts || u.weight.shape(1) != n ||
+        !dense_enough(routes, experts) ||
         static_cast<uint64_t>(tokens.shape(0)) * k >= (uint64_t{1} << 32) ||
         !matches(g, experts, n, k, tokens.dtype(), group, bits) ||
         !matches(u, experts, n, k, tokens.dtype(), group, bits)) {
