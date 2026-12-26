@@ -3046,6 +3046,637 @@ void run_bench_batch() {
     unsetenv("VESPERFORGE_PLE_BATCH_SINGLE_PASS");
 }
 
+void test_cohort_ple_parity_and_guards() {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* old = std::getenv(k)) prev = std::string(old);
+            setenv(k, v, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDefaultDevice() { mx::set_default_device(prev); }
+    };
+
+    const std::string layer = "language_model.model.layers.0";
+    const std::string ple_prefix = layer + ".ple.";
+    constexpr uint32_t eos = 248044;
+
+    auto make_apply_weights = [&](int h, mx::Dtype w_dtype, uint64_t seed) {
+        const int c = h * ple_detail::streams;
+        Weights w;
+        auto mk = [&](mx::Shape s, uint64_t sd, mx::Dtype dt) {
+            auto a = mx::astype(mx::random::normal(s, mx::float32, 0.0f, 0.25f, mx::random::key(sd)), dt);
+            mx::eval(a);
+            return a;
+        };
+        w.tensors.insert_or_assign(ple_prefix + "norm_key.weight", mk({c}, seed + 1, w_dtype));
+        w.tensors.insert_or_assign(ple_prefix + "norm_query.weight", mk({c}, seed + 2, w_dtype));
+        w.tensors.insert_or_assign(ple_prefix + "norm_conv.weight", mk({c}, seed + 3, w_dtype));
+        w.tensors.insert_or_assign(ple_prefix + "conv1d.weight", mk({c, 4, 1}, seed + 4, mx::bfloat16));
+        return w;
+    };
+
+    // 1. Heterogeneous lane lengths {1, 19, 64, 129} across W in {2, 3, 4}, H in {2048, 2560},
+    //    norm weight dtypes {bf16, f32}, mixed empty/non-empty histories, both add_residual flags,
+    //    plus second-chunk continuation consuming zero-copy sliced conv_tail.
+    const std::array<int, 4> het_rows{1, 19, 64, 129};
+    for (int h : {2048, 2560}) {
+        const int c = h * ple_detail::streams;
+        for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+            auto w = make_apply_weights(h, w_dtype, 51000u + uint64_t(h) + (w_dtype == mx::float32 ? 31u : 0u));
+            for (int width : {2, 3, 4}) {
+                int total_rows = 0;
+                for (int n = 0; n < width; ++n) total_rows += het_rows[static_cast<size_t>(n)];
+                for (bool add_res : {false, true}) {
+                    std::array<PleCache, 4> rc, gc;
+                    std::array<PleCache*, 4> g_ptrs{};
+                    std::array<std::array<uint32_t, 2>, 4> hists{};
+                    for (int n = 0; n < width; ++n) {
+                        // Mixed has_hist = {false, true, false, true}
+                        if (n % 2 == 1) {
+                            auto tail = random_bf16({ple_detail::conv_history, c},
+                                                    51100u + uint64_t(h + width * 16 + n), 0.4f);
+                            rc[n].conv_tail = tail;
+                            gc[n].conv_tail = tail;
+                        }
+                        g_ptrs[n] = &gc[n];
+                        hists[n] = {uint32_t(100 + n), uint32_t(200 + n)};
+                    }
+
+                    for (int chunk = 0; chunk < 2; ++chunk) {
+                        const uint64_t cseed = 51200u + uint64_t(h + width * 32 + chunk * 97 + (add_res ? 7 : 0));
+                        auto hid = random_bf16({total_rows, c}, cseed + 1, 1.0f);
+                        auto kp = random_bf16({total_rows, c}, cseed + 2, 1.0f);
+                        auto val = random_bf16({total_rows, h}, cseed + 3, 1.0f);
+
+                        std::vector<Array> ref_parts;
+                        int off = 0;
+                        for (int n = 0; n < width; ++n) {
+                            const int nr = het_rows[static_cast<size_t>(n)];
+                            ref_parts.push_back(ple_detail::apply(
+                                w, ple_prefix,
+                                mx::slice(hid, {off, 0}, {off + nr, c}),
+                                mx::slice(kp, {off, 0}, {off + nr, c}),
+                                mx::slice(val, {off, 0}, {off + nr, h}),
+                                rc[n], hists[n], false));
+                            off += nr;
+                        }
+                        auto ref = add_res ? (hid + mx::concatenate(std::move(ref_parts), 0))
+                                           : mx::concatenate(std::move(ref_parts), 0);
+                        mx::eval(ref);
+
+                        ScopedEnv on("VESPERFORGE_FLASH_PLE_COHORT", "1");
+                        const uint64_t calls_before = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+                        auto got = ple_detail::apply_cohort_fused(
+                            w, ple_prefix, hid, kp, val,
+                            std::span<const int>(het_rows.data(), static_cast<size_t>(width)),
+                            std::span<PleCache* const>(g_ptrs.data(), static_cast<size_t>(width)),
+                            std::span<const std::array<uint32_t, 2>>(hists.data(), static_cast<size_t>(width)),
+                            add_res);
+                        check(got.has_value(), "apply_cohort_fused hits on heterogeneous grid");
+                        check(ple_detail::cohort_fused_calls.load(std::memory_order_relaxed) == calls_before + 1,
+                              "apply_cohort_fused increments cohort_fused_calls");
+                        check(exact_memcmp_equal(*got, ref), "apply_cohort_fused output memcmp==0");
+                        for (int n = 0; n < width; ++n) {
+                            check(gc[n].conv_tail && rc[n].conv_tail &&
+                                      exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                                  "apply_cohort_fused conv_tail memcmp==0");
+                            check(gc[n].token_history == rc[n].token_history,
+                                  "apply_cohort_fused token_history");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS cohort PLE heterogeneous grid W=2..4 H=2048/2560 bf16/f32 2-chunk (0-ULP)\n");
+
+    // 2. prepare_cohort parity for both resident weights and MappedSource streamed weights.
+    {
+        Weights w;
+        populate_ple_weights(w, layer, PleLayerConfig{4, 32, 16, mx::bfloat16, true, 0}, 52000u);
+        std::array<std::vector<uint32_t>, 4> tok_vecs = {{
+            {101u},
+            {202u, eos, 303u, 404u, 505u},
+            {606u, 707u, 808u, 909u, 1010u, 1111u, 1212u, 1313u, 1414u, 1515u},
+            {eos, eos, 1616u, 1717u},
+        }};
+        std::array<std::span<const uint32_t>, 4> spans{};
+        std::array<PleCache, 4> rc, gc;
+        std::array<PleCache*, 4> g_ptrs{};
+        for (int n = 0; n < 4; ++n) {
+            spans[n] = tok_vecs[n];
+            g_ptrs[n] = &gc[n];
+        }
+        std::vector<Array> ref_embs;
+        for (int n = 0; n < 4; ++n) {
+            auto s = ple_detail::prepare(w, ple_prefix, spans[n], eos, rc[n], {}, false);
+            rc[n].token_history = s.token_history;
+            ref_embs.push_back(std::move(s.embedded));
+        }
+        auto ref_emb = mx::concatenate(std::move(ref_embs), 0);
+        auto got_step = ple_detail::prepare_cohort(w, ple_prefix, spans, eos, g_ptrs, {});
+        check(got_step.has_value(), "prepare_cohort resident succeeds");
+        check(exact_memcmp_equal(got_step->embedded, ref_emb), "prepare_cohort resident memcmp==0");
+        for (int n = 0; n < 4; ++n) {
+            check(got_step->token_histories[n] == rc[n].token_history,
+                  "prepare_cohort resident token_history");
+        }
+
+        // Streamed MappedSource parity (both f16_scales=true and false).
+        for (bool f16_s : {false, true}) {
+            Weights ws;
+            StreamedLayer sl;
+            add_streamed_layer(ws, sl, layer, 160, 32, 4, f16_s, f16_s ? 52101u : 52102u);
+            std::array<PleCache, 4> src_rc, src_gc;
+            std::array<PleCache*, 4> src_ptrs{};
+            for (int n = 0; n < 4; ++n) src_ptrs[n] = &src_gc[n];
+            std::vector<Array> sref_embs;
+            for (int n = 0; n < 4; ++n) {
+                auto s = ple_detail::prepare(ws, ple_prefix, spans[n], eos, src_rc[n], sl.source, false);
+                src_rc[n].token_history = s.token_history;
+                sref_embs.push_back(std::move(s.embedded));
+            }
+            auto sref = mx::concatenate(std::move(sref_embs), 0);
+            auto sgot = ple_detail::prepare_cohort(ws, ple_prefix, spans, eos, src_ptrs, sl.source);
+            check(sgot.has_value(), "prepare_cohort mapped succeeds");
+            check(exact_memcmp_equal(sgot->embedded, sref), "prepare_cohort mapped memcmp==0");
+            for (int n = 0; n < 4; ++n) {
+                check(sgot->token_histories[n] == src_rc[n].token_history,
+                      "prepare_cohort mapped token_history");
+            }
+        }
+    }
+    std::printf("PASS prepare_cohort resident + MappedSource parity (0-ULP)\n");
+
+    // 3. True 4B 1D flat slice (offset == 4u && uintptr_t % 16 == 4u) for hidden, key_proj,
+    //    values, and conv_tails.
+    {
+        const int h = 2560;
+        const int c = h * ple_detail::streams;
+        const std::array<int, 4> rows{1, 19, 64, 129};
+        const int total_rows = 1 + 19 + 64 + 129;
+        auto w = make_apply_weights(h, mx::bfloat16, 53000u);
+
+        auto raw_h = random_bf16({total_rows * c + 2}, 53001u, 1.0f);
+        auto raw_k = random_bf16({total_rows * c + 2}, 53002u, 1.0f);
+        auto raw_v = random_bf16({total_rows * h + 2}, 53003u, 1.0f);
+        auto hid_4b = mx::reshape(mx::slice(raw_h, {2}, {total_rows * c + 2}), {total_rows, c});
+        auto kp_4b = mx::reshape(mx::slice(raw_k, {2}, {total_rows * c + 2}), {total_rows, c});
+        auto val_4b = mx::reshape(mx::slice(raw_v, {2}, {total_rows * h + 2}), {total_rows, h});
+        mx::eval(hid_4b, kp_4b, val_4b);
+        const size_t byte_off =
+            static_cast<size_t>(reinterpret_cast<const uint8_t*>(hid_4b.data<void>()) -
+                                reinterpret_cast<const uint8_t*>(raw_h.data<void>()));
+        check(byte_off == 4u && (reinterpret_cast<uintptr_t>(hid_4b.data<void>()) % 16u) == 4u,
+              "cohort 4B 1D slice has offset==4u && ptr%16==4u");
+
+        std::array<PleCache, 4> rc, gc;
+        std::array<PleCache*, 4> g_ptrs{};
+        std::array<std::array<uint32_t, 2>, 4> hists{};
+        for (int n = 0; n < 4; ++n) {
+            auto raw_t = random_bf16({ple_detail::conv_history * c + 2}, 53010u + uint64_t(n), 0.4f);
+            auto t_4b = mx::reshape(mx::slice(raw_t, {2}, {ple_detail::conv_history * c + 2}),
+                                    {ple_detail::conv_history, c});
+            mx::eval(t_4b);
+            check((reinterpret_cast<uintptr_t>(t_4b.data<void>()) % 16u) == 4u,
+                  "cohort 4B 1D slice conv_tail has ptr%16==4u");
+            rc[n].conv_tail = t_4b;
+            gc[n].conv_tail = t_4b;
+            g_ptrs[n] = &gc[n];
+            hists[n] = {uint32_t(10 + n), uint32_t(20 + n)};
+        }
+
+        std::vector<Array> ref_parts;
+        int off = 0;
+        for (int n = 0; n < 4; ++n) {
+            ref_parts.push_back(ple_detail::apply(
+                w, ple_prefix,
+                mx::slice(hid_4b, {off, 0}, {off + rows[static_cast<size_t>(n)], c}),
+                mx::slice(kp_4b, {off, 0}, {off + rows[static_cast<size_t>(n)], c}),
+                mx::slice(val_4b, {off, 0}, {off + rows[static_cast<size_t>(n)], h}),
+                rc[n], hists[n], false));
+            off += rows[static_cast<size_t>(n)];
+        }
+        auto ref = hid_4b + mx::concatenate(std::move(ref_parts), 0);
+        mx::eval(ref);
+
+        ScopedEnv on("VESPERFORGE_FLASH_PLE_COHORT", "1");
+        auto got = ple_detail::apply_cohort_fused(w, ple_prefix, hid_4b, kp_4b, val_4b,
+                                                  rows, g_ptrs, hists, true);
+        check(got.has_value(), "4B 1D slice hits apply_cohort_fused");
+        check(exact_memcmp_equal(*got, ref), "4B 1D slice cohort output memcmp==0");
+        for (int n = 0; n < 4; ++n) {
+            check(exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                  "4B 1D slice cohort conv_tail memcmp==0");
+        }
+    }
+    std::printf("PASS cohort PLE 4B 1D slice view (offset==4u && ptr%%16==4u, 0-ULP)\n");
+
+    // 4. Cross-lane qNaN / +/-Inf / -0.0f / subnormal isolation in Lane 1.
+    //    Lane 0 has has_hist=false (exercises dummy normed binding) while Lane 1 has qNaN/Inf
+    //    in both hidden and conv_tail.
+    {
+        const int h = 2560;
+        const int c = h * ple_detail::streams;
+        const std::array<int, 4> rows{5, 13, 21, 17};
+        const int total_rows = 5 + 13 + 21 + 17;
+        auto w = make_apply_weights(h, mx::bfloat16, 54000u);
+        auto hid_clean = random_bf16({total_rows, c}, 54001u, 1.0f);
+        auto kp_clean = random_bf16({total_rows, c}, 54002u, 1.0f);
+        auto val_clean = random_bf16({total_rows, h}, 54003u, 1.0f);
+
+        // Poison Lane 1 rows [5, 18) in hidden and Lane 1 conv_tail.
+        auto hid_poison = mx::contiguous(hid_clean);
+        mx::eval(hid_poison);
+        {
+            auto* hp = hid_poison.data<uint16_t>();
+            const std::array<uint16_t, 5> specials{0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u};
+            for (int r = 5; r < 18; ++r) {
+                for (int col = 0; col < c; ++col) {
+                    hp[static_cast<size_t>(r) * static_cast<size_t>(c) + static_cast<size_t>(col)] =
+                        specials[static_cast<size_t>((r + col) % 5)];
+                }
+            }
+        }
+        auto tail1_poison = random_bf16({ple_detail::conv_history, c}, 54011u, 0.4f);
+        mx::eval(tail1_poison);
+        {
+            auto* tp = tail1_poison.data<uint16_t>();
+            for (size_t idx = 0; idx < static_cast<size_t>(ple_detail::conv_history) * static_cast<size_t>(c); ++idx) {
+                tp[idx] = (idx % 2 == 0) ? uint16_t{0x7fc0u} : uint16_t{0x7f80u};
+            }
+        }
+
+        std::array<PleCache, 4> clean_c, poison_c;
+        std::array<PleCache*, 4> clean_ptrs{}, poison_ptrs{};
+        std::array<std::array<uint32_t, 2>, 4> hists{};
+        for (int n = 0; n < 4; ++n) {
+            // Lane 0: empty history; Lanes 1..3: non-empty histories.
+            if (n >= 1) {
+                auto tail = random_bf16({ple_detail::conv_history, c}, 54020u + uint64_t(n), 0.4f);
+                clean_c[n].conv_tail = tail;
+                poison_c[n].conv_tail = (n == 1) ? tail1_poison : tail;
+            }
+            clean_ptrs[n] = &clean_c[n];
+            poison_ptrs[n] = &poison_c[n];
+            hists[n] = {uint32_t(30 + n), uint32_t(40 + n)};
+        }
+
+        ScopedEnv on("VESPERFORGE_FLASH_PLE_COHORT", "1");
+        auto out_clean = ple_detail::apply_cohort_fused(
+            w, ple_prefix, hid_clean, kp_clean, val_clean, rows, clean_ptrs, hists, true);
+        auto out_poison = ple_detail::apply_cohort_fused(
+            w, ple_prefix, hid_poison, kp_clean, val_clean, rows, poison_ptrs, hists, true);
+        check(out_clean.has_value() && out_poison.has_value(), "qNaN isolation hits cohort kernel");
+        int off = 0;
+        for (int n = 0; n < 4; ++n) {
+            const int nr = rows[static_cast<size_t>(n)];
+            if (n != 1) {
+                auto lc = mx::slice(*out_clean, {off, 0}, {off + nr, c});
+                auto lp = mx::slice(*out_poison, {off, 0}, {off + nr, c});
+                check(exact_memcmp_equal(lp, lc), "Lane 1 qNaN/Inf does not contaminate neighbor out_x");
+                check(exact_memcmp_equal(*poison_c[n].conv_tail, *clean_c[n].conv_tail),
+                      "Lane 1 qNaN/Inf does not contaminate neighbor conv_tail");
+            }
+            off += nr;
+        }
+    }
+    std::printf("PASS cohort PLE cross-lane qNaN/Inf/-0.0/subnormal isolation (0-ULP)\n");
+
+    // 5. Negative guards & prewarm qualification (ENV=0, CPU, prewarm zero counter leak,
+    //    48L counter increment +48, float32/alias/W=1 rejection).
+    {
+        const int h = 2560;
+        const int c = h * ple_detail::streams;
+        auto w = make_apply_weights(h, mx::bfloat16, 55000u);
+        auto hid = random_bf16({16, c}, 55001u);
+        auto kp = random_bf16({16, c}, 55002u);
+        auto val = random_bf16({16, h}, 55003u);
+        std::array<int, 2> rows{8, 8};
+        std::array<PleCache, 2> caches;
+        std::array<PleCache*, 2> ptrs{&caches[0], &caches[1]};
+        std::array<std::array<uint32_t, 2>, 2> hists{};
+
+        // 5a. Prewarm qualification succeeds without touching telemetry.
+        {
+            const uint64_t before = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+            check(ple_detail::cohort_fused_qualified(2048, mx::bfloat16),
+                  "prewarm cohort_fused_qualified(2048, bf16)");
+            check(ple_detail::cohort_fused_qualified(2048, mx::float32),
+                  "prewarm cohort_fused_qualified(2048, f32)");
+            check(ple_detail::cohort_fused_qualified(2560, mx::bfloat16),
+                  "prewarm cohort_fused_qualified(2560, bf16)");
+            check(ple_detail::cohort_fused_qualified(2560, mx::float32),
+                  "prewarm cohort_fused_qualified(2560, f32)");
+            check(ple_detail::cohort_fused_calls.load(std::memory_order_relaxed) == before,
+                  "prewarm cohort_fused_qualified does not increment cohort_fused_calls");
+        }
+
+        // 5b. VESPERFORGE_FLASH_PLE_COHORT=0 disables cohort path.
+        {
+            ScopedEnv off("VESPERFORGE_FLASH_PLE_COHORT", "0");
+            const uint64_t before = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+            auto res = ple_detail::apply_cohort_fused(w, ple_prefix, hid, kp, val, rows, ptrs, hists, true);
+            check(!res.has_value() &&
+                      ple_detail::cohort_fused_calls.load(std::memory_order_relaxed) == before,
+                  "VESPERFORGE_FLASH_PLE_COHORT=0 skips cohort kernel");
+        }
+
+        // 5c. ScopedDefaultDevice(cpu) disables cohort path.
+        {
+            ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+            const uint64_t before = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+            auto res = ple_detail::apply_cohort_fused(w, ple_prefix, hid, kp, val, rows, ptrs, hists, true);
+            check(!res.has_value() &&
+                      ple_detail::cohort_fused_calls.load(std::memory_order_relaxed) == before,
+                  "ScopedDefaultDevice(cpu) skips cohort kernel");
+        }
+
+        // 5d. float32 hidden, aliased PleCache*, W=1 rejected.
+        {
+            auto hid_f32 = mx::astype(hid, mx::float32);
+            mx::eval(hid_f32);
+            check(!ple_detail::apply_cohort_fused(w, ple_prefix, hid_f32, kp, val, rows, ptrs, hists, true)
+                       .has_value(),
+                  "float32 hidden skips cohort kernel");
+            std::array<PleCache*, 2> alias_ptrs{&caches[0], &caches[0]};
+            check(!ple_detail::apply_cohort_fused(w, ple_prefix, hid, kp, val, rows, alias_ptrs, hists, true)
+                       .has_value(),
+                  "aliased PleCache* rejected by cohort kernel");
+            std::array<int, 1> rows1{16};
+            std::array<PleCache*, 1> ptrs1{&caches[0]};
+            std::array<std::array<uint32_t, 2>, 1> hists1{};
+            check(!ple_detail::apply_cohort_fused(w, ple_prefix, hid, kp, val, rows1, ptrs1, hists1, true)
+                       .has_value(),
+                  "W=1 rejected by cohort kernel");
+        }
+    }
+    std::printf("PASS cohort PLE negative guards (ENV=0, CPU, prewarm, f32, alias, W=1)\n");
+
+    // 6. Peak memory gate at 4x1024, 4*H=10240 (80 MiB activation): peak_on + 64 MiB <= peak_off,
+    //    and 0-ULP parity on full ple_cohort (prepare + linear + apply_cohort_fused).
+    {
+        constexpr int h = 2560;
+        constexpr int c = h * ple_detail::streams;
+        constexpr int width = 4;
+        constexpr int rows_per_lane = 1024;
+        constexpr int total_rows = width * rows_per_lane;
+        Weights w;
+        populate_ple_weights(w, layer, PleLayerConfig{4, 32, 16, mx::bfloat16, true, 0}, 56000u);
+        auto x = random_bf16({total_rows, c}, 56001u, 1.0f);
+        std::array<std::vector<uint32_t>, width> tok_vecs;
+        std::array<std::span<const uint32_t>, width> tok_spans{};
+        for (int n = 0; n < width; ++n) {
+            tok_vecs[n].resize(rows_per_lane);
+            for (int r = 0; r < rows_per_lane; ++r) {
+                tok_vecs[n][static_cast<size_t>(r)] = static_cast<uint32_t>(100 + n * 10000 + r);
+            }
+            tok_spans[n] = tok_vecs[n];
+        }
+
+        auto run_stock = [&](std::array<PleCache, width>& caches, int iters) {
+            Array cur = x;
+            for (int it = 0; it < iters; ++it) {
+                std::vector<Array> additions;
+                additions.reserve(width);
+                for (int n = 0; n < width; ++n) {
+                    auto view_x = mx::slice(cur, {n * rows_per_lane, 0}, {(n + 1) * rows_per_lane, c});
+                    additions.push_back(vf::ple(w, layer, view_x, tok_spans[n], eos, caches[n], {}, false, false));
+                }
+                cur = cur + mx::concatenate(std::move(additions), 0);
+                mx::eval(cur);
+                for (int n = 0; n < width; ++n) mx::eval(*caches[n].conv_tail);
+            }
+            mx::synchronize();
+            return cur;
+        };
+        auto run_cohort = [&](std::array<PleCache, width>& caches, int iters) {
+            Array cur = x;
+            for (int it = 0; it < iters; ++it) {
+                std::array<PleCache*, width> ptrs{};
+                for (int n = 0; n < width; ++n) ptrs[n] = &caches[n];
+                auto out = vf::ple_cohort(w, layer, cur, tok_spans, eos, ptrs, {}, true);
+                check(out.has_value(), "ple_cohort 4x1024 returns value");
+                cur = std::move(*out);
+                mx::eval(cur);
+                for (int n = 0; n < width; ++n) mx::eval(*caches[n].conv_tail);
+            }
+            mx::synchronize();
+            return cur;
+        };
+
+        // Warmup + 0-ULP check (2-layer steady state).
+        {
+            std::array<PleCache, width> rc, gc;
+            auto ref = run_stock(rc, 2);
+            auto got = run_cohort(gc, 2);
+            check(exact_memcmp_equal(got, ref), "ple_cohort 4x1024 full pipeline 0-ULP memcmp==0");
+            for (int n = 0; n < width; ++n) {
+                check(exact_memcmp_equal(*gc[n].conv_tail, *rc[n].conv_tail),
+                      "ple_cohort 4x1024 conv_tail 0-ULP memcmp==0");
+                check(gc[n].token_history == rc[n].token_history, "ple_cohort 4x1024 token_history");
+            }
+        }
+
+        // Peak memory gate on 4x1024, 4*H=10240 (80 MiB activation):
+        // compare per-lane apply(..., false) + x + concat vs apply_cohort_fused(..., true).
+        auto kp = random_bf16({total_rows, c}, 56002u, 1.0f);
+        auto val = random_bf16({total_rows, h}, 56003u, 1.0f);
+        std::array<int, width> lane_rows{rows_per_lane, rows_per_lane, rows_per_lane, rows_per_lane};
+        std::array<std::array<uint32_t, 2>, width> hists{
+            std::array<uint32_t, 2>{1u, 2u}, std::array<uint32_t, 2>{3u, 4u},
+            std::array<uint32_t, 2>{5u, 6u}, std::array<uint32_t, 2>{7u, 8u},
+        };
+        auto measure_apply_peak = [&](bool cohort_on) {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t before = mx::get_active_memory();
+            std::array<PleCache, width> cs;
+            if (cohort_on) {
+                std::array<PleCache*, width> ptrs{&cs[0], &cs[1], &cs[2], &cs[3]};
+                auto out = ple_detail::apply_cohort_fused(w, ple_prefix, x, kp, val, lane_rows,
+                                                          ptrs, hists, true);
+                check(out.has_value(), "peak gate hits apply_cohort_fused");
+                mx::eval(*out);
+                for (int n = 0; n < width; ++n) mx::eval(*cs[n].conv_tail);
+            } else {
+                std::vector<Array> additions;
+                additions.reserve(width);
+                for (int n = 0; n < width; ++n) {
+                    const int off = n * rows_per_lane;
+                    additions.push_back(ple_detail::apply(
+                        w, ple_prefix,
+                        mx::slice(x, {off, 0}, {off + rows_per_lane, c}),
+                        mx::slice(kp, {off, 0}, {off + rows_per_lane, c}),
+                        mx::slice(val, {off, 0}, {off + rows_per_lane, h}),
+                        cs[n], hists[n], false));
+                }
+                auto out = x + mx::concatenate(std::move(additions), 0);
+                mx::eval(out);
+                for (int n = 0; n < width; ++n) mx::eval(*cs[n].conv_tail);
+            }
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            return peak > before ? (peak - before) : size_t{0};
+        };
+        const size_t peak_off = measure_apply_peak(false);
+        const size_t peak_on = measure_apply_peak(true);
+
+        const double off_mib = double(peak_off) / (1024.0 * 1024.0);
+        const double on_mib = double(peak_on) / (1024.0 * 1024.0);
+        const double delta_mib = on_mib - off_mib;
+        std::printf("  4x1024 4*H=10240 apply transient peak: off=%.2f MiB, on=%.2f MiB, delta=%+.2f MiB\n",
+                    off_mib, on_mib, delta_mib);
+        check(peak_on + (64ull << 20) <= peak_off,
+              "4x1024 cohort PLE peak memory reduces by at least 64 MiB");
+    }
+    std::printf("PASS cohort PLE 4x1024 peak memory gate (delta <= -64 MiB) + 0-ULP\n");
+}
+
+void run_bench_cohort() {
+    constexpr int layers = 48;
+    constexpr uint32_t eos = 248044;
+    constexpr int c = ple_detail::channels;
+    constexpr int width = 4;
+    constexpr int rows_per_lane = 1024;
+    constexpr int total_rows = width * rows_per_lane;
+
+    Weights w;
+    const std::string layer0 = "language_model.model.layers.0";
+    populate_ple_weights(w, layer0, PleLayerConfig{4, 32, 16, mx::bfloat16, true, 0}, 60001u);
+
+    auto x_init = random_bf16({total_rows, c}, 60100u, 1.0f);
+    std::array<std::vector<uint32_t>, width> tok_vecs;
+    std::array<std::span<const uint32_t>, width> tok_spans{};
+    for (int n = 0; n < width; ++n) {
+        tok_vecs[n].resize(rows_per_lane);
+        for (int r = 0; r < rows_per_lane; ++r) {
+            tok_vecs[n][static_cast<size_t>(r)] = static_cast<uint32_t>(101 + n * 10000 + r * 3);
+        }
+        tok_spans[n] = tok_vecs[n];
+    }
+
+    std::printf("\n== Benchmark: 48L 4x1024 H=2560 (4*H=10240) Cohort PLE 8-round ABBA ==\n");
+
+    auto run_48l = [&](bool cohort_on, std::vector<std::array<PleCache, width>>& caches) {
+        setenv("VESPERFORGE_FLASH_PLE_COHORT", cohort_on ? "1" : "0", 1);
+        Array x = x_init;
+        for (int l = 0; l < layers; ++l) {
+            if (cohort_on) {
+                std::array<PleCache*, width> ptrs{};
+                for (int n = 0; n < width; ++n) ptrs[n] = &caches[static_cast<size_t>(l)][n];
+                auto out = vf::ple_cohort(w, layer0, x, tok_spans, eos, ptrs, {}, true);
+                x = std::move(*out);
+            } else {
+                std::vector<Array> additions;
+                additions.reserve(width);
+                for (int n = 0; n < width; ++n) {
+                    auto view_x = mx::slice(x, {n * rows_per_lane, 0}, {(n + 1) * rows_per_lane, c});
+                    additions.push_back(vf::ple(w, layer0, view_x, tok_spans[n], eos,
+                                                caches[static_cast<size_t>(l)][n], {}, false, false));
+                }
+                x = x + mx::concatenate(std::move(additions), 0);
+            }
+            mx::eval(x);
+            for (int n = 0; n < width; ++n) {
+                if (caches[static_cast<size_t>(l)][n].conv_tail) {
+                    mx::eval(*caches[static_cast<size_t>(l)][n].conv_tail);
+                }
+            }
+        }
+        mx::synchronize();
+        return x;
+    };
+
+    auto make_caches = [&]() {
+        std::vector<std::array<PleCache, width>> caches(layers);
+        for (int l = 0; l < layers; ++l) {
+            for (int n = 0; n < width; ++n) {
+                caches[static_cast<size_t>(l)][n].conv_tail =
+                    random_bf16({ple_detail::conv_history, c}, 61000u + uint64_t(l * 8 + n), 0.4f);
+            }
+        }
+        return caches;
+    };
+
+    // Warmup + 0-ULP parity + 48L counter check.
+    {
+        auto caches_a = make_caches();
+        auto caches_b = make_caches();
+        auto warm_a = run_48l(false, caches_a);
+        const uint64_t calls_before = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+        auto warm_b = run_48l(true, caches_b);
+        const uint64_t calls_after = ple_detail::cohort_fused_calls.load(std::memory_order_relaxed);
+        check(calls_after == calls_before + layers, "48L cohort PLE increments cohort_fused_calls by +48");
+        check(exact_memcmp_equal(warm_b, warm_a), "bench 48L 4x1024 cohort PLE 0-ULP parity");
+    }
+
+    // Peak memory measurement across 48L.
+    mx::synchronize();
+    mx::clear_cache();
+    mx::reset_peak_memory();
+    {
+        auto caches_a = make_caches();
+        (void)run_48l(false, caches_a);
+    }
+    const size_t peak_a = mx::get_peak_memory();
+
+    mx::synchronize();
+    mx::clear_cache();
+    mx::reset_peak_memory();
+    {
+        auto caches_b = make_caches();
+        (void)run_48l(true, caches_b);
+    }
+    const size_t peak_b = mx::get_peak_memory();
+
+    auto caches_a = make_caches();
+    auto caches_b = make_caches();
+    auto time_ms = [&](bool cohort_on, std::vector<std::array<PleCache, width>>& caches) {
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)run_48l(cohort_on, caches);
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+    };
+
+    // 8-round ABBA (16 A + 16 B samples).
+    std::vector<double> a_ms, b_ms;
+    for (int r = 0; r < 8; ++r) {
+        a_ms.push_back(time_ms(false, caches_a));
+        b_ms.push_back(time_ms(true, caches_b));
+        b_ms.push_back(time_ms(true, caches_b));
+        a_ms.push_back(time_ms(false, caches_a));
+    }
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+    };
+    const double med_a = median(a_ms);
+    const double med_b = median(b_ms);
+    const double gain_pct = (med_a - med_b) / med_a * 100.0;
+    const double speedup = med_a / med_b;
+    const double peak_a_mib = double(peak_a) / (1024.0 * 1024.0);
+    const double peak_b_mib = double(peak_b) / (1024.0 * 1024.0);
+    std::printf("  4x1024 48L cohort PLE: base=%.3f ms, cohort=%.3f ms, saved=%.3f ms (%+.2f%%, %.2fx), peak_delta=%+.2f MiB (base=%.2f MiB, cohort=%.2f MiB)\n",
+                med_a, med_b, med_a - med_b, gain_pct, speedup,
+                peak_b_mib - peak_a_mib, peak_a_mib, peak_b_mib);
+    check(peak_b + (64ull << 20) <= peak_a,
+          "48L 4x1024 cohort PLE peak memory reduces by at least 64 MiB");
+    unsetenv("VESPERFORGE_FLASH_PLE_COHORT");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3053,10 +3684,12 @@ int main(int argc, char** argv) {
     bool bench = false;
     bool bench_batch = false;
     bool bench_verify = false;
+    bool bench_cohort = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench") bench = true;
         if (std::string_view(argv[i]) == "--bench-batch") bench_batch = true;
         if (std::string_view(argv[i]) == "--bench-verify") bench_verify = true;
+        if (std::string_view(argv[i]) == "--bench-cohort") bench_cohort = true;
     }
 
     test_quant_spec_and_parity("Q4_g32 BF16 (oQ4e-mtp PLE spec)",
@@ -3083,6 +3716,7 @@ int main(int argc, char** argv) {
     test_slice_safe_and_single_pass_guards();
     test_batch_ple_project_parity_and_guards();
     test_verify_batch_ple_parity_and_guards();
+    test_cohort_ple_parity_and_guards();
 
     if (bench) {
         run_bench();
@@ -3092,6 +3726,9 @@ int main(int argc, char** argv) {
     }
     if (bench_verify) {
         run_bench_verify();
+    }
+    if (bench_cohort) {
+        run_bench_cohort();
     }
 
     if (failures > 0) {

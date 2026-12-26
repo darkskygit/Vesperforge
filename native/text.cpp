@@ -2754,13 +2754,43 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
         const auto& layer = model.layers[i];
         if (layer.has_ple) {
             flush_hc_residual(x, bulk_carry);
-            std::vector<Array> additions;
-            additions.reserve(views.size());
-            for (const auto& view : views) {
-                additions.push_back(ple(weights, layer.prefix, view.slice(x), view.tokens, model.eos,
-                                        view.session.layers[i].ple, model.ple_source(i), false));
+            std::optional<Array> cohort_x;
+            if (views.size() >= 2 && views.size() <= ple_detail::max_batch_lanes &&
+                ple_detail::cohort_prefill_enabled()) {
+                std::array<std::span<const uint32_t>, ple_detail::max_batch_lanes> lane_tokens{};
+                std::array<PleCache*, ple_detail::max_batch_lanes> lane_caches{};
+                bool contiguous_views = true;
+                int expected_offset = 0;
+                for (size_t v = 0; v < views.size(); ++v) {
+                    if (views[v].offset != expected_offset || views[v].rows <= 0 ||
+                        static_cast<size_t>(views[v].rows) != views[v].tokens.size()) {
+                        contiguous_views = false;
+                        break;
+                    }
+                    expected_offset += views[v].rows;
+                    lane_tokens[v] = views[v].tokens;
+                    lane_caches[v] = &views[v].session.layers[i].ple;
+                }
+                if (contiguous_views && expected_offset == x.shape(0)) {
+                    cohort_x = ple_cohort(
+                        weights, layer.prefix, x,
+                        std::span<const std::span<const uint32_t>>(lane_tokens.data(), views.size()),
+                        model.eos,
+                        std::span<PleCache* const>(lane_caches.data(), views.size()),
+                        model.ple_source(i), true);
+                }
             }
-            x = x + mx::concatenate(std::move(additions), 0);
+            if (cohort_x) {
+                x = std::move(*cohort_x);
+            } else {
+                std::vector<Array> additions;
+                additions.reserve(views.size());
+                for (const auto& view : views) {
+                    additions.push_back(ple(weights, layer.prefix, view.slice(x), view.tokens, model.eos,
+                                            view.session.layers[i].ple, model.ple_source(i), false));
+                }
+                x = x + mx::concatenate(std::move(additions), 0);
+            }
             if (ple_detail::early_prefetch_enabled() && !g_ple_prefill_lookahead.empty()) {
                 if (const auto& src = model.ple_source(i); src && src.prefetch) {
                     const size_t n = std::min(views.size(), g_ple_prefill_lookahead.size());
@@ -8198,6 +8228,16 @@ void prewarm_flash_mtp(const Model& model) {
                     const auto& nk = model.weights.get(layer.prefix + ".ple.norm_key.weight");
                     const int h = static_cast<int>(nk.size()) / streams;
                     (void)ple_detail::verify_batch_single_pass_qualified(h, nk.dtype());
+                    break;
+                }
+            }
+        }
+        if (ple_detail::cohort_prefill_enabled()) {
+            for (const auto& layer : model.layers) {
+                if (layer.has_ple) {
+                    const auto& nk = model.weights.get(layer.prefix + ".ple.norm_key.weight");
+                    const int h = static_cast<int>(nk.size()) / streams;
+                    (void)ple_detail::cohort_fused_qualified(h, nk.dtype());
                     break;
                 }
             }
