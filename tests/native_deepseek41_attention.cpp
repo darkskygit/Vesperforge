@@ -518,6 +518,48 @@ void require_bitwise_same(const Array& got, const Array& want, const std::string
     }
 }
 
+void test_grouped_affine_woa_cohort_dispatch() {
+    constexpr int lanes = 2;
+    constexpr int k = 512;
+    constexpr int hidden = 64;
+    constexpr const char* flag = "VESPERFORGE_DSV41_WOA_GROUPED_AFFINE";
+    Config cfg = Config::production_40();
+    cfg.num_heads = 4;
+    cfg.head_dim = 256;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 16;
+    const int inner = cfg.o_groups * cfg.o_lora_rank;
+    const auto x = synth_array({lanes, cfg.o_groups * k}, mx::bfloat16, 406u, 0.6f);
+    const auto grouped = mx::contiguous(mx::transpose(quant::act_quant_bf16_gpu(
+        mx::reshape(x, {lanes, cfg.o_groups, k}), cfg.swa_main_group_size), {1, 0, 2}));
+    mx::eval(x, grouped);
+
+    for (int bits : {4, 8}) {
+        Weights weights;
+        weights.overrides.emplace("attn.wo_a", Quant{64, bits});
+        auto q = mx::quantize(synth_array({inner, k}, mx::bfloat16, 165u, 0.1f), 64, bits);
+        mx::eval(q);
+        insert_tensor(weights, "attn.wo_a.weight", q[0]);
+        insert_tensor(weights, "attn.wo_a.scales", q[1]);
+        insert_tensor(weights, "attn.wo_a.biases", q[2]);
+        insert_tensor(weights, "attn.wo_b.weight",
+                      synth_array({hidden, inner}, mx::bfloat16, 41u, 0.1f));
+        for (bool grouped_input : {false, true}) {
+            const auto& input = grouped_input ? grouped : x;
+            const auto before = affine_gemv::grouped_calls;
+            set_env_flag(flag, "0");
+            auto stock = attention_output_proj_cohort(input, weights, "attn", cfg, true,
+                                                       std::nullopt, false, grouped_input);
+            require_true(affine_gemv::grouped_calls == before, "ENV=0 must bypass grouped wo_a");
+            set_env_flag(flag, nullptr);
+            auto fused = attention_output_proj_cohort(input, weights, "attn", cfg, true,
+                                                       std::nullopt, false, grouped_input);
+            require_true(affine_gemv::grouped_calls == before + 1, "grouped wo_a must dispatch once");
+            require_bitwise_same(fused, stock, "grouped affine wo_a cohort with wo_b");
+        }
+    }
+}
+
 void test_ratio0_ragged_4b_slice_and_nan_isolation() {
     Config cfg = Config::production_40();
     cfg.num_layers = 2;
@@ -886,6 +928,7 @@ int main(int argc, char** argv) {
         bench_cone_abba();
         return 0;
     }
+    test_grouped_affine_woa_cohort_dispatch();
     test_edge_cases_and_nonfinite_isolation();
     test_shape_grid_0ulp();
     test_unaligned_slice_and_dispatch_counter();

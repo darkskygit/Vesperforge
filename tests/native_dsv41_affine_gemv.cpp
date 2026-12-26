@@ -80,6 +80,90 @@ array stock_m1_reference(const array& x, const array& w, const array& scales,
     return mx::squeeze(lanes, 1);
 }
 
+void test_grouped_affine_parity_and_guards() {
+    namespace affine = vf::dsv41::affine_gemv;
+    constexpr int groups = 2;
+    constexpr int rank = 16;
+    constexpr int k = 512;
+    constexpr int gs = 64;
+    constexpr int bits = 8;
+    constexpr int lanes = 4;
+    constexpr const char* flag = "VESPERFORGE_DSV41_WOA_GROUPED_AFFINE";
+    auto q = mx::quantize(make_values(groups * rank, k, mx::bfloat16, 165), gs, bits);
+    auto flat = mx::reshape(make_values(1, lanes * groups * k + 2, mx::bfloat16, 406), {-1});
+    auto slice = mx::slice(flat, {2}, {lanes * groups * k + 2});
+    auto x = mx::reshape(slice, {lanes, groups, k});
+    mx::eval(x, q[0], q[1], q[2]);
+    CHECK(x.flags().row_contiguous && x.offset() == 4u, "expected 4-byte offset");
+
+    const auto project = [&](const array& input, bool grouped = false) {
+        return affine::project_grouped_wgn(input, q[0], q[1], q[2], {gs, bits},
+                                           groups, rank, grouped);
+    };
+    const auto stock = [&](const array& grouped_input) {
+        auto y = mx::quantized_matmul(mx::expand_dims(grouped_input, 2),
+            mx::reshape(q[0], {groups, 1, rank, k / 4}),
+            mx::reshape(q[1], {groups, 1, rank, k / gs}),
+            mx::reshape(q[2], {groups, 1, rank, k / gs}), true, gs, bits);
+        return mx::reshape(mx::transpose(mx::squeeze(y, 2), {1, 0, 2}), {grouped_input.shape(1), groups * rank});
+    };
+    const auto before = affine::grouped_calls;
+    auto grouped = mx::contiguous(mx::transpose(x, {1, 0, 2}));
+    auto want = stock(grouped);
+    auto got = project(x);
+    CHECK(got && affine::grouped_calls == before + 1, "offset slice must dispatch exactly once");
+    CHECK(got && bitwise_equal_bf16(*got, want), "offset grouped output must match stock at 0 ULP");
+    setenv(flag, "0", 1);
+    CHECK(!project(x) && affine::grouped_calls == before + 1, "ENV=0 must bypass grouped kernel");
+    unsetenv(flag);
+
+    constexpr uint16_t special[] = {0x7fc0, 0x7f80, 0xff80, 0x0001, 0x8000, 0x0000};
+    for (bool group_major : {false, true}) {
+        const auto clean = group_major ? grouped : x;
+        mx::eval(clean);
+        std::vector<uint16_t> data(clean.size());
+        std::memcpy(data.data(), clean.data<void>(), clean.nbytes());
+        for (uint16_t pattern : special) {
+            data[k + 11] = pattern;
+            auto poisoned = mx::view(array(data.data(), clean.shape(), mx::uint16), mx::bfloat16);
+            auto poison_grouped = group_major ? poisoned : mx::transpose(poisoned, {1, 0, 2});
+            auto result = project(poisoned, group_major);
+            CHECK(result && bitwise_equal_bf16(*result, stock(poison_grouped)),
+                  "grouped special-value parity pattern=0x%04x grouped=%d",
+                  static_cast<unsigned>(pattern), group_major);
+        }
+    }
+    for (int width : {6, 15}) {
+        auto group_major = mx::reshape(make_values(groups * width, k, mx::bfloat16, width),
+                                      {groups, width, k});
+        auto result = project(group_major, true);
+        CHECK(result && bitwise_equal_bf16(*result, stock(group_major)),
+              "grouped tiled width %d must match stock at 0 ULP", width);
+    }
+    const auto before_fallbacks = affine::grouped_calls;
+    for (int width : {0, 1, 5, 7, 65}) {
+        CHECK(!project(mx::zeros({width, groups, k}, mx::bfloat16)),
+              "width %d must fall back", width);
+    }
+    CHECK(!affine::project_grouped_wgn(x, q[0], q[1], q[2], {gs, 5}, groups, rank),
+          "unsupported bit width must fall back");
+    for (int slot = 0; slot < 4; ++slot) {
+        for (int size : {0, 7}) {
+            std::vector<array> slots{x, q[0], q[1], q[2]};
+            slots[slot] = mx::zeros(slot == 0 ? mx::Shape{1, 1, size} : mx::Shape{1, size},
+                                    slots[slot].dtype());
+            CHECK(!affine::project_grouped_wgn(slots[0], slots[1], slots[2], slots[3],
+                                             {gs, bits}, groups, rank),
+                  "slot %d with fewer than 8 elements must bypass", slot);
+        }
+    }
+    const auto device = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    CHECK(!project(x), "CPU must bypass grouped Metal");
+    mx::set_default_device(device);
+    CHECK(affine::grouped_calls == before_fallbacks, "fallbacks must not count as dispatches");
+}
+
 void test_matrix_0ulp() {
     int cases = 0;
     const std::vector<int> widths = {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 32, 64};
@@ -808,6 +892,7 @@ int main(int argc, char** argv) {
             run_bench();
             return 0;
         }
+        test_grouped_affine_parity_and_guards();
         test_matrix_0ulp();
         test_bypass_and_fallbacks();
         test_decode_linear_wiring();

@@ -30,6 +30,7 @@ namespace mx = mlx::core;
 using Array = mx::array;
 
 inline thread_local uint64_t calls = 0;
+inline thread_local uint64_t grouped_calls = 0;
 
 // Set VESPERFORGE_DSV41_AFFINE_GEMV=0 to fall back to Weights::linear.
 inline bool enabled() {
@@ -44,8 +45,8 @@ inline int fast_flag_for(int k, int bits) {
     return (k % 256 == 0) ? 1 : 0;
 }
 
-inline bool supports(const Array& x, const Array& w, const Array& scales, const Array& biases,
-                     Quant params) {
+inline bool supports_layout(const Array& x, const Array& w, const Array& scales,
+                            const Array& biases, Quant params, int lanes, int k) {
     if (!enabled() || mx::default_device() != mx::Device::gpu) {
         return false;
     }
@@ -53,15 +54,13 @@ inline bool supports(const Array& x, const Array& w, const Array& scales, const 
         (params.group_size != 32 && params.group_size != 64 && params.group_size != 128)) {
         return false;
     }
-    if (x.ndim() != 2 || w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
+    if (w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
         x.dtype() != mx::bfloat16 || w.dtype() != mx::uint32 ||
         scales.dtype() != mx::bfloat16 || biases.dtype() != mx::bfloat16 ||
         !w.flags().row_contiguous || !scales.flags().row_contiguous ||
         !biases.flags().row_contiguous) {
         return false;
     }
-    const int lanes = x.shape(0);
-    const int k = x.shape(1);
     const int n = w.shape(0);
     const int min_k_block = (params.bits == 4) ? 256 : 128;
     if (lanes < 2 || lanes > 64 || n <= 0 || k < 512 || (k % min_k_block) != 0 ||
@@ -75,6 +74,11 @@ inline bool supports(const Array& x, const Array& w, const Array& scales, const 
         return false;
     }
     return true;
+}
+
+inline bool supports(const Array& x, const Array& w, const Array& scales, const Array& biases,
+                     Quant params) {
+    return x.ndim() == 2 && supports_layout(x, w, scales, biases, params, x.shape(0), x.shape(1));
 }
 
 inline constexpr const char* kHelpers = R"metal(
@@ -224,7 +228,9 @@ inline Array launch_stream(const Array& x, const Array& w, const Array& scales,
                 }
                 const float s = float(s_ptr[0]);
                 const float b = float(b_ptr[0]);
-                for (int l = 0; l < active_l; ++l) {
+                #pragma unroll
+                for (int l = 0; l < TILE_R; ++l) {
+                    if (l >= active_l) continue;
                     const device packed_bfloat4* xl = x4 + size_t(l) * k4;
                     float sum = 0.0f;
                     float acc = 0.0f;
@@ -291,7 +297,8 @@ inline Array launch_stream(const Array& x, const Array& w, const Array& scales,
 // output rows AND weight decode/loads across TILE_R input rows.
 inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales,
                              const Array& biases, int bits, int gs, int fast,
-                             int sg, int rps, int tile_r) {
+                             int sg, int rps, int tile_r, int groups = 1,
+                             bool grouped_input = false) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_affine_gemv_tiled2d",
         {"x", "w", "scales", "biases"},
@@ -302,7 +309,10 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
         const int base_row = int(threadgroup_position_in_grid.y) * (SG * RPS) + sg * RPS;
         if (base_row >= N_OUT) return;
 
-        const int tile_idx = int(threadgroup_position_in_grid.z);
+        const int n_tiles = (W_LANES + TILE_R - 1) / TILE_R;
+        const int grid_z = int(threadgroup_position_in_grid.z);
+        const int group = GROUPS == 1 ? 0 : grid_z / n_tiles;
+        const int tile_idx = GROUPS == 1 ? grid_z : grid_z % n_tiles;
         const int first_l = tile_idx * TILE_R;
         const int active_l = min(TILE_R, W_LANES - first_l);
 
@@ -317,10 +327,14 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
         const int k_g = K_IN / GS;
         const int k4 = K_IN / 4;
 
-        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(first_l) * k4 + lid * V4;
-        const device uint32_t* w_ptr = w + size_t(base_row) * k_w + lid * PACKS_PER_THREAD;
-        auto s_ptr = scales + size_t(base_row) * k_g + (lid / SCALE_STEP);
-        auto b_ptr = biases + size_t(base_row) * k_g + (lid / SCALE_STEP);
+        const size_t x_lane_stride = size_t(GROUPED_INPUT ? 1 : GROUPS) * k4;
+        const size_t x_group_stride = size_t(GROUPED_INPUT ? W_LANES : 1) * k4;
+        const size_t weight_row = size_t(group) * N_OUT + base_row;
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x +
+            group * x_group_stride + first_l * x_lane_stride + lid * V4;
+        const device uint32_t* w_ptr = w + weight_row * k_w + lid * PACKS_PER_THREAD;
+        auto s_ptr = scales + weight_row * k_g + (lid / SCALE_STEP);
+        auto b_ptr = biases + weight_row * k_g + (lid / SCALE_STEP);
 
         float res[RPS][TILE_R];
         #pragma unroll
@@ -338,7 +352,7 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
                 float xsum[TILE_R];
                 #pragma unroll
                 for (int l = 0; l < TILE_R; ++l) {
-                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    const device packed_bfloat4* xl = x4 + l * x_lane_stride;
                     float sum = 0.0f;
                     #pragma unroll
                     for (int v = 0; v < V4; ++v) {
@@ -395,7 +409,7 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
                 float4 xv[TILE_R][V4];
                 float xsum[TILE_R];
                 for (int l = 0; l < active_l; ++l) {
-                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    const device packed_bfloat4* xl = x4 + l * x_lane_stride;
                     float sum = 0.0f;
                     #pragma unroll
                     for (int v = 0; v < V4; ++v) {
@@ -454,7 +468,7 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
                 if (r < valid_rows && l < active_l) {
                     const float v = simd_sum(res[r][l]);
                     if (lid == 0) {
-                        y[size_t(first_l + l) * N_OUT + (base_row + r)] = static_cast<bfloat16_t>(v);
+                        y[size_t(first_l + l) * GROUPS * N_OUT + weight_row + r] = static_cast<bfloat16_t>(v);
                     }
                 }
             }
@@ -464,21 +478,26 @@ inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales
         true);
 
     const Array x_contig = x.flags().row_contiguous ? x : mx::contiguous(x);
-    const int lanes = x_contig.shape(0);
-    const int k = x_contig.shape(1);
-    const int n = w.shape(0);
+    const int lanes = x_contig.shape(grouped_input ? 1 : 0);
+    const int k = x_contig.shape(-1);
+    const int n = w.shape(0) / groups;
     const int rows_per_tg = sg * rps;
     const int tg_y = (n + rows_per_tg - 1) / rows_per_tg;
     const int n_tiles = (lanes + tile_r - 1) / tile_r;
-    ++calls;
+    if (x.ndim() == 3) {
+        ++grouped_calls;
+    } else {
+        ++calls;
+    }
     return kernel(
         {x_contig, w, scales, biases},
-        {{lanes, n}},
+        {{lanes, w.shape(0)}},
         {mx::bfloat16},
-        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(n_tiles)},
+        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(n_tiles * groups)},
         {32u, static_cast<uint32_t>(sg), 1u},
         {{"BITS", bits}, {"GS", gs}, {"FAST", fast}, {"SG", sg}, {"RPS", rps},
-         {"TILE_R", tile_r}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+         {"TILE_R", tile_r}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}, {"GROUPS", groups},
+         {"GROUPED_INPUT", grouped_input ? 1 : 0}},
         std::nullopt,
         false,
         {})[0];
@@ -490,6 +509,34 @@ inline int pick_stream_tile(int lanes) {
     if (lanes % 6 == 0) return 6;
     if (lanes % 4 == 0) return 4;
     return 8;
+}
+
+// Set VESPERFORGE_DSV41_WOA_GROUPED_AFFINE=0 to use stock grouped quantized matmul.
+inline std::optional<Array> project_grouped_wgn(
+    const Array& x, const Array& w, const Array& scales, const Array& biases,
+    Quant params, int o_groups, int o_lora_rank, bool grouped_input = false) {
+    const char* env = std::getenv("VESPERFORGE_DSV41_WOA_GROUPED_AFFINE");
+    if ((env && std::strcmp(env, "0") == 0) || x.ndim() != 3 ||
+        o_groups <= 0 || o_lora_rank <= 0 || x.shape(grouped_input ? 0 : 1) != o_groups ||
+        !x.flags().row_contiguous || x.size() < 8 || w.size() < 8 ||
+        scales.size() < 8 || biases.size() < 8 ||
+        x.offset() % 4 || w.offset() % 4 || scales.offset() % 4 || biases.offset() % 4) {
+        return std::nullopt;
+    }
+    const int lanes = x.shape(grouped_input ? 1 : 0);
+    // Only share weights at widths that improve this projection.
+    const bool profitable_width = params.bits == 4 ? lanes == 2 :
+        (lanes >= 2 && lanes <= 4) || lanes == 6 || lanes == 8 || lanes == 12 || lanes == 15;
+    const int k = x.shape(2);
+    if (!profitable_width || !supports_layout(x, w, scales, biases, params, lanes, k) ||
+        w.shape(0) != int64_t(o_groups) * o_lora_rank) {
+        return std::nullopt;
+    }
+    const int fast = fast_flag_for(k, params.bits);
+    const int rps = params.bits == 4 ? 4 : 2;
+    const int tile_r = lanes == 15 ? 5 : lanes == 6 ? 3 : std::min(lanes, 4);
+    return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                           2, rps, tile_r, o_groups, grouped_input);
 }
 
 inline std::optional<Array> project(const Array& x, const Array& w, const Array& scales,

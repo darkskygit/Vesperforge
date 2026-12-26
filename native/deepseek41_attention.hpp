@@ -9203,7 +9203,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
     const int group_in_dim = heads_per_group * cfg.head_dim;
     const auto o = grouped_input ? o_all : quant::act_quant_bf16_gpu(
         mx::reshape(o_all, {total_n, cfg.o_groups, group_in_dim}), cfg.swa_main_group_size);
-    const auto o_g = grouped_input ? o : mx::transpose(o, {1, 0, 2});
+    const auto group_major = [&] { return grouped_input ? o : mx::transpose(o, {1, 0, 2}); };
 
     Array o_proj(0.0f);
     if (weights.has(attn_prefix + ".wo_a.scales")) {
@@ -9222,12 +9222,21 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                 return project_wo_b(out);
             }
         }
+        const auto b_raw = weights.biases(attn_prefix + ".wo_a");
+        if (exact_woa_lanes && qmode == QuantMode::affine && b_raw) {
+            if (auto shared = affine_gemv::project_grouped_wgn(
+                    o, w_raw, s_raw, *b_raw, qparams, cfg.o_groups, cfg.o_lora_rank,
+                    grouped_input)) {
+                return project_wo_b(*shared);
+            }
+        }
+        const auto o_g = group_major();
         const auto* mname = mode_name(qmode);
         auto w_g = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, w_raw.shape(-1)});
         auto s_g = mx::reshape(s_raw, {cfg.o_groups, cfg.o_lora_rank, s_raw.shape(-1)});
         std::optional<Array> b_g;
-        if (auto b_opt = weights.biases(attn_prefix + ".wo_a")) {
-            b_g = mx::reshape(*b_opt, {cfg.o_groups, cfg.o_lora_rank, b_opt->shape(-1)});
+        if (b_raw) {
+            b_g = mx::reshape(*b_raw, {cfg.o_groups, cfg.o_lora_rank, b_raw->shape(-1)});
         }
         if (exact_woa_lanes) {
             std::optional<Array> b_exp;
@@ -9250,6 +9259,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                 return project_wo_b(*shared);
             }
         }
+        const auto o_g = group_major();
         auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
         o_proj = exact_woa_lanes
                      ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2),
