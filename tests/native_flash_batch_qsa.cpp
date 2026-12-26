@@ -3,6 +3,7 @@
 #include "../native/flash_batch_qk_prep.hpp"
 #include "../native/flash_batch_qsa.hpp"
 #include "../native/flash_mtp.hpp"
+#include "metal_pipeline_counter.hpp"
 
 #include <array>
 #include <cstdint>
@@ -230,6 +231,85 @@ void sparse_and_pair_toggle_check() {
     }
 }
 
+Array offset_bf16(const mx::Shape& shape) {
+    int size = 1;
+    for (int dim : shape) size *= dim;
+    const auto flat = bf16({size + 2});
+    mx::eval(flat);
+    auto sliced = mx::reshape(mx::slice(flat, {2}, {size + 2}), shape);
+    mx::eval(sliced);
+    check(sliced.flags().row_contiguous && sliced.offset() == 4,
+          "BF16 input must keep the evaluated 4-byte slice offset");
+    return sliced;
+}
+
+void packed_q_and_pipeline_check() {
+    namespace batch = vf::flash_batch_qsa;
+    namespace qid = vf::qsa_indexed_decode;
+    EnvGuard enable("VESPERFORGE_FLASH_BATCH_QSA_GATE", nullptr);
+    constexpr int heads = 24;
+    const auto gate_before = batch::gate_calls;
+    pipeline_counter::take();
+    batch::prewarm(true, heads);
+    check(batch::gate_calls == gate_before, "QSA prewarm changed gate statistics");
+    const auto prewarmed = pipeline_counter::take();
+    for (const std::string_view kernel : {"vf_flash_batch_qsa_gate",
+                                         qid::stock_single_pass() ? "vf_flash_batch_qsa_single_pass"
+                                                                  : "vf_flash_batch_qsa_indexed_1"}) {
+        check(std::any_of(prewarmed.begin(), prewarmed.end(),
+                          [&](const std::string& name) { return name.find(kernel) != std::string::npos; }),
+              "QSA prewarm must build the attention and gate pipelines");
+    }
+
+    const auto has_concat = [](const auto& self, const Array& a) -> bool {
+        if (a.has_primitive() && std::string_view(a.primitive().name()) == "Concatenate") return true;
+        return std::any_of(a.inputs().begin(), a.inputs().end(),
+                           [&](const Array& input) { return self(self, input); });
+    };
+    std::vector<Array> keys, values;
+    for (int lane = 0; lane < 4; ++lane) {
+        keys.push_back(bf16({qid::kv_heads, 4096, qid::head_dim}));
+        values.push_back(bf16({qid::kv_heads, 4096, qid::head_dim}));
+    }
+    mx::eval(keys);
+    mx::eval(values);
+    for (int rows : {4, 8, 4}) {
+        auto q_pack = offset_bf16({rows, heads, qid::head_dim});
+        auto projection = offset_bf16({rows, heads * 2 * qid::head_dim});
+        const auto ids_row = mx::reshape(mx::arange(0, 4096, 2, mx::int32), {1, 2048});
+        const auto ids_pack = mx::concatenate(
+            {mx::broadcast_to(ids_row, {rows, 2048}), mx::zeros({rows, 3}, mx::int32)}, 1);
+        mx::eval(ids_pack);
+        std::vector<Array> queries, indices(rows, ids_row);
+        for (int r = 0; r < rows; ++r) {
+            queries.push_back(mx::slice(q_pack, {r, 0, 0}, {r + 1, heads, qid::head_dim}));
+        }
+        mx::eval(queries);
+        pipeline_counter::take();
+        const uint64_t calls = batch::attention_calls[4];
+        const auto packed = batch::attention_contiguous(queries, keys, values, indices,
+                                                         rows / 4, &ids_pack, &q_pack);
+        check(packed.has_value() && batch::attention_calls[4] == calls + 1,
+              "packed Q must take the batch attention route");
+        const auto legacy = batch::launch(queries, keys, values, indices, rows / 4, &ids_pack);
+        check(!has_concat(has_concat, *packed) && has_concat(has_concat, legacy),
+              "packed Q must omit query Concatenate from the graph");
+        const auto gate_calls = batch::gate_calls;
+        const auto gated = batch::gate_output(*packed, projection, heads);
+        check(gated.has_value() && batch::gate_calls == gate_calls + 1,
+              "packed gate with a 4-byte offset must take the fused route");
+        mx::eval(*packed, *gated);
+        mx::synchronize();
+        for (const auto& name : pipeline_counter::take()) {
+            check(name.find("vf_flash_batch_qsa_") == std::string::npos,
+                  "4-to-8 QSA rows must reuse prewarmed attention and gate pipelines");
+        }
+        check(memcmp_equal(*packed, legacy), "packed Q output must equal concatenate fallback");
+        check(memcmp_equal(*gated, stock_batch_qsa_gate(legacy, projection, heads)),
+              "gate with a 4-byte offset must match stock");
+    }
+}
+
 void gate_check() {
     // Clear any caller-supplied override so positive tests always exercise the fused kernel.
     EnvGuard enable("VESPERFORGE_FLASH_BATCH_QSA_GATE", nullptr);
@@ -259,19 +339,20 @@ void gate_check() {
         std::vector<uint16_t> ab(att.size()), qb(qp.size());
         std::memcpy(ab.data(), att.data<uint16_t>(), att.nbytes());
         std::memcpy(qb.data(), qp.data<uint16_t>(), qp.nbytes());
-        const uint16_t pats[] = {0x7f7fu, 0xff7fu, 0x8000u, 0x0000u, 0x0001u, 0x8001u, 0x3f80u, 0xbf80u};
+        const uint16_t pats[] = {0x7f80u, 0xff80u, 0x8000u, 0x0000u, 0x0001u, 0x8001u, 0x3f80u, 0xbf80u};
         const size_t att_row = static_cast<size_t>(qh) * full_head_dim;
         const size_t qp_row = static_cast<size_t>(qh) * 2u * full_head_dim;
         for (size_t i = 0; i < att_row; ++i) ab[i] = pats[i % 8];
         for (size_t i = 0; i < qp_row; ++i) qb[i] = pats[(i + 2) % 8];
+        std::fill_n(qb.begin() + qp_row, qp_row, uint16_t{0x7fc0u});
         auto att_ext = mx::view(Array(ab.data(), {rows, qh, full_head_dim}, mx::uint16), mx::bfloat16);
         auto qp_ext = mx::view(Array(qb.data(), {rows, qh * 2 * full_head_dim}, mx::uint16), mx::bfloat16);
         mx::eval(att_ext, qp_ext);
         mx::synchronize();
         const auto* ra = att_ext.data<uint16_t>();
-        check(ra[0] == 0x7f7fu && ra[2] == 0x8000u && ra[4] == 0x0001u,
-              "extreme row must retain 0x7f7f, 0x8000, and 0x0001");
-        auto neighbor = mx::astype(mx::slice(att_ext, {1, 0, 0}, {2, qh, full_head_dim}), mx::float32);
+        check(ra[0] == 0x7f80u && ra[2] == 0x8000u && ra[4] == 0x0001u,
+              "extreme row must retain 0x7f80, 0x8000, and 0x0001");
+        auto neighbor = mx::astype(mx::slice(qp_ext, {2, 0}, {3, qh * 2 * full_head_dim}), mx::float32);
         mx::eval(neighbor);
         check(mx::all(mx::isfinite(neighbor)).item<bool>(), "neighbor row must stay finite");
         auto ref = stock_batch_qsa_gate(att_ext, qp_ext, qh);
@@ -355,6 +436,12 @@ void gate_check() {
                   "CPU device must decline gate_output");
             mx::set_default_device(mx::Device::gpu);
         }
+        check(!vf::flash_batch_qsa::gate_output(
+                  mx::zeros({0, 16, full_head_dim}, mx::bfloat16),
+                  mx::zeros({0, 32 * full_head_dim}, mx::bfloat16), 16).has_value(),
+              "empty batch must decline gate_output");
+        check(!vf::flash_batch_qsa::gate_output(mx::astype(att, mx::float32), qp, 16).has_value(),
+              "unsupported dtype must decline gate_output");
         check(!vf::flash_batch_qsa::gate_output(att, qp, 12).has_value(),
               "unsupported head count must decline gate_output");
         check(!vf::flash_batch_qsa::gate_output(att, bf16({4, 16 * full_head_dim}), 16).has_value(),
@@ -423,6 +510,8 @@ int main() {
     try {
         mx::set_default_device(mx::Device::gpu);
         mx::random::seed(42);
+        pipeline_counter::install();
+        packed_q_and_pipeline_check();
         int qk_diff = 0, indexed_diff = 0;
         for (int width : {2, 4}) {
             qk_diff += qk_check(width, false) + qk_check(width, true);

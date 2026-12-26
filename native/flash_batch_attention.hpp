@@ -143,7 +143,7 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
     }
     std::vector<Array> outs;
     if (auto batched = flash_batch_qsa::attention_contiguous(
-            queries, keys, values, *selected, 1, selected->packed ? &*selected->packed : nullptr)) {
+            queries, keys, values, *selected, 1, selected->packed ? &*selected->packed : nullptr, &prep[0])) {
         qsa_singleton::selected_rows += width;
         if (auto gated = flash_batch_qsa::gate_output(*batched, projections.q, q_heads)) {
             ++sparse_lane_layers[width];

@@ -445,7 +445,7 @@ inline const std::string& partials_source() {
         // cache keeps its own buffer and strides.
         replace_once(text, "const int block = threadgroup_position_in_grid.z;",
                      "const int lane_id = int(threadgroup_position_in_grid.z) / BLOCKS;\n"
-                     "    const int kv_lane = lane_id / rpl;\n"
+                     "    const int kv_lane = lane_id / rpl[0];\n"
                      "    const int block = int(threadgroup_position_in_grid.z) % BLOCKS;\n"
                      "    const device T* queries = queries_all + size_t(lane_id) * (2 * GQA) * 256;\n"
                      "    const int queries_strides[3] = {0, 256, 1};\n"
@@ -468,11 +468,18 @@ inline const std::string& partials_source() {
     return source;
 }
 
+// MLX uses device storage for arrays with eight or more elements.
+inline array device_int(int value) {
+    const int32_t data[8] = {value};
+    return array(data, {8}, mx::int32);
+}
+
 // Indexed decode attention of W lanes without the device plan check (the caller checks it):
 // q [1, heads, 256], k/v [2, keys, 256] (strided), indices [1, 2048..2051] int32 per lane.
 // Returns [W, heads, 256].
 inline array launch(std::span<const array> q, std::span<const array> k, std::span<const array> v,
-                    std::span<const array> indices, int rpl = 1, const array* packed = nullptr) {
+                    std::span<const array> indices, int rpl = 1, const array* packed = nullptr,
+                    const array* q_packed = nullptr) {
     namespace qid = qsa_indexed_decode;
     static const auto first = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_1",
@@ -489,7 +496,7 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
     const int gqa = heads / qid::kv_heads;
     const bool in_place = packed && packed->shape() == mx::Shape{lanes, token_slots} &&
                           packed->dtype() == mx::int32 && packed->flags().row_contiguous;
-    std::vector<int32_t> counts(lanes);
+    std::vector<int32_t> counts(std::max(8, lanes));
     std::vector<array> padded;
     for (int r = 0; r < lanes; ++r) {
         const int count = indices[r].shape(1);
@@ -501,15 +508,19 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
         padded.push_back(count == token_slots ? row
             : mx::concatenate({row, mx::zeros({1, token_slots - count}, mx::int32)}, 1));
     }
-    std::vector<array> inputs{mx::contiguous(mx::concatenate(std::vector<array>(q.begin(), q.end()), 0)),
+    const mx::Shape q_shape{lanes, heads, qid::head_dim};
+    const bool use_packed_q = q_packed && q_packed->shape() == q_shape &&
+                              q_packed->dtype() == q[0].dtype();
+    std::vector<array> inputs{use_packed_q ? mx::contiguous(*q_packed)
+                                          : mx::contiguous(mx::concatenate(std::vector<array>(q.begin(), q.end()), 0)),
                               in_place ? mx::contiguous(*packed) : mx::contiguous(mx::concatenate(padded, 0)),
-                              array(counts.data(), {lanes}, mx::int32)};
+                              array(counts.data(), {static_cast<int>(counts.size())}, mx::int32)};
     for (const auto* group : {&k, &v}) {
         for (int r = 0; r < max_lanes; ++r) {
             inputs.push_back((*group)[r < kv_lanes ? r : 0]);
         }
     }
-    inputs.push_back(array(rpl));
+    inputs.push_back(device_int(rpl));
     if (qid::stock_single_pass()) {
         static const auto single = vf::metal_kernel(
             "vf_flash_batch_qsa_single_pass",
@@ -518,7 +529,7 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
             {"out"}, std::string(R"metal(
                 const uint head = threadgroup_position_in_grid.x;
                 const uint row = threadgroup_position_in_grid.y;
-                const uint cache = row / uint(rpl);
+                const uint cache = row / uint(rpl[0]);
                 const auto query_row = queries_all + size_t(row) * (2 * GQA) * 256;
                 constexpr int query_stride = 256;
                 const auto token_row = indices_all + size_t(row) * SLOTS;
@@ -549,7 +560,7 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
                       {1024 * lanes * heads, 1, 1}, {1024, 1, 1},
                       {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},
                       std::nullopt, false, {})[0];
-    return mx::reshape(out, {lanes, heads, qid::head_dim});
+    return mx::reshape(out, q_shape);
 }
 
 // Verify four ragged queries over two distinct caches before enabling the batch route.
@@ -602,7 +613,8 @@ inline bool gate_enabled() {
 inline std::optional<array> attention_contiguous(std::span<const array> q, std::span<const array> k,
                                                  std::span<const array> v,
                                                  std::span<const array> indices, int rpl = 1,
-                                                 const array* packed = nullptr) {
+                                                 const array* packed = nullptr,
+                                                 const array* q_packed = nullptr) {
     const int lanes = static_cast<int>(q.size());
     const int kv_lanes = static_cast<int>(k.size());
     if (!enabled() || rpl < 1 || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
@@ -621,7 +633,7 @@ inline std::optional<array> attention_contiguous(std::span<const array> q, std::
     if (!launches(q[0].shape(1))) {
         return std::nullopt;
     }
-    auto all = launch(q, k, v, indices, rpl, packed);
+    auto all = launch(q, k, v, indices, rpl, packed, q_packed);
     ++attention_calls[kv_lanes];
     return all;
 }
@@ -653,18 +665,21 @@ inline std::optional<array> gate_output(const array& attended, const array& q_pr
         const uint h = thread_position_in_grid.y;
         const uint r = threadgroup_position_in_grid.z;
         const uint d = d4 * 4u;
-        if (d >= HD || h >= uint(QH) || r >= uint(rows)) return;
+        if (d >= HD || h >= uint(QH) || r >= uint(rows[0])) return;
         const size_t att_off = (size_t(r) * uint(QH) + h) * HD + d;
         const size_t qg_off = (size_t(r) * uint(QH) + h) * (2u * HD) + HD + d;
+        const auto a = *(const device packed_bfloat4*)(attn + att_off);
+        const auto g = *(const device packed_bfloat4*)(q_proj + qg_off);
+        packed_bfloat4 result;
         for (uint i = 0u; i < 4u; ++i) {
-            const T ai = attn[att_off + i];
-            const T gi = q_proj[qg_off + i];
+            const T gi = g[i];
             const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
             const T s = static_cast<T>((gi < T(0)) ? sy : 1 - sy);
-            out[att_off + i] = static_cast<T>(ai * s);
+            result[i] = static_cast<T>(a[i] * s);
         }
+        *(device packed_bfloat4*)(out + att_off) = result;
         )metal", "", true);
-    auto out = kernel({attended, q_proj, array(rows, mx::int32)},
+    auto out = kernel({attended, q_proj, device_int(rows)},
                       {{rows, q_heads * qid::head_dim}}, {attended.dtype()},
                       {qid::head_dim / 4, q_heads, rows}, {qid::head_dim / 4, 1, 1},
                       {{"T", attended.dtype()}, {"QH", q_heads}},
@@ -718,6 +733,19 @@ inline void prewarm(bool mtp, int heads = qsa_indexed_decode::query_heads) {
     namespace qid = qsa_indexed_decode;
     if ((qid::enabled() || qid::batch_enabled()) && qid::matches_stock_plan() && qid::supported_query_heads(heads)) {
         (void)launches(heads);
+        if (gate_enabled()) {
+            const struct RestoreGateCalls {
+                uint64_t saved;
+                ~RestoreGateCalls() { gate_calls = saved; }
+            } restore{gate_calls};
+            constexpr int rows = 4;
+            auto attention = mx::zeros({rows, heads, qid::head_dim}, mx::bfloat16);
+            auto projection = mx::zeros({rows, heads * 2 * qid::head_dim}, mx::bfloat16);
+            if (auto out = gate_output(attention, projection, heads)) {
+                mx::eval(*out);
+                mx::synchronize();
+            }
+        }
     }
 }
 

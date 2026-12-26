@@ -1868,7 +1868,7 @@ std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std
         }
     }
     if (auto batched = flash_batch_qsa::attention_contiguous(
-            queries, keys, values, *selected, 2, selected->packed ? &*selected->packed : nullptr)) {
+            queries, keys, values, *selected, 2, selected->packed ? &*selected->packed : nullptr, prep ? &(*prep)[0] : nullptr)) {
         qsa_singleton::selected_rows += 2 * width;
         if (auto gated = flash_batch_qsa::gate_output(*batched, input.q, stages.front().q_heads)) {
             bool any_paged = false;
