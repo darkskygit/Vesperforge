@@ -71,18 +71,22 @@ void assert_bit_exact(const Array& got_in, const Array& ref_in, const char* labe
         return;
     }
     if (std::memcmp(got.data<uint8_t>(), ref.data<uint8_t>(), nbytes) != 0) {
-        const auto* g = got.data<uint16_t>();
-        const auto* r = ref.data<uint16_t>();
+        const auto* g = got.data<uint8_t>();
+        const auto* r = ref.data<uint8_t>();
+        const size_t width = got.itemsize();
         size_t mismatches = 0;
         size_t first = 0;
-        for (size_t i = 0; i < nbytes / 2; ++i) {
-            if (g[i] != r[i]) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (std::memcmp(g + i * width, r + i * width, width) != 0) {
                 if (mismatches == 0) first = i;
                 ++mismatches;
             }
         }
-        std::fprintf(stderr, "FAIL [%s]: %zu mismatches (first idx=%zu got=0x%04x ref=0x%04x)\n",
-                     label, mismatches, first, g[first], r[first]);
+        uint32_t got_bits = 0, ref_bits = 0;
+        std::memcpy(&got_bits, g + first * width, width);
+        std::memcpy(&ref_bits, r + first * width, width);
+        std::fprintf(stderr, "FAIL [%s]: %zu mismatches (first idx=%zu got=0x%08x ref=0x%08x)\n",
+                     label, mismatches, first, got_bits, ref_bits);
         std::exit(1);
     }
 }
@@ -144,14 +148,35 @@ q35::FullInputs make_full_inputs(int rows, uint32_t seed) {
     return {std::move(qg), std::move(k), std::move(v)};
 }
 
-// 1. Direct full_qk_norm_rope 0-ULP parity across yarn=0/1, normal + extreme values + unevaluated graph.
-void test_direct_parity_and_extremes() {
-    auto weights = make_norm_weights(101u);
+Array offset_by_four_bytes(const Array& input) {
+    const int length = static_cast<int>(input.size());
+    const int prefix = static_cast<int>(4 / input.itemsize());
+    auto backing = mx::concatenate({mx::zeros({prefix}, input.dtype()), mx::reshape(input, {length})});
+    mx::eval(backing);
+    const auto sliced = mx::slice(backing, {prefix}, {prefix + length});
+    auto result = mx::reshape(sliced, input.shape());
+    mx::eval(result);
+    check_true(result.offset() == 4u && reinterpret_cast<uintptr_t>(result.data<char>()) % 16u == 4u,
+               "evaluated 1D slice must retain a four-byte offset");
+    return result;
+}
+
+// Exercise all four weight combinations, both RoPE modes, and both layouts.
+void test_direct_parity_and_extremes(mx::Dtype q_dtype, mx::Dtype k_dtype) {
+    auto make_weight = [](mx::Dtype dtype, uint32_t seed) {
+        return offset_by_four_bytes(mx::astype(
+            mx::random::normal({q35::head_dim}, mx::float32, 1.0f, 0.25f, mx::random::key(seed)), dtype));
+    };
+    Weights weights;
+    weights.tensors.emplace(std::string(kAttnName) + ".q_norm.weight", make_weight(q_dtype, 101u));
+    weights.tensors.emplace(std::string(kAttnName) + ".k_norm.weight", make_weight(k_dtype, 102u));
     for (bool yarn : {false, true}) {
         const vf::attention_detail::RotaryEmbedding rotary(yarn);
         for (int rows : {1, 2, 4, 8, 17, 64}) {
             auto in = make_full_inputs(rows, 200u + static_cast<uint32_t>(rows) + (yarn ? 1000u : 0u));
-            auto pos = make_positions(rows, 1000 + rows * 7);
+            in.qg = offset_by_four_bytes(in.qg);
+            in.k = offset_by_four_bytes(in.k);
+            auto pos = offset_by_four_bytes(make_positions(rows, 1000 + rows * 7));
             for (bool transpose_q : {false, true}) {
                 auto [ref_q, ref_k] = [&] {
                     EnvGuard off("VESPERFORGE_QWEN35_FUSED_QK_ROPE", "0");
@@ -205,11 +230,11 @@ void test_direct_parity_and_extremes() {
         for (int r = 0; r < rows; ++r) {
             for (int h = 0; h < q35::query_heads; ++h) {
                 fill_head(&qg_bits[(static_cast<size_t>(r) * q35::query_heads + h) * 2 * q35::head_dim],
-                          h, static_cast<size_t>(r * 13 + h));
+                          h + r, static_cast<size_t>(r * 13 + h));
             }
             for (int h = 0; h < q35::kv_heads; ++h) {
                 fill_head(&k_bits[(static_cast<size_t>(r) * q35::kv_heads + h) * q35::head_dim],
-                          h, static_cast<size_t>(r * 11 + h));
+                          h + r, static_cast<size_t>(r * 11 + h));
             }
         }
         auto qg_ext = mx::view(Array(qg_bits.data(), {rows, q35::query_heads * 2 * q35::head_dim}, mx::uint16),
@@ -246,6 +271,11 @@ void test_direct_parity_and_extremes() {
         }
     }
 
+    std::printf("  [PASS] 4B slices and isolated extremes (Q=%s, K=%s)\n",
+                q_dtype == mx::float32 ? "F32" : "BF16", k_dtype == mx::float32 ? "F32" : "BF16");
+}
+
+void test_lazy_inputs() {
     // Unevaluated non-contiguous / non-unit-last-stride views: broadcast (stride=0) and strided slice (stride=2).
     {
         auto w = make_norm_weights(888u);
@@ -350,7 +380,7 @@ void test_direct_parity_and_extremes() {
             assert_bit_exact(k, ref_k, "lazy matmul K");
         }
     }
-    std::printf("  [PASS] direct parity (yarn=0/1, normal, extreme+qNaN, lazy matmul)\n");
+    std::printf("  [PASS] lazy broadcast, strided slice, and matmul parity\n");
 }
 
 // 2. All 5 full-attention entry points: dispatch counter + 0-ULP parity vs stock.
@@ -528,7 +558,7 @@ void test_all_five_entry_points() {
     std::printf("  [PASS] all 5 entry points (dispatch counters + 0-ULP)\n");
 }
 
-// 3. CPU guard, M==0 safety, and non-BF16 fallback (all must report 0 fused calls).
+// 3. CPU guard, M==0 safety, and unsupported weight dtype must report zero fused calls.
 void test_guards_and_boundaries() {
     const vf::attention_detail::RotaryEmbedding rotary(false);
     auto weights_bf16 = make_norm_weights(501u, mx::bfloat16);
@@ -563,16 +593,16 @@ void test_guards_and_boundaries() {
                    "M==0 K shape");
     }
 
-    // (c) Non-BF16 weight fallback
+    // (c) Unsupported weight dtype fallback
     {
         EnvGuard on("VESPERFORGE_QWEN35_FUSED_QK_ROPE", nullptr);
-        auto weights_fp32 = make_norm_weights(503u, mx::float32);
+        auto weights_fp16 = make_norm_weights(503u, mx::float16);
         auto in = make_full_inputs(4, 504u);
         auto pos = make_positions(4, 20);
         q35::qk_norm_rope_kernel_calls = 0;
-        auto [q, k] = q35::full_qk_norm_rope(weights_fp32, kAttnName, in.qg, in.k, pos, rotary, true);
+        auto [q, k] = q35::full_qk_norm_rope(weights_fp16, kAttnName, in.qg, in.k, pos, rotary, true);
         mx::eval(q, k);
-        check_true(q35::qk_norm_rope_kernel_calls == 0, "FP32 weight must fall back to stock");
+        check_true(q35::qk_norm_rope_kernel_calls == 0, "FP16 weight must fall back to stock");
     }
 
     std::printf("  [PASS] CPU guard, M==0 boundary, and dtype fallback\n");
@@ -966,7 +996,12 @@ int main() {
     }
     mx::set_default_device(mx::Device::gpu);
     std::printf("=== native_qwen35_qk_norm_rope ===\n");
-    test_direct_parity_and_extremes();
+    for (const auto q_dtype : {mx::bfloat16, mx::float32}) {
+        for (const auto k_dtype : {mx::bfloat16, mx::float32}) {
+            test_direct_parity_and_extremes(q_dtype, k_dtype);
+        }
+    }
+    test_lazy_inputs();
     test_all_five_entry_points();
     test_guards_and_boundaries();
     test_qnan_pool_poisoning();

@@ -1,5 +1,6 @@
 #include "attention.hpp"
 #include "precision_env.hpp"
+#include "qwen35.hpp"
 
 #include <cstring>
 #include <iostream>
@@ -1092,7 +1093,7 @@ bool check_gdn_out_norm() {
             }
         }
 
-        // End-to-end delta_state(..., DeltaVariant::DenseQwen, false) wiring with BF16 and FP32 norm.weight.
+        // Compare Qwen dense delta output and cache state to the generic stock route.
         for (mx::Dtype norm_dtype : {mx::bfloat16, mx::float32}) {
             constexpr int hv = 32;
             constexpr int channels = gdn::channels_for(hv);
@@ -1138,11 +1139,19 @@ bool check_gdn_out_norm() {
                     return delta_state(w, pfx, inp, c_ref, DeltaVariant::DenseQwen, false);
                 }();
                 const uint64_t b = gdn_out_norm::calls.load(std::memory_order_relaxed);
-                Array got = delta_state(w, pfx, inp, c_got, DeltaVariant::DenseQwen, false);
-                check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1,
-                         "delta_state DenseQwen rows=" + std::to_string(rows) + " must hit gdn_out_norm");
-                check_gn(memcmp_zero(got, ref),
-                         "delta_state DenseQwen rows=" + std::to_string(rows) + " memcmp==0");
+                const uint64_t dense_before = qwen35::gdn_norm_gate_kernel_calls;
+                Array got = qwen35::dense_delta_state(w, pfx, inp, c_got, false);
+                const auto label = "Qwen dense delta rows=" + std::to_string(rows);
+                check_gn(gdn_out_norm::calls.load(std::memory_order_relaxed) == b + 1 &&
+                             qwen35::gdn_norm_gate_kernel_calls == dense_before + 1,
+                         label + " must dispatch the shared norm gate");
+                check_gn(memcmp_zero(got, ref), label + " output parity");
+                check_gn(c_got.conv_tail && c_ref.conv_tail &&
+                             memcmp_zero(*c_got.conv_tail, *c_ref.conv_tail),
+                         label + " convolution cache parity");
+                check_gn(c_got.recurrent && c_ref.recurrent &&
+                             memcmp_zero(*c_got.recurrent, *c_ref.recurrent),
+                         label + " recurrent cache parity");
             }
         }
 
