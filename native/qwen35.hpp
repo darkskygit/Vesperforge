@@ -2,6 +2,7 @@
 
 #include "stream_sync.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "attention.hpp"
 #include "qwen27_pair_sdpa.hpp"
 
@@ -84,7 +85,13 @@ inline FullInputs full_inputs(const Weights& weights, const std::string& name,
             weights.linear(x, name + ".v_proj", exact_lanes)};
 }
 
-inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows);
+inline Array full_gate_output(const Array& sdpa_out, const Array& qg_rows,
+                              bool head_major = true);
+
+inline Array sdpa_to_blhd(const Array& attended, int rows) {
+    return mx::reshape(mx::transpose(attended, {0, 2, 1, 3}),
+                       {rows, query_heads, head_dim});
+}
 
 inline thread_local uint64_t qk_norm_rope_kernel_calls = 0;
 
@@ -379,7 +386,7 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
         mx::expand_dims(q_head_major ? q : mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(k, 0),
         mx::expand_dims(v, 0), 1.0f / 16.0f, -1, rows == 1 ? "" : "causal",
         {}, {}, force_fused);
-    return full_gate_output(mx::squeeze(attended, 0), inputs.qg);
+    return full_gate_output(sdpa_to_blhd(attended, rows), inputs.qg, /*head_major=*/false);
 }
 
 inline Array full_state_rows_attend(const Array& q, const Array& qg, const Cache& cache, int past) {
@@ -420,7 +427,7 @@ inline Array full_state_pair_attend(const Array& q, const Array& qg, const Cache
             auto out = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
                 mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "causal");
-            return full_gate_output(mx::squeeze(out, 0), qg);
+            return full_gate_output(sdpa_to_blhd(out, rows), qg, /*head_major=*/false);
         }
     }
     return full_state_rows_attend(q, qg, cache, past);
@@ -576,50 +583,113 @@ inline bool env_flag(const char* name, bool default_value) {
     return default_value;
 }
 
-inline Array full_gate_stock(const Array& sdpa_head_major, const Array& qg_rows,
-                             mx::StreamOrDevice stream = {}) {
+inline bool is_known_full_gate_row_contiguous(const Array& a) {
+    if (vf::is_known_row_contiguous(a)) {
+        return true;
+    }
+    // MLX GPU ScaledDotProductAttention writes physical [1, L, H, D] (BLHD) when
+    // L == 1 or L > 8. In sdpa_vector mode (L in [2, 8]) it can write BHLD, so
+    // only bypass contiguous for unscheduled SDPA when L == 1 or L > 8.
+    if (a.status() == Array::unscheduled && a.has_primitive() &&
+        a.ndim() == 3 && a.inputs().size() == 1) {
+        const std::string_view op = a.primitive().name();
+        const bool ok_outer = (op == "Reshape") ||
+            (op == "Squeeze" &&
+             static_cast<const mx::Squeeze&>(a.primitive()).state() == std::vector<int>{0});
+        if (ok_outer) {
+            const Array& t = a.inputs()[0];
+            if (t.status() == Array::unscheduled && t.has_primitive() &&
+                std::string_view(t.primitive().name()) == "Transpose" &&
+                t.ndim() == 4 && t.shape(0) == 1 && t.inputs().size() == 1 &&
+                static_cast<const mx::Transpose&>(t.primitive()).state() ==
+                    std::vector<int>{0, 2, 1, 3}) {
+                const Array& src = t.inputs()[0];
+                if (src.ndim() == 4 && src.shape(0) == 1 &&
+                    t.shape(1) == src.shape(2) && t.shape(2) == src.shape(1) &&
+                    t.shape(3) == src.shape(3) &&
+                    a.shape(0) == t.shape(1) && a.shape(1) == t.shape(2) &&
+                    a.shape(2) == t.shape(3)) {
+                    const int rows = src.shape(2);
+                    if (src.status() != Array::unscheduled) {
+                        const auto& st = src.strides();
+                        return st.size() == 4 && st[3] == 1 &&
+                               st[1] == static_cast<int64_t>(src.shape(3)) &&
+                               (rows == 1 ||
+                                st[2] == static_cast<int64_t>(src.shape(1)) *
+                                             static_cast<int64_t>(src.shape(3)));
+                    }
+                    if ((rows == 1 || rows > 8) && src.has_primitive() &&
+                        std::string_view(src.primitive().name()) ==
+                            "ScaledDotProductAttention" &&
+                        src.primitive().stream().device == mx::Device::gpu) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline Array full_gate_stock(const Array& sdpa_out, const Array& qg_rows,
+                             mx::StreamOrDevice stream = {}, bool head_major = true) {
     const int rows = qg_rows.shape(0);
     auto gate = mx::slice(
         mx::reshape(qg_rows, {rows, query_heads, 2 * head_dim}, stream),
         {0, 0, head_dim}, {rows, query_heads, 2 * head_dim}, stream);
-    auto attended = mx::transpose(sdpa_head_major, {1, 0, 2}, stream);
+    auto attended = head_major ? mx::transpose(sdpa_out, {1, 0, 2}, stream) : sdpa_out;
     return mx::reshape(
         mx::multiply(attended, mx::sigmoid(gate, stream), stream),
         {rows, query_width}, stream);
 }
 
-inline Array full_gate_kernel(const Array& sdpa_head_major, const Array& qg_rows,
-                              mx::StreamOrDevice stream = {}) {
+inline Array full_gate_kernel(const Array& sdpa_out, const Array& qg_rows,
+                              bool head_major = true, mx::StreamOrDevice stream = {}) {
     static const auto kernel = vf::metal_kernel(
-        "vf_qwen35_full_gate", {"attended", "qg", "rows"}, {"out"},
+        "vf_qwen35_full_gate", {"attended", "qg", "params"}, {"out"},
         R"metal(
-        constexpr uint QH = 24, HD = 256, VW = QH * HD;
+        #pragma clang fp contract(off)
+        constexpr uint QH = 24u, HD = 256u, VW = QH * HD;
         const uint d4 = thread_position_in_grid.x;
         const uint h = thread_position_in_grid.y;
         const uint r = thread_position_in_grid.z;
         const uint d = d4 * 4u;
-        if (d >= HD || h >= QH || r >= uint(rows)) return;
-        const size_t att_off = (size_t(h) * uint(rows) + r) * HD + d;
+        const uint rows = uint(params[0]);
+        if (d >= HD || h >= QH || r >= rows) return;
+        const size_t att_off = size_t(h) * size_t(uint(params[1]))
+                             + size_t(r) * size_t(uint(params[2]))
+                             + size_t(d);
         const size_t qg_off = (size_t(r) * QH + h) * (2u * HD) + HD + d;
         const size_t out_off = size_t(r) * VW + size_t(h) * HD + d;
-        const vec<T, 4> a = *(const device vec<T, 4>*)(attended + att_off);
-        const vec<T, 4> g = *(const device vec<T, 4>*)(qg + qg_off);
-        vec<T, 4> res;
-        for (uint i = 0; i < 4u; ++i) {
-            const T gi = g[i];
+        const packed_bfloat4 a = *(const device packed_bfloat4*)(attended + att_off);
+        const packed_bfloat4 g = *(const device packed_bfloat4*)(qg + qg_off);
+        packed_bfloat4 res;
+        for (uint i = 0u; i < 4u; ++i) {
+            const bfloat16_t gi = g[i];
             const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
-            const T s = static_cast<T>((gi < T(0)) ? sy : 1 - sy);
-            res[i] = static_cast<T>(a[i] * s);
+            const bfloat16_t s = static_cast<bfloat16_t>((gi < bfloat16_t(0)) ? sy : 1 - sy);
+            res[i] = static_cast<bfloat16_t>(a[i] * s);
         }
-        *(device vec<T, 4>*)(out + out_off) = res;
-        )metal");
+        *(device packed_bfloat4*)(out + out_off) = res;
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
     const int rows = qg_rows.shape(0);
-    auto att_c = mx::contiguous(sdpa_head_major, false, stream);
-    auto qg_c = mx::contiguous(qg_rows, false, stream);
-    return kernel({att_c, qg_c, Array(rows, mx::int32)},
-                  {{rows, query_width}}, {att_c.dtype()},
+    auto att_c = is_known_full_gate_row_contiguous(sdpa_out)
+        ? sdpa_out
+        : mx::contiguous(sdpa_out, false, stream);
+    auto qg_c = vf::is_known_row_contiguous(qg_rows)
+        ? qg_rows
+        : mx::contiguous(qg_rows, false, stream);
+    const std::array<int32_t, 8> params_buf{
+        rows,
+        head_major ? (rows * head_dim) : head_dim,
+        head_major ? head_dim : (query_heads * head_dim),
+        0, 0, 0, 0, 0};
+    Array params(params_buf.data(), {8}, mx::int32);
+    return kernel({att_c, qg_c, params},
+                  {{rows, query_width}}, {mx::bfloat16},
                   {head_dim / 4, query_heads, rows}, {head_dim / 4, 1, 1},
-                  {{"T", att_c.dtype()}}, std::nullopt, false, stream)[0];
+                  {}, std::nullopt, false, stream)[0];
 }
 
 inline bool full_gate_available() {
@@ -643,19 +713,26 @@ inline bool full_gate_available() {
         constexpr int rows = 16;
         auto keys = mx::random::split(mx::random::key(0x71776667u), 2);
         auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
-        auto att = mx::astype(
+        auto att_hm = mx::astype(
             mx::random::normal({query_heads, rows, head_dim}, mx::float32, 0.f, 1.5f, k(0), probe_stream),
             mx::bfloat16, probe_stream);
+        auto att_rm = mx::contiguous(mx::transpose(att_hm, {1, 0, 2}, probe_stream), false, probe_stream);
         auto qg = mx::astype(
             mx::random::normal({rows, 2 * query_width}, mx::float32, 0.f, 3.0f, k(1), probe_stream),
             mx::bfloat16, probe_stream);
-        mx::eval(att, qg);
-        auto expected = full_gate_stock(att, qg, probe_stream);
-        auto actual = full_gate_kernel(att, qg, probe_stream);
-        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
-                                 mx::view(expected, mx::uint16, probe_stream),
-                                 probe_stream)
-                     .item<bool>();
+        mx::eval(att_hm, att_rm, qg);
+        auto expected = full_gate_stock(att_hm, qg, probe_stream);
+        auto actual_hm = full_gate_kernel(att_hm, qg, true, probe_stream);
+        auto actual_rm = full_gate_kernel(att_rm, qg, false, probe_stream);
+        const bool ok_hm = mx::array_equal(mx::view(actual_hm, mx::uint16, probe_stream),
+                                           mx::view(expected, mx::uint16, probe_stream),
+                                           probe_stream)
+                               .item<bool>();
+        const bool ok_rm = mx::array_equal(mx::view(actual_rm, mx::uint16, probe_stream),
+                                           mx::view(expected, mx::uint16, probe_stream),
+                                           probe_stream)
+                               .item<bool>();
+        passed = ok_hm && ok_rm;
     } catch (...) {
         passed = false;
     }
@@ -663,16 +740,19 @@ inline bool full_gate_available() {
     return passed;
 }
 
-inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows) {
+inline Array full_gate_output(const Array& sdpa_out, const Array& qg_rows, bool head_major) {
     const int rows = qg_rows.shape(0);
-    if (sdpa_head_major.dtype() == mx::bfloat16 && qg_rows.dtype() == mx::bfloat16 &&
-        sdpa_head_major.shape() == mx::Shape{query_heads, rows, head_dim} &&
+    const mx::Shape expected_shape = head_major
+        ? mx::Shape{query_heads, rows, head_dim}
+        : mx::Shape{rows, query_heads, head_dim};
+    if (sdpa_out.dtype() == mx::bfloat16 && qg_rows.dtype() == mx::bfloat16 &&
+        sdpa_out.shape() == expected_shape &&
         qg_rows.shape() == mx::Shape{rows, 2 * query_width} &&
         rows >= 1 && full_gate_available()) {
         ++full_gate_kernel_calls;
-        return full_gate_kernel(sdpa_head_major, qg_rows);
+        return full_gate_kernel(sdpa_out, qg_rows, head_major);
     }
-    return full_gate_stock(sdpa_head_major, qg_rows);
+    return full_gate_stock(sdpa_out, qg_rows, {}, head_major);
 }
 
 inline Array full_gate_lanes_kernel(std::span<const Array> att_lanes, const Array& qg_rows,
@@ -726,7 +806,8 @@ inline Array full_gate_lanes_kernel(std::span<const Array> att_lanes, const Arra
         }
         const size_t out_off = size_t(r) * VW + size_t(h) * HD + size_t(d);
         *(device packed_bfloat4*)(out + out_off) = res;
-        )metal");
+        )metal",
+        "", /*ensure_row_contiguous=*/false);
 
     const size_t width = att_lanes.size();
     std::array<int32_t, 16> meta{};
@@ -739,7 +820,9 @@ inline Array full_gate_lanes_kernel(std::span<const Array> att_lanes, const Arra
         const int32_t lane_rows = head_major ? src.shape(1) : src.shape(0);
         if (w < width) {
             cum_rows += lane_rows;
-            att_c.push_back(mx::contiguous(src, false, stream));
+            att_c.push_back(is_known_full_gate_row_contiguous(src)
+                                ? src
+                                : mx::contiguous(src, false, stream));
         } else {
             att_c.push_back(att_c[0]);
         }
@@ -752,7 +835,9 @@ inline Array full_gate_lanes_kernel(std::span<const Array> att_lanes, const Arra
     meta[14] = static_cast<int32_t>(width);
     meta[15] = 0;
 
-    auto qg_c = mx::contiguous(qg_rows, false, stream);
+    auto qg_c = vf::is_known_row_contiguous(qg_rows)
+        ? qg_rows
+        : mx::contiguous(qg_rows, false, stream);
     Array lane_meta(meta.data(), {16}, mx::int32);
     return kernel({att_c[0], att_c[1], att_c[2], att_c[3], qg_c, lane_meta},
                   {{cum_rows, query_width}}, {mx::bfloat16},
@@ -835,6 +920,7 @@ inline bool full_gate_lanes_available() {
 }
 
 inline void prewarm_full_gate_lanes() {
+    (void)full_gate_available();
     (void)full_gate_lanes_available();
     (void)gdn_out_norm::prewarm_lanes(true, mx::bfloat16, mx::bfloat16);
     (void)gdn_out_norm::prewarm_lanes(true, mx::bfloat16, mx::float32);
@@ -877,8 +963,7 @@ inline Array full_gate_output_lanes(std::span<const Array> att_lanes, const Arra
         const auto& att = att_lanes[w];
         const int lane_rows = head_major ? att.shape(1) : att.shape(0);
         auto qg_w = mx::slice(qg_rows, {off, 0}, {off + lane_rows, qg_rows.shape(1)});
-        auto att_hm = head_major ? att : mx::transpose(att, {1, 0, 2});
-        states.push_back(full_gate_output(att_hm, qg_w));
+        states.push_back(full_gate_output(att, qg_w, head_major));
         off += lane_rows;
     }
     return states.size() == 1 ? std::move(states[0]) : mx::concatenate(std::move(states), 0);
@@ -1291,17 +1376,17 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
             auto attended = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(q_lane, {1, 0, 2}), 0), mx::expand_dims(k_lane, 0),
                 mx::expand_dims(v_lane, 0), 1.0f / 16.0f, -1, "");
-            attended_lanes.push_back(mx::squeeze(attended, 0));
+            attended_lanes.push_back(sdpa_to_blhd(attended, 1));
         }
         ++shared_attention_layers[1];
         if (gate_lanes_ok) {
             return weights.linear(
-                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/true),
+                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/false),
                 name + ".o_proj", exact_lanes);
         }
         for (int n = 0; n < width; ++n) {
             auto qg_lane = mx::slice(projected.qg, {n, 0}, {n + 1, 2 * query_width});
-            states.push_back(full_gate_output(attended_lanes[n], qg_lane));
+            states.push_back(full_gate_output(attended_lanes[n], qg_lane, /*head_major=*/false));
         }
         return weights.linear(mx::concatenate(std::move(states), 0), name + ".o_proj", exact_lanes);
     }
@@ -1482,11 +1567,11 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
                     mx::expand_dims(mx::transpose(q_lane, {1, 0, 2}), 0),
                     mx::expand_dims(k, 0), mx::expand_dims(v, 0),
                     1.0f / 16.0f, -1, rows == 1 ? "" : "causal", {}, {}, force_fused);
-                attended_lanes.push_back(mx::squeeze(attended, 0));
+                attended_lanes.push_back(sdpa_to_blhd(attended, rows));
                 offset += rows;
             }
             return weights.linear(
-                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/true),
+                full_gate_output_lanes(attended_lanes, projected.qg, /*head_major=*/false),
                 name + ".o_proj");
         }
         for (const auto& lane : lanes) {

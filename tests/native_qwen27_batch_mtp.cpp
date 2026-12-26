@@ -1663,12 +1663,12 @@ void check_q_norm_rope_kernel() {
                 Array qg = weights.linear(input, attn + ".q_proj", true);
                 require(!qg.is_available(), "attend_draft_lanes q_proj must be unevaluated");
                 const uint64_t q0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
-                const uint64_t g0 = vf::qwen35::full_gate_kernel_calls;
+                const uint64_t g0 = vf::qwen35::full_gate_lanes_kernel_calls;
                 Array got = vf::qwen27_mtp::attend_draft_lanes(weights, attn, rotary, lanes, qg);
                 require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == q0 + 1,
                         "attend_draft_lanes must dispatch q_norm_rope once " + tag);
-                require(vf::qwen35::full_gate_kernel_calls == g0 + 1,
-                        "attend_draft_lanes must dispatch full_gate_output once " + tag);
+                require(vf::qwen35::full_gate_lanes_kernel_calls == g0 + 1,
+                        "attend_draft_lanes must dispatch full_gate_output_lanes once " + tag);
                 mx::eval(got);
                 require(got.shape() == mx::Shape{width, vf::qwen35::query_width},
                         "attend_draft_lanes output shape " + tag);

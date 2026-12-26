@@ -116,9 +116,12 @@ void check_cpu(const Weights& weights, const Array& input, bool linear) {
         view[i] = {&grouped[i], offset};
     }
 
+    const uint64_t before_gate = full_gate_kernel_calls;
     const uint64_t before_lanes = full_gate_lanes_kernel_calls;
     auto actual = batch_attention(weights, "layer", linear, input, view, rotary, true);
     assert(mx::array_equal(actual, mx::concatenate(std::move(expected), 0)).item<bool>());
+    require(full_gate_kernel_calls == before_gate,
+            "CPU batch_attention must not invoke GPU full_gate kernel");
     require(full_gate_lanes_kernel_calls == before_lanes,
             "CPU batch_attention must not invoke GPU full_gate_lanes kernel");
     for (int i = 0; i < lanes; ++i) {
@@ -200,7 +203,33 @@ void test_gpu_4b_slice_alignment() {
         }();
         require(bit_equal(got, ref), "4B 1D slice full_gate_output_lanes must be 0-ULP");
     }
-    std::cout << "  [PASS] 4B 1D slice alignment (offset==4u && %16==4, head-major & row-major)\n";
+
+    // Also test single-lane full_gate_output (head_major = true & false) on 4B 1D slices.
+    {
+        auto s_hm = make_4b_sliced_bf16({query_heads, total_rows, head_dim}, 1400u);
+        auto s_rm = make_4b_sliced_bf16({total_rows, query_heads, head_dim}, 1500u);
+        for (bool head_major : {true, false}) {
+            const auto& att = head_major ? s_hm : s_rm;
+            Array ref = [&] {
+                EnvGuard off("VESPERFORGE_QWEN_FULL_GATE_KERNEL", "0");
+                const uint64_t c0 = full_gate_kernel_calls;
+                auto out = full_gate_output(att, qg, head_major);
+                mx::eval(out);
+                require(full_gate_kernel_calls == c0, "ENV=0 must not dispatch full_gate");
+                return out;
+            }();
+            Array got = [&] {
+                EnvGuard on("VESPERFORGE_QWEN_FULL_GATE_KERNEL", nullptr);
+                const uint64_t c0 = full_gate_kernel_calls;
+                auto out = full_gate_output(att, qg, head_major);
+                mx::eval(out);
+                require(full_gate_kernel_calls == c0 + 1, "4B slice must dispatch full_gate");
+                return out;
+            }();
+            require(bit_equal(got, ref), "4B 1D slice full_gate_output must be 0-ULP");
+        }
+    }
+    std::cout << "  [PASS] 4B 1D slice alignment (offset==4u && %16==4, single & lanes, head-major & row-major)\n";
 }
 
 // Check 2: Cross-lane special-value isolation (qNaN / +/-Inf / -0.0f / subnormal)
@@ -275,6 +304,41 @@ void test_gpu_special_value_isolation(const Weights& w, const attention_detail::
         off += lane_rows[i];
     }
 
+    // Also test row-major (BLHD) lanes special-value isolation.
+    {
+        std::vector<Array> att_rm;
+        att_rm.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            auto rm = mx::contiguous(mx::transpose(att_lanes[i], {1, 0, 2}), false);
+            mx::eval(rm);
+            att_rm.push_back(std::move(rm));
+        }
+        Array ref_rm = [&] {
+            EnvGuard off("VESPERFORGE_QWEN35_BATCH_FULL_GATE", "0");
+            auto out = full_gate_output_lanes(att_rm, qg, false);
+            mx::eval(out);
+            return out;
+        }();
+        Array got_rm = [&] {
+            EnvGuard on("VESPERFORGE_QWEN35_BATCH_FULL_GATE", nullptr);
+            auto out = full_gate_output_lanes(att_rm, qg, false);
+            mx::eval(out);
+            return out;
+        }();
+        int off_rm = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i != 1) {
+                auto g_lane = mx::slice(got_rm, {off_rm, 0}, {off_rm + lane_rows[i], query_width});
+                auto r_lane = mx::slice(ref_rm, {off_rm, 0}, {off_rm + lane_rows[i], query_width});
+                require(bit_equal(g_lane, r_lane), "row-major clean lane output must be 0-ULP under Lane 1 poison");
+                auto has_nan = mx::any(mx::isnan(g_lane));
+                mx::eval(has_nan);
+                require(!has_nan.item<bool>(), "row-major clean lane must have zero NaN contamination");
+            }
+            off_rm += lane_rows[i];
+        }
+    }
+
     // Also test prefill_attention with poisoned Lane 1 input x.
     std::vector<uint16_t> x_raw(static_cast<size_t>(total_rows * width), 0x3d00u);
     for (int r = lane_rows[0]; r < lane_rows[0] + lane_rows[1]; ++r) {
@@ -327,9 +391,11 @@ void test_gpu_special_value_isolation(const Weights& w, const attention_detail::
 void test_gpu_dual_entries_and_prewarm(const Weights& w, const attention_detail::RotaryEmbedding& rotary) {
     // Prewarm must not leak counters.
     {
+        const uint64_t f0 = full_gate_kernel_calls;
         const uint64_t c0 = full_gate_lanes_kernel_calls;
         prewarm_full_gate_lanes();
-        require(full_gate_lanes_kernel_calls == c0, "prewarm_full_gate_lanes must not leak dispatch counter");
+        require(full_gate_kernel_calls == f0, "prewarm_full_gate_lanes must not leak full_gate counter");
+        require(full_gate_lanes_kernel_calls == c0, "prewarm_full_gate_lanes must not leak full_gate_lanes counter");
     }
 
     // (a) prefill_attention heterogeneous W=4, W=3, W=2
@@ -737,6 +803,124 @@ void test_gpu_gdn_cohort_and_gguf_fp32(const attention_detail::RotaryEmbedding& 
     std::cout << "  [PASS] GGUF FP32 GDN decode/multistep, Cohort GDN prefill_attention, qNaN isolation, and peak checks\n";
 }
 
+// Check 5: Real GPU SDPA BLHD zero-copy bypass (L == 1 || L > 8), sdpa_vector BHLD safety
+// (L in {2, 3, 4, 8}), non-fused Matmul-SDPA fallback (L <= 17), and full_state W=1 parity.
+void test_gpu_real_sdpa_blhd_zero_copy_and_fallback(const Weights& w,
+                                                    const attention_detail::RotaryEmbedding& rotary) {
+    // (a) Lazy real GPU SDPA across L in {1, 2, 3, 4, 8, 9, 16, 17, 64}
+    for (int L : {1, 2, 3, 4, 8, 9, 16, 17, 64}) {
+        const int K = std::max(L, 16);
+        auto q = mx::astype(mx::random::normal({1, query_heads, L, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6100u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto k = mx::astype(mx::random::normal({1, kv_heads, K, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6200u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto v = mx::astype(mx::random::normal({1, kv_heads, K, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6300u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto qg = mx::astype(mx::random::normal({L, 2 * query_width}, mx::float32, 0.f, 1.5f,
+                                                mx::random::key(6400u + static_cast<uint32_t>(L))),
+                             mx::bfloat16);
+        mx::eval(q, k, v, qg);
+
+        const bool short_fused_available = L <= 32 / (query_heads / kv_heads) || K >= 128;
+        const bool force_fused = L > 1 && (L > 8 || short_fused_available);
+        auto sdpa_ref = mx::fast::scaled_dot_product_attention(
+            q, k, v, 1.0f / 16.0f, -1, L == 1 ? "" : "causal", {}, {}, force_fused);
+        auto ref = full_gate_stock(mx::squeeze(sdpa_ref, 0), qg);
+        mx::eval(ref);
+
+        auto sdpa_lazy = mx::fast::scaled_dot_product_attention(
+            q, k, v, 1.0f / 16.0f, -1, L == 1 ? "" : "causal", {}, {}, force_fused);
+        auto blhd_lazy = sdpa_to_blhd(sdpa_lazy, L);
+        const bool bypassed = is_known_full_gate_row_contiguous(blhd_lazy);
+        if (L == 1 || L > 8) {
+            require(bypassed, "lazy GPU SDPA BLHD view must bypass contiguous for L == 1 || L > 8");
+        } else {
+            require(!bypassed, "lazy GPU SDPA view must NOT bypass contiguous for L in [2, 8]");
+        }
+        const uint64_t c0 = full_gate_kernel_calls;
+        auto got = full_gate_output(blhd_lazy, qg, /*head_major=*/false);
+        mx::eval(got);
+        require(full_gate_kernel_calls == c0 + 1, "real SDPA BLHD must dispatch full_gate_kernel");
+        require(bit_equal(got, ref), "lazy real GPU SDPA BLHD full_gate_output must be 0-ULP");
+
+        // Also test 2-lane full_gate_output_lanes with lazy SDPA views.
+        auto sdpa_lazy2 = mx::fast::scaled_dot_product_attention(
+            q, k, v, 1.0f / 16.0f, -1, L == 1 ? "" : "causal", {}, {}, force_fused);
+        auto qg2 = mx::concatenate({qg, qg}, 0);
+        mx::eval(qg2);
+        std::vector<Array> lanes_lazy{sdpa_to_blhd(sdpa_lazy, L), sdpa_to_blhd(sdpa_lazy2, L)};
+        auto ref2 = mx::concatenate({ref, ref}, 0);
+        mx::eval(ref2);
+        const uint64_t l0 = full_gate_lanes_kernel_calls;
+        auto got2 = full_gate_output_lanes(lanes_lazy, qg2, /*head_major=*/false);
+        mx::eval(got2);
+        require(full_gate_lanes_kernel_calls == l0 + 1, "real SDPA BLHD lanes must dispatch full_gate_lanes");
+        require(bit_equal(got2, ref2), "lazy real GPU SDPA BLHD full_gate_output_lanes must be 0-ULP");
+    }
+
+    // (b) Non-fused Matmul-SDPA fallback (L <= 17, force_fused = false) must NOT bypass contiguous and must be 0-ULP.
+    for (int L : {5, 8, 17}) {
+        const int K = L;
+        auto q = mx::astype(mx::random::normal({1, query_heads, L, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6500u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto k = mx::astype(mx::random::normal({1, kv_heads, K, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6600u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto v = mx::astype(mx::random::normal({1, kv_heads, K, head_dim}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6700u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto qg = mx::astype(mx::random::normal({L, 2 * query_width}, mx::float32, 0.f, 1.5f,
+                                                mx::random::key(6800u + static_cast<uint32_t>(L))),
+                             mx::bfloat16);
+        mx::eval(q, k, v, qg);
+
+        auto sdpa_mm = mx::fast::scaled_dot_product_attention(
+            q, k, v, 1.0f / 16.0f, -1, "causal", {}, {}, /*force_fused=*/false);
+        auto blhd_mm = sdpa_to_blhd(sdpa_mm, L);
+        if (sdpa_mm.has_primitive() &&
+            std::string_view(sdpa_mm.primitive().name()) != "ScaledDotProductAttention") {
+            require(!is_known_full_gate_row_contiguous(blhd_mm),
+                    "non-fused Matmul-SDPA fallback must not bypass contiguous");
+        }
+        auto ref = full_gate_stock(mx::squeeze(sdpa_mm, 0), qg);
+        auto got = full_gate_output(blhd_mm, qg, /*head_major=*/false);
+        mx::eval(ref, got);
+        require(bit_equal(got, ref), "non-fused Matmul-SDPA fallback must be 0-ULP");
+    }
+
+    // (c) Production W=1 full_state across L in {1, 2, 3, 4, 9, 17, 64} vs ENV=0 stock.
+    for (int L : {1, 2, 3, 4, 9, 17, 64}) {
+        auto x = mx::astype(mx::random::normal({L, width}, mx::float32, 0.f, 0.5f,
+                                               mx::random::key(6900u + static_cast<uint32_t>(L))),
+                            mx::bfloat16);
+        auto pos = mx::repeat(mx::reshape(mx::arange(0, L, mx::int32), {L, 1}), 3, 1);
+        mx::eval(x, pos);
+        Cache c_ref, c_got;
+        auto ref = [&] {
+            EnvGuard off("VESPERFORGE_QWEN_FULL_GATE_KERNEL", "0");
+            const uint64_t g0 = full_gate_kernel_calls;
+            auto out = attention_block(w, "layer", false, x, pos, c_ref, rotary);
+            mx::eval(out);
+            require(full_gate_kernel_calls == g0, "W=1 full_state ENV=0 must not dispatch full_gate");
+            return out;
+        }();
+        auto got = [&] {
+            EnvGuard on("VESPERFORGE_QWEN_FULL_GATE_KERNEL", nullptr);
+            const uint64_t g0 = full_gate_kernel_calls;
+            auto out = attention_block(w, "layer", false, x, pos, c_got, rotary);
+            mx::eval(out);
+            require(full_gate_kernel_calls == g0 + 1, "W=1 full_state must dispatch full_gate once");
+            return out;
+        }();
+        require(bit_equal(got, ref), "W=1 full_state BLHD zero-copy must be 0-ULP");
+    }
+    std::cout << "  [PASS] real GPU SDPA BLHD zero-copy (L==1||L>8), sdpa_vector BHLD safety (L=2..8), Matmul fallback (L<=17), and W=1 full_state parity\n";
+}
+
 } // namespace
 
 int main() {
@@ -783,6 +967,7 @@ int main() {
         test_gpu_dual_entries_and_prewarm(gw, rotary);
         test_gpu_peak_memory(gw, rotary);
         test_gpu_gdn_cohort_and_gguf_fp32(rotary);
+        test_gpu_real_sdpa_blhd_zero_copy_and_fallback(gw, rotary);
         std::cout << "All GPU batched full-attention and GDN mechanical checks passed\n";
     }
     return 0;

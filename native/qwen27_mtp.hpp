@@ -777,7 +777,7 @@ inline Array attend_projected(const Weights& weights, const std::string& attn,
     auto values = mx::slice(*state.kv.values, {0, 0, 0}, {kv_heads, length, head_dim});
     auto attended = mx::fast::scaled_dot_product_attention(
         q, mx::expand_dims(keys, 0), mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
-    return full_gate_output(mx::squeeze(attended, 0), qg);
+    return full_gate_output(sdpa_to_blhd(attended, 1), qg, /*head_major=*/false);
 }
 
 // Head post-norm hidden state for the newest folded pair. Earlier rows only contribute K/V.
@@ -906,11 +906,15 @@ inline Array attend_draft_lanes(const Weights& weights, const std::string& attn,
         auto values = mx::slice(*state.kv.values, {0, 0, 0}, {kv_heads, length, head_dim});
         auto attended = mx::fast::scaled_dot_product_attention(
             q_lane, mx::expand_dims(keys, 0), mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
-        sdpa_outs.push_back(mx::squeeze(attended, 0));
+        sdpa_outs.push_back(sdpa_to_blhd(attended, 1));
     }
-    return full_gate_output(
-        sdpa_outs.size() == 1 ? std::move(sdpa_outs[0]) : mx::concatenate(std::move(sdpa_outs), 1),
-        qg);
+    if (sdpa_outs.size() == 1) {
+        return full_gate_output(sdpa_outs[0], qg, /*head_major=*/false);
+    }
+    if (sdpa_outs.size() <= qwen27_pair_sdpa::max_lanes && full_gate_lanes_available()) {
+        return full_gate_output_lanes(sdpa_outs, qg, /*head_major=*/false);
+    }
+    return full_gate_output(mx::concatenate(std::move(sdpa_outs), 0), qg, /*head_major=*/false);
 }
 
 // Set VESPERFORGE_QWEN27_MTP_FOLD_BATCH=0 to fall back to 3D quantized_matmul
