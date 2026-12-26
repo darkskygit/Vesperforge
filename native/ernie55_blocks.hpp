@@ -3025,6 +3025,15 @@ inline Array project_latent_moe_stock(const Array& z, const Array& expert_ids,
         std::nullopt, sorted_matrix && sort_routes), 1);
 }
 
+inline bool latent_moe_mxfp4_banks_supported(const LatentMoeWeights& w) {
+    const auto supported = [](const Mxfp4ExpertBank3D& bank) {
+        return bank.num_experts == 512 && bank.in_dim == 2048 && bank.out_dim == 2048 &&
+               bank.group_size == 32 && bank.bits == 4 &&
+               bank.packed.flags().row_contiguous && bank.scales.flags().row_contiguous;
+    };
+    return supported(w.w1_bank) && supported(w.w2_bank) && supported(w.w3_bank);
+}
+
 inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
                                                const LatentMoeWeights& w, bool exact_lanes) {
     // VESPERFORGE_ERNIE55_MXFP4_DECODE=0 selects the stock projection.
@@ -3036,17 +3045,13 @@ inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
         return false;
     }
 
-    // Only widths with paired wins in both orders enter this path.
+    // At 205 rows the non-exact stock path can use sorted matrix NAX.
+    // Below that boundary, keep the measured row-vector wins.
     const int rows = z.shape(0);
-    if (rows < 1 || rows > 128 || rows == (exact_lanes ? 1 : 8)) {
+    if (rows < 1 || rows > 204 || rows == (exact_lanes ? 1 : 8)) {
         return false;
     }
-    const auto supported = [](const Mxfp4ExpertBank3D& bank) {
-        return bank.num_experts == 512 && bank.in_dim == 2048 && bank.out_dim == 2048 &&
-               bank.group_size == 32 && bank.bits == 4 &&
-               bank.packed.flags().row_contiguous && bank.scales.flags().row_contiguous;
-    };
-    return supported(w.w1_bank) && supported(w.w2_bank) && supported(w.w3_bank);
+    return latent_moe_mxfp4_banks_supported(w);
 }
 
 inline Array project_latent_moe_routes(const Array& z, const Array& ids, const LatentMoeWeights& w,
@@ -3055,6 +3060,51 @@ inline Array project_latent_moe_routes(const Array& z, const Array& ids, const L
     return latent_moe_mxfp4_decode_supported(z, ids, w, exact_lanes)
         ? project_latent_moe_mxfp4(z, ids, w, cfg)
         : project_latent_moe_stock(z, ids, w, cfg, exact_lanes, inverse_order);
+}
+
+inline Array latent_moe_reduce_bf16(Array routes, const Array& weights,
+                                    const LatentMoeWeights& w, const Ernie55Config& cfg,
+                                    const std::optional<Array>& inverse_order = std::nullopt) {
+    const mx::Shape shape{weights.shape(0), cfg.num_experts_per_tok, cfg.moe_latent_size};
+    return cfg.latent_moe_use_norm
+        ? latent_moe_weighted_sum_rms_norm(std::move(routes), weights, shape,
+              std::nullopt, w.latent_norm, cfg.rms_norm_eps, inverse_order)
+        : latent_moe_weighted_sum_bf16(std::move(routes), weights, shape,
+              std::nullopt, inverse_order);
+}
+
+// All qualified banks share one geometry. Warm the single-row path, each
+// small table specialization and one representative of the compact table.
+inline bool prewarm_latent_moe_mxfp4(const LatentMoeWeights& w, const Ernie55Config& cfg) {
+    if (mx::default_device() != mx::Device::gpu || !latent_moe_mxfp4_banks_supported(w)) {
+        return false;
+    }
+    const auto z = mx::zeros({1, cfg.moe_latent_size}, mx::bfloat16);
+    const auto ids = mx::zeros({1, cfg.num_experts_per_tok}, mx::uint32);
+    if (!latent_moe_mxfp4_decode_supported(z, ids, w, false)) {
+        return false;
+    }
+
+    struct RestoreCounters {
+        const uint64_t weighted_sum = latent_moe_weighted_sum_dispatches;
+        const uint64_t bf16 = latent_moe_wsum_bf16_dispatches;
+        const uint64_t rms_norm = latent_moe_wsum_rms_norm_dispatches;
+        ~RestoreCounters() {
+            latent_moe_weighted_sum_dispatches = weighted_sum;
+            latent_moe_wsum_bf16_dispatches = bf16;
+            latent_moe_wsum_rms_norm_dispatches = rms_norm;
+        }
+    } restore;
+
+    for (int rows = 1; rows <= moe_fused::kSmallMaxRows + 1; ++rows) {
+        const auto input = mx::zeros({rows, cfg.moe_latent_size}, mx::bfloat16);
+        const auto experts = mx::zeros({rows, cfg.num_experts_per_tok}, mx::uint32);
+        const auto weights = mx::ones({rows, cfg.num_experts_per_tok}, mx::float32);
+        auto routes = project_latent_moe_mxfp4(input, experts, w, cfg);
+        mx::eval(latent_moe_reduce_bf16(std::move(routes), weights, w, cfg));
+    }
+    mx::synchronize();
+    return true;
 }
 
 // Full ERNIE 5.5 Latent MoE forward pass returning routed and shared outputs separately
@@ -3084,13 +3134,7 @@ inline std::pair<Array, Array> latent_moe_forward_split(const Array& x,
 
     Array routed_latent_t(0.0f);
     if (x.dtype() == mx::bfloat16) {
-        routed_latent_t = cfg.latent_moe_use_norm
-            ? latent_moe_weighted_sum_rms_norm(
-                  e_routes, route.weights, {m, top_k, cfg.moe_latent_size},
-                  std::nullopt, w.latent_norm, cfg.rms_norm_eps, inverse_order)
-            : latent_moe_weighted_sum_bf16(
-                  e_routes, route.weights, {m, top_k, cfg.moe_latent_size},
-                  std::nullopt, inverse_order);
+        routed_latent_t = latent_moe_reduce_bf16(e_routes, route.weights, w, cfg, inverse_order);
     } else {
         Array routed_latent = latent_moe_weighted_sum(
             e_routes, route.weights, {m, top_k, cfg.moe_latent_size},

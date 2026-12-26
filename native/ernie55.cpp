@@ -345,6 +345,19 @@ void Ernie55Model::finish_weights() {
         !layers.empty()) {
         prewarm_mhc_rows(layers.front().attention_mix, layers.front().attention_norm, contract, norm, config);
     }
+    bool warmed_moe = false;
+    if (mx::default_device() == mx::Device::gpu) {
+        for (const auto& block : layers) {
+            if (const auto* moe = std::get_if<LatentMoeWeights>(&block.mlp);
+                moe && prewarm_latent_moe_mxfp4(*moe, config)) {
+                warmed_moe = true;
+                break;
+            }
+        }
+        if (!warmed_moe && dspark && !dspark->stages.empty()) {
+            prewarm_latent_moe_mxfp4(dspark->stages.front().moe, config);
+        }
+    }
     if (prewarm_fp8_o_dequant && mx::default_device() == mx::Device::gpu) {
         const PauseStackedODequantDispatchCounter pause_o_dequant;
         Array pw_w = mx::zeros({128, 1024}, mx::uint8);

@@ -5,6 +5,7 @@
 
 #include "ernie55.hpp"
 #include "ernie55_blocks.hpp"
+#include "metal_pipeline_counter.hpp"
 #include <mlx/config.h>
 
 #include <algorithm>
@@ -556,7 +557,7 @@ void test_latent_moe_mxfp4_decode() {
 
     // Cover the original widths and the endpoints and midpoints between them.
     for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32,
-                     33, 48, 63, 64, 65, 96, 127, 128}) {
+                     33, 48, 63, 64, 65, 96, 127, 128, 129, 160, 204}) {
         auto storage = make_bf16({rows * width + 2}, static_cast<uint32_t>(820 + rows), 0.5f);
         auto z = mx::reshape(mx::slice(storage, {2}, {rows * width + 2}), {rows, width});
         auto ids = make_ids(rows);
@@ -574,7 +575,7 @@ void test_latent_moe_mxfp4_decode() {
         }
     }
 
-    for (int rows : {0, 129}) {
+    for (int rows : {0, 205}) {
         auto outside_z = mx::zeros({rows, width}, mx::bfloat16);
         auto outside_ids = mx::zeros({rows, 10}, mx::uint32);
         for (bool exact : {false, true}) {
@@ -2985,7 +2986,8 @@ void test_moe_route_no_raw_and_fast_sort_mechanical_gates() {
     std::cout << "PASS ERNIE 5.5 MoE 2-output router + single-TG stable counting sort mechanical gates\n";
 }
 
-Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
+Ernie55Model make_tiny_ernie55_model_for_readout_test(
+    int max_pos, const Mxfp4ExpertBank3D* decode_bank = nullptr) {
     Ernie55Config cfg;
     cfg.vocab_size = 96;
     cfg.hidden_size = 64;
@@ -3013,6 +3015,13 @@ Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
     cfg.n_routed_experts = 4;
     cfg.num_experts_per_tok = 2;
     cfg.dspark_num_stages = 0;
+
+    if (decode_bank) {
+        cfg.moe_latent_size = decode_bank->in_dim;
+        cfg.moe_intermediate_size = decode_bank->out_dim;
+        cfg.n_routed_experts = decode_bank->num_experts;
+        cfg.num_experts_per_tok = 10;
+    }
 
     Ernie55Model model(cfg, false);
     std::mt19937 rng(8101u);
@@ -3082,22 +3091,31 @@ Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
         load(attn + "o_proj.weight", {d, 256});
         if (cfg.is_moe_layer(layer)) {
             const auto moe = prefix + "block_sparse_moe.";
-            load(moe + "gate.weight", {4, d});
-            load(moe + "gate.weight_1", {4, d});
-            load(moe + "e_score_correction_bias", {4}, mx::float32);
-            model.load_tensor(moe + "gate.routed_scaling_factor_param",
-                              Array({1.0f, 1.7f, 2.1f, 3.0f}));
-            load(moe + "fc1_latent_proj.weight", {64, d});
-            load(moe + "fc2_latent_proj.weight", {d, 64});
-            norm(moe + "latent_norm.weight", 64);
+            load(moe + "gate.weight", {cfg.n_routed_experts, d});
+            load(moe + "gate.weight_1", {cfg.n_routed_experts, d});
+            load(moe + "e_score_correction_bias", {cfg.n_routed_experts}, mx::float32);
+            if (decode_bank) {
+                model.load_tensor(moe + "gate.routed_scaling_factor_param",
+                                  mx::ones({cfg.n_routed_experts}, mx::float32));
+            } else {
+                model.load_tensor(moe + "gate.routed_scaling_factor_param",
+                                  Array({1.0f, 1.7f, 2.1f, 3.0f}));
+            }
+            load(moe + "fc1_latent_proj.weight", {cfg.moe_latent_size, d});
+            load(moe + "fc2_latent_proj.weight", {d, cfg.moe_latent_size});
+            norm(moe + "latent_norm.weight", cfg.moe_latent_size);
             load(moe + "shared_experts.w1.weight", {64, d});
             load(moe + "shared_experts.w2.weight", {d, 64});
             load(moe + "shared_experts.w3.weight", {64, d});
             for (int projection = 0; projection < 3; ++projection) {
-                std::vector<uint32_t> packed(4 * 64 * 8);
-                for (auto& word : packed) word = rng();
-                const auto scales = mx::full({4, 64, 2}, Array(uint8_t{122}), mx::uint8);
-                model.load_expert_bank(layer, projection, Array(packed.data(), {4, 64, 8}), scales);
+                if (decode_bank) {
+                    model.load_expert_bank(layer, projection, decode_bank->packed, decode_bank->scales);
+                } else {
+                    std::vector<uint32_t> packed(4 * 64 * 8);
+                    for (auto& word : packed) word = rng();
+                    const auto scales = mx::full({4, 64, 2}, Array(uint8_t{122}), mx::uint8);
+                    model.load_expert_bank(layer, projection, Array(packed.data(), {4, 64, 8}), scales);
+                }
             }
         } else {
             fp8(prefix + "mlp.gate_proj.weight", 128, d);
@@ -3107,6 +3125,56 @@ Ernie55Model make_tiny_ernie55_model_for_readout_test(int max_pos) {
     }
     model.finish_weights();
     return model;
+}
+
+void test_latent_moe_mxfp4_load_prewarm() {
+    if (mx::default_device() != mx::Device::gpu) return;
+
+    pipeline_counter::install();
+    auto packed = mx::full({512, 2048, 256}, Array(0x11111111u), mx::uint32);
+    auto scales = mx::full({512, 2048, 64}, Array(uint8_t{122}), mx::uint8);
+    mx::eval(packed, scales);
+    const auto bank = Mxfp4ExpertBank3D::make(packed, scales);
+    (void)pipeline_counter::take();
+
+    const auto counters = [] {
+        return std::array{latent_moe_weighted_sum_dispatches, latent_moe_wsum_bf16_dispatches,
+                          latent_moe_wsum_rms_norm_dispatches};
+    };
+    const auto before = counters();
+    auto model = make_tiny_ernie55_model_for_readout_test(2500, &bank);
+    check(counters() == before, "finish_weights must restore the latent MoE dispatch counters");
+    const auto built = pipeline_counter::take();
+    const auto has_pipeline = [&](std::string_view name) {
+        return std::ranges::any_of(built, [&](const auto& kernel) { return kernel.find(name) != std::string::npos; });
+    };
+    check(has_pipeline("vf_dsv41_moe_expert_union_compact") &&
+          has_pipeline("vf_ernie55_moe_w13_mxfp4_union_compact") &&
+          has_pipeline("vf_dsv41_moe_w2_mxfp4_union_compact"),
+          "finish_weights must build all compact MXFP4 MoE pipelines");
+
+    const auto& w = std::get<LatentMoeWeights>(model.layers.back().mlp);
+    for (int run = 0; run < 2; ++run) {
+        for (int rows : {1, 2, 8, 16, 129, 160, 204}) {
+            const bool exact = rows != 1;
+            auto z = mx::zeros({rows, 2048}, mx::bfloat16);
+            auto ids = mx::zeros({rows, 10}, mx::uint32);
+            auto weights = mx::ones({rows, 10}, mx::float32);
+            mx::eval(z, ids, weights);
+            (void)pipeline_counter::take();
+            std::optional<Array> inverse;
+            auto routes = project_latent_moe_routes(z, ids, w, model.config, exact, inverse);
+            check(!inverse, "prewarmed MXFP4 MoE must preserve route order");
+            mx::eval(latent_moe_reduce_bf16(std::move(routes), weights, w, model.config));
+            mx::synchronize();
+            for (const auto& kernel : pipeline_counter::take()) {
+                throw std::runtime_error("prewarmed MXFP4 MoE rebuilt " + kernel +
+                                         " at rows=" + std::to_string(rows));
+            }
+        }
+    }
+    check(counters() != before, "MXFP4 MoE execution must record dispatches after prewarm");
+    std::cout << "PASS MXFP4 MoE load prewarm counters and pipeline reuse\n";
 }
 
 void test_packed_moe_router() {
@@ -3826,6 +3894,7 @@ void test_mhc_post_branch_prefill_bm8() {
 }  // namespace
 
 int main() {
+    test_latent_moe_mxfp4_load_prewarm();
     test_config_validation();
     test_mhc_asymmetric_and_eps();
     test_mhc_contract_dual_mode();
