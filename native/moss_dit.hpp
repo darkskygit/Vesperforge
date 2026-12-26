@@ -243,14 +243,12 @@ public:
         bool precast_f32);
 
     const Weights& dit_weights() const { return dit_weights_; }
-    Weights& dit_weights_mut() { return dit_weights_; }
     const Weights& vae_weights() const;
     const DitConfig& config() const { return cfg_; }
     const DenoiseOptions& options() const { return options_; }
     bool precast_f32() const { return precast_f32_; }
     bool resident_block_fp32() const { return resident_block_fp32_; }
     bool supports_bf16() const { return supports_bf16_; }
-    bool has_vae_loaded() const { return vae_weights_.has_value(); }
 
     void set_vae_weights(Weights vae_weights);
     void release_dit_weights();

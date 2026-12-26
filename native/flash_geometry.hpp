@@ -31,7 +31,6 @@ struct FlashGeometry {
                linear_v_heads == 32 && linear_head_dim == 128 && experts == 256 &&
                moe_intermediate == 512 && ple_head_width == 128;
     }
-    static constexpr FlashGeometry flash_80b() { return {}; }
     static constexpr FlashGeometry qwen4_a3b() {
         return {2048, 4, 256, 16, 2, 256, 16, 32, 128, 256, 8, 512, 512, 128};
     }

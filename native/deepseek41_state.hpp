@@ -969,18 +969,6 @@ struct Ratio2TapeEntry {
 struct LaneRng {
     uint64_t state = 0x9e3779b97f4a7c15ULL;
     uint64_t step_count = 0;
-
-    uint64_t next_u64() {
-        ++step_count;
-        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        return z ^ (z >> 31);
-    }
-
-    float next_unit_float() {
-        return static_cast<float>(next_u64() >> 40) * (1.0f / 16777216.0f);
-    }
 };
 
 // GPU midpoint ring sized for the causal horizon and one whole prefill chunk.

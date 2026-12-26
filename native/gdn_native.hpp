@@ -209,39 +209,6 @@ inline Prework prefill_prework(const Array& qkv, const Array& history, const Arr
     return {std::move(out[0]), std::move(out[1]), std::move(out[2]), std::move(out[3])};
 }
 
-struct PreworkDiagnostics {
-    Prework result;
-    Array convolved, activated;
-};
-
-template <bool DenseVariant = false>
-inline PreworkDiagnostics diagnose_prefill_prework(const Array& qkv, const Array& history,
-                                                   const Array& weight, float eps = 1e-6f,
-                                                   mx::StreamOrDevice stream = {}) {
-    static const auto kernel = vf::metal_kernel(
-        DenseVariant ? "vesperforge_gdn_prefill_prework_diagnostic_dense" : "vesperforge_gdn_prefill_prework_diagnostic",
-        {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
-        {"q", "k", "v", "tail", "diagnostic_conv", "diagnostic_activation"},
-        std::string("#define VF_GDN_PREFILL_DIAGNOSTICS 1\n") + metal::prefill_prework,
-        metal::decode_header);
-    const int rows = qkv.shape(0);
-    const int hv = value_heads_of(qkv.shape(1));
-    if (hv == 0) {
-        throw std::invalid_argument("unsupported GDN prefill channel count");
-    }
-    const auto dtype = qkv.dtype();
-    const float scale = 1.0f / std::sqrt(dim);
-    const Array q_scale = Array(DenseVariant ? scale * scale : scale, dtype);
-    const Array k_scale = Array(DenseVariant ? scale : 1.0f, dtype);
-    auto out = kernel({qkv, history, weight, q_scale, k_scale, Array(eps), Array(rows)},
-                      {{1, rows, key_heads, dim}, {1, rows, key_heads, dim},
-                       {1, rows, hv, dim}, history.shape(), qkv.shape(), qkv.shape()},
-                      {dtype, dtype, dtype, dtype, dtype, dtype}, {32, rows, 2 * key_heads + hv},
-                      {32, 1, 1}, geometry(dtype, DenseVariant, hv), std::nullopt, false, stream);
-    return {{std::move(out[0]), std::move(out[1]), std::move(out[2]), std::move(out[3])},
-            std::move(out[4]), std::move(out[5])};
-}
-
 // Set VESPERFORGE_GDN_FP32_PARAMS=0 to disable fused GDN paths for float32 dt_bias or norm.weight.
 inline bool fp32_params_enabled() {
     const auto* value = std::getenv("VESPERFORGE_GDN_FP32_PARAMS");

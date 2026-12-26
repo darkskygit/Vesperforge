@@ -764,20 +764,6 @@ public:
         return mla_kv_[static_cast<size_t>(slot)];
     }
 
-    int mla_kv_capacity_rows(int mla_slot_idx = 0) const {
-        if (mla_slot_idx < 0 || mla_slot_idx >= static_cast<int>(mla_kv_.size())) {
-            return 0;
-        }
-        return mla_kv_[static_cast<size_t>(mla_slot_idx)].capacity_rows();
-    }
-
-    size_t mla_kv_page_count(int mla_slot_idx = 0) const {
-        if (mla_slot_idx < 0 || mla_slot_idx >= static_cast<int>(mla_kv_.size())) {
-            return 0;
-        }
-        return mla_kv_[static_cast<size_t>(mla_slot_idx)].page_count();
-    }
-
     size_t state_bytes() const {
         size_t total = 0;
         for (const auto& s : kda_states_) {

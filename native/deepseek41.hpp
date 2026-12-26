@@ -136,17 +136,6 @@ struct Model {
         dspark_woa8_policies[idx] = policy;
     }
 
-    std::optional<Woa8Policy> dspark_woa8_policy(int stage) const {
-        if (stage < 0) {
-            return std::nullopt;
-        }
-        const auto idx = static_cast<size_t>(stage);
-        if (idx >= dspark_woa8_policies.size()) {
-            return std::nullopt;
-        }
-        return dspark_woa8_policies[idx];
-    }
-
     std::string key(const std::string& suffix) const {
         return prefix.empty() ? suffix : (prefix + "." + suffix);
     }

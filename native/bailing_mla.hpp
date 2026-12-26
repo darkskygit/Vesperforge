@@ -60,13 +60,6 @@ struct MlaLayerWeights {
 
     MlaLayerWeights() : kv_a_layernorm(Array(0.0f)) {}
 
-    void invalidate_kv_b_cache() const {
-        cached_w_uk.reset();
-        cached_w_uv.reset();
-        cached_w_uv_t.reset();
-        cached_kv_b_bf16.reset();
-    }
-
     size_t nbytes() const {
         size_t total = kv_a_layernorm.nbytes() + kv_b_proj.nbytes() +
                        g_proj.nbytes() + dense.nbytes();

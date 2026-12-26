@@ -204,8 +204,6 @@ struct Ernie55Config {
     int hca_heads_per_o_group() const { return num_attention_heads / o_groups; }
     int hca_o_group_in_dim() const { return hca_heads_per_o_group() * v_head_dim; }
     int hca_o_group_total_out_dim() const { return o_groups * o_lora_rank; }
-    int mla_kv_a_out_dim() const { return hybrid_mla_kv_lora_rank + hybrid_mla_qk_rope_head_dim; }
-    int mla_qk_head_dim() const { return hybrid_mla_qk_nope_head_dim + hybrid_mla_qk_rope_head_dim; }
 
     void validate() const {
         if (vocab_size <= 0) {

@@ -718,11 +718,6 @@ inline bool prefill_router_qualified(int experts, int k, bool normalize) {
     });
 }
 
-// Flash-Next 80B router: 512 experts, top-10.
-inline std::pair<Array, Array> select_top10(const Array& input, bool from_logits = false) {
-    return select_top_k(input, top_k, from_logits);
-}
-
 inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true,
                       const Array* x_routed = nullptr) {
     static const auto header = std::string(omlx_router::header) + metal_header;

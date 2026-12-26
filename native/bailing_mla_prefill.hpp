@@ -46,7 +46,6 @@ inline bool mla_prefill_flash_supported(int nope_dim, int rope_dim, int v_dim) {
 namespace mla_prefill_detail {
 
 inline constexpr int kBlockQ = 64;
-inline constexpr int kBlockK = 32;
 inline constexpr int kNumSimdgroups = 4;
 inline constexpr int kThreadsPerTg = kNumSimdgroups * 32;
 
