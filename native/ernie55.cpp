@@ -320,6 +320,16 @@ void Ernie55Model::finish_weights() {
     for (auto& block : layers) {
         block.attention_mix.pretranspose(mhc_transposed);
         block.mlp_mix.pretranspose(mhc_transposed);
+        if (config.hc_mult == 4) {
+            for (auto* mix : {&block.attention_mix, &block.mlp_mix}) {
+                mix->bias_f32 = mhc_coefficients(*mix);
+                mhc_transposed.push_back(*mix->bias_f32);
+            }
+        }
+    }
+    if (config.hc_mult == 4) {
+        contract.hc_head_base = mhc_contract_coefficients(contract);
+        mhc_transposed.push_back(contract.hc_head_base);
     }
     mx::eval(mhc_transposed);
     mx::synchronize();
@@ -327,6 +337,10 @@ void Ernie55Model::finish_weights() {
     for (auto& block : layers) {
         block.attention_mix.mapping_proj = Array(0.0f);
         block.mlp_mix.mapping_proj = Array(0.0f);
+    }
+    if (mx::default_device() == mx::Device::gpu && config.hc_mult == 4 && config.hidden_size == 4096 &&
+        !layers.empty()) {
+        prewarm_mhc_rows(layers.front().attention_mix, layers.front().attention_norm, contract, norm, config);
     }
     if (prewarm_fp8_o_dequant && mx::default_device() == mx::Device::gpu) {
         const PauseStackedODequantDispatchCounter pause_o_dequant;
@@ -556,12 +570,11 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
     for (size_t l = 0; l < model.layers.size(); ++l) {
         const auto& block = model.layers[l];
         const auto& attn = model.attention_configs[l];
-        const auto mix = mhc_compute_mixes(x, block.attention_mix, cfg, exact_mhc);
-        const auto input = mhc_pre_norm(x, mix.pre, block.attention_norm, cfg.rms_norm_eps);
+        const auto mix = mhc_branch(x, block.attention_mix, block.attention_norm, cfg, exact_mhc);
         const auto run_attention = [&]<class State>(const auto& weights, auto cohort) {
             std::vector<State*> states;
             for (const auto& lane : lanes) states.push_back(&std::get<State>(lane.session->layers[l]));
-            return cohort(attn, weights, states, input, positions, row_counts, exact_lanes);
+            return cohort(attn, weights, states, mix.input, positions, row_counts, exact_lanes);
         };
         const auto attention = cfg.is_mla_layer(l)
             ? run_attention.template operator()<Ernie55MlaDsaState>(
@@ -569,15 +582,14 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             : run_attention.template operator()<Ernie55HcaState>(
                 std::get<Ernie55HcaWeights>(block.attention), hca_forward_cohort);
         x = mhc_post_combine(x, attention, mix.post, mix.comb);
-        const auto mlp_mix = mhc_compute_mixes(x, block.mlp_mix, cfg, exact_mhc);
-        const auto mlp_input = mhc_pre_norm(x, mlp_mix.pre, block.mlp_norm, cfg.rms_norm_eps);
+        const auto mlp_mix = mhc_branch(x, block.mlp_mix, block.mlp_norm, cfg, exact_mhc);
         if (cfg.is_moe_layer(l)) {
             auto [routed_y, shared_y] = latent_moe_forward_split(
-                mlp_input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
+                mlp_mix.input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
             x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
         } else {
             const auto mlp = dense_situ_mlp_forward(
-                mlp_input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
+                mlp_mix.input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
             x = mhc_post_combine(x, mlp, mlp_mix.post, mlp_mix.comb);
         }
         if (capture_targets) {

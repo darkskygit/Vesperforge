@@ -398,6 +398,10 @@ void test_dspark_end_to_end() {
           model.dspark->stages[0].attn_mhc.mapping_proj_t.has_value() &&
           model.dspark->stages[0].attn_mhc.mapping_proj.ndim() == 0,
           "finish_weights pretransposes DSpark mHC projections");
+    check(model.layers[0].attention_mix.bias_f32->shape() == mx::Shape{32} &&
+          model.layers[0].mlp_mix.bias_f32->shape() == mx::Shape{32} &&
+          model.contract.hc_head_base.shape() == mx::Shape{8},
+          "finish_weights packs trunk mHC coefficients");
 
     // 1. Greedy generation with 3-stage DSpark vs plain single-token decode across the 128 boundary.
     std::vector<int32_t> prompt(122);

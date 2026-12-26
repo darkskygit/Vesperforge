@@ -116,6 +116,37 @@ inline constexpr char kMhcSinkhornBody[] = R"metal(
         }
         )metal";
 
+// One SIMD group evaluates the 24 routing terms of one row, one term per lane. Lanes 0 to 3
+// hold `pre`, 4 to 7 hold `post` and 8 to 23 hold the Sinkhorn matrix, so each step divides
+// in one instruction. Sums keep the index order of kMhcSinkhornBody at 0 ULP.
+// Expects m, r, eps, ap, aq, ar, bias, lane, post_t and comb_t and defines `term`.
+inline constexpr char kMhcSinkhornSimdBody[] = R"metal(
+        const uint slot = min(lane, 23u);
+        const float term = (m[slot] * r) * (slot < 4u ? ap : slot < 8u ? aq : ar) + bias[slot];
+        if (lane >= 4u && lane < 8u) post_t[lane - 4u] = 2.0f * (1.0f / (1.0f + exp(-term)));
+
+        const uint cell = slot < 8u ? 0u : slot - 8u;
+        const uint row_lane = 8u + (cell & ~3u), col_lane = 8u + (cell & 3u);
+        const float row_max = max(max(max(simd_shuffle(term, row_lane), simd_shuffle(term, row_lane + 1u)),
+                                      simd_shuffle(term, row_lane + 2u)), simd_shuffle(term, row_lane + 3u));
+        float a = exp(term - row_max);
+        a = a / (((simd_shuffle(a, row_lane) + simd_shuffle(a, row_lane + 1u)) +
+                  simd_shuffle(a, row_lane + 2u)) + simd_shuffle(a, row_lane + 3u)) + eps;
+        for (int it = 0; it < ITERS; ++it) {
+            if (it != 0) {
+                a /= (((simd_shuffle(a, row_lane) + simd_shuffle(a, row_lane + 1u)) +
+                       simd_shuffle(a, row_lane + 2u)) + simd_shuffle(a, row_lane + 3u)) + eps;
+            }
+            a /= (((simd_shuffle(a, col_lane) + simd_shuffle(a, col_lane + 4u)) +
+                   simd_shuffle(a, col_lane + 8u)) + simd_shuffle(a, col_lane + 12u)) + eps;
+        }
+        if (lane >= 8u && lane < 24u) comb_t[cell] = a;
+        )metal";
+
+inline constexpr char kMhcPreWrite[] = R"metal(
+        if (lane < 4u) pre_t[lane] = (1.0f / (1.0f + exp(-term))) + eps;
+        )metal";
+
 inline Array mhc_alpha_f32(const std::optional<Array>& cached, const Array& raw) {
     if (cached && cached->dtype() == mx::float32 && cached->ndim() == 1 &&
         cached->shape(0) == 1 && cached->flags().row_contiguous) {
@@ -126,7 +157,7 @@ inline Array mhc_alpha_f32(const std::optional<Array>& cached, const Array& raw)
 
 inline Array mhc_bias_f32(const std::optional<Array>& cached, const Array& raw, int mix_hc) {
     if (cached && cached->dtype() == mx::float32 && cached->ndim() == 1 &&
-        cached->shape(0) == mix_hc && cached->flags().row_contiguous) {
+        cached->shape(0) >= mix_hc && cached->flags().row_contiguous) {
         return *cached;
     }
     return mx::contiguous(mx::reshape(mx::astype(raw, mx::float32), {mix_hc}));
@@ -392,7 +423,7 @@ inline MhcMixes mhc_compute_mixes_prefill(const Array& x, const MhcWeights& w,
             if (lane == 0) sum_sq = total;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane != 0 || sg != 0) return;
+        if (sg != 0) return;
 
         const float eps = eps_arr;
         const float r = 1.0f / (sqrt(sum_sq / float(width)) + eps);
@@ -403,7 +434,7 @@ inline MhcMixes mhc_compute_mixes_prefill(const Array& x, const MhcWeights& w,
         device float* pre_t = pre_out + size_t(row) * HC;
         device float* post_t = post_out + size_t(row) * HC;
         device float* comb_t = comb_out + size_t(row) * (HC * HC);
-        )metal") + kMhcSinkhornBody, kErnieQuadIoHeader);
+        )metal") + kMhcSinkhornSimdBody + kMhcPreWrite, kErnieQuadIoHeader);
     const int n = x.shape(0);
     auto res = kernel(
         {x, *w.mapping_proj_t,
@@ -504,7 +535,7 @@ inline MhcMixes mhc_compute_mixes_prefill_bm8(const Array& x, const MhcWeights& 
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (lane != 0u || sg >= active_rows) return;
+        if (sg >= active_rows) return;
         const uint row = row0 + sg;
         const float eps = eps_arr;
         const float r = 1.0f / (sqrt(sum_sq[sg] / float(width)) + eps);
@@ -515,7 +546,7 @@ inline MhcMixes mhc_compute_mixes_prefill_bm8(const Array& x, const MhcWeights& 
         device float* pre_t = pre_out + size_t(row) * HC;
         device float* post_t = post_out + size_t(row) * HC;
         device float* comb_t = comb_out + size_t(row) * (HC * HC);
-        )metal") + kMhcSinkhornBody, kErnieQuadIoHeader, true);
+        )metal") + kMhcSinkhornSimdBody + kMhcPreWrite, kErnieQuadIoHeader, true);
     const int n = x.shape(0);
     const int n_tgs = (n + kBm - 1) / kBm;
     auto res = kernel(
@@ -536,17 +567,17 @@ inline thread_local uint64_t mhc_proj_exact_dispatches = 0;
 inline thread_local uint64_t mhc_rinv_sinkhorn_dispatches = 0;
 
 // Row-exact mHC projection [n, K] -> [n, mix_hc] (n <= 32) without host dims allocation.
-// For n <= 8, uses register-only KU=4 unrolling (SG=2, single weight pass); for n in [9, 32],
-// uses balanced row tiles (LANES=9/12, SG=2) to avoid register spill while preserving the
-// exact lid*4 stride-128 reduction order of dense_linear_exact_metal at 0 ULP.
+// Register-only KU=4 unrolling over tiles of up to 8 rows (SG=2) avoids register spill and
+// preserves the exact lid*4 stride-128 reduction order of dense_linear_exact_metal at 0 ULP.
 inline Array mhc_proj_exact_metal(const Array& x, const Array& w) {
-    static const auto small_kernel = vf::metal_kernel(
-        "vf_ernie55_mhc_proj_exact_small", {"x", "w"}, {"y"},
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_proj_exact", {"x", "w"}, {"y"},
         R"metal(
         const int n_out = w_shape[0];
         const int k_in = x_shape[1];
         const int m_rows = x_shape[0];
         const int lid = int(thread_index_in_simdgroup);
+        const int first = int(threadgroup_position_in_grid.x) * ROWS;
         const int row = int(threadgroup_position_in_grid.y) * SG +
                         int(simdgroup_index_in_threadgroup);
         if (row >= n_out) return;
@@ -564,7 +595,7 @@ inline Array mhc_proj_exact_metal(const Array& x, const Array& w) {
             const float4 wt3 = read_quad(w_row + k + 384u);
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
-                const int rm = FULL_ROWS ? m : min(m, m_rows - 1);
+                const int rm = FULL_ROWS ? first + m : min(first + m, m_rows - 1);
                 const auto xm = x + size_t(rm) * k_in_sz + k;
                 acc[m] = accumulate_quad(acc[m], read_quad(xm), wt0);
                 acc[m] = accumulate_quad(acc[m], read_quad(xm + 128u), wt1);
@@ -576,33 +607,17 @@ inline Array mhc_proj_exact_metal(const Array& x, const Array& w) {
             const float4 wt0 = read_quad(w_row + k);
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
-                const int rm = FULL_ROWS ? m : min(m, m_rows - 1);
+                const int rm = FULL_ROWS ? first + m : min(first + m, m_rows - 1);
                 acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(rm) * k_in_sz + k), wt0);
             }
         }
         #pragma unroll
         for (int m = 0; m < ROWS; ++m) {
-            if (FULL_ROWS || m < m_rows) {
+            if (FULL_ROWS || first + m < m_rows) {
                 const float total = simd_sum(acc[m]);
-                if (lid == 0) y[size_t(m) * size_t(n_out) + size_t(row)] = total;
+                if (lid == 0) y[size_t(first + m) * size_t(n_out) + size_t(row)] = total;
             }
         }
-        )metal",
-        vf::bailing::dense_rows_header, true);
-
-    static const auto tiled_kernel = vf::metal_kernel(
-        "vf_ernie55_mhc_proj_exact_tiled", {"x", "w"}, {"y"},
-        R"metal(
-        const int n_out = w_shape[0];
-        const int k_in = x_shape[1];
-        const int m_rows = x_shape[0];
-        const int lid = int(thread_index_in_simdgroup);
-        const int first = int(threadgroup_position_in_grid.x) * LANES;
-        const int row = int(threadgroup_position_in_grid.y) * SG +
-                        int(simdgroup_index_in_threadgroup);
-        if (row >= n_out) return;
-        const auto w_row = w + size_t(row) * size_t(k_in);
-        dense_rows<LANES, true, FULL_ROWS>(x, w_row, y, m_rows, n_out, k_in, first, row, lid);
         )metal",
         vf::bailing::dense_rows_header, true);
 
@@ -615,26 +630,13 @@ inline Array mhc_proj_exact_metal(const Array& x, const Array& w) {
     }
     constexpr int sg = 2;
     const int64_t grid_y = ((static_cast<int64_t>(n_out) + sg - 1) / sg) * sg;
-    Array out = [&] {
-        if (m_rows <= 8) {
-            const int rows_bucket =
-                m_rows <= 1 ? 1 : m_rows <= 2 ? 2 : m_rows <= 4 ? 4 : m_rows <= 6 ? 6 : 8;
-            return small_kernel({xc, wc}, {{m_rows, n_out}}, {mx::float32},
-                                {32, static_cast<int>(grid_y), 1}, {32, sg, 1},
-                                {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", mx::float32},
-                                 {"SG", sg}, {"ROWS", rows_bucket},
-                                 {"FULL_ROWS", m_rows == rows_bucket}},
-                                std::nullopt, false, {})[0];
-        }
-        const int lanes = (m_rows <= 12) ? m_rows : (m_rows <= 18 ? 9 : 12);
-        const int64_t grid_x = 32LL * ((static_cast<int64_t>(m_rows) + lanes - 1) / lanes);
-        return tiled_kernel({xc, wc}, {{m_rows, n_out}}, {mx::float32},
-                            {static_cast<int>(grid_x), static_cast<int>(grid_y), 1}, {32, sg, 1},
-                            {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", mx::float32},
-                             {"SG", sg}, {"LANES", lanes},
-                             {"FULL_ROWS", m_rows % lanes == 0}},
-                            std::nullopt, false, {})[0];
-    }();
+    const int tile = m_rows <= 1 ? 1 : m_rows <= 2 ? 2 : m_rows <= 4 ? 4 : m_rows <= 6 ? 6 : 8;
+    const int grid_x = 32 * ((m_rows + tile - 1) / tile);
+    Array out = kernel({xc, wc}, {{m_rows, n_out}}, {mx::float32},
+                       {grid_x, static_cast<int>(grid_y), 1}, {32, sg, 1},
+                       {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", mx::float32},
+                        {"SG", sg}, {"ROWS", tile}, {"FULL_ROWS", m_rows % tile == 0}},
+                       std::nullopt, false, {})[0];
     ++mhc_proj_exact_dispatches;
     return out;
 }
@@ -677,24 +679,20 @@ inline MhcMixes mhc_rinv_sinkhorn_16384_kernel(const Array& x,
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const float sum = simd_sum(shared_vals[lane]);
-            if (lane == 0) {
-                const float eps = eps_arr;
-                const float mean_sq = sum * (1.0f / 16384.0f);
-                const float denom = metal::precise::sqrt(mean_sq) + eps;
-                const float r = 1.0f / denom;
-                const float ap = alpha_pre[0];
-                const float aq = alpha_post[0];
-                const float ar = alpha_res[0];
-                const device float* m = proj + row * MIX_HC;
-                device float* pre_t = pre_out + row * HC;
-                device float* post_t = post_out + row * HC;
-                device float* comb_t = comb_out + row * (HC * HC);
-        )metal") + kMhcSinkhornBody + R"metal(
-            }
-        }
-        )metal", "", true);
+        if (sg != 0) return;
+        const float sum = simd_sum(shared_vals[lane]);
+        const float eps = eps_arr;
+        const float mean_sq = sum * (1.0f / 16384.0f);
+        const float denom = metal::precise::sqrt(mean_sq) + eps;
+        const float r = 1.0f / denom;
+        const float ap = alpha_pre[0];
+        const float aq = alpha_post[0];
+        const float ar = alpha_res[0];
+        const device float* m = proj + row * MIX_HC;
+        device float* pre_t = pre_out + row * HC;
+        device float* post_t = post_out + row * HC;
+        device float* comb_t = comb_out + row * (HC * HC);
+        )metal") + kMhcSinkhornSimdBody + kMhcPreWrite, "", true);
 
     const int hc = cfg.hc_mult;
     const int mix_hc = cfg.mhc_proj_dim();
@@ -905,11 +903,162 @@ inline Array mhc_pre_norm(const Array& x,
     Array pf = pre.dtype() == mx::float32 ? pre : mx::astype(pre, mx::float32);
     const uint32_t needed = static_cast<uint32_t>(d / 4);
     const uint32_t tg = std::min(1024u, ((needed + 31u) / 32u) * 32u);
-    const int32_t dims_buf[2] = {d, hc};
+    const int32_t dims_buf[8] = {d, hc};
     return kernel(
-        {x, pf, norm_weight, Array(rms_norm_eps, mx::float32), Array(dims_buf, {2}, mx::int32)},
+        {x, pf, norm_weight, Array(rms_norm_eps, mx::float32), Array(dims_buf, {8}, mx::int32)},
         {{n, d}}, {x.dtype()}, {static_cast<uint32_t>(n) * tg, 1u, 1u}, {tg, 1u, 1u},
         {{"T", x.dtype()}}, std::nullopt, false, {})[0];
+}
+
+// Branch input and routing weights of one mHC site. The fused kernel keeps `MhcMixes::pre` in
+// registers and allocates two `post` rows for N = 1, so later kernels always bind `device`.
+struct MhcBranch {
+    Array input;  // [N, hidden_size]
+    Array post;   // [N, hc_mult] float32
+    Array comb;   // [N, hc_mult, hc_mult] float32
+};
+
+// Bias followed by the three alphas, padded to 32 FP32 values.
+inline constexpr int kMhcCoefficients = 32;
+
+inline Array mhc_coefficients(const MhcWeights& w) {
+    if (w.bias_f32 && w.bias_f32->dtype() == mx::float32 &&
+        w.bias_f32->shape() == mx::Shape{kMhcCoefficients} && w.bias_f32->flags().row_contiguous) {
+        return *w.bias_f32;
+    }
+    return mx::contiguous(mx::concatenate(
+        {mhc_bias_f32(w.bias_f32, w.bias, 24), mhc_alpha_f32(w.alpha_pre_f32, w.alpha_pre),
+         mhc_alpha_f32(w.alpha_post_f32, w.alpha_post), mhc_alpha_f32(w.alpha_res_f32, w.alpha_res),
+         mx::zeros({kMhcCoefficients - 27}, mx::float32)}, 0));
+}
+
+inline thread_local uint64_t mhc_branch_dispatches = 0;
+
+// Kernel text shared by the branch and terminal kernels. A 256-thread group owns one BF16 row
+// of [4, 4096] and reads x once. Four passes per SIMD group rebuild the 32 SIMD group
+// reduction trees of mhc_bf16_rinv_16384_kernel and mhc_pre_norm. Defines `mean_sq`.
+inline constexpr char kMhcRowMeanSquare[] = R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        constexpr uint HC = 4u, D = 4096u;
+        const size_t row = size_t(threadgroup_position_in_grid.y);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const device bfloat16_t* xr = x + row * (HC * D);
+        threadgroup float sums[32];
+        ushort4 xv[4][HC];
+        #pragma unroll
+        for (uint v = 0u; v < 4u; ++v) {
+            const uint col = ((sg + v * 8u) * 32u + lane) * 4u;
+            float total = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < HC; ++i) {
+                xv[v][i] = ushort4(*reinterpret_cast<device const packed_ushort4*>(xr + i * D + col));
+                const float4 q = as_type<float4>(uint4(xv[v][i]) << 16);
+                total += q.x * q.x;
+                total += q.y * q.y;
+                total += q.z * q.z;
+                total += q.w * q.w;
+            }
+            total = simd_sum(total);
+            if (lane == 0u) sums[sg + v * 8u] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mean_sq = simd_sum(sums[lane]) * (1.0f / 16384.0f);
+        const uint stream = lane & 3u;
+        )metal";
+
+// Mix the streams by `gate` (stream `lane & 3` in each lane), then apply RMSNorm.
+inline constexpr char kMhcRowMixNorm[] = R"metal(
+        const float pre[HC] = {simd_shuffle(gate, 0u), simd_shuffle(gate, 1u),
+                               simd_shuffle(gate, 2u), simd_shuffle(gate, 3u)};
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint v = 0u; v < 4u; ++v) {
+            float4 acc = float4(0.0f);
+            #pragma unroll
+            for (uint i = 0u; i < HC; ++i) {
+                acc += pre[i] * as_type<float4>(uint4(xv[v][i]) << 16);
+            }
+            xv[v][0] = ushort4(
+                as_type<ushort>(static_cast<bfloat16_t>(acc.x)), as_type<ushort>(static_cast<bfloat16_t>(acc.y)),
+                as_type<ushort>(static_cast<bfloat16_t>(acc.z)), as_type<ushort>(static_cast<bfloat16_t>(acc.w)));
+            const float4 u = as_type<float4>(uint4(xv[v][0]) << 16);
+            float sq = metal::fma(u.x, u.x, 0.0f);
+            sq = metal::fma(u.y, u.y, sq);
+            sq = metal::fma(u.z, u.z, sq);
+            sq = metal::fma(u.w, u.w, sq);
+            sq = simd_sum(sq);
+            if (lane == 0u) sums[sg + v * 8u] = sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = metal::precise::rsqrt(simd_sum(sums[lane]) / float(D) + params[1]);
+        #pragma unroll
+        for (uint v = 0u; v < 4u; ++v) {
+            const uint col = ((sg + v * 8u) * 32u + lane) * 4u;
+            const float4 u = as_type<float4>(uint4(xv[v][0]) << 16) * inv;
+            vf_ernie_write_t4(out + row * D + col,
+                static_cast<bfloat16_t>(u.x) * nw[col], static_cast<bfloat16_t>(u.y) * nw[col + 1u],
+                static_cast<bfloat16_t>(u.z) * nw[col + 2u], static_cast<bfloat16_t>(u.w) * nw[col + 3u]);
+        }
+        )metal";
+
+inline Array mhc_row_params(const Ernie55Config& cfg) {
+    const float params[8] = {cfg.hc_eps, cfg.rms_norm_eps};
+    return Array(params, {8}, mx::float32);
+}
+
+// Fuse the inverse norm, Sinkhorn-20, pre-mix and branch RMSNorm at 0 ULP.
+inline MhcBranch mhc_branch_kernel(const Array& x, const Array& proj, const Array& norm_weight,
+                                   const Array& coefficients, const Ernie55Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_rinv_sinkhorn_pre_norm", {"x", "proj", "nw", "coef", "params"},
+        {"out", "post_out", "comb_out"},
+        std::string(kMhcRowMeanSquare) + R"metal(
+        const device float* m = proj + row * 24u;
+        const float eps = params[0];
+        const float r = 1.0f / (metal::precise::sqrt(mean_sq) + eps);
+        const float ap = coef[24], aq = coef[25], ar = coef[26];
+        const float gate = (1.0f / (1.0f + exp(-((m[stream] * r) * ap + coef[stream])))) + eps;
+        )metal" + kMhcRowMixNorm + R"metal(
+        if (sg != 0u) return;
+        const device float* bias = coef;
+        device float* post_t = post_out + row * HC;
+        device float* comb_t = comb_out + row * (HC * HC);
+        )metal" + kMhcSinkhornSimdBody, kErnieQuadIoHeader, true);
+    const int n = x.shape(0);
+    auto res = kernel({x, proj, norm_weight, coefficients, mhc_row_params(cfg)},
+                      {{n, 4096}, {std::max(n, 2), 4}, {n, 4, 4}}, {mx::bfloat16, mx::float32, mx::float32},
+                      {256, n, 1}, {256, 1, 1}, {{"ITERS", cfg.hc_sinkhorn_iters}},
+                      std::nullopt, false, {});
+    ++mhc_branch_dispatches;
+    return {res[0], res[1], res[2]};
+}
+
+// True for a BF16 row batch of [4, 4096] streams that the single-row kernels accept.
+inline bool mhc_row_kernels_supported(const Array& x, const Array& norm_weight, const Ernie55Config& cfg) {
+    return ernie55_fused_ops_enabled() && mx::default_device() == mx::Device::gpu &&
+           cfg.hc_mult == 4 && cfg.hidden_size == 4096 && x.dtype() == mx::bfloat16 &&
+           x.ndim() == 3 && x.shape(0) > 0 && x.shape(1) == 4 && x.shape(2) == 4096 &&
+           norm_weight.dtype() == mx::bfloat16 && norm_weight.shape() == mx::Shape{4096};
+}
+
+inline Array mhc_row_projection(const Array& rows, const Array& weight_t) {
+    return rows.shape(0) <= 32 ? mhc_proj_exact_metal(rows, weight_t)
+                               : mhc_project(rows, weight_t, true, true);
+}
+
+// Routing weights and normalized branch input of one mHC site.
+inline MhcBranch mhc_branch(const Array& x, const MhcWeights& w, const Array& norm_weight,
+                            const Ernie55Config& cfg, bool exact_lanes = true) {
+    if (mhc_row_kernels_supported(x, norm_weight, cfg) && (exact_lanes || x.shape(0) <= 8) &&
+        w.mapping_proj_t && w.mapping_proj_t->dtype() == mx::float32 &&
+        w.mapping_proj_t->shape() == mx::Shape{24, 16384}) {
+        const Array rows = mx::contiguous(mx::reshape(x, {x.shape(0), 16384}));
+        return mhc_branch_kernel(rows, mhc_row_projection(rows, *w.mapping_proj_t), norm_weight,
+                                 mhc_coefficients(w), cfg);
+    }
+    const auto mix = mhc_compute_mixes(x, w, cfg, exact_lanes);
+    return {mhc_pre_norm(x, mix.pre, norm_weight, cfg.rms_norm_eps), mix.post, mix.comb};
 }
 
 // Stock MLX post-combine residual update: X'_j = sum_i A_{i, j} * X_i + post_j * y.
@@ -920,7 +1069,8 @@ inline Array mhc_post_combine_stock(const Array& x_streams,
                                     const Array& comb) {
     Array xf = mx::astype(x_streams, mx::float32);
     Array yf = mx::astype(branch_y, mx::float32);
-    Array pf = post.dtype() == mx::float32 ? post : mx::astype(post, mx::float32);
+    Array pf = mx::slice(post, {0, 0}, {x_streams.shape(0), post.shape(1)});
+    if (pf.dtype() != mx::float32) pf = mx::astype(pf, mx::float32);
     Array cf = comb.dtype() == mx::float32 ? comb : mx::astype(comb, mx::float32);
 
     // term_res[t, j, d] = sum_i comb[t, i, j] * xf[t, i, d].
@@ -946,7 +1096,7 @@ inline Array mhc_post_combine(const Array& x_streams,
         (x_streams.dtype() != mx::bfloat16 && x_streams.dtype() != mx::float32) ||
         (branch_y.dtype() != mx::bfloat16 && branch_y.dtype() != mx::float32) ||
         branch_y.shape(0) != n || branch_y.shape(1) != d ||
-        post.shape(0) != n || post.shape(1) != hc ||
+        post.shape(0) < n || post.shape(1) != hc ||
         comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
         return mhc_post_combine_stock(x_streams, branch_y, post, comb);
     }
@@ -985,9 +1135,9 @@ inline Array mhc_post_combine(const Array& x_streams,
     const uint32_t quads = static_cast<uint32_t>(d / 4);
     const uint32_t tg_x = std::min(128u, ((quads + 31u) / 32u) * 32u);
     const uint32_t gx = ((quads + tg_x - 1u) / tg_x) * tg_x;
-    const int32_t dims_buf[2] = {d, hc};
+    const int32_t dims_buf[8] = {d, hc};
     return kernel(
-        {x_streams, branch_y, pf, cf, Array(dims_buf, {2}, mx::int32)},
+        {x_streams, branch_y, pf, cf, Array(dims_buf, {8}, mx::int32)},
         {{n, hc, d}}, {x_streams.dtype()}, {gx, static_cast<uint32_t>(n), 1u}, {tg_x, 1u, 1u},
         {{"X_T", x_streams.dtype()}, {"Y_T", branch_y.dtype()}}, std::nullopt, false, {})[0];
 }
@@ -1020,7 +1170,7 @@ inline Array mhc_post_combine_add2(const Array& x_streams,
         y0.dtype() != mx::bfloat16 || y1.dtype() != mx::bfloat16 ||
         y0.shape(0) != n || y0.shape(1) != d ||
         y1.shape(0) != n || y1.shape(1) != d ||
-        post.shape(0) != n || post.shape(1) != hc ||
+        post.shape(0) < n || post.shape(1) != hc ||
         comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
         return fallback();
     }
@@ -1070,10 +1220,10 @@ inline Array mhc_post_combine_add2(const Array& x_streams,
     const uint32_t quads = static_cast<uint32_t>(d / 4);
     const uint32_t tg_x = std::min(128u, ((quads + 31u) / 32u) * 32u);
     const uint32_t gx = ((quads + tg_x - 1u) / tg_x) * tg_x;
-    const int32_t dims_buf[2] = {d, hc};
+    const int32_t dims_buf[8] = {d, hc};
     Array out = kernel(
         {mx::contiguous(x_streams), mx::contiguous(y0), mx::contiguous(y1),
-         pf, cf, Array(dims_buf, {2}, mx::int32)},
+         pf, cf, Array(dims_buf, {8}, mx::int32)},
         {{n, hc, d}}, {mx::bfloat16}, {gx, static_cast<uint32_t>(n), 1u}, {tg_x, 1u, 1u},
         {}, std::nullopt, false, {})[0];
     ++mhc_post_combine_add2_dispatches;
@@ -1119,7 +1269,7 @@ inline Array mhc_contract_scores(const Array& x,
                              : mx::astype(w.hc_head_fn, mx::float32),
                       exact_lanes);
     Array scale = mx::reshape(mx::astype(w.hc_head_scale, mx::float32), {1, 1});
-    Array base = mx::reshape(mx::astype(w.hc_head_base, mx::float32), {1, hc});
+    Array base = mx::reshape(mx::slice(mx::astype(mx::flatten(w.hc_head_base), mx::float32), {0}, {hc}), {1, hc});
 
     Array logits = mx::add(mx::divide(mx::multiply(scale, proj), denom), base);
     return mx::add(mx::sigmoid(logits), Array(cfg.hc_eps, mx::float32));
@@ -1135,6 +1285,39 @@ inline Array mhc_contract_collapse(const Array& x,
     return mhc_pre_mix(x, s);
 }
 
+// Base of the four streams followed by the scale, padded to 8 FP32 values.
+inline Array mhc_contract_coefficients(const MhcContractWeights& w) {
+    if (w.hc_head_base.dtype() == mx::float32 && w.hc_head_base.shape() == mx::Shape{8} &&
+        w.hc_head_base.flags().row_contiguous) {
+        return w.hc_head_base;
+    }
+    return mx::contiguous(mx::concatenate(
+        {mx::astype(mx::flatten(w.hc_head_base), mx::float32),
+         mx::reshape(mx::astype(w.hc_head_scale, mx::float32), {1}), mx::zeros({3}, mx::float32)}, 0));
+}
+
+inline thread_local uint64_t mhc_contract_norm_dispatches = 0;
+
+// Fuse the contract scores, stream collapse and final RMSNorm at 0 ULP without FP32 copies of x.
+inline Array mhc_contract_norm_kernel(const Array& x, const Array& proj, const Array& norm_weight,
+                                      const Array& coefficients, const Ernie55Config& cfg, bool eps_outside) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_contract_norm", {"x", "proj", "nw", "coef", "params"}, {"out"},
+        std::string(kMhcRowMeanSquare) + R"metal(
+        const float denom = EPS_OUTSIDE ? metal::precise::sqrt(mean_sq) + params[1]
+                                        : metal::precise::sqrt(mean_sq + params[1]);
+        const float logit = (coef[4] * proj[row * HC + stream]) / denom + coef[stream];
+        // Match mx::sigmoid.
+        const float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(logit)));
+        const float gate = ((logit < 0.0f) ? tail : 1.0f - tail) + params[0];
+        )metal" + kMhcRowMixNorm, kErnieQuadIoHeader, true);
+    const int n = x.shape(0);
+    Array out = kernel({x, proj, norm_weight, coefficients, mhc_row_params(cfg)}, {{n, 4096}}, {mx::bfloat16},
+                       {256, n, 1}, {256, 1, 1}, {{"EPS_OUTSIDE", eps_outside}}, std::nullopt, false, {})[0];
+    ++mhc_contract_norm_dispatches;
+    return out;
+}
+
 // Collapse 4 streams and apply final RMSNorm (model.norm.weight).
 inline Array mhc_contract_norm(const Array& x,
                                const MhcContractWeights& w,
@@ -1142,8 +1325,48 @@ inline Array mhc_contract_norm(const Array& x,
                                const Ernie55Config& cfg,
                                std::optional<bool> eps_outside_sqrt_override = std::nullopt,
                                bool exact_lanes = true) {
+    if (exact_lanes && mhc_row_kernels_supported(x, final_norm_weight, cfg) && w.hc_head_fn_t &&
+        w.hc_head_fn_t->dtype() == mx::float32 && w.hc_head_fn_t->shape() == mx::Shape{4, 16384}) {
+        const Array rows = mx::contiguous(mx::reshape(x, {x.shape(0), 16384}));
+        return mhc_contract_norm_kernel(rows, mhc_row_projection(rows, *w.hc_head_fn_t), final_norm_weight,
+                                        mhc_contract_coefficients(w), cfg,
+                                        eps_outside_sqrt_override.value_or(cfg.mhc_contract_eps_outside_sqrt));
+    }
     Array h_raw = mhc_contract_collapse(x, w, cfg, eps_outside_sqrt_override, exact_lanes);
     return mx::fast::rms_norm(h_raw, final_norm_weight, cfg.rms_norm_eps);
+}
+
+// Restore the mHC dispatch counters after a prewarm.
+struct KeepMhcDispatchCounters {
+    const uint64_t projection = mhc_proj_exact_dispatches;
+    const uint64_t branch = mhc_branch_dispatches;
+    const uint64_t contract = mhc_contract_norm_dispatches;
+    const uint64_t add2 = mhc_post_combine_add2_dispatches;
+    const uint64_t rinv = mhc_bf16_rinv_dispatches;
+    const uint64_t sinkhorn = mhc_rinv_sinkhorn_dispatches;
+    ~KeepMhcDispatchCounters() {
+        mhc_proj_exact_dispatches = projection;
+        mhc_branch_dispatches = branch;
+        mhc_contract_norm_dispatches = contract;
+        mhc_post_combine_add2_dispatches = add2;
+        mhc_bf16_rinv_dispatches = rinv;
+        mhc_rinv_sinkhorn_dispatches = sinkhorn;
+    }
+};
+
+// Compile the decode and verify pipelines of the trunk mHC sites and the terminal readout.
+// Rows 1 to 8 cover every projection tile.
+inline void prewarm_mhc_rows(const MhcWeights& mix, const Array& norm_weight, const MhcContractWeights& contract,
+                             const Array& final_norm_weight, const Ernie55Config& cfg) {
+    if (!ernie55_fused_ops_enabled() || mx::default_device() != mx::Device::gpu) return;
+    const KeepMhcDispatchCounters keep;
+    for (int n = 1; n <= 8; ++n) {
+        const Array x = mx::zeros({n, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16);
+        const auto branch = mhc_branch(x, mix, norm_weight, cfg);
+        const Array next = mhc_post_combine(x, branch.input, branch.post, branch.comb);
+        mx::eval(next, mhc_post_combine_add2(next, branch.input, branch.input, branch.post, branch.comb),
+                 mhc_contract_norm(next, contract, final_norm_weight, cfg));
+    }
 }
 
 // Stock MLX SiTU-GLU reference computed in FP32 and returned in input dtype (or explicit out_dtype):
@@ -1268,9 +1491,9 @@ inline Array scores_to_desc_keys_gpu(const Array& scores) {
         const uint col = gid % cols;
         keys[gid] = (uint64_t(desc_ord) << 32) | uint64_t(col);
         )metal");
-    const int32_t dims_buf[2] = {total, cols};
+    const int32_t dims_buf[8] = {total, cols};
     const uint32_t gx = ((static_cast<uint32_t>(total) + 127u) / 128u) * 128u;
-    return kernel({mx::contiguous(scores), Array(dims_buf, {2}, mx::int32)},
+    return kernel({mx::contiguous(scores), Array(dims_buf, {8}, mx::int32)},
                   {{rows, cols}},
                   {mx::uint64},
                   {gx, 1u, 1u},

@@ -2240,6 +2240,150 @@ void test_mhc_decode_proj_and_rinv_sinkhorn() {
     std::cout << "PASS mHC decode proj_exact + 128T rinv_sinkhorn 0 ULP, 4B offset, isolation, and guards\n";
 }
 
+void test_mhc_branch_and_contract_norm() {
+    Ernie55Config cfg;
+    MhcWeights w;
+    w.mapping_proj = make_f32({16384, 24}, 9901u, 0.02f);
+    w.alpha_pre = Array(0.31f);
+    w.alpha_post = Array(0.27f);
+    w.alpha_res = Array(0.43f);
+    w.bias = make_f32({24}, 9902u, 0.17f);
+    MhcContractWeights c;
+    c.hc_head_fn = make_f32({16384, 4}, 9903u, 0.02f);
+    c.hc_head_base = make_f32({4}, 9904u, 0.3f);
+    c.hc_head_scale = Array({0.8f});
+    std::vector<Array> roots;
+    w.pretranspose(roots);
+    c.pretranspose(roots);
+    const Array nw = make_bf16({4096}, 9905u, 1.0f);
+    roots.push_back(nw);
+    mx::eval(roots);
+    MhcWeights packed = w;
+    packed.bias_f32 = mhc_coefficients(w);
+    MhcContractWeights packed_c = c;
+    packed_c.hc_head_base = mhc_contract_coefficients(c);
+    mx::eval(*packed.bias_f32, packed_c.hc_head_base);
+    check(packed.bias_f32->shape() == mx::Shape{32} && packed_c.hc_head_base.shape() == mx::Shape{8},
+          "mHC coefficients must pack to device sized buffers");
+
+    using Outputs = std::vector<Array>;
+    const auto outputs = [&](const Array& x, const MhcWeights& mix, const MhcContractWeights& head) {
+        const auto b = mhc_branch(x, mix, nw, cfg);
+        Outputs out{b.input, mx::contiguous(mx::slice(b.post, {0, 0}, {x.shape(0), 4})), b.comb,
+                    mhc_post_combine(x, b.input, b.post, b.comb),
+                    mhc_post_combine_add2(x, b.input, b.input, b.post, b.comb)};
+        for (const bool outside : {true, false}) out.push_back(mhc_contract_norm(x, head, nw, cfg, outside));
+        mx::eval(out);
+        return out;
+    };
+    const auto stock = [&](const Array& x) {
+        ScopedEnv off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+        const uint64_t branch = mhc_branch_dispatches, contract = mhc_contract_norm_dispatches;
+        auto out = outputs(x, w, c);
+        check(mhc_branch_dispatches == branch && mhc_contract_norm_dispatches == contract,
+              "VESPERFORGE_ERNIE55_FUSED_OPS=0 must bypass the mHC row kernels");
+        return out;
+    };
+    const auto same = [&](const Outputs& a, const Outputs& b, const char* what) {
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!memcmp_equal(a[i], b[i])) {
+                throw std::runtime_error(std::string(what) + " differs in output " + std::to_string(i));
+            }
+        }
+    };
+    const auto fused = [&](const Array& x, const MhcWeights& mix, const MhcContractWeights& head) {
+        const uint64_t branch = mhc_branch_dispatches, contract = mhc_contract_norm_dispatches;
+        auto out = outputs(x, mix, head);
+        check(mhc_branch_dispatches == branch + 1u && mhc_contract_norm_dispatches == contract + 2u,
+              "BF16 rows must run the mHC row kernels");
+        return out;
+    };
+
+    for (const int n : {1, 2, 3, 5, 8, 9, 16, 31, 32, 33}) {
+        const Array x = make_bf16({n, 4, 4096}, 9910u + static_cast<uint32_t>(n), 1.5f);
+        const auto ref = stock(x);
+        same(fused(x, packed, packed_c), ref, "packed coefficients");
+        if (n == 3) same(fused(x, w, c), ref, "raw coefficients");
+    }
+
+    // A row-contiguous view 4 bytes into its buffer, and a transposed view.
+    for (const int n : {1, 7, 18}) {
+        const int total = n * 16384;
+        const Array flat = make_bf16({total + 8}, 9950u + static_cast<uint32_t>(n), 1.5f);
+        const Array view = mx::reshape(mx::slice(flat, {2}, {2 + total}), {n, 4, 4096});
+        mx::eval(flat, view);
+        check(view.flags().row_contiguous && view.offset() == 4u, "view must start 4 bytes into its buffer");
+        same(fused(view, packed, packed_c), stock(view), "4 byte offset view");
+    }
+    const Array swapped = mx::transpose(make_bf16({4, 5, 4096}, 9960u, 1.5f), {1, 0, 2});
+    same(fused(swapped, packed, packed_c), stock(mx::contiguous(swapped)), "transposed view");
+
+    // Zeros, a subnormal, infinities and a NaN stay in their own rows.
+    {
+        constexpr int n = 9, k = 16384;
+        const Array base = make_bf16({n, 4, 4096}, 9970u, 1.5f);
+        mx::eval(base);
+        std::vector<uint16_t> raw(base.data<uint16_t>(), base.data<uint16_t>() + n * k);
+        std::fill_n(raw.data(), k, uint16_t{0x0000u});
+        std::fill_n(raw.data() + k, k, uint16_t{0x8000u});
+        std::fill_n(raw.data() + 2 * k, k, uint16_t{0x0001u});
+        const Array clean = mx::view(Array(raw.data(), {n, 4, 4096}, mx::uint16), mx::bfloat16);
+        raw[3 * k + 5] = 0x7f80u;
+        raw[4 * k + 7] = 0xff80u;
+        raw[5 * k + 11] = 0x7fc0u;
+        const Array poison = mx::view(Array(raw.data(), {n, 4, 4096}, mx::uint16), mx::bfloat16);
+        const auto got = fused(poison, packed, packed_c), ref = stock(poison);
+        const auto expected = fused(clean, packed, packed_c);
+        same(expected, stock(clean), "finite special rows");
+        for (size_t i = 0; i < got.size(); ++i) {
+            check(mx::array_equal(got[i], ref[i], true).item<bool>(), "nonfinite rows must match stock");
+            check(mx::all(mx::isnan(slice_rows(got[i], 5, 6))).item<bool>(), "NaN row must stay NaN");
+            for (const int row : {0, 1, 2, 6, 7, 8}) {
+                check(memcmp_equal(slice_rows(got[i], row, row + 1), slice_rows(expected[i], row, row + 1)),
+                      "nonfinite rows must not reach other rows");
+            }
+        }
+    }
+
+    // Empty input, FP32 rows, another width and the CPU keep the stock path.
+    {
+        const uint64_t branch = mhc_branch_dispatches, contract = mhc_contract_norm_dispatches;
+        const auto empty = mhc_branch(mx::zeros({0, 4, 4096}, mx::bfloat16), packed, nw, cfg);
+        const Array empty_out = mhc_contract_norm(mx::zeros({0, 4, 4096}, mx::bfloat16), packed_c, nw, cfg);
+        mx::eval(empty.input, empty.post, empty.comb, empty_out);
+        check(empty.input.shape() == mx::Shape{0, 4096} && empty.comb.shape() == mx::Shape{0, 4, 4} &&
+              empty_out.shape() == mx::Shape{0, 4096}, "empty input must keep its shape");
+        const Array x = make_f32({3, 4, 4096}, 9980u, 1.5f);
+        const Array nw32 = mx::astype(nw, mx::float32);
+        const auto wide = mhc_branch(x, packed, nw32, cfg);
+        const auto mix = mhc_compute_mixes_stock(x, w, cfg);
+        check(memcmp_equal(wide.input, mhc_pre_norm_stock(x, mix.pre, nw32, cfg.rms_norm_eps)) &&
+              memcmp_equal(wide.post, mix.post) && memcmp_equal(wide.comb, mix.comb) &&
+              memcmp_equal(mhc_contract_norm(x, packed_c, nw32, cfg), mhc_contract_norm(x, c, nw32, cfg)),
+              "FP32 rows must match stock");
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            const Array rows = mx::astype(x, mx::bfloat16);
+            same(outputs(rows, packed, packed_c), stock(rows), "CPU rows");
+        }
+        check(mhc_branch_dispatches == branch && mhc_contract_norm_dispatches == contract,
+              "stock paths must not run the mHC row kernels");
+    }
+
+    // Prewarm restores every counter.
+    {
+        const std::array before{mhc_proj_exact_dispatches, mhc_branch_dispatches, mhc_contract_norm_dispatches,
+                                mhc_post_combine_add2_dispatches, mhc_rinv_sinkhorn_dispatches,
+                                mhc_bf16_rinv_dispatches};
+        prewarm_mhc_rows(packed, nw, packed_c, nw, cfg);
+        check(before == std::array{mhc_proj_exact_dispatches, mhc_branch_dispatches, mhc_contract_norm_dispatches,
+                                   mhc_post_combine_add2_dispatches, mhc_rinv_sinkhorn_dispatches,
+                                   mhc_bf16_rinv_dispatches},
+              "prewarm_mhc_rows must restore dispatch counters");
+    }
+    std::cout << "PASS mHC branch and contract norm row kernels match stock\n";
+}
+
 void test_moe_route_no_raw_and_fast_sort_mechanical_gates() {
     struct ScopedEnv {
         const char* name;
@@ -3108,6 +3252,7 @@ int main() {
     test_grouped_o_proj_3d_wide_16_isolation_and_poison();
     test_latent_moe_wsum_fused_bf16_and_rms_norm();
     test_mhc_decode_proj_and_rinv_sinkhorn();
+    test_mhc_branch_and_contract_norm();
     test_moe_route_no_raw_and_fast_sort_mechanical_gates();
     test_stacked_o_dequant_and_prefill_readout_pruning();
     mx::synchronize();
