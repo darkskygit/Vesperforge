@@ -374,8 +374,7 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
         total_rows += seq_len;
     }
 
-    if (lanes.size() == 1 || lanes.size() > 4 || !bailing_mtp_prefix_kv_batch_enabled() ||
-        (exact_lanes && total_rows > 8)) {
+    if (lanes.size() == 1 || lanes.size() > 4 || !bailing_mtp_prefix_kv_batch_enabled()) {
         for (const auto& lane : lanes) {
             mtp_cache_prefix_kv_only(word_embeddings, mtp, *lane.mtp_kv, lane.trunk_hiddens,
                                      lane.token_ids, lane.start_pos, config, exact_lanes);

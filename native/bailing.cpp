@@ -221,25 +221,29 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
     const int width = static_cast<int>(lanes.size());
-    bool equal_short_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
-                              ends.size() == lanes.size() + 1 && ends[0] == 0);
-    const int t0 = equal_short_lanes ? (ends[1] - ends[0]) : 0;
-    if (equal_short_lanes) {
-        for (int i = 1; i < width; ++i) {
-            if (ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)] != t0) {
-                equal_short_lanes = false;
+    bool short_cohort_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
+                               ends.size() == lanes.size() + 1 && ends[0] == 0);
+    int max_len = 0;
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
+    if (short_cohort_lanes) {
+        for (int i = 0; i < width; ++i) {
+            const int len_i = ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)];
+            if (len_i < 1 || len_i >= 64) {
+                short_cohort_lanes = false;
                 break;
             }
+            lane_offsets[static_cast<size_t>(i + 1)] = ends[static_cast<size_t>(i + 1)];
+            max_len = std::max(max_len, len_i);
         }
     }
-    if (equal_short_lanes && kda_cohort_eligible(width, t0, head_dim)) {
+    if (short_cohort_lanes && kda_cohort_eligible(width, max_len, head_dim)) {
         std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
         for (int i = 0; i < width; ++i) {
             states[static_cast<size_t>(i)] = &lanes[static_cast<size_t>(i)].session->kda_state(layer);
         }
         Array gated = vf_bailing_kda_cohort_apply_lanes(
             q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
-            weights, states, width, t0, config, true, true, &pending);
+            weights, states, width, lane_offsets, config, true, true, &pending);
         return linear_project(gated, weights.o_proj, exact_lanes);
     }
 
@@ -709,25 +713,6 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
     return linear_project(attn_cat, weights.dense, exact_lanes);
 }
 
-void fold_mtp_prefix(const BailingModel& model, BailingSession& session, const Array& hidden,
-                     std::span<const int32_t> tokens, int position, precision::Plan plan,
-                     std::vector<Array>& pending, bool exact_lanes = true) {
-    if (!session.mtp_enabled) return;
-    const int d = model.config.hidden_size;
-    const int rows = static_cast<int>(tokens.size());
-    if (position == 0 && rows == 1) return;
-    const int start = std::max(0, position - 1);
-    const int skip = position == 0 ? 1 : 0;
-    Array prefix = rows == 1 ? session.last_hidden() : mx::slice(hidden, {0, 0}, {rows - 1, d});
-    if (position > 0 && rows > 1) {
-        prefix = mx::concatenate({session.last_hidden(), prefix}, 0);
-    }
-    forward_mtp_cache_prefix_kv_only(
-        model, session, prefix, tokens.subspan(skip), start, plan, exact_lanes);
-    session.mla_kv(model.config.num_hidden_layers).retain_append_roots(start, pending);
-    session.mtp_stats[4] += rows - skip;
-}
-
 void forward_mtp_cache_prefix_kv_batch(const BailingModel& model,
                                        std::span<const MtpPrefixKvLane> lanes,
                                        vf::precision::Plan plan,
@@ -738,6 +723,52 @@ void forward_mtp_cache_prefix_kv_batch(const BailingModel& model,
         throw std::invalid_argument("model has no NextN MTP layer");
     }
     mtp_cache_prefix_kv_batch(model.word_embeddings, *model.mtp, lanes, model.config, exact_lanes);
+}
+
+void fold_mtp_prefix_cohort(const BailingModel& model,
+                            std::span<const PrefillLane> lanes,
+                            const std::vector<int>& ends,
+                            const Array& h_norm,
+                            precision::Plan plan,
+                            std::vector<Array>& pending,
+                            bool exact_lanes = true) {
+    const int d = model.config.hidden_size;
+    struct PendingMtpLane {
+        BailingSession* session = nullptr;
+        int start = 0;
+        int added_rows = 0;
+    };
+    std::vector<MtpPrefixKvLane> mtp_lanes;
+    std::vector<PendingMtpLane> mtp_meta;
+    mtp_lanes.reserve(lanes.size());
+    mtp_meta.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& session = *lanes[i].session;
+        if (!session.mtp_enabled) continue;
+        const int pos = session.position();
+        const int rows = static_cast<int>(lanes[i].tokens.size());
+        if (pos == 0 && rows == 1) continue;
+        const int start = std::max(0, pos - 1);
+        const int skip = pos == 0 ? 1 : 0;
+        Array lane_h = lanes.size() == 1
+            ? h_norm
+            : mx::slice(h_norm, {ends[i], 0}, {ends[i + 1], d});
+        Array prefix = rows == 1
+            ? session.last_hidden()
+            : mx::slice(lane_h, {0, 0}, {rows - 1, d});
+        if (pos > 0 && rows > 1) {
+            prefix = mx::concatenate({session.last_hidden(), prefix}, 0);
+        }
+        mtp_lanes.push_back({&session.mla_kv(model.config.num_hidden_layers),
+                             std::move(prefix), lanes[i].tokens.subspan(skip), start});
+        mtp_meta.push_back({&session, start, rows - skip});
+    }
+    if (mtp_lanes.empty()) return;
+    forward_mtp_cache_prefix_kv_batch(model, mtp_lanes, plan, exact_lanes);
+    for (const auto& meta : mtp_meta) {
+        meta.session->mla_kv(model.config.num_hidden_layers).retain_append_roots(meta.start, pending);
+        meta.session->mtp_stats[4] += meta.added_rows;
+    }
 }
 
 }  // namespace
@@ -889,6 +920,39 @@ void prewarm_decode(const BailingModel& model) {
             vf_bailing_kda_cohort_commit_lanes(crec, kw, st_ptrs, kept_arr, cfg, &roots);
             mx::eval(roots);
         }
+        // Prewarm the W=1 single-lane KDA fused-gated pipeline so narrowing W=4->3->2->1
+        // after ragged short-chunk cohort prefill triggers zero new pipeline builds.
+        if (cfg.short_conv_kernel_size == 4 && cfg.num_kda_slots() > 0 &&
+            kda_metal_dim_supported(cfg.head_dim)) {
+            const uint64_t saved_stock = kda_stock_fused_dispatch_counter();
+            struct StockCounterRestore {
+                uint64_t saved;
+                ~StockCounterRestore() { kda_stock_fused_dispatch_counter() = saved; }
+            } stock_restore{saved_stock};
+
+            const int p = cfg.kda_proj_dim();
+            const int prewarm_t = std::max(1, (8 + cfg.num_heads - 1) / cfg.num_heads);
+            const float q_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+            Array q_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+            Array k_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+            Array v_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+            Array f_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+            Array g_raw = mx::zeros({prewarm_t, p}, mx::bfloat16);
+            Array b_raw = mx::zeros({prewarm_t, cfg.num_heads}, mx::bfloat16);
+            Array w_conv = mx::zeros({p, 4}, mx::bfloat16);
+            Array a_log = mx::zeros({cfg.num_heads}, mx::float32);
+            Array dt_bias = mx::zeros({p}, mx::float32);
+            Array o_norm = mx::ones({cfg.head_dim}, mx::bfloat16);
+            KdaLayerState st(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+            KdaFusedGatedResult fus = vf_bailing_kda_fused_gated_metal(
+                q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+                st.conv_q, st.conv_k, st.conv_v,
+                w_conv, w_conv, w_conv,
+                a_log, dt_bias, o_norm, st.recurrent,
+                cfg.num_heads, cfg.head_dim, q_scale, cfg.rms_norm_eps, cfg.kda_lower_bound,
+                true, true, true);
+            mx::eval(fus.gated, fus.state_out, fus.next_cq, fus.next_ck, fus.next_cv);
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
     }
@@ -1001,7 +1065,6 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         throw std::invalid_argument("Bailing prefill needs one to four lanes");
     }
     const auto& cfg = model.config;
-    const int d = cfg.hidden_size;
     const bool exact_lanes = (plan & precision::c_bailing_prefill) == 0;
     std::vector<int32_t> tokens;
     std::vector<int> ends{0};
@@ -1048,15 +1111,12 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
     }
 
     Array h_norm = std::move(u);
+    fold_mtp_prefix_cohort(model, lanes, ends, h_norm, plan, pending, exact_lanes);
     std::vector<Array> last;
     last.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
         auto& session = *lanes[i].session;
         const int end = ends[i + 1];
-        if (session.mtp_enabled) {
-            Array rows = lanes.size() == 1 ? h_norm : mx::slice(h_norm, {ends[i], 0}, {end, d});
-            fold_mtp_prefix(model, session, rows, lanes[i].tokens, session.position(), plan, pending, exact_lanes);
-        }
         last.push_back(mx::take(h_norm, mx::arange(end - 1, end, mx::int32), 0));
         session.set_last_hidden(last.back());
         session.collect_state_roots(pending);
