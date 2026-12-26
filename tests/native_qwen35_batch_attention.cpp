@@ -485,6 +485,258 @@ void test_gpu_peak_memory(const Weights& w, const attention_detail::RotaryEmbedd
             "4x1024 Cohort prefill peak_on + 28 MiB must be <= peak_off");
 }
 
+Weights make_gpu_gdn_weights(uint32_t seed, bool fp32_dt_bias, bool fp32_norm) {
+    Weights w;
+    w.defaults = {32, 4};
+    projection(w, "layer.linear_attn.in_proj_qkv", width, gdn::channels, seed + 1);
+    projection(w, "layer.linear_attn.in_proj_z", width, delta_width, seed + 2);
+    projection(w, "layer.linear_attn.in_proj_a", width, gdn::value_heads, seed + 3);
+    projection(w, "layer.linear_attn.in_proj_b", width, gdn::value_heads, seed + 4);
+    projection(w, "layer.linear_attn.out_proj", delta_width, width, seed + 5);
+    auto cw = mx::astype(
+        mx::random::normal({gdn::channels, gdn::conv_width, 1}, mx::float32, 0.0f, 0.15f, mx::random::key(seed + 6)),
+        mx::bfloat16);
+    auto a_log = mx::random::normal({gdn::value_heads}, mx::float32, 0.0f, 0.5f, mx::random::key(seed + 7));
+    auto dt_bias = mx::astype(
+        mx::random::normal({gdn::value_heads}, mx::float32, 0.0f, 1.0f, mx::random::key(seed + 8)),
+        fp32_dt_bias ? mx::float32 : mx::bfloat16);
+    auto norm_w = mx::astype(
+        mx::random::normal({gdn::dim}, mx::float32, 1.0f, 0.25f, mx::random::key(seed + 9)),
+        fp32_norm ? mx::float32 : mx::bfloat16);
+    mx::eval(cw, a_log, dt_bias, norm_w);
+    w.tensors.emplace("layer.linear_attn.conv1d.weight", cw);
+    w.tensors.emplace("layer.linear_attn.A_log", a_log);
+    w.tensors.emplace("layer.linear_attn.dt_bias", dt_bias);
+    w.tensors.emplace("layer.linear_attn.norm.weight", norm_w);
+    return w;
+}
+
+void test_gpu_gdn_cohort_and_gguf_fp32(const attention_detail::RotaryEmbedding& rotary) {
+    // 1. Prewarm zero-leak verification through production prewarm_full_gate_lanes().
+    {
+        const uint64_t g0 = full_gate_lanes_kernel_calls;
+        const uint64_t l0 = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+        prewarm_full_gate_lanes();
+        require(full_gate_lanes_kernel_calls == g0, "prewarm_full_gate_lanes leaked full_gate counter");
+        require(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == l0,
+                "prewarm_full_gate_lanes leaked gdn_out_norm::lanes_calls");
+    }
+
+    // 2. Production prefill_attention(linear=true) & batch_attention(linear=true) with GGUF FP32 dt_bias + norm.
+    Weights gw = make_gpu_gdn_weights(5100u, /*fp32_dt_bias=*/true, /*fp32_norm=*/true);
+
+    // (a) prefill_attention heterogeneous W=4 {1, 63, 128, 257}, W=3, W=2: 0-ULP + hoisted decay_beta + run_lanes
+    const std::vector<std::vector<int>> shapes = {
+        {1, 63, 128, 257},
+        {5, 19, 64},
+        {17, 65},
+    };
+    for (size_t s = 0; s < shapes.size(); ++s) {
+        const auto& lens = shapes[s];
+        const int W = static_cast<int>(lens.size());
+        int total_rows = 0;
+        for (int r : lens) total_rows += r;
+        auto x = mx::astype(
+            mx::random::normal({total_rows, width}, mx::float32, 0.0f, 0.5f, mx::random::key(5200u + static_cast<uint32_t>(s))),
+            mx::bfloat16);
+        std::vector<Array> pos_lanes;
+        for (int i = 0; i < W; ++i) {
+            auto p = mx::repeat(mx::reshape(mx::arange(0, lens[i], mx::int32), {lens[i], 1}), 3, 1);
+            mx::eval(p);
+            pos_lanes.push_back(std::move(p));
+        }
+        mx::eval(x);
+
+        std::vector<Cache> c_ref(static_cast<size_t>(W)), c_got(static_cast<size_t>(W));
+        std::vector<PrefillAttentionLane> l_ref, l_got;
+        for (int i = 0; i < W; ++i) {
+            l_ref.push_back({&c_ref[i], pos_lanes[i]});
+            l_got.push_back({&c_got[i], pos_lanes[i]});
+        }
+        auto ref = [&] {
+            EnvGuard off("VESPERFORGE_GDN_OUT_NORM_LANES", "0");
+            const uint64_t l0 = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+            auto out = prefill_attention(gw, "layer", true, x, l_ref, rotary);
+            mx::eval(out);
+            require(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == l0,
+                    "prefill_attention ENV=0 must not hit gdn_out_norm::run_lanes");
+            return out;
+        }();
+        auto got = [&] {
+            EnvGuard on("VESPERFORGE_GDN_OUT_NORM_LANES", nullptr);
+            const uint64_t l0 = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+            const uint64_t db0 = attention_detail::gdn_decay_beta_calls.load(std::memory_order_relaxed);
+            auto out = prefill_attention(gw, "layer", true, x, l_got, rotary);
+            mx::eval(out);
+            require(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == l0 + 1,
+                    "prefill_attention(linear=true) must call gdn_out_norm::run_lanes once");
+            require(attention_detail::gdn_decay_beta_calls.load(std::memory_order_relaxed) == db0 + 1,
+                    "prefill_attention(linear=true) must hoist gdn_decay_beta_fused to 1 call");
+            return out;
+        }();
+        require(bit_equal(got, ref), "prefill_attention(linear=true) GGUF FP32 must be 0-ULP");
+        for (int i = 0; i < W; ++i) {
+            require(bit_equal(*c_got[i].delta.conv_tail, *c_ref[i].delta.conv_tail),
+                    "prefill_attention(linear=true) conv_tail 0-ULP");
+            require(bit_equal(mx::view(*c_got[i].delta.recurrent, mx::uint16),
+                              mx::view(*c_ref[i].delta.recurrent, mx::uint16)),
+                    "prefill_attention(linear=true) recurrent 0-ULP");
+        }
+    }
+
+    // (b) Cross-lane qNaN / +-Inf / -0.0 / subnormal isolation in prefill_attention(linear=true)
+    {
+        constexpr std::array<int, 4> lens{3, 7, 4, 5};
+        constexpr int total_rows = 19;
+        std::vector<uint16_t> x_raw(static_cast<size_t>(total_rows * width), 0x3d00u);
+        for (int r = lens[0]; r < lens[0] + lens[1]; ++r) {
+            for (int c = 0; c < width; ++c) {
+                static constexpr uint16_t kP[5] = {0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u};
+                x_raw[static_cast<size_t>(r * width + c)] = kP[c % 5];
+            }
+        }
+        auto x = mx::view(Array(x_raw.data(), {total_rows, width}, mx::uint16), mx::bfloat16);
+        std::vector<Array> pos_lanes;
+        for (int i = 0; i < 4; ++i) {
+            auto p = mx::repeat(mx::reshape(mx::arange(0, lens[i], mx::int32), {lens[i], 1}), 3, 1);
+            mx::eval(p);
+            pos_lanes.push_back(std::move(p));
+        }
+        mx::eval(x);
+        std::array<Cache, 4> c_ref, c_got;
+        std::vector<PrefillAttentionLane> l_ref, l_got;
+        for (int i = 0; i < 4; ++i) {
+            l_ref.push_back({&c_ref[i], pos_lanes[i]});
+            l_got.push_back({&c_got[i], pos_lanes[i]});
+        }
+        auto ref = [&] {
+            EnvGuard off("VESPERFORGE_GDN_OUT_NORM_LANES", "0");
+            auto out = prefill_attention(gw, "layer", true, x, l_ref, rotary);
+            mx::eval(out);
+            return out;
+        }();
+        auto got = [&] {
+            EnvGuard on("VESPERFORGE_GDN_OUT_NORM_LANES", nullptr);
+            auto out = prefill_attention(gw, "layer", true, x, l_got, rotary);
+            mx::eval(out);
+            return out;
+        }();
+        int off = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i != 1) {
+                auto g_lane = mx::slice(got, {off, 0}, {off + lens[i], width});
+                auto r_lane = mx::slice(ref, {off, 0}, {off + lens[i], width});
+                require(bit_equal(g_lane, r_lane), "prefill_attention(linear=true) clean lane 0-ULP under Lane 1 poison");
+                auto has_nan = mx::any(mx::isnan(g_lane));
+                mx::eval(has_nan);
+                require(!has_nan.item<bool>(), "prefill_attention(linear=true) clean lane must be NaN-free");
+                require(bit_equal(*c_got[i].delta.conv_tail, *c_ref[i].delta.conv_tail),
+                        "prefill_attention(linear=true) clean lane conv_tail 0-ULP");
+                require(bit_equal(mx::view(*c_got[i].delta.recurrent, mx::uint16),
+                                  mx::view(*c_ref[i].delta.recurrent, mx::uint16)),
+                        "prefill_attention(linear=true) clean lane recurrent 0-ULP");
+            }
+            off += lens[i];
+        }
+    }
+
+    // (c) batch_attention(linear=true) with GGUF FP32 dt_bias + norm: hits gdn_multistep::calls + 0-ULP vs serial
+    for (int W : {2, 3, 4}) {
+        auto x = mx::astype(
+            mx::random::normal({W, width}, mx::float32, 0.0f, 0.5f, mx::random::key(5300u + static_cast<uint32_t>(W))),
+            mx::bfloat16);
+        auto base_tail = mx::astype(
+            mx::random::normal({gdn::tail, gdn::channels}, mx::float32, 0.0f, 0.4f, mx::random::key(5310u + static_cast<uint32_t>(W))),
+            mx::bfloat16);
+        auto base_rec = mx::random::normal(gdn::recurrent_shape(gdn::value_heads), mx::float32, 0.0f, 0.1f,
+                                           mx::random::key(5320u + static_cast<uint32_t>(W)));
+        mx::eval(x, base_tail, base_rec);
+
+        std::vector<Cache> c_ref(static_cast<size_t>(W)), c_got(static_cast<size_t>(W));
+        std::vector<AttentionLane> l_ref(static_cast<size_t>(W)), l_got(static_cast<size_t>(W));
+        for (int i = 0; i < W; ++i) {
+            c_ref[i].delta.conv_tail = base_tail; c_ref[i].delta.recurrent = base_rec;
+            c_got[i].delta.conv_tail = base_tail; c_got[i].delta.recurrent = base_rec;
+            l_ref[i] = {&c_ref[i], 10 + i};
+            l_got[i] = {&c_got[i], 10 + i};
+        }
+        auto ref = [&] {
+            EnvGuard off("VESPERFORGE_GDN_MULTISTEP", "0");
+            const uint64_t m0 = gdn_multistep::calls;
+            const uint64_t d0 = gdn::decode_calls;
+            auto out = batch_attention(gw, "layer", true, x, l_ref, rotary, true);
+            mx::eval(out);
+            require(gdn_multistep::calls == m0, "VESPERFORGE_GDN_MULTISTEP=0 must not hit gdn_multistep");
+            require(gdn::decode_calls == d0 + static_cast<uint64_t>(W),
+                    "GGUF FP32 serial batch_attention must hit gdn::decode per lane");
+            return out;
+        }();
+        auto got = [&] {
+            EnvGuard on("VESPERFORGE_GDN_MULTISTEP", nullptr);
+            const uint64_t m0 = gdn_multistep::calls;
+            auto out = batch_attention(gw, "layer", true, x, l_got, rotary, true);
+            mx::eval(out);
+            require(gdn_multistep::calls == m0 + 1,
+                    "GGUF FP32 batch_attention(linear=true) must hit gdn_multistep once");
+            return out;
+        }();
+        require(bit_equal(got, ref), "GGUF FP32 batch_attention(linear=true) must match serial gdn::decode 0-ULP");
+        for (int i = 0; i < W; ++i) {
+            require(bit_equal(*c_got[i].delta.conv_tail, *c_ref[i].delta.conv_tail),
+                    "GGUF FP32 batch_attention conv_tail 0-ULP");
+            require(bit_equal(mx::view(*c_got[i].delta.recurrent, mx::uint16),
+                              mx::view(*c_ref[i].delta.recurrent, mx::uint16)),
+                    "GGUF FP32 batch_attention recurrent 0-ULP");
+        }
+    }
+
+    // (d) 4x1024 Cohort GDN prefill_attention(linear=true) peak memory hard assertion: peak_on + 44 MiB <= peak_off
+    {
+        constexpr int W = 4;
+        constexpr int R = 1024;
+        constexpr int total_rows = W * R;
+        auto x = mx::astype(
+            mx::random::normal({total_rows, width}, mx::float32, 0.0f, 0.5f, mx::random::key(5400u)),
+            mx::bfloat16);
+        std::vector<Array> pos_lanes;
+        for (int i = 0; i < W; ++i) {
+            auto p = mx::repeat(mx::reshape(mx::arange(0, R, mx::int32), {R, 1}), 3, 1);
+            mx::eval(p);
+            pos_lanes.push_back(std::move(p));
+        }
+        mx::eval(x);
+        mx::synchronize();
+
+        auto run_once = [&](const char* env_val) {
+            EnvGuard g("VESPERFORGE_GDN_OUT_NORM_LANES", env_val);
+            std::array<Cache, W> caches;
+            std::vector<PrefillAttentionLane> lv;
+            for (int i = 0; i < W; ++i) lv.push_back({&caches[i], pos_lanes[i]});
+            auto out = prefill_attention(gw, "layer", true, x, lv, rotary);
+            mx::eval(out);
+            mx::synchronize();
+        };
+
+        run_once("0");
+        run_once("1");
+
+        mx::clear_cache(); mx::synchronize(); mx::reset_peak_memory();
+        run_once("0");
+        const size_t peak_off = mx::get_peak_memory();
+
+        mx::clear_cache(); mx::synchronize(); mx::reset_peak_memory();
+        run_once("1");
+        const size_t peak_on = mx::get_peak_memory();
+
+        std::printf("  [PASS] 4x1024 Cohort GDN prefill peak memory: off=%.2f MiB, on=%.2f MiB (delta=%+.2f MiB)\n",
+                    peak_off / (1024.0 * 1024.0), peak_on / (1024.0 * 1024.0),
+                    (static_cast<double>(peak_on) - static_cast<double>(peak_off)) / (1024.0 * 1024.0));
+        require(peak_on + 44u * 1024u * 1024u <= peak_off,
+                "4x1024 Cohort GDN prefill peak_on + 44 MiB must be <= peak_off");
+    }
+    std::cout << "  [PASS] GGUF FP32 GDN decode/multistep, Cohort GDN prefill_attention, qNaN isolation, and peak checks\n";
+}
+
 } // namespace
 
 int main() {
@@ -530,7 +782,8 @@ int main() {
         test_gpu_special_value_isolation(gw, rotary);
         test_gpu_dual_entries_and_prewarm(gw, rotary);
         test_gpu_peak_memory(gw, rotary);
-        std::cout << "All GPU batched full-attention mechanical checks passed\n";
+        test_gpu_gdn_cohort_and_gguf_fp32(rotary);
+        std::cout << "All GPU batched full-attention and GDN mechanical checks passed\n";
     }
     return 0;
 }

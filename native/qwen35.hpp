@@ -836,6 +836,8 @@ inline bool full_gate_lanes_available() {
 
 inline void prewarm_full_gate_lanes() {
     (void)full_gate_lanes_available();
+    (void)gdn_out_norm::prewarm_lanes(true, mx::bfloat16, mx::bfloat16);
+    (void)gdn_out_norm::prewarm_lanes(true, mx::bfloat16, mx::float32);
 }
 
 inline Array full_gate_output_lanes(std::span<const Array> att_lanes, const Array& qg_rows,
@@ -1160,12 +1162,12 @@ inline Array dense_delta_state(const Weights& weights, const std::string& prefix
     const auto& rate_log = weights.get(prefix + ".A_log");
     const bool decay_beta_ok = attention_detail::gdn_decay_beta_enabled() &&
         a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
-        dt_bias.dtype() == mx::bfloat16 &&
+        (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
         (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
         a.ndim() == 2 && b.shape() == a.shape() &&
         dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
         value_heads > 0 && value_heads <= 1024 &&
-        attention_detail::gdn_decay_beta_qualified(rate_log.dtype());
+        attention_detail::gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
     auto decay_beta = decay_beta_ok
         ? attention_detail::gdn_decay_beta_fused(a, b, dt_bias, rate_log)
         : attention_detail::gdn_decay_beta_stock(a, b, dt_bias, rate_log);
@@ -1328,6 +1330,84 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
     states.reserve(lanes.size());
     if (linear) {
         const auto projected = attention_detail::delta_inputs(weights, name, input);
+        const auto& norm_w = weights.get(name + ".norm.weight");
+        const int value_heads = projected.z.shape(1) / gdn::dim;
+        const int channels = projected.qkv.shape(1);
+        bool can_batch_gdn = lanes.size() >= 2 &&
+            lanes.size() <= static_cast<size_t>(gdn_out_norm::max_lanes) &&
+            gdn_out_norm::lanes_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            projected.qkv.dtype() == mx::bfloat16 && projected.z.dtype() == mx::bfloat16 &&
+            (norm_w.dtype() == mx::bfloat16 || norm_w.dtype() == mx::float32) &&
+            norm_w.shape() == mx::Shape{gdn::dim} &&
+            value_heads > 0 &&
+            gdn_out_norm::lanes_qualified(true, projected.z.dtype(), norm_w.dtype());
+        int total_rows = 0;
+        if (can_batch_gdn) {
+            for (const auto& lane : lanes) {
+                const int rows = lane.positions.shape(0);
+                if (rows <= 0) {
+                    can_batch_gdn = false;
+                    break;
+                }
+                total_rows += rows;
+            }
+            if (total_rows != projected.qkv.shape(0)) {
+                can_batch_gdn = false;
+            }
+        }
+        if (can_batch_gdn) {
+            const auto& conv_weight = weights.get(name + ".conv1d.weight");
+            const auto& dt_bias = weights.get(name + ".dt_bias");
+            const auto& rate_log = weights.get(name + ".A_log");
+            const bool decay_beta_ok = attention_detail::gdn_decay_beta_enabled() &&
+                projected.a.dtype() == mx::bfloat16 && projected.b.dtype() == mx::bfloat16 &&
+                (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
+                (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
+                projected.a.ndim() == 2 && projected.b.shape() == projected.a.shape() &&
+                dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
+                value_heads > 0 && value_heads <= 1024 &&
+                attention_detail::gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
+            auto decay_beta_all = decay_beta_ok
+                ? attention_detail::gdn_decay_beta_fused(projected.a, projected.b, dt_bias, rate_log)
+                : attention_detail::gdn_decay_beta_stock(projected.a, projected.b, dt_bias, rate_log);
+            std::vector<Array> y_lanes;
+            y_lanes.reserve(lanes.size());
+            std::vector<Array> own_tails;
+            for (const auto& lane : lanes) {
+                const int rows = lane.positions.shape(0);
+                auto& cache = lane.cache->delta;
+                auto qkv_lane = mx::slice(projected.qkv, {offset, 0}, {offset + rows, channels});
+                auto history = cache.conv_tail
+                    ? *cache.conv_tail
+                    : mx::zeros({gdn::tail, channels}, qkv_lane.dtype());
+                const bool own_tail = rows > 1 && attention_detail::own_prefill_tails();
+                auto [q, k, v, next_tail] = own_tail &&
+                        gdn::prefill_prework_enabled() &&
+                        gdn::dense_available() &&
+                        gdn::prefill_prework_eligible(qkv_lane, history, conv_weight)
+                    ? gdn::prefill_prework<true>(qkv_lane, history, conv_weight, attention_detail::eps)
+                    : attention_detail::delta_prework_stock(
+                          qkv_lane, history, conv_weight, attention_detail::DeltaVariant::DenseQwen, own_tail);
+                auto decay_lane = mx::slice(decay_beta_all[0], {0, offset, 0}, {1, offset + rows, value_heads});
+                auto beta_lane = mx::slice(decay_beta_all[1], {0, offset, 0}, {1, offset + rows, value_heads});
+                auto result = attention_detail::delta_scan(
+                    q, k, v, decay_lane, beta_lane,
+                    cache.recurrent, rows >= 64 && gdn::tb12_enabled());
+                y_lanes.push_back(std::move(result[0]));
+                cache.conv_tail = std::move(next_tail);
+                cache.recurrent = std::move(result[1]);
+                if (own_tail) {
+                    own_tails.push_back(*cache.conv_tail);
+                }
+                offset += rows;
+            }
+            auto flat = gdn_out_norm::run_lanes(y_lanes, projected.z, norm_w, attention_detail::eps, true);
+            if (!own_tails.empty()) {
+                flat = mx::depends({flat}, own_tails)[0];
+            }
+            return weights.linear(flat, name + ".out_proj");
+        }
         for (const auto& lane : lanes) {
             const int rows = lane.positions.shape(0);
             states.push_back(dense_delta_state(

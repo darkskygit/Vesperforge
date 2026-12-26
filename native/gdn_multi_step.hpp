@@ -181,10 +181,16 @@ inline constexpr auto decode = R"metal(
             const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
             tg_beta[0] = T((bv < T(0)) ? by : 1 - by);
 
-            const T apd = T(float(a_in[step_head]) + float(dt_bias[hv]));
-            const T sp = omlx_softplus(apd);
+            float sp_f;
+            if constexpr (DT_F32) {
+                const float apd = float(a_in[step_head]) + float(dt_bias[hv]);
+                sp_f = omlx_softplus_f32(apd);
+            } else {
+                const T apd = T(float(a_in[step_head]) + float(dt_bias[hv]));
+                sp_f = float(omlx_softplus(apd));
+            }
             float ea = metal::precise::exp(float(A_log[hv]));
-            const float gt_val = metal::precise::exp(-(ea * float(sp)));
+            const float gt_val = metal::precise::exp(-(ea * sp_f));
             tg_g[0] = gt_val;
 #ifdef VF_GDN_MULTISTEP_REPLAY
             if (step + 1 < n_steps) {
@@ -274,15 +280,17 @@ inline constexpr auto decode = R"metal(
             sumsq = simd_sum(sumsq);
             float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
             for (uint i = 0; i < 4; ++i) {
-                const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
+                const float norm_f = W_F32
+                    ? (float(norm_w[lane * 4 + i]) * (xs[i] * inv))
+                    : float(T(norm_w[lane * 4 + i]) * T(xs[i] * inv));
                 float zv = float(z[base + i]);
                 float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
                 float sig = zv < 0.0f ? sy : 1.0f - sy;
                 if constexpr (DenseVariant) {
                     const float gate = zv * sig;
-                    out[base + i] = T(float(normed) * gate);
+                    out[base + i] = T(norm_f * gate);
                 } else {
-                    out[base + i] = T(float(normed) * sig);
+                    out[base + i] = T(norm_f * sig);
                 }
             }
         }
@@ -528,8 +536,13 @@ inline bool eligible(const Array& qkv, const Array& z, const Array& b, const Arr
     }
     if (z.dtype() != dtype || b.dtype() != dtype || a.dtype() != dtype ||
         conv_states.dtype() != dtype || conv_weight.dtype() != dtype ||
-        step_bias.dtype() != dtype || norm.dtype() != dtype ||
+        (step_bias.dtype() != dtype && step_bias.dtype() != mx::float32) ||
+        (norm.dtype() != dtype && norm.dtype() != mx::float32) ||
         (rate_log.dtype() != dtype && rate_log.dtype() != mx::float32)) {
+        return false;
+    }
+    if ((step_bias.dtype() == mx::float32 || norm.dtype() == mx::float32) &&
+        !gdn::fp32_params_qualified(dense_variant, dtype, step_bias.dtype(), norm.dtype())) {
         return false;
     }
     return !dense_variant || gdn::dense_available();
@@ -590,7 +603,9 @@ inline Result dispatch(const Array& qkv, const Array& z, const Array& b, const A
 
     const std::tuple<int, int, int> grid{32, gdn::dim / 8, lanes * hv};
     const std::tuple<int, int, int> group{32, gdn::dim / 8, 1};
-    const auto tmpl = geometry(dtype, DenseVariant, hv);
+    auto tmpl = geometry(dtype, DenseVariant, hv);
+    tmpl.emplace_back("DT_F32", step_bias.dtype() == mx::float32);
+    tmpl.emplace_back("W_F32", norm.dtype() == mx::float32);
 
     ++calls;
     if constexpr (SaveReplay) {
@@ -846,8 +861,11 @@ inline SplitResult dispatch_split(const Array& qkv, const Array& z, const Array&
         dtypes.push_back(mx::float32);
     }
     ++calls;
+    auto tmpl = geometry(dtype, DenseVariant, hv);
+    tmpl.emplace_back("DT_F32", step_bias.dtype() == mx::float32);
+    tmpl.emplace_back("W_F32", norm.dtype() == mx::float32);
     auto outs = kernel(inputs, shapes, dtypes, {32, gdn::dim / 8, lanes * hv},
-                       {32, gdn::dim / 8, 1}, geometry(dtype, DenseVariant, hv), std::nullopt,
+                       {32, gdn::dim / 8, 1}, std::move(tmpl), std::nullopt,
                        false, stream);
     SplitResult result{{outs.begin(), outs.begin() + lanes},
                        {outs.begin() + lanes, outs.begin() + 2 * lanes},
@@ -944,60 +962,76 @@ inline void prewarm(int hv, bool dense_variant,
     auto conv_states = mx::zeros({1, gdn::tail, c}, dtype, stream);
     auto conv_weight = mx::zeros({c, gdn::conv_width, 1}, dtype, stream);
     auto rate_log = mx::zeros({hv}, rate_dtype, stream);
-    auto step_bias = mx::zeros({hv}, dtype, stream);
     auto states = mx::zeros({1, hv, gdn::dim, gdn::dim}, mx::float32, stream);
-    auto norm = mx::ones({gdn::dim}, dtype, stream);
 
     auto qkv1 = mx::zeros({1, c}, dtype, stream);
     auto z1 = mx::zeros({1, hv * gdn::dim}, dtype, stream);
     auto b1 = mx::zeros({1, hv}, dtype, stream);
     auto a1 = mx::zeros({1, hv}, dtype, stream);
-    auto r1 = decode(qkv1, z1, b1, a1, conv_states, conv_weight, rate_log, step_bias,
-                     states, norm, 1e-6f, 1, 1, dense_variant, false, stream);
-
     auto qkv2 = mx::zeros({2, c}, dtype, stream);
     auto z2 = mx::zeros({2, hv * gdn::dim}, dtype, stream);
     auto b2 = mx::zeros({2, hv}, dtype, stream);
     auto a2 = mx::zeros({2, hv}, dtype, stream);
-    auto r2 = decode(qkv2, z2, b2, a2, conv_states, conv_weight, rate_log, step_bias,
-                     states, norm, 1e-6f, 1, 2, dense_variant, true, stream);
-
-    std::vector<Array> to_eval{r1.conv_out, r1.state_out, r1.out,
-                               r2.conv_out, r2.state_out, r2.out};
-    // The plain one-row step of a lane that has no room for a verification pair.
-    const auto one_row = [&]<bool Dense>() {
-        return gdn::decode<Dense>(qkv1, z1, b1, a1, mx::zeros({gdn::tail, c}, dtype, stream), conv_weight,
-                                  rate_log, step_bias, states, norm, 1e-6f, stream);
-    };
-    const auto single = dense_variant ? one_row.template operator()<true>()
-                                      : one_row.template operator()<false>();
-    to_eval.insert(to_eval.end(), single.begin(), single.end());
-    // Split-lane pipelines for 2..4 sessions, with and without replay records.
     const auto conv_tail = mx::zeros({gdn::tail, c}, dtype, stream);
     const auto state_one = mx::zeros(gdn::recurrent_shape(hv), mx::float32, stream);
-    for (int lanes = 2; lanes <= max_split_lanes; ++lanes) {
-        const std::vector<Array> tails(lanes, conv_tail);
-        const std::vector<Array> lane_states(lanes, state_one);
-        for (const int steps : {1, 2}) {
-            const int rows = lanes * steps;
-            auto split = decode_split(
-                mx::zeros({rows, c}, dtype, stream), mx::zeros({rows, hv * gdn::dim}, dtype, stream),
-                mx::zeros({rows, hv}, dtype, stream), mx::zeros({rows, hv}, dtype, stream),
-                tails, conv_weight, rate_log, step_bias, lane_states, norm, 1e-6f, steps,
-                dense_variant, steps > 1, stream);
-            to_eval.push_back(split.out);
-            to_eval.insert(to_eval.end(), split.state_out.begin(), split.state_out.end());
-            to_eval.insert(to_eval.end(), split.conv_out.begin(), split.conv_out.end());
-            if (split.replay) {
-                to_eval.push_back(split.replay->k);
-                to_eval.push_back(split.replay->gd);
+
+    std::vector<std::pair<mx::Dtype, mx::Dtype>> param_combos{{dtype, dtype}};
+    if (rate_dtype == mx::float32 && dtype == mx::bfloat16 && gdn::fp32_params_enabled()) {
+        param_combos.emplace_back(mx::float32, mx::float32);
+        param_combos.emplace_back(mx::float32, dtype);
+    }
+
+    std::vector<Array> to_eval;
+    bool warmed_replay = false;
+    for (const auto& [sb_dtype, norm_dtype] : param_combos) {
+        if ((sb_dtype == mx::float32 || norm_dtype == mx::float32) &&
+            !gdn::fp32_params_qualified(dense_variant, dtype, sb_dtype, norm_dtype)) {
+            continue;
+        }
+        auto step_bias = mx::zeros({hv}, sb_dtype, stream);
+        auto norm = mx::ones({gdn::dim}, norm_dtype, stream);
+        auto r1 = decode(qkv1, z1, b1, a1, conv_states, conv_weight, rate_log, step_bias,
+                         states, norm, 1e-6f, 1, 1, dense_variant, false, stream);
+        auto r2 = decode(qkv2, z2, b2, a2, conv_states, conv_weight, rate_log, step_bias,
+                         states, norm, 1e-6f, 1, 2, dense_variant, true, stream);
+        to_eval.insert(to_eval.end(), {r1.conv_out, r1.state_out, r1.out,
+                                       r2.conv_out, r2.state_out, r2.out});
+        // The plain one-row step of a lane that has no room for a verification pair.
+        const auto one_row = [&]<bool Dense>() {
+            return gdn::decode<Dense>(qkv1, z1, b1, a1, conv_tail, conv_weight,
+                                      rate_log, step_bias, states, norm, 1e-6f, stream);
+        };
+        const auto single = dense_variant ? one_row.template operator()<true>()
+                                          : one_row.template operator()<false>();
+        to_eval.insert(to_eval.end(), single.begin(), single.end());
+        // Split-lane pipelines for 2..4 sessions, with and without replay records.
+        for (int lanes = 2; lanes <= max_split_lanes; ++lanes) {
+            const std::vector<Array> tails(lanes, conv_tail);
+            const std::vector<Array> lane_states(lanes, state_one);
+            for (const int steps : {1, 2}) {
+                const int rows = lanes * steps;
+                auto split = decode_split(
+                    mx::zeros({rows, c}, dtype, stream), mx::zeros({rows, hv * gdn::dim}, dtype, stream),
+                    mx::zeros({rows, hv}, dtype, stream), mx::zeros({rows, hv}, dtype, stream),
+                    tails, conv_weight, rate_log, step_bias, lane_states, norm, 1e-6f, steps,
+                    dense_variant, steps > 1, stream);
+                to_eval.push_back(split.out);
+                to_eval.insert(to_eval.end(), split.state_out.begin(), split.state_out.end());
+                to_eval.insert(to_eval.end(), split.conv_out.begin(), split.conv_out.end());
+                if (split.replay) {
+                    to_eval.push_back(split.replay->k);
+                    to_eval.push_back(split.replay->gd);
+                }
             }
         }
-    }
-    if (r2.replay) {
-        to_eval.push_back(r2.replay->k);
-        to_eval.push_back(r2.replay->gd);
-        to_eval.push_back(r2.lane_state_checkpoint(0, 0));
+        if (r2.replay) {
+            to_eval.push_back(r2.replay->k);
+            to_eval.push_back(r2.replay->gd);
+            if (!warmed_replay) {
+                to_eval.push_back(r2.lane_state_checkpoint(0, 0));
+                warmed_replay = true;
+            }
+        }
     }
     mx::eval(std::move(to_eval));
 }

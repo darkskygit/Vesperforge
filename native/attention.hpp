@@ -1326,12 +1326,13 @@ inline gdn::Prework delta_prework_stock(const Array& qkv, const Array& history,
     return {std::move(q), std::move(k), std::move(v), std::move(next_tail)};
 }
 
+inline std::atomic<uint64_t> gdn_decay_beta_calls{0};
+
+// Set VESPERFORGE_GDN_DECAY_BETA=0 to select the stock GDN decay and beta path.
 inline bool gdn_decay_beta_enabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("VESPERFORGE_GDN_DECAY_BETA");
-        return !value || std::string_view(value) != "0";
-    }();
-    return enabled && mx::default_device() == mx::Device::gpu;
+    const auto* value = std::getenv("VESPERFORGE_GDN_DECAY_BETA");
+    return (!value || std::string_view(value) != "0") &&
+           mx::default_device() == mx::Device::gpu;
 }
 
 inline std::vector<Array> gdn_decay_beta_stock(const Array& a, const Array& b,
@@ -1349,28 +1350,45 @@ inline std::vector<Array> gdn_decay_beta_stock(const Array& a, const Array& b,
 
 inline std::vector<Array> gdn_decay_beta_fused(const Array& a, const Array& b,
                                                const Array& dt_bias, const Array& rate_log,
-                                               mx::StreamOrDevice stream = {}) {
+                                               mx::StreamOrDevice stream = {},
+                                               bool record_call = true) {
     static const auto kernel = vf::metal_kernel(
         "vf_gdn_decay_beta", {"a", "b", "dt_bias", "A_log"}, {"decay", "beta"}, R"metal(
         #pragma clang fp contract(off)
         const uint head = thread_position_in_grid.x;
         const uint row = thread_position_in_grid.y;
         if (row >= uint(Rows)) return;
-        const uint idx = row * uint(HV) + head;
-        const T step = T(float(a[idx]) + float(dt_bias[head]));
-        const T neg_abs = -metal::abs(step);
-        const T positive = metal::max(step, T(0));
-        const T exp_term = T(metal::precise::exp(float(neg_abs)));
-        const float xp1 = 1.0f + float(exp_term);
-        float log_val = float(exp_term);
-        if (xp1 == metal::numeric_limits<float>::max()) {
-            log_val = metal::numeric_limits<float>::max();
-        } else if (xp1 != 1.0f) {
-            log_val = float(exp_term) * (metal::log(xp1) / (xp1 - 1.0f));
+        const size_t idx = size_t(row) * size_t(HV) + size_t(head);
+        float softplus_f;
+        if constexpr (DT_F32) {
+            const float step = float(a[idx]) + float(dt_bias[head]);
+            const float neg_abs = -metal::abs(step);
+            const float positive = metal::max(step, 0.0f);
+            const float exp_term = metal::precise::exp(neg_abs);
+            const float xp1 = 1.0f + exp_term;
+            float log_val = exp_term;
+            if (xp1 == metal::numeric_limits<float>::max()) {
+                log_val = metal::numeric_limits<float>::max();
+            } else if (xp1 != 1.0f) {
+                log_val = exp_term * (metal::precise::log(xp1) / (xp1 - 1.0f));
+            }
+            softplus_f = positive + log_val;
+        } else {
+            const T step = T(float(a[idx]) + float(dt_bias[head]));
+            const T neg_abs = -metal::abs(step);
+            const T positive = metal::max(step, T(0));
+            const T exp_term = T(metal::precise::exp(float(neg_abs)));
+            const float xp1 = 1.0f + float(exp_term);
+            float log_val = float(exp_term);
+            if (xp1 == metal::numeric_limits<float>::max()) {
+                log_val = metal::numeric_limits<float>::max();
+            } else if (xp1 != 1.0f) {
+                log_val = float(exp_term) * (metal::log(xp1) / (xp1 - 1.0f));
+            }
+            softplus_f = float(T(float(positive) + float(T(log_val))));
         }
-        const T softplus = T(float(positive) + float(T(log_val)));
         const float rate = metal::precise::exp(float(A_log[head]));
-        decay[idx] = metal::precise::exp(-(rate * float(softplus)));
+        decay[idx] = metal::precise::exp(-(rate * softplus_f));
         const T bv = b[idx];
         const auto by = T(1) / (T(1) + metal::precise::exp(metal::abs(bv)));
         beta[idx] = (bv < T(0)) ? by : (T(1) - by);
@@ -1379,15 +1397,30 @@ inline std::vector<Array> gdn_decay_beta_fused(const Array& a, const Array& b,
     const int hv = a.shape(1);
     const int rpt = rows >= 8 ? (hv <= 32 ? 8 : 4) : 1;
     const int grid_rows = ((rows + rpt - 1) / rpt) * rpt;
+    const bool dt_f32 = dt_bias.dtype() == mx::float32;
+    if (record_call) {
+        gdn_decay_beta_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     return kernel({a, b, dt_bias, rate_log}, {{1, rows, hv}, {1, rows, hv}},
                   {mx::float32, b.dtype()}, {hv, grid_rows, 1}, {hv, rpt, 1},
-                  {{"T", a.dtype()}, {"A", rate_log.dtype()}, {"HV", hv}, {"Rows", rows}},
+                  {{"T", a.dtype()}, {"A", rate_log.dtype()}, {"DT_F32", dt_f32},
+                   {"HV", hv}, {"Rows", rows}},
                   std::nullopt, false, stream);
 }
 
-inline bool gdn_decay_beta_probe(bool rate_f32) {
+inline bool gdn_decay_beta_probe(bool rate_f32, bool dt_f32) {
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
     try {
         const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
         constexpr int rows = 16;
         constexpr int hv = 48;
         const auto a = mx::astype(
@@ -1398,11 +1431,11 @@ inline bool gdn_decay_beta_probe(bool rate_f32) {
             mx::bfloat16, stream);
         const auto dt_bias = mx::astype(
             mx::random::normal({hv}, mx::float32, 0.0f, 1.0f, mx::random::key(8103u), stream),
-            mx::bfloat16, stream);
+            dt_f32 ? mx::float32 : mx::bfloat16, stream);
         const auto rate_log = mx::astype(
             mx::random::normal({hv}, mx::float32, 0.0f, 0.5f, mx::random::key(8104u), stream),
             rate_f32 ? mx::float32 : mx::bfloat16, stream);
-        const auto actual = gdn_decay_beta_fused(a, b, dt_bias, rate_log, stream);
+        const auto actual = gdn_decay_beta_fused(a, b, dt_bias, rate_log, stream, false);
         const auto expected = gdn_decay_beta_stock(a, b, dt_bias, rate_log, stream);
         const auto ok_decay = mx::array_equal(mx::view(actual[0], mx::uint32, stream),
                                               mx::view(expected[0], mx::uint32, stream), false, stream);
@@ -1415,16 +1448,23 @@ inline bool gdn_decay_beta_probe(bool rate_f32) {
     }
 }
 
-inline bool gdn_decay_beta_qualified(mx::Dtype rate_dtype) {
-    if (rate_dtype == mx::float32) {
-        static const bool ok = gdn_decay_beta_probe(true);
-        return ok;
+inline bool gdn_decay_beta_qualified(mx::Dtype rate_dtype, mx::Dtype dt_dtype = mx::bfloat16) {
+    if ((rate_dtype != mx::float32 && rate_dtype != mx::bfloat16) ||
+        (dt_dtype != mx::float32 && dt_dtype != mx::bfloat16)) {
+        return false;
     }
-    if (rate_dtype == mx::bfloat16) {
-        static const bool ok = gdn_decay_beta_probe(false);
-        return ok;
+    if (dt_dtype == mx::float32 && !gdn::fp32_params_enabled()) {
+        return false;
     }
-    return false;
+    const bool rate_f32 = rate_dtype == mx::float32;
+    const bool dt_f32 = dt_dtype == mx::float32;
+    const size_t slot = (rate_f32 ? 2u : 0u) + (dt_f32 ? 1u : 0u);
+    static std::array<std::once_flag, 4> flags{};
+    static std::array<bool, 4> matched{};
+    std::call_once(flags[slot], [&] {
+        matched[slot] = gdn_decay_beta_probe(rate_f32, dt_f32);
+    });
+    return matched[slot];
 }
 
 // Each sequence owns its convolution history and recurrent state.
@@ -1469,7 +1509,7 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
         const auto& norm = weights.get(prefix + ".norm.weight");
         const auto& rate_log = weights.get(prefix + ".A_log");
         const auto& step_bias = weights.get(prefix + ".dt_bias");
-        if (dtype == norm.dtype() && dtype == step_bias.dtype() &&
+        if (gdn::fp32_params_qualified(dense_variant, dtype, step_bias.dtype(), norm.dtype()) &&
             (dtype == rate_log.dtype() || rate_log.dtype() == mx::float32)) {
             auto result = dense_variant
                 ? gdn::decode<true>(qkv, z, b, a, history, conv_weight, rate_log, step_bias,
@@ -1495,12 +1535,12 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
     const auto& rate_log = weights.get(prefix + ".A_log");
     const bool decay_beta_ok = gdn_decay_beta_enabled() &&
         a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
-        dt_bias.dtype() == mx::bfloat16 &&
+        (dt_bias.dtype() == mx::bfloat16 || dt_bias.dtype() == mx::float32) &&
         (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
         a.ndim() == 2 && b.shape() == a.shape() &&
         dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
         value_heads > 0 && value_heads <= 1024 &&
-        gdn_decay_beta_qualified(rate_log.dtype());
+        gdn_decay_beta_qualified(rate_log.dtype(), dt_bias.dtype());
     auto decay_beta = decay_beta_ok
         ? gdn_decay_beta_fused(a, b, dt_bias, rate_log)
         : gdn_decay_beta_stock(a, b, dt_bias, rate_log);
@@ -1519,11 +1559,8 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
 
 // `VESPERFORGE_GDN_MULTISTEP=0` keeps one fused decode launch per row and lane.
 inline bool gdn_multistep_enabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("VESPERFORGE_GDN_MULTISTEP");
-        return !value || std::string_view(value) != "0";
-    }();
-    return enabled;
+    const auto* value = std::getenv("VESPERFORGE_GDN_MULTISTEP");
+    return !value || std::string_view(value) != "0";
 }
 
 // Decode `steps` consecutive rows for each of 1..4 sessions in one GDN launch. Input rows
@@ -1554,7 +1591,8 @@ inline std::optional<Array> delta_state_rows(
     const auto& step_bias = weights.get(prefix + ".dt_bias");
     if (!gdn::supported_value_heads(value_heads) || channels != gdn::channels_for(value_heads) ||
         dtype != conv_weight.dtype() || dtype != z_rows.dtype() || dtype != a.dtype() ||
-        dtype != b.dtype() || dtype != norm.dtype() || dtype != step_bias.dtype() ||
+        dtype != b.dtype() ||
+        !gdn::fp32_params_qualified(dense_variant, dtype, step_bias.dtype(), norm.dtype()) ||
         (dtype != rate_log.dtype() && rate_log.dtype() != mx::float32) ||
         (dense_variant && !gdn::dense_available())) {
         return std::nullopt;

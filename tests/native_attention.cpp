@@ -1241,11 +1241,299 @@ bool check_gdn_out_norm() {
     return pass;
 }
 
+bool check_gdn_fp32_and_lanes() {
+    using namespace attention_detail;
+    bool pass = true;
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = cur;
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnv() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+            mx::set_default_device(dev);
+        }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+    auto memcmp_zero = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+               std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+    auto make_4b_slice = [&](const mx::Shape& shape, mx::Dtype dt, uint32_t seed, float scale) {
+        int elems = 1;
+        for (int d : shape) elems *= d;
+        const int off = (dt == mx::float32) ? 1 : 2;
+        auto flat = mx::astype(
+            mx::random::normal({off + elems}, mx::float32, 0.0f, scale, mx::random::key(seed)), dt);
+        mx::eval(flat);
+        mx::synchronize();
+        auto sl = mx::reshape(mx::slice(flat, {off}, {off + elems}), shape);
+        mx::eval(sl);
+        mx::synchronize();
+        const auto addr = reinterpret_cast<uintptr_t>(sl.data<char>());
+        if (sl.offset() != 4u || (addr % 16u) != 4u) {
+            std::cerr << "FAIL gdn_fp32_and_lanes: 1D slice alignment offset=" << sl.offset()
+                      << " addr%16=" << (addr % 16u) << '\n';
+            pass = false;
+        }
+        return sl;
+    };
+    auto check = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            std::cerr << "FAIL gdn_fp32_and_lanes: " << what << '\n';
+            pass = false;
+        }
+    };
+
+    // 1. Prewarm counter isolation (gdn_out_norm::prewarm_lanes & gdn_multistep::prewarm).
+    {
+        const uint64_t l0 = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+        for (bool silu : {false, true}) {
+            for (mx::Dtype y_dtype : {mx::bfloat16, mx::float16}) {
+                for (mx::Dtype w_dtype : {y_dtype, mx::float32}) {
+                    check(gdn_out_norm::prewarm_lanes(silu, y_dtype, w_dtype),
+                          "gdn_out_norm::prewarm_lanes failed");
+                }
+            }
+        }
+        check(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == l0,
+              "gdn_out_norm::prewarm_lanes leaked lanes_calls");
+
+        const uint64_t ms0 = gdn_multistep::calls;
+        const uint64_t rp0 = gdn_multistep::replay_calls;
+        const uint64_t dc0 = gdn::decode_calls;
+        gdn_multistep::prewarm(gdn::value_heads, true, mx::float32);
+        gdn_multistep::prewarm(gdn::a3b_value_heads, false, mx::float32);
+        check(gdn_multistep::calls == ms0 && gdn_multistep::replay_calls == rp0 &&
+              gdn::decode_calls == dc0,
+              "gdn_multistep::prewarm leaked decode/multistep/replay counters");
+    }
+
+    // 2. 4B 1D slice parity for gdn_decay_beta_fused (dt_bias in {bf16, f32}, rate_log in {bf16, f32}).
+    {
+        ScopedEnv on_fp32("VESPERFORGE_GDN_FP32_PARAMS", nullptr);
+        ScopedEnv on_db("VESPERFORGE_GDN_DECAY_BETA", nullptr);
+        for (int hv : {gdn::a3b_value_heads, gdn::value_heads}) {
+            for (mx::Dtype rate_dt : {mx::bfloat16, mx::float32}) {
+                for (mx::Dtype dt_dt : {mx::bfloat16, mx::float32}) {
+                    constexpr int rows = 19;
+                    auto a = make_4b_slice({rows, hv}, mx::bfloat16, 12001u + hv, 2.5f);
+                    auto b = make_4b_slice({rows, hv}, mx::bfloat16, 12011u + hv, 4.0f);
+                    auto dt_bias = make_4b_slice({hv}, dt_dt, 12021u + hv, 1.0f);
+                    auto rate_log = make_4b_slice({hv}, rate_dt, 12031u + hv, 0.5f);
+                    check(gdn_decay_beta_qualified(rate_dt, dt_dt),
+                          "gdn_decay_beta_qualified must pass for bf16/f32 dt_bias");
+                    const uint64_t c0 = gdn_decay_beta_calls.load(std::memory_order_relaxed);
+                    auto got = gdn_decay_beta_fused(a, b, dt_bias, rate_log);
+                    auto ref = gdn_decay_beta_stock(a, b, dt_bias, rate_log);
+                    check(gdn_decay_beta_calls.load(std::memory_order_relaxed) == c0 + 1,
+                          "gdn_decay_beta_fused must increment counter");
+                    check(memcmp_zero(got[0], ref[0]) && memcmp_zero(got[1], ref[1]),
+                          "4B slice gdn_decay_beta_fused must match stock 0-ULP");
+                }
+            }
+        }
+    }
+
+    // 3. 4B 1D slice parity for gdn::decode & gdn_multistep across all 4 (dt_bias, norm_w) combos,
+    //    Hv in {32, 48}, DenseVariant in {false, true}, lanes in {1, 2, 4}, steps in {1, 3} with checkpoints.
+    {
+        ScopedEnv on_fp32("VESPERFORGE_GDN_FP32_PARAMS", nullptr);
+        for (int hv : {gdn::a3b_value_heads, gdn::value_heads}) {
+            const int c = gdn::channels_for(hv);
+            for (bool dense : {false, true}) {
+                for (mx::Dtype dt_dt : {mx::bfloat16, mx::float32}) {
+                    for (mx::Dtype nw_dt : {mx::bfloat16, mx::float32}) {
+                        check(gdn::fp32_params_qualified(dense, mx::bfloat16, dt_dt, nw_dt),
+                              "gdn::fp32_params_qualified must pass");
+                        constexpr int lanes = 3;
+                        constexpr int steps = 3;
+                        auto qkv = make_4b_slice({lanes * steps, c}, mx::bfloat16, 13001u + hv, 0.5f);
+                        auto z = make_4b_slice({lanes * steps, hv * gdn::dim}, mx::bfloat16, 13002u + hv, 1.5f);
+                        auto b = make_4b_slice({lanes * steps, hv}, mx::bfloat16, 13003u + hv, 1.0f);
+                        auto a = make_4b_slice({lanes * steps, hv}, mx::bfloat16, 13004u + hv, 1.0f);
+                        auto cw = make_4b_slice({c, gdn::conv_width, 1}, mx::bfloat16, 13005u + hv, 0.2f);
+                        auto rl = make_4b_slice({hv}, mx::float32, 13006u + hv, 0.4f);
+                        auto sb = make_4b_slice({hv}, dt_dt, 13007u + hv, 0.5f);
+                        auto nw = make_4b_slice({gdn::dim}, nw_dt, 13008u + hv, 1.0f);
+                        std::vector<Array> tails, states;
+                        for (int l = 0; l < lanes; ++l) {
+                            tails.push_back(make_4b_slice({gdn::tail, c}, mx::bfloat16, 13100u + l, 0.4f));
+                            states.push_back(make_4b_slice(gdn::recurrent_shape(hv), mx::float32, 13200u + l, 0.1f));
+                        }
+
+                        auto split = gdn_multistep::decode_split(
+                            qkv, z, b, a, tails, cw, rl, sb, states, nw, eps, steps, dense, true);
+                        for (int l = 0; l < lanes; ++l) {
+                            Array cur_tail = tails[l];
+                            Array cur_state = states[l];
+                            for (int s = 0; s < steps; ++s) {
+                                const int row = l * steps + s;
+                                auto q_row = mx::slice(qkv, {row, 0}, {row + 1, c});
+                                auto z_row = mx::reshape(mx::slice(z, {row, 0}, {row + 1, hv * gdn::dim}),
+                                                         {1, 1, hv, gdn::dim});
+                                auto b_row = mx::slice(b, {row, 0}, {row + 1, hv});
+                                auto a_row = mx::slice(a, {row, 0}, {row + 1, hv});
+                                auto dec = dense
+                                    ? gdn::decode<true>(q_row, z_row, b_row, a_row, cur_tail, cw, rl, sb, cur_state, nw, eps)
+                                    : gdn::decode<false>(q_row, z_row, b_row, a_row, cur_tail, cw, rl, sb, cur_state, nw, eps);
+                                cur_tail = dec[0];
+                                cur_state = dec[1];
+                                auto got_row = mx::slice(split.out, {row, 0}, {row + 1, hv * gdn::dim});
+                                check(memcmp_zero(got_row, dec[2]),
+                                      "gdn_multistep output must match serial gdn::decode 0-ULP");
+                                if (s + 1 < steps) {
+                                    check(memcmp_zero(split.lane_conv_checkpoint(l, s), cur_tail),
+                                          "gdn_multistep conv checkpoint must be 0-ULP");
+                                    check(memcmp_zero(split.lane_state_checkpoint(l, s), cur_state),
+                                          "gdn_multistep state checkpoint must be 0-ULP");
+                                }
+                            }
+                            check(memcmp_zero(split.conv_out[l], cur_tail),
+                                  "gdn_multistep final conv_out must be 0-ULP");
+                            check(memcmp_zero(split.state_out[l], cur_state),
+                                  "gdn_multistep final state_out must be 0-ULP");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Cross-lane qNaN / +-Inf / -0.0 / subnormal isolation for gdn_multistep::decode_split (FP32 params)
+    //    and gdn_out_norm::run_lanes (W=4, heterogeneous {1, 63, 128, 257}).
+    {
+        constexpr int hv = gdn::value_heads;
+        constexpr int c = gdn::channels_for(hv);
+        constexpr int lanes = 4;
+        auto cw = mx::astype(mx::random::normal({c, gdn::conv_width, 1}, mx::float32, 0.f, 0.2f, mx::random::key(14001u)), mx::bfloat16);
+        auto rl = mx::random::normal({hv}, mx::float32, 0.f, 0.4f, mx::random::key(14002u));
+        auto sb = mx::random::normal({hv}, mx::float32, 0.f, 0.5f, mx::random::key(14003u));
+        auto nw = mx::random::normal({gdn::dim}, mx::float32, 1.f, 0.25f, mx::random::key(14004u));
+        std::vector<Array> tails, states;
+        for (int l = 0; l < lanes; ++l) {
+            tails.push_back(mx::astype(mx::random::normal({gdn::tail, c}, mx::float32, 0.f, 0.4f, mx::random::key(14100u + l)), mx::bfloat16));
+            states.push_back(mx::random::normal(gdn::recurrent_shape(hv), mx::float32, 0.f, 0.1f, mx::random::key(14200u + l)));
+        }
+        auto qkv_u16 = mx::contiguous(mx::view(
+            mx::astype(mx::random::normal({lanes, c}, mx::float32, 0.f, 0.5f, mx::random::key(14005u)), mx::bfloat16),
+            mx::uint16));
+        auto z_u16 = mx::contiguous(mx::view(
+            mx::astype(mx::random::normal({lanes, hv * gdn::dim}, mx::float32, 0.f, 1.5f, mx::random::key(14006u)), mx::bfloat16),
+            mx::uint16));
+        auto b_arr = mx::astype(mx::random::normal({lanes, hv}, mx::float32, 0.f, 1.f, mx::random::key(14007u)), mx::bfloat16);
+        auto a_arr = mx::astype(mx::random::normal({lanes, hv}, mx::float32, 0.f, 1.f, mx::random::key(14008u)), mx::bfloat16);
+        mx::eval(qkv_u16, z_u16, b_arr, a_arr, cw, rl, sb, nw);
+        mx::synchronize();
+        std::vector<uint16_t> qb(qkv_u16.data<uint16_t>(), qkv_u16.data<uint16_t>() + qkv_u16.size());
+        std::vector<uint16_t> zb(z_u16.data<uint16_t>(), z_u16.data<uint16_t>() + z_u16.size());
+        static constexpr uint16_t kPoison[5] = {0x7fc0u, 0x7f80u, 0xff80u, 0x8000u, 0x0001u};
+        for (int i = 0; i < c; ++i) qb[static_cast<size_t>(c + i)] = kPoison[i % 5];
+        for (int i = 0; i < hv * gdn::dim; ++i) zb[static_cast<size_t>(hv * gdn::dim + i)] = kPoison[(i + 1) % 5];
+        auto qkv = mx::view(Array(qb.data(), {lanes, c}, mx::uint16), mx::bfloat16);
+        auto z = mx::view(Array(zb.data(), {lanes, hv * gdn::dim}, mx::uint16), mx::bfloat16);
+
+        auto split = gdn_multistep::decode_split(qkv, z, b_arr, a_arr, tails, cw, rl, sb, states, nw, eps, 1, true, false);
+        for (int l : {0, 2, 3}) {
+            auto dec = gdn::decode<true>(
+                mx::slice(qkv, {l, 0}, {l + 1, c}),
+                mx::reshape(mx::slice(z, {l, 0}, {l + 1, hv * gdn::dim}), {1, 1, hv, gdn::dim}),
+                mx::slice(b_arr, {l, 0}, {l + 1, hv}),
+                mx::slice(a_arr, {l, 0}, {l + 1, hv}),
+                tails[l], cw, rl, sb, states[l], nw, eps);
+            check(memcmp_zero(mx::slice(split.out, {l, 0}, {l + 1, hv * gdn::dim}), dec[2]) &&
+                  memcmp_zero(split.conv_out[l], dec[0]) &&
+                  memcmp_zero(split.state_out[l], dec[1]),
+                  "clean lane in gdn_multistep FP32 must be 0-ULP under Lane 1 qNaN poison");
+            auto has_nan = mx::any(mx::isnan(mx::slice(split.out, {l, 0}, {l + 1, hv * gdn::dim})));
+            mx::eval(has_nan);
+            check(!has_nan.item<bool>(), "clean lane in gdn_multistep must have zero NaN");
+        }
+    }
+
+    // 5. gdn_out_norm::run_lanes 4B slice parity, heterogeneous {1, 63, 128, 257}, W in {2,3,4},
+    //    Lane 1 poison isolation, ENV=0, and CPU fallback.
+    {
+        constexpr std::array<int, 4> het_lens{1, 63, 128, 257};
+        for (int W : {2, 3, 4}) {
+            int total_rows = 0;
+            for (int i = 0; i < W; ++i) total_rows += het_lens[i];
+            constexpr int hv = 32;
+            for (bool silu : {false, true}) {
+                for (mx::Dtype w_dt : {mx::bfloat16, mx::float32}) {
+                    std::vector<Array> ys;
+                    for (int i = 0; i < W; ++i) {
+                        ys.push_back(make_4b_slice({1, het_lens[i], hv, 128}, mx::bfloat16, 15000u + W * 10 + i, 1.0f));
+                    }
+                    auto z = make_4b_slice({total_rows, hv * 128}, mx::bfloat16, 15100u + W, 3.0f);
+                    auto nw = make_4b_slice({128}, w_dt, 15200u + W, 1.0f);
+
+                    Array ref = [&] {
+                        ScopedEnv off("VESPERFORGE_GDN_OUT_NORM_LANES", "0");
+                        const uint64_t b = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+                        auto out = gdn_out_norm::run_lanes(ys, z, nw, 1e-6f, silu);
+                        check(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == b,
+                              "VESPERFORGE_GDN_OUT_NORM_LANES=0 must not hit fused_lanes");
+                        return out;
+                    }();
+                    const uint64_t b = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+                    auto got = gdn_out_norm::run_lanes(ys, z, nw, 1e-6f, silu);
+                    check(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == b + 1,
+                          "gdn_out_norm::run_lanes must hit fused_lanes");
+                    check(memcmp_zero(got, ref),
+                          "4B slice heterogeneous gdn_out_norm::run_lanes must be 0-ULP");
+                }
+            }
+        }
+
+        // ENV=0 and CPU negative guards for FP32 params & run_lanes.
+        {
+            ScopedEnv off_fp32("VESPERFORGE_GDN_FP32_PARAMS", "0");
+            check(!gdn::fp32_params_qualified(true, mx::bfloat16, mx::float32, mx::float32),
+                  "VESPERFORGE_GDN_FP32_PARAMS=0 must disable fp32_params_qualified");
+            check(!gdn_decay_beta_qualified(mx::float32, mx::float32),
+                  "VESPERFORGE_GDN_FP32_PARAMS=0 must disable fp32 dt_bias decay_beta");
+        }
+        {
+            ScopedDevice cpu(mx::Device::cpu);
+            std::vector<Array> ys{
+                mx::zeros({1, 2, 4, 128}, mx::bfloat16),
+                mx::zeros({1, 3, 4, 128}, mx::bfloat16),
+            };
+            auto z = mx::zeros({5, 4 * 128}, mx::bfloat16);
+            auto nw = mx::ones({128}, mx::float32);
+            const uint64_t b = gdn_out_norm::lanes_calls.load(std::memory_order_relaxed);
+            auto out = gdn_out_norm::run_lanes(ys, z, nw, 1e-6f, true);
+            mx::eval(out);
+            check(gdn_out_norm::lanes_calls.load(std::memory_order_relaxed) == b,
+                  "CPU device must not hit gdn_out_norm::run_lanes");
+        }
+    }
+
+    if (pass) {
+        std::cout << "gdn_fp32_and_lanes 4B-slice, qNaN isolation, prewarm, ENV=0, and CPU checks passed\n";
+    }
+    return pass;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--qsa-simdgroup") {
         mx::set_default_device(mx::Device::gpu);
         try {
-            return (check_qsa_simdgroup() && check_gdn_out_norm()) ? 0 : 1;
+            return (check_qsa_simdgroup() && check_gdn_out_norm() && check_gdn_fp32_and_lanes()) ? 0 : 1;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

@@ -56,6 +56,20 @@ inline constexpr auto decode_header = R"metal(
         }
     }
 
+    inline float omlx_softplus_f32(float x) {
+        const float neg_abs = -metal::abs(x);
+        const float positive = metal::max(x, 0.0f);
+        const float exp_term = metal::precise::exp(neg_abs);
+        const float xp1 = 1.0f + exp_term;
+        if (xp1 == metal::numeric_limits<float>::max()) {
+            return positive + metal::numeric_limits<float>::max();
+        }
+        if (xp1 == 1.0f) {
+            return positive + exp_term;
+        }
+        return positive + exp_term * (metal::precise::log(xp1) / (xp1 - 1.0f));
+    }
+
     template <typename T>
     inline float omlx_l2_row_sum(T partial) {
         if constexpr (metal::is_same_v<T, half>) {
@@ -381,10 +395,16 @@ inline constexpr auto decode = R"metal(
         const auto by = 1 / (1 + metal::precise::exp(metal::abs(bv)));
         tg_beta[0] = T((bv < T(0)) ? by : 1 - by);
 
-        const T apd = T(float(a_in[head]) + float(dt_bias[head]));
-        const T sp = omlx_softplus(apd);
+        float sp_f;
+        if constexpr (DT_F32) {
+            const float apd = float(a_in[head]) + float(dt_bias[head]);
+            sp_f = omlx_softplus_f32(apd);
+        } else {
+            const T apd = T(float(a_in[head]) + float(dt_bias[head]));
+            sp_f = float(omlx_softplus(apd));
+        }
         float ea = metal::precise::exp(float(A_log[head]));
-        tg_g[0] = metal::precise::exp(-(ea * float(sp)));
+        tg_g[0] = metal::precise::exp(-(ea * sp_f));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -448,15 +468,17 @@ inline constexpr auto decode = R"metal(
         sumsq = simd_sum(sumsq);
         float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
         for (uint i = 0; i < 4; ++i) {
-            const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
+            const float norm_f = W_F32
+                ? (float(norm_w[lane * 4 + i]) * (xs[i] * inv))
+                : float(T(norm_w[lane * 4 + i]) * T(xs[i] * inv));
             float zv = float(z[base + i]);
             float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zv)));
             float sig = zv < 0.0f ? sy : 1.0f - sy;
             if constexpr (DenseVariant) {
                 const float gate = zv * sig;
-                out[base + i] = T(float(normed) * gate);
+                out[base + i] = T(norm_f * gate);
             } else {
-                out[base + i] = T(float(normed) * sig);
+                out[base + i] = T(norm_f * sig);
             }
         }
     }

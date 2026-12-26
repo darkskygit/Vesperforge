@@ -7,10 +7,12 @@
 #include "vendor/omlx_gdn/decode_source.hpp"
 #include "vendor/omlx_gdn/tb12_source.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -240,6 +242,12 @@ inline PreworkDiagnostics diagnose_prefill_prework(const Array& qkv, const Array
             std::move(out[4]), std::move(out[5])};
 }
 
+// Set VESPERFORGE_GDN_FP32_PARAMS=0 to disable fused GDN paths for float32 dt_bias or norm.weight.
+inline bool fp32_params_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_GDN_FP32_PARAMS");
+    return !value || std::string_view(value) != "0";
+}
+
 // Returns the next convolution tail, FP32 state and gated projection input in that order.
 template <bool DenseVariant = false>
 inline std::vector<Array> decode(const Array& qkv, const Array& z, const Array& b, const Array& a,
@@ -261,11 +269,157 @@ inline std::vector<Array> decode(const Array& qkv, const Array& z, const Array& 
     const float scale = 1.0f / std::sqrt(dim);
     const Array q_scale = Array(DenseVariant ? scale * scale : scale, dtype);
     const Array k_scale = Array(DenseVariant ? scale : 1.0f, dtype);
+    auto tmpl = geometry(dtype, DenseVariant, hv);
+    tmpl.emplace_back("DT_F32", step_bias.dtype() == mx::float32);
+    tmpl.emplace_back("W_F32", norm.dtype() == mx::float32);
     return kernel({qkv, z, b, a, history, conv_weight, q_scale, k_scale,
                    rate_log, step_bias, state, norm, Array(eps)},
                   {history.shape(), state.shape(), {1, hv * dim}},
                   {dtype, mx::float32, dtype}, {32, dim / 8, hv}, {32, dim / 8, 1},
-                  geometry(dtype, DenseVariant, hv), std::nullopt, false, stream);
+                  std::move(tmpl), std::nullopt, false, stream);
+}
+
+inline bool fp32_params_probe(bool dense_variant, bool dt_f32, bool w_f32) {
+    struct StreamDrainGuard {
+        mx::Stream s;
+        ~StreamDrainGuard() noexcept {
+            try {
+                mx::synchronize(s);
+            } catch (...) {
+            }
+        }
+    };
+    struct RestoreCalls {
+        uint64_t saved = decode_calls;
+        ~RestoreCalls() { decode_calls = saved; }
+    } restore;
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        const StreamDrainGuard drain{stream};
+        constexpr int key_dim = key_heads * dim;
+        constexpr float eps = 1e-6f;
+        const float scale = 1.0f / std::sqrt(dim);
+
+        auto wave = [&](int elements, float freq, float amp, const mx::Shape& shape, mx::Dtype dt) {
+            auto seq = mx::arange(elements, mx::float32, stream);
+            return mx::reshape(
+                mx::astype(mx::multiply(mx::sin(mx::multiply(seq, Array(freq), stream), stream),
+                                        Array(amp), stream),
+                           dt, stream),
+                shape, stream);
+        };
+        auto exact_u16 = [&](const Array& lhs, const Array& rhs) {
+            return mx::all(mx::equal(mx::view(lhs, mx::uint16, stream),
+                                     mx::view(rhs, mx::uint16, stream), stream),
+                           false, stream).item<bool>();
+        };
+
+        auto history = wave(tail * channels, 0.053f, 0.7f, {tail, channels}, mx::bfloat16);
+        auto weight = wave(channels * conv_width, 0.089f, 0.5f, {channels, conv_width, 1}, mx::bfloat16);
+        auto d_qkv = wave(channels, 0.041f, 0.8f, {1, channels}, mx::bfloat16);
+        auto d_z = wave(value_heads * dim, 0.067f, 1.3f, {1, 1, value_heads, dim}, mx::bfloat16);
+        auto d_b = wave(value_heads, 0.19f, 1.1f, {1, value_heads}, mx::bfloat16);
+        auto d_a = wave(value_heads, 0.23f, 0.9f, {1, value_heads}, mx::bfloat16);
+        auto d_rate_log = wave(value_heads, 0.31f, 0.6f, {value_heads}, mx::float32);
+        auto d_step_bias = wave(value_heads, 0.29f, 0.4f, {value_heads},
+                                dt_f32 ? mx::float32 : mx::bfloat16);
+        auto d_state = mx::reshape(
+            mx::multiply(mx::cos(mx::multiply(mx::arange(value_heads * dim * dim, mx::float32, stream),
+                                              Array(0.013f), stream), stream),
+                         Array(0.2f), stream),
+            recurrent_shape(), stream);
+        auto d_norm = wave(dim, 0.11f, 1.0f, {dim}, w_f32 ? mx::float32 : mx::bfloat16);
+
+        auto dec = dense_variant
+            ? decode<true>(d_qkv, d_z, d_b, d_a, history, weight, d_rate_log,
+                           d_step_bias, d_state, d_norm, eps, stream)
+            : decode<false>(d_qkv, d_z, d_b, d_a, history, weight, d_rate_log,
+                            d_step_bias, d_state, d_norm, eps, stream);
+
+        auto d_conv_in = mx::concatenate({history, d_qkv}, 0, stream);
+        auto ref_dec_tail = mx::slice(d_conv_in, {1, 0}, {conv_width, channels}, stream);
+        if (!exact_u16(dec[0], ref_dec_tail)) {
+            return false;
+        }
+        auto taps = mx::transpose(mx::squeeze(weight, -1, stream), stream);
+        auto d_conv = mx::astype(
+            mx::sum(mx::multiply(mx::astype(taps, mx::float32, stream),
+                                 mx::astype(d_conv_in, mx::float32, stream), stream),
+                    0, true, stream),
+            mx::bfloat16, stream);
+        auto d_act = mx::multiply(d_conv, mx::sigmoid(d_conv, stream), stream);
+        auto q_raw = mx::reshape(mx::slice(d_act, {0, 0}, {1, key_dim}, stream),
+                                 {1, 1, key_heads, dim}, stream);
+        auto k_raw = mx::reshape(mx::slice(d_act, {0, key_dim}, {1, 2 * key_dim}, stream),
+                                 {1, 1, key_heads, dim}, stream);
+        Array dq = q_raw, dk = k_raw;
+        if (dense_variant) {
+            dq = mx::multiply(Array(scale * scale, mx::bfloat16),
+                              mx::fast::rms_norm(q_raw, std::nullopt, eps / dim, stream), stream);
+            dk = mx::multiply(Array(scale, mx::bfloat16),
+                              mx::fast::rms_norm(k_raw, std::nullopt, eps / dim, stream), stream);
+        } else {
+            auto l2 = [&](const Array& in) {
+                return mx::multiply(
+                    in,
+                    mx::rsqrt(mx::add(mx::sum(mx::square(in, stream), -1, true, stream),
+                                      Array(eps, mx::bfloat16), stream),
+                              stream),
+                    stream);
+            };
+            dq = mx::multiply(l2(q_raw), Array(scale, mx::bfloat16), stream);
+            dk = l2(k_raw);
+        }
+        auto dv = mx::reshape(mx::slice(d_act, {0, 2 * key_dim}, {1, channels}, stream),
+                              {1, 1, value_heads, dim}, stream);
+        auto step = mx::add(d_a, d_step_bias, stream);
+        auto rate = mx::exp(d_rate_log, stream);
+        auto decay = mx::exp(
+            mx::multiply(mx::negative(rate, stream),
+                         mx::logaddexp(step, mx::zeros({}, step.dtype(), stream), stream), stream),
+            stream);
+        auto beta = mx::sigmoid(d_b, stream);
+        auto rec = mx::fast::gated_delta_update(
+            dq, dk, dv, mx::expand_dims(decay, 0, stream), mx::expand_dims(beta, 0, stream),
+            d_state, std::nullopt, stream);
+        auto normed = mx::fast::rms_norm(rec[0], d_norm, eps, stream);
+        auto z_float = mx::astype(d_z, mx::float32, stream);
+        auto gate = mx::sigmoid(z_float, stream);
+        if (dense_variant) {
+            gate = mx::multiply(z_float, gate, stream);
+        }
+        auto ref_out = mx::reshape(
+            mx::astype(mx::multiply(mx::astype(normed, mx::float32, stream), gate, stream),
+                       mx::bfloat16, stream),
+            {1, value_heads * dim}, stream);
+        return mx::allclose(dec[1], rec[1], 1e-4, 1e-4, false, stream).item<bool>() &&
+               mx::allclose(mx::astype(dec[2], mx::float32, stream),
+                            mx::astype(ref_out, mx::float32, stream),
+                            2e-2, 1e-2, false, stream).item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool fp32_params_qualified(bool dense_variant, mx::Dtype dtype,
+                                  mx::Dtype dt_dtype, mx::Dtype norm_dtype) {
+    const bool dt_f32 = dt_dtype == mx::float32;
+    const bool w_f32 = norm_dtype == mx::float32;
+    if (!dt_f32 && !w_f32) {
+        return dt_dtype == dtype && norm_dtype == dtype;
+    }
+    if (!fp32_params_enabled() || mx::default_device() != mx::Device::gpu ||
+        dtype != mx::bfloat16 ||
+        (dt_dtype != dtype && !dt_f32) || (norm_dtype != dtype && !w_f32)) {
+        return false;
+    }
+    const size_t slot = (dense_variant ? 4u : 0u) + (dt_f32 ? 2u : 0u) + (w_f32 ? 1u : 0u);
+    static std::array<std::once_flag, 8> flags{};
+    static std::array<bool, 8> matched{};
+    std::call_once(flags[slot], [&] {
+        matched[slot] = fp32_params_probe(dense_variant, dt_f32, w_f32);
+    });
+    return matched[slot];
 }
 
 inline bool dense_exact_probe(mx::Stream stream) {
