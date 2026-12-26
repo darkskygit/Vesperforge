@@ -571,6 +571,171 @@ void test_prefill_cpu_and_env_fallbacks() {
     }
 }
 
+void test_prefill_prework_vec4_and_mechanics() {
+    using namespace prefill;
+    // 1. Device-buffer homogeneity: W=1..4 lane_table, q_scale_device, and lane_meta all >= 8 elements.
+    bool dev_buf_ok = q_scale_device().size() >= 8u;
+    for (int w = 1; w <= 4; ++w) {
+        std::vector<Lane> ls;
+        for (int i = 0; i < w; ++i) ls.push_back({{}, {}, i * 64, 64});
+        dev_buf_ok = dev_buf_ok && (lane_table(ls).size() >= 8u) && (lane_meta(w).size() >= 8u);
+    }
+    check(dev_buf_ok, "prework W=1..4 lane_table, q_scale_device, and lane_meta have size >= 8");
+
+    // 2. 1D 4-byte offset slice (offset == 4u && (offset_bytes % 16) == 4) for lane_prework, prepare_qkv, prepare.
+    auto shift_bf16 = [](const Array& src) {
+        const int n = static_cast<int>(src.size());
+        auto pad = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(src, {n})}, 0);
+        mx::eval(pad);
+        return mx::reshape(mx::slice(pad, {2}, {2 + n}), src.shape());
+    };
+    constexpr int w_lanes = 2;
+    constexpr int r0 = 77, r1 = 64, flat = r0 + r1;
+    auto combined = normal({flat, channels}, 951);
+    auto q_in = mx::contiguous(mx::slice(combined, {0, 0}, {flat, width}));
+    auto k_in = mx::contiguous(mx::slice(combined, {0, width}, {flat, 2 * width}));
+    auto v_in = mx::contiguous(mx::slice(combined, {0, 2 * width}, {flat, channels}));
+    auto hist = normal({w_lanes, 3, channels}, 952);
+    auto weight = normal({channels, 4, 1}, 953);
+    mx::eval(combined, q_in, k_in, v_in, hist, weight);
+
+    auto comb_off = shift_bf16(combined);
+    auto q_off = shift_bf16(q_in);
+    auto k_off = shift_bf16(k_in);
+    auto v_off = shift_bf16(v_in);
+    auto hist_off = shift_bf16(hist);
+    auto weight_off = shift_bf16(weight);
+    mx::eval(comb_off, q_off, k_off, v_off, hist_off, weight_off);
+    const auto is_4b = [](const Array& a) {
+        return a.offset() == 4u && (a.offset() % 16u) == 4u;
+    };
+    const bool off_ok = is_4b(comb_off) && is_4b(q_off) && is_4b(k_off) &&
+                        is_4b(v_off) && is_4b(hist_off) && is_4b(weight_off);
+    check(off_ok, "prework 1D 4-byte sliced views preserve offset == 4 && offset % 16 == 4");
+
+    const std::array<Lane, 2> lanes2{Lane{{}, {}, 0, r0}, Lane{{}, {}, r0, r1}};
+    auto table2 = lane_table(lanes2);
+    mx::eval(table2);
+
+    auto ref_c = lane_prework(combined, hist, weight, table2, w_lanes, r0);
+    auto off_c = lane_prework(comb_off, hist_off, weight_off, table2, w_lanes, r0);
+    auto off_s = prepare_qkv(q_off, k_off, v_off, hist_off, weight_off, table2, w_lanes, r0);
+    // Also check against stock MLX graph on lane 0 via prepare() and lane_prework().
+    auto hist0 = mx::squeeze(mx::slice(hist, {0, 0, 0}, {1, 3, channels}), 0);
+    auto comb0 = mx::slice(combined, {0, 0}, {r0, channels});
+    auto win0 = mx::concatenate({hist0, comb0}, 0);
+    auto stock0 = stock(win0, weight, r0);
+    auto prep0 = prepare(shift_bf16(comb0), shift_bf16(hist0), weight_off);
+    mx::eval(ref_c[0], ref_c[1], ref_c[2], ref_c[3],
+             off_c[0], off_c[1], off_c[2], off_c[3],
+             off_s[0], off_s[1], off_s[2], off_s[3],
+             stock0[0], stock0[1], stock0[2],
+             prep0[0], prep0[1], prep0[2]);
+    int d_off_c = 0, d_off_s = 0, d_stock = 0, d_prep = 0;
+    for (int i = 0; i < 4; ++i) {
+        d_off_c += differences(ref_c[i], off_c[i]);
+        d_off_s += differences(ref_c[i], off_s[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        d_stock += differences(mx::slice(ref_c[i], {0, 0, 0}, {r0, heads, dim}), stock0[i]);
+        d_prep += differences(prep0[i], stock0[i]);
+    }
+    check(off_ok && d_off_c == 0 && d_off_s == 0 && d_stock == 0 && d_prep == 0,
+          "prework 4-byte offset and stock parity are 0-ULP");
+
+    // 3. Cross-lane and cross-row qNaN / +Inf / -Inf / -0.0f isolation.
+    constexpr int sp_rows = 64;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    auto lane0_sp = mx::concatenate({
+        mx::full({16, channels}, qnan, mx::bfloat16),
+        mx::full({16, channels}, pinf, mx::bfloat16),
+        mx::full({16, channels}, ninf, mx::bfloat16),
+        normal({16, channels}, 960),
+    }, 0);
+    auto lane1_sp = mx::concatenate({
+        mx::full({16, channels}, -0.0f, mx::bfloat16),
+        mx::full({16, channels}, 0.0f, mx::bfloat16),
+        normal({32, channels}, 961),
+    }, 0);
+    auto lane2_sp = normal({sp_rows, channels}, 962);
+    auto sp_comb = mx::concatenate({lane0_sp, lane1_sp, lane2_sp}, 0);
+    auto sp_hist = mx::zeros({3, 3, channels}, mx::bfloat16);
+    const std::array<Lane, 3> sp_lanes{
+        Lane{{}, {}, 0, sp_rows},
+        Lane{{}, {}, sp_rows, sp_rows},
+        Lane{{}, {}, 2 * sp_rows, sp_rows},
+    };
+    auto sp_table = lane_table(sp_lanes);
+    mx::eval(sp_comb, sp_hist, sp_table);
+
+    auto sp_out = lane_prework(sp_comb, sp_hist, weight, sp_table, 3, sp_rows);
+    auto sp_qkv = prepare_qkv(
+        mx::contiguous(mx::slice(sp_comb, {0, 0}, {3 * sp_rows, width})),
+        mx::contiguous(mx::slice(sp_comb, {0, width}, {3 * sp_rows, 2 * width})),
+        mx::contiguous(mx::slice(sp_comb, {0, 2 * width}, {3 * sp_rows, channels})),
+        sp_hist, weight, sp_table, 3, sp_rows);
+    auto sp_stock1 = stock(mx::concatenate({mx::zeros({3, channels}, mx::bfloat16), lane1_sp}, 0), weight, sp_rows);
+    auto sp_stock2 = stock(mx::concatenate({mx::zeros({3, channels}, mx::bfloat16), lane2_sp}, 0), weight, sp_rows);
+    mx::eval(sp_out[0], sp_out[1], sp_out[2], sp_out[3],
+             sp_qkv[0], sp_qkv[1], sp_qkv[2], sp_qkv[3],
+             sp_stock1[0], sp_stock1[1], sp_stock1[2],
+             sp_stock2[0], sp_stock2[1], sp_stock2[2]);
+    int sp_diff = 0;
+    bool sp_clean_finite = true;
+    for (int i = 0; i < 3; ++i) {
+        auto o1 = mx::slice(sp_out[i], {sp_rows, 0, 0}, {2 * sp_rows, heads, dim});
+        auto o2 = mx::slice(sp_out[i], {2 * sp_rows, 0, 0}, {3 * sp_rows, heads, dim});
+        auto s1 = mx::slice(sp_qkv[i], {sp_rows, 0, 0}, {2 * sp_rows, heads, dim});
+        auto s2 = mx::slice(sp_qkv[i], {2 * sp_rows, 0, 0}, {3 * sp_rows, heads, dim});
+        sp_diff += differences(o1, sp_stock1[i]) + differences(o2, sp_stock2[i]) +
+                   differences(s1, sp_stock1[i]) + differences(s2, sp_stock2[i]);
+        auto o12 = mx::astype(mx::slice(sp_out[i], {sp_rows, 0, 0}, {3 * sp_rows, heads, dim}), mx::float32);
+        sp_clean_finite = sp_clean_finite &&
+            !mx::any(mx::isnan(o12)).item<bool>() && !mx::any(mx::isinf(o12)).item<bool>();
+    }
+    // Cross-row isolation within lane 0: last 10 rows [54..64) are >= 6 rows past -Inf and must be finite.
+    auto lane0_tail_v = mx::astype(mx::slice(sp_out[2], {54, 0, 0}, {sp_rows, heads, dim}), mx::float32);
+    const bool cross_row_clean = !mx::any(mx::isnan(lane0_tail_v)).item<bool>() &&
+                                 !mx::any(mx::isinf(lane0_tail_v)).item<bool>();
+    check(sp_diff == 0 && sp_clean_finite && cross_row_clean,
+          "prework cross-lane and cross-row qNaN/+Inf/-Inf/-0.0f isolation");
+
+    // 4. VESPERFORGE_GLM_KDA_FUSED=0 and ScopedDefaultDevice(cpu) fallbacks.
+    auto forget = normal({flat, width}, 970);
+    auto beta = normal({flat, heads}, 971);
+    auto gate = normal({flat, width}, 972);
+    auto a_log = normal({heads}, 973, 0.5f, mx::float32);
+    auto dt_bias = normal({width}, 974, 0.5f, mx::float32);
+    auto norm = normal({dim}, 975);
+    mx::eval(forget, beta, gate, a_log, dt_bias, norm);
+    glm::Parameters params;
+    params.kda_prefill_prework = true;
+    auto reference = [&](const Array& c, const Array& a, const Array& b, const Array& g,
+                         const Array& h, const std::optional<Array>& initial) {
+        return glm::kda_stock(params, {c, a, b, g}, h, weight, a_log, dt_bias,
+                              norm, initial, mx::bfloat16, nullptr);
+    };
+    setenv("VESPERFORGE_GLM_KDA_FUSED", "0", 1);
+    const bool env_disabled = !plan(weight, a_log, dt_bias, norm, reference).enabled;
+    unsetenv("VESPERFORGE_GLM_KDA_FUSED");
+    bool cpu_guard_ok = false;
+    {
+        ScopedDefaultDevice cpu_guard(mx::Device::cpu);
+        cpu_guard_ok = !eligible(comb0, hist0, weight) &&
+                       !supports(combined, forget, beta, gate, weight) &&
+                       !supports_qkv({q_in, k_in, v_in}, forget, beta, gate, weight) &&
+                       !plan(weight, a_log, dt_bias, norm, reference).enabled;
+    }
+    check(env_disabled && cpu_guard_ok, "VESPERFORGE_GLM_KDA_FUSED=0 and CPU device fallbacks");
+    if (dev_buf_ok && off_ok && d_off_c == 0 && d_off_s == 0 && d_stock == 0 && d_prep == 0 &&
+        sp_diff == 0 && sp_clean_finite && cross_row_clean && env_disabled && cpu_guard_ok) {
+        std::printf("PASS test_prefill_prework_vec4_and_mechanics off=(%d,%d) stock=(%d,%d) sp=%d\n",
+                    d_off_c, d_off_s, d_stock, d_prep, sp_diff);
+    }
+}
+
 void test_prefill(int batch, int steps) {
     using namespace prefill;
     const int rows = batch * steps;
@@ -623,6 +788,7 @@ int main(int argc, char** argv) {
     test_prefill_4byte_offset_alignment();
     test_prefill_causal_and_groups_policy();
     test_prefill_cpu_and_env_fallbacks();
+    test_prefill_prework_vec4_and_mechanics();
     test_prefill(1, 4096);
     test_prefill(4, 1024);
     test_prefill(1, 1025);

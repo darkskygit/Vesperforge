@@ -3,6 +3,7 @@
 #include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
+#include "row_contiguous.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_glm/kda_prework.hpp"
 
@@ -48,18 +49,23 @@ inline bool eligible(const Array& combined, const Array& history, const Array& w
         mx::default_device() == mx::Device::gpu;
 }
 
-inline std::vector<Array> prepare(const Array& combined, const Array& history, const Array& weight) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm53_kda_prefill_prework", {"qkv","conv_state","conv_w","q_scale"},
-        {"q_out","k_out","v_out"}, omlx_glm::kda_prework);
-    const int rows = combined.shape(0);
-    const mx::Shape output{rows,heads,dim};
-    const auto dtype = combined.dtype();
-    return kernel({combined,history,weight,Array(1.f/std::sqrt(dim))},
-                  {output,output,output}, {dtype,dtype,dtype}, {32,rows,3*heads}, {32,1,1},
-                  {{"T",dtype},{"H",heads},{"D",dim},{"C",channels},{"RS",channels},{"NKEEP",3}},
-                  std::nullopt,false,{});
+inline Array ensure_row_contiguous_if_needed(const Array& a) {
+    return vf::is_known_row_contiguous(a) ? a : mx::contiguous(a);
 }
+
+inline Array q_scale_device() {
+    std::array<float, 8> data{};
+    data[0] = 1.f / std::sqrt(static_cast<float>(dim));
+    return Array(data.begin(), {8}, mx::float32);
+}
+
+inline Array lane_meta(int lanes_count) {
+    std::array<int32_t, 8> data{};
+    data[0] = lanes_count;
+    return Array(data.begin(), {8}, mx::int32);
+}
+
+inline std::vector<Array> prepare(const Array& combined, const Array& history, const Array& weight);
 
 // ---------------------------------------------------------------------------
 // Fused prefill KDA (decode == nullptr): one launch per stage covers several
@@ -187,13 +193,13 @@ inline bool lane_supported(const Lane& lane, mx::Dtype dtype) {
 }
 
 inline Array lane_table(std::span<const Lane> lanes) {
-    std::vector<int32_t> table;
-    table.reserve(lanes.size() * 2);
-    for (const auto& lane : lanes) {
-        table.push_back(lane.offset);
-        table.push_back(lane.rows);
+    const int size = std::max<int>(8, static_cast<int>(lanes.size()) * 2);
+    std::vector<int32_t> table(static_cast<size_t>(size), 0);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        table[2 * i] = lanes[i].offset;
+        table[2 * i + 1] = lanes[i].rows;
     }
-    return Array(table.begin(), {static_cast<int>(lanes.size()) * 2}, mx::int32);
+    return Array(table.begin(), {size}, mx::int32);
 }
 
 inline Array stacked(std::vector<Array> parts) {
@@ -211,10 +217,13 @@ inline U vf_kda_sigmoid(U x) {
 // Prework over every lane: q/k/v rows at the lane's flat rows, tail[lane].
 inline constexpr auto lane_prework_source = R"metal(
         constexpr uint H = 64, D = 128, C = 24576, NKEEP = 3;
-        const uint lane = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
         const uint row = threadgroup_position_in_grid.y;
-        const uint li = threadgroup_position_in_grid.z / (3u * H);
-        const uint lh = threadgroup_position_in_grid.z % (3u * H);
+        const uint global_lh = threadgroup_position_in_grid.z * 8u + sg;
+        if (global_lh >= uint(meta[0]) * (3u * H)) return;
+        const uint li = global_lh / (3u * H);
+        const uint lh = global_lh % (3u * H);
         const uint offset = uint(lanes[2 * li]);
         const uint rows = uint(lanes[2 * li + 1]);
         if (row >= rows) return;
@@ -234,25 +243,36 @@ inline constexpr auto lane_prework_source = R"metal(
         const device T* state = history + size_t(li) * NKEEP * C;
         const bool tail_row = row + NKEEP >= rows;
 
-        T activated[4];
+        const uint d0 = lane * 4u;
+        const uint channel0 = channel_base + d0;
+        const vec<T, 4> w0 = vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_w + size_t(channel0 + 0u) * 4u));
+        const vec<T, 4> w1 = vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_w + size_t(channel0 + 1u) * 4u));
+        const vec<T, 4> w2 = vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_w + size_t(channel0 + 2u) * 4u));
+        const vec<T, 4> w3 = vec<T, 4>(*(const device packed_vec<T, 4>*)(conv_w + size_t(channel0 + 3u) * 4u));
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        vec<T, 4> newest = vec<T, 4>(T(0));
+        #pragma clang loop unroll(full)
+        for (uint tap = 0; tap < 4u; ++tap) {
+            const uint input_row = row + tap;
+            const vec<T, 4> xv = input_row < NKEEP
+                ? vec<T, 4>(*(const device packed_vec<T, 4>*)(state + size_t(input_row) * C + channel0))
+                : vec<T, 4>(*(const device packed_vec<T, 4>*)(input + size_t(offset + input_row - NKEEP) * row_stride + input_channel_base + d0));
+            acc[0] += float(xv[0]) * float(w0[tap]);
+            acc[1] += float(xv[1]) * float(w1[tap]);
+            acc[2] += float(xv[2]) * float(w2[tap]);
+            acc[3] += float(xv[3]) * float(w3[tap]);
+            newest = xv;
+        }
+        if (tail_row) {
+            *(device packed_vec<T, 4>*)(tail + size_t(li) * NKEEP * C + size_t(row + NKEEP - rows) * C + channel0) = packed_vec<T, 4>(newest);
+        }
+
+        vec<T, 4> activated;
         float sumsq = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            const uint d = lane * 4 + i;
-            const uint channel = channel_base + d;
-            float acc = 0.0f;
-            T newest = T(0);
-            for (uint tap = 0; tap < 4; ++tap) {
-                const uint input_row = row + tap;
-                const T xv = input_row < NKEEP
-                    ? state[input_row * C + channel]
-                    : input[size_t(offset + input_row - NKEEP) * row_stride + input_channel_base + d];
-                acc += float(xv) * float(conv_w[channel * 4 + tap]);
-                newest = xv;
-            }
-            if (tail_row) {
-                tail[size_t(li) * NKEEP * C + (row + NKEEP - rows) * C + channel] = newest;
-            }
-            const T conv = T(acc);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const T conv = T(acc[i]);
             const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
             const T act = conv * T((conv < T(0)) ? sy : 1 - sy);
             activated[i] = act;
@@ -263,23 +283,24 @@ inline constexpr auto lane_prework_source = R"metal(
             }
         }
 
-        const size_t out_base = (size_t(offset + row) * H + head) * D + lane * 4;
+        const size_t out_base = (size_t(offset + row) * H + head) * D + d0;
         if (is_q || is_k) {
             const float norm_sum = simd_sum(sumsq);
             const float inv = metal::precise::rsqrt(norm_sum + 1e-6f);
-            for (uint i = 0; i < 4; ++i) {
+            const float qscale = fparams[0];
+            vec<T, 4> out4;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4u; ++i) {
                 const float l2 = float(activated[i]) * inv;
-                const T value = is_q ? T(l2 * float(q_scale)) : T(l2);
-                if (is_q) {
-                    q_out[out_base + i] = value;
-                } else {
-                    k_out[out_base + i] = value;
-                }
+                out4[i] = is_q ? T(l2 * qscale) : T(l2);
+            }
+            if (is_q) {
+                *(device packed_vec<T, 4>*)(q_out + out_base) = packed_vec<T, 4>(out4);
+            } else {
+                *(device packed_vec<T, 4>*)(k_out + out_base) = packed_vec<T, 4>(out4);
             }
         } else {
-            for (uint i = 0; i < 4; ++i) {
-                v_out[out_base + i] = activated[i];
-            }
+            *(device packed_vec<T, 4>*)(v_out + out_base) = packed_vec<T, 4>(activated);
         }
         )metal";
 
@@ -287,15 +308,29 @@ inline std::array<Array, 4> lane_prework(const Array& combined, const Array& his
                                         const Array& weight, const Array& table,
                                         int lanes, int longest) {
     static const auto kernel = vf::metal_kernel(
-        "vf_glm53_kda_lane_prework", {"qkv", "history", "conv_w", "q_scale", "lanes"},
-        {"q_out", "k_out", "v_out", "tail"}, lane_prework_source);
+        "vf_glm53_kda_lane_prework", {"qkv", "history", "conv_w", "fparams", "lanes", "meta"},
+        {"q_out", "k_out", "v_out", "tail"}, lane_prework_source, "", false);
     const mx::Shape output{combined.shape(0), heads, dim};
     const auto dtype = combined.dtype();
-    auto out = kernel({combined, history, weight, Array(1.f / std::sqrt(dim)), table},
+    const int gz = (lanes * 3 * heads + 7) / 8;
+    auto out = kernel({ensure_row_contiguous_if_needed(combined),
+                       ensure_row_contiguous_if_needed(history),
+                       ensure_row_contiguous_if_needed(weight),
+                       q_scale_device(),
+                       ensure_row_contiguous_if_needed(table),
+                       lane_meta(lanes)},
                       {output, output, output, {lanes, 3, channels}}, {dtype, dtype, dtype, dtype},
-                      {32, longest, lanes * 3 * heads}, {32, 1, 1}, {{"T", dtype}},
+                      {256, longest, gz}, {256, 1, 1}, {{"T", dtype}},
                       std::nullopt, false, {});
     return {out[0], out[1], out[2], out[3]};
+}
+
+inline std::vector<Array> prepare(const Array& combined, const Array& history, const Array& weight) {
+    const int rows = combined.shape(0);
+    const std::array<Lane, 1> lanes{Lane{{}, {}, 0, rows}};
+    auto out = lane_prework(combined, mx::expand_dims(history, 0), weight,
+                            lane_table(lanes), 1, rows);
+    return {out[0], out[1], out[2]};
 }
 
 inline std::array<Array, 4> prepare_qkv(const Array& q, const Array& k, const Array& v,
@@ -303,13 +338,21 @@ inline std::array<Array, 4> prepare_qkv(const Array& q, const Array& k, const Ar
                                         const Array& table, int lanes, int longest) {
     static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_lane_prework_qkv",
-        {"qkv", "k_input", "v_input", "history", "conv_w", "q_scale", "lanes"},
-        {"q_out", "k_out", "v_out", "tail"}, lane_prework_source, "#define VF_KDA_SPLIT 1\n");
+        {"qkv", "k_input", "v_input", "history", "conv_w", "fparams", "lanes", "meta"},
+        {"q_out", "k_out", "v_out", "tail"}, lane_prework_source, "#define VF_KDA_SPLIT 1\n", false);
     const mx::Shape output{q.shape(0), heads, dim};
     const auto dtype = q.dtype();
-    auto out = kernel({q, k, v, history, weight, Array(1.f / std::sqrt(dim)), table},
+    const int gz = (lanes * 3 * heads + 7) / 8;
+    auto out = kernel({ensure_row_contiguous_if_needed(q),
+                       ensure_row_contiguous_if_needed(k),
+                       ensure_row_contiguous_if_needed(v),
+                       ensure_row_contiguous_if_needed(history),
+                       ensure_row_contiguous_if_needed(weight),
+                       q_scale_device(),
+                       ensure_row_contiguous_if_needed(table),
+                       lane_meta(lanes)},
                       {output, output, output, {lanes, 3, channels}}, {dtype, dtype, dtype, dtype},
-                      {32, longest, lanes * 3 * heads}, {32, 1, 1}, {{"T", dtype}},
+                      {256, longest, gz}, {256, 1, 1}, {{"T", dtype}},
                       std::nullopt, false, {});
     return {out[0], out[1], out[2], out[3]};
 }
