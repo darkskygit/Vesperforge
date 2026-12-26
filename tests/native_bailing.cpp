@@ -4173,14 +4173,17 @@ void test_kda_head128_cohort_and_epilogue_production_entrypoints() {
                   "head128 post-verify next-step decode must match W=1 at 0 ULP");
         }
 
-        // 3b. Ragged [1, 2] verify must fall back (+0 cohort dispatches) at 0 ULP.
+        // 3b. Ragged [1, 2] verify hits batched cohort verify + commit (+L_kda each) at 0 ULP.
         const std::vector<int32_t> r_one{bres[0].emitted.back()};
         const std::vector<int32_t> r_two{bres[1].emitted.back(), (bres[1].emitted.back() + 3) % cfg.vocab_size};
         const std::array<PrefillLane, 2> r_vlanes = {{{&b_sess[0], r_one}, {&b_sess[1], r_two}}};
         const uint64_t rv0 = kda_cohort_dispatch_count();
+        const uint64_t rc0 = kda_cohort_commit_dispatch_count();
         const auto r_bres = forward_mtp_verify_batch(model, r_vlanes, vf::precision::exact);
-        check(kda_cohort_dispatch_count() == rv0,
-              "ragged [1,2] forward_mtp_verify_batch must fall back with +0 cohort dispatches");
+        check(kda_cohort_dispatch_count() == rv0 + l_kda,
+              "ragged [1,2] forward_mtp_verify_batch must dispatch +L_kda cohort verify");
+        check(kda_cohort_commit_dispatch_count() == rc0 + l_kda,
+              "ragged [1,2] forward_mtp_verify_batch must dispatch +L_kda cohort commit");
         s_sess[0].mtp_enabled = false;
         std::vector<BailingSession*> one0{&s_sess[0]};
         Array rl0 = forward_decode_batch(model, one0, r_one, vf::precision::exact);

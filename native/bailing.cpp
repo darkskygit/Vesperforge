@@ -324,18 +324,28 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
     Array b_raw = linear_project(x, weights.b_proj, true);
 
     const int width = static_cast<int>(lanes.size());
-    bool equal_short_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
-                              ends.size() == lanes.size() + 1 && ends[0] == 0);
-    const int t0 = equal_short_lanes ? (ends[1] - ends[0]) : 0;
-    if (equal_short_lanes) {
-        for (int i = 1; i < width; ++i) {
-            if (ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)] != t0) {
-                equal_short_lanes = false;
-                break;
+    bool cohort_short_lanes = (k_conv == 4 && width >= 2 && width <= 4 &&
+                               ends.size() == lanes.size() + 1 && ends[0] == 0);
+    int max_t = 0;
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
+    if (cohort_short_lanes) {
+        const int t_first = ends[1] - ends[0];
+        bool all_equal = true;
+        int min_t = t_first;
+        max_t = t_first;
+        lane_offsets[0] = 0;
+        for (int i = 0; i < width; ++i) {
+            const int ti = ends[static_cast<size_t>(i + 1)] - ends[static_cast<size_t>(i)];
+            lane_offsets[static_cast<size_t>(i + 1)] = ends[static_cast<size_t>(i + 1)];
+            if (ti != t_first) {
+                all_equal = false;
             }
+            min_t = std::min(min_t, ti);
+            max_t = std::max(max_t, ti);
         }
+        cohort_short_lanes = (min_t >= 1) && ((all_equal && max_t < 64) || max_t <= 2);
     }
-    if (equal_short_lanes && kda_cohort_eligible(width, t0, head_dim)) {
+    if (cohort_short_lanes && kda_cohort_eligible(width, max_t, head_dim)) {
         KdaCohortReplayRecord crec;
         crec.q_raw = q_raw;
         crec.k_raw = k_raw;
@@ -343,7 +353,8 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
         crec.f_raw = f_raw;
         crec.b_raw = b_raw;
         crec.width = width;
-        crec.t0 = t0;
+        crec.t0 = max_t;
+        crec.lane_offsets = lane_offsets;
         cohort_records[static_cast<size_t>(slot)] = std::move(crec);
 
         std::array<KdaLayerState*, 4> states = {nullptr, nullptr, nullptr, nullptr};
@@ -352,7 +363,7 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
         }
         Array gated = vf_bailing_kda_cohort_apply_lanes(
             q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
-            weights, states, width, t0, config, false, false);
+            weights, states, width, lane_offsets, config, false, false);
         return linear_project(gated, weights.o_proj, true);
     }
 
@@ -1632,7 +1643,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         const auto& crec = kda_cohort_records[static_cast<size_t>(slot)];
         const auto& lw_kda = *model.layers[static_cast<size_t>(l)].kda;
         if (crec.width == num_lanes && cfg.short_conv_kernel_size == 4 &&
-            kda_cohort_commit_eligible(num_lanes, crec.t0, cfg.head_dim)) {
+            kda_cohort_commit_eligible(num_lanes, crec.max_lane_len(), cfg.head_dim)) {
             std::array<KdaLayerState*, 4> st_ptrs = {nullptr, nullptr, nullptr, nullptr};
             std::array<int, 4> kept_arr = {0, 0, 0, 0};
             for (int i = 0; i < num_lanes; ++i) {
@@ -1641,9 +1652,10 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
             }
             vf_bailing_kda_cohort_commit_lanes(crec, lw_kda, st_ptrs, kept_arr, cfg);
         } else if (crec.width == num_lanes) {
+            const auto offs = crec.resolved_offsets();
             for (int i = 0; i < num_lanes; ++i) {
-                const int s0 = i * crec.t0;
-                const int s1 = s0 + crec.t0;
+                const int s0 = offs[static_cast<size_t>(i)];
+                const int s1 = offs[static_cast<size_t>(i + 1)];
                 KdaReplayRecord rec;
                 rec.q_raw = mx::slice(crec.q_raw, {s0, 0}, {s1, proj_dim});
                 rec.k_raw = mx::slice(crec.k_raw, {s0, 0}, {s1, proj_dim});

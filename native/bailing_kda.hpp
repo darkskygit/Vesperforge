@@ -1039,15 +1039,16 @@ struct KdaCohortCommitResult {
 };
 
 // Whole-cohort micro-batch record for zero-slice W=2..4 rs_replay commit.
-// Stores the unsplit [W * t0, ...] projected tensors once per KDA layer.
+// Stores the unsplit [total_t, ...] projected tensors once per KDA layer with per-lane offsets.
 struct KdaCohortReplayRecord {
-    Array q_raw;  // [W * t0, H * d] BF16
-    Array k_raw;  // [W * t0, H * d] BF16
-    Array v_raw;  // [W * t0, H * d] BF16
-    Array f_raw;  // [W * t0, H * d] BF16
-    Array b_raw;  // [W * t0, H] BF16
+    Array q_raw;  // [total_t, H * d] BF16
+    Array k_raw;  // [total_t, H * d] BF16
+    Array v_raw;  // [total_t, H * d] BF16
+    Array f_raw;  // [total_t, H * d] BF16
+    Array b_raw;  // [total_t, H] BF16
     int width = 0;
     int t0 = 0;
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
 
     KdaCohortReplayRecord()
         : q_raw(Array(0.0f)),
@@ -1055,6 +1056,31 @@ struct KdaCohortReplayRecord {
           v_raw(Array(0.0f)),
           f_raw(Array(0.0f)),
           b_raw(Array(0.0f)) {}
+
+    std::array<int, 5> resolved_offsets() const {
+        if (width >= 1 && width <= 4 && lane_offsets[static_cast<size_t>(width)] > 0) {
+            return lane_offsets;
+        }
+        std::array<int, 5> offs = {0, 0, 0, 0, 0};
+        if (width >= 1 && width <= 4 && t0 > 0) {
+            for (int w = 1; w <= width; ++w) {
+                offs[static_cast<size_t>(w)] = w * t0;
+            }
+        }
+        return offs;
+    }
+
+    int max_lane_len() const {
+        if (width < 1 || width > 4) {
+            return 0;
+        }
+        const auto offs = resolved_offsets();
+        int max_len = 0;
+        for (int w = 0; w < width; ++w) {
+            max_len = std::max(max_len, offs[static_cast<size_t>(w + 1)] - offs[static_cast<size_t>(w)]);
+        }
+        return max_len;
+    }
 };
 
 struct KdaPreworkQkdResult {
@@ -1754,6 +1780,7 @@ inline KdaPercoreVGatedResult vf_bailing_kda_recurrence_percore_v_gated_metal(
 }
 
 // Single-launch W=2..4 cross-lane KDA prework + recurrence + output gate for D=128 (T_lane < 64).
+// Supports equal or ragged per-lane lengths via lane_offsets[0..width].
 // Binds up to 4 per-lane recurrent states directly with zero state copy and assigns one 1024-thread
 // threadgroup per (lane, head) so each head computes prework once and fuses RMSNorm * sigmoid(g).
 inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
@@ -1763,7 +1790,7 @@ inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
     const Array& w_q, const Array& w_k, const Array& w_v,
     const Array& a_log, const Array& dt_bias, const Array& o_norm,
     const std::array<const Array*, 4>& state_ins,
-    int width, int t_lane, int num_heads, int head_dim,
+    int width, const std::array<int, 5>& lane_offsets, int num_heads, int head_dim,
     float q_scale, float eps, float lower_bound,
     bool write_conv_state = true, bool write_state = true) {
     static const auto kernel = vf::metal_kernel(
@@ -1782,20 +1809,22 @@ inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
         const uint sg = thread_position_in_threadgroup.y;
         const uint hw = threadgroup_position_in_grid.z;
 
-        const uint T_len = uint(dims[0]);
         const uint H = uint(dims[1]);
         const uint W = uint(dims[2]);
         const uint write_conv = uint(dims[3]);
         const uint write_s = uint(dims[4]);
-        if (T_len == 0u || H == 0u || W == 0u || hw >= H * W) return;
+        if (H == 0u || W == 0u || hw >= H * W) return;
 
         const uint w = hw / H;
         const uint h = hw - w * H;
+        const uint lane_s0 = uint(dims[5u + w]);
+        const uint lane_s1 = uint(dims[6u + w]);
+        const uint T_len = lane_s1 - lane_s0;
         const uint r0 = sg * R;
-        if (r0 >= D) return;
+        if (T_len == 0u || r0 >= D) return;
 
         const size_t P = size_t(H) * size_t(D);
-        const size_t lane_t_off = size_t(w) * size_t(T_len);
+        const size_t lane_t_off = size_t(lane_s0);
         const device T* q_lane = q_raw + lane_t_off * P;
         const device T* k_lane = k_raw + lane_t_off * P;
         const device T* v_lane = v_raw + lane_t_off * P;
@@ -1969,18 +1998,29 @@ inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
         )metal",
         bailing_sigmoid_source, true);
 
-    if (head_dim != 128 || width < 2 || width > 4 || num_heads <= 0 || t_lane <= 0) {
+    if (head_dim != 128 || width < 2 || width > 4 || num_heads <= 0) {
         throw std::invalid_argument(
-            "bailing KDA cohort kernel requires head_dim == 128, width in 2..4, num_heads > 0, and t_lane > 0");
+            "bailing KDA cohort kernel requires head_dim == 128, width in 2..4, and num_heads > 0");
     }
+    if (lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA cohort kernel requires lane_offsets[0] == 0");
+    }
+    int max_t = 0;
+    for (int w = 0; w < width; ++w) {
+        const int t_w = lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)];
+        if (t_w <= 0) {
+            throw std::invalid_argument("bailing KDA cohort kernel requires positive per-lane lengths");
+        }
+        max_t = std::max(max_t, t_w);
+    }
+    const int total_t = lane_offsets[static_cast<size_t>(width)];
     const int64_t int_max = static_cast<int64_t>(std::numeric_limits<int>::max());
     if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) > int_max ||
         static_cast<int64_t>(num_heads) * static_cast<int64_t>(width) > int_max ||
-        static_cast<int64_t>(width) * static_cast<int64_t>(t_lane) > int_max) {
+        total_t <= 0) {
         throw std::invalid_argument("bailing KDA cohort kernel dimensions overflow int");
     }
     const int proj_dim = num_heads * head_dim;
-    const int total_t = width * t_lane;
 
     validate_kda_float_dtype(q_raw, "q_raw");
     validate_kda_float_dtype(k_raw, "k_raw");
@@ -2026,11 +2066,12 @@ inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
         return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
     };
 
-    const std::array<int32_t, 5> dims_arr = {
-        t_lane, num_heads, width,
-        write_conv_state ? 1 : 0, write_state ? 1 : 0};
+    const std::array<int32_t, 10> dims_arr = {
+        max_t, num_heads, width,
+        write_conv_state ? 1 : 0, write_state ? 1 : 0,
+        lane_offsets[0], lane_offsets[1], lane_offsets[2], lane_offsets[3], lane_offsets[4]};
     const std::array<float, 3> params_arr = {q_scale, eps, lower_bound};
-    Array dims(dims_arr.data(), {5}, mx::int32);
+    Array dims(dims_arr.data(), {10}, mx::int32);
     Array params(params_arr.data(), {3}, mx::float32);
 
     const Array s0 = to_f32(*state_ins[0]);
@@ -2066,8 +2107,37 @@ inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
     return res;
 }
 
-// Single-launch W=2..4 cross-lane KDA rs_replay state commit kernel for D=128 (T0 < 64).
-// Reads unsplit [W * T0, ...] projected inputs with per-lane kept counts in kept_vec[0..3],
+inline KdaCohortGatedResult vf_bailing_kda_cohort_gated_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const Array& conv_all,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias, const Array& o_norm,
+    const std::array<const Array*, 4>& state_ins,
+    int width, int t_lane, int num_heads, int head_dim,
+    float q_scale, float eps, float lower_bound,
+    bool write_conv_state = true, bool write_state = true) {
+    if (width < 2 || width > 4 || t_lane <= 0) {
+        throw std::invalid_argument(
+            "bailing KDA cohort kernel requires head_dim == 128, width in 2..4, num_heads > 0, and t_lane > 0");
+    }
+    if (static_cast<int64_t>(width) * static_cast<int64_t>(t_lane) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA cohort kernel dimensions overflow int");
+    }
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
+    for (int w = 1; w <= width; ++w) {
+        lane_offsets[static_cast<size_t>(w)] = w * t_lane;
+    }
+    return vf_bailing_kda_cohort_gated_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
+        w_q, w_k, w_v, a_log, dt_bias, o_norm, state_ins,
+        width, lane_offsets, num_heads, head_dim,
+        q_scale, eps, lower_bound, write_conv_state, write_state);
+}
+
+// Single-launch W=2..4 cross-lane KDA rs_replay state commit kernel for D=128 (T_lane < 64).
+// Reads unsplit [total_t, ...] projected inputs with per-lane offsets and kept counts in meta,
 // skips Q conv/norm and output gating, and updates conv_all and recurrent states at 0 ULP.
 inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
     const Array& q_raw, const Array& k_raw, const Array& v_raw,
@@ -2079,7 +2149,7 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
     const Array& a_log, const Array& dt_bias,
     const std::array<const Array*, 4>& state_ins,
     const std::array<int, 4>& kept_steps,
-    int width, int t0, int num_heads, int head_dim,
+    int width, const std::array<int, 5>& lane_offsets, int num_heads, int head_dim,
     float eps, float lower_bound) {
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_kda_cohort_commit_metal",
@@ -2103,16 +2173,20 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
         const uint r0 = thread_position_in_grid.y * R;
         const uint hw = threadgroup_position_in_grid.z;
 
-        const uint T0 = uint(meta[0]);
         const uint H = uint(meta[1]);
         const uint W = uint(meta[2]);
-        if (T0 == 0u || H == 0u || W == 0u || hw >= H * W || r0 >= D) return;
+        if (H == 0u || W == 0u || hw >= H * W || r0 >= D) return;
 
         const uint w = hw / H;
         const uint h = hw - w * H;
 
+        const uint lane_s0 = uint(meta[10u + w]);
+        const uint lane_s1 = uint(meta[11u + w]);
+        const uint lane_len = lane_s1 - lane_s0;
+        if (lane_len == 0u) return;
+
         const int kept_raw = meta[4u + w];
-        const uint kept = (kept_raw <= 0) ? 0u : ((uint(kept_raw) > T0) ? T0 : uint(kept_raw));
+        const uint kept = (kept_raw <= 0) ? 0u : ((uint(kept_raw) > lane_len) ? lane_len : uint(kept_raw));
 
         const size_t P = size_t(H) * size_t(D);
         const device float* s_in = (w == 0u) ? state_in0
@@ -2152,7 +2226,7 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
             return;
         }
 
-        const size_t lane_t_off = size_t(w) * size_t(T0);
+        const size_t lane_t_off = size_t(lane_s0);
         const device T* q_lane = q_raw + lane_t_off * P;
         const device T* k_lane = k_raw + lane_t_off * P;
         const device T* v_lane = v_raw + lane_t_off * P;
@@ -2276,18 +2350,29 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
         )metal",
         bailing_sigmoid_source, true);
 
-    if (head_dim != 128 || width < 2 || width > 4 || num_heads <= 0 || t0 <= 0) {
+    if (head_dim != 128 || width < 2 || width > 4 || num_heads <= 0) {
         throw std::invalid_argument(
-            "bailing KDA cohort commit kernel requires head_dim == 128, width in 2..4, num_heads > 0, and t0 > 0");
+            "bailing KDA cohort commit kernel requires head_dim == 128, width in 2..4, and num_heads > 0");
     }
+    if (lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA cohort commit kernel requires lane_offsets[0] == 0");
+    }
+    int max_t = 0;
+    for (int w = 0; w < width; ++w) {
+        const int t_w = lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)];
+        if (t_w <= 0) {
+            throw std::invalid_argument("bailing KDA cohort commit kernel requires positive per-lane lengths");
+        }
+        max_t = std::max(max_t, t_w);
+    }
+    const int total_t = lane_offsets[static_cast<size_t>(width)];
     const int64_t int_max = static_cast<int64_t>(std::numeric_limits<int>::max());
     if (static_cast<int64_t>(num_heads) * static_cast<int64_t>(head_dim) > int_max ||
         static_cast<int64_t>(num_heads) * static_cast<int64_t>(width) > int_max ||
-        static_cast<int64_t>(width) * static_cast<int64_t>(t0) > int_max) {
+        total_t <= 0) {
         throw std::invalid_argument("bailing KDA cohort commit kernel dimensions overflow int");
     }
     const int proj_dim = num_heads * head_dim;
-    const int total_t = width * t0;
 
     validate_kda_float_dtype(q_raw, "q_raw");
     validate_kda_float_dtype(k_raw, "k_raw");
@@ -2335,13 +2420,18 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
         return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
     };
 
-    std::array<int32_t, 10> meta_arr = {t0, num_heads, width, 0, 0, 0, 0, 0, 0, 0};
+    std::array<int32_t, 15> meta_arr = {
+        max_t, num_heads, width, 0,
+        0, 0, 0, 0,
+        0, 0,
+        lane_offsets[0], lane_offsets[1], lane_offsets[2], lane_offsets[3], lane_offsets[4]};
     for (int w = 0; w < width; ++w) {
-        meta_arr[static_cast<size_t>(4 + w)] = std::clamp(kept_steps[static_cast<size_t>(w)], 0, t0);
+        const int t_w = lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)];
+        meta_arr[static_cast<size_t>(4 + w)] = std::clamp(kept_steps[static_cast<size_t>(w)], 0, t_w);
     }
     std::memcpy(&meta_arr[8], &eps, sizeof(float));
     std::memcpy(&meta_arr[9], &lower_bound, sizeof(float));
-    Array meta(meta_arr.data(), {10}, mx::int32);
+    Array meta(meta_arr.data(), {15}, mx::int32);
 
     const Array cq0 = to_bf16(*conv_qs[0]);
     const Array cq1 = to_bf16(*conv_qs[1]);
@@ -2388,6 +2478,36 @@ inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
     res.state_out = {outs[1], outs[2], outs[3], outs[4]};
     res.width = width;
     return res;
+}
+
+inline KdaCohortCommitResult vf_bailing_kda_cohort_commit_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw,
+    const std::array<const Array*, 4>& conv_qs,
+    const std::array<const Array*, 4>& conv_ks,
+    const std::array<const Array*, 4>& conv_vs,
+    const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias,
+    const std::array<const Array*, 4>& state_ins,
+    const std::array<int, 4>& kept_steps,
+    int width, int t0, int num_heads, int head_dim,
+    float eps, float lower_bound) {
+    if (width < 2 || width > 4 || t0 <= 0) {
+        throw std::invalid_argument(
+            "bailing KDA cohort commit kernel requires head_dim == 128, width in 2..4, num_heads > 0, and t0 > 0");
+    }
+    if (static_cast<int64_t>(width) * static_cast<int64_t>(t0) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA cohort commit kernel dimensions overflow int");
+    }
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
+    for (int w = 1; w <= width; ++w) {
+        lane_offsets[static_cast<size_t>(w)] = w * t0;
+    }
+    return vf_bailing_kda_cohort_commit_metal(
+        q_raw, k_raw, v_raw, f_raw, b_raw,
+        conv_qs, conv_ks, conv_vs, w_k, w_v, a_log, dt_bias, state_ins, kept_steps,
+        width, lane_offsets, num_heads, head_dim, eps, lower_bound);
 }
 
 // Single-launch fused prework + stock recurrence for D=128 decode (T=1), verify, replay, and short prefill (T<64).
@@ -3044,12 +3164,12 @@ inline bool kda_cohort_probe_once() {
         } restore{saved_cohort, saved_stock};
 
         try {
-            constexpr int width = 2;
-            constexpr int t_lane = 3;
+            constexpr int width = 3;
+            const std::array<int, 5> lane_offsets = {0, 1, 3, 5, 0};
             constexpr int heads = 4;
             constexpr int head_dim = 128;
             const int proj_dim = heads * head_dim;
-            const int total_t = width * t_lane;
+            const int total_t = lane_offsets[width];
             const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
             constexpr float eps = 1e-6f;
             constexpr float lb = -5.0f;
@@ -3120,19 +3240,19 @@ inline bool kda_cohort_probe_once() {
                 conv_parts.push_back(cv.back());
             }
             Array conv_all = mx::concatenate(conv_parts, 0);
-            std::array<const Array*, 4> st_ptrs = {&st[0], &st[1], &st[0], &st[0]};
+            std::array<const Array*, 4> st_ptrs = {&st[0], &st[1], &st[2], &st[0]};
 
             KdaCohortGatedResult coh = vf_bailing_kda_cohort_gated_metal(
                 q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
                 w_q, w_k, w_v, a_log, dt_bias, o_norm, st_ptrs,
-                width, t_lane, heads, head_dim, q_scale, eps, lb, true, true);
+                width, lane_offsets, heads, head_dim, q_scale, eps, lb, true, true);
 
             std::vector<Array> ref_g;
             std::vector<Array> to_eval = {mx::contiguous(coh.gated), mx::contiguous(coh.next_conv)};
             std::vector<KdaFusedResult> refs;
             for (int w = 0; w < width; ++w) {
-                const int s0 = w * t_lane;
-                const int s1 = s0 + t_lane;
+                const int s0 = lane_offsets[static_cast<size_t>(w)];
+                const int s1 = lane_offsets[static_cast<size_t>(w + 1)];
                 KdaFusedResult r = vf_bailing_kda_prework_recurrence_stock_metal(
                     mx::slice(q_raw, {s0, 0}, {s1, proj_dim}),
                     mx::slice(k_raw, {s0, 0}, {s1, proj_dim}),
@@ -3220,15 +3340,15 @@ inline bool kda_cohort_commit_probe_once() {
 
         try {
             constexpr int width = 3;
-            constexpr int t0 = 2;
+            const std::array<int, 5> lane_offsets = {0, 1, 3, 5, 0};
             constexpr int heads = 4;
             constexpr int head_dim = 128;
             const int proj_dim = heads * head_dim;
-            const int total_t = width * t0;
+            const int total_t = lane_offsets[width];
             const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
             constexpr float eps = 1e-6f;
             constexpr float lb = -5.0f;
-            const std::array<int, 4> kept = {2, 1, 0, 0};
+            const std::array<int, 4> kept = {1, 2, 0, 0};
             const size_t tp = static_cast<size_t>(total_t) * static_cast<size_t>(proj_dim);
             const size_t th = static_cast<size_t>(total_t) * static_cast<size_t>(heads);
             const size_t cp = size_t(3) * static_cast<size_t>(proj_dim);
@@ -3294,7 +3414,7 @@ inline bool kda_cohort_commit_probe_once() {
             KdaCohortCommitResult coh = vf_bailing_kda_cohort_commit_metal(
                 q_raw, k_raw, v_raw, f_raw, b_raw, cq_ptrs, ck_ptrs, cv_ptrs,
                 w_k, w_v, a_log, dt_bias, st_ptrs, kept,
-                width, t0, heads, head_dim, eps, lb);
+                width, lane_offsets, heads, head_dim, eps, lb);
 
             std::vector<Array> eval_all = {mx::contiguous(coh.next_conv)};
             for (int w = 0; w < width; ++w) {
@@ -3306,7 +3426,7 @@ inline bool kda_cohort_commit_probe_once() {
                     eval_all.push_back(mx::contiguous(ck[static_cast<size_t>(w)]));
                     eval_all.push_back(mx::contiguous(cv[static_cast<size_t>(w)]));
                 } else {
-                    const int s0 = w * t0;
+                    const int s0 = lane_offsets[static_cast<size_t>(w)];
                     const int s1 = s0 + kw;
                     KdaFusedResult r = vf_bailing_kda_prework_recurrence_stock_metal(
                         mx::slice(q_raw, {s0, 0}, {s1, proj_dim}),
@@ -3472,9 +3592,9 @@ inline void vf_bailing_kda_cohort_commit_lanes(
     const BailingV3Config& config,
     std::vector<Array>* pending = nullptr) {
     const int width = rec.width;
-    const int t0 = rec.t0;
-    if (width < 2 || width > 4 || t0 <= 0) {
-        throw std::invalid_argument("bailing KDA cohort commit_lanes requires width in 2..4 and t0 > 0");
+    const std::array<int, 5> lane_offsets = rec.resolved_offsets();
+    if (width < 2 || width > 4 || lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA cohort commit_lanes requires width in 2..4 and valid lane_offsets");
     }
     const int num_heads = config.num_heads;
     const int head_dim = config.head_dim;
@@ -3497,7 +3617,11 @@ inline void vf_bailing_kda_cohort_commit_lanes(
         if (st == nullptr) {
             throw std::invalid_argument("bailing KDA cohort commit_lanes null lane state pointer");
         }
-        if (kept_steps[static_cast<size_t>(w)] < 0 || kept_steps[static_cast<size_t>(w)] > t0) {
+        const int lane_len = lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)];
+        if (lane_len <= 0) {
+            throw std::invalid_argument("bailing KDA cohort commit_lanes requires positive per-lane lengths");
+        }
+        if (kept_steps[static_cast<size_t>(w)] < 0 || kept_steps[static_cast<size_t>(w)] > lane_len) {
             throw std::invalid_argument("bailing KDA cohort commit_lanes kept_steps out of range");
         }
         if (kept_steps[static_cast<size_t>(w)] > 0) {
@@ -3524,7 +3648,7 @@ inline void vf_bailing_kda_cohort_commit_lanes(
         cq_ptrs, ck_ptrs, cv_ptrs,
         weights.k_conv1d, weights.v_conv1d,
         weights.a_log, weights.dt_bias, st_ptrs, kept_steps,
-        width, t0, num_heads, head_dim,
+        width, lane_offsets, num_heads, head_dim,
         config.rms_norm_eps, config.kda_lower_bound);
 
     for (int w = 0; w < width; ++w) {
@@ -3542,18 +3666,23 @@ inline void vf_bailing_kda_cohort_commit_lanes(
     }
 }
 
-// Runs the W=2..4 equal-length cohort KDA kernel across lanes, updating per-lane states in place
-// when write_conv_state/write_state are true, and returns concatenated BF16 gated [W*t_lane, H*D].
+// Runs the W=2..4 equal or ragged cohort KDA kernel across lanes, updating per-lane states in place
+// when write_conv_state/write_state are true, and returns concatenated BF16 gated [total_t, H*D].
 inline Array vf_bailing_kda_cohort_apply_lanes(
     const Array& q_raw, const Array& k_raw, const Array& v_raw,
     const Array& f_raw, const Array& b_raw, const Array& g_raw,
     const KdaLayerWeights& weights,
     const std::array<KdaLayerState*, 4>& states,
-    int width, int t_lane, const BailingV3Config& config,
+    int width, const std::array<int, 5>& lane_offsets, const BailingV3Config& config,
     bool write_conv_state, bool write_state,
     std::vector<Array>* pending = nullptr) {
-    if (width < 2 || width > 4 || t_lane <= 0) {
-        throw std::invalid_argument("bailing KDA cohort apply_lanes requires width in 2..4 and t_lane > 0");
+    if (width < 2 || width > 4 || lane_offsets[0] != 0) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes requires width in 2..4 and valid lane_offsets");
+    }
+    for (int w = 0; w < width; ++w) {
+        if (lane_offsets[static_cast<size_t>(w + 1)] - lane_offsets[static_cast<size_t>(w)] <= 0) {
+            throw std::invalid_argument("bailing KDA cohort apply_lanes requires positive per-lane lengths");
+        }
     }
     const int num_heads = config.num_heads;
     const int head_dim = config.head_dim;
@@ -3593,7 +3722,7 @@ inline Array vf_bailing_kda_cohort_apply_lanes(
         q_raw, k_raw, v_raw, f_raw, b_raw, g_raw, conv_all,
         weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
         weights.a_log, weights.dt_bias, weights.o_norm, st_ptrs,
-        width, t_lane, num_heads, head_dim, q_scale,
+        width, lane_offsets, num_heads, head_dim, q_scale,
         config.rms_norm_eps, config.kda_lower_bound,
         write_conv_state, write_state);
 
@@ -3615,6 +3744,31 @@ inline Array vf_bailing_kda_cohort_apply_lanes(
         }
     }
     return coh.gated;
+}
+
+inline Array vf_bailing_kda_cohort_apply_lanes(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw, const Array& g_raw,
+    const KdaLayerWeights& weights,
+    const std::array<KdaLayerState*, 4>& states,
+    int width, int t_lane, const BailingV3Config& config,
+    bool write_conv_state, bool write_state,
+    std::vector<Array>* pending = nullptr) {
+    if (width < 2 || width > 4 || t_lane <= 0) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes requires width in 2..4 and t_lane > 0");
+    }
+    if (static_cast<int64_t>(width) * static_cast<int64_t>(t_lane) >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bailing KDA cohort apply_lanes dimensions overflow int");
+    }
+    std::array<int, 5> lane_offsets = {0, 0, 0, 0, 0};
+    for (int w = 1; w <= width; ++w) {
+        lane_offsets[static_cast<size_t>(w)] = w * t_lane;
+    }
+    return vf_bailing_kda_cohort_apply_lanes(
+        q_raw, k_raw, v_raw, f_raw, b_raw, g_raw,
+        weights, states, width, lane_offsets, config,
+        write_conv_state, write_state, pending);
 }
 
 // Unified GPU KDA prework + recurrence entrypoint with 0-ULP parity against the stock path.
