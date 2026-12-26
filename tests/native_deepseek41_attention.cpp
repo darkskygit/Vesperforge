@@ -1,14 +1,18 @@
-// DeepSeek-V4.1 compact-cone fused radix select and 32-head NAX reduction parity suite.
+// DeepSeek-V4.1 compact-cone fused radix select, 32-head NAX reduction, ratio-0 ragged verify
+// cohort batching, and ratio-1 owner sibling stacking parity suite.
 //
 // Standalone build and run command (macOS Apple silicon with NAX, MLX_ROOT set):
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
-//     tests/native_deepseek41_attention.cpp \
+//     native/deepseek41.cpp tests/native_deepseek41_attention.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_deepseek41_attention
 //   /tmp/native_deepseek41_attention               # parity and negative tests
 //   /tmp/native_deepseek41_attention --bench-cone  # 512 x 16384 32L compact-cone 8-round ABBA
 
+#include "deepseek41.hpp"
 #include "deepseek41_attention.hpp"
+#include "dsv41_indexer_cohort.hpp"
+#include "deepseek41_fixture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +21,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -498,6 +504,377 @@ void bench_cone_abba() {
         static_cast<long long>(active_after) - static_cast<long long>(active_before));
 }
 
+void require_bitwise_same(const Array& got, const Array& want, const std::string& label) {
+    require_true(got.shape() == want.shape(), label + ": shape mismatch");
+    require_true(got.dtype() == want.dtype(), label + ": dtype mismatch");
+    if (got.size() == 0) return;
+    Array g = mx::contiguous(got);
+    Array w = mx::contiguous(want);
+    mx::eval(g, w);
+    mx::synchronize();
+    if (std::memcmp(g.data<void>(), w.data<void>(), g.nbytes()) != 0) {
+        std::fprintf(stderr, "FAIL [%s]: bitwise 0-ULP mismatch\n", label.c_str());
+        throw std::runtime_error(label + " bitwise diverged");
+    }
+}
+
+void test_ratio0_ragged_4b_slice_and_nan_isolation() {
+    Config cfg = Config::production_40();
+    cfg.num_layers = 2;
+    cfg.compress_ratios = {0, 0};
+    cfg.kv_sources = {};
+    cfg.index_sources = {};
+    cfg.candidate_source_layer = -1;
+    cfg.engram_layers = {};
+    cfg.dspark_num_stages = 0;
+
+    const std::vector<int> lengths{1, 3, 5, 8};
+    const int W = static_cast<int>(lengths.size());
+    const int total_n = 1 + 3 + 5 + 8;
+    const int past = 640;
+    const Array inv_freqs = rope::inv_freqs_array(
+        rope::compute_inv_freqs(cfg.rope_head_dim, cfg.rope_theta, 0, 1.0f, 32, 1));
+    const Array attn_sink = synth_array({cfg.num_heads}, mx::float32, 301u, 0.4f);
+
+    // 1D flat backing buffer sliced at 4-byte offset (offset() == 4u && byte_addr % 16 == 4).
+    const int q_elems = total_n * cfg.num_heads * cfg.head_dim;
+    Array q_flat_base = synth_array({q_elems + 16}, mx::bfloat16, 307u, 0.25f);
+    mx::eval(q_flat_base);
+    Array q_sliced_1d = mx::slice(q_flat_base, {2}, {2 + q_elems});
+    mx::eval(q_sliced_1d);
+    require_true(q_sliced_1d.offset() == 4u, "q_sliced_1d offset must be 4 bytes");
+    const auto q_addr = reinterpret_cast<std::uintptr_t>(q_flat_base.data<uint8_t>()) + q_sliced_1d.offset();
+    require_true((q_addr % 16u) == 4u, "q_sliced_1d byte address must satisfy % 16 == 4");
+    Array q_all = mx::reshape(q_sliced_1d, {total_n, cfg.num_heads, cfg.head_dim});
+    mx::eval(q_all);
+
+    std::vector<Session> sessions;
+    sessions.reserve(static_cast<size_t>(W));
+    std::vector<Session*> ptrs(static_cast<size_t>(W));
+    std::vector<int> starts{past, past + 7, past + 13, past + 29};
+    std::vector<LaneSharedAttn> shared(static_cast<size_t>(W));
+    std::vector<Array> swa_sources;
+    std::vector<Array> swa_backing;
+    swa_sources.reserve(static_cast<size_t>(W));
+    swa_backing.reserve(static_cast<size_t>(W));
+    for (int i = 0; i < W; ++i) {
+        sessions.emplace_back(cfg);
+        Array fill = synth_array({cfg.window_size + 16, cfg.head_dim}, mx::bfloat16,
+                                 400u + static_cast<uint32_t>(i) * 19u, 0.2f);
+        Array packed = swa_rope_pack_fp8_gpu(fill, inv_freqs, starts[static_cast<size_t>(i)] - cfg.window_size, 1,
+                                             cfg.rope_head_dim, cfg.swa_main_group_size);
+        sessions[static_cast<size_t>(i)].swa_rings[0].write_rows_gpu(
+            starts[static_cast<size_t>(i)] - cfg.window_size, packed);
+        Array ring_arr = mx::contiguous(sessions[static_cast<size_t>(i)].swa_rings[0].ring_array());
+        mx::eval(ring_arr);
+        // Re-pack ring into a 1D flat buffer sliced at byte offset 4 (offset() == 4u && % 16 == 4).
+        const int r_rows = ring_arr.shape(0);
+        const int r_cols = ring_arr.shape(1);
+        const int r_bytes = r_rows * r_cols;
+        auto buf = mx::allocator::malloc(static_cast<size_t>(r_bytes + 16));
+        auto* raw = static_cast<uint8_t*>(buf.buffer().raw_ptr());
+        std::memset(raw, 0xA5, static_cast<size_t>(r_bytes + 16));
+        std::memcpy(raw + 4, ring_arr.data<uint8_t>(), static_cast<size_t>(r_bytes));
+        Array flat_u8(std::move(buf), {r_bytes + 16}, mx::uint8);
+        Array sliced_u8 = mx::slice(flat_u8, {4}, {4 + r_bytes});
+        mx::eval(sliced_u8);
+        require_true(sliced_u8.offset() == 4u, "swa_src offset must be 4 bytes");
+        const auto s_addr = reinterpret_cast<std::uintptr_t>(flat_u8.data<uint8_t>()) + sliced_u8.offset();
+        require_true((s_addr % 16u) == 4u, "swa_src byte address must satisfy % 16 == 4");
+        swa_backing.push_back(std::move(flat_u8));
+        Array swa_2d = mx::reshape(sliced_u8, {r_rows, r_cols});
+        mx::eval(swa_2d);
+        swa_sources.push_back(std::move(swa_2d));
+        ptrs[static_cast<size_t>(i)] = &sessions[static_cast<size_t>(i)];
+    }
+
+    Weights empty_w;
+    auto run_stock = [&](const Array& q_in, const std::vector<Array>& swas) -> Array {
+        std::vector<Array> o_parts;
+        o_parts.reserve(static_cast<size_t>(W));
+        int off = 0;
+        for (int i = 0; i < W; ++i) {
+            const int len = lengths[static_cast<size_t>(i)];
+            Array dummy_x = mx::zeros({len, cfg.hidden_size}, mx::bfloat16);
+            Array q_lane = mx::slice(q_in, {off, 0, 0}, {off + len, cfg.num_heads, cfg.head_dim});
+            auto rows = attention_prepare_exact_rows_after_swa(
+                dummy_x, q_lane, swas[static_cast<size_t>(i)], std::nullopt, std::nullopt,
+                starts[static_cast<size_t>(i)], 0, sessions[static_cast<size_t>(i)],
+                shared[static_cast<size_t>(i)], empty_w, "l0", inv_freqs);
+            o_parts.push_back(attention_run_exact_rows(
+                rows, starts[static_cast<size_t>(i)], cfg, attn_sink, false, true,
+                SparseDecodeNax::disabled));
+            off += len;
+        }
+        return mx::concatenate(o_parts, 0);
+    };
+    auto run_batched = [&](const Array& q_in, const std::vector<Array>& swas) -> Array {
+        auto globals = attention_select_globals_ragged_cohort_batched(
+            nullptr, nullptr, starts, lengths, 0, ptrs, shared, false, nullptr);
+        std::vector<SparseAttnLane> split_lanes;
+        split_lanes.reserve(static_cast<size_t>(total_n));
+        const Array empty_q(0.0f);
+        int row_idx = 0;
+        for (int i = 0; i < W; ++i) {
+            const int ring_size = sessions[static_cast<size_t>(i)].swa_rings[0].ring_size();
+            for (int r = 0; r < lengths[static_cast<size_t>(i)]; ++r, ++row_idx) {
+                auto& [global, topk, has_global] = globals.lanes[static_cast<size_t>(row_idx)];
+                split_lanes.push_back({
+                    empty_q, swas[static_cast<size_t>(i)], std::move(global), std::move(topk), inv_freqs,
+                    starts[static_cast<size_t>(i)] + r, cfg.window_size, ring_size, 0, 0, true, has_global});
+            }
+        }
+        return sparse_attn_split_gpu(
+            split_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size,
+            &q_in, nullptr, &inv_freqs, cfg.rope_head_dim, SparseDecodeNax::disabled);
+    };
+
+    // 1. 4B-sliced heterogeneous W=4 {1,3,5,8} 0-ULP parity
+    require_bitwise_same(run_batched(q_all, swa_sources), run_stock(q_all, swa_sources),
+                         "ratio0 ragged 4B-slice W=4 {1,3,5,8}");
+
+    // 2. Non-finite isolation: poison Lane 1 with qNaN, +Inf, -Inf, -0.0f, BF16 subnormal
+    Array q_poison = mx::contiguous(q_all);
+    mx::eval(q_poison);
+    std::vector<uint16_t> q_bits(static_cast<size_t>(q_elems));
+    std::memcpy(q_bits.data(), q_poison.data<void>(), q_bits.size() * sizeof(uint16_t));
+    const int lane1_row_start = lengths[0];
+    const int lane1_row_end = lane1_row_start + lengths[1];
+    const std::array<uint16_t, 5> specials{0x7FC0u, 0x7F80u, 0xFF80u, 0x8000u, 0x0001u};
+    for (int r = lane1_row_start; r < lane1_row_end; ++r) {
+        for (int h = 0; h < cfg.num_heads; ++h) {
+            for (int d = 0; d < cfg.head_dim; ++d) {
+                const size_t idx = (static_cast<size_t>(r) * static_cast<size_t>(cfg.num_heads) +
+                                    static_cast<size_t>(h)) * static_cast<size_t>(cfg.head_dim) +
+                                   static_cast<size_t>(d);
+                q_bits[idx] = specials[static_cast<size_t>((r + h + d) % 5)];
+            }
+        }
+    }
+    auto pbuf = mx::allocator::malloc(q_bits.size() * sizeof(uint16_t));
+    std::memcpy(pbuf.buffer().raw_ptr(), q_bits.data(), q_bits.size() * sizeof(uint16_t));
+    Array q_poisoned(std::move(pbuf), {total_n, cfg.num_heads, cfg.head_dim}, mx::bfloat16);
+
+    Array o_poison_stock = run_stock(q_poisoned, swa_sources);
+    Array o_poison_batch = run_batched(q_poisoned, swa_sources);
+    int row_off = 0;
+    for (int i = 0; i < W; ++i) {
+        const int len = lengths[static_cast<size_t>(i)];
+        if (i != 1) {
+            require_bitwise_same(
+                mx::slice(o_poison_batch, {row_off, 0, 0}, {row_off + len, cfg.num_heads, cfg.head_dim}),
+                mx::slice(o_poison_stock, {row_off, 0, 0}, {row_off + len, cfg.num_heads, cfg.head_dim}),
+                "ratio0 nan isolation lane=" + std::to_string(i));
+        }
+        row_off += len;
+    }
+
+    // 3. Peak memory gate (peak_batch <= peak_stock)
+    mx::synchronize();
+    (void)run_stock(q_all, swa_sources);
+    (void)run_batched(q_all, swa_sources);
+    mx::synchronize();
+    mx::reset_peak_memory();
+    Array ps = run_stock(q_all, swa_sources);
+    mx::eval(ps);
+    mx::synchronize();
+    const size_t peak_stock = mx::get_peak_memory();
+    mx::reset_peak_memory();
+    Array pb = run_batched(q_all, swa_sources);
+    mx::eval(pb);
+    mx::synchronize();
+    const size_t peak_batch = mx::get_peak_memory();
+    require_true(peak_batch <= peak_stock,
+                 "ratio0 ragged peak_batch (" + std::to_string(peak_batch) +
+                     ") exceeded peak_stock (" + std::to_string(peak_stock) + ")");
+    std::puts("PASS test_ratio0_ragged_4b_slice_and_nan_isolation");
+}
+
+void add_test_trellis_proj(Weights& weights, const std::string& key, TrellisCode code,
+                           int n, int k, int rot, const Array& shared_isign, std::mt19937& rng) {
+    const int stride = k / 16 * static_cast<int>(code) / 16;
+    std::vector<uint32_t> words(static_cast<size_t>(n) * static_cast<size_t>(stride));
+    std::vector<uint32_t> osign(static_cast<size_t>(n) / 32);
+    for (auto& w : words) w = rng();
+    for (auto& w : osign) w = rng();
+    std::vector<float> scale(static_cast<size_t>(n));
+    for (auto& v : scale) v = float(128 + rng() % 129) / 262144.0f;
+    weights.tensors.erase(key + ".weight");
+    weights.tensors.emplace(key + ".tq_words", Array(words.data(), mx::Shape{n, stride}, mx::uint32));
+    weights.tensors.emplace(key + ".tq_rscale", Array(scale.data(), mx::Shape{n}, mx::float32));
+    weights.tensors.emplace(key + ".tq_isign", shared_isign);
+    weights.tensors.emplace(key + ".tq_osign", Array(osign.data(), mx::Shape{n / 128, 4}, mx::uint32));
+    const char* names[] = {key.c_str()};
+    const uint32_t widths[] = {static_cast<uint32_t>(code)};
+    weights.register_trellis_codes(names, widths);
+    (void)rot;
+}
+
+void quantize_key_affine(Weights& weights, const std::string& key, int bits = 4, int gs = 64) {
+    Array w = weights.get(key + ".weight");
+    auto q = mx::quantize(w, gs, bits, "affine");
+    mx::eval(q[0], q[1], q[2]);
+    weights.tensors.erase(key + ".weight");
+    weights.tensors.emplace(key + ".weight", std::move(q[0]));
+    weights.tensors.emplace(key + ".scales", std::move(q[1]));
+    weights.tensors.emplace(key + ".biases", std::move(q[2]));
+    weights.overrides[key] = {gs, bits};
+    weights.modes[key] = QuantMode::affine;
+}
+
+void test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm() {
+    Config cfg;
+    cfg.vocab_size = 64;
+    cfg.hidden_size = 512;
+    cfg.num_layers = 2;
+    cfg.num_heads = 8;
+    cfg.head_dim = 128;
+    cfg.q_lora_rank = 256;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 128;
+    cfg.rope_head_dim = 64;
+    cfg.hc_mult = 2;
+    cfg.window_size = 32;
+    cfg.swa_main_group_size = 32;
+    cfg.global_kv_group_size = 32;
+    cfg.compress_ratios = {0, 1};
+    cfg.kv_sources = {1};
+    cfg.index_sources = {1};
+    cfg.candidate_source_layer = 1;
+    cfg.index_n_heads = 8;
+    cfg.index_head_dim = 64;
+    cfg.index_k_group_size = 32;
+    cfg.index_topk = 16;
+    cfg.candidate_block_size = 8;
+    cfg.candidate_topk_blocks = 4;
+    cfg.moe_experts = 4;
+    cfg.moe_topk = 2;
+    cfg.moe_inter_dim = 256;
+    cfg.shared_experts = 1;
+    cfg.engram_layers = {};
+    cfg.dspark_num_stages = 0;
+
+    // 1. oQ?e (Affine 4-bit) model: verify L0 ratio==0 ragged verify cohort 0-ULP + counter + ENV=0/CPU
+    Model oqe = vf::test::build_mini_model(cfg, 777u);
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const std::string ap = oqe.layer_key(l) + ".attn";
+        quantize_key_affine(oqe.weights, ap + ".wq_a");
+        quantize_key_affine(oqe.weights, ap + ".wkv");
+        quantize_key_affine(oqe.weights, ap + ".wq_b");
+        quantize_key_affine(oqe.weights, ap + ".wo_b");
+    }
+
+    auto run_oqe_verify = [&](const char* env_val, uint64_t* calls_delta) -> Array {
+        std::array<Session, 4> lanes{Session(cfg), Session(cfg), Session(cfg), Session(cfg)};
+        const std::array<std::vector<int32_t>, 4> prefixes{
+            std::vector<int32_t>{1, 2, 3, 4, 5},
+            std::vector<int32_t>{6, 7, 8, 9, 10, 11},
+            std::vector<int32_t>{12, 13, 14, 15},
+            std::vector<int32_t>{16, 17, 18, 19, 20, 21, 22},
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            std::vector<Session*> sp{&lanes[i]};
+            std::vector<PrefillSegment> segs{PrefillSegment{prefixes[i], {}, true, false, true}};
+            std::vector<Array> pre_logits;
+            (void)forward_prefill_cohort(oqe, sp, segs, nullptr, vf::precision::exact, false, pre_logits);
+        }
+        const std::array<std::vector<int32_t>, 4> drafts{
+            std::vector<int32_t>{3, 4},
+            std::vector<int32_t>{7},
+            std::vector<int32_t>{11, 12, 13},
+            std::vector<int32_t>{19, 20, 21, 22},
+        };
+        std::array<VerifyCohortLane, 4> vlanes;
+        for (size_t i = 0; i < 4; ++i) {
+            vlanes[i] = {&lanes[i], drafts[i], {}, static_cast<int>(drafts[i].size()), {}};
+        }
+        set_env_flag("VESPERFORGE_DSV41_RAGGED_RATIO0_BATCH", env_val);
+        const uint64_t before = ragged_ratio0_batch_calls().load(std::memory_order_relaxed);
+        Array logits(0.0f);
+        (void)forward_verify_cohort(oqe, vlanes, nullptr, vf::precision::exact, &logits, false);
+        mx::eval(logits);
+        mx::synchronize();
+        const uint64_t after = ragged_ratio0_batch_calls().load(std::memory_order_relaxed);
+        set_env_flag("VESPERFORGE_DSV41_RAGGED_RATIO0_BATCH", nullptr);
+        *calls_delta = after - before;
+        return logits;
+    };
+    uint64_t oqe_off_calls = 0, oqe_on_calls = 0;
+    Array oqe_off = run_oqe_verify("0", &oqe_off_calls);
+    Array oqe_on = run_oqe_verify("1", &oqe_on_calls);
+    require_true(oqe_off_calls == 0u, "oQ?e ENV=0 must not dispatch ratio0 ragged batch");
+    require_true(oqe_on_calls >= 1u, "oQ?e ENV=1 must dispatch ratio0 ragged batch");
+    require_bitwise_same(oqe_on, oqe_off, "oQ?e L0 ratio0 ragged verify 0-ULP");
+
+    // 2. CPU fallback negative checks
+    {
+        mx::Device prev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        require_true(!ragged_ratio0_batch_enabled(), "ragged_ratio0_batch_enabled must be false on CPU");
+        require_true(!owner_ratio1_siblings_enabled(), "owner_ratio1_siblings_enabled must be false on CPU");
+        mx::set_default_device(prev);
+    }
+
+    // 3. oQ?h (Trellis) model: L1 ratio==1 3-way sibling {wq_a, wkv, compressor.wkv} 0-ULP across rows {1,5,24,128}
+    Model oqh = vf::test::build_mini_model(cfg, 888u);
+    std::mt19937 rng(9999u);
+    constexpr int ROT = 256;
+    std::vector<uint32_t> isign_vals(static_cast<size_t>(cfg.hidden_size) / 32u);
+    for (auto& w : isign_vals) w = rng();
+    Array shared_isign(isign_vals.data(), mx::Shape{cfg.hidden_size / ROT, ROT / 32}, mx::uint32);
+    const std::string ap1 = oqh.layer_key(1) + ".attn";
+    add_test_trellis_proj(oqh.weights, ap1 + ".wq_a", TrellisCode::T4, cfg.q_lora_rank, cfg.hidden_size, ROT, shared_isign, rng);
+    add_test_trellis_proj(oqh.weights, ap1 + ".wkv", TrellisCode::T4, cfg.head_dim, cfg.hidden_size, ROT, shared_isign, rng);
+    add_test_trellis_proj(oqh.weights, ap1 + ".compressor.wkv", TrellisCode::T4, cfg.head_dim, cfg.hidden_size, ROT, shared_isign, rng);
+    oqh.weights.finalize_trellis();
+
+    for (const int rows : {1, 5, 24, 128}) {
+        std::vector<int32_t> toks(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) toks[static_cast<size_t>(r)] = 1 + (r % (cfg.vocab_size - 2));
+
+        Session s_off(cfg), s_on(cfg);
+        std::vector<Session*> sp_off{&s_off}, sp_on{&s_on};
+        std::vector<PrefillSegment> segs{PrefillSegment{toks, {}, true, false, true}};
+        std::vector<Array> out_off, out_on;
+
+        set_env_flag("VESPERFORGE_DSV41_OWNER_RATIO1_SIBLINGS", "0");
+        const uint64_t b_off = owner_ratio1_sibling_calls().load(std::memory_order_relaxed);
+        (void)forward_prefill_cohort(oqh, sp_off, segs, nullptr, vf::precision::exact, false, out_off);
+        Array l_off = out_off[0];
+        mx::eval(l_off);
+        mx::synchronize();
+        const uint64_t d_off = owner_ratio1_sibling_calls().load(std::memory_order_relaxed) - b_off;
+
+        set_env_flag("VESPERFORGE_DSV41_OWNER_RATIO1_SIBLINGS", "1");
+        const uint64_t b_on = owner_ratio1_sibling_calls().load(std::memory_order_relaxed);
+        (void)forward_prefill_cohort(oqh, sp_on, segs, nullptr, vf::precision::exact, false, out_on);
+        Array l_on = out_on[0];
+        mx::eval(l_on);
+        mx::synchronize();
+        const uint64_t d_on = owner_ratio1_sibling_calls().load(std::memory_order_relaxed) - b_on;
+        set_env_flag("VESPERFORGE_DSV41_OWNER_RATIO1_SIBLINGS", nullptr);
+
+        require_true(d_off == 0u, "ratio1 ENV=0 must not dispatch 3-way sibling");
+        require_true(d_on >= 1u, "ratio1 ENV=1 must dispatch 3-way sibling");
+        require_bitwise_same(l_on, l_off, "L20 ratio1 3-sibling logits rows=" + std::to_string(rows));
+        require_bitwise_same(s_on.global_pools[0].main_view(rows), s_off.global_pools[0].main_view(rows),
+                             "L20 ratio1 3-sibling global KV rows=" + std::to_string(rows));
+    }
+
+    // 4. prewarm_decode zero-counter-leak & numel>=8 check
+    const uint64_t pre_r0 = ragged_ratio0_batch_calls().load(std::memory_order_relaxed);
+    const uint64_t pre_r1 = owner_ratio1_sibling_calls().load(std::memory_order_relaxed);
+    const uint64_t pre_sib = trellis::nax_sibling_group_calls;
+    (void)prewarm_decode(oqh);
+    require_true(ragged_ratio0_batch_calls().load(std::memory_order_relaxed) == pre_r0,
+                 "prewarm_decode leaked ragged_ratio0_batch_calls");
+    require_true(owner_ratio1_sibling_calls().load(std::memory_order_relaxed) == pre_r1,
+                 "prewarm_decode leaked owner_ratio1_sibling_calls");
+    require_true(trellis::nax_sibling_group_calls == pre_sib,
+                 "prewarm_decode leaked trellis::nax_sibling_group_calls");
+    std::puts("PASS test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -513,6 +890,8 @@ int main(int argc, char** argv) {
     test_shape_grid_0ulp();
     test_unaligned_slice_and_dispatch_counter();
     test_empty_and_cpu_fallback_negative();
+    test_ratio0_ragged_4b_slice_and_nan_isolation();
+    test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm();
     std::puts("ALL PASS native_deepseek41_attention");
     return 0;
 }

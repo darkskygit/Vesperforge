@@ -2629,7 +2629,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         return *shared_dummy_topk;
     };
 
-    if (ratio == 0) {
+    if (ratio <= 0) {
         CohortGlobalSelection out;
         out.lanes.reserve(static_cast<size_t>(total_rows));
         for (int r = 0; r < total_rows; ++r) {

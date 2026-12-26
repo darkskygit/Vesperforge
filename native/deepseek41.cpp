@@ -591,7 +591,7 @@ Array attention_single_row_cohort(const Model& model,
                                   std::vector<LaneSharedAttn>& shared_attns,
                                   bool exact_lanes,
                                   int swa_valid_start, bool shard_prefill, SparseDecodeNax sparse_nax,
-                                  const std::pair<Array, Array>* precomputed_owner_ratio2 = nullptr) {
+                                  const PrecomputedOwnerProjection* precomputed_owner = nullptr) {
     const auto& cfg = model.config;
     const auto& weights = model.weights;
     const int width = x.shape(0);
@@ -622,7 +622,7 @@ Array attention_single_row_cohort(const Model& model,
     if (ratio > 0 && cfg.is_kv_source(layer)) {
         append_owner_projection_cohort(x, starts, std::vector<int>(starts.size(), 1), layer, sessions, weights,
                                        attn_prefix, exact_lanes, inv_freqs, profile_roots,
-                                       batch_kv_append_enabled(), precomputed_owner_ratio2);
+                                       batch_kv_append_enabled(), precomputed_owner);
         if (profile_roots && !roots.empty()) {
             profile_eval(ProfilePhase::kv_append, roots);
             roots.clear();
@@ -748,7 +748,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const bool single_rows = total_n == static_cast<int>(sessions.size()) &&
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; });
     const bool ragged_split = verify_split && exact_lanes && !single_rows &&
-        ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS;
+        (ratio > 0 || (ratio == 0 && ragged_ratio0_batch_enabled())) &&
+        total_n <= MAX_COHORT_VERIFY_ROWS;
     const bool cohort_split = (verify_split && single_rows) || (ragged_split && sessions.size() > 1);
     const bool single_row_nax_cohort = single_rows && sessions.size() == 1 && !stock_indexer_control() &&
         indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
@@ -773,7 +774,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }();
     // Without the NAX Indexer, reuse the single-stream dequantized keys across rows.
     const bool batch_ragged_cohort = ragged_split && !skip_owner_compress && batch_ragged_swa &&
-        (sessions.size() > 1 || (!stock_indexer_control() &&
+        (sessions.size() > 1 || ratio == 0 || (!stock_indexer_control() &&
          indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)));
     const bool any_indexer_vis = [&] {
         for (size_t i = 0; i < sessions.size(); ++i) {
@@ -783,23 +784,24 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }();
     const bool need_indexer_query = ratio > 0 && cfg.is_index_source(layer) &&
         ((!batch_single_rows && !batch_ragged_cohort) || any_indexer_vis);
-    const bool can_precompute_owner_ratio2 =
-        ratio == 2 && cfg.is_kv_source(layer) && !skip_owner_compress && total_n > 0 &&
+    const bool can_precompute_owner_comp =
+        (ratio == 2 || (ratio == 1 && owner_ratio1_siblings_enabled())) &&
+        cfg.is_kv_source(layer) && !skip_owner_compress && total_n > 0 &&
         (!exact_lanes || batch_single_rows || batch_ragged_cohort || sessions.size() == 1);
 
     const auto* wq_a_tr = model.weights.trellis_linear(ap + ".wq_a");
     const auto* wkv_tr = model.weights.trellis_linear(ap + ".wkv");
     const auto* comp_wkv_tr =
-        (can_precompute_owner_ratio2 && wq_a_tr != nullptr && wkv_tr != nullptr)
+        (can_precompute_owner_comp && wq_a_tr != nullptr && wkv_tr != nullptr)
             ? model.weights.trellis_linear(ap + ".compressor.wkv")
             : nullptr;
     const auto* comp_wgate_tr =
-        (comp_wkv_tr != nullptr)
+        (ratio == 2 && comp_wkv_tr != nullptr)
             ? model.weights.trellis_linear(ap + ".compressor.wgate")
             : nullptr;
     Array wq_a_out(0.0f);
     std::optional<Array> wkv_raw_opt;
-    std::optional<std::pair<Array, Array>> precomputed_owner_ratio2;
+    std::optional<PrecomputedOwnerProjection> precomputed_owner;
     if (wq_a_tr != nullptr && wkv_tr != nullptr && comp_wkv_tr != nullptr && comp_wgate_tr != nullptr) {
         const std::array<const TrellisLinearEntry*, 4> sibs{wq_a_tr, wkv_tr, comp_wkv_tr, comp_wgate_tr};
         auto outs = trellis::project_siblings(sibs, x_attn);
@@ -807,7 +809,14 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         wkv_raw_opt = std::move(outs[1]);
         auto comp_kv = outs[2].dtype() == mx::float32 ? std::move(outs[2]) : mx::astype(outs[2], mx::float32);
         auto comp_gate = outs[3].dtype() == mx::float32 ? std::move(outs[3]) : mx::astype(outs[3], mx::float32);
-        precomputed_owner_ratio2.emplace(std::move(comp_kv), std::move(comp_gate));
+        precomputed_owner.emplace(PrecomputedOwnerProjection{std::move(comp_kv), std::move(comp_gate)});
+    } else if (ratio == 1 && wq_a_tr != nullptr && wkv_tr != nullptr && comp_wkv_tr != nullptr) {
+        const std::array<const TrellisLinearEntry*, 3> sibs{wq_a_tr, wkv_tr, comp_wkv_tr};
+        auto outs = trellis::project_siblings(sibs, x_attn);
+        wq_a_out = std::move(outs[0]);
+        wkv_raw_opt = std::move(outs[1]);
+        precomputed_owner.emplace(PrecomputedOwnerProjection{std::move(outs[2]), std::nullopt});
+        owner_ratio1_sibling_calls().fetch_add(1, std::memory_order_relaxed);
     } else if (wq_a_tr != nullptr && wkv_tr != nullptr) {
         const std::array<const TrellisLinearEntry*, 2> sibs{wq_a_tr, wkv_tr};
         auto outs = trellis::project_siblings(sibs, x_attn);
@@ -885,7 +894,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                 start_positions, *batch_positions, inv_freqs, sessions,
                                                 shared_attns, exact_lanes, swa_valid_start,
                                                 shard_prefill, sparse_nax,
-                                                precomputed_owner_ratio2 ? &*precomputed_owner_ratio2 : nullptr)};
+                                                precomputed_owner ? &*precomputed_owner : nullptr)};
         }
         std::vector<Array> batched_swa_sources;
         std::optional<Array> local_positions;
@@ -930,14 +939,17 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             }
         }
         if (batch_ragged_cohort) {
+            if (ratio == 0) {
+                ragged_ratio0_batch_calls().fetch_add(1, std::memory_order_relaxed);
+            }
             std::vector<Array> roots;
             auto* profile_roots = active_profile ? &roots : nullptr;
             if (ratio > 0 && cfg.is_kv_source(layer)) {
                 append_owner_projection_cohort(x_attn, start_positions, lane_lengths, layer, sessions,
                                                model.weights, ap, true, inv_freqs, profile_roots,
                                                batch_kv_append_enabled(),
-                                               precomputed_owner_ratio2 ? &*precomputed_owner_ratio2 : nullptr);
-                precomputed_owner_ratio2.reset();
+                                               precomputed_owner ? &*precomputed_owner : nullptr);
+                precomputed_owner.reset();
                 if (profile_roots && !roots.empty()) {
                     profile_eval(ProfilePhase::kv_append, roots);
                     roots.clear();
@@ -1008,8 +1020,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 append_owner_projection_cohort(x_attn, active_starts, active_lengths, layer, active_sessions,
                                                model.weights, ap, false, inv_freqs, profile_roots,
                                                batch_kv_append_enabled(),
-                                               precomputed_owner_ratio2 ? &*precomputed_owner_ratio2 : nullptr);
-                precomputed_owner_ratio2.reset();
+                                               precomputed_owner ? &*precomputed_owner : nullptr);
+                precomputed_owner.reset();
                 if (profile_roots && !roots.empty()) {
                     profile_eval(ProfilePhase::kv_append, roots);
                 }
@@ -1036,7 +1048,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 iw_lane = single ? *iw_all : mx::slice(*iw_all, {offset, 0}, {offset + len, cfg.index_n_heads});
             }
             const bool exact_multi_row = exact_lanes && len > 1;
-            const auto* lane_owner = (single && precomputed_owner_ratio2) ? &*precomputed_owner_ratio2 : nullptr;
+            const auto* lane_owner = (single && precomputed_owner) ? &*precomputed_owner : nullptr;
             if (batch_ragged_swa) {
                 const Array& swa_src = batched_swa_sources[i];
                 if (cohort_split) {
@@ -1126,6 +1138,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             offset += len;
         }
         if (cohort_split) {
+            if (!single_rows && ratio == 0) {
+                ragged_ratio0_batch_calls().fetch_add(1, std::memory_order_relaxed);
+            }
             const Array* batched_q = (static_cast<int>(split_lanes.size()) == total_n)
                                          ? &q_all_rot
                                          : nullptr;
@@ -1136,7 +1151,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
         return o_parts;
     }();
-    precomputed_owner_ratio2.reset();
+    precomputed_owner.reset();
     const Array woa_input = assemble_prefill_cohort_woa_input(
         o_parts, output, cfg, lane_lengths, start_positions, inv_freqs, total_n);
     profile_eval(ProfilePhase::sparse_attn, woa_input);
@@ -2881,6 +2896,8 @@ struct RestorePrewarmCalls {
     uint64_t saved_moe_w2_compact;
     decltype(moe_gate_four_row_calls) saved_gate_four_row;
     decltype(moe_gate_single_pass_calls) saved_gate_single_pass;
+    uint64_t saved_ragged_ratio0;
+    uint64_t saved_owner_ratio1_siblings;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
@@ -2904,7 +2921,9 @@ struct RestorePrewarmCalls {
           saved_moe_w2_union(moe_fused::w2_union_calls),
           saved_moe_w2_compact(moe_fused::w2_compact_calls),
           saved_gate_four_row(moe_gate_four_row_calls),
-          saved_gate_single_pass(moe_gate_single_pass_calls) {}
+          saved_gate_single_pass(moe_gate_single_pass_calls),
+          saved_ragged_ratio0(ragged_ratio0_batch_calls().load(std::memory_order_relaxed)),
+          saved_owner_ratio1_siblings(owner_ratio1_sibling_calls().load(std::memory_order_relaxed)) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
@@ -2929,6 +2948,8 @@ struct RestorePrewarmCalls {
         trellis::rms_norm_rot512_hits.store(saved_trellis_rms_norm_rot512, std::memory_order_relaxed);
         moe_gate_four_row_calls = saved_gate_four_row;
         moe_gate_single_pass_calls = saved_gate_single_pass;
+        ragged_ratio0_batch_calls().store(saved_ragged_ratio0, std::memory_order_relaxed);
+        owner_ratio1_sibling_calls().store(saved_owner_ratio1_siblings, std::memory_order_relaxed);
     }
 };
 
@@ -3722,6 +3743,28 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     }
                 }
             };
+            using TripleKey = std::tuple<TrellisCode, TrellisCode, TrellisCode,
+                                         int, int, int, int, int, int, int, uint8_t>;
+            std::set<TripleKey> trellis_sibling_triple_shapes;
+            auto warm_sibling_triple = [&](const TrellisLinearEntry* a, const TrellisLinearEntry* b,
+                                           const TrellisLinearEntry* c) {
+                if (!a || !b || !c || a->k != b->k || a->k != c->k) return;
+                const uint8_t sign_mask =
+                    static_cast<uint8_t>((trellis::same_input_signs(*a, *b) ? 1u : 0u) |
+                                         (trellis::same_input_signs(*a, *c) ? 2u : 0u) |
+                                         (trellis::same_input_signs(*b, *c) ? 4u : 0u));
+                const auto key = TripleKey{
+                    a->code, b->code, c->code, a->k,
+                    a->n, b->n, c->n, a->rot_in, b->rot_in, c->rot_in,
+                    sign_mask};
+                if (trellis_sibling_triple_shapes.insert(key).second) {
+                    const std::array<const TrellisLinearEntry*, 3> sibs{a, b, c};
+                    for (const int rows : {1, 3, 6, 16, 24}) {
+                        auto outs = trellis::project_siblings(sibs, zeros_for(rows, a->k));
+                        for (auto& out : outs) roots.push_back(std::move(out));
+                    }
+                }
+            };
             using QuadKey = std::tuple<TrellisCode, TrellisCode, TrellisCode, TrellisCode,
                                        int, int, int, int, int, int, int, int, int, uint8_t>;
             std::set<QuadKey> trellis_sibling_quad_shapes;
@@ -3761,6 +3804,10 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     const auto* comp_wgate_tr = weights.trellis_linear(ap + ".compressor.wgate");
                     warm_sibling_pair(comp_wkv_tr, comp_wgate_tr);
                     warm_sibling_quad(wq_a_tr, wkv_tr, comp_wkv_tr, comp_wgate_tr);
+                } else if (cfg.compress_ratio(layer) == 1 && cfg.is_kv_source(layer) &&
+                           owner_ratio1_siblings_enabled()) {
+                    const auto* comp_wkv_tr = weights.trellis_linear(ap + ".compressor.wkv");
+                    warm_sibling_triple(wq_a_tr, wkv_tr, comp_wkv_tr);
                 }
             }
             if (cfg.has_dspark()) {
