@@ -14,7 +14,7 @@ inline constexpr uint32_t width_two = 1u << 2;
 inline constexpr uint32_t width_three = 1u << 3;
 inline constexpr uint32_t width_four = 1u << 4;
 inline constexpr uint32_t router_supported = width_one | width_two | width_three | width_four;
-inline constexpr uint32_t routed_supported = width_two | width_four;
+inline constexpr uint32_t routed_supported = width_two | width_three | width_four;
 inline constexpr uint32_t router_default = router_supported;
 inline constexpr uint32_t routed_default = routed_supported;
 inline constexpr uint32_t hc_mix_supported = width_one | width_two | width_three | width_four;
@@ -58,7 +58,8 @@ inline uint32_t hc_mix_widths() {
 
 inline uint32_t hc_mix_batch_widths() {
     const auto widths = choose(precision::current().routing.glm_hc_mix_batch,
-                               width_two | width_four, width_two | width_four);
+                               width_two | width_three | width_four,
+                               width_two | width_three | width_four);
     return hc_mix_widths() & widths;
 }
 

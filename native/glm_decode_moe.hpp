@@ -329,7 +329,7 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
     if (select) {
         inputs.insert(inputs.end(), {*sigmoid, *biased});
     } else {
-        inputs.push_back(*ids);
+        inputs.push_back(is_known_row_contiguous(*ids) ? *ids : mx::contiguous(*ids));
     }
     for (const auto* p : {&plan.gate, &plan.up, &plan.shared_gate, &plan.shared_up}) {
         p->append(inputs);
@@ -550,8 +550,11 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
         const auto rows2d = mx::reshape(act_contig, {lanes, (top_k + 1) * intermediate});
         routed_rotated = oqh::fwht(rows2d, *plan.down_rotation, top_k * intermediate);
     }
+    const Array ids_contig = is_known_row_contiguous(ids) ? ids : mx::contiguous(ids);
+    const Array scores_contig = is_known_row_contiguous(scores) ? scores : mx::contiguous(scores);
     if (rows & zero_barrier) {
-        auto out = combine_zero_barrier(plan, act_contig, ids, scores, shared, rows & ~zero_barrier,
+        auto out = combine_zero_barrier(plan, act_contig, ids_contig, scores_contig, shared,
+                                        rows & ~zero_barrier,
                                         routed_rotated ? &*routed_rotated : nullptr);
         if (shared && plan.rotated()) {
             ++counts.rotated_shared_layers;
@@ -572,8 +575,8 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
     if (routed_rotated) {
         inputs.push_back(*routed_rotated);
     }
-    inputs.push_back(ids);
-    inputs.push_back(scores);
+    inputs.push_back(ids_contig);
+    inputs.push_back(scores_contig);
     plan.down.append(inputs);
     plan.shared_down.append(inputs);
     const int slots = top_k + static_cast<int>(shared);
@@ -709,7 +712,7 @@ const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
     ++v2_counts.probes;
     bool gate_ok = true, down_ok = true, select_ok = true, select4_ok = true, zero_ok = true;
     try {
-        for (int lanes : {1, 2, 4}) {
+        for (int lanes : {1, 2, 3, 4}) {
             const auto x = mx::astype(mx::random::normal({lanes, width}, mx::float32, 0.f, 1.f,
                                                          mx::random::key(0x6d6f6500u + lanes)),
                                       mx::bfloat16);

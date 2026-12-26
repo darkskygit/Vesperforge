@@ -72,7 +72,9 @@ Array batch_hyper(const Weights& w, const std::string& prefix, const Array& resi
         glm_hc_mix::supports_residual(residual)) {
         const auto& weight = w.get(prefix + "fn");
         if (glm_hc_mix::supports_weight(weight)) {
-            shared_scores = mx::split(glm_hc_mix::project(residual, weight, eps), rows, 0);
+            const Array residual_contig =
+                is_known_row_contiguous(residual) ? residual : mx::contiguous(residual);
+            shared_scores = mx::split(glm_hc_mix::project(residual_contig, weight, eps), rows, 0);
         }
     }
     std::vector<HyperInput> inputs;
@@ -442,7 +444,8 @@ inline Array batch_shared_expert(const Weights& w, const std::string& name, cons
 inline Array batch_moe(const Weights& w, const std::string& name, const Array& x,
                        BatchCaches caches, int layer, const glm_schedule::Decode& decode) {
     const int width = static_cast<int>(caches.size());
-    const bool batched = glm_decode_moe::batched_enabled(width) &&
+    const bool batched = mx::default_device() == mx::Device::gpu &&
+        glm_decode_moe::batched_enabled(width) &&
         decode.fused_moe() && x.dtype() == mx::bfloat16;
     auto& state = caches.front()[layer].decode_moe;
     const glm_decode_moe::Plan* bound = nullptr;

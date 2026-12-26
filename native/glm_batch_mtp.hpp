@@ -444,8 +444,9 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
                             int layer, const glm_schedule::Decode& decode) {
     using namespace glm53;
     const int rows = x.shape(0);
-    const int profile_width = (rows == 2 || rows == 4) ? rows : (rows == 3 ? 2 : 4);
-    const bool batched = glm_decode_moe::batched_enabled(profile_width) &&
+    const int profile_width = (rows >= 2 && rows <= 4) ? rows : 4;
+    const bool batched = mx::default_device() == mx::Device::gpu &&
+        glm_decode_moe::batched_enabled(profile_width) &&
         decode.fused_moe() && x.dtype() == mx::bfloat16;
     const glm_decode_moe::Plan* bound = nullptr;
     if (batched) {

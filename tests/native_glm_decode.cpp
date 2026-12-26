@@ -41,6 +41,7 @@ using vf::Weights;
 int failures = 0;
 bool bench = false;
 bool bench_sparse_mla_only = false;
+bool bench_w3_only = false;
 
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -973,8 +974,8 @@ void moe_quant_matrix() {
             c.rg, c.sg, nullptr, nullptr, c.rb, c.db, c.dg, c.sb, c.sdb, c.sdg,
         };
 
-        // 1. Standard W=1,2,4 memcmp==0 0-ULP parity across combine and combine_zero_barrier
-        for (int W : {1, 2, 4}) {
+        // 1. Standard W=1,2,3,4 memcmp==0 0-ULP parity across combine and combine_zero_barrier
+        for (int W : {1, 2, 3, 4}) {
             auto x = normal({W, moe::width}, base_seed + 20 + W, 0.5f);
             std::vector<uint32_t> idv(W * moe::top_k);
             std::vector<float> scv(W * moe::top_k);
@@ -1842,6 +1843,444 @@ void bench_sparse_mla_batch() {
     }
 }
 
+void w3_batch_routed_and_hc_mix() {
+    namespace moe = vf::glm_decode_moe;
+    namespace prof = vf::glm_decode_profile;
+
+    // 1. Profile masks: W=3 enabled by default for routed MoE and hc_mix_batch, disabled via override;
+    // shared_moe stays off at W=3 so shared experts use row_exact_qmv single-read.
+    {
+        precision::Context def_ctx;
+        const precision::Scope def_scope(def_ctx);
+        check(prof::allows(prof::routed_widths(), 3),
+              "W3 profile routed_widths enables width 3 by default");
+        check(prof::allows(prof::hc_mix_batch_widths(), 3),
+              "W3 profile hc_mix_batch_widths enables width 3 by default");
+        check(!prof::allows(prof::shared_moe_widths(), 3),
+              "W3 profile shared_moe_widths keeps width 3 off by default");
+
+        precision::Context off_ctx;
+        off_ctx.routing.glm_batch_routed_moe = precision::Override::disabled;
+        off_ctx.routing.glm_hc_mix_batch = precision::Override::disabled;
+        const precision::Scope off_scope(off_ctx);
+        check(!prof::allows(prof::routed_widths(), 3),
+              "W3 profile routed_widths disables width 3 when overridden off");
+        check(!prof::allows(prof::hc_mix_batch_widths(), 3),
+              "W3 profile hc_mix_batch_widths disables width 3 when overridden off");
+    }
+
+    // Build synthetic W=3 weights for both batch_moe and batch_hyper.
+    constexpr int kExperts = 16;
+    Weights w;
+    const std::string moe_name = glm::layer_name(3) + ".mlp";
+    auto make_bank = [&](const std::string& base, mx::Shape out, int k, int bits, uint64_t seed) {
+        auto p = packed(out, k, bits, seed, 64);
+        w.tensors.emplace(base + ".weight", p[0]);
+        w.tensors.emplace(base + ".scales", p[1]);
+        w.tensors.emplace(base + ".biases", p[2]);
+        w.overrides.emplace(base, vf::Quant{64, bits});
+        return moe::Projection{p[0], p[1], p[2]};
+    };
+    const moe::Plan plan{
+        make_bank(moe_name + ".switch_mlp.gate_proj", {kExperts, moe::intermediate}, moe::width, 4, 9101),
+        make_bank(moe_name + ".switch_mlp.up_proj", {kExperts, moe::intermediate}, moe::width, 4, 9103),
+        make_bank(moe_name + ".switch_mlp.down_proj", {kExperts, moe::width}, moe::intermediate, 4, 9105),
+        make_bank(moe_name + ".shared_experts.gate_proj", {moe::intermediate}, moe::width, 8, 9107),
+        make_bank(moe_name + ".shared_experts.up_proj", {moe::intermediate}, moe::width, 8, 9109),
+        make_bank(moe_name + ".shared_experts.down_proj", {moe::width}, moe::intermediate, 8, 9111),
+    };
+    auto gate = normal({288, moe::width}, 9113, 0.02f);
+    auto bias = mx::astype(
+        mx::concatenate({mx::full({kExperts}, 4.f), mx::zeros({288 - kExperts})}, 0), mx::bfloat16);
+    mx::eval(gate, bias);
+    w.tensors.emplace(moe_name + ".gate.weight", gate);
+    w.tensors.emplace(moe_name + ".gate.e_score_correction_bias", bias);
+
+    const std::string hc_prefix = glm::layer_name(0) + ".hc_attn_";
+    w.tensors.emplace(hc_prefix + "fn", normal({24, 16384}, 9121, 0.02f, mx::float32));
+    w.tensors.emplace(hc_prefix + "scale", mx::astype(Array({0.6f, 0.8f, 1.1f}), mx::float32));
+    w.tensors.emplace(hc_prefix + "base", normal({24}, 9122, 0.5f, mx::float32));
+    const auto hc_norm =
+        mx::astype(mx::add(normal({4096}, 9123, 0.1f, mx::float32), Array(1.f)), mx::bfloat16);
+    mx::eval(w.tensors.at(hc_prefix + "fn"), w.tensors.at(hc_prefix + "scale"),
+             w.tensors.at(hc_prefix + "base"), hc_norm);
+    const auto hc_branch = [](const Array& h) {
+        return mx::astype(mx::add(mx::multiply(mx::astype(h, mx::float32), Array(0.75f)), Array(0.01f)),
+                          mx::bfloat16);
+    };
+
+    auto run_w3_moe = [&](const Array& x, bool enable_batched) {
+        precision::Context ctx;
+        ctx.routing.glm_batch_routed_moe =
+            enable_batched ? precision::Override::automatic : precision::Override::disabled;
+        const precision::Scope scope(ctx);
+        std::vector<std::vector<glm::Cache>> lane_caches(3, std::vector<glm::Cache>(4));
+        for (int r = 0; r < 3; ++r) {
+            (void)lane_caches[r][3].decode_moe.plans.get(
+                precision::current().effective(), [&] { return std::optional<moe::Plan>{plan}; });
+        }
+        std::array<std::span<glm::Cache>, 3> spans{lane_caches[0], lane_caches[1], lane_caches[2]};
+        vf::glm_schedule::Decode decode(8 | 32, 8);
+        return glm::batch_moe(w, moe_name, x, spans, 3, decode);
+    };
+    auto run_w3_hc = [&](const Array& residual, bool enable_batch_mix) {
+        precision::Context ctx;
+        ctx.routing.glm_decode_hc_v2 = precision::Override::disabled;
+        ctx.routing.glm_hc_mix_batch =
+            enable_batch_mix ? precision::Override::automatic : precision::Override::disabled;
+        const precision::Scope scope(ctx);
+        vf::glm_schedule::Decode decode(8 | 32, 8);
+        return glm::batch_hyper(w, hc_prefix, residual, hc_norm, decode, hc_branch);
+    };
+
+    // 2. Default W=3 batch_moe and batch_hyper dispatch counters + 0-ULP vs disabled fallback.
+    {
+        const auto x3 = normal({3, moe::width}, 9130, 0.5f);
+        mx::eval(x3);
+        const auto bat_before = moe::counts.batched_layers[3];
+        const auto sh_before = moe::counts.shared_layers[3];
+        const auto v2_before = moe::v2_counts.layers[3];
+        const auto sing_before = glm::batch_counts.routed_singleton_layers[3];
+        const auto got = run_w3_moe(x3, true);
+        mx::eval(got);
+        check(moe::counts.batched_layers[3] == bat_before + 1 &&
+                  moe::v2_counts.layers[3] == v2_before + 1 &&
+                  moe::counts.shared_layers[3] == sh_before &&
+                  glm::batch_counts.routed_singleton_layers[3] == sing_before,
+              "W3 batch_moe default hits batched v2 routed path with separate shared expert");
+
+        const auto bat_off_before = moe::counts.batched_layers[3];
+        const auto sing_off_before = glm::batch_counts.routed_singleton_layers[3];
+        const auto ref = run_w3_moe(x3, false);
+        mx::eval(ref);
+        check(moe::counts.batched_layers[3] == bat_off_before &&
+                  glm::batch_counts.routed_singleton_layers[3] == sing_off_before + 3,
+              "W3 batch_moe ENV=0 falls back to singleton with zero batched hits");
+        check(memcmp_equal(got, ref), "W3 batch_moe default vs singleton strict 0-ULP");
+
+        const auto res3 = normal({3, 4, 4096}, 9131, 0.5f);
+        mx::eval(res3);
+        const auto hc3_before = vf::glm_hc_mix::dispatches_by_width[3];
+        const auto hc_got = run_w3_hc(res3, true);
+        mx::eval(hc_got);
+        check(vf::glm_hc_mix::dispatches_by_width[3] == hc3_before + 1,
+              "W3 batch_hyper default hits tiled hc_mix_batch at width 3");
+
+        const auto hc3_off_before = vf::glm_hc_mix::dispatches_by_width[3];
+        const auto hc_ref = run_w3_hc(res3, false);
+        mx::eval(hc_ref);
+        check(vf::glm_hc_mix::dispatches_by_width[3] == hc3_off_before,
+              "W3 batch_hyper ENV=0 falls back to per-lane with zero width-3 batch hits");
+        check(memcmp_equal(hc_got, hc_ref), "W3 batch_hyper default vs per-lane strict 0-ULP");
+    }
+
+    // 3. True 4B 1D slice (offset == 4u && uintptr_t % 16u == 4u) for both W=3 paths.
+    {
+        auto flat_moe = normal({2 + 3 * moe::width}, 9140, 0.5f);
+        mx::eval(flat_moe);
+        auto slice1d_moe = mx::slice(flat_moe, {2}, {2 + 3 * moe::width});
+        mx::eval(slice1d_moe);
+        mx::synchronize();
+        const auto ptr_moe = reinterpret_cast<uintptr_t>(slice1d_moe.data<uint16_t>());
+        check(slice1d_moe.offset() == 4u && (ptr_moe % 16u) == 4u,
+              "W3 batch_moe 1D slice has offset==4u and uintptr_t%16u==4u");
+        auto x_unaligned = mx::reshape(slice1d_moe, {3, moe::width});
+        mx::eval(x_unaligned);
+        mx::synchronize();
+        const auto ptr_moe_2d = reinterpret_cast<uintptr_t>(x_unaligned.data<uint16_t>());
+        check(x_unaligned.offset() == 4u && (ptr_moe_2d % 16u) == 4u,
+              "W3 batch_moe reshaped 2D slice preserves offset==4u and uintptr_t%16u==4u");
+        check(memcmp_equal(run_w3_moe(x_unaligned, true), run_w3_moe(x_unaligned, false)),
+              "W3 batch_moe 4B-offset 1D slice strict 0-ULP");
+
+        auto flat_hc = normal({2 + 3 * 4 * 4096}, 9141, 0.5f);
+        mx::eval(flat_hc);
+        auto slice1d_hc = mx::slice(flat_hc, {2}, {2 + 3 * 4 * 4096});
+        mx::eval(slice1d_hc);
+        mx::synchronize();
+        const auto ptr_hc = reinterpret_cast<uintptr_t>(slice1d_hc.data<uint16_t>());
+        check(slice1d_hc.offset() == 4u && (ptr_hc % 16u) == 4u,
+              "W3 batch_hyper 1D slice has offset==4u and uintptr_t%16u==4u");
+        auto res_unaligned = mx::reshape(slice1d_hc, {3, 4, 4096});
+        mx::eval(res_unaligned);
+        mx::synchronize();
+        const auto ptr_hc_3d = reinterpret_cast<uintptr_t>(res_unaligned.data<uint16_t>());
+        check(res_unaligned.offset() == 4u && (ptr_hc_3d % 16u) == 4u,
+              "W3 batch_hyper reshaped 3D slice preserves offset==4u and uintptr_t%16u==4u");
+        check(memcmp_equal(run_w3_hc(res_unaligned, true), run_w3_hc(res_unaligned, false)),
+              "W3 batch_hyper 4B-offset 1D slice strict 0-ULP");
+    }
+
+    // 4. Row isolation with qNaN (0x7fc0u) in row 1 of W=3 input for both paths.
+    {
+        auto base_x = normal({3, moe::width}, 9150, 0.4f);
+        auto base_u16 = mx::contiguous(mx::view(base_x, mx::uint16));
+        mx::eval(base_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + 3 * moe::width);
+        std::fill(raw.begin() + moe::width, raw.begin() + 2 * moe::width, uint16_t{0x7fc0u});
+        auto x_nan = mx::view(Array(raw.data(), {3, moe::width}, mx::uint16), mx::bfloat16);
+        mx::eval(x_nan);
+        auto got = run_w3_moe(x_nan, true);
+        auto ref = run_w3_moe(x_nan, false);
+        mx::eval(got, ref);
+        bool moe_iso_ok = true;
+        for (int r : {0, 2}) {
+            auto gr = mx::slice(got, {r, 0}, {r + 1, moe::width});
+            auto rr = mx::slice(ref, {r, 0}, {r + 1, moe::width});
+            auto gf = mx::astype(gr, mx::float32);
+            mx::eval(gf);
+            moe_iso_ok = moe_iso_ok && mx::all(mx::isfinite(gf)).item<bool>() && memcmp_equal(gr, rr);
+        }
+        moe_iso_ok = moe_iso_ok &&
+            same_or_both_nan(mx::slice(got, {1, 0}, {2, moe::width}),
+                             mx::slice(ref, {1, 0}, {2, moe::width}));
+        check(moe_iso_ok, "W3 batch_moe qNaN row-1 isolation keeps rows 0 and 2 finite and 0-ULP");
+
+        auto base_r = normal({3, 4, 4096}, 9151, 0.4f);
+        auto base_r16 = mx::contiguous(mx::view(base_r, mx::uint16));
+        mx::eval(base_r16);
+        mx::synchronize();
+        std::vector<uint16_t> rraw(base_r16.data<uint16_t>(), base_r16.data<uint16_t>() + 3 * 4 * 4096);
+        std::fill(rraw.begin() + 4 * 4096, rraw.begin() + 2 * 4 * 4096, uint16_t{0x7fc0u});
+        auto r_nan = mx::view(Array(rraw.data(), {3, 4, 4096}, mx::uint16), mx::bfloat16);
+        mx::eval(r_nan);
+        auto hc_got = run_w3_hc(r_nan, true);
+        auto hc_ref = run_w3_hc(r_nan, false);
+        mx::eval(hc_got, hc_ref);
+        bool hc_iso_ok = true;
+        for (int r : {0, 2}) {
+            auto gr = mx::slice(hc_got, {r, 0, 0}, {r + 1, 4, 4096});
+            auto rr = mx::slice(hc_ref, {r, 0, 0}, {r + 1, 4, 4096});
+            auto gf = mx::astype(gr, mx::float32);
+            mx::eval(gf);
+            hc_iso_ok = hc_iso_ok && mx::all(mx::isfinite(gf)).item<bool>() && memcmp_equal(gr, rr);
+        }
+        hc_iso_ok = hc_iso_ok &&
+            same_or_both_nan(mx::slice(hc_got, {1, 0, 0}, {2, 4, 4096}),
+                             mx::slice(hc_ref, {1, 0, 0}, {2, 4, 4096}));
+        check(hc_iso_ok, "W3 batch_hyper qNaN row-1 isolation keeps rows 0 and 2 finite and 0-ULP");
+    }
+
+    // 5. CPU fallback rejects GPU-only W=3 paths cleanly with zero fused hits.
+    {
+        const auto res3 = normal({3, 4, 4096}, 9160, 0.5f);
+        mx::eval(res3);
+        const auto hc3_cpu_before = vf::glm_hc_mix::dispatches_by_width[3];
+        struct RestoreGpu {
+            ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+        } restore_gpu;
+        mx::set_default_device(mx::Device::cpu);
+        check(!vf::glm_hc_mix::supports_residual(res3),
+              "W3 CPU device rejects glm_hc_mix::supports_residual");
+        auto hc_cpu = run_w3_hc(res3, true);
+        mx::eval(hc_cpu);
+        check(vf::glm_hc_mix::dispatches_by_width[3] == hc3_cpu_before,
+              "W3 batch_hyper on CPU falls back with zero GPU hc_mix_batch hits");
+    }
+}
+
+void bench_w3_batch() {
+    namespace moe = vf::glm_decode_moe;
+    constexpr int kExperts = 16;
+    Weights w;
+    const std::string moe_name = glm::layer_name(3) + ".mlp";
+    auto make_bank = [&](const std::string& base, mx::Shape out, int k, int bits, uint64_t seed) {
+        auto p = packed(out, k, bits, seed, 64);
+        w.tensors.emplace(base + ".weight", p[0]);
+        w.tensors.emplace(base + ".scales", p[1]);
+        w.tensors.emplace(base + ".biases", p[2]);
+        w.overrides.emplace(base, vf::Quant{64, bits});
+        return moe::Projection{p[0], p[1], p[2]};
+    };
+    const moe::Plan plan{
+        make_bank(moe_name + ".switch_mlp.gate_proj", {kExperts, moe::intermediate}, moe::width, 4, 9201),
+        make_bank(moe_name + ".switch_mlp.up_proj", {kExperts, moe::intermediate}, moe::width, 4, 9203),
+        make_bank(moe_name + ".switch_mlp.down_proj", {kExperts, moe::width}, moe::intermediate, 4, 9205),
+        make_bank(moe_name + ".shared_experts.gate_proj", {moe::intermediate}, moe::width, 8, 9207),
+        make_bank(moe_name + ".shared_experts.up_proj", {moe::intermediate}, moe::width, 8, 9209),
+        make_bank(moe_name + ".shared_experts.down_proj", {moe::width}, moe::intermediate, 8, 9211),
+    };
+    auto gate = normal({288, moe::width}, 9213, 0.02f);
+    auto bias = mx::astype(
+        mx::concatenate({mx::full({kExperts}, 4.f), mx::zeros({288 - kExperts})}, 0), mx::bfloat16);
+    mx::eval(gate, bias);
+    w.tensors.emplace(moe_name + ".gate.weight", gate);
+    w.tensors.emplace(moe_name + ".gate.e_score_correction_bias", bias);
+
+    const std::string hc_prefix = glm::layer_name(0) + ".hc_attn_";
+    w.tensors.emplace(hc_prefix + "fn", normal({24, 16384}, 9221, 0.02f, mx::float32));
+    w.tensors.emplace(hc_prefix + "scale", mx::astype(Array({0.6f, 0.8f, 1.1f}), mx::float32));
+    w.tensors.emplace(hc_prefix + "base", normal({24}, 9222, 0.5f, mx::float32));
+    const auto hc_norm =
+        mx::astype(mx::add(normal({4096}, 9223, 0.1f, mx::float32), Array(1.f)), mx::bfloat16);
+    mx::eval(w.tensors.at(hc_prefix + "fn"), w.tensors.at(hc_prefix + "scale"),
+             w.tensors.at(hc_prefix + "base"), hc_norm);
+    const auto hc_branch = [](const Array& h) { return h; };
+
+    const auto x3 = normal({3, moe::width}, 9230, 0.5f);
+    const auto res3 = normal({3, 4, 4096}, 9231, 0.5f);
+    mx::eval(x3, res3);
+    std::vector<std::vector<glm::Cache>> lane_caches(3, std::vector<glm::Cache>(4));
+    for (int r = 0; r < 3; ++r) {
+        (void)lane_caches[r][3].decode_moe.plans.get(
+            precision::current().effective(), [&] { return std::optional<moe::Plan>{plan}; });
+    }
+    std::array<std::span<glm::Cache>, 3> spans{lane_caches[0], lane_caches[1], lane_caches[2]};
+
+    auto run_abba = [](const char* label, const std::function<std::vector<Array>()>& run_a,
+                       const std::function<std::vector<Array>()>& run_b) {
+        // Warmup + strict 0-ULP check.
+        {
+            auto ref = run_a();
+            auto got = run_b();
+            mx::eval(ref);
+            mx::eval(got);
+            if (ref.size() != got.size()) {
+                throw std::runtime_error(std::string("W3 ABBA output count mismatch: ") + label);
+            }
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!memcmp_equal(got[i], ref[i])) {
+                    throw std::runtime_error(std::string("W3 ABBA 0-ULP mismatch: ") + label);
+                }
+            }
+            for (int w = 0; w < 3; ++w) {
+                mx::eval(run_a());
+                mx::eval(run_b());
+            }
+            mx::synchronize();
+        }
+        // Peak memory delta (steady state after warmup).
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        {
+            auto tmp = run_a();
+            mx::eval(tmp);
+            mx::synchronize();
+        }
+        const size_t peak_a = mx::get_peak_memory();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        {
+            auto tmp = run_b();
+            mx::eval(tmp);
+            mx::synchronize();
+        }
+        const size_t peak_b = mx::get_peak_memory();
+        const int64_t dpeak = static_cast<int64_t>(peak_b) - static_cast<int64_t>(peak_a);
+
+        // 8-round ABBA (16 A + 16 B samples).
+        auto measure = [](const auto& fn) {
+            const auto t0 = std::chrono::steady_clock::now();
+            mx::eval(fn());
+            mx::synchronize();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        };
+        std::vector<double> ta, tb;
+        for (int round = 0; round < 8; ++round) {
+            ta.push_back(measure(run_a));
+            tb.push_back(measure(run_b));
+            tb.push_back(measure(run_b));
+            ta.push_back(measure(run_a));
+        }
+        std::sort(ta.begin(), ta.end());
+        std::sort(tb.begin(), tb.end());
+        const double med_a = 0.5 * (ta[ta.size() / 2 - 1] + ta[ta.size() / 2]);
+        const double med_b = 0.5 * (tb[tb.size() / 2 - 1] + tb[tb.size() / 2]);
+        const double time_delta_pct = 100.0 * (med_b - med_a) / med_a;
+        const double speedup_pct = 100.0 * (med_a - med_b) / med_b;
+        std::printf("ABBA %-34s base %.3f ms  batched %.3f ms  time %+.1f%%  throughput %+.1f%%  "
+                    "peakA %.2f MiB  peakB %.2f MiB  dPeak %+lld B\n",
+                    label, med_a, med_b, time_delta_pct, speedup_pct,
+                    peak_a / (1024.0 * 1024.0), peak_b / (1024.0 * 1024.0),
+                    static_cast<long long>(dpeak));
+        std::fflush(stdout);
+    };
+
+    auto run_moe_42 = [&](bool enable_batched) {
+        precision::Context ctx;
+        ctx.routing.glm_batch_routed_moe =
+            enable_batched ? precision::Override::automatic : precision::Override::disabled;
+        const precision::Scope scope(ctx);
+        vf::glm_schedule::Decode decode(8 | 32, 8);
+        Array h = x3;
+        for (int layer = 0; layer < 42; ++layer) {
+            h = glm::batch_moe(w, moe_name, h, spans, 3, decode);
+            if ((layer + 1) % 8 == 0) {
+                mx::eval(h);
+            }
+        }
+        return std::vector<Array>{h};
+    };
+    auto run_hc_90 = [&](bool enable_batch_mix) {
+        precision::Context ctx;
+        ctx.routing.glm_decode_hc_v2 = precision::Override::disabled;
+        ctx.routing.glm_hc_mix_batch =
+            enable_batch_mix ? precision::Override::automatic : precision::Override::disabled;
+        const precision::Scope scope(ctx);
+        vf::glm_schedule::Decode decode(8 | 32, 8);
+        Array s = res3;
+        for (int site = 0; site < 90; ++site) {
+            s = glm::batch_hyper(w, hc_prefix, s, hc_norm, decode, hc_branch);
+            if ((site + 1) % 16 == 0) {
+                mx::eval(s);
+            }
+        }
+        return std::vector<Array>{s};
+    };
+    auto run_combined = [&](bool enable_batched) {
+        precision::Context ctx;
+        ctx.routing.glm_decode_hc_v2 = precision::Override::disabled;
+        ctx.routing.glm_batch_routed_moe =
+            enable_batched ? precision::Override::automatic : precision::Override::disabled;
+        ctx.routing.glm_hc_mix_batch =
+            enable_batched ? precision::Override::automatic : precision::Override::disabled;
+        const precision::Scope scope(ctx);
+        vf::glm_schedule::Decode decode(8 | 32, 8);
+        Array h = x3;
+        for (int layer = 0; layer < 42; ++layer) {
+            h = glm::batch_moe(w, moe_name, h, spans, 3, decode);
+            if ((layer + 1) % 8 == 0) {
+                mx::eval(h);
+            }
+        }
+        Array s = res3;
+        for (int site = 0; site < 90; ++site) {
+            s = glm::batch_hyper(w, hc_prefix, s, hc_norm, decode, hc_branch);
+            if ((site + 1) % 16 == 0) {
+                mx::eval(s);
+            }
+        }
+        return std::vector<Array>{h, s};
+    };
+
+    {
+        const auto bat_before = moe::counts.batched_layers[3];
+        const auto sing_before = glm::batch_counts.routed_singleton_layers[3];
+        const auto hc3_before = vf::glm_hc_mix::dispatches_by_width[3];
+        mx::eval(run_combined(false));
+        if (moe::counts.batched_layers[3] != bat_before ||
+            glm::batch_counts.routed_singleton_layers[3] != sing_before + 42 * 3 ||
+            vf::glm_hc_mix::dispatches_by_width[3] != hc3_before) {
+            throw std::runtime_error("W3 ABBA base arm did not hit singleton + per-lane fallback");
+        }
+        const auto bat_b_before = moe::counts.batched_layers[3];
+        const auto sing_b_before = glm::batch_counts.routed_singleton_layers[3];
+        const auto hc3_b_before = vf::glm_hc_mix::dispatches_by_width[3];
+        mx::eval(run_combined(true));
+        if (moe::counts.batched_layers[3] != bat_b_before + 42 ||
+            glm::batch_counts.routed_singleton_layers[3] != sing_b_before ||
+            vf::glm_hc_mix::dispatches_by_width[3] != hc3_b_before + 90) {
+            throw std::runtime_error("W3 ABBA batched arm did not hit 42L batched MoE + 90x hc_mix_batch");
+        }
+    }
+    run_abba("W3 42L batch_moe", [&] { return run_moe_42(false); }, [&] { return run_moe_42(true); });
+    run_abba("W3 90x batch_hyper hc_mix_batch", [&] { return run_hc_90(false); }, [&] { return run_hc_90(true); });
+    run_abba("W3 42L MoE + 90x hc_mix_batch", [&] { return run_combined(false); }, [&] { return run_combined(true); });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1849,6 +2288,7 @@ int main(int argc, char** argv) {
         bench = bench || std::string_view(argv[i]) == "--bench";
         bench_sparse_mla_only =
             bench_sparse_mla_only || std::string_view(argv[i]) == "--bench-sparse-mla";
+        bench_w3_only = bench_w3_only || std::string_view(argv[i]) == "--bench-w3";
     }
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1856,6 +2296,10 @@ int main(int argc, char** argv) {
         const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         if (bench_sparse_mla_only) {
             bench_sparse_mla_batch();
+            return 0;
+        }
+        if (bench_w3_only) {
+            bench_w3_batch();
             return 0;
         }
         hc_carried_diagnostic();
@@ -1875,10 +2319,12 @@ int main(int argc, char** argv) {
         kda_guard_and_edge_cases();
         moe();
         moe_quant_matrix();
+        w3_batch_routed_and_hc_mix();
         mla();
         mla_sparse_batch();
         if (bench) {
             bench_sparse_mla_batch();
+            bench_w3_batch();
         }
     } catch (const std::exception& error) {
         std::printf("FAIL exception: %s\n", error.what());
