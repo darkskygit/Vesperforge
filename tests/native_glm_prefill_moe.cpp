@@ -250,6 +250,10 @@ int run_measured_tile_routing() {
     if (gpu_cores() != 20) {
         return 0;
     }
+    constexpr int block = 256;
+    std::vector<uint32_t> signs(intermediate / 32, 0xf321c789);
+    const vf::oqh::Mask mask{Array(signs.data(), {intermediate / 32}, mx::uint32),
+                             block, intermediate, signs};
     for (const auto& [bits, rows] : {std::pair{2, 64}, std::pair{3, 256}, std::pair{4, 64}, std::pair{8, 64}}) {
         std::mt19937 rng(523u + static_cast<uint32_t>(bits));
         const std::string prefix = "switch_mlp.";
@@ -273,9 +277,14 @@ int run_measured_tile_routing() {
         mx::eval(x, maps->sorted_ids, maps->row_map);
         const auto plan = *measured_tile(rows * top_k / experts, bits);
         const auto before = usage;
+        const auto fwht_before = vf::oqh::counts.sg_hits.load();
+        const auto stock_fwht_before = vf::oqh::counts.stock_hits.load();
         if (!seg_available(plan, group, bits) || !seg_available(plan, group, bits) ||
             usage.seg_probe_passed != 1 || usage.seg_calls != before.seg_calls ||
-            usage.gate_up_calls != before.gate_up_calls || usage.routed_rows != before.routed_rows) {
+            usage.gate_up_calls != before.gate_up_calls || usage.routed_rows != before.routed_rows ||
+            usage.seg_fallbacks != before.seg_fallbacks ||
+            vf::oqh::counts.sg_hits.load() != fwht_before ||
+            vf::oqh::counts.stock_hits.load() != stock_fwht_before) {
             std::cerr << "segmented prewarm count mismatch for bits=" << bits << '\n';
             return 1;
         }
@@ -283,17 +292,25 @@ int run_measured_tile_routing() {
         auto sorted = mx::expand_dims(mx::take(x, maps->row_map, 0), 1);
         auto gate = weights.expert(sorted, maps->sorted_ids, prefix + "gate_proj", true);
         auto up = weights.expert(sorted, maps->sorted_ids, prefix + "up_proj", true);
-        auto stock = weights.expert(clamped_swiglu(gate, up), maps->sorted_ids, prefix + "down_proj", true);
+        auto activated = clamped_swiglu(gate, up);
+        auto stock = weights.expert(activated, maps->sorted_ids, prefix + "down_proj", true);
         if (!fused || !memcmp_equal(*fused, stock) || usage.seg_calls != before.seg_calls + 1 ||
             usage.gate_up_calls != before.gate_up_calls + 1 ||
             usage.routed_rows != before.routed_rows + static_cast<uint64_t>(rows * top_k)) {
             std::cerr << "segmented routed parity or count mismatch for bits=" << bits << '\n';
             return 1;
         }
+        const auto rotated = routed(weights, prefix, x, maps->sorted_ids, maps->row_map, &mask);
+        auto rotated_stock = weights.expert(vf::oqh::fwht(activated, mask), maps->sorted_ids,
+                                            prefix + "down_proj", true);
+        if (!rotated || !memcmp_equal(*rotated, rotated_stock) || usage.seg_calls != before.seg_calls + 2) {
+            std::cerr << "rotated segmented parity or count mismatch for bits=" << bits << '\n';
+            return 1;
+        }
         const auto after = usage;
         auto sparse_ids = mx::slice(maps->sorted_ids, {0}, {4 * experts - 1});
         auto sparse_rows = mx::slice(maps->row_map, {0}, {4 * experts - 1});
-        const auto fallback = [&] { return !routed(weights, prefix, x, maps->sorted_ids, maps->row_map); };
+        const auto fallback = [&] { return !routed(weights, prefix, x, maps->sorted_ids, maps->row_map, &mask); };
         const bool sparse_fallback = !routed(weights, prefix, x, sparse_ids, sparse_rows);
         set_flag("VESPERFORGE_GLM_PREFILL_MOE_SEG", "0");
         const bool env_fallback = fallback();
@@ -467,6 +484,26 @@ int run_quant_matrix() {
         if (!memcmp_equal(*fused, ref)) {
             std::cerr << "routed() memcmp mismatch on " << c.name << "\n";
             return 1;
+        }
+
+        if (c.gb == 4 && c.db == 6) {
+            constexpr int width = prefill_moe::intermediate;
+            std::vector<uint32_t> signs(width / 32, 0xf321c789);
+            const vf::oqh::Mask mask{Array(signs.data(), {width / 32}, mx::uint32), 256, width, signs};
+            // Decline the down plan while letting the gate/up probe run normally.
+            constexpr auto unavailable = [](prefill_moe::Plan, int, int) { return false; };
+            const auto before = prefill_moe::usage;
+            const auto fallback = prefill_moe::routed<unavailable>(
+                weights, switch_prefix, x, maps->sorted_ids, maps->row_map, &mask);
+            auto stock = weights.expert(vf::oqh::fwht(stock_activate(x), mask), maps->sorted_ids,
+                                        switch_prefix + "down_proj", true);
+            if (!fallback || !memcmp_equal(*fallback, stock) ||
+                prefill_moe::usage.seg_fallbacks != before.seg_fallbacks + 1 ||
+                prefill_moe::usage.seg_calls != before.seg_calls ||
+                prefill_moe::usage.gate_up_calls != before.gate_up_calls + 1) {
+                std::cerr << "rotated segmented down fallback mismatch\n";
+                return 1;
+            }
         }
 
         const auto act_before = prefill_moe::usage.gate_up_calls;

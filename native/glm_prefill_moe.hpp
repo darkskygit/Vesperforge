@@ -5,6 +5,7 @@
 #include "flash_prefill_moe.hpp"
 #include "glm_kda_prefill.hpp"
 #include "glm_prefill_phases.hpp"
+#include "oqh_fwht.hpp"
 #include "vendor/omlx_moe/seg_nax.hpp"
 
 #include <mlx/compile.h>
@@ -1074,8 +1075,10 @@ inline std::string plan_name(Plan plan) {
 
 // Routed experts of the sorted prefill MoE. The gate/up and down projections
 // use independently selected plans and share the scan when their row heights match.
+template <auto down_available = seg_available>
 inline std::optional<Array> routed(const Weights& weights, const std::string& prefix,
-                                   const Array& tokens, const Array& ids, const Array& row_map) {
+                                   const Array& tokens, const Array& ids, const Array& row_map,
+                                   const oqh::Mask* down_oqh = nullptr) {
     if (tokens.ndim() != 2 || tokens.shape(0) <= 0 || !seg_requested()) {
         return std::nullopt;
     }
@@ -1122,6 +1125,10 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         k == hidden && n == intermediate && d.weight.shape(1) == hidden &&
         tokens.dtype() == mx::bfloat16 && experts >= 128 && tokens.shape(0) <= 4096 &&
         routes == tokens.shape(0) * active_experts && gpu_cores() == 20;
+    // The 256-row rotated Q4 bank is faster with the stock down projection.
+    if (down_oqh && measured_geometry && experts == 288 && gq.bits == 4 && tokens.shape(0) == 256) {
+        return std::nullopt;
+    }
     if ((gq.bits < 4 || dq.bits < 4) && !measured_geometry) {
         return std::nullopt;
     }
@@ -1149,8 +1156,11 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, activated);
     ++usage.gate_up_calls;
     usage.routed_rows += routes;
+    if (down_oqh) {
+        activated = oqh::fwht(activated, *down_oqh);
+    }
     if ((down_plan != gate_plan || dq.group_size != group || dq.bits != gq.bits) &&
-        !seg_available(down_plan, dq.group_size, dq.bits)) {
+        !down_available(down_plan, dq.group_size, dq.bits)) {
         ++usage.seg_fallbacks;
         auto down_out = weights.expert(activated, sorted_ids, down, true);
         glm_prefill_phases::charge(glm_prefill_phases::moe_down, down_out);

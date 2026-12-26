@@ -932,7 +932,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
     const Array x_gate = rotation ? rotate(rotation->gate) : x;
     const bool one_input = !rotation || rotation->gate == rotation->up;
     const Array x_up = one_input ? x_gate : rotate(rotation->up);
-    const bool rotated_down = rotation && rotation->down;
+    const auto* down_mask = rotation ? rotation->down.get() : nullptr;
     const bool sort = sort_prefill && rows >= 64;
     const bool compiled_act = glm_prefill_moe::compiled_act_enabled();
     auto act_fn = [&](const Array& gate, const Array& up) {
@@ -977,12 +977,9 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
             glm_prefill_phases::charge(glm_prefill_phases::moe_sort, ids, *row_map, *inverse);
         }
 
-        // The fused kernels feed one input to gate and up. The gate/up and down kernel
-        // runs down on its own activations, so a rotated down takes the gate/up kernel only.
+        // The fused kernels require gate and up to share the same input basis.
         if (one_input) {
-            if (!rotated_down) {
-                sorted_down = glm_prefill_moe::routed(w, experts, x_gate, ids, *row_map);
-            }
+            sorted_down = glm_prefill_moe::routed(w, experts, x_gate, ids, *row_map, down_mask);
             if (!sorted_down) {
                 activated = glm_prefill_moe::activate(w, experts, x_gate, ids, *row_map);
             }
@@ -1005,8 +1002,8 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         activated = act_fn(gate, up);
         glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, *activated);
     }
-    if (activated && rotated_down) {
-        activated = oqh::fwht(*activated, *rotation->down);
+    if (activated && down_mask) {
+        activated = oqh::fwht(*activated, *down_mask);
     }
 
     auto down = [&] {
