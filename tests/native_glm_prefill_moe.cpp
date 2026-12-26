@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <string_view>
@@ -442,6 +443,52 @@ int run_dense_tile_routing() {
     return 0;
 }
 
+
+constexpr size_t baseline_gguf_tiles = 99;
+
+constexpr uint64_t gguf_baseline_fingerprint() {
+    using namespace vf::glm_prefill_moe;
+    uint64_t hash = 14695981039346656037ull;
+    const auto append = [&](int value) {
+        hash = (hash ^ static_cast<uint64_t>(value)) * 1099511628211ull;
+    };
+    for (size_t i = 0; i < baseline_gguf_tiles; ++i) {
+        const auto& cell = measured_gguf_tile_table[i];
+        for (const int field : {cell.rows, cell.last_row, cell.experts, cell.group,
+                                cell.gate_bits, cell.down_bits}) {
+            append(field);
+        }
+        for (const auto plan : {cell.tiles.gate, cell.tiles.down}) {
+            for (const int field : {plan.sched, plan.bm, plan.bk, plan.gx, plan.pad}) {
+                append(field);
+            }
+        }
+    }
+    return hash;
+}
+
+constexpr bool gguf_tile_ranges_disjoint() {
+    using namespace vf::glm_prefill_moe;
+    for (size_t i = 0; i < measured_gguf_tile_table.size(); ++i) {
+        const auto& a = measured_gguf_tile_table[i];
+        if (a.rows > a.last_row) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const auto& b = measured_gguf_tile_table[j];
+            if (a.experts == b.experts && a.group == b.group && a.gate_bits == b.gate_bits &&
+                a.down_bits == b.down_bits && a.rows <= b.last_row && b.rows <= a.last_row) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static_assert(prefill_moe::measured_gguf_tile_table.size() >= baseline_gguf_tiles);
+static_assert(gguf_baseline_fingerprint() == 0xba2fda3056f098c2ull);
+static_assert(gguf_tile_ranges_disjoint());
+
 int run_gguf_tile_routing() {
     using namespace vf::glm_prefill_moe;
     constexpr auto uses_plans = [](int rows, int experts, int group, int gate_bits, int down_bits,
@@ -669,7 +716,7 @@ int run_gguf_tile_routing() {
         int experts, group, gate_bits, down_bits;
         std::vector<int> rows;
     };
-    const Case cases[]{
+    std::vector<Case> cases{
         {256, 32, 3, 4, {256, 384, 512, 768, 1024, 2048}},
         {256, 32, 3, 6, {256, 384, 512, 768, 1024, 1536, 2048, 4096}},
         {256, 32, 4, 6, {256, 512, 768, 1024}},
@@ -693,6 +740,23 @@ int run_gguf_tile_routing() {
         {256, 32, 6, 6, {768}},
         {256, 32, 8, 8, {768}},
     };
+    for (size_t i = baseline_gguf_tiles; i < measured_gguf_tile_table.size(); ++i) {
+        const auto& cell = measured_gguf_tile_table[i];
+        auto bank = std::find_if(cases.begin(), cases.end(), [&](const Case& candidate) {
+            return cell.experts == candidate.experts && cell.group == candidate.group &&
+                   cell.gate_bits == candidate.gate_bits && cell.down_bits == candidate.down_bits;
+        });
+        if (bank == cases.end()) {
+            cases.push_back({cell.experts, cell.group, cell.gate_bits, cell.down_bits, {}});
+            bank = std::prev(cases.end());
+        }
+        const int middle = cell.rows + (cell.last_row - cell.rows) / 2;
+        for (const int count : {cell.rows, middle, cell.last_row}) {
+            if (std::find(bank->rows.begin(), bank->rows.end(), count) == bank->rows.end()) {
+                bank->rows.push_back(count);
+            }
+        }
+    }
     for (const auto& [experts, group, gate_bits, down_bits, rows] : cases) {
         const vf::Quant gate{group, gate_bits};
         const vf::Quant down{group, down_bits};
