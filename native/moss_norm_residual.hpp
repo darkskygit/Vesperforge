@@ -3,6 +3,7 @@
 #include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "moss_fp16.hpp"
+#include "image_projection.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -158,15 +159,81 @@ if (sg == 0) {
 #endif
 )metal";
 
+inline constexpr auto moss_h256_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+inline void vf_moss_h4_reg(thread float& a0, thread float& a1, thread float& a2, thread float& a3) {
+    #pragma clang fp reassociate(off) contract(off)
+    const float s01 = a0 + a1;
+    const float s23 = a2 + a3;
+    const float sum4 = s01 + s23;
+    const float r0 = sum4 - 2.0f * a3;
+    const float r1 = sum4 - 2.0f * a2;
+    const float r2 = sum4 - 2.0f * a1;
+    const float r3 = sum4 - 2.0f * a0;
+    a0 = r0;
+    a1 = r1;
+    a2 = r2;
+    a3 = r3;
+}
+
+inline void vf_moss_h256_sg_nr8(thread float h[8], thread bool& local_nonfinite, thread float& local_amax) {
+    #pragma clang fp reassociate(off) contract(off)
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        if (!isfinite(h[i])) {
+            local_nonfinite = true;
+        }
+    }
+    // Pass 0 (stride 1): within each 4-element register group.
+    vf_moss_h4_reg(h[0], h[1], h[2], h[3]);
+    vf_moss_h4_reg(h[4], h[5], h[6], h[7]);
+
+    // Pass 1 (stride 4): pair h[k], h[k+4] with lane^1.
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) {
+        const float s01 = h[k] + h[k + 4];
+        const float sum4 = s01 + simd_shuffle_xor(s01, ushort(1u));
+        const float mate_lo = simd_shuffle_xor(h[k], ushort(1u));
+        const float mate_hi = simd_shuffle_xor(h[k + 4], ushort(1u));
+        h[k] = sum4 - 2.0f * mate_hi;
+        h[k + 4] = sum4 - 2.0f * mate_lo;
+    }
+
+    // Pass 2 (stride 16 = lane xor 2, 4, 6) and Pass 3 (stride 64 = lane xor 8, 16, 24).
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        float v = h[i];
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(2u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(4u));
+            const float opp = simd_shuffle_xor(v, ushort(6u));
+            v = sum4 - 2.0f * opp;
+        }
+        {
+            const float s01 = v + simd_shuffle_xor(v, ushort(8u));
+            const float sum4 = s01 + simd_shuffle_xor(s01, ushort(16u));
+            const float opp = simd_shuffle_xor(v, ushort(24u));
+            v = (sum4 - 2.0f * opp) * 0.0625f;
+        }
+        h[i] = v;
+        if (!isfinite(v)) {
+            local_nonfinite = true;
+        } else {
+            local_amax = fmax(local_amax, fabs(v));
+        }
+    }
+}
+)metal";
+
 inline Array ensure_row_contiguous(const Array& arr, mx::StreamOrDevice stream) {
     return arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
 }
 
-inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& proj,
-                             const Array& norm_weight, const Array& shift, const Array& scale,
-                             int use_fma, mx::StreamOrDevice stream = {},
-                             std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
-                             mx::Dtype b_dtype = mx::float32) {
+inline int validate_inputs(const Array& x, const Array& gate, const Array& proj,
+                           const Array& norm_weight, const Array& shift, const Array& scale,
+                           mx::Dtype b_dtype) {
     if (x.ndim() != 2 || x.shape(1) != hidden || proj.shape() != x.shape()) {
         throw std::invalid_argument("moss_norm_residual expects [rows, 3072] x and proj");
     }
@@ -181,10 +248,21 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
     if (gate.size() != hidden || shift.size() != hidden || scale.size() != hidden) {
         throw std::invalid_argument("moss_norm_residual expects 3072-element gate, shift, scale");
     }
-    if ((b_dtype != mx::float32 && b_dtype != mx::bfloat16) || (prescaled && b_dtype != mx::float32)) {
+    if (b_dtype != mx::float32 && b_dtype != mx::bfloat16) {
+        throw std::invalid_argument("moss_norm_residual expects float32 or bfloat16 norm output");
+    }
+    return x.shape(0);
+}
+
+inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& proj,
+                             const Array& norm_weight, const Array& shift, const Array& scale,
+                             int use_fma, mx::StreamOrDevice stream = {},
+                             std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
+                             mx::Dtype b_dtype = mx::float32) {
+    const int rows = validate_inputs(x, gate, proj, norm_weight, shift, scale, b_dtype);
+    if (prescaled && b_dtype != mx::float32) {
         throw std::invalid_argument("moss_norm_residual requires FP32 output for prescaling");
     }
-    const int rows = x.shape(0);
     if (rows == 0) {
         return {x, mx::astype(x, b_dtype, stream)};
     }
@@ -260,6 +338,123 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
         false,
         stream);
     return {std::move(out[0]), std::move(out[1])};
+}
+
+inline constexpr auto w8a8_source = R"metal(
+#if !VF_MOSS_FMA
+#pragma clang fp contract(off)
+#endif
+#pragma clang fp reassociate(off)
+constexpr uint D = 3072;
+constexpr uint groups = D / 256;
+const uint row = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint first_col = sg * 256u + lane * 4u;
+threadgroup float sums[2 * groups];
+float4 residual[2];
+
+#pragma clang loop unroll(full)
+for (uint part = 0; part < 2; ++part) {
+    const uint col = first_col + part * 128u;
+    const size_t offset = size_t(row) * D + col;
+    const float4 xv = float4(*(const device packed_float4*)(x + offset));
+    const float4 pv = float4(*(const device packed_vec<P, 4>*)(proj + offset));
+    const float4 gv = float4(*(const device packed_float4*)(gate + col));
+#if VF_MOSS_FMA
+    const float4 yv = metal::fma(gv, pv, xv);
+#else
+    const float4 yv = xv + gv * pv;
+#endif
+    residual[part] = yv;
+    *(device packed_float4*)(y + offset) = packed_float4(yv);
+    float acc = 0.0f;
+    acc = metal::fma(yv.x, yv.x, acc);
+    acc = metal::fma(yv.y, yv.y, acc);
+    acc = metal::fma(yv.z, yv.z, acc);
+    acc = metal::fma(yv.w, yv.w, acc);
+    const float partial = simd_sum(acc);
+    if (lane == 0) sums[2 * sg + part] = partial;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float total = simd_sum(lane < 2 * groups ? sums[lane] : 0.0f);
+const float inv = metal::precise::rsqrt(total / float(D) + 1e-6f);
+
+float4 modulated[2];
+#pragma clang loop unroll(full)
+for (uint part = 0; part < 2; ++part) {
+    const uint col = first_col + part * 128u;
+    const float4 shv = float4(*(const device packed_float4*)(shift + col));
+    const float4 scv = float4(*(const device packed_float4*)(scale + col));
+    const float4 nwv = float4(*(const device packed_vec<W, 4>*)(norm_weight + col));
+    const float4 gain = nwv * (float4(1.0f) + scv);
+#if VF_MOSS_FMA
+    modulated[part] = float4(vec<B, 4>(metal::fma(residual[part] * inv, gain, shv)));
+#else
+    modulated[part] = float4(vec<B, 4>((residual[part] * inv) * gain + shv));
+#endif
+}
+
+// Preserve the two original 32-lane RMS sums, then collect eight adjacent values per lane.
+float h[8];
+#pragma clang loop unroll(full)
+for (uint i = 0; i < 4; ++i) {
+    const ushort even = ushort((2 * lane) & 31u);
+    const float lo0 = simd_shuffle(modulated[0][i], even);
+    const float lo1 = simd_shuffle(modulated[1][i], even);
+    const float hi0 = simd_shuffle(modulated[0][i], ushort(even + 1));
+    const float hi1 = simd_shuffle(modulated[1][i], ushort(even + 1));
+    h[i] = lane < 16 ? lo0 : lo1;
+    h[i + 4] = lane < 16 ? hi0 : hi1;
+}
+float local_amax = 0.0f;
+bool nonfinite = false;
+vf_moss_h256_sg_nr8(h, nonfinite, local_amax);
+const float group_max = simd_max(local_amax);
+const bool group_invalid = simd_any(nonfinite);
+threadgroup float maxima[groups];
+if (lane == 0) maxima[sg] = group_invalid ? INFINITY : group_max;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float amax = simd_max(lane < groups ? maxima[lane] : 0.0f);
+const bool invalid = !isfinite(amax);
+const float q_scale = invalid ? NAN : fmax(amax / 127.0f, 1e-12f);
+const float inv_scale = invalid ? 0.0f : 1.0f / q_scale;
+const size_t offset = size_t(row) * D + sg * 256u + lane * 8u;
+#pragma clang loop unroll(full)
+for (uint i = 0; i < 8; ++i) {
+    out_q[offset + i] = invalid ? int8_t(0) : int8_t(int(clamp(rint(h[i] * inv_scale), -127.0f, 127.0f)));
+}
+if (sg == 0 && lane == 0) out_scale[row] = q_scale;
+)metal";
+
+inline std::pair<Array, image_proj::RotatedQuantActivation> apply_w8a8(
+    const Array& x, const Array& gate, const Array& proj, const Array& weight,
+    const Array& shift, const Array& scale, int use_fma, mx::Dtype b_dtype) {
+    const int rows = validate_inputs(x, gate, proj, weight, shift, scale, b_dtype);
+    image_proj::RotatedQuantActivation qx;
+    if (rows == 0) {
+        qx.x_q = mx::zeros({0, hidden}, mx::int8);
+        qx.x_scale = mx::zeros({0, 1}, mx::float32);
+        return {x, std::move(qx)};
+    }
+    static const auto kernels = [] {
+        const auto make = [](const char* name, const char* fma) {
+            return vf::metal_kernel(name, {"x", "gate", "proj", "norm_weight", "shift", "scale"},
+                {"y", "out_q", "out_scale"}, w8a8_source, std::string(moss_h256_header) + fma, true);
+        };
+        return std::array{
+            make("vf_moss_gated_residual_norm_w8a8_nofma", "\n#define VF_MOSS_FMA 0\n"),
+            make("vf_moss_gated_residual_norm_w8a8_fma", "\n#define VF_MOSS_FMA 1\n")};
+    }();
+    const auto flat = [](const Array& mod) { return mx::reshape(mod, {hidden}); };
+    constexpr int group_threads = hidden / 8;
+    auto out = kernels[use_fma != 0]({x, flat(gate), proj, weight, flat(shift), flat(scale)},
+        {{rows, hidden}, {rows, hidden}, {rows, 1}}, {mx::float32, mx::int8, mx::float32},
+        {group_threads, rows, 1}, {group_threads, 1, 1},
+        {{"W", weight.dtype()}, {"P", proj.dtype()}, {"B", b_dtype}}, std::nullopt, false, {});
+    qx.x_q = std::move(out[1]);
+    qx.x_scale = std::move(out[2]);
+    return {std::move(out[0]), std::move(qx)};
 }
 
 inline Pair reference_pair(const Array& x, const Array& gate, const Array& proj,

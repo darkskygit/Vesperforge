@@ -9,6 +9,7 @@
 
 #include "image_projection.hpp"
 #include "moss_dit.hpp"
+#include "moss_norm_residual.hpp"
 
 #include <mlx/primitives.h>
 
@@ -18,8 +19,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -28,6 +32,11 @@ using namespace vf;
 using namespace vf::moss;
 
 namespace {
+
+bool fail_w8a8(const char* label) {
+    std::fprintf(stderr, "FAIL %s\n", label);
+    return false;
+}
 
 bool assert_bitwise_equal(const char* label, const Array& actual, const Array& expected) {
     if (actual.shape() != expected.shape() || actual.dtype() != expected.dtype()) {
@@ -425,6 +434,42 @@ bool test_convrot_w8a8_parity() {
     opts.bf16_trunk = false;
     opts.nax_keep_o_fp32 = true;
 
+    // Stock channel widths exercise both fused activation producers across two blocks.
+    {
+        const DitConfig stock{};
+        auto weights = make_synthetic_convrot_dit_weights(2, stock.hidden, stock.head_dim,
+            stock.ffn, text_in, latent_ch);
+        if (image_proj::prepare_convrot_weights(weights) != 15) {
+            return fail_w8a8("stock-width ConvRot fixture preparation");
+        }
+        DenoiseOptions step_options = opts;
+        step_options.async_blocks = true;
+        const auto encoded = mx::random::normal({10, text_in}, mx::float32, mx::random::key(8180));
+        const auto latent = mx::random::normal({1, 5, 5, latent_ch}, mx::float32, mx::random::key(8181));
+        mx::eval(encoded, latent);
+        Denoiser denoiser(weights, encoded, 5, 5, step_options);
+        const auto forward = [&](const char* fused) {
+            ScopedEnv env("VESPERFORGE_MOSS_FUSED_W8A8", fused);
+            const auto result = denoiser.forward(latent, 0.75f, -1, nullptr, ProjectionMode::fp32, {});
+            mx::eval(result);
+            return result;
+        };
+        ScopedEnv situ_env("VESPERFORGE_MOSS_FUSED_SITU", "1");
+        const auto before = moss_dit_situ_vec4_dispatch_count();
+        const auto stock_output = forward("0");
+        const auto stock_dispatches = moss_dit_situ_vec4_dispatch_count();
+        const auto fused_output = forward("1");
+        if (stock_dispatches != before + 2 || moss_dit_situ_vec4_dispatch_count() != stock_dispatches) {
+            return fail_w8a8("stock-width ConvRot did not exercise the fused SiTU route");
+        }
+        if (!mx::all(mx::isfinite(stock_output)).item<bool>()) {
+            return fail_w8a8("stock-width ConvRot produced nonfinite output");
+        }
+        if (!assert_bitwise_equal("convrot_stock_width_w8a8_env", fused_output, stock_output)) {
+            return false;
+        }
+    }
+
     // 1. Non-aligned small-M single forward (M = 25 + 10 = 35, exercises w8a8_nax_sg1 / edge).
     {
         const auto enc = mx::random::normal({10, text_in}, mx::float32, mx::random::key(8100));
@@ -494,6 +539,15 @@ bool test_convrot_w8a8_parity() {
     // 3. MossModel constructor + staged insert_pristine_tensor/finalize_dit_weights parity via MossRun::advance.
     {
         MossModel direct_model(clone_weights(raw), std::nullopt, "", opts, false, false);
+        NativeTensorBytes quantized_pristine{};
+        quantized_pristine.dtype = NativeDType::i8;
+        bool rejected_lora = false;
+        try {
+            direct_model.apply_lora_to_tensor("layers.0.proj.ffn_down.weight", quantized_pristine, nullptr, 0, true);
+        } catch (const std::runtime_error& error) {
+            rejected_lora = std::string_view(error.what()).find("LoRA fusion on quantized MOSS weight") != std::string_view::npos;
+        }
+        if (!rejected_lora) return fail_w8a8("convrot MOSS rejects LoRA fusion");
         MossModel staged_model(std::nullopt, "", opts, false);
         for (const auto& [name, tensor] : raw.tensors) {
             auto contig = mx::contiguous(tensor);
@@ -1205,6 +1259,128 @@ bool test_text_situ() {
     return fused_peak <= stock_peak || fail("fused text projection raised peak memory");
 }
 
+bool test_packed_situ_w8a8() {
+    ScopedEnv fused("VESPERFORGE_MOSS_FUSED_W8A8", "1");
+    ScopedEnv situ("VESPERFORGE_MOSS_FUSED_SITU", "1");
+    const DitConfig cfg{};
+    DenoiseOptions options{};
+    options.compiled_situ = true;
+    constexpr auto mode = ProjectionMode::fp32;
+    const int cols = cfg.ffn * 2;
+    const auto check = [&](const Array& packed) {
+        const auto got = dit_situ_w8a8(packed, cfg, options, mode);
+        if (!got || got->x_q.inputs().size() != 2 || got->x_q.inputs()[1].size() < 8 ||
+            got->x_q.primitive().stream().device != mx::Device::gpu) {
+            return fail_w8a8("packed SiTU W8A8 dispatch or parameter buffer");
+        }
+        const auto ref = image_proj::rotate_quantize_h256(dit_situ(packed, cfg, options, nullptr));
+        return assert_bitwise_equal("packed_situ_w8a8_q", got->x_q, ref.x_q)
+            && assert_bitwise_equal("packed_situ_w8a8_scale", got->x_scale, ref.x_scale);
+    };
+    std::vector<uint16_t> data(size_t(8 * cols + 2), 0x3f80);
+    for (size_t i = 0; i < 65536; ++i) {
+        const size_t row = i / cfg.ffn;
+        const size_t col = i % cfg.ffn;
+        data[2 + row * cols + col] = uint16_t(i);
+        data[2 + row * cols + cfg.ffn + col] = uint16_t(65535 - i);
+    }
+    const auto backing = Array(data.data(), {int(data.size())}, mx::uint16);
+    const auto slice = mx::slice(backing, {2}, {int(data.size())});
+    const auto packed = mx::view(mx::reshape(slice, {8, cols}), mx::bfloat16);
+    mx::eval(packed);
+    if (packed.offset() != 4u || packed.offset() % 16 != 4 || !check(packed)) {
+        return fail_w8a8("packed SiTU W8A8 BF16 patterns or 4-byte slice");
+    }
+    {
+        ScopedEnv disabled("VESPERFORGE_MOSS_FUSED_W8A8", "0");
+        if (dit_situ_w8a8(packed, cfg, options, mode)) return fail_w8a8("W8A8 disable switch");
+    }
+    if (dit_situ_w8a8(packed, cfg, options, ProjectionMode::fp16_nax)) {
+        return fail_w8a8("W8A8 excludes FP16 NAX");
+    }
+    options.bf16_trunk = true;
+    if (dit_situ_w8a8(packed, cfg, options, mode)) return fail_w8a8("W8A8 excludes BF16 trunk");
+    options.bf16_trunk = false;
+    mx::set_default_device(mx::Device::cpu);
+    const bool fell_back = !dit_situ_w8a8(packed, cfg, options, mode);
+    mx::set_default_device(mx::Device::gpu);
+    return fell_back || fail_w8a8("W8A8 excludes CPU");
+}
+
+bool test_norm_residual_w8a8() {
+    constexpr int width = norm_residual::hidden;
+    // Compare aligned reference inputs with true 4-byte views for every vector load.
+    const auto slice4 = [](const mx::Shape& shape, int count, uint64_t seed) {
+        const auto source = mx::random::normal({count + 1}, mx::float32, mx::random::key(seed));
+        const auto slice = mx::slice(source, {1}, {count + 1});
+        const auto view = mx::reshape(slice, shape);
+        mx::eval(slice, view);
+        const auto aligned = Array(slice.data<float>(), shape, mx::float32);
+        return std::pair{aligned, view};
+    };
+    const auto [x_ref, x_view] = slice4({4, width}, 4 * width, 841);
+    const auto [p_ref, p_view] = slice4({4, width}, 4 * width, 842);
+    const auto [g_ref, g_view] = slice4({1, width}, width, 843);
+    const auto [sh_ref, sh_view] = slice4({1, width}, width, 844);
+    const auto [sc_ref, sc_view] = slice4({1, width}, width, 845);
+    const auto [w_ref, w_view] = slice4({width}, width, 846);
+    for (const auto& view : {x_view, p_view, g_view, sh_view, sc_view, w_view}) {
+        if (view.offset() != 4u || view.offset() % 16 != 4u) {
+            return fail_w8a8("NormResidual expected a 4-byte slice");
+        }
+    }
+    for (const int fma : {0, 1}) {
+        const auto ref = norm_residual::dispatch_variant(x_ref, g_ref, p_ref, w_ref, sh_ref, sc_ref, fma);
+        const auto q = image_proj::rotate_quantize_h256(ref.b);
+        const auto [residual, quant] = norm_residual::apply_w8a8(
+            x_view, g_view, p_view, w_view, sh_view, sc_view, fma, mx::float32);
+        if (!assert_bitwise_equal("norm_residual_w8a8_offset4_y", residual, ref.y)
+            || !assert_bitwise_equal("norm_residual_w8a8_offset4_q", quant.x_q, q.x_q)
+            || !assert_bitwise_equal("norm_residual_w8a8_offset4_scale", quant.x_scale, q.x_scale)) {
+            return false;
+        }
+    }
+    const auto empty = mx::zeros({0, width}, mx::float32);
+    const auto [empty_y, empty_q] = norm_residual::apply_w8a8(
+        empty, g_ref, empty, w_ref, sh_ref, sc_ref, 0, mx::float32);
+    if (!assert_bitwise_equal("norm_residual_w8a8_empty_y", empty_y, empty)
+        || !assert_bitwise_equal("norm_residual_w8a8_empty_q", empty_q.x_q, mx::zeros({0, width}, mx::int8))
+        || !assert_bitwise_equal("norm_residual_w8a8_empty_scale", empty_q.x_scale, mx::zeros({0, 1}, mx::float32))) {
+        return false;
+    }
+    try {
+        (void)norm_residual::apply_w8a8(x_ref, g_ref, empty, w_ref, sh_ref, sc_ref, 0, mx::float32);
+        return fail_w8a8("NormResidual accepted a mismatched projection shape");
+    } catch (const std::invalid_argument&) {
+    }
+
+    const auto x = mx::random::normal({4, width}, mx::float32, mx::random::key(827));
+    std::vector<float> host(4 * width, 0.125f);
+    host[width] = std::numeric_limits<float>::quiet_NaN();
+    host[2 * width] = std::numeric_limits<float>::infinity();
+    host[3 * width] = -std::numeric_limits<float>::infinity();
+    const auto p = Array(host.data(), {4, width}, mx::float32);
+    const auto g = mx::ones({1, width});
+    const auto z = mx::zeros({1, width});
+    const auto w = mx::ones({width}, mx::bfloat16);
+    for (const int fma : {0, 1}) {
+        const auto ref = norm_residual::dispatch_variant(x, g, p, w, z, z, fma, {}, nullptr, mx::bfloat16);
+        const auto q = image_proj::rotate_quantize_h256(ref.b);
+        const auto [residual, quant] = norm_residual::apply_w8a8(x, g, p, w, z, z, fma, mx::bfloat16);
+        if (!assert_bitwise_equal("norm_residual_w8a8_y", residual, ref.y)
+            || !assert_bitwise_equal("norm_residual_w8a8_q", quant.x_q, q.x_q)
+            || !assert_bitwise_equal("norm_residual_w8a8_scale", quant.x_scale, q.x_scale)) {
+            return false;
+        }
+        const auto* scales = quant.x_scale.data<float>();
+        if (!std::isfinite(scales[0]) || !std::isnan(scales[1]) ||
+            !std::isnan(scales[2]) || !std::isnan(scales[3])) {
+            return fail_w8a8("NormResidual row isolation");
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1216,6 +1392,8 @@ int main() {
     ok = ok && test_qk_norm_rope_parity();
     ok = ok && test_rejects_unsupported_layouts();
     ok = ok && test_convrot_w8a8_parity();
+    ok = ok && test_packed_situ_w8a8();
+    ok = ok && test_norm_residual_w8a8();
     if (!ok) {
         return 1;
     }

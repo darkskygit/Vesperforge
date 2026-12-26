@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moss.hpp"
+#include "image_projection.hpp"
 #include "moss_fp16.hpp"
 #include "moss_sampler.hpp"
 
@@ -55,6 +56,7 @@ struct Modulation {
 struct DitNormInput {
     Array original;
     std::optional<fp16_nax::PrescaledTensor> prescaled;
+    std::optional<image_proj::RotatedQuantActivation> w8a8;
 };
 
 struct DitStepCursor {
@@ -127,6 +129,9 @@ bool advance_dit_blocks(
     std::vector<Array>* sdpa_ok_flags = nullptr);
 
 Array dit_situ(const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, DenoiseStats* stats);
+
+std::optional<image_proj::RotatedQuantActivation> dit_situ_w8a8(
+    const Array& packed, const DitConfig& cfg, const DenoiseOptions& options, ProjectionMode mode);
 
 // SiTU over the separate up and gate projections of a text projection block.
 Array text_situ(const Array& up, const Array& gate);
