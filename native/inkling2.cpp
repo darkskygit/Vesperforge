@@ -1919,6 +1919,7 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t sconv_f32 = sconv_f32_calls;
         uint64_t multi_norm = block_attn_res_multi_rms_norm_calls;
         uint64_t message_mix = block_attn_res_mc_calls;
+        uint64_t moe_wsum = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1939,6 +1940,7 @@ void prewarm_decode(const Inkling2Model& model) {
             sconv_f32_calls = sconv_f32;
             block_attn_res_multi_rms_norm_calls = multi_norm;
             block_attn_res_mc_calls = message_mix;
+            inkling2_moe_wsum_decode_calls.store(moe_wsum, std::memory_order_relaxed);
         }
     } const restore;
     try {
@@ -1947,6 +1949,28 @@ void prewarm_decode(const Inkling2Model& model) {
         const int heads = cfg.num_attention_heads, kv_heads = cfg.num_key_value_heads;
         const int hd = cfg.head_dim, dr = cfg.d_rel, gqa = cfg.gqa_ratio(), extent = cfg.rel_extent;
         std::vector<Array> roots;
+
+        // Both projections specialize on the bank dimensions and format, independent of row count.
+        bool nvfp4_warmed = false, mxfp8_warmed = false;
+        for (const auto& layer : model.layers) {
+            const auto& moe = layer.moe;
+            constexpr int rows = 2;
+            const int top_k = cfg.num_experts_per_tok;
+            const bool nvfp4 = !nvfp4_warmed && inkling2_nvfp4_decode_union_eligible(moe, rows, top_k);
+            const bool mxfp8 = !mxfp8_warmed && inkling2_mxfp8_decode_union_eligible(moe, rows, top_k);
+            if (!nvfp4 && !mxfp8) continue;
+
+            const Array x = mx::zeros({rows, cfg.hidden_size}, mx::bfloat16);
+            const RouterOutput route{mx::zeros({rows, top_k}, mx::uint32),
+                                     mx::ones({rows, top_k}, mx::float32)};
+            const auto y2 = nvfp4 ? inkling2_nvfp4_decode_union(x, moe, cfg, route)
+                                 : inkling2_mxfp8_decode_union(x, moe, cfg, route);
+            const auto alpha = nvfp4 ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
+            roots.push_back(inkling2_moe_wsum_decode_metal(y2, route.weights, route.expert_ids, alpha));
+            nvfp4_warmed |= nvfp4;
+            mxfp8_warmed |= mxfp8;
+            if (nvfp4_warmed && mxfp8_warmed) break;
+        }
 
         // One pipeline serves 1 to 8 rows. Drafts take 9 to 16 rows, with a pipeline for each count.
         const Array weight = mx::zeros({8, cfg.hidden_size}, mx::bfloat16);

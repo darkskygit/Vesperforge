@@ -5912,14 +5912,14 @@ void test_moe_fast_route_sort_mechanical_gates() {
         }
     }
 
-    // Full MoE forward 0-ULP parity (NVFP4 and MXFP8) at t_len = 24 > 16.
+    // Full MoE forward 0-ULP sort parity (NVFP4 and MXFP8) at 64 rows.
     {
         Inkling2Config cfg = Inkling2Config::mini_synthetic();
         cfg.hidden_size = 64;
         cfg.intermediate_size = 64;
         cfg.n_routed_experts = 16;
         cfg.num_experts_per_tok = 4;
-        Array h = rand_bf16({24, cfg.hidden_size}, rng, 0.25f);
+        Array h = rand_bf16({64, cfg.hidden_size}, rng, 0.25f);
         for (const bool use_nvfp4 : {true, false}) {
             Inkling2MoeWeights moe;
             moe.gate_weight = rand_bf16({cfg.n_routed_experts, cfg.hidden_size}, rng, 0.2f);
@@ -5937,7 +5937,7 @@ void test_moe_fast_route_sort_mechanical_gates() {
                 const uint64_t c0 = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
                 out_fast = inkling2_moe_forward(h, moe, cfg, false);
                 check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == c0 + 1,
-                      "inkling2_moe_forward must dispatch fast route sort when t_len > 16");
+                      "inkling2_moe_forward must dispatch fast route sort at 64 rows");
             }
             {
                 ScopedEnv off("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "0");
@@ -6746,6 +6746,122 @@ void test_cohort_mtp_spans_and_batch_mechanical_gates() {
     std::cout << "PASS: cohort_mtp_spans_and_batch_mechanical_gates\n";
 }
 
+struct ScopedUnionEnv {
+    const char* name;
+    std::optional<std::string> previous;
+
+    ScopedUnionEnv(const char* key, const char* value) : name(key) {
+        if (const char* current = std::getenv(name)) previous = current;
+        ::setenv(name, value, 1);
+    }
+
+    ~ScopedUnionEnv() {
+        if (previous) ::setenv(name, previous->c_str(), 1);
+        else ::unsetenv(name);
+    }
+};
+
+void check_union_prewarm(const Inkling2MoeWeights& moe, const char* kernel) {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.hidden_size = 2304;
+    cfg.n_routed_experts = 128;
+    cfg.num_experts_per_tok = 8;
+    Inkling2Model model(cfg);
+    for (auto& layer : model.layers) layer.moe = moe;
+
+    pipeline_counter::install();
+    pipeline_counter::take();
+    const auto before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+    ScopedUnionEnv prewarm_on("VESPERFORGE_SKIP_DECODE_PREWARM", "0");
+    ScopedUnionEnv wsum_on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", "1");
+    prewarm_decode(model);
+    mx::synchronize();
+    const auto built = pipeline_counter::take();
+    const auto projections = std::count_if(built.begin(), built.end(), [&](const std::string& name) {
+        return name.find(kernel) != std::string::npos;
+    });
+    check(projections == 2, "prewarm must build W13 and W2 once each despite repeated expert banks");
+    check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+          "prewarm must restore the MoE reduction counter");
+}
+
+void check_union_sorted_dispatch(const Inkling2MoeWeights& moe, const Inkling2Config& cfg,
+                                 const char* env, std::initializer_list<int> widths, std::mt19937& rng) {
+    ScopedUnionEnv sort_on("VESPERFORGE_INKLING2_FAST_ROUTE_SORT", "1");
+    ScopedUnionEnv wsum_on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", "1");
+    const int d = cfg.hidden_size;
+    for (int rows : widths) {
+        const auto backing = rand_bf16({rows * d + 2}, rng);
+        const auto x = mx::reshape(mx::slice(backing, {2}, {rows * d + 2}), {rows, d});
+        mx::eval(x);
+        check(x.offset() == 4, "union dispatch fixture must have a true 4B offset");
+        for (bool exact : {false, true}) {
+            const auto reductions = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            const auto sorts = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+            const auto sorted_reductions = reduce_expert_routes_vec_calls;
+            const auto fused = inkling2_moe_forward(x, moe, cfg, exact);
+            check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == sorts &&
+                  reduce_expert_routes_vec_calls == sorted_reductions &&
+                  inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == reductions + 1,
+                  "qualified union width must bypass sorting and reduce in route order");
+
+            ScopedUnionEnv union_off(env, "0");
+            const auto stock = inkling2_moe_forward(x, moe, cfg, exact);
+            check(reduce_expert_routes_vec_calls == sorted_reductions + (!exact || rows > 16) &&
+                  inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == sorts + (rows > 16),
+                  "disabled union must restore the previous dispatch");
+            check(bits_equal(fused, stock), "union must match previous dispatch at 0 ULP at width " + std::to_string(rows));
+
+            if (exact) {
+                // Reuse the batch router result so the reference only changes the expert computation.
+                const int top_k = cfg.num_experts_per_tok;
+                const auto route = inkling2_route_metal(
+                    x, moe.gate_weight, moe.gate_bias, top_k, cfg.route_scale, true);
+                const bool uses_alpha = moe.w13.format == ExpertQuantFormat::nvfp4;
+                const auto w2_alpha = uses_alpha ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
+                std::vector<Array> lanes;
+                for (int row = 0; row < rows; ++row) {
+                    const auto ids = mx::slice(route.expert_ids, {row, 0}, {row + 1, top_k});
+                    const auto weights = mx::slice(route.weights, {row, 0}, {row + 1, top_k});
+                    const auto lane = mx::reshape(mx::slice(x, {row, 0}, {row + 1, d}), {1, 1, 1, d});
+                    const auto gate_up = mx::squeeze(inkling2_gather_qmm_bank(
+                        lane, moe.w13, std::nullopt, ids, false), 2);
+                    const auto act = inkling2_interleaved_swiglu_metal(
+                        gate_up, ids, moe.w13.alpha, uses_alpha, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+                    const auto y2 = mx::squeeze(inkling2_gather_qmm_bank(
+                        mx::expand_dims(act, 2), moe.w2, std::nullopt, ids, false), 2);
+                    lanes.push_back(inkling2_moe_wsum_decode_metal(y2, weights, ids, w2_alpha));
+                }
+                check(bits_equal(fused, mx::concatenate(lanes, 0)),
+                      "exact union must match single-row stock at 0 ULP at width " + std::to_string(rows));
+            }
+        }
+    }
+
+    for (bool exact : {false, true}) {
+        const auto sorts = inkling2_fast_route_sort_calls.load(std::memory_order_relaxed);
+        const auto x = mx::zeros({64, d}, mx::bfloat16);
+        (void)inkling2_moe_forward(x, moe, cfg, exact);
+        check(inkling2_fast_route_sort_calls.load(std::memory_order_relaxed) == sorts + 1,
+              "64-row production expert banks must still sort");
+    }
+
+    constexpr int rows = 63;
+    const auto x = rand_bf16({rows, d}, rng);
+    const float inf = std::numeric_limits<float>::infinity();
+    for (bool exact : {false, true}) {
+        const auto clean = inkling2_moe_forward(x, moe, cfg, exact);
+        for (float value : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
+            const auto poisoned = mx::slice_update(x, mx::full({1, 1}, value, mx::bfloat16),
+                                                   {0, d - 1}, {1, d});
+            const auto fused = inkling2_moe_forward(poisoned, moe, cfg, exact);
+            check(bits_equal(mx::slice(fused, {1, 0}, {rows, d}),
+                             mx::slice(clean, {1, 0}, {rows, d})),
+                  "union must isolate nonfinite values to the poisoned row");
+        }
+    }
+}
+
 void test_nvfp4_decode_union_mechanical_gates() {
     if (mx::default_device() != mx::Device::gpu) return;
     constexpr const char* env = "VESPERFORGE_INKLING2_NVFP4_DECODE_UNION";
@@ -6786,7 +6902,8 @@ void test_nvfp4_decode_union_mechanical_gates() {
     check(!inkling2_nvfp4_decode_union_eligible(moe, 1, 8), "NVFP4 union must use stock on CPU");
     mx::set_default_device(gpu);
 
-    pipeline_counter::install();
+    check_union_prewarm(moe, "vf_inkling2_nvfp4_union");
+    check_union_sorted_dispatch(moe, cfg, env, {10, 20, 24, 28, 32, 40, 48, 56, 63}, rng);
     for (const int rows : {1, 2, 5, 8, 10, 11, 12, 13, 14, 15, 16}) {
         auto backing = rand_bf16({rows * 2304 + 2}, rng);
         auto sliced = mx::slice(backing, {2}, {rows * 2304 + 2});
@@ -6877,6 +6994,9 @@ void test_mxfp8_decode_union_mechanical_gates() {
     mx::set_default_device(mx::Device::cpu);
     check(!inkling2_mxfp8_decode_union_eligible(moe, 2, 8), "MXFP8 union must use stock on CPU");
     mx::set_default_device(gpu);
+
+    check_union_prewarm(moe, "vf_inkling2_mxfp8_union");
+    check_union_sorted_dispatch(moe, cfg, env, {10, 24, 28, 32, 40, 48, 56, 63}, rng);
 
     auto project = [&](const Array& x, const Array& ids) {
         const int rows = x.shape(0);

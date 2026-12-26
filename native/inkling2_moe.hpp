@@ -820,13 +820,23 @@ inline Array inkling2_nvfp4_union_projection(
                   std::nullopt, false, {})[0];
 }
 
+// Below the sorted matrix threshold, only replace sorted QMV at widths that win
+// with both uniform and skewed expert routes.
+inline bool inkling2_union_sorted_qmv_width(int rows) {
+    return rows == 24 || rows == 28 || rows == 32 || rows == 40 ||
+           rows == 48 || rows == 56 || rows == 63;
+}
+
 // VESPERFORGE_INKLING2_NVFP4_DECODE_UNION=0 uses stock gathered projections.
 inline bool inkling2_nvfp4_decode_union_eligible(const Inkling2MoeWeights& moe,
-                                                  int rows, int top_k) {
+                                                  int rows, int top_k, bool use_sorted = false) {
     const char* env = std::getenv("VESPERFORGE_INKLING2_NVFP4_DECODE_UNION");
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
-           (rows == 1 || rows == 2 || rows == 5 || rows == 8 || (rows >= 10 && rows <= 16)) && top_k == 8 &&
+           (use_sorted
+                ? rows == 10 || rows == 20 || inkling2_union_sorted_qmv_width(rows)
+                : rows == 1 || rows == 2 || rows == 5 || rows == 8 || (rows >= 10 && rows <= 16)) &&
+           top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::nvfp4 &&
            moe.w2.format == ExpertQuantFormat::nvfp4 &&
            moe.w13.num_experts == 128 && moe.w2.num_experts == 128 &&
@@ -940,11 +950,14 @@ inline Array inkling2_mxfp8_union_projection(
 
 // VESPERFORGE_INKLING2_MXFP8_DECODE_UNION=0 uses stock gathered projections.
 inline bool inkling2_mxfp8_decode_union_eligible(const Inkling2MoeWeights& moe,
-                                                 int rows, int top_k) {
+                                                 int rows, int top_k, bool use_sorted = false) {
     const char* env = std::getenv("VESPERFORGE_INKLING2_MXFP8_DECODE_UNION");
     return !(env && env[0] == '0' && env[1] == '\0') &&
            mx::default_device() == mx::Device::gpu &&
-           (rows == 2 || rows == 4 || rows == 6 || (rows >= 8 && rows <= 16)) && top_k == 8 &&
+           (use_sorted
+                ? rows == 10 || inkling2_union_sorted_qmv_width(rows)
+                : rows == 2 || rows == 4 || rows == 6 || (rows >= 8 && rows <= 16)) &&
+           top_k == 8 &&
            moe.w13.format == ExpertQuantFormat::mxfp8 &&
            moe.w2.format == ExpertQuantFormat::mxfp8 &&
            moe.w13.num_experts == 128 && moe.w2.num_experts == 128 &&
@@ -978,13 +991,17 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
         h_mlp_norm, moe.gate_weight, moe.gate_bias, top_k, cfg.route_scale, exact_lanes);
 
     // Decode and verify (rows <= 8) fix sorted_indices = false for 0-ULP batch parity.
-    // Larger non-exact prefill batches sort expert assignments so gather_qmm(..., sorted_indices=true)
-    // meets its sorted-rhs contract and unlocks NAX staged kernels.
+    // Larger batches sort expert assignments for MLX unless a measured union width
+    // replaces sorted QMV. At 64 rows and above, keep the NAX matrix route.
     const bool use_sorted = (t_len > 16) || (!exact_lanes && t_len > 8);
     const bool w13_has_alpha = (moe.w13.format == ExpertQuantFormat::nvfp4);
     Array y2(0.0f);
 
-    if (use_sorted) {
+    if (inkling2_nvfp4_decode_union_eligible(moe, t_len, top_k, use_sorted)) {
+        y2 = inkling2_nvfp4_decode_union(h_mlp_norm, moe, cfg, route);
+    } else if (inkling2_mxfp8_decode_union_eligible(moe, t_len, top_k, use_sorted)) {
+        y2 = inkling2_mxfp8_decode_union(h_mlp_norm, moe, cfg, route);
+    } else if (use_sorted) {
         const int n_routes = t_len * top_k;
         Array ids_flat = mx::reshape(route.expert_ids, {n_routes});
         SortedRoutes sr = inkling2_sort_routes_metal(
@@ -1008,10 +1025,6 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
             ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
         return inkling2_reduce_sorted_routes_with_inverse(
             y2_sorted, sr.inverse, route.weights, route.expert_ids, alpha);
-    } else if (inkling2_nvfp4_decode_union_eligible(moe, t_len, top_k)) {
-        y2 = inkling2_nvfp4_decode_union(h_mlp_norm, moe, cfg, route);
-    } else if (inkling2_mxfp8_decode_union_eligible(moe, t_len, top_k)) {
-        y2 = inkling2_mxfp8_decode_union(h_mlp_norm, moe, cfg, route);
     } else {
         // w13: [T, 1, 1, D] x [E, 2I, D] -> [T, K, 1, 2I] -> [T, K, 2I].
         Array x_in = mx::reshape(h_mlp_norm, {t_len, 1, 1, d_model});
@@ -1030,7 +1043,7 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
         y2 = mx::squeeze(y2_4d, 2);
     }
 
-    // Single-pass 0-ULP Metal reduction for decode and verify (!use_sorted) MoE routes.
+    // Single-pass 0-ULP Metal reduction in original route order.
     const std::optional<Array> w2_alpha = moe.w2.format == ExpertQuantFormat::nvfp4
         ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
     return inkling2_moe_wsum_decode_metal(y2, route.weights, route.expert_ids, w2_alpha);
