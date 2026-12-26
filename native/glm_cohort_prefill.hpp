@@ -839,6 +839,62 @@ inline glm_router::Selection route(const Weights& w, const std::string& name, co
     return {mx::concatenate(std::move(ids), 0), mx::concatenate(std::move(weights), 0)};
 }
 
+inline std::vector<Array> prefill_readout(const Weights& w, PrefillHidden& carry,
+                                          std::span<const GlmSegmentView> segments,
+                                          std::span<const Span> spans) {
+    std::vector<int> seed_rows;
+    bool any_raw_hidden = false;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        any_raw_hidden |= segments[s].raw_hidden != nullptr;
+        if (segments[s].emit_seed) seed_rows.push_back(spans[s].offset + spans[s].rows - 1);
+    }
+    if (!any_raw_hidden && seed_rows.empty()) {
+        carry.pending.reset();
+        return {};
+    }
+    std::vector<Array> seeds;
+    seeds.reserve(seed_rows.size());
+    if (carry.pending && !any_raw_hidden && mx::default_device() == mx::Device::gpu) {
+        const auto& pending = *carry.pending;
+        const Array indices(seed_rows.data(), {static_cast<int>(seed_rows.size())});
+        const auto take = [&](const Array& x) { return mx::take(x, indices, 0); };
+        auto post = take(pending.post);
+        if (seed_rows.size() == 1) {
+            // Keep the post input in device storage. The grid still reads one row.
+            post = mx::concatenate({post, mx::zeros({1, streams}, post.dtype())}, 0);
+        }
+        const auto expanded = glm_hc_prefill::expand(take(pending.residual), take(pending.out),
+            post, take(pending.comb), glm_hc_prefill::status_slot().expand_mode);
+        auto normalized = mx::fast::rms_norm(mx::mean(expanded, 1),
+            w.get(std::string(trunk) + "norm.weight"), eps);
+        carry.pending.reset();
+        for (int i = 0; i < normalized.shape(0); ++i) {
+            seeds.push_back(leading_rows(normalized, i, i + 1));
+        }
+        return seeds;
+    }
+
+    if (carry.pending && mx::default_device() == mx::Device::cpu) {
+        const auto& pending = *carry.pending;
+        auto carried = mx::matmul(mx::swapaxes(pending.comb, -1, -2), fp32(pending.residual));
+        auto injected = mx::expand_dims(pending.post, -1) * mx::expand_dims(fp32(pending.out), 1);
+        carry.x = mx::astype(carried + injected, pending.out.dtype());
+        carry.pending.reset();
+    }
+    const auto x = carry.value();
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        if (auto* raw = segments[s].raw_hidden) {
+            const int begin = spans[s].offset;
+            raw->emplace(mx::mean(leading_rows(x, begin, begin + spans[s].rows), 1));
+        }
+    }
+    for (int last : seed_rows) {
+        auto row = mx::mean(leading_rows(x, last, last + 1), 1);
+        seeds.push_back(mx::fast::rms_norm(row, w.get(std::string(trunk) + "norm.weight"), eps));
+    }
+    return seeds;
+}
+
 } // namespace cohort
 
 // One-time warm-up at the end of the first cohort call (the server's warm-up
@@ -1073,21 +1129,7 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
         std::fprintf(stderr, " prewarm_ms=%.2f\n", prewarm_ms);
         prewarm_ms = 0;
     }
-    const auto x = carry.value();
-
-    std::vector<Array> seeds;
-    for (std::size_t s = 0; s < segments.size(); ++s) {
-        if (auto* raw = segments[s].raw_hidden) {
-            const int begin = spans[s].offset;
-            raw->emplace(mx::mean(cohort::leading_rows(x, begin, begin + spans[s].rows), 1));
-        }
-        if (!segments[s].emit_seed) {
-            continue;
-        }
-        const int last = spans[s].offset + spans[s].rows - 1;
-        auto row = mx::mean(cohort::leading_rows(x, last, last + 1), 1);
-        seeds.push_back(mx::fast::rms_norm(row, w.get(std::string(trunk) + "norm.weight"), eps));
-    }
+    auto seeds = cohort::prefill_readout(w, carry, segments, spans);
     ++cohort_counts.calls;
     cohort_counts.segments += segments.size();
     cohort_counts.rows += static_cast<uint64_t>(total);

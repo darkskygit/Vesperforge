@@ -297,6 +297,104 @@ void test_hc() {
     }
 }
 
+void test_prefill_readout() {
+    using namespace glm53;
+    constexpr int rows = 4096;
+    const std::array<cohort::Span, 4> spans{{{0, 1024}, {1024, 1024}, {2048, 1024}, {3072, 1024}}};
+    Weights w;
+    const auto norm = random_array({hidden}, 123, mx::bfloat16, 0.1f) + Array(1.f, mx::bfloat16);
+    w.tensors.emplace(std::string(trunk) + "norm.weight", norm);
+    const auto residual = random_array({rows, streams, hidden}, 124);
+    const auto out = random_array({rows, hidden}, 125);
+    const auto post = random_array({rows, streams}, 126, mx::float32, 0.1f);
+    const auto comb = random_array({rows, streams, streams}, 127, mx::float32, 0.1f);
+    mx::eval(residual, out, post, comb, norm);
+    const PrefillHidden initial{residual, PrefillHidden::Pending{residual, out, post, comb}};
+    std::array<GlmSegmentView, 4> segments{{
+        {{}, 1024, true}, {{}, 1024, false}, {{}, 1024, true}, {{}, 1024, true}}};
+    const auto stock = [&](PrefillHidden carry) {
+        const auto x = carry.value();
+        std::vector<Array> seeds;
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            if (!segments[i].emit_seed) continue;
+            const int last = spans[i].offset + spans[i].rows - 1;
+            seeds.push_back(mx::fast::rms_norm(mx::mean(cohort::leading_rows(x, last, last + 1), 1), norm, eps));
+        }
+        return seeds;
+    };
+    for (std::size_t k = 1; k <= segments.size(); ++k) {
+        for (std::size_t i = 0; i < segments.size(); ++i) segments[i].emit_seed = i < k;
+        const auto expected = stock(initial);
+        auto carry = initial;
+        const auto expands = glm_hc_prefill::counts.expand;
+        const auto actual = cohort::prefill_readout(w, carry, segments, spans);
+        check(actual.size() == k && !carry.pending &&
+              glm_hc_prefill::counts.expand == expands + 1, "tail must expand once and release pending");
+        for (std::size_t i = 0; i < k; ++i) {
+            check(count_differences(actual[i], expected[i]) == 0, "tail seed changed");
+        }
+    }
+    segments[1].emit_seed = false;
+    const auto expected = stock(initial);
+    mx::synchronize();
+    std::array<std::size_t, 2> peaks{};
+    for (int variant : {0, 1, 1, 0}) {
+        mx::reset_peak_memory();
+        auto carry = initial;
+        mx::eval(variant ? cohort::prefill_readout(w, carry, segments, spans) : stock(carry));
+        mx::synchronize();
+        peaks[variant] = std::max(peaks[variant], mx::get_peak_memory());
+    }
+    std::cout << "readout 0 ULP baseline_peak_bytes=" << peaks[0]
+              << " sliced_peak_bytes=" << peaks[1] << std::endl;
+    check(peaks[1] + (127U << 20) <= peaks[0], "tail readout still materializes the full block");
+
+    std::optional<Array> raw;
+    segments[1].raw_hidden = &raw;
+    auto full_carry = initial;
+    auto full = cohort::prefill_readout(w, full_carry, segments, spans);
+    check(raw.has_value() && full.size() == expected.size() && !full_carry.pending,
+          "raw hidden request must use the full readout");
+    auto stock_carry = initial;
+    auto ref_raw = mx::mean(cohort::leading_rows(stock_carry.value(), 1024, 2048), 1);
+    check(count_differences(*raw, ref_raw) == 0, "raw hidden changed");
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        check(count_differences(full[i], expected[i]) == 0, "raw hidden request changed seeds");
+    }
+    for (auto& segment : segments) {
+        segment.raw_hidden = nullptr;
+        segment.emit_seed = false;
+    }
+    auto no_seed_carry = initial;
+    const auto expands = glm_hc_prefill::counts.expand;
+    check(cohort::prefill_readout(w, no_seed_carry, segments, spans).empty() &&
+          !no_seed_carry.pending && glm_hc_prefill::counts.expand == expands,
+          "no-seed readout must release pending without expansion");
+
+    mx::StreamContext cpu(mx::Device::cpu);
+    const auto cpu_residual = random_array({2, streams, hidden}, 128);
+    const auto cpu_out = random_array({2, hidden}, 129);
+    const auto cpu_post = random_array({2, streams}, 130, mx::float32, 0.1f);
+    const auto cpu_comb = random_array({2, streams, streams}, 131, mx::float32, 0.1f);
+    PrefillHidden pending{cpu_residual, PrefillHidden::Pending{cpu_residual, cpu_out, cpu_post, cpu_comb}};
+    auto completed = finish_hyper(HyperInput{fp32(cpu_residual), cpu_post, cpu_post, cpu_comb,
+                                            cpu_out, cpu_residual.dtype(), false}, cpu_out, norm, nullptr);
+    PrefillHidden direct{completed};
+    std::optional<Array> cpu_raw;
+    std::array<GlmSegmentView, 1> cpu_segments{{{{}, 2, true}}};
+    const std::array<cohort::Span, 1> cpu_spans{{{0, 2}}};
+    const auto cpu_ref = cohort::prefill_readout(w, direct, cpu_segments, cpu_spans);
+    for (bool with_raw : {false, true}) {
+        auto carry = pending;
+        cpu_segments[0].raw_hidden = with_raw ? &cpu_raw : nullptr;
+        const auto cpu_seed = cohort::prefill_readout(w, carry, cpu_segments, cpu_spans);
+        check(cpu_seed.size() == 1 && cpu_ref.size() == 1 && !carry.pending &&
+              glm_hc_prefill::counts.expand == expands &&
+              count_differences(cpu_seed.front(), cpu_ref.front()) == 0, "CPU pending readout changed");
+    }
+    check(cpu_raw && count_differences(*cpu_raw, mx::mean(completed, 1)) == 0, "CPU raw hidden changed");
+}
+
 // ---------------------------------------------------------------- C3 router + route maps
 
 void test_router() {
@@ -904,7 +1002,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<std::string, void (*)()>> tests{
         {"moe", &test_moe}, {"hc", &test_hc}, {"router", &test_router},
         {"mla", &test_mla}, {"mla_join", &test_mla_join}, {"dense", &test_dense},
-        {"select", &test_select}, {"phases", &test_phases}};
+        {"select", &test_select}, {"phases", &test_phases}, {"readout", &test_prefill_readout}};
     std::set<std::string> selected(argv + 1, argv + argc);
     try {
         for (const auto& [name, test] : tests) {
