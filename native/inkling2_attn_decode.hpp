@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,12 @@ inline float4 load_bf16_quad(const device bfloat16_t* p) {
                   float(as_type<bfloat>(raw.y)),
                   float(as_type<bfloat>(raw.z)),
                   float(as_type<bfloat>(raw.w)));
+}
+inline float4 load_bf16_quad_safe(const device bfloat16_t* p, bool aligned8) {
+    if (aligned8) {
+        return load_bf16_quad(p);
+    }
+    return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
 }
 inline void store_bf16_quad(device bfloat16_t* p, float4 v) {
     ushort4 raw = ushort4(as_type<ushort>(bfloat(v.x)),
@@ -583,6 +590,201 @@ inline std::vector<Array> decode_swa_batch_pass1_metal(
         {ml_sh, ml_sh, acc_sh, out_sh},
         {mx::float32, mx::float32, mx::float32, mx::bfloat16},
         {32 * max_splits, num_kv_heads, batch_size}, {32, 1, 1},
+        {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
+         {"FINALIZE", finalize}},
+        std::nullopt, false, {});
+}
+
+// Single-launch multi-lane variable-length SWA verify kernel (B = 2..4, total_q <= 16).
+// Preserves exact 0-ULP parity with single-lane inkling2_swa_attention_decode by using
+// identical absolute 256-row split boundaries per query row.
+inline std::vector<Array> decode_swa_verify_batch_pass1_metal(
+    const Array& q_all, const Array& r_all, const Array& sink_all, const Array& rel_proj_t,
+    const std::array<Array, 4>& k_rings, const std::array<Array, 4>& v_rings,
+    const Array& row_meta, int total_q, int ring_cap,
+    int window_size, int rel_extent, int max_splits,
+    int head_dim, int d_rel, int gqa_ratio, bool finalize) {
+    if (head_dim != 32 && head_dim != 128) {
+        throw std::invalid_argument("Inkling2 decode attention requires head_dim 32 or 128");
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_swa_verify_batch_p1",
+        {"q", "r", "sink", "rel_proj_t",
+         "k0", "v0", "k1", "v1", "k2", "v2", "k3", "v3",
+         "row_meta", "params"},
+        {"m_part", "l_part", "acc_part", "out_bf16"},
+        R"metal(
+        constexpr int ELEMS = HEAD_DIM / 32;
+        const int total_q = params[0];
+        const int num_q_heads = params[1];
+        const int num_kv_heads = params[2];
+        const int ring_cap = params[3];
+        const int window_size = params[4];
+        const int rel_extent = params[5];
+        const int max_splits = params[6];
+
+        const int lid = int(thread_index_in_simdgroup);
+        const int kv_h = int(threadgroup_position_in_grid.x);
+        const int q_row = int(threadgroup_position_in_grid.y);
+        const int split_id = int(threadgroup_position_in_grid.z);
+        if (q_row >= total_q || kv_h >= num_kv_heads || split_id >= max_splits) return;
+
+        const int lane = row_meta[q_row * 4 + 0];
+        const int p_q = row_meta[q_row * 4 + 1];
+        const int base_pos = row_meta[q_row * 4 + 2];
+        const int valid_k = row_meta[q_row * 4 + 3];
+
+        const int split_lo = base_pos + split_id * 256;
+        const int k_lo = max(split_lo, max(0, p_q - window_size + 1));
+        const int k_hi = min(min(split_lo + 255, base_pos + valid_k - 1), p_q);
+
+        const device bfloat16_t* k_buf = (lane == 0) ? k0 : ((lane == 1) ? k1 : ((lane == 2) ? k2 : k3));
+        const device bfloat16_t* v_buf = (lane == 0) ? v0 : ((lane == 1) ? v1 : ((lane == 2) ? v2 : v3));
+        const bool q_aligned8 = (uintptr_t(q) & 7u) == 0u;
+        const bool k_aligned8 = (uintptr_t(k_buf) & 7u) == 0u;
+        const bool v_aligned8 = (uintptr_t(v_buf) & 7u) == 0u;
+
+        float4 q4[GQA_RATIO];
+        float q1[GQA_RATIO];
+        float r_reg[GQA_RATIO];
+        float m_run[GQA_RATIO];
+        float l_run[GQA_RATIO];
+        float4 acc4[GQA_RATIO];
+        float acc1[GQA_RATIO];
+
+        #pragma unroll
+        for (int g = 0; g < GQA_RATIO; ++g) {
+            const int h_q = kv_h * GQA_RATIO + g;
+            const size_t qh_idx = size_t(q_row) * num_q_heads + h_q;
+            const device bfloat16_t* q_ptr = q + qh_idx * HEAD_DIM;
+            if constexpr (ELEMS == 4) {
+                q4[g] = load_bf16_quad_safe(q_ptr + lid * 4, q_aligned8);
+                acc4[g] = float4(0.0f);
+            } else {
+                q1[g] = float(q_ptr[lid]);
+                acc1[g] = 0.0f;
+            }
+            r_reg[g] = (lid < D_REL) ? float(r[qh_idx * D_REL + lid]) : 0.0f;
+            m_run[g] = -INFINITY;
+            l_run[g] = 0.0f;
+        }
+
+        const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
+        const size_t kv_row_stride = size_t(num_kv_heads) * HEAD_DIM;
+        const size_t kv_head_off = size_t(kv_h) * HEAD_DIM;
+
+        for (int p_k = k_lo; p_k <= k_hi; ++p_k) {
+            const int phys_row = p_k % ring_cap;
+            const size_t kv_off = size_t(phys_row) * kv_row_stride + kv_head_off;
+            float4 kv4_k = float4(0.0f);
+            float4 kv4_v = float4(0.0f);
+            float kv1_k = 0.0f;
+            float kv1_v = 0.0f;
+            if constexpr (ELEMS == 4) {
+                kv4_k = load_bf16_quad_safe(k_buf + kv_off + lid * 4, k_aligned8);
+                kv4_v = load_bf16_quad_safe(v_buf + kv_off + lid * 4, v_aligned8);
+            } else {
+                kv1_k = float(k_buf[kv_off + lid]);
+                kv1_v = float(v_buf[kv_off + lid]);
+            }
+            const int dist = p_q - p_k;
+            const bool in_rel = (dist >= 0 && dist < rel_extent);
+            const float rp_val = (in_rel && lid < D_REL)
+                ? float(rel_proj_t[size_t(dist) * D_REL + lid]) : 0.0f;
+
+            #pragma unroll
+            for (int g = 0; g < GQA_RATIO; ++g) {
+                float qk;
+                if constexpr (ELEMS == 4) {
+                    qk = simd_sum(dot(q4[g], kv4_k)) * inv_sqrt_d;
+                } else {
+                    qk = simd_sum(q1[g] * kv1_k) * inv_sqrt_d;
+                }
+                if (in_rel) {
+                    qk += simd_sum(r_reg[g] * rp_val);
+                }
+                const float m_old = m_run[g];
+                const float m_new = max(m_old, qk);
+                const float alpha = (l_run[g] > 0.0f) ? exp(m_old - m_new) : 0.0f;
+                const float p_w = exp(qk - m_new);
+                l_run[g] = l_run[g] * alpha + p_w;
+                if constexpr (ELEMS == 4) {
+                    acc4[g] = acc4[g] * alpha + p_w * kv4_v;
+                } else {
+                    acc1[g] = acc1[g] * alpha + p_w * kv1_v;
+                }
+                m_run[g] = m_new;
+            }
+        }
+
+        if constexpr (FINALIZE) {
+            #pragma unroll
+            for (int g = 0; g < GQA_RATIO; ++g) {
+                const int h_q = kv_h * GQA_RATIO + g;
+                const size_t qh_idx = size_t(q_row) * num_q_heads + h_q;
+                const float ms = m_run[g];
+                const float ls = l_run[g];
+                const float m_sink = float(sink[qh_idx]);
+                float l_fin = 1.0f;
+                if (ls > 0.0f) {
+                    const float m_new = max(m_sink, ms);
+                    const float a0 = exp(m_sink - m_new);
+                    const float a1 = exp(ms - m_new);
+                    l_fin = a0 + ls * a1;
+                    if constexpr (ELEMS == 4) {
+                        acc4[g] = float4(0.0f) + acc4[g] * a1;
+                    } else {
+                        acc1[g] = 0.0f + acc1[g] * a1;
+                    }
+                }
+                const float inv_l = (l_fin > 0.0f) ? (1.0f / l_fin) : 0.0f;
+                device bfloat16_t* out_ptr = out_bf16 + qh_idx * HEAD_DIM;
+                if constexpr (ELEMS == 4) {
+                    store_bf16_quad(out_ptr + lid * 4, acc4[g] * inv_l);
+                } else {
+                    out_ptr[lid] = bfloat16_t(acc1[g] * inv_l);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int g = 0; g < GQA_RATIO; ++g) {
+                const int h_q = kv_h * GQA_RATIO + g;
+                const size_t idx = (size_t(split_id) * total_q + q_row) * num_q_heads + h_q;
+                if (lid == 0) {
+                    m_part[idx] = m_run[g];
+                    l_part[idx] = l_run[g];
+                }
+                device float* acc_ptr = acc_part + idx * HEAD_DIM;
+                if constexpr (ELEMS == 4) {
+                    acc_ptr[lid * 4 + 0] = acc4[g].x;
+                    acc_ptr[lid * 4 + 1] = acc4[g].y;
+                    acc_ptr[lid * 4 + 2] = acc4[g].z;
+                    acc_ptr[lid * 4 + 3] = acc4[g].w;
+                } else {
+                    acc_ptr[lid] = acc1[g];
+                }
+            }
+        }
+        )metal",
+        kDecodeVecHeader, true);
+
+    const int num_q_heads = q_all.shape(1);
+    const int num_kv_heads = k_rings[0].shape(1);
+    const int32_t params_buf[] = {
+        total_q, num_q_heads, num_kv_heads, ring_cap, window_size, rel_extent, max_splits
+    };
+    Array params(params_buf, {7}, mx::int32);
+    const mx::Shape ml_sh = finalize ? mx::Shape{1} : mx::Shape{max_splits, total_q, num_q_heads};
+    const mx::Shape acc_sh = finalize ? mx::Shape{1} : mx::Shape{max_splits, total_q, num_q_heads, head_dim};
+    const mx::Shape out_sh = finalize ? mx::Shape{total_q, num_q_heads, head_dim} : mx::Shape{1};
+    return kernel(
+        {q_all, r_all, sink_all, rel_proj_t,
+         k_rings[0], v_rings[0], k_rings[1], v_rings[1],
+         k_rings[2], v_rings[2], k_rings[3], v_rings[3],
+         row_meta, params},
+        {ml_sh, ml_sh, acc_sh, out_sh},
+        {mx::float32, mx::float32, mx::float32, mx::bfloat16},
+        {32 * num_kv_heads, total_q, max_splits}, {32, 1, 1},
         {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
          {"FINALIZE", finalize}},
         std::nullopt, false, {});
@@ -1903,6 +2105,103 @@ inline Array inkling2_swa_attention_batch(const Array& q_all, const Array& r_all
         head_dim, d_rel, gqa_ratio, false);
     return attn_decode_detail::decode_split_pass2_metal(
         p1[0], p1[1], p1[2], sink_all, max_splits, b, num_q_heads, head_dim, true);
+}
+
+inline std::atomic<uint64_t>& swa_verify_batch_dispatch_counter() {
+    static std::atomic<uint64_t> counter{0};
+    return counter;
+}
+
+// Set VESPERFORGE_INKLING2_SWA_VERIFY_BATCH=0 to disable batched multi-row SWA verify attention.
+inline bool swa_verify_batch_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_SWA_VERIFY_BATCH");
+    return !(setting && std::string_view(setting) == "0");
+}
+
+// Multi-lane variable-length SWA verify attention (B = 1..4, total_q <= 16).
+// Preserves exact 0-ULP parity with per-lane inkling2_swa_attention_decode.
+inline Array inkling2_swa_attention_verify_batch(const Array& q_all, const Array& r_all,
+                                                 const Array& sink_all, const Array& rel_proj_t,
+                                                 std::span<const SwaRingKvCache* const> rings,
+                                                 std::span<const int> start_positions,
+                                                 std::span<const int> lane_ends,
+                                                 int window_size, int rel_extent,
+                                                 int head_dim, int d_rel) {
+    const int b = static_cast<int>(rings.size());
+    if (b <= 0 || b > 4 || static_cast<int>(start_positions.size()) != b ||
+        static_cast<int>(lane_ends.size()) != b + 1 || lane_ends[0] != 0) {
+        throw std::invalid_argument("invalid Inkling2 SWA verify batch arguments");
+    }
+    const int total_q = lane_ends[static_cast<size_t>(b)];
+    if (total_q <= 0 || total_q > 16 || q_all.shape(0) != total_q ||
+        r_all.shape(0) != total_q || sink_all.shape(0) != total_q) {
+        throw std::invalid_argument("invalid Inkling2 SWA verify batch query row count");
+    }
+    if (b == 1) {
+        return inkling2_swa_attention_decode(
+            q_all, r_all, sink_all, rel_proj_t, *rings[0],
+            start_positions[0], window_size, rel_extent, head_dim, d_rel);
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        throw std::runtime_error("Inkling2 SWA verify batch requires GPU device");
+    }
+
+    const int num_q_heads = q_all.shape(1);
+    const int num_kv_heads = rings[0]->num_kv_heads();
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int ring_cap = rings[0]->ring_capacity();
+
+    std::array<Array, 4> k_arr = {rings[0]->raw_k(), rings[0]->raw_k(), rings[0]->raw_k(), rings[0]->raw_k()};
+    std::array<Array, 4> v_arr = {rings[0]->raw_v(), rings[0]->raw_v(), rings[0]->raw_v(), rings[0]->raw_v()};
+    std::array<int32_t, 16 * 4> meta_buf{};
+    int max_splits = 1;
+
+    for (int i = 0; i < b; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        if (rings[idx]->ring_capacity() != ring_cap || rings[idx]->num_kv_heads() != num_kv_heads) {
+            throw std::invalid_argument("Inkling2 SWA verify batch ring geometry mismatch");
+        }
+        const int s0 = lane_ends[idx];
+        const int s1 = lane_ends[idx + 1];
+        if (s1 <= s0) {
+            throw std::invalid_argument("Inkling2 SWA verify batch lane length must be positive");
+        }
+        k_arr[idx] = rings[idx]->raw_k();
+        v_arr[idx] = rings[idx]->raw_v();
+        const int start_pos = start_positions[idx];
+        for (int q_row = s0; q_row < s1; ++q_row) {
+            const int p_q = start_pos + (q_row - s0);
+            const int min_k = std::max(0, p_q - window_size + 1);
+            const int base_block = min_k / kDecodeSplitBlockK;
+            const int end_block = p_q / kDecodeSplitBlockK;
+            const int base_pos = base_block * kDecodeSplitBlockK;
+            const int valid_k = p_q - base_pos + 1;
+            const size_t mo = static_cast<size_t>(q_row) * 4;
+            meta_buf[mo + 0] = i;
+            meta_buf[mo + 1] = p_q;
+            meta_buf[mo + 2] = base_pos;
+            meta_buf[mo + 3] = valid_k;
+            max_splits = std::max(max_splits, end_block - base_block + 1);
+        }
+    }
+
+    Array row_meta(meta_buf.data(), {total_q * 4}, mx::int32);
+    swa_verify_batch_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    if (max_splits == 1) {
+        return attn_decode_detail::decode_swa_verify_batch_pass1_metal(
+            q_all, r_all, sink_all, rel_proj_t, k_arr, v_arr,
+            row_meta, total_q, ring_cap, window_size, rel_extent, 1,
+            head_dim, d_rel, gqa_ratio, true)[3];
+    }
+    auto p1 = attn_decode_detail::decode_swa_verify_batch_pass1_metal(
+        q_all, r_all, sink_all, rel_proj_t, k_arr, v_arr,
+        row_meta, total_q, ring_cap, window_size, rel_extent, max_splits,
+        head_dim, d_rel, gqa_ratio, false);
+    return attn_decode_detail::decode_split_pass2_metal(
+        p1[0], p1[1], p1[2], sink_all, max_splits, total_q, num_q_heads, head_dim, true);
 }
 
 // Direct-bind Global batch for one token per stream and up to four streams.

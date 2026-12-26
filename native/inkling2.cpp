@@ -615,6 +615,22 @@ inline void run_logical_visit(const Inkling2Model& model,
         }
     }
 
+    bool can_swa_verify_batch = false;
+    if (!is_global && !single_lane && !all_single_token && lanes.size() <= 4 &&
+        ends.back() <= 16 && swa_verify_batch_enabled()) {
+        const int max_lane_len = exact_lanes
+            ? std::min(16, cfg.swa_ring_slack)
+            : std::min(8, cfg.swa_ring_slack);
+        can_swa_verify_batch = true;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int lane_len = ends[i + 1] - ends[i];
+            if (lane_len < 1 || lane_len > max_lane_len) {
+                can_swa_verify_batch = false;
+                break;
+            }
+        }
+    }
+
     Array attention_all(0.0f);
     if (!is_global && all_single_token) {
         std::vector<const SwaRingKvCache*> rings;
@@ -637,6 +653,28 @@ inline void run_logical_visit(const Inkling2Model& model,
         Array attn_batch = inkling2_swa_attention_batch(
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
             rings, start_positions, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
+        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+    } else if (can_swa_verify_batch) {
+        std::vector<const SwaRingKvCache*> rings;
+        std::vector<int> start_positions;
+        rings.reserve(lanes.size());
+        start_positions.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_slot = sess.kv_slot(cid);
+            const int start_pos = sess.position();
+            const int s0 = ends[i];
+            const int s1 = ends[i + 1];
+            Array k_h = mx::slice(prepared[1], {s0, 0, 0}, {s1, num_kv, hd});
+            Array v_h = mx::slice(prepared[2], {s0, 0, 0}, {s1, num_kv, hd});
+            kv_slot.append(k_h, v_h);
+            kv_slot.retain_roots(start_pos, pending_roots);
+            rings.push_back(&kv_slot.swa_ring);
+            start_positions.push_back(start_pos);
+        }
+        Array attn_batch = inkling2_swa_attention_verify_batch(
+            prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
+            rings, start_positions, ends, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
         attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
     } else if (is_global && all_single_token) {
         std::vector<const PagedKvPool*> pools;
@@ -1685,6 +1723,7 @@ void prewarm_decode(const Inkling2Model& model) {
         uint64_t rnn_fused = markov_rnn_fused_calls;
         uint64_t sconv_prep = sconv_qkv_r_prep_calls.load(std::memory_order_relaxed);
         uint64_t qkv_prep = qkv_r_prep_1p_calls.load(std::memory_order_relaxed);
+        uint64_t swa_verify_batch = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
         ~RestoreCalls() {
             dense_linear_wide_calls = wide;
             mtp_fuse4_rms_norm_calls = fuse4;
@@ -1695,6 +1734,7 @@ void prewarm_decode(const Inkling2Model& model) {
             markov_rnn_fused_calls = rnn_fused;
             sconv_qkv_r_prep_calls.store(sconv_prep, std::memory_order_relaxed);
             qkv_r_prep_1p_calls.store(qkv_prep, std::memory_order_relaxed);
+            swa_verify_batch_dispatch_counter().store(swa_verify_batch, std::memory_order_relaxed);
         }
     } const restore;
     try {
@@ -1847,9 +1887,24 @@ void prewarm_decode(const Inkling2Model& model) {
         }
         roots.push_back(single(false, false, false)[0]);
         const std::array<Array, 4> rings{kv, kv, kv, kv};
+        // Keep row_meta (4*vq >= 8) and sink (vq*heads >= 8) in device address space to match production verify PSOs.
+        const int vq = std::max(2, (8 + heads - 1) / heads);
+        const Array qv = mx::zeros({vq, heads, hd}, mx::bfloat16);
+        const Array rv = mx::zeros({vq, heads, dr}, mx::bfloat16);
+        const Array sinkv = mx::zeros({vq, heads}, mx::bfloat16);
+        std::vector<int32_t> verify_meta_data(static_cast<size_t>(vq) * 4, 0);
+        for (int row = 0; row < vq; ++row) {
+            verify_meta_data[static_cast<size_t>(row) * 4 + 3] = 1;
+        }
+        const Array verify_meta(verify_meta_data.data(), {vq * 4}, mx::int32);
         for (const bool finalize : {true, false}) {
             roots.push_back(detail::decode_swa_batch_pass1_metal(
                 q, r, sink, rel, rings, rings, {}, {}, {1, 1, 1, 1}, 1, 1, 1, extent, 1, hd, dr, gqa, finalize)[0]);
+            const int verify_splits = finalize ? 1 : 2;
+            const auto verify_out = detail::decode_swa_verify_batch_pass1_metal(
+                qv, rv, sinkv, rel, rings, rings, verify_meta, vq, 1, 1, extent, verify_splits,
+                hd, dr, gqa, finalize);
+            roots.push_back(verify_out[finalize ? 3 : 0]);
         }
         const PagedKvPool* pools[] = {&pool};
         const int length[] = {1};

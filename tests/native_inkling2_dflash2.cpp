@@ -1132,6 +1132,526 @@ void test_w1_invalid_args_env0_and_cpu() {
     std::cout << "[PASS] test_w1_invalid_args_env0_and_cpu\n";
 }
 
+// 6. SWA verify batch mechanical gates: 4B-offset 1D slice, cross-lane qNaN isolation, ENV=0/CPU/prewarm,
+// variable-length 0-ULP parity across split and ring-wrap boundaries, and invalid args.
+void test_swa_verify_batch_mechanical_gates() {
+    auto make_4b_offset_bf16 = [](const Array& src) -> Array {
+        Array flat = mx::reshape(mx::contiguous(src), {static_cast<int>(src.size())});
+        mx::eval(flat);
+        Array pad = mx::zeros({2}, mx::bfloat16);
+        Array backing = mx::concatenate({pad, flat}, 0);
+        mx::eval(backing);
+        Array sliced = mx::slice(backing, {2}, {2 + static_cast<int>(src.size())});
+        mx::eval(sliced);
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(backing.data<uint8_t>());
+        const uintptr_t slice_addr = reinterpret_cast<uintptr_t>(sliced.data<uint8_t>());
+        CHECK(slice_addr - base_addr == 4u && (slice_addr % 16u) == 4u,
+              "4B 1D slice invariant violated: diff=%zu mod16=%zu",
+              static_cast<size_t>(slice_addr - base_addr), static_cast<size_t>(slice_addr % 16u));
+        Array view = mx::reshape(sliced, src.shape());
+        mx::eval(view);
+        CHECK(reinterpret_cast<uintptr_t>(view.data<uint8_t>()) == slice_addr,
+              "reshaped 4B 1D slice must preserve 4B offset");
+        return view;
+    };
+
+    // 6a. Variable-length 0-ULP parity (HEAD_DIM in {32, 128}, single-split & multi-split, ring wrap)
+    //     + true 4B 1D slice alignment check (offset==4u && uintptr_t%16u==4u) on q/r/sink/rel/k/v.
+    for (int head_dim : {32, 128}) {
+        const int num_kv = 2;
+        const int gqa = 3;
+        const int num_q = num_kv * gqa;
+        const int d_rel = 16;
+        const int rel_extent = 32;
+        const int window_size = 1040;
+        const int ring_slack = 16;
+        const int ring_cap = window_size + ring_slack;
+
+        struct CaseSpec {
+            const char* name;
+            std::vector<int> lens;
+            std::vector<int> starts;
+            bool test_4b_slice;
+        };
+        const std::vector<CaseSpec> cases = {
+            {"1split_w2_hetero", {1, 3}, {12, 40}, true},
+            {"1split_w4_max16", {4, 4, 4, 4}, {8, 24, 60, 120}, false},
+            {"multisplit_w3_cross256", {4, 1, 3}, {254, 511, 20}, true},
+            {"multisplit_w4_wrap", {1, 2, 3, 4}, {10, 260, 600, 1100}, false},
+            {"multisplit_w2_8plus8", {8, 8}, {252, 1080}, false},
+        };
+
+        std::mt19937 rng(static_cast<uint32_t>(8100 + head_dim));
+        const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+        mx::eval(rel_proj_t);
+
+        for (const auto& cs : cases) {
+            const int b = static_cast<int>(cs.lens.size());
+            std::vector<int> ends{0};
+            for (int len : cs.lens) ends.push_back(ends.back() + len);
+            const int total_q = ends.back();
+
+            std::vector<SwaRingKvCache> caches;
+            caches.reserve(static_cast<size_t>(b));
+            std::vector<const SwaRingKvCache*> ring_ptrs;
+            ring_ptrs.reserve(static_cast<size_t>(b));
+
+            const Array q_all = rand_bf16({total_q, num_q, head_dim}, rng, 0.25f);
+            const Array r_all = rand_bf16({total_q, num_q, d_rel}, rng, 0.25f);
+            const Array sink_all = rand_bf16({total_q, num_q}, rng, 0.25f);
+            mx::eval({q_all, r_all, sink_all});
+
+            std::vector<Array> refs;
+            refs.reserve(static_cast<size_t>(b));
+            for (int i = 0; i < b; ++i) {
+                caches.emplace_back(num_kv, head_dim, window_size, ring_slack);
+                auto& cache = caches.back();
+                const int total_rows = cs.starts[static_cast<size_t>(i)] + cs.lens[static_cast<size_t>(i)];
+                // Populate ring in chunks so wrap-around matches real session writes.
+                int pos = 0;
+                while (pos < total_rows) {
+                    const int step = std::min(ring_cap, total_rows - pos);
+                    cache.append(rand_bf16({step, num_kv, head_dim}, rng, 0.25f),
+                                 rand_bf16({step, num_kv, head_dim}, rng, 0.25f));
+                    pos += step;
+                }
+                mx::eval({cache.raw_k(), cache.raw_v()});
+                ring_ptrs.push_back(&cache);
+
+                const int s0 = ends[static_cast<size_t>(i)];
+                const int s1 = ends[static_cast<size_t>(i + 1)];
+                refs.push_back(inkling2_swa_attention_decode(
+                    mx::slice(q_all, {s0, 0, 0}, {s1, num_q, head_dim}),
+                    mx::slice(r_all, {s0, 0, 0}, {s1, num_q, d_rel}),
+                    mx::slice(sink_all, {s0, 0}, {s1, num_q}),
+                    rel_proj_t, cache, cs.starts[static_cast<size_t>(i)],
+                    window_size, rel_extent, head_dim, d_rel));
+            }
+            const Array ref_all = mx::concatenate(refs, 0);
+            const uint64_t before = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+            const Array got_all = inkling2_swa_attention_verify_batch(
+                q_all, r_all, sink_all, rel_proj_t, ring_ptrs, cs.starts, ends,
+                window_size, rel_extent, head_dim, d_rel);
+            CHECK(swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) == before + 1,
+                  "verify batch counter did not increment for %s hd=%d", cs.name, head_dim);
+            CHECK(bits_equal(got_all, ref_all),
+                  "0-ULP mismatch for %s hd=%d", cs.name, head_dim);
+
+            if (cs.test_4b_slice) {
+                const Array q_4b = make_4b_offset_bf16(q_all);
+                const Array r_4b = make_4b_offset_bf16(r_all);
+                const Array sink_4b = make_4b_offset_bf16(sink_all);
+                const Array rel_4b = make_4b_offset_bf16(rel_proj_t);
+                const Array got_4b_q = inkling2_swa_attention_verify_batch(
+                    q_4b, r_4b, sink_4b, rel_4b, ring_ptrs, cs.starts, ends,
+                    window_size, rel_extent, head_dim, d_rel);
+                CHECK(bits_equal(got_4b_q, ref_all),
+                      "4B 1D slice q/r/sink/rel 0-ULP mismatch for %s hd=%d", cs.name, head_dim);
+
+                // Also exercise 4B-offset k0..k3 and v0..v3 directly through pass1 metal kernel.
+                std::array<Array, 4> k_4b = {
+                    make_4b_offset_bf16(caches[0].raw_k()), make_4b_offset_bf16(caches[0].raw_k()),
+                    make_4b_offset_bf16(caches[0].raw_k()), make_4b_offset_bf16(caches[0].raw_k()),
+                };
+                std::array<Array, 4> v_4b = {
+                    make_4b_offset_bf16(caches[0].raw_v()), make_4b_offset_bf16(caches[0].raw_v()),
+                    make_4b_offset_bf16(caches[0].raw_v()), make_4b_offset_bf16(caches[0].raw_v()),
+                };
+                std::vector<int32_t> meta(static_cast<size_t>(total_q) * 4, 0);
+                int max_splits = 1;
+                for (int i = 0; i < b; ++i) {
+                    k_4b[static_cast<size_t>(i)] = make_4b_offset_bf16(caches[static_cast<size_t>(i)].raw_k());
+                    v_4b[static_cast<size_t>(i)] = make_4b_offset_bf16(caches[static_cast<size_t>(i)].raw_v());
+                    for (int qr = ends[static_cast<size_t>(i)]; qr < ends[static_cast<size_t>(i + 1)]; ++qr) {
+                        const int p_q = cs.starts[static_cast<size_t>(i)] + (qr - ends[static_cast<size_t>(i)]);
+                        const int min_k = std::max(0, p_q - window_size + 1);
+                        const int base_blk = min_k / kDecodeSplitBlockK;
+                        const int end_blk = p_q / kDecodeSplitBlockK;
+                        const int base_pos = base_blk * kDecodeSplitBlockK;
+                        meta[static_cast<size_t>(qr) * 4 + 0] = i;
+                        meta[static_cast<size_t>(qr) * 4 + 1] = p_q;
+                        meta[static_cast<size_t>(qr) * 4 + 2] = base_pos;
+                        meta[static_cast<size_t>(qr) * 4 + 3] = p_q - base_pos + 1;
+                        max_splits = std::max(max_splits, end_blk - base_blk + 1);
+                    }
+                }
+                Array row_meta(meta.data(), {total_q * 4}, mx::int32);
+                Array got_4b_all(0.0f);
+                if (max_splits == 1) {
+                    got_4b_all = attn_decode_detail::decode_swa_verify_batch_pass1_metal(
+                        q_4b, r_4b, sink_4b, rel_4b, k_4b, v_4b, row_meta, total_q,
+                        ring_cap, window_size, rel_extent, 1, head_dim, d_rel, gqa, true)[3];
+                } else {
+                    auto p1 = attn_decode_detail::decode_swa_verify_batch_pass1_metal(
+                        q_4b, r_4b, sink_4b, rel_4b, k_4b, v_4b, row_meta, total_q,
+                        ring_cap, window_size, rel_extent, max_splits, head_dim, d_rel, gqa, false);
+                    got_4b_all = attn_decode_detail::decode_split_pass2_metal(
+                        p1[0], p1[1], p1[2], sink_4b, max_splits, total_q, num_q, head_dim, true);
+                }
+                CHECK(bits_equal(got_4b_all, ref_all),
+                      "4B 1D slice k/v 0-ULP mismatch for %s hd=%d", cs.name, head_dim);
+            }
+        }
+    }
+
+    // 6b. Row/lane qNaN isolation on kernel directly (both 1-split and multi-split).
+    for (int base_offset : {16, 600}) {
+        const int num_kv = 2, num_q = 6, head_dim = 128, d_rel = 16, rel_extent = 32;
+        const int window_size = 1040, ring_slack = 16;
+        const std::vector<int> lens = {2, 4, 1, 3};
+        const std::vector<int> ends = {0, 2, 6, 7, 10};
+        const std::vector<int> starts = {base_offset, base_offset + 5, base_offset + 12, base_offset + 20};
+        std::mt19937 rng(static_cast<uint32_t>(8300 + base_offset));
+        const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+        Array q_all = rand_bf16({10, num_q, head_dim}, rng, 0.25f);
+        Array r_all = rand_bf16({10, num_q, d_rel}, rng, 0.25f);
+        Array sink_all = rand_bf16({10, num_q}, rng, 0.25f);
+        // Poison lane 1 rows [2..6) with qNaN.
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        q_all = mx::slice_update(q_all, mx::full({4, num_q, head_dim}, qnan, mx::bfloat16),
+                                 {2, 0, 0}, {6, num_q, head_dim});
+        r_all = mx::slice_update(r_all, mx::full({4, num_q, d_rel}, qnan, mx::bfloat16),
+                                 {2, 0, 0}, {6, num_q, d_rel});
+        sink_all = mx::slice_update(sink_all, mx::full({4, num_q}, qnan, mx::bfloat16),
+                                    {2, 0}, {6, num_q});
+        mx::eval({q_all, r_all, sink_all, rel_proj_t});
+
+        std::vector<SwaRingKvCache> caches;
+        caches.reserve(4);
+        std::vector<const SwaRingKvCache*> ptrs;
+        for (int i = 0; i < 4; ++i) {
+            caches.emplace_back(num_kv, head_dim, window_size, ring_slack);
+            const int n = starts[static_cast<size_t>(i)] + lens[static_cast<size_t>(i)];
+            if (i == 1) {
+                caches.back().append(mx::full({n, num_kv, head_dim}, qnan, mx::bfloat16),
+                                     mx::full({n, num_kv, head_dim}, qnan, mx::bfloat16));
+            } else {
+                caches.back().append(rand_bf16({n, num_kv, head_dim}, rng, 0.25f),
+                                     rand_bf16({n, num_kv, head_dim}, rng, 0.25f));
+            }
+            mx::eval({caches.back().raw_k(), caches.back().raw_v()});
+            ptrs.push_back(&caches.back());
+        }
+        const Array got = inkling2_swa_attention_verify_batch(
+            q_all, r_all, sink_all, rel_proj_t, ptrs, starts, ends,
+            window_size, rel_extent, head_dim, d_rel);
+        // Lane 1 must be nonfinite; lanes 0, 2, 3 must match single-lane decode at 0-ULP.
+        const Array lane1_finite = mx::all(mx::isfinite(mx::slice(got, {2, 0, 0}, {6, num_q, head_dim})));
+        mx::eval(lane1_finite);
+        CHECK(!lane1_finite.item<bool>(), "poisoned lane 1 must contain NaN (base=%d)", base_offset);
+        for (int i : {0, 2, 3}) {
+            const int s0 = ends[static_cast<size_t>(i)];
+            const int s1 = ends[static_cast<size_t>(i + 1)];
+            const Array ref = inkling2_swa_attention_decode(
+                mx::slice(q_all, {s0, 0, 0}, {s1, num_q, head_dim}),
+                mx::slice(r_all, {s0, 0, 0}, {s1, num_q, d_rel}),
+                mx::slice(sink_all, {s0, 0}, {s1, num_q}),
+                rel_proj_t, caches[static_cast<size_t>(i)], starts[static_cast<size_t>(i)],
+                window_size, rel_extent, head_dim, d_rel);
+            CHECK(bits_equal(mx::slice(got, {s0, 0, 0}, {s1, num_q, head_dim}), ref),
+                  "clean lane %d contaminated by lane 1 qNaN (base=%d)", i, base_offset);
+        }
+    }
+
+    // 6c. ENV=0 control switch, CPU guard, prewarm, W=1 delegation, and invalid arguments.
+    {
+        const auto cfg = make_mini_inkling2_config(false);
+        auto dflash = build_synthetic_dflash2(cfg, 2, 4, {0, 2, cfg.num_visits()}, 8402);
+        auto model = make_vf_inkling2_model(cfg, dflash, 8401);
+
+        // Prewarm restores dispatch counter cleanly.
+        const uint64_t pw_before = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+        prewarm_decode(*model->inkling2);
+        CHECK(swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) == pw_before,
+              "prewarm_decode must restore swa_verify_batch_dispatch_counter");
+
+        // ENV=1 vs VESPERFORGE_INKLING2_SWA_VERIFY_BATCH=0 end-to-end 0-ULP parity.
+        struct EnvRestore {
+            const char* key;
+            std::string prev;
+            bool had = false;
+            EnvRestore(const char* k, const char* val) : key(k) {
+                if (const char* old = std::getenv(k)) {
+                    had = true;
+                    prev = old;
+                }
+                setenv(k, val, 1);
+            }
+            ~EnvRestore() {
+                if (had) setenv(key, prev.c_str(), 1);
+                else unsetenv(key);
+            }
+        };
+
+        vf::Session b0(*model, 128), b1(*model, 128), r0(*model, 128), r1(*model, 128);
+        b0.history_copy.reset(); b1.history_copy.reset();
+        r0.history_copy.reset(); r1.history_copy.reset();
+        b0.attach_inkling2_dflash2(dflash); b1.attach_inkling2_dflash2(dflash);
+        r0.attach_inkling2_dflash2(dflash); r1.attach_inkling2_dflash2(dflash);
+        uint32_t cb0 = 0, cb1 = 0, cr0 = 0, cr1 = 0;
+        prefill_session_single(b0, {3, 7, 11, 15}, &cb0);
+        prefill_session_single(b1, {4, 8, 12, 16}, &cb1);
+        prefill_session_single(r0, {3, 7, 11, 15}, &cr0);
+        prefill_session_single(r1, {4, 8, 12, 16}, &cr1);
+        b0.inkling2_dflash2->maybe_prepropose(*model->inkling2, b0.history_copy, cb0, 4, {});
+        b1.inkling2_dflash2->maybe_prepropose(*model->inkling2, b1.history_copy, cb1, 4, {});
+        r0.inkling2_dflash2->maybe_prepropose(*model->inkling2, r0.history_copy, cr0, 4, {});
+        r1.inkling2_dflash2->maybe_prepropose(*model->inkling2, r1.history_copy, cr1, 4, {});
+
+        std::array<vf::DFlash2BatchLane, 2> blanes{{{&b0, cb0, 4, 16, {}}, {&b1, cb1, 4, 16, {}}}};
+        std::array<vf::DFlash2BatchStep, 2> bsteps{};
+        std::array<vf::DFlash2BatchLane, 2> rlanes{{{&r0, cr0, 4, 16, {}}, {&r1, cr1, 4, 16, {}}}};
+        std::array<vf::DFlash2BatchStep, 2> rsteps{};
+        char err[256]{};
+
+        const uint64_t on_before = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+        CHECK(vf_text_dflash2_verify_inkling2_batch(
+                  blanes.data(), 2, vf::precision::exact, bsteps.data(), err, sizeof(err)) == 0,
+              "SWA verify batch ENV=1 failed: %s", err);
+        CHECK(swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) > on_before,
+              "SWA verify batch ENV=1 must dispatch inkling2_swa_attention_verify_batch");
+
+        {
+            EnvRestore guard("VESPERFORGE_INKLING2_SWA_VERIFY_BATCH", "0");
+            const uint64_t off_before = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+            CHECK(vf_text_dflash2_verify_inkling2_batch(
+                      rlanes.data(), 2, vf::precision::exact, rsteps.data(), err, sizeof(err)) == 0,
+                  "SWA verify batch ENV=0 failed: %s", err);
+            CHECK(swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) == off_before,
+                  "SWA verify batch ENV=0 must NOT dispatch inkling2_swa_attention_verify_batch");
+        }
+        for (int w = 0; w < 2; ++w) {
+            CHECK(bsteps[static_cast<size_t>(w)].count == rsteps[static_cast<size_t>(w)].count,
+                  "SWA verify batch ENV=0 lane %d count mismatch", w);
+            for (uint32_t k = 0; k < bsteps[static_cast<size_t>(w)].count; ++k) {
+                CHECK(bsteps[static_cast<size_t>(w)].tokens[k] == rsteps[static_cast<size_t>(w)].tokens[k],
+                      "SWA verify batch ENV=0 lane %d token %u mismatch", w, k);
+            }
+        }
+        check_dflash_state_equal(b0.inkling2_dflash2->state, r0.inkling2_dflash2->state, "SWA ENV=0 lane 0");
+        check_dflash_state_equal(b1.inkling2_dflash2->state, r1.inkling2_dflash2->state, "SWA ENV=0 lane 1");
+
+        // CPU device guard & invalid arguments.
+        SwaRingKvCache ring_a(2, 32, 32, 16);
+        SwaRingKvCache ring_b(2, 32, 32, 16);
+        SwaRingKvCache ring_bad_cap(2, 32, 64, 16);
+        ring_a.append(mx::zeros({4, 2, 32}, mx::bfloat16), mx::zeros({4, 2, 32}, mx::bfloat16));
+        ring_b.append(mx::zeros({4, 2, 32}, mx::bfloat16), mx::zeros({4, 2, 32}, mx::bfloat16));
+        ring_bad_cap.append(mx::zeros({4, 2, 32}, mx::bfloat16), mx::zeros({4, 2, 32}, mx::bfloat16));
+        const Array q4 = mx::zeros({4, 4, 32}, mx::bfloat16);
+        const Array r4 = mx::zeros({4, 4, 16}, mx::bfloat16);
+        const Array s4 = mx::zeros({4, 4}, mx::bfloat16);
+        const Array rel = mx::zeros({16, 16}, mx::bfloat16);
+
+        // W=1 delegates to single-lane decode without incrementing batch counter.
+        {
+            const SwaRingKvCache* one[] = {&ring_a};
+            const int sp[] = {0};
+            const int en[] = {0, 4};
+            const uint64_t w1_before = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+            const Array out_w1 = inkling2_swa_attention_verify_batch(q4, r4, s4, rel, one, sp, en, 32, 16, 32, 16);
+            mx::eval(out_w1);
+            CHECK(swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) == w1_before,
+                  "W=1 must not increment swa_verify_batch_dispatch_counter");
+        }
+
+        auto expect_invalid = [&](auto&& fn, const char* msg) {
+            bool threw = false;
+            try {
+                (void)fn();
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            CHECK(threw, "%s", msg);
+        };
+        const SwaRingKvCache* two[] = {&ring_a, &ring_b};
+        const SwaRingKvCache* mismatch_cap[] = {&ring_a, &ring_bad_cap};
+        const int sp2[] = {0, 0};
+        const int bad_en[] = {0, 2, 2};
+        expect_invalid([&] {
+            return inkling2_swa_attention_verify_batch(q4, r4, s4, rel, two, sp2, bad_en, 32, 16, 32, 16);
+        }, "zero-length lane must throw invalid_argument");
+        const int ok_en[] = {0, 2, 4};
+        expect_invalid([&] {
+            return inkling2_swa_attention_verify_batch(q4, r4, s4, rel, mismatch_cap, sp2, ok_en, 32, 16, 32, 16);
+        }, "mismatched ring capacity must throw invalid_argument");
+        const Array q17 = mx::zeros({17, 4, 32}, mx::bfloat16);
+        const Array r17 = mx::zeros({17, 4, 16}, mx::bfloat16);
+        const Array s17 = mx::zeros({17, 4}, mx::bfloat16);
+        const int en17[] = {0, 9, 17};
+        expect_invalid([&] {
+            return inkling2_swa_attention_verify_batch(q17, r17, s17, rel, two, sp2, en17, 32, 16, 32, 16);
+        }, "total_q > 16 must throw invalid_argument");
+
+        struct DeviceRestore {
+            mx::Device prev = mx::default_device();
+            ~DeviceRestore() { mx::set_default_device(prev); }
+        } dev_guard;
+        mx::set_default_device(mx::Device::cpu);
+        CHECK(!swa_verify_batch_enabled(), "swa_verify_batch_enabled() must be false on CPU");
+        bool cpu_threw = false;
+        try {
+            (void)inkling2_swa_attention_verify_batch(q4, r4, s4, rel, two, sp2, ok_en, 32, 16, 32, 16);
+        } catch (const std::runtime_error&) {
+            cpu_threw = true;
+        }
+        CHECK(cpu_threw, "inkling2_swa_attention_verify_batch must reject CPU device");
+    }
+
+    std::cout << "[PASS] test_swa_verify_batch_mechanical_gates\n";
+}
+
+// SWA verify batch ABBA: isolate VESPERFORGE_INKLING2_SWA_VERIFY_BATCH=1 vs 0 on 40-Visit SWA-1040
+// (W in {2, 4}, both 1-split plen=32 and multi-split plen=512).
+void run_swa_verify_abba_bench() {
+    auto cfg = make_mini_inkling2_config(true);
+    cfg.sliding_window_size = 1040;
+    cfg.kv_page_rows = 256;
+    cfg.max_position_embeddings = 2048;
+    auto dflash = build_synthetic_dflash2(cfg, 8, 4, {0, 10, 22, 34, cfg.num_visits()}, 7102);
+    auto model = make_vf_inkling2_model(cfg, dflash, 7101);
+    prewarm_decode(*model->inkling2);
+
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    for (int plen : {32, 512}) {
+        for (int W : {2, 4}) {
+            std::vector<std::unique_ptr<vf::Session>> ss;
+            std::vector<uint32_t> curs(static_cast<size_t>(W));
+            std::vector<StepMark> marks;
+            struct DFlashSnap {
+                int write_cursor, valid_count, next_pos;
+                std::vector<int> ring_positions;
+                DFlash2Proposal pending_draft;
+                int32_t pending_position;
+                Array ring{0.0f};
+            };
+            std::vector<DFlashSnap> dsnaps(static_cast<size_t>(W));
+            for (int w = 0; w < W; ++w) {
+                std::vector<uint32_t> prompt;
+                prompt.reserve(static_cast<size_t>(plen));
+                for (int i = 0; i < plen; ++i) {
+                    prompt.push_back(static_cast<uint32_t>((13 * w + 7 * i + 5) % (cfg.unpadded_vocab_size - 1) + 1));
+                }
+                ss.push_back(std::make_unique<vf::Session>(*model, 1024));
+                ss.back()->history_copy.reset();
+                ss.back()->attach_inkling2_dflash2(dflash);
+                prefill_session_single(*ss.back(), prompt, &curs[static_cast<size_t>(w)]);
+                ss.back()->inkling2_dflash2->maybe_prepropose(
+                    *model->inkling2, ss.back()->history_copy, curs[static_cast<size_t>(w)], plen, {});
+                mx::synchronize();
+                marks.push_back(ss.back()->inkling2->capture_step_mark(/*retain_rings=*/true));
+                auto& df = *ss.back()->inkling2_dflash2;
+                dsnaps[static_cast<size_t>(w)] = {
+                    df.state.write_cursor, df.state.valid_count, df.state.next_pos,
+                    df.state.ring_positions, df.pending_draft, df.pending_position, df.state.ring,
+                };
+            }
+
+            auto restore_all = [&] {
+                for (int w = 0; w < W; ++w) {
+                    ss[static_cast<size_t>(w)]->inkling2->restore_step_mark(marks[static_cast<size_t>(w)]);
+                    auto& df = *ss[static_cast<size_t>(w)]->inkling2_dflash2;
+                    const auto& sn = dsnaps[static_cast<size_t>(w)];
+                    df.state.write_cursor = sn.write_cursor;
+                    df.state.valid_count = sn.valid_count;
+                    df.state.next_pos = sn.next_pos;
+                    df.state.ring_positions = sn.ring_positions;
+                    df.state.ring = sn.ring;
+                    df.pending_draft = sn.pending_draft;
+                    df.pending_position = sn.pending_position;
+                    df.sentinel.reset();
+                    df.valid = true;
+                }
+            };
+
+            auto run_mode = [&](bool enable_swa_batch, std::vector<vf::DFlash2BatchStep>& out,
+                                uint64_t* swa_dispatches = nullptr) {
+                restore_all();
+                setenv("VESPERFORGE_INKLING2_SWA_VERIFY_BATCH", enable_swa_batch ? "1" : "0", 1);
+                std::vector<vf::DFlash2BatchLane> blanes(static_cast<size_t>(W));
+                out.assign(static_cast<size_t>(W), {});
+                for (int w = 0; w < W; ++w) {
+                    blanes[static_cast<size_t>(w)] = {
+                        ss[static_cast<size_t>(w)].get(), curs[static_cast<size_t>(w)], plen, 16, {},
+                    };
+                }
+                char err[256]{};
+                mx::synchronize();
+                const uint64_t c0 = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed);
+                const auto t0 = std::chrono::steady_clock::now();
+                CHECK(vf_text_dflash2_verify_inkling2_batch(
+                          blanes.data(), static_cast<size_t>(W), vf::precision::exact,
+                          out.data(), err, sizeof(err)) == 0,
+                      "SWA verify bench mode=%d failed: %s", int(enable_swa_batch), err);
+                mx::synchronize();
+                const auto t1 = std::chrono::steady_clock::now();
+                if (swa_dispatches) {
+                    *swa_dispatches = swa_verify_batch_dispatch_counter().load(std::memory_order_relaxed) - c0;
+                }
+                return std::chrono::duration<double, std::milli>(t1 - t0).count();
+            };
+
+            std::vector<vf::DFlash2BatchStep> off_out, on_out;
+            uint64_t off_disp = 0, on_disp = 0;
+            for (int warm = 0; warm < 2; ++warm) {
+                (void)run_mode(false, off_out, &off_disp);
+                (void)run_mode(true, on_out, &on_disp);
+            }
+            CHECK(off_disp == 0 && on_disp == 40,
+                  "expected 0 vs 40 SWA verify batch dispatches, got %llu vs %llu",
+                  static_cast<unsigned long long>(off_disp), static_cast<unsigned long long>(on_disp));
+            for (int w = 0; w < W; ++w) {
+                CHECK(on_out[static_cast<size_t>(w)].count == off_out[static_cast<size_t>(w)].count,
+                      "SWA verify bench plen=%d W=%d lane %d count mismatch", plen, W, w);
+                for (uint32_t k = 0; k < on_out[static_cast<size_t>(w)].count; ++k) {
+                    CHECK(on_out[static_cast<size_t>(w)].tokens[k] == off_out[static_cast<size_t>(w)].tokens[k],
+                          "SWA verify bench plen=%d W=%d lane %d token %u mismatch", plen, W, w, k);
+                }
+            }
+
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            (void)run_mode(false, off_out);
+            const size_t peak_off = mx::get_peak_memory();
+
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            (void)run_mode(true, on_out);
+            const size_t peak_on = mx::get_peak_memory();
+
+            std::vector<double> t_on, t_off;
+            t_on.reserve(16);
+            t_off.reserve(16);
+            for (int r = 0; r < 8; ++r) {
+                t_on.push_back(run_mode(true, on_out));
+                t_off.push_back(run_mode(false, off_out));
+                t_off.push_back(run_mode(false, off_out));
+                t_on.push_back(run_mode(true, on_out));
+            }
+            unsetenv("VESPERFORGE_INKLING2_SWA_VERIFY_BATCH");
+
+            const double med_off = median(t_off);
+            const double med_on = median(t_on);
+            const double pct = (med_off - med_on) / med_off * 100.0;
+            const double peak_off_mib = static_cast<double>(peak_off) / (1024.0 * 1024.0);
+            const double peak_on_mib = static_cast<double>(peak_on) / (1024.0 * 1024.0);
+            const double delta_peak_mib = peak_on_mib - peak_off_mib;
+            std::printf(
+                "SWA-VERIFY ABBA plen=%d W=%d (40-Visit SWA-1040, 8 rounds 16+16): off_med=%.3f ms, on_med=%.3f ms, "
+                "gain=%.2f%% (%.3fx), peak_off=%.2f MiB, peak_on=%.2f MiB, delta_peak=%.2f MiB, 0-ULP=PASS\n",
+                plen, W, med_off, med_on, pct, med_off / med_on,
+                peak_off_mib, peak_on_mib, delta_peak_mib);
+            std::fflush(stdout);
+        }
+    }
+}
+
 // Stage 1: 8-round ABBA benchmark for W in {2, 4}.
 void run_abba_bench() {
     const auto cfg = make_mini_inkling2_config(true);
@@ -1298,14 +1818,19 @@ int main(int argc, char** argv) {
     mx::reset_peak_memory();
 
     bool bench_only = false;
+    bool bench_swa_verify = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--bench") {
             bench_only = true;
+        } else if (std::string_view(argv[i]) == "--bench-swa-verify") {
+            bench_swa_verify = true;
         }
     }
 
     try {
-        if (bench_only) {
+        if (bench_swa_verify) {
+            run_swa_verify_abba_bench();
+        } else if (bench_only) {
             run_abba_bench();
         } else {
             test_forward_mtp_verify_batch_external_taps_mixed();
@@ -1313,6 +1838,7 @@ int main(int argc, char** argv) {
             test_w2_to_w4_parity_hetero_accept_and_history_copy();
             test_rollback_and_cross_lane_qnan_isolation();
             test_w1_invalid_args_env0_and_cpu();
+            test_swa_verify_batch_mechanical_gates();
         }
         mx::synchronize();
         mx::clear_cache();
