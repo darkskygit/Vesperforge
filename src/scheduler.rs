@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn mixed_plans_alternate_one_to_one() {
         let lossy = Plan::W_HOT_HI6;
-        let other = Plan::K_QWEN_KV_Q8;
+        let other = Plan::C_FLASH_WIDE_QMV;
         let mut rotation = Rotation::default();
         let plans = [lossy, Plan::EXACT, lossy, other];
         let picks: Vec<_> = (0..6).map(|_| rotation.choose(&plans).unwrap()).collect();

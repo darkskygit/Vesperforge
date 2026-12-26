@@ -3753,13 +3753,13 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
 
     let mut rot = Rotation::default();
     let incompatible = [
-        (0, Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, false),
+        (0, Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV, false),
         (1, Plan::EXACT, false),
     ];
     let (first_plan, _, first_ready) = select_decode_tick_slots(&incompatible, &mut rot, (incompatible.len(), false), |_| false, |_| (false, false)).unwrap();
     let (second_plan, _, second_ready) = select_decode_tick_slots(&incompatible, &mut rot, (incompatible.len(), false), |_| false, |_| (false, false)).unwrap();
     assert_eq!((first_plan, first_ready), (Plan::EXACT, vec![1]));
-    assert_eq!((second_plan, second_ready), (Plan::K_QWEN_KV_Q8, vec![0]));
+    assert_eq!((second_plan, second_ready), (Plan::C_FLASH_WIDE_QMV, vec![0]));
 }
 
 #[cfg(test)]
@@ -3774,7 +3774,7 @@ fn sampled_lane_does_not_count_toward_wide_decode() {
 
     assert!(text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide, true));
     assert!(!text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide, false));
-    assert!(!text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide | Plan::K_QWEN_KV_Q8, true));
+    assert!(!text_engine::session_mtp(precision::ModelKind::Qwen27, true, wide | Plan::C_FLASH_WIDE_QMV, true));
     assert!(text_engine::lane_mtp(precision::ModelKind::Qwen27, true, plan, true));
     assert!(!text_engine::lane_mtp(precision::ModelKind::Qwen27, true, wide, true));
 }
@@ -3786,8 +3786,8 @@ fn batch_decode_tick_strips_qmm_from_lanes_without_dflash2() {
     assert_eq!(plan_for_batch_lane(qmm, true), qmm);
     assert_eq!(plan_for_batch_lane(qmm, false), Plan::EXACT);
     assert_eq!(
-        plan_for_batch_lane(qmm | Plan::K_QWEN_KV_Q8, false),
-        Plan::K_QWEN_KV_Q8
+        plan_for_batch_lane(qmm | Plan::C_FLASH_WIDE_QMV, false),
+        Plan::C_FLASH_WIDE_QMV
     );
 }
 

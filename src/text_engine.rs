@@ -2752,7 +2752,7 @@ mod tests {
             let plan = match lane.mode {
                 PrecisionMode::Auto if self.wide_m4_auto => Plan::C_QWEN_WIDE_M4,
                 PrecisionMode::Fast if self.wide_m4_fast_kv => {
-                    Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8
+                    Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV
                 }
                 _ => lane.plan,
             };
@@ -3583,7 +3583,7 @@ mod tests {
         let mut auto_lane = spec(1024, 1, PrecisionMode::Auto, true, false);
         auto_lane.open.plan = Plan::C_BAILING_PREFILL;
         let mut fast_lane = spec(2048, 1, PrecisionMode::Fast, true, false);
-        fast_lane.open.plan = Plan::C_BAILING_PREFILL | Plan::K_QWEN_KV_Q8;
+        fast_lane.open.plan = Plan::C_BAILING_PREFILL | Plan::C_FLASH_WIDE_QMV;
         engine.admit(auto_lane).unwrap();
         engine.admit(fast_lane).unwrap();
         engine.tick();

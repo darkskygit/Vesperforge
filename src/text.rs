@@ -12756,7 +12756,7 @@ mod tests {
             (vec![wide; 3], true),
             (vec![wide, wide, Plan::EXACT, Plan::EXACT], true),
             (vec![wide; 4], false),
-            (vec![wide | Plan::K_QWEN_KV_Q8], false),
+            (vec![wide | Plan::C_FLASH_WIDE_QMV], false),
         ] {
             let effective = crate::precision::effective_decode_plans(&plans);
             let lanes: Vec<_> = effective
@@ -13604,10 +13604,10 @@ mod tests {
             assert_eq!(resolve_decode_batch_plan(&plans, |_| false).unwrap(), Plan::EXACT, "{plans:?}");
         }
         assert!(
-            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT], |_| false)
+            resolve_decode_batch_plan(&[Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV, Plan::EXACT], |_| false)
                 .is_err()
         );
-        assert!(resolve_decode_batch_plan(&[Plan::K_QWEN_KV_Q8, Plan::EXACT], |_| false).is_err());
+        assert!(resolve_decode_batch_plan(&[Plan::C_FLASH_WIDE_QMV, Plan::EXACT], |_| false).is_err());
     }
 
     #[test]

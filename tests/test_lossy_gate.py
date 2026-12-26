@@ -19,14 +19,14 @@ CATALOG = {
     "plans": {
         "C_TF32_PREFILL": 0x1,
         "C_QWEN_DFLASH_QMM": 0x80,
-        "K_QWEN_KV_Q8": 0x100,
+        "K_DS41_PREFILL_INT8": 0x400,
         "W_HOT_HI6": 0x1000,
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
     },
     "masks": {
         "C": 0xff | C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA,
-        "K": 0x100,
+        "K": 0x400,
         "W": 0x1000,
         "NAX_VERIFY_PROJECTIONS": C_VERIFY_NAX_QMV,
     },
@@ -139,9 +139,9 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
 class PlanClassTest(unittest.TestCase):
     def test_loosest_class_decides(self):
         self.assertEqual(plan_class(0x1), "C")
-        self.assertEqual(plan_class(0x100), "K")
+        self.assertEqual(plan_class(0x400), "K")
         self.assertEqual(plan_class(0x1000 | 0x1), "W")
-        self.assertEqual(plan_class(0x101), "K")
+        self.assertEqual(plan_class(0x401), "K")
         with self.assertRaises(ValueError):
             plan_class(0)
         with self.assertRaises(ValueError):

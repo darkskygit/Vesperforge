@@ -130,7 +130,6 @@ impl Plan {
     pub const C_QWEN_WIDE_M4: Self = Self(1 << 1);
     pub const C_FLASH_WIDE_QMV: Self = Self(1 << 2);
     pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
-    pub const C_MOSS_D1C: Self = Self(1 << 4);
     pub const C_BAILING_PREFILL: Self = Self(1 << 5);
     pub const C_ERNIE55_PREFILL: Self = Self(1 << 6);
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
@@ -151,7 +150,6 @@ impl Plan {
     const DS41_PREFILL_NAX: Self = Self::C_DS41_PREFILL.union(Self::K_DS41_PREFILL_INT8);
     const DS41_NAX_ALL: Self = Self::DS41_PREFILL_NAX.union(Self::DS41_DECODE_NAX);
     // K class.
-    pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     /// Opt-in INT8 G128 Metal 4 NAX prefill kernel for DeepSeek-V4.1 Trellis MoE.
     pub const K_DS41_PREFILL_INT8: Self = Self(1 << 10);
     // W class.
@@ -165,8 +163,7 @@ impl Plan {
     pub const FAST_MASK: Self = Self(0x7100_0000);
     /// Knobs that may only act in decode. Prefill always keeps a clean exact frontier.
     pub const DECODE_ONLY: Self = Self(
-        Self::K_QWEN_KV_Q8.0
-            | Self::W_MASK.0
+        Self::W_MASK.0
             | Self::C_QWEN_WIDE_M4.0
             | Self::C_FLASH_WIDE_QMV.0
             | Self::C_QWEN_DFLASH_QMM.0
@@ -196,12 +193,11 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 19] = [
+    pub const KNOWN: [(Self, &'static str); 17] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
         (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
-        (Self::C_MOSS_D1C, "C_MOSS_D1C"),
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
@@ -211,7 +207,6 @@ impl Plan {
         (Self::C_VERIFY_NAX_QMV_G32, "C_VERIFY_NAX_QMV_G32"),
         (Self::C_DS41_VERIFY_NAX, "C_DS41_VERIFY_NAX"),
         (Self::C_DS41_SPARSE_DECODE_NAX, "C_DS41_SPARSE_DECODE_NAX"),
-        (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::K_DS41_PREFILL_INT8, "K_DS41_PREFILL_INT8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -882,7 +877,7 @@ mod tests {
         }
         assert!(sdpa.allows_mtp(ModelKind::Inkling2));
         assert!(!Plan::C_VERIFY_NAX_QMV.allows_mtp(ModelKind::Inkling2));
-        assert!(!(sdpa | Plan::K_QWEN_KV_Q8).allows_mtp(ModelKind::Inkling2));
+        assert!(!(sdpa | Plan::C_FLASH_WIDE_QMV).allows_mtp(ModelKind::Inkling2));
         assert_eq!(sdpa.for_prefill(), Plan::EXACT);
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
         assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.model == ModelKind::Inkling2));
@@ -904,9 +899,9 @@ mod tests {
         assert!(plan.allows_dflash2(ModelKind::Qwen27));
         for kind in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B] {
             assert!(Plan::EXACT.allows_dflash2(kind));
-            assert!(!Plan::K_QWEN_KV_Q8.allows_dflash2(kind));
+            assert!(!Plan::C_FLASH_WIDE_QMV.allows_dflash2(kind));
             assert!(!Plan::C_QWEN_WIDE_M4.allows_dflash2(kind));
-            assert!(!(plan | Plan::K_QWEN_KV_Q8).allows_dflash2(kind));
+            assert!(!(plan | Plan::C_FLASH_WIDE_QMV).allows_dflash2(kind));
         }
         assert!(!plan.allows_dflash2(ModelKind::FlashNext));
         assert!(!plan.allows_dflash2(ModelKind::Qwen4Moe35B));
@@ -917,7 +912,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 19);
+        assert_eq!(Plan::KNOWN.len(), 17);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -961,9 +956,9 @@ mod tests {
             let lanes = vec![plan; width];
             assert_eq!(effective_decode_plans_with_nax_guard(&lanes, |_| true), lanes);
         }
-        let combined = plan | Plan::K_QWEN_KV_Q8;
+        let combined = plan | Plan::C_FLASH_WIDE_QMV;
         assert_eq!(effective_decode_plans_with_nax_guard(&[combined, plan], |_| true),
-                   [Plan::K_QWEN_KV_Q8, Plan::EXACT]);
+                   [Plan::C_FLASH_WIDE_QMV, Plan::EXACT]);
         let table = [Certification {
             model: ModelKind::Qwen27,
             buckets: (0, CONTEXT_BUCKETS.len() - 1),
@@ -1005,7 +1000,7 @@ mod tests {
             assert_eq!(plan.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
             assert!(Plan::EXACT.allows_mtp(kind));
             assert!(!plan.allows_dflash2(kind));
-            assert!(!(plan | Plan::K_QWEN_KV_Q8).allows_mtp(kind));
+            assert!(!(plan | Plan::C_FLASH_WIDE_QMV).allows_mtp(kind));
         }
         for conflict in [Plan::C_QWEN_WIDE_M4, Plan::C_FLASH_WIDE_QMV, Plan::W_HOT_HI4,
                          Plan::W_HOT_HI5, Plan::W_HOT_HI6] {
@@ -1106,7 +1101,7 @@ mod tests {
         }
         assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
         assert_eq!(combined.for_sampled_decode(), Plan::EXACT);
-        assert_eq!((combined | Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8).for_sampled_decode(), Plan::K_QWEN_KV_Q8);
+        assert_eq!((combined | Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV).for_sampled_decode(), Plan::C_FLASH_WIDE_QMV);
         assert_eq!(sdpa.for_active_decode_width(1, true), sdpa);
         assert_eq!(combined.for_active_decode_width(1, true), sdpa);
         assert_eq!(combined.for_active_decode_width(2, true), combined);
@@ -1155,7 +1150,7 @@ mod tests {
         assert!(plan.allows_mtp(ModelKind::DeepSeek41));
         assert!(!plan.allows_mtp(ModelKind::Qwen27));
         assert!(!plan.allows_mtp(ModelKind::Inkling2));
-        assert!(!(plan | Plan::K_QWEN_KV_Q8).allows_mtp(ModelKind::DeepSeek41));
+        assert!(!(plan | Plan::C_FLASH_WIDE_QMV).allows_mtp(ModelKind::DeepSeek41));
         assert_eq!(plan.for_verify_rows(0), Plan::EXACT);
         assert_eq!(plan.for_verify_rows(1), plan);
         assert_eq!(plan.for_verify_rows(15), plan);
@@ -1256,7 +1251,6 @@ mod tests {
     #[test]
     fn prefill_strips_decode_only_knobs() {
         let plan = Plan::C_TF32_PREFILL
-            | Plan::C_MOSS_D1C
             | Plan::C_QWEN_WIDE_M4
             | Plan::C_FLASH_WIDE_QMV
             | Plan::C_QWEN_DFLASH_QMM
@@ -1265,13 +1259,11 @@ mod tests {
             | Plan::C_VERIFY_NAX_QMV_G32
             | Plan::C_DS41_VERIFY_NAX
             | Plan::C_DS41_SPARSE_DECODE_NAX
-            | Plan::K_QWEN_KV_Q8
             | Plan::K_DS41_PREFILL_INT8
             | Plan::W_HOT_HI6;
         assert_eq!(
             Plan::DECODE_ONLY,
-            Plan::K_QWEN_KV_Q8
-                | Plan::W_MASK
+            Plan::W_MASK
                 | Plan::C_QWEN_WIDE_M4
                 | Plan::C_FLASH_WIDE_QMV
                 | Plan::C_QWEN_DFLASH_QMM
@@ -1281,7 +1273,7 @@ mod tests {
                 | Plan::C_DS41_VERIFY_NAX
                 | Plan::C_DS41_SPARSE_DECODE_NAX
         );
-        assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::C_MOSS_D1C | Plan::K_DS41_PREFILL_INT8);
+        assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::K_DS41_PREFILL_INT8);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::C_FLASH_WIDE_QMV.for_prefill(), Plan::EXACT);
         assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
@@ -1291,9 +1283,8 @@ mod tests {
     fn decode_strips_every_prefill_only_knob_and_keeps_mtp() {
         use ModelKind::*;
         let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss];
-        let both_phases = Plan::C_MOSS_D1C;
         for (bit, name) in Plan::KNOWN {
-            let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY, both_phases];
+            let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY];
             assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
             let prefill_only = Plan::PREFILL_ONLY.contains(bit);
             assert!(prefill_only || !name.ends_with("_PREFILL"), "{name}");
@@ -1308,8 +1299,8 @@ mod tests {
         for plan in [Plan::C_GLM_INDEXED_NAX_LONG, Plan::C_TF32_PREFILL, glm, Plan::PREFILL_ONLY] {
             assert!(plan.allows_mtp(ModelKind::Glm53), "{plan:?}");
             assert!(!plan.for_decode().intersects(Plan::PREFILL_ONLY), "{plan:?}");
-            let lossy = plan | Plan::K_QWEN_KV_Q8;
-            assert_eq!(lossy.for_decode(), Plan::K_QWEN_KV_Q8);
+            let lossy = plan | Plan::C_FLASH_WIDE_QMV;
+            assert_eq!(lossy.for_decode(), Plan::C_FLASH_WIDE_QMV);
             assert!(!lossy.allows_mtp(ModelKind::Glm53), "{plan:?}");
         }
         assert!((glm | Plan::C_VERIFY_NAX_SDPA).allows_mtp(ModelKind::Qwen27));
@@ -1318,12 +1309,12 @@ mod tests {
 
     #[test]
     fn for_decode_width_strips_wide_m4_below_four_and_preserves_other_bits() {
-        let wide_plus = Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8 | Plan::C_FLASH_WIDE_QMV;
+        let wide_plus = Plan::C_QWEN_WIDE_M4 | Plan::W_HOT_HI6 | Plan::C_FLASH_WIDE_QMV;
         for active in 0..4 {
             assert_eq!(Plan::C_QWEN_WIDE_M4.for_decode_width(active), Plan::EXACT);
             assert_eq!(
                 wide_plus.for_decode_width(active),
-                Plan::K_QWEN_KV_Q8 | Plan::C_FLASH_WIDE_QMV
+                Plan::W_HOT_HI6 | Plan::C_FLASH_WIDE_QMV
             );
             assert_eq!(Plan::EXACT.for_decode_width(active), Plan::EXACT);
         }
@@ -1340,8 +1331,8 @@ mod tests {
             vec![Plan::EXACT; 3]
         );
         assert_eq!(
-            effective_decode_plans(&[Plan::C_QWEN_WIDE_M4 | Plan::K_QWEN_KV_Q8, Plan::EXACT]),
-            vec![Plan::K_QWEN_KV_Q8, Plan::EXACT]
+            effective_decode_plans(&[Plan::C_QWEN_WIDE_M4 | Plan::C_FLASH_WIDE_QMV, Plan::EXACT]),
+            vec![Plan::C_FLASH_WIDE_QMV, Plan::EXACT]
         );
     }
 
@@ -1397,12 +1388,12 @@ mod tests {
             buckets: (1, 2),
             widths: (2, 4),
             external_draft: false,
-            plan: Plan::K_QWEN_KV_Q8,
+            plan: Plan::C_FLASH_WIDE_QMV,
             receipt_sha256: "test",
         }];
         assert_eq!(lookup(&table, ModelKind::Qwen27, 8192, 4, false), Plan::EXACT);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4, false), Plan::K_QWEN_KV_Q8);
-        assert_eq!(lookup(&table, ModelKind::Qwen27, 32_768, 2, false), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4, false), Plan::C_FLASH_WIDE_QMV);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 32_768, 2, false), Plan::C_FLASH_WIDE_QMV);
         assert_eq!(lookup(&table, ModelKind::Qwen27, 32_769, 2, false), Plan::EXACT);
         assert_eq!(lookup(&table, ModelKind::Qwen27, 16_384, 1, false), Plan::EXACT);
         assert_eq!(lookup(&table, ModelKind::FlashNext, 16_384, 2, false), Plan::EXACT);
@@ -1526,9 +1517,11 @@ mod tests {
             Ok(Some(Plan::C_QWEN_WIDE_M4))
         );
         assert_eq!(
-            parse_candidate_plan_override(Some("0X10")),
-            Ok(Some(Plan::C_MOSS_D1C))
+            parse_candidate_plan_override(Some("0X20")),
+            Ok(Some(Plan::C_BAILING_PREFILL))
         );
+        assert!(parse_candidate_plan_override(Some("0x10")).is_err());
+        assert!(parse_candidate_plan_override(Some("0x100")).is_err());
         assert!(parse_candidate_plan_override(Some("abc")).is_err());
         assert!(parse_candidate_plan_override(Some("0x40000000")).is_err());
         let conflicting = (Plan::W_HOT_HI6 | Plan::W_HOT_HI4).bits().to_string();
