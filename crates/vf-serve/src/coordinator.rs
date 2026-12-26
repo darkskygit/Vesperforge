@@ -1628,15 +1628,29 @@ fn run_multi(
             match action {
                 Action::Admit(grant) => {
                     let grant_id = grant.grant_id;
-                    let delivered = state.waiters.remove(&grant.ticket_id).is_some_and(|waiter| {
-                        if waiter.cancel.is_cancelled() {
+                    let mut released = false;
+                    let delivered = match state.waiters.remove(&grant.ticket_id) {
+                        Some(waiter) if waiter.cancel.is_cancelled() => {
+                            let now_ms = (clock)();
+                            let follow = engine.release_grant(
+                                grant_id,
+                                now_ms,
+                                unix_ms_now(),
+                                (shared.available)(),
+                            );
+                            queue.extend(follow);
+                            released = true;
+                            refresh_shared(engine);
                             let _ = waiter.tx.send(Err(request_cancelled()));
                             false
-                        } else {
+                        }
+                        Some(waiter) => {
+                            refresh_shared(engine);
                             waiter.tx.send(Ok(grant)).is_ok()
                         }
-                    });
-                    if !delivered {
+                        None => false,
+                    };
+                    if !delivered && !released {
                         let now_ms = (clock)();
                         let follow = engine.release_grant(
                             grant_id,
@@ -1656,6 +1670,7 @@ fn run_multi(
                     stage,
                 } => {
                     if let Some(waiter) = state.waiters.remove(&ticket_id) {
+                        refresh_shared(engine);
                         let _ = waiter.tx.send(Err(
                             Fault::new(code, message).with_retry(
                                 retryable,
@@ -1847,8 +1862,9 @@ fn run_multi(
             .collect();
         for ticket in cancelled {
             let waiter = state.waiters.remove(&ticket).unwrap();
-            let _ = waiter.tx.send(Err(request_cancelled()));
             actions.extend(engine.cancel_ticket(ticket, now_ms, (shared.available)()));
+            refresh_shared(engine);
+            let _ = waiter.tx.send(Err(request_cancelled()));
         }
         actions
     };
@@ -1923,6 +1939,7 @@ fn run_multi(
                                 cancel,
                             },
                         );
+                        refresh_shared(engine);
                         let sent = reply.send(Ok(ticket_id)).is_ok();
                         process_actions(actions, engine, state);
                         if !sent {
@@ -3192,5 +3209,165 @@ mod tests {
             .err()
             .expect("work admission must still enforce OS reserve");
         assert_eq!(err.code, "memory_pressure");
+    }
+
+    #[tokio::test]
+    async fn waking_waiters_refreshes_snapshots_before_process_actions_finishes() {
+        for fail_load in [false, true] {
+            struct GatedMultiLoader {
+                fail_first: bool,
+                first_loading_tx: Mutex<Option<oneshot::Sender<()>>>,
+                first_finish: Arc<AtomicBool>,
+                second_entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+                second_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            }
+
+            struct FirstShardLoader {
+                fail: bool,
+                loading_tx: Option<oneshot::Sender<()>>,
+                finish: Arc<AtomicBool>,
+            }
+
+            struct ReadyImageStub;
+            impl ImageDevice for ReadyImageStub {
+                fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                    self
+                }
+            }
+
+            impl ShardLoader for FirstShardLoader {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    if let Some(tx) = self.loading_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if !self.finish.load(Ordering::Acquire) {
+                        return Ok(LoadStep::Progress(50));
+                    }
+                    if self.fail {
+                        return Err(Fault::new("device_unavailable", "synthetic load failure"));
+                    }
+                    Ok(LoadStep::ReadyImage {
+                        device: Box::new(ReadyImageStub),
+                        resident_wired: 32 << 20,
+                        resident_peak: 32 << 20,
+                    })
+                }
+            }
+
+            struct ImmediateImageLoader;
+            impl ShardLoader for ImmediateImageLoader {
+                fn advance(&mut self) -> Result<LoadStep> {
+                    Ok(LoadStep::ReadyImage {
+                        device: Box::new(ReadyImageStub),
+                        resident_wired: 32 << 20,
+                        resident_peak: 32 << 20,
+                    })
+                }
+            }
+
+            impl ModelLoader for GatedMultiLoader {
+                fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+                    if spec.id == "first" {
+                        return Ok(Box::new(FirstShardLoader {
+                            fail: self.fail_first,
+                            loading_tx: self.first_loading_tx.lock().unwrap().take(),
+                            finish: self.first_finish.clone(),
+                        }));
+                    }
+                    if let Some(tx) = self.second_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.second_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    Ok(Box::new(ImmediateImageLoader))
+                }
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let first_weights = directory.path().join("first.safetensors");
+            let second_weights = directory.path().join("second.safetensors");
+            std::fs::File::create(&first_weights).unwrap().set_len(128 << 20).unwrap();
+            std::fs::File::create(&second_weights).unwrap().set_len(128 << 20).unwrap();
+            let config = crate::config::Config::parse_toml(&format!(
+                "[models.first]\nkind = \"moss-image\"\nresidency_mode = \"resident_dit\"\npath = {:?}\ntransformer = {first_weights:?}\n\
+                 [models.second]\nkind = \"moss-image\"\nresidency_mode = \"resident_dit\"\npath = {:?}\ntransformer = {second_weights:?}",
+                directory.path(),
+                directory.path(),
+            ))
+            .unwrap();
+            let registry = ModelRegistry::from_config(&config).unwrap();
+            let first_peak = registry.get("first").unwrap().load_peak_bytes;
+            let capacity = first_peak + (first_peak / 2);
+
+            let (first_loading_tx, first_loading_rx) = oneshot::channel();
+            let (second_entered_tx, second_entered_rx) = oneshot::channel();
+            let (second_release_tx, second_release_rx) = std::sync::mpsc::channel();
+            let first_finish = Arc::new(AtomicBool::new(false));
+            let loader = Arc::new(GatedMultiLoader {
+                fail_first: fail_load,
+                first_loading_tx: Mutex::new(Some(first_loading_tx)),
+                first_finish: first_finish.clone(),
+                second_entered_tx: Mutex::new(Some(second_entered_tx)),
+                second_release_rx: Mutex::new(Some(second_release_rx)),
+            });
+
+            let device = Coordinator::with_multi_model(
+                AdmissionConfig {
+                    budget: DualGateBudget {
+                        metal_cap_bytes: capacity,
+                        policy_cap_bytes: capacity,
+                        os_reserve_bytes: 0,
+                        max_active_lanes: 2,
+                    },
+                    max_queued: 4,
+                    max_queue_bytes: 1024,
+                    max_stall_ms: 1000,
+                },
+                Duration::from_secs(1),
+                move || capacity * 2,
+                TextOptions {
+                    stall_limit: Duration::from_secs(1),
+                },
+                registry,
+                loader,
+            )
+            .unwrap();
+            // Ensure the release sender drops before `device` so Coordinator::drop
+            // cannot deadlock if an assertion panics while the loader is parked.
+            let second_release_tx = second_release_tx;
+
+            let first_pending = device
+                .enqueue_model("first".into(), Memory::default(), 1, None, CancellationToken::new())
+                .await
+                .unwrap();
+            first_loading_rx.await.unwrap();
+
+            let second_pending = device
+                .enqueue_model("second".into(), Memory::default(), 1, None, CancellationToken::new())
+                .await
+                .unwrap();
+            first_finish.store(true, Ordering::Release);
+
+            let first_result = first_pending.wait().await;
+            // Coordinator is now blocked in Action::StartLoad("second") inside the same
+            // process_actions batch, strictly before its trailing refresh_shared(engine).
+            second_entered_rx.await.unwrap();
+
+            let snapshots = device.model_snapshots();
+            let first_snap = snapshots.iter().find(|s| s.id == "first").unwrap();
+            if fail_load {
+                assert!(first_result.is_err());
+                assert_eq!(first_snap.state, "failed_transient");
+                assert_eq!(first_snap.load_count, 0);
+            } else {
+                assert!(first_result.is_ok());
+                assert_eq!(first_snap.state, "loaded");
+                assert_eq!(first_snap.load_count, 1);
+            }
+
+            second_release_tx.send(()).unwrap();
+            let _second_lease = second_pending.wait().await.unwrap();
+        }
     }
 }
