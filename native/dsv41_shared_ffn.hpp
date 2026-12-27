@@ -615,6 +615,10 @@ inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
     // Large batches reuse the dynamic tile for formats measured against stock.
     if (rows > 64) {
         if (rows > 256) return false;
+        if (bits == 3 && group == 32 && rows >= 129) return true;
+        if (bits == 3 && group == 64) return true;
+        if (bits == 3 && group == 128) return true;
+        if (bits == 6 && group == 32 && rows <= 128) return true;
         return mxfp4 || (bits == 2 && (group == 32 || group == 64 || group == 128)) ||
             (bits == 3 && group == 32 && rows <= 128);
     }
