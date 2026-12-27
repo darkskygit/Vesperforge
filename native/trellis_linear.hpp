@@ -3227,6 +3227,14 @@ inline void trellis_dense_quant_g128_simd(float4 y4, uint lane,
 }
 )metal";
 
+// Set VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC=0 to select the scalar wide rotation fallback.
+inline bool dense_quant_wide_rot_vec_enabled() {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t> dense_quant_wide_rot_vec_hits{0};
+
 inline constexpr auto dense_rotate_quant_g128_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int NG = K / 128;
@@ -3375,6 +3383,138 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
             xq + m * size_t(K) + first + size_t(sg) * 128u,
             ascale + m * size_t(NG) + b * 8u + size_t(sg),
             gsum + m * size_t(NG) + b * 8u + size_t(sg));
+#if !defined(TRELLIS_DENSE_SWIGLU) && !defined(VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR)
+    } else if constexpr (ROT == 2048) {
+        const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
+                         size_t(threadgroup_position_in_grid.y);
+        if (m >= size_t(rows)) return;
+        const size_t b = size_t(threadgroup_position_in_grid.x);
+        const size_t first = b * 2048u;
+        const size_t offset = m * size_t(K) + first;
+        const size_t lane4 = size_t(lane) * 4u;
+        float4 v[2];
+        #pragma unroll
+        for (uint blk = 0u; blk < 2u; ++blk) {
+            const size_t base = size_t(sg * 2u + blk) * 128u + lane4;
+            const uint s_word = signs[(first + base) >> 5];
+            const uint bit0 = uint((first + base) & 31u);
+            const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
+            float u[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+            }
+            trellis_dense_fwht128_reg(u, lane);
+            v[blk] = float4(u[0], u[1], u[2], u[3]);
+        }
+        alignas(16) threadgroup float tmp[2048];
+        *(threadgroup float4*)(tmp + size_t(sg * 2u + 0u) * 128u + lane4) = v[0] + v[1];
+        *(threadgroup float4*)(tmp + size_t(sg * 2u + 1u) * 128u + lane4) = v[0] - v[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint p = sg & 1u;
+        const uint q = sg >> 1;
+        const float4 o0 = *(const threadgroup float4*)(tmp + size_t(0u * 2u + p) * 128u + lane4);
+        const float4 o1 = *(const threadgroup float4*)(tmp + size_t(1u * 2u + p) * 128u + lane4);
+        const float4 o2 = *(const threadgroup float4*)(tmp + size_t(2u * 2u + p) * 128u + lane4);
+        const float4 o3 = *(const threadgroup float4*)(tmp + size_t(3u * 2u + p) * 128u + lane4);
+        const float4 o4 = *(const threadgroup float4*)(tmp + size_t(4u * 2u + p) * 128u + lane4);
+        const float4 o5 = *(const threadgroup float4*)(tmp + size_t(5u * 2u + p) * 128u + lane4);
+        const float4 o6 = *(const threadgroup float4*)(tmp + size_t(6u * 2u + p) * 128u + lane4);
+        const float4 o7 = *(const threadgroup float4*)(tmp + size_t(7u * 2u + p) * 128u + lane4);
+        const float4 a0 = (q & 1u) ? (o0 - o1) : (o0 + o1);
+        const float4 a1 = (q & 1u) ? (o2 - o3) : (o2 + o3);
+        const float4 a2 = (q & 1u) ? (o4 - o5) : (o4 + o5);
+        const float4 a3 = (q & 1u) ? (o6 - o7) : (o6 + o7);
+        const float4 b0 = (q & 2u) ? (a0 - a1) : (a0 + a1);
+        const float4 b1 = (q & 2u) ? (a2 - a3) : (a2 + a3);
+        const size_t g_lo = size_t(sg);
+        const size_t g_hi = size_t(sg) + 8u;
+        trellis_dense_quant_g128_simd(
+            b0 + b1, lane,
+            xq + m * size_t(K) + first + g_lo * 128u,
+            ascale + m * size_t(NG) + b * 16u + g_lo,
+            gsum + m * size_t(NG) + b * 16u + g_lo);
+        trellis_dense_quant_g128_simd(
+            b0 - b1, lane,
+            xq + m * size_t(K) + first + g_hi * 128u,
+            ascale + m * size_t(NG) + b * 16u + g_hi,
+            gsum + m * size_t(NG) + b * 16u + g_hi);
+    } else if constexpr (ROT == 4096) {
+        const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
+                         size_t(threadgroup_position_in_grid.y);
+        if (m >= size_t(rows)) return;
+        const size_t b = size_t(threadgroup_position_in_grid.x);
+        const size_t first = b * 4096u;
+        const size_t offset = m * size_t(K) + first;
+        const size_t lane4 = size_t(lane) * 4u;
+        float4 v[4];
+        #pragma unroll
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            const size_t base = size_t(sg * 4u + blk) * 128u + lane4;
+            const uint s_word = signs[(first + base) >> 5];
+            const uint bit0 = uint((first + base) & 31u);
+            const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
+            float u[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                u[c] = as_type<float>(as_type<uint>(float(g4[c])) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+            }
+            trellis_dense_fwht128_reg(u, lane);
+            v[blk] = float4(u[0], u[1], u[2], u[3]);
+        }
+        const float4 s0 = v[0] + v[1];
+        const float4 s1 = v[0] - v[1];
+        const float4 s2 = v[2] + v[3];
+        const float4 s3 = v[2] - v[3];
+        alignas(16) threadgroup float tmp[4096];
+        *(threadgroup float4*)(tmp + size_t(sg * 4u + 0u) * 128u + lane4) = s0 + s2;
+        *(threadgroup float4*)(tmp + size_t(sg * 4u + 1u) * 128u + lane4) = s1 + s3;
+        *(threadgroup float4*)(tmp + size_t(sg * 4u + 2u) * 128u + lane4) = s0 - s2;
+        *(threadgroup float4*)(tmp + size_t(sg * 4u + 3u) * 128u + lane4) = s1 - s3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint p = sg & 3u;
+        const uint g2 = sg >> 2;
+        const float4 o0 = *(const threadgroup float4*)(tmp + size_t(0u * 4u + p) * 128u + lane4);
+        const float4 o1 = *(const threadgroup float4*)(tmp + size_t(1u * 4u + p) * 128u + lane4);
+        const float4 o2 = *(const threadgroup float4*)(tmp + size_t(2u * 4u + p) * 128u + lane4);
+        const float4 o3 = *(const threadgroup float4*)(tmp + size_t(3u * 4u + p) * 128u + lane4);
+        const float4 o4 = *(const threadgroup float4*)(tmp + size_t(4u * 4u + p) * 128u + lane4);
+        const float4 o5 = *(const threadgroup float4*)(tmp + size_t(5u * 4u + p) * 128u + lane4);
+        const float4 o6 = *(const threadgroup float4*)(tmp + size_t(6u * 4u + p) * 128u + lane4);
+        const float4 o7 = *(const threadgroup float4*)(tmp + size_t(7u * 4u + p) * 128u + lane4);
+        const float4 a0 = g2 ? (o0 - o1) : (o0 + o1);
+        const float4 a1 = g2 ? (o2 - o3) : (o2 + o3);
+        const float4 a2 = g2 ? (o4 - o5) : (o4 + o5);
+        const float4 a3 = g2 ? (o6 - o7) : (o6 + o7);
+        const float4 b0 = a0 + a1;
+        const float4 b1 = a2 + a3;
+        const float4 b2 = a0 - a1;
+        const float4 b3 = a2 - a3;
+        const size_t g0 = size_t(sg);
+        const size_t g1 = size_t(sg) + 8u;
+        const size_t g2_out = size_t(sg) + 16u;
+        const size_t g3_out = size_t(sg) + 24u;
+        trellis_dense_quant_g128_simd(
+            b0 + b1, lane,
+            xq + m * size_t(K) + first + g0 * 128u,
+            ascale + m * size_t(NG) + b * 32u + g0,
+            gsum + m * size_t(NG) + b * 32u + g0);
+        trellis_dense_quant_g128_simd(
+            b2 + b3, lane,
+            xq + m * size_t(K) + first + g1 * 128u,
+            ascale + m * size_t(NG) + b * 32u + g1,
+            gsum + m * size_t(NG) + b * 32u + g1);
+        trellis_dense_quant_g128_simd(
+            b0 - b1, lane,
+            xq + m * size_t(K) + first + g2_out * 128u,
+            ascale + m * size_t(NG) + b * 32u + g2_out,
+            gsum + m * size_t(NG) + b * 32u + g2_out);
+        trellis_dense_quant_g128_simd(
+            b2 - b3, lane,
+            xq + m * size_t(K) + first + g3_out * 128u,
+            ascale + m * size_t(NG) + b * 32u + g3_out,
+            gsum + m * size_t(NG) + b * 32u + g3_out);
+#endif
     } else {
 #ifdef TRELLIS_DENSE_SWIGLU
         static_assert(ROT <= 1024, "unsupported SwiGLU rotation");
@@ -3434,7 +3574,7 @@ template <bool Swiglu>
 inline std::vector<array> rotate_quant_g128_impl(
     const TrellisLinearEntry& tr, const array& x, const array* up = nullptr, float limit = 0.0f) {
     const int rows = x.shape(0);
-    if (x.size() == 0) {
+    if (rows == 0 || x.size() == 0) {
         return {mx::zeros({0, tr.k}, mx::int8),
                 mx::zeros({0, tr.k / 128}, mx::float32),
                 mx::zeros({0, tr.k / 128}, mx::float32)};
@@ -3448,6 +3588,22 @@ inline std::vector<array> rotate_quant_g128_impl(
         std::string(signs_header) + dense_rotate_quant_g128_header +
             (Swiglu ? std::string(nax_rows_header) + nax_swiglu_header + dense_swiglu_quant_g128_header
                     : std::string{}));
+    const auto* active_kernel = &kernel;
+    if constexpr (!Swiglu) {
+        if (tr.rot_in == 2048 || tr.rot_in == 4096) {
+            if (dense_quant_wide_rot_vec_enabled()) {
+                dense_quant_wide_rot_vec_hits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                static const auto scalar_wide_kernel = vf::metal_kernel(
+                    "trellis_dense_rotate_quant_g128_scalar_wide",
+                    {"x", "signs", "rows"}, {"xq", "ascale", "gsum"},
+                    dense_rotate_quant_g128_source,
+                    std::string("#define VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR\n") +
+                        signs_header + dense_rotate_quant_g128_header);
+                active_kernel = &scalar_wide_kernel;
+            }
+        }
+    }
     std::tuple<int, int, int> grid;
     std::tuple<int, int, int> tgroup;
     if (tr.rot_in == 128 || tr.rot_in == 256) {
@@ -3474,7 +3630,7 @@ inline std::vector<array> rotate_quant_g128_impl(
         inputs.emplace_back(lim_arr.data(), mx::Shape{4}, mx::float32);
         ++shared_swiglu_quant_calls;
     }
-    return kernel(
+    return (*active_kernel)(
         inputs,
         {{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}},
         {mx::int8, mx::float32, mx::float32},

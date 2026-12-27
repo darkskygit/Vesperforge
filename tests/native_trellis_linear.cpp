@@ -3423,6 +3423,116 @@ void test_shared_swiglu_quant() {
     std::cout << "PASS: shared_swiglu_quant (0 ULP for four rotations, offset 4, edge values and fallback)\n";
 }
 
+void test_dense_quant_wide_rot_vec() {
+    std::mt19937 rng(606);
+    const auto equal_bytes = [](const Array& got, const Array& want, const std::string& label) {
+        require(got.shape() == want.shape() && got.dtype() == want.dtype() &&
+                    got.nbytes() == want.nbytes() &&
+                    std::memcmp(got.data<uint8_t>(), want.data<uint8_t>(), want.nbytes()) == 0,
+                label);
+    };
+    const auto value = [&] { return Bf(float(int(rng() % 4097) - 2048) / 128.0f); };
+    // Row 0: normal finite baseline; Row 1: qNaN isolated; Row 2: +Inf; Row 3: -Inf;
+    // Row 4: subnormal + -0.0 + +0.0 finite edge values; Rows 5..: identical copies of Row 0.
+    constexpr uint16_t special_bits[] = {0x7fc0, 0x7f80, 0xff80, 0x0001};
+    struct WideCase {
+        int n, k, rot;
+    };
+    constexpr WideCase cases[] = {
+        {256, 8192, 4096},
+        {256, 4096, 4096},
+        {256, 2048, 2048},
+    };
+    constexpr int row_counts[] = {8, 64, 256};
+
+    for (const auto& c : cases) {
+        const auto weights = make_weights(TrellisCode::T3, c.n, c.k, c.rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        std::vector<Bf> base_row(c.k);
+        std::generate(base_row.begin(), base_row.end(), value);
+
+        for (const int rows : row_counts) {
+            const int total = rows * c.k;
+            // Lead with 1 BF16 element (+2B byte offset) to test 2-byte aligned packed_bfloat4 loads.
+            std::vector<Bf> host(size_t(total) + 1);
+            host[0] = std::bit_cast<Bf>(uint16_t(0x7fc0));
+            for (int r = 0; r < rows; ++r) {
+                std::copy(base_row.begin(), base_row.end(), host.begin() + 1 + size_t(r) * c.k);
+            }
+            // Isolated non-finite rows (1: NaN, 2: +Inf, 3: -Inf) and finite special row (4: subnormal/-0.0/+0.0).
+            host[1 + 1 * size_t(c.k) + 7] = std::bit_cast<Bf>(special_bits[0]);
+            host[1 + 2 * size_t(c.k) + 13] = std::bit_cast<Bf>(special_bits[1]);
+            host[1 + 3 * size_t(c.k) + 29] = std::bit_cast<Bf>(special_bits[2]);
+            host[1 + 4 * size_t(c.k) + 0] = std::bit_cast<Bf>(special_bits[3]);
+            host[1 + 4 * size_t(c.k) + 1] = std::bit_cast<Bf>(uint16_t(0x8000));
+            host[1 + 4 * size_t(c.k) + 2] = std::bit_cast<Bf>(uint16_t(0x0000));
+
+            const Array flat(host.data(), {total + 1}, mx::bfloat16);
+            const Array x = mx::reshape(mx::slice(flat, {1}, {total + 1}), {rows, c.k});
+            mx::eval(x);
+            require(x.offset() == 2u && x.flags().row_contiguous,
+                    "wide rot int8 quant input must be row contiguous with +2B byte offset");
+
+            std::vector<Array> got_q, want_q;
+            Array got_y(0.0f), want_y(0.0f);
+            {
+                ScopedEnv env("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "1");
+                const uint64_t hits_before = gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed);
+                got_q = gpu::rotate_quant_g128(tr, x);
+                got_y = gpu::dense_prefill_int8_nax(tr, got_q, rows);
+                mx::eval(got_q);
+                mx::eval(got_y);
+                mx::synchronize();
+                const uint64_t hits_after = gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed);
+                require(hits_after == hits_before + 1u,
+                        "wide rot int8 quant ENV=1 must dispatch vectorized kernel");
+            }
+            {
+                ScopedEnv env("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "0");
+                const uint64_t hits_before = gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed);
+                want_q = gpu::rotate_quant_g128(tr, x);
+                want_y = gpu::dense_prefill_int8_nax(tr, want_q, rows);
+                mx::eval(want_q);
+                mx::eval(want_y);
+                mx::synchronize();
+                const uint64_t hits_after = gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed);
+                require(hits_after == hits_before,
+                        "wide rot int8 quant ENV=0 must fall back to scalar kernel");
+            }
+
+            const auto tag = "wide_rot_int8 K=" + std::to_string(c.k) +
+                             " ROT=" + std::to_string(c.rot) + " rows=" + std::to_string(rows);
+            for (size_t i = 0; i < 3; ++i) {
+                equal_bytes(got_q[i], want_q[i], tag + " q_out=" + std::to_string(i));
+                // Verify isolated special rows did not contaminate normal rows 5..rows-1.
+                const size_t row_bytes = got_q[i].nbytes() / size_t(rows);
+                const auto* p = got_q[i].data<uint8_t>();
+                for (int r = 5; r < rows; ++r) {
+                    require(std::memcmp(p, p + size_t(r) * row_bytes, row_bytes) == 0,
+                            tag + " special values crossed a row boundary");
+                }
+            }
+            equal_bytes(got_y, want_y, tag + " dense_prefill_int8_nax e2e");
+        }
+
+        // rows == 0 early exit must return empty shapes without launching kernel.
+        {
+            ScopedEnv env("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "1");
+            const uint64_t hits_before = gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed);
+            const Array empty = mx::zeros({0, c.k}, mx::bfloat16);
+            const auto out = gpu::rotate_quant_g128(tr, empty);
+            require(out.size() == 3u &&
+                        out[0].shape() == mx::Shape{0, c.k} &&
+                        out[1].shape() == mx::Shape{0, c.k / 128} &&
+                        out[2].shape() == mx::Shape{0, c.k / 128},
+                    "wide rot int8 quant rows=0 must return empty shapes");
+            require(gpu::dense_quant_wide_rot_vec_hits.load(std::memory_order_relaxed) == hits_before,
+                    "wide rot int8 quant rows=0 must early exit before dispatch");
+        }
+    }
+    std::cout << "PASS: dense_quant_wide_rot_vec (0 ULP for K=8192/4096 ROT=4096 and K=2048 ROT=2048, +2B slice, isolated NaN/Inf/-0.0, rows=0, ENV=0 fallback)\n";
+}
+
 void test_narrow_query_projection_decode(bool single_target) {
     namespace ds = vf::dsv41;
     auto cfg = ds::Config::mini_4();
@@ -3509,6 +3619,7 @@ int main(int argc, char** argv) {
             test_nax_prefill(codes);
             test_prefill_int8_nax_guards();
             test_shared_swiglu_quant();
+            test_dense_quant_wide_rot_vec();
             return 0;
         }
         if (nax) {
@@ -3520,6 +3631,7 @@ int main(int argc, char** argv) {
             test_nax_prefill(codes);
             test_prefill_int8_nax_guards();
             test_shared_swiglu_quant();
+            test_dense_quant_wide_rot_vec();
         }
         test_trellis_decode_readout();
         std::array<int, 35> exact_widths = {};
