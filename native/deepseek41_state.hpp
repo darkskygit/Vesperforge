@@ -1094,6 +1094,153 @@ struct LaneRng {
     uint64_t step_count = 0;
 };
 
+// Set VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT=0 to fall back to stock zeros + slice_update init.
+inline bool dsv41_fused_midpoint_init_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+inline Array cached_midpoint_init_params(const std::array<int32_t, 8>& meta) {
+    struct Entry {
+        std::array<int32_t, 8> key;
+        Array arr;
+    };
+    static thread_local std::vector<Entry> cache;
+    static thread_local size_t next_evict = 0;
+    for (const auto& entry : cache) {
+        if (entry.key == meta) {
+            return entry.arr;
+        }
+    }
+    Array arr(meta.data(), {8}, mx::int32);
+    constexpr size_t kMaxEntries = 32;
+    if (cache.size() < kMaxEntries) {
+        cache.push_back({meta, arr});
+    } else {
+        cache[next_evict] = {meta, arr};
+        next_evict = (next_evict + 1) % kMaxEntries;
+    }
+    return arr;
+}
+
+inline std::vector<Array> init_cone_midpoint_gpu(const Array& h_rows,
+                                                 const Array& pre_rows,
+                                                 int capacity,
+                                                 int hc_mult,
+                                                 int hidden_size,
+                                                 int slot0,
+                                                 int keep,
+                                                 int src_base) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_init_cone_midpoint",
+        {"h_in", "pre_in", "params"},
+        {"h_out", "pre_out"},
+        R"(
+        const uint col_chunk = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint capacity = uint(params[0]);
+        const uint hc_mult = uint(params[1]);
+        const uint hidden_size = uint(params[2]);
+        const uint slot0 = uint(params[3]);
+        const uint keep = uint(params[4]);
+        const uint src_base = uint(params[5]);
+        const size_t row_elems = size_t(hc_mult) * size_t(hidden_size);
+        const size_t col0 = size_t(col_chunk) * 8u;
+        if (row >= capacity || col0 >= row_elems) return;
+
+        const uint rel = (row >= slot0) ? (row - slot0) : (row + capacity - slot0);
+        const bool valid = (rel < keep);
+        const long src_row = long(src_base + rel);
+
+        const size_t dst_off = size_t(row) * row_elems + col0;
+        device ushort* dst = reinterpret_cast<device ushort*>(h_out) + dst_off;
+        const device ushort* src_u16 = reinterpret_cast<const device ushort*>(h_in);
+        const long s0 = h_in_strides[0];
+        const long s1 = h_in_strides[1];
+        const long s2 = h_in_strides[2];
+
+        if (col0 + 8u <= row_elems) {
+            if (valid) {
+                const size_t hc0 = col0 / size_t(hidden_size);
+                const size_t d0 = col0 - hc0 * size_t(hidden_size);
+                const bool src_contig =
+                    (s2 == 1) && (d0 + 8u <= size_t(hidden_size) || s1 == long(hidden_size));
+                if (src_contig) {
+                    const long src_off = src_row * s0 + long(hc0) * s1 + long(d0);
+                    const device ushort* sp = src_u16 + src_off;
+                    if (((reinterpret_cast<uintptr_t>(sp) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+                        *reinterpret_cast<device uint4*>(dst) = *reinterpret_cast<const device uint4*>(sp);
+                    } else {
+                        const packed_ushort4 v0 = reinterpret_cast<const device packed_ushort4*>(sp)[0];
+                        const packed_ushort4 v1 = reinterpret_cast<const device packed_ushort4*>(sp)[1];
+                        reinterpret_cast<device packed_ushort4*>(dst)[0] = v0;
+                        reinterpret_cast<device packed_ushort4*>(dst)[1] = v1;
+                    }
+                } else {
+                    for (uint k = 0; k < 8u; ++k) {
+                        const size_t c = col0 + size_t(k);
+                        const size_t hc = c / size_t(hidden_size);
+                        const size_t d = c - hc * size_t(hidden_size);
+                        dst[k] = src_u16[src_row * s0 + long(hc) * s1 + long(d) * s2];
+                    }
+                }
+            } else {
+                if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+                    *reinterpret_cast<device uint4*>(dst) = uint4(0u);
+                } else {
+                    reinterpret_cast<device packed_ushort4*>(dst)[0] = packed_ushort4(0);
+                    reinterpret_cast<device packed_ushort4*>(dst)[1] = packed_ushort4(0);
+                }
+            }
+        } else {
+            const uint rem = uint(row_elems - col0);
+            if (valid) {
+                for (uint k = 0; k < rem; ++k) {
+                    const size_t c = col0 + size_t(k);
+                    const size_t hc = c / size_t(hidden_size);
+                    const size_t d = c - hc * size_t(hidden_size);
+                    dst[k] = src_u16[src_row * s0 + long(hc) * s1 + long(d) * s2];
+                }
+            } else {
+                for (uint k = 0; k < rem; ++k) {
+                    dst[k] = ushort(0);
+                }
+            }
+        }
+
+        if (col_chunk == 0u) {
+            device uint* p_dst = reinterpret_cast<device uint*>(pre_out) + size_t(row) * size_t(hc_mult);
+            if (valid) {
+                const device uint* p_src = reinterpret_cast<const device uint*>(pre_in);
+                const long ps0 = pre_in_strides[0];
+                const long ps1 = pre_in_strides[1];
+                const long base = src_row * ps0;
+                for (uint h = 0; h < hc_mult; ++h) {
+                    p_dst[h] = p_src[base + long(h) * ps1];
+                }
+            } else {
+                for (uint h = 0; h < hc_mult; ++h) {
+                    p_dst[h] = 0u;
+                }
+            }
+        }
+        )",
+        "", false);
+
+    const int64_t row_elems = static_cast<int64_t>(hc_mult) * static_cast<int64_t>(hidden_size);
+    const int col_chunks = static_cast<int>((row_elems + 7) / 8);
+    const int tg_x = std::min(col_chunks, 128);
+    const int tg_y = std::min(capacity, std::max(1, 256 / tg_x));
+    const std::array<int32_t, 8> meta{
+        capacity, hc_mult, hidden_size, slot0, keep, src_base, 0, 0};
+    const Array params = cached_midpoint_init_params(meta);
+    return kernel({h_rows, pre_rows, params},
+                  {{capacity, hc_mult, hidden_size}, {capacity, hc_mult}},
+                  {mx::bfloat16, mx::float32},
+                  {col_chunks, capacity, 1}, {tg_x, tg_y, 1},
+                  {}, std::nullopt, false, {});
+}
+
 // GPU midpoint ring sized for the causal horizon and one whole prefill chunk.
 struct ConeMidpointBuffer {
     int capacity = 0;
@@ -1118,6 +1265,84 @@ struct ConeMidpointBuffer {
     void push_rows_gpu(int start_pos, const Array& h_rows, const Array& pre_rows,
                        const std::vector<uint8_t>* img_mask, uint8_t default_kind = 0) {
         const int count = h_rows.shape(0);
+        if (!h_bf16 && !pre_mix_f32 && dsv41_fused_midpoint_init_enabled() &&
+            count > 0 && capacity > 0 && hc_mult > 0 && hidden_size > 0 && start_pos >= 0 &&
+            h_rows.dtype() == mx::bfloat16 && pre_rows.dtype() == mx::float32 &&
+            h_rows.ndim() == 3 && h_rows.shape(1) == hc_mult && h_rows.shape(2) == hidden_size &&
+            pre_rows.ndim() == 2 && pre_rows.shape(0) == count && pre_rows.shape(1) == hc_mult) {
+            const int keep = std::min(count, capacity);
+            const int src_base = count - keep;
+            const int pos_base = start_pos + src_base;
+            const int slot0 = pos_base % capacity;
+
+            auto write_image_mask = [&]() {
+                const int first = std::min(keep, capacity - slot0);
+                const int second = keep - first;
+                auto fill_span = [&](int dst_start, int src_start, int len) {
+                    if (len <= 0) return;
+                    int copy_len = 0;
+                    if (img_mask != nullptr && src_start < static_cast<int>(img_mask->size())) {
+                        copy_len = std::min(len, static_cast<int>(img_mask->size()) - src_start);
+                        std::memcpy(image_mask.data() + dst_start,
+                                    img_mask->data() + src_start,
+                                    static_cast<size_t>(copy_len));
+                    }
+                    if (copy_len < len) {
+                        std::fill_n(image_mask.data() + dst_start + copy_len,
+                                    len - copy_len, default_kind);
+                    }
+                };
+                fill_span(slot0, src_base, first);
+                fill_span(0, src_base + first, second);
+            };
+
+            if (keep == capacity && slot0 == 0) {
+                auto h_tail = (src_base == 0)
+                                  ? h_rows
+                                  : mx::slice(h_rows, {src_base, 0, 0}, {count, hc_mult, hidden_size});
+                auto pre_tail = (src_base == 0)
+                                    ? pre_rows
+                                    : mx::slice(pre_rows, {src_base, 0}, {count, hc_mult});
+                auto is_own_exact = [](const Array& a) -> bool {
+                    if (!a.is_available() || !a.data_shared_ptr() ||
+                        !a.flags().row_contiguous || a.offset() != 0 ||
+                        a.data_size() != a.size()) {
+                        return false;
+                    }
+                    const size_t nb = a.nbytes();
+                    const size_t max_buf = nb < 16384u ? nb : ((nb + 16383u) & ~size_t(16383u));
+                    return a.buffer_size() <= max_buf;
+                };
+                if (is_own_exact(h_tail) && is_own_exact(pre_tail)) {
+                    h_bf16 = std::move(h_tail);
+                    pre_mix_f32 = std::move(pre_tail);
+                    write_image_mask();
+                    return;
+                }
+                const int64_t row_elems = static_cast<int64_t>(hc_mult) * static_cast<int64_t>(hidden_size);
+                if (!(mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+                      h_rows.size() >= 8 && pre_rows.size() >= 8 &&
+                      row_elems <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 7)) {
+                    h_bf16 = is_own_exact(h_tail) ? std::move(h_tail) : mx::contiguous(h_tail);
+                    pre_mix_f32 = is_own_exact(pre_tail) ? std::move(pre_tail) : mx::contiguous(pre_tail);
+                    write_image_mask();
+                    return;
+                }
+            }
+
+            const int64_t row_elems = static_cast<int64_t>(hc_mult) * static_cast<int64_t>(hidden_size);
+            if (mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+                h_rows.size() >= 8 && pre_rows.size() >= 8 &&
+                row_elems <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 7) {
+                auto outputs = init_cone_midpoint_gpu(
+                    h_rows, pre_rows, capacity, hc_mult, hidden_size, slot0, keep, src_base);
+                h_bf16 = std::move(outputs[0]);
+                pre_mix_f32 = std::move(outputs[1]);
+                write_image_mask();
+                return;
+            }
+        }
+
         ensure_allocated();
 
         int written = 0;

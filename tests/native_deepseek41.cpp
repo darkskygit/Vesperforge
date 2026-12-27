@@ -13376,6 +13376,239 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // ConeMidpointBuffer single-pass dual-output cold initialization and full-ring fast path.
+        {
+            struct ScopedEnv {
+                const char* key;
+                std::optional<std::string> prev;
+                ScopedEnv(const char* k, const char* v) : key(k) {
+                    if (const char* old = std::getenv(k)) prev = old;
+                    if (v) {
+                        setenv(k, v, 1);
+                    } else {
+                        unsetenv(k);
+                    }
+                }
+                ~ScopedEnv() {
+                    if (prev) {
+                        setenv(key, prev->c_str(), 1);
+                    } else {
+                        unsetenv(key);
+                    }
+                }
+            };
+
+            auto check_parity = [&](const std::string& label, int cap, int hc, int dim,
+                                    int start_pos, const Array& h_in, const Array& pre_in,
+                                    const std::vector<uint8_t>* mask, uint8_t default_kind = 0) {
+                ConeMidpointBuffer fused(cap, hc, dim);
+                ConeMidpointBuffer stock(cap, hc, dim);
+                {
+                    ScopedEnv on("VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT", "1");
+                    fused.push_rows_gpu(start_pos, h_in, pre_in, mask, default_kind);
+                    mx::eval(*fused.h_bf16, *fused.pre_mix_f32);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT", "0");
+                    stock.push_rows_gpu(start_pos, h_in, pre_in, mask, default_kind);
+                    mx::eval(*stock.h_bf16, *stock.pre_mix_f32);
+                }
+                mx::synchronize();
+                if (!compare_exact_bf16(*fused.h_bf16, *stock.h_bf16, label + ".h").equal ||
+                    !compare_exact_f32(*fused.pre_mix_f32, *stock.pre_mix_f32, label + ".pre").equal ||
+                    fused.image_mask != stock.image_mask) {
+                    throw std::runtime_error("ConeMidpointBuffer fused init parity mismatch: " + label);
+                }
+                return fused;
+            };
+
+            // 1. Special bit-pattern preservation: qNaN(0x7fc7/0x7fe1), +-Inf, -0.0, subnormals.
+            {
+                constexpr int cap = 20, take = 11, hc = 4, dim = 32;
+                const std::array<uint16_t, 10> bf16_specials{
+                    0x7fc7u, 0x7fe1u, 0x7f80u, 0xff80u, 0x8000u,
+                    0x0000u, 0x0001u, 0x8001u, 0x3f80u, 0xbf80u};
+                const std::array<uint32_t, 10> f32_specials{
+                    0x7fc70001u, 0x7fe10002u, 0x7f800000u, 0xff800000u, 0x80000000u,
+                    0x00000000u, 0x00000001u, 0x80000001u, 0x3f800000u, 0xbf800000u};
+                std::vector<uint16_t> h_bits(static_cast<size_t>(take * hc * dim));
+                for (size_t i = 0; i < h_bits.size(); ++i) {
+                    h_bits[i] = bf16_specials[i % bf16_specials.size()];
+                }
+                std::vector<uint32_t> p_bits(static_cast<size_t>(take * hc));
+                for (size_t i = 0; i < p_bits.size(); ++i) {
+                    p_bits[i] = f32_specials[i % f32_specials.size()];
+                }
+                Array h_in = mx::view(Array(h_bits.data(), {take, hc, dim}, mx::uint16), mx::bfloat16);
+                Array p_in = mx::view(Array(p_bits.data(), {take, hc}, mx::uint32), mx::float32);
+                mx::eval(h_in, p_in);
+                std::vector<uint8_t> mask(take);
+                for (int i = 0; i < take; ++i) mask[static_cast<size_t>(i)] = static_cast<uint8_t>(i & 3);
+                check_parity("special_bits_nowrap", cap, hc, dim, 3, h_in, p_in, &mask);
+                check_parity("special_bits_wrap", cap, hc, dim, 15, h_in, p_in, &mask);
+            }
+
+            // 2. qNaN-poisoned recycled Metal pool: verify strict 0x0000 / 0x00000000u zero tail.
+            {
+                constexpr int cap = 64, take = 19, hc = 4, dim = 64;
+                {
+                    Array poison_h = mx::view(mx::full({cap, hc, dim}, uint16_t(0x7fc7u), mx::uint16), mx::bfloat16);
+                    Array poison_p = mx::view(mx::full({cap, hc}, uint32_t(0x7fc70001u), mx::uint32), mx::float32);
+                    mx::eval(poison_h, poison_p);
+                    mx::synchronize();
+                }
+                Array h_in = synth_array({take, hc, dim}, mx::bfloat16, 6041, 0.5f);
+                Array p_in = synth_array({take, hc}, mx::float32, 6042, 0.5f);
+                mx::eval(h_in, p_in);
+                for (int start_pos : {0, 50}) {
+                    auto buf = check_parity("nan_poison_tail_" + std::to_string(start_pos),
+                                            cap, hc, dim, start_pos, h_in, p_in, nullptr);
+                    auto h_c = mx::contiguous(*buf.h_bf16);
+                    auto p_c = mx::contiguous(*buf.pre_mix_f32);
+                    mx::eval(h_c, p_c);
+                    mx::synchronize();
+                    const auto* hp = reinterpret_cast<const uint16_t*>(h_c.data<mx::bfloat16_t>());
+                    const auto* pp = reinterpret_cast<const uint32_t*>(p_c.data<float>());
+                    const int slot0 = start_pos % cap;
+                    for (int r = 0; r < cap; ++r) {
+                        const int rel = (r >= slot0) ? (r - slot0) : (r + cap - slot0);
+                        if (rel >= take) {
+                            for (int c = 0; c < hc * dim; ++c) {
+                                if (hp[static_cast<size_t>(r) * hc * dim + c] != 0u) {
+                                    throw std::runtime_error("ConeMidpointBuffer zero-tail h_bf16 non-zero");
+                                }
+                            }
+                            for (int h = 0; h < hc; ++h) {
+                                if (pp[static_cast<size_t>(r) * hc + h] != 0u) {
+                                    throw std::runtime_error("ConeMidpointBuffer zero-tail pre_mix_f32 non-zero");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Over-ring (count > cap) with full/partial/null image_mask, aligned and wrapped.
+            {
+                constexpr int cap = 16, count = 27, hc = 4, dim = 32;
+                Array h_in = synth_array({count, hc, dim}, mx::bfloat16, 6043, 0.5f);
+                Array p_in = synth_array({count, hc}, mx::float32, 6044, 0.5f);
+                mx::eval(h_in, p_in);
+                std::vector<uint8_t> full_mask(count);
+                for (int i = 0; i < count; ++i) full_mask[static_cast<size_t>(i)] = static_cast<uint8_t>((i * 3 + 1) & 7);
+                std::vector<uint8_t> short_mask(20);
+                for (int i = 0; i < 20; ++i) short_mask[static_cast<size_t>(i)] = static_cast<uint8_t>((i + 2) & 7);
+                // src_base = 11; start_pos = 5 => (5 + 11) % 16 == 0 (full-ring fast path).
+                check_parity("overring_full_fast", cap, hc, dim, 5, h_in, p_in, &full_mask, 9);
+                check_parity("overring_short_mask", cap, hc, dim, 5, h_in, p_in, &short_mask, 9);
+                // start_pos = 9 => (9 + 11) % 16 == 4 (wrapped full-ring kernel path).
+                check_parity("overring_wrap", cap, hc, dim, 9, h_in, p_in, &full_mask, 9);
+                check_parity("overring_null_mask", cap, hc, dim, 9, h_in, p_in, nullptr, 5);
+            }
+
+            // 4. +2B / +4B odd-offset slices and transposed non-contiguous inputs.
+            {
+                constexpr int cap = 24, take = 13, hc = 4, dim = 32;
+                Array h_wide = synth_array({take, hc, dim + 4}, mx::bfloat16, 6045, 0.5f);
+                Array p_wide = synth_array({take, hc + 2}, mx::float32, 6046, 0.5f);
+                mx::eval(h_wide, p_wide);
+                Array h_off2 = mx::slice(h_wide, {0, 0, 1}, {take, hc, 1 + dim});  // +2B
+                Array h_off4 = mx::slice(h_wide, {0, 0, 2}, {take, hc, 2 + dim});  // +4B
+                Array p_off4 = mx::slice(p_wide, {0, 1}, {take, 1 + hc});
+                check_parity("odd_offset_2B", cap, hc, dim, 17, h_off2, p_off4, nullptr);
+                check_parity("odd_offset_4B", cap, hc, dim, 4, h_off4, p_off4, nullptr);
+
+                Array h_base = synth_array({hc, dim, take}, mx::bfloat16, 6047, 0.5f);
+                Array p_base = synth_array({hc, take}, mx::float32, 6048, 0.5f);
+                mx::eval(h_base, p_base);
+                Array h_t = mx::transpose(h_base, {2, 0, 1});
+                Array p_t = mx::transpose(p_base, {1, 0});
+                check_parity("transposed_noncontig", cap, hc, dim, 19, h_t, p_t, nullptr);
+            }
+
+            // 5. take=1, hc_mult=4 (<8 elements fallback guard, matching mini_4()).
+            {
+                constexpr int cap = 16, take = 1, hc = 4, dim = 64;
+                Array h_in = synth_array({take, hc, dim}, mx::bfloat16, 6049, 0.5f);
+                Array p_in = synth_array({take, hc}, mx::float32, 6050, 0.5f);
+                mx::eval(h_in, p_in);
+                check_parity("small_take1_hc4_fallback", cap, hc, dim, 0, h_in, p_in, nullptr);
+                check_parity("small_take1_hc4_wrap", cap, hc, dim, 15, h_in, p_in, nullptr);
+            }
+
+            // 6. Non-multiple-of-8 hidden_size (30) with hc=4 (row_elems=120) and hc=3 (row_elems=90).
+            {
+                constexpr int cap = 20, take = 12;
+                for (int hc : {4, 3}) {
+                    constexpr int dim = 30;
+                    Array h_in = synth_array({take, hc, dim}, mx::bfloat16, static_cast<uint32_t>(6051 + hc), 0.5f);
+                    Array p_in = synth_array({take, hc}, mx::float32, static_cast<uint32_t>(6055 + hc), 0.5f);
+                    mx::eval(h_in, p_in);
+                    check_parity("non8_dim30_hc" + std::to_string(hc) + "_nowrap", cap, hc, dim, 2, h_in, p_in, nullptr);
+                    check_parity("non8_dim30_hc" + std::to_string(hc) + "_wrap", cap, hc, dim, 14, h_in, p_in, nullptr);
+                }
+            }
+
+            // 7. Full-ring fast path: multi-stream mx::slice does not pin parent; standalone zero-copies.
+            {
+                constexpr int cap = 32, hc = 4, dim = 64;
+                Array h_parent = synth_array({4 * cap, hc, dim}, mx::bfloat16, 6060, 0.5f);
+                Array p_parent = synth_array({4 * cap, hc}, mx::float32, 6061, 0.5f);
+                mx::eval(h_parent, p_parent);
+                mx::synchronize();
+                for (int lane : {0, 2}) {
+                    Array h_sl = mx::slice(h_parent, {lane * cap, 0, 0}, {(lane + 1) * cap, hc, dim});
+                    Array p_sl = mx::slice(p_parent, {lane * cap, 0}, {(lane + 1) * cap, hc});
+                    auto buf = check_parity("fullring_slice_lane" + std::to_string(lane),
+                                            cap, hc, dim, 0, h_sl, p_sl, nullptr);
+                    if (buf.h_bf16->data_shared_ptr().get() == h_parent.data_shared_ptr().get() ||
+                        buf.pre_mix_f32->data_shared_ptr().get() == p_parent.data_shared_ptr().get() ||
+                        buf.h_bf16->buffer_size() >= h_parent.buffer_size()) {
+                        throw std::runtime_error("ConeMidpointBuffer full-ring slice pinned parent buffer");
+                    }
+                }
+                // Standalone exact-owned input zero-copies h_bf16 and pre_mix_f32.
+                Array h_own = synth_array({cap, hc, dim}, mx::bfloat16, 6062, 0.5f);
+                Array p_own = synth_array({cap, hc}, mx::float32, 6063, 0.5f);
+                mx::eval(h_own, p_own);
+                mx::synchronize();
+                auto buf_own = check_parity("fullring_standalone_zerocopy", cap, hc, dim, 0, h_own, p_own, nullptr);
+                if (buf_own.h_bf16->data_shared_ptr().get() != h_own.data_shared_ptr().get() ||
+                    buf_own.pre_mix_f32->data_shared_ptr().get() != p_own.data_shared_ptr().get()) {
+                    throw std::runtime_error("ConeMidpointBuffer full-ring standalone missed zero-copy");
+                }
+            }
+
+            // 8. Hot-path push after cold init matches stock at 0-ULP.
+            {
+                constexpr int cap = 24, hc = 4, dim = 32;
+                Array h0 = synth_array({10, hc, dim}, mx::bfloat16, 6064, 0.5f);
+                Array p0 = synth_array({10, hc}, mx::float32, 6065, 0.5f);
+                Array h1 = synth_array({18, hc, dim}, mx::bfloat16, 6066, 0.5f);
+                Array p1 = synth_array({18, hc}, mx::float32, 6067, 0.5f);
+                mx::eval(h0, p0, h1, p1);
+                ConeMidpointBuffer fused(cap, hc, dim), stock(cap, hc, dim);
+                {
+                    ScopedEnv on("VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT", "1");
+                    fused.push_rows_gpu(0, h0, p0, nullptr);
+                    mx::eval(*fused.h_bf16, *fused.pre_mix_f32);
+                    fused.push_rows_gpu(10, h1, p1, nullptr);
+                    mx::eval(*fused.h_bf16, *fused.pre_mix_f32);
+                }
+                {
+                    ScopedEnv off("VESPERFORGE_DSV41_FUSED_MIDPOINT_INIT", "0");
+                    stock.push_rows_gpu(0, h0, p0, nullptr);
+                    mx::eval(*stock.h_bf16, *stock.pre_mix_f32);
+                    stock.push_rows_gpu(10, h1, p1, nullptr);
+                    mx::eval(*stock.h_bf16, *stock.pre_mix_f32);
+                }
+                mx::synchronize();
+                if (!compare_exact_bf16(*fused.h_bf16, *stock.h_bf16, "hot_after_cold.h").equal ||
+                    !compare_exact_f32(*fused.pre_mix_f32, *stock.pre_mix_f32, "hot_after_cold.pre").equal) {
+                    throw std::runtime_error("ConeMidpointBuffer hot push after cold init mismatch");
+                }
+            }
+        }
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);
