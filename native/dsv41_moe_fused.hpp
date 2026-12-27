@@ -1624,8 +1624,12 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
              (!rotated && (w2.bits == 5 || w2.bits == 6 || w2.bits == 8)))));
     }
     if (rotated) {
-        return compact_tail && w13.group_size == 32 && w13.bits == w2.bits &&
-            (w2.bits == 2 || (w2.bits == 3 && rows <= 224));
+        return compact_tail && w13.group_size == 32 &&
+            ((w13.bits == w2.bits && (w2.bits == 2 || w2.bits == 3 || w2.bits == 4)) ||
+             (w13.bits == 2 && w2.bits == 3) ||
+             (w13.bits == 3 && w2.bits == 4) ||
+             (w13.bits == 4 && w2.bits == 6) ||
+             (w13.bits == 5 && w2.bits == 5 && rows <= 224));
     }
     if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
         return compact_tail;
