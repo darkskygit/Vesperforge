@@ -1780,7 +1780,7 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 64, 8, 8, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
         {QuantMode::affine, 32, 5, 5, true, {{224, 255}}, true},
         {QuantMode::affine, 32, 2, 4, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
-        {QuantMode::affine, 32, 3, 6, true, {{129, 160}, {225, 255}}, true},
+        {QuantMode::affine, 32, 3, 6, true, {{129, 160}, {193, 224}, {225, 255}}, true},
         {QuantMode::affine, 64, 4, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
         {QuantMode::affine, 64, 5, 5, false, {{129, 160}, {160, 192}}, true},
         {QuantMode::affine, 64, 5, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
@@ -1798,8 +1798,9 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 128, 5, 6, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
         {QuantMode::affine, 128, 6, 6, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
         {QuantMode::affine, 128, 8, 8, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
-        {QuantMode::affine, 32, 5, 6, true, {{225, 255}}, true},
+        {QuantMode::affine, 32, 5, 6, true, {{193, 224}, {225, 255}}, true},
         {QuantMode::affine, 32, 6, 6, true, {{225, 255}}, true},
+        {QuantMode::affine, 32, 8, 8, true, {{225, 255}}, true},
     };
 
     const Bank qualified_rows[] = {
