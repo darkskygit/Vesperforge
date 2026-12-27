@@ -511,6 +511,15 @@ void prefill_seg_remaining(const Geo& g) {
         added.push_back(BankRange{32, 6, 6, 1537, 2048});
         added.push_back(BankRange{32, 8, 8, 1537, 2048});
     }
+    const std::array mixed_group_bands{
+        BankRange{32, 2, 3, first, 8192},
+        BankRange{128, 2, 3, first, 8192},
+        BankRange{128, 2, 4, first, 8192},
+        BankRange{128, 3, 4, first, 8192},
+        BankRange{128, 3, 6, first, 8192},
+        BankRange{128, 6, 6, first, g.a3b ? 1536 : 2048},
+        BankRange{128, 8, 8, first, g.a3b ? 1536 : 2048},
+    };
 
     // Fingerprint every measured row from the previous selector, including its tile parameters.
     constexpr std::array widths{2, 3, 4, 5, 6, 8};
@@ -524,7 +533,7 @@ void prefill_seg_remaining(const Geo& g) {
             for (const int down : widths) {
                 const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
                 for (int rows = first; rows <= 8192; ++rows) {
-                    if (std::ranges::any_of(added, [&](const BankRange& range) {
+                    if (std::ranges::any_of(mixed_group_bands, [&](const BankRange& range) {
                             return group == range.group && gate == range.gate && down == range.down &&
                                    rows >= range.first && rows <= range.last;
                         })) {
@@ -547,12 +556,13 @@ void prefill_seg_remaining(const Geo& g) {
             }
         }
     }
-    CHECK(anchors == (g.a3b ? 82846 : 92483) &&
-          fingerprint == (g.a3b ? 0xc402c09991de6b74ULL : 0xd8aeca5bbb9f6a1aULL),
+    CHECK(anchors == (g.a3b ? 109091 : 120545) &&
+          fingerprint == (g.a3b ? 0xae6a36250a8dc231ULL : 0x462f84eb8b810da0ULL),
           "seg E %d changed prior measured dispatch", g.experts);
 
     std::vector<BankRange> cases(previous.begin(), previous.end());
     cases.insert(cases.end(), added.begin(), added.end());
+    cases.insert(cases.end(), mixed_group_bands.begin(), mixed_group_bands.end());
     const std::vector<uint32_t> signs(g.inner / 32, 0x91538db7u);
     const vf::oqh::Mask rotation{
         Array(signs.data(), {g.inner / 32}, mx::uint32), 128, g.inner, signs};
