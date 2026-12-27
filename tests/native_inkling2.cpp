@@ -7090,6 +7090,86 @@ void test_mxfp8_decode_union_mechanical_gates() {
     std::cout << "PASS: mxfp8_decode_union_mechanical_gates\n";
 }
 
+void test_packed_unembed_projection_and_snapshot_identity() {
+    constexpr int vocab = 70, padded = 96, hidden = 256;
+    std::mt19937 rng(536);
+    std::uniform_real_distribution<float> dist(0.0625f, 0.25f);
+    std::vector<mx::bfloat16_t> weights(padded * hidden);
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = (i % 2 ? -1.0f : 1.0f) * dist(rng);
+    weights[0] = 0.0f;  // Exercise the packed exception table.
+    const int32_t shape[] = {padded, hidden};
+    const TensorView view{weights.data(), weights.size() * sizeof(weights[0]), shape, 2, 0};
+
+    auto load_head = [&] {
+        Inkling2Model model;
+        model.config.vocab_size = padded;
+        model.config.unpadded_vocab_size = vocab;
+        model.config.hidden_size = hidden;
+        model.config.num_hidden_layers = 0;
+        check(load_tensor(model, "model.llm.unembed.weight", view), "load packed unembed fixture");
+        model.prepare_derived_weights();
+        return model;
+    };
+    struct RestoreEnv {
+        const char* name;
+        std::optional<std::string> previous;
+        explicit RestoreEnv(const char* key) : name(key) {
+            if (const char* value = std::getenv(key)) previous = value;
+        }
+        ~RestoreEnv() {
+            if (previous) ::setenv(name, previous->c_str(), 1);
+            else ::unsetenv(name);
+        }
+    } packed_env("VESPERFORGE_PACKED_HEAD"), shared_env("VESPERFORGE_DSV41_PACKED_HEAD"),
+      prewarm_env("VESPERFORGE_SKIP_DECODE_PREWARM");
+    ::setenv(prewarm_env.name, "1", 1);
+    ::setenv(packed_env.name, "0", 1);
+    auto stock = load_head();
+    check(!stock.packed_unembed, "ENV=0 keeps the BF16 head");
+    ::unsetenv(packed_env.name);
+    ::unsetenv(shared_env.name);
+    auto packed = load_head();
+    check(packed.packed_unembed && packed.unembed.ndim() == 0, "packed load releases dense head");
+    check(packed.weight_bytes() < stock.weight_bytes(), "packed head saves resident weight bytes");
+    check(compute_identity(packed) == compute_identity(stock), "packed load preserves snapshot identity");
+
+    for (int rows : {1, 2, 4, 5, 8, 12, 16, 24, 28, 32, 33}) {
+        const auto x = rand_bf16({rows, hidden}, rng);
+        check(bits_equal(project_unembed(x, packed, true), project_unembed(x, stock, true)),
+              "packed Exact logits differ at width " + std::to_string(rows));
+    }
+    const auto x = rand_bf16({16, hidden}, rng);
+    auto shift = [](const Array& input) {
+        auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(input)}, 0);
+        return mx::reshape(mx::slice(flat, {2}, {static_cast<int>(flat.size())}), input.shape());
+    };
+    for (bool exact : {true, false}) {
+        auto clean = project_unembed(x, packed, exact);
+        check(bits_equal(clean, project_unembed(shift(x), packed, exact)), "packed +4-byte view differs");
+        for (float value : {std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+            auto bad = mx::concatenate({mx::full({1, hidden}, value, mx::bfloat16),
+                                        mx::slice(x, {1, 0}, {16, hidden})}, 0);
+            auto output = project_unembed(shift(bad), packed, exact);
+            check(!mx::any(mx::isfinite(mx::slice(output, {0, 0}, {1, vocab}))).item<bool>(),
+                  "packed nonfinite row produced finite logits");
+            check(bits_equal(mx::slice(clean, {1, 0}, {16, vocab}),
+                             mx::slice(output, {1, 0}, {16, vocab})),
+                  "packed unembed changed a neighboring finite row");
+        }
+    }
+    const auto gpu = mx::default_device();
+    mx::synchronize();
+    mx::set_default_device(mx::Device::cpu);
+    auto cpu = load_head();
+    check(!cpu.packed_unembed, "CPU load keeps the BF16 head");
+    check(bits_equal(project_unembed(x, packed, true), project_unembed(x, cpu, true)),
+          "packed CPU fallback differs from stock CPU");
+    mx::set_default_device(gpu);
+    std::cout << "PASS: packed_unembed_projection_and_snapshot_identity\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7099,6 +7179,7 @@ int main(int argc, char** argv) {
         test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
         return 0;
     }
+    test_packed_unembed_projection_and_snapshot_identity();
     test_mxfp8_decode_union_mechanical_gates();
     test_nvfp4_decode_union_mechanical_gates();
     test_nvfp4_mxfp8_gather_qmm_parity();

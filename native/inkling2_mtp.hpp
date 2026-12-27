@@ -2136,7 +2136,7 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
     Array h_draft = rms_norm_v2(h, mtp.norm, cfg.rms_norm_eps);
     // Only rows 1..req_k are used by the Markov RNN.
     Array h_draft_tail = mx::slice(h_draft, {1, 0}, {1 + req_k, d});
-    Array base_logits = linear_project(h_draft_tail, model.unembed, true, mx::float32);
+    Array base_logits = project_unembed(h_draft_tail, model, true);
 
     // Markov RNN head: precomputed fuse_alpha[3] mixes the 4 last target hidden states.
     const float* rnn_alpha = mtp.fuse_alpha.data() + 3 * 4;
@@ -2305,8 +2305,7 @@ inline std::vector<MtpDraftResult> forward_mtp_propose_batch(
     Array h_draft_k = mx::slice(h_draft_3d, {0, 1, 0}, {w_lanes, 1 + max_k, d});
     Array h_draft_step_major = mx::reshape(
         mx::contiguous(mx::transpose(h_draft_k, {1, 0, 2})), {max_k * w_lanes, d});
-    Array base_logits_step_major = linear_project(
-        h_draft_step_major, model.unembed, true, mx::float32);
+    Array base_logits_step_major = project_unembed(h_draft_step_major, model, true);
 
     // Markov RNN head: precomputed fuse_alpha[3] mixes each lane's 4 last target hidden states.
     const float* rnn_alpha = mtp.fuse_alpha.data() + 3 * 4;

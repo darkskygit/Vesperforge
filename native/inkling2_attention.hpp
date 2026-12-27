@@ -243,6 +243,35 @@ inline Array linear_project(const Array& x, const Array& w, bool exact_lanes,
     return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
 }
 
+inline Array project_unembed(const Array& x, const Inkling2Model& model, bool exact_lanes) {
+    const auto* head = model.packed_unembed ? &*model.packed_unembed : nullptr;
+    const bool gpu = mx::default_device() == mx::Device::gpu;
+    if (x.ndim() != 2 || x.shape(1) != model.config.hidden_size) {
+        throw std::invalid_argument("invalid Inkling-2 unembed input shape");
+    }
+    const int rows = x.shape(0);
+    if (rows == 0) return mx::zeros({0, model.config.unpadded_vocab_size}, mx::float32);
+
+    if (head && packed_head::supports_gpu(head->weights, x)) {
+        const bool nax = !exact_lanes && rows >= 16 && mx::metal::is_nax_available();
+        if (nax) {
+            Array logits = packed_head::nax(head->weights, x);
+            if (!head->tail) return logits;
+            Array tail_logits = linear_project(x, *head->tail, false, mx::float32);
+            return mx::concatenate({logits, tail_logits}, 1);
+        }
+        if (rows <= 32) return packed_unembed_exact(*head, x);
+    }
+
+    Array dense = model.unembed;
+    if (head) {
+        dense = gpu ? packed_head::unpack_gpu(head->weights) : packed_head::unpack(head->weights);
+        if (head->tail) dense = mx::concatenate({dense, *head->tail}, 0);
+    }
+    if (gpu) return linear_project(x, dense, exact_lanes, mx::float32);
+    return mx::matmul(mx::astype(x, mx::float32), mx::transpose(mx::astype(dense, mx::float32)));
+}
+
 // Weighted RMSNorm: FP32 variance, weight * x_norm in FP32, cast to BF16.
 inline Array rms_norm(const Array& x, const Array& weight, float eps) {
     Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);

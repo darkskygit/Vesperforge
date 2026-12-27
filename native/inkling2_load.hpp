@@ -5,6 +5,7 @@
 // transposes rel_logits_proj to [rel_extent, d_rel] for contiguous Metal reads,
 // and precomputes DSpark Markov RNN folded readout matrices.
 
+#include "inkling2_head.hpp"
 #include "inkling2_state.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vf::inkling2 {
@@ -384,6 +386,8 @@ struct Inkling2Model {
     Array embed_norm;  // [D] BF16
     Array norm;        // [D] BF16
     Array unembed;     // [unpadded_vocab_size, D] BF16 (cropped at load time)
+    std::optional<PackedUnembed> packed_unembed;
+    bool pack_unembed_on_finish = false;
 
     // attn_res.attn_queries.{0..num_hidden_layers-2} for physical layers 1..L-1.
     // Local layers have shape [D] F32. Global layers have shape [3, D] F32.
@@ -439,7 +443,8 @@ struct Inkling2Model {
     }
 
     uint64_t weight_bytes() const {
-        uint64_t total = embed.nbytes() + embed_norm.nbytes() + norm.nbytes() + unembed.nbytes() +
+        uint64_t total = embed.nbytes() + embed_norm.nbytes() + norm.nbytes() +
+                         (packed_unembed ? packed_unembed->nbytes() : unembed.nbytes()) +
                          attn_res_output_query.nbytes() +
                          middle_cycle_cross_pass_queries.nbytes() +
                          middle_cycle_cross_pass_kv_queries.nbytes();
@@ -476,6 +481,15 @@ struct Inkling2Model {
             mx::eval({mtp->fold_w, mtp->fold_b, fuse_alpha});
             std::copy_n(fuse_alpha.data<float>(), mtp->fuse_alpha.size(), mtp->fuse_alpha.begin());
         }
+        // This checkpoint loader requires an independent BF16 unembed tensor.
+        // The MTP fold needs that tensor until its derived weights are evaluated.
+        if (std::exchange(pack_unembed_on_finish, false)) {
+            if (auto packed = pack_unembed(unembed)) {
+                packed_unembed = std::move(packed);
+                unembed = Array(0.0f);
+                prewarm_packed_unembed(*packed_unembed);
+            }
+        }
     }
 
     void validate() const {
@@ -484,7 +498,9 @@ struct Inkling2Model {
         if (embed.shape() != mx::Shape{config.vocab_size, d} ||
             embed_norm.shape() != mx::Shape{d} ||
             norm.shape() != mx::Shape{d} ||
-            unembed.shape() != mx::Shape{config.unpadded_vocab_size, d}) {
+            (packed_unembed
+                ? packed_unembed->rows() != config.unpadded_vocab_size || packed_unembed->weights.k != d
+                : unembed.shape() != mx::Shape{config.unpadded_vocab_size, d})) {
             throw std::invalid_argument("missing or mismatched Inkling2 top-level weights");
         }
         if (attn_res_output_query.shape() != mx::Shape{d} ||
@@ -777,6 +793,7 @@ inline bool load_tensor(Inkling2Model& model, std::string_view full_name, const 
             mx::eval(arr);
         }
         model.unembed = std::move(arr);
+        model.pack_unembed_on_finish = true;
         return true;
     }
     if (name == "attn_res.output_query") {

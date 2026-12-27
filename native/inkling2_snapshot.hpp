@@ -133,17 +133,21 @@ private:
     size_t payload_end_ = 0;
 };
 
-inline void hash_array_sample(const Array& arr, uint64_t& digest) {
-    const int ndim = arr.ndim();
+inline void hash_array_shape(const mx::Shape& shape, mx::Dtype dtype, uint64_t& digest) {
+    const int ndim = static_cast<int>(shape.size());
     digest = fnv1a_64(reinterpret_cast<const uint8_t*>(&ndim), sizeof(ndim), digest);
-    const uint8_t dt = static_cast<uint8_t>(arr.dtype().val());
+    const uint8_t dt = static_cast<uint8_t>(dtype.val());
     digest = fnv1a_64(&dt, sizeof(dt), digest);
     for (int d = 0; d < ndim; ++d) {
-        const int32_t dim = arr.shape(d);
+        const int32_t dim = shape[d];
         digest = fnv1a_64(reinterpret_cast<const uint8_t*>(&dim), sizeof(dim), digest);
     }
+}
+
+inline void hash_array_sample(const Array& arr, uint64_t& digest) {
+    hash_array_shape(arr.shape(), arr.dtype(), digest);
     Array sample = arr;
-    if (ndim == 2 && arr.shape(0) > 4) {
+    if (arr.ndim() == 2 && arr.shape(0) > 4) {
         sample = mx::slice(arr, {0, 0}, {4, arr.shape(1)});
     }
     Array c = mx::contiguous(sample);
@@ -281,12 +285,21 @@ inline SnapshotIdentity compute_identity(const Inkling2Model& model) {
     id.format_version = kSnapshotVersion;
 
     uint64_t wd = 14695981039346656037ULL;
-    const uint64_t wb = model.weight_bytes();
+    uint64_t wb = model.weight_bytes();
+    if (model.packed_unembed) {
+        wb -= model.packed_unembed->nbytes();
+        wb += model.packed_unembed->dense_nbytes();
+    }
     wd = snap_detail::fnv1a_64(reinterpret_cast<const uint8_t*>(&wb), sizeof(wb), wd);
     snap_detail::hash_array_sample(model.embed, wd);
     snap_detail::hash_array_sample(model.embed_norm, wd);
     snap_detail::hash_array_sample(model.norm, wd);
-    snap_detail::hash_array_sample(model.unembed, wd);
+    if (const auto& head = model.packed_unembed) {
+        snap_detail::hash_array_shape({head->rows(), head->weights.k}, mx::bfloat16, wd);
+        wd = snap_detail::fnv1a_64(head->snapshot_sample.data(), head->snapshot_sample.size(), wd);
+    } else {
+        snap_detail::hash_array_sample(model.unembed, wd);
+    }
     if (!model.layers.empty()) {
         snap_detail::hash_array_sample(model.layers[0].mlp_norm, wd);
     }

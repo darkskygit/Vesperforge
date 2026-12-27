@@ -405,7 +405,7 @@ inline Array embed_tokens_norm_impl(const Inkling2Model& model, std::span<const 
 
 inline Array compute_raw_logits_impl(const Array& h_out, const Inkling2Model& model,
                                      bool exact_lanes) {
-    return linear_project(h_out, model.unembed, exact_lanes, mx::float32);
+    return project_unembed(h_out, model, exact_lanes);
 }
 
 inline Array compute_softcapped_logits(const Array& h_out, const Inkling2Model& model,
@@ -1524,7 +1524,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     }
 
     // 6. Readout logits (last token per lane unless full_logits is requested).
-    // Skip the 922 MB BF16 unembed projection on intermediate prefill chunks (remaining_after > 0).
+    // Skip the vocabulary projection on intermediate prefill chunks (remaining_after > 0).
     Array logits(0.0f);
     if (full_logits) {
         logits = compute_softcapped_logits(h_out, model, exact_lanes);
