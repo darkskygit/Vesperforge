@@ -168,6 +168,7 @@ void test_wide_grouped_dense_projections() {
     namespace affine = vf::dsv41::affine_gemv;
     struct Projection {
         int bits, group, n, k, first, last;
+        uint32_t extra_widths = 0;
     };
     constexpr Projection cases[] = {
         {5, 32, 129280, 5120, 33, 64},
@@ -181,15 +182,15 @@ void test_wide_grouped_dense_projections() {
         {6, 128, 5120, 4096, 33, 64},
         {6, 32, 1536, 5120, 33, 64},
         {6, 64, 1536, 5120, 33, 64},
-        {6, 128, 1536, 5120, 36, 64},
-        {6, 32, 4096, 512, 36, 64},
-        {6, 64, 4096, 512, 36, 64},
-        {6, 128, 4096, 512, 36, 64},
+        {6, 128, 1536, 5120, 36, 64, 0x00000006u},
+        {6, 32, 4096, 512, 36, 64, 0x00000005u},
+        {6, 64, 4096, 512, 36, 64, 0x00000007u},
+        {6, 128, 4096, 512, 36, 64, 0x00000007u},
     };
     const auto grouped_before = affine::grouped_calls;
     int hits = 0;
     for (const auto& spec : cases) {
-        const auto [bits, gs, n, k, first, last] = spec;
+        const auto [bits, gs, n, k, first, last, extra_widths] = spec;
         auto q = mx::quantize(make_values(16, k, mx::bfloat16, n + bits), gs, bits);
         for (auto& a : q) a = mx::tile(a, {n / 16, 1});
         if (n == 4096) {
@@ -211,7 +212,9 @@ void test_wide_grouped_dense_projections() {
             mx::eval(x);
             CHECK(x.flags().row_contiguous && x.offset() == 2 * prefix,
                   "dense input must retain its %d-byte offset", 2 * prefix);
-            const bool qualified = lanes >= first && lanes <= last;
+            const bool extra = lanes >= 33 && lanes <= 64 &&
+                               (extra_widths & (uint32_t{1} << (lanes - 33)));
+            const bool qualified = (lanes >= first && lanes <= last) || extra;
             const auto before = affine::calls;
             auto got = project(x);
             CHECK(got.has_value() == qualified && affine::calls == before + qualified,
@@ -284,7 +287,7 @@ void test_wide_grouped_dense_projections() {
           "unsupported output geometry and group size must fall back");
     CHECK(affine::calls == before && affine::grouped_calls == grouped_before,
           "only dense launches may increment the dense counter");
-    CHECK(hits == 468, "expected 468 qualified dense widths, got %d", hits);
+    CHECK(hits == 478, "expected 478 qualified dense widths, got %d", hits);
     std::printf("test_wide_grouped_dense_projections: %d qualified widths checked\n", hits);
 }
 
@@ -295,19 +298,37 @@ void test_additional_wide_dense_projections() {
     constexpr const char* flag = "VESPERFORGE_DSV41_AFFINE_GEMV";
     struct Projection {
         int n, k, group;
-        int rejected = 0;
+        int rejected;
+        uint32_t extra_widths;
+        bool starts_at_36 = false;
     };
     constexpr Projection cases[] = {
-        {5120, 8192, 32}, {5120, 8192, 64}, {5120, 8192, 128},
-        {32768, 1280, 32}, {32768, 1280, 64}, {32768, 1280, 128},
-        {5120, 2304, 32, 33}, {5120, 2304, 64}, {5120, 2304, 128},
-        {2304, 5120, 32}, {2304, 5120, 64}, {2304, 5120, 128},
-        {1280, 5120, 32}, {1280, 5120, 64, 56}, {1280, 5120, 128, 33},
-        {512, 5120, 32, 33}, {512, 5120, 64}, {512, 5120, 128, 33},
+        {5120, 8192, 32, 0, 0x7f7f7f76u},
+        {5120, 8192, 64, 0, 0x7f7f6f76u},
+        {5120, 8192, 128, 0, 0x7f7f7f76u},
+        {32768, 1280, 32, 0, 0x7f7f7f76u},
+        {32768, 1280, 64, 0, 0x7f7f7f76u},
+        {32768, 1280, 128, 0, 0x5f7f5f52u},
+        {5120, 2304, 32, 33, 0x6f577f76u},
+        {5120, 2304, 64, 0, 0x7f7b6f66u},
+        {5120, 2304, 128, 0, 0x7f7f7f76u},
+        {2304, 5120, 32, 0, 0x7f5f5f76u},
+        {2304, 5120, 64, 0, 0x7f7f3f56u},
+        {2304, 5120, 128, 0, 0x7f7f3f76u},
+        {1280, 5120, 32, 0, 0x7f377a72u},
+        {1280, 5120, 64, 56, 0x71393876u},
+        {1280, 5120, 128, 33, 0x3f5f7f76u},
+        {512, 5120, 32, 33, 0x7e7f7f74u},
+        {512, 5120, 64, 0, 0x7f7f5c32u},
+        {512, 5120, 128, 33, 0x7c7f7766u},
+        {1536, 5120, 128, 0, 0x00000006u, true},
+        {4096, 512, 32, 0, 0x00000005u, true},
+        {4096, 512, 64, 0, 0x00000007u, true},
+        {4096, 512, 128, 0, 0x00000007u, true},
     };
     const auto grouped_before = affine::grouped_calls;
     int hits = 0;
-    for (const auto& [n, k, gs, rejected] : cases) {
+    for (const auto& [n, k, gs, rejected, extra_widths, starts_at_36] : cases) {
         auto q = mx::quantize(make_values(16, k, mx::bfloat16, n + gs), gs, bits);
         for (auto& a : q) a = mx::tile(a, {n / 16, 1});
         auto flat_weight = mx::concatenate({mx::zeros({1}, mx::uint32), mx::reshape(q[0], {-1})});
@@ -319,13 +340,32 @@ void test_additional_wide_dense_projections() {
         };
 
         for (int lanes = 32; lanes <= 65; ++lanes) {
-            const bool qualified = lanes != rejected &&
+            const bool old_width = starts_at_36 ? lanes >= 36 && lanes <= 64 :
+                lanes != rejected &&
                 std::find(std::begin(widths), std::end(widths), lanes) != std::end(widths);
+            const bool extra_width = lanes >= 33 && lanes <= 64 &&
+                (extra_widths & (uint32_t{1} << (lanes - 33)));
+            const bool qualified = old_width || extra_width;
+            // The wide projection suite already exercises the established continuous range.
+            if (starts_at_36 && old_width) continue;
             const auto before = affine::calls;
             if (!qualified) {
                 CHECK(!project(mx::zeros({lanes, k}, mx::bfloat16)) && affine::calls == before,
                       "dense rejection g=%d n=%d k=%d lanes=%d", gs, n, k, lanes);
                 continue;
+            }
+
+            if (extra_width) {
+                const auto input = mx::zeros({lanes, k}, mx::bfloat16);
+                setenv(flag, "0", 1);
+                CHECK(!project(input), "ENV=0 must bypass dense g=%d n=%d k=%d lanes=%d",
+                      gs, n, k, lanes);
+                unsetenv(flag);
+                mx::set_default_device(mx::Device::cpu);
+                CHECK(!project(input), "CPU must bypass dense g=%d n=%d k=%d lanes=%d",
+                      gs, n, k, lanes);
+                mx::set_default_device(mx::Device::gpu);
+                CHECK(affine::calls == before, "fallbacks must not count as dense launches");
             }
 
             auto flat = mx::reshape(make_values(1, lanes * k + 2, mx::bfloat16, lanes), {-1});
@@ -375,8 +415,8 @@ void test_additional_wide_dense_projections() {
         CHECK(!affine::project(x, w5, q[1], q[2], {gs, 5}) && affine::calls == before,
               "unqualified 5-bit dense geometry must fall back g=%d n=%d k=%d", gs, n, k);
     }
-    CHECK(hits == 103 && affine::grouped_calls == grouped_before,
-          "expected 103 additional dense widths and no grouped calls, got %d widths", hits);
+    CHECK(hits == 537 && affine::grouped_calls == grouped_before,
+          "expected 537 additional dense widths and no grouped calls, got %d widths", hits);
     std::printf("test_additional_wide_dense_projections: %d qualified widths checked\n", hits);
 }
 

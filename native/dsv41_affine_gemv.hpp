@@ -697,12 +697,40 @@ inline bool qualified_wide_grouped_2d(Quant params, int n, int k, int lanes) {
     return n == 4096 && k == 512 && lanes >= 36;
 }
 
+inline bool qualified_additional_6bit_dense(Quant params, int n, int k, int lanes) {
+    if (params.bits != 6 || lanes < 33 || lanes > 64) return false;
+    // Each mask adds measured widths. Bit zero represents 33 lanes.
+    static constexpr struct {
+        int n, k;
+        uint32_t widths[3];
+    } additional[] = {
+        {512, 5120, {0x7e7f7f74u, 0x7f7f5c32u, 0x7c7f7766u}},
+        {1280, 5120, {0x7f377a72u, 0x71393876u, 0x3f5f7f76u}},
+        {1536, 5120, {0x00000000u, 0x00000000u, 0x00000006u}},
+        {2304, 5120, {0x7f5f5f76u, 0x7f7f3f56u, 0x7f7f3f76u}},
+        {4096, 512, {0x00000005u, 0x00000007u, 0x00000007u}},
+        {5120, 2304, {0x6f577f76u, 0x7f7b6f66u, 0x7f7f7f76u}},
+        {5120, 8192, {0x7f7f7f76u, 0x7f7f6f76u, 0x7f7f7f76u}},
+        {32768, 1280, {0x7f7f7f76u, 0x7f7f7f76u, 0x5f7f5f52u}},
+    };
+    const int group = params.group_size == 32 ? 0 : params.group_size == 64 ? 1 :
+                      params.group_size == 128 ? 2 : -1;
+    if (group < 0) return false;
+    for (const auto& spec : additional) {
+        if (n == spec.n && k == spec.k) {
+            return (spec.widths[group] & (uint32_t{1} << (lanes - 33))) != 0;
+        }
+    }
+    return false;
+}
+
 inline std::optional<Array> project(const Array& x, const Array& w, const Array& scales,
                                     const Array& biases, Quant params) {
     if (params.bits == 5 || params.bits == 6) {
         if (x.ndim() != 2 || w.ndim() != 2) return std::nullopt;
         const int lanes = x.shape(0), k = x.shape(1), n = w.shape(0);
-        if (!qualified_wide_grouped_2d(params, n, k, lanes) ||
+        if ((!qualified_wide_grouped_2d(params, n, k, lanes) &&
+             !qualified_additional_6bit_dense(params, n, k, lanes)) ||
             !supports_layout(x, w, scales, biases, params, lanes, k, false, true) ||
             k % (params.bits == 5 ? 512 : 256) || n % 8 ||
             w.size() < 8 || scales.size() < 8 || biases.size() < 8 || w.offset() % 4) {
