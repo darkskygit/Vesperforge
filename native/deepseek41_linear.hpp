@@ -81,12 +81,18 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
     if (weights.packed_head && key == weights.packed_head_key) {
         return project_replay_rows(x, 0, original_rows, [&](const Array& rows) {
             const auto& head = *weights.packed_head;
-            if (verify_nax && packed_head::supports_gpu(head, rows) && mx::metal::is_nax_available()) {
+            if (!packed_head::supports_gpu(head, rows)) {
+                return packed_head::project(head, rows, exact_lanes);
+            }
+            constexpr int packed_head_nax_min_rows = 5;
+            const bool auto_nax = !exact_lanes && rows.shape(0) >= packed_head_nax_min_rows &&
+                precision::current().has(precision::c_ds41_prefill);
+            if ((verify_nax || auto_nax) && mx::metal::is_nax_available()) {
                 auto logits = packed_head::nax(head, rows);
-                ++verify_nax_dense_calls;
+                if (verify_nax) ++verify_nax_dense_calls;
                 return logits;
             }
-            return packed_head::project(head, rows, exact_lanes);
+            return packed_head::simt(head, rows);
         });
     }
     if (const auto* tr = weights.trellis_linear(key)) {

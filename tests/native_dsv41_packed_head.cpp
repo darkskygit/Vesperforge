@@ -66,6 +66,81 @@ array stock_project(const array& x, const array& weight) {
 
 constexpr std::array widths{1, 5, 8, 12, 16};
 
+void non_trellis() {
+    constexpr int n = 4096;
+    constexpr int k = 5120;
+    vf::Weights weights;
+    const auto& weight = weights.tensors.emplace("head.weight", fixture(n, k, true)).first->second;
+    const std::weak_ptr stock_storage(weight.data_shared_ptr());
+    const size_t stock_bytes = weight.nbytes();
+    unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
+    require(!weights.has_trellis_weights(), "fixture must be non-Trellis");
+
+    weights.tensors.emplace("embed.weight", weight);
+    weights.prepare_packed_head("head");
+    require(!weights.packed_head && weights.has("head.weight"), "tied head must stay stock");
+    weights.tensors.erase("embed.weight");
+
+    {
+        const auto view = mx::slice(weight, {1, 0}, {n, k});
+        mx::eval(view);
+        require(view.id() != weight.id() && view.offset() != 0 &&
+                view.buffer().raw_ptr() == weight.buffer().raw_ptr(),
+                "expected an offset view of the head buffer");
+        weights.tensors.emplace("mtp.embed.weight", view);
+        weights.prepare_packed_head("head");
+        require(!weights.packed_head && weights.has("head.weight"),
+                "head with a shared embedding buffer must stay stock");
+        weights.tensors.erase("mtp.embed.weight");
+    }
+
+    setenv("VESPERFORGE_DSV41_PACKED_HEAD", "0", 1);
+    weights.prepare_packed_head("head");
+    require(!weights.packed_head && weights.has("head.weight"), "ENV=0 must retain non-Trellis stock");
+    unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
+    mx::set_default_device(mx::Device::cpu);
+    weights.prepare_packed_head("head");
+    require(!weights.packed_head && weights.has("head.weight"), "CPU must retain non-Trellis stock");
+    mx::set_default_device(mx::Device::gpu);
+
+    const auto input = fixture(5, k, false);
+    const auto expected = vf::dsv41::decode_linear(weights, input, "head", true);
+    mx::eval(expected);
+    weights.prepare_packed_head("head");
+    require(weights.packed_head && !weights.has("head.weight") && stock_storage.expired(),
+            "default must release the non-Trellis BF16 head buffer");
+    const size_t packed_bytes = weights.packed_head->nbytes();
+    require(packed_bytes * 100 >= stock_bytes * 75 && packed_bytes * 100 <= stock_bytes * 76,
+            "packed non-Trellis head must save about 25 percent");
+    same_bits(expected, vf::dsv41::decode_linear(weights, input, "head", true),
+              "packed non-Trellis head changed Exact bits");
+
+    const bool nax_available = mx::metal::is_nax_available();
+    const auto before = vf::dsv41::verify_nax_dense_calls;
+    {
+        const auto exact = vf::dsv41::decode_linear(weights, input, "head", false);
+        same_bits(expected, exact, "Exact plan must keep SIMT even without exact lanes");
+    }
+    const vf::precision::Scope scope({.plan = vf::precision::c_ds41_prefill,
+                                      .phase = vf::precision::Phase::prefill});
+    for (const int rows : {2, 5, 16, 32}) {
+        const auto x = fixture(rows, k, false);
+        const bool use_nax = rows >= 5 && nax_available;
+        mx::synchronize();
+        const size_t resident = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const auto actual = vf::dsv41::decode_linear(weights, x, "head", false);
+        mx::eval(actual);
+        mx::synchronize();
+        require(mx::get_peak_memory() - resident < stock_bytes,
+                "multi-row packed projection allocated a BF16 head");
+        const auto reference = use_nax ? head::nax(*weights.packed_head, x)
+                                       : head::simt(*weights.packed_head, x);
+        same_bits(actual, reference, "Auto head dispatched an unexpected kernel");
+    }
+    require(vf::dsv41::verify_nax_dense_calls == before, "Auto must keep the verify counter");
+}
+
 void parity() {
     constexpr int n = 4096;
     constexpr int k = 5120;
@@ -279,7 +354,10 @@ int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::gpu);
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--bench") bench();
-        else parity();
+        else {
+            parity();
+            non_trellis();
+        }
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

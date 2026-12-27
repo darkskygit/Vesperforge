@@ -461,13 +461,24 @@ struct Weights {
     std::string packed_head_key;
 
     void prepare_packed_head(const std::string& key) {
-        if (packed_head || !has_trellis_weights() || has(key + ".scales") ||
+        if (packed_head || !dsv41::packed_head::enabled() ||
+            mx::default_device() != mx::Device::gpu || has(key + ".scales") ||
             has_trellis_projection(key) || has_fast(key) || is_iq4_nl(key)) {
             return;
         }
         const auto weight = tensors.find(key + ".weight");
-        if (weight == tensors.end()) return;
-        if (auto packed = dsv41::packed_head::pack(weight->second)) {
+        if (weight == tensors.end() || weight->second.dtype() != mx::bfloat16) return;
+        const auto& head = weight->second;
+        mx::eval(head);
+        const auto storage = head.buffer().raw_ptr();
+        // Erasing the head must release its buffer, including when a view aliases it.
+        for (const auto& [name, other] : tensors) {
+            if (name != weight->first && (other.id() == head.id() ||
+                (storage && other.data_shared_ptr() && other.buffer().raw_ptr() == storage))) {
+                return;
+            }
+        }
+        if (auto packed = dsv41::packed_head::pack(head)) {
             packed_head_key = key;
             packed_head = std::move(packed);
             mx::synchronize();
