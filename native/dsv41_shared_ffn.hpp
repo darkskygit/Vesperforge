@@ -612,8 +612,13 @@ constexpr uint64_t row_range(int first, int last) {
 }
 
 inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
-    // Retain the existing narrow launches and admit wide shapes measured against stock.
-    if (rows < 1 || rows > 64) {
+    // Large batches reuse the dynamic tile for formats measured against stock.
+    if (rows > 64) {
+        if (rows > 256) return false;
+        return mxfp4 || (bits == 2 && (group == 32 || group == 64 || group == 128)) ||
+            (bits == 3 && group == 32 && rows <= 128);
+    }
+    if (rows < 1) {
         return false;
     }
     const auto width = uint64_t{1} << (rows - 1);

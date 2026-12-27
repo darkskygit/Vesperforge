@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -685,14 +686,16 @@ void test_packed_shared_dispatch() {
         std::vector<int> existing_widths;
         int first_candidate;
         std::vector<int> rejected_widths;
+        int wide_first = 0;
+        int wide_last = 0;
     } formats[] = {
-        {2, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {37, 38, 40, 43, 44, 47, 58, 63}},
-        {2, 64, {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {44, 46, 57, 58, 63}},
-        {2, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {38, 39, 40, 46, 50, 53, 54, 58, 61, 64}},
-        {3, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {34, 37}},
+        {2, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {37, 38, 40, 43, 44, 47, 58, 63}, 65, 256},
+        {2, 64, {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {44, 46, 57, 58, 63}, 65, 256},
+        {2, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {38, 39, 40, 46, 50, 53, 54, 58, 61, 64}, 65, 256},
+        {3, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {34, 37}, 65, 128},
         {3, 64, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {45, 63}},
         {3, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {52, 56, 59, 62, 63}},
-        {4, 32, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64}, 18, {}},
+        {4, 32, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64}, 18, {}, 65, 256},
         {5, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {47, 48, 49, 59}},
         {5, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {34}},
         {5, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {27, 44, 49, 62}},
@@ -700,7 +703,9 @@ void test_packed_shared_dispatch() {
         {6, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {}},
         {6, 128, {6, 8, 16, 24, 32}, 4, {4}},
     };
-    for (const auto& [bits, group, existing_widths, first_candidate, rejected_widths] : formats) {
+    constexpr int wide_samples[] = {65, 80, 96, 112, 128, 129, 160, 192, 224, 256};
+    for (const auto& [bits, group, existing_widths, first_candidate, rejected_widths,
+                      wide_first, wide_last] : formats) {
         const auto mode = bits == 4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine;
         auto weights = make_packed_shared(bits, mode, 58000 + bits, group);
         size_t weight_bytes = 0;
@@ -709,7 +714,7 @@ void test_packed_shared_dispatch() {
             tensor = slice_with_four_byte_offset(tensor);
         }
         bool wide_pipeline_built = false;
-        for (int rows = 1; rows <= 65; ++rows) {
+        for (int rows = 1; rows <= 257; ++rows) {
             const auto dispatch = [&](const array& x, bool verify_nax = false) {
                 return vf::dsv41::shared_ffn::project_shared_w13_swiglu(
                     weights, x, kSharedPrefix, limit, true, verify_nax);
@@ -718,12 +723,19 @@ void test_packed_shared_dispatch() {
                 existing_widths.end();
             const bool added = rows >= first_candidate && rows <= 64 &&
                 std::find(rejected_widths.begin(), rejected_widths.end(), rows) == rejected_widths.end();
-            const bool expected = existing || added;
+            const bool wide = rows >= wide_first && rows <= wide_last;
+            const bool expected = existing || added || wide;
             const auto label = "packed shared FFN bits=" + std::to_string(bits) + " g=" +
                 std::to_string(group) + " W=" + std::to_string(rows);
             if (!expected) {
                 const auto x = mx::zeros({rows, kSharedK}, mx::bfloat16);
                 if (dispatch(x)) throw std::runtime_error(label + " unexpectedly fused");
+                continue;
+            }
+            if (wide && std::find(std::begin(wide_samples), std::end(wide_samples), rows) ==
+                std::end(wide_samples)) {
+                const auto x = mx::zeros({rows, kSharedK}, mx::bfloat16);
+                if (!dispatch(x)) throw std::runtime_error(label + " did not fuse");
                 continue;
             }
             const auto x = make_distinct_lanes_bf16(rows, kSharedK, 30000 + rows);
