@@ -2666,6 +2666,7 @@ inline thread_local uint64_t hca_swa_vec_dispatches = 0;
 inline thread_local uint64_t mla_sparse_vec_dispatches = 0;
 inline thread_local uint64_t hca_splitk_pipe_fences = 0;
 inline thread_local uint64_t mla_splitk_pipe_fences = 0;
+inline thread_local uint64_t mla_splitk_reduce_dispatches = 0;
 
 // Set VESPERFORGE_ERNIE55_SPLITK_PIPE=0 to disable one-lag pipelined async_eval
 // in chunked HCA and MLA Split-K attention tile loops for A/B comparison.
@@ -4434,8 +4435,84 @@ inline Array run_mla_sparse_batch(const Array& q_abs, const Array& q_rope,
     return *acc_out;
 }
 
-// Parallel Split-K sparse MLA decode over up to 14 pages per independent batch
-// (<= 23 buffers), followed by fixed-order reduce so W=4 matches W=1 at 0 ULP.
+// Bind each batch's partials directly and carry the FP32 online softmax
+// state across groups. The last group alone normalizes and casts.
+inline constexpr int kMlaSplitkReduceBatches = 4;
+
+inline Array reduce_mla_splitk_batches(std::vector<Array> inputs, int seq, int heads,
+                                      int rank, int splits, int batches,
+                                      mx::Dtype dtype, bool first, bool last) {
+    static const auto kernel = [] {
+        std::vector<std::string> names{"prior", "params"};
+        for (int i = 0; i < kMlaSplitkReduceBatches; ++i) {
+            for (const char* prefix : {"m", "l", "acc"}) {
+                names.push_back(prefix + std::to_string(i));
+            }
+        }
+        return vf::metal_kernel(
+            "vf_ernie55_mla_splitk_reduce", names, {"out"},
+            R"metal(
+            constexpr int EPT_KV = R_KV / 32;
+            const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
+            const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, h = hg * 8u + sg;
+            if (int(t) >= params[0] || int(h) >= params[1]) return;
+            const size_t si = size_t(t) * uint(params[1]) + h;
+            const size_t state = si * (R_KV + 2ul);
+            float m_run = FIRST ? prior[h] : prior[state + R_KV];
+            float l_run = FIRST ? 1.0f : prior[state + R_KV + 1ul];
+            float acc[EPT_KV];
+            for (int j = 0; j < EPT_KV; ++j) {
+                acc[j] = FIRST ? 0.0f : prior[state + lane * uint(EPT_KV) + j];
+            }
+
+            const device float* m[] = {m0, m1, m2, m3};
+            const device float* l[] = {l0, l1, l2, l3};
+            const device float* a[] = {acc0, acc1, acc2, acc3};
+            for (int b = 0; b < params[3]; ++b) {
+                for (int s = 0; s < params[2]; ++s) {
+                    const size_t pi = si * uint(params[2]) + uint(s);
+                    const float ls = l[b][pi];
+                    if (ls > 0.0f) {
+                        const float ms = m[b][pi], m_next = max(m_run, ms);
+                        const float keep = exp(m_run - m_next), take = exp(ms - m_next);
+                        m_run = m_next; l_run = l_run * keep + ls * take;
+                        const device float* ap = a[b] + pi * uint(R_KV) + lane * uint(EPT_KV);
+                        for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + ap[j] * take;
+                    }
+                }
+            }
+
+            if constexpr (LAST) {
+                device O* op = out + si * uint(R_KV) + lane * uint(EPT_KV);
+                const float inv_l = 1.0f / l_run;
+                for (int j = 0; j < EPT_KV; ++j) op[j] = static_cast<O>(acc[j] * inv_l);
+            } else {
+                device O* op = out + state + lane * uint(EPT_KV);
+                for (int j = 0; j < EPT_KV; ++j) op[j] = static_cast<O>(acc[j]);
+                if (lane == 0u) {
+                    out[state + R_KV] = static_cast<O>(m_run);
+                    out[state + R_KV + 1ul] = static_cast<O>(l_run);
+                }
+            }
+            )metal");
+    }();
+    static_assert(2 + 3 * kMlaSplitkReduceBatches + 1 <= 31);
+    const int32_t params[8] = {seq, heads, splits, batches};
+    inputs[1] = make_int32_array(params, {8});
+    // Unused slots alias the first batch so every pointer is device-backed.
+    for (int i = batches; i < kMlaSplitkReduceBatches; ++i) {
+        for (int slot = 0; slot < 3; ++slot) {
+            inputs.push_back(inputs[2 + slot]);
+        }
+    }
+    ++mla_splitk_reduce_dispatches;
+    return kernel(inputs, {{seq, heads, last ? rank : rank + 2}}, {dtype},
+                  {seq * 256, (heads - 1) / 8 + 1, 1}, {256, 1, 1},
+                  {{"O", dtype}, {"R_KV", rank}, {"FIRST", first}, {"LAST", last}},
+                  std::nullopt, false, {})[0];
+}
+
+// Parallel Split-K sparse MLA decode over up to 14 pages per independent batch.
 inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rope,
                                           const Array& sink_f32, const Array& selected_ids,
                                           const Array& positions,
@@ -4447,10 +4524,33 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                                           Array* acc_out_debug = nullptr) {
     constexpr int kMaxSplitPages = 14, kCandBlock = 256;
     const int seq = q_abs.shape(0), num_heads = q_abs.shape(1), m_sel = selected_ids.shape(1);
-    const int head_groups = (num_heads + 7) / 8;
+    if (q_abs.size() == 0) return mx::zeros(q_abs.shape(), q_abs.dtype());
+    if (pages.empty() || page_rows <= 0) {
+        throw std::invalid_argument("MLA Split-K requires non-empty pages with positive row capacity");
+    }
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    if (seq > kMaxInt / 256 || m_sel > kMaxInt - kCandBlock ||
+        r_kv > kMaxInt - std::max(2, rope_dim) ||
+        pages.size() - 1 > static_cast<size_t>(kMaxInt / page_rows)) {
+        throw std::invalid_argument("MLA Split-K dimensions exceed the launch range");
+    }
+    const int head_groups = (num_heads - 1) / 8 + 1;
     const int splits_per_batch = std::max(1, (m_sel + kCandBlock - 1) / kCandBlock);
-    const int n_batches = std::max(1, static_cast<int>((pages.size() + kMaxSplitPages - 1) / kMaxSplitPages));
-    const int q_step = std::max(1, 512 / (n_batches * splits_per_batch));
+    const int n_batches = static_cast<int>((pages.size() - 1) / kMaxSplitPages + 1);
+    const bool chain = mx::default_device() == mx::Device::gpu &&
+                       !m_out_debug && !l_out_debug && !acc_out_debug &&
+                       sink_f32.size() >= 8 &&
+                       static_cast<size_t>(seq) * num_heads * splits_per_batch >= 8;
+    const bool pipe_groups = chain && splitk_pipe_enabled() &&
+                             n_batches > 3 &&
+                             int64_t{seq} * n_batches * splits_per_batch > 512;
+    const int batches_per_reduce =
+        chain ? std::min(n_batches, pipe_groups ? 3 : kMlaSplitkReduceBatches) : n_batches;
+    const int active_batches =
+        pipe_groups ? std::min(n_batches, 2 * batches_per_reduce) : batches_per_reduce;
+    const int budget_step =
+        static_cast<int>(512 / (int64_t{active_batches} * splits_per_batch));
+    const int q_step = chain ? std::max(8, budget_step) : std::max(1, budget_step);
     if (seq > q_step) {
         std::vector<Array> parts;
         const bool use_pipe = splitk_pipe_enabled();
@@ -4660,7 +4760,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         )metal");
 
     static const auto reduce_kernel = vf::metal_kernel(
-        "vf_ernie55_mla_splitk_reduce", {"sink", "m_all", "l_all", "acc_all", "params"}, {"out"},
+        "vf_ernie55_mla_splitk_concat_reduce", {"sink", "m_all", "l_all", "acc_all", "params"}, {"out"},
         R"metal(
         constexpr int EPT_KV = R_KV / 32;
         const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
@@ -4685,15 +4785,14 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         for (int j = 0; j < EPT_KV; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
         )metal");
 
-    if (pages.empty()) {
-        throw std::invalid_argument("run_mla_sparse_splitk_decode requires non-empty pages");
-    }
-    if (page_rows <= 0) {
-        throw std::invalid_argument("run_mla_sparse_splitk_decode requires positive page_rows");
-    }
     Array qa_c = mx::contiguous(q_abs), qr_c = mx::contiguous(q_rope), sel_c = mx::contiguous(selected_ids);
     Array scale_arr = make_float32_array(&sm_scale, {1});
+    Array state = mx::contiguous(sink_f32);
+    Array qa_group = qa_c;
     std::vector<Array> m_parts, l_parts, a_parts;
+    std::vector<Array> reduce_inputs;
+    std::optional<Array> prev_state;
+    int pending = 0;
     for (size_t p0 = 0; p0 < pages.size(); p0 += kMaxSplitPages) {
         const size_t p_end = std::min(pages.size(), p0 + kMaxSplitPages);
         const int b_start = static_cast<int>(p0) * page_rows;
@@ -4712,7 +4811,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         }
         const int32_t pvals[7] = {seq, num_heads, b_rows, b_start, m_sel, topk_w, splits_per_batch};
         auto args = indexer_detail::bind_pages(
-            {qa_c, qr_c, sel_c, positions, make_int32_array(pvals, {7}), scale_arr}, bp, kMaxSplitPages);
+            {qa_group, qr_c, sel_c, positions, make_int32_array(pvals, {7}), scale_arr}, bp, kMaxSplitPages);
         bool use_vec = ernie55_vec_decode_enabled() &&
                        mx::default_device() == mx::Device::gpu &&
                        seq > 0 && num_heads > 0 &&
@@ -4734,7 +4833,44 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
             {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
             std::nullopt, false, {});
         if (use_vec) ++mla_sparse_vec_dispatches;
-        m_parts.push_back(std::move(res[0])); l_parts.push_back(std::move(res[1])); a_parts.push_back(std::move(res[2]));
+        if (chain) {
+            if (pending == 0) {
+                reduce_inputs = {state, state};  // The reducer fills the params slot.
+                reduce_inputs.reserve(2 + 3 * kMlaSplitkReduceBatches);
+            }
+            for (Array& partial : res) reduce_inputs.push_back(std::move(partial));
+            ++pending;
+            const bool last = p_end == pages.size();
+            if (pending == batches_per_reduce || last) {
+                state = reduce_mla_splitk_batches(std::move(reduce_inputs), seq, num_heads, r_kv,
+                    splits_per_batch, pending, last ? q_abs.dtype() : mx::float32,
+                    p0 / kMaxSplitPages + 1 == static_cast<size_t>(pending), last);
+                if (pipe_groups) {
+                    // Submit the current group before waiting for the preceding
+                    // command buffer to release its partials.
+                    auto wait_state = std::exchange(prev_state, state);
+                    vf::async_eval(state);
+                    if (wait_state.has_value()) {
+                        mx::eval(*wait_state);
+                        ++mla_splitk_pipe_fences;
+                    }
+                    if (last) {
+                        mx::eval(state);
+                        ++mla_splitk_pipe_fences;
+                        return state;
+                    }
+                } else if (last) {
+                    return state;
+                }
+                // Keep the lazy groups in producer and reducer order.
+                qa_group = mx::depends({qa_c}, {state})[0];
+                pending = 0;
+            }
+        } else {
+            m_parts.push_back(std::move(res[0]));
+            l_parts.push_back(std::move(res[1]));
+            a_parts.push_back(std::move(res[2]));
+        }
     }
     Array m_all = m_parts.size() == 1 ? m_parts[0] : mx::concatenate(m_parts, 2);
     Array l_all = l_parts.size() == 1 ? l_parts[0] : mx::concatenate(l_parts, 2);
@@ -4743,7 +4879,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
     if (l_out_debug) *l_out_debug = l_all;
     if (acc_out_debug) *acc_out_debug = a_all;
     const int32_t rvals[3] = {seq, num_heads, m_all.shape(2)};
-    return reduce_kernel({mx::contiguous(sink_f32), m_all, l_all, a_all, make_int32_array(rvals, {3})},
+    return reduce_kernel({state, m_all, l_all, a_all, make_int32_array(rvals, {3})},
                          {{seq, num_heads, r_kv}}, {q_abs.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
                          {{"T", q_abs.dtype()}, {"R_KV", r_kv}}, std::nullopt, false, {})[0];
 }

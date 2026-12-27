@@ -3529,6 +3529,111 @@ void test_indexer_tile_pipeline_and_nax_guards() {
     }
 }
 
+void test_mla_splitk_direct_reduce_0ulp() {
+    std::cout << "[test] MLA Split-K direct reduction: offset, special rows, guards, and batch tails\n";
+    constexpr int heads = 8, rank = 64, rope = 32, page_rows = 8, stride = rank + rope;
+    constexpr int candidates = 1025, max_seq = 16;
+    constexpr float scale = 0.125f;
+    std::mt19937 rng(322);
+    const Array flat_sink = rand_f32({heads + 4}, rng);
+    Array sink = mx::slice(flat_sink, {1}, {heads + 1});
+    mx::eval(sink);
+    check(sink.flags().row_contiguous && sink.offset() == 4u &&
+              reinterpret_cast<uintptr_t>(sink.data<void>()) % 16u == 4u,
+          "MLA direct reduction sink is a flat 4-byte-offset slice");
+
+    std::vector<uint16_t> kv_bits(page_rows * stride);
+    for (uint16_t& value : kv_bits) {
+        value = static_cast<uint16_t>(0x3d00u + (rng() % 256u) + ((rng() & 1u) << 15u));
+    }
+    PagedBf16Page normal(page_rows, stride), poisoned(page_rows, stride);
+    normal.rows = mx::view(Array(kv_bits.data(), {page_rows, stride}, mx::uint16), mx::bfloat16);
+    std::fill_n(kv_bits.end() - stride, rank, uint16_t{0x7fc1u});
+    poisoned.rows = mx::view(Array(kv_bits.data(), {page_rows, stride}, mx::uint16), mx::bfloat16);
+    mx::eval({normal.rows, poisoned.rows});
+
+    std::vector<uint16_t> q_bits(max_seq * heads * rank, 0x3d00u);
+    for (int h = 0; h < heads; ++h) {
+        const int inf = (heads + h) * rank;
+        q_bits[inf] = 0x7f80u;
+        q_bits[inf + 1] = 0xff80u;
+        const int subnormal_and_zero = (2 * heads + h) * rank;
+        q_bits[subnormal_and_zero] = 0x0001u;
+        q_bits[subnormal_and_zero + 1] = 0x8001u;
+        q_bits[subnormal_and_zero + 2] = 0x8000u;
+        q_bits[subnormal_and_zero + 3] = 0x0000u;
+    }
+    const Array all_q = mx::view(Array(q_bits.data(), {max_seq, heads, rank}, mx::uint16), mx::bfloat16);
+    const Array all_rope = rand_bf16({max_seq, heads, rope}, rng);
+    mx::eval({all_q, all_rope});
+
+    for (const int batches : {1, 4, 5, 8, 9, 19}) {
+        std::vector<const PagedBf16Page*> pages(14 * batches, &normal);
+        pages.back() = &poisoned;
+        const int total = static_cast<int>(pages.size()) * page_rows;
+        for (const int seq : {1, 4, 8, 16}) {
+            const std::string cell = " batches=" + std::to_string(batches) + " seq=" + std::to_string(seq);
+            std::vector<int32_t> selected(seq * candidates, -1), positions(seq, total - 2);
+            positions.front() = total - 1;  // Only query zero can see the qNaN row.
+            for (int row = 0; row < seq; ++row) {
+                const int count = std::min(candidates, positions[row] + 1);
+                for (int i = 0; i < count; ++i) {
+                    selected[row * candidates + i] = count == 1 ? 0 : i * positions[row] / (count - 1);
+                }
+            }
+            const Array q = mx::slice(all_q, {0, 0, 0}, {seq, heads, rank});
+            const Array qr = mx::slice(all_rope, {0, 0, 0}, {seq, heads, rope});
+            const Array ids(selected.data(), {seq, candidates}, mx::int32);
+            const Array pos(positions.data(), {seq}, mx::int32);
+            const uint64_t before = detail::mla_splitk_reduce_dispatches;
+            std::vector<Array> stock_rows;
+            for (int row = 0; row < seq; ++row) {
+                Array stock_partials(0.0f);
+                stock_rows.push_back(detail::run_mla_sparse_splitk_decode(
+                    mx::slice(q, {row, 0, 0}, {row + 1, heads, rank}),
+                    mx::slice(qr, {row, 0, 0}, {row + 1, heads, rope}), sink,
+                    mx::slice(ids, {row, 0}, {row + 1, candidates}),
+                    mx::slice(pos, {row}, {row + 1}), pages,
+                    page_rows, total, candidates, rank, rope, scale, &stock_partials));
+            }
+            check(detail::mla_splitk_reduce_dispatches == before, "MLA stock reducer dispatch" + cell);
+            const Array got = detail::run_mla_sparse_splitk_decode(
+                q, qr, sink, ids, pos, pages, page_rows, total, candidates, rank, rope, scale);
+            const int group = batches > 3 && seq * batches * 5 > 512 ? 3 : 4;
+            const uint64_t expected = static_cast<uint64_t>((batches + group - 1) / group);
+            check(detail::mla_splitk_reduce_dispatches == before + expected,
+                  "MLA direct reducer dispatch count" + cell);
+            check(memcmp_equal(got, mx::concatenate(stock_rows, 0)), "MLA direct reducer 0-ULP" + cell);
+        }
+    }
+
+    const std::vector<const PagedBf16Page*> one_page{&normal};
+    const Array ids = mx::zeros({1, 1}, mx::int32);
+    const Array pos = mx::zeros({1}, mx::int32);
+    const Array small_q = mx::slice(all_q, {0, 0, 0}, {1, 7, rank});
+    const Array small_rope = mx::slice(all_rope, {0, 0, 0}, {1, 7, rope});
+    const Array small_sink = mx::slice(sink, {0}, {7});
+    const uint64_t before = detail::mla_splitk_reduce_dispatches;
+    const Array guarded = detail::run_mla_sparse_splitk_decode(
+        small_q, small_rope, small_sink, ids, pos, one_page, page_rows, page_rows, 1, rank, rope, scale);
+    Array stock_partials(0.0f);
+    const Array ref = detail::run_mla_sparse_splitk_decode(
+        small_q, small_rope, small_sink, ids, pos, one_page, page_rows, page_rows, 1, rank, rope, scale,
+        &stock_partials);
+    check(detail::mla_splitk_reduce_dispatches == before && memcmp_equal(guarded, ref),
+          "MLA undersized Metal inputs stay on the stock reducer at 0 ULP");
+
+    const mx::Device saved = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    const Array empty = detail::run_mla_sparse_splitk_decode(
+        mx::zeros({0, heads, rank}, mx::bfloat16), mx::zeros({0, heads, rope}, mx::bfloat16),
+        sink, ids, pos, {}, page_rows, 0, 1, rank, rope, scale);
+    mx::set_default_device(saved);
+    check(empty.shape() == mx::Shape{0, heads, rank} && empty.size() == 0 &&
+              detail::mla_splitk_reduce_dispatches == before,
+          "MLA empty CPU call has no Metal reducer dispatch");
+}
+
 void test_splitk_chunked_pipe_0ulp_nan_pool_and_peak() {
     std::cout << "[test] splitk chunked tile 1-lag pipeline: counters, 0-ULP, qNaN pool, peak\n";
 
@@ -6341,6 +6446,7 @@ int main() {
     test_fused_vha_q_rms_rope_and_gate_mul();
     test_vec_decode_and_indexer_bk32_0ulp();
     test_indexer_tile_pipeline_and_nax_guards();
+    test_mla_splitk_direct_reduce_0ulp();
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
     test_radix_chunk_loop_0ulp_and_guards();
     test_fused_kv_latent_hca_and_indexer_k_prep();
