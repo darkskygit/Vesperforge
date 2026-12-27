@@ -1,7 +1,8 @@
 #pragma once
 
 // Row-exact multi-row affine quantized GEMV (4-bit and 8-bit, g32/g64/g128) for
-// DeepSeek-V4.1 batched decode.
+// DeepSeek-V4.1 batched decode. Wide batches also share 5-bit and 6-bit weights
+// on qualified dense projections.
 //
 // Preserves the exact M=1 stock MLX qmv_fast / qmv reduction order per row so
 // multi-row decode matches single-row quantized_matmul at 0 ULP:
@@ -50,12 +51,13 @@ inline int fast_flag_for(int k, int bits) {
 
 inline bool supports_layout(const Array& x, const Array& w, const Array& scales,
                             const Array& biases, Quant params, int lanes, int k,
-                            bool grouped = false) {
+                            bool grouped = false, bool wide_dense = false) {
     if (!enabled() || mx::default_device() != mx::Device::gpu) {
         return false;
     }
     if ((params.bits != 4 && params.bits != 8 &&
-         !(grouped && (params.bits == 3 || params.bits == 6))) ||
+         !(grouped && (params.bits == 3 || params.bits == 6)) &&
+         !(wide_dense && (params.bits == 5 || params.bits == 6))) ||
         (params.group_size != 32 && params.group_size != 64 && params.group_size != 128)) {
         return false;
     }
@@ -518,7 +520,7 @@ inline int pick_stream_tile(int lanes) {
 // Keep the stock M=1 reduction while sharing a decoded weight tile across lanes.
 template<int Bits, int Group>
 inline Array launch_grouped_dynamic(const Array& x, const Array& w, const Array& scales,
-                                    const Array& biases, int groups, bool grouped_input) {
+                                    const Array& biases, int groups, bool grouped_input, bool dense = false) {
     static const auto kernel = [] {
         std::string header = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
         const auto set = [&header](std::string_view key, int value) {
@@ -591,7 +593,11 @@ inline Array launch_grouped_dynamic(const Array& x, const Array& w, const Array&
     const int lanes = x.shape(grouped_input ? 1 : 0);
     const int n = w.shape(0) / groups;
     const Array layout({lanes, 0, 0, 0, 0, 0, 0, 0}, mx::uint32);
-    ++grouped_calls;
+    if (dense) {
+        ++calls;
+    } else {
+        ++grouped_calls;
+    }
     return kernel({x, w, scales, biases, layout}, {{lanes, w.shape(0)}}, {mx::bfloat16},
                   {32, static_cast<uint32_t>(2 * ((n + 3) / 4)),
                    static_cast<uint32_t>(groups * ((lanes + 3) / 4))}, {32, 2, 1},
@@ -602,9 +608,11 @@ inline Array launch_grouped_dynamic(const Array& x, const Array& w, const Array&
 
 template<int Group>
 inline Array dispatch_grouped_dynamic(const Array& x, const Array& w, const Array& scales,
-                                      const Array& biases, int bits, int groups, bool grouped_input) {
+                                      const Array& biases, int bits, int groups, bool grouped_input,
+                                      bool dense = false) {
     switch (bits) {
-        case 6: return launch_grouped_dynamic<6, Group>(x, w, scales, biases, groups, grouped_input);
+        case 5: return launch_grouped_dynamic<5, Group>(x, w, scales, biases, groups, grouped_input, dense);
+        case 6: return launch_grouped_dynamic<6, Group>(x, w, scales, biases, groups, grouped_input, dense);
         default: return launch_grouped_dynamic<8, Group>(x, w, scales, biases, groups, grouped_input);
     }
 }
@@ -666,8 +674,36 @@ inline std::optional<Array> project_grouped_wgn(
                            2, rps, tile_r, o_groups, grouped_input);
 }
 
+// Keep the stock path at widths and geometries where sharing weights did not win.
+inline bool qualified_wide_grouped_2d(Quant params, int n, int k, int lanes) {
+    if (lanes < 33 || lanes > 64) return false;
+    if (n == 129280 && k == 5120) return params.bits == 5 || params.bits == 6;
+    if (params.bits != 6) return false;
+    if (n == 5120 && k == 4096) return true;
+    if (n == 1536 && k == 5120) return params.group_size != 128 || lanes >= 36;
+    return n == 4096 && k == 512 && lanes >= 36;
+}
+
 inline std::optional<Array> project(const Array& x, const Array& w, const Array& scales,
                                     const Array& biases, Quant params) {
+    if (params.bits == 5 || params.bits == 6) {
+        if (x.ndim() != 2 || w.ndim() != 2) return std::nullopt;
+        const int lanes = x.shape(0), k = x.shape(1), n = w.shape(0);
+        if (!qualified_wide_grouped_2d(params, n, k, lanes) ||
+            !supports_layout(x, w, scales, biases, params, lanes, k, false, true) ||
+            k % (params.bits == 5 ? 512 : 256) || n % 8 ||
+            w.size() < 8 || scales.size() < 8 || biases.size() < 8 || w.offset() % 4) {
+            return std::nullopt;
+        }
+        const Array x_contig = x.flags().row_contiguous ? x : mx::contiguous(x);
+        if (x_contig.size() < 8) return std::nullopt;
+        const auto grouped = mx::reshape(x_contig, {lanes, 1, k});
+        switch (params.group_size) {
+            case 32: return dispatch_grouped_dynamic<32>(grouped, w, scales, biases, params.bits, 1, false, true);
+            case 64: return dispatch_grouped_dynamic<64>(grouped, w, scales, biases, params.bits, 1, false, true);
+            default: return dispatch_grouped_dynamic<128>(grouped, w, scales, biases, params.bits, 1, false, true);
+        }
+    }
     if (!supports(x, w, scales, biases, params)) {
         return std::nullopt;
     }

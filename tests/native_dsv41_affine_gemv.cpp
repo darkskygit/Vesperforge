@@ -164,6 +164,130 @@ void test_grouped_affine_parity_and_guards() {
     CHECK(affine::grouped_calls == before_fallbacks, "fallbacks must not count as dispatches");
 }
 
+void test_wide_grouped_dense_projections() {
+    namespace affine = vf::dsv41::affine_gemv;
+    struct Projection {
+        int bits, group, n, k, first, last;
+    };
+    constexpr Projection cases[] = {
+        {5, 32, 129280, 5120, 33, 64},
+        {5, 64, 129280, 5120, 33, 64},
+        {5, 128, 129280, 5120, 33, 64},
+        {6, 32, 129280, 5120, 33, 64},
+        {6, 64, 129280, 5120, 33, 64},
+        {6, 128, 129280, 5120, 33, 64},
+        {6, 32, 5120, 4096, 33, 64},
+        {6, 64, 5120, 4096, 33, 64},
+        {6, 128, 5120, 4096, 33, 64},
+        {6, 32, 1536, 5120, 33, 64},
+        {6, 64, 1536, 5120, 33, 64},
+        {6, 128, 1536, 5120, 36, 64},
+        {6, 32, 4096, 512, 36, 64},
+        {6, 64, 4096, 512, 36, 64},
+        {6, 128, 4096, 512, 36, 64},
+    };
+    const auto grouped_before = affine::grouped_calls;
+    int hits = 0;
+    for (const auto& spec : cases) {
+        const auto [bits, gs, n, k, first, last] = spec;
+        auto q = mx::quantize(make_values(16, k, mx::bfloat16, n + bits), gs, bits);
+        for (auto& a : q) a = mx::tile(a, {n / 16, 1});
+        if (n == 4096) {
+            auto flat_weight = mx::concatenate({mx::zeros({1}, mx::uint32), mx::reshape(q[0], {-1})});
+            q[0] = mx::reshape(mx::slice(flat_weight, {1}, {1 + n * k * bits / 32}), q[0].shape());
+        }
+        mx::eval(q);
+        CHECK(n != 4096 || q[0].offset() == 4u, "expected 4-byte packed weight offset");
+        const auto project = [&](const array& x) {
+            return affine::project(x, q[0], q[1], q[2], {gs, bits});
+        };
+        const auto stock = [&](const array& x) {
+            return stock_m1_reference(x, q[0], q[1], q[2], gs, bits);
+        };
+        for (int lanes = 32; lanes <= 65; ++lanes) {
+            const int prefix = lanes % 2 + 1;
+            auto flat = mx::reshape(make_values(1, lanes * k + prefix, mx::bfloat16, lanes), {-1});
+            auto x = mx::reshape(mx::slice(flat, {prefix}, {prefix + lanes * k}), {lanes, k});
+            mx::eval(x);
+            CHECK(x.flags().row_contiguous && x.offset() == 2 * prefix,
+                  "dense input must retain its %d-byte offset", 2 * prefix);
+            const bool qualified = lanes >= first && lanes <= last;
+            const auto before = affine::calls;
+            auto got = project(x);
+            CHECK(got.has_value() == qualified && affine::calls == before + qualified,
+                  "dense routing b=%d g=%d n=%d k=%d lanes=%d", bits, gs, n, k, lanes);
+            if (got) {
+                ++hits;
+                auto ref = stock(x);
+                CHECK(got->nbytes() == ref.nbytes() && bitwise_equal_bf16(*got, ref),
+                      "dense parity b=%d g=%d n=%d k=%d lanes=%d", bits, gs, n, k, lanes);
+            }
+        }
+
+        if (gs != 64 || (bits == 6 && n != 4096)) continue;
+        constexpr int lanes = 40;
+        auto x = mx::transpose(make_values(k, lanes, mx::bfloat16, 716));
+        mx::eval(x);
+        CHECK(!x.flags().row_contiguous, "expected a strided activation");
+        auto got = project(x);
+        CHECK(got && bitwise_equal_bf16(*got, stock(x)), "strided dense parity b=%d", bits);
+        const auto clean = mx::contiguous(x);
+        mx::eval(clean);
+        const auto clean_output = stock(clean);
+        std::vector<uint16_t> data(clean.size());
+        std::memcpy(data.data(), clean.data<void>(), clean.nbytes());
+        for (uint16_t pattern : {0x7fc0, 0x7f80, 0xff80, 0x8000}) {
+            data[k + 11] = pattern;
+            auto mixed = mx::view(array(data.data(), clean.shape(), mx::uint16), mx::bfloat16);
+            auto result = project(mixed);
+            CHECK(result && bitwise_equal_bf16(mx::slice(*result, {0, 0}, {1, n}),
+                                                mx::slice(clean_output, {0, 0}, {1, n})) &&
+                            bitwise_equal_bf16(mx::slice(*result, {2, 0}, {lanes, n}),
+                                                mx::slice(clean_output, {2, 0}, {lanes, n})),
+                  "dense row isolation b=%d pattern=0x%04x", bits, static_cast<unsigned>(pattern));
+            if (result && pattern == 0x8000) {
+                CHECK(bitwise_equal_bf16(*result, stock(mixed)), "negative-zero dense parity b=%d", bits);
+            }
+        }
+
+        const auto before = affine::calls;
+        setenv("VESPERFORGE_DSV41_AFFINE_GEMV", "0", 1);
+        CHECK(!project(clean), "ENV=0 must bypass wide dense b=%d", bits);
+        unsetenv("VESPERFORGE_DSV41_AFFINE_GEMV");
+        mx::set_default_device(mx::Device::cpu);
+        CHECK(!project(clean), "CPU must bypass wide dense b=%d", bits);
+        mx::set_default_device(mx::Device::gpu);
+
+        for (int slot = 0; slot < 4; ++slot) {
+            std::vector<array> inputs{clean, q[0], q[1], q[2]};
+            inputs[slot] = mx::zeros({1, 7}, inputs[slot].dtype());
+            CHECK(!affine::project(inputs[0], inputs[1], inputs[2], inputs[3], {gs, bits}),
+                  "dense b=%d slot %d with fewer than 8 elements must bypass", bits, slot);
+        }
+        CHECK(affine::calls == before, "dense fallback must not count as a launch");
+    }
+
+    const auto before = affine::calls;
+    const auto rejects = [](int bits, int gs, int n, int k) {
+        const auto x = mx::zeros({40, k}, mx::bfloat16);
+        const auto w = mx::zeros({n, k * bits / 32}, mx::uint32);
+        const auto s = mx::zeros({n, k / gs}, mx::bfloat16);
+        return !affine::project(x, w, s, s, {gs, bits});
+    };
+    CHECK(rejects(2, 64, 129280, 5120) && rejects(3, 64, 129280, 5120),
+          "unqualified low-bit head must fall back");
+    CHECK(rejects(5, 64, 1536, 5120) && rejects(6, 64, 8192, 1536),
+          "unqualified dense geometries must fall back");
+    CHECK(rejects(5, 64, 129280, 5248) && rejects(6, 64, 4096, 640),
+          "K outside the FAST block alignment must fall back");
+    CHECK(rejects(6, 64, 4095, 512) && rejects(6, 16, 4096, 512),
+          "unsupported output geometry and group size must fall back");
+    CHECK(affine::calls == before && affine::grouped_calls == grouped_before,
+          "only dense launches may increment the dense counter");
+    CHECK(hits == 468, "expected 468 qualified dense widths, got %d", hits);
+    std::printf("test_wide_grouped_dense_projections: %d qualified widths checked\n", hits);
+}
+
 void test_matrix_0ulp() {
     int cases = 0;
     const std::vector<int> widths = {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 32, 64};
@@ -986,6 +1110,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_grouped_affine_parity_and_guards();
+        test_wide_grouped_dense_projections();
         test_matrix_0ulp();
         test_bypass_and_fallbacks();
         test_decode_linear_wiring();
