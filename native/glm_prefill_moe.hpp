@@ -508,7 +508,8 @@ inline constexpr std::optional<Plan> measured_tile(int density, int bits) {
 }
 
 // The paired plans below match stock MLX at the full routed geometry.
-inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int bits) {
+inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int bits,
+                                                   bool rotated = false) {
     if (experts == 288 && bits == 2 &&
         (routes == 6144 * active_experts || routes == 8192 * active_experts)) {
         return seg64;
@@ -520,6 +521,20 @@ inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int 
         if (experts == 256) {
             return sb64;
         }
+    }
+    if (!rotated && (experts == 256 || experts == 288) && (bits == 2 || bits == 3) &&
+        routes % active_experts == 0 &&
+        routes >= 4097 * active_experts && routes <= 8192 * active_experts) {
+        return seg64;
+    }
+    return std::nullopt;
+}
+
+inline constexpr std::optional<Plan> measured_native_mixed(int rows, int experts,
+                                                           Quant gate, Quant down, bool rotated) {
+    if (experts == 288 && gate.group_size == 64 && down.group_size == 64 &&
+        gate.bits == 2 && down.bits == 3 && rows >= 256 && rows <= (rotated ? 256 : 8192)) {
+        return sb64;
     }
     return std::nullopt;
 }
@@ -1316,15 +1331,21 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     auto gate_plan = gate_up_plan_for(routes, experts, k, n * 2);
     auto down_plan = down_plan_for(routes, experts, n, d.weight.shape(1), dq);
     // These choices were measured with BF16 activations and group-64 weights on a 20-core GPU.
-    const bool measured_geometry = gq.bits == dq.bits && group == 64 && dq.group_size == group &&
+    const bool native_geometry = group == 64 && dq.group_size == group &&
         k == hidden && n == intermediate && d.weight.shape(1) == hidden &&
         tokens.dtype() == mx::bfloat16 && experts >= 128 &&
-        routes == tokens.shape(0) * active_experts && gpu_cores() == 20;
+        static_cast<int64_t>(tokens.shape(0)) * active_experts == routes && gpu_cores() == 20;
+    const bool measured_geometry = native_geometry && gq.bits == dq.bits;
     // The 256-row rotated Q4 bank is faster with the stock down projection.
     if (down_oqh && measured_geometry && experts == 288 && gq.bits == 4 && tokens.shape(0) == 256) {
         return std::nullopt;
     }
-    const auto tuned = measured_geometry ? measured_pair(routes, experts, gq.bits) : std::nullopt;
+    std::optional<Plan> tuned;
+    if (measured_geometry) {
+        tuned = measured_pair(routes, experts, gq.bits, down_oqh != nullptr);
+    } else if (native_geometry && (!down_oqh || (down_oqh->block == 256 && down_oqh->cols == n))) {
+        tuned = measured_native_mixed(tokens.shape(0), experts, gq, dq, down_oqh != nullptr);
+    }
     const bool legacy_measured_geometry = measured_geometry && tokens.shape(0) <= 4096;
     std::optional<TilesForPair> gguf_tiles;
     // Rotated down projections use the existing dispatch.
@@ -1377,7 +1398,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     if (down_oqh) {
         activated = oqh::fwht(activated, *down_oqh);
     }
-    if (!gguf_tiles && (down_plan != gate_plan || dq.group_size != group || dq.bits != gq.bits) &&
+    if (!gguf_tiles && !tuned && (down_plan != gate_plan || dq.group_size != group || dq.bits != gq.bits) &&
         !down_available(down_plan, dq.group_size, dq.bits)) {
         ++usage.seg_fallbacks;
         auto down_out = weights.expert(activated, sorted_ids, down, true);
@@ -1396,6 +1417,50 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     auto down_out = seg_down(activated, d, down_tiles, dq.group_size, dq.bits);
     glm_prefill_phases::charge(glm_prefill_phases::moe_down, down_out);
     return down_out;
+}
+
+// The plain and rotated pair share the segmented pipeline specializations.
+inline bool prewarm_native_mixed(const Weights& weights, const std::string& prefix) {
+    constexpr int rows = 256;
+    const auto gate = prefix + "gate_proj";
+    const auto down = prefix + "down_proj";
+    if (!weights.has(gate + ".weight") || !weights.has(down + ".weight") ||
+        !weights.affine(gate) || !weights.affine(down)) {
+        return false;
+    }
+    const auto& bank = weights.get(gate + ".weight");
+    if (bank.ndim() != 3 || bank.shape(1) != intermediate ||
+        !measured_native_mixed(rows, bank.shape(0), weights.quant(gate), weights.quant(down), false) ||
+        !seg_requested() || !gate_up_requested() || gpu_cores() != 20) {
+        return false;
+    }
+
+    static std::mutex mutex;
+    static bool warmed = false;
+    std::lock_guard lock(mutex);
+    if (warmed) {
+        return true;
+    }
+    struct RestoreUsage {
+        const Usage saved = usage;
+        ~RestoreUsage() { usage = saved; }
+    } restore;
+    glm_prefill_phases::ScopedPause pause;
+    const auto x = mx::zeros({rows, hidden}, mx::bfloat16);
+    const auto ids = mx::reshape(mx::remainder(mx::arange(rows * active_experts, mx::uint32),
+                                               Array(bank.shape(0), mx::uint32)), {rows, active_experts});
+    const auto maps = counting_route_maps(ids, bank.shape(0));
+    if (!maps) {
+        return false;
+    }
+    const auto out = routed(weights, prefix, x, maps->sorted_ids, maps->row_map);
+    if (!out) {
+        return false;
+    }
+    mx::eval(*out);
+    mx::synchronize();
+    warmed = true;
+    return true;
 }
 
 inline std::optional<Array> activate(const Weights& weights, const std::string& prefix,

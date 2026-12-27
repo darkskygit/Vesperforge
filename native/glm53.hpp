@@ -1257,6 +1257,15 @@ inline void check_layout(const Weights& w, bool nextn) {
         }
     }
     prewarm_union_moe(w, nextn);
+    try {
+        for (int layer = 3; layer < layers + int(nextn); ++layer) {
+            if (glm_prefill_moe::prewarm_native_mixed(w, layer_name(layer) + ".mlp.switch_mlp.")) {
+                break;
+            }
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM native mixed MoE prewarm skipped: %s\n", error.what());
+    }
 }
 
 // The q, k and v convolutions of a KDA layer as one [3 * heads * kda_dim, 4, 1] weight. An

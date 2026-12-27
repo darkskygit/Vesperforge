@@ -332,16 +332,53 @@ int run_measured_tile_routing() {
     return 0;
 }
 
+Array with_nonfinite_rows(const Array& x) {
+    const int width = x.shape(1);
+    std::vector<uint16_t> special;
+    for (const uint16_t value : {0x7fc0, 0x7f80, 0xff80}) {
+        special.insert(special.end(), width, value);
+    }
+    const auto poison = mx::view(Array(special.data(), {3, width}, mx::uint16), mx::bfloat16);
+    return mx::concatenate({poison, mx::slice(x, {3, 0}, {x.shape(0), width})}, 0);
+}
+
+bool unchanged_finite_rows(const Array& row_map, const Array& baseline, const Array& poisoned) {
+    const auto rows = mx::contiguous(row_map);
+    const auto clean = mx::contiguous(baseline);
+    const auto dirty = mx::contiguous(poisoned);
+    mx::eval(rows, clean, dirty);
+    const auto* mapped_rows = rows.data<uint32_t>();
+    const auto* clean_data = clean.data<uint16_t>();
+    const auto* dirty_data = dirty.data<uint16_t>();
+    const size_t width = baseline.shape(-1);
+    for (size_t route = 0; route < rows.size(); ++route) {
+        const size_t offset = route * width;
+        if (mapped_rows[route] >= 3 &&
+            std::memcmp(clean_data + offset, dirty_data + offset, width * sizeof(uint16_t)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int run_dense_tile_routing() {
     using namespace vf::glm_prefill_moe;
     static_assert(measured_pair(6144 * active_experts, 288, 2) == seg64);
     static_assert(measured_pair(8192 * active_experts, 288, 2) == seg64);
     static_assert(measured_pair(8192 * active_experts, 288, 3) == seg64);
     static_assert(measured_pair(8192 * active_experts, 256, 3) == sb64);
-    static_assert(!measured_pair(8192 * active_experts, 256, 2));
-    static_assert(!measured_pair(6144 * active_experts, 256, 2));
-    static_assert(!measured_pair(6144 * active_experts, 288, 3));
-    static_assert(!measured_pair(8191 * active_experts, 288, 3));
+    static_assert(measured_pair(6144 * active_experts, 256, 3) == seg64);
+    static_assert(measured_pair(8191 * active_experts, 256, 3) == seg64);
+    static_assert(measured_pair(8192 * active_experts, 256, 2) == seg64);
+    static_assert(measured_pair(6144 * active_experts, 256, 2) == seg64);
+    static_assert(measured_pair(6144 * active_experts, 288, 3) == seg64);
+    static_assert(measured_pair(8191 * active_experts, 288, 3) == seg64);
+    static_assert(!measured_pair(4096 * active_experts, 288, 2));
+    static_assert(!measured_pair(4097 * active_experts + 1, 288, 2));
+    static_assert(!measured_pair(8193 * active_experts, 288, 2));
+    static_assert(measured_pair(4097 * active_experts, 288, 2) == seg64);
+    static_assert(measured_pair(8191 * active_experts, 288, 2) == seg64);
+    static_assert(!measured_pair(4097 * active_experts, 288, 2, true));
     if (gpu_cores() != 20) {
         return 0;
     }
@@ -356,7 +393,13 @@ int run_dense_tile_routing() {
             add_expert_proj(weights, rng, prefix + "gate_proj", experts, intermediate, hidden, 64, bits);
             add_expert_proj(weights, rng, prefix + "up_proj", experts, intermediate, hidden, 64, bits);
             add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, intermediate, 64, bits);
-            for (const int rows : {256, 6144, 8192}) {
+            for (const auto& [rows, rotated] : {std::pair{256, true}, std::pair{4097, false},
+                                                std::pair{6144, false}, std::pair{8192, false},
+                                                std::pair{6144, true}, std::pair{8192, true}}) {
+                if ((rows == 4097 && bits >= 4) || (bits == 8 && rotated) ||
+                    (bits == 4 && rows != 256 && !rotated)) {
+                    continue;
+                }
                 if (rows == 256 && (bits != 4 || experts != 288)) {
                     continue;
                 }
@@ -372,11 +415,11 @@ int run_dense_tile_routing() {
                 const auto x = mx::random::uniform(Array(-1.f), Array(1.f), {rows, hidden},
                                                     mx::bfloat16, mx::random::key(523));
                 mx::eval(x, maps->sorted_ids, maps->row_map);
-                const auto* down_mask = bits == 8 ? nullptr : &mask;
-                const auto run = [&] {
-                    return routed(weights, prefix, x, maps->sorted_ids, maps->row_map, down_mask);
+                const auto* down_mask = rotated ? &mask : nullptr;
+                const auto run = [&](const Array& input) {
+                    return routed(weights, prefix, input, maps->sorted_ids, maps->row_map, down_mask);
                 };
-                const auto plan = measured_pair(routes, experts, bits);
+                const auto plan = measured_pair(routes, experts, bits, down_mask != nullptr);
                 const auto same_usage = [](const Usage& before) {
                     return usage.gate_up_calls == before.gate_up_calls &&
                            usage.seg_calls == before.seg_calls && usage.routed_rows == before.routed_rows &&
@@ -384,19 +427,21 @@ int run_dense_tile_routing() {
                            usage.seg_probe_passed == before.seg_probe_passed;
                 };
                 if (plan) {
-                    usage.seg_probe_passed = 0;
+                    usage.seg_probe_passed = 1;
                     const auto before = usage;
                     const auto stock_fwht = vf::oqh::counts.stock_hits.load();
                     const auto sg_fwht = vf::oqh::counts.sg_hits.load();
-                    if (!seg_probe(*plan, mx::new_stream(mx::Device::gpu), 64, bits) ||
-                        !same_usage(before) || vf::oqh::counts.stock_hits.load() != stock_fwht ||
+                    if (!seg_available(*plan, 64, bits) || !same_usage(before) ||
+                        !seg_available(*plan, 64, bits) || !same_usage(before) ||
+                        vf::oqh::counts.stock_hits.load() != stock_fwht ||
                         vf::oqh::counts.sg_hits.load() != sg_fwht) {
                         std::cerr << "dense plan prewarm changed usage\n";
                         return 1;
                     }
+                    usage.seg_probe_passed = 0;
                 }
                 const auto before = usage;
-                const auto fused = run();
+                const auto fused = run(x);
                 const bool expected = rows != 256 && (bits >= 4 || plan.has_value());
                 if (fused.has_value() != expected ||
                     (!expected && !same_usage(before)) ||
@@ -406,31 +451,40 @@ int run_dense_tile_routing() {
                               << " rows=" << rows << " bits=" << bits << '\n';
                     return 1;
                 }
-                if (fused) {
-                    const auto sorted = mx::expand_dims(mx::take(x, maps->row_map, 0), 1);
+                const auto reference = [&](const Array& input) {
+                    const auto sorted = mx::expand_dims(mx::take(input, maps->row_map, 0), 1);
                     const auto g = weights.expert(sorted, maps->sorted_ids, prefix + "gate_proj", true);
                     const auto u = weights.expert(sorted, maps->sorted_ids, prefix + "up_proj", true);
                     auto activated = clamped_swiglu(g, u);
                     if (down_mask) {
                         activated = vf::oqh::fwht(activated, *down_mask);
                     }
-                    const auto stock = weights.expert(activated, maps->sorted_ids, prefix + "down_proj", true);
-                    if (!memcmp_equal(*fused, stock)) {
-                        std::cerr << "dense plan differs from stock, experts=" << experts
-                                  << " rows=" << rows << " bits=" << bits << '\n';
+                    return weights.expert(activated, maps->sorted_ids, prefix + "down_proj", true);
+                };
+                if (fused && !memcmp_equal(*fused, reference(x))) {
+                    std::cerr << "dense plan differs from stock, experts=" << experts
+                              << " rows=" << rows << " bits=" << bits << '\n';
+                    return 1;
+                }
+                if (plan && (rows == 4097 || (rows == 6144 && rotated && experts == 288 && bits == 2))) {
+                    const auto mixed = with_nonfinite_rows(x);
+                    const auto poisoned = run(mixed);
+                    if (!poisoned || !same_or_both_nan(*poisoned, reference(mixed)) ||
+                        !unchanged_finite_rows(maps->row_map, *fused, *poisoned)) {
+                        std::cerr << "dense plan failed non-finite row isolation\n";
                         return 1;
                     }
                 }
                 if (plan) {
                     const auto after = usage;
                     set_flag("VESPERFORGE_GLM_PREFILL_MOE_SEG", "0");
-                    const bool seg_fallback = !run();
+                    const bool seg_fallback = !run(x);
                     unsetenv("VESPERFORGE_GLM_PREFILL_MOE_SEG");
                     set_flag("VESPERFORGE_GLM_PREFILL_GATE_UP", "0");
-                    const bool gate_fallback = !run();
+                    const bool gate_fallback = !run(x);
                     unsetenv("VESPERFORGE_GLM_PREFILL_GATE_UP");
                     mx::set_default_device(mx::Device::cpu);
-                    const bool cpu_fallback = !run();
+                    const bool cpu_fallback = !run(x);
                     mx::set_default_device(mx::Device::gpu);
                     if (!seg_fallback || !gate_fallback || !cpu_fallback || !same_usage(after)) {
                         std::cerr << "dense plan disable changed usage\n";
@@ -444,15 +498,143 @@ int run_dense_tile_routing() {
 }
 
 
-constexpr size_t baseline_gguf_tiles = 99;
+int run_native_mixed_routing() {
+    using namespace vf::glm_prefill_moe;
+    constexpr vf::Quant gate{64, 2};
+    constexpr vf::Quant down{64, 3};
+    static_assert(!measured_native_mixed(255, 288, gate, down, false));
+    static_assert(measured_native_mixed(256, 288, gate, down, true) == sb64);
+    static_assert(!measured_native_mixed(257, 288, gate, down, true));
+    static_assert(!measured_native_mixed(256, 256, gate, down, false));
+    static_assert(!measured_native_mixed(256, 288, {32, 2}, down, false));
+    static_assert(!measured_native_mixed(256, 288, gate, {64, 4}, false));
+    static_assert(!measured_native_mixed(8193, 288, gate, down, false));
+    if (gpu_cores() != 20) {
+        return 0;
+    }
+    constexpr int experts = 288;
+    const std::string prefix = "switch_mlp.";
+    std::mt19937 rng(4182u);
+    Weights weights;
+    add_expert_proj(weights, rng, prefix + "gate_proj", experts, intermediate, hidden, 64, 2);
+    add_expert_proj(weights, rng, prefix + "up_proj", experts, intermediate, hidden, 64, 2);
+    add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, intermediate, 64, 3);
 
-constexpr uint64_t gguf_baseline_fingerprint() {
+    usage.seg_probe_passed = 0;
+    const auto before = usage;
+    const auto stock_hits = vf::oqh::counts.stock_hits.load();
+    const auto sg_hits = vf::oqh::counts.sg_hits.load();
+    const auto warm = [&] {
+        return prewarm_native_mixed(weights, prefix) &&
+               usage.gate_up_calls == before.gate_up_calls &&
+               usage.seg_calls == before.seg_calls &&
+               usage.routed_rows == before.routed_rows &&
+               usage.route_sort_calls == before.route_sort_calls &&
+               usage.seg_fallbacks == before.seg_fallbacks &&
+               usage.seg_probe_passed == before.seg_probe_passed &&
+               vf::oqh::counts.stock_hits.load() == stock_hits &&
+               vf::oqh::counts.sg_hits.load() == sg_hits;
+    };
+    if (!warm() || !warm()) {
+        std::cerr << "native mixed prewarm changed usage\n";
+        return 1;
+    }
+
+    const std::vector<uint32_t> signs(intermediate / 32, 0xf321c789);
+    const vf::oqh::Mask mask{Array(signs.data(), {intermediate / 32}, mx::uint32),
+                             256, intermediate, signs};
+    for (const auto& [rows, rotated] : {std::pair{256, true}, std::pair{257, true},
+                                        std::pair{256, false}, std::pair{640, false},
+                                        std::pair{1024, false}, std::pair{2560, false},
+                                        std::pair{4096, false}, std::pair{6144, false},
+                                        std::pair{8192, false}}) {
+        std::vector<uint32_t> raw_ids(rows * active_experts);
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < active_experts; ++j) {
+                raw_ids[r * active_experts + j] = (r * 53 + j * 37) % experts;
+            }
+        }
+        const auto maps = route_maps(Array(raw_ids.data(), {rows, active_experts}, mx::uint32), experts);
+        if (!maps) {
+            return 1;
+        }
+        const auto x = mx::random::uniform(Array(-1.f), Array(1.f), {rows, hidden},
+                                            mx::bfloat16, mx::random::key(523));
+        const auto* down_mask = rotated ? &mask : nullptr;
+        const auto run = [&](const Array& input) {
+            return routed(weights, prefix, input, maps->sorted_ids, maps->row_map, down_mask);
+        };
+        const auto before_route = usage;
+        const auto fused = run(x);
+        const bool expected = !rotated || rows == 256;
+        if (fused.has_value() != expected ||
+            usage.seg_calls != before_route.seg_calls + expected ||
+            usage.seg_fallbacks != before_route.seg_fallbacks ||
+            usage.seg_probe_passed != before_route.seg_probe_passed) {
+            std::cerr << "native mixed dispatch mismatch at " << rows << " rows\n";
+            return 1;
+        }
+        if (!fused) {
+            continue;
+        }
+        const auto reference = [&](const Array& input) {
+            const auto sorted = mx::expand_dims(mx::take(input, maps->row_map, 0), 1);
+            auto activated = clamped_swiglu_compiled(
+                weights.expert(sorted, maps->sorted_ids, prefix + "gate_proj", true),
+                weights.expert(sorted, maps->sorted_ids, prefix + "up_proj", true));
+            if (down_mask) {
+                activated = vf::oqh::fwht(activated, *down_mask);
+            }
+            return weights.expert(activated, maps->sorted_ids, prefix + "down_proj", true);
+        };
+        if (!memcmp_equal(*fused, reference(x))) {
+            std::cerr << "native mixed parity mismatch at " << rows << " rows, rotated=" << rotated << '\n';
+            return 1;
+        }
+        if (rows == 256) {
+            const auto mixed = with_nonfinite_rows(x);
+            const auto poisoned = run(mixed);
+            if (!poisoned || !same_or_both_nan(*poisoned, reference(mixed)) ||
+                !unchanged_finite_rows(maps->row_map, *fused, *poisoned)) {
+                std::cerr << "native mixed plan failed non-finite row isolation, rotated=" << rotated << '\n';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+constexpr uint64_t measured_tile_fingerprint() {
     using namespace vf::glm_prefill_moe;
     uint64_t hash = 14695981039346656037ull;
     const auto append = [&](int value) {
         hash = (hash ^ static_cast<uint64_t>(value)) * 1099511628211ull;
     };
-    for (size_t i = 0; i < baseline_gguf_tiles; ++i) {
+    for (int density = -1; density <= 65; ++density) {
+        for (const int bits : {2, 3, 4, 5, 6, 8}) {
+            const auto tile = measured_tile(density, bits);
+            append(tile ? tile->sched : -1);
+            if (tile) {
+                for (const int field : {tile->bm, tile->bk, tile->gx, tile->pad}) {
+                    append(field);
+                }
+            }
+        }
+    }
+    return hash;
+}
+
+static_assert(measured_tile_fingerprint() == 0x533a25d006653464ull);
+
+constexpr size_t baseline_gguf_tiles = 99;
+
+constexpr uint64_t gguf_tile_fingerprint(size_t count) {
+    using namespace vf::glm_prefill_moe;
+    uint64_t hash = 14695981039346656037ull;
+    const auto append = [&](int value) {
+        hash = (hash ^ static_cast<uint64_t>(value)) * 1099511628211ull;
+    };
+    for (size_t i = 0; i < count; ++i) {
         const auto& cell = measured_gguf_tile_table[i];
         for (const int field : {cell.rows, cell.last_row, cell.experts, cell.group,
                                 cell.gate_bits, cell.down_bits}) {
@@ -485,8 +667,9 @@ constexpr bool gguf_tile_ranges_disjoint() {
     return true;
 }
 
-static_assert(prefill_moe::measured_gguf_tile_table.size() >= baseline_gguf_tiles);
-static_assert(gguf_baseline_fingerprint() == 0xba2fda3056f098c2ull);
+static_assert(prefill_moe::measured_gguf_tile_table.size() == 138);
+static_assert(gguf_tile_fingerprint(baseline_gguf_tiles) == 0xba2fda3056f098c2ull);
+static_assert(gguf_tile_fingerprint(138) == 0xd42d7dc017ba8c5full);
 static_assert(gguf_tile_ranges_disjoint());
 
 int run_gguf_tile_routing() {
@@ -1578,10 +1761,10 @@ int main(int argc, char** argv) {
         if (run_weighted_sum_add_tests() != 0) {
             return 1;
         }
-        if (run_measured_tile_routing() != 0 || run_gguf_tile_routing() != 0) {
+        if (full && (run_dense_tile_routing() != 0 || run_native_mixed_routing() != 0)) {
             return 1;
         }
-        if (full && run_dense_tile_routing() != 0) {
+        if (run_measured_tile_routing() != 0 || run_gguf_tile_routing() != 0) {
             return 1;
         }
         return run_quant_matrix();
