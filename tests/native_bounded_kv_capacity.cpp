@@ -5,6 +5,7 @@
 #include <array>
 #include <cassert>
 #include <iostream>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -31,6 +32,62 @@ static_assert(kv_capacity(131073, 1048576) == 196608);
 static_assert(kv_capacity(524287, 1048576) == 524288);
 static_assert(kv_capacity(524288, 1048576) == 1048576);
 static_assert(kv_capacity(1048576, 1048576) == 1048576);
+
+Array stock_grow(const Array& old, const Array& block, int past, int capacity) {
+    auto prefix = attention_detail::kv_prefix(old, past);
+    auto next = mx::zeros({block.shape(0), capacity, block.shape(2)}, block.dtype());
+    next = mx::slice_update(next, prefix, {0, 0, 0}, prefix.shape());
+    return mx::slice_update(next, block, {0, past, 0},
+                            {block.shape(0), past + block.shape(1), block.shape(2)});
+}
+
+void check_grow_append(mx::Device device) {
+    mx::set_default_device(device);
+    constexpr int heads = 2, rows = 8, dim = 6, past = 5, capacity = 12;
+    std::vector<uint16_t> bits(heads * rows * dim, 0x3f80);
+    bits[2] = 0x7fc7;
+    bits[3] = 0x7f80;
+    bits[4] = 0xff80;
+    bits[5] = 0x8000;
+    bits[7] = 0x7fe1;
+    auto old_base = mx::view(Array(bits.begin(), {heads, rows, dim}, mx::uint16), mx::bfloat16);
+    auto old = mx::slice(old_base, {0, 0, 2}, {heads, rows, dim});
+    auto base = mx::contiguous(mx::transpose(old_base, {1, 0, 2}));
+    auto block = mx::transpose(mx::slice(base, {0, 0, 2}, {3, heads, dim}), {1, 0, 2});
+    mx::eval(old, block);
+    assert(old.offset() == 4 && block.offset() == 4);
+    const auto actual = attention_detail::kv_grow_append(old, block, past, capacity);
+    const auto expected = stock_grow(old, block, past, capacity);
+    assert(actual.nbytes() == expected.nbytes());
+    assert(glm_g6::same_bits(actual, expected));
+    const auto tail = mx::slice(actual, {0, past + block.shape(1), 0}, actual.shape());
+    assert(glm_g6::same_bits(tail, mx::zeros(tail.shape(), tail.dtype())));
+}
+
+size_t layered_growth_peak(bool immediate) {
+    constexpr int layers = 8, past = 65536, capacity = 131072;
+    std::vector<std::optional<Array>> banks;
+    std::vector<Array> roots;
+    for (int i = 0; i < layers; ++i) {
+        auto seed = mx::full({2, past, 32}, Array(float(i + 1)), mx::bfloat16);
+        banks.emplace_back(mx::contiguous(seed));
+        mx::eval(*banks.back());
+    }
+    mx::synchronize();
+    mx::reset_peak_memory();
+    const auto block = mx::zeros({2, 1, 32}, mx::bfloat16);
+    for (auto& bank : banks) {
+        if (immediate) {
+            attention_detail::append_kv(bank, block, past, true);
+        } else {
+            bank = stock_grow(*bank, block, past, capacity);
+        }
+        roots.push_back(*bank);
+    }
+    mx::eval(roots);
+    mx::synchronize();
+    return mx::get_peak_memory();
+}
 
 template<class Append>
 void check_attention(int heads, int dim, Append append) {
@@ -140,8 +197,16 @@ void check_segmented_1m_and_rollback() {
 }  // namespace
 
 int main() {
-    mx::set_default_device(mx::Device::gpu);
-    check_attention(qwen35::kv_heads, qwen35::head_dim, qwen35::append_kv);
+    check_grow_append(mx::Device::cpu);
+    check_grow_append(mx::Device::gpu);
+    const auto lazy_peak = layered_growth_peak(false);
+    const auto immediate_peak = layered_growth_peak(true);
+    assert(immediate_peak < lazy_peak);
+    std::cout << "layered growth peak bytes " << lazy_peak << " -> " << immediate_peak << "\n";
+    check_attention(qwen35::kv_heads, qwen35::head_dim,
+        [](auto& buffer, const auto& block, int past, int capacity) {
+            return qwen35::append_kv(buffer, block, past, capacity);
+        });
     AttentionCache flash;
     flash.max_capacity = limit;
     flash.kv_length = 65536;

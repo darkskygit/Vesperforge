@@ -2619,9 +2619,70 @@ inline Array kv_prefix(const Array& buffer, int length) {
     return mx::slice(buffer, {0, 0, 0}, {buffer.shape(0), length, buffer.shape(2)});
 }
 
+// Copy the active prefix and new block, and initialize the unused tail in one pass.
+inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
+                            int capacity) {
+    const int heads = block.shape(0), rows = block.shape(1), dim = block.shape(2);
+    const mx::Shape shape{heads, capacity, dim};
+    const auto dtype = block.dtype();
+    if (mx::default_device() == mx::Device::gpu && block.size() >= 8 &&
+        (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
+        (block.itemsize() == 2 || block.itemsize() == 4)) {
+        // Keep the grid axes separate and use wide offsets for the tensor addresses.
+        // Use integer loads and stores to preserve NaN payloads and signed zero.
+        static const auto kernel = vf::metal_kernel(
+            "vf_kv_grow_append", {"old_kv", "block", "params"}, {"out"}, R"(
+            const uint3 p = thread_position_in_grid;
+            const uint col = p.x * (Wide ? 4 : 1), row = p.y, head = p.z;
+            const uint past = params[0], end = params[1];
+            const device Bits* src = nullptr;
+            long stride = 1;
+            if (row < past && params[4]) {
+                stride = old_kv_strides[2];
+                const long i = long(head) * old_kv_strides[0] +
+                               long(row) * old_kv_strides[1] + long(col) * stride;
+                src = reinterpret_cast<device const Bits*>(old_kv) + i;
+            } else if (row >= past && row < end) {
+                stride = block_strides[2];
+                const long i = long(head) * block_strides[0] +
+                               long(row - past) * block_strides[1] + long(col) * stride;
+                src = reinterpret_cast<device const Bits*>(block) + i;
+            }
+            const size_t i = (size_t(head) * params[2] + row) * params[3] + col;
+            device Bits* dst = reinterpret_cast<device Bits*>(out) + i;
+            if constexpr (Wide) {
+                using Pack = packed_vec<Bits, 4>;
+                Pack bits = Pack(vec<Bits, 4>(0));
+                if (src) {
+                    if (stride == 1) bits = *reinterpret_cast<device const Pack*>(src);
+                    else for (int j = 0; j < 4; ++j) bits[j] = src[j * stride];
+                }
+                *reinterpret_cast<device Pack*>(dst) = bits;
+            } else {
+                *dst = src ? *src : Bits(0);
+            }
+        )", "", false);
+        const bool wide = dim % 4 == 0;
+        const int columns = wide ? dim / 4 : dim;
+        const std::array<int, 8> meta{past, past + rows, capacity, dim, old.has_value()};
+        const auto params = Array(meta.data(), {8}, mx::int32);
+        return kernel({old ? *old : block, block, params}, {shape}, {dtype}, {columns, capacity, heads},
+                      {std::min(columns, 128), 2, 1},
+                      {{"Bits", block.itemsize() == 2 ? mx::uint16 : mx::uint32}, {"Wide", wide}},
+                      std::nullopt, false, {})[0];
+    }
+
+    auto grown = mx::zeros(shape, dtype);
+    if (old) {
+        auto prefix = kv_prefix(*old, past);
+        grown = mx::slice_update(grown, prefix, {0, 0, 0}, prefix.shape());
+    }
+    return mx::slice_update(grown, block, {0, past, 0}, {heads, past + rows, dim});
+}
+
 // Keep head-major storage and give attention only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past, bool reuse,
-                       int max_capacity = 0) {
+                       int max_capacity = 0, bool* large_replacement = nullptr) {
     if (!reuse) {
         buffer = buffer ? mx::concatenate({kv_prefix(*buffer, past), block}, 1) : block;
         return *buffer;
@@ -2629,14 +2690,16 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
     const int end = past + block.shape(1);
     if (!buffer || buffer->shape(1) < end) {
         const int capacity = kv_capacity(end, max_capacity);
-        auto grown = mx::zeros({block.shape(0), capacity, block.shape(2)}, block.dtype());
-        if (buffer) {
-            auto prefix = kv_prefix(*buffer, past);
-            grown = mx::slice_update(grown, prefix, {0, 0, 0}, prefix.shape());
+        const bool replacing = buffer.has_value();
+        buffer = kv_grow_append(buffer, block, past, capacity);
+        // Retire the old allocation before advancing to the next layer.
+        if (replacing && capacity >= 65536) {
+            if (large_replacement) *large_replacement = true;
+            else mx::eval(*buffer);
         }
-        buffer = std::move(grown);
+    } else {
+        buffer = mx::slice_update(*buffer, block, {0, past, 0}, {block.shape(0), end, block.shape(2)});
     }
-    buffer = mx::slice_update(*buffer, block, {0, past, 0}, {block.shape(0), end, block.shape(2)});
     return kv_prefix(*buffer, end);
 }
 
@@ -2651,8 +2714,10 @@ inline qsa_paged::Pool::Append paged_append(const AttentionCache& cache, const A
 inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int past, bool reuse_kv) {
     const bool reuse = reuse_kv && can_reuse_kv(cache, k, v);
     if (reuse) ++flash_kv_reuse_calls;
-    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity);
-    v = append_kv(cache.values, v, past, reuse, cache.max_capacity);
+    bool grew = false;
+    k = append_kv(cache.keys, k, past, reuse, cache.max_capacity, &grew);
+    v = append_kv(cache.values, v, past, reuse, cache.max_capacity, &grew);
+    if (grew) mx::eval(*cache.keys, *cache.values);
 }
 
 inline std::pair<Array, Array> visible_kv(const Array& k, const Array& v, int end, qsa_paged::Pool* pool,
