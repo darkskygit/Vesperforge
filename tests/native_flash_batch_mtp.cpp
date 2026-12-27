@@ -276,7 +276,7 @@ int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
     model.weights.modes.erase(bank);
     auto& quant = model.weights.overrides.at(bank);
     const int saved_bits = quant.bits;
-    quant.bits = 2;
+    quant.bits = 7;
     CHECK(vf::flash_moe_routes(model).find("unsupported_bits(1)") != std::string::npos,
           "unsupported bit width missing from capability summary");
     quant.bits = saved_bits;
@@ -2361,6 +2361,51 @@ void run_inflight_draft(const Geo& g) {
     vf_text_model_free(handle);
 }
 
+void check_fuse_batch() {
+    using namespace vf::flash_mtp;
+    vf::precision::Context context;
+    context.default_row_exact_qmv = true;
+    const vf::precision::Scope route(context);
+    for (const int hidden : {2048, 2560}) {
+        const int width = streams * hidden;
+        for (const int bits : {4, 8}) {
+            Weights weights;
+            const Layout layout{"mtp", "", ""};
+            dense(weights, "embed.weight", normal({16, hidden}, 101, 0.1f));
+            dense(weights, "mtp.pre_fc_norm_embedding.weight", normal({hidden}, 102, 0.1f));
+            dense(weights, "mtp.pre_fc_norm_hidden.weight", normal({width}, 103, 0.1f));
+            affine(weights, "mtp.fc_embedding", {hidden, hidden}, 64, bits, 104);
+            affine(weights, "mtp.fc_hidden", {hidden, hidden}, 64, bits, 105);
+            for (const int lanes : {2, 3, 4}) {
+                for (int mask = 0; mask < (1 << lanes); ++mask) {
+                    std::vector<Array> inputs, tokens;
+                    int total = 0;
+                    for (int lane = 0; lane < lanes; ++lane) {
+                        const int count = 1 + ((mask >> lane) & 1);
+                        total += count * streams;
+                        const auto storage = normal({2 + count * width}, 106 + lane, 0.1f);
+                        inputs.push_back(mx::reshape(mx::slice(storage, {2}, {2 + count * width}),
+                                                     {count, width}));
+                        tokens.push_back(mx::arange(2 * lane, 2 * lane + count, 1, mx::uint32));
+                    }
+                    const auto& calls = vf::row_exact_qmv::calls;
+                    const auto before = calls[total];
+                    const auto actual = fuse_batch(weights, layout, "embed", inputs, tokens);
+                    CHECK(calls[total] == before + (total <= 16),
+                          "unexpected full-width QMV count for %d rows", total);
+                    for (int lane = 0; lane < lanes; ++lane) {
+                        const auto expected = fuse(weights, layout, "embed", inputs[lane],
+                                                   tokens[lane], true);
+                        CHECK(mismatches(actual[lane], expected) == 0,
+                              "batch fuse differs at H=%d Q%d W=%d mask=%d lane=%d",
+                              hidden, bits, lanes, mask, lane);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void check_centered_norm_cohort() {
     using namespace vf::flash_mtp;
     for (int width : {8192, 10240}) {
@@ -2369,10 +2414,30 @@ void check_centered_norm_cohort() {
                 throw std::runtime_error("cohort centered norm differs from stock");
             }
         }
-        const auto raw = mx::full({5, width}, 0.5f, mx::bfloat16);
-        const auto poison = mx::full({1, width}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        // Use a four-byte offset and poison one row at a time across the segment boundary.
         const auto weight = mx::zeros({width}, mx::bfloat16);
-        const std::array<ObserveRows, 2> segments{{{raw, poison}, {raw, std::nullopt}}};
+        const auto raw = normal({2, width}, 110, 0.5f);
+        constexpr std::array<uint16_t, 5> special{0x7fc0, 0x7f80, 0xff80, 0x0001, 0x8000};
+        for (const uint16_t bits : special) {
+            std::vector<uint16_t> storage(2 + 2 * width, 0x3f00);
+            storage[2 + width] = bits;
+            const Array packed(storage.data(), {static_cast<int>(storage.size())}, mx::uint16);
+            const auto offset = mx::reshape(
+                mx::view(mx::slice(packed, {2}, {2 + 2 * width}), mx::bfloat16), {2, width});
+            mx::eval(offset);
+            CHECK(offset.offset() == 4, "expected a four-byte BF16 slice offset");
+            const std::array<ObserveRows, 2> full{{
+                {offset, std::nullopt, true}, {raw, std::nullopt, true},
+            }};
+            const auto got = centered_norm_cohort(full, weight, mx::bfloat16, true);
+            const auto stock = vf::attention_detail::centered_norm_stock(
+                mx::concatenate({offset, raw}, 0), weight);
+            CHECK(mismatches(got, stock) == 0, "cohort norm differs at width %d for BF16 %04x",
+                  width, static_cast<unsigned>(bits));
+        }
+        const auto pending_raw = mx::full({5, width}, 0.5f, mx::bfloat16);
+        const auto poison = mx::full({1, width}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        const std::array<ObserveRows, 2> segments{{{pending_raw, poison}, {pending_raw, std::nullopt}}};
         const auto actual = centered_norm_cohort_launch(segments, weight);
         const auto expected = vf::attention_detail::centered_norm_stock(
             concatenate_observe_rows(segments), weight);
@@ -2413,6 +2478,7 @@ int main(int argc, char** argv) {
         }
         if (command == "all") {
             check_centered_norm_cohort();
+            check_fuse_batch();
             run_spec_draft(g);
             run_wide_spec(g);
             run_wide_qsa(g);

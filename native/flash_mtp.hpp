@@ -952,14 +952,17 @@ struct ObserveRows {
     Array hidden;
     std::optional<Array> pending;
 
-    int count() const { return hidden.shape(0) - !pending; }
+    bool include_last = false;
+
+    int raw_count() const { return hidden.shape(0) - !include_last; }
+    int count() const { return raw_count() + pending.has_value(); }
 };
 
 inline Array concatenate_observe_rows(std::span<const ObserveRows> segments,
                                       mx::StreamOrDevice stream = {}) {
     std::vector<Array> parts;
     for (const auto& segment : segments) {
-        const int raw_rows = segment.hidden.shape(0) - 1;
+        const int raw_rows = segment.raw_count();
         if (segment.pending && raw_rows > 0) {
             parts.push_back(mx::concatenate(
                 {*segment.pending, mx::slice(segment.hidden, {0, 0},
@@ -968,8 +971,8 @@ inline Array concatenate_observe_rows(std::span<const ObserveRows> segments,
         } else if (segment.pending) {
             parts.push_back(*segment.pending);
         } else {
-            parts.push_back(mx::slice(segment.hidden, {0, 0},
-                                      {raw_rows, segment.hidden.shape(1)}, stream));
+            parts.push_back(segment.include_last ? segment.hidden :
+                mx::slice(segment.hidden, {0, 0}, {raw_rows, segment.hidden.shape(1)}, stream));
         }
     }
     return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0, stream);
@@ -1152,9 +1155,7 @@ inline Array fuse(const Weights& weights, const Layout& layout, const std::strin
     return mx::reshape(fused, {count, width});
 }
 
-// Batched `fuse` across W lanes with per-lane counts in {1, 2}. Chunks projections into <= 8
-// rows so both `row_exact_qmv` and `nax_verify_qmv` stay within their 8-row limit and match
-// per-lane `fuse` bit for bit across W=1..4.
+// Batch both projections and split the fused rows back into lanes.
 inline std::vector<Array> fuse_batch(const Weights& weights, const Layout& layout,
                                      const std::string& embedding_name,
                                      std::span<const Array> hidden_rows,
@@ -1169,9 +1170,14 @@ inline std::vector<Array> fuse_batch(const Weights& weights, const Layout& layou
         }
         return results;
     }
-    const auto project_chunked = [&](const Array& all, const std::string& proj) {
+    const auto& context = precision::current();
+    // Keep the selected NAX route within its eight-row limit.
+    const bool widen = row_exact_qmv::enabled() &&
+        !(context.phase == precision::Phase::decode &&
+          (context.has(precision::c_verify_nax_qmv) || context.has(precision::c_verify_nax_qmv_g32)));
+    const auto project = [&](const Array& all, const std::string& proj) {
         const int total = all.shape(0);
-        if (total <= 8) {
+        if (total <= 8 || (widen && total <= 16)) {
             return weights.linear(all, proj, true);
         }
         std::vector<Array> chunks;
@@ -1185,17 +1191,20 @@ inline std::vector<Array> fuse_batch(const Weights& weights, const Layout& layou
 
     const int row_width = hidden_rows[0].shape(1);
     const int hidden = row_width / streams;
-    std::vector<Array> h_vec(hidden_rows.begin(), hidden_rows.end());
+    std::vector<ObserveRows> segments;
+    segments.reserve(width);
+    for (const auto& input : hidden_rows) {
+        segments.push_back({input, std::nullopt, true});
+    }
     std::vector<Array> t_vec(tokens.begin(), tokens.end());
     auto embedded = weights.embedding(mx::concatenate(std::move(t_vec), 0), embedding_name);
     auto e_norm = centered_norm(embedded, weights.get(layout.root + ".pre_fc_norm_embedding.weight"));
-    auto e = project_chunked(e_norm, layout.root + ".fc_embedding");
-    auto h_all = mx::concatenate(std::move(h_vec), 0);
-    const int total_rows = h_all.shape(0);
-    auto h_norm = centered_norm(mx::astype(h_all, embedded.dtype()),
-                                weights.get(layout.root + ".pre_fc_norm_hidden.weight"));
-    auto projected = project_chunked(mx::reshape(h_norm, {total_rows * streams, hidden}),
-                                     layout.root + ".fc_hidden");
+    auto e = project(e_norm, layout.root + ".fc_embedding");
+    auto h_norm = centered_norm_cohort(segments,
+        weights.get(layout.root + ".pre_fc_norm_hidden.weight"), embedded.dtype(), true);
+    const int total_rows = h_norm.shape(0);
+    auto projected = project(mx::reshape(h_norm, {total_rows * streams, hidden}),
+                             layout.root + ".fc_hidden");
     auto fused_all = mx::reshape(
         mx::reshape(projected, {total_rows, streams, hidden}) + mx::expand_dims(e, 1),
         {total_rows, row_width});
