@@ -1766,6 +1766,12 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 32, 4, 4, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
         {QuantMode::affine, 32, 4, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
         {QuantMode::affine, 32, 5, 5, true, {{129, 160}, {160, 192}, {192, 224}}},
+        {QuantMode::affine, 64, 3, 4, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 3, 4, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 3, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 3, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 4, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
+        {QuantMode::affine, 64, 4, 6, false, {}},
     };
 
     // Compare dispatch with the prior admission table across every supported bank and width.
