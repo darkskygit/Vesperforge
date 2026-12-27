@@ -297,7 +297,7 @@ inline Array simt(const PackedHead& packed, const Array& x, mx::Dtype out_dtype 
                    {"FP32", fp32}, {"Out", out_dtype}}, std::nullopt, false, {})[0];
 }
 
-inline Array nax(const PackedHead& packed, const Array& x) {
+inline Array nax(const PackedHead& packed, const Array& x, mx::Dtype out_dtype = mx::float32) {
     static const std::string header = std::string(R"metal(
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -388,7 +388,7 @@ inline Array nax(const PackedHead& packed, const Array& x) {
                     for (uint p = at[row]; p < at[row + 1]; ++p) {
                         value = fma(float(xr[cols[p]]), float(as_type<bfloat>(rare[p])), value);
                     }
-                    out[size_t(m) * n + row] = value;
+                    out[size_t(m) * n + row] = Out(value);
                 }
             }
         }
@@ -396,9 +396,10 @@ inline Array nax(const PackedHead& packed, const Array& x) {
     const int rows = x.shape(0);
     const int bm = rows <= 16 ? 16 : 32;
     return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
-                   packed.params}, {{rows, packed.n}}, {mx::float32},
+                   packed.params}, {{rows, packed.n}}, {out_dtype},
                   {uint32_t((packed.n + 63) / 64 * 64), 1u, uint32_t((rows + bm - 1) / bm)},
-                  {64u, 1u, 1u}, {{"BM", bm}, {"HALF_M", rows <= 8}}, std::nullopt, false, {})[0];
+                  {64u, 1u, 1u}, {{"BM", bm}, {"HALF_M", rows <= 8}, {"Out", out_dtype}},
+                  std::nullopt, false, {})[0];
 }
 
 inline void prewarm(const PackedHead& packed) {

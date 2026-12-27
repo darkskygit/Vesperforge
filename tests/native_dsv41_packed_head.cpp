@@ -201,6 +201,10 @@ void text_head() {
         mx::synchronize();
         require(mx::get_peak_memory() - resident < size_t(n) * k * 2,
                 "generic Auto allocated a BF16 head");
+        if (count >= 16 && mx::metal::is_nax_available()) {
+            require(mx::get_peak_memory() - resident == auto_scores.nbytes(),
+                    "prewarmed generic Auto allocated more than the BF16 logits");
+        }
         same_bits(expected, auto_scores, "generic Auto chose an unexpected projection");
     }
     same_bits(expected_draft, vf::flash_mtp::project_draft_head(*draft, x(1), false, false),
@@ -349,6 +353,9 @@ void parity() {
     if (mx::metal::is_nax_available()) {
         same_bits(head::nax(packed, aligned_bf16), head::nax(packed, x_offset),
                   "NAX changed bits for a 4-byte input slice");
+        same_bits(mx::astype(head::nax(packed, aligned_bf16), mx::bfloat16),
+                  head::nax(packed, x_offset, mx::bfloat16),
+                  "BF16 NAX changed bits for a 4-byte input slice");
         const auto wide = head::nax(packed, inputs);
         require(wide.dtype() == mx::float32, "NAX must return FP32");
         const auto reference = mx::matmul(mx::astype(inputs, mx::float32),
@@ -359,6 +366,9 @@ void parity() {
             const auto narrow = mx::slice(inputs, {0, 0}, {rows, k});
             same_bits(mx::slice(wide, {0, 0}, {rows, n}), head::nax(packed, narrow),
                       "NAX output depends on batch width");
+            same_bits(mx::astype(head::nax(packed, narrow), mx::bfloat16),
+                      head::nax(packed, narrow, mx::bfloat16),
+                      "BF16 NAX changed cast bits");
         }
         same_bits(mx::slice(wide, {0, 0}, {48, n}),
                   head::nax(packed, mx::slice(inputs, {0, 0}, {48, k})),
@@ -369,12 +379,17 @@ void parity() {
                       "NAX output depends on row position");
         }
         const auto result = head::nax(packed, poisoned);
-        mx::eval(result);
+        const auto bf16 = head::nax(packed, poisoned, mx::bfloat16);
+        same_bits(mx::astype(result, mx::bfloat16), bf16, "BF16 NAX changed nonfinite cast bits");
+        const auto clean_bf16 = head::nax(packed, inputs, mx::bfloat16);
         for (int m = 0; m < poisoned.shape(0); ++m) {
             const auto actual = mx::slice(result, {m, 0}, {m + 1, n});
             if (std::find(nonfinite_rows.begin(), nonfinite_rows.end(), m) == nonfinite_rows.end()) {
                 same_bits(mx::slice(wide, {m, 0}, {m + 1, n}), actual,
                           "NAX nonfinite input crossed rows");
+                same_bits(mx::slice(clean_bf16, {m, 0}, {m + 1, n}),
+                          mx::slice(bf16, {m, 0}, {m + 1, n}),
+                          "BF16 NAX nonfinite input crossed rows");
             } else {
                 const auto solo = head::nax(packed, mx::slice(poisoned, {m, 0}, {m + 1, k}));
                 mx::eval(solo, actual);

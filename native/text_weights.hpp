@@ -502,8 +502,8 @@ struct Weights {
             if (text_head) {
                 mx::eval(packing::simt(*packed, mx::zeros({1, packed->k}, mx::bfloat16)));
                 if (mx::metal::is_nax_available()) {
-                    mx::eval(packing::nax(*packed, mx::zeros({16, packed->k}, mx::bfloat16)));
-                    mx::eval(packing::nax(*packed, mx::zeros({32, packed->k}, mx::bfloat16)));
+                    mx::eval(packing::nax(*packed, mx::zeros({16, packed->k}, mx::bfloat16), mx::bfloat16));
+                    mx::eval(packing::nax(*packed, mx::zeros({32, packed->k}, mx::bfloat16), mx::bfloat16));
                 }
             }
             mx::synchronize();
@@ -858,7 +858,7 @@ public:
             namespace packed = dsv41::packed_head;
             if (text_packed_head && packed::supports_gpu(*head, x)) {
                 if (!exact_lanes && x.shape(0) >= 16 && mx::metal::is_nax_available()) {
-                    return mx::astype(packed::nax(*head, x), mx::bfloat16);
+                    return packed::nax(*head, x, mx::bfloat16);
                 }
                 return packed::simt(*head, x);
             }
