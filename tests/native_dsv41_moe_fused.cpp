@@ -1788,6 +1788,27 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 64, 6, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
     };
 
+    const Bank qualified_rows[] = {
+        {QuantMode::affine, 32, 2, 2, false, {{1, 1}, {3, 3}, {5, 7}, {9, 15}}},
+        {QuantMode::affine, 32, 2, 2, true, {{2, 14}, {16, 16}}},
+        {QuantMode::affine, 32, 2, 3, false, {{3, 3}}},
+        {QuantMode::affine, 32, 2, 3, true, {{1, 1}}},
+        {QuantMode::affine, 32, 2, 4, false, {{9, 9}}},
+        {QuantMode::affine, 32, 2, 4, true, {{1, 1}, {2, 2}}},
+        {QuantMode::affine, 32, 3, 3, true, {{1, 1}, {2, 2}}},
+        {QuantMode::affine, 32, 3, 4, false, {{1, 1}, {2, 2}}},
+        {QuantMode::affine, 32, 3, 4, true, {{1, 1}, {2, 3}, {13, 13}}},
+        {QuantMode::affine, 32, 3, 6, false, {{1, 1}}},
+        {QuantMode::affine, 32, 3, 6, true, {{3, 3}}},
+        {QuantMode::affine, 128, 2, 2, false, {{3, 3}}},
+        {QuantMode::affine, 128, 2, 2, true, {{2, 5}, {7, 8}, {11, 16}}},
+        {QuantMode::affine, 128, 2, 3, true, {{1, 1}, {12, 12}}},
+        {QuantMode::affine, 128, 2, 4, true, {{1, 1}, {2, 3}}},
+        {QuantMode::affine, 128, 3, 3, true, {{3, 3}}},
+        {QuantMode::affine, 128, 3, 4, true, {{5, 5}}},
+        {QuantMode::affine, 128, 3, 6, true, {{3, 3}}},
+    };
+
     // Compare dispatch with the prior admission table across every supported bank and width.
     constexpr auto base_admitted = [](int rows, fused::W13Layout w13, int down, bool rotated) {
         const bool wide = rows == 129 || rows == 160 || rows == 192 || rows == 224 || rows == 255;
@@ -1822,7 +1843,8 @@ void run_measured_extension_suite() {
                     };
                     const bool added = std::ranges::any_of(banks, covers) ||
                         std::ranges::any_of(new_banks, covers) ||
-                        std::ranges::any_of(qualified_tails, covers);
+                        std::ranges::any_of(qualified_tails, covers) ||
+                        std::ranges::any_of(qualified_rows, covers);
                     require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
                                  (added || base_admitted(rows, w13, down, rotated)),
                                  "measured MoE width admission changed outside the qualified bands");
@@ -1842,6 +1864,7 @@ void run_measured_extension_suite() {
     std::vector<Bank> gpu_banks(std::begin(banks), std::end(banks));
     gpu_banks.insert(gpu_banks.end(), std::begin(new_banks), std::end(new_banks));
     gpu_banks.insert(gpu_banks.end(), std::begin(qualified_tails), std::end(qualified_tails));
+    gpu_banks.insert(gpu_banks.end(), std::begin(qualified_rows), std::end(qualified_rows));
     for (const auto& bank_shape : gpu_banks) {
         const bool mxfp4 = bank_shape.mode == QuantMode::mxfp4;
         const int group = bank_shape.group;
@@ -1888,13 +1911,11 @@ void run_measured_extension_suite() {
             require_true(masks->gate && masks->gate == masks->up && masks->down,
                          "expected shared gate and up rotation plus down rotation");
         }
-        const auto tail_rows = std::views::iota(129, 256);
-        const auto unqualified = std::ranges::find_if(tail_rows, [&](int rows) {
-            return !fused::measured_extension(rows, {bank_shape.mode, bank_shape.gate, group},
-                                              {group, bank_shape.down}, bank_shape.rotated);
-        });
-        if (unqualified != tail_rows.end()) {
-            const int rows = *unqualified;
+        const auto check_stock = [&](int rows) {
+            if (rows < 1 || rows > fused::kMaxPrefillRows ||
+                (rows <= fused::kMaxRows && (mxfp4 || group == 64 || bank_shape.gate > 3)) ||
+                fused::measured_extension(rows, {bank_shape.mode, bank_shape.gate, group},
+                                          {group, bank_shape.down}, bank_shape.rotated)) return;
             const auto x = make_distinct_lanes_bf16(rows, hidden, 550 + rows);
             const auto [ids, sw] = ds::sort_moe_routes(make_unsorted_routes(
                 rows, topk, experts, OverlapKind::partial_random, 560 + rows));
@@ -1902,10 +1923,18 @@ void run_measured_extension_suite() {
             const auto before = fused::calls;
             require_true(!fused::project_routed(feed, ids, sw, weights, ep, limit,
                                                masks ? masks->down.get() : nullptr) &&
-                         fused::calls == before, "unqualified tail must use stock");
-        }
+                         fused::calls == before, "unqualified width must use stock");
+        };
+        const auto tail_rows = std::views::iota(129, 256);
+        const auto unqualified = std::ranges::find_if(tail_rows, [&](int rows) {
+            return !fused::measured_extension(rows, {bank_shape.mode, bank_shape.gate, group},
+                                              {group, bank_shape.down}, bank_shape.rotated);
+        });
+        if (unqualified != tail_rows.end()) check_stock(*unqualified);
         std::set<int> checked_rows;
         for (const auto& [first, last] : bank_shape.bands) {
+            check_stock(first - 1);
+            check_stock(last + 1);
             const int middle = first == 224 && last == 255 ? 240 : (first + last) / 2;
             for (const int rows : {first, middle, last}) {
                 if (!checked_rows.insert(rows).second) continue;
@@ -1917,12 +1946,20 @@ void run_measured_extension_suite() {
                 const auto [ids, sw] = ds::sort_moe_routes(make_unsorted_routes(
                     rows, topk, experts, OverlapKind::partial_random, 560 + rows));
                 const auto project = [&](const array& input) {
-                    const auto before = fused::w2_compact_calls;
+                    const auto before = fused::calls;
+                    const auto before_union = fused::w2_union_calls;
+                    const auto before_compact = fused::w2_compact_calls;
                     const auto feed = masks ? vf::oqh::fwht(input, *masks->gate) : input;
                     auto got = fused::project_routed(feed, ids, sw, weights, ep, limit,
                                                      masks ? masks->down.get() : nullptr);
-                    require_true(got.has_value() && (mxfp4 || fused::w2_compact_calls == before + 1),
-                                 tag + " must use compact expert projections");
+                    require_true(got.has_value() && fused::calls == before + 1,
+                                 tag + " must use fused expert projections");
+                    if (!mxfp4) {
+                        const bool compact = rows > fused::kSmallMaxRows;
+                        require_true(fused::w2_union_calls == before_union + (rows > 1 && !compact) &&
+                                     fused::w2_compact_calls == before_compact + compact,
+                                     tag + " must use the width-specific down projection");
+                    }
                     return *got;
                 };
                 const auto feed = masks ? vf::oqh::fwht(x, *masks->gate) : x;
@@ -1935,7 +1972,7 @@ void run_measured_extension_suite() {
                 const auto ref = mx::squeeze(weights.expert(act, ids, ep + ".w2"), 2);
                 const auto got = project(x);
                 require_memcmp_bf16(ref, got, tag);
-                if (rows == middle || bank_shape.isolate_every_point) {
+                if (rows > 4 && (rows == middle || bank_shape.isolate_every_point)) {
                     mx::eval(x);
                     std::vector<mx::bfloat16_t> values(x.data<mx::bfloat16_t>(),
                                                       x.data<mx::bfloat16_t>() + x.size());

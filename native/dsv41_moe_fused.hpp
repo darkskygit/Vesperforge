@@ -1599,6 +1599,93 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
     if (w13.mode == QuantMode::mxfp4) {
         return compact_tail && !rotated && w2.bits == 4;
     }
+    // Short-row bands keep single, union, and compact union measurements separate.
+    if (w13.mode == QuantMode::affine) {
+        if (w13.group_size == 32 && !rotated) {
+            if (w13.bits == 2 && w2.bits == 2 &&
+                (rows == 1 ||
+                 rows == 3 ||
+                 (rows >= 5 && rows <= 7) ||
+                 (rows >= 9 && rows <= 15))) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 3 && rows == 3) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 4 && rows == 9) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 4 &&
+                (rows == 1 ||
+                 rows == 2)) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 6 && rows == 1) {
+                return true;
+            }
+        }
+        if (w13.group_size == 32 && rotated) {
+            if (w13.bits == 2 && w2.bits == 2 &&
+                ((rows >= 2 && rows <= 14) ||
+                 rows == 16)) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 3 && rows == 1) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 4 &&
+                (rows == 1 ||
+                 rows == 2)) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 3 &&
+                (rows == 1 ||
+                 rows == 2)) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 4 &&
+                (rows == 1 ||
+                 (rows >= 2 && rows <= 3) ||
+                 rows == 13)) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 6 && rows == 3) {
+                return true;
+            }
+        }
+        if (w13.group_size == 128 && !rotated) {
+            if (w13.bits == 2 && w2.bits == 2 && rows == 3) {
+                return true;
+            }
+        }
+        if (w13.group_size == 128 && rotated) {
+            if (w13.bits == 2 && w2.bits == 2 &&
+                ((rows >= 2 && rows <= 5) ||
+                 (rows >= 7 && rows <= 8) ||
+                 (rows >= 11 && rows <= 16))) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 3 &&
+                (rows == 1 ||
+                 rows == 12)) {
+                return true;
+            }
+            if (w13.bits == 2 && w2.bits == 4 &&
+                (rows == 1 ||
+                 (rows >= 2 && rows <= 3))) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 3 && rows == 3) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 4 && rows == 5) {
+                return true;
+            }
+            if (w13.bits == 3 && w2.bits == 6 && rows == 3) {
+                return true;
+            }
+        }
+    }
     if (w13.group_size == 64) {
         const bool same_bits = w13.bits == w2.bits;
         const bool mixed_2_3 = w13.bits == 2 && w2.bits == 3;
