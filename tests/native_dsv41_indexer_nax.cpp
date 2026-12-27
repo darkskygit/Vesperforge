@@ -1092,6 +1092,34 @@ void populate_cohort_sessions(const Config& cfg,
     for (auto& s : storage) ptrs.push_back(&s);
 }
 
+// The stock selector consumes per-row candidates. Keep the batch carrier on
+// the tested path and expose its original row widths to the stock comparison.
+void unpack_test_candidates(LaneSharedAttn& shared, const Config& cfg, int start, int ratio, int length) {
+    if (!shared.cand_mask_batched) return;
+    shared.cand_by_row.clear();
+    shared.cand_blocks_by_row.clear();
+    for (int r = 0; r < length; ++r) {
+        const int row = shared.cand_batched_row + r;
+        const int visible = (start + r + 1) / ratio;
+        const int blocks = (visible + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+        auto mask = mx::slice(*shared.cand_mask_batched, {row, 0}, {row + 1, (blocks + 31) / 32});
+        std::optional<Array> compact;
+        if (shared.cand_blocks_batched && use_compact_cone(cfg, visible)) {
+            compact = mx::slice(*shared.cand_blocks_batched, {row, 0}, {row + 1, cfg.candidate_topk_blocks});
+        }
+        if (length == 1) {
+            shared.cand_mask = std::move(mask);
+            shared.cand_blocks = std::move(compact);
+        } else {
+            shared.cand_by_row.push_back(std::move(mask));
+            shared.cand_blocks_by_row.push_back(compact ? std::move(*compact) : mx::zeros({1, 1}, mx::int32));
+        }
+    }
+    shared.cand_mask_batched.reset();
+    shared.cand_blocks_batched.reset();
+    shared.cand_batched_row = -1;
+}
+
 void check_cohort_selection_parity(const Config& cfg,
                                    const std::vector<int>& starts,
                                    int layer,
@@ -1110,6 +1138,9 @@ void check_cohort_selection_parity(const Config& cfg,
     std::vector<LaneSharedAttn> shared_stock = init_shared;
     std::vector<LaneSharedAttn> shared_batch = init_shared;
 
+    for (int i = 0; i < width; ++i) {
+        unpack_test_candidates(shared_stock[i], cfg, starts[i], ratio, 1);
+    }
     auto want = attention_select_globals_single_row_cohort(
         &iq, &iw, starts, layer, sessions, shared_stock, false);
     auto got = attention_select_globals_single_row_cohort_batched(
@@ -1128,7 +1159,8 @@ void check_cohort_selection_parity(const Config& cfg,
                      std::get<1>(want.lanes[static_cast<size_t>(i)]),
                      lane_lbl + " topk");
         const auto& ss = shared_stock[static_cast<size_t>(i)];
-        const auto& sb = shared_batch[static_cast<size_t>(i)];
+        auto sb = shared_batch[static_cast<size_t>(i)];
+        unpack_test_candidates(sb, cfg, starts[i], ratio, 1);
         require_true(sb.cand_mask.has_value() == ss.cand_mask.has_value(), lane_lbl + ": cand_mask presence");
         if (ss.cand_mask) {
             require_same(*sb.cand_mask, *ss.cand_mask, lane_lbl + " cand_mask");
@@ -1305,6 +1337,7 @@ void test_cohort_mixed_multirow_parity() {
             const int len = lengths[static_cast<size_t>(i)];
             const auto& session = *ptrs[static_cast<size_t>(i)];
             auto& sh = shared_ref[static_cast<size_t>(i)];
+            unpack_test_candidates(sh, cfg, starts[i], ratio, len);
             if (len == 1) {
                 const int pos_r = starts[static_cast<size_t>(i)];
                 const int vis_r = (pos_r + 1) / ratio;
@@ -1407,20 +1440,22 @@ void test_cohort_mixed_multirow_parity() {
                                  ref_topks[static_cast<size_t>(row_idx)], rl + " batched_topk prefix");
                 }
             }
+            auto got_candidates = shared_got[static_cast<size_t>(i)];
+            unpack_test_candidates(got_candidates, cfg, starts[i], ratio, len);
             if (len == 1) {
-                require_true(shared_got[static_cast<size_t>(i)].cand_mask.has_value() ==
+                require_true(got_candidates.cand_mask.has_value() ==
                                  shared_ref[static_cast<size_t>(i)].cand_mask.has_value(),
                              label + " single cand_mask presence");
                 if (shared_ref[static_cast<size_t>(i)].cand_mask) {
-                    require_same(*shared_got[static_cast<size_t>(i)].cand_mask,
+                    require_same(*got_candidates.cand_mask,
                                  *shared_ref[static_cast<size_t>(i)].cand_mask,
                                  label + " single cand_mask");
                 }
             } else if (is_cand_src) {
-                require_true(shared_got[static_cast<size_t>(i)].cand_by_row.size() == static_cast<size_t>(len),
+                require_true(got_candidates.cand_by_row.size() == static_cast<size_t>(len),
                              label + " multi cand_by_row size");
                 for (int r = 0; r < len; ++r) {
-                    require_same(shared_got[static_cast<size_t>(i)].cand_by_row[static_cast<size_t>(r)],
+                    require_same(got_candidates.cand_by_row[static_cast<size_t>(r)],
                                  shared_ref[static_cast<size_t>(i)].cand_by_row[static_cast<size_t>(r)],
                                  label + " multi cand_by_row");
                 }
@@ -1725,25 +1760,73 @@ void bench_cohort() {
                 width, ms, mc, mc - ms, ((mc - ms) / ms) * 100.0);
 }
 
+struct EnvGuard {
+    const char* name;
+    std::optional<std::string> prev;
+    explicit EnvGuard(const char* n, const char* val) : name(n) {
+        if (const char* cur = std::getenv(n)) prev = std::string(cur);
+        if (val) setenv(n, val, 1);
+        else unsetenv(n);
+    }
+    ~EnvGuard() {
+        if (prev) setenv(name, prev->c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
+void test_prefill_rank_capture() {
+    constexpr int first = 128 * 1024;
+    constexpr int k = 2048;
+    constexpr int tail_size = 37;
+    constexpr auto capture_env = "VESPERFORGE_DSV41_INDEXER_TOPK_CAPTURE";
+    const EnvGuard vec4("VESPERFORGE_DSV41_INDEXER_TOPK_VEC4", nullptr);
+    const auto compare = [&](const Array& ranks, const Array* tail, const std::string& label) {
+        for (bool block_mask : {false, true}) {
+            const auto select = [&](const char* capture) {
+                const EnvGuard route(capture_env, capture);
+                return select_indexer_ranks(ranks, tail, k, block_mask);
+            };
+            const auto want = select("0");
+            const auto got = select(nullptr);
+            require_same(got[0], want[0], label + (block_mask ? " block IDs" : " token IDs"));
+            if (block_mask) require_same(got[1], want[1], label + " mask");
+        }
+    };
+
+    // Scatter both cutoff and better keys so selection must restore column order.
+    // The tail contributes one cutoff key to the exact capture capacity.
+    for (int offset : {1, 2}) {
+        for (int candidates : {4096, 4097}) {
+            for (bool split : {false, true}) {
+                std::vector<uint16_t> keys(first + offset, 0x9000u);
+                for (int i = 0; i < candidates - int(split); ++i) {
+                    const int col = (i * 37 + 509) % first;
+                    keys[offset + col] = i < k - 2 ? 0x7fffu : 0x8001u;
+                }
+                const Array flat(keys.begin(), {first + offset}, mx::uint16);
+                const Array ranks = mx::reshape(mx::slice(flat, {offset}, {offset + first}), {1, first});
+                std::vector<uint16_t> tail_keys(tail_size, 0x9000u);
+                tail_keys.back() = 0x8001u;
+                const Array tail(tail_keys.begin(), {1, tail_size}, mx::uint16);
+                compare(ranks, split ? &tail : nullptr,
+                        "rank capture candidates=" + std::to_string(candidates) +
+                        " offset bytes=" + std::to_string(2 * offset) + " tail=" + std::to_string(split));
+            }
+        }
+    }
+    for (uint16_t key : {0x0000u, 0x8000u, 0xffffu}) {
+        const Array ranks = mx::full({1, first}, key, mx::uint16);
+        const Array tail = mx::full({1, tail_size}, key, mx::uint16);
+        compare(ranks, &tail, "rank capture all equal key=" + std::to_string(key));
+    }
+    std::puts("[indexer nax] rank capture capacity, split tails, offsets and equal-key fallback match at 0 ULP");
+}
+
 // Strict 0-ULP regression for wide M32_BK128 NAX scoring and packed_ushort4 rank histogram selection.
 void test_prefill_m32_and_vec4_parity() {
     auto cfg = Config::production_40();
     cfg.index_topk = 512;
     cfg.candidate_topk_blocks = 128;
-
-    struct EnvGuard {
-        const char* name;
-        std::optional<std::string> prev;
-        explicit EnvGuard(const char* n, const char* val) : name(n) {
-            if (const char* cur = std::getenv(n)) prev = std::string(cur);
-            if (val) setenv(n, val, 1);
-            else unsetenv(n);
-        }
-        ~EnvGuard() {
-            if (prev) setenv(name, prev->c_str(), 1);
-            else unsetenv(name);
-        }
-    };
 
     const auto check_case = [&](int rows, int vis, int ratio, bool store_blocks, bool uses_cands,
                                 bool inject_special_iw, uint32_t seed) {
@@ -1916,6 +1999,7 @@ int main(int argc, char** argv) {
         }
         test_prefill_rank_selection();
         test_prefill_m32_and_vec4_parity();
+        test_prefill_rank_capture();
         if (ranks_only) return 0;
         test_split_order();
         test_fused_candidate_block_selection();

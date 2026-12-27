@@ -3312,6 +3312,33 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                 constexpr uint copies = 4;
                 threadgroup atomic_uint histogram[copies][bins];
                 threadgroup uint cutoff_byte, remaining;
+                constexpr uint capture_capacity = CAPTURE ? 4096u : 1u;
+                static_assert(capture_capacity * (sizeof(uint) + sizeof(ushort)) +
+                              copies * bins * sizeof(atomic_uint) +
+                              (TG / simd_width + 3u) * sizeof(uint) + sizeof(atomic_uint) <= 32768u);
+                threadgroup uint captured_col[capture_capacity];
+                threadgroup ushort captured_key[capture_capacity];
+                threadgroup uint high_count;
+                threadgroup atomic_uint captured_count;
+                if constexpr (CAPTURE) {
+                    if (tid == 0u) {
+                        atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
+                    }
+                }
+                uint candidates = 0;
+                const auto reserve = [&](uint count) {
+                    const uint before = simd_prefix_exclusive_sum(count);
+                    const uint total = simd_sum(count);
+                    uint offset = 0;
+                    if (lane == 0u) {
+                        offset = atomic_fetch_add_explicit(&captured_count, total, memory_order_relaxed);
+                    }
+                    return simd_broadcast_first(offset) + before;
+                };
+                const auto capture = [&](uint slot, uint col, ushort key) {
+                    captured_col[slot] = col;
+                    captured_key[slot] = key;
+                };
                 uint cutoff = 0, need = topk;
                 const uint vec_count = first >> 2;
                 const device packed_ushort4* ranks4 = reinterpret_cast<const device packed_ushort4*>(ranks + row_base);
@@ -3345,8 +3372,22 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                                     atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
                                 }
                             }
-                        } else if (in_bounds) {
-                            const ushort4 v = ushort4(ranks4[vidx]);
+                        } else {
+                            const ushort4 v = in_bounds ? ushort4(ranks4[vidx]) : ushort4(0);
+                            if constexpr (CAPTURE) {
+                                if (candidates <= capture_capacity) {
+                                    const bool4 take = in_bounds ? (uint4(v) & mask) <= cutoff : bool4(false);
+                                    if (simd_any(any(take))) {
+                                        uint slot = reserve(uint(take.x) + uint(take.y) + uint(take.z) + uint(take.w));
+                                        const uint col = vidx << 2;
+                                        if (take.x) capture(slot++, col, v.x);
+                                        if (take.y) capture(slot++, col + 1u, v.y);
+                                        if (take.z) capture(slot++, col + 2u, v.z);
+                                        if (take.w) capture(slot, col + 3u, v.w);
+                                    }
+                                }
+                            }
+                            if (!in_bounds) continue;
                             if ((uint(v.x) & mask) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][uint(v.x) & 255u], 1u, memory_order_relaxed);
                             if ((uint(v.y) & mask) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][uint(v.y) & 255u], 1u, memory_order_relaxed);
                             if ((uint(v.z) & mask) == cutoff) atomic_fetch_add_explicit(&histogram[sg % copies][uint(v.z) & 255u], 1u, memory_order_relaxed);
@@ -3354,9 +3395,19 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                         }
                     }
                     if constexpr (HAS_TAIL) {
-                        for (uint pos = first + tid; pos < size; pos += TG) {
-                            const uint key = rank(split_ranks[tail_base + pos - first]);
-                            if ((key & mask) == cutoff) {
+                        for (uint base = first; base < size; base += TG) {
+                            const uint pos = base + tid;
+                            const uint key = pos < size ? rank(split_ranks[tail_base + pos - first]) : 0u;
+                            if constexpr (CAPTURE) {
+                                if (shift == 0 && candidates <= capture_capacity) {
+                                    const bool take = pos < size && (key & mask) <= cutoff;
+                                    if (simd_any(take)) {
+                                        const uint slot = reserve(uint(take));
+                                        if (take) capture(slot, pos, ushort(key));
+                                    }
+                                }
+                            }
+                            if (pos < size && (key & mask) == cutoff) {
                                 atomic_fetch_add_explicit(&histogram[sg % copies][(key >> uint(shift)) & 255u], 1u,
                                                           memory_order_relaxed);
                             }
@@ -3381,6 +3432,9 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                                 if (need <= before + counts[j]) {
                                     cutoff_byte = lane * 8u + j;
                                     remaining = need - before;
+                                    if constexpr (CAPTURE) {
+                                        if (shift == 8) high_count = before + counts[j];
+                                    }
                                     break;
                                 }
                                 before += counts[j];
@@ -3390,6 +3444,9 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     cutoff |= cutoff_byte << uint(shift);
                     need = remaining;
+                    if constexpr (CAPTURE) {
+                        if (shift == 8) candidates = high_count;
+                    }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
 
@@ -3408,6 +3465,50 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     return result;
                 };
+
+                if constexpr (CAPTURE) {
+                    if (candidates <= capture_capacity) {
+                        // Sort columns once. The column prefix then breaks ties at the cutoff.
+                        const uint padded = candidates == 1u ? 1u : 1u << (32u - clz(candidates - 1u));
+                        for (uint i = tid + candidates; i < padded; i += TG) {
+                            capture(i, ~0u, 0);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        for (uint width = 2; width <= padded; width <<= 1) {
+                            for (uint gap = width >> 1; gap != 0; gap >>= 1) {
+                                for (uint pair = tid; pair < padded / 2u; pair += TG) {
+                                    const uint left = 2u * pair - (pair & (gap - 1u));
+                                    const uint right = left + gap;
+                                    const uint a = captured_col[left], b = captured_col[right];
+                                    if ((a > b) == ((left & width) == 0u)) {
+                                        const ushort a_key = captured_key[left], b_key = captured_key[right];
+                                        capture(left, b, b_key);
+                                        capture(right, a, a_key);
+                                    }
+                                }
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                            }
+                        }
+                        // Pack both counts in one scan. Each sum fits in 16 bits.
+                        const uint span = (candidates + TG - 1u) / TG;
+                        const uint begin = tid * span, end = min(begin + span, candidates);
+                        uint counts = 0;
+                        for (uint i = begin; i < end; ++i) {
+                            const uint key = captured_key[i];
+                            counts += uint(key < cutoff) + (uint(key == cutoff) << 16);
+                        }
+                        const uint prefix = exclusive(counts);
+                        uint equal = prefix >> 16;
+                        uint slot = (prefix & 0xffffu) + min(need, equal);
+                        for (uint i = begin; i < end; ++i) {
+                            const ushort key = captured_key[i];
+                            if (uint(key) < cutoff || (uint(key) == cutoff && equal++ < need)) {
+                                emit(captured_col[i], key, slot++);
+                            }
+                        }
+                        return;
+                    }
+                }
 
                 constexpr uint num_sg = TG / simd_width;
                 const uint vec_span = (vec_count + num_sg - 1u) / num_sg;
@@ -3497,11 +3598,16 @@ inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* 
         types.push_back(mx::uint32);
     }
     const bool vec4 = indexer_topk_vec4_enabled() && (ranks.shape(1) & 3) == 0;
+    // VESPERFORGE_DSV41_INDEXER_TOPK_CAPTURE=0 selects the four-pass vector kernel.
+    const auto* capture = std::getenv("VESPERFORGE_DSV41_INDEXER_TOPK_CAPTURE");
+    const bool capture_enabled = vec4 && size >= 128 * 1024 &&
+                                 !(capture && std::string_view(capture) == "0");
     return (block_mask ? blocks : tokens)(
         {ranks, split_ranks ? *split_ranks : ranks, Array({ranks.shape(1), tail, words, k}, {4}, mx::int32)},
         shapes, types,
         {indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
-        {{"TG", indexer_select_threads}, {"HAS_TAIL", tail != 0}, {"COALESCED_OUTPUT", true}, {"VEC4", vec4}},
+        {{"TG", indexer_select_threads}, {"HAS_TAIL", tail != 0}, {"COALESCED_OUTPUT", true}, {"VEC4", vec4},
+         {"CAPTURE", capture_enabled}},
         block_mask ? std::optional<float>{0.0f} : std::nullopt, false, {});
 }
 
