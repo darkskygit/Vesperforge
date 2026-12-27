@@ -617,7 +617,7 @@ inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
         if (rows > 256) return false;
         if (bits == 5 && group == 32) return true;
         if (bits == 5 && group == 64) return true;
-        if (bits == 5 && group == 128 && rows <= 128) return true;
+        if (bits == 5 && group == 128) return true;
         if (bits == 3 && group == 32 && rows >= 129) return true;
         if (bits == 3 && group == 64) return true;
         if (bits == 3 && group == 128) return true;
