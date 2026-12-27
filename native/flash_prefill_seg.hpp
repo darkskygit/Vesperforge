@@ -215,7 +215,7 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
     constexpr auto sd = TilesForPair{gp::sb64, gp::db32};
     const int bits = pair.gu_bits;
     const int down_bits = pair.down_bits;
-    if (bits == 5 && down_bits == 6 && rows <= 1024 && pair.group == pair.down_group &&
+    if (bits == 5 && down_bits == 6 && rows <= (qwen ? 1024 : 1536) && pair.group == pair.down_group &&
         (pair.group == 32 || pair.group == 64 || pair.group == 128)) {
         return ss;
     }
@@ -299,8 +299,9 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         const auto column = std::countr_zero(static_cast<unsigned>(rows)) - 7;
         return (qwen ? mixed_qwen : mixed_flash)[bits - 2][column];
     }
-    const bool wide_short = qwen ? rows <= 1024 && (measured_rows || rows >= 384) : rows <= 1536;
-    if (((bits == 5 || bits == 6) && wide_short) || (bits == 5 && (qwen ? rows <= 256 : rows == 2048))) {
+    const bool wide_five = qwen ? rows <= 1024 && (rows <= 256 || rows >= 384) : rows <= 2048;
+    const bool wide_six = rows <= (qwen ? 1024 : 1536);
+    if ((bits == 5 && wide_five) || (bits == 6 && wide_six)) {
         return ss;
     }
     if (rows > 4096 && (bits == 2 || bits == 3)) {

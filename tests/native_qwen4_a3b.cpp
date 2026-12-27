@@ -550,14 +550,24 @@ void prefill_seg_remaining(const Geo& g) {
         BankRange{32, 2, 2, 205, 511},
         BankRange{32, 2, 2, 512, 767},
     };
-    const auto in_new_band = [&](int group, int gate, int down, int rows) {
-        return std::ranges::any_of(new_bands, [&](const BankRange& range) {
+    const auto wider_bands = g.a3b ? std::vector<BankRange>{
+        BankRange{64, 6, 6, 129, 255},
+        BankRange{64, 6, 6, 257, 383},
+    } : std::vector<BankRange>{
+        BankRange{64, 5, 5, 1537, 2047},
+        BankRange{32, 5, 6, 1025, 1536},
+        BankRange{64, 5, 6, 1025, 1536},
+        BankRange{128, 5, 6, 1025, 1536},
+    };
+    const auto in_band = [](const auto& bands, int group, int gate, int down, int rows) {
+        return std::ranges::any_of(bands, [&](const BankRange& range) {
             return group == range.group && gate == range.gate && down == range.down &&
                    rows >= range.first && rows <= range.last;
         });
     };
 
-    // Fingerprint every measured row from the previous selector, including its tile parameters.
+    // Compare all previously measured routes, including every tile parameter.
+    std::printf("== Segmented prefill dispatch (E %d)\n", g.experts);
     constexpr std::array widths{2, 3, 4, 5, 6, 8};
     uint64_t fingerprint = 14695981039346656037ULL;
     int anchors = 0;
@@ -569,7 +579,7 @@ void prefill_seg_remaining(const Geo& g) {
             for (const int down : widths) {
                 const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
                 for (int rows = first; rows <= 8192; ++rows) {
-                    if (in_new_band(group, gate, down, rows)) {
+                    if (in_band(wider_bands, group, gate, down, rows)) {
                         continue;
                     }
                     const auto plan = seg::measured_tiles(rows, rows * g.top_k, g.experts, pair);
@@ -589,9 +599,10 @@ void prefill_seg_remaining(const Geo& g) {
             }
         }
     }
-    CHECK(anchors == (g.a3b ? 152234 : 164173) &&
-          fingerprint == (g.a3b ? 0x288a3b9d2d1f20cdULL : 0x720d99cb95b98f04ULL),
+    CHECK(anchors == (g.a3b ? 161837 : 169141) &&
+          fingerprint == (g.a3b ? 0x397b577e612d4f00ULL : 0x5432ae10165aae5cULL),
           "seg E %d changed prior measured dispatch", g.experts);
+    std::printf("seg E %d prior anchors %d fingerprint %016" PRIx64 "\n", g.experts, anchors, fingerprint);
 
     struct RejectedRow {
         int group, gate, down, rows;
@@ -633,6 +644,104 @@ void prefill_seg_remaining(const Geo& g) {
         RejectedRow{32, 4, 6, 6144},
     };
     for (const auto [group, gate, down, rows] : rejected) {
+        if (in_band(wider_bands, group, gate, down, rows)) {
+            continue;
+        }
+        const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
+        CHECK(!seg::measured_tiles(rows, rows * g.top_k, g.experts, pair),
+              "seg E %d g%d %d+%d selected rejected row %d", g.experts, group, gate, down, rows);
+    }
+
+    const auto wider_rejected = g.a3b ? std::vector<RejectedRow>{
+        RejectedRow{64, 6, 6, 1536},
+        RejectedRow{64, 6, 6, 2048},
+        RejectedRow{64, 6, 6, 3072},
+        RejectedRow{64, 6, 6, 3584},
+        RejectedRow{64, 6, 6, 4097},
+        RejectedRow{64, 6, 6, 8192},
+        RejectedRow{64, 5, 5, 320},
+        RejectedRow{64, 5, 5, 1280},
+        RejectedRow{64, 5, 5, 1792},
+        RejectedRow{64, 5, 5, 2560},
+        RejectedRow{64, 5, 5, 4096},
+        RejectedRow{64, 5, 5, 6144},
+        RejectedRow{64, 5, 5, 8192},
+        RejectedRow{64, 4, 6, 1536},
+        RejectedRow{64, 4, 6, 1792},
+        RejectedRow{64, 4, 6, 3072},
+        RejectedRow{64, 4, 6, 4096},
+        RejectedRow{64, 4, 6, 6144},
+        RejectedRow{64, 4, 6, 6145},
+        RejectedRow{32, 5, 6, 1280},
+        RejectedRow{32, 5, 6, 2048},
+        RejectedRow{32, 5, 6, 2049},
+        RejectedRow{32, 5, 6, 4096},
+        RejectedRow{32, 5, 6, 4097},
+        RejectedRow{32, 5, 6, 6145},
+        RejectedRow{64, 5, 6, 1536},
+        RejectedRow{64, 5, 6, 2048},
+        RejectedRow{64, 5, 6, 2049},
+        RejectedRow{64, 5, 6, 4096},
+        RejectedRow{64, 5, 6, 5120},
+        RejectedRow{64, 5, 6, 8192},
+        RejectedRow{128, 5, 6, 1280},
+        RejectedRow{128, 5, 6, 1792},
+        RejectedRow{128, 5, 6, 2049},
+        RejectedRow{128, 5, 6, 3584},
+        RejectedRow{128, 5, 6, 4097},
+        RejectedRow{128, 5, 6, 7168},
+        RejectedRow{128, 4, 6, 1025},
+        RejectedRow{128, 4, 6, 1537},
+        RejectedRow{128, 4, 6, 3072},
+        RejectedRow{128, 4, 6, 3584},
+        RejectedRow{128, 4, 6, 4097},
+        RejectedRow{128, 4, 6, 7168},
+        RejectedRow{32, 4, 4, 1536},
+        RejectedRow{32, 4, 4, 1537},
+        RejectedRow{32, 4, 4, 2049},
+        RejectedRow{32, 4, 4, 3584},
+        RejectedRow{32, 4, 4, 5120},
+        RejectedRow{32, 4, 4, 6145},
+    } : std::vector<RejectedRow>{
+        RejectedRow{64, 6, 6, 2048},
+        RejectedRow{64, 6, 6, 2560},
+        RejectedRow{64, 6, 6, 3073},
+        RejectedRow{64, 6, 6, 6144},
+        RejectedRow{64, 6, 6, 7168},
+        RejectedRow{64, 5, 5, 2560},
+        RejectedRow{64, 5, 5, 3073},
+        RejectedRow{64, 5, 5, 4097},
+        RejectedRow{64, 5, 5, 8192},
+        RejectedRow{64, 4, 6, 3072},
+        RejectedRow{64, 4, 6, 3073},
+        RejectedRow{64, 4, 6, 5120},
+        RejectedRow{64, 4, 6, 6145},
+        RejectedRow{32, 5, 6, 2048},
+        RejectedRow{32, 5, 6, 3072},
+        RejectedRow{32, 5, 6, 3073},
+        RejectedRow{32, 5, 6, 5120},
+        RejectedRow{32, 5, 6, 8192},
+        RejectedRow{64, 5, 6, 2048},
+        RejectedRow{64, 5, 6, 3072},
+        RejectedRow{64, 5, 6, 3073},
+        RejectedRow{64, 5, 6, 4097},
+        RejectedRow{64, 5, 6, 7168},
+        RejectedRow{128, 5, 6, 2048},
+        RejectedRow{128, 5, 6, 2560},
+        RejectedRow{128, 5, 6, 3073},
+        RejectedRow{128, 5, 6, 6144},
+        RejectedRow{128, 5, 6, 8192},
+        RejectedRow{128, 4, 6, 512},
+        RejectedRow{128, 4, 6, 2560},
+        RejectedRow{128, 4, 6, 3073},
+        RejectedRow{128, 4, 6, 6144},
+        RejectedRow{128, 4, 6, 8192},
+        RejectedRow{32, 4, 4, 2048},
+        RejectedRow{32, 4, 4, 2049},
+        RejectedRow{32, 4, 4, 3073},
+    };
+
+    for (const auto [group, gate, down, rows] : wider_rejected) {
         const seg::Pair pair{{}, {}, g.hidden, g.inner, group, group, gate, down};
         CHECK(!seg::measured_tiles(rows, rows * g.top_k, g.experts, pair),
               "seg E %d g%d %d+%d selected rejected row %d", g.experts, group, gate, down, rows);
@@ -642,6 +751,7 @@ void prefill_seg_remaining(const Geo& g) {
     cases.insert(cases.end(), added.begin(), added.end());
     cases.insert(cases.end(), mixed_group_bands.begin(), mixed_group_bands.end());
     cases.insert(cases.end(), new_bands.begin(), new_bands.end());
+    cases.insert(cases.end(), wider_bands.begin(), wider_bands.end());
     const std::vector<uint32_t> signs(g.inner / 32, 0x91538db7u);
     const vf::oqh::Mask rotation{
         Array(signs.data(), {g.inner / 32}, mx::uint32), 128, g.inner, signs};
@@ -658,8 +768,12 @@ void prefill_seg_remaining(const Geo& g) {
             continuous &= shared(select(rows));
         }
         CHECK(continuous, "seg E %d g%d %d+%d changed row range", g.experts, group, gate, down);
-        const bool newly_measured = in_new_band(group, gate, down, lo);
-        if (!newly_measured && !in_new_band(group, gate, down, hi + 1)) {
+        const auto in_extension = [&](int rows) {
+            return in_band(new_bands, group, gate, down, rows) ||
+                   in_band(wider_bands, group, gate, down, rows);
+        };
+        const bool newly_measured = in_extension(lo);
+        if (!newly_measured && !in_extension(hi + 1)) {
             CHECK(!select(hi + 1), "seg E %d g%d %d+%d took rows above its range", g.experts, group, gate, down);
         }
         const bool long_low = group == 64 && gate == down && gate < 4 && lo == 4097;
@@ -668,7 +782,7 @@ void prefill_seg_remaining(const Geo& g) {
             const auto tile = (g.a3b == (gate == 2)) ? gp::sb64 : gp::db32;
             CHECK(old && old->gate == tile && old->down == tile,
                   "seg E %d Q%d changed the 4096-row anchor", g.experts, gate);
-        } else if (!newly_measured && !in_new_band(group, gate, down, lo - 1) && (group != 32 || gate < 4)) {
+        } else if (!newly_measured && !in_extension(lo - 1) && (group != 32 || gate < 4)) {
             CHECK(!select(lo - 1), "seg E %d g%d %d+%d took rows below its range", g.experts, group, gate, down);
         }
 
