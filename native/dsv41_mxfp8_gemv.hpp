@@ -33,11 +33,18 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Keep the stock single-row route. Small projections share weights across up to
-// eight rows before the single-SIMD kernel's register pressure outweighs reuse.
+// Keep the stock single-row route and only extend the narrow indexer projections
+// at measured widths.
 inline bool shape_qualified(int lanes, int k, int n) {
     if (lanes < 2 || n < 32 || (k % 256) != 0) return false;
-    return n < 512 ? lanes <= 8 && k >= 512 : lanes <= 128 && k >= 1024;
+    if (n >= 512) return lanes <= 128 && k >= 1024;
+    if (k < 512) return false;
+    if (lanes <= 8) return true;
+    if (k == 512 && n == 128) {
+        return lanes == 10 || (lanes >= 21 && lanes <= 24) || lanes == 35 || lanes == 37 ||
+               lanes == 42 || lanes == 44 || lanes == 45 || lanes == 49 || (lanes >= 51 && lanes <= 55);
+    }
+    return k == 5120 && n == 32 && lanes == 10;
 }
 
 inline bool supports(const Array& x, const Array& w, const Array& scales,
