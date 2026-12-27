@@ -3124,6 +3124,219 @@ void test_draft_batch_fused_norms_mechanical() {
     std::printf("PASS draft_batch fused norms mechanical (4-byte views, qNaN/Inf, 0-ULP)\n");
 }
 
+void test_mla_decode_sdpa_fast_mechanical() {
+    namespace sdpa = vf::glm_mla_decode_sdpa;
+
+    auto offset_bf16 = [](const Array& src, int pad_elems) {
+        const int n = static_cast<int>(src.size());
+        auto flat = mx::concatenate({mx::zeros({pad_elems}, mx::bfloat16), mx::reshape(src, {n})}, 0);
+        mx::eval(flat);
+        auto view = mx::reshape(mx::slice(flat, {pad_elems}, {n + pad_elems}), src.shape());
+        mx::eval(view);
+        check(view.flags().row_contiguous && view.offset() == static_cast<int64_t>(pad_elems * 2),
+              "expected row_contiguous BF16 view with byte offset " + std::to_string(pad_elems * 2));
+        return view;
+    };
+
+    // (a) Prewarm launches() / launches_batch() return true and preserve counts.
+    {
+        unsetenv("VESPERFORGE_GLM_MLA_DECODE_FAST");
+        const auto saved = sdpa::counts;
+        check(sdpa::launches(), "sdpa::launches() must succeed on GPU");
+        check(sdpa::launches_batch(), "sdpa::launches_batch() must succeed on GPU");
+        check(sdpa::counts.calls == saved.calls && sdpa::counts.rows == saved.rows &&
+              sdpa::counts.stock_calls == saved.stock_calls &&
+              sdpa::counts.batch_calls == saved.batch_calls &&
+              sdpa::counts.batch_rows == saved.batch_rows &&
+              sdpa::counts.batch_stock_calls == saved.batch_stock_calls,
+              "sdpa::launches / launches_batch must not pollute counts");
+    }
+
+    // (b) Aligned (0B) and unaligned (+2B / +4B) latent slices, odd/even keys,
+    //     negative/OOB ids, all-masked row, and VESPERFORGE_GLM_MLA_DECODE_FAST=0 parity.
+    {
+        constexpr int total = 128;
+        auto base_lat = random_bf16({total, sdpa::width}, 9801, 0.25f);
+        auto lat2 = offset_bf16(base_lat, 1);  // +2B
+        auto lat4 = offset_bf16(base_lat, 2);  // +4B
+        mx::eval(base_lat, lat2, lat4);
+
+        for (int keys : {64, 67}) {
+            std::vector<int32_t> id_data(4 * keys);
+            for (int k = 0; k < keys; ++k) {
+                // Row 0: mix of valid, negative, OOB (covers both-valid, single-valid, both-masked)
+                id_data[0 * keys + k] = (k % 7 == 0) ? -1 : (k % 11 == 0) ? (total + 5) : (k % total);
+                // Row 1: all-masked (negative + OOB)
+                id_data[1 * keys + k] = (k & 1) ? -3 : (total + 9);
+                // Row 2: valid keys with odd tail
+                id_data[2 * keys + k] = (k * 3 + 1) % total;
+                // Row 3: valid keys
+                id_data[3 * keys + k] = (k * 5 + 2) % total;
+            }
+            Array ids(id_data.data(), {4, keys}, mx::int32);
+            auto q = random_bf16({4, sdpa::heads, sdpa::width}, 9810 + keys, 0.25f);
+            mx::eval(ids, q);
+
+            for (const auto& [tag, lat] : std::array<std::pair<const char*, Array>, 3>{
+                     {{"aligned0", base_lat}, {"offset2B", lat2}, {"offset4B", lat4}}}) {
+                setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+                auto ref_s = sdpa::attention(q, lat, ids);
+                mx::eval(ref_s);
+                setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "1", 1);
+                auto fast_s = sdpa::attention(q, lat, ids);
+                mx::eval(fast_s);
+                compare_bits(fast_s, ref_s, std::string("single ") + tag + " keys=" + std::to_string(keys));
+            }
+
+            // Batch W=4 rpl=1 with mixed aligned / +2B / +4B latents
+            std::array<const Array*, 4> lptrs4{&base_lat, &lat2, &lat4, &lat2};
+            setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+            auto ref_b = sdpa::attention_batch(q, lptrs4, ids, 1);
+            mx::eval(ref_b);
+            setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "1", 1);
+            auto fast_b = sdpa::attention_batch(q, lptrs4, ids, 1);
+            mx::eval(fast_b);
+            compare_bits(fast_b, ref_b, "batch W4 mixed-offset keys=" + std::to_string(keys));
+
+            // Batch W=2 rpl=2 with +2B and +4B latents
+            std::array<const Array*, 2> lptrs2{&lat2, &lat4};
+            setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+            auto ref_b2 = sdpa::attention_batch(q, lptrs2, ids, 2);
+            mx::eval(ref_b2);
+            setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "1", 1);
+            auto fast_b2 = sdpa::attention_batch(q, lptrs2, ids, 2);
+            mx::eval(fast_b2);
+            compare_bits(fast_b2, ref_b2, "batch W2 rpl2 offset2B/4B keys=" + std::to_string(keys));
+        }
+        unsetenv("VESPERFORGE_GLM_MLA_DECODE_FAST");
+    }
+
+    // (c) qNaN / +/-Inf / -0.0 / subnormal row isolation (single & batch).
+    {
+        constexpr int total = 64;
+        constexpr int keys = 65;
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        const float subnormal = [] {
+            const uint32_t bits = 0x00400000u;  // BF16 subnormal (2^-127)
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(f));
+            return f;
+        }();
+        auto q_sub = mx::concatenate({
+            mx::full({1, sdpa::heads, sdpa::width / 2}, -0.0f, mx::bfloat16),
+            mx::full({1, sdpa::heads, sdpa::width / 2}, subnormal, mx::bfloat16),
+        }, 2);
+        auto q = mx::concatenate({
+            mx::full({1, sdpa::heads, sdpa::width}, nan, mx::bfloat16),
+            mx::concatenate({
+                mx::full({1, sdpa::heads, sdpa::width / 2}, inf, mx::bfloat16),
+                mx::full({1, sdpa::heads, sdpa::width / 2}, -inf, mx::bfloat16),
+            }, 2),
+            q_sub,
+            random_bf16({1, sdpa::heads, sdpa::width}, 9850, 0.25f),
+        }, 0);
+        auto lat_sub_row = mx::concatenate({
+            mx::full({1, sdpa::width / 2}, -0.0f, mx::bfloat16),
+            mx::full({1, sdpa::width / 2}, subnormal, mx::bfloat16),
+        }, 1);
+        auto lat = mx::concatenate({
+            lat_sub_row,
+            random_bf16({total - 1, sdpa::width}, 9851, 0.25f),
+        }, 0);
+        std::vector<int32_t> id_data(4 * keys);
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < keys; ++k) {
+                id_data[r * keys + k] = (r == 2 && (k & 1) == 0) ? 0 : (k % total);
+            }
+        }
+        Array ids(id_data.data(), {4, keys}, mx::int32);
+        mx::eval(q, lat, ids);
+
+        setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+        auto ref_s = sdpa::attention(q, lat, ids);
+        mx::eval(ref_s);
+        setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "1", 1);
+        auto fast_s = sdpa::attention(q, lat, ids);
+        mx::eval(fast_s);
+        for (int r : {2, 3}) {
+            auto r_fast = mx::slice(fast_s, {r, 0, 0}, {r + 1, sdpa::heads, sdpa::width});
+            auto r_ref = mx::slice(ref_s, {r, 0, 0}, {r + 1, sdpa::heads, sdpa::width});
+            compare_bits(r_fast, r_ref, "single nonfinite isolation row=" + std::to_string(r));
+            auto all_fin = mx::all(mx::isfinite(mx::astype(r_fast, mx::float32)));
+            mx::eval(all_fin);
+            check(all_fin.item<bool>(), "single healthy/subnormal row must stay finite");
+        }
+
+        std::array<const Array*, 4> lptrs4{&lat, &lat, &lat, &lat};
+        setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+        auto ref_b = sdpa::attention_batch(q, lptrs4, ids, 1);
+        mx::eval(ref_b);
+        setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "1", 1);
+        auto fast_b = sdpa::attention_batch(q, lptrs4, ids, 1);
+        mx::eval(fast_b);
+        for (int r : {2, 3}) {
+            auto r_fast = mx::slice(fast_b, {r, 0, 0}, {r + 1, sdpa::heads, sdpa::width});
+            auto r_ref = mx::slice(ref_b, {r, 0, 0}, {r + 1, sdpa::heads, sdpa::width});
+            compare_bits(r_fast, r_ref, "batch nonfinite isolation row=" + std::to_string(r));
+            auto all_fin = mx::all(mx::isfinite(mx::astype(r_fast, mx::float32)));
+            mx::eval(all_fin);
+            check(all_fin.item<bool>(), "batch healthy/subnormal row must stay finite");
+        }
+        unsetenv("VESPERFORGE_GLM_MLA_DECODE_FAST");
+    }
+
+    // (d) Small ids (ids.size() < 8, L_sel in {1, 4, 7} single and 2x3 batch) hit the fast path
+    //     at 0-ULP vs FAST=0 because row_ids binds natively in constant/device address space.
+    {
+        auto q1 = random_bf16({1, sdpa::heads, sdpa::width}, 9860, 0.25f);
+        auto lat = random_bf16({16, sdpa::width}, 9861, 0.25f);
+        mx::eval(q1, lat);
+        for (int lsel : {1, 4, 7}) {
+            std::vector<int32_t> small_data(static_cast<size_t>(lsel));
+            for (int k = 0; k < lsel; ++k) {
+                small_data[static_cast<size_t>(k)] = (k == 2) ? -1 : (k * 2);
+            }
+            Array ids_s(small_data.data(), {1, lsel}, mx::int32);
+            mx::eval(ids_s);
+            check(sdpa::supports(q1, lat, ids_s),
+                  "supports() must accept ids.size() < 8 (L_sel=" + std::to_string(lsel) + ")");
+            setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+            auto ref = sdpa::run(q1, lat, ids_s);
+            mx::eval(ref);
+            unsetenv("VESPERFORGE_GLM_MLA_DECODE_FAST");
+            const auto before = sdpa::counts;
+            auto out = sdpa::run(q1, lat, ids_s);
+            mx::eval(out);
+            check(sdpa::counts.calls == before.calls + 1 &&
+                  sdpa::counts.stock_calls == before.stock_calls,
+                  "ids.size() < 8 must hit fast path (L_sel=" + std::to_string(lsel) + ")");
+            compare_bits(out, ref, "ids.size() < 8 single L_sel=" + std::to_string(lsel));
+        }
+
+        auto q2 = random_bf16({2, sdpa::heads, sdpa::width}, 9862, 0.25f);
+        std::array<int32_t, 6> small_b_data{0, 1, 2, 3, -1, 5};
+        Array ids23(small_b_data.data(), {2, 3}, mx::int32);
+        std::array<const Array*, 2> lptrs2{&lat, &lat};
+        mx::eval(q2, ids23);
+        check(sdpa::supports_batch(q2, lptrs2, ids23, 1),
+              "supports_batch() must accept ids.size() < 8");
+        setenv("VESPERFORGE_GLM_MLA_DECODE_FAST", "0", 1);
+        auto ref_b = sdpa::run_batch(q2, lptrs2, ids23, 1);
+        mx::eval(ref_b);
+        unsetenv("VESPERFORGE_GLM_MLA_DECODE_FAST");
+        const auto before_b = sdpa::counts;
+        auto out_b = sdpa::run_batch(q2, lptrs2, ids23, 1);
+        mx::eval(out_b);
+        check(sdpa::counts.batch_calls == before_b.batch_calls + 1 &&
+              sdpa::counts.batch_stock_calls == before_b.batch_stock_calls,
+              "batch ids.size() < 8 must hit fast path");
+        compare_bits(out_b, ref_b, "ids.size() < 8 batch 2x3");
+    }
+
+    std::printf("PASS mla_decode_sdpa_fast_mechanical (+2B/+4B, OOB/masked, qNaN/Inf/-0/subnormal, FAST=0, small-ids, prewarm)\n");
+}
+
 void bench_draft_batch_fused_norms() {
     Weights w;
     w.tensors.emplace(glm_mtp::prefix + "enorm.weight", random_bf16({glm::hidden}, 9701, 0.5f));
@@ -3262,6 +3475,7 @@ int main(int argc, char** argv) {
         test_router_and_hc_tiled_mechanical();
         test_append_pools_and_mixed_mla_mechanical();
         test_draft_batch_fused_norms_mechanical();
+        test_mla_decode_sdpa_fast_mechanical();
         if (argc == 2 && std::string_view(argv[1]) == "layers") {
             std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;

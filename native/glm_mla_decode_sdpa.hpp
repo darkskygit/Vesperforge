@@ -25,6 +25,8 @@
 //                                             1 forces it on, unset/auto: see enabled()
 //   VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA=0   per-lane decode SDPA instead of batched
 //                                             multi-lane kernel (A/B ablation)
+//   VESPERFORGE_GLM_MLA_DECODE_FAST=0         original 8B direct-load partials and
+//                                             1024-thread single reduce (A/B ablation)
 //   VESPERFORGE_GLM_VERIFY_MLA_DECODE_SDPA=1  check against an FP32 reference and
 //                                             record max |ours - stock| in counts
 
@@ -99,13 +101,18 @@ inline bool enabled(int count) {
 inline bool batch_enabled(int count) {
     return enabled(count) && env_switch("VESPERFORGE_GLM_BATCH_MLA_DECODE_SDPA", true);
 }
+inline bool fast_enabled() {
+    return env_switch("VESPERFORGE_GLM_MLA_DECODE_FAST", true);
+}
 inline bool verify() { return env_switch("VESPERFORGE_GLM_VERIFY_MLA_DECODE_SDPA", false); }
 
 inline bool supports(const Array& q, const Array& latent, const Array& ids) {
     return mx::default_device() == mx::Device::gpu && q.dtype() == mx::bfloat16 &&
         q.ndim() == 3 && q.shape(0) >= 1 && q.shape(1) == heads && q.shape(2) == width &&
+        q.size() >= 8 &&
         latent.dtype() == q.dtype() && latent.ndim() == 2 && latent.shape(0) >= 1 &&
-        latent.shape(1) == width && ids.dtype() == mx::int32 && ids.ndim() == 2 &&
+        latent.shape(1) == width && latent.size() >= 8 &&
+        ids.dtype() == mx::int32 && ids.ndim() == 2 &&
         ids.shape(0) == q.shape(0) && ids.shape(1) >= 1;
 }
 
@@ -115,7 +122,7 @@ inline bool supports_batch(const Array& q, std::span<const Array* const> latents
     if (mx::default_device() != mx::Device::gpu || lanes < 2 || lanes > 4 || rows_per_lane < 1 ||
         q.dtype() != mx::bfloat16 || q.ndim() != 3 ||
         q.shape(0) != static_cast<int>(lanes) * rows_per_lane ||
-        q.shape(1) != heads || q.shape(2) != width ||
+        q.shape(1) != heads || q.shape(2) != width || q.size() < 8 ||
         ids.dtype() != mx::int32 || ids.ndim() != 2 ||
         ids.shape(0) != q.shape(0) || ids.shape(1) < 1) {
         return false;
@@ -123,7 +130,7 @@ inline bool supports_batch(const Array& q, std::span<const Array* const> latents
     for (size_t l = 0; l < lanes; ++l) {
         const Array* latent = latents[l];
         if (!latent || latent->dtype() != q.dtype() || latent->ndim() != 2 ||
-            latent->shape(0) < 1 || latent->shape(1) != width) {
+            latent->shape(0) < 1 || latent->shape(1) != width || latent->size() < 8) {
             return false;
         }
     }
@@ -221,6 +228,173 @@ inline constexpr auto partials_source = R"metal(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 o[g * 4 + i] = o[g * 4 + i] * keep + a0 * float(k0[g][i]) + a1 * float(k1[g][i]);
+            }
+        }
+    }
+
+    const size_t partial = (size_t(row) * 64 + size_t(head)) * BLOCKS + size_t(block);
+    if (thread_index_in_simdgroup == 0) {
+        sums[partial] = sum_exp;
+        maxs[partial] = max_score;
+    }
+    device float* op = partials + partial * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        *(device packed_float4*)(op + g * 4) =
+            packed_float4(o[g * 4 + 0], o[g * 4 + 1], o[g * 4 + 2], o[g * 4 + 3]);
+    }
+)metal";
+
+inline constexpr auto partials_fast_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
+    constexpr int D = 512;
+    constexpr int EPT = D / 32;
+    const int row = int(threadgroup_position_in_grid.x);
+    const int head = int(thread_position_in_grid.y);
+    const int block = int(thread_position_in_grid.z);
+    const int col = int(thread_index_in_simdgroup) * EPT;
+    const int keys = int(ids_shape[1]);
+    const int total = int(latent_shape[0]);
+    const auto* row_ids = ids + size_t(row) * size_t(keys);
+    const bool aligned16 = (uintptr_t(latent) & 15ul) == 0ul;
+
+    float q[EPT];
+    const device T* qp = queries + (size_t(row) * 64 + size_t(head)) * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const PT4 qv = *(const device PT4*)(qp + g * 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[g * 4 + i] = 0.0625f * float(qv[i]);
+        }
+    }
+    float o[EPT] = {0};
+    float max_score = Limits<float>::finite_min;
+    float sum_exp = 0.f;
+
+    if (aligned16) {
+        for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+            const int next_slot = slot + BLOCKS;
+            const int id0 = row_ids[slot];
+            const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+            const bool use0 = id0 >= 0 && id0 < total;
+            const bool use1 = id1 >= 0 && id1 < total;
+            if (!use0 && !use1) {
+                continue;
+            }
+            const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+            const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+            const uint4 k0a = *(const device uint4*)(p0);
+            const uint4 k0b = *(const device uint4*)(p0 + 8);
+            const uint4 k1a = *(const device uint4*)(p1);
+            const uint4 k1b = *(const device uint4*)(p1 + 8);
+            float s0 = 0.f;
+            float s1 = 0.f;
+            {
+                const bfloat2 a0 = as_type<bfloat2>(k0a.x); const bfloat2 b0 = as_type<bfloat2>(k1a.x);
+                s0 += q[0] * float(a0.x); s1 += q[0] * float(b0.x);
+                s0 += q[1] * float(a0.y); s1 += q[1] * float(b0.y);
+                const bfloat2 a1 = as_type<bfloat2>(k0a.y); const bfloat2 b1 = as_type<bfloat2>(k1a.y);
+                s0 += q[2] * float(a1.x); s1 += q[2] * float(b1.x);
+                s0 += q[3] * float(a1.y); s1 += q[3] * float(b1.y);
+                const bfloat2 a2 = as_type<bfloat2>(k0a.z); const bfloat2 b2 = as_type<bfloat2>(k1a.z);
+                s0 += q[4] * float(a2.x); s1 += q[4] * float(b2.x);
+                s0 += q[5] * float(a2.y); s1 += q[5] * float(b2.y);
+                const bfloat2 a3 = as_type<bfloat2>(k0a.w); const bfloat2 b3 = as_type<bfloat2>(k1a.w);
+                s0 += q[6] * float(a3.x); s1 += q[6] * float(b3.x);
+                s0 += q[7] * float(a3.y); s1 += q[7] * float(b3.y);
+                const bfloat2 a4 = as_type<bfloat2>(k0b.x); const bfloat2 b4 = as_type<bfloat2>(k1b.x);
+                s0 += q[8] * float(a4.x); s1 += q[8] * float(b4.x);
+                s0 += q[9] * float(a4.y); s1 += q[9] * float(b4.y);
+                const bfloat2 a5 = as_type<bfloat2>(k0b.y); const bfloat2 b5 = as_type<bfloat2>(k1b.y);
+                s0 += q[10] * float(a5.x); s1 += q[10] * float(b5.x);
+                s0 += q[11] * float(a5.y); s1 += q[11] * float(b5.y);
+                const bfloat2 a6 = as_type<bfloat2>(k0b.z); const bfloat2 b6 = as_type<bfloat2>(k1b.z);
+                s0 += q[12] * float(a6.x); s1 += q[12] * float(b6.x);
+                s0 += q[13] * float(a6.y); s1 += q[13] * float(b6.y);
+                const bfloat2 a7 = as_type<bfloat2>(k0b.w); const bfloat2 b7 = as_type<bfloat2>(k1b.w);
+                s0 += q[14] * float(a7.x); s1 += q[14] * float(b7.x);
+                s0 += q[15] * float(a7.y); s1 += q[15] * float(b7.y);
+            }
+            s0 = simd_sum(s0);
+            s1 = simd_sum(s1);
+            const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+            const float keep = fast::exp(max_score - next);
+            const float a0w = use0 ? fast::exp(s0 - next) : 0.f;
+            const float a1w = use1 ? fast::exp(s1 - next) : 0.f;
+            max_score = next;
+            sum_exp = sum_exp * keep + a0w + a1w;
+            {
+                const bfloat2 a0 = as_type<bfloat2>(k0a.x); const bfloat2 b0 = as_type<bfloat2>(k1a.x);
+                o[0] = o[0] * keep + a0w * float(a0.x) + a1w * float(b0.x);
+                o[1] = o[1] * keep + a0w * float(a0.y) + a1w * float(b0.y);
+                const bfloat2 a1 = as_type<bfloat2>(k0a.y); const bfloat2 b1 = as_type<bfloat2>(k1a.y);
+                o[2] = o[2] * keep + a0w * float(a1.x) + a1w * float(b1.x);
+                o[3] = o[3] * keep + a0w * float(a1.y) + a1w * float(b1.y);
+                const bfloat2 a2 = as_type<bfloat2>(k0a.z); const bfloat2 b2 = as_type<bfloat2>(k1a.z);
+                o[4] = o[4] * keep + a0w * float(a2.x) + a1w * float(b2.x);
+                o[5] = o[5] * keep + a0w * float(a2.y) + a1w * float(b2.y);
+                const bfloat2 a3 = as_type<bfloat2>(k0a.w); const bfloat2 b3 = as_type<bfloat2>(k1a.w);
+                o[6] = o[6] * keep + a0w * float(a3.x) + a1w * float(b3.x);
+                o[7] = o[7] * keep + a0w * float(a3.y) + a1w * float(b3.y);
+                const bfloat2 a4 = as_type<bfloat2>(k0b.x); const bfloat2 b4 = as_type<bfloat2>(k1b.x);
+                o[8] = o[8] * keep + a0w * float(a4.x) + a1w * float(b4.x);
+                o[9] = o[9] * keep + a0w * float(a4.y) + a1w * float(b4.y);
+                const bfloat2 a5 = as_type<bfloat2>(k0b.y); const bfloat2 b5 = as_type<bfloat2>(k1b.y);
+                o[10] = o[10] * keep + a0w * float(a5.x) + a1w * float(b5.x);
+                o[11] = o[11] * keep + a0w * float(a5.y) + a1w * float(b5.y);
+                const bfloat2 a6 = as_type<bfloat2>(k0b.z); const bfloat2 b6 = as_type<bfloat2>(k1b.z);
+                o[12] = o[12] * keep + a0w * float(a6.x) + a1w * float(b6.x);
+                o[13] = o[13] * keep + a0w * float(a6.y) + a1w * float(b6.y);
+                const bfloat2 a7 = as_type<bfloat2>(k0b.w); const bfloat2 b7 = as_type<bfloat2>(k1b.w);
+                o[14] = o[14] * keep + a0w * float(a7.x) + a1w * float(b7.x);
+                o[15] = o[15] * keep + a0w * float(a7.y) + a1w * float(b7.y);
+            }
+        }
+    } else {
+        for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+            const int next_slot = slot + BLOCKS;
+            const int id0 = row_ids[slot];
+            const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+            const bool use0 = id0 >= 0 && id0 < total;
+            const bool use1 = id1 >= 0 && id1 < total;
+            if (!use0 && !use1) {
+                continue;
+            }
+            const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+            const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+            PT4 k0[4];
+            PT4 k1[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                k0[g] = *(const device PT4*)(p0 + g * 4);
+                k1[g] = *(const device PT4*)(p1 + g * 4);
+            }
+            float s0 = 0.f;
+            float s1 = 0.f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s0 += q[g * 4 + i] * float(k0[g][i]);
+                    s1 += q[g * 4 + i] * float(k1[g][i]);
+                }
+            }
+            s0 = simd_sum(s0);
+            s1 = simd_sum(s1);
+            const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+            const float keep = fast::exp(max_score - next);
+            const float a0 = use0 ? fast::exp(s0 - next) : 0.f;
+            const float a1 = use1 ? fast::exp(s1 - next) : 0.f;
+            max_score = next;
+            sum_exp = sum_exp * keep + a0 + a1;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o[g * 4 + i] = o[g * 4 + i] * keep + a0 * float(k0[g][i]) + a1 * float(k1[g][i]);
+                }
             }
         }
     }
@@ -399,6 +573,178 @@ inline constexpr auto partials_batch_source = R"metal(
     }
 )metal";
 
+inline constexpr auto partials_batch_fast_source = R"metal(
+    #pragma clang fp reassociate(off)
+    using PT4 = typename PackedTraits<T>::v4;
+    constexpr int D = 512;
+    constexpr int EPT = D / 32;
+    const int block = int(threadgroup_position_in_grid.x);
+    const int head = int(thread_position_in_grid.y);
+    const int global_row = int(threadgroup_position_in_grid.z);
+    const int col = int(thread_index_in_simdgroup) * EPT;
+    const int rows_per_lane = bounds[1];
+    const int keys = bounds[2];
+    const int batch_lane = global_row / rows_per_lane;
+    const int total = bounds[batch_lane * 4 + 0];
+    const device T* latent = batch_lane == 0 ? latent0
+                           : batch_lane == 1 ? latent1
+                           : batch_lane == 2 ? latent2 : latent3;
+    const auto* row_ids = ids + size_t(global_row) * size_t(keys);
+    const bool aligned16 = (uintptr_t(latent) & 15ul) == 0ul;
+
+    float q[EPT];
+    const device T* qp = queries + (size_t(global_row) * 64 + size_t(head)) * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const PT4 qv = *(const device PT4*)(qp + g * 4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[g * 4 + i] = 0.0625f * float(qv[i]);
+        }
+    }
+    float o[EPT] = {0};
+    float max_score = Limits<float>::finite_min;
+    float sum_exp = 0.f;
+
+    if (aligned16) {
+        for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+            const int next_slot = slot + BLOCKS;
+            const int id0 = row_ids[slot];
+            const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+            const bool use0 = id0 >= 0 && id0 < total;
+            const bool use1 = id1 >= 0 && id1 < total;
+            if (!use0 && !use1) {
+                continue;
+            }
+            const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+            const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+            const uint4 k0a = *(const device uint4*)(p0);
+            const uint4 k0b = *(const device uint4*)(p0 + 8);
+            const uint4 k1a = *(const device uint4*)(p1);
+            const uint4 k1b = *(const device uint4*)(p1 + 8);
+            float s0 = 0.f;
+            float s1 = 0.f;
+            {
+                const bfloat2 a0 = as_type<bfloat2>(k0a.x); const bfloat2 b0 = as_type<bfloat2>(k1a.x);
+                s0 += q[0] * float(a0.x); s1 += q[0] * float(b0.x);
+                s0 += q[1] * float(a0.y); s1 += q[1] * float(b0.y);
+                const bfloat2 a1 = as_type<bfloat2>(k0a.y); const bfloat2 b1 = as_type<bfloat2>(k1a.y);
+                s0 += q[2] * float(a1.x); s1 += q[2] * float(b1.x);
+                s0 += q[3] * float(a1.y); s1 += q[3] * float(b1.y);
+                const bfloat2 a2 = as_type<bfloat2>(k0a.z); const bfloat2 b2 = as_type<bfloat2>(k1a.z);
+                s0 += q[4] * float(a2.x); s1 += q[4] * float(b2.x);
+                s0 += q[5] * float(a2.y); s1 += q[5] * float(b2.y);
+                const bfloat2 a3 = as_type<bfloat2>(k0a.w); const bfloat2 b3 = as_type<bfloat2>(k1a.w);
+                s0 += q[6] * float(a3.x); s1 += q[6] * float(b3.x);
+                s0 += q[7] * float(a3.y); s1 += q[7] * float(b3.y);
+                const bfloat2 a4 = as_type<bfloat2>(k0b.x); const bfloat2 b4 = as_type<bfloat2>(k1b.x);
+                s0 += q[8] * float(a4.x); s1 += q[8] * float(b4.x);
+                s0 += q[9] * float(a4.y); s1 += q[9] * float(b4.y);
+                const bfloat2 a5 = as_type<bfloat2>(k0b.y); const bfloat2 b5 = as_type<bfloat2>(k1b.y);
+                s0 += q[10] * float(a5.x); s1 += q[10] * float(b5.x);
+                s0 += q[11] * float(a5.y); s1 += q[11] * float(b5.y);
+                const bfloat2 a6 = as_type<bfloat2>(k0b.z); const bfloat2 b6 = as_type<bfloat2>(k1b.z);
+                s0 += q[12] * float(a6.x); s1 += q[12] * float(b6.x);
+                s0 += q[13] * float(a6.y); s1 += q[13] * float(b6.y);
+                const bfloat2 a7 = as_type<bfloat2>(k0b.w); const bfloat2 b7 = as_type<bfloat2>(k1b.w);
+                s0 += q[14] * float(a7.x); s1 += q[14] * float(b7.x);
+                s0 += q[15] * float(a7.y); s1 += q[15] * float(b7.y);
+            }
+            s0 = simd_sum(s0);
+            s1 = simd_sum(s1);
+            const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+            const float keep = fast::exp(max_score - next);
+            const float a0w = use0 ? fast::exp(s0 - next) : 0.f;
+            const float a1w = use1 ? fast::exp(s1 - next) : 0.f;
+            max_score = next;
+            sum_exp = sum_exp * keep + a0w + a1w;
+            {
+                const bfloat2 a0 = as_type<bfloat2>(k0a.x); const bfloat2 b0 = as_type<bfloat2>(k1a.x);
+                o[0] = o[0] * keep + a0w * float(a0.x) + a1w * float(b0.x);
+                o[1] = o[1] * keep + a0w * float(a0.y) + a1w * float(b0.y);
+                const bfloat2 a1 = as_type<bfloat2>(k0a.y); const bfloat2 b1 = as_type<bfloat2>(k1a.y);
+                o[2] = o[2] * keep + a0w * float(a1.x) + a1w * float(b1.x);
+                o[3] = o[3] * keep + a0w * float(a1.y) + a1w * float(b1.y);
+                const bfloat2 a2 = as_type<bfloat2>(k0a.z); const bfloat2 b2 = as_type<bfloat2>(k1a.z);
+                o[4] = o[4] * keep + a0w * float(a2.x) + a1w * float(b2.x);
+                o[5] = o[5] * keep + a0w * float(a2.y) + a1w * float(b2.y);
+                const bfloat2 a3 = as_type<bfloat2>(k0a.w); const bfloat2 b3 = as_type<bfloat2>(k1a.w);
+                o[6] = o[6] * keep + a0w * float(a3.x) + a1w * float(b3.x);
+                o[7] = o[7] * keep + a0w * float(a3.y) + a1w * float(b3.y);
+                const bfloat2 a4 = as_type<bfloat2>(k0b.x); const bfloat2 b4 = as_type<bfloat2>(k1b.x);
+                o[8] = o[8] * keep + a0w * float(a4.x) + a1w * float(b4.x);
+                o[9] = o[9] * keep + a0w * float(a4.y) + a1w * float(b4.y);
+                const bfloat2 a5 = as_type<bfloat2>(k0b.y); const bfloat2 b5 = as_type<bfloat2>(k1b.y);
+                o[10] = o[10] * keep + a0w * float(a5.x) + a1w * float(b5.x);
+                o[11] = o[11] * keep + a0w * float(a5.y) + a1w * float(b5.y);
+                const bfloat2 a6 = as_type<bfloat2>(k0b.z); const bfloat2 b6 = as_type<bfloat2>(k1b.z);
+                o[12] = o[12] * keep + a0w * float(a6.x) + a1w * float(b6.x);
+                o[13] = o[13] * keep + a0w * float(a6.y) + a1w * float(b6.y);
+                const bfloat2 a7 = as_type<bfloat2>(k0b.w); const bfloat2 b7 = as_type<bfloat2>(k1b.w);
+                o[14] = o[14] * keep + a0w * float(a7.x) + a1w * float(b7.x);
+                o[15] = o[15] * keep + a0w * float(a7.y) + a1w * float(b7.y);
+            }
+        }
+    } else {
+        for (int slot = block; slot < keys; slot += 2 * BLOCKS) {
+            const int next_slot = slot + BLOCKS;
+            const int id0 = row_ids[slot];
+            const int id1 = next_slot < keys ? row_ids[next_slot] : -1;
+            const bool use0 = id0 >= 0 && id0 < total;
+            const bool use1 = id1 >= 0 && id1 < total;
+            if (!use0 && !use1) {
+                continue;
+            }
+            const device T* p0 = latent + size_t(use0 ? id0 : 0) * D + col;
+            const device T* p1 = latent + size_t(use1 ? id1 : 0) * D + col;
+            PT4 k0[4];
+            PT4 k1[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                k0[g] = *(const device PT4*)(p0 + g * 4);
+                k1[g] = *(const device PT4*)(p1 + g * 4);
+            }
+            float s0 = 0.f;
+            float s1 = 0.f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s0 += q[g * 4 + i] * float(k0[g][i]);
+                    s1 += q[g * 4 + i] * float(k1[g][i]);
+                }
+            }
+            s0 = simd_sum(s0);
+            s1 = simd_sum(s1);
+            const float next = max(max_score, max(use0 ? s0 : max_score, use1 ? s1 : max_score));
+            const float keep = fast::exp(max_score - next);
+            const float a0 = use0 ? fast::exp(s0 - next) : 0.f;
+            const float a1 = use1 ? fast::exp(s1 - next) : 0.f;
+            max_score = next;
+            sum_exp = sum_exp * keep + a0 + a1;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o[g * 4 + i] = o[g * 4 + i] * keep + a0 * float(k0[g][i]) + a1 * float(k1[g][i]);
+                }
+            }
+        }
+    }
+
+    const size_t partial = (size_t(global_row) * 64 + size_t(head)) * BLOCKS + size_t(block);
+    if (thread_index_in_simdgroup == 0) {
+        sums[partial] = sum_exp;
+        maxs[partial] = max_score;
+    }
+    device float* op = partials + partial * D + col;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        *(device packed_float4*)(op + g * 4) =
+            packed_float4(o[g * 4 + 0], o[g * 4 + 1], o[g * 4 + 2], o[g * 4 + 3]);
+    }
+)metal";
+
 // 256-thread split-K reduction across 4 chunks of 128 columns per (row, head).
 // Each threadgroup uses 4.2 KiB of threadgroup memory and preserves the exact
 // 32-lane simd_max / simd_sum reduction order of reduce_source.
@@ -497,23 +843,32 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
     if (!supports(q, latent, ids)) {
         throw std::invalid_argument("GLM MLA decode SDPA needs BF16 [count, 64, 512] queries on GPU");
     }
-    static_assert(blocks % 32 == 0, "reduce merges 32 blocks per simdgroup pass");
-    static const auto first = vf::metal_kernel(
+    static_assert(blocks == 32, "reduce merges 32 blocks per simdgroup pass");
+    static const auto first_legacy = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_partials", {"queries", "latent", "ids"},
         {"partials", "sums", "maxs"}, partials_source, packed_traits_header);
+    static const auto first_fast = vf::metal_kernel(
+        "vf_glm_mla_decode_sdpa_partials_fast", {"queries", "latent", "ids"},
+        {"partials", "sums", "maxs"}, partials_fast_source, packed_traits_header);
     constexpr int heads_per_group = 8;
+    const bool use_fast = fast_enabled();
     const int count = q.shape(0);
     const mx::Shape stats{count, heads, blocks};
     // Row-contiguous inputs keep the leading-row latent view and the selector ids
     // in place; only a strided query tile (8 rows at most) is compacted.
+    const auto& first = use_fast ? first_fast : first_legacy;
     auto partial = first({q, latent, ids}, {{count, heads, blocks, width}, stats, stats},
                          {mx::float32, mx::float32, mx::float32},
                          {32 * count, heads, blocks}, {32, heads_per_group, 1},
                          {{"T", q.dtype()}, {"BLOCKS", blocks}},
                          std::nullopt, false, {});
-    auto out = reduce_kernel()(partial, {{count, heads, width}}, {q.dtype()},
-                               {1024 * count * heads, 1, 1}, {1024, 1, 1},
-                               {{"T", q.dtype()}, {"BLOCKS", blocks}}, std::nullopt, false, {})[0];
+    auto out = use_fast
+        ? reduce_batch_kernel()(partial, {{count, heads, width}}, {q.dtype()},
+                                {256 * 4, count * heads, 1}, {256, 1, 1},
+                                {{"T", q.dtype()}, {"BLOCKS", blocks}}, std::nullopt, false, {})[0]
+        : reduce_kernel()(partial, {{count, heads, width}}, {q.dtype()},
+                          {1024 * count * heads, 1, 1}, {1024, 1, 1},
+                          {{"T", q.dtype()}, {"BLOCKS", blocks}}, std::nullopt, false, {})[0];
     ++counts.calls;
     counts.rows += static_cast<uint64_t>(count);
     return out;
@@ -527,11 +882,16 @@ inline Array attention_batch(const Array& q, std::span<const Array* const> laten
         throw std::invalid_argument("GLM MLA batch decode SDPA needs 2 to 4 BF16 lanes on GPU");
     }
     static_assert(blocks == 32, "batch reduce merges 32 blocks across 8 simdgroups");
-    static const auto first = vf::metal_kernel(
+    static const auto first_legacy = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_partials_batch",
         {"queries", "latent0", "latent1", "latent2", "latent3", "ids", "bounds"},
         {"partials", "sums", "maxs"}, partials_batch_source, packed_traits_header);
+    static const auto first_fast = vf::metal_kernel(
+        "vf_glm_mla_decode_sdpa_partials_batch_fast",
+        {"queries", "latent0", "latent1", "latent2", "latent3", "ids", "bounds"},
+        {"partials", "sums", "maxs"}, partials_batch_fast_source, packed_traits_header);
     constexpr int heads_per_group = 8;
+    const bool use_fast = fast_enabled();
     const size_t lanes = latents.size();
     const int total_rows = q.shape(0);
     std::array<int32_t, 16> bounds_host{};
@@ -547,6 +907,7 @@ inline Array attention_batch(const Array& q, std::span<const Array* const> laten
     const Array& l2 = lanes > 2 ? *latents[2] : l0;
     const Array& l3 = lanes > 3 ? *latents[3] : l0;
     const mx::Shape stats{total_rows, heads, blocks};
+    const auto& first = use_fast ? first_fast : first_legacy;
     auto partial = first({q, l0, l1, l2, l3, ids, bounds},
                          {{total_rows, heads, blocks, width}, stats, stats},
                          {mx::float32, mx::float32, mx::float32},
