@@ -1725,6 +1725,206 @@ static void check_decode_fast_select_gate() {
     std::puts("PASS: decode_fast_select_gate (single-TG, segmented, extended 1..8 rows, ragged, in-cap/overflow ties, ushort boundary, tails=0..3, +4B align, ENV=0): 0 ULP");
 }
 
+static void check_prefill_fast_select_gate() {
+    struct ScopedEnv {
+        const char* key;
+        explicit ScopedEnv(const char* k, const char* v) : key(k) { ::setenv(key, v, 1); }
+        ~ScopedEnv() { ::unsetenv(key); }
+    };
+
+    auto run_select_pair = [](const mx::array& scores, int offset, const std::string& label) {
+        const int width = scores.shape(2);
+        mx::array fast_out(0), stock_out(0);
+        {
+            ScopedEnv on("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
+            fast_out = keys::prefill_select(scores, offset, keys::blocks_per_thread(width));
+            mx::eval(fast_out);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "0");
+            stock_out = keys::prefill_select(scores, offset, keys::blocks_per_thread(width));
+            mx::eval(stock_out);
+        }
+        equal_ids(fast_out, stock_out, label);
+    };
+
+    // 1. Cutoff bin capture boundary (bin_count = 3072 in-cap vs 3073 overflow) on prefill_select_fast.
+    for (int bin_count : {3072, 3073}) {
+        const int width = 8192;
+        std::vector<float> raw(static_cast<size_t>(2) * width, 0.25f);
+        for (int r = 0; r < 2; ++r) {
+            float* row = raw.data() + static_cast<size_t>(r) * width;
+            // 400 strict winners in a higher 11-bit bin.
+            for (int i = 0; i < 400; ++i) row[i] = 16.0f + static_cast<float>(i) * 1e-3f;
+            // Exactly bin_count items in the cutoff 11-bit bin (all equal on row 0, varying low bits on row 1).
+            for (int i = 0; i < bin_count; ++i) {
+                row[1000 + i] = (r == 0) ? 4.0f : (4.0f + static_cast<float>(i & 255) * 1e-5f);
+            }
+        }
+        auto scores = mx::array(raw.data(), {1, 2, width}, mx::float32);
+        mx::eval(scores);
+        run_select_pair(scores, 4 * width - 1,
+                        "prefill-fast-bincap=" + std::to_string(bin_count));
+        mx::clear_cache();
+    }
+
+    // 2. Special floats: qNaN, +Inf, -Inf, +0.0f, -0.0f, +/-subnormal, and high-index tie breaking.
+    {
+        const int width = 5000;
+        std::vector<float> raw(static_cast<size_t>(width), -std::numeric_limits<float>::infinity());
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const float psub = std::numeric_limits<float>::denorm_min();
+        const float nsub = -std::numeric_limits<float>::denorm_min();
+        // 10 qNaN, 10 +Inf, 10 +subnormal, 600 alternating +0.0f / -0.0f ties, 10 -subnormal, rest -Inf.
+        for (int i = 0; i < 10; ++i) raw[static_cast<size_t>(100 + i * 7)] = qnan;
+        for (int i = 0; i < 10; ++i) raw[static_cast<size_t>(200 + i * 7)] = pinf;
+        for (int i = 0; i < 10; ++i) raw[static_cast<size_t>(300 + i * 7)] = psub;
+        for (int i = 0; i < 600; ++i) raw[static_cast<size_t>(1000 + i * 5)] = (i & 1) ? -0.0f : +0.0f;
+        for (int i = 0; i < 10; ++i) raw[static_cast<size_t>(4500 + i * 3)] = nsub;
+        raw[0] = ninf;
+        auto scores = mx::array(raw.data(), {1, 1, width}, mx::float32);
+        mx::eval(scores);
+        run_select_pair(scores, 4 * width - 1, "prefill-fast-special-floats");
+        // Also verify prefill_select_fast directly on n == 512 short row.
+        auto short_scores = mx::slice(scores, {0, 0, 0}, {1, 1, 512});
+        mx::eval(short_scores);
+        auto short_got = keys::prefill_select_fast(short_scores, 4 * 512 - 1);
+        mx::eval(short_got);
+        const auto* ids = short_got.data<int32_t>();
+        for (int i = 0; i < 512; ++i) {
+            if (ids[i] != i) throw std::runtime_error("prefill-fast-short-512 mismatch");
+        }
+        mx::clear_cache();
+    }
+
+    // 3. +4B misaligned FP32 score slice on prefill_select_fast and +2B BF16 slice on PrefillSelectBanded.
+    {
+        const int rows = 4;
+        const int width = 6000;
+        auto padded = mx::random::normal({1, rows, width + 1}, mx::float32, 0.0f, 1.0f,
+                                         mx::random::key(71001u));
+        mx::eval(padded);
+        auto unaligned_scores = mx::slice(padded, {0, 0, 1}, {1, rows, width + 1});
+        run_select_pair(unaligned_scores, 4 * width - rows, "prefill-fast-align+4B");
+
+        // +2B BF16 offset slice on bank and queries for PrefillSelectBanded.
+        const int b_rows = 300;
+        const int vis = 5000;
+        auto q_pad = make_queries(b_rows + 1, 0, 71002u, mx::bfloat16);
+        auto q_4d = mx::expand_dims(mx::transpose(q_pad, {1, 0, 2}), 0);
+        auto q_slice = mx::slice(q_4d, {0, 0, 1, 0}, {1, 4, b_rows + 1, 128});
+        auto bank_pad = make_bank(vis + 1, 0, 71003u, mx::bfloat16);
+        auto bank_slice = mx::slice(bank_pad, {1, 0}, {vis + 1, 128});
+        mx::eval(q_slice, bank_slice);
+        mx::array fast_banded(0), stock_banded(0);
+        {
+            ScopedEnv on("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
+            fast_banded = keys::prefill_tiled_picks(q_slice, bank_slice, 4 * vis - b_rows, {}, 128);
+            mx::eval(fast_banded);
+        }
+        {
+            ScopedEnv off("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "0");
+            stock_banded = keys::prefill_tiled_picks(q_slice, bank_slice, 4 * vis - b_rows, {}, 128);
+            mx::eval(stock_banded);
+        }
+        equal_ids(fast_banded, stock_banded, "prefill-banded-align+2B");
+        mx::clear_cache();
+    }
+
+    // 4. PrefillCandidates short-row (n <= 512 including n == 0) + PrefillSelectBanded peak shaving
+    //    + cross-parity with VESPERFORGE_QSA_FAST_FINISH=0/1 on long dual-seed windows.
+    {
+        const int vis = 32768;
+        const int rows = 2048;
+        auto bank = make_bank(vis, 0, 71004u, mx::bfloat16);
+        auto q = mx::contiguous(mx::expand_dims(mx::transpose(make_queries(rows, 0, 71005u, mx::bfloat16), {1, 0, 2}), 0));
+        mx::eval(bank, q);
+        const int offset = 4 * vis - rows;
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_before = mx::get_active_memory();
+        mx::array stock_out(0);
+        {
+            ScopedEnv off("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "0");
+            stock_out = keys::prefill_tiled_picks(q, bank, offset);
+            mx::eval(stock_out);
+            mx::synchronize();
+        }
+        const size_t stock_peak = mx::get_peak_memory() - base_before;
+
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t fast_before = mx::get_active_memory();
+        mx::array fast_out(0);
+        {
+            ScopedEnv on("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
+            fast_out = keys::prefill_tiled_picks(q, bank, offset);
+            mx::eval(fast_out);
+            mx::synchronize();
+        }
+        const size_t fast_peak = mx::get_peak_memory() - fast_before;
+        equal_ids(fast_out, stock_out, "prefill-banded-32768-peak");
+        if (fast_peak * 2 >= stock_peak) {
+            throw std::runtime_error("PrefillSelectBanded did not shave >=50% peak at rows=2048, vis=32768");
+        }
+        mx::clear_cache();
+    }
+
+    // 5. Cross-parity: VESPERFORGE_QSA_FAST_FINISH=0/1 x VESPERFORGE_QSA_PREFILL_FAST_SELECT=0/1
+    //    on 50000 blocks (dual-seed + PrefillCandidates short tail row n <= 512).
+    {
+        const int vis = 50000;
+        const int rows = 64;
+        auto bank = make_bank(vis, 1, 71006u, mx::bfloat16);
+        auto q = mx::contiguous(mx::expand_dims(mx::transpose(make_queries(rows, 1, 71007u, mx::bfloat16), {1, 0, 2}), 0));
+        mx::eval(bank, q);
+        const int offset = 4 * vis - rows;
+        mx::array ref(0);
+        {
+            ScopedEnv f0("VESPERFORGE_QSA_FAST_FINISH", "0");
+            ScopedEnv s0("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "0");
+            ref = keys::prefill_tiled_picks(q, bank, offset);
+            mx::eval(ref);
+        }
+        for (const char* ff : {"0", "1"}) {
+            ScopedEnv f("VESPERFORGE_QSA_FAST_FINISH", ff);
+            ScopedEnv s("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
+            auto got = keys::prefill_tiled_picks(q, bank, offset);
+            mx::eval(got);
+            equal_ids(got, ref, std::string("prefill-fast-cross-finish=") + ff);
+        }
+        // Direct PrefillCandidates short-tile check (n == 0, 1, 511, 512).
+        const auto gpu = mx::to_stream({});
+        const auto variant = keys::current_variant();
+        const int short_offset = 4 * 512 - 1;
+        mx::array c_fast(0), c_stock(0);
+        {
+            c_fast = mx::array({rows, keys::prefill_topk}, mx::uint64,
+                               std::make_shared<keys::PrefillCandidates>(gpu, short_offset, 600, 64, variant, 512, true),
+                               {q, bank});
+            c_stock = mx::array({rows, keys::prefill_topk}, mx::uint64,
+                                std::make_shared<keys::PrefillCandidates>(gpu, short_offset, 600, 64, variant, 512, false),
+                                {q, bank});
+            mx::eval(c_fast, c_stock);
+        }
+        if (!mx::array_equal(c_fast, c_stock).item<bool>()) {
+            throw std::runtime_error("prefill-cands-short-tile mismatch");
+        }
+        mx::clear_cache();
+    }
+
+    // 6. prewarm() covers new prefill fast select pipelines cleanly.
+    {
+        ScopedEnv on("VESPERFORGE_QSA_PREFILL_FAST_SELECT", "1");
+        keys::prewarm();
+    }
+
+    std::puts("PASS: prefill_fast_select_gate (bin_count=3072/3073, special floats, short rows, +2B/+4B align, banded peak shave, FAST_FINISH=0/1 cross-parity, prewarm): 0 ULP");
+}
+
 int main(int argc, char** argv) {
     bool parity = argc == 1, bench = false, bench_sweep = false, prefill = false, standalone = false;
     bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
@@ -1779,6 +1979,7 @@ int main(int argc, char** argv) {
             }
             std::printf("decode parity: %d token lists bit-identical\n", parity_cases);
             check_decode_fast_select_gate();
+            check_prefill_fast_select_gate();
         }
         if (bench || bench_sweep || growth) {
             keys::prewarm();
@@ -1845,9 +2046,11 @@ int main(int argc, char** argv) {
             check_prefill_dual_seed_threshold_gate();
             check_prefill_self_consistency_gate();
             check_prefill_near_tie_gate();
+            if (!parity) check_prefill_fast_select_gate();
         }
         if (tiled) {
             check_prefill_dual_seed_threshold_gate();
+            if (!parity && !dual_seed) check_prefill_fast_select_gate();
             for (int blocks : {600, 4096, 32768, 32769, 65536, 131072, 260000, 262145}) {
                 for (int rows : {1, 64, 1024}) {
                     for (int kind : {0, 1, 2}) {

@@ -1726,6 +1726,517 @@ inline uint qsa_prefill_key(float score) {
 }
 )metal";
 
+inline constexpr auto prefill_fast_select_header = R"metal(
+inline uint4 qsa_load_prefill_keys4(const device float* hs, uint off, uint n) {
+    if (off + 3u < n) {
+        const float4 fv = float4(*reinterpret_cast<const device packed_float4*>(hs + off));
+        return uint4(qsa_prefill_key(fv[0]), qsa_prefill_key(fv[1]),
+                     qsa_prefill_key(fv[2]), qsa_prefill_key(fv[3]));
+    }
+    uint4 kv(0u);
+    for (uint j = 0u; j < 4u && off + j < n; ++j) {
+        kv[j] = qsa_prefill_key(hs[off + j]);
+    }
+    return kv;
+}
+inline void qsa_prefill_emit(device int* out, uint rank, uint blk, uint col_base, uint key) {
+    (void)col_base;
+    (void)key;
+    out[rank] = int(blk);
+}
+inline void qsa_prefill_emit(device ulong* out, uint rank, uint blk, uint col_base, uint key) {
+    out[rank] = (ulong(key) << 32) | ulong(col_base + blk);
+}
+inline void qsa_prefill_emit_from_hs(device int* out, uint rank, uint blk, uint col_base,
+                                     const device float* hs) {
+    (void)col_base;
+    (void)hs;
+    out[rank] = int(blk);
+}
+inline void qsa_prefill_emit_from_hs(device ulong* out, uint rank, uint blk, uint col_base,
+                                     const device float* hs) {
+    out[rank] = (ulong(qsa_prefill_key(hs[blk])) << 32) | ulong(col_base + blk);
+}
+inline void qsa_prefill_emit_short(device int* out, uint tid, uint n, uint col_base,
+                                   const device float* hs) {
+    (void)col_base;
+    (void)hs;
+    out[tid] = int(tid < n ? tid : 0u);
+}
+inline void qsa_prefill_emit_short(device ulong* out, uint tid, uint n, uint col_base,
+                                   const device float* hs) {
+    out[tid] = tid < n ? ((ulong(qsa_prefill_key(hs[tid])) << 32) | ulong(col_base + tid))
+                       : ulong(0xFFFFFFFFu);
+}
+)metal";
+
+// VESPERFORGE_QSA_PREFILL_FAST_SELECT=0 selects the stock full-sheet prefill_scores_tile +
+// scalar 5-pass prefill_select / PrefillCandidates control.
+inline bool prefill_fast_select_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_PREFILL_FAST_SELECT");
+    return !flag || std::string_view(flag) != "0";
+}
+
+// Shared packed_float4 2-pass 11-bit radix + TG SRAM capture selector (TG = 1024, K = 512).
+// Expects hs (const device float*), out (device int* or device ulong*), n (uint), col_base (uint),
+// tid, lane, sg to be defined in the enclosing scope.
+inline constexpr auto prefill_fast_select_body = R"metal(
+    constexpr uint TG = 1024u;
+    constexpr uint K = 512u;
+    constexpr uint BINS11 = 2048u;
+    constexpr uint BINS10 = 1024u;
+    constexpr uint CAP_TG = 3072u;
+
+    if (n <= K) {
+        if (tid < K) {
+            qsa_prefill_emit_short(out, tid, n, col_base, hs);
+        }
+        return;
+    }
+
+    struct CapturedTG {
+        uint strict_ids[K];
+        uint cand_keys[CAP_TG];
+        uint cand_ids[CAP_TG];
+    };
+    union ScratchTG {
+        atomic_uint hist[2][BINS11];
+        CapturedTG cap;
+    };
+    static_assert(sizeof(ScratchTG) + sizeof(uint) * (256u + 44u) <= 32u * 1024u,
+                  "QSA prefill TG capture exceeds 32 KiB threadgroup budget");
+    threadgroup ScratchTG scratch;
+    threadgroup atomic_uint sub_hist[256];
+    threadgroup uint sg_sum[32];
+    threadgroup uint sg_total;
+    threadgroup uint tg_cut;
+    threadgroup uint tg_strict_above;
+    threadgroup uint tg_bin_count;
+    threadgroup atomic_uint strict_cnt;
+    threadgroup atomic_uint cand_cnt;
+
+    const auto tg_scan = [&](uint v, thread uint& total_out) -> uint {
+        const uint p = simd_prefix_exclusive_sum(v);
+        const uint s = simd_sum(v);
+        if (lane == 0u) sg_sum[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint sv = sg_sum[lane];
+            const uint sp = simd_prefix_exclusive_sum(sv);
+            sg_sum[lane] = sp;
+            const uint st = simd_sum(sv);
+            if (lane == 0u) sg_total = st;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rank = sg_sum[sg] + p;
+        total_out = sg_total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return rank;
+    };
+
+    const auto load_bin = [&](uint b) -> uint {
+        return atomic_load_explicit(&scratch.hist[0][b], memory_order_relaxed) +
+               atomic_load_explicit(&scratch.hist[1][b], memory_order_relaxed);
+    };
+
+    const uint shard = sg & 1u;
+
+    // Pass 1: 11-bit top histogram (bits [31:21]).
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint bin = (off + j < n) ? (kv[j] >> 21u) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Descending prefix sum over 2048 bins to locate hi_cut.
+    const uint r0 = 2047u - 2u * tid;
+    const uint r1 = 2046u - 2u * tid;
+    const uint c0 = load_bin(r0);
+    const uint c1 = load_bin(r1);
+    uint dummy_total = 0u;
+    const uint before0 = tg_scan(c0 + c1, dummy_total);
+    if (before0 < K && K <= before0 + c0) {
+        tg_cut = r0;
+        tg_strict_above = before0;
+        tg_bin_count = c0;
+    } else if (before0 + c0 < K && K <= before0 + c0 + c1) {
+        tg_cut = r1;
+        tg_strict_above = before0 + c0;
+        tg_bin_count = c1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hi_cut = tg_cut;
+    const uint strict_above = tg_strict_above;
+    const uint bin_count = tg_bin_count;
+    const uint need = K - strict_above;
+
+    if (bin_count <= CAP_TG) {
+        // Pass 2: capture strict winners and cutoff-bin candidates into TG SRAM.
+        if (tid == 0u) {
+            atomic_store_explicit(&strict_cnt, 0u, memory_order_relaxed);
+            atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const auto reserve = [&](threadgroup atomic_uint* counter, uint count) -> uint {
+            const uint rank = simd_prefix_exclusive_sum(count);
+            const uint total = simd_sum(count);
+            uint base_slot = 0u;
+            if (lane == 0u && total > 0u) {
+                base_slot = atomic_fetch_add_explicit(counter, total, memory_order_relaxed);
+            }
+            return simd_broadcast_first(base_slot) + rank;
+        };
+        for (uint base = 0u; base < n; base += 4u * TG) {
+            const uint off = base + 4u * tid;
+            const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+            uint s_mask = 0u, c_mask = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (off + j < n) {
+                    const uint hi = kv[j] >> 21u;
+                    s_mask |= uint(hi > hi_cut) << j;
+                    c_mask |= uint(hi == hi_cut) << j;
+                }
+            }
+            uint s_slot = reserve(&strict_cnt, popcount(s_mask));
+            uint c_slot = reserve(&cand_cnt, popcount(c_mask));
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((s_mask & (1u << j)) != 0u) {
+                    scratch.cap.strict_ids[s_slot++] = off + j;
+                } else if ((c_mask & (1u << j)) != 0u) {
+                    scratch.cap.cand_keys[c_slot] = kv[j];
+                    scratch.cap.cand_ids[c_slot++] = off + j;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Select top `need` from cutoff-bin candidates using in-SRAM 3-subpass radix (5+8+8 bits).
+        if (need == bin_count) {
+            for (uint i = tid; i < need; i += TG) {
+                scratch.cap.strict_ids[strict_above + i] = scratch.cap.cand_ids[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            // Sub-pass 1: bits [20:16] (32 bins).
+            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
+                                          memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const uint r = 31u - lane;
+                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
+                const uint bef = simd_prefix_exclusive_sum(c);
+                if (bef < need && need <= bef + c) {
+                    tg_cut = r;
+                    tg_strict_above = need - bef;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sub_prefix = (hi_cut << 5u) | tg_cut;
+            uint sub_rem = tg_strict_above;
+
+            // Sub-pass 2: bits [15:8] (256 bins).
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 16u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[(key >> 8u) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_strict_above = sub_rem - acc;
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sub_prefix = (sub_prefix << 8u) | tg_cut;
+            sub_rem = tg_strict_above;
+
+            // Sub-pass 3: bits [7:0] (256 bins).
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 8u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[key & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_strict_above = sub_rem - acc;
+                            tg_bin_count = cnts[j];
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint thresh = (sub_prefix << 8u) | tg_cut;
+            const uint tie_rem = tg_strict_above;
+            const uint tie_cnt = tg_bin_count;
+            if (tid == 0u) {
+                atomic_store_explicit(&strict_cnt, strict_above, memory_order_relaxed);
+                atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tie_cnt == tie_rem) {
+                for (uint base = 0u; base < bin_count; base += TG) {
+                    const uint i = base + tid;
+                    const bool hit = (i < bin_count) && (scratch.cap.cand_keys[i] >= thresh);
+                    const uint slot = reserve(&strict_cnt, uint(hit));
+                    if (hit) scratch.cap.strict_ids[slot] = scratch.cap.cand_ids[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                uint my_k[3], my_id[3];
+                uint my_n = 0u;
+                for (uint m = 0u; m < 3u; ++m) {
+                    const uint i = m * TG + tid;
+                    if (i < bin_count) {
+                        my_k[m] = scratch.cap.cand_keys[i];
+                        my_id[m] = scratch.cap.cand_ids[i];
+                        ++my_n;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint m = 0u; m < 3u; ++m) {
+                    const bool gt = (m < my_n) && (my_k[m] > thresh);
+                    const bool eq = (m < my_n) && (my_k[m] == thresh);
+                    const uint s_slot = reserve(&strict_cnt, uint(gt));
+                    const uint t_slot = reserve(&cand_cnt, uint(eq));
+                    if (gt) scratch.cap.strict_ids[s_slot] = my_id[m];
+                    if (eq) scratch.cap.cand_keys[t_slot] = my_id[m];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint width = 2u; width / 2u < tie_cnt; width *= 2u) {
+                    for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                        const uint pairs = ((tie_cnt + width - 1u) / width) * (width / 2u);
+                        for (uint t = tid; t < pairs; t += TG) {
+                            const uint i = 2u * t - (t & (gap - 1u));
+                            const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                            if (j >= tie_cnt) continue;
+                            const uint a = scratch.cap.cand_keys[i], b = scratch.cap.cand_keys[j];
+                            scratch.cap.cand_keys[i] = max(a, b);
+                            scratch.cap.cand_keys[j] = min(a, b);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                const uint dst0 = K - tie_rem;
+                for (uint i = tid; i < tie_rem; i += TG) {
+                    scratch.cap.strict_ids[dst0 + i] = scratch.cap.cand_keys[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // Sort the 512 winning block ids ascending and emit.
+        if (tid < K) {
+            uint val = scratch.cap.strict_ids[tid];
+            for (uint width = 2u; width <= 32u; width *= 2u) {
+                for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+            }
+            scratch.cap.strict_ids[tid] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint width = 64u; width <= K; width *= 2u) {
+            for (uint gap = width / 2u; gap >= 32u; gap /= 2u) {
+                if (tid < K / 2u) {
+                    const uint i = 2u * tid - (tid & (gap - 1u));
+                    const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint a = scratch.cap.strict_ids[i], b = scratch.cap.strict_ids[j];
+                    scratch.cap.strict_ids[i] = min(a, b);
+                    scratch.cap.strict_ids[j] = max(a, b);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < K) {
+                uint val = scratch.cap.strict_ids[tid];
+                for (uint gap = 16u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ gap;
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+                if (width == K) {
+                    qsa_prefill_emit_from_hs(out, tid, val, col_base, hs);
+                } else {
+                    scratch.cap.strict_ids[tid] = val;
+                }
+            }
+            if (width < K) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
+    // Overflow fallback: finish remaining 21 bits in 2 vectorized radix passes (11 + 10 bits).
+    uint prefix = hi_cut;
+    uint rem = need;
+
+    // Pass 2: bits [20:10] (11 bits, 2048 bins).
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint p2_c0 = load_bin(r0);
+        const uint p2_c1 = load_bin(r1);
+        const uint p2_bef = tg_scan(p2_c0 + p2_c1, dummy_total);
+        if (p2_bef < rem && rem <= p2_bef + p2_c0) {
+            tg_cut = r0;
+            tg_strict_above = rem - p2_bef;
+        } else if (p2_bef + p2_c0 < rem && rem <= p2_bef + p2_c0 + p2_c1) {
+            tg_cut = r1;
+            tg_strict_above = rem - (p2_bef + p2_c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 11u) | tg_cut;
+        rem = tg_strict_above;
+    }
+
+    // Pass 3: bits [9:0] (10 bits, 1024 bins).
+    atomic_store_explicit(&scratch.hist[0][tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&scratch.hist[1][tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 10u) == prefix) ? (key & 0x3FFu) : BINS10;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS10 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint r = 1023u - tid;
+        const uint c = load_bin(r);
+        const uint bef = tg_scan(c, dummy_total);
+        if (bef < rem && rem <= bef + c) {
+            tg_cut = r;
+            tg_strict_above = rem - bef;
+            tg_bin_count = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = (prefix << 10u) | tg_cut;
+    const uint skip = tg_bin_count - tg_strict_above;
+
+    // Ascending emit pass with exact high-index tie breaking.
+    uint tie_carry = 0u;
+    uint hit_carry = 0u;
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_prefill_keys4(hs, off, n);
+        uint tie_base = 0u;
+        if (skip != 0u) {
+            uint my_ties = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (off + j < n && kv[j] == threshold) ++my_ties;
+            }
+            uint chunk_ties = 0u;
+            tie_base = tie_carry + tg_scan(my_ties, chunk_ties);
+            tie_carry += chunk_ties;
+        }
+        uint hit_mask = 0u;
+        uint my_hits = 0u;
+        uint t_idx = tie_base;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (off + j < n) {
+                const uint key = kv[j];
+                const bool is_tie = (key == threshold);
+                const bool hit = (key > threshold) || (is_tie && (skip == 0u || t_idx >= skip));
+                if (is_tie) ++t_idx;
+                if (hit) {
+                    hit_mask |= (1u << j);
+                    ++my_hits;
+                }
+            }
+        }
+        uint chunk_hits = 0u;
+        uint rank = hit_carry + tg_scan(my_hits, chunk_hits);
+        hit_carry += chunk_hits;
+        if (hit_mask != 0u) {
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((hit_mask & (1u << j)) != 0u) {
+                    qsa_prefill_emit(out, rank++, off + j, col_base, kv[j]);
+                }
+            }
+        }
+    }
+)metal";
+
 inline const std::string& prefill_select_source() {
     static const std::string source = [] {
         std::string text(omlx_qsa::decode_select_pair_source);
@@ -1751,8 +2262,36 @@ inline const std::string& prefill_select_source() {
 }
 
 // Ascending int32 block ids [M, 512] of the FP32 score sheet [1, M, N] whose first row
-// sits at position `offset`; every row must see more than 512 blocks.
+// sits at position `offset`; every row must see at least 512 blocks.
+inline Array prefill_select_fast(const Array& scores, int offset, mx::StreamOrDevice stream = {}) {
+    static const std::string source = std::string(R"metal(
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint row_offset = uint(bounds[0]) + row;
+    const uint col_base = 0u;
+    const uint stride = uint(scores_shape[scores_ndim - 1]);
+    const uint n = min(stride, (row_offset + 1u) / 4u);
+    const device float* hs = scores + size_t(row) * stride;
+    device int* out = blocks + size_t(row) * 512u;
+)metal") + prefill_fast_select_body;
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_prefill_select_fast", {"scores", "bounds"}, {"blocks"}, source,
+        std::string(prefill_key_header) + prefill_fast_select_header, true);
+    const int rows = scores.shape(1);
+    const std::array<int32_t, 8> bound{offset, 0, scores.shape(2), rows, 0, 0, 0, 0};
+    return kernel({scores, Array(bound.data(), {8}, mx::int32)}, {{rows, 512}}, {mx::int32},
+                  {threads, rows, 1}, {threads, 1, 1}, {}, std::nullopt, false, stream)[0];
+}
+
+inline constexpr int prefill_fast_select_min_cols = 4 * threads + 1;
+
 inline Array prefill_select(const Array& scores, int offset, int keep, mx::StreamOrDevice stream = {}) {
+    if (prefill_fast_select_enabled() && scores.ndim() == 3 && scores.dtype() == mx::float32 &&
+        scores.size() >= 8 && scores.shape(2) >= prefill_fast_select_min_cols) {
+        return prefill_select_fast(scores, offset, stream);
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_qsa_prefill_select", {"scores", "bounds"}, {"blocks"}, prefill_select_source(),
         std::string(omlx_qsa::decode_select_header) + prefill_key_header, true);
@@ -2091,15 +2630,186 @@ inline Array prefill_scores(const Array& queries, const Array& bank, int offset,
     return prefill_scores_tile(queries, bank, offset, 0, bank.shape(0), stream, forced);
 }
 
+inline int prefill_select_band_rows(int band_rows, int visible) {
+    const int clamped = std::max(1, band_rows);
+    const int scaled = static_cast<int>((static_cast<int64_t>(clamped) * prefill_block_tile) /
+                                        std::max(1, visible));
+    if (visible <= prefill_block_tile) {
+        return std::min(scaled, 4 * clamped);
+    }
+    return std::min(clamped, std::max(64, scaled));
+}
+
+// Banded score + fast 2-pass radix selection against one SLC-sized FP32 scratch allocation
+// for visible <= prefill_register_tile, emitting ascending int32 block ids directly without
+// materializing a full [1, rows, visible] score sheet or intermediate uint64 candidates.
+class PrefillSelectBanded : public mx::Primitive {
+public:
+    PrefillSelectBanded(mx::Stream stream, int offset, int visible,
+                        int band_rows = effective_prefill_slc_band_rows(),
+                        Variant variant = current_variant())
+        : Primitive(stream), offset_(offset), visible_(visible),
+          band_rows_(std::max(1, band_rows)), variant_(variant) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("QSA banded prefill selection requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        const auto& q = inputs[0];
+        const auto& bank = inputs[1];
+        auto& out = outputs[0];
+        auto& d = mx::metal::device(stream().device);
+        const int rows = q.shape(2);
+        const int band_rows = std::min(rows, prefill_select_band_rows(band_rows_, visible_));
+        const bool nax = variant_ == Variant::nax;
+        const int score_threads = nax ? prefill_nax_score_threads : prefill_score_threads;
+        const int row_tile = nax ? prefill_nax_row_tile : prefill_row_tile;
+        const int col_tile = nax ? prefill_nax_col_tile : 64;
+        auto* lib = library(d, q.dtype(), variant_);
+        auto* score = d.get_kernel("prefill_score", lib);
+        auto* select = d.get_kernel(
+            visible_ >= prefill_fast_select_min_cols ? "prefill_select_band" : "prefill_select_band_small",
+            lib);
+        if (score->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(score_threads) ||
+            select->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(threads)) {
+            throw std::runtime_error(
+                "QSA banded prefill pipeline maxTotalThreadsPerThreadgroup is below dispatch size");
+        }
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        Array scratch({band_rows, visible_}, mx::float32, nullptr, {});
+        scratch.set_data(mx::allocator::malloc(scratch.nbytes()));
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        encoder.add_temporary(scratch);
+
+        const float scale = std::sqrt(128.0f);
+        for (int row_base = 0; row_base < rows; row_base += band_rows) {
+            const int sub_rows = std::min(band_rows, rows - row_base);
+            const int bounds[8] = {
+                offset_ + row_base,
+                0,
+                visible_,
+                sub_rows,
+                prefill_topk,
+                0,
+                rows,
+                row_base,
+            };
+            if (row_base > 0) encoder.barrier();
+            encoder.set_compute_pipeline_state(score);
+            encoder.set_input_array(q, 0);
+            encoder.set_input_array(bank, 1);
+            encoder.set_output_array(scratch, 2);
+            encoder.set_bytes(scale, 3);
+            encoder.set_bytes(bounds, 8, 4);
+            encoder.dispatch_threadgroups(
+                MTL::Size((visible_ + col_tile - 1) / col_tile, (sub_rows + row_tile - 1) / row_tile, 1),
+                MTL::Size(score_threads, 1, 1));
+            encoder.set_compute_pipeline_state(select);
+            encoder.set_input_array(scratch, 0);
+            encoder.set_output_array(out, 1);
+            encoder.set_bytes(bounds, 8, 2);
+            encoder.dispatch_threadgroups(MTL::Size(1, sub_rows, 1), MTL::Size(threads, 1, 1));
+        }
+    }
+
+    DEFINE_NAME(QSAPrefillSelectBanded)
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        return {{inputs[0].shape(2), prefill_topk}};
+    }
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const PrefillSelectBanded&>(other);
+        return offset_ == rhs.offset_ && visible_ == rhs.visible_ &&
+               band_rows_ == rhs.band_rows_ && variant_ == rhs.variant_;
+    }
+
+private:
+    static MTL::Library* library(mx::metal::Device& device, mx::Dtype dtype, Variant variant) {
+        const std::string type = dtype == mx::bfloat16 ? "bfloat" : "half";
+        const bool nax = variant == Variant::nax;
+        const std::string name = std::string(nax ? "vf_qsa_prefill_select_banded_nax_"
+                                                 : "vf_qsa_prefill_select_banded_") + type;
+        return device.get_library(name, [&] {
+            std::string small_select = prefill_select_source();
+            replace_once(small_select, "uint(scores_shape[scores_ndim - 1])", "uint(bounds[2])");
+            replace_once(small_select, "blocks + size_t(row) * K",
+                         "blocks + (size_t(bounds[7]) + row) * K");
+            const std::string select_kernel = std::string(threadgroup_attribute(threads)) + R"metal(kernel void prefill_select_band(
+    const device float* scores [[buffer(0)]], device int* blocks [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint row_offset = uint(bounds[0]) + row;
+    const uint col_base = 0u;
+    const uint stride = uint(bounds[2]);
+    const uint n = min(stride, (row_offset + 1u) / 4u);
+    const device float* hs = scores + size_t(row) * stride;
+    device int* out = blocks + (size_t(bounds[7]) + row) * 512u;
+)metal" + prefill_fast_select_body + "}\n" + threadgroup_attribute(threads) + R"metal(kernel void prefill_select_band_small(
+    const device float* scores [[buffer(0)]], device int* blocks [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr int K = 512, R = 1, PER = 4, KEEP = 4;
+)metal" + small_select + "}\n";
+            if (nax) {
+                return std::string("#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                                   "using namespace metal;\n#define BM ") + std::to_string(prefill_nax_row_tile) +
+                    "\n#define SG " + std::to_string(prefill_nax_simdgroups) + "\nusing T = " + type + ";\n" +
+                    prefill_key_header + prefill_fast_select_header + "\n" +
+                    threadgroup_attribute(prefill_nax_score_threads) +
+                    R"metal(kernel void prefill_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + prefill_nax_score_source + "\n}\n" + select_kernel;
+            }
+            std::string score = prefill_score_source;
+            replace_once(score, "int(queries_shape[2])", "bounds[3]");
+            replace_once(score, "(size_t(h) * M + min(m, M - 1)) * D + k + fc",
+                         "(size_t(h) * bounds[6] + bounds[7] + min(m, M - 1)) * D + k + fc");
+            return std::string("#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\n"
+                               "using namespace metal;\n#define BM ") + std::to_string(prefill_row_tile) +
+                "\n#define WM " + std::to_string(prefill_row_group_count) +
+                "\n#define WN " + std::to_string(prefill_column_group_count) + "\nusing T = " + type + ";\n" +
+                prefill_key_header + prefill_fast_select_header + "\n" +
+                threadgroup_attribute(prefill_score_threads) + R"metal(kernel void prefill_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + score + "\n}\n" + select_kernel;
+        });
+    }
+
+    int offset_;
+    int visible_;
+    int band_rows_;
+    Variant variant_;
+};
+
 // Encode score/select pairs against one score allocation. With independent MLX
 // nodes, all score arrays remain live until the command buffer completes.
 class PrefillCandidates : public mx::Primitive {
 public:
     PrefillCandidates(mx::Stream stream, int offset, int visible,
                       int band_rows = effective_prefill_slc_band_rows(),
-                      Variant variant = current_variant(), int first_block = 0)
+                      Variant variant = current_variant(), int first_block = 0,
+                      bool fast_select = prefill_fast_select_enabled())
         : Primitive(stream), offset_(offset), visible_(visible),
-          band_rows_(std::max(1, band_rows)), variant_(variant), first_block_(first_block) {}
+          band_rows_(std::max(1, band_rows)), variant_(variant), first_block_(first_block),
+          fast_select_(fast_select) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("QSA prefill candidates require Metal");
@@ -2119,7 +2829,7 @@ public:
         const int col_tile = nax ? prefill_nax_col_tile : 64;
         auto* lib = library(d, q.dtype(), variant_);
         auto* score = d.get_kernel("prefill_score", lib);
-        auto* select = d.get_kernel("prefill_candidates", lib);
+        auto* select = d.get_kernel(fast_select_ ? "prefill_candidates_fast" : "prefill_candidates", lib);
         if (score->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(score_threads) ||
             select->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(threads)) {
             throw std::runtime_error(
@@ -2177,7 +2887,7 @@ public:
         const auto& rhs = static_cast<const PrefillCandidates&>(other);
         return offset_ == rhs.offset_ && visible_ == rhs.visible_ &&
                band_rows_ == rhs.band_rows_ && variant_ == rhs.variant_ &&
-               first_block_ == rhs.first_block_;
+               first_block_ == rhs.first_block_ && fast_select_ == rhs.fast_select_;
     }
 
 private:
@@ -2191,11 +2901,30 @@ private:
             replace_once(select, "uint(scores_shape[scores_ndim - 1])", "uint(bounds[2])");
             replace_once(select, "candidates + size_t(row) * K",
                          "candidates + (size_t(bounds[7]) + row) * bounds[4] + bounds[5]");
+            const std::string fast_select = std::string(threadgroup_attribute(threads)) + R"metal(kernel void prefill_candidates_fast(
+    const device float* scores [[buffer(0)]], device ulong* candidates [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint row_offset = uint(bounds[0]) + row;
+    const uint col_base = uint(bounds[1]);
+    const uint stride = uint(bounds[2]);
+    const uint end = (row_offset + 1u) / 4u;
+    const uint n = end > col_base ? min(stride, end - col_base) : 0u;
+    const device float* hs = scores + size_t(row) * stride;
+    device ulong* out = candidates + (size_t(bounds[7]) + row) * bounds[4] + bounds[5];
+)metal" + prefill_fast_select_body + "}\n";
             if (nax) {
                 return std::string("#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
                                    "using namespace metal;\n#define BM ") + std::to_string(prefill_nax_row_tile) +
                     "\n#define SG " + std::to_string(prefill_nax_simdgroups) + "\nusing T = " + type + ";\n" +
-                    prefill_key_header + "\n" + threadgroup_attribute(prefill_nax_score_threads) +
+                    prefill_key_header + prefill_fast_select_header + "\n" +
+                    threadgroup_attribute(prefill_nax_score_threads) +
                     R"metal(kernel void prefill_score(
     const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
     device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
@@ -2212,7 +2941,8 @@ private:
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
     uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
     constexpr int K = 512, R = 1, PER = )metal" +
-                    std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n";
+                    std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n" +
+                    fast_select;
             }
             std::string score = prefill_score_source;
             replace_once(score, "int(queries_shape[2])", "bounds[3]");
@@ -2222,7 +2952,8 @@ private:
                                "using namespace metal;\n#define BM ") + std::to_string(prefill_row_tile) +
                 "\n#define WM " + std::to_string(prefill_row_group_count) +
                 "\n#define WN " + std::to_string(prefill_column_group_count) + "\nusing T = " + type + ";\n" +
-                prefill_key_header + "\n" + threadgroup_attribute(prefill_score_threads) + R"metal(kernel void prefill_score(
+                prefill_key_header + prefill_fast_select_header + "\n" +
+                threadgroup_attribute(prefill_score_threads) + R"metal(kernel void prefill_score(
     const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
     device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
     const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
@@ -2238,7 +2969,8 @@ private:
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
     uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
     constexpr int K = 512, R = 1, PER = )metal" +
-                std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n";
+                std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n" +
+                fast_select;
         });
     }
 
@@ -2247,6 +2979,7 @@ private:
     int band_rows_;
     Variant variant_;
     int first_block_;
+    bool fast_select_;
 };
 
 inline constexpr int prefill_threshold_compact_cap = 8192;
@@ -2931,6 +3664,14 @@ inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int of
     const int visible = std::min(bank.shape(0), (offset + rows) / 4);
     const auto variant = forced.value_or(current_variant());
     if (visible <= prefill_register_tile) {
+        if (prefill_fast_select_enabled() && rows > prefill_select_band_rows(band_rows, visible)) {
+            const auto gpu = mx::to_stream(stream);
+            const auto q_c = mx::contiguous(queries, false, gpu);
+            const auto bank_c = mx::contiguous(bank, false, gpu);
+            return Array({rows, prefill_topk}, mx::int32,
+                         std::make_shared<PrefillSelectBanded>(gpu, offset, visible, band_rows, variant),
+                         {q_c, bank_c});
+        }
         auto sheet = prefill_scores_tile(queries, bank, offset, 0, visible, stream, variant);
         return prefill_select(sheet, offset, blocks_per_thread(visible), stream);
     }
@@ -3386,6 +4127,18 @@ inline void prewarm() {
         mx::eval(select_fast_tg(k_small, b_small, t_small, token_slots, stream));
         mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 8, stream));
         mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 16, stream));
+    }
+    if (prefill_fast_select_enabled()) {
+        auto scores_small = mx::zeros({1, 1, 520}, mx::float32, stream);
+        mx::eval(prefill_select_fast(scores_small, 4 * 520 - 1, stream));
+        auto q_pre = mx::zeros({1, index_heads, 2, index_dim}, mx::bfloat16, stream);
+        const auto variant = current_variant();
+        mx::eval(Array({2, prefill_topk}, mx::int32,
+                       std::make_shared<PrefillSelectBanded>(stream, 4 * 520 - 1, 520, 1, variant),
+                       {q_pre, bank}));
+        mx::eval(Array({2, prefill_topk}, mx::uint64,
+                       std::make_shared<PrefillCandidates>(stream, 4 * 520 - 1, 520, 2, variant, 0, true),
+                       {q_pre, bank}));
     }
 }
 
