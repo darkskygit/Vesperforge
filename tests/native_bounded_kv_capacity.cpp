@@ -426,11 +426,150 @@ void check_index_bank_bounds_and_rollback() {
     assert(fused_peak < stock_peak);
     std::cout << "layered index growth peak bytes " << stock_peak << " -> " << fused_peak << "\n";
 }
+struct ScopedKvZeroCopyEnv {
+    std::optional<std::string> prior;
+    explicit ScopedKvZeroCopyEnv(const char* value) {
+        if (const char* cur = std::getenv("VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK")) {
+            prior = cur;
+        }
+        setenv("VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK", value, 1);
+    }
+    ~ScopedKvZeroCopyEnv() {
+        if (prior) {
+            setenv("VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK", prior->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK");
+        }
+    }
+};
+
+void check_exact_first_chunk_zero_copy() {
+    mx::set_default_device(mx::Device::gpu);
+    constexpr int heads = 2, rows = 256, dim = 64;
+    std::vector<uint16_t> bits(size_t(heads) * rows * dim);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        bits[i] = static_cast<uint16_t>(0x3c00 + (i * 19) % 1024);
+    }
+    bits[0] = 0x7fc7;  // qNaN payload
+    bits[1] = 0x7f80;  // +Inf
+    bits[2] = 0xff80;  // -Inf
+    bits[3] = 0x8000;  // -0.0
+    bits[4] = 0x7fe1;  // qNaN payload 2
+    auto owned = mx::contiguous(mx::view(Array(bits.begin(), {heads, rows, dim}, mx::uint16), mx::bfloat16));
+    mx::eval(owned);
+    assert(owned.flags().row_contiguous && owned.buffer_size() == owned.nbytes());
+
+    // 1. Evaluated exclusive contiguous block returns zero-copy directly.
+    {
+        ScopedKvZeroCopyEnv env("1");
+        auto actual = attention_detail::kv_grow_append(std::nullopt, owned, 0, rows);
+        assert(actual.id() == owned.id());
+        assert(glm_g6::same_bits(actual, owned));
+    }
+
+    // 2. ENV=0 fallback allocates a fresh copy with bit-exact parity.
+    {
+        ScopedKvZeroCopyEnv env("0");
+        auto fallback = attention_detail::kv_grow_append(std::nullopt, owned, 0, rows);
+        assert(fallback.id() != owned.id());
+        mx::eval(fallback);
+        assert(fallback.buffer_size() == fallback.nbytes());
+        assert(glm_g6::same_bits(fallback, owned));
+    }
+
+    // 3. Unscheduled CustomKernel output (and ExpandDims(CustomKernel)) returns zero-copy.
+    static const auto passthrough = vf::metal_kernel(
+        "vf_test_kv_passthrough", {"in"}, {"out"}, R"(
+        const uint i = thread_position_in_grid.x;
+        out[i] = in[i];
+    )", "", false);
+    {
+        ScopedKvZeroCopyEnv env("1");
+        auto lazy_custom = passthrough({owned}, {owned.shape()}, {mx::bfloat16},
+                                       {static_cast<int>(owned.size()), 1, 1}, {256, 1, 1},
+                                       {}, std::nullopt, false, {})[0];
+        assert(lazy_custom.status() == mx::array::Status::unscheduled);
+        assert(std::string_view(lazy_custom.primitive().name()) == "CustomKernel");
+        auto actual = attention_detail::kv_grow_append(std::nullopt, lazy_custom, 0, rows);
+        assert(actual.status() == mx::array::Status::unscheduled);
+        assert(actual.id() == lazy_custom.id());
+        mx::eval(actual);
+        assert(actual.buffer_size() == actual.nbytes());
+        assert(glm_g6::same_bits(actual, owned));
+
+        // ExpandDims(CustomKernel) matches append_pooled_index.
+        auto flat_in = mx::reshape(owned, {heads * rows, dim});
+        mx::eval(flat_in);
+        auto lazy_2d = passthrough({flat_in}, {flat_in.shape()}, {mx::bfloat16},
+                                   {static_cast<int>(flat_in.size()), 1, 1}, {256, 1, 1},
+                                   {}, std::nullopt, false, {})[0];
+        auto expanded = mx::expand_dims(lazy_2d, 0);
+        assert(expanded.status() == mx::array::Status::unscheduled);
+        auto actual_exp = attention_detail::kv_grow_append(std::nullopt, expanded, 0, heads * rows);
+        assert(actual_exp.id() == expanded.id());
+        mx::eval(actual_exp);
+        assert(actual_exp.buffer_size() == actual_exp.nbytes());
+        assert(glm_g6::same_bits(actual_exp, mx::expand_dims(flat_in, 0)));
+    }
+
+    // 4. Multi-lane mx::slice (unscheduled & evaluated) must not pin the larger parent buffer.
+    {
+        ScopedKvZeroCopyEnv env("1");
+        auto parent = mx::contiguous(mx::concatenate({owned, owned, owned, owned}, 1));
+        mx::eval(parent);
+
+        auto lazy_slice = mx::slice(parent, {0, rows, 0}, {heads, 2 * rows, dim});
+        assert(lazy_slice.status() == mx::array::Status::unscheduled);
+        auto from_lazy_slice = attention_detail::kv_grow_append(std::nullopt, lazy_slice, 0, rows);
+        assert(from_lazy_slice.id() != lazy_slice.id());
+        mx::eval(from_lazy_slice);
+        assert(from_lazy_slice.buffer_size() == from_lazy_slice.nbytes());
+        assert(from_lazy_slice.buffer_size() < parent.buffer_size());
+        assert(glm_g6::same_bits(from_lazy_slice, owned));
+
+        auto eval_slice = mx::slice(parent, {0, rows, 0}, {heads, 2 * rows, dim});
+        mx::eval(eval_slice);
+        assert(eval_slice.buffer_size() > eval_slice.nbytes());
+        auto from_eval_slice = attention_detail::kv_grow_append(std::nullopt, eval_slice, 0, rows);
+        assert(from_eval_slice.id() != eval_slice.id());
+        mx::eval(from_eval_slice);
+        assert(from_eval_slice.buffer_size() == from_eval_slice.nbytes());
+        assert(glm_g6::same_bits(from_eval_slice, owned));
+
+        // ExpandDims(evaluated_slice) must also not pin the parent buffer.
+        auto eval_2d_parent = mx::contiguous(mx::reshape(parent, {heads * 4 * rows, dim}));
+        mx::eval(eval_2d_parent);
+        auto eval_2d_slice = mx::slice(eval_2d_parent, {0, 0}, {rows, dim});
+        mx::eval(eval_2d_slice);
+        assert(eval_2d_slice.buffer_size() > eval_2d_slice.nbytes());
+        auto exp_eval_slice = mx::expand_dims(eval_2d_slice, 0);
+        auto from_exp_slice = attention_detail::kv_grow_append(std::nullopt, exp_eval_slice, 0, rows);
+        assert(from_exp_slice.id() != exp_eval_slice.id());
+        mx::eval(from_exp_slice);
+        assert(from_exp_slice.buffer_size() == from_exp_slice.nbytes());
+        assert(glm_g6::same_bits(from_exp_slice, exp_eval_slice));
+    }
+
+    // 5. Non-row-contiguous transpose view must materialize into a contiguous buffer.
+    {
+        ScopedKvZeroCopyEnv env("1");
+        auto rhd = mx::contiguous(mx::transpose(owned, {1, 0, 2}));
+        mx::eval(rhd);
+        auto transposed = mx::transpose(rhd, {1, 0, 2});
+        auto from_trans = attention_detail::kv_grow_append(std::nullopt, transposed, 0, rows);
+        assert(from_trans.id() != transposed.id());
+        mx::eval(from_trans);
+        assert(from_trans.flags().row_contiguous);
+        assert(from_trans.buffer_size() == from_trans.nbytes());
+        assert(glm_g6::same_bits(from_trans, owned));
+    }
+}
 }  // namespace
 
 int main() {
     check_grow_append(mx::Device::cpu);
     check_grow_append(mx::Device::gpu);
+    check_exact_first_chunk_zero_copy();
     const auto lazy_peak = layered_growth_peak(false);
     const auto immediate_peak = layered_growth_peak(true);
     assert(immediate_peak < lazy_peak);

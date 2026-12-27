@@ -2,6 +2,7 @@
 
 #include "stream_sync.hpp"
 #include "metal_kernel.hpp"
+#include "row_contiguous.hpp"
 #include "kv_capacity.hpp"
 
 #include "flash_qk_prep.hpp"
@@ -2667,10 +2668,44 @@ inline Array kv_prefix(const Array& buffer, int length) {
     return mx::slice(buffer, {0, 0, 0}, {buffer.shape(0), length, buffer.shape(2)});
 }
 
+// Set VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK=0 to always allocate and copy on first KV chunk.
+inline bool kv_zero_copy_first_chunk_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_KV_ZERO_COPY_FIRST_CHUNK");
+    return !value || std::string_view(value) != "0";
+}
+
+inline bool is_exclusive_contiguous_block(const Array& block) {
+    if (!vf::is_known_row_contiguous(block)) {
+        return false;
+    }
+    const Array* cur = &block;
+    for (int depth = 0;
+         depth < 8 && cur->status() == mx::array::Status::unscheduled && cur->has_primitive();
+         ++depth) {
+        const std::string_view op = cur->primitive().name();
+        if ((op == "Reshape" || op == "ExpandDims" || op == "Squeeze") &&
+            cur->inputs().size() == 1 && cur->inputs()[0].size() == block.size()) {
+            cur = &cur->inputs()[0];
+            continue;
+        }
+        return op == "CustomKernel" || op == "Concatenate" || op == "Matmul" ||
+               op == "QuantizedMatmul" || op == "GatherQMM" || op == "RoPE";
+    }
+    return cur->status() != mx::array::Status::unscheduled &&
+           cur->data_shared_ptr() != nullptr &&
+           cur->flags().row_contiguous &&
+           cur->data_size() == block.size() &&
+           cur->buffer_size() == block.nbytes();
+}
+
 // Copy the active prefix and new block, and initialize the unused tail in one pass.
 inline Array kv_grow_append(const std::optional<Array>& old, const Array& block, int past,
                             int capacity) {
     const int heads = block.shape(0), rows = block.shape(1), dim = block.shape(2);
+    if (kv_zero_copy_first_chunk_enabled() && !old && past == 0 && rows == capacity &&
+        is_exclusive_contiguous_block(block)) {
+        return block;
+    }
     const mx::Shape shape{heads, capacity, dim};
     const auto dtype = block.dtype();
     if (mx::default_device() == mx::Device::gpu && block.size() >= 8 &&
