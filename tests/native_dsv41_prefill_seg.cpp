@@ -1138,6 +1138,16 @@ constexpr std::array added_prefill{
     AddedPrefill{64, 5, 5, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{64, 5, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{64, 6, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{64, 4, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{64, 3, 6, true, {{{4097, 6144, 8192}}}, true},
+    AddedPrefill{64, 2, 4, true, {{{4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 4, 6, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 2, 2, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 2, 3, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 3, 3, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 3, 6, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 5, 5, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 5, 6, true, {{{1025, 1536, 2048}}}, true},
 };
 
 static_assert([] {
@@ -1247,8 +1257,8 @@ void check_new_measured_prefill() {
         Cell{32, 4, 6, 256, false},
         Cell{128, 4, 4, 256, false},
         Cell{64, 3, 4, 512, true},
-        Cell{64, 2, 4, 256, true, 10.0f},
-        Cell{64, 2, 4, 768, true, 10.0f},
+        Cell{64, 2, 4, 256, true, 10.0f, 8193},
+        Cell{64, 2, 4, 768, true, 10.0f, 8193},
         Cell{64, 5, 5, 8192, true, 10.0f, 8193},
         Cell{64, 4, 6, 448, false, 10.0f},
     };
