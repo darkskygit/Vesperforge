@@ -961,6 +961,215 @@ int main(int argc, char** argv) {
                   "decode_radix batch heterogeneous W=2 all-equal == ENV=0");
         }
     }
+    // Multi-TG segmented decode radix parity checks:
+    // 1M/200K single + batch, +2B/+4B unaligned strides/slices, ragged bounds with visible <= 512,
+    // cap_slots 3584/3585 overflow fallback, all-equal/NaN/+-Inf/+-0.0, uint32 part_hist, ENV=0 fallback.
+    {
+        struct ScopedEnv {
+            const char* key;
+            std::optional<std::string> prev;
+            ScopedEnv(const char* k, const char* val) : key(k) {
+                if (const char* p = std::getenv(k)) prev = p;
+                setenv(k, val, 1);
+            }
+            ~ScopedEnv() {
+                if (prev) setenv(key, prev->c_str(), 1);
+                else unsetenv(key);
+            }
+        };
+        auto eval_single_seg = [](const Array& scores, int past, int context, const char* seg_val) {
+            ScopedEnv env_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "1");
+            ScopedEnv env_seg("VESPERFORGE_GLM_DECODE_SELECT_SEG", seg_val);
+            auto out = glm::decode_pool_indices(scores, past, context);
+            mx::eval(out);
+            return out;
+        };
+        auto eval_batch_seg = [](const Array& scores, const Array& bounds, int width,
+                                 int rows_per_lane, const char* seg_val) {
+            ScopedEnv env_fast("VESPERFORGE_GLM_DECODE_FAST_SELECT", "1");
+            ScopedEnv env_seg("VESPERFORGE_GLM_DECODE_SELECT_SEG", seg_val);
+            auto out = glm::decode_pool_indices_batch(scores, bounds, width, rows_per_lane);
+            mx::eval(out);
+            return out;
+        };
+        auto make_raw_bf16 = [](const std::vector<uint16_t>& raw, int rows, int cols) {
+            auto a = mx::view(Array(raw.data(), {rows, cols}, mx::uint16), mx::bfloat16);
+            mx::eval(a);
+            return a;
+        };
+
+        // 1. 1M (262144) and 200K (50000) single + 1M batch (W=4 R=2 exercises uint32 part_hist).
+        for (int pools : {50000, 262144}) {
+            const int context = pools * glm::pool_width;
+            const int past = context - 1;
+            auto sc = bf16(mx::random::normal({1, pools}, mx::float32, 0.f, 1.f,
+                                              mx::random::key(0x602100u + pools)));
+            mx::eval(sc);
+            check(mx::array_equal(eval_single_seg(sc, past, context, "1"),
+                                  eval_single_seg(sc, past, context, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg single pools=" + std::to_string(pools) + " == SEG=0");
+        }
+        {
+            constexpr int pools = 262144;
+            constexpr int lanes = 4;
+            constexpr int rpl = 2;
+            const int context = pools * glm::pool_width;
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < lanes; ++l) {
+                bh[l * 4 + 0] = context - rpl;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto sc = bf16(mx::random::normal({lanes * rpl, pools}, mx::float32, 0.f, 1.f,
+                                              mx::random::key(0x602199u)));
+            mx::eval(sc);
+            check(mx::array_equal(eval_batch_seg(sc, bounds, lanes, rpl, "1"),
+                                  eval_batch_seg(sc, bounds, lanes, rpl, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg batch 1M W4R2 (uint32 part_hist) == SEG=0");
+        }
+
+        // 2. +2B/+4B unaligned strides (odd pool counts) and column slices.
+        for (int pools : {98305, 98306}) {
+            constexpr int rows = 2;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            auto sc = bf16(mx::random::normal({rows, pools}, mx::float32, 0.f, 1.f,
+                                              mx::random::key(0x602200u + pools)));
+            mx::eval(sc);
+            check(mx::array_equal(eval_single_seg(sc, past, context, "1"),
+                                  eval_single_seg(sc, past, context, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg single unaligned stride pools=" + std::to_string(pools) +
+                      " == SEG=0");
+        }
+        {
+            constexpr int pools = 50000;
+            const int context = pools * glm::pool_width;
+            const int past = context - 1;
+            auto wide = bf16(mx::random::normal({1, pools + 4}, mx::float32, 0.f, 1.f,
+                                                mx::random::key(0x602299u)));
+            mx::eval(wide);
+            for (int col_off : {1, 2}) {
+                auto sliced = mx::slice(wide, {0, col_off}, {1, col_off + pools});
+                check(mx::array_equal(eval_single_seg(sliced, past, context, "1"),
+                                      eval_single_seg(sliced, past, context, "0"))
+                          .item<bool>(),
+                      "decode_radix_seg single col_offset=" + std::to_string(col_off * 2) +
+                          "B == SEG=0");
+            }
+        }
+
+        // 3. cap_slots tight boundary (3584 fast capture vs 3585 overflow fallback) + all-equal.
+        for (int total_cands : {3584, 3585}) {
+            constexpr int pools = 98304;
+            constexpr int rows = 2;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0x3800u);
+            for (int r = 0; r < rows; ++r) {
+                const size_t base = static_cast<size_t>(r) * pools;
+                for (int i = 0; i < 200; ++i) {
+                    raw[base + static_cast<size_t>((i * 197 + r * 31) % pools)] = 0x4200u;
+                }
+                int placed = 0;
+                const int bucket_sz = total_cands - 200;
+                for (int p = pools - 1; p >= 0 && placed < bucket_sz; --p) {
+                    if (raw[base + static_cast<size_t>(p)] == 0x3800u) {
+                        raw[base + static_cast<size_t>(p)] = (placed < 100) ? 0x409fu : 0x4080u;
+                        ++placed;
+                    }
+                }
+            }
+            auto sc = make_raw_bf16(raw, rows, pools);
+            check(mx::array_equal(eval_single_seg(sc, past, context, "1"),
+                                  eval_single_seg(sc, past, context, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg single total_cands=" + std::to_string(total_cands) +
+                      " == SEG=0");
+        }
+
+        // 4. Special BF16 values (+-0.0, +-Inf, multi-payload NaN, all-equal) at segmented scale.
+        {
+            constexpr int pools = 98304;
+            constexpr int rows = 4;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0x7fc0u);
+            const std::array<uint16_t, 6> nans{0x7fc0u, 0x7f81u, 0x7fffu, 0xffc0u, 0xff81u, 0xffffu};
+            for (int p = 0; p < pools; ++p) {
+                if (p % 977 == 0 && p < 97700) {
+                    raw[0 * pools + p] = 0x7f80u;  // +Inf
+                } else if (p % 113 == 0) {
+                    raw[0 * pools + p] = (p & 1) ? 0x8000u : 0x0000u;  // -0.0 / +0.0 tie
+                } else if (p % 17 == 0) {
+                    raw[0 * pools + p] = 0xff80u;  // -Inf
+                } else {
+                    raw[0 * pools + p] = nans[static_cast<size_t>(p) % nans.size()];
+                }
+                raw[1 * pools + p] = (p % 131 == 0)
+                                         ? 0xff80u
+                                         : nans[static_cast<size_t>(p) % nans.size()];
+                raw[2 * pools + p] = nans[static_cast<size_t>(p * 7 + 1) % nans.size()];
+                raw[3 * pools + p] = 0xc060u;
+            }
+            auto sc = make_raw_bf16(raw, rows, pools);
+            check(mx::array_equal(eval_single_seg(sc, past, context, "1"),
+                                  eval_single_seg(sc, past, context, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg single +-0/+-Inf/NaN/all-equal == SEG=0");
+        }
+
+        // 5. Ragged batch mixing visible == 0, visible < 512, visible == 512, and long lane.
+        {
+            constexpr int max_pools = 98307;
+            constexpr int lanes = 4;
+            constexpr int rpl = 2;
+            const std::array<int, lanes> lane_pools{1, 300, 512, max_pools};
+            const std::array<int, lanes> lane_pasts{0, 300 * glm::pool_width - rpl,
+                                                    512 * glm::pool_width - rpl,
+                                                    max_pools * glm::pool_width - rpl};
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < lanes; ++l) {
+                bh[l * 4 + 0] = lane_pasts[l];
+                bh[l * 4 + 1] = lane_pools[l] * glm::pool_width;
+                bh[l * 4 + 2] = lane_pools[l];
+                bh[l * 4 + 3] = max_pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto rand_sc = bf16(mx::random::normal({lanes * rpl, max_pools}, mx::float32, 0.f, 1.f,
+                                                   mx::random::key(0x602501u)));
+            auto zero_sc = mx::zeros({lanes * rpl, max_pools}, mx::bfloat16);
+            mx::eval(rand_sc, zero_sc);
+            check(mx::array_equal(eval_batch_seg(rand_sc, bounds, lanes, rpl, "1"),
+                                  eval_batch_seg(rand_sc, bounds, lanes, rpl, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg batch ragged visible<=512 random == SEG=0");
+            check(mx::array_equal(eval_batch_seg(zero_sc, bounds, lanes, rpl, "1"),
+                                  eval_batch_seg(zero_sc, bounds, lanes, rpl, "0"))
+                      .item<bool>(),
+                  "decode_radix_seg batch ragged visible<=512 all-equal == SEG=0");
+        }
+
+        // 6. Single-stream visible <= 512 guard when pools >= 32768.
+        {
+            constexpr int pools = 50000;
+            auto sc = bf16(mx::random::normal({1, pools}, mx::float32, 0.f, 1.f,
+                                              mx::random::key(0x602601u)));
+            mx::eval(sc);
+            for (int past : {0, 3, 511 * glm::pool_width, 512 * glm::pool_width - 1}) {
+                const int context = past + 1;
+                check(mx::array_equal(eval_single_seg(sc, past, context, "1"),
+                                      eval_single_seg(sc, past, context, "0"))
+                          .item<bool>(),
+                      "decode_radix_seg single visible<=512 past=" + std::to_string(past) +
+                          " == SEG=0");
+            }
+        }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);
         sweep_head_tiles(65'536);
