@@ -288,6 +288,98 @@ void test_wide_grouped_dense_projections() {
     std::printf("test_wide_grouped_dense_projections: %d qualified widths checked\n", hits);
 }
 
+void test_additional_wide_dense_projections() {
+    namespace affine = vf::dsv41::affine_gemv;
+    constexpr int bits = 6;
+    constexpr int widths[] = {33, 36, 40, 48, 56, 64};
+    constexpr const char* flag = "VESPERFORGE_DSV41_AFFINE_GEMV";
+    struct Projection {
+        int n, k, group;
+        int rejected = 0;
+    };
+    constexpr Projection cases[] = {
+        {5120, 8192, 32}, {5120, 8192, 64}, {5120, 8192, 128},
+        {32768, 1280, 32}, {32768, 1280, 64}, {32768, 1280, 128},
+        {5120, 2304, 32, 33}, {5120, 2304, 64}, {5120, 2304, 128},
+        {2304, 5120, 32}, {2304, 5120, 64}, {2304, 5120, 128},
+        {1280, 5120, 32}, {1280, 5120, 64, 56}, {1280, 5120, 128, 33},
+        {512, 5120, 32, 33}, {512, 5120, 64}, {512, 5120, 128, 33},
+    };
+    const auto grouped_before = affine::grouped_calls;
+    int hits = 0;
+    for (const auto& [n, k, gs, rejected] : cases) {
+        auto q = mx::quantize(make_values(16, k, mx::bfloat16, n + gs), gs, bits);
+        for (auto& a : q) a = mx::tile(a, {n / 16, 1});
+        auto flat_weight = mx::concatenate({mx::zeros({1}, mx::uint32), mx::reshape(q[0], {-1})});
+        q[0] = mx::reshape(mx::slice(flat_weight, {1}, {1 + n * k * bits / 32}), q[0].shape());
+        mx::eval(q);
+        CHECK(q[0].offset() == 4u, "packed weight must retain its 4-byte offset");
+        const auto project = [&](const array& x) {
+            return affine::project(x, q[0], q[1], q[2], {gs, bits});
+        };
+
+        for (int lanes = 32; lanes <= 65; ++lanes) {
+            const bool qualified = lanes != rejected &&
+                std::find(std::begin(widths), std::end(widths), lanes) != std::end(widths);
+            const auto before = affine::calls;
+            if (!qualified) {
+                CHECK(!project(mx::zeros({lanes, k}, mx::bfloat16)) && affine::calls == before,
+                      "dense rejection g=%d n=%d k=%d lanes=%d", gs, n, k, lanes);
+                continue;
+            }
+
+            auto flat = mx::reshape(make_values(1, lanes * k + 2, mx::bfloat16, lanes), {-1});
+            for (int prefix : {1, 2}) {
+                auto x = mx::reshape(mx::slice(flat, {prefix}, {lanes * k + prefix}), {lanes, k});
+                mx::eval(x);
+                CHECK(x.flags().row_contiguous && x.offset() == 2 * prefix,
+                      "activation must retain its %d-byte offset", 2 * prefix);
+                const auto calls = affine::calls;
+                auto got = project(x);
+                auto stock = stock_m1_reference(x, q[0], q[1], q[2], gs, bits);
+                CHECK(got && affine::calls == calls + 1 && got->nbytes() == stock.nbytes() &&
+                          bitwise_equal_bf16(*got, stock),
+                      "dense parity g=%d n=%d k=%d lanes=%d offset=%d", gs, n, k, lanes, 2 * prefix);
+
+                if (prefix != 1) continue;
+                std::vector<uint16_t> data(x.size());
+                std::memcpy(data.data(), x.data<void>(), x.nbytes());
+                auto first = mx::slice(stock, {0, 0}, {1, n});
+                auto rest = mx::slice(stock, {2, 0}, {lanes, n});
+                for (uint16_t pattern : {0x7fc0, 0x7f80, 0xff80}) {
+                    data[k + 11] = pattern;
+                    auto poisoned = mx::view(array(data.data(), x.shape(), mx::uint16), mx::bfloat16);
+                    const auto poison_calls = affine::calls;
+                    auto mixed = project(poisoned);
+                    CHECK(mixed && affine::calls == poison_calls + 1 &&
+                              bitwise_equal_bf16(mx::slice(*mixed, {0, 0}, {1, n}), first) &&
+                              bitwise_equal_bf16(mx::slice(*mixed, {2, 0}, {lanes, n}), rest),
+                          "dense row isolation g=%d n=%d k=%d lanes=%d pattern=0x%04x",
+                          gs, n, k, lanes, static_cast<unsigned>(pattern));
+                }
+            }
+            ++hits;
+        }
+
+        const auto x = mx::zeros({36, k}, mx::bfloat16);
+        const auto before = affine::calls;
+        setenv(flag, "0", 1);
+        CHECK(!project(x), "ENV=0 must bypass dense g=%d n=%d k=%d", gs, n, k);
+        unsetenv(flag);
+        mx::set_default_device(mx::Device::cpu);
+        CHECK(!project(x), "CPU must bypass dense g=%d n=%d k=%d", gs, n, k);
+        mx::set_default_device(mx::Device::gpu);
+        CHECK(affine::calls == before, "fallbacks must not count as dense launches");
+
+        const auto w5 = mx::zeros({n, k * 5 / 32}, mx::uint32);
+        CHECK(!affine::project(x, w5, q[1], q[2], {gs, 5}) && affine::calls == before,
+              "unqualified 5-bit dense geometry must fall back g=%d n=%d k=%d", gs, n, k);
+    }
+    CHECK(hits == 103 && affine::grouped_calls == grouped_before,
+          "expected 103 additional dense widths and no grouped calls, got %d widths", hits);
+    std::printf("test_additional_wide_dense_projections: %d qualified widths checked\n", hits);
+}
+
 void test_matrix_0ulp() {
     int cases = 0;
     const std::vector<int> widths = {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 32, 64};
@@ -1111,6 +1203,7 @@ int main(int argc, char** argv) {
         }
         test_grouped_affine_parity_and_guards();
         test_wide_grouped_dense_projections();
+        test_additional_wide_dense_projections();
         test_matrix_0ulp();
         test_bypass_and_fallbacks();
         test_decode_linear_wiring();

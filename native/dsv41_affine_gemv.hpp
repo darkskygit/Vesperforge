@@ -681,6 +681,19 @@ inline bool qualified_wide_grouped_2d(Quant params, int n, int k, int lanes) {
     if (params.bits != 6) return false;
     if (n == 5120 && k == 4096) return true;
     if (n == 1536 && k == 5120) return params.group_size != 128 || lanes >= 36;
+    // Only the measured widths qualify for the remaining dense projections.
+    const bool measured = lanes == 33 || lanes == 36 || lanes == 40 ||
+                          lanes == 48 || lanes == 56 || lanes == 64;
+    if (measured) {
+        if ((n == 5120 && k == 8192) || (n == 32768 && k == 1280) ||
+            (n == 2304 && k == 5120)) return true;
+        if (n == 5120 && k == 2304) return params.group_size != 32 || lanes != 33;
+        if (n == 1280 && k == 5120) {
+            return !(params.group_size == 64 && lanes == 56) &&
+                   !(params.group_size == 128 && lanes == 33);
+        }
+        if (n == 512 && k == 5120) return params.group_size == 64 || lanes != 33;
+    }
     return n == 4096 && k == 512 && lanes >= 36;
 }
 
