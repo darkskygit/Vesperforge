@@ -3383,7 +3383,7 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
             xq + m * size_t(K) + first + size_t(sg) * 128u,
             ascale + m * size_t(NG) + b * 8u + size_t(sg),
             gsum + m * size_t(NG) + b * 8u + size_t(sg));
-#if !defined(TRELLIS_DENSE_SWIGLU) && !defined(VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR)
+#if !defined(VF_TRELLIS_DENSE_QUANT_WIDE_ROT_SCALAR)
     } else if constexpr (ROT == 2048) {
         const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
                          size_t(threadgroup_position_in_grid.y);
@@ -3517,7 +3517,7 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
 #endif
     } else {
 #ifdef TRELLIS_DENSE_SWIGLU
-        static_assert(ROT <= 1024, "unsupported SwiGLU rotation");
+        static_assert(ROT <= 4096, "unsupported SwiGLU rotation");
 #else
         const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
                          size_t(threadgroup_position_in_grid.y);
@@ -3656,7 +3656,8 @@ inline std::optional<array> try_project_shared_ffn_prefill_int8(
     if ((env && std::strcmp(env, "0") == 0) ||
         x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(0) <= nax_tile_rows ||
         x.shape(1) != tr1.k || tr1.k != tr3.k || tr1.n != tr3.n ||
-        tr1.rot_in != tr3.rot_in || tr2.k != tr1.n || tr2.rot_in > 1024 ||
+        tr1.rot_in != tr3.rot_in || tr2.k != tr1.n ||
+        tr2.rot_in > (dense_quant_wide_rot_vec_enabled() ? 4096 : 1024) ||
         !prefill_int8_should_run(tr1) || !prefill_int8_should_run(tr3) ||
         !prefill_int8_should_run(tr2) || !same_input_signs(tr1, tr3)) {
         return std::nullopt;

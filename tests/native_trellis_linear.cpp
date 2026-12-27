@@ -3320,8 +3320,8 @@ void test_shared_swiglu_quant() {
     const auto value = [&] { return Bf(float(int(rng() % 4097) - 2048) / 128.0f); };
     constexpr uint16_t special[] = {0x7fc0, 0x7f80, 0xff80, 0x0001, 0x0000, 0x8000};
     constexpr int widths[] = {17, 64, 256, 512, 2048};
-    for (const int rot : {128, 256, 512, 1024}) {
-        const int k = 3 * rot;
+    for (const int rot : {128, 256, 512, 1024, 2048, 4096}) {
+        const int k = rot >= 2048 ? 2 * rot : 3 * rot;
         const auto weights = make_weights(TrellisCode::T6, 256, k, rot, rng);
         const auto& tr = *weights.trellis_linear("proj");
         std::vector<Bf> gate_row(k), up_row(k);
@@ -3373,6 +3373,38 @@ void test_shared_swiglu_quant() {
                 }
             }
         }
+        if (rot >= 2048) {
+            constexpr int rows2 = 64;
+            const int total2 = rows2 * k;
+            std::vector<Bf> gate_h2(size_t(total2) + 1), up_h2(size_t(total2) + 1);
+            gate_h2[0] = std::bit_cast<Bf>(uint16_t(0x7fc0));
+            up_h2[0] = std::bit_cast<Bf>(uint16_t(0x7fc0));
+            for (int r = 0; r < rows2; ++r) {
+                std::copy(gate_row.begin(), gate_row.end(), gate_h2.begin() + 1 + size_t(r) * k);
+                std::copy(up_row.begin(), up_row.end(), up_h2.begin() + 1 + size_t(r) * k);
+            }
+            const Array gflat(gate_h2.data(), {total2 + 1}, mx::bfloat16);
+            const Array uflat(up_h2.data(), {total2 + 1}, mx::bfloat16);
+            const Array g2 = mx::reshape(mx::slice(gflat, {1}, {total2 + 1}), {rows2, k});
+            const Array u2 = mx::reshape(mx::slice(uflat, {1}, {total2 + 1}), {rows2, k});
+            mx::eval({g2, u2});
+            require(g2.offset() == 2u && u2.offset() == 2u &&
+                        g2.flags().row_contiguous && u2.flags().row_contiguous,
+                    "shared SwiGLU +2B inputs must be row contiguous with byte offset 2");
+            const auto hits2 = gpu::shared_swiglu_quant_calls;
+            const auto got2 = gpu::swiglu_rotate_quant_g128(tr, g2, u2, 7.0f);
+            const auto want2 = gpu::rotate_quant_g128(
+                tr, gpu::swiglu_clamped_bf16_pair(g2, u2, 7.0f));
+            require(gpu::shared_swiglu_quant_calls == hits2 + 1u,
+                    "shared SwiGLU +2B quantization must dispatch once");
+            mx::eval(got2);
+            mx::eval(want2);
+            for (size_t i = 0; i < got2.size(); ++i) {
+                equal_bytes(got2[i], want2[i],
+                            "shared SwiGLU quant +2B ROT=" + std::to_string(rot) +
+                                " output=" + std::to_string(i));
+            }
+        }
         const auto hits = gpu::shared_swiglu_quant_calls;
         const auto empty = mx::zeros({0, k}, mx::bfloat16);
         const auto quantized = gpu::swiglu_rotate_quant_g128(tr, empty, empty, 7.0f);
@@ -3411,16 +3443,75 @@ void test_shared_swiglu_quant() {
         const auto want = gpu::project_linear(tr2, *act);
         mx::eval({*got, want});
         equal_bytes(*got, want, "shared expert 0-ULP rows=" + std::to_string(rows));
-        require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, wide_tr2, x, 7.0f),
-                "ROT=2048 shared expert must use the baseline");
+        const auto got_wide = gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, wide_tr2, x, 7.0f);
+        require(got_wide.has_value() && gpu::shared_swiglu_quant_calls == hits + 2u,
+                "ROT=2048 shared expert must dispatch fused quantization once");
+        const auto want_wide = gpu::project_linear(wide_tr2, *act);
+        mx::eval({*got_wide, want_wide});
+        equal_bytes(*got_wide, want_wide, "shared expert ROT=2048 0-ULP rows=" + std::to_string(rows));
         {
             ScopedEnv disabled("VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT", "0");
             require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, tr2, x, 7.0f),
                     "ENV=0 shared expert must use the baseline");
+            require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, wide_tr2, x, 7.0f),
+                    "ENV=0 ROT=2048 shared expert must use the baseline");
         }
-        require(gpu::shared_swiglu_quant_calls == hits + 1u, "shared expert fallback must skip fusion");
+        {
+            ScopedEnv scalar_wide("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "0");
+            require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, wide_tr2, x, 7.0f),
+                    "WIDE_ROT_VEC=0 ROT=2048 shared expert must use the baseline");
+            const auto want_wide_scalar = gpu::project_linear(wide_tr2, *act);
+            mx::eval(want_wide_scalar);
+            equal_bytes(*got_wide, want_wide_scalar,
+                        "shared expert ROT=2048 scalar fallback 0-ULP rows=" + std::to_string(rows));
+        }
+        require(gpu::shared_swiglu_quant_calls == hits + 2u, "shared expert fallback must skip fusion");
     }
-    std::cout << "PASS: shared_swiglu_quant (0 ULP for four rotations, offset 4, edge values and fallback)\n";
+
+    // Production DS-V4.1 shared_experts.w2 shape: K=8192, N=5120, ROT=4096.
+    {
+        constexpr int prod_in = 256, prod_inter = 8192, prod_out = 5120;
+        vf::Weights prod_weights;
+        add_trellis_weights(prod_weights, "gate", TrellisCode::T3, prod_inter, prod_in, 256, rng);
+        const Array prod_signs = prod_weights.trellis_linear("gate")->isign;
+        add_trellis_weights(prod_weights, "up", TrellisCode::T3, prod_inter, prod_in, 256, rng, &prod_signs);
+        add_trellis_weights(prod_weights, "down", TrellisCode::T3, prod_out, prod_inter, 4096, rng);
+        const auto& p_tr1 = *prod_weights.trellis_linear("gate");
+        const auto& p_tr3 = *prod_weights.trellis_linear("up");
+        const auto& p_tr2 = *prod_weights.trellis_linear("down");
+        require(gpu::prefill_int8_should_run(p_tr2), "ROT=4096 down projection must support baseline INT8");
+        for (const int rows : {64, 256}) {
+            std::vector<Bf> host(size_t(rows) * prod_in);
+            std::generate(host.begin(), host.end(), value);
+            const Array x(host.data(), {rows, prod_in}, mx::bfloat16);
+            const auto hits = gpu::shared_swiglu_quant_calls;
+            const auto got = gpu::try_project_shared_ffn_prefill_int8(p_tr1, p_tr3, p_tr2, x, 7.0f);
+            require(got.has_value() && gpu::shared_swiglu_quant_calls == hits + 1u,
+                    "ROT=4096 shared expert must dispatch fused quantization once");
+            const auto act = gpu::project_paired_swiglu(p_tr1, p_tr3, x, 7.0f);
+            require(act.has_value(), "ROT=4096 shared expert baseline paired SwiGLU must dispatch");
+            const auto want = gpu::project_linear(p_tr2, *act);
+            mx::eval({*got, want});
+            equal_bytes(*got, want, "shared expert ROT=4096 0-ULP rows=" + std::to_string(rows));
+            {
+                ScopedEnv disabled("VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT", "0");
+                require(!gpu::try_project_shared_ffn_prefill_int8(p_tr1, p_tr3, p_tr2, x, 7.0f),
+                        "ENV=0 ROT=4096 shared expert must use the baseline");
+            }
+            {
+                ScopedEnv scalar_wide("VESPERFORGE_TRELLIS_DENSE_QUANT_WIDE_ROT_VEC", "0");
+                require(!gpu::try_project_shared_ffn_prefill_int8(p_tr1, p_tr3, p_tr2, x, 7.0f),
+                        "WIDE_ROT_VEC=0 ROT=4096 shared expert must use the baseline");
+                const auto want_scalar = gpu::project_linear(p_tr2, *act);
+                mx::eval(want_scalar);
+                equal_bytes(*got, want_scalar,
+                            "shared expert ROT=4096 scalar fallback 0-ULP rows=" + std::to_string(rows));
+            }
+            require(gpu::shared_swiglu_quant_calls == hits + 1u,
+                    "ROT=4096 shared expert fallback must skip fusion");
+        }
+    }
+    std::cout << "PASS: shared_swiglu_quant (0 ULP for six rotations 128..4096, offset 2/4, edge values, production K=8192 N=5120 ROT=4096 and dual fallback)\n";
 }
 
 void test_dense_quant_wide_rot_vec() {
