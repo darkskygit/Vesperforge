@@ -1775,6 +1775,12 @@ void run_measured_extension_suite() {
     };
 
     const Bank qualified_tails[] = {
+        {QuantMode::affine, 64, 5, 5, false, {{192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 64, 6, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 64, 8, 8, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 32, 5, 5, true, {{224, 255}}, true},
+        {QuantMode::affine, 32, 2, 4, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 32, 3, 6, true, {{129, 160}}, true},
         {QuantMode::affine, 64, 4, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
         {QuantMode::affine, 64, 5, 5, false, {{129, 160}, {160, 192}}, true},
         {QuantMode::affine, 64, 5, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},

@@ -1606,7 +1606,7 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
         if (compact_tail) {
             if ((w13.bits == 3 && (w2.bits == 4 || w2.bits == 6)) ||
                 (w2.bits == 6 && (w13.bits == 4 || w13.bits == 5 || (rotated && same_bits))) ||
-                (!rotated && same_bits && w2.bits == 5 && rows <= 192)) {
+                (!rotated && same_bits && (w2.bits == 5 || w2.bits == 6 || w2.bits == 8))) {
                 return true;
             }
             if (mixed_2_4) {
@@ -1625,16 +1625,15 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
             }
         }
         return wide && (mixed_2_3 || (same_bits &&
-            (w2.bits == 2 || w2.bits == 3 || w2.bits == 4 ||
-             (!rotated && (w2.bits == 5 || w2.bits == 6 || w2.bits == 8)))));
+            (w2.bits == 2 || w2.bits == 3 || w2.bits == 4)));
     }
     if (rotated) {
         return compact_tail && w13.group_size == 32 &&
             ((w13.bits == w2.bits && (w2.bits == 2 || w2.bits == 3 || w2.bits == 4)) ||
-             (w13.bits == 2 && w2.bits == 3) ||
-             (w13.bits == 3 && w2.bits == 4) ||
+             (w13.bits == 2 && (w2.bits == 3 || w2.bits == 4)) ||
+             (w13.bits == 3 && (w2.bits == 4 || (w2.bits == 6 && rows <= 160))) ||
              (w13.bits == 4 && w2.bits == 6) ||
-             (w13.bits == 5 && w2.bits == 5 && rows <= 224));
+             (w13.bits == 5 && w2.bits == 5));
     }
     if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
         return compact_tail;
