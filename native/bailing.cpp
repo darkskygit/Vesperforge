@@ -902,7 +902,8 @@ void fold_mtp_prefix_cohort(const BailingModel& model,
 }  // namespace
 
 uint64_t BailingModel::weight_bytes() const {
-    uint64_t total = word_embeddings.nbytes() + final_norm.nbytes() + lm_head.nbytes();
+    uint64_t total = word_embeddings.nbytes() + final_norm.nbytes() +
+        std::visit([](const auto& head) { return head.nbytes(); }, lm_head);
     if (draft_lm_head) total += draft_lm_head->nbytes();
     for (const auto& layer : layers) {
         total += layer.nbytes();
@@ -939,10 +940,7 @@ void BailingModel::validate() const {
 }
 
 void prewarm_decode(const BailingModel& model) {
-    if (mx::default_device() != mx::Device::gpu) return;
-    // Set VESPERFORGE_SKIP_DECODE_PREWARM=1 to skip Bailing load-time decode prewarm.
-    const char* skip_env = std::getenv("VESPERFORGE_SKIP_DECODE_PREWARM");
-    if (skip_env && std::string_view(skip_env) == "1") return;
+    if (mx::default_device() != mx::Device::gpu || skip_bailing_decode_prewarm()) return;
     // Several lanes normalize the latent and rotate the key as two kernels. One lane fuses them.
     const PauseMlaKvPrepDispatchCounter pause_dispatches;
     const PauseMlaDecodeBatchDispatchCounter pause_mla_batch;
@@ -1301,7 +1299,7 @@ Array forward_prefill_multimodal(const BailingModel& model,
     Array logits(0.0f);
     if (full_logits || want_readout) {
         Array head_in = full_logits ? h_norm : last;
-        logits = linear_project(head_in, model.lm_head, true, mx::float32);
+        logits = head_project(head_in, model.lm_head, true);
         pending.push_back(logits);
     } else {
         logits = mx::zeros({0, cfg.vocab_size}, mx::float32);
@@ -1377,7 +1375,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
     }
     Array logits(0.0f);
     if (full_logits) {
-        logits = linear_project(h_norm, model.lm_head, exact_lanes, mx::float32);
+        logits = head_project(h_norm, model.lm_head, exact_lanes);
         pending.push_back(logits);
     } else {
         std::vector<size_t> emit_lanes;
@@ -1397,7 +1395,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
                 for (size_t i : emit_lanes) emitted_last.push_back(last[i]);
                 head_in = mx::concatenate(emitted_last, 0);
             }
-            Array emitted = linear_project(head_in, model.lm_head, exact_lanes, mx::float32);
+            Array emitted = head_project(head_in, model.lm_head, exact_lanes);
             if (emit_lanes.size() == lanes.size()) {
                 logits = emitted;
             } else {
@@ -1494,7 +1492,7 @@ Array forward_decode_batch(const BailingModel& model,
         sess->set_positions(sess->position() + 1, sess->rope_pos() + 1);
     }
 
-    Array logits = linear_project(h_norm, model.lm_head, exact_lanes, mx::float32);
+    Array logits = head_project(h_norm, model.lm_head, exact_lanes);
     pending.push_back(logits);
     mx::eval(pending);
     return logits;
@@ -1511,9 +1509,8 @@ MtpDraftResult forward_mtp_draft(const BailingModel& model,
     if (!model.mtp) {
         throw std::invalid_argument("model has no NextN MTP layer");
     }
-    const auto& draft_head = model.draft_lm_head ? *model.draft_lm_head : model.lm_head;
     return mtp_draft_step(
-        model.word_embeddings, draft_head, *model.mtp,
+        model.word_embeddings, model.lm_head, model.draft_lm_head, *model.mtp,
         session.mla_kv(model.config.num_hidden_layers),
         trunk_hidden, token_id, position, model.config);
 }
@@ -1605,7 +1602,7 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
     }
 
     Array h_norm = std::move(u);
-    Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
+    Array logits = head_project(h_norm, model.lm_head, true);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
 
@@ -1740,7 +1737,6 @@ std::vector<MtpDraftResult> forward_mtp_draft_batch(
     } guard{lanes, saved_mtp_len, mtp_layer, false};
 
     const auto& mtp = *model.mtp;
-    const auto& draft_head = model.draft_lm_head ? *model.draft_lm_head : model.lm_head;
     Array trunk_hiddens = hidden_rows.size() == 1 ? hidden_rows[0] : mx::concatenate(hidden_rows, 0);
     Array x = mtp_embed_fuse_batch(model.word_embeddings, token_ids, trunk_hiddens, mtp, cfg, true);
     Array u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
@@ -1749,7 +1745,7 @@ std::vector<MtpDraftResult> forward_mtp_draft_batch(
     auto [out, normed] = moe_layer_forward_residual_norm(
         v, h, mtp.moe, mtp.final_layernorm, cfg, mtp_layer, true);
     (void)out;
-    Array logits = linear_project(normed, draft_head, true, mx::float32);
+    Array logits = draft_head_project(normed, model.lm_head, model.draft_lm_head);
 
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
@@ -1877,7 +1873,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     }
 
     Array h_norm = std::move(u);
-    Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
+    Array logits = head_project(h_norm, model.lm_head, true);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
 

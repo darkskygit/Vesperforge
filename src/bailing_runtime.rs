@@ -44,6 +44,7 @@ struct NativeConfig {
     shared_count: usize,
     q3_draft_head: u32,
     mrope_section: [i32; 3],
+    tie_word_embeddings: u32,
 }
 
 impl NativeConfig {
@@ -138,6 +139,7 @@ impl NativeConfig {
                 int(c.mrope_section[1])?,
                 int(c.mrope_section[2])?,
             ],
+            tie_word_embeddings: u32::from(c.tie_word_embeddings),
         })
     }
 }

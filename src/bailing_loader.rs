@@ -60,6 +60,7 @@ pub struct BailingConfig {
     pub variant: BailingVariant,
     pub vocab_size: usize,
     pub hidden_size: usize,
+    pub tie_word_embeddings: bool,
     pub num_hidden_layers: usize,
     pub config_nextn_predict_layers: usize,
     pub num_nextn_predict_layers: usize,
@@ -432,6 +433,8 @@ impl BailingConfig {
             variant,
             vocab_size: parsed.vocab_size,
             hidden_size: parsed.hidden_size,
+            tie_word_embeddings: raw["tie_word_embeddings"].as_bool().unwrap_or(false)
+                || text_val["tie_word_embeddings"].as_bool().unwrap_or(false),
             num_hidden_layers: parsed.num_hidden_layers,
             config_nextn_predict_layers: config_mtp,
             num_nextn_predict_layers: config_mtp,

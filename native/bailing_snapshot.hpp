@@ -134,15 +134,19 @@ private:
     size_t payload_end_ = 0;
 };
 
-inline void hash_array_sample(const Array& arr, uint64_t& digest) {
-    const int ndim = arr.ndim();
+inline void hash_array_metadata(mx::Dtype dtype, const mx::Shape& shape, uint64_t& digest) {
+    const int ndim = static_cast<int>(shape.size());
     digest = fnv1a_64(reinterpret_cast<const uint8_t*>(&ndim), sizeof(ndim), digest);
-    const uint8_t dt = static_cast<uint8_t>(arr.dtype().val());
+    const uint8_t dt = static_cast<uint8_t>(dtype.val());
     digest = fnv1a_64(&dt, sizeof(dt), digest);
-    for (int d = 0; d < ndim; ++d) {
-        const int32_t dim = arr.shape(d);
+    for (const int32_t dim : shape) {
         digest = fnv1a_64(reinterpret_cast<const uint8_t*>(&dim), sizeof(dim), digest);
     }
+}
+
+inline void hash_array_sample(const Array& arr, uint64_t& digest) {
+    hash_array_metadata(arr.dtype(), arr.shape(), digest);
+    const int ndim = arr.ndim();
     Array sample = arr;
     if (ndim == 2 && arr.shape(0) > 4) {
         sample = mx::slice(arr, {0, 0}, {4, arr.shape(1)});
@@ -250,12 +254,21 @@ inline SnapshotIdentity compute_identity(const BailingModel& model, LatentKvMode
 
     uint64_t wd = 14695981039346656037ULL;
     // Exclude optional decode-only draft_lm_head so W=1 and W=2..4 share snapshots.
-    const uint64_t wb = model.weight_bytes()
-                        - (model.draft_lm_head ? model.draft_lm_head->nbytes() : 0u);
+    uint64_t wb = model.weight_bytes() - (model.draft_lm_head ? model.draft_lm_head->nbytes() : 0u);
+    const auto* head = std::get_if<PackedLmHead>(&model.lm_head);
+    if (head) {
+        wb -= head->nbytes();
+        wb += size_t(head->weights.n) * head->weights.k * sizeof(uint16_t);
+    }
     wd = snap_detail::fnv1a_64(reinterpret_cast<const uint8_t*>(&wb), sizeof(wb), wd);
     snap_detail::hash_array_sample(model.word_embeddings, wd);
     snap_detail::hash_array_sample(model.final_norm, wd);
-    snap_detail::hash_array_sample(model.lm_head.weight, wd);
+    if (head) {
+        snap_detail::hash_array_metadata(mx::bfloat16, {head->weights.n, head->weights.k}, wd);
+        wd = snap_detail::fnv1a_64(head->snapshot_sample.data(), head->snapshot_sample.size(), wd);
+    } else {
+        snap_detail::hash_array_sample(std::get<LinearWeight>(model.lm_head).weight, wd);
+    }
     if (!model.layers.empty()) {
         snap_detail::hash_array_sample(model.layers[0].input_layernorm, wd);
     }

@@ -3,6 +3,7 @@
 // Public C++ interface for the parameterized Ling-3.2 (Bailing V3) family
 // covering both Ling-3.2-air and Ling-3.2-flash with zero operator duplication.
 
+#include "bailing_head.hpp"
 #include "bailing_kda.hpp"
 #include "bailing_mla.hpp"
 #include "bailing_moe.hpp"
@@ -45,16 +46,18 @@ struct BailingModel {
     BailingV3Config config;
     Array word_embeddings;  // [vocab_size, hidden_size] BF16
     Array final_norm;       // [hidden_size] BF16
-    LinearWeight lm_head;   // [vocab_size, hidden_size] BF16
+    LmHead lm_head;          // [vocab_size, hidden_size]
     std::vector<BailingLayerWeights> layers;
     std::optional<MtpLayerWeights> mtp;
     std::optional<LinearWeight> draft_lm_head;
     bool build_q3_draft_head = false;
+    bool tie_word_embeddings = false;
     bool weights_finished = false;
 
     struct LoadConfig {
         BailingV3Config geometry;
         bool q3_draft_head;
+        bool tie_word_embeddings;
     };
 
     BailingModel() : word_embeddings(Array(0.0f)), final_norm(Array(0.0f)) {}
@@ -68,6 +71,7 @@ struct BailingModel {
 
     explicit BailingModel(LoadConfig load) : BailingModel(std::move(load.geometry)) {
         build_q3_draft_head = load.q3_draft_head;
+        tie_word_embeddings = load.tie_word_embeddings;
     }
 
     uint64_t weight_bytes() const;

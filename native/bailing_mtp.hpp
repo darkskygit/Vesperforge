@@ -7,6 +7,7 @@
 // - Shared trunk word_embeddings and lm_head
 // - cache_prefix KV-only alignment, 0-ULP greedy verify, and rs_replay rollback
 
+#include "bailing_head.hpp"
 #include "bailing_kda.hpp"
 #include "bailing_mla.hpp"
 #include "bailing_moe.hpp"
@@ -515,7 +516,8 @@ inline void mtp_cache_prefix_kv_batch(const Array& word_embeddings,
 // Run one NextN MTP draft step aligned to trunk cache_prefix at `position`.
 // Uses the MTP layer's own paged latent KV pool and the selected draft head.
 inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
-                                     const LinearWeight& lm_head,
+                                     const LmHead& lm_head,
+                                     const std::optional<LinearWeight>& draft_head,
                                      const MtpLayerWeights& mtp,
                                      PagedLatentKvPool& mtp_kv,
                                      const Array& trunk_hidden,
@@ -536,7 +538,7 @@ inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
     Array ffn = moe_layer_forward(v, mtp.moe, config, config.num_hidden_layers, true);
     auto [out, normed] = residual_rms_norm(h, ffn, mtp.final_layernorm, config.rms_norm_eps);
     (void)out;
-    Array logits = linear_project(normed, lm_head, true, mx::float32);
+    Array logits = draft_head_project(normed, lm_head, draft_head);
 
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);

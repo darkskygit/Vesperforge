@@ -2,6 +2,8 @@
 
 #include "bailing.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string_view>
@@ -23,6 +25,7 @@ struct NativeConfig {
     size_t shared_count;
     uint32_t q3_draft_head;
     int32_t mrope_section[3];
+    uint32_t tie_word_embeddings;
 
     BailingModel::LoadConfig config() const {
         BailingV3Config c{
@@ -47,7 +50,7 @@ struct NativeConfig {
         }
         if (routed_count) c.routed_swiglu_limits.assign(routed_limits, routed_limits + routed_count);
         if (shared_count) c.shared_swiglu_limits.assign(shared_limits, shared_limits + shared_count);
-        return {std::move(c), q3_draft_head != 0};
+        return {std::move(c), q3_draft_head != 0, tie_word_embeddings != 0};
     }
 };
 
@@ -102,7 +105,6 @@ void visit_top(BailingModel& model, const Visit& slot) {
     const auto& c = model.config;
     slot("word_embeddings.weight", model.word_embeddings, {c.vocab_size, c.hidden_size});
     slot("norm.weight", model.final_norm, {c.hidden_size});
-    slot("lm_head.weight", model.lm_head, {c.vocab_size, c.hidden_size});
 }
 
 template <typename Visit>
@@ -230,8 +232,40 @@ template <typename T>
 inline constexpr bool linear_slot = std::is_same_v<T, LinearWeight>
                                     || std::is_same_v<T, std::optional<LinearWeight>>;
 
+inline LinearWeight make_q3_draft_head(const LinearWeight& head);
+
+inline void load_lm_head(BailingModel& model, const TensorView& tensor, const TensorView* scales) {
+    constexpr std::string_view name = "lm_head.weight";
+    auto* stock = std::get_if<LinearWeight>(&model.lm_head);
+    if (!stock || stock->weight.ndim() != 0) {
+        throw std::invalid_argument("duplicate Bailing tensor lm_head.weight");
+    }
+
+    // TensorView::copy gives the head independent storage, even when the input file shares bytes.
+    auto value = unpack_tensor(tensor.copy(), {model.config.vocab_size, model.config.hidden_size}, name, true);
+    // VESPERFORGE_PACKED_HEAD=0 keeps the stock Bailing vocabulary head.
+    const char* packed_head = std::getenv("VESPERFORGE_PACKED_HEAD");
+    if (!model.tie_word_embeddings && !scales && (!packed_head || std::string_view(packed_head) != "0")) {
+        if (auto packed = dsv41::packed_head::pack(value)) {
+            const auto* bytes = value.data<uint8_t>();
+            const size_t sample_size = std::min<size_t>(4 * size_t(packed->k) * sizeof(uint16_t), 4096);
+            std::vector<uint8_t> sample(bytes, bytes + sample_size);
+            if (model.build_q3_draft_head && model.mtp) {
+                model.draft_lm_head = make_q3_draft_head(LinearWeight::make_dense(value));
+            }
+            model.lm_head = PackedLmHead{std::move(*packed), std::move(sample)};
+            return;
+        }
+    }
+    assign_tensor(*stock, std::move(value), scales);
+}
+
 inline void load_tensor(BailingModel& model, int layer, int shared_size, std::string_view name,
                         const TensorView& tensor, const TensorView* scales) {
+    if (layer == -1 && name == "lm_head.weight") {
+        load_lm_head(model, tensor, scales);
+        return;
+    }
     bool found = false;
     const auto assign = [&](std::string_view key, auto& value, mx::Shape shape) {
         if (key != name) return;
@@ -321,6 +355,8 @@ inline void finish_weights(BailingModel& model, int shared_size) {
         }
     };
     visit_top(model, require);
+    const auto* stock_head = std::get_if<LinearWeight>(&model.lm_head);
+    if (stock_head) require("lm_head.weight", *stock_head, {model.config.vocab_size, model.config.hidden_size});
     for (int i = 0; i < model.config.total_layers(); ++i) {
         visit_layer(model, i, shared_size, require);
         if (model.config.is_moe_layer(i)) {
@@ -363,12 +399,27 @@ inline void finish_weights(BailingModel& model, int shared_size) {
         auto& w = model.mtp->moe;
         pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
     }
-    if (model.build_q3_draft_head && model.mtp && model.lm_head.format == WeightFormat::dense &&
-        model.lm_head.weight.dtype() == mx::bfloat16 && model.lm_head.in_dim % 64 == 0) {
-        model.draft_lm_head = make_q3_draft_head(model.lm_head);
+    if (model.build_q3_draft_head && model.mtp && stock_head && stock_head->format == WeightFormat::dense &&
+        stock_head->weight.dtype() == mx::bfloat16 && stock_head->in_dim % 64 == 0) {
+        model.draft_lm_head = make_q3_draft_head(*stock_head);
+    }
+    // The overlapping decode prewarm uses a model without checkpoint weights.
+    if (!stock_head && mx::default_device() == mx::Device::gpu && !skip_bailing_decode_prewarm()) {
+        try {
+            for (int rows : {1, 2, 4, 5, 8, 12, 16, 24, 32}) {
+                auto x = mx::zeros({rows, model.config.hidden_size}, mx::bfloat16);
+                mx::eval(head_project(x, model.lm_head, true));
+            }
+            if (mx::metal::is_nax_available()) {
+                auto x = mx::zeros({16, model.config.hidden_size}, mx::bfloat16);
+                mx::eval(head_project(x, model.lm_head, false));
+            }
+            mx::synchronize();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: Bailing packed head prewarm failed: %s\n", error.what());
+        }
     }
     model.weights_finished = true;
-
 }
 
 }  // namespace vf::bailing

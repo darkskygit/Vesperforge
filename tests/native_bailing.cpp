@@ -683,7 +683,7 @@ void test_mtp_shifted_embeddings_and_verify_rollback() {
     auto cfg = BailingV3Config::mini_air();
     cfg.layer_group_size = 2;
     auto model = build_synth_model(cfg, 707, false);
-    model.draft_lm_head = make_q3_draft_head(model.lm_head);
+    model.draft_lm_head = make_q3_draft_head(std::get<LinearWeight>(model.lm_head));
     std::mt19937 rng(708);
     const int mtp_layer = cfg.num_hidden_layers;
 
@@ -1131,8 +1131,7 @@ void test_mla_prefill_precision_plan() {
         h = add(h, mla_layer_forward(u, *layer.mla, session.mla_kv(0), 0, cfg, exact, path));
         Array v = rms_norm(h, layer.post_attention_layernorm, cfg.rms_norm_eps);
         h = add(h, dense_mlp_forward(v, *layer.dense_mlp, cfg.shared_swiglu_limit(0), exact));
-        Array logits = linear_project(rms_norm(h, model.final_norm, cfg.rms_norm_eps),
-                                      model.lm_head, exact, mx::float32);
+        Array logits = head_project(rms_norm(h, model.final_norm, cfg.rms_norm_eps), model.lm_head, exact);
         mx::eval(logits);
         return logits;
     };
@@ -3075,6 +3074,101 @@ struct ScopedEnv {
         }
     }
 };
+
+void test_packed_lm_head() {
+    if (mx::default_device() != mx::Device::gpu) return;
+    ScopedEnv env("VESPERFORGE_PACKED_HEAD");
+    ScopedEnv shared_env("VESPERFORGE_DSV41_PACKED_HEAD");
+    shared_env.set("1");
+    auto cfg = BailingV3Config::mini_air();
+    cfg.vocab_size = 96;
+    cfg.hidden_size = 128;
+    const int32_t dims[]{cfg.vocab_size, cfg.hidden_size};
+    std::vector<uint16_t> weights(size_t(dims[0]) * dims[1]);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = uint16_t(0x3e00u | (i % 127) | (i % 3 == 0 ? 0x8000u : 0u));
+    }
+    weights[129] = 0x0001;
+    weights[983] = 0x8000;
+    const TensorView view{weights.data(), weights.size() * sizeof(uint16_t), dims, 2, 0};
+    const auto load = [&](BailingModel& model) {
+        load_tensor(model, -1, 0, "lm_head.weight", view, nullptr);
+    };
+    BailingModel stock(cfg), packed(cfg), tied(cfg), cpu(cfg);
+    env.set("0");
+    load(stock);
+    check(std::holds_alternative<LinearWeight>(stock.lm_head), "ENV=0 keeps the stock head");
+    env.set("1");
+    load(packed);
+    check(std::holds_alternative<PackedLmHead>(packed.lm_head), "eligible BF16 head packs at load");
+    tied.tie_word_embeddings = true;
+    load(tied);
+    check(std::holds_alternative<LinearWeight>(tied.lm_head), "tied head stays stock");
+
+    BailingModel q3(cfg);
+    q3.mtp.emplace();
+    q3.build_q3_draft_head = true;
+    load(q3);
+    const auto ref_q3 = make_q3_draft_head(std::get<LinearWeight>(stock.lm_head));
+    check(std::holds_alternative<PackedLmHead>(q3.lm_head) && q3.draft_lm_head &&
+          bits_equal(q3.draft_lm_head->weight, ref_q3.weight) &&
+          bits_equal(q3.draft_lm_head->scales, ref_q3.scales) &&
+          bits_equal(q3.draft_lm_head->biases, ref_q3.biases), "Q3 draft still derives from the original BF16 head");
+
+    check(packed.weight_bytes() < stock.weight_bytes(), "packed head lowers resident bytes");
+    check(compute_identity(packed, LatentKvMode::bf16).weight_digest ==
+          compute_identity(stock, LatentKvMode::bf16).weight_digest, "packed and stock snapshots share identity");
+    bool rejected = false;
+    try {
+        load(packed);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "duplicate packed head rejected");
+
+    const auto& packed_weights = std::get<PackedLmHead>(packed.lm_head).weights;
+    const auto& stock_weights = std::get<LinearWeight>(stock.lm_head).weight;
+    check(bits_equal(dsv41::packed_head::unpack(packed_weights), stock_weights), "packed weights round trip bitwise");
+    std::mt19937 rng(21812);
+    for (int rows : {1, 2, 4, 5, 8, 12, 16, 24, 32}) {
+        auto x = rand_bf16({rows, dims[1]}, rng);
+        auto padded = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::reshape(x, {-1})});
+        auto offset = mx::reshape(mx::slice(padded, {2}, {rows * dims[1] + 2}), x.shape());
+        mx::eval(offset, padded);
+        check(offset.offset() == 4, "packed head test uses a four-byte input offset");
+        const auto ref = head_project(x, stock.lm_head, true);
+        check(bits_equal(head_project(offset, packed.lm_head, true), ref),
+              "offset packed exact head is FP32 and 0 ULP");
+        if (rows >= 16 && mx::metal::is_nax_available()) {
+            const auto auto_logits = head_project(offset, packed.lm_head, false);
+            check(auto_logits.dtype() == mx::float32 &&
+                  bits_equal(auto_logits, dsv41::packed_head::nax(packed_weights, x)),
+                  "wide auto head uses NAX with FP32 output");
+        }
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    auto good = rand_bf16({16, dims[1]}, rng);
+    auto poisoned = mx::concatenate({mx::full({1, dims[1]}, nan, mx::bfloat16),
+                                      mx::full({1, dims[1]}, inf, mx::bfloat16),
+                                      mx::full({1, dims[1]}, -inf, mx::bfloat16), good}, 0);
+    for (const bool exact : {true, false}) {
+        const auto logits = head_project(poisoned, packed.lm_head, exact);
+        auto bad = mx::slice(logits, {0, 0}, {3, dims[0]});
+        auto good_rows = mx::slice(logits, {3, 0}, {19, dims[0]});
+        check(mx::all(mx::logical_not(mx::isfinite(bad))).item<bool>() &&
+              bits_equal(good_rows, head_project(good, packed.lm_head, exact)),
+              "packed head isolates qNaN and infinities by row");
+    }
+
+    mx::synchronize();
+    mx::set_default_device(mx::Device::cpu);
+    load(cpu);
+    check(std::holds_alternative<LinearWeight>(cpu.lm_head), "CPU load keeps stock head");
+    check(bits_equal(head_project(good, packed.lm_head, true), head_project(good, cpu.lm_head, true)),
+          "packed head CPU fallback matches stock CPU projection");
+    std::cout << "PASS test_packed_lm_head\n";
+}
 
 void test_fp8_shared_swiglu() {
     if (mx::default_device() != mx::Device::gpu) return;
@@ -6737,6 +6831,7 @@ int main(int argc, char** argv) {
     test_alf_lb_fused_parity();
     test_mtp_logit_readout();
     test_q3_draft_head();
+    test_packed_lm_head();
     test_kda_c16_wy_and_rs_replay();
     test_mla_yarn_and_absorbed_prefill();
     test_mla_multipage_streaming_online_softmax();
