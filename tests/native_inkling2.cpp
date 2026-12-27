@@ -7170,6 +7170,298 @@ void test_packed_unembed_projection_and_snapshot_identity() {
     std::cout << "PASS: packed_unembed_projection_and_snapshot_identity\n";
 }
 
+void test_paged_kv_single_pass_page_init() {
+    struct ScopedPageInitEnv {
+        bool had = false;
+        std::string prev;
+        ScopedPageInitEnv() {
+            if (const char* v = std::getenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT")) {
+                had = true;
+                prev = v;
+            }
+        }
+        void set(const char* v) const {
+            if (v) {
+                ::setenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT", v, 1);
+            } else {
+                ::unsetenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT");
+            }
+        }
+        ~ScopedPageInitEnv() {
+            if (had) {
+                ::setenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT", prev.c_str(), 1);
+            } else {
+                ::unsetenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT");
+            }
+        }
+    } env_init;
+
+    auto exact_memcmp = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+            return false;
+        }
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    std::mt19937 rng(600358);
+    constexpr int kH = 8;
+    constexpr int kD = 128;
+    constexpr int kPageRows = 4096;
+
+    // 1. 0-ULP parity across take in {1, 37, 1024, 4096}, exact 0x0000 zero tail,
+    //    and recycled qNaN-poisoned Metal buffer reuse.
+    for (int take : {1, 37, 1024, 4096}) {
+        Array k = rand_bf16({take, kH, kD}, rng, 1.5f);
+        Array v = rand_bf16({take, kH, kD}, rng, 1.5f);
+        mx::eval({k, v});
+
+        env_init.set("0");
+        PagedKvPool pool0(kH, kD, kPageRows, 1048576);
+        pool0.append(k, v);
+        Array k0 = pool0.raw_page(0).k;
+        Array v0 = pool0.raw_page(0).v;
+        mx::eval({k0, v0});
+
+        std::vector<const void*> poisoned;
+        if (take < kPageRows) {
+            mx::synchronize();
+            mx::clear_cache();
+            std::vector<Array> trash;
+            for (int i = 0; i < 4; ++i) {
+                trash.push_back(mx::full({kPageRows, kH, kD},
+                                         std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+            }
+            mx::eval(trash);
+            mx::synchronize();
+            for (const auto& t : trash) {
+                poisoned.push_back(t.data<void>());
+            }
+        }
+
+        env_init.set("1");
+        PagedKvPool pool1(kH, kD, kPageRows, 1048576);
+        pool1.append(k, v);
+        Array k1 = pool1.raw_page(0).k;
+        Array v1 = pool1.raw_page(0).v;
+        mx::eval({k1, v1});
+        mx::synchronize();
+
+        if (take < kPageRows) {
+            const bool reused_k =
+                std::find(poisoned.begin(), poisoned.end(), k1.data<void>()) != poisoned.end();
+            const bool reused_v =
+                std::find(poisoned.begin(), poisoned.end(), v1.data<void>()) != poisoned.end();
+            check(reused_k && reused_v,
+                  "single-pass page init did not reuse poisoned Metal buffers");
+            Array k_tail = mx::slice(k1, {take, 0, 0}, {kPageRows, kH, kD});
+            Array v_tail = mx::slice(v1, {take, 0, 0}, {kPageRows, kH, kD});
+            Array zero_tail = mx::zeros({kPageRows - take, kH, kD}, mx::bfloat16);
+            check(exact_memcmp(k_tail, zero_tail) && exact_memcmp(v_tail, zero_tail),
+                  "single-pass page init tail must be exact 0x0000");
+        }
+        check(exact_memcmp(k0, k1) && exact_memcmp(v0, v1),
+              "single-pass page init 0-ULP mismatch at take=" + std::to_string(take));
+    }
+
+    // 2. Special float bits: qNaN payloads, +Inf, -Inf, -0.0, +0.0, subnormals.
+    {
+        const uint16_t special_bits[8] = {
+            0x7fc0, 0x7fc1, 0x7f80, 0xff80, 0x8000, 0x0000, 0x0001, 0xbf80,
+        };
+        std::vector<uint16_t> k_bits(static_cast<size_t>(4 * kH * kD), 0x3f80);
+        std::vector<uint16_t> v_bits(static_cast<size_t>(4 * kH * kD), 0xbf00);
+        for (int i = 0; i < 8; ++i) {
+            k_bits[static_cast<size_t>(i)] = special_bits[i];
+            k_bits[static_cast<size_t>(kH * kD + 31 + i)] = special_bits[7 - i];
+            v_bits[static_cast<size_t>(i)] = special_bits[7 - i];
+            v_bits[static_cast<size_t>(2 * kH * kD + 13 + i)] = special_bits[i];
+        }
+        Array k = mx::view(Array(k_bits.data(), {4, kH, kD}, mx::uint16), mx::bfloat16);
+        Array v = mx::view(Array(v_bits.data(), {4, kH, kD}, mx::uint16), mx::bfloat16);
+        mx::eval({k, v});
+
+        env_init.set("0");
+        PagedKvPool p0(kH, kD, 16, 1024);
+        p0.append(k, v);
+        env_init.set("1");
+        PagedKvPool p1(kH, kD, 16, 1024);
+        p1.append(k, v);
+        check(exact_memcmp(p0.raw_page(0).k, p1.raw_page(0).k) &&
+                  exact_memcmp(p0.raw_page(0).v, p1.raw_page(0).v),
+              "special float bits 0-ULP mismatch");
+    }
+
+    // 3. +2B/+4B/+6B byte-offset slices and transposed non-contiguous views (including s2 != 1).
+    {
+        Array k_big = rand_bf16({10, kH + 2, kD + 7}, rng, 1.0f);
+        Array v_big = rand_bf16({10, kH + 2, kD + 7}, rng, 1.0f);
+        mx::eval({k_big, v_big});
+        for (int col_off : {1, 2, 3}) {
+            Array k_sl = mx::slice(k_big, {1, 1, col_off}, {6, 1 + kH, col_off + kD});
+            Array v_sl = mx::slice(v_big, {1, 1, col_off}, {6, 1 + kH, col_off + kD});
+            env_init.set("0");
+            PagedKvPool p0(kH, kD, 16, 1024);
+            p0.append(k_sl, v_sl);
+            env_init.set("1");
+            PagedKvPool p1(kH, kD, 16, 1024);
+            p1.append(k_sl, v_sl);
+            check(exact_memcmp(p0.raw_page(0).k, p1.raw_page(0).k) &&
+                      exact_memcmp(p0.raw_page(0).v, p1.raw_page(0).v),
+                  "unaligned slice offset 0-ULP mismatch at col_off=" + std::to_string(col_off));
+        }
+
+        // Transpose [H, T, D] -> [T, H, D] (s2 == 1, non-contiguous rows)
+        Array k_htd = rand_bf16({kH, 7, kD}, rng, 1.0f);
+        Array v_htd = rand_bf16({kH, 7, kD}, rng, 1.0f);
+        Array k_t1 = mx::transpose(k_htd, {1, 0, 2});
+        Array v_t1 = mx::transpose(v_htd, {1, 0, 2});
+        // Transpose [D, H, T] -> [T, H, D] (s2 != 1)
+        Array k_dht = rand_bf16({kD, kH, 7}, rng, 1.0f);
+        Array v_dht = rand_bf16({kD, kH, 7}, rng, 1.0f);
+        Array k_t2 = mx::transpose(k_dht, {2, 1, 0});
+        Array v_t2 = mx::transpose(v_dht, {2, 1, 0});
+        for (const auto& [kt, vt] : std::vector<std::pair<Array, Array>>{{k_t1, v_t1}, {k_t2, v_t2}}) {
+            env_init.set("0");
+            PagedKvPool p0(kH, kD, 16, 1024);
+            p0.append(kt, vt);
+            env_init.set("1");
+            PagedKvPool p1(kH, kD, 16, 1024);
+            p1.append(kt, vt);
+            check(exact_memcmp(p0.raw_page(0).k, p1.raw_page(0).k) &&
+                      exact_memcmp(p0.raw_page(0).v, p1.raw_page(0).v),
+                  "transposed non-contiguous view 0-ULP mismatch");
+        }
+    }
+
+    // 4. Non-8-aligned head_dim.
+    {
+        constexpr int h_odd = 3;
+        constexpr int d_odd = 13;
+        for (int take : {1, 5, 16}) {
+            Array k = rand_bf16({take, h_odd, d_odd}, rng, 1.0f);
+            Array v = rand_bf16({take, h_odd, d_odd}, rng, 1.0f);
+            mx::eval({k, v});
+            env_init.set("0");
+            PagedKvPool p0(h_odd, d_odd, 16, 256);
+            p0.append(k, v);
+            env_init.set("1");
+            PagedKvPool p1(h_odd, d_odd, 16, 256);
+            p1.append(k, v);
+            check(exact_memcmp(p0.raw_page(0).k, p1.raw_page(0).k) &&
+                      exact_memcmp(p0.raw_page(0).v, p1.raw_page(0).v),
+                  "non-8-aligned head_dim 0-ULP mismatch");
+        }
+    }
+
+    // 5. <8 elements, CPU fallback, and ENV=0 fallback.
+    {
+        Array k_tiny = rand_bf16({1, 1, 4}, rng, 1.0f);
+        Array v_tiny = rand_bf16({1, 1, 4}, rng, 1.0f);
+        mx::eval({k_tiny, v_tiny});
+        env_init.set("0");
+        PagedKvPool pt0(1, 4, 8, 64);
+        pt0.append(k_tiny, v_tiny);
+        env_init.set("1");
+        PagedKvPool pt1(1, 4, 8, 64);
+        pt1.append(k_tiny, v_tiny);
+        check(exact_memcmp(pt0.raw_page(0).k, pt1.raw_page(0).k) &&
+                  exact_memcmp(pt0.raw_page(0).v, pt1.raw_page(0).v),
+              "<8 elements fallback 0-ULP mismatch");
+
+        Array k_cpu = rand_bf16({5, 2, 16}, rng, 1.0f);
+        Array v_cpu = rand_bf16({5, 2, 16}, rng, 1.0f);
+        mx::eval({k_cpu, v_cpu});
+        env_init.set("0");
+        PagedKvPool pg0(2, 16, 16, 64);
+        pg0.append(k_cpu, v_cpu);
+        Array gk = pg0.raw_page(0).k;
+        Array gv = pg0.raw_page(0).v;
+        mx::eval({gk, gv});
+
+        const auto prev_dev = mx::default_device();
+        mx::synchronize();
+        mx::set_default_device(mx::Device::cpu);
+        env_init.set("1");
+        PagedKvPool pc1(2, 16, 16, 64);
+        pc1.append(k_cpu, v_cpu);
+        Array ck = pc1.raw_page(0).k;
+        Array cv = pc1.raw_page(0).v;
+        mx::eval({ck, cv});
+        mx::set_default_device(prev_dev);
+        check(exact_memcmp(gk, ck) && exact_memcmp(gv, cv),
+              "CPU fallback 0-ULP mismatch");
+    }
+
+    // 6. Cross-page overflow, max_rows truncation, and truncate rollback snapshot COW isolation.
+    {
+        Array k_all = rand_bf16({22, 4, 32}, rng, 1.0f);
+        Array v_all = rand_bf16({22, 4, 32}, rng, 1.0f);
+        mx::eval({k_all, v_all});
+        Array k_a = mx::slice(k_all, {0, 0, 0}, {10, 4, 32});
+        Array v_a = mx::slice(v_all, {0, 0, 0}, {10, 4, 32});
+        Array k_b = mx::slice(k_all, {10, 0, 0}, {22, 4, 32});
+        Array v_b = mx::slice(v_all, {10, 0, 0}, {22, 4, 32});
+
+        env_init.set("0");
+        PagedKvPool p0(4, 32, 16, 22);
+        p0.append(k_a, v_a);
+        p0.append(k_b, v_b);
+
+        env_init.set("1");
+        PagedKvPool p1(4, 32, 16, 22);
+        p1.append(k_a, v_a);
+        p1.append(k_b, v_b);
+
+        check(p1.page_count() == 2 && p1.capacity_rows() == 22 && p1.length() == 22,
+              "max_rows truncated final page geometry mismatch");
+        check(exact_memcmp(p0.raw_page(0).k, p1.raw_page(0).k) &&
+                  exact_memcmp(p0.raw_page(0).v, p1.raw_page(0).v) &&
+                  exact_memcmp(p0.raw_page(1).k, p1.raw_page(1).k) &&
+                  exact_memcmp(p0.raw_page(1).v, p1.raw_page(1).v),
+              "cross-page overflow + max_rows truncation 0-ULP mismatch");
+
+        bool threw = false;
+        try {
+            p1.append(mx::slice(k_all, {0, 0, 0}, {1, 4, 32}),
+                      mx::slice(v_all, {0, 0, 0}, {1, 4, 32}));
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        check(threw, "append beyond max_rows must throw std::length_error");
+
+        // Snapshot COW isolation across truncate + fresh-page re-append on an existing page slot.
+        env_init.set("1");
+        PagedKvPool live(4, 32, 16, 64);
+        live.append(mx::slice(k_all, {0, 0, 0}, {20, 4, 32}),
+                    mx::slice(v_all, {0, 0, 0}, {20, 4, 32}));
+        PagedKvPool snap = live;
+        Array snap_k1_before = mx::contiguous(snap.raw_page(1).k);
+        Array snap_v1_before = mx::contiguous(snap.raw_page(1).v);
+        mx::eval({snap_k1_before, snap_v1_before});
+
+        live.truncate(16);
+        Array k_new = rand_bf16({5, 4, 32}, rng, 2.0f);
+        Array v_new = rand_bf16({5, 4, 32}, rng, 2.0f);
+        live.append(k_new, v_new);
+
+        check(exact_memcmp(snap.raw_page(1).k, snap_k1_before) &&
+                  exact_memcmp(snap.raw_page(1).v, snap_v1_before),
+              "truncate + single-pass re-init violated snapshot COW isolation");
+        check(exact_memcmp(mx::slice(live.raw_page(1).k, {0, 0, 0}, {5, 4, 32}), k_new) &&
+                  exact_memcmp(mx::slice(live.raw_page(1).v, {0, 0, 0}, {5, 4, 32}), v_new),
+              "re-initialized page data mismatch after truncate");
+        Array zero11 = mx::zeros({11, 4, 32}, mx::bfloat16);
+        check(exact_memcmp(mx::slice(live.raw_page(1).k, {5, 0, 0}, {16, 4, 32}), zero11) &&
+                  exact_memcmp(mx::slice(live.raw_page(1).v, {5, 0, 0}, {16, 4, 32}), zero11),
+              "re-initialized page zero tail mismatch after truncate");
+    }
+
+    std::cout << "PASS: paged_kv_single_pass_page_init\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7179,6 +7471,7 @@ int main(int argc, char** argv) {
         test_narrowing_batch_builds_no_pipeline(mode == "narrow-draft");
         return 0;
     }
+    test_paged_kv_single_pass_page_init();
     test_packed_unembed_projection_and_snapshot_identity();
     test_mxfp8_decode_union_mechanical_gates();
     test_nvfp4_decode_union_mechanical_gates();

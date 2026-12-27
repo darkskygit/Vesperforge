@@ -4,6 +4,8 @@
 // 1040-slot sliding-window ring KV cache (1024 window + 16 rollback slack),
 // 48x4 short-convolution states, and zero-copy StepMark rollback support.
 
+#include "metal_kernel.hpp"
+
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -11,10 +13,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -205,6 +209,161 @@ struct Inkling2Config {
     }
 };
 
+// Set VESPERFORGE_INKLING2_FUSED_PAGE_INIT=0 to initialize new global KV pages with stock zeros + slice_update.
+inline bool inkling2_fused_page_init_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_PAGE_INIT");
+    return !(env && std::string_view(env) == "0");
+}
+
+// Initialize one BF16 global KV page [alloc_rows, num_kv_heads, head_dim] for K and V
+// in a single dual-output Metal pass: copy rows [0, take) bitwise (0 ULP, preserving
+// NaN payloads, signed zero, infinities, and subnormals) and zero-fill rows [take, alloc_rows).
+inline std::pair<Array, Array> init_kv_page_bf16(const Array& k_in, const Array& v_in, int alloc_rows) {
+    const int take = k_in.shape(0);
+    const int num_kv_heads = k_in.shape(1);
+    const int head_dim = k_in.shape(2);
+
+    if (take == alloc_rows &&
+        k_in.ndim() == 3 && v_in.ndim() == 3 &&
+        k_in.shape() == v_in.shape() &&
+        k_in.dtype() == mx::bfloat16 && v_in.dtype() == mx::bfloat16) {
+        return {k_in.flags().row_contiguous ? k_in : mx::contiguous(k_in),
+                v_in.flags().row_contiguous ? v_in : mx::contiguous(v_in)};
+    }
+
+    if (mx::default_device() == mx::Device::gpu &&
+        k_in.ndim() == 3 && v_in.ndim() == 3 &&
+        k_in.shape() == v_in.shape() &&
+        k_in.dtype() == mx::bfloat16 && v_in.dtype() == mx::bfloat16 &&
+        take > 0 && alloc_rows > take &&
+        num_kv_heads > 0 && head_dim > 0 &&
+        k_in.size() >= 8 && v_in.size() >= 8) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_inkling2_init_kv_page", {"k_in", "v_in", "params"}, {"k_out", "v_out"}, R"metal(
+            const uint col_chunk = thread_position_in_grid.x;
+            const uint row = thread_position_in_grid.y;
+            const uint take = uint(params[0]);
+            const uint alloc_rows = uint(params[1]);
+            const uint num_kv_heads = uint(params[2]);
+            const uint head_dim = uint(params[3]);
+            const uint d_chunks = uint(params[4]);
+            if (row >= alloc_rows || col_chunk >= num_kv_heads * d_chunks) return;
+
+            if (row >= take && (head_dim & 7u) == 0u) {
+                const size_t dst_off =
+                    size_t(row) * (size_t(num_kv_heads) * size_t(head_dim)) +
+                    size_t(col_chunk) * 8u;
+                device uint4* kd = reinterpret_cast<device uint4*>(
+                    reinterpret_cast<device uint16_t*>(k_out) + dst_off);
+                device uint4* vd = reinterpret_cast<device uint4*>(
+                    reinterpret_cast<device uint16_t*>(v_out) + dst_off);
+                const uint4 z(0u, 0u, 0u, 0u);
+                *kd = z;
+                *vd = z;
+                return;
+            }
+
+            const uint h = col_chunk / d_chunks;
+            const uint d = (col_chunk - h * d_chunks) * 8u;
+            const size_t dst_off =
+                (size_t(row) * size_t(num_kv_heads) + size_t(h)) * size_t(head_dim) + size_t(d);
+            device uint16_t* kd = reinterpret_cast<device uint16_t*>(k_out) + dst_off;
+            device uint16_t* vd = reinterpret_cast<device uint16_t*>(v_out) + dst_off;
+            const bool full8 = (d + 8u <= head_dim);
+            const bool dst_aligned16 =
+                full8 &&
+                (reinterpret_cast<uintptr_t>(kd) & 15u) == 0u &&
+                (reinterpret_cast<uintptr_t>(vd) & 15u) == 0u;
+            const bool dst_aligned8 =
+                full8 &&
+                (reinterpret_cast<uintptr_t>(kd) & 7u) == 0u &&
+                (reinterpret_cast<uintptr_t>(vd) & 7u) == 0u;
+
+            if (row >= take) {
+                if (dst_aligned16) {
+                    const uint4 z(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<device uint4*>(kd) = z;
+                    *reinterpret_cast<device uint4*>(vd) = z;
+                } else if (dst_aligned8) {
+                    const packed_ushort4 z(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<device packed_ushort4*>(kd) = z;
+                    *reinterpret_cast<device packed_ushort4*>(kd + 4u) = z;
+                    *reinterpret_cast<device packed_ushort4*>(vd) = z;
+                    *reinterpret_cast<device packed_ushort4*>(vd + 4u) = z;
+                } else {
+                    for (uint i = 0u; i < 8u && d + i < head_dim; ++i) {
+                        kd[i] = uint16_t(0u);
+                        vd[i] = uint16_t(0u);
+                    }
+                }
+                return;
+            }
+
+            const long ks2 = k_in_strides[2];
+            const device uint16_t* ks =
+                reinterpret_cast<const device uint16_t*>(k_in) +
+                long(row) * k_in_strides[0] +
+                long(h) * k_in_strides[1] +
+                long(d) * ks2;
+            if (dst_aligned16 && ks2 == 1 && (reinterpret_cast<uintptr_t>(ks) & 15u) == 0u) {
+                *reinterpret_cast<device uint4*>(kd) = *reinterpret_cast<const device uint4*>(ks);
+            } else if (dst_aligned8 && ks2 == 1 && (reinterpret_cast<uintptr_t>(ks) & 7u) == 0u) {
+                const ushort4 k0 = ushort4(*reinterpret_cast<const device packed_ushort4*>(ks));
+                const ushort4 k1 = ushort4(*reinterpret_cast<const device packed_ushort4*>(ks + 4u));
+                *reinterpret_cast<device packed_ushort4*>(kd) = packed_ushort4(k0);
+                *reinterpret_cast<device packed_ushort4*>(kd + 4u) = packed_ushort4(k1);
+            } else {
+                for (uint i = 0u; i < 8u && d + i < head_dim; ++i) {
+                    kd[i] = ks[long(i) * ks2];
+                }
+            }
+
+            const long vs2 = v_in_strides[2];
+            const device uint16_t* vs =
+                reinterpret_cast<const device uint16_t*>(v_in) +
+                long(row) * v_in_strides[0] +
+                long(h) * v_in_strides[1] +
+                long(d) * vs2;
+            if (dst_aligned16 && vs2 == 1 && (reinterpret_cast<uintptr_t>(vs) & 15u) == 0u) {
+                *reinterpret_cast<device uint4*>(vd) = *reinterpret_cast<const device uint4*>(vs);
+            } else if (dst_aligned8 && vs2 == 1 && (reinterpret_cast<uintptr_t>(vs) & 7u) == 0u) {
+                const ushort4 v0 = ushort4(*reinterpret_cast<const device packed_ushort4*>(vs));
+                const ushort4 v1 = ushort4(*reinterpret_cast<const device packed_ushort4*>(vs + 4u));
+                *reinterpret_cast<device packed_ushort4*>(vd) = packed_ushort4(v0);
+                *reinterpret_cast<device packed_ushort4*>(vd + 4u) = packed_ushort4(v1);
+            } else {
+                for (uint i = 0u; i < 8u && d + i < head_dim; ++i) {
+                    vd[i] = vs[long(i) * vs2];
+                }
+            }
+            )metal",
+            "", /*ensure_row_contiguous=*/false);
+        const int d_chunks = (head_dim + 7) / 8;
+        const int columns = num_kv_heads * d_chunks;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::min(alloc_rows, std::max(1, 256 / tg_x));
+        const std::array<int32_t, 8> meta{take, alloc_rows, num_kv_heads, head_dim, d_chunks, 0, 0, 0};
+        thread_local std::array<int32_t, 8> cached_meta{};
+        thread_local std::optional<Array> cached_params;
+        if (!cached_params.has_value() || cached_meta != meta) {
+            cached_meta = meta;
+            cached_params = Array(meta.data(), {8}, mx::int32);
+        }
+        const mx::Shape out_shape{alloc_rows, num_kv_heads, head_dim};
+        auto outs = kernel({k_in, v_in, *cached_params},
+                           {out_shape, out_shape}, {mx::bfloat16, mx::bfloat16},
+                           {columns, alloc_rows, 1}, {tg_x, tg_y, 1}, {},
+                           std::nullopt, false, {});
+        return {std::move(outs[0]), std::move(outs[1])};
+    }
+
+    Array k_page = mx::zeros({alloc_rows, num_kv_heads, head_dim}, mx::bfloat16);
+    Array v_page = mx::zeros({alloc_rows, num_kv_heads, head_dim}, mx::bfloat16);
+    k_page = mx::slice_update(k_page, k_in, {0, 0, 0}, {take, num_kv_heads, head_dim});
+    v_page = mx::slice_update(v_page, v_in, {0, 0, 0}, {take, num_kv_heads, head_dim});
+    return {std::move(k_page), std::move(v_page)};
+}
+
 // One fixed-size page of BF16 [page_rows, num_kv_heads, head_dim] K and V.
 struct KvPage {
     Array k;
@@ -272,7 +431,13 @@ public:
             return;
         }
         const int end = length_ + count;
-        ensure_capacity(end);
+        if (max_rows_ > 0 && end > max_rows_) {
+            throw std::length_error("global KV append exceeds max_position_embeddings");
+        }
+        const bool fused_init = inkling2_fused_page_init_enabled();
+        if (!fused_init) {
+            ensure_capacity(end);
+        }
 
         Array k_bf16 = k.dtype() == mx::bfloat16 ? k : mx::astype(k, mx::bfloat16);
         Array v_bf16 = v.dtype() == mx::bfloat16 ? v : mx::astype(v, mx::bfloat16);
@@ -282,6 +447,40 @@ public:
         while (src_off < count) {
             const int page_idx = dst_pos / page_rows_;
             const int page_off = dst_pos % page_rows_;
+            const bool fresh_page_write =
+                fused_init && page_off == 0 && length_ <= page_idx * page_rows_;
+            if (fresh_page_write) {
+                const bool exists = static_cast<size_t>(page_idx) < pages_.size();
+                const int alloc_rows = exists
+                    ? pages_[static_cast<size_t>(page_idx)]->capacity_rows
+                    : std::min(page_rows_,
+                               max_rows_ > 0 ? (max_rows_ - capacity_rows()) : page_rows_);
+                const int take = std::min(count - src_off, alloc_rows);
+                Array k_part = (src_off == 0 && take == count)
+                    ? k_bf16
+                    : mx::slice(k_bf16, {src_off, 0, 0},
+                                {src_off + take, num_kv_heads_, head_dim_});
+                Array v_part = (src_off == 0 && take == count)
+                    ? v_bf16
+                    : mx::slice(v_bf16, {src_off, 0, 0},
+                                {src_off + take, num_kv_heads_, head_dim_});
+
+                auto [k_page, v_page] = init_kv_page_bf16(k_part, v_part, alloc_rows);
+                auto new_page = std::make_shared<KvPage>(
+                    alloc_rows, std::move(k_page), std::move(v_page));
+                if (exists) {
+                    pages_[static_cast<size_t>(page_idx)] = std::move(new_page);
+                } else {
+                    pages_.push_back(std::move(new_page));
+                }
+                src_off += take;
+                dst_pos += take;
+                continue;
+            }
+
+            if (static_cast<size_t>(page_idx) >= pages_.size()) {
+                ensure_capacity(dst_pos + 1);
+            }
             auto& owner = pages_[static_cast<size_t>(page_idx)];
             if (owner.use_count() > 1) {
                 owner = std::make_shared<KvPage>(*owner);
