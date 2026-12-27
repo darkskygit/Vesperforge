@@ -1466,24 +1466,40 @@ void check_wide_bits_and_tail_lane() {
         }
 
         // Heterogeneous tail-lane cohort (min_lane_len=1 < 64, total routes/E = 64*6/16 = 24 >= 4).
+        // Under exact precision (nax_prefill=false, verify_nax=false), tail-lane cohorts must stay
+        // on the unsorted path to preserve W>1 == W=1 width invariance.
         const int rows = 64;
         const auto x = tokens(rows, w_hidden);
         const auto sel = routing(rows, experts, true, topk);
+        const auto before_exact_down = seg::down_calls;
+        const auto before_exact_sort = gp::usage.route_sort_calls;
+        setenv(env, "1", 1);
+        const auto exact_tail = dsv::moe_forward_routed(
+            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, false);
+        mx::eval(exact_tail);
+        require(seg::down_calls == before_exact_down && gp::usage.route_sort_calls == before_exact_sort,
+                "exact tail-lane cohort unexpectedly entered sorted NAX MoE");
+
+        // Under C_DS41_PREFILL (verify_nax=false, nax_prefill=true), heterogeneous tail-lane
+        // cohorts must enter sorted NAX MoE and match stock sorted QMM at 0 ULP.
         const auto before_down = seg::down_calls;
         const auto before_sort = gp::usage.route_sort_calls;
         setenv(env, "1", 1);
-        const auto tail_fused = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        const auto tail_fused = dsv::moe_forward_routed(
+            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, true);
         require(seg::down_calls == before_down + 1 && gp::usage.route_sort_calls == before_sort + 1,
-                "heterogeneous tail-lane cohort did not enter sorted NAX MoE");
+                "heterogeneous tail-lane cohort did not enter sorted NAX MoE under nax_prefill");
         setenv(env, "0", 1);
-        const auto tail_stock = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        const auto tail_stock = dsv::moe_forward_routed(
+            x, sel, weights, ffn, cfg, false, 1, nullptr, false, nullptr, 0, true);
         require(same(tail_fused, tail_stock), "wide-bit tail-lane NAX MoE differs from stock");
 
-        // Hessian tap still requires eff_min_lane >= 64.
+        // Hessian tap still requires eff_min_lane >= 64 even when nax_prefill is enabled.
         dsv::HessianTap tap;
         bool threw = false;
         try {
-            (void)dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1, &tap);
+            (void)dsv::moe_forward_routed(
+                x, sel, weights, ffn, cfg, false, 1, &tap, false, nullptr, 0, true);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -1491,6 +1507,55 @@ void check_wide_bits_and_tail_lane() {
         mx::synchronize();
         mx::clear_cache();
     }
+
+    // Production 384-expert geometry with L=64 (64*6 = 384 < 1536 <= 256*6):
+    // exact precision must keep W=4 bit-identical to W=1 (unsorted), while
+    // nax_prefill=true must allow W=4 to enter sorted NAX MoE.
+    {
+        auto weights = make_weights(production_experts, w_hidden, w_inner, 4, 4);
+        setenv(env, "1", 1);
+        seg::prewarm(weights, experts_prefix, w_hidden, 7.0f);
+        constexpr int lane_len = 64;
+        constexpr int width = 4;
+        const int total_rows = lane_len * width;
+        const auto x4 = tokens(total_rows, w_hidden);
+        const auto sel4 = routing(total_rows, production_experts, true, 24);
+
+        const auto before_exact_down = seg::down_calls;
+        const auto before_exact_sort = gp::usage.route_sort_calls;
+        const auto exact_w4 = dsv::moe_forward_routed(
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, false);
+        require(seg::down_calls == before_exact_down && gp::usage.route_sort_calls == before_exact_sort,
+                "exact E=384 L=64 W=4 unexpectedly entered sorted NAX MoE");
+        std::vector<Array> w1_parts;
+        w1_parts.reserve(width);
+        for (int i = 0; i < width; ++i) {
+            const int start = i * lane_len;
+            const auto xi = mx::slice(x4, {start, 0}, {start + lane_len, w_hidden});
+            const dsv::GateSelection sel_i{
+                mx::slice(sel4.indices, {start, 0}, {start + lane_len, topk}),
+                mx::slice(sel4.weights, {start, 0}, {start + lane_len, topk}),
+            };
+            w1_parts.push_back(dsv::moe_forward_routed(
+                xi, sel_i, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, false));
+        }
+        const auto exact_w1 = mx::concatenate(w1_parts, 0);
+        require(same(exact_w4, exact_w1), "exact E=384 L=64 W=4 differs from W=1");
+
+        const auto before_nax_down = seg::down_calls;
+        const auto before_nax_sort = gp::usage.route_sort_calls;
+        const auto nax_w4 = dsv::moe_forward_routed(
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, true);
+        require(seg::down_calls == before_nax_down + 1 && gp::usage.route_sort_calls == before_nax_sort + 1,
+                "nax_prefill E=384 L=64 W=4 did not enter sorted NAX MoE");
+        setenv(env, "0", 1);
+        const auto nax_stock = dsv::moe_forward_routed(
+            x4, sel4, weights, ffn, cfg, false, lane_len, nullptr, false, nullptr, 0, true);
+        require(same(nax_w4, nax_stock), "nax_prefill E=384 L=64 W=4 differs from stock");
+        mx::synchronize();
+        mx::clear_cache();
+    }
+
     unsetenv(env);
     std::puts("wide-bit oQ4e/oQ8e banks and heterogeneous tail-lane sorted NAX MoE: 0 ULP");
 }

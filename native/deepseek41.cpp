@@ -1515,7 +1515,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
                             model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post,
-                            original_lengths, original_rows, deferred_ffn_post_out);
+                            original_lengths, original_rows, deferred_ffn_post_out,
+                            nax_sparse_prefill);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {

@@ -1596,7 +1596,8 @@ inline Array moe_forward_routed(const Array& x,
                                 HessianTap* tap = nullptr,
                                 bool verify_nax = false,
                                 const HcPostInput* hc = nullptr,
-                                int original_rows = 0) {
+                                int original_rows = 0,
+                                bool nax_prefill = false) {
     const std::string ep = ffn_prefix + ".experts";
     const auto* te = weights.trellis_experts(ep);
     const int n = x.shape(0);
@@ -1606,6 +1607,10 @@ inline Array moe_forward_routed(const Array& x,
     const bool can_verify_nax = verify_nax && mx::default_device() == mx::Device::gpu &&
         mx::metal::is_nax_available();
     const bool use_verify_nax = can_verify_nax && n >= kVerifyNaxMinRows;
+    const bool allow_tail_sort =
+        verify_nax ||
+        (nax_prefill && mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available());
+    const int density_rows = allow_tail_sort ? n : eff_min_lane;
 
     // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: w1 and w3 rotate x
     // once before the gather, and w2 rotates the weighted BF16 activations at the same point
@@ -1655,8 +1660,10 @@ inline Array moe_forward_routed(const Array& x,
         down = trellis_moe::forward_routed(*te, x, sel.indices, sel.weights, cfg.swiglu_limit);
         profile_eval(ProfilePhase::moe_w2, down);
     } else if (!exact_lanes &&
-               (tap ? eff_min_lane >= 64
-                    : dsv41_prefill_seg::stock_uses_sorted_qmm(n * topk, num_experts))) {
+               (tap || !(weights.has(ep + ".w1.scales") && weights.affine(ep + ".w1"))
+                    ? eff_min_lane >= 64
+                    : dsv41_prefill_seg::stock_uses_sorted_qmm(density_rows * topk, num_experts) &&
+                          (allow_tail_sort || eff_min_lane >= 64))) {
         // Group routes by expert for the sorted prefill projections when route density
         // reaches MLX's sorted QMM threshold (routes / experts >= 4).
         const auto [sorted_idx, sorted_w] = sort_moe_routes(sel);
@@ -1886,7 +1893,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const AttnPostInput* attn_post = nullptr,
                                                 std::span<const int> original_lengths = {},
                                                 int original_rows = 0,
-                                                FfnPostInput* deferred_ffn_post = nullptr) {
+                                                FfnPostInput* deferred_ffn_post = nullptr,
+                                                bool nax_prefill = false) {
     auto [h_mid, ffn_mix, x_ffn] = [&]() -> HcPostMixAndPreNorm {
         if (attn_post != nullptr) {
             return hc_post_mixes_and_pre_norm(
@@ -1927,7 +1935,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         mx::default_device() == mx::Device::gpu && detail::hc_chain_requested();
     if (defer_post) {
         auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                          min_lane_len, tap, verify_nax, nullptr, original_rows);
+                                          min_lane_len, tap, verify_nax, nullptr, original_rows,
+                                          nax_prefill);
         profile_materialize(ffn_out);
         ++detail::hc_chain_calls;
         *deferred_ffn_post = {std::move(ffn_out), std::move(h_mid),
@@ -1937,7 +1946,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     const HcPostInput post{h_mid, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
                                     min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post,
-                                    original_rows);
+                                    original_rows, nax_prefill);
     if (tap && tap->pass_a_only) {
         return {h_mid, ffn_mix.pre};
     }

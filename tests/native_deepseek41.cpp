@@ -10173,7 +10173,7 @@ void test_decode_kernel_prewarm() {
         add_affine(base + ".ffn.shared_experts.w3", layer == 0 ? q4_a : q4_sh3, Quant{64, 4});
         add_affine(base + ".ffn.shared_experts.w2", q4_sh1, Quant{64, 4});
         if (layer == 1) {
-            // Layer 1 has valid 2-bit g64 w1/w3 and unsupported 2-bit g32 w2 so it must not shadow layer 2 w2.
+            // Layer 1 has valid 2-bit g64 w1/w3 and 2-bit g32 w2 (distinct key from layer 2's 2-bit g64 w2).
             add_affine(base + ".ffn.experts.w1", q2_exp_w1, Quant{64, 2});
             add_affine(base + ".ffn.experts.w3", q2_exp_w3, Quant{64, 2});
             add_affine(base + ".ffn.experts.w2", q2g32_exp_bad_w2, Quant{32, 2});
@@ -10253,11 +10253,12 @@ void test_decode_kernel_prewarm() {
     // Expect 2 shared_ffn shapes: trunk q4(1024,1024) + MTP q8(768,1024).
     // Expect 5 moe_w13 shapes: trunk 2-bit g64(topk=6), trunk 3-bit g64(topk=6),
     // trunk 5-bit g32(topk=6), trunk 4-bit g128(topk=6, batch only), MTP 2-bit g64(topk=3).
-    // Expect 4 moe_w2 shapes: 2-bit g64 from trunk layer 2, 3-bit g64, 5-bit g32, 4-bit g128.
+    // Expect 5 moe_w2 shapes: 2-bit g32 from trunk layer 1, 2-bit g64 from trunk layer 2,
+    // 3-bit g64, 5-bit g32, 4-bit g128.
     // Expect 2 unique moe topk values (3, 6) with extra expert_union roots for rows {2, 3, 5}.
     // Expect 2 hc_post shapes: trunk(topk=6, hidden) and MTP(topk=3, hidden), each for rows {1, 4}.
     const size_t expected_moe_dispatches =
-        moe_fused::enabled() ? (moe_fused::batch_enabled() ? (4u * 2u + 1u + 4u + 2u * 3u) : 4u) : 0u;
+        moe_fused::enabled() ? (moe_fused::batch_enabled() ? (4u * 2u + 1u + 5u + 2u * 3u) : 4u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
     // Sixteen decode projection tiles and one prefill tile, two mHC norms at two widths and two weight types,
     // two query RoPE paths, one multi-lane wo_a input path (when enabled), and two SWA widths per norm type.
@@ -10265,7 +10266,9 @@ void test_decode_kernel_prewarm() {
     const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 2u + expected_woa_lanes_dispatches + 2u * 2u;
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
-        indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;
+        indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size)
+            ? (fused_cone_select_enabled() ? 3u : 2u)
+            : 0u;
     // Two QK tiles, each with a shared global page and with one global page per lane.
     const size_t expected_sparse_dispatches =
         sparse_attn_split_supported(geom.num_heads, geom.head_dim, geom.swa_main_group_size,
