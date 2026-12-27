@@ -6491,6 +6491,181 @@ void test_vha_head_major_and_mla_prefill_uv_lanes() {
     std::cout << "[PASS] test_vha_head_major_and_mla_prefill_uv_lanes\n";
 }
 
+static void test_radix_seg_multi_tg_0ulp_and_boundaries() {
+    struct ScopedEnvSeg {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnvSeg(const char* k, const char* v) : key(k) {
+            if (const char* p = std::getenv(k)) prev = std::string(p);
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+        }
+        ~ScopedEnvSeg() {
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+        }
+    };
+
+    auto bytes_eq = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        mx::synchronize();
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    constexpr int topk = 2048;
+    constexpr int near_w = 128;
+
+    auto verify_case = [&](const std::vector<Array>& chunks, const Array& old_a, const Array& pos_a,
+                           int stride, int tk, bool expect_seg, const std::string& label) {
+        Array got(0), ref(0);
+        uint64_t hits_on = 0, hits_off = 0;
+        {
+            ScopedEnvSeg en("VESPERFORGE_ERNIE55_RADIX_SEG", "1");
+            const uint64_t h0 = indexer_detail::indexer_radix_seg_hit_count();
+            got = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, stride, tk, topk, near_w);
+            mx::eval(got);
+            mx::synchronize();
+            hits_on = indexer_detail::indexer_radix_seg_hit_count() - h0;
+        }
+        {
+            ScopedEnvSeg dis("VESPERFORGE_ERNIE55_RADIX_SEG", "0");
+            const uint64_t h0 = indexer_detail::indexer_radix_seg_hit_count();
+            ref = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, stride, tk, topk, near_w);
+            mx::eval(ref);
+            mx::synchronize();
+            hits_off = indexer_detail::indexer_radix_seg_hit_count() - h0;
+        }
+        check(hits_off == 0, label + " ENV=0 must record 0 seg hits");
+        check((hits_on == 1) == expect_seg, label + " seg dispatch route mismatch");
+        check(bytes_eq(got, ref), label + " must match ENV=0 at 0-ULP");
+    };
+
+    // 1. 200K (4 chunks, stride=65536) across qn=1,2,4 (hit) and qn=8,16 (fallback) with uniform/peaked/all-tie.
+    {
+        constexpr int stride = 65536;
+        constexpr int total_200k = 204800;
+        for (int qn : {1, 2, 4, 8, 16}) {
+            const bool expect_seg = (qn <= 4);
+            std::vector<Array> u_chunks{
+                mx::random::randint(0, 0x7fffffff, {qn, stride}, mx::uint32, mx::random::key(9601 + qn)),
+                mx::random::randint(0, 0x7fffffff, {qn, stride}, mx::uint32, mx::random::key(9611 + qn)),
+                mx::random::randint(0, 0x7fffffff, {qn, stride}, mx::uint32, mx::random::key(9621 + qn)),
+                mx::random::randint(0, 0x7fffffff, {qn, total_200k - 3 * stride}, mx::uint32, mx::random::key(9631 + qn)),
+            };
+            std::vector<int32_t> oc(qn, total_200k), qp(qn, total_200k + 32);
+            Array oc_a(oc.data(), {qn}, mx::int32), qp_a(qp.data(), {qn}, mx::int32);
+            mx::eval(u_chunks);
+            mx::eval(oc_a, qp_a);
+            verify_case(u_chunks, oc_a, qp_a, stride, topk, expect_seg,
+                        "radix_seg 200K uniform qn=" + std::to_string(qn));
+        }
+        // Peaked (zero-hit early exit on most segments) & all-equal-tie overflow at 200K qn=2.
+        {
+            constexpr int qn = 2;
+            std::vector<Array> p_chunks{
+                mx::full({qn, stride}, uint32_t{0x70000000u}, mx::uint32),
+                mx::full({qn, stride}, uint32_t{0x70000000u}, mx::uint32),
+                mx::full({qn, stride}, uint32_t{0x70000000u}, mx::uint32),
+                mx::random::randint(0, 0x1fffffff, {qn, total_200k - 3 * stride}, mx::uint32, mx::random::key(9640)),
+            };
+            std::vector<Array> t_chunks{
+                mx::full({qn, stride}, uint32_t{0x3F800000u}, mx::uint32),
+                mx::full({qn, stride}, uint32_t{0x3F800000u}, mx::uint32),
+                mx::full({qn, stride}, uint32_t{0x3F800000u}, mx::uint32),
+                mx::full({qn, total_200k - 3 * stride}, uint32_t{0x3F800000u}, mx::uint32),
+            };
+            std::vector<int32_t> oc(qn, total_200k), qp(qn, total_200k + 16);
+            Array oc_a(oc.data(), {qn}, mx::int32), qp_a(qp.data(), {qn}, mx::int32);
+            mx::eval(p_chunks);
+            mx::eval(t_chunks);
+            mx::eval(oc_a, qp_a);
+            verify_case(p_chunks, oc_a, qp_a, stride, topk, true, "radix_seg 200K peaked qn=2");
+            verify_case(t_chunks, oc_a, qp_a, stride, topk, true, "radix_seg 200K all-tie qn=2");
+        }
+    }
+
+    // 2. 1M (16 chunks, stride=65536) across qn=1,2,4,8 (hit) and qn=16 (fallback).
+    {
+        constexpr int stride = 65536;
+        constexpr int total_1m = 16 * stride;
+        for (int qn : {1, 2, 4, 8, 16}) {
+            const bool expect_seg = (qn <= 8);
+            Array c_bg = mx::full({qn, stride}, uint32_t{0x70000000u}, mx::uint32);
+            Array c_hot = mx::random::randint(0, 0x2fffffff, {qn, stride}, mx::uint32, mx::random::key(9650 + qn));
+            mx::eval(c_bg, c_hot);
+            std::vector<Array> chunks(16, c_bg);
+            chunks[0] = c_hot;
+            chunks[15] = c_hot;
+            std::vector<int32_t> oc(qn, total_1m), qp(qn, total_1m + 10);
+            Array oc_a(oc.data(), {qn}, mx::int32), qp_a(qp.data(), {qn}, mx::int32);
+            mx::eval(oc_a, qp_a);
+            verify_case(chunks, oc_a, qp_a, stride, topk, expect_seg,
+                        "radix_seg 1M peaked qn=" + std::to_string(qn));
+        }
+    }
+
+    // 3. Exact 2560 (fast capture) vs 2561 (overflow fallback) cutoff bin boundary, plus exact-done (need==0).
+    {
+        constexpr int stride = 32768;
+        constexpr int total_cols = 2 * stride;
+        auto make_bin_boundary = [&](int bin_cnt, int strict_cnt) {
+            std::vector<uint32_t> d0(stride, 0x80000000u);
+            std::vector<uint32_t> d1(stride, 0x80000000u);
+            for (int i = 0; i < strict_cnt; ++i) d0[static_cast<size_t>(i * 3)] = 0x00000010u + static_cast<uint32_t>(i);
+            for (int i = 0; i < bin_cnt; ++i) {
+                const uint32_t key = (1u << 21u) | static_cast<uint32_t>((i * 37) & 0x1FFFFFu);
+                if (i < bin_cnt / 2) d0[static_cast<size_t>(10000 + i)] = key;
+                else d1[static_cast<size_t>(100 + (i - bin_cnt / 2))] = key;
+            }
+            Array c0(d0.data(), {1, stride}, mx::uint32);
+            Array c1(d1.data(), {1, stride}, mx::uint32);
+            mx::eval(c0, c1);
+            return std::vector<Array>{c0, c1};
+        };
+        int32_t oc1[1] = {total_cols}, qp1[1] = {total_cols + 5};
+        Array oc_a(oc1, {1}, mx::int32), qp_a(qp1, {1}, mx::int32);
+        mx::eval(oc_a, qp_a);
+        verify_case(make_bin_boundary(2560, 1000), oc_a, qp_a, stride, topk, true,
+                    "radix_seg bin_count==2560 exact capture");
+        verify_case(make_bin_boundary(2561, 1000), oc_a, qp_a, stride, topk, true,
+                    "radix_seg bin_count==2561 overflow fallback");
+        verify_case(make_bin_boundary(1048, 1000), oc_a, qp_a, stride, topk, true,
+                    "radix_seg exact_done need==0 boundary");
+    }
+
+    // 4. Ragged mixed old_counts (normal, visible==top, visible<top, old==0) + topk==0 + 4B non-aligned (+4B) slice.
+    {
+        constexpr int stride = 32768;
+        constexpr int qn = 4;
+        // Build +4B offset (ptr % 8 == 4) chunks
+        Array base0 = mx::random::randint(0, 0x7fffffff, {1 + qn * stride}, mx::uint32, mx::random::key(9680));
+        Array base1 = mx::random::randint(0, 0x7fffffff, {1 + qn * stride}, mx::uint32, mx::random::key(9681));
+        mx::eval(base0, base1);
+        mx::synchronize();
+        Array off0 = mx::reshape(mx::slice(base0, {1}, {1 + qn * stride}), {qn, stride});
+        Array off1 = mx::reshape(mx::slice(base1, {1}, {1 + qn * stride}), {qn, stride});
+        mx::eval(off0, off1);
+        mx::synchronize();
+        check((reinterpret_cast<uintptr_t>(off0.data<void>()) % 8u) == 4u &&
+                  (reinterpret_cast<uintptr_t>(off1.data<void>()) % 8u) == 4u,
+              "radix_seg +4B offset slices must have ptr%8==4");
+
+        int32_t oc_rag[qn] = {2 * stride, topk, 513, 0};
+        int32_t qp_rag[qn] = {2 * stride + 20, topk + 10, 520, 4};
+        Array oc_a(oc_rag, {qn}, mx::int32), qp_a(qp_rag, {qn}, mx::int32);
+        mx::eval(oc_a, qp_a);
+        verify_case({off0, off1}, oc_a, qp_a, stride, topk, true,
+                    "radix_seg ragged mixed old_counts +4B offset");
+        verify_case({off0, off1}, oc_a, qp_a, stride, 0, true,
+                    "radix_seg top==0 guard");
+    }
+
+    std::cout << "[PASS] test_radix_seg_multi_tg_0ulp_and_boundaries\n";
+}
+
 int main() {
     if (mx::default_device() != mx::Device::gpu) {
         std::cerr << "FAIL: Metal GPU device is required\n";
@@ -6514,6 +6689,7 @@ int main() {
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
     test_radix_capture_boundaries_0ulp();
     test_radix_chunk_loop_0ulp_and_guards();
+    test_radix_seg_multi_tg_0ulp_and_boundaries();
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
     test_packed_hca_compressor_and_mla_indexer_0ulp();

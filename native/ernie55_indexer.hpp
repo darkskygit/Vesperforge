@@ -43,6 +43,13 @@ inline bool ernie55_radix_chunk_loop_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+inline bool ernie55_radix_seg_enabled() {
+    // VESPERFORGE_ERNIE55_RADIX_SEG=0 disables multi-TG segmented radix chunk
+    // selection for narrow batches and falls back to the single-TG chunk loop.
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_RADIX_SEG");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
 }  // namespace vf::ernie55
 
 namespace vf::ernie55::indexer_detail {
@@ -57,9 +64,14 @@ inline thread_local uint64_t indexer_bk32_dispatches = 0;
 inline thread_local uint64_t indexer_nax_dispatches = 0;
 inline thread_local uint64_t indexer_pipe_lag_evals = 0;
 inline std::atomic<uint64_t> indexer_radix_chunk_loop_hits{0};
+inline std::atomic<uint64_t> indexer_radix_seg_hits{0};
 
 inline uint64_t indexer_radix_chunk_loop_hit_count() noexcept {
     return indexer_radix_chunk_loop_hits.load(std::memory_order_relaxed);
+}
+
+inline uint64_t indexer_radix_seg_hit_count() noexcept {
+    return indexer_radix_seg_hits.load(std::memory_order_relaxed);
 }
 
 inline void validate_indexer_pages(int d_idx, const std::vector<Array>& page_rows_list,
@@ -833,6 +845,638 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                               mx::default_device() == mx::Device::gpu &&
                               is_known_row_contiguous(old_counts) &&
                               is_known_row_contiguous(q_positions);
+    const int64_t total_cols_i64 =
+        static_cast<int64_t>(n_chunks - 1) * eff_stride +
+        bound[static_cast<size_t>(n_chunks - 1)].shape(1);
+    const int max_seg_qn = (total_cols_i64 >= 524288) ? 8 : 4;
+    const bool seg_eligible = chunks_ready && capture && ernie55_radix_seg_enabled() &&
+                              qn <= max_seg_qn && total_cols_i64 >= 65536;
+    if (seg_eligible) {
+        static const auto seg_hist_kernel = vf::metal_kernel(
+            "vf_ernie55_indexer_seg_hist",
+            paged_inputs("chunk", 3, {"old_counts", "params", "chunk_lens"}, kRadixMaxChunks),
+            {"part_hist"},
+            R"metal(
+            constexpr uint TG = 512u;
+            constexpr uint S = 16u;
+            constexpr uint NB = 2048u;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint seg = threadgroup_position_in_grid.x;
+            const uint row = threadgroup_position_in_grid.y;
+            if (int(row) >= params[0] || seg >= S) return;
+            const uint n_chunks = uint(params[1]);
+            const uint c_stride = uint(params[2]);
+            const uint topk = uint(params[3]);
+            const uint total_cols = (n_chunks - 1u) * c_stride + uint(chunk_lens[n_chunks - 1u]);
+            const uint visible = min(uint(max(0, old_counts[row])), total_cols);
+            const uint top = min(topk, visible);
+            if (top == 0u || visible <= top) return;
+
+            const device uint* cptrs[16] = {
+                chunk0 + size_t(row) * size_t(chunk_lens[0]),
+                chunk1 + size_t(row) * size_t(chunk_lens[1]),
+                chunk2 + size_t(row) * size_t(chunk_lens[2]),
+                chunk3 + size_t(row) * size_t(chunk_lens[3]),
+                chunk4 + size_t(row) * size_t(chunk_lens[4]),
+                chunk5 + size_t(row) * size_t(chunk_lens[5]),
+                chunk6 + size_t(row) * size_t(chunk_lens[6]),
+                chunk7 + size_t(row) * size_t(chunk_lens[7]),
+                chunk8 + size_t(row) * size_t(chunk_lens[8]),
+                chunk9 + size_t(row) * size_t(chunk_lens[9]),
+                chunk10 + size_t(row) * size_t(chunk_lens[10]),
+                chunk11 + size_t(row) * size_t(chunk_lens[11]),
+                chunk12 + size_t(row) * size_t(chunk_lens[12]),
+                chunk13 + size_t(row) * size_t(chunk_lens[13]),
+                chunk14 + size_t(row) * size_t(chunk_lens[14]),
+                chunk15 + size_t(row) * size_t(chunk_lens[15])
+            };
+            device uint* dst = part_hist + (size_t(row) * S + size_t(seg)) * NB;
+            const uint seg_span = (visible + S - 1u) / S;
+            const uint seg_start = min(seg * seg_span, visible);
+            const uint seg_stop = min(seg_start + seg_span, visible);
+            if (seg_start >= seg_stop) {
+                for (uint b = tid; b < NB; b += TG) dst[b] = 0u;
+                return;
+            }
+
+            threadgroup atomic_uint local_hist[NB];
+            for (uint b = tid; b < NB; b += TG) {
+                atomic_store_explicit(&local_hist[b], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const auto load_keys = [](const device uint* cp, uint off, uint limit) {
+                if (off + 3u < limit) {
+                    return uint4(*reinterpret_cast<const device packed_uint4*>(cp + off));
+                }
+                uint4 keys(0u);
+                for (uint j = 0u; off + j < limit && j < 4u; ++j) keys[j] = cp[off + j];
+                return keys;
+            };
+
+            uint cur = seg_start;
+            while (cur < seg_stop) {
+                const uint c = cur / c_stride;
+                const uint c_base = c * c_stride;
+                const uint c_off = cur - c_base;
+                const uint c_lim = min(uint(chunk_lens[c]), seg_stop - c_base);
+                const device uint* cp = cptrs[c];
+                for (uint base = c_off; base < c_lim; base += 4u * TG) {
+                    const uint off = base + 4u * tid;
+                    const uint4 keys = load_keys(cp, off, c_lim);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint bin = (off + j < c_lim) ? (keys[j] >> 21u) : NB;
+                        const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                        if (bin < NB && (!uni || lane == 0u)) {
+                            atomic_fetch_add_explicit(&local_hist[bin], uni ? 32u : 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+                cur = c_base + c_lim;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint b = tid; b < NB; b += TG) {
+                dst[b] = atomic_load_explicit(&local_hist[b], memory_order_relaxed);
+            }
+            )metal",
+            "",
+            false);
+
+        static const auto seg_capture_kernel = vf::metal_kernel(
+            "vf_ernie55_indexer_seg_capture",
+            paged_inputs("chunk", 4, {"old_counts", "params", "chunk_lens", "part_hist"}, kRadixMaxChunks),
+            {"seg_meta", "captured_strict", "captured_cand"},
+            R"metal(
+            constexpr uint TG = 512u;
+            constexpr uint S = 16u;
+            constexpr uint NB = 2048u;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint seg = threadgroup_position_in_grid.x;
+            const uint row = threadgroup_position_in_grid.y;
+            if (int(row) >= params[0] || seg >= S) return;
+            const uint n_chunks = uint(params[1]);
+            const uint c_stride = uint(params[2]);
+            const uint topk = uint(params[3]);
+            const uint total_cols = (n_chunks - 1u) * c_stride + uint(chunk_lens[n_chunks - 1u]);
+            const uint visible = min(uint(max(0, old_counts[row])), total_cols);
+            const uint top = min(topk, visible);
+            if (top == 0u || visible <= top) {
+                if (seg == 0u && tid == 0u) {
+                    device uint* meta = seg_meta + size_t(row) * 8u;
+                    meta[0] = 1u;
+                    meta[1] = 0u;
+                    meta[2] = 0u;
+                    meta[3] = 0u;
+                    meta[4] = 0u;
+                    meta[5] = 0u;
+                    meta[6] = visible;
+                    meta[7] = top;
+                }
+                return;
+            }
+
+            const device uint* row_hist = part_hist + size_t(row) * S * NB;
+            uint4 g(0u), pre_s(0u), my_s(0u);
+            for (uint s = 0u; s < S; ++s) {
+                const uint4 v = *reinterpret_cast<const device uint4*>(
+                    row_hist + size_t(s) * NB + size_t(tid) * 4u);
+                g += v;
+                if (s < seg) pre_s += v;
+                if (s == seg) my_s = v;
+            }
+
+            threadgroup uint sg_sum[16];
+            threadgroup uint tg_cutoff_bin;
+            threadgroup uint tg_bin_count;
+            threadgroup uint tg_strict_above;
+            threadgroup uint tg_pre_cand;
+            threadgroup uint tg_my_cand;
+            threadgroup atomic_uint local_s_cnt;
+            threadgroup atomic_uint local_c_cnt;
+
+            const auto tg_excl_scan = [&](uint v) -> uint {
+                const uint p = simd_prefix_exclusive_sum(v);
+                if (lane == 31u) sg_sum[sg] = p + v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint sv = (lane < 16u) ? sg_sum[lane] : 0u;
+                    const uint sp = simd_prefix_exclusive_sum(sv);
+                    if (lane < 16u) sg_sum[lane] = sp;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint rank = sg_sum[sg] + p;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                return rank;
+            };
+            const auto tg_sum = [&](uint v) -> uint {
+                const uint s = simd_sum(v);
+                if (lane == 0u) sg_sum[sg] = s;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint tot = simd_sum((lane < 16u) ? sg_sum[lane] : 0u);
+                    if (lane == 0u) sg_sum[0] = tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint res = sg_sum[0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                return res;
+            };
+
+            const uint before0 = tg_excl_scan(g.x + g.y + g.z + g.w);
+            uint bef = before0;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint c = g[j];
+                if (bef < top && top <= bef + c) {
+                    tg_cutoff_bin = tid * 4u + j;
+                    tg_bin_count = c;
+                    tg_strict_above = bef;
+                    tg_pre_cand = pre_s[j];
+                    tg_my_cand = my_s[j];
+                }
+                bef += c;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint cutoff_bin = tg_cutoff_bin;
+            const uint bin_count = tg_bin_count;
+            const uint strict_above = tg_strict_above;
+            const uint rem = top - strict_above;
+            const bool exact_done = (rem == bin_count && cutoff_bin + 1u < NB);
+            const uint strict_bin_limit = exact_done ? (cutoff_bin + 1u) : cutoff_bin;
+            const uint prefix = strict_bin_limit << 21u;
+            const uint need = exact_done ? 0u : rem;
+            const uint strict_total = exact_done ? top : strict_above;
+            const uint cand_total = exact_done ? 0u : bin_count;
+            const uint seg_pre_cand = exact_done ? 0u : tg_pre_cand;
+            const uint seg_my_cand = exact_done ? 0u : tg_my_cand;
+            const bool fast_ok = (exact_done || bin_count <= 2560u) &&
+                                 strict_total <= 2048u &&
+                                 (strict_total + cand_total <= 2048u + 2560u);
+
+            if (seg == 0u && tid == 0u) {
+                device uint* meta = seg_meta + size_t(row) * 8u;
+                meta[0] = fast_ok ? 0u : 1u;
+                meta[1] = prefix;
+                meta[2] = need;
+                meta[3] = strict_total;
+                meta[4] = cand_total;
+                meta[5] = exact_done ? 1u : 0u;
+                meta[6] = visible;
+                meta[7] = top;
+            }
+            if (!fast_ok) return;
+
+            uint p_strict = 0u, m_strict = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (tid * 4u + j < strict_bin_limit) {
+                    p_strict += pre_s[j];
+                    m_strict += my_s[j];
+                }
+            }
+            const uint total_pre_s = tg_sum(p_strict);
+            const uint total_my_s = tg_sum(m_strict);
+            if (total_my_s + seg_my_cand == 0u) return;
+
+            if (tid == 0u) {
+                atomic_store_explicit(&local_s_cnt, 0u, memory_order_relaxed);
+                atomic_store_explicit(&local_c_cnt, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const auto reserve = [&](threadgroup atomic_uint* count, uint n) {
+                const uint rank = simd_prefix_exclusive_sum(n);
+                const uint total = simd_sum(n);
+                uint base = 0u;
+                if (lane == 0u && total > 0u) {
+                    base = atomic_fetch_add_explicit(count, total, memory_order_relaxed);
+                }
+                return simd_broadcast_first(base) + rank;
+            };
+            const auto load_keys = [](const device uint* cp, uint off, uint limit) {
+                if (off + 3u < limit) {
+                    return uint4(*reinterpret_cast<const device packed_uint4*>(cp + off));
+                }
+                uint4 keys(0u);
+                for (uint j = 0u; off + j < limit && j < 4u; ++j) keys[j] = cp[off + j];
+                return keys;
+            };
+
+            const device uint* cptrs[16] = {
+                chunk0 + size_t(row) * size_t(chunk_lens[0]),
+                chunk1 + size_t(row) * size_t(chunk_lens[1]),
+                chunk2 + size_t(row) * size_t(chunk_lens[2]),
+                chunk3 + size_t(row) * size_t(chunk_lens[3]),
+                chunk4 + size_t(row) * size_t(chunk_lens[4]),
+                chunk5 + size_t(row) * size_t(chunk_lens[5]),
+                chunk6 + size_t(row) * size_t(chunk_lens[6]),
+                chunk7 + size_t(row) * size_t(chunk_lens[7]),
+                chunk8 + size_t(row) * size_t(chunk_lens[8]),
+                chunk9 + size_t(row) * size_t(chunk_lens[9]),
+                chunk10 + size_t(row) * size_t(chunk_lens[10]),
+                chunk11 + size_t(row) * size_t(chunk_lens[11]),
+                chunk12 + size_t(row) * size_t(chunk_lens[12]),
+                chunk13 + size_t(row) * size_t(chunk_lens[13]),
+                chunk14 + size_t(row) * size_t(chunk_lens[14]),
+                chunk15 + size_t(row) * size_t(chunk_lens[15])
+            };
+            device uint* dst_strict = captured_strict + size_t(row) * 2048u;
+            device ulong* dst_cand = captured_cand + size_t(row) * 2560u;
+
+            const uint seg_span = (visible + S - 1u) / S;
+            const uint seg_start = min(seg * seg_span, visible);
+            const uint seg_stop = min(seg_start + seg_span, visible);
+            uint cur = seg_start;
+            while (cur < seg_stop) {
+                const uint c = cur / c_stride;
+                const uint c_base = c * c_stride;
+                const uint c_off = cur - c_base;
+                const uint c_lim = min(uint(chunk_lens[c]), seg_stop - c_base);
+                const device uint* cp = cptrs[c];
+                for (uint base = c_off; base < c_lim; base += 4u * TG) {
+                    const uint off = base + 4u * tid;
+                    const uint4 keys = load_keys(cp, off, c_lim);
+                    uint strict_m = 0u, cand_m = 0u;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        if (off + j < c_lim) {
+                            strict_m |= uint(keys[j] < prefix) << j;
+                            cand_m |= uint(need != 0u && (keys[j] & 0xFFE00000u) == prefix) << j;
+                        }
+                    }
+                    uint s = total_pre_s + reserve(&local_s_cnt, popcount(strict_m));
+                    uint k = seg_pre_cand + reserve(&local_c_cnt, popcount(cand_m));
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint id = c_base + off + j;
+                        if ((strict_m & (1u << j)) != 0u) dst_strict[s++] = id;
+                        if ((cand_m & (1u << j)) != 0u) {
+                            dst_cand[k++] = (ulong(keys[j]) << 32u) | ulong(id);
+                        }
+                    }
+                }
+                cur = c_base + c_lim;
+            }
+            )metal",
+            "",
+            false);
+
+        static const auto seg_finish_kernel = vf::metal_kernel(
+            "vf_ernie55_indexer_seg_finish",
+            paged_inputs("chunk", 7,
+                         {"old_counts", "q_pos", "params", "chunk_lens", "seg_meta",
+                          "captured_strict", "captured_cand"},
+                         kRadixMaxChunks),
+            {"out"},
+            R"metal(
+            constexpr uint TG = 1024u;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            if (int(row) >= params[0]) return;
+            const uint n_chunks = uint(params[1]);
+            const uint c_stride = uint(params[2]);
+            const uint topk = uint(params[3]);
+            const uint topk_w = uint(params[4]);
+            const uint near_w = uint(params[5]);
+
+            device int* out_row = out + size_t(row) * size_t(topk_w + near_w);
+            const uint total_cols = (n_chunks - 1u) * c_stride + uint(chunk_lens[n_chunks - 1u]);
+            const uint visible = min(uint(max(0, old_counts[row])), total_cols);
+            const uint top = min(topk, visible);
+            for (uint k = top + tid; k < topk_w; k += TG) out_row[k] = -1;
+            const int near_cnt = q_pos[row] + 1 - int(visible);
+            for (uint k = tid; k < near_w; k += TG) {
+                out_row[topk_w + k] = (int(k) < near_cnt) ? (int(visible) + int(k)) : -1;
+            }
+            if (top == 0u) return;
+
+            struct SegCaptured {
+                uint strict_ids[2048];
+                ulong cands[2560];
+            };
+            union SegScratch {
+                atomic_uint hist[2048];
+                SegCaptured captured;
+            };
+            static_assert(sizeof(SegScratch) + sizeof(uint) * (32 + 4) <= 32 * 1024,
+                          "seg finish scratch exceeds threadgroup budget");
+            threadgroup SegScratch scratch;
+            threadgroup uint sg_sum[32];
+            threadgroup uint tg_cutoff;
+            threadgroup uint tg_rem;
+            threadgroup uint tg_done;
+
+            const device uint* meta = seg_meta + size_t(row) * 8u;
+            if (meta[0] == 0u) {
+                const uint need = meta[2];
+                const uint strict_total = meta[3];
+                const uint cand_total = meta[4];
+                const device uint* src_strict = captured_strict + size_t(row) * 2048u;
+                const device ulong* src_cand = captured_cand + size_t(row) * 2560u;
+                for (uint i = tid; i < strict_total; i += TG) {
+                    scratch.captured.strict_ids[i] = src_strict[i];
+                }
+                if (need > 0u) {
+                    for (uint i = tid; i < cand_total; i += TG) {
+                        scratch.captured.cands[i] = src_cand[i];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint width = 2u; width / 2u < cand_total; width *= 2u) {
+                        for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                            for (uint t = tid; t < (width + cand_total - 1u) / width * (width / 2u); t += TG) {
+                                const uint i = 2u * t - (t & (gap - 1u));
+                                const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                                if (j >= cand_total) continue;
+                                const ulong a = scratch.captured.cands[i];
+                                const ulong b = scratch.captured.cands[j];
+                                scratch.captured.cands[i] = min(a, b);
+                                scratch.captured.cands[j] = max(a, b);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                    for (uint i = tid; i < need; i += TG) {
+                        scratch.captured.strict_ids[strict_total + i] =
+                            uint(scratch.captured.cands[i] & 0xFFFFFFFFul);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint width = 2u; width / 2u < top; width *= 2u) {
+                    for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                        for (uint t = tid; t < (width + top - 1u) / width * (width / 2u); t += TG) {
+                            const uint i = 2u * t - (t & (gap - 1u));
+                            const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                            if (j >= top) continue;
+                            const uint a = scratch.captured.strict_ids[i];
+                            const uint b = scratch.captured.strict_ids[j];
+                            scratch.captured.strict_ids[i] = min(a, b);
+                            scratch.captured.strict_ids[j] = max(a, b);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                for (uint i = tid; i < top; i += TG) {
+                    out_row[i] = int(scratch.captured.strict_ids[i]);
+                }
+                return;
+            }
+
+            if (visible == top) {
+                for (uint i = tid; i < top; i += TG) out_row[i] = int(i);
+                return;
+            }
+
+            const device uint* cptrs[16] = {
+                chunk0 + size_t(row) * size_t(chunk_lens[0]),
+                chunk1 + size_t(row) * size_t(chunk_lens[1]),
+                chunk2 + size_t(row) * size_t(chunk_lens[2]),
+                chunk3 + size_t(row) * size_t(chunk_lens[3]),
+                chunk4 + size_t(row) * size_t(chunk_lens[4]),
+                chunk5 + size_t(row) * size_t(chunk_lens[5]),
+                chunk6 + size_t(row) * size_t(chunk_lens[6]),
+                chunk7 + size_t(row) * size_t(chunk_lens[7]),
+                chunk8 + size_t(row) * size_t(chunk_lens[8]),
+                chunk9 + size_t(row) * size_t(chunk_lens[9]),
+                chunk10 + size_t(row) * size_t(chunk_lens[10]),
+                chunk11 + size_t(row) * size_t(chunk_lens[11]),
+                chunk12 + size_t(row) * size_t(chunk_lens[12]),
+                chunk13 + size_t(row) * size_t(chunk_lens[13]),
+                chunk14 + size_t(row) * size_t(chunk_lens[14]),
+                chunk15 + size_t(row) * size_t(chunk_lens[15])
+            };
+            const auto tg_excl_scan = [&](uint v) -> uint {
+                const uint p = simd_prefix_exclusive_sum(v);
+                if (lane == 31u) sg_sum[sg] = p + v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) sg_sum[lane] = simd_prefix_exclusive_sum(sg_sum[lane]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint rank = sg_sum[sg] + p;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                return rank;
+            };
+            const auto load_keys = [](const device uint* cp, uint off, uint limit) {
+                if (off + 3u < limit) {
+                    return uint4(*reinterpret_cast<const device packed_uint4*>(cp + off));
+                }
+                uint4 keys(0u);
+                for (uint j = 0u; off + j < limit && j < 4u; ++j) keys[j] = cp[off + j];
+                return keys;
+            };
+
+            uint prefix = meta[1];
+            uint need = meta[2];
+            uint done = meta[5];
+            if (done == 0u) {
+                const uint shs[2] = {10u, 0u};
+                const uint mks[2] = {0x7FFu, 0x3FFu};
+                const uint nbs[2] = {2048u, 1024u};
+                const uint pms[2] = {0xFFE00000u, 0xFFFFFC00u};
+                for (int pass = 0; pass < 2; ++pass) {
+                    const uint nb = nbs[pass];
+                    const uint sh = shs[pass];
+                    const uint mk = mks[pass];
+                    const uint pm = pms[pass];
+                    for (uint b = tid; b < nb; b += TG) {
+                        atomic_store_explicit(&scratch.hist[b], 0u, memory_order_relaxed);
+                    }
+                    if (tid == 0u) tg_done = 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint c = 0u; c < n_chunks; ++c) {
+                        const uint c_base = c * c_stride;
+                        if (c_base >= visible) break;
+                        const uint c_lim = min(uint(chunk_lens[c]), visible - c_base);
+                        const device uint* cp = cptrs[c];
+                        for (uint base = 0u; base < c_lim; base += 4u * TG) {
+                            const uint off = base + 4u * tid;
+                            const uint4 keys = load_keys(cp, off, c_lim);
+                            for (uint j = 0u; j < 4u; ++j) {
+                                const uint key = keys[j];
+                                const uint bin = (off + j < c_lim && (key & pm) == prefix)
+                                    ? ((key >> sh) & mk) : nb;
+                                const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                                if (bin < nb && (!uni || lane == 0u)) {
+                                    atomic_fetch_add_explicit(&scratch.hist[bin], uni ? 32u : 1u,
+                                                              memory_order_relaxed);
+                                }
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint b0 = tid * 2u;
+                    const uint c0 = (b0 < nb) ? atomic_load_explicit(&scratch.hist[b0], memory_order_relaxed) : 0u;
+                    const uint c1 = (b0 + 1u < nb) ? atomic_load_explicit(&scratch.hist[b0 + 1u], memory_order_relaxed) : 0u;
+                    const uint before0 = tg_excl_scan(c0 + c1);
+                    for (uint j = 0u; j < 2u; ++j) {
+                        const uint b = b0 + j;
+                        const uint c = (j == 0u) ? c0 : c1;
+                        const uint bef = before0 + (j == 0u ? 0u : c0);
+                        if (b < nb && bef < need && need <= bef + c) {
+                            const uint rem = need - bef;
+                            if (pass == 0 && rem == c && b + 1u < nb) {
+                                tg_cutoff = prefix | ((b + 1u) << sh);
+                                tg_rem = 0u;
+                                tg_done = 1u;
+                            } else {
+                                tg_cutoff = prefix | (b << sh);
+                                tg_rem = rem;
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    prefix = tg_cutoff;
+                    need = tg_rem;
+                    done = tg_done;
+                    if (done != 0u) break;
+                }
+            }
+            const uint span = (visible + TG - 1u) / TG;
+            const uint start = tid * span;
+            const uint stop = min(start + span, visible);
+            uint strict_cnt = 0u;
+            uint tie_cnt = 0u;
+            uint cur = start;
+            while (cur < stop) {
+                const uint c = cur / c_stride;
+                if (c >= n_chunks) break;
+                const uint c_base = c * c_stride;
+                const uint seg_end = min(stop, c_base + uint(chunk_lens[c]));
+                if (seg_end <= cur) break;
+                const device uint* cp = cptrs[c];
+                for (uint i = cur; i < seg_end; ++i) {
+                    const uint key = cp[i - c_base];
+                    if (key < prefix) ++strict_cnt;
+                    else if (done == 0u && key == prefix) ++tie_cnt;
+                }
+                cur = seg_end;
+            }
+            const uint tie_rank = tg_excl_scan(tie_cnt);
+            const uint tie_take = (need > tie_rank) ? min(tie_cnt, need - tie_rank) : 0u;
+            uint slot = tg_excl_scan(strict_cnt + tie_take);
+            uint used = 0u;
+            cur = start;
+            while (cur < stop) {
+                const uint c = cur / c_stride;
+                if (c >= n_chunks) break;
+                const uint c_base = c * c_stride;
+                const uint seg_end = min(stop, c_base + uint(chunk_lens[c]));
+                if (seg_end <= cur) break;
+                const device uint* cp = cptrs[c];
+                for (uint i = cur; i < seg_end; ++i) {
+                    const uint key = cp[i - c_base];
+                    if (key < prefix) out_row[slot++] = int(i);
+                    else if (done == 0u && key == prefix && used < tie_take) {
+                        out_row[slot++] = int(i);
+                        ++used;
+                    }
+                }
+                cur = seg_end;
+            }
+            )metal",
+            "",
+            false);
+
+        auto probe_seg_launch = [&](int probe_qn, const char* route) {
+            return vf::launches(route, [&] {
+                Array dummy_i = mx::zeros({probe_qn}, mx::int32);
+                Array dummy_c = mx::zeros({probe_qn, 8}, mx::uint32);
+                std::array<int32_t, 6> dp{probe_qn, 2, 8, 1, 1, 0};
+                std::array<int32_t, kRadixMaxChunks> dl{};
+                dl[0] = 8;
+                dl[1] = 8;
+                Array dp_a = make_i32_arr(dp.data(), {6});
+                Array dl_a = make_i32_arr(dl.data(), {kRadixMaxChunks});
+                std::vector<Array> probe_chunks{dummy_c, dummy_c};
+                auto h_args = bind_pages({dummy_i, dp_a, dl_a}, probe_chunks, kRadixMaxChunks);
+                Array ph = seg_hist_kernel(h_args, {{probe_qn, 16, 2048}}, {mx::uint32},
+                                           {512 * 16, probe_qn, 1}, {512, 1, 1}, {},
+                                           std::nullopt, false, {})[0];
+                auto c_args = bind_pages({dummy_i, dp_a, dl_a, ph}, probe_chunks, kRadixMaxChunks);
+                auto cap = seg_capture_kernel(
+                    c_args, {{probe_qn, 8}, {probe_qn, 2048}, {probe_qn, 2560}},
+                    {mx::uint32, mx::uint32, mx::uint64},
+                    {512 * 16, probe_qn, 1}, {512, 1, 1}, {}, std::nullopt, false, {});
+                auto f_args = bind_pages({dummy_i, dummy_i, dp_a, dl_a, cap[0], cap[1], cap[2]},
+                                         probe_chunks, kRadixMaxChunks);
+                Array out = seg_finish_kernel(f_args, {{probe_qn, 1}}, {mx::int32},
+                                              {1024, probe_qn, 1}, {1024, 1, 1}, {},
+                                              std::nullopt, false, {})[0];
+                mx::eval(out);
+                mx::synchronize();
+            });
+        };
+        const bool seg_launchable = (qn < 8)
+            ? [&]() {
+                  static const bool ok = probe_seg_launch(1, "ernie55 radix seg small");
+                  return ok;
+              }()
+            : [&]() {
+                  static const bool ok = probe_seg_launch(8, "ernie55 radix seg large");
+                  return ok;
+              }();
+        if (seg_launchable) {
+            Array params_a = make_i32_arr(pvals.data(), {6});
+            Array clens_a = make_i32_arr(c_lens.data(), {kRadixMaxChunks});
+            auto h_args = bind_pages({old_counts, params_a, clens_a}, bound, kRadixMaxChunks);
+            Array part_hist = seg_hist_kernel(
+                h_args, {{qn, 16, 2048}}, {mx::uint32},
+                {512 * 16, qn, 1}, {512, 1, 1}, {}, std::nullopt, false, {})[0];
+            auto c_args = bind_pages({old_counts, params_a, clens_a, part_hist},
+                                     bound, kRadixMaxChunks);
+            auto cap = seg_capture_kernel(
+                c_args, {{qn, 8}, {qn, 2048}, {qn, 2560}},
+                {mx::uint32, mx::uint32, mx::uint64},
+                {512 * 16, qn, 1}, {512, 1, 1}, {}, std::nullopt, false, {});
+            auto f_args = bind_pages(
+                {old_counts, q_positions, params_a, clens_a, cap[0], cap[1], cap[2]},
+                bound, kRadixMaxChunks);
+            indexer_radix_seg_hits.fetch_add(1, std::memory_order_relaxed);
+            return seg_finish_kernel(
+                f_args, {{qn, topk_w + near_w}}, {mx::int32},
+                {1024, qn, 1}, {1024, 1, 1}, {}, std::nullopt, false, {})[0];
+        }
+    }
     if (chunks_ready) {
         static const auto chunk_loop_kernel = vf::metal_kernel(
             "vf_ernie55_indexer_radix_topk_chunk_loop",
