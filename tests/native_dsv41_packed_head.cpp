@@ -69,23 +69,37 @@ void parity() {
     constexpr int k = 5120;
     const auto weight = fixture(n, k, true);
     const auto inputs = fixture(17, k, false);
+    vf::Weights weights;
+    weights.tensors.emplace("proj.tq_words", mx::zeros({128, 8}, mx::uint32));
+    weights.tensors.emplace("proj.tq_rscale", mx::ones({128}, mx::float32));
+    weights.tensors.emplace("proj.tq_isign", mx::zeros({1, 4}, mx::uint32));
+    weights.tensors.emplace("proj.tq_osign", mx::zeros({1, 4}, mx::uint32));
+    const char* keys[] = {"proj"};
+    const uint32_t codes[] = {static_cast<uint32_t>(vf::TrellisCode::T2)};
+    weights.register_trellis_codes(keys, codes);
+    weights.finalize_trellis();
+    weights.tensors.emplace("head.weight", weight);
+
     unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
-    require(!head::pack(weight), "default must retain stock");
+    require(head::enabled(), "default must enable packing");
     setenv("VESPERFORGE_DSV41_PACKED_HEAD", "0", 1);
-    require(!head::pack(weight), "ENV=0 must retain stock");
+    require(!head::enabled(), "ENV=0 must disable packing");
+    weights.prepare_packed_head("head");
+    require(!weights.packed_head && weights.has("head.weight"), "ENV=0 must retain stock");
     setenv("VESPERFORGE_DSV41_PACKED_HEAD", "1", 1);
+    require(head::enabled(), "ENV=1 must enable packing");
+    unsetenv("VESPERFORGE_DSV41_PACKED_HEAD");
     require(!head::pack(mx::zeros({n, k}, mx::bfloat16)), "all-zero weights must fall back");
 
-    vf::Weights weights;
-    weights.tensors.emplace("head.weight", mx::zeros({32, k / 8}, mx::uint32));
-    weights.tensors.emplace("head.scales", mx::ones({32, k / 64}, mx::bfloat16));
-    weights.tensors.emplace("head.biases", mx::zeros({32, k / 64}, mx::bfloat16));
-    weights.prepare_packed_head("head");
-    require(!weights.packed_head && weights.has("head.weight"), "affine head must stay stock");
+    weights.tensors.emplace("affine.weight", mx::zeros({32, k / 8}, mx::uint32));
+    weights.tensors.emplace("affine.scales", mx::ones({32, k / 64}, mx::bfloat16));
+    weights.tensors.emplace("affine.biases", mx::zeros({32, k / 64}, mx::bfloat16));
+    weights.prepare_packed_head("affine");
+    require(!weights.packed_head && weights.has("affine.weight"), "affine head must stay stock");
 
-    weights.packed_head = head::pack(weight);
-    require(weights.packed_head.has_value(), "ENV=1 must pack eligible weights");
-    weights.packed_head_key = "head";
+    weights.prepare_packed_head("head");
+    require(weights.packed_head && weights.packed_head_key == "head" && !weights.has("head.weight"),
+            "default must replace eligible weights with the packed head");
     auto& packed = *weights.packed_head;
     require(packed.base > 0, "fixture needs a nonzero filler");
     for (const auto& slot : {packed.blocks, packed.rare_at, packed.rare_col,

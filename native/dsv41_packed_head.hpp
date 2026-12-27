@@ -17,10 +17,10 @@ namespace vf::dsv41::packed_head {
 namespace mx = mlx::core;
 using Array = mx::array;
 
-// Set VESPERFORGE_DSV41_PACKED_HEAD=1 before loading to pack the BF16 head.
+// Pack eligible BF16 heads by default. Set VESPERFORGE_DSV41_PACKED_HEAD=0 before loading to use the stock head.
 inline bool enabled() {
     const char* env = std::getenv("VESPERFORGE_DSV41_PACKED_HEAD");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
 struct PackedHead {
