@@ -2430,6 +2430,15 @@ inline array dense_prefill_int8_nax(const TrellisLinearEntry& tr,
                                     bool force_long = false);
 inline array swiglu_clamped_bf16_pair(const array& gate, const array& up, float limit);
 
+inline std::array<array, 2> project_shared_int8_gate_up(
+    const TrellisLinearEntry& tr1, const TrellisLinearEntry& tr3, const array& x) {
+    const int rows = x.shape(0);
+    const auto quantized = rotate_quant_g128(tr1, x);
+    ++nax_shared_rotate_calls;
+    return {dense_prefill_int8_nax(tr1, quantized, rows),
+            dense_prefill_int8_nax(tr3, quantized, rows)};
+}
+
 inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
                                                   const TrellisLinearEntry& tr3,
                                                   const array& x,
@@ -2449,10 +2458,7 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         const bool int8_up = prefill_int8_should_run(tr3);
         if (int8_gate || int8_up) {
             if (!int8_gate || !int8_up || !same_input_signs(tr1, tr3)) return std::nullopt;
-            const auto quantized = rotate_quant_g128(tr1, x);
-            ++nax_shared_rotate_calls;
-            const auto gate = dense_prefill_int8_nax(tr1, quantized, rows);
-            const auto up = dense_prefill_int8_nax(tr3, quantized, rows);
+            const auto [gate, up] = project_shared_int8_gate_up(tr1, tr3, x);
             return swiglu_clamped_bf16_pair(gate, up, swiglu_limit);
         }
         if (rows > nax_group_max_rows || tr3.grouped_words) return std::nullopt;
@@ -3228,6 +3234,13 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
 
+#ifdef TRELLIS_DENSE_SWIGLU
+    const float lim = limit_buf[0];
+#define TRELLIS_DENSE_LOAD4(offset) trellis_dense_swiglu4(x + (offset), up + (offset), lim)
+#else
+#define TRELLIS_DENSE_LOAD4(offset) bfloat4(*(const device packed_bfloat4*)(x + (offset)))
+#endif
+
     if constexpr (ROT == 128) {
         const size_t tg_idx = size_t(threadgroup_position_in_grid.y) * size_t(threadgroups_per_grid.x) +
                               size_t(threadgroup_position_in_grid.x);
@@ -3237,11 +3250,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
         const size_t m = blk / nb;
         const size_t b = blk % nb;
         const size_t first = b * 128u;
-        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t offset = m * size_t(K) + first;
         const size_t base = size_t(lane) * 4u;
         const uint s_word = signs[(first + base) >> 5];
         const uint bit0 = uint((first + base) & 31u);
-        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
         float u[4];
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -3266,11 +3279,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
         const size_t first = b * 256u;
         alignas(16) threadgroup float tmp[1024];
         if (valid) {
-            const device bfloat* in = x + m * size_t(K) + first + half_id * 128u;
+            const size_t offset = m * size_t(K) + first + half_id * 128u;
             const size_t base = size_t(lane) * 4u;
             const uint s_word = signs[(first + half_id * 128u + base) >> 5];
             const uint bit0 = uint((first + half_id * 128u + base) & 31u);
-            const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+            const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
             float u[4];
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -3296,11 +3309,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
         if (m >= size_t(rows)) return;
         const size_t b = size_t(threadgroup_position_in_grid.x);
         const size_t first = b * 512u;
-        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t offset = m * size_t(K) + first;
         const size_t base = size_t(tid) * 4u;
         const uint s_word = signs[(first + base) >> 5];
         const uint bit0 = uint((first + base) & 31u);
-        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
         float u[4];
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -3328,11 +3341,11 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
         if (m >= size_t(rows)) return;
         const size_t b = size_t(threadgroup_position_in_grid.x);
         const size_t first = b * 1024u;
-        const device bfloat* in = x + m * size_t(K) + first;
+        const size_t offset = m * size_t(K) + first;
         const size_t base = size_t(tid) * 4u;
         const uint s_word = signs[(first + base) >> 5];
         const uint bit0 = uint((first + base) & 31u);
-        const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)(in + base));
+        const bfloat4 g4 = TRELLIS_DENSE_LOAD4(offset + base);
         float u[4];
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -3363,6 +3376,9 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
             ascale + m * size_t(NG) + b * 8u + size_t(sg),
             gsum + m * size_t(NG) + b * 8u + size_t(sg));
     } else {
+#ifdef TRELLIS_DENSE_SWIGLU
+        static_assert(ROT <= 1024, "unsupported SwiGLU rotation");
+#else
         const size_t m = size_t(threadgroup_position_in_grid.z) * size_t(threadgroups_per_grid.y) +
                          size_t(threadgroup_position_in_grid.y);
         if (m >= size_t(rows)) return;
@@ -3392,22 +3408,46 @@ inline constexpr auto dense_rotate_quant_g128_source = R"metal(
                 ascale + m * size_t(NG) + b * size_t(G_PER_ROT) + size_t(g_loc),
                 gsum + m * size_t(NG) + b * size_t(G_PER_ROT) + size_t(g_loc));
         }
+#endif
     }
+#undef TRELLIS_DENSE_LOAD4
 )metal";
 
-inline std::vector<array> rotate_quant_g128(const TrellisLinearEntry& tr, const array& x) {
+inline constexpr auto dense_swiglu_quant_g128_header = R"metal(
+#define TRELLIS_DENSE_SWIGLU
+inline bfloat4 trellis_dense_swiglu4(
+    const device bfloat* gate, const device bfloat* up, float limit) {
+    const bfloat4 g4 = bfloat4(*(const device packed_bfloat4*)gate);
+    const bfloat4 u4 = bfloat4(*(const device packed_bfloat4*)up);
+    bfloat4 out;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        out[c] = trellis_swiglu_bf16_elem(float(g4[c]), float(u4[c]), limit);
+    }
+    return out;
+}
+)metal";
+
+inline thread_local uint64_t shared_swiglu_quant_calls = 0;
+
+template <bool Swiglu>
+inline std::vector<array> rotate_quant_g128_impl(
+    const TrellisLinearEntry& tr, const array& x, const array* up = nullptr, float limit = 0.0f) {
     const int rows = x.shape(0);
-    if (rows == 0) {
+    if (x.size() == 0) {
         return {mx::zeros({0, tr.k}, mx::int8),
                 mx::zeros({0, tr.k / 128}, mx::float32),
                 mx::zeros({0, tr.k / 128}, mx::float32)};
     }
     static const auto kernel = vf::metal_kernel(
-        "trellis_dense_rotate_quant_g128",
-        {"x", "signs", "rows"},
+        Swiglu ? "trellis_dense_swiglu_rotate_quant_g128" : "trellis_dense_rotate_quant_g128",
+        Swiglu ? std::vector<std::string>{"x", "signs", "rows", "up", "limit_buf"}
+               : std::vector<std::string>{"x", "signs", "rows"},
         {"xq", "ascale", "gsum"},
         dense_rotate_quant_g128_source,
-        std::string(signs_header) + dense_rotate_quant_g128_header);
+        std::string(signs_header) + dense_rotate_quant_g128_header +
+            (Swiglu ? std::string(nax_rows_header) + nax_swiglu_header + dense_swiglu_quant_g128_header
+                    : std::string{}));
     std::tuple<int, int, int> grid;
     std::tuple<int, int, int> tgroup;
     if (tr.rot_in == 128 || tr.rot_in == 256) {
@@ -3427,13 +3467,46 @@ inline std::vector<array> rotate_quant_g128(const TrellisLinearEntry& tr, const 
         grid = {tg * (tr.k / tr.rot_in), gy, gz};
         tgroup = {tg, 1, 1};
     }
+    std::vector<array> inputs{x, tr.signs_concat, array(rows)};
+    if constexpr (Swiglu) {
+        const std::array<float, 4> lim_arr{limit, 0.0f, 0.0f, 0.0f};
+        inputs.emplace_back(*up);
+        inputs.emplace_back(lim_arr.data(), mx::Shape{4}, mx::float32);
+        ++shared_swiglu_quant_calls;
+    }
     return kernel(
-        {x, tr.signs_concat, array(rows)},
+        inputs,
         {{rows, tr.k}, {rows, tr.k / 128}, {rows, tr.k / 128}},
         {mx::int8, mx::float32, mx::float32},
         grid, tgroup,
         {{"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
+}
+
+inline std::vector<array> rotate_quant_g128(const TrellisLinearEntry& tr, const array& x) {
+    return rotate_quant_g128_impl<false>(tr, x);
+}
+
+inline std::vector<array> swiglu_rotate_quant_g128(
+    const TrellisLinearEntry& tr, const array& gate, const array& up, float limit) {
+    return rotate_quant_g128_impl<true>(tr, gate, &up, limit);
+}
+
+// Set VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT=0 to materialize the BF16 activation.
+inline std::optional<array> try_project_shared_ffn_prefill_int8(
+    const TrellisLinearEntry& tr1, const TrellisLinearEntry& tr3,
+    const TrellisLinearEntry& tr2, const array& x, float limit) {
+    const char* env = std::getenv("VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT");
+    if ((env && std::strcmp(env, "0") == 0) ||
+        x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(0) <= nax_tile_rows ||
+        x.shape(1) != tr1.k || tr1.k != tr3.k || tr1.n != tr3.n ||
+        tr1.rot_in != tr3.rot_in || tr2.k != tr1.n || tr2.rot_in > 1024 ||
+        !prefill_int8_should_run(tr1) || !prefill_int8_should_run(tr3) ||
+        !prefill_int8_should_run(tr2) || !same_input_signs(tr1, tr3)) {
+        return std::nullopt;
+    }
+    const auto [gate, up] = project_shared_int8_gate_up(tr1, tr3, x);
+    return dense_prefill_int8_nax(tr2, swiglu_rotate_quant_g128(tr2, gate, up, limit), x.shape(0));
 }
 
 inline constexpr auto nax_prefill_int8_header = R"metal(

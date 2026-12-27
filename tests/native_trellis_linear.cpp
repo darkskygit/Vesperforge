@@ -3310,6 +3310,119 @@ void test_prefill_int8_nax_guards() {
                  "row-isolated NaN/Inf/subnormal/-0.0, T2..T4, ROT 128..4096, rms_norm_rot512, DS-V4.1 e2e)\n";
 }
 
+void test_shared_swiglu_quant() {
+    std::mt19937 rng(583);
+    const auto equal_bytes = [](const Array& got, const Array& want, const std::string& label) {
+        require(got.shape() == want.shape() && got.dtype() == want.dtype() &&
+                    std::memcmp(got.data<uint8_t>(), want.data<uint8_t>(), want.nbytes()) == 0,
+                label);
+    };
+    const auto value = [&] { return Bf(float(int(rng() % 4097) - 2048) / 128.0f); };
+    constexpr uint16_t special[] = {0x7fc0, 0x7f80, 0xff80, 0x0001, 0x0000, 0x8000};
+    constexpr int widths[] = {17, 64, 256, 512, 2048};
+    for (const int rot : {128, 256, 512, 1024}) {
+        const int k = 3 * rot;
+        const auto weights = make_weights(TrellisCode::T6, 256, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        std::vector<Bf> gate_row(k), up_row(k);
+        std::generate(gate_row.begin(), gate_row.end(), value);
+        std::generate(up_row.begin(), up_row.end(), value);
+        for (const int rows : widths) {
+            const int total = rows * k;
+            std::vector<Bf> gate_host(size_t(total) + 2), up_host(size_t(total) + 2);
+            for (int r = 0; r < rows; ++r) {
+                std::copy(gate_row.begin(), gate_row.end(), gate_host.begin() + 2 + r * k);
+                std::copy(up_row.begin(), up_row.end(), up_host.begin() + 2 + r * k);
+            }
+            for (size_t i = 0; i < std::size(special); ++i) {
+                const size_t offset = 2 + (i + 1) * size_t(k);
+                const auto edge = std::bit_cast<Bf>(special[i]);
+                gate_host[offset] = edge;
+                up_host[offset + 1] = edge;
+            }
+            const auto offset_view = [&](const std::vector<Bf>& host) {
+                const Array flat(host.data(), {total + 2}, mx::bfloat16);
+                return mx::reshape(mx::slice(flat, {2}, {total + 2}), {rows, k});
+            };
+            const auto gate = offset_view(gate_host);
+            const auto up = offset_view(up_host);
+            mx::eval({gate, up});
+            require(gate.offset() == 4u && up.offset() == 4u &&
+                        gate.flags().row_contiguous && up.flags().row_contiguous,
+                    "shared SwiGLU inputs must be row contiguous with byte offset 4");
+            for (const float limit : {0.0f, 7.0f}) {
+                const auto hits = gpu::shared_swiglu_quant_calls;
+                const auto got = gpu::swiglu_rotate_quant_g128(tr, gate, up, limit);
+                const auto want = gpu::rotate_quant_g128(
+                    tr, gpu::swiglu_clamped_bf16_pair(gate, up, limit));
+                require(gpu::shared_swiglu_quant_calls == hits + 1u,
+                        "shared SwiGLU quantization must dispatch once");
+                mx::eval(got);
+                mx::eval(want);
+                const auto label = "shared SwiGLU quant ROT=" + std::to_string(rot) +
+                                   " rows=" + std::to_string(rows) +
+                                   " limit=" + std::to_string(limit);
+                for (size_t i = 0; i < got.size(); ++i) {
+                    equal_bytes(got[i], want[i], label + " output=" + std::to_string(i));
+                    const size_t row_bytes = got[i].nbytes() / rows;
+                    const auto* p = got[i].data<uint8_t>();
+                    for (size_t r = std::size(special) + 1; r < size_t(rows); ++r) {
+                        require(std::memcmp(p, p + r * row_bytes, row_bytes) == 0,
+                                label + " special values crossed a row boundary");
+                    }
+                }
+            }
+        }
+        const auto hits = gpu::shared_swiglu_quant_calls;
+        const auto empty = mx::zeros({0, k}, mx::bfloat16);
+        const auto quantized = gpu::swiglu_rotate_quant_g128(tr, empty, empty, 7.0f);
+        require(quantized[0].shape() == mx::Shape{0, k} &&
+                    quantized[1].shape() == mx::Shape{0, k / 128} &&
+                    quantized[2].shape() == quantized[1].shape() &&
+                    gpu::shared_swiglu_quant_calls == hits,
+                "empty shared SwiGLU quantization must skip dispatch");
+    }
+
+    constexpr int hidden = 256, inter = 2048;
+    vf::Weights weights;
+    add_trellis_weights(weights, "gate", TrellisCode::T6, inter, hidden, 256, rng);
+    const Array signs = weights.trellis_linear("gate")->isign;
+    add_trellis_weights(weights, "up", TrellisCode::T6, inter, hidden, 256, rng, &signs);
+    add_trellis_weights(weights, "down", TrellisCode::T6, hidden, inter, 256, rng);
+    add_trellis_weights(weights, "wide_down", TrellisCode::T6, hidden, inter, 2048, rng);
+    const auto& tr1 = *weights.trellis_linear("gate");
+    const auto& tr3 = *weights.trellis_linear("up");
+    const auto& tr2 = *weights.trellis_linear("down");
+    const auto& wide_tr2 = *weights.trellis_linear("wide_down");
+    ScopedEnv int8("VESPERFORGE_TRELLIS_LINEAR_PREFILL_INT8", "1");
+    ScopedEnv enabled("VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT", "1");
+    gpu::PrefillInt8Scope scope(true);
+    require(gpu::prefill_int8_should_run(wide_tr2), "wide down projection must support baseline INT8");
+    for (const int rows : widths) {
+        std::vector<Bf> host(size_t(rows) * hidden);
+        std::generate(host.begin(), host.end(), value);
+        const Array x(host.data(), {rows, hidden}, mx::bfloat16);
+        const auto hits = gpu::shared_swiglu_quant_calls;
+        const auto got = gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, tr2, x, 7.0f);
+        require(got.has_value() && gpu::shared_swiglu_quant_calls == hits + 1u,
+                "shared expert must dispatch fused quantization once");
+        const auto act = gpu::project_paired_swiglu(tr1, tr3, x, 7.0f);
+        require(act.has_value(), "shared expert baseline paired SwiGLU must dispatch");
+        const auto want = gpu::project_linear(tr2, *act);
+        mx::eval({*got, want});
+        equal_bytes(*got, want, "shared expert 0-ULP rows=" + std::to_string(rows));
+        require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, wide_tr2, x, 7.0f),
+                "ROT=2048 shared expert must use the baseline");
+        {
+            ScopedEnv disabled("VESPERFORGE_TRELLIS_SHARED_SWIGLU_QUANT", "0");
+            require(!gpu::try_project_shared_ffn_prefill_int8(tr1, tr3, tr2, x, 7.0f),
+                    "ENV=0 shared expert must use the baseline");
+        }
+        require(gpu::shared_swiglu_quant_calls == hits + 1u, "shared expert fallback must skip fusion");
+    }
+    std::cout << "PASS: shared_swiglu_quant (0 ULP for four rotations, offset 4, edge values and fallback)\n";
+}
+
 void test_narrow_query_projection_decode(bool single_target) {
     namespace ds = vf::dsv41;
     auto cfg = ds::Config::mini_4();
@@ -3395,6 +3508,7 @@ int main(int argc, char** argv) {
             require(nax, "NAX prefill test needs a NAX GPU");
             test_nax_prefill(codes);
             test_prefill_int8_nax_guards();
+            test_shared_swiglu_quant();
             return 0;
         }
         if (nax) {
@@ -3405,6 +3519,7 @@ int main(int argc, char** argv) {
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
             test_prefill_int8_nax_guards();
+            test_shared_swiglu_quant();
         }
         test_trellis_decode_readout();
         std::array<int, 35> exact_widths = {};

@@ -1827,25 +1827,35 @@ inline Array moe_forward_routed(const Array& x,
     const bool narrow_nax_w13 = can_verify_nax && !use_verify_nax &&
         narrow_verify_nax_supported(weights, x, w1) && narrow_verify_nax_supported(weights, x, w3) &&
         weights.quant(w1).bits == weights.quant(w3).bits;
-    auto sh_act = shared_ffn::project_shared_w13_swiglu(
-        weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
-    if (!sh_act) {
-        if (const auto* tr1 = weights.trellis_linear(w1);
-            tr1 != nullptr && x.dtype() == mx::bfloat16) {
-            if (const auto* tr3 = weights.trellis_linear(w3)) {
-                sh_act = trellis::project_paired_swiglu(*tr1, *tr3, x, cfg.swiglu_limit);
+    auto shared_out = [&]() -> Array {
+        auto sh_act = shared_ffn::project_shared_w13_swiglu(
+            weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
+        if (!sh_act) {
+            if (const auto* tr1 = weights.trellis_linear(w1);
+                tr1 != nullptr && x.dtype() == mx::bfloat16) {
+                if (const auto* tr3 = weights.trellis_linear(w3)) {
+                    if (n > trellis::nax_tile_rows) {
+                        if (const auto* tr2 = weights.trellis_linear(sp + ".w2")) {
+                            if (auto fused = trellis::try_project_shared_ffn_prefill_int8(
+                                    *tr1, *tr3, *tr2, x, cfg.swiglu_limit)) {
+                                return std::move(*fused);
+                            }
+                        }
+                    }
+                    sh_act = trellis::project_paired_swiglu(*tr1, *tr3, x, cfg.swiglu_limit);
+                }
             }
         }
-    }
-    if (!sh_act) {
-        const auto shared_gate_up = [&](const std::string& key) {
-            return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
-                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax, original_rows);
-        };
-        sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
-                                     cfg.swiglu_limit, x.dtype());
-    }
-    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, original_rows);
+        if (!sh_act) {
+            const auto shared_gate_up = [&](const std::string& key) {
+                return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
+                                      : decode_linear(weights, x, key, exact_lanes, use_verify_nax, original_rows);
+            };
+            sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
+                                         cfg.swiglu_limit, x.dtype());
+        }
+        return decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, original_rows);
+    }();
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
         auto out = down_inverse
