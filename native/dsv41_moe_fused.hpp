@@ -1761,9 +1761,10 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
         return compact_tail && w13.group_size == 32 &&
             ((w13.bits == w2.bits && (w2.bits == 2 || w2.bits == 3 || w2.bits == 4)) ||
              (w13.bits == 2 && (w2.bits == 3 || w2.bits == 4)) ||
-             (w13.bits == 3 && (w2.bits == 4 || (w2.bits == 6 && rows <= 160))) ||
+             (w13.bits == 3 && (w2.bits == 4 || (w2.bits == 6 && (rows <= 160 || rows >= 225)))) ||
              (w13.bits == 4 && w2.bits == 6) ||
-             (w13.bits == 5 && w2.bits == 5));
+             (w13.bits == 5 && w2.bits == 5) ||
+             (w2.bits == 6 && (w13.bits == 5 || w13.bits == 6) && rows >= 225));
     }
     if (w13.group_size == 32 && w13.bits == 4 && w2.bits == 6) {
         return compact_tail;
