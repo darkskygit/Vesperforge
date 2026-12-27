@@ -678,26 +678,29 @@ void test_packed_shared_dispatch() {
     ctx.default_row_exact_qmv = true;
     vf::precision::Scope scope(ctx);
     constexpr float limit = 7.0f;
+    // Keep the prior dispatch matrix as a separate expectation, including static rows.
     const struct {
         int bits;
         int group;
-        std::vector<int> widths;
+        std::vector<int> existing_widths;
+        int first_candidate;
+        std::vector<int> rejected_widths;
     } formats[] = {
-        {2, 32, {4, 6, 8, 12, 16, 24, 32}},
-        {2, 64, {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
-        {2, 128, {4, 6, 8, 12, 16, 24, 32}},
-        {3, 32, {4, 6, 8, 12, 16, 24, 32}},
-        {3, 64, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
-        {3, 128, {4, 6, 8, 12, 16, 24, 32}},
-        {4, 32, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64}},
-        {5, 32, {4, 6, 8, 12, 16, 24, 32}},
-        {5, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
-        {5, 128, {4, 6, 8, 12, 16, 24, 32}},
-        {6, 32, {4, 6, 8, 12, 16, 24, 32}},
-        {6, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}},
-        {6, 128, {6, 8, 16, 24, 32}},
+        {2, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {37, 38, 40, 43, 44, 47, 58, 63}},
+        {2, 64, {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {44, 46, 57, 58, 63}},
+        {2, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {38, 39, 40, 46, 50, 53, 54, 58, 61, 64}},
+        {3, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {34, 37}},
+        {3, 64, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {45, 63}},
+        {3, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {52, 56, 59, 62, 63}},
+        {4, 32, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64}, 18, {}},
+        {5, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {47, 48, 49, 59}},
+        {5, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {34}},
+        {5, 128, {4, 6, 8, 12, 16, 24, 32}, 4, {27, 44, 49, 62}},
+        {6, 32, {4, 6, 8, 12, 16, 24, 32}, 4, {33, 54}},
+        {6, 64, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}, 18, {}},
+        {6, 128, {6, 8, 16, 24, 32}, 4, {4}},
     };
-    for (const auto& [bits, group, widths] : formats) {
+    for (const auto& [bits, group, existing_widths, first_candidate, rejected_widths] : formats) {
         const auto mode = bits == 4 ? vf::QuantMode::mxfp4 : vf::QuantMode::affine;
         auto weights = make_packed_shared(bits, mode, 58000 + bits, group);
         size_t weight_bytes = 0;
@@ -711,7 +714,11 @@ void test_packed_shared_dispatch() {
                 return vf::dsv41::shared_ffn::project_shared_w13_swiglu(
                     weights, x, kSharedPrefix, limit, true, verify_nax);
             };
-            const bool expected = std::find(widths.begin(), widths.end(), rows) != widths.end();
+            const bool existing = std::find(existing_widths.begin(), existing_widths.end(), rows) !=
+                existing_widths.end();
+            const bool added = rows >= first_candidate && rows <= 64 &&
+                std::find(rejected_widths.begin(), rejected_widths.end(), rows) == rejected_widths.end();
+            const bool expected = existing || added;
             const auto label = "packed shared FFN bits=" + std::to_string(bits) + " g=" +
                 std::to_string(group) + " W=" + std::to_string(rows);
             if (!expected) {

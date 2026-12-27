@@ -607,6 +607,10 @@ constexpr uint64_t row_mask(std::initializer_list<int> widths) {
     return mask;
 }
 
+constexpr uint64_t row_range(int first, int last) {
+    return (~uint64_t{0} << (first - 1)) & (~uint64_t{0} >> (64 - last));
+}
+
 inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
     // Retain the existing narrow launches and admit wide shapes measured against stock.
     if (rows < 1 || rows > 64) {
@@ -614,32 +618,33 @@ inline bool packed_width_supported(bool mxfp4, int group, int bits, int rows) {
     }
     const auto width = uint64_t{1} << (rows - 1);
     if (mxfp4) {
-        return width & row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 48, 64});
+        constexpr uint64_t widths = row_mask({2, 3}) | row_range(4, 64);
+        return width & widths;
     }
     if (bits < 2 || bits > 6) {
         return false;
     }
     constexpr uint64_t grouped_widths[][5] = {
         {
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_range(4, 64) & ~row_mask({37, 38, 40, 43, 44, 47, 58, 63}),
+            row_range(4, 64) & ~row_mask({34, 37}),
             0,
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_range(4, 64) & ~row_mask({47, 48, 49, 59}),
+            row_range(4, 64) & ~row_mask({33, 54}),
         },
         {
-            row_mask({3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
-            row_mask({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+            row_mask({3}) | (row_range(4, 64) & ~row_mask({44, 46, 57, 58, 63})),
+            row_mask({1, 2, 3}) | (row_range(4, 64) & ~row_mask({45, 63})),
             0,
-            row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
-            row_mask({2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 32, 48, 64}),
+            row_mask({2, 3}) | (row_range(4, 64) & ~row_mask({34})),
+            row_mask({2, 3}) | row_range(4, 64),
         },
         {
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
+            row_range(4, 63) & ~row_mask({38, 39, 40, 46, 50, 53, 54, 58, 61}),
+            row_range(4, 64) & ~row_mask({52, 56, 59, 62, 63}),
             0,
-            row_mask({4, 6, 8, 12, 16, 24, 32}),
-            row_mask({6, 8, 16, 24, 32}),
+            row_range(4, 64) & ~row_mask({27, 44, 49, 62}),
+            row_range(5, 64),
         },
     };
     switch (group) {
