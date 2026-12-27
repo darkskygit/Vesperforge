@@ -418,7 +418,8 @@ inline constexpr auto nax_reduce_source = R"metal(
         const size_t head = q_offset % 24u;
         const size_t d = size_t(simd_gid) * 8u;
         const size_t qg_off = (row * 24u + head) * 512u + 256u + d;
-        const Bf16x8 gl = *(const device Bf16x8*)(qg + qg_off);
+        const device packed_bfloat4* gate = (const device packed_bfloat4*)(qg + qg_off);
+        const Bf16x8 gl = {vec<bfloat16_t, 4>(gate[0]), vec<bfloat16_t, 4>(gate[1])};
         vec<bfloat16_t, 4> r0;
         vec<bfloat16_t, 4> r1;
         #pragma unroll
@@ -966,7 +967,8 @@ inline Array launch_gated_rows(const Array& q, const Array& qg,
         {{"BLOCKS", blocks}}, std::nullopt, false, stream)[0];
 }
 
-inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream, int width = 1) {
+inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream, int width = 1,
+                            bool nax = false) {
     uint32_t seed = 0x71323772u + static_cast<uint32_t>(past);
     const auto input = [&](const mx::Shape& shape, float scale) {
         return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
@@ -994,6 +996,11 @@ inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream, i
             auto qr = mx::slice(q, {qr_index, 0, 0}, {qr_index + 1, query_heads, head_dim}, stream);
             auto kr = mx::slice(keys[lane], {0, 0, 0}, {kv_heads, end, head_dim}, stream);
             auto vr = mx::slice(values[lane], {0, 0, 0}, {kv_heads, end, head_dim}, stream);
+            if (nax) {
+                qr = mx::astype(qr, mx::float32, stream);
+                kr = mx::astype(kr, mx::float32, stream);
+                vr = mx::astype(vr, mx::float32, stream);
+            }
             auto out = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(qr, {1, 0, 2}, stream), 0, stream),
                 mx::expand_dims(kr, 0, stream), mx::expand_dims(vr, 0, stream),
@@ -1001,11 +1008,17 @@ inline bool rows_probe_case(int past, int rows, int blocks, mx::Stream stream, i
             attended.push_back(mx::transpose(mx::squeeze(out, 0, stream), {1, 0, 2}, stream));
         }
     }
-    auto actual = launch_gated_rows(q, qg, ks, vs, pasts, rows, blocks, stream);
+    auto actual = nax ? launch_gated_nax(q, qg, ks, vs, pasts, rows, stream)
+                      : launch_gated_rows(q, qg, ks, vs, pasts, rows, blocks, stream);
     auto gate = mx::slice(mx::reshape(qg, {total_rows, query_heads, 2 * head_dim}, stream),
                          {0, 0, head_dim}, {total_rows, query_heads, 2 * head_dim}, stream);
     auto expected = mx::reshape(mx::concatenate(std::move(attended), 0, stream) *
                                 mx::sigmoid(gate, stream), {total_rows, query_width}, stream);
+    if (nax) {
+        auto error = mx::astype(actual, mx::float32, stream) - expected;
+        return mx::max(mx::abs(error, stream), false, stream).item<float>() <= 0.01f &&
+               mx::sqrt(mx::mean(mx::square(error, stream), false, stream), stream).item<float>() <= 0.001f;
+    }
     return mx::array_equal(mx::view(actual, mx::uint16, stream),
                           mx::view(expected, mx::uint16, stream), stream).item<bool>();
 }
@@ -1098,19 +1111,38 @@ inline bool rows_available() {
     return passed;
 }
 
+inline bool single_row_nax_qualified() {
+    static const bool passed = [] {
+        try {
+            const auto stream = vf::new_stream(mx::Device::gpu);
+            const mx::StreamContext context(stream);
+            return rows_probe_case(nax_block_k, 1, 0, stream, 1, true) &&
+                   rows_probe_case(nax_block_k - 3, 1, 0, stream, max_lanes, true);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return passed;
+}
+
 inline std::optional<Array> attend_gated_rows_batch(
     const Array& q, const Array& qg, std::span<const Array* const> ks,
     std::span<const Array* const> vs, std::span<const int> pasts, int rows_per_lane) {
     const int width = static_cast<int>(ks.size());
-    if (rows_per_lane < 2 || rows_per_lane > 8 || width < 1 || width > max_lanes ||
+    if (rows_per_lane < 1 || rows_per_lane > 8 || width < 1 || width > max_lanes ||
         ks.size() != vs.size() || ks.size() != pasts.size()) {
         return std::nullopt;
     }
     const auto& context = precision::current();
-    if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_sdpa)) {
+    if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_sdpa) &&
+        (rows_per_lane > 1 || (nax_available() && single_row_nax_qualified()))) {
         if (auto fused = attend_gated_nax_batch(q, qg, ks, vs, pasts, rows_per_lane)) {
             return fused;
         }
+    }
+    // Keep single-row Exact and NAX fallbacks on stock SDPA.
+    if (rows_per_lane == 1) {
+        return std::nullopt;
     }
     const int total_rows = width * rows_per_lane;
     if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||

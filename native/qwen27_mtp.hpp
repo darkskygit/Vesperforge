@@ -1074,6 +1074,24 @@ inline Array attend_draft_lanes(const Weights& weights, const std::string& attn,
         last_positions.size() == 1 ? std::move(last_positions[0])
                                    : mx::concatenate(std::move(last_positions), 0),
         rotary);
+    const auto& context = precision::current();
+    const auto width = lanes.size();
+    if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_sdpa) &&
+        width > 0 && width <= qwen27_pair_sdpa::max_lanes) {
+        std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{}, vs{};
+        std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
+        for (size_t n = 0; n < width; ++n) {
+            const auto& kv = lanes[n].state->kv;
+            ks[n] = kv.keys ? &*kv.keys : nullptr;
+            vs[n] = kv.values ? &*kv.values : nullptr;
+            pasts[n] = kv.length - 1;
+        }
+        if (auto gated = qwen27_pair_sdpa::attend_gated_rows_batch(
+                mx::squeeze(q_all, 2), qg, {ks.data(), width}, {vs.data(), width},
+                {pasts.data(), width}, 1)) {
+            return std::move(*gated);
+        }
+    }
     std::vector<Array> sdpa_outs;
     sdpa_outs.reserve(lanes.size());
     for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
@@ -1251,11 +1269,18 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
         }
     }
 
-    auto qg = exact(mx::concatenate(std::move(last_input), 0), name(attn, "q_proj"));
+    const auto& context = precision::current();
+    const bool use_packed = context.phase == precision::Phase::decode &&
+        context.has(precision::c_verify_nax_sdpa) &&
+        counts[0] == static_cast<int>(lanes.size());
+    const auto newest = [use_packed](const Array& packed, std::vector<Array>& last) {
+        return use_packed ? packed : mx::concatenate(std::move(last), 0);
+    };
+    auto qg = exact(newest(input, last_input), name(attn, "q_proj"));
     auto gated_all = attend_draft_lanes(weights, attn, rotary, lanes, qg);
 
     auto [h_attn, feed] = qwen35::residual_rms_norm_bf16(
-        mx::concatenate(std::move(last_fused), 0),
+        newest(fused, last_fused),
         exact(gated_all, name(attn, "o_proj")),
         weights.get(name(layout.layer, "post_attention_layernorm.weight")),
         attention_detail::eps);

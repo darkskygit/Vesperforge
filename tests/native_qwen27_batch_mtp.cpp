@@ -1650,7 +1650,7 @@ void check_q_norm_rope_kernel() {
         ScopedEnv en("VESPERFORGE_QWEN27_MTP_FUSED_Q_ROPE", "1");
         for (bool yarn : {false, true}) {
             const vf::attention_detail::RotaryEmbedding rotary(yarn);
-            for (int width : {2, 4}) {
+            for (int width : {1, 2, 4}) {
                 const std::string tag = "W=" + std::to_string(width) + (yarn ? " YaRN" : "");
                 Array input = mx::astype(
                     mx::random::normal({width, input_width}, mx::float32, 0.0f, 1.0f,
@@ -1664,10 +1664,20 @@ void check_q_norm_rope_kernel() {
                 require(!qg.is_available(), "attend_draft_lanes q_proj must be unevaluated");
                 const uint64_t q0 = vf::qwen27_mtp::q_norm_rope_dispatch_count();
                 const uint64_t g0 = vf::qwen35::full_gate_lanes_kernel_calls;
-                Array got = vf::qwen27_mtp::attend_draft_lanes(weights, attn, rotary, lanes, qg);
+                namespace sdpa = vf::qwen27_pair_sdpa;
+                vf::precision::Context context;
+                context.phase = vf::precision::Phase::decode;
+                const auto exact_calls = sdpa::nax_calls;
+                const auto simt_calls = sdpa::counts.calls;
+                auto got = [&] {
+                    const vf::precision::Scope scope(context);
+                    return vf::qwen27_mtp::attend_draft_lanes(weights, attn, rotary, lanes, qg);
+                }();
+                require(sdpa::nax_calls == exact_calls && sdpa::counts.calls == simt_calls,
+                        "Exact draft attention must keep stock SDPA " + tag);
                 require(vf::qwen27_mtp::q_norm_rope_dispatch_count() == q0 + 1,
                         "attend_draft_lanes must dispatch q_norm_rope once " + tag);
-                require(vf::qwen35::full_gate_lanes_kernel_calls == g0 + 1,
+                require(vf::qwen35::full_gate_lanes_kernel_calls == g0 + (width > 1),
                         "attend_draft_lanes must dispatch full_gate_output_lanes once " + tag);
                 mx::eval(got);
                 require(got.shape() == mx::Shape{width, vf::qwen35::query_width},
@@ -1675,6 +1685,40 @@ void check_q_norm_rope_kernel() {
 
                 Array qg_ref = weights.linear(input, attn + ".q_proj", true);
                 mx::eval(qg_ref);
+                const bool check_nax = width != 2 && sdpa::nax_available();
+                const auto attend_nax = [&](const Array& query_gate) {
+                    context.plan = vf::precision::c_verify_nax_sdpa;
+                    const vf::precision::Scope scope(context);
+                    auto expected_calls = sdpa::nax_calls;
+                    ++expected_calls[static_cast<size_t>(width)];
+                    auto result = vf::qwen27_mtp::attend_draft_lanes(weights, attn, rotary, lanes, query_gate);
+                    require(sdpa::nax_calls == expected_calls, "Auto must dispatch one NAX SDPA " + tag);
+                    return result;
+                };
+                std::optional<Array> nax;
+                if (check_nax) {
+                    nax = attend_nax(qg);
+                    const int elements = width * qg_cols;
+                    auto backing = mx::concatenate({mx::zeros({2}, mx::bfloat16),
+                                                     mx::reshape(qg_ref, {elements})}, 0);
+                    mx::eval(backing);
+                    auto offset_qg = mx::reshape(mx::slice(backing, {2}, {elements + 2}), qg_ref.shape());
+                    mx::eval(offset_qg);
+                    require(offset_qg.offset() == 4u && offset_qg.flags().row_contiguous,
+                            "expected a contiguous query gate at offset 4 " + tag);
+                    require(bytes_eq(*nax, attend_nax(offset_qg)), "NAX query gate offset parity " + tag);
+                    if (width == 4) {
+                        for (const uint16_t bits : {0x7fc0, 0x7f80, 0xff80, 0x0001}) {
+                            auto poison = mx::full({1, qg_cols}, Array(bits, mx::uint16), mx::uint16);
+                            auto poisoned_qg = mx::slice_update(qg_ref, mx::view(poison, mx::bfloat16),
+                                                                {0, 0}, {1, qg_cols});
+                            auto poisoned = attend_nax(poisoned_qg);
+                            const mx::Shape end{width, vf::qwen35::query_width};
+                            require(bytes_eq(mx::slice(*nax, {1, 0}, end), mx::slice(poisoned, {1, 0}, end)),
+                                    "NAX must isolate exceptional query gates by lane " + tag);
+                        }
+                    }
+                }
                 for (int n = 0; n < width; ++n) {
                     const auto& lane = lanes[static_cast<size_t>(n)];
                     const auto& kv = lane.state->kv;
@@ -1694,6 +1738,19 @@ void check_q_norm_rope_kernel() {
                     auto ref = mx::reshape(attended * mx::sigmoid(gate), {1, vf::qwen35::query_width});
                     require(bytes_eq(mx::slice(got, {n, 0}, {n + 1, vf::qwen35::query_width}), ref),
                             "attend_draft_lanes 0-ULP mismatch " + tag + " lane " + std::to_string(n));
+                    if (nax) {
+                        auto fp32_attended = mx::fast::scaled_dot_product_attention(
+                            mx::astype(stock_q(qg_row, qw, pos, rotary), mx::float32),
+                            mx::expand_dims(mx::astype(keys, mx::float32), 0),
+                            mx::expand_dims(mx::astype(values, mx::float32), 0), 1.0f / 16.0f, -1, "");
+                        auto fp32_ref = mx::reshape(mx::squeeze(fp32_attended, 2) * mx::sigmoid(gate),
+                                                    {1, vf::qwen35::query_width});
+                        auto nax_row = mx::slice(*nax, {n, 0}, {n + 1, vf::qwen35::query_width});
+                        auto delta = mx::astype(nax_row, mx::float32) - fp32_ref;
+                        require(mx::max(mx::abs(delta)).item<float>() <= 0.01f &&
+                                    mx::sqrt(mx::mean(mx::square(delta))).item<float>() <= 0.001f,
+                                "NAX draft attention FP32 tolerance " + tag + " lane " + std::to_string(n));
+                    }
                 }
             }
         }
