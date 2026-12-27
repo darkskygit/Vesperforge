@@ -760,6 +760,64 @@ fn with_path(mut out: ToolOutput, path: &Path) -> ToolOutput {
     out
 }
 
+/// Refuses pipes, sockets and devices, which can block without end. A directory passes, so the
+/// caller reports the error of the operating system.
+fn check_file_type(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if meta.is_file() || meta.is_dir() {
+        return Ok(());
+    }
+    Err(std::io::Error::other("expected a regular file"))
+}
+
+/// Opens a file without waiting for the other end of a pipe. It follows links, because
+/// `resolve_for_tool` has checked where they lead.
+fn open_file(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    // Opening a pipe or a device can disturb the process that uses it, so check the type first.
+    // The check after the open covers a file that changed in between.
+    if let Ok(meta) = std::fs::metadata(path) {
+        check_file_type(&meta)?;
+    }
+    let file = options.open(path).map_err(|err| match err.raw_os_error() {
+        // A pipe without a reader refuses a nonblocking writer.
+        #[cfg(unix)]
+        Some(libc::ENXIO) => std::io::Error::other("expected a regular file"),
+        _ => err,
+    })?;
+    check_file_type(&file.metadata()?)?;
+    Ok(file)
+}
+
+async fn read_file(path: &Path) -> std::io::Result<String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let file = open_file(&path, std::fs::File::options().read(true))?;
+        std::io::read_to_string(file)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+async fn write_file(path: &Path, content: String) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::File::options();
+        // `open_file` checks the file type before the truncation below.
+        options.write(true).create(true).truncate(false);
+        let mut file = open_file(&path, &mut options)?;
+        file.set_len(0)?;
+        file.write_all(content.as_bytes())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 struct Read(ToolSpec, Option<SandboxPolicy>);
 
 impl Tool for Read {
@@ -776,7 +834,7 @@ impl Tool for Read {
                 Ok(pair) => pair,
                 Err(out) => return out,
             };
-            match tokio::fs::read_to_string(&path).await {
+            match read_file(&path).await {
                 Ok(text) => window.apply(&text).map_or_else(|out| out, ToolOutput::ok),
                 Err(err) => ToolOutput::error(format!("read {}: {err}", path.display())),
             }
@@ -813,7 +871,7 @@ impl Tool for Write {
                     &path,
                 );
             }
-            let out = match tokio::fs::write(&path, content).await {
+            let out = match write_file(&path, content.to_owned()).await {
                 Ok(()) => ToolOutput::ok(format!("wrote {} bytes", content.len())),
                 Err(err) => ToolOutput::error(format!("write {}: {err}", path.display())),
             };
@@ -846,12 +904,12 @@ impl Tool for Edit {
             if old.is_empty() {
                 return ToolOutput::error("`old` is empty");
             }
-            let text: String = match tokio::fs::read_to_string(&path).await {
+            let text: String = match read_file(&path).await {
                 Ok(text) => text,
                 Err(err) => return ToolOutput::error(format!("read {}: {err}", path.display())),
             };
             let out = match text.matches(old).count() {
-                1 => match tokio::fs::write(&path, text.replacen(old, new, 1)).await {
+                1 => match write_file(&path, text.replacen(old, new, 1)).await {
                     Ok(()) => ToolOutput::ok("edited 1 occurrence"),
                     Err(err) => ToolOutput::error(format!("write {}: {err}", path.display())),
                 },
@@ -925,6 +983,11 @@ async fn confined_file(
     let target = target
         .to_str()
         .ok_or_else(|| ToolOutput::error("target path must be UTF-8"))?;
+    if let Ok(meta) = tokio::fs::metadata(target).await {
+        let verb = if input.is_some() { "write" } else { "read" };
+        check_file_type(&meta)
+            .map_err(|err| ToolOutput::error(format!("{verb} {target}: {err}")))?;
+    }
     let command = if input.is_some() {
         r#"exec /bin/cat > "$1""#
     } else {
@@ -1467,6 +1530,151 @@ mod tests {
             out.content,
             format!("file is larger than {FILE_LIMIT} bytes")
         );
+    }
+
+    /// A workspace with the pipe `pipe`, which no process has open, and the link `pipe-link` to it.
+    #[cfg(unix)]
+    fn pipe_workspace() -> (tempfile::TempDir, ToolCtx) {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let pipe = workspace.join("pipe");
+        let raw = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: The path is a live C string.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&pipe, workspace.join("pipe-link")).unwrap();
+        let ctx = ToolCtx {
+            caller_env: None,
+            workspace,
+            run: RunPolicy::HOST,
+            session_uid: None,
+        };
+        (dir, ctx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_refuse_a_pipe_and_a_link_to_it() {
+        let (_dir, ctx) = pipe_workspace();
+        for name in ["read", "edit", "write"] {
+            for path in ["pipe", "pipe-link"] {
+                let args = json!({ "path": path, "old": "a", "new": "b", "content": "x" });
+                let out = tool(name).call(args, &ctx).await;
+                assert!(out.is_error, "{name} {path}: {}", out.content);
+                assert!(
+                    out.content.ends_with("expected a regular file"),
+                    "{name} {path}: {}",
+                    out.content
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_sends_nothing_to_a_pipe_with_a_reader() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (_dir, ctx) = pipe_workspace();
+        let mut reader = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(ctx.workspace.join("pipe"))
+            .unwrap();
+        let out = tool("write")
+            .call(json!({ "path": "pipe", "content": "x" }), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.ends_with("expected a regular file"),
+            "{}",
+            out.content
+        );
+        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_file_tools_refuse_a_pipe() {
+        let (_dir, ctx) = pipe_workspace();
+        let policy = with_default_denials(&SandboxPolicy::workspace_write(
+            ctx.workspace.to_str().unwrap(),
+        ))
+        .unwrap();
+        let pipe = ctx.workspace.join("pipe");
+        let args = json!({ "old": "a", "new": "b", "content": "x" });
+        for name in ["read", "edit", "write"] {
+            let out = run_file_once(name, &args, &ctx.workspace, &policy, &pipe, false).await;
+            assert!(out.is_error, "{name}: {}", out.content);
+            assert!(
+                out.content.ends_with("expected a regular file"),
+                "{name}: {}",
+                out.content
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_follow_a_link_to_a_regular_file() {
+        let (_dir, ctx) = pipe_workspace();
+        let file = ctx.workspace.join("file.txt");
+        let link = ctx.workspace.join("link_ok");
+        std::fs::write(&file, "one").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for (name, args, want) in [
+            ("read", json!({ "path": "link_ok" }), "one"),
+            (
+                "edit",
+                json!({ "path": "link_ok", "old": "one", "new": "three" }),
+                "three",
+            ),
+            // Shorter than the text before it, so a missing truncation shows.
+            (
+                "write",
+                json!({ "path": "link_ok", "content": "two" }),
+                "two",
+            ),
+        ] {
+            let out = tool(name).call(args, &ctx).await;
+            assert!(!out.is_error, "{name}: {}", out.content);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "{name}");
+        }
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        let out = tool("read").call(json!({ "path": "link_ok" }), &ctx).await;
+        assert_eq!(out.content, "two");
+    }
+
+    #[tokio::test]
+    async fn file_tools_report_system_errors_for_unreadable_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join("dir")).unwrap();
+        std::fs::write(workspace.join("binary"), [0xff, 0xfe]).unwrap();
+        let ctx = ToolCtx {
+            caller_env: None,
+            workspace: workspace.clone(),
+            run: RunPolicy::HOST,
+            session_uid: None,
+        };
+        for path in ["dir", "missing", "binary"] {
+            let target = workspace.join(path);
+            let err = std::fs::read_to_string(&target).unwrap_err();
+            let want = format!("read {}: {err}", target.display());
+            for name in ["read", "edit"] {
+                let args = json!({ "path": path, "old": "a", "new": "b" });
+                let out = tool(name).call(args, &ctx).await;
+                assert!(out.is_error, "{name} {path}");
+                assert_eq!(out.content, want, "{name}");
+            }
+        }
+        let target = workspace.join("dir");
+        let err = std::fs::write(&target, "x").unwrap_err();
+        let out = tool("write")
+            .call(json!({ "path": "dir", "content": "x" }), &ctx)
+            .await;
+        assert!(out.is_error);
+        assert_eq!(out.content, format!("write {}: {err}", target.display()));
     }
 
     #[cfg(unix)]
