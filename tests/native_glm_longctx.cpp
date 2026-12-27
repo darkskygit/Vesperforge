@@ -1170,6 +1170,242 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Three-state VESPERFORGE_GLM_FUSED_KV_GROW and VESPERFORGE_GLM_DECODE_FAST_SELECT
+    // gating plus adversarial clustered-score 0-ULP parity checks.
+    {
+        struct ScopedOptEnv {
+            const char* key;
+            std::optional<std::string> prev;
+            ScopedOptEnv(const char* k, const char* val) : key(k) {
+                if (const char* p = std::getenv(k)) prev = p;
+                if (val) setenv(k, val, 1);
+                else unsetenv(k);
+            }
+            ~ScopedOptEnv() {
+                if (prev) setenv(key, prev->c_str(), 1);
+                else unsetenv(key);
+            }
+        };
+        auto bit_eq = [](const Array& a, const Array& b) {
+            auto ac = mx::contiguous(a);
+            auto bc = mx::contiguous(b);
+            mx::eval(ac, bc);
+            mx::synchronize();
+            return ac.dtype() == bc.dtype() && ac.shape() == bc.shape() &&
+                   ac.nbytes() == bc.nbytes() &&
+                   std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+        };
+
+        // 1. Rows::append three-state VESPERFORGE_GLM_FUSED_KV_GROW=0/1/unset checks.
+        {
+            {
+                ScopedOptEnv unset_env("VESPERFORGE_GLM_FUSED_KV_GROW", nullptr);
+                check(glm::fused_kv_grow_mode() == -1 && !glm::fused_kv_grow_active(65536) &&
+                          !glm::fused_kv_grow_active(196608) && !glm::fused_kv_grow_active(200000) &&
+                          !glm::fused_kv_grow_active(256000) && !glm::fused_kv_grow_active(262143) &&
+                          glm::fused_kv_grow_active(262144) && glm::fused_kv_grow_active(327680),
+                      "fused_kv_grow unset auto threshold at 262144");
+            }
+            {
+                ScopedOptEnv off_env("VESPERFORGE_GLM_FUSED_KV_GROW", "0");
+                check(glm::fused_kv_grow_mode() == 0 && !glm::fused_kv_grow_active(65536) &&
+                          !glm::fused_kv_grow_active(262144) && !glm::fused_kv_grow_active(327680),
+                      "fused_kv_grow=0 forces off");
+            }
+            {
+                ScopedOptEnv on_env("VESPERFORGE_GLM_FUSED_KV_GROW", "1");
+                check(glm::fused_kv_grow_mode() == 1 && glm::fused_kv_grow_active(256) &&
+                          glm::fused_kv_grow_active(65536) && glm::fused_kv_grow_active(262144),
+                      "fused_kv_grow=1 forces on");
+            }
+
+            struct GrowCase {
+                const char* label;
+                int past;
+                int max_cap;
+                bool expect_auto_fused;
+            };
+            const std::array<GrowCase, 3> cases{{
+                {"200k_below_262144", 131072, 200000, false},
+                {"256k_exact_262144", 196608, 262144, true},
+                {"320k_above_262144", 262144, 327680, true},
+            }};
+            constexpr int dim = 8;
+            for (const auto& c : cases) {
+                auto seed = mx::contiguous(mx::full({c.past, dim}, Array(1.25f), mx::bfloat16));
+                auto row = mx::contiguous(mx::full({1, dim}, Array(-2.5f), mx::bfloat16));
+                mx::eval(seed, row);
+
+                auto run_mode = [&](const char* env_val, bool expect_fused) {
+                    ScopedOptEnv env("VESPERFORGE_GLM_FUSED_KV_GROW", env_val);
+                    glm::Rows bank(c.max_cap);
+                    bank.assign(seed, c.past, false);
+                    glm::rows_grow_fused_hits.store(0, std::memory_order_relaxed);
+                    bank.append(row);
+                    const uint64_t hits =
+                        glm::rows_grow_fused_hits.load(std::memory_order_relaxed);
+                    const auto& buf = *bank.storage();
+                    const bool eager = buf.is_available() && !buf.has_primitive();
+                    const std::string tag = std::string("rows_append_3state ") + c.label + " env=" +
+                                            (env_val ? env_val : "unset");
+                    check(hits == (expect_fused ? 1u : 0u), tag + " fused hit count");
+                    check(eager == expect_fused, tag + " eager eval state");
+                    Array out = *bank.storage();
+                    mx::eval(out);
+                    return out;
+                };
+
+                auto out_0 = run_mode("0", false);
+                auto out_1 = run_mode("1", true);
+                auto out_auto = run_mode(nullptr, c.expect_auto_fused);
+                check(bit_eq(out_1, out_0) && bit_eq(out_auto, out_0),
+                      std::string("rows_append_3state ") + c.label + " 0-ULP parity");
+            }
+        }
+
+        // 2. Three-state VESPERFORGE_GLM_DECODE_FAST_SELECT core gating and adversarial
+        // clustered-score 0-ULP parity (single and 4-lane MTP verify batch).
+        {
+            {
+                ScopedOptEnv unset_env("VESPERFORGE_GLM_DECODE_FAST_SELECT", nullptr);
+                check(glm::decode_fast_select_mode() == -1 &&
+                          glm::decode_fast_select_enabled_for_cores(16) &&
+                          glm::decode_fast_select_enabled_for_cores(20) &&
+                          glm::decode_fast_select_enabled_for_cores(32) &&
+                          !glm::decode_fast_select_enabled_for_cores(33) &&
+                          !glm::decode_fast_select_enabled_for_cores(80),
+                      "decode_fast_select unset gates >32 GPU cores");
+            }
+            {
+                ScopedOptEnv off_env("VESPERFORGE_GLM_DECODE_FAST_SELECT", "0");
+                check(glm::decode_fast_select_mode() == 0 &&
+                          !glm::decode_fast_select_enabled_for_cores(20) &&
+                          !glm::decode_fast_select_enabled_for_cores(80),
+                      "decode_fast_select=0 forces off on all GPUs");
+            }
+            {
+                ScopedOptEnv on_env("VESPERFORGE_GLM_DECODE_FAST_SELECT", "1");
+                check(glm::decode_fast_select_mode() == 1 &&
+                          glm::decode_fast_select_enabled_for_cores(20) &&
+                          glm::decode_fast_select_enabled_for_cores(80),
+                      "decode_fast_select=1 forces on on all GPUs");
+            }
+
+            constexpr int pools = 50000;
+            constexpr int lanes = 4;
+            constexpr int rpl = 2;
+            constexpr int total_rows = lanes * rpl;
+            const int context = pools * glm::pool_width;
+            const int past = context - total_rows;
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < lanes; ++l) {
+                bh[l * 4 + 0] = context - rpl;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+
+            auto make_bf16_from_f32 = [&](const std::vector<float>& vals) {
+                auto a = mx::astype(Array(vals.data(), {total_rows, pools}, mx::float32),
+                                    mx::bfloat16);
+                mx::eval(a);
+                return a;
+            };
+            auto make_bf16_from_u16 = [&](const std::vector<uint16_t>& raw) {
+                auto a = mx::view(Array(raw.data(), {total_rows, pools}, mx::uint16), mx::bfloat16);
+                mx::eval(a);
+                return a;
+            };
+            auto verify_3state = [&](const std::string& label, const Array& scores) {
+                auto eval_s = [&](const char* env_val) {
+                    ScopedOptEnv env("VESPERFORGE_GLM_DECODE_FAST_SELECT", env_val);
+                    auto out = glm::decode_pool_indices(scores, past, context);
+                    mx::eval(out);
+                    return out;
+                };
+                auto eval_b = [&](const char* env_val) {
+                    ScopedOptEnv env("VESPERFORGE_GLM_DECODE_FAST_SELECT", env_val);
+                    auto out = glm::decode_pool_indices_batch(scores, bounds, lanes, rpl);
+                    mx::eval(out);
+                    return out;
+                };
+                auto s0 = eval_s("0");
+                auto s1 = eval_s("1");
+                auto su = eval_s(nullptr);
+                check(bit_eq(s1, s0) && bit_eq(su, s0),
+                      "decode_fast_select_3state single " + label + " 0-ULP");
+
+                auto b0 = eval_b("0");
+                auto b1 = eval_b("1");
+                auto bu = eval_b(nullptr);
+                check(bit_eq(b1, b0) && bit_eq(bu, b0),
+                      "decode_fast_select_3state batch " + label + " 0-ULP");
+            };
+
+            std::mt19937 rng(0x62500c01u);
+            // (a) Narrow clustered band [4.0f, 4.99f]
+            {
+                std::uniform_real_distribution<float> dist(4.0f, 4.99f);
+                std::vector<float> vals(static_cast<size_t>(total_rows) * pools);
+                for (float& v : vals) v = dist(rng);
+                verify_3state("cluster_4_to_4.99", make_bf16_from_f32(vals));
+            }
+            // (b) Clustered band [2.0f, 32.0f]
+            {
+                std::uniform_real_distribution<float> dist(2.0f, 32.0f);
+                std::vector<float> vals(static_cast<size_t>(total_rows) * pools);
+                for (float& v : vals) v = dist(rng);
+                verify_3state("cluster_2_to_32", make_bf16_from_f32(vals));
+            }
+            // (c) Massive exact BF16 ties > 3072 around the cutoff
+            {
+                std::vector<uint16_t> raw(static_cast<size_t>(total_rows) * pools, 0x3f80u);
+                for (int r = 0; r < total_rows; ++r) {
+                    const size_t base = static_cast<size_t>(r) * pools;
+                    for (int i = 0; i < 200; ++i) {
+                        raw[base + static_cast<size_t>((i * 193 + r * 37) % pools)] = 0x4180u;
+                    }
+                    int tied = 0;
+                    for (int p = pools - 1; p >= 0 && tied < 6000; --p) {
+                        if (raw[base + static_cast<size_t>(p)] == 0x3f80u) {
+                            raw[base + static_cast<size_t>(p)] = 0x4090u;
+                            ++tied;
+                        }
+                    }
+                }
+                verify_3state("massive_bf16_ties_gt3072", make_bf16_from_u16(raw));
+            }
+            // (d) All +0.0f
+            {
+                std::vector<uint16_t> raw(static_cast<size_t>(total_rows) * pools, 0x0000u);
+                verify_3state("all_pos_zero", make_bf16_from_u16(raw));
+            }
+            // (e) Mixed qNaN / +-Inf / -0.0f / +0.0f with >3072 clustered zero ties
+            {
+                std::vector<uint16_t> raw(static_cast<size_t>(total_rows) * pools, 0x7fc0u);
+                const std::array<uint16_t, 6> nans{0x7fc0u, 0x7f81u, 0x7fffu,
+                                                   0xffc0u, 0xff81u, 0xffffu};
+                for (int r = 0; r < total_rows; ++r) {
+                    const size_t base = static_cast<size_t>(r) * pools;
+                    for (int p = 0; p < pools; ++p) {
+                        if ((p + r * 11) % 389 == 0 && p < 40000) {
+                            raw[base + static_cast<size_t>(p)] = 0x7f80u;  // +Inf
+                        } else if ((p + r * 7) % 9 == 0) {
+                            raw[base + static_cast<size_t>(p)] =
+                                ((p + r) & 1) ? 0x8000u : 0x0000u;  // -0.0 / +0.0 (>5000 ties)
+                        } else if ((p + r * 3) % 13 == 0) {
+                            raw[base + static_cast<size_t>(p)] = 0xff80u;  // -Inf
+                        } else {
+                            raw[base + static_cast<size_t>(p)] =
+                                nans[static_cast<size_t>(p + r) % nans.size()];
+                        }
+                    }
+                }
+                verify_3state("mixed_qnan_inf_neg0", make_bf16_from_u16(raw));
+            }
+        }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);
         sweep_head_tiles(65'536);

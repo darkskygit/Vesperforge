@@ -62,11 +62,36 @@ inline std::string layer_name(int layer) {
 }
 inline bool sparse(int layer) { return layer % 4 == 3; }
 
-// Set VESPERFORGE_GLM_FUSED_KV_GROW=0 to fall back to stock zeros + slice_update growth
-// without per-layer release.
-inline bool glm_fused_kv_grow_enabled() {
+// Set VESPERFORGE_GLM_FUSED_KV_GROW=0 to disable fused growth and per-layer release.
+// Set VESPERFORGE_GLM_FUSED_KV_GROW=1 to force fused growth on every resize and
+// per-layer release at >= 64K. Unset (auto) enables fused growth and per-layer release
+// only when target capacity reaches >= 262144 rows (long-context peak shaving), keeping
+// <= 200K contexts on the lazy stock growth path.
+inline std::atomic<uint64_t> rows_grow_fused_hits{0};
+
+inline int fused_kv_grow_mode() {
     const char* flag = std::getenv("VESPERFORGE_GLM_FUSED_KV_GROW");
-    return !(flag && flag[0] == '0' && flag[1] == '\0');
+    if (!flag || flag[0] == '\0') {
+        return -1;
+    }
+    if (flag[0] == '0' && flag[1] == '\0') {
+        return 0;
+    }
+    if (flag[0] == '1' && flag[1] == '\0') {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool fused_kv_grow_active(int capacity) {
+    const int mode = fused_kv_grow_mode();
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 1) {
+        return true;
+    }
+    return capacity >= 262144;
 }
 
 // Copy the active prefix and new rows, and zero the unused tail in one pass.
@@ -75,9 +100,10 @@ inline Array rows_grow_append(const std::optional<Array>& old, const Array& rows
     const int add = rows.shape(0), dim = rows.shape(1);
     const mx::Shape shape{capacity, dim};
     const auto dtype = rows.dtype();
-    if (glm_fused_kv_grow_enabled() && mx::default_device() == mx::Device::gpu &&
+    if (fused_kv_grow_active(capacity) && mx::default_device() == mx::Device::gpu &&
         rows.size() >= 8 && (!old || (old->size() >= 8 && old->dtype() == dtype)) &&
         (rows.itemsize() == 2 || rows.itemsize() == 4)) {
+        rows_grow_fused_hits.fetch_add(1, std::memory_order_relaxed);
         // Keep the grid axes separate and use 64-bit offsets for the output address.
         // Use integer loads and stores to preserve NaN payloads and signed zero.
         static const auto kernel = vf::metal_kernel(
@@ -147,7 +173,7 @@ public:
             const int cap = kv_capacity(end, max_capacity);
             data = rows_grow_append(data, rows, length, cap);
             if (replacing && cap >= 65536 && mx::default_device() == mx::Device::gpu &&
-                glm_fused_kv_grow_enabled()) {
+                fused_kv_grow_active(cap)) {
                 mx::eval(*data);
             }
         } else {
@@ -2459,9 +2485,37 @@ inline int decode_radix_words(int pools) {
     return words;
 }
 
-// VESPERFORGE_GLM_DECODE_FAST_SELECT=0 falls back to the 4-pass baseline selector.
+// VESPERFORGE_GLM_DECODE_FAST_SELECT=0 forces the 4-pass 8-bit baseline selector on all GPUs.
+// VESPERFORGE_GLM_DECODE_FAST_SELECT=1 forces the fast radix selector on all GPUs.
+// Unset (-1, auto) enables the fast selector on GPUs with <= 32 cores and uses the 8-bit
+// baseline selector on GPUs with > 32 cores.
+inline int decode_fast_select_mode() {
+    const char* flag = std::getenv("VESPERFORGE_GLM_DECODE_FAST_SELECT");
+    if (!flag || flag[0] == '\0') {
+        return -1;
+    }
+    if (flag[0] == '0' && flag[1] == '\0') {
+        return 0;
+    }
+    if (flag[0] == '1' && flag[1] == '\0') {
+        return 1;
+    }
+    return -1;
+}
+
+inline bool decode_fast_select_enabled_for_cores(int32_t gpu_cores) {
+    const int mode = decode_fast_select_mode();
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 1) {
+        return true;
+    }
+    return gpu_cores <= 32;
+}
+
 inline bool decode_fast_select_enabled() {
-    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_DECODE_FAST_SELECT", true);
+    return decode_fast_select_enabled_for_cores(vf::device_gpu_cores());
 }
 
 // VESPERFORGE_GLM_DECODE_SELECT_SEG=0 disables multi-TG segmented radix selection
