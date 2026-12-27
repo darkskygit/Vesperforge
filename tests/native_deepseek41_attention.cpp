@@ -906,15 +906,206 @@ void test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm() {
     // 4. prewarm_decode zero-counter-leak & numel>=8 check
     const uint64_t pre_r0 = ragged_ratio0_batch_calls().load(std::memory_order_relaxed);
     const uint64_t pre_r1 = owner_ratio1_sibling_calls().load(std::memory_order_relaxed);
+    const uint64_t pre_cone = fused_cone_select_calls();
     const uint64_t pre_sib = trellis::nax_sibling_group_calls;
     (void)prewarm_decode(oqh);
     require_true(ragged_ratio0_batch_calls().load(std::memory_order_relaxed) == pre_r0,
                  "prewarm_decode leaked ragged_ratio0_batch_calls");
     require_true(owner_ratio1_sibling_calls().load(std::memory_order_relaxed) == pre_r1,
                  "prewarm_decode leaked owner_ratio1_sibling_calls");
+    require_true(fused_cone_select_calls() == pre_cone,
+                 "prewarm_decode leaked fused_cone_select_calls");
     require_true(trellis::nax_sibling_group_calls == pre_sib,
                  "prewarm_decode leaked trellis::nax_sibling_group_calls");
     std::puts("PASS test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm");
+}
+
+void test_cone_select_rank16_single_pass_boundaries() {
+    auto make_keys_pair = [](int q_len, int cols, int dist, uint32_t seed) -> std::pair<Array, Array> {
+        std::vector<uint16_t> k16(static_cast<size_t>(q_len) * cols);
+        std::vector<uint32_t> k32(static_cast<size_t>(q_len) * cols);
+        uint32_t x = seed;
+        for (int r = 0; r < q_len; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                x = x * 1664525u + 1013904223u;
+                uint16_t rank = 0;
+                if (dist == 0) {
+                    rank = static_cast<uint16_t>(0x0080u + ((x >> 16) % 0xFF00u));
+                } else if (dist == 1) {
+                    const uint32_t u = (x >> 8) & 1023u;
+                    if (u < 200u) rank = 0xFF80u;
+                    else if (u < 350u) rank = static_cast<uint16_t>(0x3E00u + ((x >> 18) & 0x01FFu));
+                    else rank = static_cast<uint16_t>(0x4000u + ((x >> 18) & 0x03FFu));
+                } else {
+                    rank = static_cast<uint16_t>(0x4000u | ((x >> 28) & 0x0Fu));
+                }
+                const size_t idx = static_cast<size_t>(r) * cols + c;
+                k16[idx] = rank;
+                k32[idx] = (static_cast<uint32_t>(rank) << 16) | static_cast<uint32_t>(c);
+            }
+        }
+        return {Array(k16.begin(), {q_len, cols}, mx::uint16), Array(k32.begin(), {q_len, cols}, mx::uint32)};
+    };
+
+    // 1. Non-512-multiple cols, cols<=topk, heavy ties, KEY_U16 & KEY_U32, Cohort=false & true.
+    for (const int cols : {64, 512, 2048, 2056, 4104, 16376, 16384}) {
+        const int block_cols = cols / kBlock;
+        const int topk = 2048;
+        constexpr int q_len = 4;
+        auto blocks = synth_cone_blocks(q_len, std::max(block_cols * 4, 256), block_cols, 7101u + cols);
+        for (int dist = 0; dist < 3; ++dist) {
+            auto [k16, k32] = make_keys_pair(q_len, cols, dist, 7201u + cols + dist * 17);
+            mx::eval(k16, k32, blocks);
+
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "0");
+            auto ref = select_cone_slots_fused_gpu<false>(k32, blocks, topk);
+            mx::eval(ref);
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "1");
+            auto got16 = select_cone_slots_fused_gpu<false>(k16, blocks, topk);
+            auto got32 = select_cone_slots_fused_gpu<false>(k32, blocks, topk);
+            mx::eval(got16, got32);
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", nullptr);
+
+            const std::string tag = "rank16 cols=" + std::to_string(cols) + " dist=" + std::to_string(dist);
+            require_same(got16, ref, tag + " u16");
+            require_same(got32, ref, tag + " u32");
+
+            std::vector<Array> lane_blocks;
+            for (int r = 0; r < q_len; ++r) {
+                lane_blocks.push_back(mx::contiguous(mx::slice(blocks, {r, 0}, {r + 1, block_cols})));
+            }
+            for (auto& lb : lane_blocks) mx::eval(lb);
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "0");
+            auto cref = select_cone_slots_fused_gpu<true>(k32, lane_blocks.front(), topk, lane_blocks);
+            mx::eval(cref);
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "1");
+            auto cgot16 = select_cone_slots_fused_gpu<true>(k16, lane_blocks.front(), topk, lane_blocks);
+            auto cgot32 = select_cone_slots_fused_gpu<true>(k32, lane_blocks.front(), topk, lane_blocks);
+            mx::eval(cgot16, cgot32);
+            set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", nullptr);
+            require_same(cgot16, cref, tag + " cohort u16");
+            require_same(cgot32, cref, tag + " cohort u32");
+        }
+    }
+
+    // 2. Special floats (+qNaN, +Inf, -Inf, -qNaN, all-0), +2B/+4B unaligned slices, CPU u16 fallback, tiny blocks.
+    {
+        constexpr int block_cols = 2048;
+        constexpr int cols = block_cols * kBlock;
+        constexpr int topk = 512;
+        constexpr int q_len = 6;
+        std::vector<uint16_t> k16(static_cast<size_t>(q_len) * cols);
+        std::vector<uint32_t> k32(static_cast<size_t>(q_len) * cols);
+        for (int r = 0; r < q_len; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                uint16_t rank = 0xFF80u;
+                if (r == 0) {
+                    if (c % 5 == 0) rank = 0x0001u;
+                    else if (c % 5 == 1) rank = 0x007Fu;
+                    else if (c % 5 == 2) rank = 0x4000u;
+                    else if (c % 5 == 3) rank = 0xFF80u;
+                    else rank = 0xFFFFu;
+                } else if (r == 1) rank = 0x0000u;
+                else if (r == 2) rank = 0x007Fu;
+                else if (r == 3) rank = 0xFF80u;
+                else if (r == 4) rank = 0xFFFFu;
+                else rank = (c < 300) ? 0x2000u : 0x3000u;
+                k16[static_cast<size_t>(r) * cols + c] = rank;
+                k32[static_cast<size_t>(r) * cols + c] = (static_cast<uint32_t>(rank) << 16) | static_cast<uint32_t>(c);
+            }
+        }
+        Array ak16(k16.begin(), {q_len, cols}, mx::uint16);
+        Array ak32(k32.begin(), {q_len, cols}, mx::uint32);
+        Array blocks = synth_cone_blocks(q_len, 8192, block_cols, 7301u);
+        mx::eval(ak16, ak32, blocks);
+
+        auto flat16 = mx::concatenate({mx::zeros({1}, mx::uint16), mx::reshape(ak16, {-1}), mx::zeros({3}, mx::uint16)}, 0);
+        auto unaligned16 = mx::reshape(mx::slice(flat16, {1}, {1 + q_len * cols}), {q_len, cols});
+        auto flat_b = mx::concatenate({mx::zeros({1}, mx::int32), mx::reshape(blocks, {-1}), mx::zeros({3}, mx::int32)}, 0);
+        auto unaligned_b = mx::reshape(mx::slice(flat_b, {1}, {1 + q_len * block_cols}), {q_len, block_cols});
+        mx::eval(unaligned16, unaligned_b);
+        require_true(unaligned16.offset() == 2u &&
+                     (reinterpret_cast<uintptr_t>(unaligned16.data<uint16_t>()) % 16u) == 2u,
+                     "u16 keys must be +2B unaligned");
+        require_true(unaligned_b.offset() == 4u &&
+                     (reinterpret_cast<uintptr_t>(unaligned_b.data<int32_t>()) % 16u) == 4u,
+                     "blocks must be +4B unaligned");
+
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "0");
+        auto ref = select_cone_slots_fused_gpu<false>(ak32, blocks, topk);
+        mx::eval(ref);
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "1");
+        auto got = select_cone_slots_fused_gpu<false>(unaligned16, unaligned_b, topk);
+        mx::eval(got);
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", nullptr);
+        require_same(got, ref, "rank16 special floats +2B/+4B unaligned");
+
+        mx::set_default_device(mx::Device::cpu);
+        Array cpu_u16(0);
+        try {
+            cpu_u16 = select_cone_slots_fused_gpu<false>(ak16, blocks, topk);
+            mx::eval(cpu_u16);
+        } catch (...) {
+            mx::set_default_device(mx::Device::gpu);
+            throw;
+        }
+        mx::set_default_device(mx::Device::gpu);
+        require_same(cpu_u16, ref, "rank16 CPU fallback u16 vs GPU ref");
+
+        // Tiny blocks (numel < 8) must safely fall back without Metal constant/device mismatch.
+        auto [tk16, tk32] = make_keys_pair(1, 8, 1, 7401u);
+        Array tb = synth_cone_blocks(1, 64, 1, 7402u);
+        mx::eval(tk16, tk32, tb);
+        auto tgot = select_cone_slots_fused_gpu<false>(tk16, tb, 4);
+        mx::eval(tgot);
+        mx::set_default_device(mx::Device::cpu);
+        auto tref = select_cone_slots_fused_gpu<false>(tk32, tb, 4);
+        mx::eval(tref);
+        mx::set_default_device(mx::Device::gpu);
+        require_same(tgot, tref, "rank16 tiny blocks numel<8");
+    }
+
+    // 3. End-to-end select_cone_index_gpu and select_cone_index_cohort_gpu Rank16=1 vs Rank16=0 parity.
+    {
+        constexpr int visible = 16392;
+        constexpr int total_blocks = (visible + kBlock - 1) / kBlock;
+        constexpr int words = (total_blocks + 31) / 32;
+        constexpr int num_blocks = 256;
+        constexpr int topk = 512;
+        constexpr int W = 4;
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, 7501u, 0.7f), kGroup);
+        auto iq = synth_array({W, kHeads, kDim}, mx::bfloat16, 7502u, 0.7f);
+        auto iw = synth_array({W, kHeads}, mx::bfloat16, 7503u, 0.7f);
+        auto blocks = synth_cone_blocks(W, total_blocks, num_blocks, 7504u);
+        auto mask = synth_mask(W, words, 7505u);
+        std::vector<Array> slabs(W, packed), lblks, lmasks;
+        std::vector<int> starts;
+        for (int w = 0; w < W; ++w) {
+            lblks.push_back(mx::contiguous(mx::slice(blocks, {w, 0}, {w + 1, num_blocks})));
+            lmasks.push_back(mx::contiguous(mx::slice(mask, {w, 0}, {w + 1, words})));
+            starts.push_back(visible - 1 - w);
+            mx::eval(lblks.back(), lmasks.back());
+        }
+        mx::eval(packed, iq, iw, blocks, mask);
+
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "0");
+        auto s_ref = select_cone_index_gpu(iq, iw, packed, blocks, mask, visible - W, 1, kGroup, topk);
+        auto c_ref = select_cone_index_cohort_gpu(iq, iw, slabs, lblks, lmasks, starts, 1, kGroup, topk);
+        require_true(c_ref.has_value(), "cohort rank16=0 must succeed");
+        mx::eval(s_ref, *c_ref);
+
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", "1");
+        auto s_got = select_cone_index_gpu(iq, iw, packed, blocks, mask, visible - W, 1, kGroup, topk);
+        auto c_got = select_cone_index_cohort_gpu(iq, iw, slabs, lblks, lmasks, starts, 1, kGroup, topk);
+        require_true(c_got.has_value(), "cohort rank16=1 must succeed");
+        mx::eval(s_got, *c_got);
+        set_env_flag("VESPERFORGE_DSV41_CONE_SELECT_RANK16", nullptr);
+
+        require_same(s_got, s_ref, "E2E select_cone_index_gpu rank16 vs u32");
+        require_same(*c_got, *c_ref, "E2E select_cone_index_cohort_gpu rank16 vs u32");
+    }
+
+    std::puts("PASS test_cone_select_rank16_single_pass_boundaries");
 }
 
 }  // namespace
@@ -935,6 +1126,7 @@ int main(int argc, char** argv) {
     test_empty_and_cpu_fallback_negative();
     test_ratio0_ragged_4b_slice_and_nan_isolation();
     test_ratio0_oqe_and_ratio1_l20_siblings_and_prewarm();
+    test_cone_select_rank16_single_pass_boundaries();
     std::puts("ALL PASS native_deepseek41_attention");
     return 0;
 }

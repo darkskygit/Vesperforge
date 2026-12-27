@@ -4117,14 +4117,43 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
             const int block = cfg.candidate_block_size;
             const Array keys = mx::zeros({block, cfg.packed_index_k_bytes_per_row()}, mx::uint8);
+            const bool warm_rank16 = fused_cone_select_enabled() && cone_select_rank16_enabled();
             for (const int rows : {1, 2}) {
                 // Use device buffers as in decode and point every candidate at block zero.
                 const mx::Shape candidate_shape{rows, 8};
-                roots.push_back(indexer_cone_score_nax_gpu(
-                    mx::zeros({rows, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16),
-                    zeros_for(rows, cfg.index_n_heads), keys,
-                    mx::zeros(candidate_shape, mx::int32), mx::ones(candidate_shape, mx::uint32),
-                    block - 1, 1, cfg.index_k_group_size));
+                const Array blocks = mx::zeros(candidate_shape, mx::int32);
+                const Array mask = mx::ones(candidate_shape, mx::uint32);
+                const Array iq = mx::zeros({rows, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16);
+                const Array iw = zeros_for(rows, cfg.index_n_heads);
+                Array scored = warm_rank16
+                    ? indexer_cone_score_nax_gpu<false, true>(iq, iw, keys, blocks, mask,
+                                                              block - 1, 1, cfg.index_k_group_size)
+                    : indexer_cone_score_nax_gpu<false, false>(iq, iw, keys, blocks, mask,
+                                                               block - 1, 1, cfg.index_k_group_size);
+                if (fused_cone_select_enabled()) {
+                    roots.push_back(select_cone_slots_fused_gpu(scored, blocks, std::min(cfg.index_topk, 32)));
+                } else {
+                    roots.push_back(std::move(scored));
+                }
+            }
+            if (fused_cone_select_enabled()) {
+                const Array lane_blocks = mx::zeros({1, 8}, mx::int32);
+                const Array lane_mask = mx::ones({1, 8}, mx::uint32);
+                const std::array<Array, 2> slabs{keys, keys};
+                const std::array<Array, 2> blocks_lanes{lane_blocks, lane_blocks};
+                const std::array<Array, 2> mask_lanes{lane_mask, lane_mask};
+                const std::array<int, 2> starts{block - 1, block - 1};
+                const Array iq = mx::zeros({2, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16);
+                const Array iw = zeros_for(2, cfg.index_n_heads);
+                Array scored = warm_rank16
+                    ? indexer_cone_score_nax_gpu<true, true>(iq, iw, slabs[0], blocks_lanes[0], mask_lanes[0],
+                                                             0, 1, cfg.index_k_group_size,
+                                                             slabs, blocks_lanes, mask_lanes, starts)
+                    : indexer_cone_score_nax_gpu<true, false>(iq, iw, slabs[0], blocks_lanes[0], mask_lanes[0],
+                                                              0, 1, cfg.index_k_group_size,
+                                                              slabs, blocks_lanes, mask_lanes, starts);
+                roots.push_back(select_cone_slots_fused_gpu<true>(
+                    scored, blocks_lanes[0], std::min(cfg.index_topk, 32), blocks_lanes));
             }
         }
 

@@ -3825,7 +3825,7 @@ inline constexpr int indexer_cone_split_tiles = 2;
 // MLX batched matmul order: one row splits K into two halves, more rows use serial K. Each key
 // holds the score rank above the column. Dropped columns rank as -inf, and the columns of a
 // negative block rank just after them.
-template <bool Cohort = false>
+template <bool Cohort = false, bool Rank16 = false>
 inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const Array& index_k_packed,
                                         const Array& blocks, const Array& cand_mask, int start_pos,
                                         int ratio, int gs, std::span<const Array> slabs = {},
@@ -3837,7 +3837,7 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
     const int cols = block_cols * 8;
     assert(cols <= indexer_u32_key_width);
     if (q_len == 0 || cols == 0) {
-        return mx::zeros({q_len, cols}, mx::uint32);
+        return mx::zeros({q_len, cols}, Rank16 ? mx::uint16 : mx::uint32);
     }
     const bool split_k = Cohort || q_len == 1;
     static const auto kernel = [] {
@@ -4047,7 +4047,11 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
             if (col < cols) {
                 const uint rank = keep ? dsv41_score_rank16(float(bfloat(sum)))
                                        : block >= 0 ? dsv41_score_rank16(-INFINITY) : 0xFF81u;
-                keys[size_t(query_row) * cols + col] = (rank << 16) | uint(col);
+                if constexpr (RANK16) {
+                    keys[size_t(query_row) * cols + col] = ushort(rank);
+                } else {
+                    keys[size_t(query_row) * cols + col] = (rank << 16) | uint(col);
+                }
             }
         }
         )metal";
@@ -4078,10 +4082,10 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
     const uint32_t gx = split_k ? static_cast<uint32_t>((spans + sgs - 1) / sgs) * sgs * 32
                                 : static_cast<uint32_t>(spans) * sgs * 32;
     const uint32_t gy = split_k ? static_cast<uint32_t>(q_len) : static_cast<uint32_t>((q_len + sgs - 1) / sgs);
-    return kernel(inputs, {{q_len, cols}}, {mx::uint32},
+    return kernel(inputs, {{q_len, cols}}, {Rank16 ? mx::uint16 : mx::uint32},
                   {gx, Cohort ? 1u : gy, Cohort ? uint32_t(q_len) : 1u}, {sgs * 32, 1, 1},
                   {{"SGS", sgs}, {"TILES", tiles}, {"GS", gs}, {"IDX_STRIDE", index_k_packed.shape(1)},
-                   {"SPLIT_K", split_k}},
+                   {"SPLIT_K", split_k}, {"RANK16", Rank16}},
                   std::nullopt, false, {})[0];
 }
 
@@ -4091,13 +4095,19 @@ inline bool fused_cone_select_enabled() {
     return !(value && std::string_view(value) == "0");
 }
 
+// VESPERFORGE_DSV41_CONE_SELECT_RANK16=0 selects the baseline u32 three-pass cone score and select path.
+inline bool cone_select_rank16_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_CONE_SELECT_RANK16");
+    return !(value && std::string_view(value) == "0");
+}
+
 inline std::atomic<uint64_t> g_fused_cone_select_calls{0};
 
 inline uint64_t fused_cone_select_calls() {
     return g_fused_cone_select_calls.load(std::memory_order_relaxed);
 }
 
-// Select the top-k compact cone slots from u32 score keys in ascending column order and map
+// Select the top-k compact cone slots from u16 rank or u32 score keys in ascending column order and map
 // each valid column directly to its global index `blocks[row, col >> 3] * 8 + (col & 7)`.
 // Invalid scores (-inf, NaN, negative blocks) map to -1 in place.
 template <bool Cohort = false>
@@ -4111,8 +4121,21 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         return mx::zeros({q_len, std::max(0, k)}, mx::int32);
     }
     assert(cols <= indexer_u32_key_width && cols == block_cols * 8);
-    if (mx::default_device() != mx::Device::gpu) {
-        auto sorted_keys = mx::sort(keys, -1);
+    assert(keys.dtype() == mx::uint16 || keys.dtype() == mx::uint32);
+    const bool device_ok = mx::default_device() == mx::Device::gpu && keys.size() >= 8 &&
+                           (Cohort ? indexer_cohort_device_arrays(lane_blocks) : blocks.size() >= 8);
+    if (!device_ok) {
+        Array keys_u32 = keys;
+        if (keys.dtype() == mx::uint16) {
+            auto col_idx = mx::reshape(mx::arange(0, cols, mx::uint32), {1, cols});
+            keys_u32 = mx::bitwise_or(mx::left_shift(mx::astype(keys, mx::uint32), Array(16u, mx::uint32)), col_idx);
+        }
+        Array blocks_2d = blocks;
+        if constexpr (Cohort) {
+            std::vector<Array> rows_b(lane_blocks.begin(), lane_blocks.end());
+            blocks_2d = mx::concatenate(rows_b, 0);
+        }
+        auto sorted_keys = mx::sort(keys_u32, -1);
         auto top_keys = k < cols ? mx::slice(sorted_keys, {0, 0}, {q_len, k}) : sorted_keys;
         auto ranks = mx::right_shift(top_keys, Array(16u, mx::uint32));
         auto ordered = mx::bitwise_and(mx::bitwise_xor(ranks, Array(0xffffu, mx::uint32)), Array(0xffffu, mx::uint32));
@@ -4131,7 +4154,7 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         auto col = mx::astype(mx::right_shift(ordered_combined, Array(1u, mx::uint32)), mx::int32);
         auto keep = mx::not_equal(mx::bitwise_and(ordered_combined, Array(1u, mx::uint32)), Array(0u, mx::uint32));
         auto blk_idx = mx::right_shift(col, Array(3, mx::int32));
-        auto blk = mx::take_along_axis(blocks, blk_idx, -1);
+        auto blk = mx::take_along_axis(blocks_2d, blk_idx, -1);
         auto global = mx::add(mx::multiply(blk, Array(8, mx::int32)), mx::bitwise_and(col, Array(7, mx::int32)));
         return mx::where(keep, global, Array(-1, mx::int32));
     }
@@ -4141,21 +4164,26 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         if constexpr (Cohort) {
             source = "const uint cohort_row = threadgroup_position_in_grid.z;\n";
             add_indexer_cohort_bindings(inputs, source, "int", "blocks");
+            source += "const uint row = cohort_row;\n"
+                      "const uint q_len = uint(params[3]);\n"
+                      "if (row >= q_len) return;\n"
+                      "const device int* row_blocks = blocks;\n";
         } else {
             inputs.push_back("blocks");
-            source = "constexpr uint cohort_row = 0;\n";
+            source = "const uint row = threadgroup_position_in_grid.z * uint(params[4]) + "
+                     "threadgroup_position_in_grid.y;\n"
+                     "const uint q_len = uint(params[3]);\n"
+                     "if (row >= q_len) return;\n"
+                     "const device int* row_blocks = blocks + size_t(row) * uint(params[1]);\n";
         }
         source += R"metal(
         constexpr uint TG = 1024u, bins = 256u, shards = 4u;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint group = simdgroup_index_in_threadgroup;
-        const uint row = cohort_row + threadgroup_position_in_grid.y;
         const uint cols = uint(params[0]);
-        const uint block_cols = uint(params[1]);
         const uint topk = uint(params[2]);
-        const device uint* row_keys = keys + size_t(row) * cols;
-        const device int* row_blocks = blocks + size_t(threadgroup_position_in_grid.y) * block_cols;
+        const auto* row_keys = keys + size_t(row) * cols;
         device int* dst = out + size_t(row) * topk;
 
         const auto is_valid = [](uint rank) -> bool {
@@ -4167,7 +4195,7 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         if (cols <= topk) {
             for (uint col = tid; col < topk; col += TG) {
                 if (col < cols) {
-                    const uint rank = row_keys[col] >> 16;
+                    const uint rank = KEY_U32 ? (uint(row_keys[col]) >> 16) : uint(row_keys[col]);
                     dst[col] = is_valid(rank) ? (row_blocks[col >> 3] * 8 + int(col & 7u)) : -1;
                 } else {
                     dst[col] = -1;
@@ -4179,6 +4207,187 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         threadgroup atomic_uint histogram[shards * bins];
         threadgroup uint cutoff_tg, remaining_tg;
         threadgroup uint ties_before[32], hits_before[32];
+        static_assert(sizeof(histogram) + sizeof(ties_before) + sizeof(hits_before) +
+                      2u * sizeof(uint) <= 4360u);
+
+        if constexpr (SINGLE_PASS) {
+            // Each SIMD group owns 512 contiguous columns; each lane loads 4x4 ranks once into VGPRs.
+            ushort4 r[4];
+            bool valid_iter[4];
+            const uint group_base = group * 512u;
+            #pragma unroll
+            for (uint iter = 0u; iter < 4u; ++iter) {
+                const uint col0 = group_base + iter * 128u + lane * 4u;
+                const bool in_b = col0 < cols;
+                valid_iter[iter] = in_b;
+                if (in_b) {
+                    if constexpr (KEY_U32) {
+                        const uint4 v = uint4(*reinterpret_cast<const device packed_uint4*>(row_keys + col0));
+                        r[iter] = ushort4(v >> 16);
+                    } else {
+                        r[iter] = ushort4(*reinterpret_cast<const device packed_ushort4*>(row_keys + col0));
+                    }
+                } else {
+                    r[iter] = ushort4(0xFFFFu);
+                }
+            }
+
+            const uint shard_off = (group % shards) * bins;
+            uint prefix = 0u, need = topk;
+            for (int shift = 8; shift >= 0; shift -= 8) {
+                atomic_store_explicit(&histogram[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (shift == 8) {
+                    uint ff_cnt = 0u;
+                    #pragma unroll
+                    for (uint iter = 0u; iter < 4u; ++iter) {
+                        const bool in_b = valid_iter[iter];
+                        const uint4 b = uint4(r[iter]) >> 8;
+                        const bool quad_same = in_b && (b.x == b.y) && (b.x == b.z) && (b.x == b.w);
+                        if (simd_all(quad_same && (simd_broadcast_first(b.x) == b.x))) {
+                            if (lane == 0u) {
+                                atomic_fetch_add_explicit(&histogram[shard_off + b.x], 128u, memory_order_relaxed);
+                            }
+                        } else if (in_b) {
+                            if (b.x == 255u) ++ff_cnt; else atomic_fetch_add_explicit(&histogram[shard_off + b.x], 1u, memory_order_relaxed);
+                            if (b.y == 255u) ++ff_cnt; else atomic_fetch_add_explicit(&histogram[shard_off + b.y], 1u, memory_order_relaxed);
+                            if (b.z == 255u) ++ff_cnt; else atomic_fetch_add_explicit(&histogram[shard_off + b.z], 1u, memory_order_relaxed);
+                            if (b.w == 255u) ++ff_cnt; else atomic_fetch_add_explicit(&histogram[shard_off + b.w], 1u, memory_order_relaxed);
+                        }
+                    }
+                    const uint sg_ff = simd_sum(ff_cnt);
+                    if (lane == 0u && sg_ff != 0u) {
+                        atomic_fetch_add_explicit(&histogram[shard_off + 255u], sg_ff, memory_order_relaxed);
+                    }
+                } else {
+                    const uint cutoff_hi = prefix >> 8;
+                    #pragma unroll
+                    for (uint iter = 0u; iter < 4u; ++iter) {
+                        if (valid_iter[iter]) {
+                            const uint4 r4 = uint4(r[iter]);
+                            if ((r4.x >> 8) == cutoff_hi) {
+                                atomic_fetch_add_explicit(&histogram[shard_off + (r4.x & 255u)], 1u, memory_order_relaxed);
+                            }
+                            if ((r4.y >> 8) == cutoff_hi) {
+                                atomic_fetch_add_explicit(&histogram[shard_off + (r4.y & 255u)], 1u, memory_order_relaxed);
+                            }
+                            if ((r4.z >> 8) == cutoff_hi) {
+                                atomic_fetch_add_explicit(&histogram[shard_off + (r4.z & 255u)], 1u, memory_order_relaxed);
+                            }
+                            if ((r4.w >> 8) == cutoff_hi) {
+                                atomic_fetch_add_explicit(&histogram[shard_off + (r4.w & 255u)], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (group == 0u) {
+                    uint values[8];
+                    uint total = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        const uint bin = lane * 8u + j;
+                        uint count = 0u;
+                        for (uint s = 0u; s < shards; ++s) {
+                            count += atomic_load_explicit(&histogram[s * bins + bin], memory_order_relaxed);
+                        }
+                        values[j] = count;
+                        total += count;
+                    }
+                    uint before = simd_prefix_exclusive_sum(total);
+                    if (before < need && need <= before + total) {
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (need <= before + values[j]) {
+                                cutoff_tg = prefix | ((lane * 8u + j) << uint(shift));
+                                remaining_tg = need - before;
+                                break;
+                            }
+                            before += values[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix = cutoff_tg;
+                need = remaining_tg;
+            }
+
+            // Column order (group, iter, lane, j) is strictly ascending: break ties and emit from VGPRs.
+            uchar hit_m[4], tie_m[4], val_m[4];
+            uint lane_ties_total = 0u;
+            #pragma unroll
+            for (uint iter = 0u; iter < 4u; ++iter) {
+                uchar hm = 0u, tm = 0u, vm = 0u;
+                if (valid_iter[iter]) {
+                    const uint4 r4 = uint4(r[iter]);
+                    if (r4.x < prefix) hm |= 1u; else if (r4.x == prefix) tm |= 1u;
+                    if (r4.y < prefix) hm |= 2u; else if (r4.y == prefix) tm |= 2u;
+                    if (r4.z < prefix) hm |= 4u; else if (r4.z == prefix) tm |= 4u;
+                    if (r4.w < prefix) hm |= 8u; else if (r4.w == prefix) tm |= 8u;
+                    if (is_valid(r4.x)) vm |= 1u;
+                    if (is_valid(r4.y)) vm |= 2u;
+                    if (is_valid(r4.z)) vm |= 4u;
+                    if (is_valid(r4.w)) vm |= 8u;
+                }
+                hit_m[iter] = hm;
+                tie_m[iter] = tm;
+                val_m[iter] = vm;
+                lane_ties_total += popcount(uint(tm));
+            }
+            const uint sg_ties = simd_sum(lane_ties_total);
+            if (lane == 0u) ties_before[group] = sg_ties;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (group == 0u) {
+                ties_before[lane] = simd_prefix_exclusive_sum(ties_before[lane]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tie_base = ties_before[group];
+            uint lane_hits_total = 0u;
+            #pragma unroll
+            for (uint iter = 0u; iter < 4u; ++iter) {
+                uint tm = uint(tie_m[iter]);
+                const uint tc = popcount(tm);
+                const uint tie_rank = tie_base + simd_prefix_exclusive_sum(tc);
+                tie_base += simd_sum(tc);
+                const uint take = min(tc, need - min(need, tie_rank));
+                if (take == 0u) {
+                    tm = 0u;
+                } else {
+                    uint drop = tc - take;
+                    while (drop != 0u && tm != 0u) {
+                        const uint bit = 31u - clz(tm);
+                        tm ^= (1u << bit);
+                        --drop;
+                    }
+                }
+                const uint hm = uint(hit_m[iter]) | tm;
+                hit_m[iter] = uchar(hm);
+                lane_hits_total += popcount(hm);
+            }
+            const uint sg_hits = simd_sum(lane_hits_total);
+            if (lane == 0u) hits_before[group] = sg_hits;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (group == 0u) {
+                hits_before[lane] = simd_prefix_exclusive_sum(hits_before[lane]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint hit_base = hits_before[group];
+            #pragma unroll
+            for (uint iter = 0u; iter < 4u; ++iter) {
+                uint hm = uint(hit_m[iter]);
+                const uint vm = uint(val_m[iter]);
+                const uint hc = popcount(hm);
+                uint slot = hit_base + simd_prefix_exclusive_sum(hc);
+                hit_base += simd_sum(hc);
+                const uint col0 = group_base + iter * 128u + lane * 4u;
+                while (hm != 0u) {
+                    const uint j = ctz(hm);
+                    const uint col = col0 + j;
+                    dst[slot++] = ((vm >> j) & 1u) != 0u ? (row_blocks[col >> 3] * 8 + int(col & 7u)) : -1;
+                    hm &= hm - 1u;
+                }
+            }
+            return;
+        }
+
         uint prefix = 0u, need = topk;
         for (int shift = 8; shift >= 0; shift -= 8) {
             atomic_store_explicit(&histogram[tid], 0u, memory_order_relaxed);
@@ -4187,7 +4396,7 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
                 const uint i = base + tid;
                 uint bin = bins;
                 if (i < cols) {
-                    const uint rank = row_keys[i] >> 16;
+                    const uint rank = KEY_U32 ? (uint(row_keys[i]) >> 16) : uint(row_keys[i]);
                     if (shift == 8 || (rank >> 8) == (prefix >> 8)) {
                         bin = (rank >> uint(shift)) & 255u;
                     }
@@ -4239,7 +4448,7 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
         ulong ties = 0ul;
         ulong valid_mask = 0ul;
         for (uint i = start; i < stop; ++i) {
-            const uint rank = row_keys[i] >> 16;
+            const uint rank = KEY_U32 ? (uint(row_keys[i]) >> 16) : uint(row_keys[i]);
             const ulong bit = 1ul << (i - start);
             if (rank < prefix) {
                 hits |= bit;
@@ -4298,18 +4507,25 @@ inline Array select_cone_slots_fused_gpu(const Array& keys, const Array& blocks,
     if (!process_counters_paused) {
         g_fused_cone_select_calls.fetch_add(1, std::memory_order_relaxed);
     }
-    const std::array<int32_t, 3> pvals{cols, block_cols, k};
-    std::vector<Array> inputs{mx::contiguous(keys), Array(pvals.data(), {3}, mx::int32)};
+    const bool single_pass = cols <= 16384 && cone_select_rank16_enabled();
+    const bool key_u32 = keys.dtype() == mx::uint32;
+    const uint32_t grid_y = Cohort ? 1u : static_cast<uint32_t>(std::min(q_len, 32768));
+    const uint32_t grid_z = Cohort ? static_cast<uint32_t>(q_len)
+                                   : static_cast<uint32_t>((q_len + static_cast<int>(grid_y) - 1) /
+                                                           static_cast<int>(grid_y));
+    const std::array<int32_t, 8> pvals{cols, block_cols, k, q_len, static_cast<int32_t>(grid_y), 0, 0, 0};
+    std::vector<Array> inputs{mx::contiguous(keys), Array(pvals.data(), {8}, mx::int32)};
     if constexpr (Cohort) append_indexer_cohort_inputs(inputs, lane_blocks);
     else inputs.push_back(mx::contiguous(blocks));
     return kernel(inputs, {{q_len, k}}, {mx::int32},
-                  {1024, Cohort ? 1u : uint32_t(q_len), Cohort ? uint32_t(q_len) : 1u}, {1024, 1, 1},
-                  {}, std::nullopt, false, {})[0];
+                  {1024u, grid_y, grid_z}, {1024u, 1u, 1u},
+                  {{"SINGLE_PASS", single_pass}, {"KEY_U32", key_u32}}, std::nullopt, false, {})[0];
 }
 
 // The blocks are unique and sorted before expanding them, so the compact
 // column order is the same as global row order, including tied scores.
-// On a NAX GPU the fused scorer keeps 4 bytes per column and a histogram picks the top columns.
+// On a NAX GPU the fused scorer keeps 2 bytes per column (uint16 rank) and a single-pass
+// register-resident histogram selects the top columns.
 inline Array select_cone_index_gpu(const Array& iq, const Array& iw, const Array& packed,
                                    const Array& blocks, const Array& mask, int start_pos,
                                    int ratio, int gs, int topk) {
@@ -4324,10 +4540,13 @@ inline Array select_cone_index_gpu(const Array& iq, const Array& iw, const Array
     }
     if (mx::default_device() == mx::Device::gpu &&
         indexer_nax_route(iq.dtype(), heads, dim, gs) && rows <= indexer_u32_key_width) {
-        auto keys = indexer_cone_score_nax_gpu(iq, iw, packed, blocks, mask, start_pos, ratio, gs);
         if (fused_cone_select_enabled()) {
+            auto keys = cone_select_rank16_enabled()
+                            ? indexer_cone_score_nax_gpu<false, true>(iq, iw, packed, blocks, mask, start_pos, ratio, gs)
+                            : indexer_cone_score_nax_gpu<false, false>(iq, iw, packed, blocks, mask, start_pos, ratio, gs);
             return select_cone_slots_fused_gpu(keys, blocks, k);
         }
+        auto keys = indexer_cone_score_nax_gpu(iq, iw, packed, blocks, mask, start_pos, ratio, gs);
         auto columns = mx::sort(indexer_local_shortlist(std::span(&keys, 1), k, 0, true), -1);
         const int flat = q_len * k;
         const int grid = ((flat + indexer_select_threads - 1) / indexer_select_threads) * indexer_select_threads;
@@ -4375,8 +4594,11 @@ inline std::optional<Array> select_cone_index_cohort_gpu(
         if (cols > indexer_u32_key_width / 8 || blocks[i].shape(1) != cols ||
             slabs[i].shape(1) != slabs.front().shape(1)) return std::nullopt;
     }
-    auto keys = indexer_cone_score_nax_gpu<true>(iq, iw, slabs.front(), blocks.front(), masks.front(),
-                                                0, ratio, gs, slabs, blocks, masks, starts);
+    auto keys = cone_select_rank16_enabled()
+                    ? indexer_cone_score_nax_gpu<true, true>(iq, iw, slabs.front(), blocks.front(), masks.front(),
+                                                             0, ratio, gs, slabs, blocks, masks, starts)
+                    : indexer_cone_score_nax_gpu<true, false>(iq, iw, slabs.front(), blocks.front(), masks.front(),
+                                                              0, ratio, gs, slabs, blocks, masks, starts);
     return select_cone_slots_fused_gpu<true>(keys, blocks.front(), topk, blocks);
 }
 
