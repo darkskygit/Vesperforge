@@ -12,13 +12,29 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vf {
+
+inline bool qwen27_verify_fence(size_t layers, size_t width, int rows, int max_past) {
+    constexpr int block_k = qwen27_pair_sdpa::nax_block_k;
+    const auto blocks = (int64_t{max_past} + rows + block_k - 1) / block_k;
+    const auto partial_bytes = (layers / 4) * width * rows * qwen35::query_heads *
+        blocks * (qwen35::head_dim * sizeof(uint16_t) + 2 * sizeof(float));
+    if (max_past <= 32 * 1024 || partial_bytes < (64ULL << 20) ||
+        !precision::current().has(precision::c_verify_nax_sdpa)) {
+        return false;
+    }
+    // Set VESPERFORGE_QWEN27_VERIFY_FENCE=0 to use unfenced verification for A/B runs.
+    const auto* setting = std::getenv("VESPERFORGE_QWEN27_VERIFY_FENCE");
+    return !setting || std::string_view(setting) != "0";
+}
 
 struct Qwen27DFlash2TapBuffer {
     int hidden_size = 0;
@@ -620,7 +636,9 @@ private:
             throw std::invalid_argument("Qwen27 DFlash2 target embeddings must match the BF16 trunk");
         }
         constexpr int eval_group = 8;
-        qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size());
+        const int max_past = std::ranges::max_element(lanes, {}, &Lane::position)->position;
+        qwen35::DecodeEvaluation pending(eval_group, layers_.size(), lanes.size(),
+                                        qwen27_verify_fence(layers_.size(), lanes.size(), rows, max_past));
         const bool fuse_cross = qwen35::decode_cross_norm_enabled();
         std::optional<Array> pre_norm;
         for (size_t layer = 0; layer < layers_.size(); ++layer) {

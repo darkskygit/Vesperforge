@@ -1171,6 +1171,68 @@ struct ScopedEnvVar {
     }
 };
 
+void check_verify_fence() {
+    constexpr char setting[] = "VESPERFORGE_QWEN27_VERIFY_FENCE";
+    const ScopedEnvVar default_fence(setting, nullptr);
+    constexpr int layers = 64;
+    constexpr int eval_group = 8;
+    vf::precision::Context context{};
+    context.phase = vf::precision::Phase::decode;
+    context.plan = vf::precision::c_verify_nax_sdpa;
+    const vf::precision::Scope scope(context);
+
+    struct Case {
+        const char* name;
+        size_t width;
+        int rows;
+    };
+    // Four query rows cross 64 MiB between 84 and 85 split-K blocks.
+    for (const auto& test : {Case{"MTP", 2, 2}, Case{"DFlash2", 1, 4}}) {
+        constexpr int max_len_below = 84 * vf::qwen27_pair_sdpa::nax_block_k;
+        const int past_below = max_len_below - test.rows;
+        require(!vf::qwen27_verify_fence(layers, test.width, test.rows, past_below),
+                std::string(test.name) + " below 64 MiB");
+        require(vf::qwen27_verify_fence(layers, test.width, test.rows, past_below + 1),
+                std::string(test.name) + " above 64 MiB");
+    }
+    for (int rows : {2, 4, 8}) {
+        for (int past : {8192, 32768}) {
+            require(!vf::qwen27_verify_fence(layers, 4, rows, past), "short verify fence");
+        }
+        require(vf::qwen27_verify_fence(layers, 4, rows, 32769), "long verify fence");
+    }
+
+    const auto evaluate = [&](size_t width, int rows, bool fenced) {
+        const bool fence = vf::qwen27_verify_fence(layers, width, rows, 200000);
+        require(fence == fenced, "verify fence override");
+        vf::qwen35::DecodeEvaluation pending(eval_group, layers, width, fence);
+        const auto initial = mx::astype(mx::arange(64), mx::bfloat16);
+        const Array scale(0.5f, mx::bfloat16);
+        auto hidden = initial;
+        std::vector<Array> roots;
+        for (int layer = 1; layer <= layers; ++layer) {
+            auto saved = hidden * scale;
+            pending.keep(saved);
+            roots.push_back(saved);
+            hidden = saved + initial;
+            require(pending.submit(layer, hidden) == (layer < layers && layer % eval_group == 0),
+                    "verify group submission");
+        }
+        pending.finish(hidden);
+        roots.push_back(hidden);
+        return mx::stack(roots);
+    };
+    for (int rows : {2, 4}) {
+        auto fenced = evaluate(4, rows, true);
+        const ScopedEnvVar disable_fence(setting, "0");
+        same_bits(fenced, evaluate(4, rows, false), "verify fence states and output");
+    }
+    context.plan = vf::precision::exact;
+    const vf::precision::Scope exact(context);
+    require(!vf::qwen27_verify_fence(layers, 4, 8, 200000), "Exact verify fence");
+    std::puts("PASS: qwen27_verify_fence");
+}
+
 bool memcmp_same(const Array& a, const Array& b) {
     Array ac = mx::contiguous(a);
     Array bc = mx::contiguous(b);
@@ -2783,6 +2845,7 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "fold-batch") {
             check_draft_lanes_fold_batch();
         } else {
+            check_verify_fence();
             check_shortlist();
             check_fuse_norms_kernel();
             check_fuse_norms_lanes_kernel();

@@ -90,7 +90,9 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     };
     std::vector<Savepoint> saved(layers * width);
     constexpr int eval_group = 8;
-    qwen35::DecodeEvaluation pending(eval_group, layers, 2 * width);
+    const int max_past = std::ranges::max_element(lanes, {}, &MtpLane::position)->position;
+    qwen35::DecodeEvaluation pending(eval_group, layers, 2 * width,
+                                    qwen27_verify_fence(layers, width, 2, max_past));
     const bool fused_gdn = gdn::decode_enabled();
     const bool fuse_cross = qwen35::decode_cross_norm_enabled();
     std::optional<Array> pre_norm;
