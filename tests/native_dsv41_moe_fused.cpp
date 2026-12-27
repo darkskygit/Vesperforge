@@ -1809,6 +1809,27 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 128, 3, 6, true, {{3, 3}}},
     };
 
+    const Bank qualified_compact[] = {
+        {QuantMode::affine, 32, 2, 2, false, {{17, 17}, {33, 33}, {65, 128}}},
+        {QuantMode::affine, 32, 2, 2, true, {{17, 17}, {96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 2, 3, false, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 2, 3, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 2, 4, false, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 2, 4, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 3, 3, true, {{17, 17}, {96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 3, 4, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 32, 3, 6, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 2, 2, false, {{17, 32}, {33, 33}, {48, 48}, {65, 65}, {96, 96}}},
+        {QuantMode::affine, 128, 2, 2, true, {{24, 24}, {32, 32}, {33, 64}, {65, 128}}},
+        {QuantMode::affine, 128, 2, 3, false, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 2, 3, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 2, 4, false, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 2, 4, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 3, 3, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 3, 4, true, {{96, 96}, {128, 128}}},
+        {QuantMode::affine, 128, 3, 6, true, {{96, 96}, {128, 128}}},
+    };
+
     // Compare dispatch with the prior admission table across every supported bank and width.
     constexpr auto base_admitted = [](int rows, fused::W13Layout w13, int down, bool rotated) {
         const bool wide = rows == 129 || rows == 160 || rows == 192 || rows == 224 || rows == 255;
@@ -1844,7 +1865,8 @@ void run_measured_extension_suite() {
                     const bool added = std::ranges::any_of(banks, covers) ||
                         std::ranges::any_of(new_banks, covers) ||
                         std::ranges::any_of(qualified_tails, covers) ||
-                        std::ranges::any_of(qualified_rows, covers);
+                        std::ranges::any_of(qualified_rows, covers) ||
+                        std::ranges::any_of(qualified_compact, covers);
                     require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
                                  (added || base_admitted(rows, w13, down, rotated)),
                                  "measured MoE width admission changed outside the qualified bands");
@@ -1865,6 +1887,7 @@ void run_measured_extension_suite() {
     gpu_banks.insert(gpu_banks.end(), std::begin(new_banks), std::end(new_banks));
     gpu_banks.insert(gpu_banks.end(), std::begin(qualified_tails), std::end(qualified_tails));
     gpu_banks.insert(gpu_banks.end(), std::begin(qualified_rows), std::end(qualified_rows));
+    gpu_banks.insert(gpu_banks.end(), std::begin(qualified_compact), std::end(qualified_compact));
     for (const auto& bank_shape : gpu_banks) {
         const bool mxfp4 = bank_shape.mode == QuantMode::mxfp4;
         const int group = bank_shape.group;

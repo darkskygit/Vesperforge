@@ -1599,6 +1599,28 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
     if (w13.mode == QuantMode::mxfp4) {
         return compact_tail && !rotated && w2.bits == 4;
     }
+    // Compact union bands measured at both routing distributions.
+    if (w13.mode == QuantMode::affine && rows > kSmallMaxRows && rows <= kMaxRows &&
+        (w13.group_size == 32 || w13.group_size == 128)) {
+        if (w13.bits == 2 && w2.bits == 2) {
+            if (w13.group_size == 32) {
+                if (rows == 17 || (rotated ? rows == 96 || rows == 128 : rows == 33 || rows >= 65)) {
+                    return true;
+                }
+            } else if (rotated ? rows == 24 || rows >= 32 :
+                       rows <= 33 || rows == 48 || rows == 65 || rows == 96) {
+                return true;
+            }
+        }
+        if ((rows == 96 || rows == 128) &&
+            ((w13.bits == 2 && (w2.bits == 3 || w2.bits == 4)) ||
+             (rotated && w13.bits == 3 && (w2.bits == 3 || w2.bits == 4 || w2.bits == 6)))) {
+            return true;
+        }
+        if (rows == 17 && rotated && w13.group_size == 32 && w13.bits == 3 && w2.bits == 3) {
+            return true;
+        }
+    }
     // Short-row bands keep single, union, and compact union measurements separate.
     if (w13.mode == QuantMode::affine) {
         if (w13.group_size == 32 && !rotated) {
