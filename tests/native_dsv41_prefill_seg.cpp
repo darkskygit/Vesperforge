@@ -1118,7 +1118,36 @@ constexpr std::array added_prefill{
     AddedPrefill{64, 3, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {4097, 6144, 8192}}}},
     AddedPrefill{64, 3, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}}}},
     AddedPrefill{64, 4, 6, true, {{{2049, 3072, 4096}}}},
+    AddedPrefill{32, 2, 2, false, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 2, 2, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 2, 3, false, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 2, 3, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 2, 4, false, {{{256, 640, 1024}, {1025, 1536, 2048}}}},
+    AddedPrefill{32, 2, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}}}},
+    AddedPrefill{32, 3, 3, false, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 3, 3, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 3, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}}}},
+    AddedPrefill{32, 3, 6, false, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 3, 6, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 4, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}}}},
+    AddedPrefill{32, 4, 6, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 5, 5, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 5, 6, true, {{{256, 640, 1024}}}},
+    AddedPrefill{32, 6, 6, true, {{{256, 640, 1024}}}},
 };
+
+static_assert([] {
+    for (const auto& cell : added_prefill) {
+        for (const auto& [first, mid, last] : cell.bands) {
+            if (first == 0) continue;
+            if (first < 256 || last > 8192 || first > last || mid != (first + last) / 2 ||
+                (first <= 1024) != (last <= 1024) || (first <= 2048) != (last <= 2048)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}());
 
 void check_grouped_dispatch_table() {
     struct Cell {
@@ -1129,6 +1158,12 @@ void check_grouped_dispatch_table() {
         std::array<std::pair<int, int>, 7> plain_ranges{};
     };
     constexpr std::array cells{
+        Cell{32, 2, 2, {}, false},
+        Cell{32, 2, 3, {}, false},
+        Cell{32, 2, 4, {}, false},
+        Cell{32, 3, 3, {}, false},
+        Cell{32, 3, 6, {}, false},
+        Cell{32, 5, 6, {}, false},
         Cell{32, 3, 4, {256, 384, 768, 1536}, true, {384, 768, 1024, 1536, 2048, 4096}},
         Cell{32, 4, 4, {256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192}, true,
              {384, 1024, 1536, 4096, 8192},
@@ -1288,28 +1323,30 @@ void check_added_measured_prefill() {
                         seg::down_verdicts().find(seg::down_key(*plan, down)).value_or(false),
                         "prewarm missed an added prefill band");
                 const auto x = tokens(rows, hidden);
-                auto sel = routing(rows, production_experts, true, 24);
-                const auto before = seg::down_calls;
-                const auto fused = routed(x, sel, weights, limit, true);
-                const auto stock = routed(x, sel, weights, limit, false);
-                require(seg::down_calls == before + 1 && same(fused, stock),
-                        "added prefill band did not dispatch at 0 ULP");
-                if (rows == cell.bands.front().mid) {
-                    constexpr auto infinity = std::numeric_limits<float>::infinity();
-                    const auto ids = mx::reshape(mx::arange(rows), {rows, 1});
-                    const auto finite = ids >= Array(3);
-                    const auto poisons = mx::where(ids == Array(0), Array(std::numeric_limits<float>::quiet_NaN()),
-                                                   mx::where(ids == Array(1), Array(infinity), Array(-infinity)));
-                    sel.weights = mx::where(finite, sel.weights, poisons);
-                    const auto poisoned = routed(x, sel, weights, limit, true);
-                    const auto bad = mx::any(mx::logical_not(mx::isfinite(poisoned)), -1, true);
-                    require(seg::down_calls == before + 2 &&
-                            mx::all(mx::equal(bad, mx::logical_not(finite))).item<bool>() &&
-                            same(mx::where(finite, poisoned, fused), fused),
-                            "NaN or infinity from one prefill token changed another token");
+                for (const bool skew : {false, true}) {
+                    auto sel = routing(rows, production_experts, skew, 24);
+                    const auto before = seg::down_calls;
+                    const auto fused = routed(x, sel, weights, limit, true);
+                    const auto stock = routed(x, sel, weights, limit, false);
+                    require(seg::down_calls == before + 1 && same(fused, stock),
+                            "added prefill band did not dispatch at 0 ULP");
+                    if (rows == band.mid) {
+                        constexpr auto infinity = std::numeric_limits<float>::infinity();
+                        const auto ids = mx::reshape(mx::arange(rows), {rows, 1});
+                        const auto finite = ids >= Array(3);
+                        const auto poisons = mx::where(ids == Array(0), Array(std::numeric_limits<float>::quiet_NaN()),
+                                                       mx::where(ids == Array(1), Array(infinity), Array(-infinity)));
+                        sel.weights = mx::where(finite, sel.weights, poisons);
+                        const auto poisoned = routed(x, sel, weights, limit, true);
+                        const auto bad = mx::any(mx::logical_not(mx::isfinite(poisoned)), -1, true);
+                        require(seg::down_calls == before + 2 &&
+                                mx::all(mx::equal(bad, mx::logical_not(finite))).item<bool>() &&
+                                same(mx::where(finite, poisoned, fused), fused),
+                                "NaN or infinity from one prefill token changed another token");
+                    }
+                    std::printf("added prefill group=%d gate=%d down=%d rows=%d rotated=%d skew=%d: 0 ULP\n",
+                                cell.group, cell.gate, cell.down, rows, cell.rotated, skew);
                 }
-                std::printf("added prefill group=%d gate=%d down=%d rows=%d rotated=%d: 0 ULP\n",
-                            cell.group, cell.gate, cell.down, rows, cell.rotated);
                 mx::synchronize();
             }
         }
