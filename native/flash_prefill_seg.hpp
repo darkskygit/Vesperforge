@@ -215,6 +215,10 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
     constexpr auto sd = TilesForPair{gp::sb64, gp::db32};
     const int bits = pair.gu_bits;
     const int down_bits = pair.down_bits;
+    if (bits == 5 && down_bits == 6 && rows <= 1024 && pair.group == pair.down_group &&
+        (pair.group == 32 || pair.group == 64 || pair.group == 128)) {
+        return ss;
+    }
     const bool measured_rows = std::has_single_bit(static_cast<unsigned>(rows));
     const bool low_mixed = (bits == 2 && (down_bits == 3 || down_bits == 4)) ||
                            (bits == 3 && (down_bits == 4 || down_bits == 6));
@@ -222,11 +226,11 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         if (low_mixed) {
             return ss;
         }
-        if (bits == 4 && down_bits == 6 && rows <= (qwen ? 1024 : 1536)) {
+        if (bits == 4 && down_bits == 6 && rows <= (qwen ? 1024 : 2048)) {
             return ss;
         }
         if (bits == down_bits) {
-            if ((bits == 2 && (qwen || rows >= 768)) || (bits == 3 && (flash || rows <= 3072))) {
+            if (bits == 2 || bits == 3) {
                 return ss;
             }
             if (qwen && rows <= 1024) {
@@ -249,12 +253,16 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         return std::nullopt;
     }
     if (pair.group == 128 && pair.down_group == 128) {
+        const bool measured_46 = qwen ? rows <= 1024 : rows <= 511 || (rows >= 1025 && rows <= 2048);
+        if (bits == 4 && down_bits == 6 && measured_46) {
+            return ss;
+        }
         if (low_mixed) {
             return ss;
         }
         if (bits == down_bits) {
-            const bool mid_rows = qwen ? rows >= 512 && rows <= 1536 : rows >= 256 && rows <= 1792;
-            if (bits == 2 || bits == 3 || ((bits == 4 || bits == 5) && mid_rows) ||
+            const int mid_limit = qwen ? 1536 : 1792;
+            if (bits == 2 || bits == 3 || ((bits == 4 || bits == 5) && rows <= mid_limit) ||
                 ((bits == 6 || bits == 8) && rows <= (qwen ? 1536 : 2048))) {
                 return ss;
             }
@@ -292,7 +300,7 @@ inline std::optional<TilesForPair> measured_tiles(int rows, int routes, int expe
         return (qwen ? mixed_qwen : mixed_flash)[bits - 2][column];
     }
     const bool wide_short = qwen ? rows <= 1024 && (measured_rows || rows >= 384) : rows <= 1536;
-    if ((bits == 5 || bits == 6) && (wide_short || (flash && bits == 5 && rows == 2048))) {
+    if (((bits == 5 || bits == 6) && wide_short) || (bits == 5 && (qwen ? rows <= 256 : rows == 2048))) {
         return ss;
     }
     if (rows > 4096 && (bits == 2 || bits == 3)) {
