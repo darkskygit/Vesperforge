@@ -44,9 +44,16 @@ inline bool supports_2d(const Array& x, const Array& w) {
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    return lanes >= 2 && lanes <= 128 &&
-           w.shape(1) == k &&
-           n >= 1024 && k >= 1024 && (k % 128) == 0;
+    if (lanes < 2 || lanes > 128 || w.shape(1) != k) {
+        return false;
+    }
+    // Admit only measured widths for the small KV projections.
+    if (k == 5120 && n == 512) {
+        return lanes == 4 || (lanes >= 6 && lanes <= 21) ||
+               lanes == 32 || lanes == 40 || lanes == 48 || lanes == 64 ||
+               lanes == 80 || lanes == 96 || lanes == 112 || lanes == 128;
+    }
+    return n >= 1024 && k >= 1024 && (k % 128) == 0;
 }
 
 inline bool supports_grouped_wgn(const Array& x_wgn, const Array& w) {
