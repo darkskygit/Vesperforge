@@ -543,6 +543,143 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
     std::array<int32_t, kRadixMaxChunks> c_lens{};
     for (int c = 0; c < n_chunks; ++c) c_lens[static_cast<size_t>(c)] = bound[static_cast<size_t>(c)].shape(1);
     const std::array<int32_t, 6> pvals{qn, n_chunks, eff_stride, topk, topk_w, near_w};
+    // VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE=0 uses the stock radix kernels.
+    const char* capture_value = std::getenv("VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE");
+    // MLX binds inputs smaller than eight elements in the constant address space.
+    const bool capture = topk <= 2048 && (!capture_value || std::string_view(capture_value) != "0") &&
+                         std::all_of(bound.begin(), bound.end(), [](const Array& ch) { return ch.size() >= 8; });
+    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> radix_options{{"Capture", capture}};
+    static const std::string capture_source = R"metal(
+        // The cutoff histogram and the captured candidates have disjoint lifetimes.
+        struct CapturedKeys {
+            uint strict_ids[2048];
+            uint ids[2560];
+            uint keys[2560];
+        };
+        union RadixScratch {
+            atomic_uint hist[2048];
+            CapturedKeys captured;
+        };
+        static_assert(sizeof(RadixScratch) + sizeof(uint) * (32 + 7) <= 32 * 1024,
+                      "radix capture exceeds the threadgroup budget");
+        threadgroup RadixScratch scratch;
+        threadgroup uint capture_count;
+        threadgroup atomic_uint strict_count, candidate_count;
+        const auto load_keys = [](const device uint* cp, uint off, uint limit) {
+            if (off + 3u < limit) {
+                return uint4(*reinterpret_cast<const device packed_uint4*>(cp + off));
+            }
+            uint4 keys(0u);
+            for (uint j = 0u; off + j < limit && j < 4u; ++j) keys[j] = cp[off + j];
+            return keys;
+        };
+        const auto vector_histogram = [&](threadgroup atomic_uint* hist, uint prefix, uint pm,
+                                          uint sh, uint mk, uint nb) {
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint c_base = c * c_stride;
+                if (c_base >= visible) break;
+                const uint limit = min(uint(chunk_lens[c]), visible - c_base);
+                const device uint* cp = row_chunk(c);
+                for (uint base = 0u; base < limit; base += 4u * TG) {
+                    const uint off = base + 4u * tid;
+                    const uint4 keys = load_keys(cp, off, limit);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint key = keys[j];
+                        const uint bin = off + j < limit && (key & pm) == prefix ? ((key >> sh) & mk) : nb;
+                        const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                        if (bin < nb && (!uni || lane == 0u)) {
+                            atomic_fetch_add_explicit(&hist[bin], uni ? 32u : 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        };
+        const auto capture_row = [&](uint prefix, uint mask, uint need) {
+            if (tid == 0u) {
+                atomic_store_explicit(&strict_count, 0u, memory_order_relaxed);
+                atomic_store_explicit(&candidate_count, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const auto reserve = [&](threadgroup atomic_uint* count, uint n) {
+                const uint rank = simd_prefix_exclusive_sum(n);
+                const uint total = simd_sum(n);
+                uint base = 0u;
+                if (lane == 0u && total > 0u) {
+                    base = atomic_fetch_add_explicit(count, total, memory_order_relaxed);
+                }
+                return simd_broadcast_first(base) + rank;
+            };
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint c_base = c * c_stride;
+                if (c_base >= visible) break;
+                const uint limit = min(uint(chunk_lens[c]), visible - c_base);
+                const device uint* cp = row_chunk(c);
+                for (uint base = 0u; base < limit; base += 4u * TG) {
+                    const uint off = base + 4u * tid;
+                    const uint4 keys = load_keys(cp, off, limit);
+                    uint strict = 0u, candidate = 0u;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        if (off + j < limit) {
+                            strict |= uint(keys[j] < prefix) << j;
+                            candidate |= uint(need != 0u && (keys[j] & mask) == prefix) << j;
+                        }
+                    }
+                    uint s = reserve(&strict_count, popcount(strict));
+                    uint k = reserve(&candidate_count, popcount(candidate));
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint id = c_base + off + j;
+                        if ((strict & (1u << j)) != 0u) scratch.captured.strict_ids[s++] = id;
+                        if ((candidate & (1u << j)) != 0u) {
+                            scratch.captured.keys[k] = keys[j];
+                            scratch.captured.ids[k++] = id;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint candidates = atomic_load_explicit(&candidate_count, memory_order_relaxed);
+            // Merge ascending blocks by comparing mirrored elements first. Every
+            // comparator keeps the lower element on the left, so virtual padding
+            // past the last candidate stays at infinity and needs no storage.
+            for (uint width = 2u; width / 2u < candidates; width *= 2u) {
+                for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                    for (uint t = tid; t < (width + candidates - 1u) / width * (width / 2u); t += TG) {
+                        const uint i = 2u * t - (t & (gap - 1u));
+                        const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                        if (j >= candidates) continue;
+                        const uint ki = scratch.captured.keys[i], kj = scratch.captured.keys[j];
+                        const uint ii = scratch.captured.ids[i], ij = scratch.captured.ids[j];
+                        if (ki > kj || (ki == kj && ii > ij)) {
+                            scratch.captured.keys[i] = kj;
+                            scratch.captured.keys[j] = ki;
+                            scratch.captured.ids[i] = ij;
+                            scratch.captured.ids[j] = ii;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            const uint strict_size = top - need;
+            for (uint i = tid; i < need; i += TG) {
+                scratch.captured.strict_ids[strict_size + i] = scratch.captured.ids[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint width = 2u; width / 2u < top; width *= 2u) {
+                for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                    for (uint t = tid; t < (width + top - 1u) / width * (width / 2u); t += TG) {
+                        const uint i = 2u * t - (t & (gap - 1u));
+                        const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                        if (j >= top) continue;
+                        const uint a = scratch.captured.strict_ids[i], b = scratch.captured.strict_ids[j];
+                        scratch.captured.strict_ids[i] = min(a, b);
+                        scratch.captured.strict_ids[j] = max(a, b);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            for (uint i = tid; i < top; i += TG) out_row[i] = int(scratch.captured.strict_ids[i]);
+        };
+        )metal";
     static const auto radix_kernel = vf::metal_kernel(
         "vf_ernie55_indexer_radix_topk",
         paged_inputs("chunk", 4, {"old_counts", "q_pos", "params", "chunk_lens"}, kRadixMaxChunks), {"out"},
@@ -578,7 +715,26 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
         for (uint k = tid; k < near_w; k += TG) out_row[topk_w + k] = (int(k) < near_cnt) ? (int(visible) + int(k)) : -1;
         if (top == 0u) return;
 
-        threadgroup atomic_uint hist[2048];
+        const auto device_ptr = [](auto ptr) {
+            if constexpr (Capture) return ptr;
+            else return static_cast<const device uint*>(nullptr);
+        };
+        const auto chunk_ptr = [&](uint c) -> const device uint* {
+            switch (c) {
+                case 0u: return device_ptr(chunk0); case 1u: return device_ptr(chunk1);
+                case 2u: return device_ptr(chunk2); case 3u: return device_ptr(chunk3);
+                case 4u: return device_ptr(chunk4); case 5u: return device_ptr(chunk5);
+                case 6u: return device_ptr(chunk6); case 7u: return device_ptr(chunk7);
+                case 8u: return device_ptr(chunk8); case 9u: return device_ptr(chunk9);
+                case 10u: return device_ptr(chunk10); case 11u: return device_ptr(chunk11);
+                case 12u: return device_ptr(chunk12); case 13u: return device_ptr(chunk13);
+                case 14u: return device_ptr(chunk14); default: return device_ptr(chunk15);
+            }
+        };
+        const auto row_chunk = [&](uint c) { return chunk_ptr(c) + size_t(row) * uint(chunk_lens[c]); };
+        )metal" + capture_source + R"metal(
+        threadgroup atomic_uint stock_hist[Capture ? 1 : 2048];
+        threadgroup atomic_uint* hist = Capture ? scratch.hist : stock_hist;
         threadgroup uint sg_sum[32], tg_cutoff, tg_rem, tg_done;
         const auto tg_excl_scan = [&](uint v) -> uint {
             const uint p = simd_prefix_exclusive_sum(v);
@@ -586,7 +742,9 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0u) sg_sum[lane] = simd_prefix_exclusive_sum(sg_sum[lane]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            return sg_sum[sg] + p;
+            const uint rank = sg_sum[sg] + p;
+            if constexpr (Capture) threadgroup_barrier(mem_flags::mem_threadgroup);
+            return rank;
         };
         uint prefix = 0u, need = top, done = 0u;
         if (visible > top) {
@@ -597,14 +755,18 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                 for (uint b = tid; b < nb; b += TG) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
                 if (tid == 0u) tg_done = 0u;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint base = 0u; base < visible; base += TG) {
-                    const uint i = base + tid; uint bin = nb;
-                    if (i < visible) {
-                        const uint key = rk(i);
-                        if (pass == 0 || (key & pm) == prefix) bin = (key >> sh) & mk;
+                if constexpr (Capture) {
+                    vector_histogram(hist, prefix, pm, sh, mk, nb);
+                } else {
+                    for (uint base = 0u; base < visible; base += TG) {
+                        const uint i = base + tid; uint bin = nb;
+                        if (i < visible) {
+                            const uint key = rk(i);
+                            if (pass == 0 || (key & pm) == prefix) bin = (key >> sh) & mk;
+                        }
+                        const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                        if (bin < nb && (!uni || lane == 0u)) atomic_fetch_add_explicit(&hist[bin], uni ? 32u : 1u, memory_order_relaxed);
                     }
-                    const bool uni = simd_all(simd_broadcast_first(bin) == bin);
-                    if (bin < nb && (!uni || lane == 0u)) atomic_fetch_add_explicit(&hist[bin], uni ? 32u : 1u, memory_order_relaxed);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const uint b0 = tid * 2u;
@@ -614,6 +776,7 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                 for (uint j = 0u; j < 2u; ++j) {
                     const uint b = b0 + j, c = (j == 0u) ? c0 : c1, bef = before0 + (j == 0u ? 0u : c0);
                     if (b < nb && bef < need && need <= bef + c) {
+                        if constexpr (Capture) capture_count = c;
                         const uint rem = need - bef;
                         if (pass < 2 && rem == c && b + 1u < nb) { tg_cutoff = prefix | ((b + 1u) << sh); tg_rem = 0u; tg_done = 1u; }
                         else { tg_cutoff = prefix | (b << sh); tg_rem = rem; }
@@ -621,6 +784,12 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 prefix = tg_cutoff; need = tg_rem; done = tg_done;
+                if constexpr (Capture) {
+                    if (pass < 2 && (done != 0u || capture_count <= 2560u)) {
+                        capture_row(prefix, pass == 0 ? 0xFFE00000u : 0xFFFFFC00u, need);
+                        return;
+                    }
+                }
                 if (done != 0u) break;
             }
         }
@@ -710,7 +879,10 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
             }
             if (top == 0u) return;
 
-            threadgroup atomic_uint hist[2048];
+            const auto row_chunk = [&](uint c) { return cptrs[c]; };
+            )metal" + capture_source + R"metal(
+            threadgroup atomic_uint stock_hist[Capture ? 1 : 2048];
+            threadgroup atomic_uint* hist = Capture ? scratch.hist : stock_hist;
             threadgroup uint sg_sum[32];
             threadgroup uint tg_cutoff;
             threadgroup uint tg_rem;
@@ -721,7 +893,9 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg == 0u) sg_sum[lane] = simd_prefix_exclusive_sum(sg_sum[lane]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                return sg_sum[sg] + p;
+                const uint rank = sg_sum[sg] + p;
+                if constexpr (Capture) threadgroup_barrier(mem_flags::mem_threadgroup);
+                return rank;
             };
             uint prefix = 0u;
             uint need = top;
@@ -741,23 +915,27 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                     }
                     if (tid == 0u) tg_done = 0u;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint c = 0u; c < n_chunks; ++c) {
-                        const uint c_base = c * c_stride;
-                        if (c_base >= visible) break;
-                        const uint c_lim = min(uint(chunk_lens[c]), visible - c_base);
-                        const device uint* cp = cptrs[c];
-                        for (uint base = 0u; base < c_lim; base += TG) {
-                            const uint off = base + tid;
-                            uint bin = nb;
-                            if (off < c_lim) {
-                                const uint key = cp[off];
-                                if (pass == 0 || (key & pm) == prefix) {
-                                    bin = (key >> sh) & mk;
+                    if constexpr (Capture) {
+                        vector_histogram(hist, prefix, pm, sh, mk, nb);
+                    } else {
+                        for (uint c = 0u; c < n_chunks; ++c) {
+                            const uint c_base = c * c_stride;
+                            if (c_base >= visible) break;
+                            const uint c_lim = min(uint(chunk_lens[c]), visible - c_base);
+                            const device uint* cp = cptrs[c];
+                            for (uint base = 0u; base < c_lim; base += TG) {
+                                const uint off = base + tid;
+                                uint bin = nb;
+                                if (off < c_lim) {
+                                    const uint key = cp[off];
+                                    if (pass == 0 || (key & pm) == prefix) {
+                                        bin = (key >> sh) & mk;
+                                    }
                                 }
-                            }
-                            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
-                            if (bin < nb && (!uni || lane == 0u)) {
-                                atomic_fetch_add_explicit(&hist[bin], uni ? 32u : 1u, memory_order_relaxed);
+                                const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+                                if (bin < nb && (!uni || lane == 0u)) {
+                                    atomic_fetch_add_explicit(&hist[bin], uni ? 32u : 1u, memory_order_relaxed);
+                                }
                             }
                         }
                     }
@@ -771,6 +949,7 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                         const uint c = (j == 0u) ? c0 : c1;
                         const uint bef = before0 + (j == 0u ? 0u : c0);
                         if (b < nb && bef < need && need <= bef + c) {
+                            if constexpr (Capture) capture_count = c;
                             const uint rem = need - bef;
                             if (pass < 2 && rem == c && b + 1u < nb) {
                                 tg_cutoff = prefix | ((b + 1u) << sh);
@@ -786,6 +965,12 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                     prefix = tg_cutoff;
                     need = tg_rem;
                     done = tg_done;
+                    if constexpr (Capture) {
+                        if (pass < 2 && (done != 0u || capture_count <= 2560u)) {
+                            capture_row(prefix, pass == 0 ? 0xFFE00000u : 0xFFFFFC00u, need);
+                            return;
+                        }
+                    }
                     if (done != 0u) break;
                 }
             }
@@ -842,7 +1027,7 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
             )metal",
             "",
             false);
-        auto probe_launch = [&](int probe_qn, const char* route) {
+        auto probe_launch = [&](int probe_qn, bool capture_probe, const char* route) {
             return vf::launches(route, [&] {
                 Array dummy_i = mx::zeros({probe_qn}, mx::int32);
                 Array dummy_c = mx::zeros({probe_qn, 8}, mx::uint32);
@@ -855,27 +1040,35 @@ inline Array radix_select_chunks(const std::vector<Array>& key_chunks, const Arr
                                          make_i32_arr(dl.data(), {kRadixMaxChunks})},
                                         probe_chunks, kRadixMaxChunks);
                 auto out = chunk_loop_kernel(pargs, {{probe_qn, 1}}, {mx::int32}, {1024, probe_qn, 1},
-                                             {1024, 1, 1}, {}, std::nullopt, false, {})[0];
+                                             {1024, 1, 1}, {{"Capture", capture_probe}}, std::nullopt, false, {})[0];
                 mx::eval(out);
                 mx::synchronize();
             });
         };
         const bool launchable = (qn < 8)
             ? [&]() {
-                  static const bool ok = probe_launch(1, "ernie55 radix chunk loop small");
+                  if (capture) {
+                      static const bool ok = probe_launch(1, true, "ernie55 radix capture small");
+                      return ok;
+                  }
+                  static const bool ok = probe_launch(1, false, "ernie55 radix chunk loop small");
                   return ok;
               }()
             : [&]() {
-                  static const bool ok = probe_launch(8, "ernie55 radix chunk loop large");
+                  if (capture) {
+                      static const bool ok = probe_launch(8, true, "ernie55 radix capture large");
+                      return ok;
+                  }
+                  static const bool ok = probe_launch(8, false, "ernie55 radix chunk loop large");
                   return ok;
               }();
         if (launchable) {
             indexer_radix_chunk_loop_hits.fetch_add(1, std::memory_order_relaxed);
             return chunk_loop_kernel(args, {{qn, topk_w + near_w}}, {mx::int32}, {1024, qn, 1},
-                                     {1024, 1, 1}, {}, std::nullopt, false, {})[0];
+                                     {1024, 1, 1}, radix_options, std::nullopt, false, {})[0];
         }
     }
-    return radix_kernel(args, {{qn, topk_w + near_w}}, {mx::int32}, {1024, qn, 1}, {1024, 1, 1}, {}, std::nullopt, false, {})[0];
+    return radix_kernel(args, {{qn, topk_w + near_w}}, {mx::int32}, {1024, qn, 1}, {1024, 1, 1}, radix_options, std::nullopt, false, {})[0];
 }
 
 }  // namespace vf::ernie55::indexer_detail

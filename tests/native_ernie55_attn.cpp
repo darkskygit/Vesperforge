@@ -3910,6 +3910,70 @@ void test_splitk_chunked_pipe_0ulp_nan_pool_and_peak() {
 
 }  // namespace
 
+static void test_radix_capture_boundaries_0ulp() {
+    struct Env {
+        std::optional<std::string> old;
+        Env(const char* value) {
+            if (const char* p = std::getenv("VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE")) old = p;
+            setenv("VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE", value, 1);
+        }
+        ~Env() {
+            if (old) setenv("VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE", old->c_str(), 1);
+            else unsetenv("VESPERFORGE_ERNIE55_RADIX_TG_CAPTURE");
+        }
+    };
+    constexpr int qn = 1;
+    constexpr int topk = 2048;
+    constexpr int near_w = 128;
+    auto equal = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a), bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+               std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    auto run = [&](const std::vector<int>& lengths, int visible, bool offset, const char* label) {
+        std::vector<Array> chunks;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            std::vector<uint32_t> data(static_cast<size_t>(qn) * (lengths[i] + (offset ? 1 : 0)),
+                                       i == 1 ? 0u : 0xFFFFFFFFu);
+            Array base(data.data(), {qn, lengths[i] + (offset ? 1 : 0)}, mx::uint32);
+            chunks.push_back(offset ? mx::slice(base, {0, 1}, {qn, lengths[i] + 1}) : base);
+        }
+        int32_t old = visible, pos = visible + 3;
+        Array old_a(&old, {1}, mx::int32), pos_a(&pos, {1}, mx::int32);
+        mx::eval(chunks);
+        mx::eval(old_a, pos_a);
+        mx::synchronize();
+        Array captured(0), stock(0);
+        uint64_t h0;
+        {
+            Env env("1");
+            h0 = indexer_detail::indexer_radix_chunk_loop_hit_count();
+            captured = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, lengths[0], topk, topk, near_w);
+            mx::eval(captured);
+            mx::synchronize();
+        }
+        const uint64_t hits = indexer_detail::indexer_radix_chunk_loop_hit_count() - h0;
+        {
+            Env env("0");
+            stock = indexer_detail::radix_select_chunks(chunks, old_a, pos_a, lengths[0], topk, topk, near_w);
+            mx::eval(stock);
+            mx::synchronize();
+        }
+        check(equal(captured, stock), std::string(label) + " capture/fallback must match at 0-ULP");
+        const bool should_capture = lengths.size() > 1 && lengths.back() >= 8;
+        check((hits != 0) == should_capture, std::string(label) + " capture boundary route");
+    };
+    for (int visible : {2047, 2048, 2049}) {
+        run({1280, 1280}, visible, false, "visible boundary");
+        run({1280, 1280, 1}, visible, false, "capture_count 2561");
+    }
+    run({1280, 1280}, 2048, true, "+4B offset");
+    run({2560}, 2048, false, "single chunk");
+    run({2560, 1}, 2048, false, "small chunk fallback");
+    run({320, 320, 320, 320, 320, 320, 320, 320, 320}, 2048, false, "nine chunks");
+}
+
 static void test_radix_chunk_loop_0ulp_and_guards() {
     struct ScopedEnvRadix {
         std::string key;
@@ -6448,6 +6512,7 @@ int main() {
     test_indexer_tile_pipeline_and_nax_guards();
     test_mla_splitk_direct_reduce_0ulp();
     test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
+    test_radix_capture_boundaries_0ulp();
     test_radix_chunk_loop_0ulp_and_guards();
     test_fused_kv_latent_hca_and_indexer_k_prep();
     test_fused_indexer_q_and_strided_rope_0ulp();
