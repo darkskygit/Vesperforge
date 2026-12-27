@@ -429,6 +429,10 @@ static_assert(union_route_fingerprint(422) == 0x232e01f7e6e63f68ull);
 constexpr size_t preserved_decode_union_routes = 424;
 static_assert(std::size(moe::union_routes) > preserved_decode_union_routes);
 static_assert(union_route_fingerprint(preserved_decode_union_routes) == 0xa05dc47f8eb2b48cull);
+constexpr size_t preserved_wide_decode_union_routes = 426;
+constexpr size_t wide_decode_union_routes = 444;
+static_assert(std::size(moe::union_routes) >= wide_decode_union_routes);
+static_assert(union_route_fingerprint(preserved_wide_decode_union_routes) == 0x6c2b212992b3fe8full);
 
 void check_union_route_table() {
     // The first 44 routes predate separation at the small-kernel cutoff.
@@ -440,6 +444,10 @@ void check_union_route_table() {
         if (i >= legacy_routes) {
             CHECK(route.last_row <= moe::ds::kSmallMaxRows || route.first_row > moe::ds::kSmallMaxRows,
                   "union route at index %zu crosses the small-kernel cutoff", i);
+        }
+        if (i >= preserved_wide_decode_union_routes && i < wide_decode_union_routes) {
+            CHECK(route.decode && route.first_row > moe::ds::kSmallMaxRows && route.last_row <= 64,
+                  "added union route at index %zu must stay within the wide decode band", i);
         }
         for (size_t j = 0; j < i; ++j) {
             const auto& earlier = moe::union_routes[j];
