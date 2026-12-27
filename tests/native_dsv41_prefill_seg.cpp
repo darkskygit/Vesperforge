@@ -1161,7 +1161,11 @@ constexpr std::array added_prefill{
     AddedPrefill{32, 4, 6, true, {{{2049, 3072, 4096}}}, true},
     AddedPrefill{32, 4, 6, true, {{{4097, 6144, 8192}}}, true},
     AddedPrefill{32, 5, 5, true, {{{2049, 3072, 4096}}}, true},
-    AddedPrefill{32, 8, 8, true, {{{256, 640, 1024}, {1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 8, 8, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{128, 2, 2, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{128, 2, 3, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{128, 2, 4, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{128, 3, 3, true, {{{1025, 1536, 2048}, {2049, 3072, 4096}}}, true},
 };
 
 static_assert([] {
@@ -1169,7 +1173,8 @@ static_assert([] {
         for (const auto& [first, mid, last] : cell.bands) {
             if (first == 0) continue;
             if (first < 256 || last > 8192 || first > last || mid != (first + last) / 2 ||
-                (first <= 1024) != (last <= 1024) || (first <= 2048) != (last <= 2048)) {
+                (first <= 1024) != (last <= 1024) || (first <= 2048) != (last <= 2048) ||
+                (first <= 4096) != (last <= 4096)) {
                 return false;
             }
             const seg::Shape shape{hidden, inner, production_experts, cell.gate, 10.0f, cell.group};
@@ -1222,6 +1227,10 @@ void check_grouped_dispatch_table() {
              {256, 384, 768, 1536, 2048, 8192},
              {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
         Cell{64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, true, {256, 384, 768, 1024, 2048, 4096, 8192}},
+        Cell{128, 2, 2, {}, false},
+        Cell{128, 2, 3, {}, false},
+        Cell{128, 2, 4, {}, false},
+        Cell{128, 3, 3, {}, false},
         Cell{128, 4, 4, {256, 1024, 2048, 8192}, false},
         Cell{128, 4, 6, {}, false},
         Cell{128, 5, 6, {}, false},
