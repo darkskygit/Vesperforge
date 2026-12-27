@@ -727,6 +727,74 @@ bool bits_equal(const Array& a, const Array& b) {
            std::memcmp(x.data<void>(), y.data<void>(), x.nbytes()) == 0;
 }
 
+void test_single_mxfp4_moe(LatentMoeWeights w, const Ernie55Config& cfg) {
+    constexpr int width = 2048;
+    constexpr int top_k = 10;
+    constexpr int hidden = 64;
+    std::mt19937 rng(381);
+    const auto dense = [&](int out, int in) {
+        return LinearWeight::make_dense(random_array({out, in}, mx::bfloat16, rng));
+    };
+    w.gate = dense(512, hidden);
+    w.gate_1 = dense(512, hidden);
+    w.fc1_latent_proj = dense(width, hidden);
+    w.fc2_latent_proj = dense(hidden, width);
+    w.shared_w1 = dense(hidden, hidden);
+    w.shared_w2 = dense(hidden, hidden);
+    w.shared_w3 = dense(hidden, hidden);
+    w.e_score_correction_bias = mx::zeros({512}, mx::float32);
+    w.routed_scaling_factor_param = mx::ones({512}, mx::float32);
+    w.latent_norm = random_array({width}, mx::bfloat16, rng, 1.0f);
+    const auto x = random_array({1, hidden}, mx::bfloat16, rng);
+    constexpr char env[] = "VESPERFORGE_ERNIE55_MXFP4_DECODE";
+    const char* value = std::getenv(env);
+    const auto saved = value ? std::optional<std::string>(value) : std::nullopt;
+    for (bool exact : {false, true}) {
+        const auto before = latent_moe_mxfp4_single_dispatches;
+        const auto [routed, shared] = latent_moe_forward_split(x, w, cfg, exact);
+        check(latent_moe_mxfp4_single_dispatches == before + 1,
+              "single-row Latent MoE forward must dispatch the fused gate and up kernel once");
+        ::setenv(env, "0", 1);
+        const auto [routed_stock, shared_stock] = latent_moe_forward_split(x, w, cfg, exact);
+        if (saved) ::setenv(env, saved->c_str(), 1);
+        else ::unsetenv(env);
+        check(latent_moe_mxfp4_single_dispatches == before + 1,
+              "stock single-row Latent MoE must bypass the fused gate and up kernel");
+        check(bits_equal(routed, routed_stock) && bits_equal(shared, shared_stock),
+              "single-row Latent MoE forward must match stock at 0 ULP");
+    }
+
+    const auto ids = mx::reshape(mx::arange(0, 7 * top_k, 7, mx::uint32), {1, top_k});
+    const auto compare = [&](const Array& z, bool exceptional) {
+        const auto before = latent_moe_mxfp4_single_dispatches;
+        std::optional<Array> inverse;
+        const auto actual = project_latent_moe_routes(z, ids, w, cfg, true, inverse);
+        check(!inverse && latent_moe_mxfp4_single_dispatches == before + 1,
+              "single-row exact MoE must dispatch the fused gate and up kernel once");
+        const auto stock = project_latent_moe_stock(z, ids, w, cfg, true, inverse);
+        if (!exceptional) {
+            check(bits_equal(actual, stock), "4-byte-offset single-row MoE must match stock at 0 ULP");
+            return;
+        }
+        const auto nan = mx::isnan(actual);
+        check(bits_equal(nan, mx::isnan(stock)) && bits_equal(mx::isinf(actual), mx::isinf(stock)) &&
+              bits_equal(mx::where(nan, mx::zeros_like(actual), actual),
+                         mx::where(nan, mx::zeros_like(stock), stock)),
+              "single-row MoE must preserve non-NaN bits and NaN classification");
+    };
+    const auto storage = random_array({width + 2}, mx::bfloat16, rng, 0.5f);
+    const auto offset = mx::reshape(mx::slice(storage, {2}, {width + 2}), {1, width});
+    mx::eval(offset);
+    check(offset.offset() == 4 && reinterpret_cast<uintptr_t>(offset.data<mx::bfloat16_t>()) % 16 == 4,
+          "single-row MoE must cover an address offset by 4 bytes");
+    compare(offset, false);
+    for (uint16_t bits : {0x7fc0, 0x7f80, 0xff80, 0x0001, 0x8001, 0x0000, 0x8000}) {
+        const auto value = std::bit_cast<mx::bfloat16_t>(bits);
+        compare(mx::broadcast_to(Array(&value, {1, 1}, mx::bfloat16), {1, width}), true);
+    }
+    std::cout << "single-row MXFP4 MoE matches stock at 0 ULP\n";
+}
+
 void test_wide_exact_mxfp4_moe() {
     constexpr int width = 2048;
     constexpr int top_k = 10;
@@ -744,6 +812,7 @@ void test_wide_exact_mxfp4_moe() {
     w.w1_bank = make_bank(801);
     w.w2_bank = make_bank(803);
     w.w3_bank = make_bank(805);
+    test_single_mxfp4_moe(w, cfg);
 
     const auto compare_routes = [&](const Array& z, const Array& ids, bool fused_expected) {
         std::optional<Array> stock_inverse;

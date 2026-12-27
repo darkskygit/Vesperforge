@@ -2652,6 +2652,8 @@ inline bfloat ernie55_situ_mxfp4(float gate, float up, const device float* param
 }
 )metal";
 
+inline thread_local uint64_t latent_moe_mxfp4_single_dispatches = 0;
+
 inline Array project_w13_situ_mxfp4_single(const Array& x,
                                              const Array& w1_w,
                                              const Array& w1_s,
@@ -2758,7 +2760,7 @@ for (int r = 0; r < RPS; ++r) {
     constexpr int rps = 2;
     const int tg_x = (n + sg * rps - 1) / (sg * rps);
     const Array x_c = x.flags().row_contiguous ? x : mx::contiguous(x);
-    return kernel(
+    auto output = kernel(
         {x_c, w1_w, w1_s, w3_w, w3_s,
          sorted_idx, params},
         {{w, topk, 1, n}},
@@ -2768,7 +2770,9 @@ for (int r = 0; r < RPS; ++r) {
         {{"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}},
         std::nullopt,
         false,
-        {})[0];
+        {});
+    ++latent_moe_mxfp4_single_dispatches;
+    return output[0];
 }
 
 inline constexpr const char* kW13SituMxfp4UnionHeader = R"metal(
@@ -3048,7 +3052,8 @@ inline bool latent_moe_mxfp4_decode_supported(const Array& z, const Array& ids,
     // At 205 rows the non-exact stock path can use sorted matrix NAX.
     // Below that boundary, keep the measured row-vector wins.
     const int rows = z.shape(0);
-    if (rows < 1 || rows == (exact_lanes ? 1 : 8)) {
+    // The fused single-row gate and up projections match the stock row-vector path.
+    if (rows < 1 || (!exact_lanes && rows == 8)) {
         return false;
     }
     // Wide exact lanes keep the row-vector reduction. The 224-row union
@@ -3094,7 +3099,9 @@ inline bool prewarm_latent_moe_mxfp4(const LatentMoeWeights& w, const Ernie55Con
         const uint64_t weighted_sum = latent_moe_weighted_sum_dispatches;
         const uint64_t bf16 = latent_moe_wsum_bf16_dispatches;
         const uint64_t rms_norm = latent_moe_wsum_rms_norm_dispatches;
+        const uint64_t single = latent_moe_mxfp4_single_dispatches;
         ~RestoreCounters() {
+            latent_moe_mxfp4_single_dispatches = single;
             latent_moe_weighted_sum_dispatches = weighted_sum;
             latent_moe_wsum_bf16_dispatches = bf16;
             latent_moe_wsum_rms_norm_dispatches = rms_norm;
