@@ -900,10 +900,27 @@ void union_moe() {
         {{288, 5, 5, 32, false}, {17, 80}, {}, {{2, 16}}},
         {{256, 6, 6, 32, false}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 126}}},
         {{288, 6, 6, 32, false}, {}, {}, {{2, 16}, {17, 143}}},
+        {{256, 2, 2, 32, true}, {9}, {2, 5, 7}, {{17, 63}, {64, 126}}},
+        {{256, 2, 4, 32, true}, {16, 95}, {2, 3, 7}, {{17, 63}}},
+        {{256, 3, 3, 32, true}, {40, 63}, {2, 3, 7}, {}},
+        {{256, 3, 4, 32, true}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 63}}},
+        {{256, 3, 6, 32, true}, {9, 16}, {2, 3}, {{17, 63}}},
+        {{256, 4, 4, 32, true}, {9, 16}, {2}, {{17, 63}, {64, 126}}},
+        {{256, 4, 6, 32, true}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 63}, {64, 126}}},
+        {{256, 5, 5, 32, true}, {2, 16}, {2, 3, 7}, {{17, 63}, {64, 126}}},
+        {{256, 6, 6, 32, true}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 63}, {64, 126}}},
+        {{288, 2, 2, 32, true}, {}, {}, {{2, 16}, {17, 63}, {64, 143}}},
+        {{288, 2, 4, 32, true}, {9, 16, 64}, {}, {{17, 63}}},
+        {{288, 3, 3, 32, true}, {16}, {}, {{17, 63}}},
+        {{288, 3, 4, 32, true}, {}, {}, {{2, 16}, {17, 63}}},
+        {{288, 3, 6, 32, true}, {}, {}, {{2, 16}, {17, 63}}},
+        {{288, 4, 4, 32, true}, {9, 16, 64}, {}, {{17, 63}}},
+        {{288, 4, 6, 32, true}, {64}, {}, {{2, 16}, {17, 63}}},
+        {{288, 5, 5, 32, true}, {}, {}, {{2, 16}, {17, 63}, {64, 143}}},
     };
     const std::span<const moe::UnionProfile> compact_profiles = moe::compact_union_profiles;
     constexpr auto original_count = std::size(compact_anchors);
-    static_assert(original_count == 63);
+    static_assert(original_count == 80);
     check(compact_profiles.size() >= original_count, "GLM union keeps all original compact profiles");
     for (size_t i = 0; i < std::min(original_count, compact_profiles.size()); ++i) {
         const auto& old = compact_anchors[i];
@@ -975,6 +992,14 @@ void union_moe() {
         {{288, 3, 6, 32, true}, {64, 103, 143}, {}},
         {{288, 4, 4, 32, true}, {2, 103, 143}, {}},
         {{288, 4, 6, 32, true}, {103, 143}, {}},
+        {{256, 8, 8, 32, true}, {}, {2}},
+        {{256, 2, 3, 32, true}, {2, 16, 40, 63, 64, 95, 126}, {2, 3, 5, 7}},
+        {{288, 2, 3, 32, true}, {16, 17, 40, 64, 103, 104, 143}, {}},
+        {{288, 5, 6, 32, true}, {64, 104}, {}},
+        {{256, 2, 3, 32, false}, {16, 64, 95, 126}, {2, 3, 5, 7}},
+        {{288, 2, 3, 32, false}, {17, 64, 103, 104, 143}, {}},
+        {{256, 5, 6, 32, false}, {64}, {3}},
+        {{288, 5, 6, 32, false}, {16, 64, 104}, {}},
     };
     for (const auto& fallback : measured_fallbacks) {
         const auto [experts, gate_bits, down_bits, group, rotate] = fallback.key;
@@ -1082,7 +1107,9 @@ void union_moe() {
                 rows_to_test.insert({1, 2, 6, 8, 17, 64, experts == 256 ? 127 : 128});
                 if (experts == 288) rows_to_test.insert(143);
             }
-            const auto is_new = compact_profile && compact_profile >= compact_profiles.data() + original_count;
+            constexpr size_t first_nonfinite_profile = 63;
+            const auto is_new = compact_profile &&
+                compact_profile >= compact_profiles.data() + first_nonfinite_profile;
             bool checked_new_nonfinite = false;
             const auto check_new_nonfinite = [&](const Array& x, const Array& clean,
                                                   const auto& stock, const auto& candidate,
