@@ -657,6 +657,31 @@ int run_native_mixed_five_bit_routing() {
     return 0;
 }
 
+int run_native_mixed_rotated_five_bit_routing() {
+    using namespace vf::glm_prefill_moe;
+    static_assert(!measured_native_mixed(255, 256, {64, 5}, {64, 6}, true));
+    static_assert(measured_native_mixed(256, 256, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(640, 256, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(!measured_native_mixed(1025, 256, {64, 5}, {64, 6}, true));
+    static_assert(!measured_native_mixed(4096, 256, {64, 5}, {64, 6}, true));
+    static_assert(!measured_native_mixed(8192, 256, {64, 5}, {64, 6}, true));
+    static_assert(!measured_native_mixed(640, 256, {64, 5}, {64, 6}, false));
+    if (gpu_cores() != 20) {
+        std::cout << "native mixed rotated five-bit GPU witnesses skipped: requires 20 GPU cores\n";
+        return 0;
+    }
+    const std::initializer_list<NativeMixedCase> cases{{256, true}, {640, true}, {1024, true}};
+    if (const int status = run_native_mixed_bank(256, 5, 6, cases); status != 0) {
+        return status;
+    }
+    for (const auto& cell : cases) {
+        std::cout << "native mixed 0-ULP PASS: experts=256 gate_bits=5 down_bits=6 rows="
+                  << cell.rows << " rotated=" << cell.rotated << '\n';
+    }
+    return 0;
+}
+
 int run_native_mixed_routing() {
     using namespace vf::glm_prefill_moe;
     constexpr vf::Quant gate{64, 2};
@@ -838,7 +863,10 @@ int run_native_mixed_routing() {
         }); status != 0) {
         return status;
     }
-    return run_native_mixed_five_bit_routing();
+    if (const int status = run_native_mixed_five_bit_routing(); status != 0) {
+        return status;
+    }
+    return run_native_mixed_rotated_five_bit_routing();
 }
 
 constexpr uint64_t measured_tile_fingerprint() {
@@ -1954,6 +1982,11 @@ int main(int argc, char** argv) {
                                epilogue.find("gather_db<T, Q, G, 2, true, true>") != std::string::npos;
             std::cout << "{\"header_ready\":" << (ready ? "true" : "false") << "}\n";
             return ready ? 0 : 1;
+        }
+        if (mode == "--native-mixed-rotated-five-bit") {
+            mx::set_default_device(mx::Device::gpu);
+            mx::set_cache_limit(0);
+            return run_native_mixed_rotated_five_bit_routing();
         }
         if (mode == "--glm-full") {
             return run_verify(1024, vf::glm53::routed);
