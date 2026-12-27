@@ -1066,6 +1066,12 @@ inline bool prefill_threshold_enabled() {
     return !flag || std::string_view(flag) != "0";
 }
 
+// VESPERFORGE_QSA_FAST_FINISH=0 keeps the original dual-seed merge and final selection.
+inline bool prefill_fast_finish_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_FAST_FINISH");
+    return !flag || std::string_view(flag) != "0";
+}
+
 // Single-pass thresholded scoring over middle tiles [first_block, first_block + middle_blocks)
 // using the exact dual-seed (tile 0 U tail) 512th-best (key << 32 | id) floor. Any row whose
 // surviving count exceeds compact_cap falls back on-GPU to tiled FP32 scoring over a single
@@ -1497,6 +1503,230 @@ inline Array prefill_threshold_finish(const Array& seed, const Array& middle,
     return mx::sort(ids, -1, stream);
 }
 
+// Each histogram covers the current cutoff prefix. Higher prefixes already win.
+inline constexpr auto prefill_packed_radix_header = R"metal(
+inline void qsa_radix_bucket(threadgroup atomic_uint* hist, threadgroup uint* bucket,
+                             uint remaining, uint lane, uint sg) {
+    if (sg == 0) {
+        uint bins[8];
+        uint total = 0;
+        for (uint j = 0; j < 8; ++j) {
+            bins[j] = atomic_load_explicit(hist + lane * 8 + j, memory_order_relaxed);
+            total += bins[j];
+        }
+        uint above = simd_sum(total) - simd_prefix_inclusive_sum(total);
+        if (above < remaining && remaining <= above + total) {
+            for (int j = 7; j >= 0; --j) {
+                if (above + bins[j] >= remaining) {
+                    bucket[0] = lane * 8 + uint(j);
+                    bucket[1] = remaining - above;
+                    bucket[2] = bins[j];
+                    break;
+                }
+                above += bins[j];
+            }
+        }
+    }
+}
+)metal";
+
+inline std::pair<Array, Array> prefill_seed_merge_threshold(
+    const Array& first, const Array& tail, mx::StreamOrDevice stream) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_prefill_seed_merge_threshold", {"first", "tail"}, {"seed", "thresholds"}, R"metal(
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint bucket[3];
+    threadgroup atomic_uint count;
+    threadgroup ulong minima[8];
+
+    ulong keys[2 + W / 256];
+    for (uint j = 0; j < 2; ++j) keys[j] = first[size_t(row) * 512 + j * 256 + tid];
+    for (uint j = 0; j < W / 256; ++j) keys[j + 2] = tail[size_t(row) * W + j * 256 + tid];
+
+    ulong prefix = 0;
+    uint remaining = 512;
+    int shift = 56;
+    for (; shift >= 0; shift -= 8) {
+        atomic_store_explicit(hist + tid, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (ulong key : keys) {
+            if (shift == 56 || (key >> (shift + 8)) == prefix) {
+                atomic_fetch_add_explicit(hist + ((key >> shift) & 255u), 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_radix_bucket(hist, bucket, remaining, lane, sg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 8) | bucket[0];
+        remaining = bucket[1];
+        const bool exact = remaining == bucket[2];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (exact) break;
+    }
+    const ulong cutoff = prefix << max(shift, 0);
+    if (tid == 0) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong minimum = ~0ul;
+    for (ulong key : keys) {
+        if (key >= cutoff) {
+            const uint slot = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+            seed[size_t(row) * 512 + slot] = key;
+            minimum = min(minimum, key);
+        }
+    }
+    const ulong group_min = (ulong(simd_min(uint(minimum >> 32))) << 32);
+    const uint low = simd_min(group_min == (minimum & 0xffffffff00000000ul)
+                                 ? uint(minimum) : 0xffffffffu);
+    if (lane == 0) minima[sg] = group_min | low;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        for (uint i = 0; i < 8; ++i) minimum = min(minimum, minima[i]);
+        thresholds[row] = minimum;
+    }
+)metal", prefill_packed_radix_header, true);
+    const int rows = first.shape(0);
+    auto outputs = kernel({first, tail}, {{rows, prefill_topk}, {rows}},
+                          {mx::uint64, mx::uint64}, {256, rows, 1}, {256, 1, 1},
+                          {{"W", tail.shape(1)}}, std::nullopt, false, stream);
+    return {std::move(outputs[0]), std::move(outputs[1])};
+}
+
+inline Array prefill_threshold_fast_finish(const Array& seed, const Array& middle, int compact_cap,
+                                          int overflow_n, mx::StreamOrDevice stream) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_prefill_threshold_fast_finish", {"seed", "middle", "params"}, {"ids"}, R"metal(
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint stride = uint(middle_shape[1]);
+    const device ulong* pool = middle + size_t(row) * stride;
+    const uint stored = uint(pool[stride - 1]);
+    const device ulong* tail = seed + size_t(row) * 512;
+    threadgroup uint tg_ids[512];
+    if (stored == 0) {
+        tg_ids[tid] = uint(tail[tid]);
+        tg_ids[tid + 256] = uint(tail[tid + 256]);
+    } else {
+        const bool overflow = stored > uint(params[0]);
+        const uint n = 512 + (overflow ? uint(params[1]) : stored);
+        const uint base = overflow ? uint(params[0]) : 0;
+        const auto load = [&](uint i) -> ulong { return i < 512 ? tail[i] : pool[i - 512 + base]; };
+        ulong reg_k[4];
+        const bool small = n <= 1024;
+        if (small) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint i = tid + j * 256;
+                reg_k[j] = i < n ? load(i) : 0;
+            }
+        }
+
+        threadgroup atomic_uint hist[256];
+        threadgroup uint bucket[3];
+        threadgroup ulong tie_buf[512];
+        threadgroup atomic_uint tie_count;
+        threadgroup atomic_uint output_count;
+        if (tid == 0) atomic_store_explicit(&output_count, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ulong prefix = 0;
+        uint remaining = 512;
+        uint live = n;
+        bool captured = false;
+        int shift = 56;
+        for (; shift >= 0; shift -= 8) {
+            atomic_store_explicit(hist + tid, 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const auto count_key = [&](ulong key) {
+                if (shift == 56 || (key >> (shift + 8)) == prefix) {
+                    atomic_fetch_add_explicit(hist + ((key >> shift) & 255u), 1u, memory_order_relaxed);
+                }
+            };
+            if (small) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    if (tid + j * 256 < n) count_key(reg_k[j]);
+                }
+            } else {
+                for (uint i = tid; i < live; i += 256) count_key(captured ? tie_buf[i] : load(i));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qsa_radix_bucket(hist, bucket, remaining, lane, sg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix = (prefix << 8) | bucket[0];
+            remaining = bucket[1];
+            const uint bucket_count = bucket[2];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (remaining == bucket_count) break;
+            if (!small && !captured && bucket_count <= 512 && shift > 0) {
+                if (tid == 0) atomic_store_explicit(&tie_count, 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < n; i += 256) {
+                    const ulong key = load(i);
+                    const ulong rank = key >> shift;
+                    if (rank > prefix) {
+                        const uint slot = atomic_fetch_add_explicit(&output_count, 1u, memory_order_relaxed);
+                        tg_ids[slot] = uint(key);
+                    } else if (rank == prefix) {
+                        const uint slot = atomic_fetch_add_explicit(&tie_count, 1u, memory_order_relaxed);
+                        tie_buf[slot] = key;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                captured = true;
+                live = bucket_count;
+            }
+        }
+        const ulong cutoff = prefix << max(shift, 0);
+        const auto emit_key = [&](ulong key) {
+            if (key >= cutoff) {
+                const uint slot = atomic_fetch_add_explicit(&output_count, 1u, memory_order_relaxed);
+                tg_ids[slot] = uint(key);
+            }
+        };
+        if (small) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                if (tid + j * 256 < n) emit_key(reg_k[j]);
+            }
+        } else {
+            for (uint i = tid; i < live; i += 256) emit_key(captured ? tie_buf[i] : load(i));
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint length = 2; length <= 512; length <<= 1) {
+        for (uint step = length >> 1; step > 0; step >>= 1) {
+            // A wide pass changes which SIMD group owns each 64-key range.
+            if (step > 16 && step == (length >> 1)) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const uint low = tid & (step - 1u);
+            const uint i = ((tid - low) << 1) | low;
+            const uint a = tg_ids[i], b = tg_ids[i + step];
+            const bool ascending = (i & length) == 0;
+            tg_ids[i] = ascending ? min(a, b) : max(a, b);
+            tg_ids[i + step] = ascending ? max(a, b) : min(a, b);
+            if (step > 16) threadgroup_barrier(mem_flags::mem_threadgroup);
+            else simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    const size_t out = size_t(row) * 512 + 2 * tid;
+    ids[out] = int(tg_ids[2 * tid]);
+    ids[out + 1] = int(tg_ids[2 * tid + 1]);
+)metal", prefill_packed_radix_header, true);
+    const int rows = seed.shape(0);
+    const int32_t params[8] = {compact_cap, overflow_n};
+    return kernel({seed, middle, Array(params, {8}, mx::int32)}, {{rows, prefill_topk}},
+                  {mx::int32}, {256, rows, 1}, {256, 1, 1},
+                  {}, std::nullopt, false, stream)[0];
+}
+
 // Each row must have at least 512 visible blocks. Tile candidates store an
 // order-preserving FP32 key in the high word and a global ID in the low word.
 // Padding has key 0 and ID -1. Tile and candidate order is ascending block ID,
@@ -1538,14 +1768,19 @@ inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int of
                                   std::make_shared<PrefillCandidates>(
                                       gpu, offset, tail_blocks, band_rows, variant, tail_start),
                                   {q_c, bank_c});
-            const Array seed = prefill_merge({seed0, seed_tail}, false, gpu);
-            const Array thresholds = mx::min(seed, 1, false, gpu);
+            const bool fast = prefill_fast_finish_enabled();
+            const auto [seed, thresholds] = fast
+                ? prefill_seed_merge_threshold(seed0, seed_tail, gpu)
+                : std::pair{prefill_merge({seed0, seed_tail}, false, gpu), Array(0)};
+            const Array floor = fast ? thresholds : mx::min(seed, 1, false, gpu);
             const Array middle(
                 {rows, PrefillThresholdMiddle::width(middle_blocks, compact_cap)}, mx::uint64,
                 std::make_shared<PrefillThresholdMiddle>(
                     gpu, offset, middle_start, middle_blocks, band_rows, variant, compact_cap),
-                {q_c, bank_c, thresholds});
-            return prefill_threshold_finish(seed, middle, compact_cap, gpu);
+                {q_c, bank_c, floor});
+            const int middle_tiles = (middle_blocks + prefill_block_tile - 1) / prefill_block_tile;
+            return fast ? prefill_threshold_fast_finish(seed, middle, compact_cap, middle_tiles * prefill_topk, gpu)
+                        : prefill_threshold_finish(seed, middle, compact_cap, gpu);
         }
     }
 

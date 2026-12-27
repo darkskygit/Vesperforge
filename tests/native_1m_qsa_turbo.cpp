@@ -639,27 +639,33 @@ static void check_prefill_self_consistency_gate() {
 }
 
 static void check_prefill_dual_seed_threshold_gate() {
-    struct ScopedThreshEnv {
-        explicit ScopedThreshEnv(const char* val) {
-            ::setenv("VESPERFORGE_QSA_PREFILL_THRESHOLD", val, 1);
+    struct ScopedEnv {
+        const char* name;
+        std::optional<std::string> original;
+
+        ScopedEnv(const char* name, const char* value) : name(name) {
+            if (const auto* prior = std::getenv(name)) original = prior;
+            ::setenv(name, value, 1);
         }
-        ~ScopedThreshEnv() { ::unsetenv("VESPERFORGE_QSA_PREFILL_THRESHOLD"); }
+
+        ~ScopedEnv() {
+            if (original) ::setenv(name, original->c_str(), 1);
+            else ::unsetenv(name);
+        }
     };
 
     auto run_pair = [](const mx::array& q, const mx::array& bank, int offset, int band,
                        keys::Variant variant, int compact_cap, const std::string& label) {
-        mx::array got(0), ctrl(0);
-        {
-            ScopedThreshEnv on("1");
-            got = keys::prefill_tiled_picks(q, bank, offset, {}, band, variant, compact_cap);
-            mx::eval(got);
-        }
-        {
-            ScopedThreshEnv off("0");
-            ctrl = keys::prefill_tiled_picks(q, bank, offset, {}, band, variant, compact_cap);
-            mx::eval(ctrl);
-        }
-        equal_ids(got, ctrl, label);
+        const auto run = [&](const char* threshold, const char* fast) {
+            ScopedEnv enable_threshold("VESPERFORGE_QSA_PREFILL_THRESHOLD", threshold);
+            ScopedEnv fast_finish("VESPERFORGE_QSA_FAST_FINISH", fast);
+            auto picks = keys::prefill_tiled_picks(q, bank, offset, {}, band, variant, compact_cap);
+            mx::eval(picks);
+            return picks;
+        };
+        const auto ctrl = run("0", "0");
+        equal_ids(run("1", "1"), ctrl, label);
+        equal_ids(run("1", "0"), ctrl, label + " fast finish disabled");
     };
 
     std::vector<keys::Variant> variants{keys::Variant::simdgroup};
@@ -678,6 +684,18 @@ static void check_prefill_dual_seed_threshold_gate() {
             mx::eval(bank, q);
             run_pair(q, bank, offset, 64, variant, keys::prefill_threshold_compact_cap,
                      std::string("dual-seed random ") + vname + " blocks=" + std::to_string(blocks));
+        }
+
+        // A one-block final tile pulls the previous tile into the tail seed.
+        for (int rows : {64, 1024, 2048}) {
+            const int blocks = 4 * keys::prefill_block_tile + 1;
+            const auto bank = make_bank(blocks, 0, 7213, mx::bfloat16);
+            const auto q = mx::contiguous(mx::expand_dims(
+                mx::transpose(make_queries(rows, 0, 7214, mx::bfloat16), {1, 0, 2}), 0));
+            mx::eval(bank, q);
+            run_pair(q, bank, 4 * blocks - rows, keys::effective_prefill_slc_band_rows(),
+                     variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed two-tile tail ") + vname + " rows=" + std::to_string(rows));
         }
 
         // 2. FP16 coverage on 4 tiles + partial tail.
