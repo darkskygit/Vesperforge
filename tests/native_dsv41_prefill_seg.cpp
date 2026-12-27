@@ -1159,6 +1159,8 @@ constexpr std::array added_prefill{
     AddedPrefill{32, 3, 6, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{32, 4, 4, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{32, 4, 6, true, {{{2049, 3072, 4096}}}, true},
+    AddedPrefill{32, 4, 6, true, {{{4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 5, 5, true, {{{2049, 3072, 4096}}}, true},
 };
 
 static_assert([] {
