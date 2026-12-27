@@ -400,6 +400,45 @@ int check_low_bit_decode() {
 
 namespace fixture = vf::flash_test;
 
+constexpr size_t original_union_routes = 293;
+
+constexpr uint64_t original_union_route_fingerprint() {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < original_union_routes; ++i) {
+        const auto& route = moe::union_routes[i];
+        for (const int field : {route.hidden, route.group, route.gate_bits, route.down_bits,
+                                int(route.decode), route.first_row, route.last_row}) {
+            hash = (hash ^ uint64_t(field)) * 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+static_assert(std::size(moe::union_routes) >= original_union_routes);
+static_assert(original_union_route_fingerprint() == 0xd7a35f8b2c2fd6c3ull);
+
+void check_union_route_table() {
+    // The first 44 routes predate separation at the small-kernel cutoff.
+    constexpr size_t legacy_routes = 44;
+    for (size_t i = 0; i < std::size(moe::union_routes); ++i) {
+        const auto& route = moe::union_routes[i];
+        CHECK(route.first_row >= 2 && route.first_row <= route.last_row,
+              "invalid union route at index %zu", i);
+        if (i >= legacy_routes) {
+            CHECK(route.last_row <= moe::ds::kSmallMaxRows || route.first_row > moe::ds::kSmallMaxRows,
+                  "union route at index %zu crosses the small-kernel cutoff", i);
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const auto& earlier = moe::union_routes[j];
+            if (std::tie(route.hidden, route.group, route.gate_bits, route.down_bits, route.decode) ==
+                std::tie(earlier.hidden, earlier.group, earlier.gate_bits, earlier.down_bits, earlier.decode)) {
+                CHECK(route.last_row < earlier.first_row || earlier.last_row < route.first_row,
+                      "union routes at indices %zu and %zu overlap", j, i);
+            }
+        }
+    }
+}
+
 int check_union_moe() {
     struct Format {
         int hidden;
@@ -417,15 +456,7 @@ int check_union_moe() {
 
     // Sample the endpoints and midpoint of every qualified band.
     std::map<std::tuple<int, int, int, int>, std::set<int>> bands;
-    constexpr size_t legacy_route_count = 44;
-    for (size_t i = 0; i < std::size(moe::union_routes); ++i) {
-        const auto& route = moe::union_routes[i];
-        if (i >= legacy_route_count) {
-            CHECK(route.last_row <= moe::ds::kSmallMaxRows || route.first_row > moe::ds::kSmallMaxRows,
-                  "union H=%d %d+%d g%d decode=%d rows=%d..%d crosses the kernel cutoff",
-                  route.hidden, route.gate_bits, route.down_bits, route.group, route.decode,
-                  route.first_row, route.last_row);
-        }
+    for (const auto& route : moe::union_routes) {
         auto& rows = bands[{route.hidden, route.gate_bits, route.down_bits, route.group}];
         rows.insert({route.first_row, (route.first_row + route.last_row) / 2, route.last_row});
     }
@@ -576,36 +607,89 @@ int check_unsorted_combine() {
     return fixture::failures != 0;
 }
 
-int check_union_dispatch() {
-    constexpr int hidden = 2048, inner = 512, experts = 256, topk = 8;
+void fill_union_model(vf::Model& model, const std::string& prefix, int hidden,
+                      int gate_bits, int down_bits, int group) {
+    const int inner = hidden / 4;
+    const int experts = hidden == 2560 ? 512 : 256;
+    model.top_k = hidden == 2560 ? 10 : 8;
+    model.normalize_top_k = true;
+    auto& weights = model.weights;
+    std::mt19937 rng(8237);
+    const auto fill = [&](const std::string& name, int in, int out, int bits,
+                          int group_size, int count) {
+        auto p = make_projection(rng, in, out, bits, group_size, count);
+        weights.overrides.insert_or_assign(name, vf::Quant{group_size, bits});
+        weights.tensors.insert_or_assign(name + ".weight", p.packed);
+        weights.tensors.insert_or_assign(name + ".scales", p.scales);
+        weights.tensors.insert_or_assign(name + ".biases", p.biases);
+    };
+    for (const std::string name : {"gate_proj", "up_proj", "down_proj"}) {
+        const bool down = name == "down_proj";
+        const int in = down ? inner : hidden;
+        const int out = down ? hidden : inner;
+        fill(prefix + ".switch_mlp." + name, in, out, down ? down_bits : gate_bits, group, experts);
+    }
+    for (const std::string name : {"gate_proj", "up_proj", "down_proj"}) {
+        const bool down = name == "down_proj";
+        fill(prefix + ".shared_expert." + name, down ? inner : hidden, down ? hidden : inner, 4, 64, 0);
+    }
+    fixture::dense(weights, prefix + ".shared_expert_gate.weight", fixture::normal({1, hidden}, 211, 0.03f));
+    fixture::dense(weights, prefix + ".gate.weight", fixture::normal({experts, hidden}, 212, 0.03f));
+}
+
+void check_added_union_dispatch(bool gpu) {
     const std::string prefix = "model.layers.0.mlp";
-    const std::string bank = prefix + ".switch_mlp.";
+    const char* flag = "VESPERFORGE_FLASH_UNION_MOE";
+    const char* previous = std::getenv(flag);
+    const auto saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    std::map<std::tuple<int, int, int, int>, std::vector<moe::UnionRoute>> formats;
+    for (size_t i = original_union_routes; i < std::size(moe::union_routes); ++i) {
+        const auto& route = moe::union_routes[i];
+        formats[{route.hidden, route.group, route.gate_bits, route.down_bits}].push_back(route);
+    }
+    const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
+    for (const auto& [key, routes] : formats) {
+        const auto [hidden, group, gate_bits, down_bits] = key;
+        vf::Model model(false, false);
+        model.prefill_gate_up = gpu && vf::flash_prefill_moe::available(hidden, hidden / 4);
+        fill_union_model(model, prefix, hidden, gate_bits, down_bits, group);
+        for (const auto& route : routes) {
+            vf::precision::Context context;
+            context.phase = route.decode ? vf::precision::Phase::decode : vf::precision::Phase::prefill;
+            const vf::precision::Scope scope(context);
+            moe::State decode;
+            const int mid = (route.first_row + route.last_row) / 2;
+            const auto samples = gpu ? std::set{route.first_row, mid, route.last_row} : std::set{mid};
+            for (const int rows : samples) {
+                const auto x = fixture::normal({rows, hidden}, 213 + rows, 0.4f);
+                const auto before = union_calls();
+                setenv(flag, "1", 1);
+                const auto actual = vf::moe(model, prefix, x, route.decode ? &decode : nullptr, route.decode);
+                mx::eval(actual);
+                CHECK(union_calls() == before + gpu, "qualified route must use union only on GPU");
+                setenv(flag, "0", 1);
+                const auto expected = vf::moe(model, prefix, x, route.decode ? &decode : nullptr, route.decode);
+                CHECK(comparison(actual, expected) == 0,
+                      "union H=%d %d+%d g%d decode=%d rows=%d must match stock bitwise",
+                      hidden, gate_bits, down_bits, group, route.decode, rows);
+                CHECK(union_calls() == before + gpu, "union opt-out must use stock");
+            }
+        }
+    }
+    if (saved) setenv(flag, saved->c_str(), 1);
+    else unsetenv(flag);
+}
+
+int check_union_dispatch() {
+    constexpr int hidden = 2048;
+    const std::string prefix = "model.layers.0.mlp";
     const char* flag = "VESPERFORGE_FLASH_UNION_MOE";
     const char* previous = std::getenv(flag);
     const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
     vf::Model model(false, false);
     model.layers.push_back({"model.layers.0", false, false});
     model.layers.push_back({"model.layers.0", false, false});
-    model.top_k = topk;
-    model.normalize_top_k = true;
-    auto& w = model.weights;
-    std::mt19937 rng(8237);
-    const auto fill = [&](const std::string& name, int in, int out, int count) {
-        auto p = make_projection(rng, in, out, 4, 64, count);
-        w.overrides.insert_or_assign(name, vf::Quant{64, 4});
-        w.tensors.insert_or_assign(name + ".weight", p.packed);
-        w.tensors.insert_or_assign(name + ".scales", p.scales);
-        w.tensors.insert_or_assign(name + ".biases", p.biases);
-    };
-    fill(bank + "gate_proj", hidden, inner, experts);
-    fill(bank + "up_proj", hidden, inner, experts);
-    fill(bank + "down_proj", inner, hidden, experts);
-    const auto shared = prefix + ".shared_expert.";
-    fill(shared + "gate_proj", hidden, inner, 0);
-    fill(shared + "up_proj", hidden, inner, 0);
-    fill(shared + "down_proj", inner, hidden, 0);
-    fixture::dense(w, prefix + ".shared_expert_gate.weight", fixture::normal({1, hidden}, 211, 0.03f));
-    fixture::dense(w, prefix + ".gate.weight", fixture::normal({experts, hidden}, 212, 0.03f));
+    fill_union_model(model, prefix, hidden, 4, 4, 64);
     const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
     const auto calls_before = union_calls();
     setenv(flag, "1", 1);
@@ -666,6 +750,7 @@ int check_union_dispatch() {
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
+    check_union_route_table();
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
         pipeline_counter::install();
         mx::set_default_device(mx::Device::gpu);
@@ -675,9 +760,11 @@ int main(int argc, char** argv) {
         const int low_bit = check_low_bit_decode();
         const int union_moe = check_union_moe();
         const int union_dispatch = check_union_dispatch();
+        check_added_union_dispatch(true);
         const int unsorted_combine = check_unsorted_combine();
         return check_dense_shared_selector() || q8 || variable || minimum || low_bit ||
-               union_moe || union_dispatch || unsorted_combine;
+               union_moe || union_dispatch || unsorted_combine || fixture::failures;
     }
-    return 0;
+    check_added_union_dispatch(false);
+    return fixture::failures != 0;
 }
