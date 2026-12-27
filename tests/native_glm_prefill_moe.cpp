@@ -723,6 +723,15 @@ int run_native_mixed_routing() {
     static_assert(measured_native_mixed(256, 288, {64, 4}, {64, 6}, false) == sb64);
     static_assert(measured_native_mixed(640, 288, {64, 4}, {64, 6}, false) == sb64);
     static_assert(measured_native_mixed(1024, 288, {64, 4}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(256, 288, {64, 4}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(640, 288, {64, 4}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 4}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(256, 256, {64, 4}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(640, 256, {64, 4}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 4}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(256, 256, {64, 4}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(640, 256, {64, 4}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 4}, {64, 6}, true) == sb64);
     if (gpu_cores() != 20) {
         return 0;
     }
@@ -789,7 +798,14 @@ int run_native_mixed_routing() {
         return status;
     }
     if (const int status = run_native_mixed_bank(288, 4, 6, {
-            {256, false}, {640, false}, {1024, false}
+            {256, false}, {640, false}, {1024, false},
+            {256, true}, {640, true}, {1024, true}
+        }); status != 0) {
+        return status;
+    }
+    if (const int status = run_native_mixed_bank(256, 4, 6, {
+            {256, false}, {640, false}, {1024, false}, {256, true},
+            {640, true}, {1024, true}
         }); status != 0) {
         return status;
     }
