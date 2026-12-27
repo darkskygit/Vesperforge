@@ -578,6 +578,81 @@ void prefill_dedup_parity_and_peak() {
     std::printf("Prefill dedup 0-ULP, 4B-slice, and peak savings passed\n");
 }
 
+void prefill_pipe_parity() {
+    using namespace e::prefill_detail;
+    {
+        ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
+        if (prefill_pipe_active(510, 64, 3) ||
+            prefill_pipe_active(511, 64, 2) ||
+            !prefill_pipe_active(511, 64, 3)) {
+            throw std::runtime_error("prefill pipeline eligibility at the state size or batch threshold");
+        }
+    }
+
+    constexpr int seq = 511;
+    constexpr int heads = 64;
+    constexpr int page_rows = 64;
+    const int start = 44 * page_rows - 64;
+    auto c = make_case(true, seq, start, page_rows, 137);
+    const int count = seq * heads * 512;
+    auto padded = random({count + 2}, 601);
+    mx::eval(padded);
+    c.q = mx::reshape(mx::slice(padded, {2}, {count + 2}), {seq, heads, 512});
+    mx::eval(c.q);
+    if (c.q.offset() != 4u || !c.q.flags().row_contiguous) {
+        throw std::runtime_error("prefill pipe query must have a 4-byte offset");
+    }
+
+    // Mask one query entirely, with an empty sink for every head.
+    auto ids = mx::concatenate({
+        mx::full({1, c.selected.shape(1)}, -1, mx::int32),
+        mx::slice(c.selected, {1, 0}, c.selected.shape())
+    }, 0);
+    c.selected = ids;
+    c.sink = mx::full({heads}, -INFINITY, mx::float32);
+    mx::eval(c.q, c.selected, c.sink);
+    array baseline(0.0f), actual(0.0f);
+    const auto before = prefill_pipe_submissions;
+    {
+        ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", "0");
+        baseline = candidate(c);
+        if (prefill_pipe_submissions != before) {
+            throw std::runtime_error("prefill pipe ENV=0 must disable eager submits");
+        }
+    }
+    {
+        ScopedEnvVar env("VESPERFORGE_ERNIE55_PREFILL_PIPE", nullptr);
+        actual = candidate(c);
+        if (prefill_pipe_submissions != before + 2 || actual.is_available()) {
+            throw std::runtime_error("three page batches must submit two states and return a lazy output");
+        }
+    }
+    const auto untimed_wide = run_batches<kWidePageBindings>(c.q, c.rope, c.sink, c.q, c.selected, c.pool,
+        c.start, c.ratio, 0, 0, 0, c.scale, true, c.selected.shape(1), c.pool.length(), false);
+    if (!bitwise_equal(untimed_wide, actual)) {
+        throw std::runtime_error("prefill pipe must be bit-exact at the same page binding count");
+    }
+    const auto a = mx::astype(actual, mx::float32);
+    const auto b = mx::astype(baseline, mx::float32);
+    const auto error = a - b;
+    const auto max_abs = mx::max(mx::abs(error));
+    const auto rel_l2 = mx::sqrt(mx::sum(mx::square(error)) / mx::sum(mx::square(b)));
+    const auto masked = mx::all(mx::slice(a, {0, 0, 0}, {1, heads, 512}) == array(0.0f));
+    const auto finite = mx::all(mx::isfinite(a));
+    mx::eval(max_abs, rel_l2, masked, finite);
+    if (!masked.item<bool>() || !finite.item<bool>() ||
+        !(max_abs.item<float>() <= 0.002f && rel_l2.item<float>() <= 0.005f)) {
+        throw std::runtime_error("wide prefill changed masked rows or exceeded the Auto tolerance");
+    }
+    c.q = mx::slice(c.q, {0, 0, 0}, {0, heads, 512});
+    const auto empty = candidate(c);
+    if (empty.shape() != mx::Shape{0, heads, 512} || empty.dtype() != mx::bfloat16 ||
+        prefill_pipe_submissions != before + 2) {
+        throw std::runtime_error("empty prefill must preserve shape and avoid state submits");
+    }
+    std::printf("Prefill pipe gate, dispatch count, lazy output, exact scheduling and Auto parity passed\n");
+}
+
 } // namespace
 
 int main() {
@@ -600,6 +675,7 @@ int main() {
         empty_attention_and_negative_infinity_sink();
         hca_compressor_fused_parity();
         prefill_dedup_parity_and_peak();
+        prefill_pipe_parity();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

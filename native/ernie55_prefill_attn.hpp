@@ -3,10 +3,12 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 #include "metal_kernel.hpp"
 #include "row_contiguous.hpp"
+#include "stream_sync.hpp"
 
 namespace vf::ernie55 {
 
@@ -15,6 +17,8 @@ using Array = mx::array;
 namespace prefill_detail {
 
 inline constexpr int kPageBindings = 15;
+inline constexpr int kWidePageBindings = 22;
+inline thread_local uint64_t prefill_pipe_submissions = 0;
 inline constexpr auto kHeader = R"metal(
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -249,22 +253,33 @@ inline bool prefill_dedup_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
-template<class Pool>
-inline Array run(const Array& q, const Array& rope, const Array& sink, const Array& swa,
+inline bool prefill_pipe_active(int seq, int heads, int num_batches) {
+    // Set VESPERFORGE_ERNIE55_PREFILL_PIPE=0 to evaluate all page batches together.
+    const char* env = std::getenv("VESPERFORGE_ERNIE55_PREFILL_PIPE");
+    return num_batches >= 3 && 4LL * seq * heads * 514 > (64LL << 20) &&
+           !(env && std::string_view(env) == "0");
+}
+
+template<int Bindings, class Pool>
+inline Array run_batches(const Array& q, const Array& rope, const Array& sink, const Array& swa,
                  const Array& selected, const Pool& pool, int start, int ratio,
-                 int window, int base, int ring, float scale, bool mla, int selection_width) {
+                 int window, int base, int ring, float scale, bool mla, int selection_width,
+                 int total, bool pipe_active) {
     const int seq = q.shape(0);
     const int heads = q.shape(1);
-    if (seq == 0) return mx::zeros({0, heads, 512}, mx::bfloat16);
     const auto sink_f32 = sink.dtype() == mx::float32 ? sink : mx::astype(sink, mx::float32);
     const int page_rows = pool.page_rows();
-    const int total = std::min(pool.length(), (start + seq) / ratio);
-    const int batch_rows = kPageBindings * page_rows;
+    const int batch_rows = Bindings * page_rows;
     const int num_batches = std::max(1, (total + batch_rows - 1) / batch_rows);
     static const auto kernel = [] {
         std::vector<std::string> names{"q", "rope", "sink", "swa", "selected", "dims", "state"};
-        for (int i = 0; i < kPageBindings; ++i) names.push_back("p" + std::to_string(i));
-        return vf::metal_kernel("ernie_prefill_nax", names, {"out"}, std::string(kGeometry) + kNax, kHeader);
+        for (int i = 0; i < Bindings; ++i) names.push_back("p" + std::to_string(i));
+        std::string geometry(kGeometry);
+        if constexpr (Bindings == kWidePageBindings) {
+            geometry.insert(geometry.find("p14") + 3, ", p15, p16, p17, p18, p19, p20, p21");
+        }
+        return vf::metal_kernel(Bindings == kWidePageBindings ? "ernie_prefill_nax_22" : "ernie_prefill_nax",
+                                names, {"out"}, geometry + kNax, kHeader);
     }();
     const bool dedup = prefill_dedup_enabled();
     const Array dummy_bf16 = mx::zeros({8}, mx::bfloat16);
@@ -282,6 +297,8 @@ inline Array run(const Array& q, const Array& rope, const Array& sink, const Arr
                : dummy_i32)
         : selected;
     const Array page_dummy = dedup ? dummy_bf16 : q;
+    // Wait one submission behind to release page state while the GPU advances.
+    std::optional<Array> prev_state;
     Array state = mx::zeros({8}, mx::float32);
     for (int b = 0; b < num_batches; ++b) {
         const bool last = b + 1 == num_batches;
@@ -290,8 +307,8 @@ inline Array run(const Array& q, const Array& rope, const Array& sink, const Arr
         const int32_t dims[] = {heads, start, page_rows, first, end, selection_width, ratio,
                                 window, base, ring, std::bit_cast<int32_t>(scale)};
         std::vector<Array> args{q_in, rope_in, sink_f32, swa_in, selected_in, Array(dims, {11}, mx::int32), state};
-        for (int i = 0; i < kPageBindings; ++i) {
-            const int page = b * kPageBindings + i;
+        for (int i = 0; i < Bindings; ++i) {
+            const int page = b * Bindings + i;
             args.push_back(page * page_rows < end ? pool.page_ptr(page)->rows : page_dummy);
         }
         const auto dtype = last ? mx::bfloat16 : mx::float32;
@@ -299,8 +316,32 @@ inline Array run(const Array& q, const Array& rope, const Array& sink, const Arr
             args, {{seq, heads, last ? 512 : 514}}, {dtype},
             {seq * 128, (heads + 15) / 16, 1}, {128, 1, 1},
             {{"O", dtype}, {"MLA", mla}, {"FIRST", b == 0}, {"LAST", last}}, std::nullopt, false, {})[0];
+        if (!last && pipe_active) {
+            vf::async_eval(state);
+            ++prefill_pipe_submissions;
+            if (prev_state) mx::eval(*prev_state);
+            prev_state = state;
+        }
     }
     return state;
+}
+
+template<class Pool>
+inline Array run(const Array& q, const Array& rope, const Array& sink, const Array& swa,
+                 const Array& selected, const Pool& pool, int start, int ratio,
+                 int window, int base, int ring, float scale, bool mla, int selection_width) {
+    const int seq = q.shape(0);
+    const int heads = q.shape(1);
+    if (seq == 0) return mx::zeros({0, heads, 512}, mx::bfloat16);
+    const int total = std::min(pool.length(), (start + seq) / ratio);
+    const int wide_batch_rows = kWidePageBindings * pool.page_rows();
+    const int wide_batches = (total + wide_batch_rows - 1) / wide_batch_rows;
+    if (mla && selection_width > 0 && prefill_pipe_active(seq, heads, wide_batches)) {
+        return run_batches<kWidePageBindings>(q, rope, sink, swa, selected, pool, start,
+            ratio, window, base, ring, scale, mla, selection_width, total, true);
+    }
+    return run_batches<kPageBindings>(q, rope, sink, swa, selected, pool, start,
+        ratio, window, base, ring, scale, mla, selection_width, total, false);
 }
 
 inline void require_nax() {
