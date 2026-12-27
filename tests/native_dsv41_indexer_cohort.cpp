@@ -1848,9 +1848,233 @@ void test_inline_block_keys_nan_and_mixed_compact_parity() {
     std::puts("[dsv41 inline block_keys & mixed compact] EmitBlockKeys=true (bs=4/8, all-NaN, partial tail) & mixed normal+COMPACT exact at 0 ULP");
 }
 
+struct DecodeIndexerFixture {
+    static constexpr int heads = 32, dim = 128, gs = 32, topk = 512, block = 8, block_count = 2048;
+    Array iq, iw, dummy;
+    std::vector<Array> slabs, blocks, masks;
+    std::vector<int> starts;
+
+    DecodeIndexerFixture(int width, int visible, bool ragged, bool special)
+        : iq(synth_bf16({width, heads, dim}, 31416u, 0.7f)),
+          iw(synth_bf16({width, heads}, 31417u, 0.7f)), dummy(mx::zeros({1, 8}, mx::uint32)) {
+        if (special) {
+            std::vector<uint16_t> weights(width * heads + 2, 0x3f80);
+            weights[2] = 0x7fc0;
+            const std::array<uint16_t, 6> values{0x7f80, 0xff80, 1u, 0x8001u, 0u, 0x8000u};
+            std::copy(values.begin(), values.end(), weights.begin() + 2 + heads);
+            const Array w(weights.data(), {int(weights.size())}, mx::uint16);
+            iw = mx::reshape(mx::view(mx::slice(w, {2}, {int(weights.size())}), mx::bfloat16), {width, heads});
+            mx::eval(iw);
+            require_true(iw.offset() == 4u, "single-row cohort weight byte offset");
+        }
+        for (int i = 0; i < width; ++i) {
+            const int rows = visible - (ragged ? i * 67 : 0);
+            starts.push_back(rows - 1);
+            auto raw = synth_bf16({rows, dim}, 31418u + i, 0.7f);
+            slabs.push_back(quant::pack_fp4_ue8m0_gpu(raw, gs));
+            const int num_blocks = (rows + block - 1) / block;
+            std::vector<int32_t> ids(block_count);
+            std::vector<uint32_t> bits((num_blocks + 31) / 32, 0u);
+            for (int j = 0; j < block_count; ++j) {
+                const int id = j * num_blocks / block_count;
+                ids[j] = id;
+                if (j % 17 != 3) bits[id / 32] |= 1u << (id % 32);
+            }
+            blocks.emplace_back(ids.data(), mx::Shape{1, block_count}, mx::int32);
+            masks.emplace_back(bits.data(), mx::Shape{1, int(bits.size())}, mx::uint32);
+        }
+        mx::eval(iq, iw, dummy);
+        mx::eval(slabs);
+        mx::synchronize();
+    }
+
+    std::pair<Array, Array> stock_score(int lane, bool masked = false) const {
+        const auto q = mx::slice(iq, {lane, 0, 0}, {lane + 1, heads, dim});
+        const auto w = mx::slice(iw, {lane, 0}, {lane + 1, heads});
+        const auto& mask = masked ? masks[lane] : dummy;
+        return indexer_score_and_keys_gpu(q, w, slabs[lane], mask, starts[lane], 1,
+                                          block, mask.shape(1), masked, gs);
+    }
+
+    Array stock_cone(int lane) const {
+        const auto q = mx::slice(iq, {lane, 0, 0}, {lane + 1, heads, dim});
+        const auto w = mx::slice(iw, {lane, 0}, {lane + 1, heads});
+        return select_cone_index_gpu(q, w, slabs[lane], blocks[lane], masks[lane], starts[lane], 1, gs, topk);
+    }
+
+    std::vector<Array> dense(bool masked = false) const {
+        const std::vector<Array> unmasked(slabs.size(), dummy);
+        auto out = indexer_score_single_row_cohort_gpu(
+            iq, iw, slabs, masked ? masks : unmasked, starts, 1, block, masked, gs, topk);
+        require_true(out.has_value(), "single-row dense scorer must use direct bindings");
+        return std::move(*out);
+    }
+
+    Array cone() const {
+        auto out = select_cone_index_cohort_gpu(iq, iw, slabs, blocks, masks, starts, 1, gs, topk);
+        require_true(out.has_value(), "single-row cone must use direct bindings");
+        return std::move(*out);
+    }
+};
+
+void test_single_row_decode_indexer_cohort() {
+    if (!indexer_nax_route(mx::bfloat16, 32, 128, 32)) return;
+    const auto cfg = Config::production_40();
+    for (int width : {2, 3, 4}) {
+        for (bool ragged : {false, true}) {
+            DecodeIndexerFixture f(width, 16800, ragged, true);
+            if (width == 2 && !ragged) {
+                for (int size : {0, 7}) {
+                    auto masks = f.masks;
+                    masks.back() = mx::zeros({1, size}, mx::uint32);
+                    const auto before = fused_cone_select_calls();
+                    require_true(!select_cone_index_cohort_gpu(
+                        f.iq, f.iw, f.slabs, f.blocks, masks, f.starts, 1, f.gs, f.topk) &&
+                        fused_cone_select_calls() == before, "compact cohort rejects short device slots");
+                    const auto dense_before = indexer_single_row_cohort_score_calls;
+                    require_true(!indexer_score_single_row_cohort_gpu(
+                        f.iq, f.iw, f.slabs, masks, f.starts, 1, f.block, true, f.gs, f.topk) &&
+                        indexer_single_row_cohort_score_calls == dense_before, "dense cohort rejects short device slots");
+                }
+            }
+            std::vector<Session> sessions;
+            sessions.reserve(width);
+            std::vector<Session*> lanes;
+            std::vector<LaneSharedAttn> shared(width);
+            for (int i = 0; i < width; ++i) {
+                sessions.emplace_back(cfg);
+                lanes.push_back(&sessions.back());
+                auto& pool = sessions.back().global_pools[cfg.kv_source_index(20)];
+                pool.append_gpu(mx::zeros({f.slabs[i].shape(0), pool.main_stride()}, mx::uint8), f.slabs[i]);
+                shared[i].cand_blocks = f.blocks[i];
+                shared[i].cand_mask = f.masks[i];
+            }
+            const auto before_cone = fused_cone_select_calls();
+            auto cone = attention_select_globals_single_row_cohort(&f.iq, &f.iw, f.starts, 24, lanes, shared, false);
+            require_true(cone.batched_topk.has_value() && fused_cone_select_calls() == before_cone + 1,
+                         "production compact cohort makes one fused select call");
+            const auto before_dense = indexer_single_row_cohort_score_calls;
+            auto dense = attention_select_globals_single_row_cohort(&f.iq, &f.iw, f.starts, 20, lanes, shared, false);
+            require_true(dense.batched_topk.has_value() && indexer_single_row_cohort_score_calls == before_dense + 1,
+                         "production dense cohort makes one scorer call");
+            const auto masked = f.dense(true);
+            for (int i = 0; i < width; ++i) {
+                require_equal_bits(f.stock_cone(i), std::get<1>(cone.lanes[i]), "production compact top-k");
+                auto [sc, keys] = f.stock_score(i);
+                require_equal_bits(select_topk_gpu(sc, keys, f.topk), std::get<1>(dense.lanes[i]), "production dense top-k");
+                LaneSharedAttn stock_shared;
+                update_single_row_candidates(sc, f.starts[i], f.slabs[i].shape(0), 1, cfg, stock_shared);
+                require_equal_bits(*stock_shared.cand_mask, *shared[i].cand_mask, "production candidate mask");
+                auto [masked_sc, masked_keys] = f.stock_score(i, true);
+                require_equal_bits(masked_sc, mx::slice(masked[0], {i, 0}, {i + 1, masked_sc.shape(1)}), "masked scores");
+                require_equal_bits(masked_keys, mx::slice(masked[1], {i, 0}, {i + 1, masked_keys.shape(1)}), "masked keys");
+            }
+        }
+    }
+}
+
+bool bench_single_row_decode_indexer_cohort(bool resume) {
+    using Clock = std::chrono::steady_clock;
+    if (!indexer_nax_route(mx::bfloat16, 32, 128, 32)) return false;
+    std::puts("op,visible,abba,sample,arm,wall_ms,peak_bytes");
+    std::fflush(stdout);
+    bool passed = true;
+    for (bool compact : {true, false}) {
+        for (int visible : {32768, 200000}) {
+            if (resume && compact && visible == 32768) continue;
+            DecodeIndexerFixture f(4, visible, false, false);
+            const auto* op = compact ? "compact" : "dense";
+            const auto stock = [&]() -> Array {
+                std::vector<Array> scores, keys;
+                for (int i = 0; i < 4; ++i) {
+                    if (compact) {
+                        keys.push_back(f.stock_cone(i));
+                    } else {
+                        auto [sc, sk] = f.stock_score(i);
+                        scores.push_back(std::move(sc));
+                        keys.push_back(std::move(sk));
+                    }
+                }
+                auto key_rows = mx::concatenate(keys, 0);
+                return compact ? key_rows : select_topk_gpu(mx::concatenate(scores, 0), key_rows, f.topk);
+            };
+            const auto batch = [&]() -> Array {
+                if (compact) return f.cone();
+                auto out = f.dense();
+                return select_topk_gpu(out[0], out[1], f.topk);
+            };
+            mx::eval(stock());
+            mx::eval(batch());
+            require_equal_bits(stock(), batch(), op);
+            if (!compact) {
+                auto out = f.dense();
+                for (int i = 0; i < 4; ++i) {
+                    auto [sc, sk] = f.stock_score(i);
+                    require_equal_bits(sc, mx::slice(out[0], {i, 0}, {i + 1, visible}), "dense benchmark scores");
+                    require_equal_bits(sk, mx::slice(out[1], {i, 0}, {i + 1, visible}), "dense benchmark keys");
+                }
+            }
+            for (int i = 0; i < 5; ++i) {
+                mx::eval(stock());
+                mx::eval(batch());
+                mx::synchronize();
+            }
+
+            std::array<std::vector<double>, 2> times;
+            std::array<size_t, 2> peaks{};
+            for (int round = 0; round < 8; ++round) {
+                int sample = 0;
+                for (int arm : {0, 1, 1, 0}) {
+                    mx::synchronize();
+                    mx::reset_peak_memory();
+                    const auto start = Clock::now();
+                    mx::eval(arm == 0 ? stock() : batch());
+                    mx::synchronize();
+                    const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                    const auto peak = mx::get_peak_memory();
+                    times[arm].push_back(elapsed);
+                    peaks[arm] = std::max(peaks[arm], peak);
+                    std::printf("%s,%d,%d,%d,%c,%.6f,%zu\n", op, visible, round, sample++, 'A' + arm, elapsed, peak);
+                    std::fflush(stdout);
+                }
+            }
+            const auto metrics = [](std::vector<double>& data) {
+                std::sort(data.begin(), data.end());
+                return std::array{data.front(), (data[7] + data[8]) * 0.5, data[14], data[15],
+                                  std::accumulate(data.begin(), data.end(), 0.0) / data.size(),
+                                  std::accumulate(data.begin() + 2, data.end() - 2, 0.0) / (data.size() - 4)};
+            };
+            const auto a = metrics(times[0]), b = metrics(times[1]);
+            const auto delta = int64_t(peaks[1]) - int64_t(peaks[0]);
+            const auto span_a = times[0].back() / times[0].front();
+            const auto span_b = times[1].back() / times[1].front();
+            const double median_gain = (a[1] - b[1]) / a[1] * 100.0;
+            const double threshold = !compact && visible == 200000 ? 3.0 : 1.0;
+            const bool pass = delta <= 0 && median_gain > threshold;
+            std::fprintf(stderr, "%s %d: exact, peak A %zu B %zu delta %lld, span %.3fx/%.3fx, gain",
+                         op, visible, peaks[0], peaks[1], static_cast<long long>(delta), span_a, span_b);
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double gain = (a[i] - b[i]) / a[i] * 100.0;
+                std::fprintf(stderr, " %.2f%%", gain);
+            }
+            std::fprintf(stderr, " %s\n", pass ? "PASS" : "FAIL");
+            passed &= pass;
+        }
+    }
+    return passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && (std::string_view(argv[1]) == "--bench-single-row-decode" ||
+                      std::string_view(argv[1]) == "--bench-single-row-decode-remaining")) {
+        return bench_single_row_decode_indexer_cohort(std::string_view(argv[1]).ends_with("-remaining")) ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--test-single-row-decode") {
+        test_single_row_decode_indexer_cohort();
+        return 0;
+    }
     bool bench = false;
     std::string single_mode;
     for (int i = 1; i < argc; ++i) {
@@ -1872,6 +2096,7 @@ int main(int argc, char** argv) {
         run_bench(single_mode);
         return 0;
     }
+    test_single_row_decode_indexer_cohort();
     test_dispatch_and_guards();
     test_topk_grid_and_patterns();
     test_stock_mlx_parity();
