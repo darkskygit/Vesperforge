@@ -2852,6 +2852,248 @@ void check_prefill_int8_nax_guards() {
               << ", ROT=2048 proj min_cos=" << min_rot2048_cos << " max_rel_l2=" << max_rot2048_l2 << ")\n";
 }
 
+void check_prefill_int8_nax_paired_gu() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP prefill_int8_nax_paired_gu (NAX unavailable)\n";
+        return;
+    }
+
+    // 1. Bucket 0 (>32 rows) & bucket 1 (<=32 rows), limit in {0.0f, 7.0f}, shared_gu_isign in {true, false},
+    //    +4B offset input view, ENV=0 fallback, and strict 0-ULP parity.
+    {
+        std::mt19937 rng(59011u);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 12;
+        // Expert route counts hitting every bucket 0 (>32) and bucket 1 (<=32) boundary.
+        constexpr int counts[] = {1, 16, 31, 32, 33, 47, 64, 65, 96, 129};
+        std::vector<uint32_t> ids;
+        for (int e = 0; e < 10; ++e) ids.insert(ids.end(), counts[e], uint32_t(e));
+        // Pad to multiple of k_topk with expert 10 (len=2, bucket 1).
+        while (ids.size() % k_topk != 0) ids.push_back(10u);
+        std::shuffle(ids.begin(), ids.end(), rng);
+        const int total_routes = static_cast<int>(ids.size());
+        const int m = total_routes / k_topk;
+        const int total_elems = m * hidden;
+
+        std::vector<Bf> xs(static_cast<size_t>(total_elems));
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 512.0f);
+        std::vector<float> ws(static_cast<size_t>(total_routes));
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+        const Array x_aligned(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        std::vector<Bf> flat_host(static_cast<size_t>(total_elems + 4), Bf(0.0f));
+        std::copy(xs.begin(), xs.end(), flat_host.begin() + 2);
+        Array flat(flat_host.data(), {total_elems + 4}, mx::bfloat16);
+        mx::eval(flat);
+        Array x_off4 = mx::reshape(mx::slice(flat, {2}, {2 + total_elems}), {m, hidden});
+        mx::eval(x_off4);
+        require(x_off4.flags().row_contiguous &&
+                    x_off4.offset() == 4u &&
+                    (reinterpret_cast<uintptr_t>(x_off4.data<uint8_t>()) % 16u) == 4u,
+                "paired_gu 1D flat slice must satisfy row_contiguous && offset()==4u && uintptr_t%16u==4u");
+
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "pgu.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                           512, k_experts, shared, rng);
+            add_projection(weights, "pgu.down_proj", TrellisCode::T2p5, hidden, inter,
+                           256, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("pgu");
+
+            for (const float lim : {0.0f, 7.0f}) {
+                Array ref_out(0.0f);
+                Array paired_aligned(0.0f);
+                Array paired_off4(0.0f);
+                {
+                    ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                    ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "0");
+                    const uint64_t p0 = gpu::prefill_int8_paired_gu_calls;
+                    ref_out = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x_aligned, ix, rw, lim));
+                    mx::eval(ref_out);
+                    require(gpu::prefill_int8_paired_gu_calls == p0,
+                            "VESPERFORGE_TRELLIS_MOE_PAIRED_GU=0 must bypass paired GU kernel");
+                }
+                {
+                    ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                    ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                    const uint64_t p0 = gpu::prefill_int8_paired_gu_calls;
+                    paired_aligned = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x_aligned, ix, rw, lim));
+                    paired_off4 = mx::contiguous(gpu::trellis_moe_prefill_int8_nax(bank, x_off4, ix, rw, lim));
+                    mx::eval({paired_aligned, paired_off4});
+                    require(gpu::prefill_int8_paired_gu_calls == p0 + 2u,
+                            "paired GU path must increment prefill_int8_paired_gu_calls");
+                }
+                const std::string tag = "paired_gu shared=" + std::to_string(shared) +
+                                        " limit=" + std::to_string(lim);
+                equal_bits(paired_aligned.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), tag + " aligned");
+                equal_bits(paired_off4.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), tag + " off4");
+            }
+        }
+    }
+
+    // 2. Row isolation (qNaN / +-Inf / subnormal / -0.0) across bucket 0 and bucket 1 at limit in {0.0f, 7.0f},
+    //    both clean-row preservation and 0-ULP parity against unpaired baseline.
+    {
+        std::mt19937 rng(59012u);
+        constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 8, m = 65;
+        const int total_routes = m * k_topk;
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "piso.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden,
+                           512, k_experts, shared, rng);
+            add_projection(weights, "piso.down_proj", TrellisCode::T3, hidden, inter,
+                           256, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("piso");
+
+            std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+            std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+            for (int i = 0; i < total_routes; ++i) {
+                ids[i] = uint32_t((i / k_topk) < 40 ? 0u : ((i % 3) + 1u));
+            }
+            std::vector<float> ws(static_cast<size_t>(total_routes));
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+            const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+            const Array rw(ws.data(), {m, k_topk}, mx::float32);
+            const Array x_clean(xs.data(), {m, hidden}, mx::bfloat16);
+
+            constexpr int r_nan = 3;
+            constexpr int r_pinf = 17;
+            constexpr int r_ninf = 31;
+            constexpr int r_sub = 33;
+            constexpr int r_nzero = 64;
+            std::vector<Bf> xs_edge = xs;
+            xs_edge[size_t(r_nan) * hidden + 7] = Bf(std::numeric_limits<float>::quiet_NaN());
+            xs_edge[size_t(r_pinf) * hidden + 131] = Bf(std::numeric_limits<float>::infinity());
+            xs_edge[size_t(r_ninf) * hidden + 259] = Bf(-std::numeric_limits<float>::infinity());
+            const Bf sub_bf16 = std::bit_cast<Bf>(uint16_t{0x0001u});
+            const Bf nzero_bf16 = std::bit_cast<Bf>(uint16_t{0x8000u});
+            for (int c = 0; c < hidden; ++c) {
+                xs_edge[size_t(r_sub) * hidden + c] = sub_bf16;
+                xs_edge[size_t(r_nzero) * hidden + c] = nzero_bf16;
+            }
+            const Array x_edge(xs_edge.data(), {m, hidden}, mx::bfloat16);
+
+            for (const float lim : {0.0f, 7.0f}) {
+                Array clean_paired(0.0f);
+                Array edge_paired(0.0f);
+                Array edge_unpaired(0.0f);
+                {
+                    ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                    ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "1");
+                    clean_paired = mx::contiguous(mx::reshape(
+                        gpu::trellis_moe_prefill_int8_nax(bank, x_clean, ix, rw, lim), {m, k_topk, hidden}));
+                    edge_paired = mx::contiguous(mx::reshape(
+                        gpu::trellis_moe_prefill_int8_nax(bank, x_edge, ix, rw, lim), {m, k_topk, hidden}));
+                }
+                {
+                    ScopedEnvVar env_i8("VESPERFORGE_TRELLIS_MOE_PREFILL_INT8", "1");
+                    ScopedEnvVar env_p("VESPERFORGE_TRELLIS_MOE_PAIRED_GU", "0");
+                    edge_unpaired = mx::contiguous(mx::reshape(
+                        gpu::trellis_moe_prefill_int8_nax(bank, x_edge, ix, rw, lim), {m, k_topk, hidden}));
+                }
+                mx::eval({clean_paired, edge_paired, edge_unpaired});
+
+                const Bf* cp = clean_paired.data<Bf>();
+                const Bf* ep = edge_paired.data<Bf>();
+                const Bf* up = edge_unpaired.data<Bf>();
+                const size_t row_elems = size_t(k_topk) * size_t(hidden);
+                for (int r = 0; r < m; ++r) {
+                    const Bf* cr = cp + size_t(r) * row_elems;
+                    const Bf* er = ep + size_t(r) * row_elems;
+                    const Bf* ur = up + size_t(r) * row_elems;
+                    if (r == r_nan || r == r_pinf || r == r_ninf) {
+                        if (lim == 0.0f) {
+                            bool saw_nonfinite = false;
+                            for (size_t i = 0; i < row_elems; ++i) {
+                                if (!std::isfinite(float(er[i]))) { saw_nonfinite = true; break; }
+                            }
+                            require(saw_nonfinite,
+                                    "paired_gu poisoned row must propagate nonfinite output at limit=0 r=" +
+                                        std::to_string(r));
+                        }
+                    } else if (r == r_sub || r == r_nzero) {
+                        for (size_t i = 0; i < row_elems; ++i) {
+                            require(std::isfinite(float(er[i])),
+                                    "paired_gu subnormal/neg-zero row must stay finite r=" + std::to_string(r));
+                        }
+                        equal_bits(er, ur, row_elems,
+                                   "paired_gu subnormal/neg-zero vs unpaired r=" + std::to_string(r));
+                    } else {
+                        equal_bits(er, cr, row_elems,
+                                   "paired_gu row isolation clean row=" + std::to_string(r));
+                        equal_bits(er, ur, row_elems,
+                                   "paired_gu clean row vs unpaired row=" + std::to_string(r));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. inter % 128 != 0 fallback: gu.n=384 (inter=192, not multiple of 128, gu.n % 256 != 0)
+    //    must fall back cleanly to unpaired output shape and match paired_gu=false at 0-ULP.
+    {
+        std::mt19937 rng(59013u);
+        constexpr int hidden = 256, gu_n = 384, k_topk = 2, k_experts = 4, m = 33;
+        const int total_routes = m * k_topk;
+        const int stride = hidden / 16 * static_cast<int>(TrellisCode::T3) / 16;
+        std::vector<uint32_t> words(static_cast<size_t>(k_experts) * gu_n * stride);
+        std::vector<uint32_t> isign(static_cast<size_t>(hidden / 32));
+        std::vector<uint32_t> osign(static_cast<size_t>(k_experts) * gu_n / 32);
+        for (auto* entries : {&words, &isign, &osign}) {
+            for (auto& word : *entries) word = rng();
+        }
+        std::vector<float> scale(static_cast<size_t>(k_experts) * gu_n);
+        for (auto& v : scale) v = float(128 + rng() % 129) / 262144.0f;
+
+        TrellisLinearEntry gu_384{
+            .code = TrellisCode::T3,
+            .n = gu_n,
+            .k = hidden,
+            .rot_in = 128,
+            .words = Array(words.data(), {k_experts, gu_n, stride}, mx::uint32),
+            .rscale = Array(scale.data(), {k_experts, gu_n}, mx::float32),
+            .isign = Array(isign.data(), {hidden / 128, 128 / 32}, mx::uint32),
+            .osign = Array(osign.data(), {k_experts, gu_n / 128, 4}, mx::uint32),
+            .signs_concat = Array(0.0f),
+            .grouped_words = false,
+        };
+
+        std::vector<Bf> xs(static_cast<size_t>(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+        std::vector<uint32_t> ids(static_cast<size_t>(total_routes));
+        for (int i = 0; i < total_routes; ++i) ids[i] = uint32_t(i % k_experts);
+        std::vector<float> ws(static_cast<size_t>(total_routes), 0.5f);
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+        auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+        auto routed = gpu::sort_and_bucket_tiles(flat_ids, k_experts, false, true);
+        const gpu::Routes routes{std::move(routed.sorted_experts), std::move(routed.order), std::move(flat_w), k_topk};
+        const auto xq_gu = gpu::rotate_quant_g128(gu_384, x, routes, true, false, hidden / 32, 0.0f);
+
+        const auto gu_req_paired = mx::contiguous(gpu::prefill_tiles_int8_nax(
+            gu_384, xq_gu, routes, routed.tiles, true, false, /*paired_gu=*/true, 7.0f));
+        const auto gu_unpaired = mx::contiguous(gpu::prefill_tiles_int8_nax(
+            gu_384, xq_gu, routes, routed.tiles, true, false, /*paired_gu=*/false, 0.0f));
+        mx::eval({gu_req_paired, gu_unpaired});
+        require(gu_req_paired.shape() == mx::Shape({total_routes, gu_n}),
+                "inter%128!=0 paired_gu request must fall back to full 2*inter output shape");
+        require(std::memcmp(gu_req_paired.data<void>(), gu_unpaired.data<void>(), gu_unpaired.nbytes()) == 0,
+                "inter%128!=0 paired_gu fallback must match unpaired 0-ULP");
+    }
+
+    std::cout << "PASS prefill_int8_nax_paired_gu (limit={0,7}, bucket0/1 edges, +4B offset, "
+                 "row isolation qNaN/+-Inf/subnormal/-0.0, ENV=0 & inter%128!=0 fallback, 0-ULP)\n";
+}
+
 void bench_prefill_int8_abba() {
     if (!mx::metal::is_nax_available()) {
         std::cout << "SKIP bench_prefill_int8_abba (NAX unavailable)\n";
@@ -3295,6 +3537,7 @@ int main(int argc, char** argv) {
         check_prefill_nax_buckets();
         check_fused_sort_and_bucket_tiles();
         check_prefill_int8_nax_guards();
+        check_prefill_int8_nax_paired_gu();
         check_prefill_model();
         check_folded_t6_shared();
         check_folded_t6_wide_guards();
