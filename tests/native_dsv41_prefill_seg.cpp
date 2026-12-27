@@ -1154,6 +1154,11 @@ constexpr std::array added_prefill{
     AddedPrefill{32, 2, 3, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{32, 2, 4, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
     AddedPrefill{32, 3, 3, true, {{{2049, 3072, 4096}}}, true},
+    AddedPrefill{32, 3, 3, true, {{{4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 3, 4, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 3, 6, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 4, 4, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 4, 6, true, {{{2049, 3072, 4096}}}, true},
 };
 
 static_assert([] {
@@ -1214,6 +1219,9 @@ void check_grouped_dispatch_table() {
              {{{257, 383}, {385, 511}, {513, 767}, {769, 1023}, {1025, 1535}, {1537, 2047}, {2049, 4095}}}},
         Cell{64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, true, {256, 384, 768, 1024, 2048, 4096, 8192}},
         Cell{128, 4, 4, {256, 1024, 2048, 8192}, false},
+        Cell{128, 4, 6, {}, false},
+        Cell{128, 5, 6, {}, false},
+        Cell{128, 6, 6, {}, false},
     };
     static_assert([](const auto& baseline) {
         for (const auto& cell : baseline) {
