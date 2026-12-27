@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -76,6 +79,88 @@ void test_selector() {
     check(!sel::try_select(data, 2048, 8, 512, 4, 512, 2056), "B1 opt-out ignored");
     unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
 }
+void check_selector_bits(const std::vector<uint16_t>& scores, int rows, int pools,
+                         int past, int offset) {
+    namespace sel = glm_prefill_select;
+    const int count = rows * pools;
+    std::vector<uint16_t> storage(offset, 0x7fc0);
+    storage.insert(storage.end(), scores.begin(), scores.end());
+    auto raw = Array(storage.begin(), {count + offset}, mx::uint16);
+    auto data = mx::reshape(mx::view(mx::slice(raw, {offset}, {count + offset}), mx::bfloat16),
+                            {rows, pools});
+    mx::eval(data);
+    check(data.offset() == offset * static_cast<int>(sizeof(uint16_t)),
+          "Selector fixture lost its byte offset");
+
+    const int context = past + rows;
+    auto output = sel::try_select(data, past, rows, pools, sel::width, sel::budget, context);
+    check(output.has_value(), "Selector rejected raw BF16 fixture");
+    mx::eval(*output);
+    const auto* actual = output->data<int32_t>();
+    for (int row = 0; row < rows; ++row) {
+        const int end = past + row + 1;
+        const int visible = std::min(end / sel::width, pools);
+        const int top = std::min(visible, sel::budget);
+        const auto score = [&](int pool) {
+            return std::bit_cast<float>(uint32_t{scores[row * pools + pool]} << 16);
+        };
+        std::vector<int> ids(visible);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+            const float left = score(a), right = score(b);
+            return !std::isnan(left) && (std::isnan(right) || left < right);
+        });
+        ids.resize(top);
+        std::sort(ids.begin(), ids.end());
+        for (int slot = 0; slot < sel::budget * sel::width; ++slot) {
+            const int rank = slot / sel::width;
+            const int expected = rank < top ? ids[rank] * sel::width + slot % sel::width : -1;
+            check(actual[row * sel::output_width + slot] == expected,
+                  "Selector pool differs from stable BF16 order");
+        }
+        for (int tail = 0; tail < sel::width - 1; ++tail) {
+            const int token = end / sel::width * sel::width + tail;
+            check(actual[(row + 1) * sel::output_width - (sel::width - 1) + tail] ==
+                      (token < end ? token : -1),
+                  "Selector partial pool differs at the visibility boundary");
+        }
+    }
+}
+
+void test_selector_boundaries() {
+    constexpr int pools = 4099, rows = 3;
+    constexpr int past = 4 * (pools - 1) - 1;
+    std::vector<uint16_t> scores(rows * pools, 0x3f80);
+    // The cutoff bucket contains exactly 3072 then 3073 signed zeros.
+    // Strict negative infinity near the end cannot be lost to tie truncation.
+    for (int row = 0; row < 2; ++row) {
+        for (int id = 0; id < 3072 + row; ++id) {
+            scores[row * pools + id] = id % 2 == 0 ? 0x0000 : 0x8000;
+        }
+        scores[row * pools + pools - 2] = 0xff80;
+        scores[row * pools + pools - 1] = 0xff80;
+    }
+    // The cutoff is NaN in the next row. Distinct NaN payloads must tie.
+    constexpr std::array<uint16_t, 8> special{
+        0x7fc0, 0xffc1, 0x0000, 0x8000, 0x7f80, 0xff80, 0x0001, 0x8001,
+    };
+    for (int id = 0; id < pools; ++id) {
+        scores[2 * pools + id] = id < 48 ? special[id % special.size()]
+                                       : special[id % 2];
+    }
+    for (int offset : {1, 2}) check_selector_bits(scores, rows, pools, past, offset);
+
+    constexpr int edge_rows = 12, edge_pools = 517;
+    std::vector<uint16_t> edge(edge_rows * edge_pools);
+    for (int row = 0; row < edge_rows; ++row) {
+        for (int id = 0; id < edge_pools; ++id) {
+            edge[row * edge_pools + id] = special[(id + row) % special.size()];
+        }
+    }
+    // Four rows at each complete-pool count, with every partial tail length.
+    check_selector_bits(edge, edge_rows, edge_pools, 4 * 511 - 1, 1);
+}
+
 Array random_array(const mx::Shape& shape, int seed, mx::Dtype dtype = mx::bfloat16,
                    float scale = 1.f) {
     return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed)),
@@ -383,6 +468,7 @@ int main() {
               << "MLX version=" << mx::version() << " stock_nax=" << mx::metal::is_nax_available()
               << std::endl;
     for (const auto& [name, test] : {std::pair{"B1 scores", &test_selector},
+                                    std::pair{"B1 boundaries", &test_selector_boundaries},
                                     std::pair{"B1 NAX entry", &test_selector_entry},
                                     std::pair{"B1 NAX tiling", &test_long_selector_tiles},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},
