@@ -2836,9 +2836,34 @@ namespace detail {
 inline thread_local uint64_t hca_global_vec_dispatches = 0;
 inline thread_local uint64_t hca_swa_vec_dispatches = 0;
 inline thread_local uint64_t mla_sparse_vec_dispatches = 0;
+inline thread_local uint64_t hca_global_vec8_dispatches = 0;
+inline thread_local uint64_t hca_swa_vec8_dispatches = 0;
+inline thread_local uint64_t mla_sparse_vec8_dispatches = 0;
 inline thread_local uint64_t hca_splitk_pipe_fences = 0;
 inline thread_local uint64_t mla_splitk_pipe_fences = 0;
 inline thread_local uint64_t mla_splitk_reduce_dispatches = 0;
+
+inline bool& decode_attn_dispatch_counters_paused() noexcept {
+    thread_local bool paused = false;
+    return paused;
+}
+
+struct PauseDecodeAttnDispatchCounters {
+    bool saved = decode_attn_dispatch_counters_paused();
+    PauseDecodeAttnDispatchCounters() noexcept {
+        decode_attn_dispatch_counters_paused() = true;
+    }
+    ~PauseDecodeAttnDispatchCounters() noexcept {
+        decode_attn_dispatch_counters_paused() = saved;
+    }
+};
+
+// Set VESPERFORGE_ERNIE55_DECODE_FAST=0 to select the stock vec4 + scalar TG-read
+// HCA and MLA decode attention path for A/B comparison.
+inline bool decode_fast_enabled() {
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_DECODE_FAST");
+    return value == nullptr || std::string_view(value) != "0";
+}
 
 // Set VESPERFORGE_ERNIE55_SPLITK_PIPE=0 to disable one-lag pipelined async_eval
 // in chunked HCA and MLA Split-K attention tile loops for A/B comparison.
@@ -2850,10 +2875,55 @@ inline bool splitk_pipe_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+inline bool is_vec8_aligned_2d(const Array& a, int cols, int depth = 0) {
+    if (depth > 8 || a.itemsize() != 2 || a.ndim() != 2 || a.shape(0) <= 0 || cols <= 0 ||
+        a.shape(1) != cols || (cols % 8) != 0) {
+        return false;
+    }
+    if (a.status() != Array::Status::unscheduled && a.data_shared_ptr() != nullptr) {
+        return a.flags().row_contiguous && a.strides(1) == 1 &&
+               (a.shape(0) == 1 || a.strides(0) == cols) &&
+               (reinterpret_cast<uintptr_t>(a.data<void>()) & 15u) == 0u;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Concatenate" || op == "CustomKernel") {
+        return true;
+    }
+    if (a.inputs().empty()) {
+        return false;
+    }
+    const Array& in = a.inputs()[0];
+    if (op == "Full" && is_single_element_fill(in)) {
+        return true;
+    }
+    if (op == "AsType" && in.itemsize() != a.itemsize()) {
+        return is_known_row_contiguous(in);
+    }
+    return (op == "AsType" || op == "Full" || op == "SliceUpdate" || op == "Contiguous" || op == "Copy") &&
+           is_vec8_aligned_2d(in, cols, depth + 1);
+}
+
+inline bool is_bf16_vec8_aligned_2d(const Array& a, int expected_cols) {
+    return a.dtype() == mx::bfloat16 && is_vec8_aligned_2d(a, expected_cols);
+}
+
 inline bool all_bf16_vec4_aligned_2d(const std::vector<Array>& arrays, int expected_cols, int min_rows = 1) {
     if (arrays.empty()) return false;
     for (const Array& a : arrays) {
         if (!indexer_detail::is_bf16_vec4_aligned_2d(a, expected_cols) || a.shape(0) < min_rows) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool all_bf16_vec8_aligned_2d(const std::vector<Array>& arrays, int expected_cols, int min_rows = 1) {
+    if (arrays.empty()) return false;
+    for (const Array& a : arrays) {
+        if (!is_bf16_vec8_aligned_2d(a, expected_cols) || a.shape(0) < min_rows) {
             return false;
         }
     }
@@ -2870,13 +2940,15 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
     constexpr int kMaxSplitPages = 12;
     const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
     const bool has_prev = (m_in != nullptr);
-    const int32_t pvals[7] = {seq, num_heads, compress_ratio, page_rows, n_splits, row_offset, row_limit};
+    const int32_t pvals[8] = {seq, num_heads, compress_ratio, page_rows, n_splits, row_offset, row_limit, 0};
     const bool use_vec = ernie55_vec_decode_enabled() &&
                          mx::default_device() == mx::Device::gpu &&
                          seq > 0 && num_heads > 0 && n_splits > 0 &&
                          page_rows > 0 && compress_ratio > 0 &&
                          head_dim > 0 && (head_dim % 32) == 0 &&
                          all_bf16_vec4_aligned_2d(page_arrays, head_dim, page_rows);
+    const bool use_fast = use_vec && decode_fast_enabled();
+    const bool use_vec8 = use_fast && all_bf16_vec8_aligned_2d(page_arrays, head_dim, page_rows);
     static const auto vec_kernel = vf::metal_kernel(
         "vf_ernie55_hca_global_splitk_vec",
         indexer_detail::paged_inputs("page", 9,
@@ -2884,7 +2956,7 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
             kMaxSplitPages),
         {"m_out", "l_out", "acc_out"},
         R"metal(
-        constexpr int EPT = HEAD_DIM / 32, BK = 128, HD4 = HEAD_DIM / 4;
+        constexpr int EPT = HEAD_DIM / 32, BK = 128, HD4 = HEAD_DIM / 4, HD8 = HEAD_DIM / 8;
         const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, s = threadgroup_position_in_grid.z;
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint h = hg * 8u + sg;
@@ -2915,25 +2987,81 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
         if (r0 < r1) {
             const int pg_base = lane_page_off[lane_of_q[t]];
             const device bfloat* pp[12] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11 };
-            threadgroup bfloat kv_tile[8][HEAD_DIM];
+            threadgroup uint4 kv_tile_u4[8][HD8];
+            threadgroup bfloat* kv_tile_base = reinterpret_cast<threadgroup bfloat*>(kv_tile_u4);
+            bool runtime_vec8 = false;
+            if constexpr (FAST && VEC8 && (HEAD_DIM % 8) == 0) {
+                uintptr_t ptr_mask = 0ul;
+                #pragma unroll
+                for (int p = 0; p < 12; ++p) ptr_mask |= uintptr_t(pp[p]);
+                runtime_vec8 = ((ptr_mask & 15ul) == 0ul);
+            }
             for (int base = r0; base < r1; base += 8) {
                 const int take = min(8, r1 - base);
-                for (int idx = int(tid); idx < take * HD4; idx += 256) {
-                    const int r = idx / HD4, d = (idx % HD4) * 4, gr = base + r - row_off;
-                    *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
-                        *(const device vec<bfloat, 4>*)(pp[pg_base + gr / page_rows] + size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d));
+                if constexpr (FAST && VEC8 && (HEAD_DIM % 8) == 0) {
+                    if (runtime_vec8) {
+                        for (int idx = int(tid); idx < take * HD8; idx += 256) {
+                            const int r = idx / HD8, c8 = idx % HD8, d = c8 * 8, gr = base + r - row_off;
+                            kv_tile_u4[r][c8] =
+                                *(const device uint4*)(pp[pg_base + gr / page_rows] + size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d));
+                        }
+                    } else {
+                        for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                            const int r = idx / HD4, d = (idx % HD4) * 4, gr = base + r - row_off;
+                            *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * HEAD_DIM + d) =
+                                *(const device vec<bfloat, 4>*)(pp[pg_base + gr / page_rows] + size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d));
+                        }
+                    }
+                } else {
+                    for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                        const int r = idx / HD4, d = (idx % HD4) * 4, gr = base + r - row_off;
+                        *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * HEAD_DIM + d) =
+                            *(const device vec<bfloat, 4>*)(pp[pg_base + gr / page_rows] + size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d));
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (int(h) < num_heads) {
                     for (int r = 0; r < take; ++r) {
-                        float dot = 0.0f;
-                        const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
-                        for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
-                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
-                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
-                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
-                        m_run = m_next; l_run = l_run * keep + w;
-                        for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                        if constexpr (FAST && (EPT % 4) == 0) {
+                            constexpr int EPT4 = EPT / 4;
+                            const threadgroup bfloat4* kp4 = (const threadgroup bfloat4*)(kv_tile_base + r * HEAD_DIM + lane * uint(EPT));
+                            bfloat4 kv_reg[EPT4];
+                            #pragma unroll
+                            for (int v = 0; v < EPT4; ++v) kv_reg[v] = kp4[v];
+                            float dot = 0.0f;
+                            {
+                                #pragma clang fp reassociate(off)
+                                #pragma unroll
+                                for (int v = 0; v < EPT4; ++v) {
+                                    const int bj = v * 4;
+                                    dot += q_reg[bj + 0] * float(kv_reg[v][0]);
+                                    dot += q_reg[bj + 1] * float(kv_reg[v][1]);
+                                    dot += q_reg[bj + 2] * float(kv_reg[v][2]);
+                                    dot += q_reg[bj + 3] * float(kv_reg[v][3]);
+                                }
+                            }
+                            const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                            const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                            const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                            m_run = m_next; l_run = l_run * keep + w;
+                            #pragma unroll
+                            for (int v = 0; v < EPT4; ++v) {
+                                const int bj = v * 4;
+                                acc[bj + 0] = acc[bj + 0] * keep + w * float(kv_reg[v][0]);
+                                acc[bj + 1] = acc[bj + 1] * keep + w * float(kv_reg[v][1]);
+                                acc[bj + 2] = acc[bj + 2] * keep + w * float(kv_reg[v][2]);
+                                acc[bj + 3] = acc[bj + 3] * keep + w * float(kv_reg[v][3]);
+                            }
+                        } else {
+                            float dot = 0.0f;
+                            const threadgroup bfloat* kp = kv_tile_base + r * HEAD_DIM + lane * uint(EPT);
+                            for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                            const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                            const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                            const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                            m_run = m_next; l_run = l_run * keep + w;
+                            for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3018,14 +3146,24 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
     Array dummy_f32 = mx::zeros({64}, mx::float32);
     auto args = indexer_detail::bind_pages(
         {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, lane_page_off,
-         make_int32_array(pvals, {7}), has_prev ? *m_in : dummy_f32,
+         make_int32_array(pvals, {8}), has_prev ? *m_in : dummy_f32,
          has_prev ? *l_in : dummy_f32, has_prev ? *acc_in : dummy_f32},
         page_arrays, kMaxSplitPages);
-    auto res = (use_vec ? vec_kernel : kernel)(
-        args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
-        {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
-        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}}, std::nullopt, false, {});
-    if (use_vec) ++hca_global_vec_dispatches;
+    auto res = use_vec
+        ? vec_kernel(
+              args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
+              {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
+              {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}, {"FAST", use_fast}, {"VEC8", use_vec8}},
+              std::nullopt, false, {})
+        : kernel(
+              args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
+              {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
+              {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}},
+              std::nullopt, false, {});
+    if (use_vec && !decode_attn_dispatch_counters_paused()) {
+        ++hca_global_vec_dispatches;
+        if (use_vec8) ++hca_global_vec8_dispatches;
+    }
     m_out = std::move(res[0]); l_out = std::move(res[1]);
     return std::move(res[2]);
 }
@@ -3038,13 +3176,15 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
     constexpr int kMaxSwaLanes = 4;
     const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
     const bool has_splits = (m_part != nullptr && n_splits > 0);
-    const int32_t pvals[5] = {seq, num_heads, sliding_window, ring_size, has_splits ? n_splits : 0};
+    const int32_t pvals[8] = {seq, num_heads, sliding_window, ring_size, has_splits ? n_splits : 0, 0, 0, 0};
     const bool use_vec = ernie55_vec_decode_enabled() &&
                          mx::default_device() == mx::Device::gpu &&
                          seq > 0 && num_heads > 0 &&
                          ring_size > 0 &&
                          head_dim > 0 && (head_dim % 32) == 0 &&
                          all_bf16_vec4_aligned_2d(swa_arrays, head_dim, ring_size);
+    const bool use_fast = use_vec && decode_fast_enabled();
+    const bool use_vec8 = use_fast && all_bf16_vec8_aligned_2d(swa_arrays, head_dim, ring_size);
     static const auto vec_kernel = vf::metal_kernel(
         "vf_ernie55_hca_swa_merge_vec",
         indexer_detail::paged_inputs("swa", 9,
@@ -3052,7 +3192,7 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
             kMaxSwaLanes),
         {"out"},
         R"metal(
-        constexpr int EPT = HEAD_DIM / 32, HD4 = HEAD_DIM / 4;
+        constexpr int EPT = HEAD_DIM / 32, HD4 = HEAD_DIM / 4, HD8 = HEAD_DIM / 8;
         const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint h = hg * 8u + sg;
@@ -3084,25 +3224,76 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
         }
         const device bfloat* swa_ptrs[4] = {swa0, swa1, swa2, swa3};
         const device bfloat* swa_src = swa_ptrs[ln];
-        threadgroup bfloat kv_tile[8][HEAD_DIM];
+        const bool runtime_vec8 = FAST && VEC8 && ((HEAD_DIM % 8) == 0) && ((uintptr_t(swa_src) & 15ul) == 0ul);
+        threadgroup uint4 kv_tile_u4[8][HD8];
+        threadgroup bfloat* kv_tile_base = reinterpret_cast<threadgroup bfloat*>(kv_tile_u4);
         for (int base = 0; base < k_count; base += 8) {
             const int take = min(8, k_count - base);
-            for (int idx = int(tid); idx < take * HD4; idx += 256) {
-                const int r = idx / HD4, d = (idx % HD4) * 4, kp = k_begin + base + r;
-                const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
-                *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
-                    *(const device vec<bfloat, 4>*)(swa_src + size_t(slot) * uint(HEAD_DIM) + uint(d));
+            if constexpr (FAST && VEC8 && (HEAD_DIM % 8) == 0) {
+                if (runtime_vec8) {
+                    for (int idx = int(tid); idx < take * HD8; idx += 256) {
+                        const int r = idx / HD8, c8 = idx % HD8, d = c8 * 8, kp = k_begin + base + r;
+                        const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
+                        kv_tile_u4[r][c8] =
+                            *(const device uint4*)(swa_src + size_t(slot) * uint(HEAD_DIM) + uint(d));
+                    }
+                } else {
+                    for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                        const int r = idx / HD4, d = (idx % HD4) * 4, kp = k_begin + base + r;
+                        const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
+                        *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * HEAD_DIM + d) =
+                            *(const device vec<bfloat, 4>*)(swa_src + size_t(slot) * uint(HEAD_DIM) + uint(d));
+                    }
+                }
+            } else {
+                for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                    const int r = idx / HD4, d = (idx % HD4) * 4, kp = k_begin + base + r;
+                    const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
+                    *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * HEAD_DIM + d) =
+                        *(const device vec<bfloat, 4>*)(swa_src + size_t(slot) * uint(HEAD_DIM) + uint(d));
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (int(h) < num_heads) {
                 for (int r = 0; r < take; ++r) {
-                    float dot = 0.0f;
-                    const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
-                    for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
-                    const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
-                    const float keep = exp(m_run - m_next), w = exp(score - m_next);
-                    m_run = m_next; l_run = l_run * keep + w;
-                    for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                    if constexpr (FAST && (EPT % 4) == 0) {
+                        constexpr int EPT4 = EPT / 4;
+                        const threadgroup bfloat4* kp4 = (const threadgroup bfloat4*)(kv_tile_base + r * HEAD_DIM + lane * uint(EPT));
+                        bfloat4 kv_reg[EPT4];
+                        #pragma unroll
+                        for (int v = 0; v < EPT4; ++v) kv_reg[v] = kp4[v];
+                        float dot = 0.0f;
+                        {
+                            #pragma clang fp reassociate(off)
+                            #pragma unroll
+                            for (int v = 0; v < EPT4; ++v) {
+                                const int bj = v * 4;
+                                dot += q_reg[bj + 0] * float(kv_reg[v][0]);
+                                dot += q_reg[bj + 1] * float(kv_reg[v][1]);
+                                dot += q_reg[bj + 2] * float(kv_reg[v][2]);
+                                dot += q_reg[bj + 3] * float(kv_reg[v][3]);
+                            }
+                        }
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = exp(m_run - m_next), w = exp(score - m_next);
+                        m_run = m_next; l_run = l_run * keep + w;
+                        #pragma unroll
+                        for (int v = 0; v < EPT4; ++v) {
+                            const int bj = v * 4;
+                            acc[bj + 0] = acc[bj + 0] * keep + w * float(kv_reg[v][0]);
+                            acc[bj + 1] = acc[bj + 1] * keep + w * float(kv_reg[v][1]);
+                            acc[bj + 2] = acc[bj + 2] * keep + w * float(kv_reg[v][2]);
+                            acc[bj + 3] = acc[bj + 3] * keep + w * float(kv_reg[v][3]);
+                        }
+                    } else {
+                        float dot = 0.0f;
+                        const threadgroup bfloat* kp = kv_tile_base + r * HEAD_DIM + lane * uint(EPT);
+                        for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = exp(m_run - m_next), w = exp(score - m_next);
+                        m_run = m_next; l_run = l_run * keep + w;
+                        for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3185,13 +3376,21 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
     }
     Array dummy_f32 = mx::zeros({64}, mx::float32);
     auto args = indexer_detail::bind_pages(
-        {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, swa_meta, make_int32_array(pvals, {5}),
+        {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, swa_meta, make_int32_array(pvals, {8}),
          has_splits ? *m_part : dummy_f32, has_splits ? *l_part : dummy_f32, has_splits ? *acc_part : dummy_f32},
         swa_arrays, kMaxSwaLanes);
-    if (use_vec) ++hca_swa_vec_dispatches;
-    return (use_vec ? vec_kernel : kernel)(
-        args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
-        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
+    if (use_vec && !decode_attn_dispatch_counters_paused()) {
+        ++hca_swa_vec_dispatches;
+        if (use_vec8) ++hca_swa_vec8_dispatches;
+    }
+    return use_vec
+        ? vec_kernel(
+              args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
+              {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"FAST", use_fast}, {"VEC8", use_vec8}},
+              std::nullopt, false, {})[0]
+        : kernel(
+              args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
+              {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
 }
 
 }  // namespace detail
@@ -4677,7 +4876,7 @@ inline Array reduce_mla_splitk_batches(std::vector<Array> inputs, int seq, int h
             inputs.push_back(inputs[2 + slot]);
         }
     }
-    ++mla_splitk_reduce_dispatches;
+    if (!decode_attn_dispatch_counters_paused()) ++mla_splitk_reduce_dispatches;
     return kernel(inputs, {{seq, heads, last ? rank : rank + 2}}, {dtype},
                   {seq * 256, (heads - 1) / 8 + 1, 1}, {256, 1, 1},
                   {{"O", dtype}, {"R_KV", rank}, {"FIRST", first}, {"LAST", last}},
@@ -4756,7 +4955,8 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
             {"q_abs", "q_rope", "selected_ids", "positions", "params", "scale"}, kMaxSplitPages),
         {"m_out", "l_out", "acc_out"},
         R"metal(
-        constexpr int EPT_KV = R_KV / 32, EPT_ROPE = ROPE_DIM / 32, STRIDE = R_KV + ROPE_DIM, STRIDE4 = STRIDE / 4;
+        constexpr int EPT_KV = R_KV / 32, EPT_ROPE = ROPE_DIM / 32, STRIDE = R_KV + ROPE_DIM;
+        constexpr int STRIDE4 = STRIDE / 4, STRIDE8 = STRIDE / 8;
         const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, sp = threadgroup_position_in_grid.z;
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint h = hg * 8u + sg;
@@ -4793,8 +4993,16 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         }
         if (c_begin < c_end) {
             const device bfloat* pp[14] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11, page12, page13 };
-            threadgroup bfloat kv_tile[8][STRIDE];
+            threadgroup uint4 kv_tile_u4[8][STRIDE8];
+            threadgroup bfloat* kv_tile_base = reinterpret_cast<threadgroup bfloat*>(kv_tile_u4);
             threadgroup int slot_loc[8]; threadgroup uchar slot_ok[8];
+            bool runtime_vec8 = false;
+            if constexpr (FAST && VEC8 && (STRIDE % 8) == 0) {
+                uintptr_t ptr_mask = 0ul;
+                #pragma unroll
+                for (int p = 0; p < 14; ++p) ptr_mask |= uintptr_t(pp[p]);
+                runtime_vec8 = ((ptr_mask & 15ul) == 0ul);
+            }
             for (int base = c_begin; base < c_end; base += 8) {
                 if (tid < 8u) {
                     const int c = base + int(tid); int loc = -1; uchar ok = 0u;
@@ -4808,27 +5016,87 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                 bool any_ok = false;
                 for (int r = 0; r < 8; ++r) if (slot_ok[r]) { any_ok = true; break; }
                 if (!any_ok) { threadgroup_barrier(mem_flags::mem_threadgroup); continue; }
-                for (int idx = int(tid); idx < 8 * STRIDE4; idx += 256) {
-                    const int r = idx / STRIDE4;
-                    if (!slot_ok[r]) continue;
-                    const int d = (idx % STRIDE4) * 4, rb = slot_loc[r];
-                    *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
-                        *(const device vec<bfloat, 4>*)(pp[rb / PAGE_ROWS] + size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d));
+                if constexpr (FAST && VEC8 && (STRIDE % 8) == 0) {
+                    if (runtime_vec8) {
+                        for (int idx = int(tid); idx < 8 * STRIDE8; idx += 256) {
+                            const int r = idx / STRIDE8;
+                            if (!slot_ok[r]) continue;
+                            const int c8 = idx % STRIDE8, d = c8 * 8, rb = slot_loc[r];
+                            kv_tile_u4[r][c8] =
+                                *(const device uint4*)(pp[rb / PAGE_ROWS] + size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d));
+                        }
+                    } else {
+                        for (int idx = int(tid); idx < 8 * STRIDE4; idx += 256) {
+                            const int r = idx / STRIDE4;
+                            if (!slot_ok[r]) continue;
+                            const int d = (idx % STRIDE4) * 4, rb = slot_loc[r];
+                            *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * STRIDE + d) =
+                                *(const device vec<bfloat, 4>*)(pp[rb / PAGE_ROWS] + size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d));
+                        }
+                    }
+                } else {
+                    for (int idx = int(tid); idx < 8 * STRIDE4; idx += 256) {
+                        const int r = idx / STRIDE4;
+                        if (!slot_ok[r]) continue;
+                        const int d = (idx % STRIDE4) * 4, rb = slot_loc[r];
+                        *(threadgroup vec<bfloat, 4>*)(kv_tile_base + r * STRIDE + d) =
+                            *(const device vec<bfloat, 4>*)(pp[rb / PAGE_ROWS] + size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d));
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (int(h) < num_heads) {
                     for (int r = 0; r < 8; ++r) {
                         if (!slot_ok[r]) continue;
-                        float dot = 0.0f;
-                        const threadgroup bfloat* cp = &kv_tile[r][lane * uint(EPT_KV)];
-                        const threadgroup bfloat* kp = &kv_tile[r][uint(R_KV) + lane * uint(EPT_ROPE)];
-                        for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(cp[j]);
-                        for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(kp[j]);
-                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
-                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
-                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
-                        m_run = m_next; l_run = l_run * keep + w;
-                        for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + w * float(cp[j]);
+                        if constexpr (FAST && (EPT_KV % 4) == 0) {
+                            constexpr int EPT_KV4 = EPT_KV / 4;
+                            const threadgroup bfloat4* cp4 = (const threadgroup bfloat4*)(kv_tile_base + r * STRIDE + lane * uint(EPT_KV));
+                            bfloat4 cv_reg[EPT_KV4];
+                            #pragma unroll
+                            for (int v = 0; v < EPT_KV4; ++v) cv_reg[v] = cp4[v];
+                            float dot = 0.0f;
+                            {
+                                #pragma clang fp reassociate(off)
+                                #pragma unroll
+                                for (int v = 0; v < EPT_KV4; ++v) {
+                                    const int bj = v * 4;
+                                    dot += qa_reg[bj + 0] * float(cv_reg[v][0]);
+                                    dot += qa_reg[bj + 1] * float(cv_reg[v][1]);
+                                    dot += qa_reg[bj + 2] * float(cv_reg[v][2]);
+                                    dot += qa_reg[bj + 3] * float(cv_reg[v][3]);
+                                }
+                                if constexpr (EPT_ROPE == 2) {
+                                    const bfloat2 kp_reg2 = *(const threadgroup bfloat2*)(kv_tile_base + r * STRIDE + uint(R_KV) + lane * 2u);
+                                    dot += qr_reg[0] * float(kp_reg2[0]);
+                                    dot += qr_reg[1] * float(kp_reg2[1]);
+                                } else {
+                                    const threadgroup bfloat* kp = kv_tile_base + r * STRIDE + uint(R_KV) + lane * uint(EPT_ROPE);
+                                    for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(kp[j]);
+                                }
+                            }
+                            const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                            const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                            const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                            m_run = m_next; l_run = l_run * keep + w;
+                            #pragma unroll
+                            for (int v = 0; v < EPT_KV4; ++v) {
+                                const int bj = v * 4;
+                                acc[bj + 0] = acc[bj + 0] * keep + w * float(cv_reg[v][0]);
+                                acc[bj + 1] = acc[bj + 1] * keep + w * float(cv_reg[v][1]);
+                                acc[bj + 2] = acc[bj + 2] * keep + w * float(cv_reg[v][2]);
+                                acc[bj + 3] = acc[bj + 3] * keep + w * float(cv_reg[v][3]);
+                            }
+                        } else {
+                            float dot = 0.0f;
+                            const threadgroup bfloat* cp = kv_tile_base + r * STRIDE + lane * uint(EPT_KV);
+                            const threadgroup bfloat* kp = kv_tile_base + r * STRIDE + uint(R_KV) + lane * uint(EPT_ROPE);
+                            for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(cp[j]);
+                            for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(kp[j]);
+                            const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                            const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                            const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                            m_run = m_next; l_run = l_run * keep + w;
+                            for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + w * float(cp[j]);
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4958,7 +5226,8 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         )metal");
 
     Array qa_c = mx::contiguous(q_abs), qr_c = mx::contiguous(q_rope), sel_c = mx::contiguous(selected_ids);
-    Array scale_arr = make_float32_array(&sm_scale, {1});
+    const float svals[8] = {sm_scale, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    Array scale_arr = make_float32_array(svals, {8});
     Array state = mx::contiguous(sink_f32);
     Array qa_group = qa_c;
     std::vector<Array> m_parts, l_parts, a_parts;
@@ -4981,30 +5250,47 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
             b_rows += need_rows;
             bp.push_back(pages[p]->rows);
         }
-        const int32_t pvals[7] = {seq, num_heads, b_rows, b_start, m_sel, topk_w, splits_per_batch};
+        const int32_t pvals[8] = {seq, num_heads, b_rows, b_start, m_sel, topk_w, splits_per_batch, 0};
         auto args = indexer_detail::bind_pages(
-            {qa_group, qr_c, sel_c, positions, make_int32_array(pvals, {7}), scale_arr}, bp, kMaxSplitPages);
+            {qa_group, qr_c, sel_c, positions, make_int32_array(pvals, {8}), scale_arr}, bp, kMaxSplitPages);
         bool use_vec = ernie55_vec_decode_enabled() &&
                        mx::default_device() == mx::Device::gpu &&
                        seq > 0 && num_heads > 0 &&
                        r_kv > 0 && (r_kv % 32) == 0 &&
                        rope_dim > 0 && (rope_dim % 32) == 0 &&
                        !bp.empty();
+        const bool use_fast = use_vec && decode_fast_enabled();
+        bool use_vec8 = use_fast;
         if (use_vec) {
             for (const Array& p : bp) {
                 if (!indexer_detail::is_bf16_vec4_aligned_2d(p, r_kv + rope_dim)) {
                     use_vec = false;
+                    use_vec8 = false;
                     break;
+                }
+                if (use_vec8 && !is_bf16_vec8_aligned_2d(p, r_kv + rope_dim)) {
+                    use_vec8 = false;
                 }
             }
         }
-        auto res = (use_vec ? splitk_vec_kernel : splitk_kernel)(
-            args, {{seq, num_heads, splits_per_batch}, {seq, num_heads, splits_per_batch},
-                   {seq, num_heads, splits_per_batch, r_kv}},
-            {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
-            {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
-            std::nullopt, false, {});
-        if (use_vec) ++mla_sparse_vec_dispatches;
+        auto res = use_vec
+            ? splitk_vec_kernel(
+                  args, {{seq, num_heads, splits_per_batch}, {seq, num_heads, splits_per_batch},
+                         {seq, num_heads, splits_per_batch, r_kv}},
+                  {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
+                  {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows},
+                   {"FAST", use_fast}, {"VEC8", use_vec8}},
+                  std::nullopt, false, {})
+            : splitk_kernel(
+                  args, {{seq, num_heads, splits_per_batch}, {seq, num_heads, splits_per_batch},
+                         {seq, num_heads, splits_per_batch, r_kv}},
+                  {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
+                  {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
+                  std::nullopt, false, {});
+        if (use_vec && !decode_attn_dispatch_counters_paused()) {
+            ++mla_sparse_vec_dispatches;
+            if (use_vec8) ++mla_sparse_vec8_dispatches;
+        }
         if (chain) {
             if (pending == 0) {
                 reduce_inputs = {state, state};  // The reducer fills the params slot.
@@ -6041,6 +6327,71 @@ inline Array mla_dsa_forward_batch(const Ernie55AttnConfig& cfg,
                                    bool exact_lanes = true) {
     const std::vector<int> row_counts(states.size(), 1);
     return mla_dsa_forward_cohort(cfg, w, states, x, start_positions, row_counts, exact_lanes);
+}
+
+// Prewarm HCA global/SWA and MLA sparse decode vec PSOs without polluting dispatch counters.
+// All probe tensors keep numel >= 8 to satisfy Metal device buffer alignment guards.
+inline void prewarm_ernie55_decode_attn(const Ernie55AttnConfig& cfg = Ernie55AttnConfig::production()) {
+    if (mx::default_device() != mx::Device::gpu || !ernie55_vec_decode_enabled()) {
+        return;
+    }
+    const detail::PauseDecodeAttnDispatchCounters pause_counters;
+    constexpr int pw_seq = 8;
+    constexpr int pw_rows = 8;
+    const int hca_heads = cfg.num_attention_heads;
+    const int hca_dim = cfg.head_dim;
+    const int mla_heads = cfg.mla_num_attention_heads;
+    const int r_kv = cfg.mla_kv_lora_rank;
+    const int rope_dim = cfg.mla_qk_rope_head_dim;
+
+    if (hca_heads > 0 && hca_dim > 0 && (hca_dim % 32) == 0) {
+        Array q_hca = mx::zeros({pw_seq, hca_heads, hca_dim}, mx::bfloat16);
+        Array sink_hca = mx::zeros({std::max(8, hca_heads)}, mx::float32);
+        const int32_t pos_v[pw_seq] = {256, 256, 256, 256, 256, 256, 256, 256};
+        const int32_t lq_v[pw_seq] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int32_t lpo_v[8] = {0, 1, 1, 1, 1, 1, 1, 1};
+        const int32_t swa_meta_v[8] = {1, 0, 1, 0, 1, 0, 1, 0};
+        Array pos = detail::make_int32_array(pos_v, {pw_seq});
+        Array lq = detail::make_int32_array(lq_v, {pw_seq});
+        Array lpo = detail::make_int32_array(lpo_v, {8});
+        Array swa_meta = detail::make_int32_array(swa_meta_v, {4, 2});
+        Array page0 = mx::zeros({pw_rows, hca_dim}, mx::bfloat16);
+        Array swa0 = mx::zeros({pw_rows, hca_dim}, mx::bfloat16);
+        mx::eval({q_hca, sink_hca, page0, swa0});
+
+        Array m0(0.0f), l0(0.0f);
+        Array a0 = detail::run_hca_global_splitk(
+            q_hca, sink_hca, pos, lq, lpo, {page0}, pw_rows, cfg.compress_ratio, hca_dim, 1, 0, pw_rows,
+            nullptr, nullptr, nullptr, m0, l0);
+        Array m0_sq = mx::squeeze(m0, 2);
+        Array l0_sq = mx::squeeze(l0, 2);
+        Array a0_sq = mx::squeeze(a0, 2);
+        Array m1(0.0f), l1(0.0f);
+        Array a1 = detail::run_hca_global_splitk(
+            q_hca, sink_hca, pos, lq, lpo, {page0}, pw_rows, cfg.compress_ratio, hca_dim, 1, 0, pw_rows,
+            &m0_sq, &l0_sq, &a0_sq, m1, l1);
+        Array o_swa = detail::run_hca_swa_merge(
+            q_hca, sink_hca, pos, lq, swa_meta, {swa0},
+            cfg.sliding_window, pw_rows, hca_dim, 1, &m1, &l1, &a1);
+        mx::eval({o_swa});
+    }
+
+    if (mla_heads > 0 && r_kv > 0 && (r_kv % 32) == 0 && rope_dim > 0 && (rope_dim % 32) == 0) {
+        Array qa = mx::zeros({pw_seq, mla_heads, r_kv}, mx::bfloat16);
+        Array qr = mx::zeros({pw_seq, mla_heads, rope_dim}, mx::bfloat16);
+        Array sink_mla = mx::zeros({std::max(8, mla_heads)}, mx::float32);
+        const int32_t pos_v[pw_seq] = {7, 7, 7, 7, 7, 7, 7, 7};
+        Array pos = detail::make_int32_array(pos_v, {pw_seq});
+        Array sel = mx::zeros({pw_seq, 8}, mx::int32);
+        PagedBf16Page pg(pw_rows, r_kv + rope_dim);
+        pg.rows = mx::zeros({pw_rows, r_kv + rope_dim}, mx::bfloat16);
+        mx::eval({qa, qr, sink_mla, sel, pg.rows});
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(
+            cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim));
+        Array o_mla = detail::run_mla_sparse_splitk_decode(
+            qa, qr, sink_mla, sel, pos, {&pg}, cfg.mla_page_rows, pw_rows, 4, r_kv, rope_dim, sm_scale);
+        mx::eval({o_mla});
+    }
 }
 
 }  // namespace vf::ernie55
