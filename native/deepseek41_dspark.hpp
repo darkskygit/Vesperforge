@@ -18,7 +18,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1053,6 +1055,7 @@ inline bool dspark_batch_attn_enabled() {
 inline thread_local uint64_t dspark_kv_rope_quant_spans_calls = 0;
 inline thread_local uint64_t dspark_q_o_rope_spans_calls = 0;
 inline thread_local uint64_t dspark_batch_attn_calls = 0;
+inline thread_local uint64_t dspark_batch_attn_probes = 0;
 
 // Multi-span fused partial traditional RoPE + FP8 UE8M0 act_quant on 2D [in_rows, dim] BF16.
 // row_info has shape [out_rows, 2] int32 with {src_row, pos} per output row.
@@ -1271,6 +1274,7 @@ inline bool dspark_cohort_tap_preslice_enabled() {
 }
 
 inline thread_local uint64_t dspark_cohort_tap_preslice_calls = 0;
+inline thread_local uint64_t dspark_cohort_tap_preslice_probes = 0;
 
 // Gather kept rows from three [total_rows, dim] BF16 taps directly into [kept_rows, 3 * dim]
 // without allocating full-length concatenated or per-tap intermediate buffers.
@@ -1350,7 +1354,13 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
     }
     const std::string p0 = dspark_key(prefix, "mtp.0");
     const std::string mp_key = p0 + ".main_proj";
-    bool any_trellis = weights.trellis_linear(mp_key) != nullptr;
+    const auto* mp = weights.trellis_linear(mp_key);
+    bool any_trellis = mp != nullptr;
+    const auto wide_trellis = [](const TrellisLinearEntry* entry) {
+        return entry != nullptr && !entry->grouped_words && trellis::prefill_tile_aligned(*entry);
+    };
+    bool all_wide_trellis = aligned64 && kept_rows >= 64 &&
+                            mx::metal::is_nax_available() && wide_trellis(mp);
     bool any_fast = weights.has_fast(mp_key);
     auto weight_id = [&](const std::string& key) -> uintptr_t {
         if (const auto* tr = weights.trellis_linear(key)) {
@@ -1358,13 +1368,16 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
         }
         return weights.get(key + ".weight").id();
     };
-    uintptr_t wkv_sig = 0;
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string wkv_key = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn.wkv");
-        if (weights.trellis_linear(wkv_key) != nullptr) any_trellis = true;
+        const auto* wkv = weights.trellis_linear(wkv_key);
+        any_trellis |= wkv != nullptr;
+        all_wide_trellis &= wide_trellis(wkv);
         if (weights.has_fast(wkv_key)) any_fast = true;
-        wkv_sig ^= (weight_id(wkv_key) + 0x9e3779b97f4a7c15ULL + (wkv_sig << 6) + (wkv_sig >> 2));
     }
+    // Aligned wide NAX tiles retain the same per-row reduction, including preunpacked weights.
+    if (all_wide_trellis) return true;
+
     const auto& prec = precision::current();
     const precision::Plan nax_verify_bits =
         prec.plan & (precision::c_verify_nax_qmv | precision::c_verify_nax_qmv_g32);
@@ -1402,9 +1415,7 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
             case 0: return 8;
             case 1: return 16;
             case 2: return 32;
-            case 3: return 128;
-            case 4: return 1024;
-            default: return 1152;
+            default: return 128;
         }
     };
     const int total_reg = row_regime(total_rows);
@@ -1417,18 +1428,30 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
         bool aligned64 = false;
         precision::Phase phase = precision::Phase::prefill;
         precision::Plan plan_bits = 0;
+        uint64_t weights_generation = 0;
         uintptr_t mp_id = 0;
         uintptr_t wkv_sig = 0;
         bool operator==(const ProbeKey& o) const = default;
     };
-    static thread_local std::vector<std::pair<ProbeKey, bool>> cache;
-    const ProbeKey key{total_reg, kept_reg, cfg.dspark_num_stages, exact_lanes, aligned64,
-                       prec.phase, plan_bits, weight_id(mp_key), wkv_sig};
-    for (const auto& entry : cache) {
-        if (entry.first == key) {
-            return entry.second;
-        }
+    uintptr_t wkv_sig = 0;
+    for (int stage = 0; stage < cfg.dspark_num_stages; ++stage) {
+        const auto id = weight_id(dspark_key(prefix, "mtp." + std::to_string(stage) + ".attn.wkv"));
+        wkv_sig ^= id + 0x9e3779b97f4a7c15ULL + (wkv_sig << 6) + (wkv_sig >> 2);
     }
+    const ProbeKey key{total_reg, kept_reg, cfg.dspark_num_stages, exact_lanes, aligned64,
+                       prec.phase, plan_bits, weights.generation, weight_id(mp_key), wkv_sig};
+    static std::shared_mutex cache_mutex;
+    static std::vector<std::pair<ProbeKey, bool>> cache;
+    const auto find = [&] {
+        return std::find_if(cache.begin(), cache.end(), [&](const auto& entry) { return entry.first == key; });
+    };
+    {
+        const std::shared_lock lock(cache_mutex);
+        if (const auto it = find(); it != cache.end()) return it->second;
+    }
+    const std::unique_lock lock(cache_mutex);
+    if (const auto it = find(); it != cache.end()) return it->second;
+    ++dspark_cohort_tap_preslice_probes;
     struct StreamDrainGuard {
         mx::Stream s;
         ~StreamDrainGuard() noexcept {
@@ -1442,6 +1465,8 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
         uint64_t trellis_nax_rows = trellis::nax_rows_calls;
         uint64_t trellis_nax_prefill = trellis::nax_prefill_calls;
         uint64_t trellis_prefill_int8 = trellis::prefill_int8_calls;
+        uint64_t trellis_nax_prefill_preunpack = trellis::nax_prefill_preunpack_calls;
+        uint64_t trellis_int8_preunpack = trellis::prefill_int8_preunpack_calls;
         std::array<uint64_t, 33> row_exact_calls = row_exact_qmv::calls;
         uint64_t row_exact_paired_four = row_exact_qmv::paired_four_calls;
         uint64_t row_exact_register_tile = row_exact_qmv::register_tile_calls;
@@ -1459,6 +1484,8 @@ inline bool dspark_cohort_tap_preslice_exact_ok(const Weights& weights,
             trellis::nax_rows_calls = trellis_nax_rows;
             trellis::nax_prefill_calls = trellis_nax_prefill;
             trellis::prefill_int8_calls = trellis_prefill_int8;
+            trellis::nax_prefill_preunpack_calls = trellis_nax_prefill_preunpack;
+            trellis::prefill_int8_preunpack_calls = trellis_int8_preunpack;
             row_exact_qmv::calls = row_exact_calls;
             row_exact_qmv::paired_four_calls = row_exact_paired_four;
             row_exact_qmv::register_tile_calls = row_exact_register_tile;
@@ -1809,13 +1836,27 @@ inline bool dspark_block_attention_batch_exact_ok(int g,
         bool causal = false;
         bool operator==(const ProbeKey& o) const = default;
     };
-    static thread_local std::vector<std::pair<ProbeKey, bool>> cache;
     const ProbeKey key{g, num_heads, head_dim, block_len, hist_len, causal};
-    for (const auto& entry : cache) {
-        if (entry.first == key) {
-            return entry.second;
+    static thread_local std::optional<std::pair<ProbeKey, bool>> last;
+    if (last && last->first == key) return last->second;
+    static std::shared_mutex cache_mutex;
+    static std::vector<std::pair<ProbeKey, bool>> cache;
+    const auto find = [&] {
+        return std::find_if(cache.begin(), cache.end(), [&](const auto& entry) { return entry.first == key; });
+    };
+    {
+        const std::shared_lock lock(cache_mutex);
+        if (const auto it = find(); it != cache.end()) {
+            last = *it;
+            return last->second;
         }
     }
+    const std::unique_lock lock(cache_mutex);
+    if (const auto it = find(); it != cache.end()) {
+        last = *it;
+        return last->second;
+    }
+    ++dspark_batch_attn_probes;
     struct StreamDrainGuard {
         mx::Stream s;
         ~StreamDrainGuard() noexcept {
@@ -1930,6 +1971,7 @@ inline bool dspark_block_attention_batch_exact_ok(int g,
         ok = false;
     }
     cache.emplace_back(key, ok);
+    last = cache.back();
     return ok;
 }
 

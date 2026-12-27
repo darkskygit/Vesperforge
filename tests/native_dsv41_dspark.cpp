@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3392,6 +3394,89 @@ void test_dspark_fold_tap_and_cohort_preslice_checks() {
             mx::eval(norm);
             insert_tensor(weights, ap + ".q_norm.weight", std::move(norm));
             exercise(weights, mode);
+        }
+    }
+
+    if (mx::metal::is_nax_available()) {
+        Config wide = Config::production_40();
+        wide.window_size = 56;
+        wide.dspark_ring_size = 64;
+        wide.dspark_num_stages = 3;
+        wide.dspark_target_layer_ids = {1, 2, 3};
+        Weights weights;
+        const auto p0 = pfx + ".mtp.0";
+        add_trellis_proj(weights, p0 + ".main_proj", wide.hidden_size, 3 * wide.hidden_size,
+                         TrellisCode::T3, 912u, 1024);
+        insert_tensor(weights, p0 + ".main_norm.weight", mx::ones({wide.hidden_size}, mx::bfloat16));
+        const auto signs = mx::random::randint(0, 1 << 30, {5, 32}, mx::uint32, mx::random::key(914u));
+        for (int stage = 0; stage < wide.dspark_num_stages; ++stage) {
+            const auto ap = pfx + ".mtp." + std::to_string(stage) + ".attn";
+            add_trellis_proj(weights, ap + ".wkv", wide.head_dim, wide.hidden_size, TrellisCode::T3,
+                             920u + 10u * stage, 1024, &signs);
+            insert_tensor(weights, ap + ".kv_norm.weight", mx::ones({wide.head_dim}, mx::float32));
+        }
+        weights.finalize_trellis();
+        constexpr char preslice_env[] = "VESPERFORGE_DSV41_COHORT_TAP_PRESLICE";
+        EnvGuard guard{preslice_env};
+        for (const int rows : {1024, 2048}) {
+            std::vector<Array> taps, poisoned;
+            for (int tap = 0; tap < 3; ++tap) {
+                taps.push_back(make_bf16_off4({rows, wide.hidden_size}, 930u + tap, 0.3f));
+                auto tail = mx::slice(taps.back(), {rows - 64, 0}, {rows, wide.hidden_size});
+                const float special = tap == 0 ? std::numeric_limits<float>::quiet_NaN()
+                    : tap == 1 ? std::numeric_limits<float>::infinity()
+                               : -std::numeric_limits<float>::infinity();
+                poisoned.push_back(mx::concatenate({
+                    mx::full({rows - 64, wide.hidden_size}, special, mx::bfloat16), tail}, 0));
+            }
+            Session full(wide), sliced(wide), poison(wide), empty(wide);
+            const auto inject = [&](Session& session, const std::vector<Array>& input) {
+                std::vector<Session*> lanes{&session, &empty};
+                inject_dspark_context_kv_cohort(weights, pfx, wide, lanes, input, {0, 0}, {rows, 0}, true);
+            };
+            const uint64_t probes = dspark_cohort_tap_preslice_probes;
+            const uint64_t calls = dspark_cohort_tap_preslice_calls;
+            setenv(preslice_env, "0", 1);
+            inject(full, taps);
+            unsetenv(preslice_env);
+            inject(sliced, taps);
+            inject(poison, poisoned);
+            require(dspark_cohort_tap_preslice_calls == calls + 2 &&
+                    dspark_cohort_tap_preslice_probes == probes,
+                    "aligned wide Trellis must preslice without running an exactness probe");
+            for (int stage = 0; stage < wide.dspark_num_stages; ++stage) {
+                const auto ref = full.dspark_rings[stage].ring_array();
+                assert_exact_bf16(sliced.dspark_rings[stage].ring_array(), ref, "wide Trellis preslice");
+                assert_exact_bf16(poison.dspark_rings[stage].ring_array(), ref, "wide Trellis prefix isolation");
+            }
+        }
+    }
+
+    // Race fresh workers on both types of cache miss.
+    {
+        const auto weights = build_dspark_only_weights(1, 11234u);
+        std::barrier start(4);
+        std::array<uint64_t, 4> attention_probes{}, preslice_probes{};
+        std::array<bool, 4> attention_result{}, preslice_result{};
+        {
+            std::vector<std::jthread> workers;
+            for (size_t worker = 0; worker < attention_probes.size(); ++worker) {
+                workers.emplace_back([&, worker] {
+                    start.arrive_and_wait();
+                    attention_result[worker] = dspark_block_attention_batch_exact_ok(3, 7, 64, 3, 21, true);
+                    preslice_result[worker] = dspark_cohort_tap_preslice_exact_ok(
+                        weights, pfx, cfg, 128, 64, tap_in, false, true);
+                    attention_probes[worker] = dspark_batch_attn_probes;
+                    preslice_probes[worker] = dspark_cohort_tap_preslice_probes;
+                });
+            }
+        }
+        require(std::count(attention_probes.begin(), attention_probes.end(), 1u) == 1 &&
+                std::count(preslice_probes.begin(), preslice_probes.end(), 1u) == 1,
+                "each shared probe cache must run one probe across simultaneous misses");
+        for (size_t worker = 1; worker < attention_result.size(); ++worker) {
+            require(attention_result[worker] == attention_result[0] &&
+                    preslice_result[worker] == preslice_result[0], "workers must share the cached probe result");
         }
     }
 
