@@ -558,6 +558,18 @@ inline constexpr std::array native_mixed_bands{
     NativeMixedBand{256, 1024, 288, 3, 4, true},
     NativeMixedBand{1024, 4096, 288, 3, 4, true},
     NativeMixedBand{4096, 8192, 288, 3, 4, true},
+    NativeMixedBand{256, 1024, 256, 3, 4, false},
+    NativeMixedBand{256, 1024, 256, 3, 4, true},
+    NativeMixedBand{256, 1024, 288, 3, 6, false},
+    NativeMixedBand{1024, 4096, 288, 3, 6, false},
+    NativeMixedBand{4096, 8192, 288, 3, 6, false},
+    NativeMixedBand{256, 1024, 288, 3, 6, true},
+    NativeMixedBand{1024, 4096, 288, 3, 6, true},
+    NativeMixedBand{4096, 8192, 288, 3, 6, true},
+    NativeMixedBand{256, 1024, 256, 3, 6, false},
+    NativeMixedBand{1024, 4096, 256, 3, 6, false},
+    NativeMixedBand{256, 1024, 256, 3, 6, true},
+    NativeMixedBand{256, 1024, 288, 4, 6, false},
 };
 
 inline constexpr std::optional<Plan> measured_native_mixed(int rows, int experts,
