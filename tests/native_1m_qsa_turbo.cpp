@@ -1492,6 +1492,122 @@ static void bench_decode(int blocks, int width, int layers, int rpl) {
                 100 * (after.ms - before.ms) / before.ms, before.peak / 1e6, after.peak / 1e6);
 }
 
+static void check_decode_fast_select_gate() {
+    struct ScopedFastEnv {
+        explicit ScopedFastEnv(const char* val) {
+            ::setenv("VESPERFORGE_QSA_DECODE_SELECT_FAST", val, 1);
+        }
+        ~ScopedFastEnv() { ::unsetenv("VESPERFORGE_QSA_DECODE_SELECT_FAST"); }
+    };
+
+    auto run_pair = [](const mx::array& key_mat, std::span<const int> blocks,
+                       std::span<const int> tails, const std::string& label) {
+        const int rows = static_cast<int>(blocks.size());
+        const int slots = rows == 1 ? 2048 + tails[0] : keys::token_slots;
+        mx::array fast_out(0), stock_out(0);
+        {
+            ScopedFastEnv on("1");
+            auto got = keys::select_tokens(key_mat, blocks, tails, slots);
+            if (!got) throw std::runtime_error(label + ": fast select_tokens declined");
+            fast_out = std::move(*got);
+            mx::eval(fast_out);
+        }
+        {
+            ScopedFastEnv off("0");
+            auto ref = keys::select_tokens(key_mat, blocks, tails, slots);
+            if (!ref) throw std::runtime_error(label + ": stock select_tokens declined");
+            stock_out = std::move(*ref);
+            mx::eval(stock_out);
+        }
+        for (int r = 0; r < rows; ++r) {
+            const int len = 2048 + tails[r];
+            equal_ids(mx::slice(fast_out, {r, 0}, {r + 1, len}),
+                      mx::slice(stock_out, {r, 0}, {r + 1, len}),
+                      label + " row=" + std::to_string(r));
+        }
+    };
+
+    // 1. Explicit high-index tie-breaking on single-TG (in-cap & overflow) and segmented (in-cap & overflow).
+    for (const auto [blocks, ties] : std::array<std::pair<int, int>, 4>{
+             {{2000, 1200}, {10000, 5000}, {150000, 1200}, {150000, 5000}}}) {
+        std::vector<uint32_t> raw(static_cast<size_t>(blocks), 0x3F000000u);
+        for (int i = 0; i < 500; ++i) raw[static_cast<size_t>(i)] = 0x41000000u;
+        const int tie_start = blocks - ties;
+        for (int i = tie_start; i < blocks; ++i) raw[static_cast<size_t>(i)] = 0x40800000u;
+        auto km = mx::array(raw.data(), {1, blocks}, mx::uint32);
+        mx::eval(km);
+        for (int tail = 0; tail < 4; ++tail) {
+            const std::array<int, 1> bvec{blocks}, tvec{tail};
+            run_pair(km, bvec, tvec,
+                     "decode-fast-tie b=" + std::to_string(blocks) + " ties=" + std::to_string(ties) +
+                         " tail=" + std::to_string(tail));
+            ScopedFastEnv on("1");
+            auto got = *keys::select_tokens(km, bvec, tvec, 2048 + tail);
+            mx::eval(got);
+            const auto* ids = got.data<int32_t>();
+            for (int i = 0; i < 500; ++i) {
+                for (int c = 0; c < 4; ++c) {
+                    if (ids[i * 4 + c] != i * 4 + c) {
+                        throw std::runtime_error("decode-fast-tie: strict prefix mismatch");
+                    }
+                }
+            }
+            for (int i = 0; i < 12; ++i) {
+                const int blk = blocks - 12 + i;
+                for (int c = 0; c < 4; ++c) {
+                    if (ids[(500 + i) * 4 + c] != blk * 4 + c) {
+                        throw std::runtime_error("decode-fast-tie: high-index tie mismatch");
+                    }
+                }
+            }
+            for (int t = 0; t < tail; ++t) {
+                if (ids[2048 + t] != blocks * 4 + t) {
+                    throw std::runtime_error("decode-fast-tie: tail token mismatch");
+                }
+            }
+        }
+        mx::clear_cache();
+    }
+
+    // 2. Boundary block counts across single-TG and segmented regimes + ENV=0 parity.
+    for (int blocks : {513, 32768, 32769, 65536, 131072, 131073, 262144}) {
+        for (int rows : {1, 2, 4}) {
+            auto score = mx::sum(
+                mx::maximum(mx::random::normal({rows, 4, blocks}, mx::float32, 0.0f, 1.0f,
+                                               mx::random::key(33000u + blocks + rows)),
+                            mx::array(0.0f)),
+                1);
+            auto km = mx::view(score, mx::uint32);
+            mx::eval(km);
+            std::vector<int> bvec(rows, blocks);
+            std::vector<int> tvec(rows);
+            for (int r = 0; r < rows; ++r) tvec[r] = (blocks + r) % 4;
+            run_pair(km, bvec, tvec,
+                     "decode-fast-boundary b=" + std::to_string(blocks) + " r=" + std::to_string(rows));
+        }
+        mx::clear_cache();
+    }
+
+    // 3. +4B misaligned input slice (single-TG and segmented).
+    for (const auto [blocks, rows] : std::array<std::pair<int, int>, 4>{
+             {{513, 1}, {50000, 4}, {262144, 1}, {262144, 2}}}) {
+        auto padded = mx::view(
+            mx::sum(mx::maximum(mx::random::normal({rows, 4, blocks + 1}, mx::float32, 0.0f, 1.0f,
+                                                   mx::random::key(44000u + blocks + rows)),
+                                mx::array(0.0f)),
+                    1),
+            mx::uint32);
+        mx::eval(padded);
+        auto unaligned = mx::slice(padded, {0, 1}, {rows, blocks + 1});
+        std::vector<int> bvec(rows, blocks);
+        std::vector<int> tvec(rows, 3);
+        run_pair(unaligned, bvec, tvec,
+                 "decode-fast-align+4B b=" + std::to_string(blocks) + " r=" + std::to_string(rows));
+        mx::clear_cache();
+    }
+    std::puts("PASS: decode_fast_select_gate (single-TG, segmented, in-cap/overflow ties, tails=0..3, +4B align, ENV=0): 0 ULP");
+}
+
 int main(int argc, char** argv) {
     bool parity = argc == 1, bench = false, bench_sweep = false, prefill = false, standalone = false;
     bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
@@ -1545,6 +1661,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("decode parity: %d token lists bit-identical\n", parity_cases);
+            check_decode_fast_select_gate();
         }
         if (bench || bench_sweep || growth) {
             keys::prewarm();

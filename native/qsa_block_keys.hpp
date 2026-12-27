@@ -478,6 +478,1165 @@ inline Array make_select_counts(std::span<const int> blocks, std::span<const int
     return Array(meta.data(), {2 + 2 * rows}, mx::int32);
 }
 
+// VESPERFORGE_QSA_DECODE_SELECT_FAST=0 selects the stock decode selector control.
+inline bool decode_select_fast_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_DECODE_SELECT_FAST");
+    return !flag || std::string_view(flag) != "0";
+}
+
+inline constexpr int decode_fast_single_tg_max_blocks = 131072;
+inline constexpr int decode_fast_tg_cap = 3072;
+inline constexpr int decode_fast_seg_cap = 3584;
+inline constexpr int decode_fast_seg_bin_cap = 3072;
+
+inline Array make_fast_select_counts(std::span<const int> blocks, std::span<const int> tails, int slots) {
+    const int rows = static_cast<int>(blocks.size());
+    std::vector<int32_t> meta(static_cast<size_t>(1 + 2 * rows), 0);
+    meta[0] = slots;
+    for (int r = 0; r < rows; ++r) {
+        meta[1 + 2 * r] = blocks[r];
+        meta[2 + 2 * r] = tails[r];
+    }
+    return Array(meta.data(), {1 + 2 * rows}, mx::int32);
+}
+
+inline constexpr auto decode_fast_helpers = R"metal(
+inline uint4 qsa_load_keys4(const device uint* hs, uint off, uint n) {
+    if (off + 3u < n) {
+        return uint4(*reinterpret_cast<const device packed_uint4*>(hs + off));
+    }
+    uint4 kv(0u);
+    for (uint j = 0u; j < 4u && off + j < n; ++j) {
+        kv[j] = hs[off + j];
+    }
+    return kv;
+}
+)metal";
+
+// Single-TG vectorized 11-bit radix + Pass-2 TG SRAM capture selector (TG = 1024).
+// Uses zero intermediate device buffers; when the cutoff 11-bit bin exceeds CAP_TG,
+// falls back in-kernel to a 3-pass vectorized radix select with ascending block_id emit.
+inline constexpr auto decode_select_fast_tg_source = R"metal(
+    constexpr uint TG = 1024u;
+    constexpr uint K = 512u;
+    constexpr uint R = 4u;
+    constexpr uint BINS11 = 2048u;
+    constexpr uint BINS10 = 1024u;
+    constexpr uint CAP_TG = 3072u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint stride = uint(block_keys_shape[1]);
+    const uint slots = uint(counts[0]);
+    const uint n = uint(counts[1u + 2u * row]);
+    const uint tail = uint(counts[2u + 2u * row]);
+    const device uint* hs = block_keys + size_t(row) * stride;
+    device int* out = tokens + size_t(row) * slots;
+
+    struct CapturedTG {
+        uint strict_ids[K];
+        uint cand_keys[CAP_TG];
+        uint cand_ids[CAP_TG];
+    };
+    union ScratchTG {
+        atomic_uint hist[2][BINS11];
+        CapturedTG cap;
+    };
+    static_assert(sizeof(ScratchTG) + sizeof(uint) * (256u + 44u) <= 32u * 1024u,
+                  "QSA decode TG capture exceeds 32 KiB threadgroup budget");
+    threadgroup ScratchTG scratch;
+    threadgroup atomic_uint sub_hist[256];
+    threadgroup uint sg_sum[32];
+    threadgroup uint sg_total;
+    threadgroup uint tg_cut;
+    threadgroup uint tg_strict_above;
+    threadgroup uint tg_bin_count;
+    threadgroup atomic_uint strict_cnt;
+    threadgroup atomic_uint cand_cnt;
+
+    const auto tg_scan = [&](uint v, thread uint& total_out) -> uint {
+        const uint p = simd_prefix_exclusive_sum(v);
+        const uint s = simd_sum(v);
+        if (lane == 0u) sg_sum[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint sv = sg_sum[lane];
+            const uint sp = simd_prefix_exclusive_sum(sv);
+            sg_sum[lane] = sp;
+            const uint st = simd_sum(sv);
+            if (lane == 0u) sg_total = st;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rank = sg_sum[sg] + p;
+        total_out = sg_total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return rank;
+    };
+
+    const auto load_bin = [&](uint b) -> uint {
+        return atomic_load_explicit(&scratch.hist[0][b], memory_order_relaxed) +
+               atomic_load_explicit(&scratch.hist[1][b], memory_order_relaxed);
+    };
+
+    const uint shard = sg & 1u;
+
+    // Pass 1: 11-bit top histogram (bits [31:21]).
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint bin = (off + j < n) ? (kv[j] >> 21u) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Descending prefix sum over 2048 bins to locate hi_cut.
+    const uint r0 = 2047u - 2u * tid;
+    const uint r1 = 2046u - 2u * tid;
+    const uint c0 = load_bin(r0);
+    const uint c1 = load_bin(r1);
+    uint dummy_total = 0u;
+    const uint before0 = tg_scan(c0 + c1, dummy_total);
+    if (before0 < K && K <= before0 + c0) {
+        tg_cut = r0;
+        tg_strict_above = before0;
+        tg_bin_count = c0;
+    } else if (before0 + c0 < K && K <= before0 + c0 + c1) {
+        tg_cut = r1;
+        tg_strict_above = before0 + c0;
+        tg_bin_count = c1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hi_cut = tg_cut;
+    const uint strict_above = tg_strict_above;
+    const uint bin_count = tg_bin_count;
+    const uint need = K - strict_above;
+
+    if (bin_count <= CAP_TG) {
+        // Pass 2: capture strict winners and cutoff-bin candidates into TG SRAM.
+        if (tid == 0u) {
+            atomic_store_explicit(&strict_cnt, 0u, memory_order_relaxed);
+            atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const auto reserve = [&](threadgroup atomic_uint* counter, uint count) -> uint {
+            const uint rank = simd_prefix_exclusive_sum(count);
+            const uint total = simd_sum(count);
+            uint base_slot = 0u;
+            if (lane == 0u && total > 0u) {
+                base_slot = atomic_fetch_add_explicit(counter, total, memory_order_relaxed);
+            }
+            return simd_broadcast_first(base_slot) + rank;
+        };
+        for (uint base = 0u; base < n; base += 4u * TG) {
+            const uint off = base + 4u * tid;
+            const uint4 kv = qsa_load_keys4(hs, off, n);
+            uint s_mask = 0u, c_mask = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (off + j < n) {
+                    const uint hi = kv[j] >> 21u;
+                    s_mask |= uint(hi > hi_cut) << j;
+                    c_mask |= uint(hi == hi_cut) << j;
+                }
+            }
+            uint s_slot = reserve(&strict_cnt, popcount(s_mask));
+            uint c_slot = reserve(&cand_cnt, popcount(c_mask));
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((s_mask & (1u << j)) != 0u) {
+                    scratch.cap.strict_ids[s_slot++] = off + j;
+                } else if ((c_mask & (1u << j)) != 0u) {
+                    scratch.cap.cand_keys[c_slot] = kv[j];
+                    scratch.cap.cand_ids[c_slot++] = off + j;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Select top `need` from cutoff-bin candidates using in-SRAM 3-subpass radix (5+8+8 bits).
+        if (need == bin_count) {
+            for (uint i = tid; i < need; i += TG) {
+                scratch.cap.strict_ids[strict_above + i] = scratch.cap.cand_ids[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            // Sub-pass 1: bits [20:16] (32 bins).
+            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
+                                          memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const uint r = 31u - lane;
+                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
+                const uint bef = simd_prefix_exclusive_sum(c);
+                if (bef < need && need <= bef + c) {
+                    tg_cut = r;
+                    tg_strict_above = need - bef;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sub_prefix = (hi_cut << 5u) | tg_cut;
+            uint sub_rem = tg_strict_above;
+
+            // Sub-pass 2: bits [15:8] (256 bins).
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 16u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[(key >> 8u) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_strict_above = sub_rem - acc;
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sub_prefix = (sub_prefix << 8u) | tg_cut;
+            sub_rem = tg_strict_above;
+
+            // Sub-pass 3: bits [7:0] (256 bins).
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 8u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[key & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_strict_above = sub_rem - acc;
+                            tg_bin_count = cnts[j];
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint thresh = (sub_prefix << 8u) | tg_cut;
+            const uint tie_rem = tg_strict_above;
+            const uint tie_cnt = tg_bin_count;
+            if (tid == 0u) {
+                atomic_store_explicit(&strict_cnt, strict_above, memory_order_relaxed);
+                atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tie_cnt == tie_rem) {
+                for (uint base = 0u; base < bin_count; base += TG) {
+                    const uint i = base + tid;
+                    const bool hit = (i < bin_count) && (scratch.cap.cand_keys[i] >= thresh);
+                    const uint slot = reserve(&strict_cnt, uint(hit));
+                    if (hit) scratch.cap.strict_ids[slot] = scratch.cap.cand_ids[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                uint my_k[3], my_id[3];
+                uint my_n = 0u;
+                for (uint m = 0u; m < 3u; ++m) {
+                    const uint i = m * TG + tid;
+                    if (i < bin_count) {
+                        my_k[m] = scratch.cap.cand_keys[i];
+                        my_id[m] = scratch.cap.cand_ids[i];
+                        ++my_n;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint m = 0u; m < 3u; ++m) {
+                    const bool gt = (m < my_n) && (my_k[m] > thresh);
+                    const bool eq = (m < my_n) && (my_k[m] == thresh);
+                    const uint s_slot = reserve(&strict_cnt, uint(gt));
+                    const uint t_slot = reserve(&cand_cnt, uint(eq));
+                    if (gt) scratch.cap.strict_ids[s_slot] = my_id[m];
+                    if (eq) scratch.cap.cand_keys[t_slot] = my_id[m];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint width = 2u; width / 2u < tie_cnt; width *= 2u) {
+                    for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                        const uint pairs = ((tie_cnt + width - 1u) / width) * (width / 2u);
+                        for (uint t = tid; t < pairs; t += TG) {
+                            const uint i = 2u * t - (t & (gap - 1u));
+                            const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                            if (j >= tie_cnt) continue;
+                            const uint a = scratch.cap.cand_keys[i], b = scratch.cap.cand_keys[j];
+                            scratch.cap.cand_keys[i] = max(a, b);
+                            scratch.cap.cand_keys[j] = min(a, b);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                const uint dst0 = K - tie_rem;
+                for (uint i = tid; i < tie_rem; i += TG) {
+                    scratch.cap.strict_ids[dst0 + i] = scratch.cap.cand_keys[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // Sort the 512 winning block_ids ascending.
+        if (tid < K) {
+            uint val = scratch.cap.strict_ids[tid];
+            for (uint width = 2u; width <= 32u; width *= 2u) {
+                for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+            }
+            scratch.cap.strict_ids[tid] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint width = 64u; width <= K; width *= 2u) {
+            for (uint gap = width / 2u; gap >= 32u; gap /= 2u) {
+                if (tid < K / 2u) {
+                    const uint i = 2u * tid - (tid & (gap - 1u));
+                    const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint a = scratch.cap.strict_ids[i], b = scratch.cap.strict_ids[j];
+                    scratch.cap.strict_ids[i] = min(a, b);
+                    scratch.cap.strict_ids[j] = max(a, b);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < K) {
+                uint val = scratch.cap.strict_ids[tid];
+                for (uint gap = 16u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ gap;
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+                if (width == K) {
+                    for (uint r = 0u; r < R; ++r) {
+                        out[tid * R + r] = int(val * R + r);
+                    }
+                } else {
+                    scratch.cap.strict_ids[tid] = val;
+                }
+            }
+            if (width < K) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (tid < tail) {
+            out[K * R + tid] = int(n * R + tid);
+        }
+        return;
+    }
+
+    // Overflow fallback: finish remaining 21 bits in 2 vectorized radix passes (11 + 10 bits).
+    uint prefix = hi_cut;
+    uint rem = need;
+
+    // Pass 2: bits [20:10] (11 bits, 2048 bins).
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint p2_c0 = load_bin(r0);
+        const uint p2_c1 = load_bin(r1);
+        const uint p2_bef = tg_scan(p2_c0 + p2_c1, dummy_total);
+        if (p2_bef < rem && rem <= p2_bef + p2_c0) {
+            tg_cut = r0;
+            tg_strict_above = rem - p2_bef;
+        } else if (p2_bef + p2_c0 < rem && rem <= p2_bef + p2_c0 + p2_c1) {
+            tg_cut = r1;
+            tg_strict_above = rem - (p2_bef + p2_c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 11u) | tg_cut;
+        rem = tg_strict_above;
+    }
+
+    // Pass 3: bits [9:0] (10 bits, 1024 bins).
+    atomic_store_explicit(&scratch.hist[0][tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&scratch.hist[1][tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 10u) == prefix) ? (key & 0x3FFu) : BINS10;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS10 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint r = 1023u - tid;
+        const uint c = load_bin(r);
+        const uint bef = tg_scan(c, dummy_total);
+        if (bef < rem && rem <= bef + c) {
+            tg_cut = r;
+            tg_strict_above = rem - bef;
+            tg_bin_count = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = (prefix << 10u) | tg_cut;
+    const uint skip = tg_bin_count - tg_strict_above;
+
+    // Ascending emit pass with exact high-index tie breaking.
+    uint tie_carry = 0u;
+    uint hit_carry = 0u;
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        uint tie_base = 0u;
+        if (skip != 0u) {
+            uint my_ties = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (off + j < n && kv[j] == threshold) ++my_ties;
+            }
+            uint chunk_ties = 0u;
+            tie_base = tie_carry + tg_scan(my_ties, chunk_ties);
+            tie_carry += chunk_ties;
+        }
+        uint hit_mask = 0u;
+        uint my_hits = 0u;
+        uint t_idx = tie_base;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (off + j < n) {
+                const uint key = kv[j];
+                const bool is_tie = (key == threshold);
+                const bool hit = (key > threshold) || (is_tie && (skip == 0u || t_idx >= skip));
+                if (is_tie) ++t_idx;
+                if (hit) {
+                    hit_mask |= (1u << j);
+                    ++my_hits;
+                }
+            }
+        }
+        uint chunk_hits = 0u;
+        uint rank = hit_carry + tg_scan(my_hits, chunk_hits);
+        hit_carry += chunk_hits;
+        if (hit_mask != 0u) {
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((hit_mask & (1u << j)) != 0u) {
+                    const uint blk = off + j;
+                    for (uint r = 0u; r < R; ++r) {
+                        out[rank * R + r] = int(blk * R + r);
+                    }
+                    ++rank;
+                }
+            }
+        }
+    }
+    if (tid < tail) {
+        out[K * R + tid] = int(n * R + tid);
+    }
+)metal";
+
+// Narrow-batch long-context segmented capture (Stage 1): per-segment 11-bit histogram.
+inline constexpr auto decode_seg_hist_source = R"metal(
+    constexpr uint TG = 512u;
+    constexpr uint BINS11 = 2048u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint seg = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint stride = uint(block_keys_shape[1]);
+    const uint n = uint(counts[1u + 2u * row]);
+    const uint seg_len = (((n + NUM_SEGS - 1u) / NUM_SEGS) + 3u) & ~3u;
+    const uint seg_start = min(seg * seg_len, n);
+    const uint seg_end = min(seg_start + seg_len, n);
+    const device uint* hs = block_keys + size_t(row) * stride + seg_start;
+    const uint seg_n = seg_end - seg_start;
+    device ushort* ph_out = part_hist + (size_t(row) * NUM_SEGS + seg) * BINS11;
+
+    threadgroup atomic_uint hist[2][BINS11];
+    static_assert(sizeof(hist) <= 32u * 1024u, "seg hist exceeds 32 KiB");
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint shard = sg & 1u;
+    for (uint base = 0u; base < seg_n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, seg_n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint bin = (off + j < seg_n) ? (kv[j] >> 21u) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < BINS11; b += TG) {
+        const uint total = atomic_load_explicit(&hist[0][b], memory_order_relaxed) +
+                           atomic_load_explicit(&hist[1][b], memory_order_relaxed);
+        ph_out[b] = ushort(total);
+    }
+)metal";
+
+// Narrow-batch long-context segmented capture (Stage 2): reduce part_hist, early-exit empty segments,
+// and write disjoint per-segment (key << 32 | block_id) into captured[row, 4096].
+inline constexpr auto decode_seg_capture_source = R"metal(
+    constexpr uint TG = 512u;
+    constexpr uint K = 512u;
+    constexpr uint BINS11 = 2048u;
+    constexpr uint CAP_SEG = 3584u;
+    constexpr uint CAP_SEG_BIN = 3072u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint seg = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint stride = uint(block_keys_shape[1]);
+    const uint n = uint(counts[1u + 2u * row]);
+    const device ushort* ph_row = part_hist + size_t(row) * NUM_SEGS * BINS11;
+
+    threadgroup uint sg_sum[16];
+    threadgroup uint sg_total;
+    threadgroup uint tg_hi_cut;
+    threadgroup uint tg_strict_above;
+    threadgroup uint tg_bin_count;
+    threadgroup uint tg_my_cand;
+    threadgroup uint tg_pre_cand;
+    threadgroup atomic_uint local_strict;
+    threadgroup atomic_uint local_cand;
+
+    const auto tg_scan = [&](uint v, thread uint& total_out) -> uint {
+        const uint p = simd_prefix_exclusive_sum(v);
+        const uint s = simd_sum(v);
+        if (lane == 0u) sg_sum[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint sv = lane < 16u ? sg_sum[lane] : 0u;
+            const uint sp = simd_prefix_exclusive_sum(sv);
+            if (lane < 16u) sg_sum[lane] = sp;
+            const uint st = simd_sum(sv);
+            if (lane == 0u) sg_total = st;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rank = sg_sum[sg] + p;
+        total_out = sg_total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return rank;
+    };
+
+    const uint b_lo = 2044u - 4u * tid;
+    uint4 tot(0u), my_v(0u), pre_v(0u);
+    for (uint s = 0u; s < NUM_SEGS; ++s) {
+        const ushort4 v = ushort4(*reinterpret_cast<const device packed_ushort4*>(
+            ph_row + size_t(s) * BINS11 + b_lo));
+        const uint4 uv = uint4(v);
+        tot += uv;
+        if (s == seg) my_v = uv;
+        if (s < seg) pre_v += uv;
+    }
+
+    uint dummy_total = 0u;
+    const uint before0 = tg_scan(tot[3] + tot[2] + tot[1] + tot[0], dummy_total);
+    uint acc = before0;
+    for (int j = 3; j >= 0; --j) {
+        const uint c = tot[j];
+        if (acc < K && K <= acc + c) {
+            tg_hi_cut = b_lo + uint(j);
+            tg_strict_above = acc;
+            tg_bin_count = c;
+            tg_my_cand = my_v[j];
+            tg_pre_cand = pre_v[j];
+        }
+        acc += c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint hi_cut = tg_hi_cut;
+    const uint strict_above = tg_strict_above;
+    const uint bin_count = tg_bin_count;
+    if (seg == 0u && tid == 0u) {
+        device uint* meta = seg_meta + size_t(row) * 8u;
+        meta[0] = hi_cut;
+        meta[1] = strict_above;
+        meta[2] = bin_count;
+        meta[3] = strict_above + bin_count;
+    }
+    if (bin_count > CAP_SEG_BIN) {
+        return;
+    }
+
+    uint my_s = 0u, pre_s = 0u;
+    for (uint j = 0u; j < 4u; ++j) {
+        if (b_lo + j > hi_cut) {
+            my_s += my_v[j];
+            pre_s += pre_v[j];
+        }
+    }
+    uint total_my_s = 0u, total_pre_s = 0u;
+    (void)tg_scan(my_s, total_my_s);
+    (void)tg_scan(pre_s, total_pre_s);
+
+    // Segments with zero qualifying blocks exit without touching block_keys.
+    if (total_my_s + tg_my_cand == 0u) {
+        return;
+    }
+
+    if (tid == 0u) {
+        atomic_store_explicit(&local_strict, 0u, memory_order_relaxed);
+        atomic_store_explicit(&local_cand, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const auto reserve = [&](threadgroup atomic_uint* counter, uint count) -> uint {
+        const uint rank = simd_prefix_exclusive_sum(count);
+        const uint total = simd_sum(count);
+        uint base_slot = 0u;
+        if (lane == 0u && total > 0u) {
+            base_slot = atomic_fetch_add_explicit(counter, total, memory_order_relaxed);
+        }
+        return simd_broadcast_first(base_slot) + rank;
+    };
+
+    const uint seg_len = (((n + NUM_SEGS - 1u) / NUM_SEGS) + 3u) & ~3u;
+    const uint seg_start = min(seg * seg_len, n);
+    const uint seg_end = min(seg_start + seg_len, n);
+    const uint seg_n = seg_end - seg_start;
+    const device uint* hs = block_keys + size_t(row) * stride + seg_start;
+    device ulong* cap_row = captured + size_t(row) * CAP_SEG;
+    const uint strict_base = total_pre_s;
+    const uint cand_base = strict_above + tg_pre_cand;
+
+    for (uint base = 0u; base < seg_n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, seg_n);
+        uint s_mask = 0u, c_mask = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (off + j < seg_n) {
+                const uint hi = kv[j] >> 21u;
+                s_mask |= uint(hi > hi_cut) << j;
+                c_mask |= uint(hi == hi_cut) << j;
+            }
+        }
+        uint s_slot = reserve(&local_strict, popcount(s_mask));
+        uint c_slot = reserve(&local_cand, popcount(c_mask));
+        for (uint j = 0u; j < 4u; ++j) {
+            if ((s_mask & (1u << j)) != 0u) {
+                cap_row[strict_base + s_slot++] = (ulong(kv[j]) << 32) | ulong(seg_start + off + j);
+            } else if ((c_mask & (1u << j)) != 0u) {
+                cap_row[cand_base + c_slot++] = (ulong(kv[j]) << 32) | ulong(seg_start + off + j);
+            }
+        }
+    }
+)metal";
+
+// Narrow-batch long-context segmented capture (Stage 3): finish exact low-21-bit selection
+// in TG SRAM and emit 2048 + tail token ids; on overflow, run 3-pass vectorized fallback.
+inline constexpr auto decode_seg_finish_source = R"metal(
+    constexpr uint TG = 1024u;
+    constexpr uint K = 512u;
+    constexpr uint R = 4u;
+    constexpr uint BINS11 = 2048u;
+    constexpr uint BINS10 = 1024u;
+    constexpr uint CAP_SEG = 3584u;
+    constexpr uint CAP_SEG_BIN = 3072u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint stride = uint(block_keys_shape[1]);
+    const uint slots = uint(counts[0]);
+    const uint n = uint(counts[1u + 2u * row]);
+    const uint tail = uint(counts[2u + 2u * row]);
+    const device uint* hs = block_keys + size_t(row) * stride;
+    const device ulong* cap_row = captured + size_t(row) * CAP_SEG;
+    const device uint* meta = seg_meta + size_t(row) * 8u;
+    device int* out = tokens + size_t(row) * slots;
+
+    struct CapturedSeg {
+        uint strict_ids[K];
+        uint cand_keys[CAP_SEG_BIN];
+        uint cand_ids[CAP_SEG_BIN];
+    };
+    union ScratchSeg {
+        atomic_uint hist[2][BINS11];
+        CapturedSeg cap;
+    };
+    static_assert(sizeof(ScratchSeg) + sizeof(uint) * (256u + 44u) <= 32u * 1024u,
+                  "QSA decode seg finish exceeds 32 KiB threadgroup budget");
+    threadgroup ScratchSeg scratch;
+    threadgroup atomic_uint sub_hist[256];
+    threadgroup uint sg_sum[32];
+    threadgroup uint sg_total;
+    threadgroup uint tg_cut;
+    threadgroup uint tg_rem;
+    threadgroup uint tg_cnt;
+    threadgroup atomic_uint strict_cnt;
+    threadgroup atomic_uint tie_wr_cnt;
+
+    const uint hi_cut = meta[0];
+    const uint strict_above = meta[1];
+    const uint bin_count = meta[2];
+    const uint need = K - strict_above;
+
+    if (bin_count <= CAP_SEG_BIN) {
+        if (tid < strict_above) {
+            scratch.cap.strict_ids[tid] = uint(cap_row[tid]);
+        }
+        for (uint i = tid; i < bin_count; i += TG) {
+            const ulong v = cap_row[strict_above + i];
+            scratch.cap.cand_keys[i] = uint(v >> 32);
+            scratch.cap.cand_ids[i] = uint(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (need == bin_count) {
+            for (uint i = tid; i < need; i += TG) {
+                scratch.cap.strict_ids[strict_above + i] = scratch.cap.cand_ids[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            const auto reserve = [&](threadgroup atomic_uint* counter, uint count) -> uint {
+                const uint rank = simd_prefix_exclusive_sum(count);
+                const uint total = simd_sum(count);
+                uint base_slot = 0u;
+                if (lane == 0u && total > 0u) {
+                    base_slot = atomic_fetch_add_explicit(counter, total, memory_order_relaxed);
+                }
+                return simd_broadcast_first(base_slot) + rank;
+            };
+            if (tid < 32u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                atomic_fetch_add_explicit(&sub_hist[(scratch.cap.cand_keys[i] >> 16u) & 31u], 1u,
+                                          memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const uint r = 31u - lane;
+                const uint c = atomic_load_explicit(&sub_hist[r], memory_order_relaxed);
+                const uint bef = simd_prefix_exclusive_sum(c);
+                if (bef < need && need <= bef + c) {
+                    tg_cut = r;
+                    tg_rem = need - bef;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sub_prefix = (hi_cut << 5u) | tg_cut;
+            uint sub_rem = tg_rem;
+
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 16u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[(key >> 8u) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_rem = sub_rem - acc;
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sub_prefix = (sub_prefix << 8u) | tg_cut;
+            sub_rem = tg_rem;
+
+            if (tid < 256u) atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < bin_count; i += TG) {
+                const uint key = scratch.cap.cand_keys[i];
+                if ((key >> 8u) == sub_prefix) {
+                    atomic_fetch_add_explicit(&sub_hist[key & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint cnts[8];
+                uint owned = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    cnts[j] = atomic_load_explicit(&sub_hist[255u - 8u * lane - j], memory_order_relaxed);
+                    owned += cnts[j];
+                }
+                const uint above = simd_prefix_exclusive_sum(owned);
+                if (above < sub_rem && sub_rem <= above + owned) {
+                    uint acc = above;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if (acc + cnts[j] >= sub_rem) {
+                            tg_cut = 255u - 8u * lane - j;
+                            tg_rem = sub_rem - acc;
+                            tg_cnt = cnts[j];
+                            break;
+                        }
+                        acc += cnts[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint thresh = (sub_prefix << 8u) | tg_cut;
+            const uint tie_rem = tg_rem;
+            const uint tie_cnt = tg_cnt;
+            if (tid == 0u) {
+                atomic_store_explicit(&strict_cnt, strict_above, memory_order_relaxed);
+                atomic_store_explicit(&tie_wr_cnt, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tie_cnt == tie_rem) {
+                for (uint base = 0u; base < bin_count; base += TG) {
+                    const uint i = base + tid;
+                    const bool hit = (i < bin_count) && (scratch.cap.cand_keys[i] >= thresh);
+                    const uint slot = reserve(&strict_cnt, uint(hit));
+                    if (hit) scratch.cap.strict_ids[slot] = scratch.cap.cand_ids[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                uint my_k[3], my_id[3];
+                uint my_n = 0u;
+                for (uint m = 0u; m < 3u; ++m) {
+                    const uint i = m * TG + tid;
+                    if (i < bin_count) {
+                        my_k[m] = scratch.cap.cand_keys[i];
+                        my_id[m] = scratch.cap.cand_ids[i];
+                        ++my_n;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint m = 0u; m < 3u; ++m) {
+                    const bool gt = (m < my_n) && (my_k[m] > thresh);
+                    const bool eq = (m < my_n) && (my_k[m] == thresh);
+                    const uint s_slot = reserve(&strict_cnt, uint(gt));
+                    const uint t_slot = reserve(&tie_wr_cnt, uint(eq));
+                    if (gt) scratch.cap.strict_ids[s_slot] = my_id[m];
+                    if (eq) scratch.cap.cand_keys[t_slot] = my_id[m];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint width = 2u; width / 2u < tie_cnt; width *= 2u) {
+                    for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                        const uint pairs = ((tie_cnt + width - 1u) / width) * (width / 2u);
+                        for (uint t = tid; t < pairs; t += TG) {
+                            const uint i = 2u * t - (t & (gap - 1u));
+                            const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                            if (j >= tie_cnt) continue;
+                            const uint a = scratch.cap.cand_keys[i], b = scratch.cap.cand_keys[j];
+                            scratch.cap.cand_keys[i] = max(a, b);
+                            scratch.cap.cand_keys[j] = min(a, b);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                const uint dst0 = K - tie_rem;
+                for (uint i = tid; i < tie_rem; i += TG) {
+                    scratch.cap.strict_ids[dst0 + i] = scratch.cap.cand_keys[i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (tid < K) {
+            uint val = scratch.cap.strict_ids[tid];
+            for (uint width = 2u; width <= 32u; width *= 2u) {
+                for (uint gap = width / 2u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+            }
+            scratch.cap.strict_ids[tid] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint width = 64u; width <= K; width *= 2u) {
+            for (uint gap = width / 2u; gap >= 32u; gap /= 2u) {
+                if (tid < K / 2u) {
+                    const uint i = 2u * tid - (tid & (gap - 1u));
+                    const uint j = i ^ (gap == width / 2u ? width - 1u : gap);
+                    const uint a = scratch.cap.strict_ids[i], b = scratch.cap.strict_ids[j];
+                    scratch.cap.strict_ids[i] = min(a, b);
+                    scratch.cap.strict_ids[j] = max(a, b);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < K) {
+                uint val = scratch.cap.strict_ids[tid];
+                for (uint gap = 16u; gap > 0u; gap /= 2u) {
+                    const uint partner = lane ^ gap;
+                    const uint other = simd_shuffle(val, partner);
+                    val = (lane < partner) ? min(val, other) : max(val, other);
+                }
+                if (width == K) {
+                    for (uint r = 0u; r < R; ++r) {
+                        out[tid * R + r] = int(val * R + r);
+                    }
+                } else {
+                    scratch.cap.strict_ids[tid] = val;
+                }
+            }
+            if (width < K) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (tid < tail) {
+            out[K * R + tid] = int(n * R + tid);
+        }
+        return;
+    }
+
+    // Overflow fallback: finish remaining 21 bits in 2 vectorized radix passes (11 + 10 bits).
+    const auto tg_scan = [&](uint v, thread uint& total_out) -> uint {
+        const uint p = simd_prefix_exclusive_sum(v);
+        const uint s = simd_sum(v);
+        if (lane == 0u) sg_sum[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint sv = sg_sum[lane];
+            const uint sp = simd_prefix_exclusive_sum(sv);
+            sg_sum[lane] = sp;
+            const uint st = simd_sum(sv);
+            if (lane == 0u) sg_total = st;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rank = sg_sum[sg] + p;
+        total_out = sg_total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return rank;
+    };
+    const auto load_bin = [&](uint b) -> uint {
+        return atomic_load_explicit(&scratch.hist[0][b], memory_order_relaxed) +
+               atomic_load_explicit(&scratch.hist[1][b], memory_order_relaxed);
+    };
+    const uint shard = sg & 1u;
+    const uint r0 = 2047u - 2u * tid;
+    const uint r1 = 2046u - 2u * tid;
+    uint dummy_total = 0u;
+    uint prefix = hi_cut;
+    uint rem = need;
+
+    for (uint b = tid; b < BINS11; b += TG) {
+        atomic_store_explicit(&scratch.hist[0][b], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch.hist[1][b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 21u) == prefix) ? ((key >> 10u) & 0x7FFu) : BINS11;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS11 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint c0 = load_bin(r0);
+        const uint c1 = load_bin(r1);
+        const uint bef = tg_scan(c0 + c1, dummy_total);
+        if (bef < rem && rem <= bef + c0) {
+            tg_cut = r0;
+            tg_rem = rem - bef;
+        } else if (bef + c0 < rem && rem <= bef + c0 + c1) {
+            tg_cut = r1;
+            tg_rem = rem - (bef + c0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 11u) | tg_cut;
+        rem = tg_rem;
+    }
+
+    atomic_store_explicit(&scratch.hist[0][tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&scratch.hist[1][tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint key = kv[j];
+            const uint bin = (off + j < n && (key >> 10u) == prefix) ? (key & 0x3FFu) : BINS10;
+            const bool uni = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < BINS10 && (!uni || lane == 0u)) {
+                atomic_fetch_add_explicit(&scratch.hist[shard][bin], uni ? 32u : 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint r = 1023u - tid;
+        const uint c = load_bin(r);
+        const uint bef = tg_scan(c, dummy_total);
+        if (bef < rem && rem <= bef + c) {
+            tg_cut = r;
+            tg_rem = rem - bef;
+            tg_cnt = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = (prefix << 10u) | tg_cut;
+    const uint skip = tg_cnt - tg_rem;
+
+    uint tie_carry = 0u;
+    uint hit_carry = 0u;
+    for (uint base = 0u; base < n; base += 4u * TG) {
+        const uint off = base + 4u * tid;
+        const uint4 kv = qsa_load_keys4(hs, off, n);
+        uint tie_base = 0u;
+        if (skip != 0u) {
+            uint my_ties = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                if (off + j < n && kv[j] == threshold) ++my_ties;
+            }
+            uint chunk_ties = 0u;
+            tie_base = tie_carry + tg_scan(my_ties, chunk_ties);
+            tie_carry += chunk_ties;
+        }
+        uint hit_mask = 0u;
+        uint my_hits = 0u;
+        uint t_idx = tie_base;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (off + j < n) {
+                const uint key = kv[j];
+                const bool is_tie = (key == threshold);
+                const bool hit = (key > threshold) || (is_tie && (skip == 0u || t_idx >= skip));
+                if (is_tie) ++t_idx;
+                if (hit) {
+                    hit_mask |= (1u << j);
+                    ++my_hits;
+                }
+            }
+        }
+        uint chunk_hits = 0u;
+        uint rank = hit_carry + tg_scan(my_hits, chunk_hits);
+        hit_carry += chunk_hits;
+        if (hit_mask != 0u) {
+            for (uint j = 0u; j < 4u; ++j) {
+                if ((hit_mask & (1u << j)) != 0u) {
+                    const uint blk = off + j;
+                    for (uint r = 0u; r < R; ++r) {
+                        out[rank * R + r] = int(blk * R + r);
+                    }
+                    ++rank;
+                }
+            }
+        }
+    }
+    if (tid < tail) {
+        out[K * R + tid] = int(n * R + tid);
+    }
+)metal";
+
+inline Array select_fast_tg(const Array& keys, std::span<const int> blocks, std::span<const int> tails,
+                            int slots, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_decode_select_fast_tg", {"block_keys", "counts"}, {"tokens"},
+        decode_select_fast_tg_source, decode_fast_helpers, true);
+    const int rows = static_cast<int>(blocks.size());
+    return kernel({keys, make_fast_select_counts(blocks, tails, slots)}, {{rows, slots}}, {mx::int32},
+                  {threads, rows, 1}, {threads, 1, 1}, {}, std::nullopt, false, stream)[0];
+}
+
+inline Array select_fast_segmented(const Array& keys, std::span<const int> blocks,
+                                   std::span<const int> tails, int slots, int num_segs,
+                                   mx::StreamOrDevice stream = {}) {
+    static const auto hist_kernel = vf::metal_kernel(
+        "vf_qsa_decode_seg_hist", {"block_keys", "counts"}, {"part_hist"},
+        decode_seg_hist_source, decode_fast_helpers, true);
+    static const auto cap_kernel = vf::metal_kernel(
+        "vf_qsa_decode_seg_capture", {"block_keys", "counts", "part_hist"}, {"captured", "seg_meta"},
+        decode_seg_capture_source, decode_fast_helpers, true);
+    static const auto finish_kernel = vf::metal_kernel(
+        "vf_qsa_decode_seg_finish", {"block_keys", "counts", "captured", "seg_meta"}, {"tokens"},
+        decode_seg_finish_source, decode_fast_helpers, true);
+    const int rows = static_cast<int>(blocks.size());
+    auto counts = make_fast_select_counts(blocks, tails, slots);
+    auto part_hist = hist_kernel({keys, counts}, {{rows, num_segs, 2048}}, {mx::uint16},
+                                 {num_segs * decode_select_threads, rows, 1},
+                                 {decode_select_threads, 1, 1}, {{"NUM_SEGS", num_segs}},
+                                 std::nullopt, false, stream)[0];
+    auto cap_out = cap_kernel({keys, counts, part_hist},
+                              {{rows, decode_fast_seg_cap}, {rows, 8}}, {mx::uint64, mx::uint32},
+                              {num_segs * decode_select_threads, rows, 1},
+                              {decode_select_threads, 1, 1}, {{"NUM_SEGS", num_segs}},
+                              std::nullopt, false, stream);
+    return finish_kernel({keys, counts, cap_out[0], cap_out[1]}, {{rows, slots}}, {mx::int32},
+                         {threads, rows, 1}, {threads, 1, 1}, {}, std::nullopt, false, stream)[0];
+}
+
 // Token ids [rows, slots] of uint32 keys [rows, width]: row r ranks its first blocks[r] keys.
 inline Array select(const Array& keys, std::span<const int> blocks, std::span<const int> tails, int per,
                     int keep, int slots, mx::StreamOrDevice stream = {}) {
@@ -2001,12 +3160,25 @@ inline bool select_qualified(int blocks) {
 inline std::optional<Array> select_tokens(const Array& keys, std::span<const int> blocks,
                                           std::span<const int> tails, int slots,
                                           mx::StreamOrDevice stream = {}) {
+    if (blocks.empty() || keys.size() == 0) {
+        return std::nullopt;
+    }
     int widest = 0;
+    bool all_above_k = true;
     for (int b : blocks) {
         widest = std::max(widest, b);
+        all_above_k &= (b > 512);
     }
     if (widest <= 512 || widest > decode_max_blocks) {
         return std::nullopt;
+    }
+    const int rows = static_cast<int>(blocks.size());
+    if (decode_select_fast_enabled() && all_above_k && keys.ndim() == 2 &&
+        keys.dtype() == mx::uint32 && keys.size() >= 8 && slots >= 2048) {
+        if (rows >= 4 || widest <= decode_fast_single_tg_max_blocks) {
+            return select_fast_tg(keys, blocks, tails, slots, stream);
+        }
+        return select_fast_segmented(keys, blocks, tails, slots, 16, stream);
     }
     if (widest <= decode_single_stage_max_blocks) {
         const int per = blocks_per_thread(widest);
@@ -2022,7 +3194,6 @@ inline std::optional<Array> select_tokens(const Array& keys, std::span<const int
     if (!qualified_tile_select() || merge_keep < 0) {
         return std::nullopt;
     }
-    const int rows = static_cast<int>(blocks.size());
     auto counts = make_select_counts(blocks, tails, slots, max_tiles * 512);
     auto cands = decode_tile_candidates(keys, counts, rows, max_tiles, stream);
     return decode_merge_counts(cands, counts, rows, slots, merge_per, merge_keep, stream);
@@ -2175,6 +3346,12 @@ inline void prewarm() {
     (void)qualified_tile_select();
     for (const int merge_per : {2, 8, 16, 32, 64}) {
         (void)qualified_merge_keep(merge_per);
+    }
+    if (decode_select_fast_enabled()) {
+        auto k_small = mx::zeros({1, 520}, mx::uint32, stream);
+        const std::array<int, 1> b_small{520}, t_small{0};
+        mx::eval(select_fast_tg(k_small, b_small, t_small, token_slots, stream));
+        mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 16, stream));
     }
 }
 
