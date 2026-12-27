@@ -1739,6 +1739,7 @@ void run_measured_extension_suite() {
         int group, gate, down;
         bool rotated;
         std::vector<std::pair<int, int>> bands;
+        bool isolate_every_point = false;
     };
     const Bank banks[] = {
         {QuantMode::mxfp4, 32, 4, 4, false, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}},
@@ -1771,7 +1772,14 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 64, 3, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
         {QuantMode::affine, 64, 3, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
         {QuantMode::affine, 64, 4, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}},
-        {QuantMode::affine, 64, 4, 6, false, {}},
+    };
+
+    const Bank qualified_tails[] = {
+        {QuantMode::affine, 64, 4, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 64, 5, 5, false, {{129, 160}, {160, 192}}, true},
+        {QuantMode::affine, 64, 5, 6, false, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 64, 5, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
+        {QuantMode::affine, 64, 6, 6, true, {{129, 160}, {160, 192}, {192, 224}, {224, 255}}, true},
     };
 
     // Compare dispatch with the prior admission table across every supported bank and width.
@@ -1807,7 +1815,8 @@ void run_measured_extension_suite() {
                             });
                     };
                     const bool added = std::ranges::any_of(banks, covers) ||
-                        std::ranges::any_of(new_banks, covers);
+                        std::ranges::any_of(new_banks, covers) ||
+                        std::ranges::any_of(qualified_tails, covers);
                     require_true(fused::measured_extension(rows, w13, {group, down}, rotated) ==
                                  (added || base_admitted(rows, w13, down, rotated)),
                                  "measured MoE width admission changed outside the qualified bands");
@@ -1826,6 +1835,7 @@ void run_measured_extension_suite() {
     const std::string ep = "layer.ffn.experts";
     std::vector<Bank> gpu_banks(std::begin(banks), std::end(banks));
     gpu_banks.insert(gpu_banks.end(), std::begin(new_banks), std::end(new_banks));
+    gpu_banks.insert(gpu_banks.end(), std::begin(qualified_tails), std::end(qualified_tails));
     for (const auto& bank_shape : gpu_banks) {
         const bool mxfp4 = bank_shape.mode == QuantMode::mxfp4;
         const int group = bank_shape.group;
@@ -1919,7 +1929,7 @@ void run_measured_extension_suite() {
                 const auto ref = mx::squeeze(weights.expert(act, ids, ep + ".w2"), 2);
                 const auto got = project(x);
                 require_memcmp_bf16(ref, got, tag);
-                if (rows == middle) {
+                if (rows == middle || bank_shape.isolate_every_point) {
                     mx::eval(x);
                     std::vector<mx::bfloat16_t> values(x.data<mx::bfloat16_t>(),
                                                       x.data<mx::bfloat16_t>() + x.size());
