@@ -1111,6 +1111,7 @@ struct AddedPrefill {
     int group, gate, down;
     bool rotated;
     std::array<MeasuredBand, 4> bands;
+    bool check_nonfinite_at_all_rows = false;
 };
 
 constexpr std::array added_prefill{
@@ -1134,6 +1135,9 @@ constexpr std::array added_prefill{
     AddedPrefill{32, 5, 5, true, {{{256, 640, 1024}}}},
     AddedPrefill{32, 5, 6, true, {{{256, 640, 1024}}}},
     AddedPrefill{32, 6, 6, true, {{{256, 640, 1024}}}},
+    AddedPrefill{64, 5, 5, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{64, 5, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{64, 6, 6, true, {{{256, 640, 1024}, {1025, 1536, 2048}, {2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
 };
 
 static_assert([] {
@@ -1235,6 +1239,7 @@ void check_new_measured_prefill() {
         int gs, gate_bits, down_bits, rows;
         bool rotated;
         float limit = 11.0f;
+        int unmeasured_rows = 4097;
     };
     constexpr std::array cases{
         Cell{64, 2, 4, 768, false},
@@ -1244,10 +1249,10 @@ void check_new_measured_prefill() {
         Cell{64, 3, 4, 512, true},
         Cell{64, 2, 4, 256, true, 10.0f},
         Cell{64, 2, 4, 768, true, 10.0f},
-        Cell{64, 5, 5, 8192, true, 10.0f},
+        Cell{64, 5, 5, 8192, true, 10.0f, 8193},
         Cell{64, 4, 6, 448, false, 10.0f},
     };
-    for (const auto [gs, gate_bits, down_bits, rows, rotated, limit] : cases) {
+    for (const auto [gs, gate_bits, down_bits, rows, rotated, limit, unmeasured_rows] : cases) {
         const int cores = gp::gpu_cores();
         const seg::Shape shape{hidden, inner, production_experts, gate_bits, limit, gs};
         const seg::DownShape dshape{hidden, inner, production_experts, down_bits, gs};
@@ -1290,7 +1295,6 @@ void check_new_measured_prefill() {
         require(seg::down_calls == before_down + 1 && same(fused, stock),
                 "grouped measured route or ENV=0 differs from stock");
         if (!seg::legacy_quant({gs, gate_bits}) && !seg::legacy_quant({gs, down_bits})) {
-            constexpr int unmeasured_rows = 4097;
             const auto fallback_x = tokens(unmeasured_rows, hidden);
             const auto fallback_sel = routing(unmeasured_rows, production_experts, false, 24);
             const auto fallback = routed(fallback_x, fallback_sel, weights, limit, true);
@@ -1330,7 +1334,7 @@ void check_added_measured_prefill() {
                     const auto stock = routed(x, sel, weights, limit, false);
                     require(seg::down_calls == before + 1 && same(fused, stock),
                             "added prefill band did not dispatch at 0 ULP");
-                    if (rows == band.mid) {
+                    if (rows == band.mid || cell.check_nonfinite_at_all_rows) {
                         constexpr auto infinity = std::numeric_limits<float>::infinity();
                         const auto ids = mx::reshape(mx::arange(rows), {rows, 1});
                         const auto finite = ids >= Array(3);
