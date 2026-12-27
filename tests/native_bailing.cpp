@@ -6816,6 +6816,286 @@ void test_moe_wsum_add_residual_rms_norm_0ulp() {
     std::cout << "PASS test_moe_wsum_add_residual_rms_norm_0ulp\n";
 }
 
+void test_paged_latent_kv_single_pass_page_init() {
+    ScopedEnv env_init("VESPERFORGE_BAILING_FUSED_PAGE_INIT");
+    ScopedEnv env_pack("VESPERFORGE_BAILING_KV_PACK");
+    env_init.set("1");
+    env_pack.set("1");
+
+    auto exact_memcmp = [](const Array& a, const Array& b) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+            return false;
+        }
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+    auto raw_page = [](const PagedLatentKvPool& pool, int page_idx) {
+        std::vector<Array> roots;
+        pool.retain_append_roots(page_idx * pool.page_rows(), roots);
+        check(!roots.empty(), "retain_append_roots returned empty");
+        return roots[0];
+    };
+
+    std::mt19937 rng(598001);
+    constexpr int rank = 512;
+    constexpr int rope = 64;
+    constexpr int page_rows = 4096;
+
+    // 1. 0-ULP parity across {bf16, q8_0} x take in {1, 37, 1024, 4096}, exact 0x0000 zero tail,
+    //    q8 dispatch counter invariance, and recycled qNaN-poisoned Metal buffer reuse.
+    for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        for (int take : {1, 37, 1024, 4096}) {
+            Array c = rand_bf16({take, rank}, rng, 1.5f);
+            Array k = rand_bf16({take, rope}, rng, 1.5f);
+            mx::eval({c, k});
+
+            env_init.set("0");
+            const uint64_t c0_before = bailing_kv_pack_dispatch_count();
+            PagedLatentKvPool pool0(rank, rope, page_rows, 1048576, mode);
+            pool0.append(c, k);
+            Array p0 = raw_page(pool0, 0);
+            mx::eval(p0);
+            const uint64_t dc0 = bailing_kv_pack_dispatch_count() - c0_before;
+
+            std::set<const void*> poisoned;
+            {
+                mx::synchronize();
+                mx::clear_cache();
+                std::vector<Array> trash;
+                for (int i = 0; i < 4; ++i) {
+                    if (mode == LatentKvMode::bf16) {
+                        trash.push_back(mx::full({page_rows, rank + rope},
+                                                 std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+                    } else {
+                        trash.push_back(mx::full({page_rows, LatentKvPage::q8_row_bytes(rank, rope)},
+                                                 uint8_t(0x7f), mx::uint8));
+                    }
+                }
+                mx::eval(trash);
+                mx::synchronize();
+                for (const auto& t : trash) poisoned.insert(t.data<void>());
+            }
+
+            env_init.set("1");
+            const uint64_t c1_before = bailing_kv_pack_dispatch_count();
+            PagedLatentKvPool pool1(rank, rope, page_rows, 1048576, mode);
+            pool1.append(c, k);
+            Array p1 = raw_page(pool1, 0);
+            mx::eval(p1);
+            mx::synchronize();
+            const uint64_t dc1 = bailing_kv_pack_dispatch_count() - c1_before;
+
+            check(dc0 == dc1, "q8 pack dispatch count delta must match ENV=0");
+            check(poisoned.contains(p1.data<void>()),
+                  "single-pass page init did not reuse a poisoned Metal buffer");
+            check(exact_memcmp(p0, p1), "single-pass page init 0-ULP mismatch");
+            if (take < page_rows) {
+                Array tail = mx::slice(p1, {take, 0}, {page_rows, p1.shape(1)});
+                check(exact_memcmp(tail, mx::zeros(tail.shape(), tail.dtype())),
+                      "single-pass page init tail must be exact 0x0000");
+            }
+        }
+    }
+
+    // 2. Special float bits: qNaN, +Inf, -Inf, -0.0, +0.0, subnormals.
+    {
+        const uint16_t special_bits[8] = {
+            0x7fc0, 0x7fc1, 0x7f80, 0xff80, 0x8000, 0x0000, 0x0001, 0xbf80,
+        };
+        std::vector<uint16_t> c_bits(4 * rank, 0x3f80);
+        std::vector<uint16_t> k_bits(4 * rope, 0x3f80);
+        for (int i = 0; i < 8; ++i) {
+            c_bits[static_cast<size_t>(i)] = special_bits[i];
+            c_bits[static_cast<size_t>(rank + 31 + i)] = special_bits[i];
+            k_bits[static_cast<size_t>(i)] = special_bits[i];
+            k_bits[static_cast<size_t>(rope + i)] = special_bits[i];
+        }
+        Array c = mx::view(Array(c_bits.data(), {4, rank}, mx::uint16), mx::bfloat16);
+        Array k = mx::view(Array(k_bits.data(), {4, rope}, mx::uint16), mx::bfloat16);
+        mx::eval({c, k});
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            env_init.set("0");
+            PagedLatentKvPool p0(rank, rope, 16, 1024, mode);
+            p0.append(c, k);
+            Array s0 = raw_page(p0, 0);
+            env_init.set("1");
+            PagedLatentKvPool p1(rank, rope, 16, 1024, mode);
+            p1.append(c, k);
+            Array s1 = raw_page(p1, 0);
+            check(exact_memcmp(s0, s1), "special float bits 0-ULP mismatch");
+        }
+    }
+
+    // 3. +2B/+4B/+6B byte-offset slices, transposed non-contiguous views, and non-8-aligned dims.
+    {
+        Array c_big = rand_bf16({10, rank + 7}, rng, 1.0f);
+        Array k_big = rand_bf16({10, rope + 7}, rng, 1.0f);
+        mx::eval({c_big, k_big});
+        for (int col_off : {1, 2, 3}) {
+            Array c_sl = mx::slice(c_big, {1, col_off}, {6, col_off + rank});
+            Array k_sl = mx::slice(k_big, {1, col_off}, {6, col_off + rope});
+            for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+                env_init.set("0");
+                PagedLatentKvPool p0(rank, rope, 16, 1024, mode);
+                p0.append(c_sl, k_sl);
+                Array s0 = raw_page(p0, 0);
+                env_init.set("1");
+                PagedLatentKvPool p1(rank, rope, 16, 1024, mode);
+                p1.append(c_sl, k_sl);
+                Array s1 = raw_page(p1, 0);
+                check(exact_memcmp(s0, s1), "offset slice 0-ULP mismatch");
+            }
+        }
+
+        Array c_t = mx::transpose(rand_bf16({rank, 5}, rng, 1.0f));
+        Array k_t = mx::transpose(rand_bf16({rope, 5}, rng, 1.0f));
+        mx::eval({c_t, k_t});
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            env_init.set("0");
+            PagedLatentKvPool p0(rank, rope, 16, 1024, mode);
+            p0.append(c_t, k_t);
+            Array s0 = raw_page(p0, 0);
+            env_init.set("1");
+            PagedLatentKvPool p1(rank, rope, 16, 1024, mode);
+            p1.append(c_t, k_t);
+            Array s1 = raw_page(p1, 0);
+            check(exact_memcmp(s0, s1), "transposed non-contiguous view 0-ULP mismatch");
+        }
+
+        // Non-multiple-of-8 latent_dim (32 + 6 = 38) and row_bytes % 4 == 2 (32 + 2 + 12 = 46).
+        Array c_odd = rand_bf16({3, 32}, rng, 1.0f);
+        Array k_odd = rand_bf16({3, 6}, rng, 1.0f);
+        mx::eval({c_odd, k_odd});
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            env_init.set("0");
+            PagedLatentKvPool p0(32, 6, 11, 64, mode);
+            p0.append(c_odd, k_odd);
+            Array s0 = raw_page(p0, 0);
+            env_init.set("1");
+            PagedLatentKvPool p1(32, 6, 11, 64, mode);
+            p1.append(c_odd, k_odd);
+            Array s1 = raw_page(p1, 0);
+            check(exact_memcmp(s0, s1), "non-8-aligned dim 0-ULP mismatch");
+        }
+    }
+
+    // 4. <8 elements fallback, KV_PACK=0 fallback, and CPU device fallback.
+    {
+        Array c_small = rand_bf16({1, 32}, rng, 1.0f);
+        Array k_small = rand_bf16({1, 4}, rng, 1.0f);
+        mx::eval({c_small, k_small});
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            env_init.set("0");
+            PagedLatentKvPool p0(32, 4, 8, 64, mode);
+            p0.append(c_small, k_small);
+            Array s0 = raw_page(p0, 0);
+            env_init.set("1");
+            PagedLatentKvPool p1(32, 4, 8, 64, mode);
+            p1.append(c_small, k_small);
+            Array s1 = raw_page(p1, 0);
+            check(exact_memcmp(s0, s1), "<8 elements fallback 0-ULP mismatch");
+        }
+
+        // KV_PACK=0 fallback with FUSED_PAGE_INIT=1.
+        Array c_fb = rand_bf16({3, 64}, rng, 1.0f);
+        Array k_fb = rand_bf16({3, 16}, rng, 1.0f);
+        mx::eval({c_fb, k_fb});
+        env_pack.set("0");
+        env_init.set("0");
+        PagedLatentKvPool qp0(64, 16, 16, 64, LatentKvMode::q8_0);
+        qp0.append(c_fb, k_fb);
+        Array qs0 = raw_page(qp0, 0);
+        env_init.set("1");
+        PagedLatentKvPool qp1(64, 16, 16, 64, LatentKvMode::q8_0);
+        qp1.append(c_fb, k_fb);
+        Array qs1 = raw_page(qp1, 0);
+        check(exact_memcmp(qs0, qs1), "KV_PACK=0 fallback 0-ULP mismatch");
+        env_pack.set("1");
+
+        // CPU device fallback.
+        mx::set_default_device(mx::Device::cpu);
+        Array c_cpu = rand_bf16({2, 64}, rng, 1.0f);
+        Array k_cpu = rand_bf16({2, 16}, rng, 1.0f);
+        mx::eval({c_cpu, k_cpu});
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            env_init.set("0");
+            PagedLatentKvPool p0(64, 16, 8, 64, mode);
+            p0.append(c_cpu, k_cpu);
+            Array s0 = raw_page(p0, 0);
+            env_init.set("1");
+            PagedLatentKvPool p1(64, 16, 8, 64, mode);
+            p1.append(c_cpu, k_cpu);
+            Array s1 = raw_page(p1, 0);
+            check(exact_memcmp(s0, s1), "CPU fallback 0-ULP mismatch");
+        }
+        mx::set_default_device(mx::Device::gpu);
+    }
+
+    // 5. Cross-page append (page_off > 0 spilling into fresh page 1), max_rows clamp,
+    //    and truncate rollback at page boundary preserving held copy.
+    {
+        Array c_head = rand_bf16({10, 64}, rng, 1.0f);
+        Array k_head = rand_bf16({10, 16}, rng, 1.0f);
+        Array c_span = rand_bf16({12, 64}, rng, 1.0f);
+        Array k_span = rand_bf16({12, 16}, rng, 1.0f);
+        Array c_re = rand_bf16({5, 64}, rng, 1.0f);
+        Array k_re = rand_bf16({5, 16}, rng, 1.0f);
+        mx::eval({c_head, k_head, c_span, k_span, c_re, k_re});
+
+        for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            // Cross-page spill with max_rows=26 clamping page 1 capacity to 10.
+            env_init.set("0");
+            PagedLatentKvPool p0(64, 16, 16, 26, mode);
+            p0.append(c_head, k_head);
+            p0.append(c_span, k_span);
+            Array p0_s0 = raw_page(p0, 0);
+            Array p0_s1 = raw_page(p0, 1);
+
+            env_init.set("1");
+            PagedLatentKvPool p1(64, 16, 16, 26, mode);
+            p1.append(c_head, k_head);
+            p1.append(c_span, k_span);
+            Array p1_s0 = raw_page(p1, 0);
+            Array p1_s1 = raw_page(p1, 1);
+
+            check(p1.capacity_rows() == 26 && p1_s1.shape(0) == 10,
+                  "max_rows clamp on fresh page 1");
+            check(exact_memcmp(p0_s0, p1_s0) && exact_memcmp(p0_s1, p1_s1),
+                  "cross-page spill 0-ULP mismatch");
+
+            // Truncate to page boundary and re-append without mutating held snapshot copy.
+            const PagedLatentKvPool held = p1;
+            Array held_s1 = raw_page(held, 1);
+            mx::eval(held_s1);
+
+            p1.truncate(16);
+            p1.append(c_re, k_re);
+            check(p1.length() == 21 && p1.page_count() == 2, "truncate re-append length");
+            Array new_s1 = raw_page(p1, 1);
+            mx::eval(new_s1);
+            check(new_s1.data<void>() != held_s1.data<void>(),
+                  "truncate re-append must not mutate held page copy");
+            Array tail = mx::slice(new_s1, {5, 0}, {10, new_s1.shape(1)});
+            check(exact_memcmp(tail, mx::zeros(tail.shape(), tail.dtype())),
+                  "truncate re-append tail must be exact 0x0000");
+
+            auto [rc1, rk1] = p1.read_latent(21);
+            env_init.set("0");
+            PagedLatentKvPool pref(64, 16, 16, 26, mode);
+            pref.append(c_head, k_head);
+            pref.append(mx::slice(c_span, {0, 0}, {6, 64}), mx::slice(k_span, {0, 0}, {6, 16}));
+            pref.append(c_re, k_re);
+            auto [rc0, rk0] = pref.read_latent(21);
+            check(exact_memcmp(rc1, rc0) && exact_memcmp(rk1, rk0),
+                  "truncate re-append valid rows 0-ULP mismatch");
+        }
+    }
+
+    std::cout << "PASS test_paged_latent_kv_single_pass_page_init (0 ULP)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6836,6 +7116,7 @@ int main(int argc, char** argv) {
     test_mla_yarn_and_absorbed_prefill();
     test_mla_multipage_streaming_online_softmax();
     test_paged_latent_kv_pools();
+    test_paged_latent_kv_single_pass_page_init();
     test_mtp_shifted_embeddings_and_verify_rollback();
     test_mtp_verify_wide_rows_match_sequential_decode();
     test_packed_kda_prefill_and_decode();

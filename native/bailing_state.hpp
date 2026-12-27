@@ -331,6 +331,12 @@ inline bool bailing_kv_pack_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
+// Set VESPERFORGE_BAILING_FUSED_PAGE_INIT=0 to initialize new latent KV pages with stock zeros + slice_update.
+inline bool bailing_fused_page_init_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_FUSED_PAGE_INIT");
+    return !(env && std::string_view(env) == "0");
+}
+
 inline std::atomic<uint64_t>& bailing_kv_pack_dispatch_counter() {
     static std::atomic<uint64_t> count{0};
     return count;
@@ -353,22 +359,44 @@ struct PauseKvPackDispatchCounter {
 };
 
 // Quantize and pack [rows, rank] BF16 c_kv and [rows, rope] BF16 k_pe into
-// [rows, q8_row_bytes] bytes. One simdgroup owns one 32-value block, so the scale needs no
-// threadgroup memory. The output matches quantize_latent_c_kv_q8 plus concatenation at 0 ULP.
-inline Array pack_latent_kv_q8_kernel(const Array& c_kv, const Array& k_pe) {
+// [out_rows, q8_row_bytes] bytes, zeroing rows [rows, out_rows) when alloc_rows > rows.
+// One simdgroup owns one 32-value block, so the scale needs no threadgroup memory.
+// The active rows match quantize_latent_c_kv_q8 plus concatenation at 0 ULP.
+inline Array pack_latent_kv_q8_kernel(const Array& c_kv, const Array& k_pe, int alloc_rows = -1) {
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_pack_latent_kv_q8", {"c_kv", "k_pe", "params"}, {"out"}, R"metal(
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
         const uint lane = thread_index_in_simdgroup;
-        const uint block = threadgroup_position_in_grid.x;
-        const size_t row = threadgroup_position_in_grid.y;
+        const uint col = thread_position_in_grid.x;
+        const uint block = col >> 5u;
+        const size_t y = thread_position_in_grid.y;
         const uint rank = uint(params[0]);
         const uint rope = uint(params[1]);
         const uint blocks = uint(params[2]);
-        const uint col = block * 32u + lane;
-        device uint8_t* dst = out + row * size_t(params[3]);
+        const size_t row_bytes = size_t(params[3]);
+        const size_t rows = size_t(params[4]);
+        const size_t out_rows = size_t(params[5]);
+        if (col >= rank) return;
 
+        if (y >= rows) {
+            const size_t tail_bytes = (out_rows - rows) * row_bytes;
+            const size_t byte_off = ((y - rows) * size_t(rank) + size_t(col)) * 16u;
+            if (byte_off >= tail_bytes) return;
+            device uint8_t* tail_dst = out + rows * row_bytes + byte_off;
+            if (byte_off + 16u <= tail_bytes && (reinterpret_cast<uintptr_t>(tail_dst) & 3u) == 0u) {
+                *reinterpret_cast<device packed_uint4*>(tail_dst) = packed_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const size_t n = min(size_t(16u), tail_bytes - byte_off);
+                for (size_t b = 0u; b < n; ++b) {
+                    tail_dst[b] = uint8_t(0u);
+                }
+            }
+            return;
+        }
+
+        const size_t row = y;
+        device uint8_t* dst = out + row * row_bytes;
         const float v = float(c_kv[row * rank + col]);
         const float peak = simd_any(isnan(v)) ? NAN : simd_max(metal::abs(v));
         float scale = peak / 127.0f;
@@ -387,19 +415,131 @@ inline Array pack_latent_kv_q8_kernel(const Array& c_kv, const Array& k_pe) {
         )metal",
         "", /*ensure_row_contiguous=*/false);
     const int rows = c_kv.shape(0);
+    const int out_rows = alloc_rows > rows ? alloc_rows : rows;
     const int rank = c_kv.shape(1);
     const int rope = k_pe.shape(1);
     const int blocks = rank / kQ8BlockSize;
     const int row_bytes = rank + blocks * 2 + rope * 2;
-    const std::array<int32_t, 8> params{rank, rope, blocks, row_bytes, 0, 0, 0, 0};
+    const size_t tail_bytes = static_cast<size_t>(out_rows - rows) * static_cast<size_t>(row_bytes);
+    const size_t zero_stride = static_cast<size_t>(rank) * 16u;
+    const int zero_slices = tail_bytes == 0u
+        ? 0
+        : static_cast<int>((tail_bytes + zero_stride - 1u) / zero_stride);
+    const int grid_y = rows + zero_slices;
+    const int tg_x = std::min(blocks * kQ8BlockSize, 256);
+    const int tg_y = std::min(grid_y, std::max(1, 256 / tg_x));
+    const std::array<int32_t, 8> params{rank, rope, blocks, row_bytes, rows, out_rows, 0, 0};
     const Array c = vf::is_known_row_contiguous(c_kv) ? c_kv : mx::contiguous(c_kv);
     const Array k = vf::is_known_row_contiguous(k_pe) ? k_pe : mx::contiguous(k_pe);
     if (!bailing_kv_pack_dispatch_counter_paused()) {
         bailing_kv_pack_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
     }
-    return kernel({c, k, Array(params.data(), {8}, mx::int32)}, {{rows, row_bytes}}, {mx::uint8},
-                  {blocks * kQ8BlockSize, rows, 1}, {kQ8BlockSize, 1, 1}, {},
+    return kernel({c, k, Array(params.data(), {8}, mx::int32)}, {{out_rows, row_bytes}}, {mx::uint8},
+                  {blocks * kQ8BlockSize, grid_y, 1}, {tg_x, tg_y, 1}, {},
                   std::nullopt, false, {})[0];
+}
+
+// Initialize a [alloc_rows, rank + rope] BF16 latent KV page in one GPU pass.
+// Rows [0, take) copy c_kv and k_pe as raw uint16 bits, and rows [take, alloc_rows)
+// are zeroed to 0x0000 to uphold the NAX zero-tail invariant.
+inline Array init_latent_kv_bf16_page(const Array& c_kv, const Array& k_pe, int alloc_rows) {
+    const int take = c_kv.shape(0);
+    const int rank = c_kv.shape(1);
+    const int rope = k_pe.shape(1);
+    const int latent_dim = rank + rope;
+    if (bailing_fused_page_init_enabled() && mx::default_device() == mx::Device::gpu &&
+        c_kv.ndim() == 2 && k_pe.ndim() == 2 &&
+        c_kv.dtype() == mx::bfloat16 && k_pe.dtype() == mx::bfloat16 &&
+        k_pe.shape(0) == take && take > 0 && alloc_rows >= take &&
+        rank > 0 && rope > 0 && c_kv.size() >= 8 && k_pe.size() >= 8) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_bailing_init_latent_kv_bf16_page", {"c_kv", "k_pe", "params"}, {"out"}, R"metal(
+            const uint2 p = thread_position_in_grid.xy;
+            const uint col = p.x * 8u;
+            const uint row = p.y;
+            const uint take = uint(params[0]);
+            const uint alloc_rows = uint(params[1]);
+            const uint rank = uint(params[2]);
+            const uint latent_dim = uint(params[3]);
+            if (row >= alloc_rows || col >= latent_dim) return;
+
+            device uint16_t* dst =
+                reinterpret_cast<device uint16_t*>(out) + size_t(row) * size_t(latent_dim) + size_t(col);
+            const bool full8 = (col + 8u <= latent_dim);
+            if (row >= take) {
+                if (full8) {
+                    *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(0u, 0u, 0u, 0u);
+                } else {
+                    for (uint i = 0u; col + i < latent_dim; ++i) {
+                        dst[i] = uint16_t(0u);
+                    }
+                }
+                return;
+            }
+
+            const device uint16_t* c_u16 = reinterpret_cast<const device uint16_t*>(c_kv);
+            const device uint16_t* k_u16 = reinterpret_cast<const device uint16_t*>(k_pe);
+            if (col + 8u <= rank) {
+                const long s1 = c_kv_strides[1];
+                const device uint16_t* src =
+                    c_u16 + long(row) * c_kv_strides[0] + long(col) * s1;
+                if (s1 == 1 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0u) {
+                    const ushort4 v0 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src));
+                    const ushort4 v1 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src + 4u));
+                    *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                    *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                } else {
+                    const ushort4 v0(src[0], src[s1], src[2 * s1], src[3 * s1]);
+                    const ushort4 v1(src[4 * s1], src[5 * s1], src[6 * s1], src[7 * s1]);
+                    *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                    *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                }
+            } else if (col >= rank && full8) {
+                const uint k_col = col - rank;
+                const long s1 = k_pe_strides[1];
+                const device uint16_t* src =
+                    k_u16 + long(row) * k_pe_strides[0] + long(k_col) * s1;
+                if (s1 == 1 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0u) {
+                    const ushort4 v0 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src));
+                    const ushort4 v1 = ushort4(*reinterpret_cast<const device packed_ushort4*>(src + 4u));
+                    *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                    *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                } else {
+                    const ushort4 v0(src[0], src[s1], src[2 * s1], src[3 * s1]);
+                    const ushort4 v1(src[4 * s1], src[5 * s1], src[6 * s1], src[7 * s1]);
+                    *reinterpret_cast<device packed_ushort4*>(dst) = packed_ushort4(v0);
+                    *reinterpret_cast<device packed_ushort4*>(dst + 4u) = packed_ushort4(v1);
+                }
+            } else {
+                const long c_row_off = long(row) * c_kv_strides[0];
+                const long c_s1 = c_kv_strides[1];
+                const long k_row_off = long(row) * k_pe_strides[0];
+                const long k_s1 = k_pe_strides[1];
+                for (uint i = 0u; i < 8u && col + i < latent_dim; ++i) {
+                    const uint ci = col + i;
+                    if (ci < rank) {
+                        dst[i] = c_u16[c_row_off + long(ci) * c_s1];
+                    } else {
+                        dst[i] = k_u16[k_row_off + long(ci - rank) * k_s1];
+                    }
+                }
+            }
+            )metal",
+            "", /*ensure_row_contiguous=*/false);
+        const int columns = (latent_dim + 7) / 8;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::min(alloc_rows, std::max(1, 256 / tg_x));
+        const std::array<int32_t, 8> meta{take, alloc_rows, rank, latent_dim, 0, 0, 0, 0};
+        return kernel({c_kv, k_pe, Array(meta.data(), {8}, mx::int32)},
+                      {{alloc_rows, latent_dim}}, {mx::bfloat16},
+                      {columns, alloc_rows, 1}, {tg_x, tg_y, 1}, {},
+                      std::nullopt, false, {})[0];
+    }
+
+    Array page = mx::zeros({alloc_rows, latent_dim}, mx::bfloat16);
+    page = mx::slice_update(page, c_kv, {0, 0}, {take, rank});
+    return mx::slice_update(page, k_pe, {0, rank}, {take, latent_dim});
 }
 
 // Pack BF16 latent rows into the Q8_0 page layout.
@@ -502,7 +642,13 @@ public:
             return;
         }
         const int end = length_ + count;
-        ensure_capacity(end);
+        if (max_rows_ > 0 && end > max_rows_) {
+            throw std::length_error("latent KV append exceeds max_position_embeddings");
+        }
+        const bool fused_init = bailing_fused_page_init_enabled();
+        if (!fused_init) {
+            ensure_capacity(end);
+        }
 
         Array c_bf16 = c_kv.dtype() == mx::bfloat16 ? c_kv : mx::astype(c_kv, mx::bfloat16);
         Array k_bf16 = k_pe.dtype() == mx::bfloat16 ? k_pe : mx::astype(k_pe, mx::bfloat16);
@@ -512,6 +658,53 @@ public:
         while (src_off < count) {
             const int page_idx = dst_pos / page_rows_;
             const int page_off = dst_pos % page_rows_;
+            const bool fresh_page_write =
+                fused_init && page_off == 0 && length_ <= page_idx * page_rows_;
+            if (fresh_page_write) {
+                const bool exists = static_cast<size_t>(page_idx) < pages_.size();
+                const int alloc_rows = exists
+                    ? pages_[static_cast<size_t>(page_idx)]->capacity_rows
+                    : std::min(page_rows_,
+                               max_rows_ > 0 ? (max_rows_ - capacity_rows()) : page_rows_);
+                const int take = std::min(count - src_off, alloc_rows);
+                Array c_part = (src_off == 0 && take == count)
+                    ? c_bf16
+                    : mx::slice(c_bf16, {src_off, 0}, {src_off + take, kv_lora_rank_});
+                Array k_part = (src_off == 0 && take == count)
+                    ? k_bf16
+                    : mx::slice(k_bf16, {src_off, 0}, {src_off + take, qk_rope_dim_});
+
+                std::shared_ptr<LatentKvPage> new_page;
+                if (mode_ == LatentKvMode::bf16) {
+                    new_page = std::make_shared<LatentKvPage>(
+                        alloc_rows, init_latent_kv_bf16_page(c_part, k_part, alloc_rows), mode_);
+                } else if (bailing_kv_pack_enabled() && mx::default_device() == mx::Device::gpu &&
+                           c_part.dtype() == mx::bfloat16 && k_part.dtype() == mx::bfloat16 &&
+                           c_part.size() >= 8 && k_part.size() >= 8 &&
+                           qk_rope_dim_ <= kv_lora_rank_) {
+                    new_page = std::make_shared<LatentKvPage>(
+                        alloc_rows, pack_latent_kv_q8_kernel(c_part, k_part, alloc_rows), mode_);
+                } else {
+                    new_page = std::make_shared<LatentKvPage>(
+                        alloc_rows, kv_lora_rank_, qk_rope_dim_, mode_);
+                    new_page->q8_packed = mx::slice_update(
+                        new_page->q8_packed, pack_latent_kv_q8(c_part, k_part),
+                        {0, 0}, {take, q8_row_bytes()});
+                }
+
+                if (exists) {
+                    pages_[static_cast<size_t>(page_idx)] = std::move(new_page);
+                } else {
+                    pages_.push_back(std::move(new_page));
+                }
+                src_off += take;
+                dst_pos += take;
+                continue;
+            }
+
+            if (static_cast<size_t>(page_idx) >= pages_.size()) {
+                ensure_capacity(dst_pos + 1);
+            }
             auto& owner = pages_[static_cast<size_t>(page_idx)];
             if (owner.use_count() > 1) owner = std::make_shared<LatentKvPage>(*owner);
             auto& page = *owner;
