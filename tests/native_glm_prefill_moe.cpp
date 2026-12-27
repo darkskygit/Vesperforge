@@ -628,6 +628,35 @@ int run_native_mixed_bank(int experts, int gate_bits, int down_bits,
     return 0;
 }
 
+int run_native_mixed_five_bit_routing() {
+    using namespace vf::glm_prefill_moe;
+    static_assert(measured_native_mixed(256, 288, {64, 5}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(640, 288, {64, 5}, {64, 6}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 5}, {64, 6}, false) == sb64);
+    static_assert(!measured_native_mixed(255, 288, {64, 5}, {64, 6}, false));
+    static_assert(!measured_native_mixed(1025, 288, {64, 5}, {64, 6}, false));
+    static_assert(measured_native_mixed(256, 288, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(640, 288, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 5}, {64, 6}, true) == sb64);
+    static_assert(!measured_native_mixed(255, 288, {64, 5}, {64, 6}, true));
+    static_assert(!measured_native_mixed(1025, 288, {64, 5}, {64, 6}, true));
+    if (gpu_cores() != 20) {
+        return 0;
+    }
+    const std::initializer_list<NativeMixedCase> cases_288{
+        {256, false}, {640, false}, {1024, false}, {256, true}, {640, true},
+        {1024, true},
+    };
+    if (const int status = run_native_mixed_bank(288, 5, 6, cases_288); status != 0) {
+        return status;
+    }
+    for (const auto& cell : cases_288) {
+        std::cout << "native mixed 0-ULP PASS: experts=288 gate_bits=5 down_bits=6 rows="
+                  << cell.rows << " rotated=" << cell.rotated << '\n';
+    }
+    return 0;
+}
+
 int run_native_mixed_routing() {
     using namespace vf::glm_prefill_moe;
     constexpr vf::Quant gate{64, 2};
@@ -809,7 +838,7 @@ int run_native_mixed_routing() {
         }); status != 0) {
         return status;
     }
-    return 0;
+    return run_native_mixed_five_bit_routing();
 }
 
 constexpr uint64_t measured_tile_fingerprint() {
