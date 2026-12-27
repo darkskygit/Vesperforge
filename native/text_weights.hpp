@@ -460,7 +460,26 @@ struct Weights {
     std::optional<dsv41::packed_head::PackedHead> packed_head;
     std::string packed_head_key;
 
-    void prepare_packed_head(const std::string& key) {
+    // Generic text heads use the stock MLX GEMV arithmetic for exact lanes.
+    bool text_packed_head = false;
+
+    const dsv41::packed_head::PackedHead* packed_projection(const std::string& key) const {
+        return packed_head && packed_head_key == key ? &*packed_head : nullptr;
+    }
+
+    int projection_rows(const std::string& key) const {
+        if (const auto* head = packed_projection(key)) return head->n;
+        return get(key + ".weight").shape(0);
+    }
+
+    void prepare_text_packed_head(const std::string& key) {
+        // VESPERFORGE_PACKED_HEAD=0 keeps the stock text vocabulary projection.
+        const auto* setting = std::getenv("VESPERFORGE_PACKED_HEAD");
+        if (setting && std::string_view(setting) == "0") return;
+        prepare_packed_head(key, true);
+    }
+
+    void prepare_packed_head(const std::string& key, bool text_head = false) {
         if (packed_head || !dsv41::packed_head::enabled() ||
             mx::default_device() != mx::Device::gpu || has(key + ".scales") ||
             has_trellis_projection(key) || has_fast(key) || is_iq4_nl(key)) {
@@ -478,10 +497,19 @@ struct Weights {
                 return;
             }
         }
-        if (auto packed = dsv41::packed_head::pack(head)) {
+        namespace packing = dsv41::packed_head;
+        if (auto packed = packing::pack(head)) {
+            if (text_head) {
+                mx::eval(packing::simt(*packed, mx::zeros({1, packed->k}, mx::bfloat16)));
+                if (mx::metal::is_nax_available()) {
+                    mx::eval(packing::nax(*packed, mx::zeros({16, packed->k}, mx::bfloat16)));
+                    mx::eval(packing::nax(*packed, mx::zeros({32, packed->k}, mx::bfloat16)));
+                }
+            }
+            mx::synchronize();
             packed_head_key = key;
             packed_head = std::move(packed);
-            mx::synchronize();
+            text_packed_head = text_head;
             tensors.erase(weight);
         }
     }
@@ -826,8 +854,15 @@ private:
 
 public:
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
-        if (packed_head && prefix == packed_head_key) {
-            return dsv41::packed_head::project(*packed_head, x, exact_lanes);
+        if (const auto* head = packed_projection(prefix)) {
+            namespace packed = dsv41::packed_head;
+            if (text_packed_head && packed::supports_gpu(*head, x)) {
+                if (!exact_lanes && x.shape(0) >= 16 && mx::metal::is_nax_available()) {
+                    return mx::astype(packed::nax(*head, x), mx::bfloat16);
+                }
+                return packed::simt(*head, x);
+            }
+            return packed::project(*head, x, exact_lanes);
         }
         if (const auto* tr = trellis_linear(prefix)) {
             return trellis::project_linear(*tr, x);

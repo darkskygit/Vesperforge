@@ -58,7 +58,7 @@ inline Array batch_linear(const Weights& w, const std::string& name, const Array
     const int width = x.shape(0);
     const auto index = static_cast<std::size_t>(family);
     const bool track_width = width >= 0 && width <= static_cast<int>(max_batch_lanes);
-    if (track_width && w.has_fast(name)) {
+    if (w.packed_projection(name) || (track_width && w.has_fast(name))) {
         return w.linear(x, name, true);
     }
     if (width >= 2 && w.affine(name) && w.has(name + ".scales")) {

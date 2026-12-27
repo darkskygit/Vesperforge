@@ -1335,6 +1335,39 @@ int main(int argc, char** argv) {
         if (wanted("fastpath")) {
             test_fastpath_byte_parity();
         }
+        if (wanted("qwen27") || wanted("packed-head")) {
+            auto graph = dense;
+            graph.name = "packed Qwen27 head";
+            graph.chunk = 256;
+            graph.prompt.resize(264);
+            auto& weights = qwen27.model.weights;
+            const std::string key(vf::head_name);
+            weights.tensors.erase(key + ".scales");
+            weights.tensors.erase(key + ".biases");
+            weights.overrides.erase(key);
+            weights.tensors.insert_or_assign(key + ".weight",
+                                             qwen27.uniform({qwen27_vocab, qwen27_hidden}, 0.08f));
+
+            std::array<Snapshot, 2> snapshots;
+            std::array<Trace, 2> traces;
+            for (const bool mtp : {false, true}) {
+                void* session = graph.session();
+                enable_mtp(session, mtp);
+                traces[mtp] = run(graph, session, 0, 256, &snapshots[mtp], mtp);
+                vf_text_session_free(session);
+            }
+            weights.prepare_text_packed_head(key);
+            require(weights.packed_projection(key), "expected a packed snapshot test head");
+            for (const bool mtp : {false, true}) {
+                void* session = graph.session();
+                enable_mtp(session, mtp);
+                check(restore(session, snapshots[mtp]), "import a snapshot made with the stock head");
+                require(capture(session, 256) == snapshots[mtp], "packed head changed snapshot bytes");
+                same(run(graph, session, 256, -1, nullptr, mtp), traces[mtp], graph.name);
+                vf_text_session_free(session);
+            }
+            std::puts("Packed Qwen27 head restored stock snapshots and reproduced every readout");
+        }
         std::printf("ALL PASSED\n");
         return 0;
     } catch (const std::exception& failure) {

@@ -3363,7 +3363,7 @@ impl TextModel {
         let mut loaded = hit_cache.is_some();
         if check_model {
             self.apply_flash_draft_head_policy();
-            if let Err(err) = native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) }) {
+            if let Err(err) = native_call(|err, cap| unsafe { vf_text_model_check_gguf(model, err, cap) }) {
                 if let Some(bad_cache) = hit_cache.take() {
                     #[cfg(not(test))]
                     if !quant_convert::is_quiet() {
@@ -3379,14 +3379,12 @@ impl TextModel {
                         .load_weight_steps(model, self.mtp, stream_at_load)
                         .await?;
                     self.apply_flash_draft_head_policy();
-                    native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
+                    native_call(|err, cap| unsafe { vf_text_model_check_gguf(model, err, cap) })?;
                 } else {
                     return Err(err);
                 }
             }
         }
-        let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
-        self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         let source = Arc::new(source);
         if !loaded
             && let (Some(dir), Some(full_cache)) = (dir, full_cache)
@@ -3402,8 +3400,21 @@ impl TextModel {
             }
         }
         verify_unchanged(&source)?;
+        if check_model {
+            self.prepare_gguf_head(checkpoint)?;
+        }
+        let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
+        self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         self.source = Some(source);
         Ok(self)
+    }
+
+    fn prepare_gguf_head(&self, checkpoint: &gguf::Checkpoint) -> Result<(), TextError> {
+        // Cache reloads can give a tied output its own buffer. Consult the source header.
+        if checkpoint.shards.iter().flat_map(|shard| &shard.tensors).any(|tensor| tensor.name == "output.weight") {
+            native_call(|err, cap| unsafe { vf_text_model_prepare_gguf_head(self.native.as_ptr(), err, cap) })?;
+        }
+        Ok(())
     }
 
     /// Load the tensors of `source`, the pinned checkpoint, or of its conversion. Every read
@@ -9897,6 +9908,8 @@ unsafe extern "C" {
     fn vf_text_shard_load_free(handle: *mut c_void);
     fn vf_text_model_clear_weights(model: *mut c_void);
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_model_check_gguf(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_model_prepare_gguf_head(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_visit_weight_layout(
         handle: *const c_void,
         state: *mut c_void,
@@ -15387,7 +15400,7 @@ mod tests {
         let embedding = payload(3);
         let query = payload(5);
         assert_ne!(embedding, query);
-        let write_gguf = |swapped: bool| -> Vec<u8> {
+        let write_gguf = |swapped: bool, second_name: &str| -> Vec<u8> {
             let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
             let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
             let push_str = |out: &mut Vec<u8>, s: &str| {
@@ -15406,7 +15419,7 @@ mod tests {
             push_u32(&mut bytes, 4);
             let stride = embedding.len() as u64;
             let (embedding_at, query_at) = if swapped { (stride, 0) } else { (0, stride) };
-            for (name, offset) in [("token_embd.weight", embedding_at), ("blk.0.attn_q.weight", query_at)] {
+            for (name, offset) in [("token_embd.weight", embedding_at), (second_name, query_at)] {
                 push_str(&mut bytes, name);
                 push_u32(&mut bytes, 2);
                 push_u64(&mut bytes, 256);
@@ -15421,8 +15434,8 @@ mod tests {
             bytes
         };
         let gguf_path = dir.join("rewrite.gguf");
-        let original = write_gguf(false);
-        let rewritten = write_gguf(true);
+        let original = write_gguf(false, "blk.0.attn_q.weight");
+        let rewritten = write_gguf(true, "blk.0.attn_q.weight");
         assert_eq!(original.len(), rewritten.len());
         assert_ne!(original, rewritten);
         fs::write(&gguf_path, &original).unwrap();
@@ -15545,12 +15558,37 @@ mod tests {
 
         // The next load hits the published cache and keeps the current weights.
         let source = PinnedSource::gguf(&gguf_path, Some(&current)).unwrap();
-        drop(
-            make_shell()
-                .finish_gguf_with_check(source, &current, Some(&cache_dir), false)
-                .unwrap(),
-        );
+        let tied = make_shell().finish_gguf_with_check(source, &current, Some(&cache_dir), false).unwrap();
+        let head_layout = |model: &TextModel| {
+            let mut head = None;
+            assert!(model.visit_weight_layout(|name, encoding, _, bytes, _, _| {
+                if name == "language_model.lm_head.weight" {
+                    head = Some((encoding.to_owned(), bytes));
+                }
+            }));
+            head.expect("the output projection is present")
+        };
+        let tied_stock = head_layout(&tied);
+        assert_eq!(tied_stock.0, "BF16");
+        tied.prepare_gguf_head(&current).unwrap();
+        assert_eq!(head_layout(&tied), tied_stock, "cached tied head must stay BF16");
         assert_eq!(cache_files(), vec![published]);
+
+        let untied_path = dir.join("untied.gguf");
+        fs::write(&untied_path, write_gguf(false, "output.weight")).unwrap();
+        let untied = gguf::Checkpoint::open(&untied_path).unwrap();
+        let cache = untied.cache_path(&cache_dir, false).unwrap();
+        for _ in 0..2 {
+            let source = PinnedSource::gguf(&untied_path, Some(&untied)).unwrap();
+            let model = make_shell().finish_gguf_with_check(source, &untied, Some(&cache_dir), false).unwrap();
+            let stock = head_layout(&model);
+            assert_eq!(stock, ("BF16".into(), query.len() as u64));
+            model.prepare_gguf_head(&untied).unwrap();
+            let packed = head_layout(&model);
+            assert_eq!(packed.0, "PACKED_BF16");
+            assert!(packed.1 < stock.1);
+            assert_eq!(tensors(&cache)["language_model.lm_head.weight"].1, query);
+        }
     }
 
     #[test]

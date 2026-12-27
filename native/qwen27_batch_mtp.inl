@@ -166,7 +166,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     auto normed = pre_norm ? std::move(*pre_norm)
                            : qwen35::norm(w, x, qwen35::norm_name);
     auto scores = w.linear(normed, head_name, true);
-    const int vocab = w.get(std::string(head_name) + ".weight").shape(0);
+    const int vocab = w.projection_rows(head_name);
     if (scores.shape() != mx::Shape{rows, vocab}) {
         throw std::runtime_error("invalid MTP verification logits shape");
     }

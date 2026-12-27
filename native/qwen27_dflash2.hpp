@@ -264,8 +264,12 @@ struct Qwen27DFlash2Session {
 };
 
 inline bool valid_qwen27_vocab_hidden(const Weights& weights, const std::string& prefix,
-                                      const Array& w, int vocab_size, int hidden_size,
-                                      bool allow_iq4_nl) {
+                                      int vocab_size, int hidden_size, bool allow_iq4_nl) {
+    if (const auto* head = weights.packed_projection(prefix)) {
+        return head->n == vocab_size && head->k == hidden_size;
+    }
+    const auto& w = weights.get(prefix + ".weight");
+    if (w.ndim() != 2 || w.shape(0) != vocab_size) return false;
     if (weights.is_iq4_nl(prefix)) {
         return allow_iq4_nl && !weights.has(prefix + ".scales") &&
                w.dtype() == mx::uint8 && w.shape(1) > 0 &&
@@ -375,16 +379,9 @@ public:
           embedding_name_(std::move(embedding_name)), head_name_(std::move(head_name)) {
         draft_.config.validate();
         const auto& config = draft_.config;
-        const auto& embed_w = weights_.get(embedding_name_ + ".weight");
-        const auto& head_w = weights_.get(head_name_ + ".weight");
-        if (embed_w.ndim() != 2 || embed_w.shape(0) != config.vocab_size ||
-            embed_w.shape(0) <= config.mask_token_id ||
-            head_w.ndim() != 2 || head_w.shape(0) != config.vocab_size) {
-            throw std::invalid_argument("Qwen27 DFlash2 target and draft vocabularies differ");
-        }
-        if (!valid_qwen27_vocab_hidden(weights_, embedding_name_, embed_w, config.vocab_size, config.hidden_size, true) ||
-            !valid_qwen27_vocab_hidden(weights_, head_name_, head_w, config.vocab_size, config.hidden_size, false)) {
-            throw std::invalid_argument("Qwen27 DFlash2 target and draft hidden sizes differ");
+        if (!valid_qwen27_vocab_hidden(weights_, embedding_name_, config.vocab_size, config.hidden_size, true) ||
+            !valid_qwen27_vocab_hidden(weights_, head_name_, config.vocab_size, config.hidden_size, false)) {
+            throw std::invalid_argument("Qwen27 DFlash2 target and draft projection shapes differ");
         }
         if (draft_.config.tap_adapter != dflash2::TapAdapter::SingleStreamPostLayer ||
             std::any_of(draft_.config.target_layer_ids.begin(), draft_.config.target_layer_ids.end(),

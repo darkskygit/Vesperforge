@@ -996,15 +996,15 @@ inline Array draft_scores(const Weights& weights, const Layout& layout,
     auto out = draft_hidden(weights, layout, rotary, state, pairs);
 
     const std::string head(layout.head);
-    const auto& weight = weights.get(head + ".weight");
-    const int vocab = weight.shape(0);
+    const int vocab = weights.projection_rows(head);
     const int keep = state.options.draft_vocab > 0 ? std::min(state.options.draft_vocab, vocab) : vocab;
     if (keep == vocab) {
         return weights.linear(out, head);
     }
-    if (weights.global_scale(head)) {
+    if (weights.packed_projection(head) || weights.global_scale(head)) {
         return mx::slice(weights.linear(out, head), {0, 0}, {out.shape(0), keep});
     }
+    const auto& weight = weights.get(head + ".weight");
     // Leading rows of the shared head. BPE vocabularies put frequent tokens first.
     auto prefix = [keep](const Array& x) { return mx::slice(x, {0, 0}, {keep, x.shape(1)}); };
     if (!weights.has(head + ".scales")) {
@@ -1269,7 +1269,7 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
     (void)h_mlp;
 
     const auto head = std::string(layout.head);
-    const int vocab = weights.get(head + ".weight").shape(0);
+    const int vocab = weights.projection_rows(head);
     const bool any_draft_vocab = std::any_of(lanes.begin(), lanes.end(), [](const DraftLane& lane) {
         return lane.state->options.draft_vocab > 0;
     });
@@ -1331,7 +1331,7 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
         if (largest == vocab) {
             return exact(out, head);
         }
-        if (weights.global_scale(head)) {
+        if (weights.packed_projection(head) || weights.global_scale(head)) {
             return mx::slice(exact(out, head), {0, 0}, {out.shape(0), largest});
         }
         const auto prefix = [largest](const Array& weight) { return rows(weight, 0, largest); };

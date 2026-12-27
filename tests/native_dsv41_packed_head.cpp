@@ -6,6 +6,7 @@
 
 #include "bailing_quant.hpp"
 #include "deepseek41_linear.hpp"
+#include "flash_mtp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -139,6 +140,79 @@ void non_trellis() {
         same_bits(actual, reference, "Auto head dispatched an unexpected kernel");
     }
     require(vf::dsv41::verify_nax_dense_calls == before, "Auto must keep the verify counter");
+}
+
+void text_head() {
+    constexpr int n = 4096;
+    constexpr int k = 5120;
+    constexpr const char* key = "lm_head";
+    vf::Weights weights;
+    const auto& weight = weights.tensors.emplace("lm_head.weight", fixture(n, k, true)).first->second;
+    const std::weak_ptr stock_storage(weight.data_shared_ptr());
+    const auto input = fixture(32, k, false);
+    const auto x = [&](int rows) { return mx::slice(input, {0, 0}, {rows, k}); };
+
+    setenv("VESPERFORGE_PACKED_HEAD", "0", 1);
+    weights.prepare_text_packed_head(key);
+    require(!weights.packed_head, "generic ENV=0 must retain stock");
+    unsetenv("VESPERFORGE_PACKED_HEAD");
+    mx::set_default_device(mx::Device::cpu);
+    weights.prepare_text_packed_head(key);
+    require(!weights.packed_head, "generic CPU load must retain stock");
+    const auto cpu_input = x(1);
+    const auto cpu_expected = weights.linear(cpu_input, key);
+    mx::eval(cpu_expected);
+    mx::set_default_device(mx::Device::gpu);
+    weights.tensors.emplace("embed_tokens.weight", weight);
+    weights.prepare_text_packed_head(key);
+    require(!weights.packed_head, "generic tied head must retain stock");
+    weights.tensors.erase("embed_tokens.weight");
+    weights.tensors.emplace("lm_head.scales", mx::ones({n, k / 64}, mx::bfloat16));
+    weights.prepare_text_packed_head(key);
+    require(!weights.packed_head, "generic quantized head must retain stock");
+    weights.tensors.erase("lm_head.scales");
+
+    constexpr std::array rows{1, 2, 4, 5, 8, 12, 16, 24, 32};
+    std::vector<array> exact;
+    for (int count : rows) exact.push_back(weights.linear(x(count), key, count > 1));
+    mx::eval(exact);
+    setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "3", 1);
+    const auto draft = vf::flash_mtp::build_draft_head(weights, key, true, k);
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    require(draft && draft->bits == 3, "expected a derived Q3 draft");
+    const auto expected_draft = vf::flash_mtp::project_draft_head(*draft, x(1), false, false);
+    mx::eval(expected_draft);
+
+    weights.prepare_text_packed_head(key);
+    require(weights.packed_head && weights.projection_rows(key) == n &&
+            !weights.has("lm_head.weight") && stock_storage.expired(), "generic head did not release stock");
+    const auto& packed = *weights.packed_head;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const int count = rows[i];
+        const auto input_rows = x(count);
+        same_bits(exact[i], weights.linear(input_rows, key, count > 1), "generic Exact bits changed");
+        const auto expected = count >= 16 && mx::metal::is_nax_available()
+            ? mx::astype(head::nax(packed, input_rows), mx::bfloat16) : head::simt(packed, input_rows);
+        mx::synchronize();
+        const auto resident = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const auto auto_scores = weights.linear(input_rows, key);
+        mx::eval(auto_scores);
+        mx::synchronize();
+        require(mx::get_peak_memory() - resident < size_t(n) * k * 2,
+                "generic Auto allocated a BF16 head");
+        same_bits(expected, auto_scores, "generic Auto chose an unexpected projection");
+    }
+    same_bits(expected_draft, vf::flash_mtp::project_draft_head(*draft, x(1), false, false),
+              "packing changed Q3 draft logits");
+    mx::set_default_device(mx::Device::cpu);
+    same_bits(cpu_expected, weights.linear(cpu_input, key), "generic CPU projection changed stock bits");
+    mx::set_default_device(mx::Device::gpu);
+    mx::synchronize();
+    const auto active = mx::get_active_memory();
+    weights.prepare_text_packed_head(key);
+    mx::synchronize();
+    require(mx::get_active_memory() == active, "generic packed prewarm changed live bytes");
 }
 
 void parity() {
@@ -379,6 +453,7 @@ int main(int argc, char** argv) {
         else {
             parity();
             non_trellis();
+            text_head();
         }
         return 0;
     } catch (const std::exception& error) {

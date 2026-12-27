@@ -3748,7 +3748,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
     }
     auto normed = qwen35::norm(w, x, qwen35::norm_name);
     auto scores = w.linear(normed, head_name, !stock_m4);
-    const int vocab = w.get(std::string(head_name) + ".weight").shape(0);
+    const int vocab = w.projection_rows(head_name);
     read_batch_scores(scores, next, margins, [&](const auto&... outputs) {
         pending.finish(outputs...);
     }, vocab, "batch", sample);
@@ -3844,7 +3844,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
     }
     const auto& w = model.weights;
     const auto& embed = w.get(std::string(embedding_name) + ".weight");
-    const auto vocab = static_cast<uint32_t>(w.get(std::string(head_name) + ".weight").shape(0));
+    const auto vocab = static_cast<uint32_t>(w.projection_rows(head_name));
     if (tok0 >= static_cast<uint32_t>(embed.shape(0)) || draft1 >= static_cast<uint32_t>(embed.shape(0))) {
         throw std::invalid_argument("MTP verification token exceeds the vocabulary");
     }
@@ -7580,6 +7580,12 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
 
 void check_projection(const Weights& weights, const std::string& name, int input, int output,
                       int count = 0, bool allow_iq4_nl = false) {
+    if (const auto* head = weights.packed_projection(name)) {
+        if (count != 0 || head->k != input || head->n != output) {
+            throw std::runtime_error("invalid packed BF16 projection shape for " + name);
+        }
+        return;
+    }
     if (const auto* entry = weights.trellis_linear(name)) {
         if (name == "embed" || name.ends_with(".embed")) {
             throw std::runtime_error("trellis projections cannot serve token lookup for " + name);
@@ -7872,7 +7878,11 @@ void check_flash_mtp(Model& model) {
     check_hc(w, layout->layer + ".mlp_hyper_connection", true, g);
     check_attention(w, Layer{layout->layer, false, false}, g.hidden_size, false, g);
     check_flash_moe(w, layout->layer, model.flash_mtp_experts, g);
-    layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
+    if (w.packed_projection(head_name)) {
+        if (model.flash_mtp) layout->draft_head = model.flash_mtp->draft_head;
+    } else {
+        layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
+    }
     layout->shortlist = !layout->draft_head && flash_mtp::shortlist_weights(w, head_name);
     model.flash_mtp = std::move(layout);
 }
@@ -9819,7 +9829,7 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     const auto& weights = model.weights;
     std::unordered_set<std::uintptr_t> seen_ids;
     std::unordered_set<const void*> seen_buffers;
-    uint64_t total = 0;
+    uint64_t total = weights.packed_head ? weights.packed_head->nbytes() : 0;
     for (const auto& [_, tensor] : weights.tensors) {
         if (!seen_ids.insert(tensor.id()).second) {
             continue;
@@ -9883,7 +9893,7 @@ bool vf_text_visit_weight_layout(
     }
 }
 
-int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
+static int check_text_model(void* handle, bool prepare_head, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);
         if (model.deepseek) {
@@ -10039,6 +10049,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 auto& nextn = model.glm_nextn.emplace();
                 vf::glm_mtp::prepare(model.weights, nextn);
             }
+            if (prepare_head) weights.prepare_text_packed_head("lm_head");
             return;
         }
         vf::normalize_qwen_weights(weights, model.dense_27b);
@@ -10086,6 +10097,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_projection(weights, prefix + ".mlp.up_proj", width, intermediate);
                 vf::check_projection(weights, prefix + ".mlp.down_proj", intermediate, width);
             }
+            if (prepare_head) weights.prepare_text_packed_head(vf::head_name);
             vf::prewarm_qwen27_decode(model);
             return;
         }
@@ -10145,7 +10157,23 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         vf::qsa_indexed_decode::prewarm(geom.q_heads);
         vf::flash_batch_qsa::prewarm(model.mtp_requested, geom.q_heads);
         vf::prewarm_flash_union_moe(model);
+        if (prepare_head) weights.prepare_text_packed_head(vf::head_name);
         vf::prewarm_flash_mtp(model);
+    });
+}
+
+int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
+    return check_text_model(handle, true, error, capacity);
+}
+
+int vf_text_model_check_gguf(void* handle, char* error, size_t capacity) noexcept {
+    return check_text_model(handle, false, error, capacity);
+}
+
+int vf_text_model_prepare_gguf_head(void* handle, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& model = *static_cast<vf::Model*>(handle);
+        model.weights.prepare_text_packed_head(model.glm ? "lm_head" : vf::head_name);
     });
 }
 
@@ -12686,15 +12714,9 @@ extern "C" int vf_text_model_load_dflash2(
             if (cfg.hidden_size != vf::qwen35::hidden_size) {
                 throw std::invalid_argument("DFlash2 hidden_size does not match Qwen3.8-27B");
             }
-            const auto& embed_w = model.weights.get(std::string(vf::embedding_name) + ".weight");
-            const auto& head_w = model.weights.get(std::string(vf::head_name) + ".weight");
-            if (embed_w.ndim() != 2 || head_w.ndim() != 2 ||
-                cfg.vocab_size != embed_w.shape(0) || cfg.vocab_size != head_w.shape(0)) {
-                throw std::invalid_argument("DFlash2 vocab_size does not match Qwen3.8-27B");
-            }
-            if (!vf::valid_qwen27_vocab_hidden(model.weights, std::string(vf::embedding_name), embed_w,
+            if (!vf::valid_qwen27_vocab_hidden(model.weights, vf::embedding_name,
                                                cfg.vocab_size, cfg.hidden_size, true) ||
-                !vf::valid_qwen27_vocab_hidden(model.weights, std::string(vf::head_name), head_w,
+                !vf::valid_qwen27_vocab_hidden(model.weights, vf::head_name,
                                                cfg.vocab_size, cfg.hidden_size, false)) {
                 throw std::invalid_argument("DFlash2 target and draft hidden sizes differ");
             }
