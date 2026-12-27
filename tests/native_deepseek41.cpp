@@ -5243,6 +5243,35 @@ void test_sampled_verify_bf16_readout_parity() {
     std::puts("PASS [sampled verify bf16 readout] rows=1,4 sample_readout bf16==fp32 and out_logits null/non-null bit-exact");
 }
 
+void test_packed_verify_bf16_readout() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) return;
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 128;
+    auto model = build_mini_model(cfg, 9430u);
+    const auto head = model.key("head");
+    auto& weight = model.weights.tensors.at(head + ".weight");
+    weight = mx::astype(weight, mx::bfloat16);
+    model.weights.prepare_packed_head(head);
+    require_true(model.weights.packed_head.has_value(), "could not pack verifier head");
+
+    const std::vector<int32_t> tokens{17, 30, 43, 56, 69};
+    Session bf16(cfg), fp32(cfg);
+    constexpr auto plan = vf::precision::c_ds41_verify_nax;
+    const auto before = verify_bf16_readout_calls;
+    const auto got = forward_verify_step(model, bf16, tokens, nullptr, nullptr, plan,
+                                         static_cast<int>(tokens.size()), {}, nullptr, true);
+    require_true(verify_bf16_readout_calls == before + 1, "packed verifier did not keep BF16");
+    Array logits(0.0f);
+    const auto ref = forward_verify_step(model, fp32, tokens, nullptr, nullptr, plan,
+                                         static_cast<int>(tokens.size()), {}, &logits, true);
+    require_true(verify_bf16_readout_calls == before + 1 && logits.dtype() == mx::float32,
+                 "packed verifier must return FP32 logits when requested");
+    require_true(got.emitted == ref.emitted && got.argmax == ref.argmax &&
+                     got.accepted_drafts == ref.accepted_drafts && got.kept_inputs == ref.kept_inputs,
+                 "packed BF16 verifier changed greedy results");
+    std::puts("PASS [packed verifier] BF16 internal readout and FP32 returned logits");
+}
+
 void test_decode_engram_prefetch_order_and_zero_ulp() {
     const auto cfg = Config::mini_4();
     const auto model = build_mini_model(cfg, 7300u);
@@ -12845,6 +12874,7 @@ int main(int argc, char** argv) {
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
             test_sampled_verify_bf16_readout_parity();
+            test_packed_verify_bf16_readout();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--prefill-pause") {
@@ -12931,6 +12961,7 @@ int main(int argc, char** argv) {
         test_single_row_indexer_topk_batching_zero_ulp();
         test_sampled_copy_residual_distribution();
         test_sampled_verify_bf16_readout_parity();
+        test_packed_verify_bf16_readout();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

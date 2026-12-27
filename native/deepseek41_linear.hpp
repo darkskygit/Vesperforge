@@ -77,7 +77,8 @@ inline bool prefer_row_exact_affine(std::string_view key, int rows, int k, int n
 }
 
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
-                           bool exact_lanes, bool verify_nax = false, int original_rows = 0) {
+                           bool exact_lanes, bool verify_nax = false, int original_rows = 0,
+                           bool allow_bf16_head = false) {
     if (weights.packed_head && key == weights.packed_head_key) {
         return project_replay_rows(x, 0, original_rows, [&](const Array& rows) {
             const auto& head = *weights.packed_head;
@@ -88,7 +89,7 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
             const bool auto_nax = !exact_lanes && rows.shape(0) >= packed_head_nax_min_rows &&
                 precision::current().has(precision::c_ds41_prefill);
             if ((verify_nax || auto_nax) && mx::metal::is_nax_available()) {
-                auto logits = packed_head::nax(head, rows);
+                auto logits = packed_head::nax(head, rows, allow_bf16_head ? mx::bfloat16 : mx::float32);
                 if (verify_nax) ++verify_nax_dense_calls;
                 return logits;
             }

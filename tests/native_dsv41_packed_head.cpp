@@ -138,6 +138,12 @@ void non_trellis() {
         const auto reference = use_nax ? head::nax(*weights.packed_head, x)
                                        : head::simt(*weights.packed_head, x);
         same_bits(actual, reference, "Auto head dispatched an unexpected kernel");
+        const auto verifier = vf::dsv41::decode_linear(weights, x, "head", false, false, 0, true);
+        same_bits(mx::astype(reference, mx::bfloat16), verifier,
+                  "Auto verifier head changed BF16 bits");
+        same_bits(head::simt(*weights.packed_head, x),
+                  vf::dsv41::decode_linear(weights, x, "head", true, false, 0, true),
+                  "BF16 permission changed Exact lane bits");
     }
     require(vf::dsv41::verify_nax_dense_calls == before, "Auto must keep the verify counter");
 }

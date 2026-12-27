@@ -894,7 +894,7 @@ Array final_readout(const Model& model,
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
     const bool packed = bool(model.weights.packed_head);
     auto logits = decode_linear(model.weights, normed, model.key("head"),
-                                exact_lanes && (packed || !wide_nax), packed && verify_nax);
+                                exact_lanes && (packed || !wide_nax), packed && verify_nax, 0, allow_bf16);
     const bool keep_bf16 = allow_bf16 && logits.dtype() == mx::bfloat16;
     if (keep_bf16) ++verify_bf16_readout_calls;
     auto result = keep_bf16 || logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);

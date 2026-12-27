@@ -406,7 +406,10 @@ inline void prewarm(const PackedHead& packed) {
     const auto x = mx::zeros({1, packed.k}, mx::bfloat16);
     mx::eval(simt(packed, x));
     if (mx::metal::is_nax_available()) {
-        mx::eval(nax(packed, x), nax(packed, mx::zeros({9, packed.k}, mx::bfloat16)));
+        for (const int rows : {1, 9, 17}) {
+            const auto input = rows == 1 ? x : mx::zeros({rows, packed.k}, mx::bfloat16);
+            mx::eval(nax(packed, input), nax(packed, input, mx::bfloat16));
+        }
     }
 }
 
