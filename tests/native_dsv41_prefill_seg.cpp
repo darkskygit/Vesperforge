@@ -1148,6 +1148,12 @@ constexpr std::array added_prefill{
     AddedPrefill{32, 3, 6, true, {{{1025, 1536, 2048}}}, true},
     AddedPrefill{32, 5, 5, true, {{{1025, 1536, 2048}}}, true},
     AddedPrefill{32, 5, 6, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{64, 3, 4, true, {{{2049, 3072, 4096}}}, true},
+    AddedPrefill{32, 6, 6, true, {{{1025, 1536, 2048}}}, true},
+    AddedPrefill{32, 2, 2, true, {{{2049, 3072, 4096}}}, true},
+    AddedPrefill{32, 2, 3, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 2, 4, true, {{{2049, 3072, 4096}, {4097, 6144, 8192}}}, true},
+    AddedPrefill{32, 3, 3, true, {{{2049, 3072, 4096}}}, true},
 };
 
 static_assert([] {
@@ -1158,6 +1164,16 @@ static_assert([] {
                 (first <= 1024) != (last <= 1024) || (first <= 2048) != (last <= 2048)) {
                 return false;
             }
+            const seg::Shape shape{hidden, inner, production_experts, cell.gate, 10.0f, cell.group};
+            const vf::Quant down{cell.group, cell.down};
+            for (const int rows : {first, mid, last}) {
+                const auto expected = rows <= 1024 ? seg::gp::sb64 :
+                    (rows <= 2048 ? seg::plan_for_prefill() : seg::plan_for_wide());
+                if (seg::measured_tile(rows, topk, shape, 20, down, cell.rotated) != expected) return false;
+            }
+            if (seg::measured_tile(255, topk, shape, 20, down, cell.rotated) ||
+                seg::measured_tile(8193, topk, shape, 20, down, cell.rotated) ||
+                seg::measured_tile(mid, topk - 1, shape, 20, down, cell.rotated)) return false;
         }
     }
     return true;
@@ -1199,6 +1215,29 @@ void check_grouped_dispatch_table() {
         Cell{64, 6, 6, {384, 768, 1024, 1536, 2048, 4096, 8192}, true, {256, 384, 768, 1024, 2048, 4096, 8192}},
         Cell{128, 4, 4, {256, 1024, 2048, 8192}, false},
     };
+    static_assert([](const auto& baseline) {
+        for (const auto& cell : baseline) {
+            const seg::Shape shape{hidden, inner, production_experts, cell.gate, 10.0f, cell.group};
+            const vf::Quant down{cell.group, cell.down};
+            const auto retains = [&](int rows, bool rotated) {
+                if (rows == 0) return true;
+                const auto expected = rows <= 1024 ? seg::gp::sb64 :
+                    (rows <= 2048 ? seg::plan_for_prefill() : seg::plan_for_wide());
+                return seg::measured_tile(rows, topk, shape, 20, down, rotated) == expected;
+            };
+            if (cell.rotated_512 && !retains(512, true)) return false;
+            for (const int rows : cell.rotated_rows) {
+                if (!retains(rows, true)) return false;
+            }
+            for (const int rows : cell.plain_anchors) {
+                if (!retains(rows, false)) return false;
+            }
+            for (const auto& [first, last] : cell.plain_ranges) {
+                if (!retains(first, false) || !retains(last, false)) return false;
+            }
+        }
+        return true;
+    }(cells));
     for (const auto& cell : cells) {
         const seg::Shape shape{hidden, inner, production_experts, cell.gate, 10.0f, cell.group};
         for (const bool rotated : {false, true}) {
