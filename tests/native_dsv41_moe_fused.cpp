@@ -1791,7 +1791,11 @@ void run_measured_extension_suite() {
         {QuantMode::affine, 128, 2, 4, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
         {QuantMode::affine, 128, 3, 3, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
         {QuantMode::affine, 128, 3, 4, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
-        {QuantMode::affine, 128, 3, 6, true, {{129, 160}, {161, 192}}, true},
+        {QuantMode::affine, 128, 3, 6, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
+        {QuantMode::affine, 128, 4, 4, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
+        {QuantMode::affine, 128, 4, 6, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
+        {QuantMode::affine, 128, 5, 5, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
+        {QuantMode::affine, 128, 5, 6, true, {{129, 160}, {161, 192}, {193, 224}, {225, 255}}, true},
     };
 
     const Bank qualified_rows[] = {
