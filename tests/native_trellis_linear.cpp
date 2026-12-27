@@ -31,7 +31,7 @@ void require(bool pass, const std::string& message) {
 }
 
 void add_trellis_weights(vf::Weights& weights, const std::string& key, TrellisCode code,
-                         int n, int k, int rot, std::mt19937& rng) {
+                         int n, int k, int rot, std::mt19937& rng, const Array* input_signs = nullptr) {
     const int stride = (k / 128) * static_cast<int>(code) / 2;
     std::vector<uint32_t> words(size_t(n) * stride), isign(k / 32), osign(n / 32);
     for (auto* v : {&words, &isign, &osign}) {
@@ -41,7 +41,7 @@ void add_trellis_weights(vf::Weights& weights, const std::string& key, TrellisCo
     for (auto& value : scale) value = float(160 + rng() % 193) / 262144.0f;
     weights.tensors.emplace(key + ".tq_words", Array(words.data(), {n, stride}, mx::uint32));
     weights.tensors.emplace(key + ".tq_rscale", Array(scale.data(), {n}, mx::float32));
-    weights.tensors.emplace(key + ".tq_isign", Array(isign.data(), {k / rot, rot / 32}, mx::uint32));
+    weights.tensors.emplace(key + ".tq_isign", input_signs ? *input_signs : Array(isign.data(), {k / rot, rot / 32}, mx::uint32));
     weights.tensors.emplace(key + ".tq_osign", Array(osign.data(), {n / 128, 4}, mx::uint32));
     const char* prefixes[] = {key.c_str()};
     const uint32_t widths[] = {static_cast<uint32_t>(code)};
@@ -1805,7 +1805,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
             }
         }
 
-        // Gate check: rows <= 16 (including rows=0, 1, 6, 16) must not dispatch.
+        // Narrow rows require two Trellis siblings and a nonempty input.
         for (int small_rows : {0, 1, 6, 16}) {
             const Array x_small = small_rows == 0
                 ? mx::zeros({0, K}, mx::bfloat16)
@@ -1814,7 +1814,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
             mx::eval(x_small);
             const uint64_t hs0 = gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed);
             auto res = gpu::try_rms_norm_project_512(&tr, nullptr, x_small, w_bf16, eps, false);
-            require(!res.has_value(), "rms_norm_rot512 must reject rows <= 16");
+            require(!res.has_value(), "rms_norm_rot512 must reject empty or unpaired narrow rows");
             require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hs0,
                     "rms_norm_rot512 rows <= 16 zero hits");
         }
@@ -1835,6 +1835,40 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
             require(gpu::same_input_signs(tr, sib_same) && gpu::same_input_signs(tr, sib_t3),
                     "sibling same_input_signs setup");
             require(!gpu::same_input_signs(tr, sib_diff), "sibling diff_input_signs setup");
+
+            for (int rows = 1; rows <= gpu::nax_tile_rows; ++rows) {
+                std::vector<Bf> narrow_bits(static_cast<size_t>(rows) * K + 2u);
+                for (size_t j = 2; j < narrow_bits.size(); ++j) {
+                    narrow_bits[j] = Bf(float(int(j % 41) - 20) / 16.0f);
+                }
+                narrow_bits[2] = std::bit_cast<Bf>(uint16_t{0x0001});
+                narrow_bits[3] = std::bit_cast<Bf>(uint16_t{0x8000});
+                narrow_bits[4] = Bf(0.0f);
+                if (rows > 1) narrow_bits[2 + K] = std::bit_cast<Bf>(uint16_t{0x7fc0});
+                if (rows > 2) narrow_bits[2 + 2 * K] = std::bit_cast<Bf>(uint16_t{0x7f80});
+                if (rows > 3) narrow_bits[2 + 3 * K] = std::bit_cast<Bf>(uint16_t{0xff80});
+                const Array flat(narrow_bits.data(), {static_cast<int>(narrow_bits.size())}, mx::bfloat16);
+                const Array x = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(narrow_bits.size())}), {rows, K});
+                mx::eval(x);
+                require(x.offset() == 4u && (reinterpret_cast<uintptr_t>(x.data<uint8_t>()) & 15u) == 4u,
+                        "narrow input must retain its 4-byte slice offset");
+                const auto normed = vf::dsv41::rms_norm(x, w_bf16, eps);
+                const std::array<const vf::TrellisLinearEntry*, 2> pair{&tr, &sib_same};
+                const auto stock = gpu::project_siblings(pair, normed);
+                for (const bool emit_normed : {false, true}) {
+                    const auto hits = gpu::rms_norm_rot512_hits.load();
+                    const auto groups = gpu::nax_sibling_group_calls;
+                    const auto fused = gpu::try_rms_norm_project_512(&tr, &sib_same, x, w_bf16, eps, emit_normed);
+                    require(fused && fused->sibling && fused->normed.has_value() == emit_normed,
+                            "narrow sibling dispatch and normed output guard");
+                    require(gpu::rms_norm_rot512_hits.load() == hits + 1 &&
+                                gpu::nax_sibling_group_calls == groups + 1,
+                            "narrow sibling projection must launch both custom kernels");
+                    if (emit_normed) memcmp_eq(*fused->normed, normed, "narrow normed parity");
+                    memcmp_eq(fused->primary, stock[0], "narrow wq_b parity rows=" + std::to_string(rows));
+                    memcmp_eq(*fused->sibling, stock[1], "narrow indexer parity rows=" + std::to_string(rows));
+                }
+            }
 
             // 1D flat 4-byte slice (offset()==4u) + row-isolated poison (qNaN, +-Inf, 0x0001, -0.0) across rows={18, 24, 31, 32}.
             for (const int rows : {18, 24, 31, 32}) {
@@ -3243,6 +3277,61 @@ void test_prefill_int8_nax_guards() {
                  "row-isolated NaN/Inf/subnormal/-0.0, T2..T4, ROT 128..4096, rms_norm_rot512, DS-V4.1 e2e)\n";
 }
 
+void test_narrow_query_projection_decode() {
+    namespace ds = vf::dsv41;
+    auto cfg = ds::Config::mini_4();
+    cfg.q_lora_rank = 1536;
+    std::mt19937 rng(1536512);
+    for (const bool trellis : {false, true}) {
+        auto model = vf::test::build_mini_model(cfg);
+        const auto ap = model.layer_key(1) + ".attn";
+        const std::array keys{ap + ".wq_b", ap + ".indexer.wq_b"};
+        if (trellis) {
+            const Array signs = mx::zeros({3, 16}, mx::uint32);
+            mx::eval(signs);
+            for (const auto& key : keys) {
+                const int n = model.weights.get(key + ".weight").shape(0);
+                model.weights.tensors.erase(key + ".weight");
+                add_trellis_weights(model.weights, key, TrellisCode::T3, n, 1536, 512, rng, &signs);
+            }
+        } else {
+            for (const auto& key : keys) {
+                const auto packed = mx::quantize(model.weights.get(key + ".weight"), 64, 4, "affine");
+                model.weights.tensors.insert_or_assign(key + ".weight", packed[0]);
+                model.weights.tensors.emplace(key + ".scales", packed[1]);
+                model.weights.tensors.emplace(key + ".biases", packed[2]);
+            }
+        }
+        const auto prepare_and_decode = [&](const char* enabled) {
+            ScopedEnv env("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", enabled);
+            ds::Session session(cfg, 32);
+            std::vector<ds::Session*> sessions{&session};
+            const ds::PrefillSegment segment{.tokens = {1, 2, 3, 4}, .is_image = {}};
+            std::vector<Array> logits;
+            ds::forward_prefill_cohort(model, sessions, {segment}, nullptr, vf::precision::exact,
+                                       false, logits);
+            mx::eval(logits);
+            const auto hits = gpu::rms_norm_rot512_hits.load();
+            Array result(0.0f);
+            const std::vector<int32_t> tokens{5};
+            ds::forward_decode_batch(model, sessions, tokens, nullptr, nullptr,
+                                     vf::precision::exact, result, false);
+            result = mx::contiguous(result);
+            mx::eval(result);
+            mx::synchronize();
+            const auto expected = uint64_t(trellis && enabled[0] == '1');
+            require(gpu::rms_norm_rot512_hits.load() == hits + expected,
+                    "DeepSeek narrow decode fused projection count");
+            return result;
+        };
+        const Array stock = prepare_and_decode("0");
+        const Array fused = prepare_and_decode("1");
+        require(stock.shape() == fused.shape() && stock.dtype() == fused.dtype() &&
+                    std::memcmp(stock.data<uint8_t>(), fused.data<uint8_t>(), stock.nbytes()) == 0,
+                "DeepSeek narrow decode output must match the stock projection at 0 ULP");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -3311,6 +3400,7 @@ int main(int argc, char** argv) {
         test_rotate_2048_vectorized_guards();
         test_rotate_8192_vectorized_guards();
         test_rms_norm_rotate_512_0ulp_and_guards();
+        if (nax) test_narrow_query_projection_decode();
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();

@@ -3853,14 +3853,14 @@ inline bool rms_norm_rotate_512_supported(const TrellisLinearEntry& tr, const ar
         return false;
     }
     if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(1) != 1536 ||
-        x.shape(0) <= nax_tile_rows || x.size() < 8) {
+        x.size() < 8) {
         return false;
     }
     if (norm_weight.ndim() != 1 || norm_weight.shape(0) != 1536 || norm_weight.size() < 8 ||
         (norm_weight.dtype() != mx::bfloat16 && norm_weight.dtype() != mx::float32)) {
         return false;
     }
-    if (static_cast<size_t>(x.shape(0)) > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    if (x.shape(0) > std::numeric_limits<int>::max() / 384 || tr.signs_concat.size() < 8) {
         return false;
     }
     return is_rms_norm_rot512_row_contiguous(x) && is_known_row_contiguous(norm_weight);
@@ -4791,8 +4791,8 @@ struct RmsNormProject512Result {
 };
 
 // Fuses K=1536 BF16 RMSNorm + ROT=512 FWHT rotation across primary (wq_b) and optional sibling
-// (indexer.wq_b) for rows > 16. Skips writing the intermediate normed tensor when no downstream
-// reader needs it.
+// (indexer.wq_b). Narrow rows use the grouped NAX projection for same-code siblings.
+// Skip writing the normalized tensor when no downstream reader needs it.
 inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
     const TrellisLinearEntry* primary, const TrellisLinearEntry* sibling,
     const array& x, const array& norm_weight, float eps,
@@ -4805,6 +4805,10 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
     const bool sibling_shares_rot = sibling != nullptr &&
                                     same_input_signs(*primary, *sibling) &&
                                     prefill_tile_aligned(*sibling);
+    const bool narrow = rows <= nax_tile_rows;
+    const bool grouped_siblings = sibling_shares_rot && nax_sibling_stacking_enabled() &&
+                                  primary->code == sibling->code;
+    if (narrow && !grouped_siblings) return std::nullopt;
     const bool emit_normed = need_normed_fallback || (sibling != nullptr && !sibling_shares_rot);
 
     auto run_rot512 = [&]() {
@@ -4822,18 +4826,20 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
         std::optional<array> normed;
         if (emit_normed) normed.emplace(std::move(fused[2]));
         const std::vector<array> rotated{std::move(fused[0]), std::move(fused[1])};
-        if (nax_sibling_stacking_enabled() && primary->code == sibling->code) {
+        if (grouped_siblings) {
             const std::array<const TrellisLinearEntry*, 2> pair{primary, sibling};
             if (auto grouped = nax_rows_group(pair, x, &rotated)) {
                 return RmsNormProject512Result{
                     std::move(normed), std::move((*grouped)[0]), std::move((*grouped)[1])};
             }
         }
+        if (narrow) return std::nullopt;
         array proj0 = dense_prefill_nax(*primary, rotated, rows);
         array proj1 = dense_prefill_nax(*sibling, rotated, rows);
         return RmsNormProject512Result{std::move(normed), std::move(proj0), std::move(proj1)};
     }
 
+    if (narrow) return std::nullopt;
     const bool use_int8 = sibling_shares_rot
         ? (prefill_int8_should_run(*primary) && prefill_int8_should_run(*sibling))
         : prefill_int8_should_run(*primary);

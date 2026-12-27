@@ -4284,6 +4284,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
         if (has_nax && cfg.q_lora_rank == 1536) {
             std::set<std::pair<mx::Dtype, bool>> warmed_q_norm_rot512;
+            std::set<std::tuple<mx::Dtype, TrellisCode, int, int>> warmed_narrow_q_norm_rot512;
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
                 const std::string ap = model.layer_key(layer) + ".attn";
                 const auto* wq_b_tr = weights.trellis_linear(ap + ".wq_b");
@@ -4293,14 +4294,24 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 const bool need_normed_fallback =
                     is_idx && (idx_wq_b_tr == nullptr || !trellis::same_input_signs(*wq_b_tr, *idx_wq_b_tr));
                 const Array& q_norm_w = weights.get(ap + ".q_norm.weight");
-                if (warmed_q_norm_rot512.emplace(q_norm_w.dtype(), need_normed_fallback).second) {
+                auto warm_q_norm_rot512 = [&](int rows) {
                     if (auto fused = trellis::try_rms_norm_project_512(
-                            wq_b_tr, idx_wq_b_tr, zeros_for(24, 1536), q_norm_w, cfg.norm_eps,
+                            wq_b_tr, idx_wq_b_tr, zeros_for(rows, 1536), q_norm_w, cfg.norm_eps,
                             is_idx && idx_wq_b_tr == nullptr)) {
                         if (fused->normed) roots.push_back(std::move(*fused->normed));
                         roots.push_back(std::move(fused->primary));
                         if (fused->sibling) roots.push_back(std::move(*fused->sibling));
                     }
+                };
+                if (idx_wq_b_tr && wq_b_tr->rot_in == 512 && q_norm_w.size() >= 8 &&
+                    wq_b_tr->code == idx_wq_b_tr->code &&
+                    trellis::same_input_signs(*wq_b_tr, *idx_wq_b_tr) &&
+                    warmed_narrow_q_norm_rot512.emplace(q_norm_w.dtype(), wq_b_tr->code,
+                                                       wq_b_tr->n, idx_wq_b_tr->n).second) {
+                    for (int rows : {1, 3, 6, 16}) warm_q_norm_rot512(rows);
+                }
+                if (warmed_q_norm_rot512.emplace(q_norm_w.dtype(), need_normed_fallback).second) {
+                    warm_q_norm_rot512(24);
                 }
             }
         }
