@@ -740,8 +740,184 @@ inline constexpr auto reduce_source = R"metal(
     dest[q * 128 + col] = accum / l;
 )metal";
 
+// Bind each round directly. Visit blocks in the same order as a concatenate
+// followed by the original reducer. The outer reduction needs the global max
+// before its first FMA, so a super-batch stores its numerator and two stats.
+inline auto make_bound_reduce(int slots, bool packed, bool normalize) {
+    std::vector<std::string> inputs{"dims"};
+    std::string source = R"metal(
+    const size_t col = thread_index_in_threadgroup;
+    const size_t q = threadgroup_position_in_grid.y;
+    const size_t queries = dims[0];
+    const int count = dims[1];
+    auto read = [&](int slot, int b, bool payload, float& m, float& l, float4& o) {
+        const size_t p = size_t(b) * queries + q;
+        switch (slot) {
+)metal";
+    for (int slot = 0; slot < slots; ++slot) {
+        const auto i = std::to_string(slot);
+        source += "case " + i + ": ";
+        if (packed) {
+            inputs.push_back("state" + i);
+            source += "m = state" + i + "[p * 516 + 512]; l = state" + i +
+                "[p * 516 + 513]; if (payload) o = float4(reinterpret_cast<const device packed_float4*>(state" +
+                i + ")[p * 129 + col]); break;\n";
+        } else {
+            inputs.push_back("o" + i);
+            inputs.push_back("m" + i);
+            inputs.push_back("l" + i);
+            source += "m = m" + i + "[p]; l = l" + i +
+                "[p]; if (payload) o = float4(reinterpret_cast<const device packed_float4*>(o" +
+                i + ")[p * 128 + col]); break;\n";
+        }
+    }
+
+    source += R"metal(
+        }
+    };
+    float m = -INFINITY;
+    int only_slot = 0, only_block = 0;
+    int valid_count = 0;
+    for (int slot = 0; slot < count; ++slot) {
+        for (int b = 0; b < dims[slot + 2]; ++b) {
+            float pm = 0.0f, pl = 0.0f;
+            float4 po = 0.0f;
+            read(slot, b, false, pm, pl, po);
+            if (pl != 0.0f) {
+                m = max(m, pm);
+                only_slot = slot;
+                only_block = b;
+                ++valid_count;
+            }
+        }
+    }
+
+    float l = 0.0f;
+    float4 accum = 0.0f;
+    if (valid_count == 1) {
+        read(only_slot, only_block, true, m, l, accum);
+    } else {
+        for (int slot = 0; slot < count; ++slot) {
+            for (int b = 0; b < dims[slot + 2]; ++b) {
+                float pm = 0.0f, pl = 0.0f;
+                float4 po = 0.0f;
+                read(slot, b, true, pm, pl, po);
+                if (pl == 0.0f) continue;
+                const float w = fast::exp(pm - m);
+                l = fma(w, pl, l);
+                accum = fma(w, po, accum);
+            }
+        }
+    }
+    auto dest = reinterpret_cast<device packed_float4*>(out);
+)metal";
+
+    if (normalize) {
+        source += "dest[q * 128 + col] = packed_float4(accum / l);\n";
+    } else {
+        source += R"metal(
+    dest[q * 129 + col] = packed_float4(accum);
+    if (col == 0) {
+        out[q * 516 + 512] = m;
+        out[q * 516 + 513] = l;
+    }
+)metal";
+    }
+    return vf::metal_kernel(
+        "vf_bailing_mla_bound_reduce_" + std::to_string(slots) +
+            (packed ? "_packed" : normalize ? "_final" : "_stage1"),
+        inputs, {"out"}, source);
+}
+
+inline constexpr int bound_rounds = 4;
+inline constexpr int bound_supers = 24;
+
+inline Array bound_reduce(const std::vector<std::vector<Array>>& rounds, const mx::Shape& shape,
+                          bool normalize) {
+    static const auto stage1 = make_bound_reduce(bound_rounds, false, false);
+    static const auto final = make_bound_reduce(bound_rounds, false, true);
+    const int rows = shape[0] * shape[1];
+    std::vector<int> dims{rows, static_cast<int>(rounds.size())};
+    for (const auto& round : rounds) dims.push_back(round[0].shape(0));
+    std::vector<Array> in{Array(dims.data(), {static_cast<int>(dims.size())}, mx::int32)};
+    for (int i = 0; i < bound_rounds; ++i) {
+        const auto& round = i < static_cast<int>(rounds.size()) ? rounds[i] : rounds[0];
+        in.insert(in.end(), round.begin(), round.end());
+    }
+    return (normalize ? final : stage1)(
+        in, {normalize ? shape : mx::Shape{rows, 516}}, {mx::float32},
+        {128, rows, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+// Keep two groups in flight. Leave the final group lazy unless the next lane
+// can consume its in-flight tail.
+class BoundDecode {
+public:
+    BoundDecode(const Array& query, int pages, int total, int block_rows, int lanes,
+                std::vector<Array>* lane_tail = nullptr, bool defer_tail = false)
+        : query_(query), lane_tail_(lane_tail), defer_tail_(defer_tail),
+          group_size_(pipe_group_size(query, pages, total, block_rows, lanes)) {}
+
+    const Array& query() {
+        if (group_size_ && states_.size() - submitted_ == group_size_) {
+            submit();
+        }
+        return query_;
+    }
+
+    void push(Array state) { states_.push_back(std::move(state)); }
+
+    Array finish(const mx::Shape& shape) {
+        if (group_size_) {
+            submit();
+            if (defer_tail_ && lane_tail_) *lane_tail_ = std::move(in_flight_);
+        }
+        static const auto reduce = make_bound_reduce(bound_supers, true, true);
+        const int rows = shape[0] * shape[1];
+        std::vector<int> dims{rows, static_cast<int>(states_.size())};
+        dims.resize(dims.size() + states_.size(), 1);
+        std::vector<Array> in{Array(dims.data(), {static_cast<int>(dims.size())}, mx::int32)};
+        in.insert(in.end(), states_.begin(), states_.end());
+        in.resize(1 + bound_supers, states_.front());
+        return reduce(in, {shape}, {mx::float32}, {128, rows, 1}, {128, 1, 1},
+                      {}, std::nullopt, false, {})[0];
+    }
+
+private:
+    static size_t pipe_group_size(const Array& query, int pages, int total, int block_rows,
+                                  int lanes) {
+        // Apply the threshold per lane so short multi-lane decodes stay lazy.
+        const auto blocks = (total - 1) / block_rows + 1;
+        const auto bytes = size_t(blocks) * query.size() / lanes * sizeof(float);
+        if (pages <= batch_pages || bytes < 48ul * 1024 * 1024) return 0;
+        return lanes > 1 ? 2 : 3;
+    }
+
+    void submit() {
+        std::vector<Array> group(states_.begin() + submitted_, states_.end());
+        vf::async_eval(group);
+        if (!in_flight_.empty()) mx::eval(in_flight_);
+        if (lane_tail_ && !lane_tail_->empty()) {
+            mx::eval(*lane_tail_);
+            lane_tail_->clear();
+        }
+        query_ = mx::depends({query_}, group)[0];
+        submitted_ = states_.size();
+        in_flight_ = std::move(group);
+    }
+
+    Array query_;
+    std::vector<Array>* lane_tail_;
+    bool defer_tail_;
+    size_t group_size_;
+    size_t submitted_ = 0;
+    std::vector<Array> states_;
+    std::vector<Array> in_flight_;
+};
+
 inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool& kv_pool,
-                 int start_pos, float scale, bool nax) {
+                 int start_pos, float scale, bool nax,
+                 std::vector<Array>* lane_tail = nullptr, bool defer_tail = false) {
     const int page_rows = kv_pool.page_rows();
     const int length = kv_pool.length();
     if (!mla_decode_paged_supported(kv_pool.kv_lora_rank(), kv_pool.qk_rope_dim(), page_rows) ||
@@ -787,6 +963,9 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
     const Array qp = vf::is_known_row_contiguous(q_pe) ? q_pe : mx::contiguous(q_pe);
     const Array softmax_scale(scale);
     const bool multi_batch = pages > batch_pages;
+    const bool direct = multi_batch && heads * queries >= 8 && pages <= bound_supers * batch_pages &&
+        (queries > 1 || lane_tail != nullptr);
+    BoundDecode bound(qa, pages, total, block_rows, 1, lane_tail, defer_tail);
     std::vector<Array> all_o, all_m, all_l;
 
     for (int first = 0; first < pages;) {
@@ -796,7 +975,8 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
             block_rows + 1;
         const mx::Shape stats{blocks, heads, queries};
         std::vector<Array> inputs{
-            qa, qp, Array({heads, queries, block_rows, page_rows, start_pos, total, batch_start}),
+            direct ? bound.query() : qa, qp,
+            Array({heads, queries, block_rows, page_rows, start_pos, total, batch_start}),
             softmax_scale};
         for (int p = 0; p < real_pages; ++p) {
             const int page = first + p;
@@ -818,7 +998,9 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
                              {mx::float32, mx::float32, mx::float32},
                              grid, group,
                              {}, std::nullopt, false, {});
-        if (multi_batch) {
+        if (direct) {
+            bound.push(bound_reduce({std::move(parts)}, q_abs.shape(), false));
+        } else if (multi_batch) {
             auto batch_red = reduce_stage1(
                 {parts[0], parts[1], parts[2], Array({heads * queries, blocks})},
                 {{1, heads, queries, 512}, {1, heads, queries}, {1, heads, queries}},
@@ -835,6 +1017,7 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
         first += real_pages;
     }
 
+    if (direct) return bound.finish(q_abs.shape());
     const auto join = [](const std::vector<Array>& parts) {
         return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
     };
@@ -1051,6 +1234,8 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
     const int32_t scale_bits = std::bit_cast<int32_t>(scale);
     const bool multi_super = max_pages > batch_pages;
 
+    const bool direct = heads * width >= 8 && max_pages <= bound_supers * batch_pages;
+    BoundDecode bound(qa, max_pages, max_total, block_rows, width);
     std::vector<Array> super_o, super_m, super_l;
 
     // Group rounds into 22-page super-batches matching single-lane reduce_stage1 boundaries
@@ -1058,6 +1243,8 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
     for (int super_first = 0; super_first < max_pages; super_first += batch_pages) {
         const int super_end = std::min(max_pages, super_first + batch_pages);
         std::vector<Array> round_o, round_m, round_l;
+        std::vector<std::vector<Array>> rounds;
+        const Array& batch_query = direct ? bound.query() : qa;
 
         for (int first = super_first; first < super_end;) {
             const int real_pages = std::min(multi_lane_pages_per_lane, super_end - first);
@@ -1075,7 +1262,7 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
             };
             std::vector<Array> inputs;
             inputs.reserve(3 + multi_lane_max_lanes * multi_lane_pages_per_lane);
-            inputs.push_back(qa);
+            inputs.push_back(batch_query);
             inputs.push_back(qp);
             inputs.push_back(Array(dims_arr.data(), {14}, mx::int32));
 
@@ -1115,10 +1302,20 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
                                  {mx::float32, mx::float32, mx::float32},
                                  grid, group,
                                  {}, std::nullopt, false, {});
-            round_o.push_back(std::move(parts[0]));
-            round_m.push_back(std::move(parts[1]));
-            round_l.push_back(std::move(parts[2]));
+            if (direct) {
+                rounds.push_back(std::move(parts));
+            } else {
+                round_o.push_back(std::move(parts[0]));
+                round_m.push_back(std::move(parts[1]));
+                round_l.push_back(std::move(parts[2]));
+            }
             first += real_pages;
+        }
+        if (direct) {
+            auto state = bound_reduce(rounds, q_abs.shape(), !multi_super);
+            if (!multi_super) return state;
+            bound.push(std::move(state));
+            continue;
         }
 
         const auto join = [](const std::vector<Array>& parts) {
@@ -1143,6 +1340,7 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
         }
     }
 
+    if (direct) return bound.finish(q_abs.shape());
     const auto join = [](const std::vector<Array>& parts) {
         return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
     };
@@ -1158,9 +1356,10 @@ inline Array run_batch(const Array& q_abs, const Array& q_pe,
 // Queries and output are head-major FP32. Each query attends through its own
 // absolute position inclusive, even when the pool holds a longer prefix.
 inline Array mla_decode_paged_2pass(const Array& q_abs, const Array& q_pe,
-                                   const PagedLatentKvPool& kv_pool, int start_pos, float scale) {
+                                   const PagedLatentKvPool& kv_pool, int start_pos, float scale,
+                                   std::vector<Array>* lane_tail = nullptr, bool defer_tail = false) {
     const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 32 == 0 && mx::metal::is_nax_available();
-    return mla_decode_detail::run(q_abs, q_pe, kv_pool, start_pos, scale, nax);
+    return mla_decode_detail::run(q_abs, q_pe, kv_pool, start_pos, scale, nax, lane_tail, defer_tail);
 }
 
 // Multi-lane (W = 2..4) z-grid paged MLA decode over homogeneous KV pools.

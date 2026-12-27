@@ -1677,6 +1677,95 @@ void test_mla_absorb_lanes_0ulp_and_guards(std::mt19937& rng) {
     std::puts("PASS MLA lane absorption: 0 ULP for 2..32 rows, 4-byte offsets, non-finite rows and guards");
 }
 
+void test_bound_decode_reduction(std::mt19937& rng) {
+    using namespace mla_decode_detail;
+    constexpr int heads = 32;
+    const auto pool = make_pool(256 * 4, 4, LatentKvMode::bf16, rng);
+    const auto q = random_array({heads, 4, latent}, rng);
+    const auto p = random_array({heads, 4, rope}, rng);
+    const auto q1 = query_slice(q, 0, 1);
+    const auto p1 = query_slice(p, 0, 1);
+    const bool nax = mx::metal::is_nax_available();
+    const std::array<const PagedLatentKvPool*, 4> pools{&pool, &pool, &pool, &pool};
+    std::vector<Array> tail;
+    for (int pages : {1, 6, 7, 21, 22, 23, 44, 45, 255, 256}) {
+        const int start = pages * 4 - 1;
+        const auto single = run(q1, p1, pool, start, scale, nax);
+        const auto direct = run(q1, p1, pool, start, scale, nax, &tail);
+        check(bits_equal(single, direct), "bound decode single-row page boundary");
+        const std::array starts{0, start / 3, start / 2, start};
+        std::vector<Array> expected;
+        for (int lane = 0; lane < 4; ++lane) {
+            expected.push_back(run(query_slice(q, lane, 1), query_slice(p, lane, 1),
+                                   pool, starts[lane], scale, nax));
+        }
+        const auto actual = run_batch(q, p, pools, starts, scale, nax);
+        check(bits_equal(mx::concatenate(expected, 1), actual), "bound decode batched page boundary");
+    }
+
+    const mx::Shape shape{4, 2, latent};
+    constexpr int rows = 8;
+    std::vector<float> storage(1 + rows * latent, -0.0f);
+    for (int row = 0; row < rows; ++row) {
+        const std::array poison{std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity(),
+                                std::numeric_limits<float>::denorm_min(), -0.0f};
+        std::fill_n(storage.data() + 1 + row * latent, latent, poison[row % poison.size()]);
+    }
+    const auto offset = mx::reshape(mx::slice(
+        Array(storage.data(), {1 + rows * latent}, mx::float32), {1}, {1 + rows * latent}),
+        {1, 4, 2, latent});
+    const auto regular = mx::ones({1, 4, 2, latent}, mx::float32);
+    const auto maxima = mx::zeros({1, 4, 2}, mx::float32);
+    const auto counts = mx::ones({1, 4, 2}, mx::float32);
+    const auto masked = Array({1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f}, {1, 4, 2});
+    const std::vector<std::vector<Array>> rounds{{offset, maxima, masked}, {regular, maxima, counts}};
+    const auto legacy = vf::metal_kernel("vf_bailing_mla_reduce",
+        {"part_o", "part_m", "part_l", "dims"}, {"out"}, reduce_source);
+    const auto expected = legacy({mx::concatenate({offset, regular}, 0),
+                                  mx::concatenate({maxima, maxima}, 0),
+                                  mx::concatenate({masked, counts}, 0), Array({rows, 2})},
+                                 {shape}, {mx::float32}, {128, rows, 1}, {128, 1, 1},
+                                 {}, std::nullopt, false, {})[0];
+    check(bits_equal(expected, bound_reduce(rounds, shape, true)),
+          "bound decode offset and nonfinite row isolation");
+    mx::eval(bound_reduce(rounds, shape, false));
+
+    // A three-super-batch group submits when the fourth starts. The final
+    // group hands its pending outputs to the next lane.
+    const auto packed_query = mx::zeros({64, 4, latent}, mx::float32);
+    BoundDecode first(packed_query, 256, 1048576, 1024, 1, &tail, true);
+    const auto partial = mx::ones({256, 516}, mx::float32);
+    for (int batch = 0; batch < 5; ++batch) {
+        const auto& query = first.query();
+        check(query.id() == packed_query.id() ? batch < 3 : batch >= 3, "bound decode submit boundary");
+        first.push(mx::add(partial, Array(float(batch))));
+    }
+    const auto output = first.finish(packed_query.shape());
+    check(tail.size() == 2, "bound decode tail group");
+    const auto short_lane = run(q1, p1, pool, 0, scale, nax, &tail);
+    check(tail.size() == 2, "short lane must preserve the pending tail");
+    mx::eval(tail);
+    check(tail[0].is_available() && tail[1].is_available(), "bound decode deferred tail drain");
+    mx::eval(output, short_lane);
+
+    const auto empty = run_batch(q, p, {}, {}, scale, false);
+    check(empty.size() == 0, "empty bound decode guard");
+    const auto small_q = mx::slice(q, {0, 0, 0}, {1, 4, latent});
+    const auto small_p = mx::slice(p, {0, 0, 0}, {1, 4, rope});
+    const std::array small_starts{0, 20, 50, 100};
+    std::vector<Array> small_expected;
+    for (int lane = 0; lane < 4; ++lane) {
+        small_expected.push_back(run(query_slice(small_q, lane, 1), query_slice(small_p, lane, 1),
+                                     pool, small_starts[lane], scale, false));
+    }
+    check(bits_equal(mx::concatenate(small_expected, 1),
+                     run_batch(small_q, small_p, pools, small_starts, scale, false)),
+          "bound decode small statistics fallback");
+    std::puts("PASS bound MLA decode page boundaries, row isolation, scheduling and guards");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1699,6 +1788,7 @@ int main(int argc, char** argv) {
         test_mla_packed_qkv_0ulp_and_vram_parity();
         test_mla_kv_prep_and_rope_spans_0ulp_and_guards();
         test_mla_decode_batch_0ulp_and_guards(rng);
+        test_bound_decode_reduction(rng);
         test_mla_absorb_rows_0ulp_and_guards(rng);
         test_latent_kv_pack_0ulp_and_guards(rng);
         test_mla_absorb_lanes_0ulp_and_guards(rng);

@@ -710,6 +710,7 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
             q_h_all, *q_pe_rot_all, mla_decompose_kv_b(weights, config).first, ends);
         std::vector<Array> o_lanes;
         o_lanes.reserve(lanes.size());
+        std::vector<Array> lane_tail;
         for (size_t i = 0; i < lanes.size(); ++i) {
             auto& sess = *lanes[i].session;
             auto& kv_pool = sess.mla_kv(layer);
@@ -718,8 +719,9 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
                            mx::slice(k_pe_rot_all, {ends[i], 0}, {ends[i + 1], rope_dim}));
             kv_pool.retain_append_roots(start_pos, pending);
             o_lanes.push_back(mla_decode_paged_2pass(
-                queries[i].first, queries[i].second, kv_pool, start_pos, scale));
+                queries[i].first, queries[i].second, kv_pool, start_pos, scale, &lane_tail, i + 1 < lanes.size()));
         }
+        if (!lane_tail.empty()) mx::eval(lane_tail);
         Array attn_cat = mla_absorb_uv_rows_lanes(
             o_lanes, g_gate_all, mla_cached_w_uv_t(weights, config), ends);
         return linear_project(attn_cat, weights.dense, exact_lanes);
@@ -737,6 +739,7 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
 
         std::vector<Array> o_lanes;
         o_lanes.reserve(lanes.size());
+        std::vector<Array> lane_tail;
         for (size_t i = 0; i < lanes.size(); ++i) {
             auto& sess = *lanes[i].session;
             auto& kv_pool = sess.mla_kv(layer);
@@ -749,9 +752,10 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
             kv_pool.retain_append_roots(start_pos, pending);
             Array qa_l = mx::slice(q_abs_all, {0, s0, 0}, {num_heads, s1, r_kv});
             Array qp_l = mx::slice(qp_h_all, {0, s0, 0}, {num_heads, s1, rope_dim});
-            o_lanes.push_back(mla_decode_paged_2pass(qa_l, qp_l, kv_pool, start_pos, scale));
+            o_lanes.push_back(mla_decode_paged_2pass(qa_l, qp_l, kv_pool, start_pos, scale, &lane_tail, i + 1 < lanes.size()));
         }
 
+        if (!lane_tail.empty()) mx::eval(lane_tail);
         Array o_lat = mx::concatenate(o_lanes, 1);
         Array g_h = mx::transpose(
             g_gate_all.dtype() == mx::float32 ? g_gate_all : mx::astype(g_gate_all, mx::float32),
@@ -1095,6 +1099,12 @@ void prewarm_decode(const BailingModel& model) {
                     mx::eval(out);
                 }
             }
+            const Array red_o = mx::zeros({1, cfg.num_heads, 2, 512}, mx::float32);
+            const Array red_stats = mx::ones({1, cfg.num_heads, 2}, mx::float32);
+            mla_decode_detail::BoundDecode red(mx::reshape(red_o, {cfg.num_heads, 2, 512}), 1, 1, 1, 1);
+            red.push(mla_decode_detail::bound_reduce({{red_o, red_stats, red_stats}},
+                                                    {cfg.num_heads, 2, 512}, false));
+            mx::eval(red.finish({cfg.num_heads, 2, 512}));
             // Prewarm R = 2..8 single-read FP32 w_uk / w_uv_t absorption pipelines so
             // batched decode (W = 2..4) and MTP verify cohorts (R = 2..8) incur zero cold compiles.
             for (const int r : {2, 3, 4, 5, 6, 7, 8}) {
