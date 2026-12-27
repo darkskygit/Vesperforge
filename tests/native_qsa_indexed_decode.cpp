@@ -2,7 +2,11 @@
 #include "qsa_indexed_decode.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -118,6 +122,190 @@ bool batch_check(int heads) {
     return true;
 }
 
+struct ScopedFastEnv {
+    std::string saved;
+    bool had = false;
+    explicit ScopedFastEnv(const char* value) {
+        if (const char* prev = std::getenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST")) {
+            had = true;
+            saved = prev;
+        }
+        if (value) {
+            setenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST", value, 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST");
+        }
+    }
+    ~ScopedFastEnv() {
+        if (had) {
+            setenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST");
+        }
+    }
+};
+
+array unaligned_bf16_slice(const mx::Shape& shape, int elem_shift) {
+    int total = 1;
+    for (int d : shape) {
+        total *= d;
+    }
+    auto flat = mx::random::normal({total + elem_shift}, mx::bfloat16);
+    mx::eval(flat);
+    auto sliced = mx::reshape(mx::slice(flat, {elem_shift}, {elem_shift + total}), shape);
+    mx::eval(sliced);
+    return sliced;
+}
+
+bool single_pass_check() {
+    auto run_pair = [](const array& q, const array& k, const array& v, const array& ids) {
+        array fast_out(0), legacy_out(0);
+        {
+            ScopedFastEnv env("1");
+            if (!indexed::fast_enabled()) {
+                return false;
+            }
+            fast_out = indexed::launch_single_pass(q, k, v, ids);
+            mx::eval(fast_out);
+        }
+        {
+            ScopedFastEnv env("0");
+            if (indexed::fast_enabled()) {
+                return false;
+            }
+            legacy_out = indexed::launch_single_pass(q, k, v, ids);
+            mx::eval(legacy_out);
+        }
+        if (!indexed::same_bits(fast_out, legacy_out)) {
+            return false;
+        }
+        if (indexed::stock_single_pass() && indexed::supports(q, k, v, ids)) {
+            auto stock = indexed::stock_attention(q, k, v, ids);
+            mx::eval(stock);
+            if (!indexed::same_bits(fast_out, stock)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. GQA in {8, 12} and non-divisible boundaries (GQA in {3, 5, 7}) across count edge cases.
+    constexpr int ctx = 4096;
+    const auto k_base = bank(ctx, false);
+    const auto v_base = bank(ctx, false);
+    mx::eval(k_base, v_base);
+    for (int heads : {6, 10, 14, 16, 24}) {
+        const auto q = mx::random::normal({1, heads, 256}, mx::bfloat16);
+        mx::eval(q);
+        for (int count : {1, 31, 32, 33, 2048, 2051}) {
+            std::vector<int32_t> idx_vals(count);
+            for (int i = 0; i < count; ++i) {
+                idx_vals[i] = (i * 2) % ctx;
+            }
+            const auto ids = array(idx_vals.data(), {1, count}, mx::int32);
+            mx::eval(ids);
+            if (!run_pair(q, k_base, v_base, ids)) {
+                std::fprintf(stderr, "single_pass_check failed heads=%d count=%d\n", heads, count);
+                return false;
+            }
+        }
+    }
+
+    // 2. +2B and +4B row-contiguous non-16B-aligned slices.
+    for (int elem_shift : {1, 2}) {
+        const int64_t expected_offset = static_cast<int64_t>(elem_shift) * 2;
+        const auto q_u = unaligned_bf16_slice({1, 24, 256}, elem_shift);
+        const auto k_u = unaligned_bf16_slice({2, 2100, 256}, elem_shift);
+        const auto v_u = unaligned_bf16_slice({2, 2100, 256}, elem_shift);
+        if (!q_u.flags().row_contiguous || q_u.offset() != expected_offset ||
+            !k_u.flags().row_contiguous || k_u.offset() != expected_offset ||
+            !v_u.flags().row_contiguous || v_u.offset() != expected_offset) {
+            std::fprintf(stderr, "unaligned slice invariant failed shift=%d off=%lld\n",
+                         elem_shift, static_cast<long long>(k_u.offset()));
+            return false;
+        }
+        const auto ids = selected(2051, 3);
+        mx::eval(ids);
+        if (!run_pair(q_u, k_u, v_u, ids)) {
+            std::fprintf(stderr, "single_pass_check unaligned failed shift=%d\n", elem_shift);
+            return false;
+        }
+    }
+
+    // 3. qNaN / +/-Inf / -0.0 / subnormal row isolation and sibling head isolation.
+    {
+        constexpr int rows = 64;
+        std::vector<uint16_t> q_bits(24 * 256, 0x3c00u);
+        std::vector<uint16_t> k_bits(2 * rows * 256, 0x3b80u);
+        std::vector<uint16_t> v_bits(2 * rows * 256, 0x3b80u);
+        auto set_row = [](std::vector<uint16_t>& buf, int kv, int row, uint16_t val) {
+            for (int d = 0; d < 256; ++d) {
+                buf[(kv * rows + row) * 256 + d] = val;
+            }
+        };
+        // Poison unselected rows with qNaN and +/-Inf.
+        set_row(k_bits, 0, 0, 0x7fc0u);
+        set_row(v_bits, 0, 0, 0x7fc0u);
+        set_row(k_bits, 1, 1, 0x7f80u);
+        set_row(v_bits, 1, 1, 0xff80u);
+        // Put -0.0 and BF16 subnormal (0x0001) on selected rows.
+        set_row(k_bits, 0, 2, 0x8000u);
+        set_row(v_bits, 0, 2, 0x8000u);
+        set_row(k_bits, 0, 3, 0x0001u);
+        set_row(v_bits, 0, 3, 0x0001u);
+        set_row(k_bits, 1, 3, 0x8001u);
+        set_row(v_bits, 1, 3, 0x0002u);
+        // Poison head 0 (qNaN), head 2 (+Inf), head 12 (-Inf); keep sibling heads 1, 3, 13 finite.
+        for (int d = 0; d < 256; ++d) {
+            q_bits[0 * 256 + d] = 0x7fc0u;
+            q_bits[2 * 256 + d] = 0x7f80u;
+            q_bits[12 * 256 + d] = 0xff80u;
+            q_bits[1 * 256 + d] = (d & 1) ? 0x8000u : 0x0001u;
+        }
+        auto q_sp = mx::view(array(q_bits.data(), {1, 24, 256}, mx::uint16), mx::bfloat16);
+        auto k_sp = mx::view(array(k_bits.data(), {2, rows, 256}, mx::uint16), mx::bfloat16);
+        auto v_sp = mx::view(array(v_bits.data(), {2, rows, 256}, mx::uint16), mx::bfloat16);
+        std::vector<int32_t> sel;
+        for (int r = 2; r < 35; ++r) {
+            sel.push_back(r);
+        }
+        auto ids_sp = array(sel.data(), {1, static_cast<int>(sel.size())}, mx::int32);
+        mx::eval(q_sp, k_sp, v_sp, ids_sp);
+        if (!run_pair(q_sp, k_sp, v_sp, ids_sp)) {
+            std::fprintf(stderr, "single_pass_check special-values parity failed\n");
+            return false;
+        }
+        ScopedFastEnv env("1");
+        auto out = mx::astype(indexed::launch_single_pass(q_sp, k_sp, v_sp, ids_sp), mx::float32);
+        mx::eval(out);
+        const float* ptr = out.data<float>();
+        for (int finite_head : {1, 3, 13, 23}) {
+            for (int d = 0; d < 256; ++d) {
+                if (!std::isfinite(ptr[finite_head * 256 + d])) {
+                    std::fprintf(stderr, "sibling head %d polluted at d=%d\n", finite_head, d);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Prewarm hits without polluting call counters.
+    {
+        const uint64_t saved_calls = calls;
+        const auto saved_batch = indexed::batch_lane_calls;
+        indexed::prewarm(24);
+        indexed::prewarm(16);
+        if (calls != saved_calls || indexed::batch_lane_calls != saved_batch ||
+            !indexed::launches(24) || !indexed::launches(16)) {
+            std::fprintf(stderr, "single_pass_check prewarm failed\n");
+            return false;
+        }
+    }
+
+    std::printf("{\"single_pass_check\":true}\n");
+    return true;
+}
+
 int gpu_check() {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(0);
@@ -174,7 +362,7 @@ int gpu_check() {
         }
     }
     const bool passed = total_different == 0 && calls == static_cast<uint64_t>(cases) * 97 &&
-                        batch_check(16) && batch_check(24);
+                        single_pass_check() && batch_check(16) && batch_check(24);
     std::printf("{\"mode\":\"gpu\",\"cases\":%d,\"different\":%d,\"singleton_calls\":%llu,\"passed\":%s}\n",
                 cases, total_different, static_cast<unsigned long long>(calls), passed ? "true" : "false");
     return passed ? 0 : 1;

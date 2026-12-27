@@ -100,9 +100,16 @@ inline bool stock_single_pass() {
     return arch == 'p' || arch == 'g';
 }
 
-// Keep stock MLX's 32-way key traversal and FP32 softmax reduction. Index
-// into the original cache at each slot so the gathered K/V never materialize.
-inline constexpr auto single_pass_source = R"metal(
+inline constexpr int single_pass_group = 2;
+
+// Read VESPERFORGE_QSA_INDEXED_DECODE_FAST=0 to fall back to the original scalar single-pass kernel.
+inline bool fast_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_INDEXED_DECODE_FAST");
+    return !flag || std::string_view(flag) != "0";
+}
+
+// Original scalar single-pass body kept for VESPERFORGE_QSA_INDEXED_DECODE_FAST=0 fallback.
+inline constexpr auto single_pass_legacy_source = R"metal(
     constexpr int parts = 32;
     constexpr int elements = 8;
     const uint part = simdgroup_index_in_threadgroup;
@@ -159,28 +166,409 @@ inline constexpr auto single_pass_source = R"metal(
     }
 )metal";
 
+// Keep stock MLX's 32-way key traversal and FP32 softmax reduction with 16B vectorized
+// loads and bank-conflict-free 4-barrier transpose. Shared with flash_batch_qsa.hpp.
+inline constexpr auto single_pass_source = R"metal(
+    constexpr int parts = 32;
+    constexpr int elements = 8;
+    const uint part = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint kv_head = head / GQA;
+    const auto query = query_row + size_t(head) * query_stride + lane * elements;
+    const auto key = key_bank + size_t(kv_head) * key_head_stride + lane * elements;
+    const auto value = value_bank + size_t(kv_head) * value_head_stride + lane * elements;
+    float q[elements];
+    float acc[elements] = {};
+    float peak = Limits<float>::finite_min;
+    float total = 0.f;
+    {
+        const packed_bfloat4 q0 = *reinterpret_cast<const device packed_bfloat4*>(query);
+        const packed_bfloat4 q1 = *reinterpret_cast<const device packed_bfloat4*>(query + 4);
+        q[0] = 0.0625f * float(q0[0]);
+        q[1] = 0.0625f * float(q0[1]);
+        q[2] = 0.0625f * float(q0[2]);
+        q[3] = 0.0625f * float(q0[3]);
+        q[4] = 0.0625f * float(q1[0]);
+        q[5] = 0.0625f * float(q1[1]);
+        q[6] = 0.0625f * float(q1[2]);
+        q[7] = 0.0625f * float(q1[3]);
+    }
+    const bool kv_aligned16 =
+        ((uintptr_t(key) | uintptr_t(value) | (size_t(key_token_stride) * sizeof(T)) |
+          (size_t(value_token_stride) * sizeof(T))) & 15ul) == 0ul;
+    if (kv_aligned16) {
+        for (int slot = int(part); slot < count; slot += parts) {
+            const size_t row = size_t(token_row[size_t(slot) * token_stride]);
+            const uint4 kw = *reinterpret_cast<const device uint4*>(key + row * key_token_stride);
+            const bfloat2 k01 = as_type<bfloat2>(kw.x);
+            const bfloat2 k23 = as_type<bfloat2>(kw.y);
+            const bfloat2 k45 = as_type<bfloat2>(kw.z);
+            const bfloat2 k67 = as_type<bfloat2>(kw.w);
+            float score = 0.f;
+            {
+                #pragma clang fp reassociate(off)
+                score += q[0] * float(k01.x);
+                score += q[1] * float(k01.y);
+                score += q[2] * float(k23.x);
+                score += q[3] * float(k23.y);
+                score += q[4] * float(k45.x);
+                score += q[5] * float(k45.y);
+                score += q[6] * float(k67.x);
+                score += q[7] * float(k67.y);
+            }
+            score = simd_sum(score);
+            const float next_peak = max(peak, score);
+            const float keep = fast::exp(peak - next_peak);
+            const float add = fast::exp(score - next_peak);
+            total = total * keep + add;
+            peak = next_peak;
+            const uint4 vw = *reinterpret_cast<const device uint4*>(value + row * value_token_stride);
+            const bfloat2 v01 = as_type<bfloat2>(vw.x);
+            const bfloat2 v23 = as_type<bfloat2>(vw.y);
+            const bfloat2 v45 = as_type<bfloat2>(vw.z);
+            const bfloat2 v67 = as_type<bfloat2>(vw.w);
+            acc[0] = acc[0] * keep + add * float(v01.x);
+            acc[1] = acc[1] * keep + add * float(v01.y);
+            acc[2] = acc[2] * keep + add * float(v23.x);
+            acc[3] = acc[3] * keep + add * float(v23.y);
+            acc[4] = acc[4] * keep + add * float(v45.x);
+            acc[5] = acc[5] * keep + add * float(v45.y);
+            acc[6] = acc[6] * keep + add * float(v67.x);
+            acc[7] = acc[7] * keep + add * float(v67.y);
+        }
+    } else {
+        for (int slot = int(part); slot < count; slot += parts) {
+            const size_t row = size_t(token_row[size_t(slot) * token_stride]);
+            const auto k = key + row * key_token_stride;
+            const packed_bfloat4 k0 = *reinterpret_cast<const device packed_bfloat4*>(k);
+            const packed_bfloat4 k1 = *reinterpret_cast<const device packed_bfloat4*>(k + 4);
+            float score = 0.f;
+            {
+                #pragma clang fp reassociate(off)
+                score += q[0] * float(k0[0]);
+                score += q[1] * float(k0[1]);
+                score += q[2] * float(k0[2]);
+                score += q[3] * float(k0[3]);
+                score += q[4] * float(k1[0]);
+                score += q[5] * float(k1[1]);
+                score += q[6] * float(k1[2]);
+                score += q[7] * float(k1[3]);
+            }
+            score = simd_sum(score);
+            const float next_peak = max(peak, score);
+            const float keep = fast::exp(peak - next_peak);
+            const float add = fast::exp(score - next_peak);
+            total = total * keep + add;
+            peak = next_peak;
+            const auto v = value + row * value_token_stride;
+            const packed_bfloat4 v0 = *reinterpret_cast<const device packed_bfloat4*>(v);
+            const packed_bfloat4 v1 = *reinterpret_cast<const device packed_bfloat4*>(v + 4);
+            acc[0] = acc[0] * keep + add * float(v0[0]);
+            acc[1] = acc[1] * keep + add * float(v0[1]);
+            acc[2] = acc[2] * keep + add * float(v0[2]);
+            acc[3] = acc[3] * keep + add * float(v0[3]);
+            acc[4] = acc[4] * keep + add * float(v1[0]);
+            acc[5] = acc[5] * keep + add * float(v1[1]);
+            acc[6] = acc[6] * keep + add * float(v1[2]);
+            acc[7] = acc[7] * keep + add * float(v1[3]);
+        }
+    }
+
+    threadgroup float peaks[parts], totals[parts], transpose[4][parts][parts + 1];
+    if (lane == 0) {
+        peaks[part] = peak;
+        totals[part] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float factor = fast::exp(peaks[lane] - simd_max(peaks[lane]));
+    const float denom = simd_sum(totals[lane] * factor);
+    for (int base = 0; base < elements; base += 4) {
+        for (int b = 0; b < 4; ++b) {
+            transpose[b][lane][part] = acc[base + b];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int b = 0; b < 4; ++b) {
+            const float merged = simd_sum(transpose[b][part][lane] * factor);
+            acc[base + b] = denom == 0.f ? merged : merged / denom;
+        }
+        if (base + 4 < elements) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (lane == 0) {
+        const auto dst = output_row + size_t(head) * 256 + part * elements;
+        *reinterpret_cast<device packed_bfloat4*>(dst) =
+            packed_bfloat4(T(acc[0]), T(acc[1]), T(acc[2]), T(acc[3]));
+        *reinterpret_cast<device packed_bfloat4*>(dst + 4) =
+            packed_bfloat4(T(acc[4]), T(acc[5]), T(acc[6]), T(acc[7]));
+    }
+)metal";
+
+// Grouped single-pass kernel: one threadgroup shares K/V loads across GROUP query heads
+// belonging to the same kv_head, preserving exact per-head slot traversal and reduction order.
+inline constexpr auto single_pass_grouped_source = R"metal(
+    constexpr int parts = 32;
+    constexpr int elements = 8;
+    constexpr uint groups_per_kv = (uint(GQA) + uint(GROUP) - 1u) / uint(GROUP);
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint kv_head = tg_id / groups_per_kv;
+    const uint local_head0 = (tg_id % groups_per_kv) * uint(GROUP);
+    const uint head0 = kv_head * uint(GQA) + local_head0;
+    const uint active = min(uint(GROUP), uint(GQA) - local_head0);
+    const uint part = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const auto key = keys + size_t(kv_head) * keys_strides[0] + lane * elements;
+    const auto value = values + size_t(kv_head) * values_strides[0] + lane * elements;
+    const auto key_token_stride = keys_strides[1];
+    const auto value_token_stride = values_strides[1];
+    const auto token_row = indices;
+    const auto token_stride = indices_strides[1];
+    const int count = indices_shape[1];
+
+    float q[GROUP][elements];
+    float acc[GROUP][elements];
+    float peak[GROUP];
+    float total[GROUP];
+    for (int g = 0; g < GROUP; ++g) {
+        peak[g] = Limits<float>::finite_min;
+        total[g] = 0.f;
+        for (int i = 0; i < elements; ++i) {
+            acc[g][i] = 0.f;
+        }
+        if (uint(g) < active) {
+            const auto query = queries + size_t(head0 + uint(g)) * queries_strides[1] + lane * elements;
+            const packed_bfloat4 q0 = *reinterpret_cast<const device packed_bfloat4*>(query);
+            const packed_bfloat4 q1 = *reinterpret_cast<const device packed_bfloat4*>(query + 4);
+            q[g][0] = 0.0625f * float(q0[0]);
+            q[g][1] = 0.0625f * float(q0[1]);
+            q[g][2] = 0.0625f * float(q0[2]);
+            q[g][3] = 0.0625f * float(q0[3]);
+            q[g][4] = 0.0625f * float(q1[0]);
+            q[g][5] = 0.0625f * float(q1[1]);
+            q[g][6] = 0.0625f * float(q1[2]);
+            q[g][7] = 0.0625f * float(q1[3]);
+        } else {
+            for (int i = 0; i < elements; ++i) {
+                q[g][i] = 0.f;
+            }
+        }
+    }
+
+    const bool kv_aligned16 =
+        ((uintptr_t(key) | uintptr_t(value) | (size_t(key_token_stride) * sizeof(T)) |
+          (size_t(value_token_stride) * sizeof(T))) & 15ul) == 0ul;
+    if (kv_aligned16) {
+        for (int slot = int(part); slot < count; slot += parts) {
+            const size_t row = size_t(token_row[size_t(slot) * token_stride]);
+            const uint4 kw = *reinterpret_cast<const device uint4*>(key + row * key_token_stride);
+            const bfloat2 k01 = as_type<bfloat2>(kw.x);
+            const bfloat2 k23 = as_type<bfloat2>(kw.y);
+            const bfloat2 k45 = as_type<bfloat2>(kw.z);
+            const bfloat2 k67 = as_type<bfloat2>(kw.w);
+            const float kf0 = float(k01.x);
+            const float kf1 = float(k01.y);
+            const float kf2 = float(k23.x);
+            const float kf3 = float(k23.y);
+            const float kf4 = float(k45.x);
+            const float kf5 = float(k45.y);
+            const float kf6 = float(k67.x);
+            const float kf7 = float(k67.y);
+            float keep_g[GROUP];
+            float add_g[GROUP];
+            for (int g = 0; g < GROUP; ++g) {
+                if (uint(g) < active) {
+                    float score = 0.f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        score += q[g][0] * kf0;
+                        score += q[g][1] * kf1;
+                        score += q[g][2] * kf2;
+                        score += q[g][3] * kf3;
+                        score += q[g][4] * kf4;
+                        score += q[g][5] * kf5;
+                        score += q[g][6] * kf6;
+                        score += q[g][7] * kf7;
+                    }
+                    score = simd_sum(score);
+                    const float next_peak = max(peak[g], score);
+                    const float keep = fast::exp(peak[g] - next_peak);
+                    const float add = fast::exp(score - next_peak);
+                    total[g] = total[g] * keep + add;
+                    peak[g] = next_peak;
+                    keep_g[g] = keep;
+                    add_g[g] = add;
+                }
+            }
+            const uint4 vw = *reinterpret_cast<const device uint4*>(value + row * value_token_stride);
+            const bfloat2 v01 = as_type<bfloat2>(vw.x);
+            const bfloat2 v23 = as_type<bfloat2>(vw.y);
+            const bfloat2 v45 = as_type<bfloat2>(vw.z);
+            const bfloat2 v67 = as_type<bfloat2>(vw.w);
+            const float vf0 = float(v01.x);
+            const float vf1 = float(v01.y);
+            const float vf2 = float(v23.x);
+            const float vf3 = float(v23.y);
+            const float vf4 = float(v45.x);
+            const float vf5 = float(v45.y);
+            const float vf6 = float(v67.x);
+            const float vf7 = float(v67.y);
+            for (int g = 0; g < GROUP; ++g) {
+                if (uint(g) < active) {
+                    const float keep = keep_g[g];
+                    const float add = add_g[g];
+                    acc[g][0] = acc[g][0] * keep + add * vf0;
+                    acc[g][1] = acc[g][1] * keep + add * vf1;
+                    acc[g][2] = acc[g][2] * keep + add * vf2;
+                    acc[g][3] = acc[g][3] * keep + add * vf3;
+                    acc[g][4] = acc[g][4] * keep + add * vf4;
+                    acc[g][5] = acc[g][5] * keep + add * vf5;
+                    acc[g][6] = acc[g][6] * keep + add * vf6;
+                    acc[g][7] = acc[g][7] * keep + add * vf7;
+                }
+            }
+        }
+    } else {
+        for (int slot = int(part); slot < count; slot += parts) {
+            const size_t row = size_t(token_row[size_t(slot) * token_stride]);
+            const auto k = key + row * key_token_stride;
+            const packed_bfloat4 k0 = *reinterpret_cast<const device packed_bfloat4*>(k);
+            const packed_bfloat4 k1 = *reinterpret_cast<const device packed_bfloat4*>(k + 4);
+            const float kf0 = float(k0[0]);
+            const float kf1 = float(k0[1]);
+            const float kf2 = float(k0[2]);
+            const float kf3 = float(k0[3]);
+            const float kf4 = float(k1[0]);
+            const float kf5 = float(k1[1]);
+            const float kf6 = float(k1[2]);
+            const float kf7 = float(k1[3]);
+            float keep_g[GROUP];
+            float add_g[GROUP];
+            for (int g = 0; g < GROUP; ++g) {
+                if (uint(g) < active) {
+                    float score = 0.f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        score += q[g][0] * kf0;
+                        score += q[g][1] * kf1;
+                        score += q[g][2] * kf2;
+                        score += q[g][3] * kf3;
+                        score += q[g][4] * kf4;
+                        score += q[g][5] * kf5;
+                        score += q[g][6] * kf6;
+                        score += q[g][7] * kf7;
+                    }
+                    score = simd_sum(score);
+                    const float next_peak = max(peak[g], score);
+                    const float keep = fast::exp(peak[g] - next_peak);
+                    const float add = fast::exp(score - next_peak);
+                    total[g] = total[g] * keep + add;
+                    peak[g] = next_peak;
+                    keep_g[g] = keep;
+                    add_g[g] = add;
+                }
+            }
+            const auto v = value + row * value_token_stride;
+            const packed_bfloat4 v0 = *reinterpret_cast<const device packed_bfloat4*>(v);
+            const packed_bfloat4 v1 = *reinterpret_cast<const device packed_bfloat4*>(v + 4);
+            const float vf0 = float(v0[0]);
+            const float vf1 = float(v0[1]);
+            const float vf2 = float(v0[2]);
+            const float vf3 = float(v0[3]);
+            const float vf4 = float(v1[0]);
+            const float vf5 = float(v1[1]);
+            const float vf6 = float(v1[2]);
+            const float vf7 = float(v1[3]);
+            for (int g = 0; g < GROUP; ++g) {
+                if (uint(g) < active) {
+                    const float keep = keep_g[g];
+                    const float add = add_g[g];
+                    acc[g][0] = acc[g][0] * keep + add * vf0;
+                    acc[g][1] = acc[g][1] * keep + add * vf1;
+                    acc[g][2] = acc[g][2] * keep + add * vf2;
+                    acc[g][3] = acc[g][3] * keep + add * vf3;
+                    acc[g][4] = acc[g][4] * keep + add * vf4;
+                    acc[g][5] = acc[g][5] * keep + add * vf5;
+                    acc[g][6] = acc[g][6] * keep + add * vf6;
+                    acc[g][7] = acc[g][7] * keep + add * vf7;
+                }
+            }
+        }
+    }
+
+    threadgroup float peaks[GROUP][parts], totals[GROUP][parts], transpose[4][parts][parts + 1];
+    if (lane == 0) {
+        for (int g = 0; g < GROUP; ++g) {
+            if (uint(g) < active) {
+                peaks[g][part] = peak[g];
+                totals[g][part] = total[g];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = 0; g < GROUP; ++g) {
+        if (uint(g) < active) {
+            const float factor = fast::exp(peaks[g][lane] - simd_max(peaks[g][lane]));
+            const float denom = simd_sum(totals[g][lane] * factor);
+            for (int base = 0; base < elements; base += 4) {
+                for (int b = 0; b < 4; ++b) {
+                    transpose[b][lane][part] = acc[g][base + b];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int b = 0; b < 4; ++b) {
+                    const float merged = simd_sum(transpose[b][part][lane] * factor);
+                    acc[g][base + b] = denom == 0.f ? merged : merged / denom;
+                }
+                if (base + 4 < elements || uint(g + 1) < active) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            if (lane == 0) {
+                const auto dst = out + size_t(head0 + uint(g)) * 256 + part * elements;
+                *reinterpret_cast<device packed_bfloat4*>(dst) =
+                    packed_bfloat4(T(acc[g][0]), T(acc[g][1]), T(acc[g][2]), T(acc[g][3]));
+                *reinterpret_cast<device packed_bfloat4*>(dst + 4) =
+                    packed_bfloat4(T(acc[g][4]), T(acc[g][5]), T(acc[g][6]), T(acc[g][7]));
+            }
+        }
+    }
+)metal";
+
 inline array launch_single_pass(const array& q, const array& k, const array& v, const array& indices) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_qsa_indexed_single_pass", {"queries", "keys", "values", "indices"}, {"out"},
-        std::string(R"metal(
-            const uint head = threadgroup_position_in_grid.x;
-            const auto query_row = queries;
-            const auto query_stride = queries_strides[1];
-            const auto key_bank = keys;
-            const auto key_head_stride = keys_strides[0];
-            const auto key_token_stride = keys_strides[1];
-            const auto value_bank = values;
-            const auto value_head_stride = values_strides[0];
-            const auto value_token_stride = values_strides[1];
-            const auto token_row = indices;
-            const auto token_stride = indices_strides[1];
-            const int count = indices_shape[1];
-            auto output_row = out;
-        )metal") + single_pass_source, "", false);
     const int heads = q.shape(1);
-    return kernel({q, k, v, indices}, {{1, heads, head_dim}}, {q.dtype()},
-                  {single_pass_threads * heads, 1, 1}, {single_pass_threads, 1, 1},
-                  {{"T", q.dtype()}, {"GQA", heads / kv_heads}}, std::nullopt, false, {})[0];
+    const int kv = k.shape(0);
+    const int gqa = heads / kv;
+    if (!fast_enabled()) {
+        static const auto legacy = vf::metal_kernel(
+            "vf_qsa_indexed_single_pass_legacy", {"queries", "keys", "values", "indices"}, {"out"},
+            std::string(R"metal(
+                const uint head = threadgroup_position_in_grid.x;
+                const auto query_row = queries;
+                const auto query_stride = queries_strides[1];
+                const auto key_bank = keys;
+                const auto key_head_stride = keys_strides[0];
+                const auto key_token_stride = keys_strides[1];
+                const auto value_bank = values;
+                const auto value_head_stride = values_strides[0];
+                const auto value_token_stride = values_strides[1];
+                const auto token_row = indices;
+                const auto token_stride = indices_strides[1];
+                const int count = indices_shape[1];
+                auto output_row = out;
+            )metal") + single_pass_legacy_source, "", false);
+        return legacy({q, k, v, indices}, {{1, heads, head_dim}}, {q.dtype()},
+                      {single_pass_threads * heads, 1, 1}, {single_pass_threads, 1, 1},
+                      {{"T", q.dtype()}, {"GQA", gqa}}, std::nullopt, false, {})[0];
+    }
+    static const auto grouped = vf::metal_kernel(
+        "vf_qsa_indexed_single_pass_grouped", {"queries", "keys", "values", "indices"}, {"out"},
+        single_pass_grouped_source, "", false);
+    const int groups_per_kv = (gqa + single_pass_group - 1) / single_pass_group;
+    const int total_tgs = kv * groups_per_kv;
+    return grouped({q, k, v, indices}, {{1, heads, head_dim}}, {q.dtype()},
+                   {single_pass_threads * total_tgs, 1, 1}, {single_pass_threads, 1, 1},
+                   {{"T", q.dtype()}, {"GQA", gqa}, {"GROUP", single_pass_group}},
+                   std::nullopt, false, {})[0];
 }
 
 // Indexed attention for supported q/k/v/indices, without the route checks.
