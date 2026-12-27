@@ -49,22 +49,22 @@
           },
           "1024×1024": {
             "metrics": {
-              "seconds": 58.552331333,
-              "memory": 16.00416199117899
+              "seconds": 58.662716125,
+              "memory": 16.020702607929707
             },
             "status": "ok",
-            "engineVersion": "0.0.72",
+            "engineVersion": "0.0.73",
             "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.72",
-              "tarballSha256": "d4447fe47d6de16d05c4b7cfa15fe31618ce9f8c9041a42b89f7cbd8dca57246",
-              "binarySha256": "3f393d219315eb0f0e3ee664f433952f0d6b196581249cc4bc37e53059b47b29",
+              "releaseTag": "v0.0.73",
+              "tarballSha256": "e8a7d80f978509d2533afaceaa41844235a158b5f913b5d5f43a8573b7e086a1",
+              "binarySha256": "37dd5cbd327cfcef5c3a5f4ff5444073da99364e8dd3d206919c563a1e449185",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 58.95957262534648,
-              "measuredAt": "2026-12-26T12:00:59.037242Z",
-              "cellDigest": "43c56e3736839cb7fa09ae4ef1b071cfaf0b5677be4d444c84d2f18eb943bed3"
+              "wallSeconds": 59.00836316682398,
+              "measuredAt": "2026-12-27T17:09:57.498032Z",
+              "cellDigest": "9c38e55d5d63f85c175a46e089725d30e965852419f813f4ec01da1836ac71b6"
             }
           },
           "1536×1536": {
@@ -111,22 +111,22 @@
         "4": {
           "1024×1024": {
             "metrics": {
-              "seconds": 55.1563864375,
-              "memory": 16.00373474508524
+              "seconds": 55.846916052,
+              "memory": 16.018947780132294
             },
             "status": "ok",
-            "engineVersion": "0.0.72",
+            "engineVersion": "0.0.73",
             "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.72",
-              "tarballSha256": "d4447fe47d6de16d05c4b7cfa15fe31618ce9f8c9041a42b89f7cbd8dca57246",
-              "binarySha256": "3f393d219315eb0f0e3ee664f433952f0d6b196581249cc4bc37e53059b47b29",
+              "releaseTag": "v0.0.73",
+              "tarballSha256": "e8a7d80f978509d2533afaceaa41844235a158b5f913b5d5f43a8573b7e086a1",
+              "binarySha256": "37dd5cbd327cfcef5c3a5f4ff5444073da99364e8dd3d206919c563a1e449185",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 221.09201820893213,
-              "measuredAt": "2026-12-26T12:04:40.202077Z",
-              "cellDigest": "914d8b7fc3e0f1b1db4b6aa34c1c4e4f4dc0824e15a246010862953fb700bd95"
+              "wallSeconds": 223.6572476248257,
+              "measuredAt": "2026-12-27T17:13:41.216414Z",
+              "cellDigest": "057150d0979ade1b3c13586a7cc9214aee0f43cb06dcbd4a1c4eb0f646c06c8a"
             }
           }
         }
