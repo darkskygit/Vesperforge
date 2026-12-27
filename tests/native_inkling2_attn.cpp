@@ -1515,6 +1515,112 @@ void test_global_verify_bound_merge_carry() {
     std::cout << "PASS: global_verify_bound_merge_carry (max_ulp=0)\n";
 }
 
+void test_global_decode_pipe() {
+    using namespace attn_decode_detail;
+    constexpr int heads = 24, kv_heads = 8, hd = 128, d_rel = 16;
+    constexpr int page_rows = 4096, extent = 1024, max_pages = 64;
+    std::mt19937 rng(572);
+    const auto rel = rand_bf16({extent, d_rel}, rng);
+    PagedKvPool pool(kv_heads, hd, page_rows, max_pages * page_rows);
+    for (int i = 0; i < max_pages; ++i) {
+        const auto k = mx::random::uniform(-0.2f, 0.2f, {page_rows, kv_heads, hd},
+                                           mx::bfloat16, mx::random::key(2 * i));
+        const auto v = mx::random::uniform(-0.2f, 0.2f, {page_rows, kv_heads, hd},
+                                           mx::bfloat16, mx::random::key(2 * i + 1));
+        pool.append(k, v);
+        const auto& page = pool.raw_page(i);
+        mx::eval(page.k, page.v);
+    }
+    for (int width : {1, 4}) {
+        const int t = width == 1 ? 8 : 4;
+        const int rows = width * t;
+        const int q_elements = rows * heads * hd;
+        const auto backing = rand_bf16({q_elements + 2}, rng);
+        const auto q = mx::reshape(mx::slice(backing, {2}, {q_elements + 2}), {rows, heads, hd});
+        const auto r = rand_bf16({rows, heads, d_rel}, rng);
+        const auto sink = rand_f32({rows, heads}, rng);
+        mx::eval(q, r, sink, rel);
+        check(q.offset() == 4, "global decode query must retain its 4-byte offset");
+        const std::vector<const PagedKvPool*> sources(width, &pool);
+        for (int pages : {1, 8, 16, 17, 33, 64}) {
+            const int context = pages * page_rows;
+            const std::vector<int> starts(width, context - t), lengths(width, context);
+            const auto run = [&] {
+                return inkling2_global_attention_batch(q, r, sink, rel, sources, starts, lengths,
+                                                       extent, hd, d_rel);
+            };
+            global_decode_pipe_enabled = false;
+            const auto expected = run();
+            global_decode_pipe_enabled = true;
+            const auto fences = global_decode_pipe_fences;
+            const auto actual = run();
+            const uint64_t expected_fences = width == 1 ? (pages == 33 ? 2 : pages == 64 ? 3 : 0)
+                                                       : (pages == 64 ? 12 : 0);
+            const auto label = " pages=" + std::to_string(pages) + " width=" + std::to_string(width);
+            check(global_decode_pipe_fences - fences == expected_fences, "global decode wait count" + label);
+            check(bits_equal(actual, expected), "global decode pipe changed output bits" + label);
+        }
+    }
+
+    // Use exactly 256 bytes per split to exercise the inclusive byte threshold.
+    const auto threshold_query = mx::zeros({1, 1, 60}, mx::bfloat16);
+    constexpr int threshold_splits = 48 * 1024 * 1024 / 256;
+    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits - 1, 128) == 0,
+          "global decode chained below 48 MiB");
+    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits, 128) == 22,
+          "global decode missed the inclusive 48 MiB threshold");
+    const auto empty_query = mx::zeros({0, heads, hd}, mx::bfloat16);
+    const auto empty_sink = mx::zeros({0, heads}, mx::float32);
+    const auto fences = global_decode_pipe_fences;
+    mx::set_default_device(mx::Device::cpu);
+    check(bound_global_decode_group_size(threshold_query, 60, threshold_splits, 128) == 0,
+          "CPU decode must use the lazy path");
+    BoundGlobalDecodeMerge empty(empty_query, empty_sink, hd, threshold_splits, 128);
+    check(empty.finish().size() == 0 && global_decode_pipe_fences == fences,
+          "empty decode must finish without a GPU fence");
+    mx::set_default_device(mx::Device::gpu);
+    check(bound_global_decode_group_size(empty_query, hd, threshold_splits, 128) == 0,
+          "empty GPU query must bypass chaining");
+    std::cout << "PASS: global_decode_pipe (max_ulp=0)\n";
+}
+
+void test_global_pipe_special_rows() {
+    using namespace attn_decode_detail;
+    constexpr int heads = 6, hd = 32, stride = hd + 4;
+    const auto q = mx::zeros({1, heads, hd}, mx::bfloat16);
+    const auto sink = mx::zeros({1, heads}, mx::float32);
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const auto inf = std::numeric_limits<float>::infinity();
+    const std::array special{nan, inf, -inf, std::numeric_limits<float>::denorm_min(), -0.0f, 0.0f};
+    std::vector<Array> clean, poisoned;
+    for (int batch = 0; batch < 9; ++batch) {
+        std::array<float, heads * stride> normal{};
+        for (int head = 0; head < heads; ++head) {
+            normal[head * stride] = 1.0f + static_cast<float>(batch);
+            normal[head * stride + hd + 1] = 1.0f;
+        }
+        clean.emplace_back(normal.data(), mx::Shape{1, 1, heads, stride}, mx::float32);
+        for (int head = 0; head + 1 < heads; ++head) {
+            if (batch == 3 || batch == 4) normal[head * stride] = special[head];
+        }
+        poisoned.emplace_back(normal.data(), mx::Shape{1, 1, heads, stride}, mx::float32);
+    }
+    const auto reference = merge_bound_partials(poisoned, sink, 1, heads, hd);
+    BoundGlobalDecodeMerge merge(q, sink, hd, 60000, poisoned.size());
+    const auto fences = global_decode_pipe_fences;
+    for (const auto& part : poisoned) {
+        merge.query();
+        merge.push(part);
+    }
+    const auto out = merge.finish();
+    check(global_decode_pipe_fences - fences == 3, "special-row merge must cross three groups");
+    check(bits_equal(out, reference), "chaining changed NaN, infinity, subnormal or signed zero bits");
+    const auto last_head = [](const Array& a) { return mx::slice(a, {0, heads - 1, 0}, {1, heads, hd}); };
+    check(bits_equal(last_head(out), last_head(merge_bound_partials(clean, sink, 1, heads, hd))),
+          "a poisoned head changed an adjacent clean head");
+    std::cout << "PASS: global_pipe_special_rows (max_ulp=0)\n";
+}
+
 void test_mtp_ring_wrap_and_rope() {
     constexpr int hd = 32, kv_heads = 2, heads = 6, t_len = 8;
     constexpr int long_pos = 20000, window = 16384;
@@ -2837,6 +2943,8 @@ int main(int argc, char** argv) {
     test_global_decode_merge_routes();
     test_global_merge_carry();
     test_global_verify_bound_merge_carry();
+    test_global_decode_pipe();
+    test_global_pipe_special_rows();
     test_nax_remote_decode();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();

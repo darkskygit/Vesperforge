@@ -11,6 +11,7 @@
 
 #include "inkling2_state.hpp"
 #include "metal_kernel.hpp"
+#include "stream_sync.hpp"
 
 #include <mlx/mlx.h>
 
@@ -1173,77 +1174,18 @@ inline mx::fast::CustomKernelFunction make_bound_split_pass1(int pages) {
         )metal", kDecodeVecHeader, true);
 }
 
-inline std::vector<Array> global_batch_partials(
-    const Array& q, const Array& r, const Array& rel_proj_t,
-    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
-    std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel) {
-    static const auto kernel = make_bound_split_pass1(kGlobalBatchPages);
-    const int width = static_cast<int>(pools.size());
-    const int page_rows = pools[0]->page_rows();
-    const int kv_heads = pools[0]->num_kv_heads();
-    const int heads = q.shape(1);
-    constexpr int split_rows = kDecodeSplitBlockK;
-    const int total = *std::max_element(total_lens.begin(), total_lens.end());
-    const int pages_per_launch = kGlobalBatchPages / width;
-    const int launch_rows = page_rows * pages_per_launch;
-    const int cores = global_gpu_cores();
-    const auto dummy = mx::zeros({1, kv_heads, head_dim}, mx::bfloat16);
-    const auto no_rope = mx::zeros({1, 8}, mx::float32);
-
-    std::vector<Array> out;
-    for (int base = 0; base < total; base += launch_rows) {
-        const int rows = std::min(launch_rows, total - base);
-        int active_rows = 0;
-        for (int len : total_lens) active_rows += std::clamp(len - base, 0, rows);
-        const int block_rows = std::min(page_rows, global_block_rows(active_rows, kv_heads, cores));
-        const int pages = (rows + page_rows - 1) / page_rows;
-        const int splits = (pages - 1) * ((page_rows + split_rows - 1) / split_rows)
-                         + (rows - (pages - 1) * page_rows + split_rows - 1) / split_rows;
-        const int blocks = (pages - 1) * ((page_rows + block_rows - 1) / block_rows)
-                         + (rows - (pages - 1) * page_rows + block_rows - 1) / block_rows;
-        std::vector<int32_t> params{kv_heads, 1, q.shape(0), page_rows, pages, base, block_rows,
-                                   rows, rel_extent};
-        bool relative = false;
-        for (int lane = 0; lane < width; ++lane) {
-            params.push_back(start_positions[lane]);
-            params.push_back(total_lens[lane]);
-            relative |= total_lens[lane] > base && base + rows > start_positions[lane] - rel_extent + 1;
-        }
-        std::vector<Array> args{q, r, rel_proj_t,
-                                Array(params.data(), {static_cast<int>(params.size())}, mx::int32), no_rope};
-        for (int lane = 0; lane < width; ++lane) {
-            for (int p = 0; p < pages; ++p) {
-                if (base + p * page_rows < total_lens[lane]) {
-                    const auto& page = pools[lane]->raw_page(base / page_rows + p);
-                    args.push_back(page.k);
-                    args.push_back(page.v);
-                } else {
-                    args.push_back(dummy);
-                    args.push_back(dummy);
-                }
-            }
-        }
-        // Fill every page slot so all widths and page counts share one pipeline.
-        while (args.size() < 5 + 2 * kGlobalBatchPages) args.push_back(dummy);
-        out.push_back(kernel(
-            args, {{splits, q.shape(0), heads, head_dim + 4}}, {mx::float32},
-            {32 * blocks, kv_heads, width}, {32, 1, 1},
-            {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", heads / kv_heads},
-             {"MTP", false}, {"RELATIVE", relative}, {"RING", false}},
-            std::nullopt, false, {})[0]);
-    }
-    return out;
-}
-
 // Bind partial buffers directly. Carry the exact running state between launches
 // so grouping the dispatch never inserts a new level of softmax reduction.
-inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& sink,
-                                   int t_len, int heads, int head_dim, bool has_sink = true) {
-    constexpr int buffers_per_merge = 26;
+inline constexpr size_t kBoundMergeBuffers = 26;
+
+inline Array merge_bound_partial_group(std::span<const Array> parts, const Array& sink,
+                                       const Array& carry, int t_len, int heads, int head_dim,
+                                       bool has_sink, bool first, bool last) {
+    constexpr size_t buffers_per_merge = kBoundMergeBuffers;
     static const auto kernel = [] {
         std::vector<std::string> inputs{"sink", "carry", "params"};
         std::string select = "const device float* part = part0;\nswitch (i) {\n";
-        for (int i = 0; i < buffers_per_merge; ++i) {
+        for (size_t i = 0; i < buffers_per_merge; ++i) {
             const auto name = "part" + std::to_string(i);
             inputs.push_back(name);
             select += "case " + std::to_string(i) + ": part = " + name + "; break;\n";
@@ -1345,26 +1287,208 @@ inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& 
         }
         )metal", kDecodeVecHeader, true);
     }();
-    // Fill every part slot so all part counts share one pipeline. The kernel reads `count` parts,
-    // and it reads `carry` only after the first launch.
-    Array carry = parts[0];
-    for (size_t i = 0; i < parts.size(); i += buffers_per_merge) {
-        const size_t n = std::min<size_t>(buffers_per_merge, parts.size() - i);
-        const bool last = i + n == parts.size();
-        std::array<int32_t, 3 + buffers_per_merge> params{static_cast<int32_t>(n), i == 0, last};
-        std::vector<Array> args{sink, carry};
-        args.reserve(3 + buffers_per_merge);
-        for (size_t j = 0; j < n; ++j) params[3 + j] = parts[i + j].shape(0);
-        args.emplace_back(params.data(), mx::Shape{static_cast<int>(params.size())}, mx::int32);
-        for (size_t j = 0; j < buffers_per_merge; ++j) args.push_back(parts[j < n ? i + j : i]);
-        carry = kernel(
-            args, {last ? mx::Shape{1} : mx::Shape{t_len, heads, head_dim + 4},
-                   last ? mx::Shape{t_len, heads, head_dim} : mx::Shape{1}},
-            {mx::float32, mx::bfloat16}, {32, heads, t_len}, {32, 1, 1},
-            {{"HEAD_DIM", head_dim}, {"HAS_SINK", has_sink}},
-            std::nullopt, false, {})[last ? 1 : 0];
+    // Alias unused slots to the first partial so every buffer is device-backed.
+    const size_t n = parts.size();
+    std::array<int32_t, 3 + buffers_per_merge> params{static_cast<int32_t>(n), first, last};
+    std::vector<Array> args{sink, carry};
+    args.reserve(3 + buffers_per_merge);
+    for (size_t j = 0; j < n; ++j) params[3 + j] = parts[j].shape(0);
+    args.emplace_back(params.data(), mx::Shape{static_cast<int>(params.size())}, mx::int32);
+    for (size_t j = 0; j < buffers_per_merge; ++j) args.push_back(parts[j < n ? j : 0]);
+    return kernel(
+        args, {last ? mx::Shape{1} : mx::Shape{t_len, heads, head_dim + 4},
+               last ? mx::Shape{t_len, heads, head_dim} : mx::Shape{1}},
+        {mx::float32, mx::bfloat16}, {32, heads, t_len}, {32, 1, 1},
+        {{"HEAD_DIM", head_dim}, {"HAS_SINK", has_sink}},
+        std::nullopt, false, {})[last ? 1 : 0];
+}
+
+inline Array merge_bound_partials(const std::vector<Array>& partials, const Array& sink,
+                                  int t_len, int heads, int head_dim, bool has_sink = true) {
+    const std::span<const Array> parts{partials};
+    Array carry = parts.front();
+    for (size_t i = 0; i < parts.size(); i += kBoundMergeBuffers) {
+        const size_t n = std::min(kBoundMergeBuffers, parts.size() - i);
+        carry = merge_bound_partial_group(parts.subspan(i, n), sink, carry, t_len, heads,
+                                         head_dim, has_sink, i == 0, i + n == parts.size());
     }
     return carry;
+}
+
+// Disable chaining for in-process parity and benchmark comparisons.
+inline thread_local bool global_decode_pipe_enabled = true;
+inline thread_local uint64_t global_decode_pipe_fences = 0;
+
+inline size_t bound_global_decode_group_size(const Array& q, int head_dim, int splits, size_t batches) {
+    constexpr size_t min_temp_bytes = 48 * 1024 * 1024;
+    const size_t temp_bytes = static_cast<size_t>(splits) * q.shape(0) * q.shape(1) *
+                              (head_dim + 4) * sizeof(float);
+    if (!global_decode_pipe_enabled || q.size() == 0 || mx::default_device() != mx::Device::gpu ||
+        temp_bytes < min_temp_bytes) {
+        return 0;
+    }
+    return std::clamp((batches + 5) / 6, size_t{4}, kBoundMergeBuffers);
+}
+
+class BoundGlobalDecodeMerge {
+public:
+    BoundGlobalDecodeMerge(const Array& q, const Array& sink, int head_dim,
+                           int splits, size_t batches, std::optional<Array>* lane_tail = nullptr,
+                           bool defer_tail = false)
+        : q_(q), sink_(sink), head_dim_(head_dim), lane_tail_(lane_tail), defer_tail_(defer_tail),
+          group_size_(bound_global_decode_group_size(q, head_dim, splits, batches)),
+          query_(q) {
+        parts_.reserve(group_size_ ? std::min(batches, group_size_) : batches);
+    }
+
+    const Array& query() {
+        // Keep the trailing group so only it normalizes and casts.
+        if (group_size_ && parts_.size() == group_size_) {
+            auto state = fold(false);
+            query_ = mx::depends({q_}, {state})[0];
+        }
+        return query_;
+    }
+
+    void push(Array part) { parts_.push_back(std::move(part)); }
+
+    Array finish() {
+        if (parts_.empty()) return mx::zeros(q_.shape(), mx::bfloat16);
+        if (!previous_) return merge_bound_partials(parts_, sink_, q_.shape(0), q_.shape(1), head_dim_);
+        return fold(true);
+    }
+
+private:
+    Array fold(bool last) {
+        auto state = merge_bound_partial_group(parts_, sink_, previous_ ? *previous_ : parts_.front(),
+                                               q_.shape(0), q_.shape(1), head_dim_, true, !previous_, last);
+        auto wait_state = std::exchange(previous_, state);
+        vf::async_eval(state);
+        parts_.clear();
+        if (wait_state) {
+            mx::eval(*wait_state);
+            ++global_decode_pipe_fences;
+        }
+        if (lane_tail_ && *lane_tail_) {
+            mx::eval(**lane_tail_);
+            lane_tail_->reset();
+            ++global_decode_pipe_fences;
+        }
+        if (last && defer_tail_ && lane_tail_) {
+            *lane_tail_ = state;
+        } else if (last) {
+            mx::eval(state);
+            ++global_decode_pipe_fences;
+        }
+        return state;
+    }
+
+    const Array& q_;
+    const Array& sink_;
+    int head_dim_;
+    std::optional<Array>* lane_tail_;
+    bool defer_tail_;
+    size_t group_size_;
+    Array query_;
+    std::optional<Array> previous_;
+    std::vector<Array> parts_;
+};
+
+inline const auto& global_batch_pass1_kernel() {
+    static const auto kernel = make_bound_split_pass1(kGlobalBatchPages);
+    return kernel;
+}
+
+inline int global_batch_launch_rows(std::span<const PagedKvPool* const> pools) {
+    return pools[0]->page_rows() * (kGlobalBatchPages / static_cast<int>(pools.size()));
+}
+
+template <class Query, class Consume>
+inline void for_each_global_batch_partial(
+    const Array& q, const Array& r, const Array& rel_proj_t,
+    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
+    std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel,
+    int total, int launch_rows, Query&& query, Consume&& consume) {
+    const auto& kernel = global_batch_pass1_kernel();
+    const int width = static_cast<int>(pools.size());
+    const int page_rows = pools[0]->page_rows();
+    const int kv_heads = pools[0]->num_kv_heads();
+    const int heads = q.shape(1);
+    constexpr int split_rows = kDecodeSplitBlockK;
+    const int cores = global_gpu_cores();
+    const auto dummy = mx::zeros({1, kv_heads, head_dim}, mx::bfloat16);
+    const auto no_rope = mx::zeros({1, 8}, mx::float32);
+
+    for (int base = 0; base < total; base += launch_rows) {
+        const int rows = std::min(launch_rows, total - base);
+        int active_rows = 0;
+        for (int len : total_lens) active_rows += std::clamp(len - base, 0, rows);
+        const int block_rows = std::min(page_rows, global_block_rows(active_rows, kv_heads, cores));
+        const int pages = (rows + page_rows - 1) / page_rows;
+        const int splits = (pages - 1) * ((page_rows + split_rows - 1) / split_rows)
+                         + (rows - (pages - 1) * page_rows + split_rows - 1) / split_rows;
+        const int blocks = (pages - 1) * ((page_rows + block_rows - 1) / block_rows)
+                         + (rows - (pages - 1) * page_rows + block_rows - 1) / block_rows;
+        std::vector<int32_t> params{kv_heads, 1, q.shape(0), page_rows, pages, base, block_rows,
+                                   rows, rel_extent};
+        bool relative = false;
+        for (int lane = 0; lane < width; ++lane) {
+            params.push_back(start_positions[lane]);
+            params.push_back(total_lens[lane]);
+            relative |= total_lens[lane] > base && base + rows > start_positions[lane] - rel_extent + 1;
+        }
+        std::vector<Array> args{query(), r, rel_proj_t,
+                                Array(params.data(), {static_cast<int>(params.size())}, mx::int32), no_rope};
+        for (int lane = 0; lane < width; ++lane) {
+            for (int p = 0; p < pages; ++p) {
+                if (base + p * page_rows < total_lens[lane]) {
+                    const auto& page = pools[lane]->raw_page(base / page_rows + p);
+                    args.push_back(page.k);
+                    args.push_back(page.v);
+                } else {
+                    args.push_back(dummy);
+                    args.push_back(dummy);
+                }
+            }
+        }
+        // Fill every page slot so all widths and page counts share one pipeline.
+        while (args.size() < 5 + 2 * kGlobalBatchPages) args.push_back(dummy);
+        consume(kernel(
+            args, {{splits, q.shape(0), heads, head_dim + 4}}, {mx::float32},
+            {32 * blocks, kv_heads, width}, {32, 1, 1},
+            {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", heads / kv_heads},
+             {"MTP", false}, {"RELATIVE", relative}, {"RING", false}},
+            std::nullopt, false, {})[0]);
+    }
+}
+
+// Collect the original partials for kernel prewarming.
+inline std::vector<Array> global_batch_partials(
+    const Array& q, const Array& r, const Array& rel_proj_t,
+    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
+    std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel) {
+    std::vector<Array> parts;
+    const int total = *std::max_element(total_lens.begin(), total_lens.end());
+    for_each_global_batch_partial(
+        q, r, rel_proj_t, pools, start_positions, total_lens, rel_extent, head_dim, d_rel,
+        total, global_batch_launch_rows(pools), [&]() -> const Array& { return q; },
+        [&](Array part) { parts.push_back(std::move(part)); });
+    return parts;
+}
+
+inline Array global_batch_decode(
+    const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t,
+    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
+    std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel) {
+    const int total = *std::max_element(total_lens.begin(), total_lens.end());
+    const int launch_rows = global_batch_launch_rows(pools);
+    BoundGlobalDecodeMerge merge(q, sink, head_dim, (total - 1) / kDecodeSplitBlockK + 1,
+                                 (total - 1) / launch_rows + 1);
+    for_each_global_batch_partial(
+        q, r, rel_proj_t, pools, start_positions, total_lens, rel_extent, head_dim, d_rel,
+        total, launch_rows, [&]() -> const Array& { return merge.query(); },
+        [&](Array part) { merge.push(std::move(part)); });
+    return merge.finish();
 }
 
 // Remote-page decode attention on Metal 4 NAX (`C_VERIFY_NAX_SDPA` candidate).
@@ -1915,7 +2039,9 @@ template <bool BindPages = true>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
-                                              int head_dim, int d_rel, bool nax_sdpa = false) {
+                                              int head_dim, int d_rel, bool nax_sdpa = false,
+                                              std::optional<Array>* lane_tail = nullptr,
+                                              bool defer_tail = false) {
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
@@ -1974,9 +2100,10 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
     const int remote_end = start_pos - rel_extent;
     if constexpr (BindPages) {
         if (active_pages > 2 && page_rows % kDecodeSplitBlockK == 0) {
-            std::vector<Array> parts;
-            parts.reserve(static_cast<size_t>((active_pages + attn_decode_detail::kGlobalBatchPages - 1) /
-                                              attn_decode_detail::kGlobalBatchPages + 1));
+            attn_decode_detail::BoundGlobalDecodeMerge merge(
+                q, sink, head_dim, (end_pos - 1) / kDecodeSplitBlockK + 1,
+                (active_pages - 1) / attn_decode_detail::kGlobalBatchPages + 2,
+                lane_tail, defer_tail);
             for (int p = 0; p < active_pages;) {
                 const int page_start = p * page_rows;
                 int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
@@ -1993,13 +2120,12 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
                     ++pages;
                 }
                 const int splits = (rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
-                parts.push_back(attn_decode_detail::paged_decode_split_pass1(
-                    q, r, rel_proj_t, pool, p, pages, rows, start_pos, rel_extent,
+                merge.push(attn_decode_detail::paged_decode_split_pass1(
+                    merge.query(), r, rel_proj_t, pool, p, pages, rows, start_pos, rel_extent,
                     splits, head_dim, d_rel, gqa_ratio, !is_remote));
                 p += pages;
             }
-            return attn_decode_detail::merge_bound_partials(
-                parts, sink, t_len, num_q_heads, head_dim, true);
+            return merge.finish();
         }
     }
 
@@ -2240,16 +2366,15 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
                                     pools[lane]->length()}));
         }
         if (std::any_of(end.begin(), end.end(), [](int len) { return len > 0; })) {
-            auto parts = attn_decode_detail::global_batch_partials(
-                q_all, r_all, rel_proj_t, pools, start_positions, end, rel_extent, head_dim, d_rel);
-            return attn_decode_detail::merge_bound_partials(
-                parts, sink_all, q_all.shape(0), q_all.shape(1), head_dim);
+            return attn_decode_detail::global_batch_decode(
+                q_all, r_all, sink_all, rel_proj_t, pools, start_positions, end, rel_extent, head_dim, d_rel);
         }
         return mx::zeros(q_all.shape(), mx::bfloat16);
     }
     const int num_q = q_all.shape(1);
     std::vector<Array> out_lanes;
     out_lanes.reserve(static_cast<size_t>(b));
+    std::optional<Array> lane_tail;
     for (int i = 0; i < b; ++i) {
         const size_t idx = static_cast<size_t>(i);
         out_lanes.push_back(inkling2_global_attention_decode(
@@ -2257,7 +2382,11 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
             mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
-            rel_extent, head_dim, d_rel, nax_sdpa));
+            rel_extent, head_dim, d_rel, nax_sdpa, &lane_tail, i + 1 < b));
+    }
+    if (lane_tail) {
+        mx::eval(*lane_tail);
+        ++attn_decode_detail::global_decode_pipe_fences;
     }
     return mx::concatenate(out_lanes, 0);
 }
