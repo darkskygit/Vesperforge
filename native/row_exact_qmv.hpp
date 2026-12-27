@@ -30,15 +30,41 @@ inline bool large_vocab_enabled() {
     return !env || std::string_view(env) != "0";
 }
 
-inline bool use_large_vocab(int rows, int n, int bits, mx::Dtype dtype) {
-    if (!large_vocab_enabled() || n < kLargeVocabMinN || (n % 8) != 0 || rows > 32) {
+inline int large_vocab_tile_r(int rows) {
+    if (rows % 4 == 0) return 4;
+    if (rows % 3 == 0 && rows <= 24) return 3;
+    if (rows % 2 == 0 && rows <= 16) return 2;
+    return 4;
+}
+
+inline bool is_wide_ffn_shape(int n, int k) {
+    return (n == 17408 && k == 5120) || (n == 5120 && k == 17408);
+}
+
+inline bool use_large_vocab(int rows, int n, int k, int bits, mx::Dtype dtype) {
+    if (!large_vocab_enabled() || (n % 8) != 0 || rows > 32) {
         return false;
     }
-    if (bits == 4 && dtype == mx::bfloat16) {
-        return rows >= 9 && rows != 12 && rows != 16;
+    if (n >= kLargeVocabMinN) {
+        if (bits == 4 && dtype == mx::bfloat16) {
+            return rows >= 9 && rows != 12 && rows != 16;
+        }
+        if (bits == 6) {
+            return rows >= 9 && rows != 13 &&
+                   (dtype != mx::bfloat16 || (rows != 12 && rows != 16));
+        }
+        if (bits == 8) {
+            return rows >= 17;
+        }
+        return false;
     }
-    if (bits == 8) {
-        return rows >= 17;
+    if (is_wide_ffn_shape(n, k) && dtype == mx::bfloat16 && rows >= 17) {
+        if (bits == 4 || bits == 6) {
+            return true;
+        }
+        if (bits == 8) {
+            return (rows % large_vocab_tile_r(rows)) == 0;
+        }
     }
     return false;
 }
@@ -466,13 +492,6 @@ inline constexpr auto q8_large_vocab_source = R"metal(
     }
 )metal";
 
-inline int large_vocab_tile_r(int rows) {
-    if (rows % 4 == 0) return 4;
-    if (rows % 3 == 0 && rows <= 24) return 3;
-    if (rows % 2 == 0 && rows <= 16) return 2;
-    return 4;
-}
-
 template<int Group>
 array launch_q4_large_vocab(const array& x, const array& w, const array& scales,
                             const array& biases) {
@@ -490,18 +509,20 @@ array launch_q4_large_vocab(const array& x, const array& w, const array& scales,
         std::nullopt, false, {})[0];
 }
 
-template<int Group>
-array launch_q8_large_vocab(const array& x, const array& w, const array& scales,
-                            const array& biases) {
+template<int Group, int Bits>
+array launch_q_large_vocab(const array& x, const array& w, const array& scales,
+                           const array& biases) {
+    static_assert(Bits == 6 || Bits == 8);
     static const auto kernel = [] {
         auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
         const auto set = [&code](std::string_view key, int value) {
             code.replace(code.find(key), key.size(), std::to_string(value));
         };
-        set("__BITS__", 8);
+        set("__BITS__", Bits);
         set("__GS__", Group);
         set("__FAST__", 1);
-        return vf::metal_kernel("vf_row_exact_qmv_q8_large_vocab_g" + std::to_string(Group),
+        return vf::metal_kernel("vf_row_exact_qmv_q" + std::to_string(Bits) +
+            "_large_vocab_g" + std::to_string(Group),
             {"x", "w", "scales", "biases"}, {"y"}, q8_large_vocab_source, code, true);
     }();
     const int rows = x.shape(0), n = w.shape(0), k = x.shape(1);
@@ -523,14 +544,14 @@ inline bool use_tg_wide(int rows, int outputs) {
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
-    const int rows = x.shape(0), n = w.shape(0);
-    if (use_large_vocab(rows, n, Bits, x.dtype())) {
+    const int rows = x.shape(0), n = w.shape(0), k = x.shape(1);
+    if (use_large_vocab(rows, n, k, Bits, x.dtype())) {
         if constexpr (Bits == 4) {
             auto out = launch_q4_large_vocab<Group>(x, w, scales, biases);
             ++large_vocab_calls;
             return out;
-        } else if constexpr (Bits == 8) {
-            auto out = launch_q8_large_vocab<Group>(x, w, scales, biases);
+        } else if constexpr (Bits == 6 || Bits == 8) {
+            auto out = launch_q_large_vocab<Group, Bits>(x, w, scales, biases);
             ++large_vocab_calls;
             return out;
         }
