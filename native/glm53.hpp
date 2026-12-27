@@ -3046,10 +3046,9 @@ inline int long_pool_bucket(int pools, int capacity_pools = 0) {
     return std::min(glm_sparse_nax::max_long_pools, std::max(pools, aligned));
 }
 
-inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
-                             int past, int context, int capacity_pools = 0) {
+inline Array select_long_nax_rows(const Array& q, const Array& weights, const Array& bank,
+                                 int past, int context, int bucket) {
     const int rows = q.shape(0), pools = bank.shape(0);
-    const int bucket = long_pool_bucket(pools, capacity_pools);
     auto scores = glm_sparse_nax::long_negative_scores(q, weights, bank, past, pool_width, bucket);
     glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
     if (auto fast = glm_prefill_select::try_select(scores, past, rows, pools, pool_width, pool_budget, context)) {
@@ -3063,6 +3062,53 @@ inline Array select_long_nax(const Array& q, const Array& weights, const Array& 
     auto ids = expand_pool_indices(std::move(chosen),valid,end,complete,pools,pool_budget,rows,context);
     glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
     return ids;
+}
+
+inline int long_select_tile_rows(int rows, int bucket, int max_tiles) {
+    constexpr int row_tile = 64;
+    constexpr int target_bytes = 32 * 1024 * 1024;
+    const int tile_from_bytes = target_bytes / (2 * bucket * row_tile) * row_tile;
+    const int min_tile_rows = (rows + max_tiles * row_tile - 1) / (max_tiles * row_tile) * row_tile;
+    return std::max(tile_from_bytes, min_tile_rows);
+}
+
+inline Array select_long_nax_tiled(const Array& q, const Array& weights, const Array& bank,
+                                  int past, int context, int bucket, int tile_rows) {
+    const int rows = q.shape(0);
+    std::vector<Array> tiles;
+    tiles.reserve((rows + tile_rows - 1) / tile_rows);
+    for (int r0 = 0; r0 < rows; r0 += tile_rows) {
+        const int r1 = std::min(r0 + tile_rows, rows);
+        tiles.push_back(select_long_nax_rows(
+            mx::slice(q, {r0, 0, 0}, {r1, q.shape(1), q.shape(2)}),
+            mx::slice(weights, {r0, 0}, {r1, weights.shape(1)}),
+            bank, past + r0, context, bucket));
+        vf::async_eval(tiles.back());
+        if (tiles.size() > 1) {
+            mx::eval(tiles[tiles.size() - 2]);
+        }
+    }
+    return mx::concatenate(tiles, 0);
+}
+
+inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
+                            int past, int context, int capacity_pools = 0) {
+    constexpr int threshold_bytes = 128 * 1024 * 1024;
+    constexpr int max_tiles = 16;
+    const int rows = q.shape(0);
+    if (rows == 0) {
+        return mx::zeros({0, glm_prefill_select::output_width}, mx::int32);
+    }
+    const int bucket = long_pool_bucket(bank.shape(0), capacity_pools);
+    if (rows > 64 && 2LL * rows * bucket > threshold_bytes) {
+        // Set VESPERFORGE_GLM_LONG_SELECT_TILE=0 to score all rows in one launch.
+        const auto* flag = std::getenv("VESPERFORGE_GLM_LONG_SELECT_TILE");
+        if (!flag || std::string_view(flag) != "0") {
+            return select_long_nax_tiled(q, weights, bank, past, context, bucket,
+                                         long_select_tile_rows(rows, bucket, max_tiles));
+        }
+    }
+    return select_long_nax_rows(q, weights, bank, past, context, bucket);
 }
 
 inline Array attend_sparse(const Array& q, const Array& latent, const Array& index_q,

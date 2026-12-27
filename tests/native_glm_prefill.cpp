@@ -138,6 +138,62 @@ void test_selector_entry() {
     }
 }
 
+void test_long_selector_tiles() {
+    using namespace glm53;
+    constexpr int pools = 4096, capacity_pools = 524288;
+    constexpr int past = 11000, max_rows = 200;
+    constexpr int poison_start = 3072;
+    auto offset_by_four_bytes = [](const Array& input) {
+        const int count = static_cast<int>(input.size());
+        auto padded = mx::concatenate({mx::zeros({2}, input.dtype()), mx::reshape(input, {count})});
+        auto result = mx::reshape(mx::slice(padded, {2}, {count + 2}), input.shape());
+        mx::eval(result);
+        check(result.offset() == 4, "Long selector fixture lost its four-byte offset");
+        return result;
+    };
+    const auto query = offset_by_four_bytes(random_array({max_rows, index_heads, index_dim}, 31));
+    const auto weights = offset_by_four_bytes(random_array({max_rows, index_heads}, 32));
+    const auto clean_bank = random_array({pools, index_dim}, 33);
+    const auto bank = offset_by_four_bytes(mx::concatenate({
+        mx::slice(clean_bank, {0, 0}, {poison_start, index_dim}),
+        mx::full({512, index_dim}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+        mx::full({512, index_dim}, std::numeric_limits<float>::infinity(), mx::bfloat16),
+    }, 0));
+
+    // With this bucket the score buffer reaches exactly 128 MiB at 128 rows.
+    for (const auto [rows, launches] : {std::pair{127, 1}, std::pair{128, 1},
+                                       std::pair{129, 3}, std::pair{130, 3},
+                                       std::pair{192, 3}, std::pair{200, 4}}) {
+        const auto q = mx::slice(query, {0, 0, 0}, {rows, index_heads, index_dim});
+        const auto w = mx::slice(weights, {0, 0}, {rows, index_heads});
+        const int context = past + rows;
+        auto calls = glm_prefill_select::calls;
+        setenv("VESPERFORGE_GLM_LONG_SELECT_TILE", "0", 1);
+        const auto baseline = select_long_nax(q, w, bank, past, context, capacity_pools);
+        unsetenv("VESPERFORGE_GLM_LONG_SELECT_TILE");
+        check(glm_prefill_select::calls - calls == 1, "Long selector opt-out did not use one launch");
+        mx::eval(baseline);
+        calls = glm_prefill_select::calls;
+        const auto tiled = select_long_nax(q, w, bank, past, context, capacity_pools);
+        check(glm_prefill_select::calls - calls == static_cast<uint64_t>(launches),
+              "Long selector chose the wrong number of tiles");
+        check(count_differences(tiled, baseline) == 0, "Long selector tiling changed token IDs");
+        if (rows == max_rows) {
+            const auto clean = select_long_nax(q, w, clean_bank, past, context, capacity_pools);
+            check(count_differences(tiled, clean) == 0, "Long selector read a masked NaN or infinity");
+            const auto limits = mx::expand_dims(mx::arange(past, context, mx::int32), 1);
+            check(mx::all(tiled <= limits).item<bool>(), "Long selector emitted a future token");
+        }
+    }
+
+    const auto empty = select_long_nax(mx::zeros({0, index_heads, index_dim}, mx::bfloat16),
+                                       mx::zeros({0, index_heads}, mx::bfloat16),
+                                       bank, past, past, capacity_pools);
+    mx::eval(empty);
+    check(empty.shape() == mx::Shape{0, glm_prefill_select::output_width} && empty.dtype() == mx::int32,
+          "Long selector returned the wrong empty shape or dtype");
+}
+
 void test_pipeline() {
     constexpr int layers = 45;
     auto seed = random_array({512, 512}, 20);
@@ -328,6 +384,7 @@ int main() {
               << std::endl;
     for (const auto& [name, test] : {std::pair{"B1 scores", &test_selector},
                                     std::pair{"B1 NAX entry", &test_selector_entry},
+                                    std::pair{"B1 NAX tiling", &test_long_selector_tiles},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},
                                     std::pair{"B4", &test_hc},
                                     std::pair{"B5", &test_merged_rows}}) {
