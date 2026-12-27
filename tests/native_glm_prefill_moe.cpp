@@ -499,6 +499,21 @@ int run_dense_tile_routing() {
 }
 
 
+constexpr uint64_t baseline_native_mixed_fingerprint() {
+    using namespace vf::glm_prefill_moe;
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < 7; ++i) {
+        const auto& band = native_mixed_bands[i];
+        for (const int field : {band.first_row, band.last_row, band.experts, band.gate_bits,
+                                band.down_bits, static_cast<int>(band.rotated)}) {
+            hash = (hash ^ static_cast<uint64_t>(field)) * 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+static_assert(baseline_native_mixed_fingerprint() == 0x99a5928d5bffa9f0ull);
+
 struct NativeMixedCase {
     int rows;
     bool rotated;
@@ -660,6 +675,23 @@ int run_native_mixed_routing() {
     static_assert(measured_native_mixed(256, 256, {64, 2}, {64, 4}, true) == sb64);
     static_assert(measured_native_mixed(1024, 256, {64, 2}, {64, 4}, true) == sb64);
     static_assert(!measured_native_mixed(1025, 256, {64, 2}, {64, 4}, true));
+    static_assert(!measured_native_mixed(255, 288, {64, 3}, {64, 4}, false));
+    static_assert(measured_native_mixed(256, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(640, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(!measured_native_mixed(1025, 288, {64, 3}, {64, 4}, false));
+    static_assert(!measured_native_mixed(4095, 288, {64, 3}, {64, 4}, false));
+    static_assert(measured_native_mixed(4096, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(6144, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(8192, 288, {64, 3}, {64, 4}, false) == sb64);
+    static_assert(!measured_native_mixed(8193, 288, {64, 3}, {64, 4}, false));
+    static_assert(measured_native_mixed(256, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(640, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(2048, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(4096, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(6144, 288, {64, 3}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(8192, 288, {64, 3}, {64, 4}, true) == sb64);
     if (gpu_cores() != 20) {
         return 0;
     }
@@ -694,6 +726,14 @@ int run_native_mixed_routing() {
             {256, false}, {640, false}, {1024, false},
             {2048, false}, {4096, false}, {6144, false},
             {8192, false}
+        }); status != 0) {
+        return status;
+    }
+    if (const int status = run_native_mixed_bank(288, 3, 4, {
+            {256, false}, {640, false}, {1024, false}, {2048, false, false},
+            {4096, false}, {6144, false}, {8192, false}, {256, true}, {640, true},
+            {1024, true}, {2048, true}, {4096, true}, {6144, true},
+            {8192, true}
         }); status != 0) {
         return status;
     }
