@@ -426,6 +426,9 @@ static_assert(std::size(moe::union_routes) > 421);
 static_assert(union_route_fingerprint(421) == 0xeaa872b519f0d72dull);
 static_assert(std::size(moe::union_routes) > 422);
 static_assert(union_route_fingerprint(422) == 0x232e01f7e6e63f68ull);
+constexpr size_t preserved_decode_union_routes = 424;
+static_assert(std::size(moe::union_routes) > preserved_decode_union_routes);
+static_assert(union_route_fingerprint(preserved_decode_union_routes) == 0xa05dc47f8eb2b48cull);
 
 void check_union_route_table() {
     // The first 44 routes predate separation at the small-kernel cutoff.
@@ -681,7 +684,8 @@ void check_added_union_dispatch(bool gpu) {
                 const auto input = fixture::normal({rows, hidden}, 213 + rows, 0.4f);
                 const auto x = gpu && added ? four_byte_view(input) : input;
                 const auto before = union_calls();
-                setenv(flag, "1", 1);
+                if (index >= preserved_decode_union_routes) unsetenv(flag);
+                else setenv(flag, "1", 1);
                 const auto actual = vf::moe(model, prefix, x, route.decode ? &decode : nullptr, route.decode);
                 mx::eval(actual);
                 CHECK(union_calls() == before + gpu, "qualified route must use union only on GPU");
