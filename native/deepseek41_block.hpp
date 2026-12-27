@@ -1008,8 +1008,7 @@ inline thread_local std::array<uint64_t, 2> moe_gate_four_row_calls{};
 inline thread_local std::array<uint64_t, 2> moe_gate_single_pass_calls{};
 
 // Each SIMD group loads one expert's weights for four rows, or for all rows in
-// one pass when an odd or two-row tail above four rows would re-read the gate
-// matrix. Keep the FP32 MLX GEMV order within each row: four chained FMAs per
+// one pass when a second group of rows would re-read the gate matrix. Keep the FP32 MLX GEMV order within each row: four chained FMAs per
 // lane per 128 inputs, then shuffle-down offsets 16, 8, 4, 2 and 1.
 inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
     constexpr int simd_width = 32;
@@ -1017,18 +1016,19 @@ inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
     constexpr int rows_per_group = 4;
     const int rows = x.shape(0);
     const int experts = w.shape(0);
-    if (rows > rows_per_group && (rows % rows_per_group) != 0 && rows <= 16 &&
-        (experts % 2) == 0 && (x.shape(1) % 4) == 0) {
+    if (rows > rows_per_group && rows <= 16 &&
+        (experts % 2) == 0 && (x.shape(1) % 4) == 0 &&
+        w.status() != Array::unscheduled && w.flags().row_contiguous) {
         constexpr int single_pass_experts_per_group = 2;
         static const auto single_pass_kernel = vf::metal_kernel(
-            "vf_dsv41_moe_gate_single_pass", {"x", "w", "rows"}, {"logits"},
+            "vf_dsv41_moe_gate_single_pass", {"x", "w"}, {"logits"},
             R"metal(
             #pragma clang fp reassociate(off)
             const uint lane = thread_index_in_simdgroup;
             const uint expert = threadgroup_position_in_grid.x * 2u + simdgroup_index_in_threadgroup;
             const size_t matrix_base = size_t(expert) * (K / 4);
             const auto input = (const device packed_bfloat4*)x;
-            const uint active = uint(rows);
+            const uint active = uint(x_shape[0]);
             float acc[ROWS_CAP] = {};
             if (active == uint(ROWS_CAP)) {
                 for (uint j = lane; j < K / 4; j += 32u) {
@@ -1072,9 +1072,10 @@ inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
             }
             )metal");
         ++moe_gate_single_pass_calls[w.dtype() == mx::bfloat16];
-        const int rows_cap = rows <= 6 ? 6 : (rows == 7 ? 7 : (rows <= 10 ? 10 : 15));
+        const int rows_cap = rows <= 6 ? 6 : (rows <= 8 ? rows :
+            (rows <= 10 ? 10 : (rows <= 12 ? 12 : (rows <= 15 ? 15 : 16))));
         return single_pass_kernel(
-            {x, w, Array(rows)}, {{rows, experts}}, {mx::float32},
+            {x, w}, {{rows, experts}}, {mx::float32},
             {simd_width * experts, 1, 1},
             {simd_width * single_pass_experts_per_group, 1, 1},
             {{"K", x.shape(1)}, {"E", experts}, {"ROWS_CAP", rows_cap},

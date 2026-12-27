@@ -4021,7 +4021,8 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const auto gate_dtypes = moe_gate_kernel_dtypes(weights, gate_prefixes);
             const auto warm_gate = [&](const std::set<mx::Dtype>& dtypes, std::initializer_list<int> widths) {
                 for (const auto dtype : dtypes) {
-                    const Array gate = mx::zeros({cfg.moe_experts, cfg.hidden_size}, dtype);
+                    const Array gate = mx::contiguous(mx::zeros({cfg.moe_experts, cfg.hidden_size}, dtype));
+                    mx::eval(gate);
                     for (const int rows : widths) {
                         roots.push_back(moe_gate_four_row_logits(zeros_for(rows, cfg.hidden_size), gate));
                     }
@@ -4029,7 +4030,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             };
             // The four-row kernel compiles once per row remainder and the single-pass kernel once per row cap.
             warm_gate(gate_dtypes.four_row, {1, 2, 3, 4});
-            warm_gate(gate_dtypes.single_pass, {6, 7, 10, 15});
+            warm_gate(gate_dtypes.single_pass, {6, 7, 8, 10, 12, 15, 16});
         }
 
         const auto packed_bf16_zeros = [](int rows, int cols) {
