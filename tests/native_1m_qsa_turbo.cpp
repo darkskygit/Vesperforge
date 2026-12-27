@@ -1605,7 +1605,124 @@ static void check_decode_fast_select_gate() {
                  "decode-fast-align+4B b=" + std::to_string(blocks) + " r=" + std::to_string(rows));
         mx::clear_cache();
     }
-    std::puts("PASS: decode_fast_select_gate (single-TG, segmented, in-cap/overflow ties, tails=0..3, +4B align, ENV=0): 0 ULP");
+    // 4. Extended multi-TG segmented decode gate: rows in {1, 2, 3, 4, 6, 8} x {50000, 131072, 262144},
+    // ragged mixed lengths, all-equal keys, cutoff overflow (>3072), seg_len 65535/65536 boundary,
+    // and VESPERFORGE_QSA_DECODE_SEG_EXTENDED=0 fallback.
+    struct ScopedSegExtEnv {
+        explicit ScopedSegExtEnv(const char* val) {
+            ::setenv("VESPERFORGE_QSA_DECODE_SEG_EXTENDED", val, 1);
+        }
+        ~ScopedSegExtEnv() { ::unsetenv("VESPERFORGE_QSA_DECODE_SEG_EXTENDED"); }
+    };
+    {
+        ScopedSegExtEnv on("1");
+        if (keys::decode_select_num_segs(1, 32767) != 1 || keys::decode_select_num_segs(1, 32768) != 16 ||
+            keys::decode_select_num_segs(2, 50000) != 16 || keys::decode_select_num_segs(3, 50000) != 8 ||
+            keys::decode_select_num_segs(4, 50000) != 8 || keys::decode_select_num_segs(6, 50000) != 1 ||
+            keys::decode_select_num_segs(6, 131072) != 8 || keys::decode_select_num_segs(8, 262144) != 8 ||
+            keys::decode_select_num_segs(4, 524256) != 8 || keys::decode_select_num_segs(4, 524257) != 16 ||
+            keys::decode_select_num_segs(8, 524288) != 16 || keys::decode_select_num_segs(9, 262144) != 1) {
+            throw std::runtime_error("decode_select_num_segs policy mismatch with EXTENDED=1");
+        }
+    }
+    {
+        ScopedSegExtEnv off("0");
+        if (keys::decode_select_num_segs(1, 50000) != 1 || keys::decode_select_num_segs(4, 262144) != 1 ||
+            keys::decode_select_num_segs(8, 262144) != 1 || keys::decode_select_num_segs(2, 262144) != 16) {
+            throw std::runtime_error("decode_select_num_segs fallback mismatch with EXTENDED=0");
+        }
+    }
+
+    for (int blocks : {50000, 131072, 262144}) {
+        for (int rows : {1, 2, 3, 4, 6, 8}) {
+            auto score = mx::sum(
+                mx::maximum(mx::random::normal({rows, 4, blocks}, mx::float32, 0.0f, 1.0f,
+                                               mx::random::key(55000u + blocks + rows * 7)),
+                            mx::array(0.0f)),
+                1);
+            auto km = mx::view(score, mx::uint32);
+            mx::eval(km);
+            std::vector<int> bvec(rows, blocks);
+            std::vector<int> tvec(rows);
+            for (int r = 0; r < rows; ++r) tvec[r] = (blocks + r) % 4;
+            {
+                ScopedSegExtEnv on("1");
+                run_pair(km, bvec, tvec,
+                         "decode-seg-ext b=" + std::to_string(blocks) + " r=" + std::to_string(rows));
+            }
+            if (rows == 1 || rows == 4 || rows == 8) {
+                ScopedSegExtEnv off("0");
+                run_pair(km, bvec, tvec,
+                         "decode-seg-ext-off b=" + std::to_string(blocks) + " r=" + std::to_string(rows));
+            }
+        }
+        mx::clear_cache();
+    }
+
+    // Ragged mixed-length rows across 4, 6, and 8 rows.
+    for (const std::vector<int>& bvec : std::vector<std::vector<int>>{
+             {520, 50000, 131072, 262144},
+             {520, 8192, 32768, 50000, 131072, 262144},
+             {520, 8192, 32768, 50000, 65536, 131072, 200000, 262144}}) {
+        const int rows = static_cast<int>(bvec.size());
+        const int widest = *std::max_element(bvec.begin(), bvec.end());
+        auto score = mx::sum(
+            mx::maximum(mx::random::normal({rows, 4, widest}, mx::float32, 0.0f, 1.0f,
+                                           mx::random::key(66000u + rows)),
+                        mx::array(0.0f)),
+            1);
+        auto km = mx::view(score, mx::uint32);
+        mx::eval(km);
+        std::vector<int> tvec(rows);
+        for (int r = 0; r < rows; ++r) tvec[r] = r % 4;
+        ScopedSegExtEnv on("1");
+        run_pair(km, bvec, tvec, "decode-seg-ext-ragged r=" + std::to_string(rows));
+        mx::clear_cache();
+    }
+
+    // Cutoff overflow (bin_count > 3072) and all-equal keys on multi-row 8-seg paths.
+    for (const auto [rows, blocks] : std::array<std::pair<int, int>, 4>{
+             {{4, 50000}, {4, 262144}, {6, 131072}, {8, 262144}}}) {
+        std::vector<uint32_t> raw(static_cast<size_t>(rows) * blocks, 0x3F000000u);
+        for (int r = 0; r < rows; ++r) {
+            uint32_t* row = raw.data() + static_cast<size_t>(r) * blocks;
+            if (r == 0) {
+                // All-equal keys (every block in one 11-bit bin).
+                std::fill(row, row + blocks, 0x40400000u);
+            } else {
+                // 480 strict above + 5000 cutoff ties (> 3072 bin cap).
+                for (int i = 0; i < 480; ++i) row[i] = 0x41000000u;
+                for (int i = blocks - 5000; i < blocks; ++i) row[i] = 0x40800000u;
+            }
+        }
+        auto km = mx::array(raw.data(), {rows, blocks}, mx::uint32);
+        mx::eval(km);
+        std::vector<int> bvec(rows, blocks);
+        std::vector<int> tvec(rows);
+        for (int r = 0; r < rows; ++r) tvec[r] = (r + 1) % 4;
+        ScopedSegExtEnv on("1");
+        run_pair(km, bvec, tvec,
+                 "decode-seg-ext-overflow r=" + std::to_string(rows) + " b=" + std::to_string(blocks));
+        mx::clear_cache();
+    }
+
+    // seg_len 65535/65536 ushort overflow boundary with all-equal keys (524256 uses 8 segs with
+    // seg_len=65532 <= 65535; 524257 and 524288 promote to 16 segs with seg_len=32768 <= 65535).
+    for (int blocks : {524256, 524257, 524288}) {
+        for (int rows : {4, 8}) {
+            auto km = mx::full({rows, blocks}, 0x40400000u, mx::uint32);
+            mx::eval(km);
+            std::vector<int> bvec(rows, blocks);
+            std::vector<int> tvec(rows, 2);
+            ScopedSegExtEnv on("1");
+            run_pair(km, bvec, tvec,
+                     "decode-seg-ext-ushort-boundary r=" + std::to_string(rows) +
+                         " b=" + std::to_string(blocks));
+        }
+        mx::clear_cache();
+    }
+
+    std::puts("PASS: decode_fast_select_gate (single-TG, segmented, extended 1..8 rows, ragged, in-cap/overflow ties, ushort boundary, tails=0..3, +4B align, ENV=0): 0 ULP");
 }
 
 int main(int argc, char** argv) {

@@ -484,10 +484,42 @@ inline bool decode_select_fast_enabled() {
     return !flag || std::string_view(flag) != "0";
 }
 
+// VESPERFORGE_QSA_DECODE_SEG_EXTENDED=0 restores the baseline 16-seg gate (rows < 4 && widest > 131072).
+inline bool decode_select_seg_extended_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_DECODE_SEG_EXTENDED");
+    return !flag || std::string_view(flag) != "0";
+}
+
+inline constexpr int decode_fast_seg_min_blocks = 32768;
 inline constexpr int decode_fast_single_tg_max_blocks = 131072;
 inline constexpr int decode_fast_tg_cap = 3072;
 inline constexpr int decode_fast_seg_cap = 3584;
 inline constexpr int decode_fast_seg_bin_cap = 3072;
+
+inline int decode_select_num_segs(int rows, int widest) {
+    if (!decode_select_seg_extended_enabled()) {
+        return (rows < 4 && widest > decode_fast_single_tg_max_blocks) ? 16 : 1;
+    }
+    int num_segs = 1;
+    if (widest >= decode_fast_seg_min_blocks) {
+        if (rows <= 2) {
+            num_segs = 16;
+        } else if (rows <= 4 || (rows <= 8 && widest >= decode_fast_single_tg_max_blocks)) {
+            num_segs = 8;
+        }
+    }
+    if (num_segs > 1) {
+        const uint32_t seg_len =
+            (((static_cast<uint32_t>(widest) + static_cast<uint32_t>(num_segs) - 1u) /
+              static_cast<uint32_t>(num_segs)) +
+             3u) &
+            ~3u;
+        if (seg_len > 65535u) {
+            num_segs = 16;
+        }
+    }
+    return num_segs;
+}
 
 inline Array make_fast_select_counts(std::span<const int> blocks, std::span<const int> tails, int slots) {
     const int rows = static_cast<int>(blocks.size());
@@ -3175,10 +3207,11 @@ inline std::optional<Array> select_tokens(const Array& keys, std::span<const int
     const int rows = static_cast<int>(blocks.size());
     if (decode_select_fast_enabled() && all_above_k && keys.ndim() == 2 &&
         keys.dtype() == mx::uint32 && keys.size() >= 8 && slots >= 2048) {
-        if (rows >= 4 || widest <= decode_fast_single_tg_max_blocks) {
+        const int num_segs = decode_select_num_segs(rows, widest);
+        if (num_segs <= 1) {
             return select_fast_tg(keys, blocks, tails, slots, stream);
         }
-        return select_fast_segmented(keys, blocks, tails, slots, 16, stream);
+        return select_fast_segmented(keys, blocks, tails, slots, num_segs, stream);
     }
     if (widest <= decode_single_stage_max_blocks) {
         const int per = blocks_per_thread(widest);
@@ -3351,6 +3384,7 @@ inline void prewarm() {
         auto k_small = mx::zeros({1, 520}, mx::uint32, stream);
         const std::array<int, 1> b_small{520}, t_small{0};
         mx::eval(select_fast_tg(k_small, b_small, t_small, token_slots, stream));
+        mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 8, stream));
         mx::eval(select_fast_segmented(k_small, b_small, t_small, token_slots, 16, stream));
     }
 }
