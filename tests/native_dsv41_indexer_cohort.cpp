@@ -2329,6 +2329,180 @@ void test_topk_pass2_capture_boundaries() {
     std::puts("[dsv41 pass2 capture] 4096/4097 boundary, +2B/+4B offsets, near-1M tail, NaN/-Inf & env fallback exact at 0 ULP");
 }
 
+void test_cand_mask_pass2_capture_boundaries() {
+    auto run_with_env = [](bool enable_capture, auto&& fn) -> std::pair<Array, Array> {
+        const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE");
+        std::string saved = prev ? std::string(prev) : std::string();
+        const bool had_prev = (prev != nullptr);
+        setenv("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE", enable_capture ? "1" : "0", 1);
+        auto out = fn();
+        mx::eval(out.first, out.second);
+        if (had_prev) {
+            setenv("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_DSV41_COHORT_CAND_CAPTURE");
+        }
+        return out;
+    };
+
+    // 1. Exact 4096 vs 4097 capture/fallback tight boundary on wide single-TG (lanes=8 & 25K)
+    //    and segmented multi-TG (lanes=2 & 65536), with sentinels (0x003F/0x007F/0xFF80/0xFFC0)
+    //    and padded output_words.
+    for (int num_blocks : {25000, 65536}) {
+        for (int lanes : {2, 8}) {
+            constexpr int kBs = 8;
+            constexpr int kTopk = 2048;
+            const int out_words = (num_blocks + 31) / 32 + 5;
+            std::vector<uint16_t> kh(static_cast<size_t>(lanes) * num_blocks, 0x9000u);
+            for (int r = 0; r < lanes; ++r) {
+                uint16_t* row = kh.data() + static_cast<size_t>(r) * num_blocks;
+                const int eq_hi_cnt = (r % 2 == 0) ? 3096 : 3097;
+                for (int i = 0; i < 1000; ++i) {
+                    const int pos = (i * 23 + r * 5 + 3) % num_blocks;
+                    if (i % 19 == 0) row[pos] = 0x003Fu;       // +qNaN (invalid in mask, kept in blocks)
+                    else if (i % 23 == 0) row[pos] = 0x007Fu;  // +Inf (valid boundary)
+                    else row[pos] = static_cast<uint16_t>(0x0080u + (i % 120));
+                }
+                int placed = 0;
+                for (int pos = num_blocks - 1; pos >= 0 && placed < eq_hi_cnt; --pos) {
+                    if ((row[pos] >> 8) != 0x00u) {
+                        row[pos] = static_cast<uint16_t>(0x1000u + (placed % 256));
+                        ++placed;
+                    }
+                }
+                row[0] = 0xFF80u;  // -Inf (invalid)
+                row[1] = 0xFFC0u;  // -qNaN (invalid)
+            }
+            Array keys(kh.data(), {lanes, num_blocks}, mx::uint16);
+            std::vector<int32_t> vis(static_cast<size_t>(lanes), num_blocks * kBs);
+            mx::eval(keys);
+
+            auto want = run_with_env(false, [&]() {
+                return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk, out_words);
+            });
+            auto got = run_with_env(true, [&]() {
+                return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk, out_words);
+            });
+            const std::string tag = "cand-4096-4097 nb=" + std::to_string(num_blocks) +
+                                    " L=" + std::to_string(lanes);
+            require_equal_u32(want.first, got.first, tag + " mask");
+            require_equal_i32(want.second, got.second, tag + " blocks");
+            mx::synchronize();
+        }
+    }
+
+    // 2. +2B and +4B unaligned byte offsets + non-4-multiple num_blocks (capture + overflow fallback).
+    for (int elem_off : {1, 2}) {
+        for (int num_blocks : {25003, 65539}) {
+            for (int lanes : {1, 8}) {
+                for (bool force_overflow : {false, true}) {
+                    constexpr int kBs = 8;
+                    constexpr int kTopk = 2048;
+                    const int total = lanes * num_blocks + elem_off;
+                    std::vector<uint16_t> raw(static_cast<size_t>(total), 0x8800u);
+                    uint32_t rng = 61234u + static_cast<uint32_t>(elem_off * 17 + lanes * 3 + num_blocks +
+                                                                  (force_overflow ? 500 : 0));
+                    for (int r = 0; r < lanes; ++r) {
+                        uint16_t* row = raw.data() + elem_off + static_cast<size_t>(r) * num_blocks;
+                        for (int i = 0; i < num_blocks; ++i) {
+                            const uint32_t x = xorshift32(rng);
+                            row[i] = force_overflow
+                                         ? static_cast<uint16_t>(0x2000u + (x & 3u))
+                                         : static_cast<uint16_t>(0x0080u + (x % 0xFF00u));
+                        }
+                        row[num_blocks - 3] = 0x0080u;
+                        row[num_blocks - 2] = 0x003Fu;
+                        row[num_blocks - 1] = 0x007Fu;
+                    }
+                    Array flat(raw.data(), {total}, mx::uint16);
+                    Array sliced = mx::reshape(mx::slice(flat, {elem_off}, {total}), {lanes, num_blocks});
+                    mx::eval(sliced);
+                    require_true(sliced.offset() ==
+                                     static_cast<int64_t>(elem_off) * static_cast<int64_t>(sizeof(uint16_t)),
+                                 "cand unaligned byte offset");
+                    std::vector<int32_t> vis(static_cast<size_t>(lanes), num_blocks * kBs);
+                    auto want = run_with_env(false, [&]() {
+                        return cohort_cand_mask_topk_gpu(sliced, vis, kBs, kTopk);
+                    });
+                    auto got = run_with_env(true, [&]() {
+                        return cohort_cand_mask_topk_gpu(sliced, vis, kBs, kTopk);
+                    });
+                    const std::string tag = "cand-unaligned off=" + std::to_string(elem_off * 2) +
+                                            "B nb=" + std::to_string(num_blocks) +
+                                            " L=" + std::to_string(lanes) +
+                                            " ovf=" + std::to_string(force_overflow ? 1 : 0);
+                    require_equal_u32(want.first, got.first, tag + " mask");
+                    require_equal_i32(want.second, got.second, tag + " blocks");
+                    mx::synchronize();
+                }
+            }
+        }
+    }
+
+    // 3. Tail where vec_end % 32 == 0 and num_blocks % 32 in {1, 2, 3} under overflow fallback,
+    //    plus 1M (131072) tail winners and ragged mixed rows (vis_len=0, <=topk, >topk).
+    for (int rem : {1, 2, 3}) {
+        for (int lanes : {1, 8}) {
+            const int num_blocks = 65536 + rem;
+            constexpr int kBs = 8;
+            constexpr int kTopk = 2048;
+            std::vector<uint16_t> kh(static_cast<size_t>(lanes) * num_blocks, 0x2000u);
+            for (int r = 0; r < lanes; ++r) {
+                uint16_t* row = kh.data() + static_cast<size_t>(r) * num_blocks;
+                row[num_blocks - 1] = 0x0080u;  // winner in the last scalar tail word
+            }
+            Array keys(kh.data(), {lanes, num_blocks}, mx::uint16);
+            std::vector<int32_t> vis(static_cast<size_t>(lanes), num_blocks * kBs);
+            mx::eval(keys);
+            auto want = run_with_env(false, [&]() { return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk); });
+            auto got = run_with_env(true, [&]() { return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk); });
+            const std::string tag = "cand-tail32 rem=" + std::to_string(rem) + " L=" + std::to_string(lanes);
+            require_equal_u32(want.first, got.first, tag + " mask");
+            require_equal_i32(want.second, got.second, tag + " blocks");
+            mx::synchronize();
+        }
+    }
+
+    // 4. 1M (131072 blocks) ragged batch with vis_len=0, <=topk, capture, and all-equal rows.
+    {
+        constexpr int kBs = 8;
+        constexpr int kTopk = 2048;
+        constexpr int kMaxBlocks = 131072;
+        const std::vector<int32_t> vis{0, 1024 * kBs, 2048 * kBs, kMaxBlocks * kBs, kMaxBlocks * kBs};
+        const int lanes = static_cast<int>(vis.size());
+        std::vector<uint16_t> kh(static_cast<size_t>(lanes) * kMaxBlocks, 0xC000u);
+        // Row 1 & 2: <= topk with sentinels
+        for (int r : {1, 2}) {
+            uint16_t* row = kh.data() + static_cast<size_t>(r) * kMaxBlocks;
+            for (int i = 0; i < vis[static_cast<size_t>(r)] / kBs; ++i) {
+                row[i] = (i % 7 == 0) ? 0x003Fu : ((i % 11 == 0) ? 0xFF80u : 0x0100u);
+            }
+        }
+        // Row 3: 1M capture with winners at very tail
+        {
+            uint16_t* row = kh.data() + static_cast<size_t>(3) * kMaxBlocks;
+            for (int j = 0; j < 2500; ++j) {
+                const int pos = kMaxBlocks - 2500 + j;
+                row[pos] = (j % 37 == 0) ? 0x003Fu : static_cast<uint16_t>(0x0100u + (j % 256));
+            }
+            row[kMaxBlocks - 1] = 0x007Fu;
+            row[0] = 0xFF80u;
+        }
+        // Row 4: 1M all-equal tie (overflow fallback)
+        std::fill_n(kh.data() + static_cast<size_t>(4) * kMaxBlocks, kMaxBlocks, uint16_t(0x4000u));
+
+        Array keys(kh.data(), {lanes, kMaxBlocks}, mx::uint16);
+        mx::eval(keys);
+        auto want = run_with_env(false, [&]() { return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk); });
+        auto got = run_with_env(true, [&]() { return cohort_cand_mask_topk_gpu(keys, vis, kBs, kTopk); });
+        require_equal_u32(want.first, got.first, "cand-1M-ragged mask");
+        require_equal_i32(want.second, got.second, "cand-1M-ragged blocks");
+        mx::synchronize();
+    }
+
+    std::puts("[dsv41 cand pass2 capture] 4096/4097 boundary, +2B/+4B offsets, tail32, 1M ragged, NaN/-Inf & env fallback exact at 0 ULP");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2372,5 +2546,6 @@ int main(int argc, char** argv) {
     test_compact_cone_4sg_and_w16_long_parity();
     test_inline_block_keys_nan_and_mixed_compact_parity();
     test_topk_pass2_capture_boundaries();
+    test_cand_mask_pass2_capture_boundaries();
     return 0;
 }
