@@ -1599,6 +1599,11 @@ inline constexpr bool measured_extension(int rows, W13Layout w13, Quant w2, bool
     if (w13.mode == QuantMode::mxfp4) {
         return compact_tail && !rotated && w2.bits == 4;
     }
+    if (compact_tail && w13.mode == QuantMode::affine && w13.group_size == 128 && rotated &&
+        ((w13.bits == 2 && (w2.bits == 2 || w2.bits == 3 || w2.bits == 4)) ||
+         (w13.bits == 3 && (w2.bits == 3 || w2.bits == 4 || (w2.bits == 6 && rows <= 192))))) {
+        return true;
+    }
     // Compact union bands measured at both routing distributions.
     if (w13.mode == QuantMode::affine && rows > kSmallMaxRows && rows <= kMaxRows &&
         (w13.group_size == 32 || w13.group_size == 128)) {
