@@ -5672,9 +5672,11 @@ Array measured_affine_ids(int rows) {
 
 void test_affine_decode_measured_banks() {
     // Keep the exact bank keys and row counts covered by the decode parity loop.
-    constexpr auto anchor_fingerprint = [] {
+    constexpr size_t original_banks = 37;
+    constexpr auto anchor_fingerprint = [=] {
         uint64_t hash = 14695981039346656037ull;
-        for (const auto& [d, group, bits, down_bits, rows] : affine_decode_measured_banks) {
+        for (size_t index = 0; index < original_banks; ++index) {
+            const auto& [d, group, bits, down_bits, rows] = affine_decode_measured_banks[index];
             for (const int value : {d, group, bits, down_bits}) {
                 hash = (hash ^ value) * 1099511628211ull;
             }
@@ -5703,9 +5705,56 @@ void test_affine_decode_measured_banks() {
         return bailing_affine_decode_moe_dispatches.load(std::memory_order_relaxed);
     };
 
-    size_t anchors = 0;
+    constexpr size_t original_anchors = [=] {
+        size_t count = 0;
+        for (size_t index = 0; index < original_banks; ++index) {
+            count += affine_decode_measured_banks[index].rows.size();
+        }
+        return count;
+    }();
+    static_assert(original_anchors == 267);
+
+    constexpr int tested_widths[] = {1, 2, 3, 4, 6, 8, 12, 16, 17, 24, 32, 48, 64, 65, 96, 128, 129, 192, 255};
+    constexpr std::tuple<int, int, int, int, unsigned> bank_masks[] = {
+        {2560, 128, 2, 2, 0x7ffff},
+        {2560, 128, 3, 3, 0x7e00b},
+        {2560, 128, 4, 4, 0x7fffb},
+        {2560, 128, 5, 5, 0x7fefa},
+        {2560, 128, 6, 6, 0x7f603},
+        {2560, 128, 8, 8, 0x7fe63},
+        {2560, 128, 2, 3, 0x7ffff},
+        {2560, 128, 5, 6, 0x7fffe},
+        {4096, 128, 2, 2, 0x7ffff},
+        {4096, 128, 3, 3, 0x7e200},
+        {4096, 128, 4, 4, 0x7fc0b},
+        {4096, 128, 5, 5, 0x7fca3},
+        {4096, 128, 6, 6, 0x7ef89},
+        {4096, 128, 8, 8, 0x7f625},
+        {4096, 128, 2, 3, 0x6f377},
+        {4096, 128, 5, 6, 0x7dd00},
+        {4096, 128, 2, 4, 0x7ffff},
+        {2560, 32, 2, 3, 0x7fd78},
+        {2560, 32, 5, 6, 0x7f9f2},
+        {2560, 32, 8, 8, 0x7ffb9},
+        {4096, 32, 2, 3, 0x7fd3f},
+        {4096, 32, 5, 6, 0x7ff82},
+        {4096, 32, 8, 8, 0x7fe91},
+    };
+    for (const auto& [d, group, bits, down_bits, mask] : bank_masks) {
+        const int i = d == 2560 ? 768 : 1280;
+        for (int rows = 1; rows <= 255; ++rows) {
+            const auto* width = std::ranges::find(tested_widths, rows);
+            const bool expected = width != std::end(tested_widths) &&
+                ((mask >> (width - std::begin(tested_widths))) & 1u) != 0;
+            if (affine_decode_bank_qualified(d, i, rows, group, bits, bits, down_bits) != expected) {
+                check(false, "unexpected affine decode admission for D=" + std::to_string(d) +
+                      " M=" + std::to_string(rows) + " group=" + std::to_string(group) +
+                      " bits=" + std::to_string(bits) + "/" + std::to_string(down_bits));
+            }
+        }
+    }
+
     for (const auto& [d, group, bits, down_bits, widths] : affine_decode_measured_banks) {
-        anchors += widths.size();
         const int i = d == 2560 ? 768 : 1280;
         MoeLayerWeights w;
         w.gate_bank = measured_affine_bank(i, d, bits, group, 17);
@@ -5760,7 +5809,6 @@ void test_affine_decode_measured_banks() {
         mx::synchronize();
         mx::clear_cache();
     }
-    check(anchors == 267, "affine decode must preserve every measured anchor");
     std::cout << "PASS test_affine_decode_measured_banks\n";
 }
 
