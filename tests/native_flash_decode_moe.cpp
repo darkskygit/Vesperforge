@@ -424,6 +424,8 @@ static_assert(std::size(moe::union_routes) > 413);
 static_assert(union_route_fingerprint(413) == 0x3c26ea364822acbdull);
 static_assert(std::size(moe::union_routes) > 421);
 static_assert(union_route_fingerprint(421) == 0xeaa872b519f0d72dull);
+static_assert(std::size(moe::union_routes) > 422);
+static_assert(union_route_fingerprint(422) == 0x232e01f7e6e63f68ull);
 
 void check_union_route_table() {
     // The first 44 routes predate separation at the small-kernel cutoff.
