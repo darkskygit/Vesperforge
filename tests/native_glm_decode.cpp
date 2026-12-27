@@ -928,10 +928,24 @@ void union_moe() {
         {{288, 2, 3, 32, false}, {40, 63}, {}, {{2, 16}}},
         {{256, 5, 6, 32, false}, {95, 126}, {2, 5, 7}, {{2, 16}, {17, 63}}},
         {{288, 5, 6, 32, false}, {2, 9, 103, 143}, {}, {{17, 63}}},
+        {{256, 4, 6, 128, true}, {}, {3, 5, 7}, {{2, 16}, {17, 63}, {64, 126}}},
+        {{288, 4, 6, 128, true}, {9, 16}, {}, {{17, 63}, {64, 143}}},
+        {{256, 3, 4, 128, true}, {9, 40, 63}, {2, 3, 5}},
+        {{288, 3, 4, 128, true}, {9, 40, 63}, {}},
+        {{256, 2, 4, 128, true}, {}, {2, 5}, {{2, 16}, {17, 63}, {64, 126}}},
+        {{288, 2, 4, 128, true}, {}, {}, {{2, 16}, {17, 63}, {64, 143}}},
+        {{256, 3, 6, 128, true}, {}, {2, 3, 5, 7}, {{2, 16}, {17, 63}}},
+        {{288, 3, 6, 128, true}, {9, 16}, {}, {{17, 63}}},
+        {{256, 2, 2, 128, true}, {40, 63}, {3, 5}, {{2, 16}, {64, 126}}},
+        {{288, 2, 2, 128, true}, {}, {}, {{2, 16}, {17, 63}, {64, 143}}},
+        {{256, 3, 3, 128, true}, {9, 63}, {2, 7}},
+        {{288, 3, 3, 128, true}, {63}, {}},
+        {{256, 4, 4, 128, true}, {}, {2, 7}, {{2, 16}, {17, 63}}},
+        {{288, 4, 4, 128, true}, {2}, {}, {{17, 63}}},
     };
     const std::span<const moe::UnionProfile> compact_profiles = moe::compact_union_profiles;
     constexpr auto original_count = std::size(compact_anchors);
-    static_assert(original_count == 91);
+    static_assert(original_count == 105);
     check(compact_profiles.size() >= original_count, "GLM union keeps all original compact profiles");
     for (size_t i = 0; i < std::min(original_count, compact_profiles.size()); ++i) {
         const auto& old = compact_anchors[i];
@@ -950,7 +964,7 @@ void union_moe() {
         const auto legacy = std::ranges::find(moe::union_profiles, profile.key, &moe::UnionProfile::key);
         if (i >= original_count) {
             check(legacy == std::end(moe::union_profiles),
-                  "GLM union group-128 profile key is disjoint from legacy profiles");
+                  "GLM union added profile key is disjoint from legacy profiles");
         }
         if (legacy != std::end(moe::union_profiles)) {
             const auto disjoint = [](const auto& widths, const auto& legacy_widths) {
@@ -1027,6 +1041,13 @@ void union_moe() {
         {{288, 3, 3, 128, true}, {2, 9, 16, 17, 40, 64, 103, 143}, {}},
         {{256, 4, 4, 128, true}, {64, 95, 126}, {3, 5}},
         {{288, 4, 4, 128, true}, {9, 16, 64, 103, 143}, {}},
+        {{256, 2, 3, 128, true}, {2, 9, 64, 95, 126}, {}},
+        {{288, 2, 3, 128, true}, {64}, {}},
+        {{256, 5, 6, 128, true}, {16, 64}, {3, 5, 7}},
+        {{288, 5, 6, 128, true}, {9, 16, 103}, {}},
+        {{256, 6, 6, 128, true}, {9, 17}, {3, 7}},
+        {{288, 6, 6, 128, true}, {2, 9}, {}},
+        {{256, 8, 8, 128, true}, {}, {2, 3, 5}},
     };
     for (const auto& fallback : measured_fallbacks) {
         const auto [experts, gate_bits, down_bits, group, rotate] = fallback.key;
