@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <random>
@@ -498,27 +499,21 @@ int run_dense_tile_routing() {
 }
 
 
-int run_native_mixed_routing() {
+struct NativeMixedCase {
+    int rows;
+    bool rotated;
+    bool expected = true;
+};
+
+int run_native_mixed_bank(int experts, int gate_bits, int down_bits,
+                          std::initializer_list<NativeMixedCase> cases) {
     using namespace vf::glm_prefill_moe;
-    constexpr vf::Quant gate{64, 2};
-    constexpr vf::Quant down{64, 3};
-    static_assert(!measured_native_mixed(255, 288, gate, down, false));
-    static_assert(measured_native_mixed(256, 288, gate, down, true) == sb64);
-    static_assert(!measured_native_mixed(257, 288, gate, down, true));
-    static_assert(!measured_native_mixed(256, 256, gate, down, false));
-    static_assert(!measured_native_mixed(256, 288, {32, 2}, down, false));
-    static_assert(!measured_native_mixed(256, 288, gate, {64, 4}, false));
-    static_assert(!measured_native_mixed(8193, 288, gate, down, false));
-    if (gpu_cores() != 20) {
-        return 0;
-    }
-    constexpr int experts = 288;
     const std::string prefix = "switch_mlp.";
     std::mt19937 rng(4182u);
     Weights weights;
-    add_expert_proj(weights, rng, prefix + "gate_proj", experts, intermediate, hidden, 64, 2);
-    add_expert_proj(weights, rng, prefix + "up_proj", experts, intermediate, hidden, 64, 2);
-    add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, intermediate, 64, 3);
+    add_expert_proj(weights, rng, prefix + "gate_proj", experts, intermediate, hidden, 64, gate_bits);
+    add_expert_proj(weights, rng, prefix + "up_proj", experts, intermediate, hidden, 64, gate_bits);
+    add_expert_proj(weights, rng, prefix + "down_proj", experts, hidden, intermediate, 64, down_bits);
 
     usage.seg_probe_passed = 0;
     const auto before = usage;
@@ -526,6 +521,10 @@ int run_native_mixed_routing() {
     const auto sg_hits = vf::oqh::counts.sg_hits.load();
     const auto warm = [&] {
         return prewarm_native_mixed(weights, prefix) &&
+               usage.probe_passed == before.probe_passed &&
+               usage.compiled_act_calls == before.compiled_act_calls &&
+               usage.weighted_sum_calls == before.weighted_sum_calls &&
+               usage.weighted_sum_add_calls == before.weighted_sum_add_calls &&
                usage.gate_up_calls == before.gate_up_calls &&
                usage.seg_calls == before.seg_calls &&
                usage.routed_rows == before.routed_rows &&
@@ -535,19 +534,28 @@ int run_native_mixed_routing() {
                vf::oqh::counts.stock_hits.load() == stock_hits &&
                vf::oqh::counts.sg_hits.load() == sg_hits;
     };
-    if (!warm() || !warm()) {
+    if (!warm()) {
         std::cerr << "native mixed prewarm changed usage\n";
+        return 1;
+    }
+    mx::reset_peak_memory();
+    const auto peak_before = mx::get_peak_memory();
+    if (!warm() || mx::get_peak_memory() != peak_before) {
+        std::cerr << "native mixed prewarm ran twice\n";
+        return 1;
+    }
+    mx::set_default_device(mx::Device::cpu);
+    const bool cpu_warmed = prewarm_native_mixed(weights, prefix);
+    mx::set_default_device(mx::Device::gpu);
+    if (cpu_warmed) {
+        std::cerr << "native mixed prewarm ran on CPU\n";
         return 1;
     }
 
     const std::vector<uint32_t> signs(intermediate / 32, 0xf321c789);
     const vf::oqh::Mask mask{Array(signs.data(), {intermediate / 32}, mx::uint32),
                              256, intermediate, signs};
-    for (const auto& [rows, rotated] : {std::pair{256, true}, std::pair{257, true},
-                                        std::pair{256, false}, std::pair{640, false},
-                                        std::pair{1024, false}, std::pair{2560, false},
-                                        std::pair{4096, false}, std::pair{6144, false},
-                                        std::pair{8192, false}}) {
+    for (const auto& [rows, rotated, expected] : cases) {
         std::vector<uint32_t> raw_ids(rows * active_experts);
         for (int r = 0; r < rows; ++r) {
             for (int j = 0; j < active_experts; ++j) {
@@ -566,12 +574,12 @@ int run_native_mixed_routing() {
         };
         const auto before_route = usage;
         const auto fused = run(x);
-        const bool expected = !rotated || rows == 256;
         if (fused.has_value() != expected ||
             usage.seg_calls != before_route.seg_calls + expected ||
             usage.seg_fallbacks != before_route.seg_fallbacks ||
             usage.seg_probe_passed != before_route.seg_probe_passed) {
-            std::cerr << "native mixed dispatch mismatch at " << rows << " rows\n";
+            std::cerr << "native mixed dispatch mismatch at " << rows << " rows, experts=" << experts
+                      << " gate_bits=" << gate_bits << " down_bits=" << down_bits << " rotated=" << rotated << '\n';
             return 1;
         }
         if (!fused) {
@@ -588,10 +596,11 @@ int run_native_mixed_routing() {
             return weights.expert(activated, maps->sorted_ids, prefix + "down_proj", true);
         };
         if (!memcmp_equal(*fused, reference(x))) {
-            std::cerr << "native mixed parity mismatch at " << rows << " rows, rotated=" << rotated << '\n';
+            std::cerr << "native mixed parity mismatch at " << rows << " rows, experts=" << experts
+                      << " gate_bits=" << gate_bits << " down_bits=" << down_bits << " rotated=" << rotated << '\n';
             return 1;
         }
-        if (rows == 256) {
+        if (experts == 288 && gate_bits == 2 && down_bits == 3 && rows == 256) {
             const auto mixed = with_nonfinite_rows(x);
             const auto poisoned = run(mixed);
             if (!poisoned || !same_or_both_nan(*poisoned, reference(mixed)) ||
@@ -600,6 +609,93 @@ int run_native_mixed_routing() {
                 return 1;
             }
         }
+    }
+    return 0;
+}
+
+int run_native_mixed_routing() {
+    using namespace vf::glm_prefill_moe;
+    constexpr vf::Quant gate{64, 2};
+    constexpr vf::Quant down{64, 3};
+    static_assert(!measured_native_mixed(255, 288, gate, down, false));
+    static_assert(measured_native_mixed(256, 288, gate, down, true) == sb64);
+    static_assert(!measured_native_mixed(256, 288, {32, 2}, down, false));
+    static_assert(!measured_native_mixed(256, 288, gate, {64, 8}, false));
+    static_assert(!measured_native_mixed(8193, 288, gate, down, false));
+    static_assert(!measured_native_mixed(257, 288, {64, 2}, {64, 3}, true));
+    static_assert(!measured_native_mixed(1023, 288, {64, 2}, {64, 3}, true));
+    static_assert(measured_native_mixed(1024, 288, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(measured_native_mixed(4096, 288, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(measured_native_mixed(8192, 288, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(!measured_native_mixed(8193, 288, {64, 2}, {64, 3}, true));
+    static_assert(!measured_native_mixed(255, 256, {64, 2}, {64, 3}, false));
+    static_assert(measured_native_mixed(256, 256, {64, 2}, {64, 3}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 2}, {64, 3}, false) == sb64);
+    static_assert(!measured_native_mixed(1025, 256, {64, 2}, {64, 3}, false));
+    static_assert(!measured_native_mixed(255, 256, {64, 2}, {64, 3}, true));
+    static_assert(measured_native_mixed(256, 256, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(measured_native_mixed(4096, 256, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(measured_native_mixed(8192, 256, {64, 2}, {64, 3}, true) == sb64);
+    static_assert(!measured_native_mixed(8193, 256, {64, 2}, {64, 3}, true));
+    static_assert(!measured_native_mixed(255, 288, {64, 2}, {64, 4}, false));
+    static_assert(measured_native_mixed(256, 288, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(4096, 288, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(8192, 288, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(!measured_native_mixed(8193, 288, {64, 2}, {64, 4}, false));
+    static_assert(!measured_native_mixed(255, 288, {64, 2}, {64, 4}, true));
+    static_assert(measured_native_mixed(256, 288, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 288, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(4096, 288, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(8192, 288, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(!measured_native_mixed(8193, 288, {64, 2}, {64, 4}, true));
+    static_assert(!measured_native_mixed(255, 256, {64, 2}, {64, 4}, false));
+    static_assert(measured_native_mixed(256, 256, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(4096, 256, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(measured_native_mixed(8192, 256, {64, 2}, {64, 4}, false) == sb64);
+    static_assert(!measured_native_mixed(8193, 256, {64, 2}, {64, 4}, false));
+    static_assert(!measured_native_mixed(255, 256, {64, 2}, {64, 4}, true));
+    static_assert(measured_native_mixed(256, 256, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(measured_native_mixed(1024, 256, {64, 2}, {64, 4}, true) == sb64);
+    static_assert(!measured_native_mixed(1025, 256, {64, 2}, {64, 4}, true));
+    if (gpu_cores() != 20) {
+        return 0;
+    }
+    if (const int status = run_native_mixed_bank(288, 2, 3, {
+            {256, true}, {257, true, false}, {1024, true},
+            {2048, true}, {4096, true}, {6144, true},
+            {8192, true}, {256, false}, {640, false},
+            {1024, false}, {2560, false}, {4096, false},
+            {6144, false}, {8192, false}
+        }); status != 0) {
+        return status;
+    }
+    if (const int status = run_native_mixed_bank(256, 2, 3, {
+            {256, true}, {640, true}, {1024, true},
+            {2048, true}, {4096, true}, {6144, true},
+            {8192, true}, {256, false}, {640, false},
+            {1024, false}
+        }); status != 0) {
+        return status;
+    }
+    if (const int status = run_native_mixed_bank(288, 2, 4, {
+            {256, true}, {640, true}, {1024, true},
+            {2048, true}, {4096, true}, {6144, true},
+            {8192, true}, {256, false}, {640, false},
+            {1024, false}, {2048, false}, {4096, false},
+            {6144, false}, {8192, false}
+        }); status != 0) {
+        return status;
+    }
+    if (const int status = run_native_mixed_bank(256, 2, 4, {
+            {256, true}, {640, true}, {1024, true},
+            {256, false}, {640, false}, {1024, false},
+            {2048, false}, {4096, false}, {6144, false},
+            {8192, false}
+        }); status != 0) {
+        return status;
     }
     return 0;
 }

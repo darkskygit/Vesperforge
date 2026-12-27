@@ -530,11 +530,42 @@ inline constexpr std::optional<Plan> measured_pair(int routes, int experts, int 
     return std::nullopt;
 }
 
+struct NativeMixedBand {
+    int first_row;
+    int last_row;
+    int experts;
+    int gate_bits;
+    int down_bits;
+    bool rotated;
+
+    constexpr bool matches_bank(int count, Quant gate, Quant down) const {
+        return count == experts && gate.group_size == 64 && down.group_size == 64 &&
+               gate.bits == gate_bits && down.bits == down_bits;
+    }
+};
+
+// These inclusive ranges use the same sb64 plan for both projections.
+inline constexpr std::array native_mixed_bands{
+    NativeMixedBand{1024, 8192, 288, 2, 3, true},
+    NativeMixedBand{256, 1024, 256, 2, 3, false},
+    NativeMixedBand{256, 8192, 256, 2, 3, true},
+    NativeMixedBand{256, 8192, 288, 2, 4, false},
+    NativeMixedBand{256, 8192, 288, 2, 4, true},
+    NativeMixedBand{256, 8192, 256, 2, 4, false},
+    NativeMixedBand{256, 1024, 256, 2, 4, true},
+};
+
 inline constexpr std::optional<Plan> measured_native_mixed(int rows, int experts,
                                                            Quant gate, Quant down, bool rotated) {
     if (experts == 288 && gate.group_size == 64 && down.group_size == 64 &&
         gate.bits == 2 && down.bits == 3 && rows >= 256 && rows <= (rotated ? 256 : 8192)) {
         return sb64;
+    }
+    for (const auto& band : native_mixed_bands) {
+        if (band.matches_bank(experts, gate, down) && band.rotated == rotated &&
+            rows >= band.first_row && rows <= band.last_row) {
+            return sb64;
+        }
     }
     return std::nullopt;
 }
@@ -1419,26 +1450,58 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     return down_out;
 }
 
-// The plain and rotated pair share the segmented pipeline specializations.
+// Plain and rotated banks share the segmented gate/up and down pipelines.
 inline bool prewarm_native_mixed(const Weights& weights, const std::string& prefix) {
-    constexpr int rows = 256;
-    const auto gate = prefix + "gate_proj";
-    const auto down = prefix + "down_proj";
-    if (!weights.has(gate + ".weight") || !weights.has(down + ".weight") ||
-        !weights.affine(gate) || !weights.affine(down)) {
+    if (!seg_requested() || !gate_up_requested() || gpu_cores() != 20) {
         return false;
     }
-    const auto& bank = weights.get(gate + ".weight");
-    if (bank.ndim() != 3 || bank.shape(1) != intermediate ||
-        !measured_native_mixed(rows, bank.shape(0), weights.quant(gate), weights.quant(down), false) ||
-        !seg_requested() || !gate_up_requested() || gpu_cores() != 20) {
+    const auto gate = prefix + "gate_proj";
+    const auto up = prefix + "up_proj";
+    const auto down = prefix + "down_proj";
+    for (const auto* name : {&gate, &up, &down}) {
+        if (!weights.affine(*name) || !weights.has(*name + ".weight") ||
+            !weights.has(*name + ".scales") || !weights.has(*name + ".biases")) {
+            return false;
+        }
+    }
+    const auto packed = [&](const std::string& name) -> Packed {
+        return {weights.get(name + ".weight"), weights.get(name + ".scales"),
+                weights.get(name + ".biases")};
+    };
+    const auto g = packed(gate);
+    if (g.weight.ndim() != 3) {
+        return false;
+    }
+    const int experts = g.weight.shape(0);
+    const auto gq = weights.quant(gate);
+    const auto uq = weights.quant(up);
+    const auto dq = weights.quant(down);
+    constexpr int group = 64;
+    int rows = 256;
+    auto plan = measured_native_mixed(rows, experts, gq, dq, false);
+    if (!plan) {
+        for (const auto& band : native_mixed_bands) {
+            if (band.matches_bank(experts, gq, dq)) {
+                rows = band.first_row;
+                plan = measured_native_mixed(rows, experts, gq, dq, band.rotated);
+                break;
+            }
+        }
+    }
+    const auto u = packed(up);
+    const auto d = packed(down);
+    if (!plan || uq.group_size != group || uq.bits != gq.bits ||
+        !matches(g, experts, intermediate, hidden, mx::bfloat16, group, gq.bits) ||
+        !matches(u, experts, intermediate, hidden, mx::bfloat16, group, gq.bits) ||
+        !matches(d, experts, hidden, intermediate, mx::bfloat16, group, dq.bits)) {
         return false;
     }
 
     static std::mutex mutex;
-    static bool warmed = false;
+    static std::array<std::array<bool, 9>, 9> warmed{};
     std::lock_guard lock(mutex);
-    if (warmed) {
+    auto& ready = warmed[gq.bits][dq.bits];
+    if (ready) {
         return true;
     }
     struct RestoreUsage {
@@ -1446,20 +1509,20 @@ inline bool prewarm_native_mixed(const Weights& weights, const std::string& pref
         ~RestoreUsage() { usage = saved; }
     } restore;
     glm_prefill_phases::ScopedPause pause;
-    const auto x = mx::zeros({rows, hidden}, mx::bfloat16);
+    const auto x = mx::contiguous(mx::zeros({rows, hidden}, mx::bfloat16), false);
     const auto ids = mx::reshape(mx::remainder(mx::arange(rows * active_experts, mx::uint32),
-                                               Array(bank.shape(0), mx::uint32)), {rows, active_experts});
-    const auto maps = counting_route_maps(ids, bank.shape(0));
+                                               Array(experts, mx::uint32)), {rows, active_experts});
+    const auto maps = counting_route_maps(ids, experts);
     if (!maps) {
         return false;
     }
-    const auto out = routed(weights, prefix, x, maps->sorted_ids, maps->row_map);
-    if (!out) {
-        return false;
-    }
-    mx::eval(*out);
+    const auto tiles = scan_tiles(maps->sorted_ids, experts, *plan);
+    const auto activated = seg_gate_up(x, g, u, maps->row_map, tiles, rows * active_experts,
+                                       group, gq.bits);
+    auto out = seg_down(activated, d, tiles, group, dq.bits);
+    mx::eval(out);
     mx::synchronize();
-    warmed = true;
+    ready = true;
     return true;
 }
 
