@@ -23,12 +23,18 @@ inline constexpr int kIndexerCohortMaxSlabGroup = 8;
 inline constexpr int kIndexerCohortBudgetElements = 16 * 65536;
 inline constexpr int kIndexerTopkMaxChunks = 4;
 inline constexpr int kIndexerTopkShortThreshold = 32768;
-inline constexpr int kIndexerTopkSegmentedThreshold = 65536;
+inline constexpr int kIndexerTopkSegmentedThreshold = 65535;
 inline constexpr int kIndexerTopkSegTarget = 6144;
 inline constexpr int kIndexerTopkMaxSegs = 32;
 inline constexpr int kIndexerCandSegmentedThreshold = 4096;
 inline constexpr int kIndexerCandSegTarget = 1536;
 inline constexpr int kIndexerTargetTotalTgs = 64;
+
+// VESPERFORGE_DSV41_COHORT_SEG_EXTENDED=0 reverts to the legacy single-TG segment gating.
+inline bool indexer_cohort_seg_extended_enabled() {
+    const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_SEG_EXTENDED");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+}
 
 struct IndexerCohortChunkItem {
     const void* slab = nullptr;
@@ -113,7 +119,12 @@ inline size_t indexer_cohort_next_chunk_end(std::span<const IndexerCohortChunkIt
 }
 
 inline int indexer_choose_segments(int max_slots, int g_rows) {
-    if (max_slots <= kIndexerTopkSegmentedThreshold || g_rows <= 0) {
+    if (g_rows <= 0) {
+        return 1;
+    }
+    const int threshold =
+        indexer_cohort_seg_extended_enabled() ? kIndexerTopkSegmentedThreshold : 65536;
+    if (max_slots <= threshold) {
         return 1;
     }
     const int segs_for_gpu = 1 + (kIndexerTargetTotalTgs - 1) / g_rows;
@@ -1716,6 +1727,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const uint max_kn = uint(row_meta[row * 5u + 3u]);
         const uint topk_k = uint(params[0]);
         const uint num_segs = uint(params[1]);
+        const uint h2_segs = uint(params[3]);
         if (size <= topk_k) return;
 
         const device uint* row_ph = part_hist + size_t(row) * num_segs * bins;
@@ -1757,7 +1769,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint cutoff_hi = tg_cutoff_hi;
-        const uint cap_slots = min(num_segs * bins, 4096u);
+        const uint cap_slots = min(h2_segs * bins, 4096u);
         const bool can_capture = CAPTURE && (tg_total_cap <= cap_slots) && (size <= max_capture_size);
 
         const device ushort* base_keys = keys0;
@@ -1803,7 +1815,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                     return (pos << 10) | (code << 1) | valid;
                 };
 
-                device uint* row_cap = part_hist2 + size_t(row) * num_segs * bins;
+                device uint* row_cap = part_hist2 + size_t(row) * h2_segs * bins;
                 uint write_off = tg_cap_off;
                 const uint seg_count = seg_end - seg_begin;
                 const uint vec_count = seg_count >> 2;
@@ -1855,7 +1867,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             }
         }
 
-        device uint* dst_hist2 = part_hist2 + (size_t(row) * num_segs + seg) * bins;
+        device uint* dst_hist2 = part_hist2 + (size_t(row) * h2_segs + seg) * bins;
         if (row_ph[size_t(seg) * bins + cutoff_hi] == 0u) {
             for (uint b = tid; b < bins; b += TG) {
                 dst_hist2[b] = 0u;
@@ -1962,6 +1974,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const uint topk_k = uint(params[0]);
         const uint num_segs = uint(params[1]);
         const uint block_size = uint(params[2]);
+        const uint h2_segs = uint(params[3]);
         const device ushort* base_keys = keys0;
         if (chunk_id == 1u) base_keys = keys1;
         else if (chunk_id == 2u) base_keys = keys2;
@@ -2006,7 +2019,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         threadgroup uint tg_eq_before, tg_eq_this, tg_first_before, tg_first_this, tg_tile_total;
 
         const device uint* row_h1 = part_hist + size_t(row) * num_segs * bins;
-        const device uint* row_h2 = part_hist2 + size_t(row) * num_segs * bins;
+        const device uint* row_h2 = part_hist2 + size_t(row) * h2_segs * bins;
 
         uint h1_before = 0u, h1_this = 0u;
         if (tid < bins) {
@@ -2046,7 +2059,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const uint cutoff_hi = tg_cutoff_hi;
         const uint need_hi = tg_need_hi;
         const uint total_cap = tg_total_cap;
-        const uint cap_slots = min(num_segs * bins, 4096u);
+        const uint cap_slots = min(h2_segs * bins, 4096u);
 
         if constexpr (CAPTURE) {
             if (total_cap <= cap_slots && size <= max_capture_size) {
@@ -2322,6 +2335,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         )metal");
 
     const bool capture_enabled = indexer_cohort_topk_capture_enabled();
+    const bool seg_extended = indexer_cohort_seg_extended_enabled();
     std::optional<Array> dummy_blocks;
     auto dummy_blocks_buf = [&]() -> const Array& {
         if (!dummy_blocks) {
@@ -2334,8 +2348,10 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const int g_rows = row_end - row_begin;
         int max_row_vis = 0;
         bool group_has_compact = false;
-        auto mbuf = mx::allocator::malloc(static_cast<size_t>(g_rows) * 5u * sizeof(int32_t));
+        const int meta_elems = std::max(g_rows * 5, 8);
+        auto mbuf = mx::allocator::malloc(static_cast<size_t>(meta_elems) * sizeof(int32_t));
         auto* mptr = static_cast<int32_t*>(mbuf.buffer().raw_ptr());
+        std::memset(mptr, 0, static_cast<size_t>(meta_elems) * sizeof(int32_t));
         for (int r = 0; r < g_rows; ++r) {
             const size_t idx = static_cast<size_t>(row_begin + r);
             const int cid = chunk_ids[idx];
@@ -2363,11 +2379,13 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             mptr[r * 5 + 4] = bpr;
             max_row_vis = std::max(max_row_vis, vis_lens[idx]);
         }
-        Array row_meta(std::move(mbuf), {g_rows * 5}, mx::int32);
+        Array row_meta(std::move(mbuf), {meta_elems}, mx::int32);
 
         const int num_segs = indexer_choose_segments(max_row_vis, g_rows);
+        const bool single_tg_row_cap = seg_extended ? (g_rows > 16) : (g_rows >= 8);
         const bool use_wide_single_tg = (num_segs <= 1) ||
-                                        (capture_enabled && g_rows >= 8 && max_row_vis > kIndexerTopkShortThreshold);
+                                        (capture_enabled && single_tg_row_cap &&
+                                         max_row_vis > kIndexerTopkShortThreshold);
 
         std::vector<Array> key_inputs;
         key_inputs.reserve(kIndexerTopkMaxChunks);
@@ -2385,10 +2403,10 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
 
         if (use_wide_single_tg) {
-            std::array<int32_t, 2> pvals{topk_k, block_size};
+            std::array<int32_t, 8> pvals{topk_k, block_size, 0, 0, 0, 0, 0, 0};
             auto pbuf = mx::allocator::malloc(sizeof(pvals));
             std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
-            Array params(std::move(pbuf), {2}, mx::int32);
+            Array params(std::move(pbuf), {8}, mx::int32);
 
             std::vector<Array> inputs;
             inputs.reserve(10);
@@ -2410,15 +2428,17 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                                std::nullopt, false, {})[0];
         }
 
-        std::array<int32_t, 3> pvals{topk_k, num_segs, block_size};
+        const int h2_segs = (capture_enabled && seg_extended) ? std::max(num_segs, 16) : num_segs;
+        std::array<int32_t, 8> pvals{topk_k, num_segs, block_size, h2_segs, 0, 0, 0, 0};
         auto pbuf = mx::allocator::malloc(sizeof(pvals));
         std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
-        Array params(std::move(pbuf), {3}, mx::int32);
+        Array params(std::move(pbuf), {8}, mx::int32);
 
         const int seg_tg = capture_enabled ? 512 : 256;
         const std::tuple<int, int, int> grid{num_segs * seg_tg, g_rows, 1};
         const std::tuple<int, int, int> tg{seg_tg, 1, 1};
         const mx::Shape hist_shape{g_rows, num_segs, 256};
+        const mx::Shape hist2_shape{g_rows, h2_segs, 256};
 
         std::vector<Array> s1_inputs;
         s1_inputs.reserve(6);
@@ -2435,7 +2455,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         s2_inputs.push_back(row_meta);
         s2_inputs.push_back(part_hist);
         s2_inputs.push_back(params);
-        Array part_hist2 = seg_hist_lo_kernel(s2_inputs, {hist_shape}, {mx::uint32}, grid, tg,
+        Array part_hist2 = seg_hist_lo_kernel(s2_inputs, {hist2_shape}, {mx::uint32}, grid, tg,
                                               {{"TG", seg_tg}, {"CAPTURE", capture_enabled}},
                                               std::nullopt, false, {})[0];
 
