@@ -4791,7 +4791,8 @@ struct RmsNormProject512Result {
 };
 
 // Fuses K=1536 BF16 RMSNorm + ROT=512 FWHT rotation across primary (wq_b) and optional sibling
-// (indexer.wq_b). Narrow rows use the grouped NAX projection for same-code siblings.
+// (indexer.wq_b). Narrow rows use grouped NAX for same-code siblings or reuse
+// the rotation when the primary projection needs a separate rotation pass.
 // Skip writing the normalized tensor when no downstream reader needs it.
 inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
     const TrellisLinearEntry* primary, const TrellisLinearEntry* sibling,
@@ -4808,8 +4809,12 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
     const bool narrow = rows <= nax_tile_rows;
     const bool grouped_siblings = sibling_shares_rot && nax_sibling_stacking_enabled() &&
                                   primary->code == sibling->code;
-    if (narrow && !grouped_siblings) return std::nullopt;
-    const bool emit_normed = need_normed_fallback || (sibling != nullptr && !sibling_shares_rot);
+    const bool single_unfused_narrow = narrow && rows >= 4 && !grouped_siblings &&
+        nax_rows_supported(*primary) && nax_t6_split_k(*primary, rows, false) == 0 &&
+        !nax_can_fuse_rotation_nsplit(*primary, rows, nax_nsplit(*primary));
+    if (narrow && !grouped_siblings && !single_unfused_narrow) return std::nullopt;
+    const bool emit_normed = need_normed_fallback ||
+                             (sibling != nullptr && (!sibling_shares_rot || single_unfused_narrow));
 
     auto run_rot512 = [&]() {
         return emit_normed ? rms_norm_rotate_512<true>(*primary, x, norm_weight, eps)
@@ -4819,6 +4824,15 @@ inline std::optional<RmsNormProject512Result> try_rms_norm_project_512(
         return emit_normed ? rms_norm_rotate_512_quant_g128<true>(*primary, x, norm_weight, eps)
                            : rms_norm_rotate_512_quant_g128<false>(*primary, x, norm_weight, eps);
     };
+
+    if (single_unfused_narrow) {
+        auto fused = run_rot512();
+        std::optional<array> normed;
+        if (emit_normed) normed.emplace(std::move(fused[2]));
+        const std::vector<array> rotated{std::move(fused[0]), std::move(fused[1])};
+        return RmsNormProject512Result{
+            std::move(normed), nax_rows(*primary, x, &rotated), std::nullopt};
+    }
 
     if (rows <= nax_group_max_rows && sibling_shares_rot &&
         nax_rows_supported(*primary) && nax_rows_supported(*sibling)) {

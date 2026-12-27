@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <set>
@@ -1805,8 +1806,8 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
             }
         }
 
-        // Narrow rows require two Trellis siblings and a nonempty input.
-        for (int small_rows : {0, 1, 6, 16}) {
+        // Single-target fusion starts at four rows.
+        for (int small_rows : {0, 1, 3}) {
             const Array x_small = small_rows == 0
                 ? mx::zeros({0, K}, mx::bfloat16)
                 : mx::astype(mx::random::normal({small_rows, K}, mx::float32, mx::random::key(7300 + small_rows)),
@@ -1816,7 +1817,7 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
             auto res = gpu::try_rms_norm_project_512(&tr, nullptr, x_small, w_bf16, eps, false);
             require(!res.has_value(), "rms_norm_rot512 must reject empty or unpaired narrow rows");
             require(gpu::rms_norm_rot512_hits.load(std::memory_order_relaxed) == hs0,
-                    "rms_norm_rot512 rows <= 16 zero hits");
+                    "rms_norm_rot512 rows < 4 zero hits");
         }
 
         // Sibling reuse, 1D 4-byte offset()==4u slice, same/diff signs & codes, and row-isolated poison.
@@ -1836,6 +1837,10 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
                     "sibling same_input_signs setup");
             require(!gpu::same_input_signs(tr, sib_diff), "sibling diff_input_signs setup");
 
+            constexpr int single_n = 24576;
+            const auto single_weights = make_weights(TrellisCode::T3, single_n, K, ROT, rng);
+            const auto& single = *single_weights.trellis_linear("proj");
+
             for (int rows = 1; rows <= gpu::nax_tile_rows; ++rows) {
                 std::vector<Bf> narrow_bits(static_cast<size_t>(rows) * K + 2u);
                 for (size_t j = 2; j < narrow_bits.size(); ++j) {
@@ -1850,9 +1855,37 @@ void test_rms_norm_rotate_512_0ulp_and_guards() {
                 const Array flat(narrow_bits.data(), {static_cast<int>(narrow_bits.size())}, mx::bfloat16);
                 const Array x = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(narrow_bits.size())}), {rows, K});
                 mx::eval(x);
-                require(x.offset() == 4u && (reinterpret_cast<uintptr_t>(x.data<uint8_t>()) & 15u) == 4u,
+                require(x.flags().row_contiguous && x.offset() == 4u &&
+                            (reinterpret_cast<uintptr_t>(x.data<uint8_t>()) & 15u) == 4u,
                         "narrow input must retain its 4-byte slice offset");
                 const auto normed = vf::dsv41::rms_norm(x, w_bf16, eps);
+                if (rows >= 4) {
+                    const auto reference = gpu::nax_rows(single, normed);
+                    for (const bool emit_normed : {false, true}) {
+                        const auto hits = gpu::rms_norm_rot512_hits.load();
+                        const auto fused = gpu::try_rms_norm_project_512(
+                            &single, nullptr, x, w_bf16, eps, emit_normed);
+                        const auto label = "single narrow projection rows=" + std::to_string(rows);
+                        require(fused && !fused->sibling && fused->normed.has_value() == emit_normed,
+                                label + " dispatch and normed output");
+                        require(gpu::rms_norm_rot512_hits.load() == hits + 1,
+                                label + " fusion count");
+                        if (emit_normed) memcmp_eq(*fused->normed, normed, label + " normed parity");
+                        memcmp_eq(fused->primary, reference, label + " parity");
+
+                        // Rows 1..3 contain qNaN and infinities. All other rows must stay finite,
+                        // including row 0 with a BF16 subnormal and negative zero.
+                        const auto output = mx::contiguous(fused->primary);
+                        mx::eval(output);
+                        for (int r = 0; r < rows; ++r) {
+                            if (r >= 1 && r <= 3) continue;
+                            const auto* row = output.data<Bf>() + size_t(r) * single_n;
+                            require(std::all_of(row, row + single_n, [](Bf value) {
+                                return std::isfinite(static_cast<float>(value));
+                            }), label + " non-finite value in a clean row");
+                        }
+                    }
+                }
                 const std::array<const vf::TrellisLinearEntry*, 2> pair{&tr, &sib_same};
                 const auto stock = gpu::project_siblings(pair, normed);
                 for (const bool emit_normed : {false, true}) {
@@ -3277,15 +3310,16 @@ void test_prefill_int8_nax_guards() {
                  "row-isolated NaN/Inf/subnormal/-0.0, T2..T4, ROT 128..4096, rms_norm_rot512, DS-V4.1 e2e)\n";
 }
 
-void test_narrow_query_projection_decode() {
+void test_narrow_query_projection_decode(bool single_target) {
     namespace ds = vf::dsv41;
     auto cfg = ds::Config::mini_4();
     cfg.q_lora_rank = 1536;
     std::mt19937 rng(1536512);
     for (const bool trellis : {false, true}) {
         auto model = vf::test::build_mini_model(cfg);
-        const auto ap = model.layer_key(1) + ".attn";
-        const std::array keys{ap + ".wq_b", ap + ".indexer.wq_b"};
+        const auto ap = model.layer_key(single_target ? 0 : 1) + ".attn";
+        std::vector<std::string> keys{ap + ".wq_b"};
+        if (!single_target) keys.push_back(ap + ".indexer.wq_b");
         if (trellis) {
             const Array signs = mx::zeros({3, 16}, mx::uint32);
             mx::eval(signs);
@@ -3304,16 +3338,24 @@ void test_narrow_query_projection_decode() {
         }
         const auto prepare_and_decode = [&](const char* enabled) {
             ScopedEnv env("VESPERFORGE_DSV41_FUSED_Q_NORM_ROT512", enabled);
-            ds::Session session(cfg, 32);
-            std::vector<ds::Session*> sessions{&session};
+            // The mini fixture has a small output dimension. Keep its rotation separate
+            // from the NAX projection to exercise the same route as the large projection.
+            ScopedEnv nsplit("VESPERFORGE_TRELLIS_ADAPTIVE_NSPLIT", single_target ? "0" : "1");
+            const int lanes = single_target ? 4 : 1;
+            std::vector<std::unique_ptr<ds::Session>> owned;
+            std::vector<ds::Session*> sessions;
+            for (int lane = 0; lane < lanes; ++lane) {
+                owned.push_back(std::make_unique<ds::Session>(cfg, 32));
+                sessions.push_back(owned.back().get());
+            }
             const ds::PrefillSegment segment{.tokens = {1, 2, 3, 4}, .is_image = {}};
             std::vector<Array> logits;
-            ds::forward_prefill_cohort(model, sessions, {segment}, nullptr, vf::precision::exact,
-                                       false, logits);
+            ds::forward_prefill_cohort(model, sessions, std::vector<ds::PrefillSegment>(lanes, segment),
+                                       nullptr, vf::precision::exact, false, logits);
             mx::eval(logits);
             const auto hits = gpu::rms_norm_rot512_hits.load();
             Array result(0.0f);
-            const std::vector<int32_t> tokens{5};
+            const std::vector<int32_t> tokens(lanes, 5);
             ds::forward_decode_batch(model, sessions, tokens, nullptr, nullptr,
                                      vf::precision::exact, result, false);
             result = mx::contiguous(result);
@@ -3400,7 +3442,10 @@ int main(int argc, char** argv) {
         test_rotate_2048_vectorized_guards();
         test_rotate_8192_vectorized_guards();
         test_rms_norm_rotate_512_0ulp_and_guards();
-        if (nax) test_narrow_query_projection_decode();
+        if (nax) {
+            test_narrow_query_projection_decode(false);
+            test_narrow_query_projection_decode(true);
+        }
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();
