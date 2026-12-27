@@ -5671,6 +5671,21 @@ Array measured_affine_ids(int rows) {
 }
 
 void test_affine_decode_measured_banks() {
+    // Keep the exact bank keys and row counts covered by the decode parity loop.
+    constexpr auto anchor_fingerprint = [] {
+        uint64_t hash = 14695981039346656037ull;
+        for (const auto& [d, group, bits, down_bits, rows] : affine_decode_measured_banks) {
+            for (const int value : {d, group, bits, down_bits}) {
+                hash = (hash ^ value) * 1099511628211ull;
+            }
+            for (const int row : rows) {
+                hash = (hash ^ row) * 1099511628211ull;
+            }
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    };
+    static_assert(anchor_fingerprint() == 2111645558995490174ull);
     if (mx::default_device() != mx::Device::gpu || glm_prefill_moe::gpu_cores() != 20) return;
     check(!affine_decode_bank_qualified(2560, 768, 3, 32, 4, 4, 6) &&
           !affine_decode_bank_qualified(2560, 768, 1, 32, 4, 3, 6) &&
@@ -5750,6 +5765,68 @@ void test_affine_decode_measured_banks() {
 }
 
 void test_grouped_affine_seg_moe() {
+    // Each mask bit represents one of the five consecutive measured row bands.
+    constexpr int bounds[] = {256, 512, 1024, 2048, 4096, 8192};
+    constexpr std::tuple<int, int, int, int, unsigned> bank_masks[] = {
+        {2560, 32, 2, 2, 0b00000},
+        {2560, 32, 2, 3, 0b00000},
+        {2560, 32, 2, 4, 0b11111},
+        {2560, 32, 3, 3, 0b00000},
+        {2560, 32, 3, 4, 0b01111},
+        {2560, 32, 3, 6, 0b11111},
+        {2560, 32, 4, 4, 0b11111},
+        {2560, 32, 4, 6, 0b11111},
+        {2560, 32, 5, 5, 0b11111},
+        {2560, 32, 6, 6, 0b11110},
+        {2560, 32, 8, 8, 0b00000},
+        {2560, 128, 2, 2, 0b00000},
+        {2560, 128, 2, 3, 0b00000},
+        {2560, 128, 2, 4, 0b11111},
+        {2560, 128, 3, 3, 0b00000},
+        {2560, 128, 3, 4, 0b11111},
+        {2560, 128, 3, 6, 0b11111},
+        {2560, 128, 4, 4, 0b11111},
+        {2560, 128, 4, 6, 0b11111},
+        {2560, 128, 5, 5, 0b11111},
+        {2560, 128, 6, 6, 0b11111},
+        {2560, 128, 8, 8, 0b00000},
+        {4096, 32, 2, 2, 0b00000},
+        {4096, 32, 2, 3, 0b00000},
+        {4096, 32, 2, 4, 0b11110},
+        {4096, 32, 3, 3, 0b00000},
+        {4096, 32, 3, 4, 0b11111},
+        {4096, 32, 3, 6, 0b11111},
+        {4096, 32, 4, 4, 0b11111},
+        {4096, 32, 4, 6, 0b11111},
+        {4096, 32, 5, 5, 0b11111},
+        {4096, 32, 6, 6, 0b00110},
+        {4096, 32, 8, 8, 0b00000},
+        {4096, 128, 2, 2, 0b00000},
+        {4096, 128, 2, 3, 0b00000},
+        {4096, 128, 2, 4, 0b11111},
+        {4096, 128, 3, 3, 0b00000},
+        {4096, 128, 3, 4, 0b11111},
+        {4096, 128, 3, 6, 0b11111},
+        {4096, 128, 4, 4, 0b11111},
+        {4096, 128, 4, 6, 0b11111},
+        {4096, 128, 5, 5, 0b11111},
+        {4096, 128, 6, 6, 0b00011},
+        {4096, 128, 8, 8, 0b00000},
+    };
+    for (const auto& [d, group, bits, down_bits, mask] : bank_masks) {
+        const int i = d == 2560 ? 768 : 1280;
+        for (int rows = 255; rows <= 8193; ++rows) {
+            bool expected = false;
+            for (unsigned band = 0; band + 1 < std::size(bounds); ++band) {
+                expected |= (mask & (1u << band)) && rows >= bounds[band] && rows <= bounds[band + 1];
+            }
+            if (affine_seg_moe_qualified(d, i, rows, group, bits, down_bits) != expected) {
+                check(false, "unexpected grouped segmentation admission for D=" + std::to_string(d) +
+                      " M=" + std::to_string(rows) + " group=" + std::to_string(group) +
+                      " bits=" + std::to_string(bits) + "/" + std::to_string(down_bits));
+            }
+        }
+    }
     if (mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
         glm_prefill_moe::gpu_cores() != 20) return;
     ScopedEnv seg("VESPERFORGE_BAILING_AFFINE_SEG_MOE");
