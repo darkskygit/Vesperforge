@@ -1020,13 +1020,20 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     }
 }
 
+// VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE=0 selects the baseline scalar three-pass cohort Top-K kernels.
+inline bool indexer_cohort_topk_capture_enabled() {
+    const auto* v = std::getenv("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE");
+    return !(v && std::string_view(v) == "0");
+}
+
 // Multi-chunk ragged two-pass 256-bin histogram Top-K with native ascending index output.
 // Consumes uint16 rank16 sort keys (2 bytes/element). For compact-cone chunks, resolves
 // global token IDs from compact_blocks only for the emitted top-k slots.
-// Dispatches a 256-thread single-group kernel for short contexts (<= 32K), a 512-thread
-// single-group coalesced kernel for medium contexts or wide batches, and a three-stage
-// segmented multi-group histogram with single-pass coalesced emission for long contexts,
-// matching select_topk_gpu bit for bit for every row.
+// Dispatches a 256-thread single-group kernel for short contexts (<= 32K), a wide
+// single-group kernel with Pass-2 TG SRAM candidate capture for medium contexts or wide
+// batches, and a segmented multi-group kernel that captures <= cap_slots candidates into
+// part_hist2 in ascending pos order so Pass-3 avoids re-reading row_keys, matching
+// select_topk_gpu bit for bit for every row.
 inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chunks,
                                                  std::span<const int32_t> chunk_ids,
                                                  std::span<const int32_t> local_rows,
@@ -1195,6 +1202,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         {"out"},
         R"metal(
         constexpr uint bins = 256, simd_width = 32;
+        constexpr uint capture_capacity = CAPTURE ? 4096u : 1u;
+        constexpr uint max_capture_size = 0x3FFFFFu;
         static_assert(TG >= bins && (TG % simd_width) == 0 && (TG / simd_width) <= simd_width);
         const uint row = threadgroup_position_in_grid.x;
         const uint lane = thread_index_in_simdgroup;
@@ -1239,32 +1248,151 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             return;
         }
 
-        constexpr uint copies = 4;
+        constexpr uint copies = CAPTURE ? 8u : 4u;
         threadgroup atomic_uint histogram[copies][bins];
-        threadgroup uint cutoff_byte, remaining;
+        threadgroup uint captured[capture_capacity];
+        threadgroup uint by_group[TG / simd_width];
+        threadgroup atomic_uint captured_count;
+        threadgroup uint cutoff_byte, remaining, high_count, tg_tile_total;
+        static_assert(sizeof(histogram) + sizeof(captured) + sizeof(by_group) +
+                      sizeof(captured_count) + 4u * sizeof(uint) <= 32768u);
+
+        const auto pack_cand = [](uint pos, uint key16, uint cutoff_hi) -> uint {
+            const uint hi = key16 >> 8;
+            const uint code = (hi < cutoff_hi) ? 0u : ((key16 & 255u) + 1u);
+            const uint valid = uint(key16 >= 0x007Fu && key16 < 0xFF80u);
+            return (pos << 10) | (code << 1) | valid;
+        };
+
         uint cutoff = 0u, need = topk_k;
+        uint candidates = capture_capacity + 1u;
+        const uint vec_count = size >> 2;
+        const uint vec_end = vec_count << 2;
+        const device packed_ushort4* keys4 = reinterpret_cast<const device packed_ushort4*>(row_keys);
+
         for (int shift = 8; shift >= 0; shift -= 8) {
             for (uint b = tid; b < bins; b += TG) {
                 for (uint bank = 0u; bank < copies; ++bank) {
                     atomic_store_explicit(&histogram[bank][b], 0u, memory_order_relaxed);
                 }
             }
+            const bool do_capture = CAPTURE && (shift == 0) &&
+                                    (candidates <= capture_capacity) && (size <= max_capture_size);
+            if constexpr (CAPTURE) {
+                if (do_capture && tid == 0u) {
+                    atomic_store_explicit(&captured_count, 0u, memory_order_relaxed);
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint mask = shift == 8 ? 0u : (~0u << uint(shift + 8));
-            for (uint base = 0; base < size; base += TG) {
-                const uint pos = base + tid;
-                uint bin = bins;
-                if (pos < size) {
-                    const uint key16 = uint(row_keys[pos]);
-                    if ((key16 & mask) == cutoff) {
-                        bin = (key16 >> uint(shift)) & 255u;
+
+            if constexpr (CAPTURE) {
+                const uint cutoff_hi = cutoff >> 8;
+                if (shift == 8) {
+                    for (uint base = 0u; base < vec_count; base += TG) {
+                        const uint vidx = base + tid;
+                        const bool in_bounds = vidx < vec_count;
+                        const ushort4 v = in_bounds ? ushort4(keys4[vidx]) : ushort4(0);
+                        const uint b0 = in_bounds ? (uint(v.x) >> 8) : bins;
+                        const uint b1 = in_bounds ? (uint(v.y) >> 8) : bins;
+                        const uint b2 = in_bounds ? (uint(v.z) >> 8) : bins;
+                        const uint b3 = in_bounds ? (uint(v.w) >> 8) : bins;
+                        const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
+                        const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
+                        if (sg_same) {
+                            if (lane == 0u) {
+                                atomic_fetch_add_explicit(&histogram[sg % copies][b0],
+                                                          simd_width * 4u, memory_order_relaxed);
+                            }
+                        } else if (quad_same) {
+                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 4u, memory_order_relaxed);
+                        } else if (in_bounds) {
+                            atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
+                        }
+                    }
+                    if (tid < (size & 3u)) {
+                        const uint bin = uint(row_keys[vec_end + tid]) >> 8;
+                        atomic_fetch_add_explicit(&histogram[sg % copies][bin], 1u, memory_order_relaxed);
+                    }
+                } else {
+                    for (uint base = 0u; base < vec_count; base += TG) {
+                        const uint vidx = base + tid;
+                        const bool in_bounds = vidx < vec_count;
+                        const ushort4 v = in_bounds ? ushort4(keys4[vidx]) : ushort4(0);
+                        const uint4 hi4 = uint4(v) >> 8;
+                        if (do_capture) {
+                            const bool4 take = in_bounds ? (hi4 <= cutoff_hi) : bool4(false);
+                            if (simd_any(any(take))) {
+                                const uint cnt = uint(take.x) + uint(take.y) + uint(take.z) + uint(take.w);
+                                const uint before = simd_prefix_exclusive_sum(cnt);
+                                const uint total = simd_sum(cnt);
+                                uint offset = 0u;
+                                if (lane == 0u) {
+                                    offset = atomic_fetch_add_explicit(&captured_count, total, memory_order_relaxed);
+                                }
+                                uint slot = simd_broadcast_first(offset) + before;
+                                const uint pos0 = vidx << 2;
+                                if (take.x) captured[slot++] = pack_cand(pos0, uint(v.x), cutoff_hi);
+                                if (take.y) captured[slot++] = pack_cand(pos0 + 1u, uint(v.y), cutoff_hi);
+                                if (take.z) captured[slot++] = pack_cand(pos0 + 2u, uint(v.z), cutoff_hi);
+                                if (take.w) captured[slot] = pack_cand(pos0 + 3u, uint(v.w), cutoff_hi);
+                            }
+                        }
+                        const bool4 eq_hi = in_bounds ? (hi4 == cutoff_hi) : bool4(false);
+                        if (simd_any(any(eq_hi))) {
+                            const uint4 lo4 = uint4(v) & 255u;
+                            const uint m = uint(eq_hi.x) + uint(eq_hi.y) + uint(eq_hi.z) + uint(eq_hi.w);
+                            const uint my_lo = eq_hi.x ? lo4.x : (eq_hi.y ? lo4.y : (eq_hi.z ? lo4.z : lo4.w));
+                            const bool my_same = (m == 0u) ||
+                                ((!eq_hi.x || lo4.x == my_lo) && (!eq_hi.y || lo4.y == my_lo) &&
+                                 (!eq_hi.z || lo4.z == my_lo) && (!eq_hi.w || lo4.w == my_lo));
+                            const uint common_lo = simd_min(m != 0u ? my_lo : bins);
+                            if (simd_all(my_same && (m == 0u || my_lo == common_lo))) {
+                                const uint sg_tot = simd_sum(m);
+                                if (lane == 0u && common_lo < bins) {
+                                    atomic_fetch_add_explicit(&histogram[sg % copies][common_lo],
+                                                              sg_tot, memory_order_relaxed);
+                                }
+                            } else {
+                                if (eq_hi.x) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.x], 1u, memory_order_relaxed);
+                                if (eq_hi.y) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.y], 1u, memory_order_relaxed);
+                                if (eq_hi.z) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.z], 1u, memory_order_relaxed);
+                                if (eq_hi.w) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.w], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                    if (tid < (size & 3u)) {
+                        const uint pos = vec_end + tid;
+                        const uint key16 = uint(row_keys[pos]);
+                        const uint hi = key16 >> 8;
+                        if (do_capture && hi <= cutoff_hi) {
+                            const uint slot = atomic_fetch_add_explicit(&captured_count, 1u, memory_order_relaxed);
+                            captured[slot] = pack_cand(pos, key16, cutoff_hi);
+                        }
+                        if (hi == cutoff_hi) {
+                            atomic_fetch_add_explicit(&histogram[sg % copies][key16 & 255u], 1u, memory_order_relaxed);
+                        }
                     }
                 }
-                const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
-                if (bin < bins && (!uniform || lane == 0u)) {
-                    atomic_fetch_add_explicit(&histogram[sg % copies][bin],
-                                              uniform ? simd_width : 1u,
-                                              memory_order_relaxed);
+            } else {
+                const uint mask = shift == 8 ? 0u : (~0u << uint(shift + 8));
+                for (uint base = 0; base < size; base += TG) {
+                    const uint pos = base + tid;
+                    uint bin = bins;
+                    if (pos < size) {
+                        const uint key16 = uint(row_keys[pos]);
+                        if ((key16 & mask) == cutoff) {
+                            bin = (key16 >> uint(shift)) & 255u;
+                        }
+                    }
+                    const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
+                    if (bin < bins && (!uniform || lane == 0u)) {
+                        atomic_fetch_add_explicit(&histogram[sg % copies][bin],
+                                                  uniform ? simd_width : 1u,
+                                                  memory_order_relaxed);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1286,6 +1414,9 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                         if (need <= before + counts[j]) {
                             cutoff_byte = lane * 8u + j;
                             remaining = need - before;
+                            if constexpr (CAPTURE) {
+                                if (shift == 8) high_count = before + counts[j];
+                            }
                             break;
                         }
                         before += counts[j];
@@ -1295,13 +1426,136 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             threadgroup_barrier(mem_flags::mem_threadgroup);
             cutoff |= cutoff_byte << uint(shift);
             need = remaining;
+            if constexpr (CAPTURE) {
+                if (shift == 8) candidates = high_count;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        threadgroup uint by_group[TG / simd_width];
-        threadgroup uint tg_tile_total;
+        if constexpr (CAPTURE) {
+            if (candidates <= capture_capacity && size <= max_capture_size) {
+                const uint padded = candidates <= 1u ? 1u : (1u << (32u - clz(candidates - 1u)));
+                for (uint i = tid + candidates; i < padded; i += TG) {
+                    captured[i] = ~0u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint width = 2u; width <= padded; width <<= 1) {
+                    for (uint gap = width >> 1; gap != 0u; gap >>= 1) {
+                        for (uint pair = tid; pair < padded / 2u; pair += TG) {
+                            const uint left = 2u * pair - (pair & (gap - 1u));
+                            const uint right = left + gap;
+                            const uint a = captured[left], b = captured[right];
+                            if ((a > b) == ((left & width) == 0u)) {
+                                captured[left] = b;
+                                captured[right] = a;
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                const uint cutoff_lo = cutoff & 255u;
+                const uint span = (candidates + TG - 1u) / TG;
+                const uint begin = min(tid * span, candidates);
+                const uint end = min(begin + span, candidates);
+                uint counts = 0u;
+                for (uint i = begin; i < end; ++i) {
+                    const uint code = (captured[i] >> 1) & 0x1FFu;
+                    const bool is_lt = (code == 0u) || ((code - 1u) < cutoff_lo);
+                    const bool is_eq = (code != 0u) && ((code - 1u) == cutoff_lo);
+                    counts += uint(is_lt) + (uint(is_eq) << 16);
+                }
+                const uint local = simd_prefix_exclusive_sum(counts);
+                if (lane == simd_width - 1u) by_group[sg] = local + counts;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint c = lane < (TG / simd_width) ? by_group[lane] : 0u;
+                    const uint b = simd_prefix_exclusive_sum(c);
+                    if (lane < (TG / simd_width)) by_group[lane] = b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint prefix = by_group[sg] + local;
+                uint eq_rank = prefix >> 16;
+                uint slot = (prefix & 0xFFFFu) + min(need, eq_rank);
+                for (uint i = begin; i < end; ++i) {
+                    const uint entry = captured[i];
+                    const uint code = (entry >> 1) & 0x1FFu;
+                    const bool is_lt = (code == 0u) || ((code - 1u) < cutoff_lo);
+                    const bool is_eq = (code != 0u) && ((code - 1u) == cutoff_lo);
+                    if (is_lt || (is_eq && eq_rank++ < need)) {
+                        dst[slot++] = (entry & 1u) ? emit_id(entry >> 10) : -1;
+                    }
+                }
+                return;
+            }
+        }
+
         uint out_slot = 0u;
         uint take_rem = need;
+        if constexpr (CAPTURE) {
+            for (uint base = 0u; base < vec_count && out_slot < topk_k; base += TG) {
+                const uint vidx = base + tid;
+                const bool in_bounds = vidx < vec_count;
+                const ushort4 v = in_bounds ? ushort4(keys4[vidx]) : ushort4(0xFFFFu);
+                const uint4 s4 = uint4(v);
+                const bool4 lt4 = in_bounds ? (s4 < cutoff) : bool4(false);
+                const bool4 eq4 = in_bounds ? (s4 == cutoff) : bool4(false);
+                const uint lt_cnt = uint(lt4.x) + uint(lt4.y) + uint(lt4.z) + uint(lt4.w);
+                const uint eq_cnt = uint(eq4.x) + uint(eq4.y) + uint(eq4.z) + uint(eq4.w);
+                const uint packed = (eq_cnt << 16) | lt_cnt;
+                const uint local = simd_prefix_exclusive_sum(packed);
+                if (lane == simd_width - 1u) by_group[sg] = local + packed;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint count = lane < (TG / simd_width) ? by_group[lane] : 0u;
+                    const uint before = simd_prefix_exclusive_sum(count);
+                    if (lane < (TG / simd_width)) by_group[lane] = before;
+                    if (lane == (TG / simd_width) - 1u) tg_tile_total = before + count;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint tile_total = tg_tile_total;
+                if (tile_total != 0u) {
+                    if (packed != 0u) {
+                        const uint packed_before = by_group[sg] + local;
+                        uint lt_b = packed_before & 0xFFFFu;
+                        uint eq_b = packed_before >> 16;
+                        uint slot = out_slot + lt_b + min(eq_b, take_rem);
+                        const uint pos0 = vidx << 2;
+                        if (lt4.x || (eq4.x && eq_b < take_rem)) {
+                            if (eq4.x) ++eq_b;
+                            dst[slot++] = (s4.x >= 0x007Fu && s4.x < 0xFF80u) ? emit_id(pos0) : -1;
+                        }
+                        if (lt4.y || (eq4.y && eq_b < take_rem)) {
+                            if (eq4.y) ++eq_b;
+                            dst[slot++] = (s4.y >= 0x007Fu && s4.y < 0xFF80u) ? emit_id(pos0 + 1u) : -1;
+                        }
+                        if (lt4.z || (eq4.z && eq_b < take_rem)) {
+                            if (eq4.z) ++eq_b;
+                            dst[slot++] = (s4.z >= 0x007Fu && s4.z < 0xFF80u) ? emit_id(pos0 + 2u) : -1;
+                        }
+                        if (lt4.w || (eq4.w && eq_b < take_rem)) {
+                            dst[slot] = (s4.w >= 0x007Fu && s4.w < 0xFF80u) ? emit_id(pos0 + 3u) : -1;
+                        }
+                    }
+                    const uint tile_lt = tile_total & 0xFFFFu;
+                    const uint tile_eq = tile_total >> 16;
+                    const uint taken_eq = min(tile_eq, take_rem);
+                    out_slot += tile_lt + taken_eq;
+                    take_rem -= taken_eq;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (out_slot < topk_k && tid == 0u) {
+                for (uint pos = vec_end; pos < size && out_slot < topk_k; ++pos) {
+                    const uint score16 = uint(row_keys[pos]);
+                    if (score16 < cutoff || (score16 == cutoff && take_rem != 0u)) {
+                        if (score16 == cutoff) --take_rem;
+                        dst[out_slot++] = (score16 >= 0x007Fu && score16 < 0xFF80u) ? emit_id(pos) : -1;
+                    }
+                }
+            }
+            return;
+        }
+
         for (uint base = 0u; base < size && out_slot < topk_k; base += TG) {
             const uint pos = base + tid;
             uint score16 = 0xFFFFu;
@@ -1382,17 +1636,53 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint base = seg_begin; base < seg_end; base += TG) {
-            const uint pos = base + tid;
-            uint bin = bins;
-            if (pos < seg_end) {
-                bin = uint(row_keys[pos]) >> 8;
+        if constexpr (CAPTURE) {
+            const uint seg_count = seg_end - seg_begin;
+            const uint vec_count = seg_count >> 2;
+            const uint vec_end = seg_begin + (vec_count << 2);
+            const device packed_ushort4* seg_keys4 =
+                reinterpret_cast<const device packed_ushort4*>(row_keys + seg_begin);
+            for (uint base = 0u; base < vec_count; base += TG) {
+                const uint vidx = base + tid;
+                const bool in_bounds = vidx < vec_count;
+                const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0);
+                const uint b0 = in_bounds ? (uint(v.x) >> 8) : bins;
+                const uint b1 = in_bounds ? (uint(v.y) >> 8) : bins;
+                const uint b2 = in_bounds ? (uint(v.z) >> 8) : bins;
+                const uint b3 = in_bounds ? (uint(v.w) >> 8) : bins;
+                const bool quad_same = in_bounds && (b0 == b1) && (b0 == b2) && (b0 == b3);
+                const bool sg_same = simd_all(quad_same && (simd_broadcast_first(b0) == b0));
+                if (sg_same) {
+                    if (lane == 0u) {
+                        atomic_fetch_add_explicit(&histogram[sg % copies][b0],
+                                                  simd_width * 4u, memory_order_relaxed);
+                    }
+                } else if (quad_same) {
+                    atomic_fetch_add_explicit(&histogram[sg % copies][b0], 4u, memory_order_relaxed);
+                } else if (in_bounds) {
+                    atomic_fetch_add_explicit(&histogram[sg % copies][b0], 1u, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&histogram[sg % copies][b1], 1u, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&histogram[sg % copies][b2], 1u, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&histogram[sg % copies][b3], 1u, memory_order_relaxed);
+                }
             }
-            const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
-            if (bin < bins && (!uniform || lane == 0u)) {
-                atomic_fetch_add_explicit(&histogram[sg % copies][bin],
-                                          uniform ? simd_width : 1u,
-                                          memory_order_relaxed);
+            if (tid < (seg_count & 3u)) {
+                const uint bin = uint(row_keys[vec_end + tid]) >> 8;
+                atomic_fetch_add_explicit(&histogram[sg % copies][bin], 1u, memory_order_relaxed);
+            }
+        } else {
+            for (uint base = seg_begin; base < seg_end; base += TG) {
+                const uint pos = base + tid;
+                uint bin = bins;
+                if (pos < seg_end) {
+                    bin = uint(row_keys[pos]) >> 8;
+                }
+                const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
+                if (bin < bins && (!uniform || lane == 0u)) {
+                    atomic_fetch_add_explicit(&histogram[sg % copies][bin],
+                                              uniform ? simd_width : 1u,
+                                              memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1413,7 +1703,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         {"part_hist2"},
         R"metal(
         constexpr uint bins = 256, simd_width = 32;
-        static_assert(TG >= bins && (TG % simd_width) == 0);
+        constexpr uint max_capture_size = 0x3FFFFFu;
+        static_assert(TG >= bins && (TG % simd_width) == 0 && (TG / simd_width) <= simd_width);
         const uint seg = threadgroup_position_in_grid.x;
         const uint row = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
@@ -1429,13 +1720,18 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
 
         const device uint* row_ph = part_hist + size_t(row) * num_segs * bins;
         threadgroup uint shared_bins[bins];
-        threadgroup uint tg_cutoff_hi;
-        for (uint b = tid; b < bins; b += TG) {
+        threadgroup uint by_group[2][TG / simd_width];
+        threadgroup uint tg_cutoff_hi, tg_total_cap, tg_cap_off, tg_seg_cap, tg_tile_total;
+        uint b_before = 0u, b_this = 0u;
+        if (tid < bins) {
             uint sum = 0u;
             for (uint s = 0u; s < num_segs; ++s) {
-                sum += row_ph[size_t(s) * bins + b];
+                const uint v = row_ph[size_t(s) * bins + tid];
+                sum += v;
+                if (s < seg) b_before += v;
+                else if (s == seg) b_this = v;
             }
-            shared_bins[b] = sum;
+            shared_bins[tid] = sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1451,6 +1747,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                 for (uint j = 0u; j < 8u; ++j) {
                     if (topk_k <= before + counts[j]) {
                         tg_cutoff_hi = lane * 8u + j;
+                        tg_total_cap = before + counts[j];
                         break;
                     }
                     before += counts[j];
@@ -1460,13 +1757,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint cutoff_hi = tg_cutoff_hi;
-        device uint* dst_hist2 = part_hist2 + (size_t(row) * num_segs + seg) * bins;
-        if (row_ph[size_t(seg) * bins + cutoff_hi] == 0u) {
-            for (uint b = tid; b < bins; b += TG) {
-                dst_hist2[b] = 0u;
-            }
-            return;
-        }
+        const uint cap_slots = min(num_segs * bins, 4096u);
+        const bool can_capture = CAPTURE && (tg_total_cap <= cap_slots) && (size <= max_capture_size);
 
         const device ushort* base_keys = keys0;
         if (chunk_id == 1u) base_keys = keys1;
@@ -1478,6 +1770,99 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const uint seg_begin = min(seg * seg_len, size);
         const uint seg_end = min(seg_begin + seg_len, size);
 
+        if constexpr (CAPTURE) {
+            if (can_capture) {
+                const uint my_before = (tid <= cutoff_hi) ? b_before : 0u;
+                const uint my_this = (tid <= cutoff_hi) ? b_this : 0u;
+                const uint sg_before = simd_sum(my_before);
+                const uint sg_this = simd_sum(my_this);
+                if (lane == 0u) {
+                    by_group[0][sg] = sg_before;
+                    by_group[1][sg] = sg_this;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint vb = lane < (TG / simd_width) ? by_group[0][lane] : 0u;
+                    const uint vt = lane < (TG / simd_width) ? by_group[1][lane] : 0u;
+                    const uint tb = simd_sum(vb);
+                    const uint tt = simd_sum(vt);
+                    if (lane == 0u) {
+                        tg_cap_off = tb;
+                        tg_seg_cap = tt;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint rem = tg_seg_cap;
+                if (rem == 0u) return;
+
+                const auto pack_cand = [](uint pos, uint key16, uint chi) -> uint {
+                    const uint hi = key16 >> 8;
+                    const uint code = (hi < chi) ? 0u : ((key16 & 255u) + 1u);
+                    const uint valid = uint(key16 >= 0x007Fu && key16 < 0xFF80u);
+                    return (pos << 10) | (code << 1) | valid;
+                };
+
+                device uint* row_cap = part_hist2 + size_t(row) * num_segs * bins;
+                uint write_off = tg_cap_off;
+                const uint seg_count = seg_end - seg_begin;
+                const uint vec_count = seg_count >> 2;
+                const uint vec_end = seg_begin + (vec_count << 2);
+                const device packed_ushort4* seg_keys4 =
+                    reinterpret_cast<const device packed_ushort4*>(row_keys + seg_begin);
+
+                uint tile_idx = 0u;
+                for (uint base = 0u; base < vec_count && rem != 0u; base += TG, ++tile_idx) {
+                    const uint buf = tile_idx & 1u;
+                    const uint vidx = base + tid;
+                    const bool in_bounds = vidx < vec_count;
+                    const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0xFFFFu);
+                    const bool4 take = in_bounds ? ((uint4(v) >> 8) <= cutoff_hi) : bool4(false);
+                    const uint cnt = uint(take.x) + uint(take.y) + uint(take.z) + uint(take.w);
+                    const uint local = simd_prefix_exclusive_sum(cnt);
+                    if (lane == simd_width - 1u) by_group[buf][sg] = local + cnt;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        const uint c = lane < (TG / simd_width) ? by_group[buf][lane] : 0u;
+                        const uint b = simd_prefix_exclusive_sum(c);
+                        if (lane < (TG / simd_width)) by_group[buf][lane] = b;
+                        if (lane == (TG / simd_width) - 1u) tg_tile_total = b + c;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint tile_total = tg_tile_total;
+                    if (tile_total != 0u) {
+                        if (cnt != 0u) {
+                            uint slot = write_off + by_group[buf][sg] + local;
+                            const uint pos0 = seg_begin + (vidx << 2);
+                            if (take.x) row_cap[slot++] = pack_cand(pos0, uint(v.x), cutoff_hi);
+                            if (take.y) row_cap[slot++] = pack_cand(pos0 + 1u, uint(v.y), cutoff_hi);
+                            if (take.z) row_cap[slot++] = pack_cand(pos0 + 2u, uint(v.z), cutoff_hi);
+                            if (take.w) row_cap[slot] = pack_cand(pos0 + 3u, uint(v.w), cutoff_hi);
+                        }
+                        write_off += tile_total;
+                        rem -= tile_total;
+                    }
+                }
+                if (rem != 0u && tid == 0u) {
+                    for (uint pos = vec_end; pos < seg_end; ++pos) {
+                        const uint key16 = uint(row_keys[pos]);
+                        if ((key16 >> 8) <= cutoff_hi) {
+                            row_cap[write_off++] = pack_cand(pos, key16, cutoff_hi);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        device uint* dst_hist2 = part_hist2 + (size_t(row) * num_segs + seg) * bins;
+        if (row_ph[size_t(seg) * bins + cutoff_hi] == 0u) {
+            for (uint b = tid; b < bins; b += TG) {
+                dst_hist2[b] = 0u;
+            }
+            return;
+        }
+
         constexpr uint copies = 4;
         threadgroup atomic_uint histogram[copies][bins];
         for (uint b = tid; b < bins; b += TG) {
@@ -1487,20 +1872,61 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint base = seg_begin; base < seg_end; base += TG) {
-            const uint pos = base + tid;
-            uint bin = bins;
-            if (pos < seg_end) {
-                const uint key16 = uint(row_keys[pos]);
-                if ((key16 >> 8) == cutoff_hi) {
-                    bin = key16 & 255u;
+        if constexpr (CAPTURE) {
+            const uint seg_count = seg_end - seg_begin;
+            const uint vec_count = seg_count >> 2;
+            const uint vec_end = seg_begin + (vec_count << 2);
+            const device packed_ushort4* seg_keys4 =
+                reinterpret_cast<const device packed_ushort4*>(row_keys + seg_begin);
+            for (uint base = 0u; base < vec_count; base += TG) {
+                const uint vidx = base + tid;
+                const bool in_bounds = vidx < vec_count;
+                const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0);
+                const bool4 eq_hi = in_bounds ? ((uint4(v) >> 8) == cutoff_hi) : bool4(false);
+                if (simd_any(any(eq_hi))) {
+                    const uint4 lo4 = uint4(v) & 255u;
+                    const uint m = uint(eq_hi.x) + uint(eq_hi.y) + uint(eq_hi.z) + uint(eq_hi.w);
+                    const uint my_lo = eq_hi.x ? lo4.x : (eq_hi.y ? lo4.y : (eq_hi.z ? lo4.z : lo4.w));
+                    const bool my_same = (m == 0u) ||
+                        ((!eq_hi.x || lo4.x == my_lo) && (!eq_hi.y || lo4.y == my_lo) &&
+                         (!eq_hi.z || lo4.z == my_lo) && (!eq_hi.w || lo4.w == my_lo));
+                    const uint common_lo = simd_min(m != 0u ? my_lo : bins);
+                    if (simd_all(my_same && (m == 0u || my_lo == common_lo))) {
+                        const uint sg_tot = simd_sum(m);
+                        if (lane == 0u && common_lo < bins) {
+                            atomic_fetch_add_explicit(&histogram[sg % copies][common_lo],
+                                                      sg_tot, memory_order_relaxed);
+                        }
+                    } else {
+                        if (eq_hi.x) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.x], 1u, memory_order_relaxed);
+                        if (eq_hi.y) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.y], 1u, memory_order_relaxed);
+                        if (eq_hi.z) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.z], 1u, memory_order_relaxed);
+                        if (eq_hi.w) atomic_fetch_add_explicit(&histogram[sg % copies][lo4.w], 1u, memory_order_relaxed);
+                    }
                 }
             }
-            const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
-            if (bin < bins && (!uniform || lane == 0u)) {
-                atomic_fetch_add_explicit(&histogram[sg % copies][bin],
-                                          uniform ? simd_width : 1u,
-                                          memory_order_relaxed);
+            if (tid < (seg_count & 3u)) {
+                const uint key16 = uint(row_keys[vec_end + tid]);
+                if ((key16 >> 8) == cutoff_hi) {
+                    atomic_fetch_add_explicit(&histogram[sg % copies][key16 & 255u], 1u, memory_order_relaxed);
+                }
+            }
+        } else {
+            for (uint base = seg_begin; base < seg_end; base += TG) {
+                const uint pos = base + tid;
+                uint bin = bins;
+                if (pos < seg_end) {
+                    const uint key16 = uint(row_keys[pos]);
+                    if ((key16 >> 8) == cutoff_hi) {
+                        bin = key16 & 255u;
+                    }
+                }
+                const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
+                if (bin < bins && (!uniform || lane == 0u)) {
+                    atomic_fetch_add_explicit(&histogram[sg % copies][bin],
+                                              uniform ? simd_width : 1u,
+                                              memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1521,6 +1947,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         {"out"},
         R"metal(
         constexpr uint bins = 256, simd_width = 32;
+        constexpr uint max_capture_size = 0x3FFFFFu;
         static_assert(TG >= bins && (TG % simd_width) == 0 && (TG / simd_width) <= simd_width);
         const uint seg = threadgroup_position_in_grid.x;
         const uint row = threadgroup_position_in_grid.y;
@@ -1571,32 +1998,26 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
 
         threadgroup uint s_h1_tot[bins];
         threadgroup uint s_h2_tot[bins];
+        threadgroup atomic_uint lo_hist[CAPTURE ? bins : 1];
         threadgroup uint by_group[TG / simd_width];
         threadgroup uint by_group_b[TG / simd_width];
-        threadgroup uint tg_cutoff_hi, tg_cutoff_lo, tg_need;
+        threadgroup uint tg_cutoff_hi, tg_need_hi, tg_total_cap;
+        threadgroup uint tg_cutoff_lo, tg_need;
         threadgroup uint tg_eq_before, tg_eq_this, tg_first_before, tg_first_this, tg_tile_total;
 
+        const device uint* row_h1 = part_hist + size_t(row) * num_segs * bins;
+        const device uint* row_h2 = part_hist2 + size_t(row) * num_segs * bins;
+
         uint h1_before = 0u, h1_this = 0u;
-        uint h2_before = 0u, h2_this = 0u;
         if (tid < bins) {
-            uint h1_tot = 0u, h2_tot = 0u;
-            const device uint* row_h1 = part_hist + size_t(row) * num_segs * bins;
-            const device uint* row_h2 = part_hist2 + size_t(row) * num_segs * bins;
+            uint h1_tot = 0u;
             for (uint s = 0u; s < num_segs; ++s) {
                 const uint v1 = row_h1[size_t(s) * bins + tid];
-                const uint v2 = row_h2[size_t(s) * bins + tid];
                 h1_tot += v1;
-                h2_tot += v2;
-                if (s < seg) {
-                    h1_before += v1;
-                    h2_before += v2;
-                } else if (s == seg) {
-                    h1_this = v1;
-                    h2_this = v2;
-                }
+                if (s < seg) h1_before += v1;
+                else if (s == seg) h1_this = v1;
             }
             s_h1_tot[tid] = h1_tot;
-            s_h2_tot[tid] = h2_tot;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1608,19 +2029,111 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                 total1 += counts1[j];
             }
             uint before1 = simd_prefix_exclusive_sum(total1);
-            uint need_hi_lane = 0u;
             if (before1 < topk_k && topk_k <= before1 + total1) {
                 for (uint j = 0u; j < 8u; ++j) {
                     if (topk_k <= before1 + counts1[j]) {
                         tg_cutoff_hi = lane * 8u + j;
-                        need_hi_lane = topk_k - before1;
+                        tg_need_hi = topk_k - before1;
+                        tg_total_cap = before1 + counts1[j];
                         break;
                     }
                     before1 += counts1[j];
                 }
             }
-            const uint need_hi = simd_max(need_hi_lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        const uint cutoff_hi = tg_cutoff_hi;
+        const uint need_hi = tg_need_hi;
+        const uint total_cap = tg_total_cap;
+        const uint cap_slots = min(num_segs * bins, 4096u);
+
+        if constexpr (CAPTURE) {
+            if (total_cap <= cap_slots && size <= max_capture_size) {
+                if (seg != 0u) return;
+                if (tid < bins) {
+                    atomic_store_explicit(&lo_hist[tid], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = tid; i < total_cap; i += TG) {
+                    const uint code = (row_h2[i] >> 1) & 0x1FFu;
+                    if (code != 0u) {
+                        atomic_fetch_add_explicit(&lo_hist[code - 1u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint counts2[8];
+                    uint total2 = 0u;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        counts2[j] = atomic_load_explicit(&lo_hist[lane * 8u + j], memory_order_relaxed);
+                        total2 += counts2[j];
+                    }
+                    uint before2 = simd_prefix_exclusive_sum(total2);
+                    if (before2 < need_hi && need_hi <= before2 + total2) {
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if (need_hi <= before2 + counts2[j]) {
+                                tg_cutoff_lo = lane * 8u + j;
+                                tg_need = need_hi - before2;
+                                break;
+                            }
+                            before2 += counts2[j];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint cutoff_lo = tg_cutoff_lo;
+                const uint need = tg_need;
+                const uint span = (total_cap + TG - 1u) / TG;
+                const uint begin = min(tid * span, total_cap);
+                const uint end = min(begin + span, total_cap);
+                uint counts = 0u;
+                for (uint i = begin; i < end; ++i) {
+                    const uint code = (row_h2[i] >> 1) & 0x1FFu;
+                    const bool is_lt = (code == 0u) || ((code - 1u) < cutoff_lo);
+                    const bool is_eq = (code != 0u) && ((code - 1u) == cutoff_lo);
+                    counts += uint(is_lt) + (uint(is_eq) << 16);
+                }
+                const uint local = simd_prefix_exclusive_sum(counts);
+                if (lane == simd_width - 1u) by_group[sg] = local + counts;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint c = lane < (TG / simd_width) ? by_group[lane] : 0u;
+                    const uint b = simd_prefix_exclusive_sum(c);
+                    if (lane < (TG / simd_width)) by_group[lane] = b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint prefix = by_group[sg] + local;
+                uint eq_rank = prefix >> 16;
+                uint slot = (prefix & 0xFFFFu) + min(need, eq_rank);
+                for (uint i = begin; i < end; ++i) {
+                    const uint entry = row_h2[i];
+                    const uint code = (entry >> 1) & 0x1FFu;
+                    const bool is_lt = (code == 0u) || ((code - 1u) < cutoff_lo);
+                    const bool is_eq = (code != 0u) && ((code - 1u) == cutoff_lo);
+                    if (is_lt || (is_eq && eq_rank++ < need)) {
+                        dst[slot++] = (entry & 1u) ? emit_id(entry >> 10) : -1;
+                    }
+                }
+                return;
+            }
+        }
+
+        uint h2_before = 0u, h2_this = 0u;
+        if (tid < bins) {
+            uint h2_tot = 0u;
+            for (uint s = 0u; s < num_segs; ++s) {
+                const uint v2 = row_h2[size_t(s) * bins + tid];
+                h2_tot += v2;
+                if (s < seg) h2_before += v2;
+                else if (s == seg) h2_this = v2;
+            }
+            s_h2_tot[tid] = h2_tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
             uint counts2[8];
             uint total2 = 0u;
             for (uint j = 0u; j < 8u; ++j) {
@@ -1641,7 +2154,6 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint cutoff_hi = tg_cutoff_hi;
         const uint cutoff_lo = tg_cutoff_lo;
         const uint cutoff = (cutoff_hi << 8) | cutoff_lo;
         const uint need = tg_need;
@@ -1693,6 +2205,79 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         const uint seg_begin = min(seg * seg_len, size);
         const uint seg_end = min(seg_begin + seg_len, size);
 
+        if constexpr (CAPTURE) {
+            const uint seg_count = seg_end - seg_begin;
+            const uint vec_count = seg_count >> 2;
+            const uint vec_end = seg_begin + (vec_count << 2);
+            const device packed_ushort4* seg_keys4 =
+                reinterpret_cast<const device packed_ushort4*>(row_keys + seg_begin);
+            for (uint base = 0u; base < vec_count && remaining_emit != 0u; base += TG) {
+                const uint vidx = base + tid;
+                const bool in_bounds = vidx < vec_count;
+                const ushort4 v = in_bounds ? ushort4(seg_keys4[vidx]) : ushort4(0xFFFFu);
+                const uint4 s4 = uint4(v);
+                const bool4 lt4 = in_bounds ? (s4 < cutoff) : bool4(false);
+                const bool4 eq4 = in_bounds ? (s4 == cutoff) : bool4(false);
+                const uint lt_cnt = uint(lt4.x) + uint(lt4.y) + uint(lt4.z) + uint(lt4.w);
+                const uint eq_cnt = uint(eq4.x) + uint(eq4.y) + uint(eq4.z) + uint(eq4.w);
+                const uint packed = (eq_cnt << 16) | lt_cnt;
+                const uint local = simd_prefix_exclusive_sum(packed);
+                if (lane == simd_width - 1u) by_group[sg] = local + packed;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const uint count = lane < (TG / simd_width) ? by_group[lane] : 0u;
+                    const uint before = simd_prefix_exclusive_sum(count);
+                    if (lane < (TG / simd_width)) by_group[lane] = before;
+                    if (lane == (TG / simd_width) - 1u) tg_tile_total = before + count;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint tile_total = tg_tile_total;
+                if (tile_total != 0u) {
+                    if (packed != 0u) {
+                        const uint packed_before = by_group[sg] + local;
+                        uint lt_b = packed_before & 0xFFFFu;
+                        uint eq_b = packed_before >> 16;
+                        uint slot = seg_out_offset + lt_b + min(eq_b, seg_take);
+                        const uint pos0 = seg_begin + (vidx << 2);
+                        if (lt4.x || (eq4.x && eq_b < seg_take)) {
+                            if (eq4.x) ++eq_b;
+                            dst[slot++] = (s4.x >= 0x007Fu && s4.x < 0xFF80u) ? emit_id(pos0) : -1;
+                        }
+                        if (lt4.y || (eq4.y && eq_b < seg_take)) {
+                            if (eq4.y) ++eq_b;
+                            dst[slot++] = (s4.y >= 0x007Fu && s4.y < 0xFF80u) ? emit_id(pos0 + 1u) : -1;
+                        }
+                        if (lt4.z || (eq4.z && eq_b < seg_take)) {
+                            if (eq4.z) ++eq_b;
+                            dst[slot++] = (s4.z >= 0x007Fu && s4.z < 0xFF80u) ? emit_id(pos0 + 2u) : -1;
+                        }
+                        if (lt4.w || (eq4.w && eq_b < seg_take)) {
+                            dst[slot] = (s4.w >= 0x007Fu && s4.w < 0xFF80u) ? emit_id(pos0 + 3u) : -1;
+                        }
+                    }
+                    const uint tile_lt = tile_total & 0xFFFFu;
+                    const uint tile_eq = tile_total >> 16;
+                    const uint taken_eq = min(tile_eq, seg_take);
+                    const uint emitted = tile_lt + taken_eq;
+                    seg_out_offset += emitted;
+                    seg_take -= taken_eq;
+                    remaining_emit -= emitted;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (remaining_emit != 0u && tid == 0u) {
+                for (uint pos = vec_end; pos < seg_end && remaining_emit != 0u; ++pos) {
+                    const uint score16 = uint(row_keys[pos]);
+                    if (score16 < cutoff || (score16 == cutoff && seg_take != 0u)) {
+                        if (score16 == cutoff) --seg_take;
+                        dst[seg_out_offset++] = (score16 >= 0x007Fu && score16 < 0xFF80u) ? emit_id(pos) : -1;
+                        --remaining_emit;
+                    }
+                }
+            }
+            return;
+        }
+
         for (uint base = seg_begin; base < seg_end && remaining_emit != 0u; base += TG) {
             const uint pos = base + tid;
             uint score16 = 0xFFFFu;
@@ -1736,6 +2321,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         }
         )metal");
 
+    const bool capture_enabled = indexer_cohort_topk_capture_enabled();
     std::optional<Array> dummy_blocks;
     auto dummy_blocks_buf = [&]() -> const Array& {
         if (!dummy_blocks) {
@@ -1780,6 +2366,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         Array row_meta(std::move(mbuf), {g_rows * 5}, mx::int32);
 
         const int num_segs = indexer_choose_segments(max_row_vis, g_rows);
+        const bool use_wide_single_tg = (num_segs <= 1) ||
+                                        (capture_enabled && g_rows >= 8 && max_row_vis > kIndexerTopkShortThreshold);
 
         std::vector<Array> key_inputs;
         key_inputs.reserve(kIndexerTopkMaxChunks);
@@ -1796,7 +2384,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
             }
         }
 
-        if (num_segs <= 1) {
+        if (use_wide_single_tg) {
             std::array<int32_t, 2> pvals{topk_k, block_size};
             auto pbuf = mx::allocator::malloc(sizeof(pvals));
             std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
@@ -1814,10 +2402,11 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
                               {{"TG", indexer_select_threads}, {"HAS_COMPACT", group_has_compact}},
                               std::nullopt, false, {})[0];
             }
-            constexpr int wide_tg = 512;
+            const int wide_tg = capture_enabled ? 1024 : 512;
             return wide_kernel(inputs, {{g_rows, topk_k}}, {mx::int32},
                                {g_rows * wide_tg, 1, 1}, {wide_tg, 1, 1},
-                               {{"TG", wide_tg}, {"HAS_COMPACT", group_has_compact}},
+                               {{"TG", wide_tg}, {"HAS_COMPACT", group_has_compact},
+                                {"CAPTURE", capture_enabled}},
                                std::nullopt, false, {})[0];
         }
 
@@ -1826,7 +2415,7 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
         Array params(std::move(pbuf), {3}, mx::int32);
 
-        constexpr int seg_tg = 256;
+        const int seg_tg = capture_enabled ? 512 : 256;
         const std::tuple<int, int, int> grid{num_segs * seg_tg, g_rows, 1};
         const std::tuple<int, int, int> tg{seg_tg, 1, 1};
         const mx::Shape hist_shape{g_rows, num_segs, 256};
@@ -1837,7 +2426,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         s1_inputs.push_back(row_meta);
         s1_inputs.push_back(params);
         Array part_hist = seg_hist_hi_kernel(s1_inputs, {hist_shape}, {mx::uint32}, grid, tg,
-                                             {{"TG", seg_tg}}, std::nullopt, false, {})[0];
+                                             {{"TG", seg_tg}, {"CAPTURE", capture_enabled}},
+                                             std::nullopt, false, {})[0];
 
         std::vector<Array> s2_inputs;
         s2_inputs.reserve(7);
@@ -1846,7 +2436,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         s2_inputs.push_back(part_hist);
         s2_inputs.push_back(params);
         Array part_hist2 = seg_hist_lo_kernel(s2_inputs, {hist_shape}, {mx::uint32}, grid, tg,
-                                              {{"TG", seg_tg}}, std::nullopt, false, {})[0];
+                                              {{"TG", seg_tg}, {"CAPTURE", capture_enabled}},
+                                              std::nullopt, false, {})[0];
 
         std::vector<Array> s3_inputs;
         s3_inputs.reserve(12);
@@ -1857,7 +2448,8 @@ inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chu
         s3_inputs.push_back(std::move(part_hist2));
         s3_inputs.push_back(std::move(params));
         return seg_emit_kernel(s3_inputs, {{g_rows, topk_k}}, {mx::int32}, grid, tg,
-                               {{"TG", seg_tg}, {"HAS_COMPACT", group_has_compact}},
+                               {{"TG", seg_tg}, {"HAS_COMPACT", group_has_compact},
+                                {"CAPTURE", capture_enabled}},
                                std::nullopt, false, {})[0];
     };
 

@@ -2186,6 +2186,149 @@ bool bench_single_row_decode_indexer_cohort(bool resume) {
     return passed;
 }
 
+void test_topk_pass2_capture_boundaries() {
+    // Exercise both wide single-TG (g_rows >= 8 or <= 64K) and segmented (g_rows < 8, > 64K)
+    // Pass-2 capture and fallback paths across:
+    //   1. Exact 4096 vs 4097 total_le_hi capture/fallback tight boundary (dense + HAS_COMPACT)
+    //   2. Near-1M pos upper bound (1,048,573, non-4-multiple) with winners at the very tail
+    //   3. +qNaN (0x003F in lt_hi), +Inf (0x007F), -Inf (0xFF80), -qNaN (0xFFC0) sentinels
+    //   4. +2B and +4B unaligned byte offsets on keys buffer
+    //   5. VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE=0 fallback 0-ULP parity
+    auto run_with_env = [](bool enable_capture, auto&& fn) -> Array {
+        const char* prev = std::getenv("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE");
+        std::string saved = prev ? std::string(prev) : std::string();
+        const bool had_prev = (prev != nullptr);
+        setenv("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", enable_capture ? "1" : "0", 1);
+        Array out = fn();
+        mx::eval(out);
+        if (had_prev) {
+            setenv("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE", saved.c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_DSV41_COHORT_TOPK_CAPTURE");
+        }
+        return out;
+    };
+
+    // 1. Exact 4096/4097 capture/fallback tight boundary on both wide (g_rows=8) and segmented (g_rows=2),
+    //    with dense and HAS_COMPACT mapping, plus +qNaN/-Inf/-qNaN sentinels in lt_hi and eq_hi.
+    for (int g_rows : {2, 8}) {
+        constexpr int kLen = 131072;  // divisible by block_size=8, > 64K so g_rows=2 is segmented & g_rows=8 is wide
+        constexpr int kBlockSize = 8;
+        constexpr int kTopk = 2048;
+        constexpr int kBpr = kLen / kBlockSize;
+
+        std::vector<uint16_t> keys_h(static_cast<size_t>(g_rows) * kLen, 0x9000u);
+        std::vector<int32_t> blk_h(static_cast<size_t>(g_rows) * kBpr);
+        for (int r = 0; r < g_rows; ++r) {
+            uint16_t* row = keys_h.data() + static_cast<size_t>(r) * kLen;
+            // Alternate exact total_le_hi = 4096 (capture) and 4097 (fallback) across rows.
+            // Place 1000 elements in hi=0x00 (including +qNaN 0x003F and +Inf 0x007F) and
+            // 3096 or 3097 elements in hi=0x10 so cutoff_hi=0x10 and total_le_hi is 4096 or 4097.
+            const int eq_hi_cnt = (r % 2 == 0) ? 3096 : 3097;
+            for (int i = 0; i < 1000; ++i) {
+                const int pos = (i * 127 + r * 7 + 3) % kLen;
+                if (i % 19 == 0) row[pos] = 0x003Fu;      // +qNaN (invalid sentinel in lt_hi!)
+                else if (i % 23 == 0) row[pos] = 0x007Fu; // +Inf (valid boundary)
+                else row[pos] = static_cast<uint16_t>(0x0080u + (i % 120));
+            }
+            int placed = 0;
+            for (int pos = kLen - 1; pos >= 0 && placed < eq_hi_cnt; --pos) {
+                if ((row[pos] >> 8) != 0x00u) {
+                    row[pos] = static_cast<uint16_t>(0x1000u + (placed % 256));
+                    ++placed;
+                }
+            }
+            // Also inject -Inf and -qNaN in remaining slots.
+            row[0] = 0xFF80u;
+            row[1] = 0xFFC0u;
+            for (int b = 0; b < kBpr; ++b) {
+                blk_h[static_cast<size_t>(r) * kBpr + b] = b * 5 + r + 1;
+            }
+        }
+        Array keys16(keys_h.data(), {g_rows, kLen}, mx::uint16);
+        Array blocks(blk_h.data(), {g_rows, kBpr}, mx::int32);
+        std::vector<int32_t> vis(static_cast<size_t>(g_rows), kLen);
+        mx::eval(keys16, blocks);
+
+        for (bool compact : {false, true}) {
+            const Array* bp = compact ? &blocks : nullptr;
+            const int bs = compact ? kBlockSize : 0;
+            Array want = run_with_env(false, [&]() {
+                return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk, bp, bs);
+            });
+            Array got = run_with_env(true, [&]() {
+                return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk, bp, bs);
+            });
+            require_equal_i32(want, got,
+                              "capture-4096-4097 g_rows=" + std::to_string(g_rows) +
+                                  " compact=" + std::to_string(compact ? 1 : 0));
+        }
+        mx::synchronize();
+    }
+
+    // 2. +2B and +4B unaligned byte offsets on keys buffer + non-4-multiple vis_len (wide + segmented).
+    for (int elem_off : {1, 2}) {  // +2B and +4B byte offsets for uint16
+        for (int g_rows : {1, 8}) {
+            constexpr int kLen = 131075;  // % 4 == 3 (tail of 3 elements)
+            constexpr int kTopk = 512;
+            const int total_elems = g_rows * kLen + elem_off;
+            std::vector<uint16_t> raw(static_cast<size_t>(total_elems), 0x8800u);
+            uint32_t rng = 98765u + static_cast<uint32_t>(elem_off * 13 + g_rows);
+            for (int r = 0; r < g_rows; ++r) {
+                uint16_t* row = raw.data() + elem_off + static_cast<size_t>(r) * kLen;
+                for (int i = 0; i < kLen; ++i) {
+                    const uint32_t x = xorshift32(rng);
+                    row[i] = static_cast<uint16_t>(0x0080u + (x % 0xFF00u));
+                }
+                // Force winners into the non-4-multiple tail elements!
+                row[kLen - 3] = 0x0080u;
+                row[kLen - 2] = 0x003Fu;  // +qNaN sentinel in tail
+                row[kLen - 1] = 0x007Fu;  // +Inf valid winner in last element
+            }
+            Array flat(raw.data(), {total_elems}, mx::uint16);
+            Array sliced = mx::reshape(mx::slice(flat, {elem_off}, {total_elems}), {g_rows, kLen});
+            mx::eval(sliced);
+            require_true(sliced.offset() == static_cast<int64_t>(elem_off) * static_cast<int64_t>(sizeof(uint16_t)),
+                         "unaligned keys16 byte offset");
+            std::vector<int32_t> vis(static_cast<size_t>(g_rows), kLen);
+            Array want = run_with_env(false, [&]() { return indexer_topk_ragged_hist_gpu(sliced, vis, kTopk); });
+            Array got = run_with_env(true, [&]() { return indexer_topk_ragged_hist_gpu(sliced, vis, kTopk); });
+            require_equal_i32(want, got,
+                              "unaligned-offset=" + std::to_string(elem_off * 2) +
+                                  "B g_rows=" + std::to_string(g_rows));
+        }
+        mx::synchronize();
+    }
+
+    // 3. Near-1M pos upper bound (1,048,573, non-4-multiple) with winners at pos >= 1,048,000,
+    //    exercising both segmented (g_rows=1) and wide (g_rows=8) 22-bit pos packing.
+    for (int g_rows : {1, 8}) {
+        constexpr int kNearOneM = 1048573;
+        constexpr int kTopk = 2048;
+        std::vector<uint16_t> kh(static_cast<size_t>(g_rows) * kNearOneM, 0xC000u);
+        for (int r = 0; r < g_rows; ++r) {
+            uint16_t* row = kh.data() + static_cast<size_t>(r) * kNearOneM;
+            // Place 2500 candidates at the very end [kNearOneM - 2500 .. kNearOneM - 1]
+            for (int j = 0; j < 2500; ++j) {
+                const int pos = kNearOneM - 2500 + j;
+                row[pos] = (j % 41 == 0) ? 0x003Fu : static_cast<uint16_t>(0x0100u + ((j + r) % 256));
+            }
+            row[kNearOneM - 1] = 0x007Fu;
+            row[0] = 0xFF80u;
+        }
+        Array keys16(kh.data(), {g_rows, kNearOneM}, mx::uint16);
+        std::vector<int32_t> vis(static_cast<size_t>(g_rows), kNearOneM);
+        mx::eval(keys16);
+
+        Array want = run_with_env(false, [&]() { return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk); });
+        Array got = run_with_env(true, [&]() { return indexer_topk_ragged_hist_gpu(keys16, vis, kTopk); });
+        require_equal_i32(want, got, "near-1M-tail g_rows=" + std::to_string(g_rows));
+        mx::synchronize();
+    }
+
+    std::puts("[dsv41 pass2 capture] 4096/4097 boundary, +2B/+4B offsets, near-1M tail, NaN/-Inf & env fallback exact at 0 ULP");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2228,5 +2371,6 @@ int main(int argc, char** argv) {
     test_batched_candidate_reuse();
     test_compact_cone_4sg_and_w16_long_parity();
     test_inline_block_keys_nan_and_mixed_compact_parity();
+    test_topk_pass2_capture_boundaries();
     return 0;
 }
