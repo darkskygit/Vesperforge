@@ -12866,6 +12866,198 @@ void test_indexer_tile_eval_pipelining() {
     std::puts("[indexer pipe] GPU multi-tile pipelining, 1-lag/2-lag fence counts, qNaN buffer reuse, and peak drop verified");
 }
 
+void test_paged_global_pool_fused_grow() {
+    struct ScopedPoolEnv {
+        const char* key;
+        std::optional<std::string> prev;
+        ScopedPoolEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) prev = std::string(cur);
+            setenv(k, v, 1);
+        }
+        ~ScopedPoolEnv() {
+            if (prev) setenv(key, prev->c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+    auto bytes_eq = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        return std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0;
+    };
+    auto make_u8 = [](int rows, int cols, uint32_t seed) {
+        std::vector<uint8_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<uint8_t>((i * 131u + seed * 17u + (i >> 7)) & 0xffu);
+        }
+        return Array(buf.data(), {rows, cols}, mx::uint8);
+    };
+
+    for (int dim : {288, 68, 36, 34, 17}) {
+        constexpr int old_rows = 20, past = 11, add = 5, cap = 32;
+        const int wide_cols = dim + 6;
+        auto base_old = make_u8(old_rows, wide_cols, 101u + static_cast<uint32_t>(dim));
+        auto base_src = make_u8(add * 2, wide_cols, 202u + static_cast<uint32_t>(dim));
+        mx::eval({base_old, base_src});
+
+        for (int off : {0, 1, 2, 4}) {
+            for (bool eager : {false, true}) {
+                auto old_v = mx::slice(base_old, {0, off}, {old_rows, off + dim});
+                auto src_v = mx::slice(base_src, {0, off}, {add, off + dim});
+                if (eager) {
+                    mx::eval({old_v, src_v});
+                    require_true(static_cast<int>(old_v.offset()) == off &&
+                                     static_cast<int>(src_v.offset()) == off,
+                                 "pool grow byte-offset fixture lost offset");
+                }
+                Array fused(0), stock(0);
+                {
+                    ScopedPoolEnv on("VESPERFORGE_DSV41_FUSED_POOL_GROW", "1");
+                    fused = vf::dsv41::pool_bytes_grow_append(old_v, src_v, past, cap);
+                    require_true(fused.has_primitive() &&
+                                     std::string_view(fused.primitive().name()) == "CustomKernel",
+                                 "pool_bytes_grow_append must dispatch CustomKernel");
+                    mx::eval(fused);
+                }
+                {
+                    ScopedPoolEnv off_env("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+                    stock = vf::dsv41::pool_bytes_grow_append(old_v, src_v, past, cap);
+                    mx::eval(stock);
+                }
+                require_true(bytes_eq(fused, stock),
+                             "pool grow offset parity dim=" + std::to_string(dim));
+                auto tail = mx::slice(fused, {past + add, 0}, {cap, dim});
+                require_true(bytes_eq(tail, mx::zeros({cap - past - add, dim}, mx::uint8)),
+                             "pool grow zero tail mismatch");
+            }
+        }
+
+        // Non-contiguous transposed src and strided old slice.
+        auto src_t = mx::transpose(
+            mx::slice(mx::contiguous(mx::transpose(base_src, {1, 0})), {2, 0}, {2 + dim, add}),
+            {1, 0});
+        auto old_s = mx::slice(base_old, {0, 2}, {old_rows, 2 + dim}, {2, 1});
+        mx::eval({src_t, old_s});
+        require_true(!src_t.flags().row_contiguous, "pool grow src_t must be non-contiguous");
+        Array fused(0), stock(0);
+        {
+            ScopedPoolEnv on("VESPERFORGE_DSV41_FUSED_POOL_GROW", "1");
+            fused = vf::dsv41::pool_bytes_grow_append(old_s, src_t, 7, cap);
+            mx::eval(fused);
+        }
+        {
+            ScopedPoolEnv off_env("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+            stock = vf::dsv41::pool_bytes_grow_append(old_s, src_t, 7, cap);
+            mx::eval(stock);
+        }
+        require_true(bytes_eq(fused, stock),
+                     "pool grow non-contiguous parity dim=" + std::to_string(dim));
+    }
+
+    // <8 element guard fallback (both src < 8 and old < 8).
+    {
+        auto small_old = make_u8(1, 4, 301u);
+        auto small_src = make_u8(1, 4, 302u);
+        auto big_src = make_u8(4, 4, 303u);
+        Array f1(0), s1(0), f2(0), s2(0);
+        {
+            ScopedPoolEnv on("VESPERFORGE_DSV41_FUSED_POOL_GROW", "1");
+            f1 = vf::dsv41::pool_bytes_grow_append(small_old, small_src, 1, 8);
+            f2 = vf::dsv41::pool_bytes_grow_append(small_old, big_src, 1, 8);
+            mx::eval({f1, f2});
+        }
+        {
+            ScopedPoolEnv off_env("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+            s1 = vf::dsv41::pool_bytes_grow_append(small_old, small_src, 1, 8);
+            s2 = vf::dsv41::pool_bytes_grow_append(small_old, big_src, 1, 8);
+            mx::eval({s1, s2});
+        }
+        require_true(bytes_eq(f1, s1) && bytes_eq(f2, s2),
+                     "pool grow <8 element fallback parity");
+    }
+
+    // PagedGlobalPool multi-grow, truncate rollback, truncate(0) grow, snapshot export/restore.
+    {
+        auto run_pool_seq = [&](const char* env_val) {
+            ScopedPoolEnv env("VESPERFORGE_DSV41_FUSED_POOL_GROW", env_val);
+            PagedGlobalPool pool(1, 16, 288, 68, 256);
+            pool.append_gpu(make_u8(10, 288, 1u), make_u8(10, 68, 2u));  // 0 -> 16
+            pool.append_gpu(make_u8(12, 288, 3u), make_u8(12, 68, 4u));  // 10+12=22 -> 32
+            if (std::string_view(env_val) == "1") {
+                require_true(pool.page_ptr(0)->main_bytes.is_available() &&
+                                 pool.page_ptr(0)->index_bytes.is_available(),
+                             "pool replacement grow must materialize before releasing old slab");
+            }
+            pool.truncate(14);
+            pool.append_gpu(make_u8(25, 288, 5u), make_u8(25, 68, 6u));  // 14+25=39 -> 64
+            struct VecWriter {
+                std::vector<uint8_t> data;
+                void bytes(const uint8_t* p, size_t n) { data.insert(data.end(), p, p + n); }
+            } w;
+            pool.copy_planar_rows_into(0, pool.length(), w);
+
+            PagedGlobalPool restored(1, 16, 288, 68, 256);
+            restored.allocate_restored_slab(pool.length());
+            const size_t mb = static_cast<size_t>(pool.length()) * 288u;
+            const size_t ib = static_cast<size_t>(pool.length()) * 68u;
+            restored.write_restored_rows(0,
+                                         std::span<const uint8_t>(w.data.data(), mb),
+                                         std::span<const uint8_t>(w.data.data() + mb, ib),
+                                         pool.length());
+            restored.set_restored_rows(pool.length());
+            restored.append_gpu(make_u8(40, 288, 7u), make_u8(40, 68, 8u));  // 39+40=79 -> 128
+            mx::eval({restored.page_ptr(0)->main_bytes, restored.page_ptr(0)->index_bytes});
+
+            // Also exercise truncate(0) followed by cross-capacity grow.
+            pool.truncate(0);
+            pool.append_gpu(make_u8(70, 288, 9u), make_u8(70, 68, 10u));  // 0+70 -> 128
+            mx::eval({pool.page_ptr(0)->main_bytes, pool.page_ptr(0)->index_bytes});
+            return std::array<Array, 4>{
+                restored.page_ptr(0)->main_bytes,
+                restored.page_ptr(0)->index_bytes,
+                pool.page_ptr(0)->main_bytes,
+                pool.page_ptr(0)->index_bytes,
+            };
+        };
+        const auto fused_out = run_pool_seq("1");
+        const auto stock_out = run_pool_seq("0");
+        for (size_t k = 0; k < 4; ++k) {
+            require_true(bytes_eq(fused_out[k], stock_out[k]),
+                         "pool sequence/truncate/snapshot parity idx=" + std::to_string(k));
+        }
+    }
+
+    // CPU device fallback.
+    {
+        const auto prev_dev = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        try {
+            PagedGlobalPool pf(1, 16, 288, 68, 128), ps(1, 16, 288, 68, 128);
+            auto m1 = make_u8(16, 288, 11u), i1 = make_u8(16, 68, 12u);
+            auto m2 = make_u8(8, 288, 13u), i2 = make_u8(8, 68, 14u);
+            {
+                ScopedPoolEnv on("VESPERFORGE_DSV41_FUSED_POOL_GROW", "1");
+                pf.append_gpu(m1, i1);
+                pf.append_gpu(m2, i2);
+            }
+            {
+                ScopedPoolEnv off("VESPERFORGE_DSV41_FUSED_POOL_GROW", "0");
+                ps.append_gpu(m1, i1);
+                ps.append_gpu(m2, i2);
+            }
+            require_true(bytes_eq(pf.page_ptr(0)->main_bytes, ps.page_ptr(0)->main_bytes) &&
+                             bytes_eq(pf.page_ptr(0)->index_bytes, ps.page_ptr(0)->index_bytes),
+                         "pool grow CPU fallback parity");
+        } catch (...) {
+            mx::set_default_device(prev_dev);
+            throw;
+        }
+        mx::set_default_device(prev_dev);
+    }
+    std::puts("PagedGlobalPool fused grow-append: all boundary gates passed");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -12963,7 +13155,12 @@ int main(int argc, char** argv) {
             test_trellis_folded_t6_shared_model_zero_ulp();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pool-grow") {
+            test_paged_global_pool_fused_grow();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
+        test_paged_global_pool_fused_grow();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
         test_hc_mixes_zero_ulp();

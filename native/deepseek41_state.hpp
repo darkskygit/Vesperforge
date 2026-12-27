@@ -5,6 +5,7 @@
 // and two-level TurnMark / StepMark transaction state.
 
 #include "deepseek41_profile.hpp"
+#include "metal_kernel.hpp"
 
 #include <mlx/mlx.h>
 
@@ -330,6 +331,102 @@ struct Config {
     }
 };
 
+// Set VESPERFORGE_DSV41_FUSED_POOL_GROW=0 to fall back to stock zeros + slice_update growth.
+inline bool dsv41_fused_pool_grow_enabled() {
+    const char* flag = std::getenv("VESPERFORGE_DSV41_FUSED_POOL_GROW");
+    return !(flag && flag[0] == '0' && flag[1] == '\0');
+}
+
+// Copy active prefix rows, append new rows, and zero the unused tail in a single 2D GPU pass.
+inline Array pool_bytes_grow_append(const std::optional<Array>& old,
+                                    const Array& src,
+                                    int past,
+                                    int capacity) {
+    const int add = src.shape(0);
+    const int dim = src.shape(1);
+    const mx::Shape shape{capacity, dim};
+    if (dsv41_fused_pool_grow_enabled() && mx::default_device() == mx::Device::gpu &&
+        src.dtype() == mx::uint8 && src.ndim() == 2 && src.size() >= 8 &&
+        (!old || (old->dtype() == mx::uint8 && old->ndim() == 2 && old->size() >= 8 &&
+                  old->shape(0) >= past && old->shape(1) == dim)) &&
+        past >= 0 && add > 0 && past + add <= capacity) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_dsv41_pool_grow_append", {"old_bytes", "src_bytes", "params"}, {"out"}, R"(
+            const uint2 p = thread_position_in_grid.xy;
+            const uint col = p.x * VecBytes;
+            const uint row = p.y;
+            const uint past = uint(params[0]);
+            const uint end = uint(params[1]);
+            const uint capacity = uint(params[2]);
+            const uint dim = uint(params[3]);
+            if (row >= capacity || col >= dim) return;
+            const device uchar* src = nullptr;
+            long stride = 1;
+            if (row < past && params[4] != 0) {
+                stride = old_bytes_strides[1];
+                const long i = long(row) * old_bytes_strides[0] + long(col) * stride;
+                src = old_bytes + i;
+            } else if (row >= past && row < end) {
+                stride = src_bytes_strides[1];
+                const long i = long(row - past) * src_bytes_strides[0] + long(col) * stride;
+                src = src_bytes + i;
+            }
+            const size_t dst_off = size_t(row) * size_t(dim) + size_t(col);
+            device uchar* dst = out + dst_off;
+            if constexpr (VecBytes == 16) {
+                using Pack = packed_vec<uint, 4>;
+                Pack bits = Pack(vec<uint, 4>(0));
+                if (src) {
+                    if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                        bits = *reinterpret_cast<device const Pack*>(src);
+                    } else {
+                        for (int w = 0; w < 4; ++w) {
+                            const long b = long(w * 4) * stride;
+                            bits[w] = uint(src[b]) |
+                                      (uint(src[b + stride]) << 8) |
+                                      (uint(src[b + 2 * stride]) << 16) |
+                                      (uint(src[b + 3 * stride]) << 24);
+                        }
+                    }
+                }
+                *reinterpret_cast<device Pack*>(dst) = bits;
+            } else if constexpr (VecBytes == 4) {
+                uint bits = 0u;
+                if (src) {
+                    if (stride == 1 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+                        bits = *reinterpret_cast<device const uint*>(src);
+                    } else {
+                        bits = uint(src[0]) |
+                               (uint(src[stride]) << 8) |
+                               (uint(src[2 * stride]) << 16) |
+                               (uint(src[3 * stride]) << 24);
+                    }
+                }
+                *reinterpret_cast<device uint*>(dst) = bits;
+            } else {
+                *dst = src ? *src : uchar(0);
+            }
+        )", "", false);
+        const int vec_bytes = (dim % 16 == 0) ? 16 : ((dim % 4 == 0) ? 4 : 1);
+        const int columns = dim / vec_bytes;
+        const int tg_x = std::min(columns, 128);
+        const int tg_y = std::min(capacity, std::max(1, 256 / tg_x));
+        const std::array<int32_t, 8> meta{
+            past, past + add, capacity, dim, old.has_value() ? 1 : 0, 0, 0, 0};
+        const auto params = Array(meta.data(), {8}, mx::int32);
+        return kernel({old ? *old : src, src, params}, {shape}, {mx::uint8},
+                      {columns, capacity, 1}, {tg_x, tg_y, 1},
+                      {{"VecBytes", vec_bytes}}, std::nullopt, false, {})[0];
+    }
+
+    auto next = mx::zeros(shape, src.dtype());
+    if (old && past > 0) {
+        auto prefix = mx::slice(*old, {0, 0}, {past, dim});
+        next = mx::slice_update(next, prefix, {0, 0}, {past, dim});
+    }
+    return mx::slice_update(next, src, {past, 0}, {past + add, dim});
+}
+
 // GPU-resident growing contiguous slab for one CSA2 KV owner layer ([2, 8, 14, 20]).
 // Starts at 0 rows (never preallocates max_position_embeddings) and grows on demand
 // (page_rows -> 2x -> 4x -> 8x -> 16x, then +16x steps, clamped to max_rows_).
@@ -437,12 +534,38 @@ public:
         if (max_rows_ > 0 && end > max_rows_) {
             throw std::length_error("CSA2 global pool append exceeds session context limit");
         }
-        ensure_capacity(static_cast<int>(end));
+        const int end_rows = static_cast<int>(end);
+        if (end_rows > capacity_rows() && dsv41_fused_pool_grow_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            main_src.ndim() == 2 && index_src.ndim() == 2 &&
+            main_src.shape(1) == main_stride_ && index_src.shape(1) == index_stride_ &&
+            index_src.shape(0) == count) {
+            ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
+            const int new_cap = next_capacity(end_rows);
+            const bool has_old = slab_ && length_ > 0;
+            const std::optional<Array> old_main =
+                has_old ? std::optional<Array>(slab_->main_bytes) : std::nullopt;
+            const std::optional<Array> old_index =
+                has_old ? std::optional<Array>(slab_->index_bytes) : std::nullopt;
+            Array next_main = pool_bytes_grow_append(old_main, main_src, length_, new_cap);
+            Array next_index = pool_bytes_grow_append(old_index, index_src, length_, new_cap);
+            if (has_old) {
+                // Materialize the fused copy and append before releasing the old slab so only
+                // one owner's previous slab coexists with its replacement at a time.
+                mx::eval({next_main, next_index});
+            } else {
+                profile_materialize(next_main, next_index);
+            }
+            slab_ = std::make_shared<GlobalKvSlab>(new_cap, std::move(next_main), std::move(next_index));
+            length_ = end_rows;
+            return;
+        }
+        ensure_capacity(end_rows);
         slab_->main_bytes = mx::slice_update(slab_->main_bytes, main_src,
-                                             {length_, 0}, {static_cast<int>(end), main_stride_});
+                                             {length_, 0}, {end_rows, main_stride_});
         slab_->index_bytes = mx::slice_update(slab_->index_bytes, index_src,
-                                              {length_, 0}, {static_cast<int>(end), index_stride_});
-        length_ = static_cast<int>(end);
+                                              {length_, 0}, {end_rows, index_stride_});
+        length_ = end_rows;
     }
 
     // Allocate a direct-write slab sized by `next_capacity(needed)` for snapshot restore.
