@@ -1316,6 +1316,12 @@ inline constexpr UnionRoute union_routes[] = {
     {2560, 32, 8, 8, false, 110, 110},
     {2560, 32, 8, 8, false, 204, 204},
     {2560, 32, 8, 8, true, 9, 16},
+    {2048, 32, 2, 3, true, 17, 64},
+    {2048, 128, 2, 2, true, 17, 18},
+    {2048, 128, 2, 2, true, 20, 21},
+    {2048, 128, 2, 2, true, 23, 45},
+    {2048, 128, 2, 2, true, 47, 63},
+    {2560, 128, 2, 2, true, 17, 64},
 };
 
 inline bool union_qualified(const Plan& plan, int topk, int rows, bool decode) {

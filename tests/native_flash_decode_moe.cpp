@@ -402,9 +402,11 @@ namespace fixture = vf::flash_test;
 
 constexpr size_t original_union_routes = 293;
 
-constexpr uint64_t original_union_route_fingerprint() {
+constexpr size_t preserved_union_routes = 407;
+
+constexpr uint64_t union_route_fingerprint(size_t count) {
     uint64_t hash = 14695981039346656037ull;
-    for (size_t i = 0; i < original_union_routes; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const auto& route = moe::union_routes[i];
         for (const int field : {route.hidden, route.group, route.gate_bits, route.down_bits,
                                 int(route.decode), route.first_row, route.last_row}) {
@@ -415,7 +417,9 @@ constexpr uint64_t original_union_route_fingerprint() {
 }
 
 static_assert(std::size(moe::union_routes) >= original_union_routes);
-static_assert(original_union_route_fingerprint() == 0xd7a35f8b2c2fd6c3ull);
+static_assert(union_route_fingerprint(original_union_routes) == 0xd7a35f8b2c2fd6c3ull);
+static_assert(std::size(moe::union_routes) > preserved_union_routes);
+static_assert(union_route_fingerprint(preserved_union_routes) == 0xef33a55b43a92a9aull);
 
 void check_union_route_table() {
     // The first 44 routes predate separation at the small-kernel cutoff.
@@ -554,23 +558,25 @@ int check_union_moe() {
     return fixture::failures != 0;
 }
 
+Array four_byte_view(const Array& value) {
+    const auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(value)});
+    mx::eval(flat);
+    const auto tail = mx::slice(flat, {2}, {static_cast<int>(flat.size())});
+    const auto view = mx::reshape(tail, value.shape());
+    mx::eval(view);
+    CHECK(view.offset() == 4 && reinterpret_cast<uintptr_t>(view.data<void>()) % 16 == 4,
+          "input must be a 4-byte-offset device view");
+    return view;
+}
+
 int check_unsorted_combine() {
-    const auto offset = [](const Array& v) {
-        const auto flat = mx::concatenate({mx::zeros({2}, mx::bfloat16), mx::flatten(v)});
-        mx::eval(flat);
-        const auto view = mx::reshape(mx::slice(flat, {2}, {static_cast<int>(flat.size())}), v.shape());
-        mx::eval(view);
-        CHECK(view.size() >= 8 && reinterpret_cast<uintptr_t>(view.data<void>()) % 16 == 4,
-              "combine input must be a 4-byte-offset device view");
-        return view;
-    };
     constexpr int rows = 13;
     for (const auto& [hidden, k] : {std::pair{2048, 8}, std::pair{2560, 10}}) {
-        const auto down = offset(fixture::normal({rows, k, hidden}, 460, 0.8f));
-        const auto scores = offset(mx::abs(fixture::normal({rows, k}, 461, 0.6f)) +
+        const auto down = four_byte_view(fixture::normal({rows, k, hidden}, 460, 0.8f));
+        const auto scores = four_byte_view(mx::abs(fixture::normal({rows, k}, 461, 0.6f)) +
                                    mx::full({rows, k}, 0.125f, mx::bfloat16));
-        const auto shared = offset(fixture::normal({rows, hidden}, 462, 0.5f));
-        const auto selector = offset(fixture::normal({rows, 1}, 463, 3.0f));
+        const auto shared = four_byte_view(fixture::normal({rows, hidden}, 462, 0.5f));
+        const auto selector = four_byte_view(fixture::normal({rows, 1}, 463, 3.0f));
         const auto expected = mx::sum(down * mx::expand_dims(scores, -1), -2);
         const auto expected_shared = expected + mx::sigmoid(selector) * shared;
         CHECK(comparison(moe::combine_unsorted(down, scores), expected) == 0,
@@ -587,7 +593,7 @@ int check_unsorted_combine() {
             poisoned = mx::slice_update(poisoned, mx::full({1, 1, hidden}, values[row], mx::bfloat16),
                                         {row, 0, 0}, {row + 1, 1, hidden});
         }
-        poisoned = offset(poisoned);
+        poisoned = four_byte_view(poisoned);
         for (bool add_shared : {false, true}) {
             const auto actual = add_shared ? moe::combine_unsorted_add_shared(poisoned, scores, shared, selector)
                                            : moe::combine_unsorted(poisoned, scores);
@@ -642,10 +648,10 @@ void check_added_union_dispatch(bool gpu) {
     const char* flag = "VESPERFORGE_FLASH_UNION_MOE";
     const char* previous = std::getenv(flag);
     const auto saved = previous ? std::optional<std::string>(previous) : std::nullopt;
-    std::map<std::tuple<int, int, int, int>, std::vector<moe::UnionRoute>> formats;
+    std::map<std::tuple<int, int, int, int>, std::vector<size_t>> formats;
     for (size_t i = original_union_routes; i < std::size(moe::union_routes); ++i) {
         const auto& route = moe::union_routes[i];
-        formats[{route.hidden, route.group, route.gate_bits, route.down_bits}].push_back(route);
+        formats[{route.hidden, route.group, route.gate_bits, route.down_bits}].push_back(i);
     }
     const auto union_calls = [] { return moe::ds::w2_union_calls + moe::ds::w2_compact_calls; };
     for (const auto& [key, routes] : formats) {
@@ -653,15 +659,21 @@ void check_added_union_dispatch(bool gpu) {
         vf::Model model(false, false);
         model.prefill_gate_up = gpu && vf::flash_prefill_moe::available(hidden, hidden / 4);
         fill_union_model(model, prefix, hidden, gate_bits, down_bits, group);
-        for (const auto& route : routes) {
+        for (const size_t index : routes) {
+            const auto& route = moe::union_routes[index];
+            const bool added = index >= preserved_union_routes;
             vf::precision::Context context;
             context.phase = route.decode ? vf::precision::Phase::decode : vf::precision::Phase::prefill;
             const vf::precision::Scope scope(context);
             moe::State decode;
             const int mid = (route.first_row + route.last_row) / 2;
-            const auto samples = gpu ? std::set{route.first_row, mid, route.last_row} : std::set{mid};
+            auto samples = gpu ? std::set{route.first_row, mid, route.last_row} : std::set{mid};
+            if (gpu && added) {
+                for (int rows = route.first_row; rows <= route.last_row; ++rows) samples.insert(rows);
+            }
             for (const int rows : samples) {
-                const auto x = fixture::normal({rows, hidden}, 213 + rows, 0.4f);
+                const auto input = fixture::normal({rows, hidden}, 213 + rows, 0.4f);
+                const auto x = gpu && added ? four_byte_view(input) : input;
                 const auto before = union_calls();
                 setenv(flag, "1", 1);
                 const auto actual = vf::moe(model, prefix, x, route.decode ? &decode : nullptr, route.decode);
@@ -673,6 +685,24 @@ void check_added_union_dispatch(bool gpu) {
                       "union H=%d %d+%d g%d decode=%d rows=%d must match stock bitwise",
                       hidden, gate_bits, down_bits, group, route.decode, rows);
                 CHECK(union_calls() == before + gpu, "union opt-out must use stock");
+                if (gpu && added && rows == std::max(4, route.first_row)) {
+                    const float poison[] = {std::numeric_limits<float>::quiet_NaN(),
+                                            std::numeric_limits<float>::infinity(),
+                                            -std::numeric_limits<float>::infinity()};
+                    auto poisoned = input;
+                    for (int row = 0; row < 3; ++row) {
+                        poisoned = mx::slice_update(poisoned,
+                            mx::full({1, hidden}, poison[row], mx::bfloat16),
+                            {row, 0}, {row + 1, hidden});
+                    }
+                    setenv(flag, "1", 1);
+                    const auto isolated = vf::moe(model, prefix, four_byte_view(poisoned),
+                                                  route.decode ? &decode : nullptr, route.decode);
+                    CHECK(comparison(mx::slice(isolated, {3, 0}, {rows, hidden}),
+                                     mx::slice(actual, {3, 0}, {rows, hidden})) == 0,
+                          "nonfinite input rows must preserve the other union rows bitwise");
+                    CHECK(union_calls() == before + 2, "poisoned sample must use union");
+                }
             }
         }
     }
