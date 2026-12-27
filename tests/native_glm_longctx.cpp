@@ -561,6 +561,206 @@ int main(int argc, char** argv) {
                        "glm_append_pools_remainder_0ulp");
         }
     }
+    // Decode radix 2-pass packed_ushort4 + TG SRAM capture parity checks:
+    // single + batch, capture_cap 3072/3073 tight boundary, +2B/+4B offsets,
+    // +-0/+-Inf/multi-payload NaN tie-breaking, all-equal fallback, multi-word W=2, ENV=0 fallback.
+    {
+        struct ScopedEnv {
+            const char* key;
+            std::optional<std::string> prev;
+            ScopedEnv(const char* k, const char* val) : key(k) {
+                if (const char* p = std::getenv(k)) prev = p;
+                setenv(k, val, 1);
+            }
+            ~ScopedEnv() {
+                if (prev) setenv(key, prev->c_str(), 1);
+                else unsetenv(key);
+            }
+        };
+        auto eval_single = [](const Array& scores, int past, int context, const char* env_val) {
+            ScopedEnv env("VESPERFORGE_GLM_DECODE_FAST_SELECT", env_val);
+            auto out = glm::decode_pool_indices(scores, past, context);
+            mx::eval(out);
+            return out;
+        };
+        auto eval_batch = [](const Array& scores, const Array& bounds, int width, int rows_per_lane,
+                             const char* env_val) {
+            ScopedEnv env("VESPERFORGE_GLM_DECODE_FAST_SELECT", env_val);
+            auto out = glm::decode_pool_indices_batch(scores, bounds, width, rows_per_lane);
+            mx::eval(out);
+            return out;
+        };
+        auto make_raw_bf16 = [](const std::vector<uint16_t>& raw, int rows, int cols) {
+            auto a = mx::view(Array(raw.data(), {rows, cols}, mx::uint16), mx::bfloat16);
+            mx::eval(a);
+            return a;
+        };
+
+        // 1. capture_cap 3072 (capture=true) vs 3073 (capture=false) tight boundary, single + batch.
+        for (int bucket_sz : {3072, 3073}) {
+            constexpr int pools = 16384;
+            constexpr int rows = 4;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0x3800u);  // low background
+            for (int r = 0; r < rows; ++r) {
+                const size_t base = static_cast<size_t>(r) * pools;
+                // 200 strict high winners in a higher 11-bit bucket (0x4200 = 32.0).
+                for (int i = 0; i < 200; ++i) {
+                    raw[base + static_cast<size_t>((i * 73 + r * 19) % pools)] = 0x4200u;
+                }
+                // Fill exactly bucket_sz slots in the cutoff 11-bit bucket (0x4080..0x409f):
+                // 100 strict-within-bucket (0x409f) and bucket_sz - 100 tied at 0x4080.
+                int placed = 0;
+                for (int p = pools - 1; p >= 0 && placed < bucket_sz; --p) {
+                    if (raw[base + static_cast<size_t>(p)] == 0x3800u) {
+                        raw[base + static_cast<size_t>(p)] = (placed < 100) ? 0x409fu : 0x4080u;
+                        ++placed;
+                    }
+                }
+            }
+            auto scores = make_raw_bf16(raw, rows, pools);
+            auto fast = eval_single(scores, past, context, "1");
+            auto base = eval_single(scores, past, context, "0");
+            check(mx::array_equal(fast, base).item<bool>(),
+                  "decode_radix single capture_cap=" + std::to_string(bucket_sz) + " == ENV=0");
+
+            // Same boundary in 4-lane batch (rows_per_lane=1).
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < 4; ++l) {
+                bh[l * 4 + 0] = context - 1;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto bfast = eval_batch(scores, bounds, 4, 1, "1");
+            auto bbase = eval_batch(scores, bounds, 4, 1, "0");
+            check(mx::array_equal(bfast, bbase).item<bool>(),
+                  "decode_radix batch capture_cap=" + std::to_string(bucket_sz) + " == ENV=0");
+        }
+
+        // 2. +2B and +4B unaligned row offsets (odd strides 16385/16386 + column slices).
+        for (int pools : {16385, 16386}) {
+            constexpr int rows = 4;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            auto scores = bf16(mx::random::normal({rows, pools}, mx::float32, 0.f, 1.f,
+                                                  mx::random::key(0x586200u + pools)));
+            mx::eval(scores);
+            auto fast = eval_single(scores, past, context, "1");
+            auto base = eval_single(scores, past, context, "0");
+            check(mx::array_equal(fast, base).item<bool>(),
+                  "decode_radix single unaligned stride pools=" + std::to_string(pools) + " == ENV=0");
+
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < 4; ++l) {
+                bh[l * 4 + 0] = context - 1;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto bfast = eval_batch(scores, bounds, 4, 1, "1");
+            auto bbase = eval_batch(scores, bounds, 4, 1, "0");
+            check(mx::array_equal(bfast, bbase).item<bool>(),
+                  "decode_radix batch unaligned stride pools=" + std::to_string(pools) + " == ENV=0");
+        }
+        {
+            constexpr int pools = 16384;
+            constexpr int rows = 2;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            auto wide = bf16(mx::random::normal({rows, pools + 4}, mx::float32, 0.f, 1.f,
+                                                mx::random::key(0x586299u)));
+            mx::eval(wide);
+            for (int col_off : {1, 2}) {  // +2B and +4B start offset
+                auto sliced = mx::slice(wide, {0, col_off}, {rows, col_off + pools});
+                auto fast = eval_single(sliced, past, context, "1");
+                auto base = eval_single(sliced, past, context, "0");
+                check(mx::array_equal(fast, base).item<bool>(),
+                      "decode_radix single col_offset=" + std::to_string(col_off * 2) + "B == ENV=0");
+            }
+        }
+
+        // 3. +-0.0, +-Inf, multi-payload NaN tie-breaking (single + batch).
+        {
+            constexpr int pools = 16384;
+            constexpr int rows = 4;
+            const int context = pools * glm::pool_width;
+            const int past = context - rows;
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * pools, 0x7fc0u);
+            const std::array<uint16_t, 6> nans{0x7fc0u, 0x7f81u, 0x7fffu, 0xffc0u, 0xff81u, 0xffffu};
+            for (int p = 0; p < pools; ++p) {
+                // Row 0: +Inf (100), +0.0/-0.0 alternating (800 -> cutoff tie!), -Inf, multi-NaNs.
+                if (p % 163 == 0 && p < 16300) {
+                    raw[0 * pools + p] = 0x7f80u;  // +Inf
+                } else if (p % 19 == 0) {
+                    raw[0 * pools + p] = (p & 1) ? 0x8000u : 0x0000u;  // -0.0 / +0.0 tie
+                } else if (p % 7 == 0) {
+                    raw[0 * pools + p] = 0xff80u;  // -Inf
+                } else {
+                    raw[0 * pools + p] = nans[static_cast<size_t>(p) % nans.size()];
+                }
+                // Row 1: only -Inf (700) and multi-payload NaNs (-Inf must beat all NaNs).
+                raw[1 * pools + p] = (p % 23 == 0)
+                                         ? 0xff80u
+                                         : nans[static_cast<size_t>(p) % nans.size()];
+                // Row 2: all multi-payload NaNs (must tie and pick lowest 0..511).
+                raw[2 * pools + p] = nans[static_cast<size_t>(p * 5 + 3) % nans.size()];
+                // Row 3: all equal negative finite (-3.5 = 0xc060) fallback.
+                raw[3 * pools + p] = 0xc060u;
+            }
+            auto scores = make_raw_bf16(raw, rows, pools);
+            auto fast = eval_single(scores, past, context, "1");
+            auto base = eval_single(scores, past, context, "0");
+            check(mx::array_equal(fast, base).item<bool>(),
+                  "decode_radix single +-0/+-Inf/NaN/all-equal == ENV=0");
+
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < 4; ++l) {
+                bh[l * 4 + 0] = context - 1;
+                bh[l * 4 + 1] = context;
+                bh[l * 4 + 2] = pools;
+                bh[l * 4 + 3] = pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto bfast = eval_batch(scores, bounds, 4, 1, "1");
+            auto bbase = eval_batch(scores, bounds, 4, 1, "0");
+            check(mx::array_equal(bfast, bbase).item<bool>(),
+                  "decode_radix batch +-0/+-Inf/NaN/all-equal == ENV=0");
+        }
+
+        // 4. Heterogeneous batch (short lane visible <= 512 + long lanes) and W=2 multi-word (65537).
+        {
+            constexpr int max_pools = 65537;  // triggers W=2 multi-word fallback on all-equal
+            constexpr int lanes = 4;
+            constexpr int rows_per_lane = 2;
+            const std::array<int, lanes> lane_pools{300, 512, 16385, max_pools};
+            std::array<int32_t, 16> bh{};
+            for (int l = 0; l < lanes; ++l) {
+                const int ctx = lane_pools[l] * glm::pool_width;
+                bh[l * 4 + 0] = ctx - rows_per_lane;
+                bh[l * 4 + 1] = ctx;
+                bh[l * 4 + 2] = lane_pools[l];
+                bh[l * 4 + 3] = max_pools;
+            }
+            Array bounds(bh.data(), {16}, mx::int32);
+            auto rand_scores = bf16(mx::random::normal({lanes * rows_per_lane, max_pools},
+                                                       mx::float32, 0.f, 1.f,
+                                                       mx::random::key(0x586401u)));
+            auto zero_scores = mx::zeros({lanes * rows_per_lane, max_pools}, mx::bfloat16);
+            mx::eval(rand_scores, zero_scores);
+            check(mx::array_equal(eval_batch(rand_scores, bounds, lanes, rows_per_lane, "1"),
+                                  eval_batch(rand_scores, bounds, lanes, rows_per_lane, "0"))
+                      .item<bool>(),
+                  "decode_radix batch heterogeneous W=2 random == ENV=0");
+            check(mx::array_equal(eval_batch(zero_scores, bounds, lanes, rows_per_lane, "1"),
+                                  eval_batch(zero_scores, bounds, lanes, rows_per_lane, "0"))
+                      .item<bool>(),
+                  "decode_radix batch heterogeneous W=2 all-equal == ENV=0");
+        }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--sweep") {
         sweep_head_tiles(200'000);
         sweep_head_tiles(65'536);
