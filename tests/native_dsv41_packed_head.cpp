@@ -145,7 +145,7 @@ void parity() {
     constexpr int n = 4096;
     constexpr int k = 5120;
     const auto weight = fixture(n, k, true);
-    const auto inputs = fixture(33, k, false);
+    const auto inputs = fixture(64, k, false);
     vf::Weights weights;
     weights.tensors.emplace("proj.tq_words", mx::zeros({128, 8}, mx::uint32));
     weights.tensors.emplace("proj.tq_rscale", mx::ones({128}, mx::float32));
@@ -213,7 +213,7 @@ void parity() {
     same_bits(weight, head::unpack(packed), "host unpack changed BF16 bits");
     same_bits(weight, head::unpack_gpu(packed), "GPU unpack changed BF16 bits");
 
-    for (int rows = 1; rows <= inputs.shape(0); ++rows) {
+    for (int rows = 1; rows <= 33; ++rows) {
         const auto x = mx::slice(inputs, {0, 0}, {rows, k});
         std::printf("Exact parity rows=%d\n", rows);
         same_bits(stock_project(x, weight), head::project(packed, x, true),
@@ -281,15 +281,37 @@ void parity() {
                                            mx::transpose(mx::astype(weight, mx::float32)));
         require(mx::allclose(wide, reference, 0.0001, 0.000001).item<bool>(),
                 "NAX fragment lanes must match FP32 reference");
-        for (int rows = 1; rows <= 16; ++rows) {
+        for (int rows = 1; rows <= 33; ++rows) {
             const auto narrow = mx::slice(inputs, {0, 0}, {rows, k});
             same_bits(mx::slice(wide, {0, 0}, {rows, n}), head::nax(packed, narrow),
                       "NAX output depends on batch width");
         }
-        for (const int row : {0, 4, 7, 11, 15, 16}) {
+        same_bits(mx::slice(wide, {0, 0}, {48, n}),
+                  head::nax(packed, mx::slice(inputs, {0, 0}, {48, k})),
+                  "NAX output changed in the last partial 32-row tile");
+        for (const int row : {0, 4, 7, 11, 15, 16, 23, 31, 32, 47, 63}) {
             const auto single = mx::slice(inputs, {row, 0}, {row + 1, k});
             same_bits(mx::slice(wide, {row, 0}, {row + 1, n}), head::nax(packed, single),
                       "NAX output depends on row position");
+        }
+        const auto result = head::nax(packed, poisoned);
+        mx::eval(result);
+        for (int m = 0; m < poisoned.shape(0); ++m) {
+            const auto actual = mx::slice(result, {m, 0}, {m + 1, n});
+            if (std::find(nonfinite_rows.begin(), nonfinite_rows.end(), m) == nonfinite_rows.end()) {
+                same_bits(mx::slice(wide, {m, 0}, {m + 1, n}), actual,
+                          "NAX nonfinite input crossed rows");
+            } else {
+                const auto solo = head::nax(packed, mx::slice(poisoned, {m, 0}, {m + 1, k}));
+                mx::eval(solo, actual);
+                const auto* expected = solo.data<float>();
+                const auto* values = actual.data<float>();
+                for (int i = 0; i < n; ++i) {
+                    require(!std::isfinite(values[i]) &&
+                            (std::isnan(expected[i]) ? std::isnan(values[i]) : values[i] == expected[i]),
+                            "NAX nonfinite row changed with batch width");
+                }
+            }
         }
     }
     std::puts("PackedHead parity passed");

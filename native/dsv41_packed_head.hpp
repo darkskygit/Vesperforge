@@ -286,13 +286,15 @@ inline Array simt(const PackedHead& packed, const Array& x, mx::Dtype out_dtype 
     const int rows = x.shape(0);
     const int lanes = std::min(rows, 32);
     const int sg = lanes <= 8 ? 8 : 16;
-    const int rps = lanes <= 8 ? 4 : lanes <= 16 ? 2 : 1;
+    const bool fp32 = out_dtype == mx::float32;
+    const int pair_limit = fp32 ? 15 : 16;
+    const int rps = lanes <= 8 ? 4 : lanes <= pair_limit ? 2 : 1;
     return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
                    packed.params}, {{rows, packed.n}}, {out_dtype},
                   {uint32_t(packed.n / (sg * rps) * sg * 32), 1u,
                    uint32_t((rows + lanes - 1) / lanes)}, {uint32_t(sg * 32), 1u, 1u},
                   {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"TILED", rows > lanes},
-                   {"FP32", out_dtype == mx::float32}, {"Out", out_dtype}}, std::nullopt, false, {})[0];
+                   {"FP32", fp32}, {"Out", out_dtype}}, std::nullopt, false, {})[0];
 }
 
 inline Array nax(const PackedHead& packed, const Array& x) {
@@ -313,25 +315,31 @@ inline Array nax(const PackedHead& packed, const Array& x) {
         const uint lane = thread_index_in_simdgroup;
         const uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
         const uint q = ((lane >> 2) & 2u) | (lane & 1u);
-        const uint m0 = threadgroup_position_in_grid.z * 16 + fm;
+        const uint m0 = threadgroup_position_in_grid.z * BM + fm;
         const uint m1 = m0 + 8;
         const device packed_bfloat4* input = (const device packed_bfloat4*)x;
         const bool valid0 = m0 < rows;
         const bool valid1 = m1 < rows;
         const device packed_bfloat4* x0_ptr = input + size_t(valid0 ? m0 : 0) * (k / 4);
         const device packed_bfloat4* x1_ptr = input + size_t(valid1 ? m1 : 0) * (k / 4);
+        const uint m2 = m0 + 16;
+        const uint m3 = m0 + 24;
+        const bool valid2 = m2 < rows;
+        const bool valid3 = m3 < rows;
+        const device packed_bfloat4* x2_ptr = input + size_t(valid2 ? m2 : 0) * (k / 4);
+        const device packed_bfloat4* x3_ptr = input + size_t(valid3 ? m3 : 0) * (k / 4);
         namespace to = mpp::tensor_ops;
         constexpr auto desc = to::matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            BM, 32, 16, false, true, true,
             to::matmul2d_descriptor::mode::multiply_accumulate);
         to::matmul2d<desc, metal::execution_simdgroup> mma;
-        auto a = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-        auto b = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto a = mma.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto b = mma.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
         using Left = metal::remove_addrspace_t<decltype(a)>;
         using Right = metal::remove_addrspace_t<decltype(b)>;
-        auto acc = mma.get_destination_cooperative_tensor<Left, Right, float>();
+        auto acc = mma.template get_destination_cooperative_tensor<Left, Right, float>();
         #pragma unroll
-        for (uint i = 0; i < 16; ++i) acc[i] = 0;
+        for (uint i = 0; i < BM; ++i) acc[i] = 0;
         if constexpr (HALF_M) {
             #pragma unroll
             for (uint i = 4; i < 8; ++i) a[i] = bfloat(0);
@@ -348,6 +356,12 @@ inline Array nax(const PackedHead& packed, const Array& x) {
                     const bfloat4 x1 = valid1 ? bfloat4(x1_ptr[col4]) : bfloat4(0);
                     a[4] = x1.x; a[5] = x1.z; a[6] = x1.y; a[7] = x1.w;
                 }
+                if constexpr (BM == 32) {
+                    const bfloat4 x2 = valid2 ? bfloat4(x2_ptr[col4]) : bfloat4(0);
+                    const bfloat4 x3 = valid3 ? bfloat4(x3_ptr[col4]) : bfloat4(0);
+                    a[8] = x2.x; a[9] = x2.z; a[10] = x2.y; a[11] = x2.w;
+                    a[12] = x3.x; a[13] = x3.z; a[14] = x3.y; a[15] = x3.w;
+                }
                 #pragma unroll
                 for (uint r = 0; r < 4; ++r) {
                     const ushort4 code = packed_head_codes(tile, fm + 8 * r, local);
@@ -360,7 +374,7 @@ inline Array nax(const PackedHead& packed, const Array& x) {
             }
         }
         #pragma unroll
-        for (uint h = 0; h < (HALF_M ? 1 : 2); ++h) {
+        for (uint h = 0; h < (HALF_M ? 1 : BM / 8); ++h) {
             const uint m = m0 + 8 * h;
             if (m >= rows) continue;
             const device bfloat* xr = x + size_t(m) * k;
@@ -369,7 +383,8 @@ inline Array nax(const PackedHead& packed, const Array& x) {
                 #pragma unroll
                 for (uint j = 0; j < 4; ++j) {
                     const uint row = first_n + 16 * f + 4 * q + j;
-                    float value = acc[8 * f + 4 * h + j];
+                    // Each 16-row fragment stores both 16-column groups.
+                    float value = acc[16 * (h / 2) + 8 * f + 4 * (h % 2) + j];
                     for (uint p = at[row]; p < at[row + 1]; ++p) {
                         value = fma(float(xr[cols[p]]), float(as_type<bfloat>(rare[p])), value);
                     }
@@ -379,10 +394,11 @@ inline Array nax(const PackedHead& packed, const Array& x) {
         }
         )metal", header, true);
     const int rows = x.shape(0);
+    const int bm = rows <= 16 ? 16 : 32;
     return kernel({x, packed.blocks, packed.rare_at, packed.rare_col, packed.rare_bits,
                    packed.params}, {{rows, packed.n}}, {mx::float32},
-                  {uint32_t((packed.n + 63) / 64 * 64), 1u, uint32_t((rows + 15) / 16)},
-                  {64u, 1u, 1u}, {{"HALF_M", rows <= 8}}, std::nullopt, false, {})[0];
+                  {uint32_t((packed.n + 63) / 64 * 64), 1u, uint32_t((rows + bm - 1) / bm)},
+                  {64u, 1u, 1u}, {{"BM", bm}, {"HALF_M", rows <= 8}}, std::nullopt, false, {})[0];
 }
 
 inline void prewarm(const PackedHead& packed) {
